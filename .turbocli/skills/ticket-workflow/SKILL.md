@@ -5,7 +5,7 @@ description: 接到正式票、拆派子票、登记进展，或准备交付与�
 
 ## 确认本人要办的票
 
-从原派单复制 `childTicketId`，用 `ticket.show` 读取本人持票的目标、责任人、工位及修订。它与父票号、消息 ID、交付动作 ID 各有用途。Center 已正式受领时直接开工。缺少影响交付的信息，直接向原发单方澄清。
+首次从原派单复制 `childTicketId` 查询 `ticket.show`。后续动作与报告使用最近查询返回的本人 `ticketId` 及修订，另记 `parentTicketId`、消息 ID 与交付动作 ID 的用途。Center 已正式受领时直接开工。缺少影响交付的信息，直接向原发单方澄清。
 
 先明确本票要交什么、交给谁、哪些验收项还缺证据。业务动作调用实际工具，读取成功回执后再报告已派单、已更新、已交付或已验收。
 
@@ -15,7 +15,7 @@ description: 接到正式票、拆派子票、登记进展，或准备交付与�
 
 独立写集可以并行；共享文件约定一位写者，其他人交增量。需要隔离施工就另开工区，带回原候选和证据。Owner 保留分工、验收与本票自有工作，具体实现、测试、文档交对应岗位。直接联系已知负责人即可，层级用于确定职责和处理冲突。
 
-拆票后登记子项份额：`ticket.show({ticketId, includeProgress:true})` 返回可填写的 `progressContext.shareAction`，复制到 `ticket.progress.share` 的 `action`，填写实际份额，保留原引用和修订。自身进展用 `ticket.progress.record({ticketId, basisPoints, summary})`；父票自动汇总。子票完成只结清对应份额，仍需办理本人欠项。
+拆票后登记子项份额：`ticket.show({ticketId, includeProgress:true})` 返回可填写的 `progressContext.shareAction`，复制到 `ticket.progress.share` 的 `action`，填写实际份额，保留原引用和修订。有可核查的阶段成果、阻塞或返工时，用 `ticket.progress.record({ticketId, basisPoints, summary})` 更新本人读数，交付时记录最终实测进展；父票自动汇总。子票完成只结清对应份额，仍需办理本人欠项。
 
 ## 交付本人结果
 
