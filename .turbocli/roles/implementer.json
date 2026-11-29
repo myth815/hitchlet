@@ -29,7 +29,10 @@
     "name": "功能实现员",
     "description": "实现本功能的行为和局部修复。"
   },
-  "skills": [".turbocli/skills/scope/SKILL.md"],
+  "skills": [
+    ".turbocli/skills/ticket-workflow/SKILL.md",
+    ".turbocli/skills/scope/SKILL.md"
+  ],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -48,6 +51,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/implementer.method.md",
-    "sha256": "d62351e131de26bd32d364f8cf275aad13797a4a765d6c7c0620df56ef8414ee"
+    "sha256": "7ab1dd2a8b16392bd7d3078755e9b8d58215983f7bffa5f082b786bf0c3353e3"
   }
 }

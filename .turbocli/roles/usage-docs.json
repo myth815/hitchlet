@@ -25,7 +25,7 @@
     "name": "功能使用文档员",
     "description": "将本功能已验证的操作和结果写成用户可用的步骤。"
   },
-  "skills": [],
+  "skills": [".turbocli/skills/ticket-workflow/SKILL.md"],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -44,6 +44,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/usage-docs.method.md",
-    "sha256": "988b1ba49b5b8bec18f02b5e64e46c0fb5f9b9ae8b805cc692b67062789f6712"
+    "sha256": "a1f1a737c1b1e44a291bd05ed8622bf0333763f51f1d7582d47c1be7ab745700"
   }
 }

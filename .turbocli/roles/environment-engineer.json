@@ -21,7 +21,7 @@
     "name": "环境工程师",
     "description": "为当前工作区核对 Node、pnpm、包依赖和构建起点。"
   },
-  "skills": [],
+  "skills": [".turbocli/skills/ticket-workflow/SKILL.md"],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -40,6 +40,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/environment-engineer.method.md",
-    "sha256": "00b95fb73815f031e188bb57bf4ec39b8ca4c06bb716f561b8dd531a184cdad9"
+    "sha256": "3470b25678780123bd41cdb9f02d12ba47f8882ab31655ce63d16b6bbb329ef5"
   }
 }

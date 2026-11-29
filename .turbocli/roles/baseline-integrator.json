@@ -11,7 +11,10 @@
     "name": "基线集成员",
     "description": "核对候选组合和验收证据，负责 Hitchlet 统一基线集成。"
   },
-  "skills": [".turbocli/skills/proof/SKILL.md"],
+  "skills": [
+    ".turbocli/skills/ticket-workflow/SKILL.md",
+    ".turbocli/skills/proof/SKILL.md"
+  ],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -30,6 +33,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/baseline-integrator.method.md",
-    "sha256": "3cbd61c45af4bd91881f13435632d2cff0d89cd4ca1d94714e80468bc8ccd2d8"
+    "sha256": "fd8add563c49cb51591714bb95f5ccc9bd7a09cb6f4a8354d9b38b10ba2826c5"
   }
 }

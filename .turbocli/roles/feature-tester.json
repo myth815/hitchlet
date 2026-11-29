@@ -33,7 +33,10 @@
     "name": "功能测试员",
     "description": "独立设计并执行覆盖本功能的回归测试。"
   },
-  "skills": [".turbocli/skills/proof/SKILL.md"],
+  "skills": [
+    ".turbocli/skills/ticket-workflow/SKILL.md",
+    ".turbocli/skills/proof/SKILL.md"
+  ],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -52,6 +55,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/feature-tester.method.md",
-    "sha256": "a0d9b6f5a81f6a98f8ff95745e9cfcec9408fe7f325ef6e7ae61af7625dd9dcf"
+    "sha256": "efe826971ac17f7edd00707df697c9135ef4bdaa2488b10213d8eed08afffe45"
   }
 }

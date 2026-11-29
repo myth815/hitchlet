@@ -34,7 +34,10 @@
     "name": "Owner",
     "description": "负责当前节点的交付、接口分歧和最终验收。"
   },
-  "skills": [".turbocli/skills/scope/SKILL.md"],
+  "skills": [
+    ".turbocli/skills/ticket-workflow/SKILL.md",
+    ".turbocli/skills/scope/SKILL.md"
+  ],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -53,6 +56,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/owner.method.md",
-    "sha256": "030ce856bd7aa4c194e9d6107967a04cba0997c820268b51d8153eb28b473482"
+    "sha256": "c076225c0b5eeef8b690ad64f22ec24b5c21c4dcf28bb4c06c0abbc4927263a6"
   }
 }

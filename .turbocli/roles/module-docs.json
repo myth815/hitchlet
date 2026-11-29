@@ -25,7 +25,7 @@
     "name": "模块文档维护员",
     "description": "维护本模块对外契约、运行说明和共享文档。"
   },
-  "skills": [],
+  "skills": [".turbocli/skills/ticket-workflow/SKILL.md"],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -44,6 +44,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/module-docs.method.md",
-    "sha256": "f4159c62fb7fd172554477d927b8951075571e16c5230d67a2805933f8a691dd"
+    "sha256": "228153c8adaedbfaf09b9531eb5ec734d32073f86adfdfe3d1e0db530a684313"
   }
 }

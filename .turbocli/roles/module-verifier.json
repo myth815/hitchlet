@@ -29,7 +29,10 @@
     "name": "模块构建与联验员",
     "description": "负责单个包构建、接口验证及与相邻包的端到端用例。"
   },
-  "skills": [".turbocli/skills/proof/SKILL.md"],
+  "skills": [
+    ".turbocli/skills/ticket-workflow/SKILL.md",
+    ".turbocli/skills/proof/SKILL.md"
+  ],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -48,6 +51,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/module-verifier.method.md",
-    "sha256": "e022e3e789091da998d138c72750fb3d012b7270996cf324cc958a66817cd9fd"
+    "sha256": "8aa377a28c629b7908dabe8927ea414fc15cba303f0a62d549675bc807081719"
   }
 }

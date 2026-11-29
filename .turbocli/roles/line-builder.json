@@ -29,7 +29,10 @@
     "name": "云线施工员",
     "description": "把本云线的交付目标和已约定的共享改动落实到同一工作树。"
   },
-  "skills": [".turbocli/skills/scope/SKILL.md"],
+  "skills": [
+    ".turbocli/skills/ticket-workflow/SKILL.md",
+    ".turbocli/skills/scope/SKILL.md"
+  ],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -48,6 +51,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/line-builder.method.md",
-    "sha256": "23ba367ce7db78b4fff568e4cfd16cac200fbd4fb14ea7ae304e30f7b4443fcd"
+    "sha256": "3683534d56cd680dfe854b4cd393be7829ffcd82f5640ec14a7af36f3775e6d4"
   }
 }

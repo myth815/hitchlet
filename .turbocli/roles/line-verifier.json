@@ -25,7 +25,10 @@
     "name": "云线复验员",
     "description": "复验本逻辑云线上提交的实际组合和交付目标。"
   },
-  "skills": [".turbocli/skills/proof/SKILL.md"],
+  "skills": [
+    ".turbocli/skills/ticket-workflow/SKILL.md",
+    ".turbocli/skills/proof/SKILL.md"
+  ],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -44,6 +47,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/line-verifier.method.md",
-    "sha256": "e8fc1caf99e8ee4b550e33a939b006fcc37f6d8a800d19f209e4935b1cdc658c"
+    "sha256": "6b09dc2f557c403bc720c1951cbb95a39f82dc48e11c81453bd955b64e1a88f0"
   }
 }

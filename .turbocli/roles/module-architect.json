@@ -25,7 +25,10 @@
     "name": "模块架构师",
     "description": "负责本模块边界、共享接口与依赖关系。"
   },
-  "skills": [".turbocli/skills/scope/SKILL.md"],
+  "skills": [
+    ".turbocli/skills/ticket-workflow/SKILL.md",
+    ".turbocli/skills/scope/SKILL.md"
+  ],
   "projectRules": [],
   "modelTuning": [],
   "modelStrategy": {
@@ -44,6 +47,6 @@
   "builtins": ["time", "branch", "commit", "model"],
   "template": {
     "path": ".turbocli/roles/module-architect.method.md",
-    "sha256": "ad6e25c08d40e12a046ea0716530dcdd6e3d8e819b398ae4c78304360625a46a"
+    "sha256": "3d7863a1d98f850fcabbda586c3a42b1e2a37d04b9c424bcaeb4bba463ccd8d8"
   }
 }
