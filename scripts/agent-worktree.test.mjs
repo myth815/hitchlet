@@ -452,3 +452,52 @@ test("nested YAML and JSON5 packages belong to their own module, including when 
     },
   ]);
 });
+
+test("a bare worker prepares the declared pnpm and frozen member dependencies before running tests", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "hitchlet-worker-package-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const member = "@hitchlet/contracts";
+  await writeFile(
+    join(cwd, "package.json"),
+    JSON.stringify({ packageManager: "pnpm@10.28.2" }),
+  );
+  const calls = join(cwd, "calls.jsonl");
+  await writeFile(
+    join(cwd, "npm"),
+    [
+      "#!" + process.execPath,
+      'const fs=require("node:fs");',
+      "const args=process.argv.slice(2);",
+      'fs.appendFileSync(process.env.HITCHLET_TOOL_CALLS, JSON.stringify(args)+"\\n");',
+      'if (process.env.FAIL_INSTALL && args.includes("install")) process.exit(19);',
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const env = { ...process.env, PATH: cwd, HITCHLET_TOOL_CALLS: calls };
+  const invoke = (childEnv) =>
+    spawnSync(process.execPath, [entry, "package-test", member], {
+      cwd,
+      env: childEnv,
+      encoding: "utf8",
+    });
+  const readCalls = async () =>
+    (await readFile(calls, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  const success = invoke(env);
+  assert.equal(success.status, 0, success.stderr);
+  const [install, test] = await readCalls();
+  assert.ok(install.includes("--package=pnpm@10.28.2"));
+  assert.ok(install.includes("--frozen-lockfile"));
+  assert.equal(install[install.indexOf("--filter") + 1], member + "...");
+  assert.deepEqual(test.slice(-5), [
+    "--filter",
+    member,
+    "--fail-if-no-match",
+    "run",
+    "test",
+  ]);
+  assert.equal(invoke({ ...env, FAIL_INSTALL: "1" }).status, 19);
+  assert.deepEqual(await readCalls(), [install, test, install]);
+});

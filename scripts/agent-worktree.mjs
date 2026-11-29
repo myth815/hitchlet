@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { constants, lstatSync } from "node:fs";
+import { constants, lstatSync, readFileSync } from "node:fs";
 import yaml from "./vendor/js-yaml-4.3.2/js-yaml.min.cjs";
 import picomatch from "./vendor/picomatch-4.0.7/index.js";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
@@ -320,6 +320,38 @@ function run(command, argv, input) {
   return result.status === 0;
 }
 
+function runPackage(member, task) {
+  const { packageManager } = JSON.parse(readFileSync("package.json", "utf8"));
+  const installed = spawnSync("pnpm", ["--version"], { encoding: "utf8" });
+  const pnpm =
+    installed.status === 0 &&
+    "pnpm@" + installed.stdout.trim() === packageManager
+      ? (args) => run("pnpm", args)
+      : (args) =>
+          run("npm", [
+            "exec",
+            "--yes",
+            "--prefer-offline",
+            "--package=" + packageManager,
+            "--",
+            "pnpm",
+            ...args,
+          ]);
+
+  if (
+    pnpm([
+      "--filter",
+      member + "...",
+      "--fail-if-no-match",
+      "install",
+      "--frozen-lockfile",
+      "--prefer-offline",
+      "--optimistic-repeat-install",
+    ])
+  )
+    pnpm(["--filter", member, "--fail-if-no-match", "run", task]);
+}
+
 function applyPatch(patch) {
   const endMarker = /(?:^|\n)\*\*\* End Patch(?:\r?\n|$)/;
   if (endMarker.test(patch)) {
@@ -388,13 +420,7 @@ try {
       throw Error(
         "Expected one exact workspace member name such as @hitchlet/gui.",
       );
-    run("pnpm", [
-      "--filter",
-      value,
-      "--fail-if-no-match",
-      "run",
-      task === "package-build" ? "build" : "test",
-    ]);
+    runPackage(value, task === "package-build" ? "build" : "test");
   } else throw Error("Unknown worktree operation.");
 } catch (error) {
   console.error(error.message);
