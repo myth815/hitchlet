@@ -80,6 +80,7 @@ function dockerTransport(
     containerFailure?: "create" | "start";
     processExit?: "start" | "readiness";
     processExitMember?: "workload" | "gateway";
+    entrypointHealth?: { test: string[]; status: string };
     gatewayMissingTun?: boolean;
     gatewayForwardingDisabled?: boolean;
   } = { loseGatewayCreateResponse: false },
@@ -179,7 +180,12 @@ function dockerTransport(
           Id: "synthetic-container-" + ++containerSequence,
           Name: "/" + url.searchParams.get("name"),
           Image: image,
-          Config: body,
+          Config: {
+            ...body,
+            ...(faults.entrypointHealth
+              ? { Healthcheck: { Test: faults.entrypointHealth.test } }
+              : {}),
+          },
           HostConfig: body.HostConfig,
           State: { Running: false, Status: "created" },
           NetworkSettings: {
@@ -340,9 +346,18 @@ function dockerTransport(
               Error: "PRIVATE_PROCESS_TEXT",
             };
         }
-        return container
-          ? json(container)
-          : new Response(null, { status: 404 });
+        if (!container) return new Response(null, { status: 404 });
+        return json(
+          container.State.Running && faults.entrypointHealth
+            ? {
+                ...container,
+                State: {
+                  ...container.State,
+                  Health: { Status: faults.entrypointHealth.status },
+                },
+              }
+            : container,
+        );
       }
       const isGateway =
         gateway && decodeURIComponent(path).includes(gateway.digest);
@@ -406,6 +421,7 @@ async function fixture(
     containerFailure?: "create" | "start";
     processExit?: "start" | "readiness";
     processExitMember?: "workload" | "gateway";
+    entrypointHealth?: { test: string[]; status: string };
     gatewayMissingTun?: boolean;
     gatewayForwardingDisabled?: boolean;
   } = { loseGatewayCreateResponse: false },
@@ -2220,6 +2236,158 @@ it("accepts explicit public preparation deadlines beyond omitted service default
   });
   await f.tickets.cancel(request.ticketId, f.consumerId);
 });
+
+it.each(["healthy", "unhealthy", "exited", "deadline", "disabled"] as const)(
+  "handles Docker HEALTHCHECK %s in native image validation without affecting tenant readiness",
+  async (outcome) => {
+    const faults: Parameters<typeof fixture>[5] = {
+      loseGatewayCreateResponse: false,
+      dockerBridge: true,
+      entrypointHealth: {
+        test: outcome === "disabled" ? ["NONE"] : ["CMD", "/fixture-probe"],
+        status: "starting",
+      },
+    };
+    const f = await fixture(0, "none", true, [], undefined, faults);
+    // The fixture has already claimed its tenant with Docker health still starting.
+    await f.tickets.cancel(f.ready.id, f.consumerId, "consumer_release", {
+      expectedGeneration: f.ready.lease!.generation,
+    });
+    await f.worker.reconcileCleanupLane();
+
+    const adminId = (await f.storage.get<{ id: string }>(
+      "SELECT id FROM consumers WHERE role='admin'",
+    ))!.id;
+    const nodeId = (await f.storage.get<{ id: string }>(
+      "SELECT id FROM nodes",
+    ))!.id;
+    const admin = new AdminService(
+      f.storage,
+      async () => {
+        throw new Error("Unexpected discovery");
+      },
+      f.clock,
+    );
+    const draft = await admin.createDraft({
+      name: "synthetic native healthcheck",
+      version: "1",
+      architecture: "amd64",
+      artifactRef: "docker.io/example/node@sha256:" + "a".repeat(64),
+      digest: "sha256:" + "a".repeat(64),
+      minimumResources: { cpuMillis: 100, memoryMiB: 128, scratchMiB: 0 },
+      bootstrap: {
+        mechanism: "hitchlet-container-entrypoint-v1",
+        contractVersion: "1",
+        identityReset: true,
+      },
+      access: {
+        accessProtocols: [],
+        ports: [],
+        account: "workspace",
+        allowedSourceCidrs: [],
+        discovery: "none",
+        readiness: "container-running",
+      },
+      authorizedConsumerIds: [adminId, f.consumerId],
+    });
+    const run = await admin.scheduleValidation({
+      versionId: draft.versionId,
+      imageArtifactId: draft.artifactId,
+      requestedBy: adminId,
+      nodeId,
+      networkProfileId: f.networkId,
+      storage: [],
+      deadlineSeconds: 120,
+      resources: {
+        request: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+        limit: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+        isolation: "shared_kernel",
+        scratchEnforcement: "best_effort",
+        accelerators: [],
+      },
+    });
+    const readProvision = async () =>
+      (await f.storage.get<{ state: string; result_json: string }>(
+        "SELECT state,result_json FROM operations WHERE id=?",
+        [run.operationId!],
+      ))!;
+    const readClaim = async () =>
+      await f.storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [run.allocationId!],
+      );
+    const startCalls = () =>
+      f.transport.fetcher.mock.calls.filter(
+        ([url, init]) =>
+          init?.method === "POST" && String(url).endsWith("/start"),
+      ).length;
+    const previousStarts = startCalls();
+    await f.worker.reconcile();
+    expect(startCalls()).toBe(previousStarts + 1);
+
+    if (outcome !== "disabled") {
+      const original = [...f.transport.containers.values()][0]!;
+      expect(original.State.Running).toBe(true);
+      expect((await readProvision()).state).toBe("unknown");
+      expect(JSON.parse((await readProvision()).result_json)).toMatchObject({
+        diagnostic: "container_healthcheck_pending",
+        awaitedContainerHealthcheck: true,
+      });
+      expect(await admin.getValidation(run.validationId)).toMatchObject({
+        state: "running",
+        testOutcome: "pending",
+      });
+      expect(await readClaim()).toEqual({ state: "reserved" });
+      await f.worker.reconcileCleanupLane();
+      expect(f.transport.containers.get(original.Id)).toBe(original);
+      if (outcome === "healthy") {
+        // A valid starting result can outlive the ordinary error retry count.
+        for (let index = 0; index < 6; index++) {
+          f.advance(2_000);
+          await f.worker.reconcile();
+          expect((await readProvision()).state).toBe("unknown");
+        }
+        faults.entrypointHealth!.status = "healthy";
+      } else if (outcome === "unhealthy") {
+        faults.entrypointHealth!.status = "unhealthy";
+      } else if (outcome === "exited") {
+        original.State = { Running: false, Status: "exited", ExitCode: 1 };
+      } else {
+        f.advance(120_000);
+        // Even a late successful probe cannot pass at the deadline.
+        faults.entrypointHealth!.status = "healthy";
+      }
+      f.advance(2_000);
+      await f.worker.reconcileBeforeScheduling();
+    }
+    expect(startCalls()).toBe(previousStarts + 1);
+    await f.worker.reconcileCleanupLane();
+    const succeeded = outcome === "healthy" || outcome === "disabled";
+    const result = await admin.getValidation(run.validationId);
+    expect(result).toMatchObject({
+      state: succeeded ? "succeeded" : "failed",
+      testOutcome: succeeded ? "passed" : "failed",
+      cleanupStatus: "complete",
+    });
+    if (!succeeded) {
+      expect(result.checks).toMatchObject({
+        terminationReason:
+          outcome === "deadline" ? "deadline_exceeded" : "execution_failed",
+        failureEvidence: {
+          lastResult: {
+            diagnostic: {
+              deadline: "container_healthcheck_pending",
+              unhealthy: "container_healthcheck_unhealthy",
+              exited: "container_process_exited",
+            }[outcome],
+          },
+        },
+      });
+    }
+    expect(await readClaim()).toEqual({ state: "released" });
+    expect(f.transport.containers.size).toBe(0);
+  },
+);
 
 it.each(["recover", "deadline"] as const)(
   "retains safe manifest failure through the formal validation query and %s without changing lifecycle",

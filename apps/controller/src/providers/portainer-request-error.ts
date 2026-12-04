@@ -9,6 +9,16 @@ export class PortainerRequestError extends Error {
   }
 }
 
+/** Native validation can wait for Docker or terminate with its verified failure. */
+export class PortainerValidationHealthError extends PortainerRequestError {
+  constructor(
+    diagnostic: PortainerFailure,
+    readonly pending: boolean,
+  ) {
+    super(diagnostic);
+  }
+}
+
 export function requestStage(
   path: string,
   method = "GET",

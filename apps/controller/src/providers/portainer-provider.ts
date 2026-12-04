@@ -1,5 +1,6 @@
 import {
   PortainerRequestError,
+  PortainerValidationHealthError,
   requestStage,
   failureCategory,
   assertContainerRunning,
@@ -504,7 +505,12 @@ export class PortainerExecutionProvider implements ExecutionPort {
       "GET",
       `containers/${encodeURIComponent(containerId)}/json`,
     );
-    assertContainerRunning(started, containerId, "container_start");
+    this.assertNativeContainerReady(
+      plan,
+      started,
+      containerId,
+      "container_start",
+    );
     const startedPorts = containerPorts(started);
     await journal.recordCreated(
       this.owned(plan, containerId, "container", {
@@ -819,7 +825,12 @@ export class PortainerExecutionProvider implements ExecutionPort {
         "GET",
         `containers/${encodeURIComponent(c.id)}/json`,
       );
-      assertContainerRunning(started, c.id, "container_start");
+      this.assertNativeContainerReady(
+        c.member.plan,
+        started,
+        c.id,
+        "container_start",
+      );
       if (containerIpv4(started, name) !== ips[c.member.name])
         throw new Error("Group member start or assigned IP was not verified");
       await journal.recordCreated(
@@ -886,7 +897,12 @@ export class PortainerExecutionProvider implements ExecutionPort {
         "GET",
         `containers/${encodeURIComponent(owned.id)}/json`,
       );
-      assertContainerRunning(detail, owned.id, "readiness");
+      this.assertNativeContainerReady(
+        member.plan,
+        detail,
+        owned.id,
+        "readiness",
+      );
       observedMembers.push(detail);
       const image = await this.inspectImage(
         runtime,
@@ -1466,6 +1482,44 @@ export class PortainerExecutionProvider implements ExecutionPort {
     }
   }
 
+  private assertNativeContainerReady(
+    plan: ProvisionPlan,
+    detail: Json,
+    id: string,
+    stage: "container_start" | "readiness",
+  ): void {
+    const test = record(record(detail.Config).Healthcheck).Test;
+    const waitsForHealth =
+      plan.identity.purpose === "validation" &&
+      plan.accessProtocol === "none" &&
+      Array.isArray(test) &&
+      (test[0] === "CMD" || test[0] === "CMD-SHELL");
+    try {
+      assertContainerRunning(detail, id, stage);
+    } catch (error) {
+      if (
+        waitsForHealth &&
+        error instanceof PortainerRequestError &&
+        error.diagnostic.category === "process_exited"
+      )
+        throw new PortainerValidationHealthError(error.diagnostic, false);
+      throw error;
+    }
+    // Finish the create journal before waiting for the declared probe.
+    if (!waitsForHealth || stage === "container_start") return;
+    const status = record(record(detail.State).Health).Status;
+    if (status === "healthy") return;
+    throw new PortainerValidationHealthError(
+      {
+        provider: "portainer",
+        stage: "readiness",
+        category: "evidence_missing",
+        containerState: "running",
+      },
+      status !== "unhealthy",
+    );
+  }
+
   async ready(
     _plan: ProvisionPlan,
     _inventory: InventoryEvidence,
@@ -1495,7 +1549,12 @@ export class PortainerExecutionProvider implements ExecutionPort {
       "GET",
       `containers/${encodeURIComponent(containerResource.id)}/json`,
     );
-    assertContainerRunning(detail, containerResource.id, "readiness");
+    this.assertNativeContainerReady(
+      plan,
+      detail,
+      containerResource.id,
+      "readiness",
+    );
     const image = await this.inspectImage(
       runtime,
       plan.artifact.ref,

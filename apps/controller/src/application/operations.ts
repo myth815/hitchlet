@@ -1,6 +1,9 @@
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
 import { RuntimeAgentResponseError } from "../providers/runtime-network-client.js";
-import { PortainerRequestError } from "../providers/portainer-request-error.js";
+import {
+  PortainerRequestError,
+  PortainerValidationHealthError,
+} from "../providers/portainer-request-error.js";
 import {
   resolvedStorageMountSchema,
   supportsContainerEntrypoint,
@@ -385,6 +388,36 @@ export class OperationWorker {
         else await execute();
       } else await this.cleanup(op, token);
     } catch (error) {
+      if (
+        error instanceof PortainerValidationHealthError &&
+        op.kind === "allocation.provision" &&
+        typeof op.image_validation_id === "string"
+      ) {
+        if (error.pending) {
+          await this.defer(
+            op,
+            token,
+            "container_healthcheck_pending",
+            undefined,
+            Number(op.deadline_ms),
+          );
+        } else {
+          await this.defer(
+            op,
+            token,
+            error.diagnostic.category === "process_exited"
+              ? "container_process_exited"
+              : "container_healthcheck_unhealthy",
+            error.diagnostic,
+          );
+          await this.validations.terminate(
+            op.image_validation_id,
+            "execution_failed",
+            this.now(),
+          );
+        }
+        return true;
+      }
       await this.defer(
         op,
         token,
@@ -534,6 +567,8 @@ export class OperationWorker {
     if (inspection.presence === "unknown") return this.defer(op, token);
     if (
       allowCreate &&
+      parseObject(op.result_json ?? "{}").awaitedContainerHealthcheck !==
+        true &&
       (await admissionOpen(
         this.options.storage,
         String(op.node_id),
@@ -1085,6 +1120,7 @@ export class OperationWorker {
     token: string,
     diagnostic = "operation_not_ready",
     failure?: ExecutionFailure,
+    healthDeadline?: number,
   ): Promise<void> {
     const now = this.now();
     const attempt = Number(op.attempt_count);
@@ -1101,6 +1137,7 @@ export class OperationWorker {
       attempt,
       now,
       diagnostic,
+      ...(healthDeadline === undefined ? {} : { healthDeadline }),
       ...(failure &&
       parseObject(op.result_json ?? "{}").firstExecutionFailure === undefined
         ? {

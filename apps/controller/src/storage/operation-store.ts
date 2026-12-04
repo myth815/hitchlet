@@ -913,6 +913,7 @@ export class SQLiteOperationStore {
     attempt: number;
     now: number;
     diagnostic: string;
+    healthDeadline?: number;
     firstExecutionFailure?: ExecutionFailure &
       Readonly<{
         operationId: string;
@@ -936,7 +937,11 @@ export class SQLiteOperationStore {
       attempt >= 5
         ? 300_000
         : Math.min(300_000, 2_000 * 2 ** Math.min(attempt - 1, 8));
-    const blocked = attempt >= 5;
+    const blocked = input.healthDeadline === undefined && attempt >= 5;
+    const nextCheck =
+      input.healthDeadline === undefined
+        ? now + delay
+        : Math.min(input.healthDeadline, now + 2_000);
     await this.db.batchTransaction([
       {
         kind: "run",
@@ -946,11 +951,14 @@ export class SQLiteOperationStore {
           JSON.stringify({
             code: "operation_pending",
             diagnostic: diagnostic.slice(0, 160),
+            ...(input.healthDeadline === undefined
+              ? {}
+              : { awaitedContainerHealthcheck: true }),
             ...(input.firstExecutionFailure
               ? { firstExecutionFailure: input.firstExecutionFailure }
               : {}),
           }),
-          now + delay,
+          nextCheck,
           now,
           operationId,
           token,
