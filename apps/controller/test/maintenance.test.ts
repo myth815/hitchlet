@@ -421,6 +421,8 @@ describe("D23 operational lifecycle", () => {
     ]);
     expect((await pruneHistory(f.db, now)).tickets).toBe(0);
     await f.db.run("UPDATE policies SET config_json='{}'");
+    expect((await pruneHistory(f.db, now)).tickets).toBe(0);
+    await f.worker.reconcileExpiries();
     expect((await pruneHistory(f.db, now)).tickets).toBe(1);
     expect(
       await f.db.get("SELECT id FROM tickets WHERE id=?", [ticket.ticketId]),
@@ -715,10 +717,19 @@ describe("D23 operational lifecycle", () => {
     await f.worker.reconcile();
     await f.tickets.cancel(ticket.ticketId, f.consumer);
     await f.worker.reconcile();
+    const age = 181 * 86400000;
     await f.db.run(
       "UPDATE tickets SET released_at_ms=?,updated_at_ms=? WHERE id=?",
-      [time - 181 * 86400000, time - 181 * 86400000, ticket.ticketId],
+      [time - age, time - age, ticket.ticketId],
     );
+    expect((await pruneHistory(f.db, time)).tickets).toBe(0);
+    expect(
+      await f.db.get(
+        "SELECT id FROM operations WHERE allocation_id IN(SELECT id FROM allocations WHERE ticket_id=?) AND kind='allocation.cleanup'",
+        [ticket.ticketId],
+      ),
+    ).toBeDefined();
+    await f.worker.reconcileExpiries();
     const resource = (await f.db.get<{ id: string }>(
       "SELECT m.id FROM managed_resources m JOIN allocations a ON a.id=m.allocation_id WHERE a.ticket_id=? AND m.ownership='owned' LIMIT 1",
       [ticket.ticketId],
@@ -1037,6 +1048,7 @@ it("credential intent pins terminal history until reference destruction is durab
     f.request,
   );
   await f.tickets.cancel(ticket.ticketId, f.consumer);
+  await f.worker.reconcileExpiries();
   await f.db.run(
     "UPDATE tickets SET released_at_ms=?,updated_at_ms=? WHERE id=?",
     [now - 181 * 86400000, now - 181 * 86400000, ticket.ticketId],

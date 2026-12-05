@@ -2,6 +2,8 @@ import type { Storage } from "./index.js";
 import type { Statement, SqlValue } from "./protocol.js";
 const DAY = 86400000;
 const terminal = "('succeeded','failed','cancelled')";
+// A contract still being reconciled needs its original resource proof.
+const noOpenContract: string = `NOT EXISTS(SELECT 1 FROM foundation_ticket_ledgers f WHERE f.id=tickets.id AND json_extract(f.snapshot_json,'$.tickets[0].status') IS NOT 'settled')`;
 
 /** Only ledger history is removed here. No Provider, filesystem or secret deletion is performed. */
 export async function pruneHistory(
@@ -51,7 +53,7 @@ export async function pruneHistory(
     }
   }
   const oldTickets = await db.all<{ id: string }>(
-    "SELECT id FROM tickets WHERE phase='released' AND released_at_ms<? AND cleanup_status IN('complete','not_needed') AND NOT EXISTS(SELECT 1 FROM idempotency_keys i WHERE i.ticket_id=tickets.id AND i.route_scope='tickets.console.credentials.intent' AND COALESCE(json_extract(i.safe_response_json,'$.state'),'unknown')<>'destroyed') ORDER BY released_at_ms LIMIT 100",
+    `SELECT id FROM tickets WHERE phase='released' AND released_at_ms<? AND cleanup_status IN('complete','not_needed') AND ${noOpenContract} AND NOT EXISTS(SELECT 1 FROM idempotency_keys i WHERE i.ticket_id=tickets.id AND i.route_scope='tickets.console.credentials.intent' AND COALESCE(json_extract(i.safe_response_json,'$.state'),'unknown')<>'destroyed') ORDER BY released_at_ms LIMIT 100`,
     [now - 180 * DAY],
   );
   for (const t of oldTickets) {
@@ -147,9 +149,14 @@ export async function pruneHistory(
       },
       {
         kind: "run",
-        sql: "DELETE FROM tickets WHERE id=? AND phase='released' AND released_at_ms<?",
+        sql: `DELETE FROM tickets WHERE id=? AND phase='released' AND released_at_ms<? AND ${noOpenContract}`,
         params: [t.id, now - 180 * DAY],
         expectChanges: 1,
+      },
+      {
+        kind: "run",
+        sql: "DELETE FROM foundation_ticket_ledgers WHERE id=? AND json_extract(snapshot_json,'$.tickets[0].status')='settled'",
+        params: [t.id],
       },
     ];
     for (const a of allocations)
