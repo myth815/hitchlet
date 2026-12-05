@@ -10,6 +10,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
 import { dirname, join } from "node:path";
+import { commitFoundationTicket } from "./foundation-ticket-commit.js";
 import type { Command, Request, Reply, Statement } from "./protocol.js";
 
 if (!parentPort) throw new Error("Storage worker requires a parent port");
@@ -17,6 +18,7 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let migrating = false;
+const storageSchemaVersion: number = 8;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -121,8 +123,8 @@ async function open(): Promise<void> {
         )
         .get() as { version: bigint } | undefined)
     : undefined;
-  migrating = !versionRow || versionRow.version < 7n;
-  if (versionRow && versionRow.version < 7n) {
+  migrating = !versionRow || versionRow.version < BigInt(storageSchemaVersion);
+  if (versionRow && versionRow.version < BigInt(storageSchemaVersion)) {
     // Snapshot the original schema before any migration changes it.
     const backupDir = join(dirname(dbPath), "backups");
     await mkdir(backupDir, { recursive: true, mode: 0o700 });
@@ -259,11 +261,27 @@ async function open(): Promise<void> {
       )
       .get() as { version: bigint };
   }
-  if (applied?.version !== 7n)
+  if (applied && applied.version < 8n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/008-foundation-ticket-ledgers.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version !== BigInt(storageSchemaVersion))
     throw new Error(
       `Unsupported schema version ${String(applied?.version ?? "none")}`,
     );
-  db.pragma("user_version = 7");
+  db.pragma(`user_version = ${storageSchemaVersion}`);
   const fk = db.pragma("foreign_keys", { simple: true });
   const sync = db.pragma("synchronous", { simple: true });
   if ((fk !== 1 && fk !== 1n) || (sync !== 2 && sync !== 2n))
@@ -303,6 +321,9 @@ async function handle(command: Command): Promise<unknown> {
     );
     return tx.immediate(command.statements);
   }
+  if (command.kind === "foundation-ticket-commit") {
+    return commitFoundationTicket(db, command.write, execute);
+  }
   if (command.kind === "run") {
     const stmt = db.prepare(command.sql);
     const result = stmt.run(...bind(command.params ?? []));
@@ -322,7 +343,7 @@ void open().then(
       id: 0,
       result: {
         sqliteVersion: db?.prepare("SELECT sqlite_version() AS version").get(),
-        schemaVersion: 7,
+        schemaVersion: storageSchemaVersion,
       },
     }),
   async (error: unknown) => {

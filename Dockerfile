@@ -6,6 +6,7 @@ COPY apps/controller/package.json apps/controller/package.json
 COPY apps/gui/package.json apps/gui/package.json
 COPY packages/contracts/package.json packages/contracts/package.json
 COPY packages/sdk/package.json packages/sdk/package.json
+COPY vendor/foundation/ vendor/foundation/
 RUN pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm --filter @hitchlet/contracts build && pnpm --filter @hitchlet/sdk build && pnpm --filter @hitchlet/gui build && pnpm --filter @hitchlet/controller build

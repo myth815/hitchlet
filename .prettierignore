@@ -13,3 +13,10 @@ README.md
 # Preserve the upstream distributions used by the offline Agent tool.
 scripts/vendor/js-yaml-4.3.2/
 scripts/vendor/picomatch-4.0.7/
+
+# Foundation contract modules use Allman layout and explicit declarations.
+apps/controller/src/application/foundation-lease-contracts.ts
+apps/controller/src/storage/foundation-ticket-commit.ts
+apps/controller/src/storage/foundation-ticket-store.ts
+apps/controller/test/foundation-lease.integration.test.ts
+apps/controller/test/foundation-ticket-store.test.ts

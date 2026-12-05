@@ -1,5 +1,9 @@
 import { validAttestedCapability } from "../domain/attested-capability.js";
 import { admissionOpen } from "./maintenance.js";
+import {
+  FoundationLeaseContracts,
+  LeaseContractEvidenceKind,
+} from "./foundation-lease-contracts.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   AcquireRequestSchema,
@@ -24,7 +28,10 @@ import {
   type TicketPhase,
 } from "../domain/ticket.js";
 import { StorageError, type Storage } from "../storage/index.js";
-import { SQLiteTicketStore } from "../storage/ticket-store.js";
+import {
+  SQLiteTicketStore,
+  type ReservationWrite,
+} from "../storage/ticket-store.js";
 import type { TerminationContext } from "../storage/termination-context.js";
 import type { ExecutionSelection } from "../providers/execution-dispatcher.js";
 import {
@@ -62,10 +69,13 @@ export interface AcquireResult {
 export class TicketService {
   private readonly now: () => number;
   private readonly store: SQLiteTicketStore;
+  /** Contract commands that share the physical reservation transaction. */
+  private readonly contracts: FoundationLeaseContracts;
   private readonly id: () => string;
   constructor(private readonly options: TicketServiceOptions) {
     this.now = options.now ?? Date.now;
     this.store = new SQLiteTicketStore(options.storage);
+    this.contracts = new FoundationLeaseContracts(options.storage, this.now);
     this.id = options.id ?? randomUUID;
   }
 
@@ -169,7 +179,7 @@ export class TicketService {
       throw new ApplicationError("environment_unsupported");
     const ticketId = this.id();
     try {
-      await this.store.createQueuedTicket({
+      const queued: Parameters<SQLiteTicketStore["createQueuedTicket"]>[0] = {
         ticketId,
         consumerId,
         versionId,
@@ -191,7 +201,18 @@ export class TicketService {
         storageRows,
         storageGrantIds: storageRows.map((s) => s.grantId),
         key,
-      });
+      };
+      const issue = this.contracts.issue.bind(
+        this.contracts,
+        {
+          ticketId,
+          cpuMillis: queued.cpuMillis,
+          memoryMiB: queued.memoryMiB,
+          scratchMiB: queued.scratchMiB,
+        },
+        consumerId,
+      );
+      await this.store.createQueuedTicket(queued, issue);
       return { ticketId, phase: "queued", replayed: false };
     } catch (error) {
       const won = await this.store.idempotency(consumerId, key);
@@ -622,10 +643,12 @@ export class TicketService {
           continue;
         }
         try {
-          await this.store.reserve({
+          const leaseId: string = this.id();
+          const operationId: string = this.id();
+          const reservation: ReservationWrite = {
             allocationId: allocId,
             claimId,
-            leaseId: this.id(),
+            leaseId,
             ticketId: String(ticket.id),
             consumerId,
             consumerVersion: Number(quotaRow.version),
@@ -638,7 +661,7 @@ export class TicketService {
             connectionRevisionId: String(candidate.connection_revision_id),
             executionMode: executionMode(candidate.config_json),
             runtimeConfigJson: String(candidate.config_json),
-            operationId: this.id(),
+            operationId,
             installationId: this.options.installationId ?? null,
             controllerEpoch: this.options.controllerEpoch ?? 1,
             artifactId: String(candidate.artifact_id),
@@ -648,13 +671,26 @@ export class TicketService {
             generation,
             resourceContractJson: stable(contract.resources),
             requested: contract.resources.request,
-            consumerLimits: { maxActiveTickets: maxActive, ...resourceLimits },
+            consumerLimits: {
+              maxActiveTickets: maxActive,
+              ...resourceLimits,
+            },
             now,
             deadline: leaseDeadline(
               now,
               contract.lease.provisioningTimeoutSeconds,
             ),
+          };
+          const begin = this.contracts.begin.bind(this.contracts, {
+            kind: LeaseContractEvidenceKind.Provision,
+            ticketId: reservation.ticketId,
+            allocationId: reservation.allocationId,
+            leaseId: reservation.leaseId,
+            generation: reservation.generation,
+            controlVersion: 1,
+            operationId: reservation.operationId,
           });
+          await this.store.reserve(reservation, begin);
           return {
             ticketId: String(ticket.id),
             allocationId: allocId,

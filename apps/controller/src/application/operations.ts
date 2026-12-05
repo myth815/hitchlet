@@ -11,6 +11,7 @@ import {
   containerGroupFromRequirements,
 } from "@hitchlet/contracts/internal";
 import { admissionOpen } from "./maintenance.js";
+import { FoundationLeaseContracts } from "./foundation-lease-contracts.js";
 import { resourceManifest } from "../domain/resource-manifest.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -55,6 +56,8 @@ export class AllocationCreateCalls {
 /** Shared durable executor for tenant and internal validation allocations. */
 export class OperationWorker {
   private readonly store: SQLiteOperationStore;
+  /** Reconciles contract recall using the original resource termination and proof. */
+  private readonly contracts: FoundationLeaseContracts;
   private readonly validations: SQLiteValidationStore;
   private readonly createCalls: AllocationCreateCalls;
   constructor(
@@ -70,6 +73,10 @@ export class OperationWorker {
     },
   ) {
     this.store = new SQLiteOperationStore(options.storage);
+    this.contracts = new FoundationLeaseContracts(
+      options.storage,
+      options.now ?? Date.now,
+    );
     this.createCalls = options.createCalls ?? new AllocationCreateCalls();
     this.validations = new SQLiteValidationStore(options.storage, () =>
       this.now(),
@@ -280,7 +287,9 @@ export class OperationWorker {
   /** Lightweight durable deadline work, kept outside external operation I/O. */
   async reconcileExpiries(): Promise<number> {
     await this.validations.expireDue(this.now());
-    return this.expireDue();
+    const expired: number = await this.expireDue();
+    await this.contracts.reconcileTerminations();
+    return expired;
   }
   /** Retry blocked validation admission and process operations without scanning deadlines. */
   async reconcileScheduledWork(): Promise<number> {

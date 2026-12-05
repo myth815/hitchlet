@@ -187,36 +187,39 @@ export class SQLiteTicketStore {
       [now, observedAt, expiresAt, now, installationId, now, observedAt],
     );
   }
-  async createQueuedTicket(input: {
-    readonly ticketId: string;
-    readonly consumerId: string;
-    readonly versionId: string;
-    readonly networkRevisionId: string;
-    readonly networkProfileId: string;
-    readonly denyRevisionId: string;
-    readonly acceptedJson: string;
-    readonly requestHash: string;
-    readonly frozenJson: string;
-    readonly cpuMillis: number;
-    readonly memoryMiB: number;
-    readonly scratchMiB: number;
-    readonly clientRef: string | null;
-    readonly now: number;
-    readonly queueDeadline: number;
-    readonly quotaJson: string;
-    readonly consumerVersion: number;
-    readonly maxQueued: number;
-    readonly storageRows: readonly {
-      profileId: string;
-      revisionId: string;
-      path: string;
-      mount: string;
-      mode: string;
-    }[];
-    readonly storageGrantIds: readonly string[];
-    readonly key: string;
-  }): Promise<void> {
-    await this.storage.batchTransaction([
+  async createQueuedTicket(
+    input: {
+      readonly ticketId: string;
+      readonly consumerId: string;
+      readonly versionId: string;
+      readonly networkRevisionId: string;
+      readonly networkProfileId: string;
+      readonly denyRevisionId: string;
+      readonly acceptedJson: string;
+      readonly requestHash: string;
+      readonly frozenJson: string;
+      readonly cpuMillis: number;
+      readonly memoryMiB: number;
+      readonly scratchMiB: number;
+      readonly clientRef: string | null;
+      readonly now: number;
+      readonly queueDeadline: number;
+      readonly quotaJson: string;
+      readonly consumerVersion: number;
+      readonly maxQueued: number;
+      readonly storageRows: readonly {
+        profileId: string;
+        revisionId: string;
+        path: string;
+        mount: string;
+        mode: string;
+      }[];
+      readonly storageGrantIds: readonly string[];
+      readonly key: string;
+    },
+    write?: (statements: readonly Statement[]) => Promise<void>,
+  ): Promise<void> {
+    const statements: readonly Statement[] = [
       {
         kind: "run",
         sql: "INSERT INTO tickets(id,consumer_id,image_version_id,network_profile_revision_id,request_json,request_hash,accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,client_ref,version,created_at_ms,updated_at_ms,queue_deadline_ms,scheduling_reason_json) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM tickets WHERE consumer_id=? AND phase='queued') < ? AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=? AND c.version=? AND c.status='active' AND c.quota_json=?) AND EXISTS(SELECT 1 FROM image_versions v JOIN images i ON i.id=v.image_id WHERE v.id=? AND v.status='published' AND i.status='active' AND (i.owner_consumer_id IS NULL OR i.owner_consumer_id=?)) AND EXISTS(SELECT 1 FROM network_profiles p WHERE p.id=? AND p.current_revision_id=? AND p.status='active') AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=?) AND ?=(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1)",
@@ -293,7 +296,12 @@ export class SQLiteTicketStore {
           JSON.stringify({ phase: "queued" }),
         ],
       },
-    ]);
+    ];
+    if (write) {
+      await write(statements);
+      return;
+    }
+    await this.storage.batchTransaction(statements);
   }
   queuedTickets(now: number): Promise<Row[]> {
     return this.storage.all<Row>(
@@ -633,7 +641,10 @@ export class SQLiteTicketStore {
       : ["reservation_conflict"];
   }
 
-  async reserve(input: ReservationWrite): Promise<void> {
+  async reserve(
+    input: ReservationWrite,
+    write?: (statements: readonly Statement[]) => Promise<void>,
+  ): Promise<void> {
     const capCheck =
       "((SELECT coalesce(sum(cpu_millis),0) FROM capacity_claims WHERE pool_id=? AND state<>'released') + ?) <= p.total_cpu_millis-p.system_cpu_millis AND ((SELECT coalesce(sum(memory_mib),0) FROM capacity_claims WHERE pool_id=? AND state<>'released') + ?) <= p.total_memory_mib-p.system_memory_mib AND ((SELECT coalesce(sum(scratch_mib),0) FROM capacity_claims WHERE pool_id=? AND state<>'released') + ?) <= p.total_scratch_mib-p.system_scratch_mib";
     const request = input.requested;
@@ -664,7 +675,7 @@ export class SQLiteTicketStore {
       input.requested,
       input.now,
     );
-    await this.storage.batchTransaction([
+    const statements: readonly Statement[] = [
       humanUseFence,
       {
         kind: "run",
@@ -792,7 +803,12 @@ export class SQLiteTicketStore {
           JSON.stringify({ nodeId: input.nodeId }),
         ],
       },
-    ]);
+    ];
+    if (write) {
+      await write(statements);
+      return;
+    }
+    await this.storage.batchTransaction(statements);
   }
 }
 

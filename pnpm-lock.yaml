@@ -20,6 +20,9 @@ importers:
 
   apps/controller:
     dependencies:
+      '@differentiableai/foundation':
+        specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+        version: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
       '@fastify/static':
         specifier: 10.1.2
         version: 10.1.2
@@ -254,6 +257,11 @@ packages:
   '@csstools/css-tokenizer@3.0.4':
     resolution: {integrity: sha512-Vd/9EVDiu6PPJt9yAh6roZP6El1xHrdvIVGjyBsHR0RYwNHgL7FJPyIIW4fANJNG6FtyZfvlRPpFI4ZM/lubvw==}
     engines: {node: '>=18'}
+
+  '@differentiableai/foundation@file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz':
+    resolution: {integrity: sha512-dnn6tHR/aN6yCKWw1HpyeWUg/0cC2ZgdK9bu/ISVUDVfYmrAV9ntjvTOC5yJkbdr7QDOP05+bFXGJNJTWU/E7w==, tarball: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=22'}
 
   '@esbuild/aix-ppc64@0.25.12':
     resolution: {integrity: sha512-Hhmwd6CInZ3dwpuGTF8fJG6yoWmsToE+vYgD4nytZVxcu1ulHpUQRAB1UJ8+N1Am3Mz4+xOByoQoSZf4D+CpkA==}
@@ -1683,6 +1691,8 @@ snapshots:
       '@csstools/css-tokenizer': 3.0.4
 
   '@csstools/css-tokenizer@3.0.4': {}
+
+  '@differentiableai/foundation@file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz': {}
 
   '@esbuild/aix-ppc64@0.25.12':
     optional: true

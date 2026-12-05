@@ -10,6 +10,7 @@ import {
 import { StorageError, type Storage } from "../storage/index.js";
 import { SQLiteRenewalStore } from "../storage/renewal-store.js";
 import { conflict, notFound, preconditionFailed } from "./errors.js";
+import { FoundationLeaseContracts } from "./foundation-lease-contracts.js";
 type Row = Record<string, string | number | bigint | null>;
 const milliseconds = (value: unknown): number | null => {
   const n = typeof value === "bigint" ? Number(value) : value;
@@ -37,12 +38,15 @@ function stable(value: unknown): string {
 /** Fixed accepted lease bounds; controller confirmation never implies offline enforcement. */
 export class LeaseService {
   private readonly store: SQLiteRenewalStore;
+  /** Coordinates first-confirmation contract acceptance with the physical lease. */
+  private readonly contracts: FoundationLeaseContracts;
   constructor(
     storage: Storage,
     private readonly now = Date.now,
     private readonly id = randomUUID,
   ) {
     this.store = new SQLiteRenewalStore(storage);
+    this.contracts = new FoundationLeaseContracts(storage, now);
   }
 
   async renew(
@@ -230,12 +234,22 @@ export class LeaseService {
         guardAcknowledgementId: null,
       };
       try {
-        await this.store.decidePending({
-          renewalId: row.id,
-          now,
-          claimedAt: milliseconds(row.claimed_at_ms) ?? now,
-          receiptJson: JSON.stringify(receipt),
-        });
+        await this.store.decidePending(
+          {
+            renewalId: row.id,
+            now,
+            claimedAt: milliseconds(row.claimed_at_ms) ?? now,
+            receiptJson: JSON.stringify(receipt),
+          },
+          Number(row.is_initial_claim) === 1
+            ? this.contracts.accept.bind(
+                this.contracts,
+                row.ticket_id,
+                row.consumer_id,
+                row.id,
+              )
+            : undefined,
+        );
         decided++;
       } catch (error) {
         if (

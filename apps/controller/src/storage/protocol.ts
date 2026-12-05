@@ -13,9 +13,27 @@ export type Statement =
       params?: readonly SqlValue[];
     };
 export type RunResult = { changes: bigint; lastInsertRowid: bigint };
+
+/** Atomic write intent for one Foundation resource contract ledger. */
+export interface FoundationTicketWrite {
+  /** Stable ID of this ledger and its resource contract tree. */
+  readonly ledgerId: string;
+  /** Latest committed revision observed when preparing the command. */
+  readonly expectedRevision: number;
+  /** Complete ledger with one new command and an unstamped receipt. */
+  readonly snapshot: string;
+  /** Earliest accepted database time, in Unix milliseconds. */
+  readonly notBefore: number | null;
+  /** Exclusive upper bound on the database time, in Unix milliseconds. */
+  readonly before: number | null;
+  /** Existing Hitchlet resource statements tied to this specific command. */
+  readonly companionStatements: readonly Statement[];
+}
+
 export type Command =
   | { kind: "run" | "get" | "all"; sql: string; params?: readonly SqlValue[] }
   | { kind: "batch"; statements: readonly Statement[] }
+  | { kind: "foundation-ticket-commit"; write: FoundationTicketWrite }
   | { kind: "backup"; destination: string }
   | { kind: "check" }
   | { kind: "close" };

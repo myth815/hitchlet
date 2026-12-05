@@ -1,8 +1,10 @@
 import { Worker } from "node:worker_threads";
 import { mkdir, access } from "node:fs/promises";
 import { resolve } from "node:path";
+import type { TicketCommitResult } from "@differentiableai/foundation/tickets";
 import type {
   Command,
+  FoundationTicketWrite,
   Reply,
   Request,
   RunResult,
@@ -31,6 +33,10 @@ export type Storage = {
     params?: readonly SqlValue[],
   ): Promise<T[]>;
   batchTransaction(statements: readonly Statement[]): Promise<unknown[]>;
+  /** Commits the contract and its companion resource intent under the same write lock. */
+  commitFoundationTicket(
+    write: FoundationTicketWrite,
+  ): Promise<TicketCommitResult>;
   writeFailure?: () => boolean;
   clearWriteFailure?: () => void;
   backup(destination: string): Promise<void>;
@@ -153,6 +159,8 @@ async function openStorageUsing(
     get: (sql, params = []) => send({ kind: "get", sql, params }),
     all: (sql, params = []) => send({ kind: "all", sql, params }),
     batchTransaction: (statements) => send({ kind: "batch", statements }),
+    commitFoundationTicket: (write) =>
+      send({ kind: "foundation-ticket-commit", write }),
     writeFailure: () => writeFailed,
     clearWriteFailure: () => {
       writeFailed = false;

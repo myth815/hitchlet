@@ -1,4 +1,5 @@
 import type { Storage } from "./index.js";
+import type { Statement } from "./protocol.js";
 import { createHash } from "node:crypto";
 type Row = Record<string, string | number | bigint | null>;
 export class SQLiteRenewalStore {
@@ -129,13 +130,16 @@ export class SQLiteRenewalStore {
       },
     ]);
   }
-  async decidePending(input: {
-    renewalId: string;
-    now: number;
-    claimedAt: number;
-    receiptJson: string;
-    rejectCode?: string;
-  }): Promise<void> {
+  async decidePending(
+    input: {
+      renewalId: string;
+      now: number;
+      claimedAt: number;
+      receiptJson: string;
+      rejectCode?: string;
+    },
+    write?: (statements: readonly Statement[]) => Promise<void>,
+  ): Promise<void> {
     if (input.rejectCode) {
       await this.db.batchTransaction([
         {
@@ -166,7 +170,7 @@ export class SQLiteRenewalStore {
       ]);
       return;
     }
-    await this.db.batchTransaction([
+    const statements: readonly Statement[] = [
       {
         kind: "run",
         sql: `UPDATE leases SET claimed_at_ms=coalesce(claimed_at_ms,?),last_renewed_at_ms=?,expires_at_ms=(SELECT proposed_expires_at_ms FROM lease_renewals WHERE id=?),version=version+1,updated_at_ms=? WHERE id=(SELECT lease_id FROM lease_renewals WHERE id=?) AND state='active' AND version=(SELECT expected_version FROM lease_renewals WHERE id=?) AND expires_at_ms>? AND EXISTS(
@@ -223,7 +227,12 @@ export class SQLiteRenewalStore {
           input.renewalId,
         ],
       },
-    ]);
+    ];
+    if (write) {
+      await write(statements);
+      return;
+    }
+    await this.db.batchTransaction(statements);
   }
   /** Reject an expired proposal and publish its lease termination/cleanup intent atomically. */
   async rejectExpiredAndTerminate(input: {

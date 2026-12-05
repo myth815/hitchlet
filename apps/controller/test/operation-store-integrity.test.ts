@@ -121,6 +121,9 @@ async function fixture(input: {
       );
       return transaction();
     },
+    async commitFoundationTicket() {
+      throw new Error("Foundation ledger is outside this operation fixture");
+    },
     async backup(destination) {
       await db.backup(destination);
     },
