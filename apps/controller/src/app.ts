@@ -66,6 +66,7 @@ import {
   RenewReceiptSchema,
   LeaseRenewalViewSchema,
   EventQuerySchema,
+  EnvironmentListQuerySchema,
   TicketListQuerySchema,
   PageQuerySchema,
   ImageSummaryPageSchema,
@@ -349,18 +350,20 @@ export async function buildApp(
       runtime.storage,
       configuredExecutionModes(config.EXECUTION_MODE),
     );
+    const fullAdminScopes = roleScopes("admin");
+    const hasFullAdminAccess = (
+      actor: Awaited<ReturnType<typeof auth.authenticate>>,
+    ): boolean =>
+      actor.consumerStatus === "active" &&
+      actor.role === "admin" &&
+      actor.scopes.length === fullAdminScopes.length &&
+      fullAdminScopes.every((scope) => actor.scopes.includes(scope));
     const requireAdmin = async (
       request: Parameters<typeof auth.authenticate>[0],
       write = false,
     ) => {
       const actor = await identify(request, write);
-      const fullAdminScopes = roleScopes("admin");
-      if (
-        actor.role !== "admin" ||
-        actor.scopes.length !== fullAdminScopes.length ||
-        fullAdminScopes.some((scope) => !actor.scopes.includes(scope))
-      )
-        throw new AuthFailure("forbidden");
+      if (!hasFullAdminAccess(actor)) throw new AuthFailure("forbidden");
       return actor;
     };
     const managementJournal = new AdminCommandJournal(runtime.storage);
@@ -1543,6 +1546,8 @@ export async function buildApp(
     const existingTicketRoutes = new Set([
       "GET /v1/auth/me",
       "DELETE /v1/auth/session",
+      "GET /v1/environments",
+      "GET /v1/environments/:environmentId",
       "GET /v1/tickets",
       "POST /v1/tickets",
       "GET /v1/tickets/:ticketId",
@@ -1665,6 +1670,50 @@ export async function buildApp(
         return queries.list(actor.consumerId, query);
       }
       return reply.code(403).send(apiError(request.id, "forbidden", false));
+    });
+    app.get("/v1/environments", async (request, reply) => {
+      const actor = await identify(request);
+      if (!actor.scopes.includes("tickets:read"))
+        throw new AuthFailure("forbidden");
+      const query = parseInput(
+        EnvironmentListQuerySchema,
+        normalizeLimitQuery(request.query),
+      );
+      const includeTopology = hasFullAdminAccess(actor);
+      const managed = query.scope === "managed";
+      if (managed && !includeTopology) throw new AuthFailure("forbidden");
+      reply.header("Cache-Control", "no-store");
+      return queries.environments(
+        managed ? null : actor.consumerId,
+        includeTopology,
+        query,
+      );
+    });
+    app.get("/v1/environments/:environmentId", async (request, reply) => {
+      const actor = await identify(request);
+      if (!actor.scopes.includes("tickets:read"))
+        throw new AuthFailure("forbidden");
+      const includeTopology = hasFullAdminAccess(actor);
+      const id = uuidParam(request.params, "environmentId");
+      let environment = await queries.environment(
+        includeTopology ? null : actor.consumerId,
+        includeTopology,
+        id,
+      );
+      if (
+        !environment &&
+        actor.consumerStatus === "active" &&
+        ["admin", "operator", "viewer"].includes(actor.role)
+      ) {
+        const ticketId = await queries.environmentTicket(id);
+        if (ticketId) {
+          await managementAuthorization.authorize(actor, ticketId);
+          environment = await queries.environment(null, false, id);
+        }
+      }
+      if (!environment) throw new ApplicationError("not_found");
+      reply.header("Cache-Control", "no-store");
+      return environment;
     });
     app.post("/v1/tickets", async (request, reply) => {
       if ((runtime.recoveryState?.() ?? "ready") !== "ready")

@@ -6,28 +6,47 @@ import {
 } from "./ManagementUI.js";
 
 /** Daily operations use the safe actor directory, including current Node CAS. Registration remains full administrator only. */
-export function DailyNodeActions({ client, disabled, action }: ManagementUI) {
+export function DailyNodeActions({
+  client,
+  disabled,
+  action,
+  focusedNodeId,
+  onAdmissionChanged,
+}: ManagementUI & {
+  focusedNodeId?: string;
+  onAdmissionChanged?: (() => Promise<void>) | undefined;
+}) {
   const load = React.useCallback(() => client.catalog(), [client]),
     snapshot = useManagementRead(load);
-  const [nodeId, setNode] = React.useState(""),
+  const [choice, setNode] = React.useState(""),
     [artifactId, setArtifact] = React.useState(""),
     [reason, setReason] = React.useState("");
+  const nodeId = focusedNodeId ?? choice;
   const node = snapshot.data?.nodes.find((n) => n.id === nodeId);
   return (
-    <details className="admin-card">
+    <details className="admin-card" open={focusedNodeId ? true : undefined}>
       <summary>授权 Node 排空、恢复与预热</summary>
       <Observation at={snapshot.at} error={snapshot.error} />
-      <label>
-        Node
-        <select value={nodeId} onChange={(e) => setNode(e.target.value)}>
-          <option value="">选择授权 Node</option>
-          {snapshot.data?.nodes.map((n) => (
-            <option key={n.id} value={n.id}>
-              {n.machineName}/{n.name} · {n.admission}/{n.health} · v{n.version}
-            </option>
-          ))}
-        </select>
-      </label>
+      {focusedNodeId ? (
+        <p>
+          {node
+            ? `${node.name} · ${node.admission}`
+            : "该节点未出现在当前授权目录。"}
+        </p>
+      ) : (
+        <label>
+          Node
+          <select value={nodeId} onChange={(e) => setNode(e.target.value)}>
+            <option value="">选择授权 Node</option>
+            {snapshot.data?.nodes.map((n) => (
+              <option key={n.id} value={n.id}>
+                {n.machineName}/{n.name} · {n.admission}/{n.health} · v
+                {n.version}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <label>
         理由
         <input
@@ -57,7 +76,10 @@ export function DailyNodeActions({ client, disabled, action }: ManagementUI) {
                   key,
                 ),
               ).then((ok) => {
-                if (ok) void snapshot.refresh();
+                if (ok) {
+                  void snapshot.refresh();
+                  void onAdmissionChanged?.();
+                }
               });
           }}
         >
@@ -83,7 +105,7 @@ export function DailyNodeActions({ client, disabled, action }: ManagementUI) {
         </select>
       </label>
       <button
-        disabled={disabled || !!snapshot.error || !nodeId || !artifactId}
+        disabled={disabled || !!snapshot.error || !node || !artifactId}
         onClick={() =>
           void action(`日常缓存预热 ${nodeId} ${artifactId}`, (key) =>
             client.admin.inventory.prewarm(nodeId, artifactId, key),

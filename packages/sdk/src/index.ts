@@ -1,12 +1,18 @@
 import { parseResponse } from "./response.js";
 import {
   HealthResponseSchema,
+  EnvironmentListQuerySchema,
+  EnvironmentPageSchema,
+  EnvironmentViewSchema,
   ImageSummaryPageSchema,
   ImageVersionViewSchema,
   PageQuerySchema,
 } from "@hitchlet/contracts";
 import type {
   ComputeClient,
+  CursorPage,
+  EnvironmentListQuery,
+  EnvironmentView,
   ImageSummary,
   ImageVersionView,
   Id,
@@ -17,6 +23,7 @@ import type { HealthResponse } from "@hitchlet/contracts/health";
 import {
   ComputeClientError,
   HttpTransport,
+  queryString,
   type SdkOptions,
 } from "./transport.js";
 import { TicketCommands } from "./tickets.js";
@@ -95,6 +102,10 @@ export class HitchletClient implements ComputeClient {
   readonly admin: AdminCommands;
   readonly session: Pick<SessionCommands, "create" | "me" | "logout">;
   readonly tickets: TicketClient;
+  readonly environments: {
+    list(query?: EnvironmentListQuery): Promise<CursorPage<EnvironmentView>>;
+    get(environmentId: Id): Promise<EnvironmentView>;
+  };
   readonly images: {
     list(query?: PageQuery): Promise<{
       readonly items: readonly ImageSummary[];
@@ -123,6 +134,22 @@ export class HitchletClient implements ComputeClient {
     this.admin = new AdminCommands(this.http);
     this.session = new SessionCommands(this.http);
     this.tickets = new TicketCommands(this.http);
+    this.environments = {
+      list: async (query = {}) =>
+        this.http.request(
+          `/v1/environments${queryString(validateRequest(EnvironmentListQuerySchema, query))}`,
+          "GET",
+          undefined,
+          (value) => parseResponse(EnvironmentPageSchema, value),
+        ),
+      get: async (environmentId) =>
+        this.http.request(
+          `/v1/environments/${encodeURIComponent(environmentId)}`,
+          "GET",
+          undefined,
+          (value) => parseResponse(EnvironmentViewSchema, value),
+        ),
+    };
     this.images = {
       list: async (query = {}) => {
         const parsed = validateRequest(PageQuerySchema, query);

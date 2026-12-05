@@ -12,7 +12,11 @@ import {
   saveManagementPrepared,
   forgetManagementPrepared,
 } from "./management-prepared.js";
-import { ManagementTickets } from "./ManagementTickets.js";
+import {
+  ManagementTickets,
+  type ManagedTicketWorkspace,
+} from "./ManagementTickets.js";
+import { DailyNodeActions } from "./DailyNodeActions.js";
 import { InventorySetup } from "./InventorySetup.js";
 import { ProfileSetup } from "./ProfileSetup.js";
 import { ConsumerSetup } from "./ConsumerSetup.js";
@@ -24,64 +28,109 @@ import {
   type ManagementUI,
 } from "./ManagementUI.js";
 
+type Pending = {
+  key: string;
+  label: string;
+  page: string;
+  path?: string;
+  recovery?: PreparedManagementRevoke;
+};
+function parsePending(raw: string | null): Pending[] {
+  try {
+    if (!raw) return [];
+    const value: unknown = JSON.parse(raw);
+    if (!Array.isArray(value)) return [];
+    return value.flatMap((p: unknown) => {
+      if (
+        !p ||
+        typeof p !== "object" ||
+        !("key" in p) ||
+        typeof p.key !== "string" ||
+        !("label" in p) ||
+        typeof p.label !== "string"
+      )
+        return [];
+      const recovery = PreparedManagementRevokeSchema.safeParse(
+        "recovery" in p ? p.recovery : undefined,
+      );
+      return [
+        {
+          key: p.key,
+          label: p.label,
+          page: "page" in p && typeof p.page === "string" ? p.page : "overview",
+          ...("path" in p && typeof p.path === "string"
+            ? { path: p.path }
+            : {}),
+          ...(recovery.success ? { recovery: recovery.data } : {}),
+        },
+      ];
+    });
+  } catch {
+    return [];
+  }
+}
+
+const pendingChanges = new EventTarget();
+
 export function ManagementConsole({
   client: sourceClient,
   principal,
   onCredentialIssued,
   connected = true,
+  ticketWorkspace,
+  nodeOperationsFor,
+  onNodeAdmissionChanged,
+  onUnauthorized,
 }: {
   client: HitchletClient;
   principal: AuthenticatedPrincipal;
   onCredentialIssued: (token: string) => void;
   connected?: boolean;
+  ticketWorkspace?: ManagedTicketWorkspace;
+  nodeOperationsFor?: string;
+  onNodeAdmissionChanged?: () => Promise<void>;
+  onUnauthorized?: (error: ComputeClientError) => void;
 }) {
-  const [tab, setTab] = React.useState("overview"),
+  const [tab, setTab] = React.useState(
+      ticketWorkspace ? "tickets" : "overview",
+    ),
     [busy, setBusy] = React.useState(false),
     [message, setMessage] = React.useState("");
   const storageKey = `hitchlet.management.pending.${principal.consumerId}`;
-  type Pending = {
-    key: string;
-    label: string;
-    page: string;
-    path?: string;
-    recovery?: PreparedManagementRevoke;
-  };
-  const [pending, setPending] = React.useState<Pending[]>(() => {
-    try {
-      const raw = sessionStorage.getItem(storageKey);
-      if (!raw) return [];
-      const value: unknown = JSON.parse(raw);
-      if (!Array.isArray(value)) return [];
-      return value.flatMap((p: unknown) => {
-        if (
-          !p ||
-          typeof p !== "object" ||
-          !("key" in p) ||
-          typeof p.key !== "string" ||
-          !("label" in p) ||
-          typeof p.label !== "string"
-        )
-          return [];
-        const recovery = PreparedManagementRevokeSchema.safeParse(
-          "recovery" in p ? p.recovery : undefined,
-        );
-        return [
-          {
-            key: p.key,
-            label: p.label,
-            page:
-              "page" in p && typeof p.page === "string" ? p.page : "overview",
-            ...("path" in p && typeof p.path === "string"
-              ? { path: p.path }
-              : {}),
-            ...(recovery.success ? { recovery: recovery.data } : {}),
-          },
-        ];
-      });
-    } catch {
-      return [];
-    }
-  });
+  const readPending = React.useCallback(
+    () => sessionStorage.getItem(storageKey),
+    [storageKey],
+  );
+  const subscribePending = React.useCallback(
+    (onChange: () => void) => {
+      pendingChanges.addEventListener(storageKey, onChange);
+      return () => pendingChanges.removeEventListener(storageKey, onChange);
+    },
+    [storageKey],
+  );
+  const savedPending = React.useSyncExternalStore(
+    subscribePending,
+    readPending,
+  );
+  const pending = React.useMemo(
+    () => parsePending(savedPending),
+    [savedPending],
+  );
+  const updatePending = React.useCallback(
+    (update: (records: Pending[]) => Pending[]) => {
+      const records = update(parsePending(readPending()));
+      sessionStorage.setItem(storageKey, JSON.stringify(records));
+      pendingChanges.dispatchEvent(new Event(storageKey));
+    },
+    [readPending, storageKey],
+  );
+  const removePending = React.useCallback(
+    (key: string) =>
+      updatePending((records) =>
+        records.filter((record) => record.key !== key),
+      ),
+    [updatePending],
+  );
   const lock = React.useRef(new Set<string>()),
     mounted = React.useRef(true);
   React.useEffect(() => {
@@ -90,64 +139,58 @@ export function ManagementConsole({
       mounted.current = false;
     };
   }, []);
-  const pendingRef = React.useRef(pending);
-  pendingRef.current = pending;
   const client = React.useMemo(
     () =>
       sourceClient.withManagementPreparation(
         (command) => {
           saveManagementPrepared(principal.consumerId, command);
           const path = `${command.method} ${command.path}`;
-          const records = pendingRef.current.some(
-            (p) => p.key === command.idempotencyKey,
-          )
-            ? pendingRef.current.map((p) =>
-                p.key === command.idempotencyKey ? { ...p, path } : p,
-              )
-            : [
-                ...pendingRef.current,
-                {
-                  key: command.idempotencyKey,
-                  label: `${command.method} ${command.path}`,
-                  page: "maintenance",
-                  path,
-                },
-              ];
-          sessionStorage.setItem(storageKey, JSON.stringify(records));
-          pendingRef.current = records;
-          if (mounted.current) setPending(records);
+          updatePending((records) =>
+            records.some((record) => record.key === command.idempotencyKey)
+              ? records.map((record) =>
+                  record.key === command.idempotencyKey
+                    ? { ...record, path }
+                    : record,
+                )
+              : [
+                  ...records,
+                  {
+                    key: command.idempotencyKey,
+                    label: path,
+                    page: "maintenance",
+                    path,
+                  },
+                ],
+          );
         },
         (key) => {
           forgetManagementPrepared(principal.consumerId, key);
-          const records = pendingRef.current.filter((p) => p.key !== key);
-          sessionStorage.setItem(storageKey, JSON.stringify(records));
-          pendingRef.current = records;
-          if (mounted.current) setPending(records);
+          removePending(key);
         },
       ),
-    [sourceClient, principal.consumerId, storageKey],
+    [sourceClient, principal.consumerId, updatePending, removePending],
   );
   const load = React.useCallback(
     () => client.admin.management.overview(),
     [client],
   );
   const overview = useManagementRead(load);
+  React.useEffect(() => {
+    const failure = overview.failure;
+    if (failure instanceof ComputeClientError && failure.statusCode === 401)
+      onUnauthorized?.(failure);
+  }, [overview.failure, onUnauthorized]);
   const canWrite =
     ["admin", "operator"].includes(principal.role) &&
     principal.scopes.includes("tickets:revoke");
-  const disabled = !canWrite;
-  const remember = (records: Pending[]) => {
-    sessionStorage.setItem(storageKey, JSON.stringify(records));
-    pendingRef.current = records;
-    setPending(records);
-  };
+  const disabled = !canWrite || !connected;
   const action: ManagementUI["action"] = async (label, work, recovery) => {
     if (disabled || lock.current.has(label)) return false;
     // Prepared DTOs use the exact request fence; one-shot commands retain their
     // original target-bearing intent label because they cannot be safely replayed.
     if (
       !recovery &&
-      pendingRef.current.some(
+      parsePending(readPending()).some(
         (p) => p.label === label && !p.path && !p.recovery,
       )
     ) {
@@ -166,9 +209,9 @@ export function ManagementConsole({
     };
     lock.current.add(label);
     try {
-      remember([...pendingRef.current, record]);
+      updatePending((records) => [...records, record]);
       await work(record.key);
-      remember(pendingRef.current.filter((p) => p.key !== record.key));
+      removePending(record.key);
       if (mounted.current) {
         setMessage("请求已由服务端确认；以刷新后的状态和清理证据为准。");
         void overview.refresh();
@@ -184,7 +227,7 @@ export function ManagementConsole({
           (e.statusCode ?? 0) >= 500);
       if (!unknown) {
         forgetManagementPrepared(principal.consumerId, record.key);
-        remember(pendingRef.current.filter((p) => p.key !== record.key));
+        removePending(record.key);
       }
       if (mounted.current)
         setMessage(
@@ -219,15 +262,15 @@ export function ManagementConsole({
       );
       if (receipt?.state === "completed") {
         forgetManagementPrepared(principal.consumerId, record.key);
-        remember(pendingRef.current.filter((p) => p.key !== record.key));
+        removePending(record.key);
         setMessage(
           `原命令返回 HTTP ${receipt.status}。刷新对应目录核对结果；受理不等于实际清理完成。`,
         );
         void overview.refresh();
       } else {
         if (receipt)
-          remember(
-            pending.map((p) =>
+          updatePending((records) =>
+            records.map((p) =>
               p.key === record.key ? { ...p, path: receipt.path } : p,
             ),
           );
@@ -261,7 +304,7 @@ export function ManagementConsole({
         reason,
       });
       forgetManagementPrepared(principal.consumerId, record.key);
-      remember(pendingRef.current.filter((p) => p.key !== record.key));
+      removePending(record.key);
       setMessage(
         "人工调查已审计。原命令真实状态未被改写，原键仍不能重复执行；请继续使用已查实的资源/Operation处理后续工作。",
       );
@@ -270,43 +313,60 @@ export function ManagementConsole({
     }
   };
   return (
-    <section className="admin-section" aria-label="完整管理工作台">
-      <h2>管理工作台 · {principal.role}</h2>
-      <p>
-        Docker 底座由人工常开维护 · shared_kernel · scratch best_effort ·
-        offline unsupported · 原生电源默认关闭，逐机资格见机器面板。可信 Agent
-        部署和能力取证先按接入手册完成。
-      </p>
-      <Observation at={overview.at} error={overview.error} />
-      <nav className="management-tabs" aria-label="管理页面">
-        {[
-          ["overview", "总览"],
-          ["tickets", "Ticket 与操作"],
-          ...(principal.role === "admin"
-            ? [
-                ["inventory", "后端与节点"],
-                ["profiles", "网络与存储"],
-                ["consumers", "消费者与配额"],
-                ["images", "镜像登记"],
-                ["maintenance", "验证、机器与系统维护"],
-              ]
-            : []),
-        ].map(([id, label]) => (
-          <button
-            key={id}
-            aria-pressed={tab === id}
-            onClick={() => setTab(id!)}
-          >
-            {label}
-          </button>
-        ))}
-      </nav>
+    <section
+      className={
+        ticketWorkspace || nodeOperationsFor
+          ? "workbench-section"
+          : "admin-section"
+      }
+      aria-label={
+        ticketWorkspace
+          ? "授权范围的 Ticket"
+          : nodeOperationsFor
+            ? "节点维护"
+            : "完整管理工作台"
+      }
+    >
+      {!ticketWorkspace && !nodeOperationsFor ? (
+        <>
+          <h2>管理工作台 · {principal.role}</h2>
+          <p>
+            Docker 底座由人工常开维护 · shared_kernel · scratch best_effort ·
+            offline unsupported · 原生电源默认关闭，逐机资格见机器面板。可信
+            Agent 部署和能力取证先按接入手册完成。
+          </p>
+          <Observation at={overview.at} error={overview.error} />
+          <nav className="management-tabs" aria-label="管理页面">
+            {[
+              ["overview", "总览"],
+              ["tickets", "Ticket 与操作"],
+              ...(principal.role === "admin"
+                ? [
+                    ["inventory", "后端与节点"],
+                    ["profiles", "网络与存储"],
+                    ["consumers", "消费者与配额"],
+                    ["images", "镜像登记"],
+                    ["maintenance", "验证、机器与系统维护"],
+                  ]
+                : []),
+            ].map(([id, label]) => (
+              <button
+                key={id}
+                aria-pressed={tab === id}
+                onClick={() => setTab(id!)}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+        </>
+      ) : null}
       {message ? <p role="status">{message}</p> : null}
       {pending.map((record) => (
         <div className="error-banner" key={record.key}>
           <b>待调查：{record.label}</b>
           <button
-            disabled={busy || !savedRequest(record.key)}
+            disabled={disabled || busy || !savedRequest(record.key)}
             onClick={() => {
               const command = savedRequest(record.key);
               if (command)
@@ -314,9 +374,7 @@ export function ManagementConsole({
                   .resumeManagement(command)
                   .then(() => {
                     forgetManagementPrepared(principal.consumerId, record.key);
-                    remember(
-                      pendingRef.current.filter((p) => p.key !== record.key),
-                    );
+                    removePending(record.key);
                     setMessage(
                       "已按原方法、原body、原CAS和原key恢复。请刷新实际状态。",
                     );
@@ -332,16 +390,18 @@ export function ManagementConsole({
             ；刷新保留，不会自动重发。
           </p>
           <button
-            disabled={busy}
+            disabled={!connected || busy}
             onClick={() => {
-              setTab(record.page);
+              if (!ticketWorkspace && !nodeOperationsFor) setTab(record.page);
               void resolve(record);
             }}
           >
-            检查原命令回执 / 转到原页面
+            {ticketWorkspace || nodeOperationsFor
+              ? "检查原命令回执"
+              : "检查原命令回执 / 转到原页面"}
           </button>
           <button
-            disabled={busy || !record.recovery}
+            disabled={disabled || busy || !record.recovery}
             onClick={() => {
               if (record.recovery)
                 void client.admin.management
@@ -351,9 +411,7 @@ export function ManagementConsole({
                     record.key,
                   )
                   .then(() => {
-                    remember(
-                      pendingRef.current.filter((p) => p.key !== record.key),
-                    );
+                    removePending(record.key);
                     setMessage("已用原key恢复撤销；请刷新Ticket与清理状态。");
                   })
                   .catch((e) => setMessage(managementError(e)));
@@ -362,7 +420,7 @@ export function ManagementConsole({
             按原键恢复Ticket撤销
           </button>
           <button
-            disabled={busy || !requestPath(record)}
+            disabled={disabled || busy || !requestPath(record)}
             onClick={() => void review(record)}
           >
             已查实原目标，记录人工调查
@@ -372,7 +430,17 @@ export function ManagementConsole({
           </p>
         </div>
       ))}
-      {tab === "overview" && overview.data ? (
+      {nodeOperationsFor ? (
+        <DailyNodeActions
+          {...ui}
+          focusedNodeId={nodeOperationsFor}
+          onAdmissionChanged={onNodeAdmissionChanged}
+        />
+      ) : null}
+      {!ticketWorkspace &&
+      !nodeOperationsFor &&
+      tab === "overview" &&
+      overview.data ? (
         <>
           <div className="admin-grid">
             {Object.entries(overview.data.phases).map(([phase, count]) => (
@@ -435,7 +503,15 @@ export function ManagementConsole({
           </p>
         </>
       ) : null}
-      {tab === "tickets" ? <ManagementTickets {...ui} /> : null}
+      {ticketWorkspace ? (
+        <ManagementTickets
+          {...ui}
+          workspace={ticketWorkspace}
+          onUnauthorized={onUnauthorized}
+        />
+      ) : !nodeOperationsFor && tab === "tickets" ? (
+        <ManagementTickets {...ui} onUnauthorized={onUnauthorized} />
+      ) : null}
       {tab === "inventory" ? <InventorySetup {...ui} /> : null}
       {tab === "profiles" ? <ProfileSetup {...ui} /> : null}
       {tab === "consumers" ? (

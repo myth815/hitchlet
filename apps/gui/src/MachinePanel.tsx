@@ -49,12 +49,14 @@ export function MachinePanel({
   onRefresh,
   canWrite,
   connected,
+  showDependencyTree = true,
 }: {
   client: HitchletClient;
   machines: Machine[];
   onRefresh: () => Promise<void>;
   canWrite: boolean;
   connected: boolean;
+  showDependencyTree?: boolean;
 }) {
   return (
     <section className="admin-card">
@@ -77,6 +79,7 @@ export function MachinePanel({
             canWrite={canWrite && connected}
             permissionReadOnly={!canWrite}
             onRefresh={onRefresh}
+            showDependencyTree={showDependencyTree}
           />
         ))
       ) : (
@@ -119,6 +122,7 @@ function MachineCard({
   onRefresh,
   connected,
   permissionReadOnly,
+  showDependencyTree,
 }: {
   client: HitchletClient;
   machine: Machine;
@@ -126,6 +130,7 @@ function MachineCard({
   canWrite: boolean;
   onRefresh: () => Promise<void>;
   connected: boolean;
+  showDependencyTree: boolean;
 }) {
   const [draft, setDraft] = React.useState<Policy | null>(
     machine.humanUsePolicy,
@@ -336,8 +341,12 @@ function MachineCard({
         />
       ))}
       <details>
-        <summary>依赖树与常开 Hold</summary>
-        <DependencyTree items={machine.dependencyTree} parentKey={null} />
+        <summary>
+          {showDependencyTree ? "依赖树与常开 Hold" : "常开 Hold"}
+        </summary>
+        {showDependencyTree ? (
+          <DependencyTree items={machine.dependencyTree} parentKey={null} />
+        ) : null}
         {machine.holds.map((h) => (
           <p key={h.id}>
             {h.kind} Hold：{h.reason}

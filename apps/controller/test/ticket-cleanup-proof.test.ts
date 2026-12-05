@@ -597,6 +597,7 @@ describe("ordinary authenticated route and SDK read method", () => {
       const actor: Principal = {
         principalId: id(20),
         consumerId: kind === "foreign_owner" ? id(99) : ids.consumer,
+        consumerStatus: "active",
         role: "consumer",
         scopes: kind === "no_read_scope" ? [] : ["tickets:read"],
         source: "bearer",
@@ -646,6 +647,7 @@ describe("ordinary authenticated route and SDK read method", () => {
     const principal: Principal = {
       principalId: id(20),
       consumerId: ids.consumer,
+      consumerStatus: "active",
       role: "consumer",
       scopes: ["tickets:read"],
       source: "bearer",

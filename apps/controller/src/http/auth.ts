@@ -3,9 +3,12 @@ import type { FastifyRequest } from "fastify";
 import { SQLiteIdentityStore } from "../storage/identity-store.js";
 
 type Row = Record<string, string | number | bigint | null>;
+type AuthenticatedConsumerRow = Row & { status: "active" | "disabled" };
 export interface Principal {
   readonly principalId: string;
   readonly consumerId: string;
+  /** Disabling admission leaves access to the consumer's existing tickets. */
+  readonly consumerStatus: AuthenticatedConsumerRow["status"];
   readonly role: "viewer" | "consumer" | "operator" | "admin";
   readonly scopes: readonly string[];
   readonly source: "bearer" | "session";
@@ -124,7 +127,7 @@ export class Authenticator {
 function requireConsumer(
   row: Row | undefined,
   allowDisabled: boolean,
-): asserts row is Row {
+): asserts row is AuthenticatedConsumerRow {
   if (!row) throw new AuthFailure("unauthenticated");
   if (row.status === "active") return;
   if (row.status === "disabled") {
@@ -137,7 +140,7 @@ function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 function principal(
-  row: Row,
+  row: AuthenticatedConsumerRow,
   source: "bearer" | "session",
   csrfHash?: string,
   scopes?: readonly string[],
@@ -155,6 +158,7 @@ function principal(
   return {
     principalId: String(row.id),
     consumerId: String(row.consumer_id),
+    consumerStatus: row.status,
     role,
     source,
     scopes:

@@ -4,7 +4,6 @@ import type {
   AuthenticatedPrincipal,
   AcquireRequest,
   PreparedTicketCommand,
-  TicketState,
   TicketSummary,
   TicketView,
 } from "@hitchlet/sdk";
@@ -30,11 +29,26 @@ import {
 } from "./Panels.js";
 import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
+import { ConsoleShell } from "./ConsoleShell.js";
+import { EnvironmentWorkspace, TopologyWorkspace } from "./Environments.js";
+import {
+  followWorkspaceLink,
+  workspaceHref,
+  workspaceRoute,
+} from "./workspace-route.js";
 
 const makeClient = () =>
   new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => csrfCookie() },
   });
+
+const inventoryScopes = [
+  "tickets:read",
+  "tickets:write",
+  "tickets:revoke",
+  "images:read",
+  "events:read",
+] as const;
 
 function csrfCookie() {
   const part = document.cookie
@@ -76,14 +90,115 @@ function errorText(error: unknown) {
 
 type Health = Awaited<ReturnType<HitchletClient["health"]>>;
 
+/** Read the exact allocation's cleanup receipt for a released Ticket. */
+function TicketCleanupEvidence({
+  client,
+  id,
+  leaseId,
+  generation,
+  environmentId,
+}: {
+  client: HitchletClient;
+  id: string;
+  leaseId: string;
+  generation: number;
+  environmentId: string;
+}) {
+  const [result, setResult] = React.useState<Awaited<
+    ReturnType<HitchletClient["tickets"]["cleanupProof"]>
+  > | null>(null);
+  const [message, setMessage] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  async function read(): Promise<void> {
+    setBusy(true);
+    setMessage("");
+    try {
+      setResult(
+        await client.tickets.cleanupProof(id, {
+          leaseId,
+          generation,
+          expected: { allocationId: environmentId },
+        }),
+      );
+    } catch (error) {
+      setMessage(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="workbench-section">
+      <button
+        className="secondary-button"
+        disabled={busy}
+        onClick={() => void read()}
+      >
+        读取归还证明
+      </button>
+      {message ? (
+        <p className="error-inline" role="alert">
+          {message}
+        </p>
+      ) : null}
+      {result ? (
+        <p role="status">
+          已核实资源回收，额度已释放 · 原清理操作{" "}
+          <code>{result.cleanupOperationId}</code>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function App({ client: injected }: { client?: HitchletClient }) {
   const [client] = React.useState(() => injected ?? makeClient());
   const [principal, setPrincipal] =
     React.useState<AuthenticatedPrincipal | null>(null);
   const [sessionReady, setSessionReady] = React.useState(false);
-  const [view, setView] = React.useState<
-    "environments" | "acquire" | "management"
-  >("environments");
+  const [route, setRoute] = React.useState(() =>
+    workspaceRoute(window.location),
+  );
+  const [refreshRevision, setRefreshRevision] = React.useState(0);
+  const navigate = React.useCallback((href: string) => {
+    if (window.location.pathname + window.location.search !== href)
+      window.history.pushState(null, "", href);
+    setRoute(workspaceRoute(window.location));
+  }, []);
+  React.useEffect(() => {
+    const readRoute = () => setRoute(workspaceRoute(window.location));
+    window.addEventListener("popstate", readRoute);
+    return () => window.removeEventListener("popstate", readRoute);
+  }, []);
+  const canManage =
+    !!principal && ["admin", "operator", "viewer"].includes(principal.role);
+  const fullAdmin =
+    principal?.role === "admin" &&
+    inventoryScopes.every((scope) => principal.scopes.includes(scope));
+  const canReadManagedTickets =
+    canManage && principal.scopes.includes("tickets:read");
+  const managedTickets =
+    route.page === "tickets" && route.managed && canReadManagedTickets;
+  const view =
+    route.page === "tickets"
+      ? managedTickets
+        ? "managed-tickets"
+        : "tickets"
+      : route.view === "acquire"
+        ? "acquire"
+        : route.view === "topology" && fullAdmin
+          ? "topology"
+          : route.view === "maintenance" && canManage
+            ? "management"
+            : "environments";
+  const selectedId = view === "tickets" ? route.id : null;
+  const ticketSelection = React.useRef({ id: selectedId });
+  if (ticketSelection.current.id !== selectedId)
+    ticketSelection.current = { id: selectedId };
+  const { phase, cursor } = route;
+  const listScope = view === "tickets" ? JSON.stringify([phase, cursor]) : null;
+  const activeListScope = React.useRef(listScope);
+  activeListScope.current = listScope;
+  const acquireHref = workspaceHref("environments", null, { view: "acquire" });
   const [healthRefresh, setHealthRefresh] = React.useState(0);
   const [loginBusy, setLoginBusy] = React.useState(false);
   const [issuedCredential, setIssuedCredential] = React.useState("");
@@ -92,14 +207,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const [tickets, setTickets] = React.useState<readonly TicketSummary[]>([]);
   const [listLoading, setListLoading] = React.useState(false);
   const [listError, setListError] = React.useState("");
-  const [phase, setPhase] = React.useState("");
-  const [cursor, setCursor] = React.useState<string | null>(null);
-  const [cursorHistory, setCursorHistory] = React.useState<(string | null)[]>(
-    [],
-  );
+  const previousCursors = React.useRef(new Map<string, string | null>());
+  const previousCursor = cursor
+    ? previousCursors.current.get(JSON.stringify([phase, cursor]))
+    : undefined;
   const [nextCursor, setNextCursor] = React.useState<string | null>(null);
-  const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [detail, setDetail] = React.useState<TicketView | null>(null);
+  const [detailError, setDetailError] = React.useState("");
   const [images, setImages] = React.useState<
     Awaited<ReturnType<typeof client.images.list>>["items"]
   >([]);
@@ -109,7 +223,10 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const [busy, setBusy] = React.useState("");
   const [notice, setNotice] = React.useState("");
   const [error, setError] = React.useState("");
-  const [grant, setGrant] = React.useState<{
+  const [savedGrant, setGrant] = React.useState<{
+    ticketId: string;
+    leaseId: string;
+    generation: number;
     host: string;
     port: number;
     username: string;
@@ -154,12 +271,12 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     if (accessTimer.current !== undefined)
       window.clearTimeout(accessTimer.current);
     setPrincipal(null);
-    setView("environments");
     setTickets([]);
+    setNextCursor(null);
+    previousCursors.current.clear();
     setListLoading(false);
     setImages([]);
     setDetail(null);
-    setSelectedId(null);
     setCommands([]);
     setGrant(null);
     setBusy("");
@@ -232,35 +349,44 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     };
   }, [client, healthRefresh]);
 
-  const refreshList = React.useCallback(
-    async (wantedCursor = cursor, wantedPhase = phase) => {
-      if (!principal) return;
-      const epoch = sessionEpoch.current;
-      const request = ++listRequest.current;
-      setListLoading(true);
-      try {
-        const result = await client.tickets.list({
-          ...(wantedCursor ? { cursor: wantedCursor } : {}),
-          ...(wantedPhase ? { phase: wantedPhase as TicketState } : {}),
-        });
-        if (epoch === sessionEpoch.current && request === listRequest.current) {
-          setTickets(result.items);
-          setNextCursor(result.nextCursor);
-          setListError("");
-          setError("");
-        }
-      } catch (e) {
-        if (epoch === sessionEpoch.current && request === listRequest.current) {
-          setListError(errorText(e));
-          captureError(e);
-        }
-      } finally {
-        if (epoch === sessionEpoch.current && request === listRequest.current)
-          setListLoading(false);
+  const refreshList = React.useCallback(async () => {
+    if (!principal || !listScope || activeListScope.current !== listScope)
+      return;
+    const epoch = sessionEpoch.current;
+    const request = ++listRequest.current;
+    setListLoading(true);
+    try {
+      const result = await client.tickets.list({
+        ...(cursor ? { cursor } : {}),
+        ...(phase ? { phase } : {}),
+      });
+      if (
+        epoch === sessionEpoch.current &&
+        listScope === activeListScope.current &&
+        request === listRequest.current
+      ) {
+        setTickets(result.items);
+        setNextCursor(result.nextCursor);
+        setListError("");
       }
-    },
-    [client, principal, cursor, phase, captureError],
-  );
+    } catch (e) {
+      if (
+        epoch === sessionEpoch.current &&
+        listScope === activeListScope.current &&
+        request === listRequest.current
+      ) {
+        setListError(errorText(e));
+        captureError(e);
+      }
+    } finally {
+      if (
+        epoch === sessionEpoch.current &&
+        listScope === activeListScope.current &&
+        request === listRequest.current
+      )
+        setListLoading(false);
+    }
+  }, [client, principal, cursor, phase, captureError, listScope]);
 
   React.useEffect(() => {
     if (!principal) return;
@@ -281,8 +407,14 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   }, [principal, client, safeError]);
 
   React.useEffect(() => {
-    if (!principal) return;
-    setCommands(readPrepared(principal.consumerId));
+    if (principal) setCommands(readPrepared(principal.consumerId));
+  }, [principal]);
+
+  React.useEffect(() => {
+    if (!principal || view !== "tickets") return;
+    setTickets([]);
+    setNextCursor(null);
+    setListError("");
     void refreshList();
     const timer = window.setInterval(() => {
       void refreshList();
@@ -291,24 +423,39 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       window.clearInterval(timer);
       listRequest.current += 1;
     };
-  }, [principal, refreshList]);
+  }, [principal, refreshList, view]);
 
   const refreshDetail = React.useCallback(
     async (id: string) => {
+      const selection = ticketSelection.current;
+      if (selection.id !== id) return;
       const epoch = sessionEpoch.current;
       const request = ++detailRequest.current;
       try {
         const value = await client.tickets.get(id);
         if (
           epoch === sessionEpoch.current &&
+          selection === ticketSelection.current &&
           request === detailRequest.current
         ) {
           setDetail(value);
-          setError("");
+          setDetailError("");
         }
       } catch (e) {
-        if (epoch === sessionEpoch.current && request === detailRequest.current)
-          captureError(e);
+        if (
+          epoch === sessionEpoch.current &&
+          selection === ticketSelection.current &&
+          request === detailRequest.current
+        ) {
+          setDetailError(errorText(e));
+          if (e instanceof ComputeClientError) {
+            if (e.statusCode === 401) captureError(e);
+            if (e.statusCode === 403 || e.statusCode === 404) {
+              setDetail(null);
+              setGrant(null);
+            }
+          }
+        }
       }
     },
     [client, captureError],
@@ -316,6 +463,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
 
   React.useEffect(() => {
     setDetail(null);
+    setDetailError("");
     setGrant(null);
     if (accessTimer.current !== undefined)
       window.clearTimeout(accessTimer.current);
@@ -408,10 +556,8 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       setImages([]);
       setTickets([]);
       setDetail(null);
-      setSelectedId(null);
       setGrant(null);
       setPrincipal(authenticated);
-      setView("environments");
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -443,11 +589,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       },
       (receipt) => {
         setNotice("申请已受理；准备环境状态以服务端 Ticket 为准。");
-        setCursor(null);
-        setCursorHistory([]);
-        setSelectedId(receipt.ticket.id);
-        setView("environments");
-        void refreshList(null, phase);
+        navigate(workspaceHref("tickets", receipt.ticket.id));
       },
     );
     acquireLock.current = false;
@@ -474,20 +616,31 @@ export function App({ client: injected }: { client?: HitchletClient }) {
         if (hint.idempotencyKey)
           completeCommand(principal.consumerId, hint.idempotencyKey);
         setNotice("原准备请求已恢复并取得服务端结果。");
-        setView("environments");
-        if (hint.ticketId) {
-          setSelectedId(hint.ticketId);
-          void refreshDetail(hint.ticketId);
-        } else {
-          setCursor(null);
-          void refreshList(null, phase);
-        }
+        navigate(workspaceHref("tickets", hint.ticketId ?? null));
+        if (hint.ticketId) void refreshDetail(hint.ticketId);
       },
     );
   }
 
-  const ticket = detail;
+  const ticket = detail?.id === selectedId ? detail : null;
   const lease = ticket?.lease;
+  const currentAccess = React.useRef<{
+    ticketId: string;
+    leaseId: string;
+    generation: number;
+  } | null>(null);
+  currentAccess.current =
+    ticket?.phase === "ready" && lease?.state === "active"
+      ? { ticketId: ticket.id, leaseId: lease.id, generation: lease.generation }
+      : null;
+  const grant =
+    savedGrant &&
+    savedGrant.ticketId === currentAccess.current?.ticketId &&
+    savedGrant.leaseId === currentAccess.current.leaseId &&
+    savedGrant.generation === currentAccess.current.generation
+      ? savedGrant
+      : null;
+  const accessSelection = ticketSelection.current;
   const canOperate =
     !!principal &&
     principal.role !== "viewer" &&
@@ -514,6 +667,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const canAccess =
     canOperate &&
     ticket?.phase === "ready" &&
+    ticket.acceptedRequest.access.protocol !== "none" &&
     lease?.state === "active" &&
     !!lease.claimedAt;
   const canCancel =
@@ -530,15 +684,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       return hint.kind === kind && (!ticketId || hint.ticketId === ticketId);
     });
 
-  const canManage =
-    !!principal && ["admin", "operator", "viewer"].includes(principal.role);
   const viewTitle = !principal
     ? "连接计算资源控制台"
-    : view === "management"
-      ? "管理工作台"
+    : route.page === "tickets"
+      ? "Ticket"
       : view === "acquire"
         ? "申请环境"
-        : "我的环境";
+        : "环境";
   const nextStep = !ticket
     ? ""
     : ticket.cleanupStatus === "blocked"
@@ -552,186 +704,281 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             : ticket.phase === "ready" && !lease?.claimedAt
               ? "环境已就绪，请在首次接用截止前接用。"
               : ticket.phase === "ready"
-                ? "环境已接用。可获取连接材料、续租，或保存数据后归还。"
+                ? ticket.acceptedRequest.access.protocol === "none"
+                  ? "环境已接用。可以续租，或保存数据后归还。"
+                  : "环境已接用。可获取连接材料、续租，或保存数据后归还。"
                 : ticket.phase === "releasing"
                   ? "正在查实回收。完成前仍占用容量，请等待确认。"
                   : "环境已释放。需要继续工作时，请重新申请环境。";
 
   return (
-    <div className={`app-shell ${principal ? "console-shell" : "login-shell"}`}>
-      {principal ? (
-        <aside className="console-sidebar">
-          <div className="brand">
-            <span className="brand-mark">H</span>
-            <span>
-              HITCHLET<small>计算资源控制台</small>
-            </span>
-          </div>
-          <div className="nav-label">工作区</div>
-          <nav className="console-nav" aria-label="工作区导航">
-            <button
-              aria-current={view === "environments" ? "page" : undefined}
-              onClick={() => setView("environments")}
-            >
-              我的环境 <span>→</span>
-            </button>
-            <button
-              aria-current={view === "acquire" ? "page" : undefined}
-              onClick={() => setView("acquire")}
-            >
-              申请环境 <span>＋</span>
-            </button>
-            {canManage ? (
-              <button
-                aria-current={view === "management" ? "page" : undefined}
-                onClick={() => setView("management")}
+    <ConsoleShell
+      active={route.page}
+      onNavigate={navigate}
+      showNavigation={!!principal}
+      {...(principal
+        ? {
+            account: `${principal.role} · ${principal.consumerId.slice(0, 8)}`,
+            onLogout: () => void logout(),
+          }
+        : {})}
+    >
+      <main className="workbench">
+        <header className="workbench-header">
+          <h1 className="workbench-title">{viewTitle}</h1>
+          {principal && route.page === "environments" ? (
+            <nav className="workbench-subnav" aria-label="环境视图">
+              <a
+                href="/environments"
+                aria-current={
+                  view === "environments" && !route.managed ? "page" : undefined
+                }
+                onClick={(event) => followWorkspaceLink(event, navigate)}
               >
-                管理工作台 <span>⚙</span>
-              </button>
-            ) : null}
-          </nav>
-          <p className="sidebar-note">
-            关闭浏览器不会归还环境。
-            <br />
-            保存数据后，主动确认归还。
-          </p>
-        </aside>
-      ) : null}
-      <div className="workspace">
-        <header className="topbar">
-          <div className="workspace-title">
-            {!principal ? <span className="brand-mark">H</span> : null}
-            <div>
-              <h1>{viewTitle}</h1>
-              <p>
-                {!principal
-                  ? "Hitchlet · 临时环境与租约管理"
-                  : view === "management"
-                    ? "管理资源、授权与运行策略"
-                    : view === "acquire"
-                      ? "选择授权镜像，预检后提交申请"
-                      : "跟踪准备进度、接用与回收"}
-              </p>
-            </div>
-          </div>
-          {principal ? (
-            <div className="identity">
-              <span>
-                {principal.role} · {principal.consumerId.slice(0, 8)}…
-              </span>
-              <button className="quiet-button" onClick={() => void logout()}>
-                退出
-              </button>
-            </div>
+                我的环境
+              </a>
+              {fullAdmin ? (
+                <>
+                  <a
+                    href="/environments?scope=managed"
+                    aria-current={
+                      view === "environments" && route.managed
+                        ? "page"
+                        : undefined
+                    }
+                    onClick={(event) => followWorkspaceLink(event, navigate)}
+                  >
+                    纳管环境
+                  </a>
+                  <a
+                    href="/environments?view=topology"
+                    aria-current={view === "topology" ? "page" : undefined}
+                    onClick={(event) => followWorkspaceLink(event, navigate)}
+                  >
+                    资源拓扑
+                  </a>
+                </>
+              ) : null}
+              {canManage ? (
+                <a
+                  href="/environments?view=maintenance"
+                  aria-current={view === "management" ? "page" : undefined}
+                  onClick={(event) => followWorkspaceLink(event, navigate)}
+                >
+                  管理工作台
+                </a>
+              ) : null}
+              <a
+                href={acquireHref}
+                aria-current={view === "acquire" ? "page" : undefined}
+                onClick={(event) => followWorkspaceLink(event, navigate)}
+              >
+                申请环境
+              </a>
+            </nav>
+          ) : null}
+          {principal && route.page === "tickets" && canReadManagedTickets ? (
+            <nav className="workbench-subnav" aria-label="Ticket 范围">
+              <a
+                href="/tickets"
+                aria-current={!managedTickets ? "page" : undefined}
+                onClick={(event) => followWorkspaceLink(event, navigate)}
+              >
+                我的 Ticket
+              </a>
+              <a
+                href="/tickets?scope=managed"
+                aria-current={managedTickets ? "page" : undefined}
+                onClick={(event) => followWorkspaceLink(event, navigate)}
+              >
+                授权范围
+              </a>
+            </nav>
+          ) : null}
+          {principal && route.page === "tickets" ? (
+            <a
+              className="workbench-link"
+              href={acquireHref}
+              onClick={(event) => followWorkspaceLink(event, navigate)}
+            >
+              申请环境
+            </a>
           ) : null}
         </header>
-        <main>
-          {issuedCredential ? (
-            <section className="panel">
-              <h2>新控制 token（立即安全保存）</h2>
-              <textarea
-                aria-label="新控制 token"
-                readOnly
-                value={issuedCredential}
-              />
-              <p>
-                旧 token
-                与其会话已失效。此值仅在当前页面内存中显示，刷新页面后无法再次领取。
-              </p>
-              <button onClick={() => setIssuedCredential("")}>
-                已保存，清除 token 显示
-              </button>
-            </section>
-          ) : null}
-          <HealthPanel
-            health={health}
-            error={healthError}
-            onRetry={() => setHealthRefresh((n) => n + 1)}
+        {issuedCredential ? (
+          <section className="panel">
+            <h2>新控制 token（立即安全保存）</h2>
+            <textarea
+              aria-label="新控制 token"
+              readOnly
+              value={issuedCredential}
+            />
+            <p>
+              旧 token
+              与其会话已失效。此值仅在当前页面内存中显示，刷新页面后无法再次领取。
+            </p>
+            <button onClick={() => setIssuedCredential("")}>
+              已保存，清除 token 显示
+            </button>
+          </section>
+        ) : null}
+        <HealthPanel
+          health={health}
+          error={healthError}
+          onRetry={() => setHealthRefresh((n) => n + 1)}
+        />
+        {principal?.scopes.includes("events:read") ? (
+          <EventUpdates
+            key={`events:${principal.consumerId}`}
+            client={client}
+            onRefresh={() => {
+              setRefreshRevision((value) => value + 1);
+              if (view === "tickets") void refreshList();
+              if (selectedId) void refreshDetail(selectedId);
+            }}
           />
-          {principal?.scopes.includes("events:read") ? (
-            <EventUpdates
-              key={`events:${principal.consumerId}`}
-              client={client}
-              onRefresh={() => {
-                void refreshList();
-                if (selectedId) void refreshDetail(selectedId);
-              }}
+        ) : null}
+        {principal && (view === "management" || view === "managed-tickets") ? (
+          <ManagementConsole
+            key={`management:${principal.consumerId}:${view}`}
+            connected={!!health && !healthError}
+            client={client}
+            principal={principal}
+            onCredentialIssued={setIssuedCredential}
+            onUnauthorized={safeError}
+            {...(view === "managed-tickets"
+              ? {
+                  ticketWorkspace: {
+                    route,
+                    navigate,
+                    onEnvironment: (id: string) =>
+                      navigate(
+                        workspaceHref("environments", id, {
+                          scope: "managed",
+                          show: "all",
+                        }),
+                      ),
+                  },
+                }
+              : {})}
+          />
+        ) : null}
+        {notice ? (
+          <div className="notice" role="status">
+            {notice}
+          </div>
+        ) : null}
+        {error && error !== healthError && error !== listError ? (
+          <div className="error-banner" role="alert">
+            {error}
+          </div>
+        ) : null}
+        {!sessionReady ? (
+          <LoginPanel
+            token={loginToken}
+            onToken={setLoginToken}
+            onSubmit={login}
+            loading
+          />
+        ) : !principal ? (
+          <LoginPanel
+            token={loginToken}
+            onToken={setLoginToken}
+            onSubmit={login}
+            loading={false}
+            submitting={loginBusy}
+          />
+        ) : (
+          <>
+            <RecoveryPanel
+              commands={commands}
+              busy={!!busy}
+              onResume={(command) => void resumeCommand(command)}
             />
-          ) : null}
-          {principal && canManage && view === "management" ? (
-            <ManagementConsole
-              key={`management:${principal.consumerId}`}
-              connected={!!health && !healthError}
-              client={client}
-              principal={principal}
-              onCredentialIssued={setIssuedCredential}
-            />
-          ) : null}
-          {notice ? (
-            <div className="notice" role="status">
-              {notice}
-            </div>
-          ) : null}
-          {error && error !== healthError && error !== listError ? (
-            <div className="error-banner" role="alert">
-              {error}
-            </div>
-          ) : null}
-          {!sessionReady ? (
-            <LoginPanel
-              token={loginToken}
-              onToken={setLoginToken}
-              onSubmit={login}
-              loading
-            />
-          ) : !principal ? (
-            <LoginPanel
-              token={loginToken}
-              onToken={setLoginToken}
-              onSubmit={login}
-              loading={false}
-              submitting={loginBusy}
-            />
-          ) : (
-            <>
-              <RecoveryPanel
-                commands={commands}
-                busy={!!busy}
-                onResume={(command) => void resumeCommand(command)}
+            {view === "environments" ? (
+              <EnvironmentWorkspace
+                key={`${principal.consumerId}:${route.managed}`}
+                client={client}
+                principal={principal}
+                route={route}
+                navigate={navigate}
+                allowTopology={fullAdmin}
+                refreshRevision={refreshRevision}
+                onUnauthorized={safeError}
               />
-              <div hidden={view !== "environments"}>
+            ) : null}
+            {view === "topology" ? (
+              <TopologyWorkspace
+                client={client}
+                route={route}
+                navigate={navigate}
+                connected={!!health && !healthError}
+                canWrite={fullAdmin && !!health && !healthError}
+                refreshRevision={refreshRevision}
+                onUnauthorized={safeError}
+                nodeActions={(nodeId, onTopologyRefresh, topologyConnected) => (
+                  <ManagementConsole
+                    key={nodeId}
+                    client={client}
+                    principal={principal}
+                    connected={topologyConnected}
+                    onCredentialIssued={setIssuedCredential}
+                    nodeOperationsFor={nodeId}
+                    onNodeAdmissionChanged={onTopologyRefresh}
+                    onUnauthorized={safeError}
+                  />
+                )}
+              />
+            ) : null}
+            {view === "tickets" ? (
+              <div className="workbench-grid">
                 <TicketListPanel
                   tickets={tickets}
                   loading={listLoading}
                   error={listError}
                   phase={phase}
-                  cursorHistory={cursorHistory}
+                  hasCursor={cursor !== null}
+                  hasPreviousCursor={previousCursor !== undefined}
                   nextCursor={nextCursor}
                   selectedId={selectedId}
                   onRefresh={() => void refreshList()}
                   onPhase={(next) => {
-                    setPhase(next);
-                    setCursor(null);
-                    setCursorHistory([]);
-                    void refreshList(null, next);
+                    navigate(
+                      workspaceHref("tickets", selectedId, { phase: next }),
+                    );
                   }}
                   onPrevious={() => {
-                    const previous =
-                      cursorHistory[cursorHistory.length - 1] ?? null;
-                    setCursorHistory(cursorHistory.slice(0, -1));
-                    setCursor(previous);
-                    void refreshList(previous);
+                    navigate(
+                      workspaceHref("tickets", selectedId, {
+                        phase,
+                        cursor: previousCursor ?? null,
+                      }),
+                    );
                   }}
                   onNext={() => {
-                    setCursorHistory([...cursorHistory, cursor]);
-                    setCursor(nextCursor);
-                    void refreshList(nextCursor);
+                    if (!nextCursor) return;
+                    previousCursors.current.set(
+                      JSON.stringify([phase, nextCursor]),
+                      cursor,
+                    );
+                    navigate(
+                      workspaceHref("tickets", selectedId, {
+                        phase,
+                        cursor: nextCursor,
+                      }),
+                    );
                   }}
-                  onSelect={setSelectedId}
-                  onAcquire={() => setView("acquire")}
+                  onSelect={(id) =>
+                    navigate(workspaceHref("tickets", id, { phase, cursor }))
+                  }
+                  onAcquire={() => navigate(acquireHref)}
                 />
                 {ticket ? (
-                  <section className="detail-section">
+                  <section
+                    className="detail-section workbench-detail"
+                    aria-label="Ticket 详情"
+                    data-ticket-id={ticket.id}
+                  >
                     <div className="section-title-row">
                       <div>
                         <div className="section-kicker">Ticket 详情</div>
@@ -750,6 +997,51 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                       </button>
                     </div>
                     <div className="ticket-id">{ticket.id}</div>
+                    <div className="workbench-actions">
+                      {ticket.environmentId ? (
+                        <a
+                          className="workbench-link"
+                          href={workspaceHref(
+                            "environments",
+                            ticket.environmentId,
+                            {
+                              show: ticket.phase === "released" ? "all" : null,
+                            },
+                          )}
+                          onClick={(event) =>
+                            followWorkspaceLink(event, navigate)
+                          }
+                        >
+                          查看环境
+                        </a>
+                      ) : (
+                        <span className="muted">暂无已关联的环境</span>
+                      )}
+                    </div>
+                    <dl className="workbench-facts">
+                      <div>
+                        <dt>申请</dt>
+                        <dd>{dateLabel(ticket.createdAt)}</dd>
+                      </div>
+                      {ticket.readyAt ? (
+                        <div>
+                          <dt>环境就绪</dt>
+                          <dd>{dateLabel(ticket.readyAt)}</dd>
+                        </div>
+                      ) : null}
+                      {lease?.claimedAt ? (
+                        <div>
+                          <dt>接用</dt>
+                          <dd>{dateLabel(lease.claimedAt)}</dd>
+                        </div>
+                      ) : null}
+                      {ticket.releasedAt ? (
+                        <div>
+                          <dt>归还完成</dt>
+                          <dd>{dateLabel(ticket.releasedAt)}</dd>
+                        </div>
+                      ) : null}
+                    </dl>
                     <ol className="lifecycle-steps" aria-label="环境生命周期">
                       {(
                         [
@@ -1038,6 +1330,16 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                                 return value;
                               },
                               (value) => {
+                                if (
+                                  accessSelection !== ticketSelection.current ||
+                                  value.ticketId !==
+                                    currentAccess.current?.ticketId ||
+                                  value.leaseId !==
+                                    currentAccess.current.leaseId ||
+                                  value.generation !==
+                                    currentAccess.current.generation
+                                )
+                                  return;
                                 const auth = value.authentication;
                                 const secret =
                                   auth.kind === "ephemeral_password"
@@ -1050,6 +1352,9 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                                           ? auth.publicKeyFingerprint
                                           : "";
                                 setGrant({
+                                  ticketId: value.ticketId,
+                                  leaseId: value.leaseId,
+                                  generation: value.generation,
                                   host: value.access.host,
                                   port: value.access.port,
                                   username: value.access.username,
@@ -1269,60 +1574,72 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                         </div>
                       ) : null}
                     </div>
+                    {ticket.phase === "released" &&
+                    ticket.cleanupStatus === "complete" &&
+                    lease &&
+                    ticket.environmentId ? (
+                      <TicketCleanupEvidence
+                        key={`${ticket.id}:${lease.id}:${lease.generation}`}
+                        client={client}
+                        id={ticket.id}
+                        leaseId={lease.id}
+                        generation={lease.generation}
+                        environmentId={ticket.environmentId}
+                      />
+                    ) : null}
                   </section>
                 ) : null}
-                {selectedId && !ticket ? (
-                  <section className="detail-section" role="status">
-                    {error
-                      ? "环境详情暂不可用，请刷新列表后重新选择。"
-                      : "正在读取环境详情…"}
+                {!ticket ? (
+                  <section
+                    className="workbench-detail workbench-empty"
+                    role={detailError ? "alert" : "status"}
+                  >
+                    {selectedId
+                      ? detailError || "正在读取 Ticket 详情…"
+                      : "从列表选择一张 Ticket 查看详情。"}
                   </section>
                 ) : null}
               </div>
-              <div hidden={view !== "acquire"}>
-                <AcquirePanel
-                  images={images}
-                  canOperate={canOperate}
-                  busy={!!busy}
-                  blocked={pendingFor("acquire")}
-                  onAcquire={(request) => void acquire(request)}
-                  client={client}
-                  onError={safeError}
-                />
-                <section className="catalog-section">
-                  <div className="section-title-row">
-                    <div>
-                      <div className="section-kicker">只读授权目录</div>
-                      <h2>可用镜像</h2>
-                    </div>
+            ) : null}
+            <div hidden={view !== "acquire"}>
+              <AcquirePanel
+                images={images}
+                canOperate={canOperate}
+                busy={!!busy}
+                blocked={pendingFor("acquire")}
+                onAcquire={(request) => void acquire(request)}
+                client={client}
+                onError={safeError}
+              />
+              <section className="catalog-section">
+                <div className="section-title-row">
+                  <div>
+                    <div className="section-kicker">只读授权目录</div>
+                    <h2>可用镜像</h2>
                   </div>
-                  {images.length ? (
-                    <div className="catalog-grid">
-                      {images.map((image) => (
-                        <article key={image.id}>
-                          <span className="image-glyph">▧</span>
-                          <b>{image.name}</b>
-                          <p>{image.description}</p>
-                          <small>{image.id}</small>
-                          <small>
-                            申请向导提供当前授权的不可变版本、网络和存储选择。
-                          </small>
-                        </article>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="muted">没有已授权镜像。</p>
-                  )}
-                </section>
-              </div>
-            </>
-          )}
-        </main>
-        <footer>
-          <span>Hitchlet · 凭票上车，用完下车</span>
-          <span>服务端状态为准 · 自动刷新中</span>
-        </footer>
-      </div>
-    </div>
+                </div>
+                {images.length ? (
+                  <div className="catalog-grid">
+                    {images.map((image) => (
+                      <article key={image.id}>
+                        <span className="image-glyph">▧</span>
+                        <b>{image.name}</b>
+                        <p>{image.description}</p>
+                        <small>{image.id}</small>
+                        <small>
+                          申请向导提供当前授权的不可变版本、网络和存储选择。
+                        </small>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted">没有已授权镜像。</p>
+                )}
+              </section>
+            </div>
+          </>
+        )}
+      </main>
+    </ConsoleShell>
   );
 }

@@ -137,7 +137,8 @@ export function TicketListPanel({
   loading,
   error,
   phase,
-  cursorHistory,
+  hasCursor,
+  hasPreviousCursor,
   nextCursor,
   selectedId,
   onRefresh,
@@ -151,7 +152,8 @@ export function TicketListPanel({
   loading: boolean;
   error: string;
   phase: string;
-  cursorHistory: readonly (string | null)[];
+  hasCursor: boolean;
+  hasPreviousCursor: boolean;
   nextCursor: string | null;
   selectedId: string | null;
   onRefresh: () => void;
@@ -162,12 +164,11 @@ export function TicketListPanel({
   onAcquire: () => void;
 }) {
   return (
-    <section className="ticket-section">
+    <section className="ticket-section workbench-list" aria-label="Ticket 列表">
       <div className="section-title-row">
         <div>
-          <div className="section-kicker">环境与票据</div>
           <h2>
-            我的环境 <span className="count">本页 {tickets.length}</span>
+            我的 Ticket <span className="count">本页 {tickets.length}</span>
           </h2>
         </div>
         <button className="secondary-button" onClick={onRefresh}>
@@ -191,10 +192,10 @@ export function TicketListPanel({
           </select>
         </label>
         <div className="pager">
-          <button disabled={!cursorHistory.length} onClick={onPrevious}>
-            上一页
+          <button disabled={!hasCursor || loading} onClick={onPrevious}>
+            {hasCursor && !hasPreviousCursor ? "返回第一页" : "上一页"}
           </button>
-          <button disabled={!nextCursor} onClick={onNext}>
+          <button disabled={!nextCursor || loading} onClick={onNext}>
             下一页
           </button>
         </div>
@@ -215,7 +216,8 @@ export function TicketListPanel({
           {tickets.map((item) => (
             <button
               key={item.id}
-              className={`ticket-row ${selectedId === item.id ? "selected" : ""}`}
+              className={`ticket-row workbench-record ${selectedId === item.id ? "selected" : ""}`}
+              aria-current={selectedId === item.id ? "true" : undefined}
               onClick={() => onSelect(item.id)}
             >
               <span className={`phase-dot phase-${item.phase}`} />
@@ -240,7 +242,7 @@ export function TicketListPanel({
         </div>
       ) : (
         <div className="empty-state">
-          <b>{phase ? "当前筛选下没有环境" : "还没有环境"}</b>
+          <b>{phase ? "当前筛选下没有 Ticket" : "还没有 Ticket"}</b>
           <p>
             {phase
               ? "切换阶段筛选可查看其他票据。"

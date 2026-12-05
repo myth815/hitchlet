@@ -1,6 +1,11 @@
 import {
+  EnvironmentPageSchema,
+  EnvironmentViewSchema,
   TicketSummaryPageSchema,
   TicketViewSchema,
+  type CursorPage,
+  type EnvironmentListQuery,
+  type EnvironmentView,
   type TicketSummary,
   type TicketView,
 } from "@hitchlet/contracts";
@@ -89,6 +94,47 @@ export class TicketQueries {
   async getAny(ticketId: string): Promise<TicketView | null> {
     return this.project(await this.store.ticketDetail(ticketId));
   }
+  /** Reads a page from the allocation ledger in original creation order. */
+  async environments(
+    consumerId: string | null,
+    includeTopology: boolean,
+    query: EnvironmentListQuery,
+  ): Promise<CursorPage<EnvironmentView>> {
+    const cursor = cursorDecode(query.cursor);
+    if (query.cursor && !cursor) throw new RangeError("Invalid page cursor");
+    const limit = query.limit ?? 50;
+    const rows = await this.store.environmentPage(
+      consumerId,
+      query.filter,
+      cursor?.createdAt ?? null,
+      cursor?.id ?? "",
+      limit + 1,
+    );
+    const items = rows
+      .slice(0, limit)
+      .map((row) => projectEnvironment(row, includeTopology));
+    const last = rows.length > limit ? items.at(-1) : undefined;
+    return EnvironmentPageSchema.parse({
+      items,
+      nextCursor: last
+        ? cursorEncode(Date.parse(last.createdAt), last.id)
+        : null,
+    });
+  }
+  /** Preserves allocation identity across lease renewal and release. */
+  async environment(
+    consumerId: string | null,
+    includeTopology: boolean,
+    id: string,
+  ): Promise<EnvironmentView | null> {
+    const row = await this.store.environmentDetail(id, consumerId);
+    return row ? projectEnvironment(row, includeTopology) : null;
+  }
+  /** Returns the exact Ticket relation before a limited actor reads a managed environment. */
+  async environmentTicket(id: string): Promise<string | null> {
+    const row = await this.store.environmentTicket(id);
+    return typeof row?.ticket_id === "string" ? row.ticket_id : null;
+  }
   private async project(row: Row | undefined): Promise<TicketView | null> {
     if (!row) return null;
     const summaryView = summary(row);
@@ -101,20 +147,6 @@ export class TicketQueries {
         ? frozen.network.mode
         : undefined;
     const grants = await this.store.ticketGrants(String(row.id));
-    const lease =
-      row.lease_id === null
-        ? null
-        : {
-            id: row.lease_id,
-            generation: integer(row.lease_generation),
-            version: integer(row.lease_version),
-            state: row.lease_state,
-            claimBy: iso(row.claim_by_ms),
-            claimedAt: iso(row.claimed_at_ms),
-            expiresAt: iso(row.expires_at_ms),
-            renewUntil: iso(row.renew_until_ms),
-            revokedAt: iso(row.revoked_at_ms),
-          };
     const placement =
       row.machine_id === null
         ? null
@@ -153,7 +185,8 @@ export class TicketQueries {
       },
       queueDeadline: iso(row.queue_deadline_ms),
       provisioningDeadline: iso(row.provision_deadline_ms),
-      lease,
+      environmentId: row.environment_id,
+      lease: projectLease(row),
       placement,
       health: health(
         row.phase,
@@ -229,6 +262,92 @@ export class TicketQueries {
   ) {
     return this.store.events(consumerId, after, ticketId, limit);
   }
+}
+
+/** Projects the same lease identity and confirmed deadlines for tickets and environments. */
+function projectLease(row: Row) {
+  return row.lease_id === null
+    ? null
+    : {
+        id: row.lease_id,
+        generation: integer(row.lease_generation),
+        version: integer(row.lease_version),
+        state: row.lease_state,
+        claimBy: iso(row.claim_by_ms),
+        claimedAt: iso(row.claimed_at_ms),
+        expiresAt: iso(row.expires_at_ms),
+        renewUntil: iso(row.renew_until_ms),
+        revokedAt: iso(row.revoked_at_ms),
+      };
+}
+
+/** Maps only public allocation facts and omits administrator topology references for tenants. */
+function projectEnvironment(
+  row: Row,
+  includeTopology: boolean,
+): EnvironmentView {
+  const contract = EnvironmentViewSchema.shape.resources.safeParse(
+    json(row.resource_contract_json),
+  );
+  const request = json(row.request_json);
+  const resources =
+    contract.success && contract.data !== null
+      ? contract.data
+      : EnvironmentViewSchema.shape.resources.parse(
+          isRecord(request) ? (request.resources ?? null) : null,
+        );
+  const mountedAt = iso(row.vscode_mounted_at_ms);
+  return EnvironmentViewSchema.parse({
+    id: row.id,
+    name: row.name,
+    kind: row.purpose,
+    environmentType: row.environment_kind,
+    ticketId: row.ticket_id,
+    ticketConsumerId: row.consumer_id,
+    ticketPhase: row.phase,
+    parentEnvironmentId: includeTopology ? row.parent_allocation_id : null,
+    machineId: row.machine_id,
+    nodeId: row.node_id,
+    poolId: includeTopology ? row.pool_id : null,
+    runtimeId: includeTopology ? row.runtime_identity_id : null,
+    provider: row.backend_kind,
+    architecture: row.architecture,
+    guestOs: row.guest_os,
+    generation: integer(row.generation),
+    desiredState: row.desired_state,
+    observedState: row.observed_state,
+    cleanupStatus: row.cleanup_status,
+    drainRequested: row.release_requested_at_ms !== null,
+    createdAt: iso(row.created_at_ms),
+    updatedAt: iso(row.updated_at_ms),
+    lease: projectLease(row),
+    resources,
+    networkMode: row.network_mode,
+    latestOperation:
+      row.operation_id === null
+        ? null
+        : {
+            id: row.operation_id,
+            kind: row.operation_kind,
+            state: row.operation_state,
+            updatedAt: iso(row.operation_updated_at_ms),
+          },
+    vsCodeMount:
+      row.vscode_id === null
+        ? null
+        : {
+            operationId: row.vscode_id,
+            digest: row.vscode_digest,
+            mountedAt,
+            status:
+              row.cleanup_status === "complete"
+                ? "released"
+                : mountedAt === null
+                  ? "pending"
+                  : "mounted",
+          },
+    storage: json(row.storage_grants),
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

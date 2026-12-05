@@ -46,6 +46,7 @@ export function AuthorizedAcquire({
       "",
     ),
     [hardScratch, setHardScratch] = React.useState(false),
+    [withoutAccess, setWithoutAccess] = React.useState(false),
     [clientRef, setClientRef] = React.useState(""),
     [requiredCapabilities, setCapabilities] = React.useState<
       RequiredCapability[]
@@ -106,6 +107,7 @@ export function AuthorizedAcquire({
       isolation: kind === "vm" ? "virtual_machine" : "shared_kernel",
     },
     lease: { requestedSeconds: ttl },
+    ...(withoutAccess ? { access: { protocol: "none" } } : {}),
     storage: mounts,
     locality: "local_only",
     ...(node ? { allowedNodeIds: [node] } : {}),
@@ -326,6 +328,14 @@ export function AuthorizedAcquire({
               onChange={(e) => setHardScratch(e.target.checked)}
             />
             要求临时盘硬限额（Tart VM 暂不支持）
+          </label>
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={withoutAccess}
+              onChange={(event) => setWithoutAccess(event.target.checked)}
+            />
+            无需领取访问材料
           </label>
           <details>
             <summary>必要的放置与能力约束</summary>

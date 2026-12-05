@@ -474,6 +474,7 @@ export const CleanupBlockerViewSchema: z.ZodType<CleanupBlockerView> = z
   })
   .strict();
 const ticketViewObjectSchema = TicketSummarySchema.extend({
+  environmentId: id.nullable().optional(),
   networkMode: z
     .enum(["isolated_bridge", "isolated_vm", "trusted_nat"])
     .optional(),
@@ -496,6 +497,87 @@ const ticketViewObjectSchema = TicketSummarySchema.extend({
 // The object schema performs full strict runtime validation; this annotation preserves exactOptionalPropertyTypes at the public DTO boundary.
 export const TicketViewSchema: z.ZodType<TicketView> =
   ticketViewObjectSchema as z.ZodType<TicketView>;
+
+/** A visible allocation and its durable links. Topology-only references are null for tenants. */
+export const EnvironmentViewSchema = z
+  .object({
+    id,
+    name: z.string().min(1),
+    kind: z.enum(["tenant", "infrastructure"]),
+    environmentType: z.enum(["container", "vm"]),
+    ticketId: id.nullable(),
+    ticketConsumerId: id.nullable(),
+    ticketPhase: TicketSummarySchema.shape.phase.nullable(),
+    parentEnvironmentId: id.nullable(),
+    machineId: id,
+    nodeId: id,
+    poolId: id.nullable(),
+    runtimeId: id.nullable(),
+    provider: z.enum(["portainer", "hyperv", "tart"]),
+    architecture: z.enum(["amd64", "arm64"]),
+    guestOs: z.enum(["linux", "windows", "macos"]),
+    generation: positiveInt,
+    desiredState: z.enum(["present", "stopped", "absent"]),
+    observedState: z.enum([
+      "unknown",
+      "absent",
+      "creating",
+      "running",
+      "stopped",
+      "error",
+    ]),
+    cleanupStatus: z.enum(["pending", "running", "blocked", "complete"]),
+    drainRequested: z.boolean(),
+    createdAt: utc,
+    updatedAt: utc,
+    lease: LeaseViewSchema.nullable(),
+    resources: ResourceContractSchema.nullable(),
+    networkMode: z
+      .enum(["isolated_bridge", "isolated_vm", "trusted_nat"])
+      .nullable(),
+    latestOperation: z
+      .object({
+        id,
+        kind: z.string().min(1),
+        state: z.enum([
+          "planned",
+          "running",
+          "succeeded",
+          "failed",
+          "unknown",
+          "cancelled",
+        ]),
+        updatedAt: utc,
+      })
+      .strict()
+      .nullable(),
+    vsCodeMount: z
+      .object({
+        operationId: id,
+        digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+        mountedAt: utc.nullable(),
+        status: z.enum(["pending", "mounted", "released"]),
+      })
+      .strict()
+      .nullable(),
+    storage: z.array(
+      z
+        .object({
+          mountPath: z.string().min(1),
+          mode: z.enum(["read_only", "read_write"]),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+export const EnvironmentPageSchema = CursorPageSchema(EnvironmentViewSchema);
+export type EnvironmentView = z.output<typeof EnvironmentViewSchema>;
+/** The current consumer's environments by default, or the authorized managed inventory. */
+export const EnvironmentListQuerySchema = PageQuerySchema.extend({
+  scope: z.enum(["own", "managed"]).optional(),
+  filter: z.enum(["active", "vm", "container"]).optional(),
+}).strict();
+export type EnvironmentListQuery = z.input<typeof EnvironmentListQuerySchema>;
 const activeLeaseShape = {
   id,
   generation: positiveInt,
@@ -802,6 +884,9 @@ export const PublicSchemas = {
   TicketSummaryPage: TicketSummaryPageSchema,
   AcceptedAcquireRequest: AcceptedAcquireRequestSchema,
   TicketView: TicketViewSchema,
+  EnvironmentView: EnvironmentViewSchema,
+  EnvironmentPage: EnvironmentPageSchema,
+  EnvironmentListQuery: EnvironmentListQuerySchema,
   ReadyTicketView: ReadyTicketViewSchema,
   ReleasedTicketView: ReleasedTicketViewSchema,
   AcquireReceipt: AcquireReceiptSchema,

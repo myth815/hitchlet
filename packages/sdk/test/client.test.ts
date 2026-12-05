@@ -152,6 +152,17 @@ const acquireReceipt = (key: string) => ({
 afterEach(() => vi.restoreAllMocks());
 
 describe("HitchletClient consumer surface", () => {
+  it("rejects an invalid environment page asynchronously without sending a request", async () => {
+    const fetcher = vi.fn(async () =>
+      response({ items: [], nextCursor: null }),
+    );
+    const client = new HitchletClient("http://localhost", { fetch: fetcher });
+    await expect(client.environments.list({ limit: 0 })).rejects.toMatchObject({
+      code: "INVALID_REQUEST",
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it("decodes renewed receipts with root and nested response extensions", async () => {
     const receipt = {
       renewalId: ids.renewal,

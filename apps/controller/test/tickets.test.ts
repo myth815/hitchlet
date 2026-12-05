@@ -2202,13 +2202,36 @@ describe("persistent simulator lifecycle", () => {
 
   it("reserves with an operation intent, recovers ready state, then cleans up before releasing capacity", async () => {
     const { service, storage, dir, now } = await fixture();
-    const ticket = await service.acquire(
-      "10000000-0000-4000-8000-000000000001",
-      "sim-lifecycle",
-      request(),
-    );
+    const owner = "10000000-0000-4000-8000-000000000001";
+    const ticket = await service.acquire(owner, "sim-lifecycle", request());
+    const queries = new TicketQueries(storage);
+    expect(
+      (await queries.get(owner, ticket.ticketId))?.environmentId,
+    ).toBeNull();
     const allocation = await service.reserveNext();
-    expect(allocation).toBeTruthy();
+    if (!allocation) throw new Error("Expected the reservation");
+    expect((await queries.get(owner, ticket.ticketId))?.environmentId).toBe(
+      allocation.allocationId,
+    );
+    expect(
+      await queries.environment(owner, false, allocation.allocationId),
+    ).toMatchObject({
+      id: allocation.allocationId,
+      ticketId: ticket.ticketId,
+      ticketPhase: "reserved",
+      kind: "tenant",
+      parentEnvironmentId: null,
+      poolId: null,
+      runtimeId: null,
+    });
+    const other = "10000000-0000-4000-8000-000000000002";
+    expect(
+      await queries.environment(other, false, allocation.allocationId),
+    ).toBeNull();
+    expect(await queries.environments(other, false, {})).toEqual({
+      items: [],
+      nextCursor: null,
+    });
     const operation = await storage.get<{
       id: string;
       kind: string;
@@ -2281,6 +2304,23 @@ describe("persistent simulator lifecycle", () => {
         [allocation?.allocationId],
       ),
     ).toMatchObject({ state: "released" });
+    const historicalQueries = new TicketQueries(recovered);
+    expect(
+      (await historicalQueries.get(owner, ticket.ticketId))?.environmentId,
+    ).toBe(allocation.allocationId);
+    expect(
+      await historicalQueries.environment(
+        owner,
+        false,
+        allocation.allocationId,
+      ),
+    ).toMatchObject({
+      id: allocation.allocationId,
+      ticketId: ticket.ticketId,
+      ticketPhase: "released",
+      observedState: "absent",
+      cleanupStatus: "complete",
+    });
   });
 
   it("reconciles a partial external create after controller and simulator reconstruction", async () => {

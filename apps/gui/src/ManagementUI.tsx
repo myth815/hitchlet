@@ -71,30 +71,51 @@ export const managementError = (e: unknown, readOnly = false) => {
   return `${e.code} · ${e.message}${action}${e.requestId ? `；请求编号 ${e.requestId}` : ""}`;
 };
 
-/** Cancels stale page updates and retains the last snapshot as historical on read failure. */
+/**
+ * Reads one management scope and retains its last observation on transient failures.
+ * @param load - Stable loader for the current principal, selection and filters.
+ * @returns The current observation, last failure and manual refresh.
+ */
 export function useManagementRead<T>(load: () => Promise<T>) {
-  const [data, setData] = React.useState<T | null>(null),
-    [error, setError] = React.useState(""),
-    [at, setAt] = React.useState<number | null>(null);
-  const generation = React.useRef(0),
-    mounted = React.useRef(true),
-    running = React.useRef<number | null>(null);
+  const [snapshot, setSnapshot] = React.useState<{
+    load: () => Promise<T>;
+    data: T | null;
+    at: number | null;
+    failure: unknown;
+  } | null>(null);
+  const activeLoad = React.useRef(load);
+  activeLoad.current = load;
+  const mounted = React.useRef(false);
+  const generation = React.useRef(0);
+  const running = React.useRef<number | null>(null);
   const refresh = React.useCallback(async () => {
-    if (running.current !== null) return;
-    const g = ++generation.current;
-    running.current = g;
+    if (
+      !mounted.current ||
+      activeLoad.current !== load ||
+      running.current !== null
+    )
+      return;
+    const request = ++generation.current;
+    running.current = request;
     try {
-      const value = await load();
-      if (mounted.current && g === generation.current) {
-        setData(value);
-        setAt(Date.now());
-        setError("");
+      const data = await load();
+      if (activeLoad.current === load && request === generation.current) {
+        setSnapshot({ load, data, at: Date.now(), failure: null });
       }
-    } catch (e) {
-      if (mounted.current && g === generation.current)
-        setError(managementError(e));
+    } catch (failure) {
+      if (activeLoad.current === load && request === generation.current) {
+        const denied =
+          failure instanceof ComputeClientError &&
+          [401, 403, 404].includes(failure.statusCode ?? 0);
+        setSnapshot((previous) => ({
+          load,
+          data: !denied && previous?.load === load ? previous.data : null,
+          at: !denied && previous?.load === load ? previous.at : null,
+          failure,
+        }));
+      }
     } finally {
-      if (running.current === g) running.current = null;
+      if (running.current === request) running.current = null;
     }
   }, [load]);
   React.useEffect(() => {
@@ -108,7 +129,14 @@ export function useManagementRead<T>(load: () => Promise<T>) {
       window.clearInterval(timer);
     };
   }, [refresh]);
-  return { data, error, at, refresh };
+  const current = snapshot?.load === load ? snapshot : null;
+  return {
+    data: current?.data ?? null,
+    error: current?.failure ? managementError(current.failure, true) : "",
+    at: current?.at ?? null,
+    failure: current?.failure ?? null,
+    refresh,
+  };
 }
 export function Observation({
   at,
@@ -122,8 +150,12 @@ export function Observation({
       role={error ? "alert" : "status"}
       className={error ? "error-inline" : "muted"}
     >
-      {error ? `实时更新断开；以下为历史观测。${error}` : "最近服务端快照"} ·{" "}
-      {at === null ? "尚未读取" : new Date(at).toLocaleString()}
+      {error
+        ? at === null
+          ? error
+          : `实时更新断开；以下为历史观测。${error}`
+        : "最近服务端快照"}{" "}
+      · {at === null ? "尚未读取" : new Date(at).toLocaleString()}
     </p>
   );
 }

@@ -436,9 +436,10 @@ describe("D24 structured GUI and recovery", () => {
     expect(element.querySelector("fieldset")!.disabled).toBe(true);
     expect(element.textContent).toContain("当前身份没有 Ticket 写权限");
   });
-  it("retains an unknown original body/key across refresh, permits unrelated maintenance and restores under StrictMode", async () => {
+  it("preserves a pending command across a view change and an older completion, then restores under StrictMode", async () => {
     const writes: { key: string | null; body: unknown }[] = [];
     let lose = true;
+    let finishPolicy!: () => void;
     const client = new HitchletClient("https://controller.test", {
       auth: { kind: "cookie", csrfToken: "csrf" },
       fetch: async (input, init) => {
@@ -475,13 +476,17 @@ describe("D24 structured GUI and recovery", () => {
           }
           return Response.json({ ...consumer, version: 2 });
         }
-        if (path === "/v1/admin/policies")
+        if (path === "/v1/admin/policies") {
+          await new Promise<void>((resolve) => {
+            finishPolicy = resolve;
+          });
           return Response.json({
             id,
             name: "New destroy policy",
             version: 1,
             updatedAtMs: 2,
           });
+        }
         return Response.json([]);
       },
     });
@@ -496,33 +501,41 @@ describe("D24 structured GUI and recovery", () => {
     );
     const first = await mount(render());
     await click(first.element, "消费者与配额");
-    await change(first.element.querySelector("select")!, id);
-    await submit(first.element.querySelector("form")!);
-    expect(first.element.textContent).toContain("结果未知");
+    const policyForm = first.element.querySelectorAll("form")[1]!;
+    await change(policyForm.querySelector("input")!, "New destroy policy");
+    await submit(policyForm);
+    expect(finishPolicy).toBeTypeOf("function");
+    await act(async () => first.root.unmount());
+    roots.splice(roots.indexOf(first.root), 1);
+    const second = await mount(render());
+    await click(second.element, "消费者与配额");
+    await change(second.element.querySelector("select")!, id);
+    await submit(second.element.querySelector("form")!);
+    expect(second.element.textContent).toContain("结果未知");
     expect(writes).toHaveLength(1);
     const saved = JSON.parse(
       sessionStorage.getItem(`hitchlet.management.requests.${id}`)!,
     );
-    expect(saved[0].idempotencyKey).toBe(writes[0]!.key);
     expect(
-      JSON.parse(
-        sessionStorage.getItem(`hitchlet.management.pending.${id}`)!,
-      )[0].path,
-    ).toBe(`PUT /v1/admin/consumers/${id}`);
-    const policyForm = first.element.querySelectorAll("form")[1]!;
-    await change(policyForm.querySelector("input")!, "New destroy policy");
-    await submit(policyForm);
-    expect(first.element.textContent).toContain("请求已由服务端确认");
-    expect(
-      sessionStorage.getItem(`hitchlet.management.requests.${id}`),
-    ).toContain(writes[0]!.key!);
-    await act(async () => first.root.unmount());
-    roots.splice(roots.indexOf(first.root), 1);
-    const second = await mount(render());
-    await click(second.element, "按保存的原请求恢复");
+      saved.some(
+        (command: { idempotencyKey: string }) =>
+          command.idempotencyKey === writes[0]!.key,
+      ),
+    ).toBe(true);
+    await act(async () => finishPolicy());
+    const pending = JSON.parse(
+      sessionStorage.getItem(`hitchlet.management.pending.${id}`)!,
+    );
+    expect(pending).toHaveLength(1);
+    expect(pending[0].path).toBe(`PUT /v1/admin/consumers/${id}`);
+    expect(pending[0].key).toBe(writes[0]!.key);
+    await act(async () => second.root.unmount());
+    roots.splice(roots.indexOf(second.root), 1);
+    const third = await mount(render());
+    await click(third.element, "按保存的原请求恢复");
     expect(writes).toHaveLength(2);
     expect(writes[1]).toEqual(writes[0]);
-    expect(second.element.textContent).toContain("已按原方法");
+    expect(third.element.textContent).toContain("已按原方法");
     expect(sessionStorage.getItem(`hitchlet.management.requests.${id}`)).toBe(
       "[]",
     );

@@ -1,0 +1,703 @@
+/* Workbench palette aligned with the TurboCli Console. */
+:root[data-hitchlet-theme] {
+  color-scheme: light;
+  font-family:
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "PingFang SC",
+    "Noto Sans SC",
+    sans-serif;
+  --shell: #e4e8ed;
+  --canvas: #e8edf2;
+  --surface: #edf0f3;
+  --raised: #f3f5f8;
+  --surface-inset: #e5eaf0;
+  --hover: #dfe6ee;
+  --ink: #19282c;
+  --muted: #485d63;
+  --line: #bac5d1;
+  --accent: #236b67;
+  --accent-contrast: #f5f9f8;
+  --accent-fill: #cbdedc;
+  --accent-wash: #dbe9e7;
+  --surface-glint: rgb(255 255 255 / 66%);
+  --layer-stroke: rgb(61 82 108 / 22%);
+  --glass-top: rgb(249 251 253 / 92%);
+  --glass-bottom: rgb(236 241 247 / 87%);
+  --canvas-glow: rgb(252 248 241 / 78%);
+  --canvas-cast: rgb(139 170 204 / 43%);
+  --shadow-low: 0 1px 2px rgb(39 57 80 / 9%);
+  --shadow-float:
+    0 16px 46px rgb(42 61 87 / 12%), 0 3px 10px rgb(42 61 87 / 7%);
+  --success: #2b6054;
+  --success-fill: #dcece4;
+  --warning: #80511d;
+  --warning-fill: #f5e9d7;
+  --danger: #8e3c38;
+  --danger-fill: #f6e4e4;
+  --surface-muted: var(--surface-inset);
+  --green: var(--accent);
+  --deep: var(--accent);
+  --pale: var(--accent-wash);
+  --orange: var(--warning);
+  color: var(--ink);
+  background: var(--shell);
+}
+
+:root[data-hitchlet-theme="dark"] {
+  color-scheme: dark;
+  --shell: #101416;
+  --canvas: #151a1d;
+  --surface: #20272a;
+  --raised: #272f33;
+  --surface-inset: #1b2225;
+  --hover: #313b40;
+  --ink: #e5eeee;
+  --muted: #abbdc1;
+  --line: #3c4a4f;
+  --accent: #8bd2c9;
+  --accent-contrast: #102b28;
+  --accent-fill: #243d3b;
+  --accent-wash: #233433;
+  --surface-glint: rgb(220 246 242 / 11%);
+  --layer-stroke: rgb(198 224 225 / 22%);
+  --glass-top: rgb(38 47 50 / 88%);
+  --glass-bottom: rgb(27 34 37 / 92%);
+  --canvas-glow: rgb(102 168 167 / 14%);
+  --canvas-cast: rgb(64 122 137 / 17%);
+  --shadow-low: 0 1px 3px rgb(0 0 0 / 25%);
+  --shadow-float: 0 24px 68px rgb(0 0 0 / 44%), 0 4px 14px rgb(0 0 0 / 28%);
+  --success: #acd6bf;
+  --success-fill: #2d4034;
+  --warning: #eed0a5;
+  --warning-fill: #4b3c2e;
+  --danger: #ffd0c8;
+  --danger-fill: #492e30;
+}
+
+:root[data-hitchlet-theme] body {
+  background: var(--shell);
+}
+
+.hitchlet-console {
+  display: grid;
+  min-height: 100dvh;
+  grid-template-columns: auto minmax(0, 1fr);
+  background: var(--shell);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.hitchlet-console
+  :is(a, button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.hitchlet-rail {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 6;
+  display: flex;
+  width: 62px;
+  height: 100dvh;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 19px 0 max(12px, env(safe-area-inset-bottom));
+  border-inline-end: 1px solid var(--layer-stroke);
+  background: linear-gradient(180deg, var(--surface), var(--shell) 72%);
+  box-shadow: inset -1px 0 var(--surface-glint);
+  color: var(--muted);
+}
+
+.hitchlet-rail nav,
+.hitchlet-rail-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.hitchlet-rail-controls::before {
+  width: 22px;
+  margin-block-end: 3px;
+  border-block-start: 1px solid var(--layer-stroke);
+  content: "";
+}
+
+.hitchlet-rail-action {
+  display: grid;
+  width: 43px;
+  min-height: 41px;
+  justify-items: center;
+  align-content: center;
+  gap: 2px;
+  margin: 0;
+  padding: 4px 0;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font-size: 10px;
+  line-height: 1.2;
+  text-decoration: none;
+}
+
+.hitchlet-rail-action svg {
+  width: 21px;
+  height: 21px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.65;
+}
+
+.hitchlet-rail-action:hover,
+.hitchlet-account[open] > summary {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.hitchlet-rail-action[aria-current="page"] {
+  border-color: var(--layer-stroke);
+  background: linear-gradient(160deg, var(--accent-wash), var(--accent-fill));
+  box-shadow:
+    inset 0 1px var(--surface-glint),
+    var(--shadow-low);
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.hitchlet-account {
+  position: relative;
+}
+
+.hitchlet-account > summary {
+  list-style: none;
+}
+
+.hitchlet-account > summary::-webkit-details-marker {
+  display: none;
+}
+
+.hitchlet-avatar {
+  display: grid;
+  width: 29px;
+  height: 29px;
+  place-items: center;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 50%;
+  background: linear-gradient(145deg, var(--raised), var(--surface-inset));
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.hitchlet-account-menu {
+  position: absolute;
+  inset-block-end: 5px;
+  inset-inline-start: calc(100% + 10px);
+  width: min(210px, calc(100vw - 82px));
+  padding: 7px;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 13px;
+  background:
+    linear-gradient(145deg, var(--glass-top), var(--glass-bottom)),
+    var(--surface);
+  box-shadow:
+    inset 0 1px var(--surface-glint),
+    var(--shadow-float);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.hitchlet-account-menu p {
+  margin: 0;
+  padding: 6px 9px;
+  color: var(--muted);
+}
+
+.hitchlet-account-menu button {
+  width: 100%;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  text-align: start;
+}
+
+.hitchlet-account-menu button:hover {
+  background: var(--hover);
+}
+
+.hitchlet-console-content {
+  min-width: 0;
+  background:
+    radial-gradient(ellipse at 18% 0%, var(--canvas-glow), transparent 50%),
+    radial-gradient(ellipse at 76% 90%, var(--canvas-cast), transparent 72%),
+    var(--canvas);
+}
+
+.hitchlet-console .workbench {
+  width: min(100%, 1440px);
+  margin-inline: auto;
+  padding: clamp(16px, 2.75vw, 40px);
+}
+
+.workbench-header,
+.workbench-toolbar,
+.workbench-actions,
+.workbench-subnav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.workbench-header {
+  justify-content: space-between;
+  gap: 14px;
+  margin-block-end: 16px;
+}
+
+.workbench-title {
+  min-width: 0;
+}
+
+.workbench :is(h1, h2, h3) {
+  overflow-wrap: anywhere;
+}
+
+.workbench h1 {
+  margin: 0;
+  font-size: clamp(20px, 2vw, 25px);
+  font-weight: 620;
+  letter-spacing: -0.02em;
+}
+
+.workbench-title p,
+.workbench-description {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.workbench-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 440px);
+  align-items: start;
+  gap: 14px;
+  min-width: 0;
+}
+
+.workbench-list,
+.workbench-detail {
+  min-width: 0;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 15px;
+  background:
+    linear-gradient(150deg, var(--glass-top), var(--glass-bottom)),
+    var(--surface);
+  box-shadow:
+    inset 0 1px var(--surface-glint),
+    var(--shadow-low);
+}
+
+.workbench-list {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  padding: 12px;
+}
+
+.workbench-detail {
+  padding: 16px;
+  border-radius: 18px;
+  box-shadow:
+    inset 0 1px var(--surface-glint),
+    var(--shadow-float);
+}
+
+.workbench-list > h2,
+.workbench-detail > h2 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.workbench-section + .workbench-section {
+  margin-block-start: 14px;
+  padding-block-start: 14px;
+  border-block-start: 1px solid var(--layer-stroke);
+}
+
+.workbench-section h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+
+.workbench-record {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  text-align: start;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.workbench-record > * {
+  min-width: 0;
+}
+
+.workbench-record:hover,
+.workbench-subnav :is(a, button):hover {
+  background: var(--hover);
+}
+
+.workbench-record:is(
+  [aria-current="true"],
+  [aria-current="page"],
+  [aria-selected="true"]
+),
+.workbench-subnav
+  :is(
+    [aria-current="true"],
+    [aria-current="page"],
+    [aria-pressed="true"],
+    [aria-selected="true"]
+  ) {
+  border-color: var(--layer-stroke);
+  background: var(--accent-fill);
+  color: var(--ink);
+}
+
+.workbench-detail .admin-card {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.workbench-detail .admin-card > label {
+  display: grid;
+  gap: 4px;
+  margin-block: 8px;
+}
+
+.workbench-detail .admin-card :is(select, input:not([type="checkbox"])) {
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.workbench-detail .admin-card > button {
+  margin: 3px 6px 3px 0;
+  white-space: normal;
+}
+
+.workbench-record small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.workbench-empty {
+  display: grid;
+  min-height: 110px;
+  place-items: center;
+  margin: 0;
+  padding: 20px 12px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.workbench-link {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.workbench-link:hover {
+  text-decoration: underline;
+}
+
+.workbench-facts {
+  display: grid;
+  grid-template-columns: minmax(5em, 28%) minmax(0, 1fr);
+  align-items: start;
+  margin: 0;
+  padding: 1px 12px;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 11px;
+  background: var(--surface);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.workbench-facts > div {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+
+.workbench-facts :is(dt, dd) {
+  min-width: 0;
+  margin: 0;
+  padding: 7px 0;
+  overflow-wrap: anywhere;
+}
+
+.workbench-facts dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.workbench-facts dd {
+  padding-inline-start: 10px;
+}
+
+.workbench-facts > div + div,
+.workbench-facts > dd + dt,
+.workbench-facts > dd + dt + dd {
+  border-block-start: 1px solid var(--layer-stroke);
+}
+
+.workbench-badge {
+  border: 1px solid var(--layer-stroke);
+  border-radius: 99px;
+  padding: 3px 8px;
+  background: var(--surface-inset);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 590;
+  white-space: nowrap;
+}
+
+.hitchlet-console .status-pill.good,
+.workbench-badge[data-tone="success"] {
+  background: var(--success-fill);
+  color: var(--success);
+}
+
+.hitchlet-console .status-pill.warn,
+.workbench-badge[data-tone="warning"] {
+  background: var(--warning-fill);
+  color: var(--warning);
+}
+
+.workbench-badge[data-tone="danger"] {
+  background: var(--danger-fill);
+  color: var(--danger);
+}
+
+.workbench-subnav :is(a, button) {
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* Keep shared acquire, ticket and administration controls in the same palette. */
+.hitchlet-console
+  :is(
+    .login-card,
+    .health-panel,
+    .ticket-section,
+    .detail-section,
+    .acquire-section,
+    .recovery-section,
+    .catalog-section,
+    .admin-section
+  ) {
+  border: 1px solid var(--layer-stroke);
+  background: var(--surface);
+}
+
+.hitchlet-console .workbench-list > .ticket-section,
+.hitchlet-console .workbench-detail > .detail-section {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.hitchlet-console .login-card {
+  padding: clamp(18px, 4vw, 32px);
+  border-radius: 16px;
+  box-shadow: var(--shadow-float);
+}
+
+.hitchlet-console
+  :is(
+    .admin-section,
+    .acquire-section,
+    .login-card,
+    .filter-row,
+    .workbench-toolbar
+  )
+  :is(input:not([type="checkbox"]), select, textarea) {
+  min-width: 0;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 7px;
+  padding: 7px 9px;
+  background: var(--surface-inset);
+  color: var(--ink);
+}
+
+.hitchlet-console
+  :is(
+    .primary-button,
+    .secondary-button,
+    .quiet-button,
+    .danger-button,
+    .pager button
+  ) {
+  border: 1px solid var(--layer-stroke);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.hitchlet-console
+  :is(.secondary-button, .quiet-button, .pager button):not(:disabled):hover {
+  background: var(--hover);
+}
+
+.hitchlet-console .primary-button {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.hitchlet-console .danger-button,
+.hitchlet-console .error-banner {
+  border-color: var(--layer-stroke);
+  background: var(--danger-fill);
+  color: var(--danger);
+}
+
+.hitchlet-console :is(.notice, .next-step) {
+  border-color: var(--layer-stroke);
+  background: var(--success-fill);
+  color: var(--success);
+}
+
+.hitchlet-console :is(.release-confirm, .simulator-banner) {
+  border-color: var(--layer-stroke);
+  background: var(--warning-fill);
+  color: var(--warning);
+}
+
+.hitchlet-console
+  :is(
+    .detail-grid,
+    .access-card,
+    .catalog-grid article,
+    .lifecycle-steps li,
+    .muted-banner,
+    .version-tag,
+    .count
+  ) {
+  border-color: var(--layer-stroke);
+  background: var(--surface-inset);
+  color: var(--muted);
+}
+
+.hitchlet-console
+  :is(.ticket-row, .admin-section fieldset, .filter-row, .recovery-row) {
+  border-color: var(--layer-stroke);
+}
+
+.hitchlet-console .ticket-row:hover {
+  background: var(--hover);
+}
+
+.hitchlet-console
+  :is(.ticket-row.selected, .lifecycle-steps [aria-current="step"]) {
+  background: var(--accent-fill);
+  box-shadow: none;
+  color: var(--accent);
+}
+
+.hitchlet-console
+  :is(
+    .muted,
+    .section-kicker,
+    .eyebrow,
+    .ticket-id,
+    .ticket-main small,
+    .ticket-meta small,
+    .detail-grid span,
+    .detail-grid small,
+    .explain-box,
+    .technical-details,
+    .check-row,
+    .access-card small
+  ) {
+  color: var(--muted);
+}
+
+.hitchlet-console
+  :is(
+    .section-title-row h2,
+    .admin-section h2,
+    .acquire-section h2,
+    .login-card h2,
+    .recovery-section h2
+  ) {
+  font-family: inherit;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+
+.hitchlet-console :is(.next-step b, .explain-box > b, .access-card p) {
+  color: var(--ink);
+}
+
+@media (max-width: 900px) {
+  .workbench-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 600px) {
+  .hitchlet-rail {
+    width: 48px;
+    padding-block-start: 10px;
+  }
+
+  .hitchlet-rail-action {
+    width: 37px;
+    min-height: 38px;
+    border-radius: 9px;
+  }
+
+  .hitchlet-console .workbench {
+    padding: 12px;
+  }
+
+  .workbench-list,
+  .workbench-detail {
+    padding: 10px;
+  }
+
+  .hitchlet-console .admin-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

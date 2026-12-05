@@ -398,6 +398,21 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     const sdk: HitchletClient = new HitchletClient(url, {
       auth: { kind: "bearer", token: fixture.token },
     });
+    const narrowedToken: string = "hcl_" + "n".repeat(43);
+    await db.run(
+      "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
+      [
+        randomUUID(),
+        fixture.actor,
+        narrowedToken.slice(0, 12),
+        createHash("sha256").update(narrowedToken).digest("hex"),
+        JSON.stringify(["tickets:read"]),
+        Date.now(),
+      ],
+    );
+    const narrowed = new HitchletClient(url, {
+      auth: { kind: "bearer", token: narrowedToken },
+    });
     const allocationId: string = randomUUID();
     const request: HyperVUbuntuRequest = {
       nodeId: fixture.nodeId,
@@ -418,6 +433,29 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
       guest: null,
       docker: null,
     });
+    expect(await sdk.environments.list()).toEqual({
+      items: [],
+      nextCursor: null,
+    });
+    expect(
+      (await sdk.environments.list({ scope: "managed" })).items,
+    ).toMatchObject([
+      {
+        id: allocationId,
+        kind: "infrastructure",
+        ticketId: null,
+        poolId: fixture.rootPoolId,
+        resources: { request: request.capacity },
+        observedState: "unknown",
+        latestOperation: { id: first.provisionOperationId, state: "planned" },
+      },
+    ]);
+    await expect(
+      narrowed.environments.list({ scope: "managed" }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    await expect(narrowed.environments.get(allocationId)).rejects.toMatchObject(
+      { statusCode: 404 },
+    );
     await expect(
       sdk.admin.prepareHyperVUbuntu(allocationId, {
         ...request,
@@ -598,6 +636,143 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
         params: [claimId, childAllocation, child.poolId, now, now],
       },
     ]);
+    const childEnvironment = await sdk.environments.get(childAllocation);
+    expect(childEnvironment).toMatchObject({
+      id: childAllocation,
+      ticketId: childTicket,
+      environmentType: "container",
+      nodeId: child.nodeId,
+      poolId: child.poolId,
+      runtimeId: docker.runtimeId,
+      parentEnvironmentId: allocationId,
+    });
+    expect(await narrowed.environments.get(childAllocation)).toEqual({
+      ...childEnvironment,
+      poolId: null,
+      runtimeId: null,
+      parentEnvironmentId: null,
+    });
+    await db.run("UPDATE consumers SET status='disabled' WHERE id=?", [
+      fixture.actor,
+    ]);
+    try {
+      const owned = await sdk.environments.get(childAllocation);
+      expect(owned).toEqual({
+        ...childEnvironment,
+        poolId: null,
+        runtimeId: null,
+        parentEnvironmentId: null,
+      });
+      expect(await sdk.environments.list()).toEqual({
+        items: [owned],
+        nextCursor: null,
+      });
+      await expect(
+        sdk.environments.list({ scope: "managed" }),
+      ).rejects.toMatchObject({ statusCode: 403 });
+      await expect(sdk.environments.get(allocationId)).rejects.toMatchObject({
+        statusCode: 404,
+      });
+    } finally {
+      await db.run("UPDATE consumers SET status='active' WHERE id=?", [
+        fixture.actor,
+      ]);
+    }
+    const viewerId: string = randomUUID();
+    const viewerToken: string = "hcl_" + "v".repeat(43);
+    const viewerGrants = {
+      imageIds: "all",
+      nodeIds: [child.nodeId],
+      networkProfileIds: [],
+      storageProfileIds: [],
+    };
+    await db.batchTransaction([
+      {
+        kind: "run",
+        sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'scoped viewer','human','viewer',?,?,?,?)",
+        params: [
+          viewerId,
+          JSON.stringify(viewerGrants),
+          JSON.stringify({
+            maxQueuedTickets: 10,
+            maxActiveTickets: 10,
+            maxLeaseTtlSeconds: 600,
+            maxLifetimeSeconds: 900,
+            maxResources: request.capacity,
+            defaultExpiryPolicyId: randomUUID(),
+          }),
+          now,
+          now,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
+        params: [
+          randomUUID(),
+          viewerId,
+          viewerToken.slice(0, 12),
+          createHash("sha256").update(viewerToken).digest("hex"),
+          JSON.stringify(roleScopes("viewer")),
+          now,
+        ],
+      },
+    ]);
+    const viewer = new HitchletClient(url, {
+      auth: { kind: "bearer", token: viewerToken },
+    });
+    expect(await viewer.environments.get(childAllocation)).toMatchObject({
+      id: childAllocation,
+      ticketId: childTicket,
+      parentEnvironmentId: null,
+    });
+    expect(await viewer.environments.list()).toEqual({
+      items: [],
+      nextCursor: null,
+    });
+    await expect(viewer.environments.get(allocationId)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await db.run("UPDATE consumers SET status='disabled' WHERE id=?", [
+      viewerId,
+    ]);
+    await expect(
+      viewer.environments.get(childAllocation),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await db.run(
+      "UPDATE consumers SET status='active',authorization_json=? WHERE id=?",
+      [JSON.stringify({ ...viewerGrants, nodeIds: [] }), viewerId],
+    );
+    await expect(
+      viewer.environments.get(childAllocation),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    const page = await sdk.environments.list({ scope: "managed", limit: 1 });
+    expect(page.nextCursor).not.toBeNull();
+    const following = await sdk.environments.list({
+      scope: "managed",
+      cursor: page.nextCursor!,
+      limit: 1,
+    });
+    expect(following.nextCursor).toBeNull();
+    expect(
+      [...page.items, ...following.items].map((item) => item.id).sort(),
+    ).toEqual([allocationId, childAllocation].sort());
+    expect(
+      await sdk.environments.list({ scope: "managed", filter: "vm", limit: 1 }),
+    ).toMatchObject({
+      items: [{ id: allocationId }],
+      nextCursor: null,
+    });
+    expect(
+      await sdk.environments.list({
+        scope: "managed",
+        filter: "container",
+        limit: 1,
+      }),
+    ).toMatchObject({
+      items: [{ id: childAllocation }],
+      nextCursor: null,
+    });
     expect(await sdk.admin.hyperVUbuntu(allocationId)).toMatchObject({
       rootClaim: request.capacity,
       docker: {
@@ -624,6 +799,9 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
       expect(await sdk.admin.releaseHyperVUbuntu(allocationId)).toMatchObject({
         phase: "draining",
         rootClaim: request.capacity,
+      });
+      expect(await sdk.environments.get(allocationId)).toMatchObject({
+        drainRequested: true,
       });
     } finally {
       finishInspection.resolve();
@@ -674,6 +852,22 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     expect(native.actions).toEqual(["create", "stop", "destroy"]);
     expect(await sdk.admin.releaseHyperVUbuntu(allocationId)).toMatchObject({
       phase: "released",
+    });
+    expect(await sdk.environments.get(allocationId)).toMatchObject({
+      id: allocationId,
+      desiredState: "absent",
+      observedState: "absent",
+      cleanupStatus: "complete",
+    });
+    expect(
+      await sdk.environments.list({
+        scope: "managed",
+        filter: "active",
+        limit: 1,
+      }),
+    ).toMatchObject({
+      items: [{ id: childAllocation }],
+      nextCursor: null,
     });
   } finally {
     await app?.close();

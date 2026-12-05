@@ -55,6 +55,7 @@ StudioARM / Colima Docker 与 Runtime 镜像的发布候选准备和后续验收
 ## 从这里开始
 
 - [混合云与环境交付开工计划](docs/HITCHLET-HYBRID-IMPLEMENTATION.md)
+- [Hitchlet 前端重写施工计划](docs/HITCHLET-FRONTEND-REWRITE.md)
 - [完整设计与分阶段开发计划](docs/design/README.md)
 - [从空目录安装、Docker 接入与运维手册](docs/runbook.md)
 - [实际管理 API、SDK 与错误恢复](docs/api-sdk.md)

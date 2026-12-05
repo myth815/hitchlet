@@ -428,6 +428,50 @@ export function openApiDocument() {
           "AuthenticatedPrincipal",
         ),
       },
+      "/v1/environments": {
+        get: operation(
+          "List accessible environments",
+          "200",
+          "EnvironmentPage",
+          {
+            parameters: [
+              parameter(
+                "scope",
+                "query",
+                { type: "string", enum: ["own", "managed"], default: "own" },
+                false,
+              ),
+              parameter(
+                "filter",
+                "query",
+                { type: "string", enum: ["active", "vm", "container"] },
+                false,
+              ),
+              parameter("cursor", "query", { type: "string" }, false),
+              parameter(
+                "limit",
+                "query",
+                { type: "integer", minimum: 1, maximum: 200 },
+                false,
+              ),
+            ],
+            description:
+              "Requires tickets:read. Consumers with disabled admission retain their own environments. Managed scope requires an active full administrator. With no filter, includes archived allocations. Active includes allocations whose cleanup has not completed.",
+          },
+        ),
+      },
+      "/v1/environments/{environmentId}": {
+        get: operation(
+          "Get an accessible allocation and its lifecycle",
+          "200",
+          "EnvironmentView",
+          {
+            parameters: [pathId("environmentId")],
+            description:
+              "Requires tickets:read. Owners can read their existing allocations. Active management roles can read other tenant allocations under their Ticket grants; active full administrators can also read infrastructure and topology.",
+          },
+        ),
+      },
       "/v1/tickets": {
         get: operation("List own tickets", "200", "TicketSummaryPage", {
           parameters: [

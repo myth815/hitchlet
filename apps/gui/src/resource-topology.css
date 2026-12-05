@@ -1,0 +1,178 @@
+.resource-topology {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 11px;
+  background: var(--canvas);
+}
+
+.resource-topology-viewport {
+  height: clamp(340px, 67dvh, 740px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: inherit;
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--muted) 39%, transparent) 0.85px,
+    transparent 1px
+  );
+  background-size: 17px 17px;
+  cursor: grab;
+}
+
+.resource-topology-viewport[data-dragging="true"] {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.resource-topology-scroll {
+  position: relative;
+  overflow: clip;
+}
+
+.resource-topology-stage {
+  position: absolute;
+  inset: 0 auto auto 0;
+  transform-origin: top left;
+}
+
+.resource-topology-edges {
+  position: absolute;
+  inset: 0 auto auto 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.resource-topology-edges path {
+  fill: none;
+  stroke: color-mix(in srgb, var(--muted) 62%, var(--line));
+  stroke-width: 1.3;
+  vector-effect: non-scaling-stroke;
+}
+
+.resource-topology-node {
+  --node-kind: var(--accent);
+  position: absolute;
+  display: grid;
+  align-content: center;
+  gap: 3px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--node-kind);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow-low);
+  color: var(--ink);
+  line-height: 1.2;
+  text-decoration: none;
+}
+
+.resource-topology-node[data-resource-kind="pool"] {
+  --node-kind: var(--muted);
+}
+
+.resource-topology-node[data-resource-kind="allocation"] {
+  --node-kind: var(--warning);
+}
+
+.resource-topology-node[data-resource-kind="node"] {
+  --node-kind: var(--success);
+}
+
+.resource-topology-node[data-connected="true"]::before {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: -4px;
+  width: 5px;
+  height: 5px;
+  transform: translateY(-50%);
+  border: 1px solid var(--surface);
+  border-radius: 50%;
+  background: var(--node-kind);
+  content: "";
+}
+
+.resource-topology-node[href] {
+  cursor: pointer;
+}
+
+.resource-topology-node:not([href]) {
+  cursor: default;
+}
+
+.resource-topology-node[href]:hover {
+  background: var(--hover);
+}
+
+.resource-topology-node[aria-current] {
+  border-color: var(--accent);
+  background: var(--accent-fill);
+  outline: 1px solid var(--accent);
+}
+
+.resource-topology-node :is(small, strong, span) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resource-topology-node small {
+  color: var(--node-kind);
+  font-size: 10px;
+  font-weight: 620;
+}
+
+.resource-topology-node strong {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.resource-topology-node span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.resource-topology-controls {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 9px;
+  border-block-start: 1px solid var(--layer-stroke);
+  border-radius: 0 0 10px 10px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.resource-topology-controls button {
+  min-width: 30px;
+  min-height: 28px;
+  padding-inline: 7px;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.resource-topology-controls button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.resource-topology-controls span {
+  width: 4em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.resource-topology-controls button:last-child {
+  margin-inline-start: 4px;
+}
+
+@media (max-width: 600px) {
+  .resource-topology-viewport {
+    height: clamp(300px, 62dvh, 500px);
+  }
+}
