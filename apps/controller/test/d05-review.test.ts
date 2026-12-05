@@ -1699,6 +1699,16 @@ describe("independent D05 protocol and lease review", () => {
       }),
       { storage: f.storage },
     );
+    let blockedWrites = 0;
+    app.addHook("onRequest", async (request, reply) => {
+      if (request.headers["x-fixture-block-sse-write"] !== "1") return;
+      const write = reply.raw.write.bind(reply.raw);
+      vi.spyOn(reply.raw, "write").mockImplementationOnce((frame: unknown) => {
+        write(frame);
+        blockedWrites += 1;
+        return false;
+      });
+    });
     const address = await app.listen({ host: "127.0.0.1", port: 0 });
     const login = await app.inject({
       method: "POST",
@@ -1757,10 +1767,14 @@ describe("independent D05 protocol and lease review", () => {
     expect(ended.done).toBe(true);
 
     const bearerStream = await fetch(`${address}/v1/events/stream?after=0`, {
-      headers: { authorization: `Bearer ${f.token}` },
+      headers: {
+        authorization: `Bearer ${f.token}`,
+        "x-fixture-block-sse-write": "1",
+      },
     });
     const bearerReader = bearerStream.body!.getReader();
     await bearerReader.read();
+    expect(blockedWrites).toBe(1);
     const closed = app.close();
     await closed;
     let shutdownTimer: ReturnType<typeof setTimeout> | undefined;

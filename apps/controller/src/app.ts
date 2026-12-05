@@ -1,4 +1,6 @@
 import { AcquireRejectedError } from "./application/errors.js";
+import type { IDisposable } from "@differentiableai/foundation/atom";
+import { DisposableGroup } from "@differentiableai/foundation/lifecycle";
 import { TicketReadyInventoryReader } from "./application/ticket-ready-inventory.js";
 import { registerReadyInventoryRoute } from "./http/ready-inventory-route.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
@@ -2071,13 +2073,12 @@ export async function buildApp(
       );
       let after = BigInt(query.after ?? "0");
       let open = true;
-      let wakeWait: () => void = () => {};
-      let stopWriter: () => void = () => {};
-      const close = () => {
+      const pending: DisposableGroup = new DisposableGroup();
+      /** Finishes any blocked write or delayed poll when the stream closes. */
+      function close(): void {
         open = false;
-        wakeWait();
-        stopWriter();
-      };
+        pending.dispose();
+      }
       eventStreams.add(close);
       request.raw.socket.once("close", close);
       reply.hijack();
@@ -2092,22 +2093,28 @@ export async function buildApp(
           return false;
         if (reply.raw.write(frame)) return true;
         return new Promise<boolean>((resolve) => {
-          const cleanup = () => {
+          const writer: IDisposable = { dispose: onClose };
+          /**
+           * Detaches both listeners and resolves the blocked write.
+           * @param written - Whether the stream remained open when it drained.
+           */
+          function finish(written: boolean): void {
+            pending.remove(writer);
             reply.raw.off("drain", onDrain);
             reply.raw.off("close", onClose);
-          };
-          const onDrain = () => {
-            cleanup();
-            resolve(open && !reply.raw.destroyed);
-          };
-          const onClose = () => {
-            cleanup();
-            stopWriter = () => {};
-            resolve(false);
-          };
-          stopWriter = onClose;
+            resolve(written);
+          }
+          /** Finishes a write when the socket can accept more bytes. */
+          function onDrain(): void {
+            finish(open && !reply.raw.destroyed);
+          }
+          /** Finishes a write when the connection ends. */
+          function onClose(): void {
+            finish(false);
+          }
           reply.raw.once("drain", onDrain);
           reply.raw.once("close", onClose);
+          pending.add(writer);
         });
       };
       try {
@@ -2153,24 +2160,24 @@ export async function buildApp(
           if (rows.length === 0 && !(await write(": keepalive\n\n"))) break;
           if (open && !reply.raw.destroyed)
             await new Promise<void>((resolve) => {
-              const timer = setTimeout(done, rows.length ? 0 : 1000);
-              wakeWait = done;
-              function done() {
+              const timer: ReturnType<typeof setTimeout> = setTimeout(
+                done,
+                rows.length ? 0 : 1000,
+              );
+              const wait: IDisposable = { dispose: done };
+              /** Cancels the poll delay and releases its connection listener. */
+              function done(): void {
+                pending.remove(wait);
                 clearTimeout(timer);
-                reply.raw.off("close", onClose);
-                wakeWait = () => {};
+                reply.raw.off("close", done);
                 resolve();
               }
-              const onClose = () => {
-                clearTimeout(timer);
-                reply.raw.off("close", onClose);
-                resolve();
-              };
-              reply.raw.once("close", onClose);
+              reply.raw.once("close", done);
+              pending.add(wait);
             });
         }
       } finally {
-        wakeWait = () => {};
+        close();
         eventStreams.delete(close);
         request.raw.socket.off("close", close);
         if (!reply.raw.destroyed) reply.raw.end();
