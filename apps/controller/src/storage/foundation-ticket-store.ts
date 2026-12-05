@@ -21,6 +21,89 @@ interface StoredFoundationLedger
 }
 
 /**
+ * Reads a required enumerable own data property without invoking accessors.
+ * @param source - Object that owns the requested property.
+ * @param key - Property name to read.
+ * @returns The property's stored value.
+ * @throws {TypeError} The property is absent, non-enumerable, or an accessor.
+ */
+function readTicketDataProperty(source: object, key: string): unknown
+{
+    const descriptor: PropertyDescriptor | undefined = Object.getOwnPropertyDescriptor(source, key);
+    if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value'))
+    {
+        throw new TypeError('Foundation contract data requires enumerable own data properties');
+    }
+    return descriptor.value as unknown;
+}
+
+/**
+ * Copies a JSON value while rejecting accessors and non-JSON object shapes.
+ * @param value - Value supplied for persistence.
+ * @param ancestors - Objects on the current traversal path.
+ * @returns An isolated ordinary-data copy.
+ * @throws {TypeError} The value is not finite JSON data or contains a cycle.
+ */
+function copyTicketJsonData(value: unknown, ancestors: WeakSet<object> = new WeakSet<object>()): unknown
+{
+    if (value === null || typeof value === 'string' || typeof value === 'boolean'
+        || (typeof value === 'number' && Number.isFinite(value)))
+    {
+        return value;
+    }
+    if (typeof value !== 'object')
+    {
+        throw new TypeError('Foundation contract data requires finite JSON values');
+    }
+    if (ancestors.has(value))
+    {
+        throw new TypeError('Foundation contract data contains a cycle');
+    }
+    ancestors.add(value);
+    try
+    {
+        if (Array.isArray(value))
+        {
+            if (Object.getPrototypeOf(value) !== Array.prototype || Reflect.ownKeys(value).length !== value.length + 1)
+            {
+                throw new TypeError('Foundation contract data requires plain dense arrays');
+            }
+            const copy: unknown[] = [];
+            for (let index: number = 0; index < value.length; index++)
+            {
+                copy.push(copyTicketJsonData(readTicketDataProperty(value, String(index)), ancestors));
+            }
+            return Object.freeze(copy);
+        }
+        const prototype: object | null = Object.getPrototypeOf(value) as object | null;
+        if (prototype !== Object.prototype && prototype !== null)
+        {
+            throw new TypeError('Foundation contract data requires plain objects');
+        }
+        const copy: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+        for (const key of Reflect.ownKeys(value))
+        {
+            if (typeof key !== 'string')
+            {
+                throw new TypeError('Foundation contract data requires string property names');
+            }
+            const item: unknown = readTicketDataProperty(value, key);
+            Object.defineProperty(copy, key, {
+                value: copyTicketJsonData(item, ancestors),
+                enumerable: true,
+                writable: true,
+                configurable: true,
+            });
+        }
+        return Object.freeze(copy);
+    }
+    finally
+    {
+        ancestors.delete(value);
+    }
+}
+
+/**
  * SQLite adapter for one Foundation contract tree within Hitchlet's serving database.
  *
  * A controller operation may contribute existing resource statements to the same commit.
@@ -72,28 +155,43 @@ export class FoundationTicketStore<Scope = JsonValue, Evidence = JsonValue> impl
      * @param request - Command projection and window prepared by the Foundation manager.
      * @returns The committed timestamp or the reason the database rejected this revision.
      * @throws {RangeError} The submitted snapshot does not append exactly one command or its time bounds are invalid.
+     * @throws {TypeError} The submitted data contains accessors or values outside the JSON data model.
      */
     public async commit(request: TicketStoreCommit<Scope, Evidence>): Promise<TicketCommitResult>
     {
-        const { expectedRevision, next, notBefore, before }: TicketStoreCommit<Scope, Evidence> = request;
-        const record: TicketCommandRecord<Scope, Evidence> | undefined = next.commands.at(-1);
-        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !Number.isSafeInteger(next.revision)
-            || next.revision !== expectedRevision + 1 || next.commands.length !== next.revision
-            || record === undefined || record.receipt.ledgerRevision !== next.revision)
+        const expectedRevision: unknown = readTicketDataProperty(request, 'expectedRevision');
+        const next: unknown = copyTicketJsonData(readTicketDataProperty(request, 'next'));
+        const notBefore: unknown = readTicketDataProperty(request, 'notBefore');
+        const before: unknown = readTicketDataProperty(request, 'before');
+        if (typeof next !== 'object' || next === null || Array.isArray(next))
         {
             throw new RangeError('Foundation contract commit must append one command and receipt');
         }
-        if ((notBefore !== null && (!Number.isSafeInteger(notBefore) || notBefore < 0))
-            || (before !== null && (!Number.isSafeInteger(before) || before < 0)))
+        const ledger: TicketLedger<Scope, Evidence> = next as TicketLedger<Scope, Evidence>;
+        if (!Array.isArray(ledger.commands))
+        {
+            throw new RangeError('Foundation contract commit must append one command and receipt');
+        }
+        const record: TicketCommandRecord<Scope, Evidence> | undefined = ledger.commands.at(-1);
+        if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0
+            || !Number.isSafeInteger(ledger.revision) || ledger.revision !== expectedRevision + 1
+            || ledger.commands.length !== ledger.revision || record === undefined
+            || record.receipt.ledgerRevision !== ledger.revision)
+        {
+            throw new RangeError('Foundation contract commit must append one command and receipt');
+        }
+        if ((notBefore !== null && (typeof notBefore !== 'number' || !Number.isSafeInteger(notBefore) || notBefore < 0))
+            || (before !== null && (typeof before !== 'number' || !Number.isSafeInteger(before) || before < 0)))
         {
             throw new RangeError('Foundation contract commit window must use integer Unix milliseconds');
         }
+        const snapshot: string = JSON.stringify(ledger);
         return this.storage.commitFoundationTicket({
             ledgerId: this.ledgerId,
             expectedRevision,
-            snapshot: JSON.stringify(next),
-            notBefore,
-            before,
+            snapshot,
+            notBefore: notBefore as number | null,
+            before: before as number | null,
             companionStatements: this.buildCompanionStatements?.(record) ?? [],
         });
     }

@@ -295,6 +295,11 @@ async function checkInvalidAppendProjection(): Promise<void>
     let staged: TicketStoreCommit<Scope, Evidence> | undefined;
     const preview: ITicketStore<Scope, Evidence> = {
         load: () => store.load(),
+        /**
+         * Captures a prepared append without applying it to the real storage fixture.
+         * @param request - Prepared append to retain for the test.
+         * @returns A synthetic commit result so the manager can finish preparation.
+         */
         async commit(request: TicketStoreCommit<Scope, Evidence>): Promise<TicketCommitResult>
         {
             staged = request;
@@ -340,3 +345,65 @@ async function checkInvalidAppendProjection(): Promise<void>
 }
 
 it('rejects a mismatched projection or appended receipt before writing either ledger', checkInvalidAppendProjection);
+
+/**
+ * Verifies the companion callback receives only the command represented by the persisted JSON snapshot.
+ */
+async function checkSnapshotAndCompanionCommandStayAligned(): Promise<void>
+{
+    const fixture: Fixture = await openFixture();
+    let callbackCount: number = 0;
+    const store: FoundationTicketStore<Scope, Evidence> = new FoundationTicketStore<Scope, Evidence>(
+        fixture.storage,
+        'root',
+        (record: TicketCommandRecord<Scope, Evidence>): readonly Statement[] =>
+        {
+            callbackCount++;
+            return physicalIntent(record);
+        },
+    );
+    const preview: ITicketStore<Scope, Evidence> = {
+        load: () => store.load(),
+        /**
+         * Retains the prepared append for the test without writing it.
+         * @param request - Prepared append to retain.
+         * @returns A synthetic commit result.
+         */
+        async commit(request: TicketStoreCommit<Scope, Evidence>): Promise<TicketCommitResult>
+        {
+            staged = request;
+            return { kind: 'committed', committedAt: Date.now() };
+        },
+    };
+    let staged: TicketStoreCommit<Scope, Evidence> | undefined;
+    await new TicketManager<Scope, Evidence>(preview, policy).execute(offer('snapshot'));
+    if (staged === undefined)
+    {
+        throw new Error('The fixture did not capture its prepared Foundation append');
+    }
+    const originalRecord: TicketCommandRecord<Scope, Evidence> | undefined = staged.next.commands.at(-1);
+    if (originalRecord === undefined)
+    {
+        throw new Error('The fixture append did not include a command record');
+    }
+    const replacementRecord: TicketCommandRecord<Scope, Evidence> = {
+        command: { ...originalRecord.command, id: 'different-command' },
+        receipt: originalRecord.receipt,
+    };
+    Object.defineProperty(replacementRecord, 'toJSON', {
+        value: (): TicketCommandRecord<Scope, Evidence> => originalRecord,
+        enumerable: true,
+    });
+    const replacementLedger: TicketLedger<Scope, Evidence> = {
+        ...staged.next,
+        commands: [...staged.next.commands.slice(0, -1), replacementRecord],
+    };
+    const replacementRequest: TicketStoreCommit<Scope, Evidence> = { ...staged, next: replacementLedger };
+
+    await expect(store.commit(replacementRequest)).rejects.toThrow(TypeError);
+    expect(callbackCount).toBe(0);
+    expect(await store.load()).toEqual({ revision: 0, tickets: [], commands: [] });
+    expect(await fixture.storage.all('SELECT command_id FROM fixture_intents')).toEqual([]);
+}
+
+it('rejects custom command serialization before preparing a companion intent', checkSnapshotAndCompanionCommandStayAligned);

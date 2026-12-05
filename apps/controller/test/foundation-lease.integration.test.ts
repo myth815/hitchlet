@@ -69,6 +69,17 @@ interface CleanupOperationRow
     readonly state: string;
 }
 
+/** Lease state used to compare renewal confirmations in the integration test. */
+interface LeaseVersionExpiryRow
+{
+    /** Lease generation used by the renewal request. */
+    readonly generation: bigint;
+    /** Current lease revision. */
+    readonly version: bigint;
+    /** Expiry persisted by SQLite. */
+    readonly expires_at_ms: bigint;
+}
+
 /**
  * Initializes a fresh database using the real Simulator setup command.
  * @returns The directories, seed identities and a valid ordinary acquire request.
@@ -647,6 +658,154 @@ it("does not accept a first claim after its deadline passes before the locked SQ
         expect(await controller.leases.reconcilePending()).toBe(1);
         expect(await controller.storage.get("SELECT state FROM lease_renewals WHERE id=?", [renewalId])).toEqual({ state: "rejected" });
         expect(await controller.contracts.read(acquired.ticket.id)).toMatchObject({ status: "offered" });
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 15_000);
+
+it("does not confirm an ordinary renewal after the locked SQLite lease expiry", async function testLateOrdinaryRenewal(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    try
+    {
+        controller = await openController(fixture);
+        const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const acquired: AcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "late-ordinary-renewal-acquire" });
+        await controller.tickets.refreshSimulatorFixtureObservation();
+        const reservation: Awaited<ReturnType<TicketService["reserveNext"]>> = await controller.tickets.reserveNext();
+        expect(reservation).toMatchObject({ ticketId: acquired.ticket.id });
+        await controller.worker.reconcileBeforeScheduling();
+        const ready: ReadyTicketView = await sdk.tickets.waitUntilReady(acquired.ticket.id, { timeoutMilliseconds: 2_000 });
+        const claim: RenewOutcome = await controller.leases.renew(
+            fixture.consumerId,
+            acquired.ticket.id,
+            "late-ordinary-renewal-first-claim",
+            {
+                generation: ready.lease.generation,
+                expectedLeaseVersion: ready.lease.version,
+                requestedTtlSec: 900,
+            },
+        );
+        expect(claim.outcome).toBe("pending");
+        expect(await controller.leases.reconcilePending()).toBe(1);
+
+        const claimed: LeaseVersionExpiryRow | undefined = await controller.storage.get<LeaseVersionExpiryRow>(
+            "SELECT generation,version,expires_at_ms FROM leases WHERE ticket_id=?",
+            [acquired.ticket.id],
+        );
+        if (claimed === undefined)
+        {
+            throw new Error("Missing claimed lease");
+        }
+        await controller.storage.run(
+            "UPDATE leases SET claim_by_ms=? WHERE ticket_id=?",
+            [Date.now() - 1, acquired.ticket.id],
+        );
+        const timelyRenewal: RenewOutcome = await controller.leases.renew(
+            fixture.consumerId,
+            acquired.ticket.id,
+            "ordinary-renewal-after-claim-by",
+            {
+                generation: Number(claimed.generation),
+                expectedLeaseVersion: Number(claimed.version),
+                requestedTtlSec: 900,
+            },
+        );
+        expect(timelyRenewal.outcome).toBe("pending");
+        const timelyRenewalId: string | undefined = timelyRenewal.outcome === "pending" ? timelyRenewal.renewal.id : undefined;
+        if (timelyRenewalId === undefined)
+        {
+            throw new Error("Expected the timely ordinary renewal to be pending");
+        }
+        expect(await controller.leases.reconcilePending()).toBe(1);
+        expect(await controller.storage.get(
+            "SELECT state FROM lease_renewals WHERE id=?",
+            [timelyRenewalId],
+        )).toEqual({ state: "confirmed" });
+
+        const renewed: LeaseVersionExpiryRow | undefined = await controller.storage.get<LeaseVersionExpiryRow>(
+            "SELECT generation,version,expires_at_ms FROM leases WHERE ticket_id=?",
+            [acquired.ticket.id],
+        );
+        if (renewed === undefined)
+        {
+            throw new Error("Missing lease after the timely renewal");
+        }
+        expect(renewed.version).toBe(claimed.version + 1n);
+
+        const lateRenewal: RenewOutcome = await controller.leases.renew(
+            fixture.consumerId,
+            acquired.ticket.id,
+            "late-ordinary-renewal-second-claim",
+            {
+                generation: Number(renewed.generation),
+                expectedLeaseVersion: Number(renewed.version),
+                requestedTtlSec: 900,
+            },
+        );
+        expect(lateRenewal.outcome).toBe("pending");
+        const renewalId: string | undefined = lateRenewal.outcome === "pending" ? lateRenewal.renewal.id : undefined;
+        if (renewalId === undefined)
+        {
+            throw new Error("Expected the delayed ordinary renewal to be pending");
+        }
+
+        const lockedDeadline: number = Date.now() + 900;
+        await controller.storage.run(
+            "UPDATE leases SET expires_at_ms=? WHERE ticket_id=?",
+            [lockedDeadline, acquired.ticket.id],
+        );
+        await controller.storage.run(
+            "UPDATE lease_renewals SET decision_deadline_ms=? WHERE id=? AND state='pending'",
+            [lockedDeadline, renewalId],
+        );
+
+        const originalBatch: Storage["batchTransaction"] = controller.storage.batchTransaction.bind(controller.storage);
+        let batchStartedAt: number | undefined;
+        let batchReachedStorageAt: number | undefined;
+        const delayedStorage: Storage = {
+            ...controller.storage,
+            batchTransaction: async function delayFirstConfirmationBatch(
+                statements: Parameters<Storage["batchTransaction"]>[0],
+            ): ReturnType<Storage["batchTransaction"]>
+            {
+                if (batchStartedAt === undefined)
+                {
+                    batchStartedAt = Date.now();
+                    await delay(Math.max(0, lockedDeadline - batchStartedAt + 5));
+                    batchReachedStorageAt = Date.now();
+                }
+                return originalBatch(statements);
+            },
+        };
+        const delayedLeases: LeaseService = new LeaseService(delayedStorage);
+        expect(await delayedLeases.reconcilePending()).toBe(0);
+        expect(batchStartedAt).toBeDefined();
+        expect(batchReachedStorageAt).toBeGreaterThan(lockedDeadline);
+
+        const unchanged: LeaseVersionExpiryRow | undefined = await controller.storage.get<LeaseVersionExpiryRow>(
+            "SELECT generation,version,expires_at_ms FROM leases WHERE ticket_id=?",
+            [acquired.ticket.id],
+        );
+        expect(unchanged).toEqual({ ...renewed, expires_at_ms: BigInt(lockedDeadline) });
+        expect(await controller.storage.get(
+            "SELECT state FROM lease_renewals WHERE id=?",
+            [renewalId],
+        )).toEqual({ state: "pending" });
+
+        expect(await controller.leases.reconcilePending()).toBe(1);
+        expect(await controller.storage.get(
+            "SELECT state,rejection_json FROM lease_renewals WHERE id=?",
+            [renewalId],
+        )).toMatchObject({ state: "rejected", rejection_json: expect.stringContaining("decision_deadline_expired") });
+        expect(await controller.storage.get(
+            "SELECT generation,version,expires_at_ms,state FROM leases WHERE ticket_id=?",
+            [acquired.ticket.id],
+        )).toEqual({ ...renewed, version: renewed.version + 1n, expires_at_ms: BigInt(lockedDeadline), state: "revoking" });
     }
     finally
     {

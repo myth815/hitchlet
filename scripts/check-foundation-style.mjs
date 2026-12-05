@@ -107,20 +107,25 @@ function hasNoReturnValue(callable, returnType) {
 function checkDocumentation(
   node,
   callable,
-  required,
   report,
   returnType = callable?.type,
 ) {
   const doc = node.jsDoc?.at(-1);
   if (!doc) {
-    if (required) {
-      report(node, "jsdoc", "缺少 JSDoc");
-    }
+    report(node, "jsdoc", "缺少 JSDoc");
     return;
   }
 
   const tags = doc.tags ?? [];
-  if (!ts.getTextOfJSDocComment(doc.comment)?.trim()) {
+  const hasDescription =
+    Boolean(ts.getTextOfJSDocComment(doc.comment)?.trim()) ||
+    tags.some(
+      (tag) =>
+        (tag.tagName.text === "description" ||
+          tag.tagName.text === "summary") &&
+        Boolean(ts.getTextOfJSDocComment(tag.comment)?.trim()),
+    );
+  if (!hasDescription) {
     report(node, "jsdoc-description", "JSDoc 正文须说明用途");
   }
   if (!callable) {
@@ -148,10 +153,25 @@ function checkDocumentation(
   }
 
   const returns = tags.filter(ts.isJSDocReturnTag).length;
+  const yields = tags.filter((tag) => tag.tagName.text === "yields").length;
   const noResult = hasNoReturnValue(callable, returnType);
-  if (
+  const isGenerator = callable.asteriskToken !== undefined;
+  const isAssertion =
+    returnType !== undefined &&
+    ts.isTypePredicateNode(returnType) &&
+    returnType.assertsModifier !== undefined;
+  if (isGenerator) {
+    if (returns !== 0 || yields !== 1) {
+      report(
+        node,
+        "jsdoc-result",
+        "生成器须使用一个 @yields，且不得使用 @returns",
+      );
+    }
+  } else if (
     returns > 1 ||
-    ((returnType || noResult) && returns !== (noResult ? 0 : 1))
+    yields > 0 ||
+    ((returnType || noResult) && returns !== (noResult || isAssertion ? 0 : 1))
   ) {
     report(node, "jsdoc-result", "JSDoc @returns 须与返回值对应");
   }
@@ -286,7 +306,7 @@ async function checkFile(path, diagnostics) {
         : node.type && ts.isFunctionTypeNode(node.type)
           ? node.type
           : undefined;
-      checkDocumentation(node, callable, !inTest, report);
+      checkDocumentation(node, callable, report);
     }
     if (
       !inTest &&
