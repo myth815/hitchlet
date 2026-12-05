@@ -62,6 +62,209 @@ function rethrowUnauthorized(
   throw error;
 }
 
+const vsCodeMountStates = {
+  pending: "等待确认",
+  mounted: "已挂载",
+  released: "已释放",
+} satisfies Record<
+  NonNullable<EnvironmentView["vsCodeMount"]>["status"],
+  string
+>;
+
+const operationStates = {
+  planned: "等待执行",
+  running: "执行中",
+  succeeded: "已完成",
+  failed: "失败",
+  unknown: "待查实",
+  cancelled: "已取消",
+} satisfies Record<
+  NonNullable<EnvironmentView["latestOperation"]>["state"],
+  string
+>;
+
+const operationNames: Readonly<Record<string, string>> = {
+  "allocation.provision": "准备环境",
+  "allocation.cleanup": "回收环境",
+};
+
+interface TicketEnvironmentSectionProps {
+  readonly client: HitchletClient;
+  readonly ticketId: string;
+  readonly environmentId: string | null | undefined;
+  readonly refreshRevision: number;
+  readonly onUnauthorized: (error: ComputeClientError) => void;
+}
+
+/**
+ * Shows the environment and tool state associated with the current Ticket.
+ * @param props - The read client, current Ticket and allocation IDs, and refresh signals.
+ * @returns The inline Ticket environment section.
+ */
+export function TicketEnvironmentSection({
+  client,
+  ticketId,
+  environmentId,
+  refreshRevision,
+  onUnauthorized,
+}: TicketEnvironmentSectionProps) {
+  const load = React.useCallback(
+    (): Promise<EnvironmentView | null> =>
+      environmentId
+        ? client.environments.get(environmentId)
+        : Promise.resolve(null),
+    [client, environmentId],
+  );
+  const snapshot = useManagementRead(load);
+  React.useEffect(() => {
+    if (
+      snapshot.failure instanceof ComputeClientError &&
+      snapshot.failure.statusCode === 401
+    )
+      onUnauthorized(snapshot.failure);
+  }, [snapshot.failure, onUnauthorized]);
+  React.useEffect(() => {
+    if (refreshRevision > 0) void snapshot.refresh();
+  }, [refreshRevision, snapshot.refresh]);
+  const entry =
+    snapshot.data?.id === environmentId && snapshot.data?.ticketId === ticketId
+      ? snapshot.data
+      : null;
+  const status = entry ? environmentStatus(entry) : null;
+  const operation = entry?.latestOperation;
+  return (
+    <section
+      className="workbench-section"
+      aria-label="环境与工具"
+      data-environment-id={entry?.id}
+    >
+      <div className="workbench-toolbar">
+        <h3>环境与工具</h3>
+        {environmentId ? (
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => void snapshot.refresh()}
+          >
+            刷新环境
+          </button>
+        ) : null}
+      </div>
+      {environmentId ? null : (
+        <p className="muted">这张 Ticket 暂无关联环境。</p>
+      )}
+      {snapshot.error ? (
+        <Observation at={snapshot.at} error={snapshot.error} />
+      ) : !entry && environmentId ? (
+        snapshot.data ? (
+          <p className="error-inline" role="alert">
+            无法确认这个环境与当前 Ticket 的关联。
+          </p>
+        ) : (
+          <p role="status">正在读取环境…</p>
+        )
+      ) : null}
+      {entry ? (
+        <>
+          <dl className="workbench-facts">
+            <div>
+              <dt>交付环境</dt>
+              <dd>
+                {entry.name} ·{" "}
+                {entry.environmentType === "vm" ? "虚拟机" : "容器"} ·{" "}
+                {entry.guestOs} · {entry.architecture}
+              </dd>
+            </div>
+            <div>
+              <dt>实际状态</dt>
+              <dd>
+                <span
+                  className="workbench-badge"
+                  data-tone={
+                    status === "运行中"
+                      ? "success"
+                      : entry.cleanupStatus === "blocked" ||
+                          entry.observedState === "error"
+                        ? "danger"
+                        : "neutral"
+                  }
+                >
+                  {status}
+                </span>
+              </dd>
+            </div>
+            {entry.resources ? (
+              <div>
+                <dt>申请额度</dt>
+                <dd>{capacity(entry.resources.request)}</dd>
+              </div>
+            ) : null}
+            {operation ? (
+              <div>
+                <dt>最近操作</dt>
+                <dd>
+                  {operationNames[operation.kind] ?? "环境操作"} ·{" "}
+                  {operationStates[operation.state]} ·{" "}
+                  {dateLabel(operation.updatedAt)}
+                </dd>
+              </div>
+            ) : null}
+          </dl>
+          <EnvironmentToolsAndStorage entry={entry} />
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+/**
+ * Presents confirmed tool mounts and the storage paths recorded for an allocation.
+ * @param props - The allocation and whether to display its tool digest.
+ * @returns Tool status and recorded storage paths.
+ */
+function EnvironmentToolsAndStorage({
+  entry,
+  showDigest = false,
+}: {
+  readonly entry: EnvironmentView;
+  readonly showDigest?: boolean;
+}) {
+  return (
+    <>
+      {entry.vsCodeMount ? (
+        <p>
+          VS Code 工具包 · {vsCodeMountStates[entry.vsCodeMount.status]}
+          {showDigest ? (
+            <>
+              {" "}
+              · <code>{entry.vsCodeMount.digest}</code>
+            </>
+          ) : null}
+        </p>
+      ) : (
+        <p className="muted">没有确认的工具挂载。</p>
+      )}
+      {entry.storage.length ? (
+        <>
+          {entry.cleanupStatus === "complete" ? (
+            <p className="muted">归还前的存储配置</p>
+          ) : null}
+          <ul aria-label="存储配置">
+            {entry.storage.map((mount) => (
+              <li key={mount.mountPath}>
+                <code>{mount.mountPath}</code> ·{" "}
+                {mount.mode === "read_only" ? "只读" : "读写"}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p className="muted">没有登记的存储挂载。</p>
+      )}
+    </>
+  );
+}
+
 /** Render the environment list independently of the Ticket lifecycle list. */
 export function EnvironmentWorkspace({
   client,
@@ -397,31 +600,7 @@ function EnvironmentDetail({
       ) : null}
       <section className="workbench-section">
         <h3>工具与存储</h3>
-        {entry.vsCodeMount ? (
-          <p>
-            VS Code ·{" "}
-            {
-              { pending: "等待确认", mounted: "已挂载", released: "已释放" }[
-                entry.vsCodeMount.status
-              ]
-            }{" "}
-            · <code>{entry.vsCodeMount.digest}</code>
-          </p>
-        ) : (
-          <p className="muted">没有确认的工具挂载。</p>
-        )}
-        {entry.storage.length ? (
-          <ul>
-            {entry.storage.map((mount) => (
-              <li key={mount.mountPath}>
-                <code>{mount.mountPath}</code> ·{" "}
-                {mount.mode === "read_only" ? "只读" : "读写"}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="muted">没有登记的存储挂载。</p>
-        )}
+        <EnvironmentToolsAndStorage entry={entry} showDigest />
       </section>
       {entry.latestOperation ? (
         <section className="workbench-section">
@@ -511,6 +690,85 @@ function topologyHref(item: TreeEntry): string | null {
       nodeId: item.id,
     });
   return null;
+}
+
+/**
+ * Locates the exact allocation represented by the topology link, including after release.
+ * @param props - The selected allocation and node, navigation and read callbacks.
+ * @returns The allocation's authorized environment and Ticket links.
+ */
+function TopologyAllocationDetail({
+  client,
+  allocationId,
+  nodeId,
+  navigate,
+  refreshRevision,
+  onUnauthorized,
+}: {
+  readonly client: HitchletClient;
+  readonly allocationId: string;
+  readonly nodeId: string;
+  readonly navigate: Navigate;
+  readonly refreshRevision: number;
+  readonly onUnauthorized: (error: ComputeClientError) => void;
+}) {
+  const load = React.useCallback(
+    () =>
+      client.environments
+        .get(allocationId)
+        .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
+    [client, allocationId, onUnauthorized],
+  );
+  const snapshot = useManagementRead(load);
+  React.useEffect(() => {
+    if (refreshRevision > 0) void snapshot.refresh();
+  }, [refreshRevision, snapshot.refresh]);
+  const entry =
+    snapshot.data?.id === allocationId && snapshot.data.nodeId === nodeId
+      ? snapshot.data
+      : null;
+  return (
+    <section className="workbench-section" aria-label="对应分配">
+      <h3>对应分配</h3>
+      {snapshot.error ? (
+        <Observation at={snapshot.at} error={snapshot.error} />
+      ) : null}
+      {entry ? (
+        <>
+          <p>
+            {entry.name} · {environmentStatus(entry)}
+          </p>
+          <div className="workbench-actions">
+            <a
+              className="workbench-link"
+              href={workspaceHref("environments", entry.id, {
+                scope: "managed",
+                show: "all",
+              })}
+              onClick={(event) => followWorkspaceLink(event, navigate)}
+            >
+              查看对应环境
+            </a>
+            {entry.ticketId ? (
+              <a
+                className="workbench-link"
+                href={workspaceHref("tickets", entry.ticketId, {
+                  scope: "managed",
+                })}
+                onClick={(event) => followWorkspaceLink(event, navigate)}
+              >
+                查看对应 Ticket
+              </a>
+            ) : null}
+          </div>
+        </>
+      ) : snapshot.error ? null : snapshot.data ? (
+        <p role="status">无法确认所选节点与该分配的关联。</p>
+      ) : (
+        <p role="status">正在读取对应分配…</p>
+      )}
+    </section>
+  );
 }
 
 /** Display authoritative host and child claims and keep maintenance in the environment page. */
@@ -656,6 +914,16 @@ export function TopologyWorkspace({
               </>
             ) : null}
           </dl>
+          {node && route.allocationId ? (
+            <TopologyAllocationDetail
+              client={client}
+              allocationId={route.allocationId}
+              nodeId={node.id}
+              navigate={navigate}
+              refreshRevision={refreshRevision}
+              onUnauthorized={onUnauthorized}
+            />
+          ) : null}
           {node?.parentAllocationId ? (
             <>
               <a

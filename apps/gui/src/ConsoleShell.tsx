@@ -17,6 +17,8 @@ type Theme = "light" | "dark";
 interface ConsoleShellProps {
   /** Current primary page, including its detail views. */
   active: ConsolePage;
+  /** Destination of the environment tab for roles with a standalone view. */
+  environmentHref?: string;
   /** Performs in-page navigation for an unmodified link click. */
   onNavigate: (href: string) => void;
   /** Display name of the current principal. */
@@ -104,6 +106,7 @@ function useConsoleTheme(): { theme: Theme; toggleTheme: () => void } {
  */
 export function ConsoleShell({
   active,
+  environmentHref,
   onNavigate,
   account,
   onLogout,
@@ -111,6 +114,7 @@ export function ConsoleShell({
   children,
 }: ConsoleShellProps): ReactNode {
   const { theme, toggleTheme } = useConsoleTheme();
+  const ticketLabel = environmentHref ? "Ticket" : "我的 Ticket";
   const themeLabel = theme === "light" ? "切换到暗色" : "切换到亮色";
   const initial =
     Array.from(account?.trim() ?? "")[0]?.toLocaleUpperCase() ?? "?";
@@ -127,7 +131,7 @@ export function ConsoleShell({
       return;
     }
     event.preventDefault();
-    onNavigate(event.currentTarget.pathname);
+    onNavigate(event.currentTarget.pathname + event.currentTarget.search);
   }
 
   return (
@@ -135,31 +139,33 @@ export function ConsoleShell({
       <aside className="hitchlet-rail">
         {showNavigation ? (
           <nav aria-label="主导航">
-            <a
-              className="hitchlet-rail-action"
-              href="/environments"
-              onClick={navigate}
-              aria-current={active === "environments" ? "page" : undefined}
-              title="环境"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="m12 3 9 5-9 5-9-5 9-5Z" />
-                <path d="m3 12 9 5 9-5M3 16l9 5 9-5" />
-              </svg>
-              <span>环境</span>
-            </a>
+            {environmentHref ? (
+              <a
+                className="hitchlet-rail-action"
+                href={environmentHref}
+                onClick={navigate}
+                aria-current={active === "environments" ? "page" : undefined}
+                title="环境"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m12 3 9 5-9 5-9-5 9-5Z" />
+                  <path d="m3 12 9 5 9-5M3 16l9 5 9-5" />
+                </svg>
+                <span>环境</span>
+              </a>
+            ) : null}
             <a
               className="hitchlet-rail-action"
               href="/tickets"
               onClick={navigate}
               aria-current={active === "tickets" ? "page" : undefined}
-              title="Ticket"
+              title={ticketLabel}
             >
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M5 6h14a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4V8a2 2 0 0 1 2-2Z" />
                 <path d="M14 8.5h.01m0 3.5h.01m0 3.5h.01" />
               </svg>
-              <span>Ticket</span>
+              <span>{ticketLabel}</span>
             </a>
           </nav>
         ) : (

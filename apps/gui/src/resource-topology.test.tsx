@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { HitchletClient } from "@hitchlet/sdk";
+import { HitchletClient, type EnvironmentView } from "@hitchlet/sdk";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
@@ -167,6 +167,41 @@ it.each([false, true])(
     const reads = vi
       .spyOn(client.admin, "machines")
       .mockResolvedValue([machine]);
+    const date = "2026-12-06T12:00:00.000Z";
+    const ticketId = "62b33d2d-f7f0-4bdf-9363-399a699b2e93";
+    const environment: EnvironmentView = {
+      id: tenantB,
+      name: "Development container",
+      kind: "tenant",
+      environmentType: "container",
+      ticketId,
+      ticketConsumerId: tenantA,
+      ticketPhase: archived ? "released" : "ready",
+      parentEnvironmentId: null,
+      machineId,
+      nodeId: runtimeId,
+      poolId: childPoolId,
+      runtimeId: null,
+      provider: "portainer",
+      architecture: "amd64",
+      guestOs: "linux",
+      generation: 1,
+      desiredState: archived ? "absent" : "present",
+      observedState: archived ? "absent" : "running",
+      cleanupStatus: archived ? "complete" : "pending",
+      drainRequested: false,
+      createdAt: date,
+      updatedAt: date,
+      lease: null,
+      resources: null,
+      networkMode: null,
+      latestOperation: null,
+      vsCodeMount: null,
+      storage: [],
+    };
+    const environmentRead = vi
+      .spyOn(client.environments, "get")
+      .mockResolvedValue(environment);
     window.history.replaceState(
       null,
       "",
@@ -194,6 +229,18 @@ it.each([false, true])(
       "Docker",
     );
     expect(view.textContent).not.toContain("依赖树与常开 Hold");
+    expect(environmentRead).toHaveBeenCalledExactlyOnceWith(tenantB);
+    const allocation = view.querySelector('[aria-label="对应分配"]');
+    expect(allocation?.textContent).toContain(archived ? "已释放" : "运行中");
+    expect(
+      allocation?.querySelector(
+        `a[href="/environments/${tenantB}?scope=managed&show=all"]`,
+      ),
+    ).not.toBeNull();
+    expect(
+      allocation?.querySelector(`a[href="/tickets/${ticketId}?scope=managed"]`),
+    ).not.toBeNull();
+
     if (!archived) {
       expect(selected?.href).toContain(
         `/environments/${tenantB}?scope=managed&show=all`,

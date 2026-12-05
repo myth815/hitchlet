@@ -14,6 +14,7 @@ export type Navigate = (href: string) => void;
 
 export interface WorkspaceRoute {
   readonly page: "environments" | "tickets";
+  readonly isHome: boolean;
   readonly id: string | null;
   readonly view: string | null;
   readonly nodeId: string | null;
@@ -41,6 +42,7 @@ export function workspaceRoute(location: Location): WorkspaceRoute {
   }
   return {
     page: base === "tickets" ? "tickets" : "environments",
+    isHome: location.pathname === "/",
     id,
     view: params.get("view"),
     nodeId: params.get("nodeId"),

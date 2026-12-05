@@ -30,7 +30,12 @@ import {
 import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
 import { ConsoleShell } from "./ConsoleShell.js";
-import { EnvironmentWorkspace, TopologyWorkspace } from "./Environments.js";
+import { LegacyEnvironmentLink } from "./LegacyEnvironmentLink.js";
+import {
+  EnvironmentWorkspace,
+  TicketEnvironmentSection,
+  TopologyWorkspace,
+} from "./Environments.js";
 import {
   followWorkspaceLink,
   workspaceHref,
@@ -56,6 +61,27 @@ function csrfCookie() {
     .map((value) => value.trim())
     .find((value) => value.startsWith("hitchlet_csrf="));
   return part ? decodeURIComponent(part.slice("hitchlet_csrf=".length)) : "";
+}
+
+const logoutPendingKey = "hitchlet.session.logout.pending";
+
+/** Reads which account requested a logout that has not been confirmed. */
+function readLogoutPending(): string | null {
+  try {
+    return window.sessionStorage.getItem(logoutPendingKey);
+  } catch {
+    return null;
+  }
+}
+
+/** Remembers the account only, so reloading cannot silently reopen its workspace. */
+function rememberLogoutPending(consumerId: string | null): void {
+  try {
+    if (consumerId) window.sessionStorage.setItem(logoutPendingKey, consumerId);
+    else window.sessionStorage.removeItem(logoutPendingKey);
+  } catch {
+    // The current page still requires confirmation if session storage is unavailable.
+  }
 }
 
 function errorText(error: unknown) {
@@ -164,6 +190,10 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       window.history.pushState(null, "", href);
     setRoute(workspaceRoute(window.location));
   }, []);
+  const replaceRoute = React.useCallback((href: string) => {
+    window.history.replaceState(null, "", href);
+    setRoute(workspaceRoute(window.location));
+  }, []);
   React.useEffect(() => {
     const readRoute = () => setRoute(workspaceRoute(window.location));
     window.addEventListener("popstate", readRoute);
@@ -178,19 +208,32 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     canManage && principal.scopes.includes("tickets:read");
   const managedTickets =
     route.page === "tickets" && route.managed && canReadManagedTickets;
+  const tenantOnly = principal?.role === "consumer";
+  const environmentHome = workspaceHref("environments", null, {
+    scope: fullAdmin ? "managed" : null,
+  });
+  const activePage = tenantOnly ? "tickets" : route.page;
+  const legacyEnvironmentId =
+    tenantOnly && route.page === "environments" && route.view !== "acquire"
+      ? route.id
+      : null;
   const view =
-    route.page === "tickets"
-      ? managedTickets
-        ? "managed-tickets"
-        : "tickets"
-      : route.view === "acquire"
+    (principal && route.isHome) || legacyEnvironmentId
+      ? "landing"
+      : route.view === "acquire" &&
+          (tenantOnly || route.page === "environments")
         ? "acquire"
-        : route.view === "topology" && fullAdmin
-          ? "topology"
-          : route.view === "maintenance" && canManage
-            ? "management"
-            : "environments";
-  const selectedId = view === "tickets" ? route.id : null;
+        : activePage === "tickets"
+          ? managedTickets
+            ? "managed-tickets"
+            : "tickets"
+          : route.view === "topology" && fullAdmin
+            ? "topology"
+            : route.view === "maintenance" && canManage
+              ? "management"
+              : "environments";
+  const selectedId =
+    view === "tickets" && route.page === "tickets" ? route.id : null;
   const ticketSelection = React.useRef({ id: selectedId });
   if (ticketSelection.current.id !== selectedId)
     ticketSelection.current = { id: selectedId };
@@ -198,9 +241,23 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const listScope = view === "tickets" ? JSON.stringify([phase, cursor]) : null;
   const activeListScope = React.useRef(listScope);
   activeListScope.current = listScope;
-  const acquireHref = workspaceHref("environments", null, { view: "acquire" });
+  const acquireHref = workspaceHref(
+    tenantOnly ? "tickets" : "environments",
+    null,
+    {
+      view: "acquire",
+    },
+  );
   const [healthRefresh, setHealthRefresh] = React.useState(0);
   const [loginBusy, setLoginBusy] = React.useState(false);
+  const logoutOwner = React.useRef(readLogoutPending());
+  const [logoutStatus, setLogoutStatus] = React.useState<
+    "idle" | "pending" | "unconfirmed"
+  >(() => (logoutOwner.current ? "unconfirmed" : "idle"));
+  const logoutStatusRef = React.useRef(logoutStatus);
+  logoutStatusRef.current = logoutStatus;
+  const authRequest = React.useRef<"login" | "logout" | null>(null);
+  const sessionCookie = React.useRef<string | null>(null);
   const [issuedCredential, setIssuedCredential] = React.useState("");
   const [health, setHealth] = React.useState<Health | null>(null);
   const [healthError, setHealthError] = React.useState("");
@@ -242,9 +299,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   principalRef.current = principal;
   const listRequest = React.useRef(0);
   const detailRequest = React.useRef(0);
-  const acquireLock = React.useRef(false);
   const writeLock = React.useRef(false);
-  const lastPreparedKey = React.useRef("");
   const accessTimer = React.useRef<number | undefined>(undefined);
   const mounted = React.useRef(true);
 
@@ -266,23 +321,35 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     [client],
   );
 
-  const expireSession = React.useCallback(() => {
+  const clearSession = React.useCallback(() => {
     sessionEpoch.current += 1;
-    if (accessTimer.current !== undefined)
+    principalRef.current = null;
+    if (accessTimer.current !== undefined) {
       window.clearTimeout(accessTimer.current);
+      accessTimer.current = undefined;
+    }
     setPrincipal(null);
     setTickets([]);
     setNextCursor(null);
     previousCursors.current.clear();
     setListLoading(false);
+    setListError("");
     setImages([]);
     setDetail(null);
+    setDetailError("");
     setCommands([]);
     setGrant(null);
+    setIssuedCredential("");
+    setReclaimConfirmed(false);
     setBusy("");
+    setNotice("");
+    setError("");
     writeLock.current = false;
-    setNotice("会话已失效，请重新登录。");
   }, []);
+  const expireSession = React.useCallback(() => {
+    clearSession();
+    setNotice("会话已失效，请重新登录。");
+  }, [clearSession]);
   const captureError = React.useCallback(
     (e: unknown) => {
       if (e instanceof ComputeClientError && e.statusCode === 401) {
@@ -305,27 +372,112 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     [captureError, principal, renderEpoch],
   );
 
+  const onCredentialIssued = React.useCallback(
+    (token: string) => {
+      if (
+        fullAdmin &&
+        renderEpoch === sessionEpoch.current &&
+        principalRef.current?.consumerId === principal?.consumerId
+      )
+        setIssuedCredential(token);
+    },
+    [fullAdmin, principal, renderEpoch],
+  );
+  const followLegacyEnvironment = React.useCallback(
+    (ticketId: string | null) => {
+      if (
+        renderEpoch !== sessionEpoch.current ||
+        principalRef.current?.consumerId !== principal?.consumerId
+      )
+        return;
+      if (!ticketId) setNotice("当前账户下找不到此环境对应的 Ticket。");
+      replaceRoute(workspaceHref("tickets", ticketId));
+    },
+    [principal, renderEpoch, replaceRoute],
+  );
+
+  React.useEffect(() => {
+    if (!principal) return;
+    const ticketsHome = workspaceHref("tickets");
+    if (route.isHome) {
+      replaceRoute(tenantOnly ? ticketsHome : environmentHome);
+      return;
+    }
+    if (!tenantOnly) return;
+    if (route.page === "tickets") {
+      if (route.managed)
+        replaceRoute(
+          workspaceHref("tickets", route.id, {
+            view: route.view,
+            phase: route.phase,
+          }),
+        );
+      return;
+    }
+    if (!legacyEnvironmentId)
+      replaceRoute(route.view === "acquire" ? acquireHref : ticketsHome);
+  }, [
+    principal,
+    route,
+    tenantOnly,
+    legacyEnvironmentId,
+    environmentHome,
+    acquireHref,
+    replaceRoute,
+  ]);
+
   React.useEffect(() => {
     let active = true;
-    void client.session
-      .me()
-      .then((p) => {
-        if (active) setPrincipal(p);
-      })
-      .catch((e: unknown) => {
+
+    async function restoreSession(initial: boolean): Promise<void> {
+      if (authRequest.current || logoutStatusRef.current !== "idle") {
+        if (initial) setSessionReady(true);
+        return;
+      }
+      const marker = csrfCookie();
+      if (!initial && marker === sessionCookie.current) return;
+      sessionCookie.current = marker;
+      if (!initial) {
+        clearSession();
+        replaceRoute("/");
+        setSessionReady(false);
+      }
+      const epoch = sessionEpoch.current;
+      try {
+        const authenticated = await client.session.me();
+        if (active && epoch === sessionEpoch.current && marker === csrfCookie())
+          setPrincipal(authenticated);
+      } catch (error) {
         if (
           active &&
-          !(e instanceof ComputeClientError && e.statusCode === 401)
-        )
-          setError(errorText(e));
-      })
-      .finally(() => {
-        if (active) setSessionReady(true);
-      });
+          epoch === sessionEpoch.current &&
+          marker === csrfCookie() &&
+          !(error instanceof ComputeClientError && error.statusCode === 401)
+        ) {
+          sessionCookie.current = null;
+          setError(errorText(error));
+        }
+      } finally {
+        if (active && epoch === sessionEpoch.current) {
+          if (marker === csrfCookie()) setSessionReady(true);
+          else void restoreSession(false);
+        }
+      }
+    }
+
+    function syncSharedSession(): void {
+      void restoreSession(false);
+    }
+
+    void restoreSession(true);
+    window.addEventListener("focus", syncSharedSession);
+    window.addEventListener("pageshow", syncSharedSession);
     return () => {
       active = false;
+      window.removeEventListener("focus", syncSharedSession);
+      window.removeEventListener("pageshow", syncSharedSession);
     };
-  }, [client]);
+  }, [client, clearSession, replaceRoute]);
 
   React.useEffect(() => {
     let alive = true;
@@ -488,26 +640,31 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     setGrant(null);
   }, [detail?.phase, detail?.lease?.state]);
 
-  const withPrepared = (consumerId: string) => {
-    const epoch = sessionEpoch.current;
-    return async (command: PreparedTicketCommand) => {
-      if (
-        epoch !== sessionEpoch.current ||
-        principalRef.current?.consumerId !== consumerId
-      )
-        throw new Error(
-          "The active consumer session changed before this request was sent.",
-        );
-      lastPreparedKey.current = command.idempotencyKey;
-      savePrepared(consumerId, command);
-      if (principalRef.current?.consumerId === consumerId)
-        setCommands(readPrepared(consumerId));
-    };
-  };
   const completeCommand = (consumerId: string, key: string) => {
     forgetPrepared(consumerId, key);
     if (principalRef.current?.consumerId === consumerId)
       setCommands(readPrepared(consumerId));
+  };
+  const prepareCommand = (consumerId: string) => {
+    const epoch = sessionEpoch.current;
+    let key: string | undefined;
+    return {
+      onPrepared: async (command: PreparedTicketCommand): Promise<void> => {
+        if (
+          epoch !== sessionEpoch.current ||
+          principalRef.current?.consumerId !== consumerId
+        )
+          throw new Error(
+            "The active consumer session changed before this request was sent.",
+          );
+        savePrepared(consumerId, command);
+        key = command.idempotencyKey;
+        setCommands(readPrepared(consumerId));
+      },
+      confirm: () => {
+        if (key) completeCommand(consumerId, key);
+      },
+    };
   };
   const runWrite = async <T,>(
     label: string,
@@ -544,7 +701,8 @@ export function App({ client: injected }: { client?: HitchletClient }) {
 
   async function login(event: React.FormEvent) {
     event.preventDefault();
-    if (loginBusy) return;
+    if (authRequest.current || logoutStatusRef.current !== "idle") return;
+    authRequest.current = "login";
     setLoginBusy(true);
     const token = loginToken;
     setLoginToken("");
@@ -552,39 +710,75 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     setNotice("");
     try {
       const authenticated = await client.session.create(token);
-      sessionEpoch.current += 1;
-      setImages([]);
-      setTickets([]);
-      setDetail(null);
-      setGrant(null);
+      clearSession();
+      sessionCookie.current = csrfCookie();
       setPrincipal(authenticated);
-    } catch (e) {
-      setError(errorText(e));
+    } catch (error) {
+      setError(errorText(error));
     } finally {
+      authRequest.current = null;
       setLoginBusy(false);
     }
   }
 
-  async function logout() {
+  async function logout(): Promise<void> {
+    if (authRequest.current) return;
+    const retry = logoutStatusRef.current === "unconfirmed";
+    const owner = logoutOwner.current ?? principalRef.current?.consumerId;
+    if (!owner) return;
+    const previousMarker = sessionCookie.current;
+    authRequest.current = "logout";
+    logoutOwner.current = owner;
+    rememberLogoutPending(owner);
+    setLogoutStatus("pending");
+    clearSession();
+    replaceRoute("/");
+    let replacement: AuthenticatedPrincipal | null = null;
     try {
-      await client.session.logout();
-    } catch (e) {
-      captureError(e);
+      if (retry) {
+        const marker = csrfCookie();
+        const current = await client.session.me();
+        if (marker !== csrfCookie()) {
+          setLogoutStatus("unconfirmed");
+          return;
+        }
+        if (
+          current.consumerId !== owner ||
+          (previousMarker !== null && marker !== previousMarker)
+        )
+          replacement = current;
+      }
+      if (!replacement) await client.session.logout();
+    } catch (error) {
+      if (!(error instanceof ComputeClientError && error.statusCode === 401)) {
+        setLogoutStatus("unconfirmed");
+        return;
+      }
+    } finally {
+      authRequest.current = null;
     }
-    expireSession();
-    setNotice("已退出会话。现有 Ticket 和租约不会因此自动取消或释放。");
+    sessionCookie.current = csrfCookie();
+    logoutOwner.current = null;
+    rememberLogoutPending(null);
+    setLogoutStatus("idle");
+    if (replacement) {
+      setPrincipal(replacement);
+      setNotice("浏览器已切换账号，已加载当前会话。");
+    } else {
+      setNotice("已退出会话。现有 Ticket 和租约不会因此自动取消或释放。");
+    }
   }
 
   async function acquire(request: AcquireRequest) {
-    if (!principal || acquireLock.current) return;
-    acquireLock.current = true;
+    if (!principal) return;
     await runWrite(
       "申请提交中",
       async () => {
+        const preparation = prepareCommand(principal.consumerId);
         const receipt = await client.tickets.acquire(request, {
-          onPrepared: withPrepared(principal.consumerId),
+          onPrepared: preparation.onPrepared,
         });
-        completeCommand(principal.consumerId, receipt.idempotencyKey);
+        preparation.confirm();
         return receipt;
       },
       (receipt) => {
@@ -592,7 +786,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
         navigate(workspaceHref("tickets", receipt.ticket.id));
       },
     );
-    acquireLock.current = false;
   }
 
   async function resumeCommand(item: ReturnType<typeof readPrepared>[number]) {
@@ -686,11 +879,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
 
   const viewTitle = !principal
     ? "连接计算资源控制台"
-    : route.page === "tickets"
-      ? "Ticket"
-      : view === "acquire"
-        ? "申请环境"
-        : "环境";
+    : view === "acquire"
+      ? "申请环境"
+      : tenantOnly
+        ? "我的 Ticket"
+        : activePage === "tickets"
+          ? "Ticket"
+          : "环境工作台";
   const nextStep = !ticket
     ? ""
     : ticket.cleanupStatus === "blocked"
@@ -713,7 +908,8 @@ export function App({ client: injected }: { client?: HitchletClient }) {
 
   return (
     <ConsoleShell
-      active={route.page}
+      active={activePage}
+      {...(!tenantOnly ? { environmentHref: environmentHome } : {})}
       onNavigate={navigate}
       showNavigation={!!principal}
       {...(principal
@@ -726,7 +922,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       <main className="workbench">
         <header className="workbench-header">
           <h1 className="workbench-title">{viewTitle}</h1>
-          {principal && route.page === "environments" ? (
+          {principal && activePage === "environments" ? (
             <nav className="workbench-subnav" aria-label="环境视图">
               <a
                 href="/environments"
@@ -777,7 +973,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               </a>
             </nav>
           ) : null}
-          {principal && route.page === "tickets" && canReadManagedTickets ? (
+          {principal && activePage === "tickets" && canReadManagedTickets ? (
             <nav className="workbench-subnav" aria-label="Ticket 范围">
               <a
                 href="/tickets"
@@ -795,7 +991,10 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               </a>
             </nav>
           ) : null}
-          {principal && route.page === "tickets" ? (
+          {principal &&
+          activePage === "tickets" &&
+          view !== "acquire" &&
+          view !== "landing" ? (
             <a
               className="workbench-link"
               href={acquireHref}
@@ -805,7 +1004,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             </a>
           ) : null}
         </header>
-        {issuedCredential ? (
+        {fullAdmin && issuedCredential ? (
           <section className="panel">
             <h2>新控制 token（立即安全保存）</h2>
             <textarea
@@ -844,7 +1043,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             connected={!!health && !healthError}
             client={client}
             principal={principal}
-            onCredentialIssued={setIssuedCredential}
+            onCredentialIssued={onCredentialIssued}
             onUnauthorized={safeError}
             {...(view === "managed-tickets"
               ? {
@@ -873,7 +1072,20 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             {error}
           </div>
         ) : null}
-        {!sessionReady ? (
+        {logoutStatus !== "idle" ? (
+          <section className="login-card" aria-label="退出会话">
+            {logoutStatus === "pending" ? (
+              <p role="status">正在退出会话…</p>
+            ) : (
+              <>
+                <p role="alert">无法确认已退出，请检查连接后重试。</p>
+                <button type="button" onClick={() => void logout()}>
+                  重试退出
+                </button>
+              </>
+            )}
+          </section>
+        ) : !sessionReady ? (
           <LoginPanel
             token={loginToken}
             onToken={setLoginToken}
@@ -895,6 +1107,15 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               busy={!!busy}
               onResume={(command) => void resumeCommand(command)}
             />
+            {view === "landing" && legacyEnvironmentId ? (
+              <LegacyEnvironmentLink
+                client={client}
+                environmentId={legacyEnvironmentId}
+                consumerId={principal.consumerId}
+                onResolved={followLegacyEnvironment}
+                onUnauthorized={safeError}
+              />
+            ) : null}
             {view === "environments" ? (
               <EnvironmentWorkspace
                 key={`${principal.consumerId}:${route.managed}`}
@@ -922,7 +1143,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                     client={client}
                     principal={principal}
                     connected={topologyConnected}
-                    onCredentialIssued={setIssuedCredential}
+                    onCredentialIssued={onCredentialIssued}
                     nodeOperationsFor={nodeId}
                     onNodeAdmissionChanged={onTopologyRefresh}
                     onUnauthorized={safeError}
@@ -991,33 +1212,40 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                       </div>
                       <button
                         className="quiet-button"
-                        onClick={() => void refreshDetail(ticket.id)}
+                        onClick={() => {
+                          void refreshDetail(ticket.id);
+                          if (tenantOnly)
+                            setRefreshRevision((value) => value + 1);
+                        }}
                       >
                         刷新详情 ↻
                       </button>
                     </div>
                     <div className="ticket-id">{ticket.id}</div>
-                    <div className="workbench-actions">
-                      {ticket.environmentId ? (
-                        <a
-                          className="workbench-link"
-                          href={workspaceHref(
-                            "environments",
-                            ticket.environmentId,
-                            {
-                              show: ticket.phase === "released" ? "all" : null,
-                            },
-                          )}
-                          onClick={(event) =>
-                            followWorkspaceLink(event, navigate)
-                          }
-                        >
-                          查看环境
-                        </a>
-                      ) : (
-                        <span className="muted">暂无已关联的环境</span>
-                      )}
-                    </div>
+                    {!tenantOnly ? (
+                      <div className="workbench-actions">
+                        {ticket.environmentId ? (
+                          <a
+                            className="workbench-link"
+                            href={workspaceHref(
+                              "environments",
+                              ticket.environmentId,
+                              {
+                                show:
+                                  ticket.phase === "released" ? "all" : null,
+                              },
+                            )}
+                            onClick={(event) =>
+                              followWorkspaceLink(event, navigate)
+                            }
+                          >
+                            查看环境
+                          </a>
+                        ) : (
+                          <span className="muted">暂无已关联的环境</span>
+                        )}
+                      </div>
+                    ) : null}
                     <dl className="workbench-facts">
                       <div>
                         <dt>申请</dt>
@@ -1079,8 +1307,19 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                         </p>
                       ) : null}
                     </div>
+                    {tenantOnly ? (
+                      <TicketEnvironmentSection
+                        client={client}
+                        ticketId={ticket.id}
+                        environmentId={ticket.environmentId}
+                        refreshRevision={refreshRevision}
+                        onUnauthorized={safeError}
+                      />
+                    ) : null}
                     <details className="technical-details">
-                      <summary>资源、放置与租约明细</summary>
+                      <summary>
+                        {tenantOnly ? "资源与租约明细" : "资源、放置与租约明细"}
+                      </summary>
                       {ticket.networkMode === "trusted_nat" ? (
                         <p>
                           受信任 NAT：可访问网络资源，不提供强网络隔离，不实施
@@ -1121,19 +1360,21 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                               : "空间预算，不保证硬限额"}
                           </span>
                         </div>
-                        <div>
-                          <small>放置</small>
-                          <b>
-                            {ticket.placement
-                              ? `${ticket.placement.guestOs ?? "OS 未报告"} · ${ticket.placement.architecture} · ${ticket.placement.provider}`
-                              : "尚未分配"}
-                          </b>
-                          <span>
-                            {ticket.placement
-                              ? `Node ${ticket.placement.nodeId}`
-                              : "等待调度"}
-                          </span>
-                        </div>
+                        {!tenantOnly ? (
+                          <div>
+                            <small>放置</small>
+                            <b>
+                              {ticket.placement
+                                ? `${ticket.placement.guestOs ?? "OS 未报告"} · ${ticket.placement.architecture} · ${ticket.placement.provider}`
+                                : "尚未分配"}
+                            </b>
+                            <span>
+                              {ticket.placement
+                                ? `Node ${ticket.placement.nodeId}`
+                                : "等待调度"}
+                            </span>
+                          </div>
+                        ) : null}
                         <div>
                           <small>Lease generation / version</small>
                           <b>
@@ -1242,18 +1483,16 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                             void runWrite(
                               "首次接用中",
                               async () => {
+                                const preparation = prepareCommand(
+                                  principal.consumerId,
+                                );
                                 const result = await client.tickets.claim(
                                   ticket.id,
                                   {
-                                    onPrepared: withPrepared(
-                                      principal.consumerId,
-                                    ),
+                                    onPrepared: preparation.onPrepared,
                                   },
                                 );
-                                completeCommand(
-                                  principal.consumerId,
-                                  lastPreparedKey.current,
-                                );
+                                preparation.confirm();
                                 return result;
                               },
                               () => {
@@ -1280,19 +1519,17 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                             void runWrite(
                               "续租确认中",
                               async () => {
+                                const preparation = prepareCommand(
+                                  principal.consumerId,
+                                );
                                 const result = await client.tickets.renew(
                                   ticket.id,
                                   {},
                                   {
-                                    onPrepared: withPrepared(
-                                      principal.consumerId,
-                                    ),
+                                    onPrepared: preparation.onPrepared,
                                   },
                                 );
-                                completeCommand(
-                                  principal.consumerId,
-                                  lastPreparedKey.current,
-                                );
+                                preparation.confirm();
                                 return result;
                               },
                               () => {
@@ -1315,18 +1552,16 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                             void runWrite(
                               "获取访问材料中",
                               async () => {
+                                const preparation = prepareCommand(
+                                  principal.consumerId,
+                                );
                                 const value = await client.tickets.getAccess(
                                   ticket.id,
                                   {
-                                    onPrepared: withPrepared(
-                                      principal.consumerId,
-                                    ),
+                                    onPrepared: preparation.onPrepared,
                                   },
                                 );
-                                completeCommand(
-                                  principal.consumerId,
-                                  lastPreparedKey.current,
-                                );
+                                preparation.confirm();
                                 return value;
                               },
                               (value) => {
@@ -1397,19 +1632,17 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                               void runWrite(
                                 "取消处理中",
                                 async () => {
+                                  const preparation = prepareCommand(
+                                    principal.consumerId,
+                                  );
                                   const result = await client.tickets.cancel(
                                     ticket.id,
                                     {},
                                     {
-                                      onPrepared: withPrepared(
-                                        principal.consumerId,
-                                      ),
+                                      onPrepared: preparation.onPrepared,
                                     },
                                   );
-                                  completeCommand(
-                                    principal.consumerId,
-                                    lastPreparedKey.current,
-                                  );
+                                  preparation.confirm();
                                   return result;
                                 },
                                 () => {
@@ -1472,13 +1705,14 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                             void runWrite(
                               "归还并等待回收",
                               async () => {
+                                const preparation = prepareCommand(
+                                  principal.consumerId,
+                                );
                                 await client.tickets.release(
                                   ticket.id,
                                   { reclaimable: true },
                                   {
-                                    onPrepared: withPrepared(
-                                      principal.consumerId,
-                                    ),
+                                    onPrepared: preparation.onPrepared,
                                   },
                                 );
                                 if (
@@ -1492,10 +1726,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                                   ticket.id,
                                   actionEpoch,
                                 );
-                                completeCommand(
-                                  principal.consumerId,
-                                  lastPreparedKey.current,
-                                );
+                                preparation.confirm();
                                 return released;
                               },
                               () => {

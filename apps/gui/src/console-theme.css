@@ -145,6 +145,10 @@
   text-decoration: none;
 }
 
+.hitchlet-rail nav span {
+  text-align: center;
+}
+
 .hitchlet-rail-action svg {
   width: 21px;
   height: 21px;
