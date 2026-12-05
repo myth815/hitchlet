@@ -141,6 +141,59 @@ export class LocalEngine {
     return root;
   }
 
+  /**
+   * Reads only the name, lifecycle, ownership and mount facts for a known Docker ID.
+   * @param containerId - Full Engine container ID, never a mutable name.
+   * @returns The selected container and current live process identity.
+   */
+  async inspectToolPackContainer(containerId: string): Promise<unknown> {
+    if (!/^[a-f0-9]{64}$/u.test(containerId))
+      throw new Error("Invalid tool-pack container identity");
+    await this.assertEngineIdentity();
+    const format =
+      '{"id":{{json .Id}},"pid":{{json .State.Pid}},"running":{{json .State.Running}},"startedAt":{{json .State.StartedAt}},"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}}}';
+    return JSON.parse(
+      await this.docker([
+        "container",
+        "inspect",
+        "--format",
+        format,
+        containerId,
+      ]),
+    );
+  }
+
+  /**
+   * Resolves all Engine containers for one allocation generation before host unmount.
+   * @param allocationId - Original Hitchlet allocation.
+   * @param generation - Exact generation the Controller has finished returning.
+   * @returns Full Docker IDs, including stopped members.
+   */
+  async toolPackAllocationContainers(
+    allocationId: string,
+    generation: number,
+  ): Promise<readonly string[]> {
+    await this.assertEngineIdentity();
+    const result: string = await this.docker([
+      "container",
+      "ls",
+      "--all",
+      "--no-trunc",
+      "--format",
+      "{{.ID}}",
+      "--filter",
+      `label=io.hitchlet.allocation=${allocationId}`,
+      "--filter",
+      `label=io.hitchlet.generation=${generation}`,
+    ]);
+    const ids: string[] = result.split("\n").filter(Boolean);
+    if (ids.some((id: string): boolean => !/^[a-f0-9]{64}$/u.test(id)))
+      throw new Error(
+        "Docker did not identify all containers for tool root cleanup",
+      );
+    return ids;
+  }
+
   /** All containers, including foreign work. Fixed projection never reads container Env/argv. */
   async backgroundContainerIdentity(id: string) {
     if (!/^[a-f0-9]{64}$/.test(id))

@@ -32,6 +32,8 @@ const minimumResources = z
     scratchMiB: z.number().int().nonnegative(),
   })
   .strict();
+/** Native Hyper-V Ubuntu with an operator-owned Docker management channel. */
+export const HYPERV_UBUNTU_PLATFORM_BOOTSTRAP = "hyperv-platform-ubuntu-v1";
 export const MachineResourcesSchema = z
   .object({
     cpuMillis: z.number().int().nonnegative().safe(),
@@ -112,6 +114,19 @@ function validateDraftPlatform(
       ? {}
       : { containerGroup: value.containerGroup }),
   };
+  const parsedBootstrap = bootstrap.safeParse(requirements.bootstrap);
+  if (
+    parsedBootstrap.success &&
+    parsedBootstrap.data.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP &&
+    (value.backendKind !== "hyperv" ||
+      value.kind !== "vm" ||
+      value.guestOs !== "linux")
+  )
+    context.addIssue({
+      code: "custom",
+      path: ["bootstrap"],
+      message: "Ubuntu platform bootstrap requires a Linux Hyper-V VM",
+    });
   try {
     const group = containerGroupFromRequirements(requirements);
     if (
@@ -476,6 +491,7 @@ export const NodeRuntimeConfigSchema = z
     accessHost: z.string().min(1).max(253),
     networkCidrBase: z.string().regex(/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/),
     userlandProxy: z.boolean(),
+    toolPacksEnabled: z.boolean().optional(),
     runtimeAgent: z
       .object({
         id,
@@ -517,6 +533,19 @@ export const TartConnectionInputSchema = z
 export const HyperVNodeRuntimeConfigSchema = TartNodeRuntimeConfigSchema.extend(
   {
     switchName: z.string().min(1).max(200),
+    /** A platform image's pinned guest identity, used only for a parent Docker VM. */
+    infrastructureGuest: z
+      .object({
+        artifactRef: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
+        username: z.string().regex(/^[a-z_][a-z0-9_-]{0,31}$/),
+        hostPublicKey: z
+          .string()
+          .max(4096)
+          .regex(/^ssh-ed25519 [A-Za-z0-9+/]+(?: [^\r\n]*)?$/),
+        privateKeySecretRef: secretRef,
+      })
+      .strict()
+      .optional(),
     /** Operator-only jump host. Tenants still receive an ordinary SSH endpoint. */
     sshRelay: z
       .object({
@@ -1609,3 +1638,4 @@ export type HyperVConnectionInput = z.input<typeof HyperVConnectionInputSchema>;
 export type HyperVNodeRuntimeConfigInput = z.input<
   typeof HyperVNodeRuntimeConfigSchema
 >;
+export * from "./infrastructure.js";

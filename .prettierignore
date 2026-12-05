@@ -16,6 +16,7 @@ scripts/vendor/picomatch-4.0.7/
 
 # Foundation modules use Allman layout. Run pnpm foundation:style:check.
 apps/controller/src/application/foundation-lease-contracts.ts
+apps/controller/src/application/foundation-vscode-tools.ts
 apps/controller/src/http/foundation-event-stream.ts
 apps/controller/src/storage/foundation-lease-window.ts
 apps/controller/src/storage/foundation-ticket-commit.ts

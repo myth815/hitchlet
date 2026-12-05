@@ -93,7 +93,14 @@ function Vm-Observation($vm){
  $nics=@(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop)
  $addresses=@($nics | ForEach-Object {$_.IPAddresses} | Where-Object {$_ -match '^\d{1,3}(\.\d{1,3}){3}$'})
  $state='other';if([string]$vm.State -eq 'Running'){$state='running'}elseif([string]$vm.State -eq 'Off'){$state='stopped'}
- return @{presence='present';inventoryComplete=$true;directoryPresent=$true;vm=@{id=$vm.Id.ToString();owner=[string]$r.owner;directory=$directory;configurationPath=[string]$vm.ConfigurationLocation;diskPaths=$disks;cpus=[int]$cpu.Count;memoryMiB=[int64]($memory.Startup/1MB);dynamicMemory=[bool]$memory.DynamicMemoryEnabled;generation=[int]$vm.Generation;state=$state;switchNames=@($nics | ForEach-Object {[string]$_.SwitchName});dynamicMac=($nics.Count -eq 1 -and [bool]$nics[0].DynamicMacAddressEnabled);ipv4=$addresses}}
+ $result=@{id=$vm.Id.ToString();owner=[string]$r.owner;directory=$directory;configurationPath=[string]$vm.ConfigurationLocation;diskPaths=$disks;cpus=[int]$cpu.Count;memoryMiB=[int64]($memory.Startup/1MB);dynamicMemory=[bool]$memory.DynamicMemoryEnabled;generation=[int]$vm.Generation;state=$state;switchNames=@($nics | ForEach-Object {[string]$_.SwitchName});dynamicMac=($nics.Count -eq 1 -and [bool]$nics[0].DynamicMacAddressEnabled);ipv4=$addresses}
+ if($r.readGuestIdentity -eq $true -and $state -eq 'running'){
+  $settings=@(Get-CimInstance -Namespace 'root/virtualization/v2' -ClassName Msvm_VirtualSystemSettingData -Filter ("VirtualSystemIdentifier='"+$vm.Id.ToString()+"' AND VirtualSystemType='Microsoft:Hyper-V:System:Realized'") -ErrorAction Stop)
+  if($settings.Count -ne 1){throw 'hyperv_smbios_identity_unavailable'}
+  $result.biosUuid=([guid]$settings[0].BIOSGUID).ToString()
+  if($nics.Count -eq 1 -and [string]$nics[0].MacAddress -match '^[A-Fa-f0-9]{12}$'){$result.ethernetMac=$nics[0].MacAddress.ToLowerInvariant()}
+ }
+ return @{presence='present';inventoryComplete=$true;directoryPresent=$true;vm=$result}
 }
 function Observe{
  $vm=Find-OwnedVm
@@ -140,6 +147,7 @@ if($r.action -eq 'configure'){
  Check-Template
  $nics=@(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop);if($nics.Count -ne 1){throw 'hyperv_single_nic_required'}
  Set-VM -VM $vm -Notes $r.owner -AutomaticStartAction Nothing -ErrorAction Stop
+ if($r.readGuestIdentity -eq $true){Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ErrorAction Stop}
  Set-VMProcessor -VM $vm -Count $r.spec.resources.cpus -ErrorAction Stop
  Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes ([int64]$r.spec.resources.memoryMiB*1MB) -ErrorAction Stop
  Set-VMNetworkAdapter -VMNetworkAdapter $nics[0] -DynamicMacAddress -ErrorAction Stop

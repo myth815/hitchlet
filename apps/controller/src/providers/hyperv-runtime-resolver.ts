@@ -1,5 +1,8 @@
 import { hyperVTemplateProofMatches } from "../application/hyperv-facts.js";
-import { HyperVNodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
+import {
+  HyperVNodeRuntimeConfigSchema,
+  HYPERV_UBUNTU_PLATFORM_BOOTSTRAP,
+} from "@hitchlet/contracts/admin";
 import type { HyperVRuntimeFacts } from "@hitchlet/contracts/internal";
 import type { VmAllocationIdentity as HyperVAllocationIdentity } from "@hitchlet/contracts/internal";
 import {
@@ -283,6 +286,13 @@ export async function resolveHyperVRuntimeFromAgent(
     Math.min(HYPERV_FACTS_TIMEOUT_MS, remainingMs),
   );
   assertFactsMatchPlan(facts, binding, plan, now);
+  const guest = profile.infrastructureGuest;
+  const platformGuest =
+    plan.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP;
+  if (platformGuest && (!guest || guest.artifactRef !== plan.artifact.ref))
+    throw Error(
+      "Hyper-V infrastructure guest credentials do not match the sealed template",
+    );
 
   return {
     runtimeIdentityId: binding.runtimeIdentityId,
@@ -292,6 +302,15 @@ export async function resolveHyperVRuntimeFromAgent(
       .template,
     switchName: profile.switchName,
     ...(profile.sshRelay ? { sshRelay: profile.sshRelay } : {}),
+    ...(platformGuest && guest
+      ? {
+          infrastructureGuest: {
+            username: guest.username,
+            hostPublicKey: guest.hostPublicKey,
+            privateKey: await binding.secrets.get(guest.privateKeySecretRef),
+          },
+        }
+      : {}),
     runtime: await createHyperVRuntimeClient({
       profile,
       secrets: binding.secrets,

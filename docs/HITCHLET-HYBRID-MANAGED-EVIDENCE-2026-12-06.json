@@ -1,0 +1,102 @@
+{
+  "nativeEnvironment": "Windows Hyper-V Gen2 → Ubuntu Linux AMD64 → native Docker → TurboCli",
+  "dateLocal": "2026-12-06",
+  "timeZone": "Asia/Shanghai",
+  "parent": {
+    "allocationId": "b323ba79-4884-4437-abf6-ff7b139515c8",
+    "provisionOperationId": "aa94271c-9b4a-43f7-9937-7e73b73e1afb",
+    "vmId": "1c65c205-a61b-4db5-92ab-4d1b2d0e5079",
+    "rootPoolId": "dff7113a-026d-433f-83dc-469c38da6457",
+    "dockerPoolId": "2bdb6eea-5a27-4e0d-9084-e67cd45f85bf",
+    "allocationRequestsConcurringOnOneOperation": 2,
+    "capacity": [
+      {
+        "phase": "running",
+        "rootClaim": {
+          "cpuMillis": 4000,
+          "memoryMiB": 8192,
+          "scratchMiB": 12288
+        },
+        "dockerInUse": {
+          "cpuMillis": 2000,
+          "memoryMiB": 2048,
+          "scratchMiB": 0
+        }
+      },
+      {
+        "phase": "draining",
+        "rootClaim": {
+          "cpuMillis": 4000,
+          "memoryMiB": 8192,
+          "scratchMiB": 12288
+        },
+        "dockerInUse": {
+          "cpuMillis": 2000,
+          "memoryMiB": 2048,
+          "scratchMiB": 0
+        }
+      },
+      {
+        "phase": "draining",
+        "rootClaim": {
+          "cpuMillis": 4000,
+          "memoryMiB": 8192,
+          "scratchMiB": 12288
+        },
+        "dockerInUse": {
+          "cpuMillis": 1000,
+          "memoryMiB": 1024,
+          "scratchMiB": 0
+        }
+      },
+      {
+        "phase": "released",
+        "rootClaim": {
+          "cpuMillis": 0,
+          "memoryMiB": 0,
+          "scratchMiB": 0
+        },
+        "dockerInUse": {
+          "cpuMillis": 0,
+          "memoryMiB": 0,
+          "scratchMiB": 0
+        }
+      }
+    ]
+  },
+  "ide": {
+    "firstRun": "9a49ac54-b23b-43a7-8de4-c243ed9be767",
+    "reopenedRun": "3f340bae-e1ec-4d9b-80d8-e7ce156341ef",
+    "leaseId": "e427ec15-4356-40bc-8b8a-abc1660a2f39",
+    "containerId": "717f318d5dd48c115b1b21b3af7dc8e0bc19478adbbc47c86febb8c373206a28",
+    "restartCount": 0,
+    "healthByStage": [200, "ECONNREFUSED", 200],
+    "sameToolMountId": "570",
+    "otherEnvironmentMountId": "572",
+    "closedWebSockets": 2,
+    "editorContinuity": true,
+    "terminalIndependentOfApplication": true,
+    "bStayedLive": true,
+    "bHeartbeatAfterAReturn": 542,
+    "returnsComplete": true,
+    "toolLoopReleased": true,
+    "workloadImageDigest": "sha256:a553071698d51b06279c9274b9d9bce42927a8f0360f139f6afa4f28617ae405",
+    "readOnlyExt4Digest": "sha256:2d862945d024cef05aa75fc7f203ff036eb2ad98abe908b618d56513401700db"
+  },
+  "preservedEvidence": {
+    "manifest": "managed-acceptance-evidence.sha256",
+    "sha256": {
+      "controller/parent-create.json": "332894ccb93f8b188caadd0f0a72b3f233a5938f1cdfcc611b72dd01637220c9",
+      "controller/capacity-active.json": "cbdfe3d723acbdc6ad2664de3a2d714a60d80f7bc8e8d814c1725e30f1c9449b",
+      "controller/capacity-draining.json": "0ee52f6db90f11487e1ac77cc4f672a59507015f22d9ec325de5f1ce757faed3",
+      "controller/capacity-after-a-return.json": "6c433b2f00ee8b82d59c41390490fe598180bee321b3b07230826e50ca472a79",
+      "controller/capacity-released.json": "deb1fa8926b51ea40164580099dc2fdc923ca648a8143130ba57cf7e1e767d70",
+      "controller/parent-operation-final.json": "194b2b6d4cc66c5dbb829e589e8436fbfeb28857db0ef30c6b26f4bb92f50962",
+      "turbocli/verified-lifecycle.json": "d057bad1deaa56c2be1fa9adf180e3713a2c0deda8a798365f63e8f50ea53e5d",
+      "turbocli/browser-0.json": "fe53f4d1cf763c2add55e67379aaef38af4a1d9439159e25c348f19160c290d4",
+      "turbocli/return-last-native-watch.log": "609a930cb6a0b2ea810d86eb213b42b9dd7a68758c0388b1778552214642542c",
+      "final-windows-native-absence.json": "ff30a826523be22b363734f046661915538e511b178518eb9fdcdb08992c4ded",
+      "managed-acceptance-evidence.sha256": "0e840d26e07c8c9632daaf4918dc4601ff0bec88713c09e5bb7884f95bd020c2"
+    }
+  }
+}

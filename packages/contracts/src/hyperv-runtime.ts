@@ -45,6 +45,11 @@ export const hyperVNativeVmSchema = z
     state: z.enum(["running", "stopped", "other"]),
     switchNames: z.array(z.string()),
     dynamicMac: z.boolean(),
+    biosUuid: z.string().uuid().optional(),
+    ethernetMac: z
+      .string()
+      .regex(/^[a-f0-9]{12}$/)
+      .optional(),
     ipv4: z.array(z.ipv4()),
   })
   .strict();

@@ -65,7 +65,7 @@ export function runtimeClient(
   });
 }
 
-/** Tart-only HTTP budget; the caller caps it to the frozen operation deadline. */
+/** Bounded Runtime HTTP transport with the current approved credentials. */
 export function runtimeAgentTransport(
   profile: RuntimeAgentProfile,
   secrets: SecretReader,

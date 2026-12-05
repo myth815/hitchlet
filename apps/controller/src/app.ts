@@ -1,4 +1,18 @@
+import { HyperVUbuntuService } from "./application/hyperv-ubuntu.js";
+import {
+  HyperVUbuntuDockerRequestSchema,
+  HyperVUbuntuRequestSchema,
+} from "@hitchlet/contracts/admin";
 import { AcquireRejectedError } from "./application/errors.js";
+import {
+  VsCodeMountReceiptSchema,
+  VsCodeMountRequestSchema,
+} from "@hitchlet/contracts";
+import {
+  ToolMountUnconfirmed,
+  VsCodeTools,
+  type MountVsCodeAtRuntime,
+} from "./application/foundation-vscode-tools.js";
 import { FoundationEventStream } from "./http/foundation-event-stream.js";
 import { TicketReadyInventoryReader } from "./application/ticket-ready-inventory.js";
 import { registerReadyInventoryRoute } from "./http/ready-inventory-route.js";
@@ -157,6 +171,8 @@ import { StorageError } from "./storage/index.js";
 import { z, ZodError, type ZodType } from "zod";
 
 export interface AppRuntime {
+  /** Runtime callback for verified in-place tool attachment. */
+  readonly mountVsCode?: MountVsCodeAtRuntime;
   readonly console?: ConsoleExecutor;
   readonly consoleCredentials?: ConsoleCredentialService;
   readonly storage?: Storage;
@@ -308,6 +324,14 @@ export async function buildApp(
       Date.now,
       runtime.secrets,
     );
+    const vsCodeTools: VsCodeTools | undefined =
+      config.HITCHLET_VSCODE_TOOL_PACK_DIGEST && runtime.mountVsCode
+        ? new VsCodeTools(
+            runtime.storage,
+            config.HITCHLET_VSCODE_TOOL_PACK_DIGEST,
+            runtime.mountVsCode,
+          )
+        : undefined;
     const admin = new AdminService(
       runtime.storage,
       probePortainer,
@@ -321,6 +345,10 @@ export async function buildApp(
       runtime.hyperVFactsForRevision,
     );
     const maintenanceHolds = new MaintenanceHoldService(runtime.storage);
+    const hypervUbuntu = new HyperVUbuntuService(
+      runtime.storage,
+      configuredExecutionModes(config.EXECUTION_MODE),
+    );
     const requireAdmin = async (
       request: Parameters<typeof auth.authenticate>[0],
       write = false,
@@ -1067,6 +1095,59 @@ export async function buildApp(
         ),
       );
     });
+    app.put(
+      "/v1/infrastructure/hyperv-ubuntu/:allocationId",
+      async (request, reply) => {
+        const actor = await requireAdmin(request, true);
+        const body = parseInput(HyperVUbuntuRequestSchema, request.body);
+        const id = uuidParam(request.params, "allocationId");
+        return reply
+          .code(202)
+          .header("Cache-Control", "no-store")
+          .send(await hypervUbuntu.create(id, body, actor.consumerId));
+      },
+    );
+    app.get(
+      "/v1/infrastructure/hyperv-ubuntu/:allocationId",
+      async (request, reply) => {
+        await requireAdmin(request);
+        return reply
+          .header("Cache-Control", "no-store")
+          .send(
+            await hypervUbuntu.get(uuidParam(request.params, "allocationId")),
+          );
+      },
+    );
+    app.put(
+      "/v1/infrastructure/hyperv-ubuntu/:allocationId/docker-runtime",
+      async (request, reply) => {
+        const actor = await requireAdmin(request, true);
+        const body = parseInput(HyperVUbuntuDockerRequestSchema, request.body);
+        return reply
+          .header("Cache-Control", "no-store")
+          .send(
+            await hypervUbuntu.attachDocker(
+              uuidParam(request.params, "allocationId"),
+              body,
+              actor.consumerId,
+            ),
+          );
+      },
+    );
+    app.post(
+      "/v1/infrastructure/hyperv-ubuntu/:allocationId/release",
+      async (request, reply) => {
+        await requireAdmin(request, true);
+        return reply
+          .code(202)
+          .header("Cache-Control", "no-store")
+          .send(
+            await hypervUbuntu.release(
+              uuidParam(request.params, "allocationId"),
+            ),
+          );
+      },
+    );
     app.post("/v1/nodes", async (request, reply) => {
       const actor = await requireAdmin(request, true);
       const body = parseInput(NodeInputSchema, request.body);
@@ -1624,6 +1705,49 @@ export async function buildApp(
         if (request.headers["if-none-match"] === etag)
           return reply.code(304).send();
         return ticket;
+      },
+    );
+    app.post<{ Params: { ticketId: string } }>(
+      "/v1/tickets/:ticketId/tools/vscode",
+      async (request, reply) => {
+        const actor = await identify(request, true);
+        if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")
+          return reply.code(403).send(apiError(request.id, "forbidden", false));
+        if ((runtime.recoveryState?.() ?? "ready") !== "ready")
+          return reply
+            .code(503)
+            .send(apiError(request.id, "recovery_in_progress", true));
+        if (!vsCodeTools)
+          return reply
+            .code(409)
+            .send(apiError(request.id, "tool_pack_unsupported", false));
+        const key = request.headers["idempotency-key"];
+        if (typeof key !== "string" || !key || key.length > 200)
+          throw new RangeError("Invalid Idempotency-Key");
+        const body = parseInput(VsCodeMountRequestSchema, request.body);
+        try {
+          const receipt = await vsCodeTools.mount(
+            actor.consumerId,
+            request.params.ticketId,
+            key,
+            body,
+          );
+          return reply
+            .header("Cache-Control", "no-store")
+            .send(VsCodeMountReceiptSchema.parse(receipt));
+        } catch (error: unknown) {
+          if (!(error instanceof ToolMountUnconfirmed)) throw error;
+          request.log.warn(
+            {
+              causeName:
+                error.cause instanceof Error ? error.cause.name : "unknown",
+            },
+            "runtime tool mount unconfirmed",
+          );
+          return reply
+            .code(503)
+            .send(apiError(request.id, "tool_pack_mount_unconfirmed", true));
+        }
       },
     );
     app.post<{ Params: { ticketId: string } }>(

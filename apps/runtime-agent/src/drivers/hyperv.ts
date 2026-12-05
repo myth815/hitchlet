@@ -105,6 +105,7 @@ export type HyperVNativeCommand = Readonly<{
   owner: string;
   specHash: string;
   vmId: string | null;
+  readGuestIdentity?: true;
   console?: HyperVConsoleRequest["action"];
   spec?: Spec;
 }>;
@@ -747,6 +748,9 @@ export class HyperVLocalDriver {
         "hitchlet/v1/" + this.owner(identity) + (m ? "/" + m.specHash : ""),
       specHash: m?.specHash ?? "",
       vmId: m?.vmId ?? null,
+      ...(m?.spec.template.guestOs === "linux"
+        ? { readGuestIdentity: true }
+        : {}),
       ...(m ? { spec: m.spec } : {}),
     };
   }

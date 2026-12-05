@@ -1,5 +1,14 @@
 import type { Storage } from "./index.js";
+import type { Statement } from "./protocol.js";
 type Row = Record<string, string | number | bigint | null>;
+type Completion = {
+  readonly consumerId: string;
+  readonly scope: string;
+  readonly key: string;
+  readonly hash: string;
+  readonly status: number;
+  readonly ticketId: string;
+};
 export class SQLiteIdempotencyStore {
   constructor(private readonly db: Storage) {}
   get(
@@ -40,17 +49,16 @@ export class SQLiteIdempotencyStore {
     if (!row) throw new Error("Idempotency record unavailable");
     return { created: result.changes === 1n, row };
   }
-  finish(input: {
-    consumerId: string;
-    scope: string;
-    key: string;
-    hash: string;
-    status: number;
-    ticketId: string;
-  }): Promise<unknown> {
-    return this.db.run(
-      "UPDATE idempotency_keys SET response_status=?,safe_response_json=? WHERE consumer_id=? AND route_scope=? AND idempotency_key=? AND request_hash=? AND ticket_id=?",
-      [
+  finish(input: Completion): Promise<unknown> {
+    const statement = this.completionStatement(input);
+    return this.db.run(statement.sql, statement.params);
+  }
+  /** Builds the existing completion write for a transaction with a resource fence. */
+  completionStatement(input: Completion): Extract<Statement, { kind: "run" }> {
+    return {
+      kind: "run",
+      sql: "UPDATE idempotency_keys SET response_status=?,safe_response_json=? WHERE consumer_id=? AND route_scope=? AND idempotency_key=? AND request_hash=? AND ticket_id=?",
+      params: [
         input.status,
         JSON.stringify({ ticketId: input.ticketId }),
         input.consumerId,
@@ -59,7 +67,7 @@ export class SQLiteIdempotencyStore {
         input.hash,
         input.ticketId,
       ],
-    );
+    };
   }
   remove(
     consumerId: string,

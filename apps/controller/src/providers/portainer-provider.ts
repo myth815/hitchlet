@@ -17,7 +17,13 @@ import type {
   RuntimeNetworkPlan,
   RuntimeNetworkResult,
 } from "@hitchlet/contracts/internal";
-import { runtimeMemberLinkSchema } from "@hitchlet/contracts/internal";
+import {
+  RuntimeToolPackKind,
+  runtimeMemberLinkSchema,
+  runtimeToolRoot,
+  type RuntimeToolPackAction,
+  type RuntimeToolPackResult,
+} from "@hitchlet/contracts/internal";
 import {
   containerMembers,
   memberNativeName,
@@ -45,8 +51,16 @@ import type {
 } from "./port.js";
 import type { RuntimeNetworkPort } from "./runtime-network-port.js";
 import type { SQLiteAccessMaterialStore } from "../storage/access-material-store.js";
-import { dockerImageReferencePath } from "../domain/docker-image-reference.js";
+import {
+  dockerImageReferencePath,
+  supportsDockerDistributionPlatform,
+} from "../domain/docker-image-reference.js";
 import { supportsNodeSshRecipe } from "../domain/docker-recipe.js";
+import {
+  containerToolRootMount,
+  hasPortainerToolRoot,
+  matchesToolRootSource,
+} from "./runtime-tool-packs.js";
 
 type RuntimeAccess = Readonly<{
   endpointUrl: string;
@@ -71,6 +85,9 @@ type RuntimeAccess = Readonly<{
   storageFacts?: (
     request: RuntimeStorageRequest,
   ) => Promise<RuntimeStorageResult>;
+  toolPackAction?: (
+    action: RuntimeToolPackAction,
+  ) => Promise<RuntimeToolPackResult>;
 }>;
 type Json = Record<string, unknown>;
 
@@ -160,6 +177,69 @@ export class PortainerExecutionProvider implements ExecutionPort {
       ownership: "reference" as const,
       referenceKey: m.revisionId,
     }));
+  }
+
+  /**
+   * Prepares the one-way mount root before creating a tool-capable workload.
+   * @param plan - Frozen tenant container provision plan.
+   * @param runtime - Selected original Portainer Runtime.
+   * @returns The exact host source when the Node enabled this capability.
+   */
+  private async prepareToolRoot(
+    plan: ProvisionPlan,
+    runtime: RuntimeAccess,
+  ): Promise<string | undefined> {
+    if (!hasPortainerToolRoot(plan)) return undefined;
+    if (
+      [
+        plan.ownedVolumeTarget ?? "/workspace",
+        ...plan.resolved.mounts.map(({ target }) => target),
+      ].some(
+        (target: string): boolean =>
+          target === runtimeToolRoot ||
+          target.startsWith(`${runtimeToolRoot}/`) ||
+          runtimeToolRoot.startsWith(`${target}/`),
+      )
+    )
+      throw new Error("The managed tool root overlaps a configured data mount");
+    const result: RuntimeToolPackResult = await this.toolPackRootAction(
+      plan,
+      runtime,
+      RuntimeToolPackKind.Prepare,
+    );
+    if (
+      result.kind !== RuntimeToolPackKind.Prepare ||
+      !matchesToolRootSource(result.rootSource, plan)
+    )
+      throw new Error(
+        "The prepared tool root does not belong to the frozen allocation",
+      );
+    return result.rootSource;
+  }
+
+  /**
+   * Runs a root lifecycle action for the selected, known Docker allocation.
+   * @param plan - Original allocation and prepared Node capability.
+   * @param runtime - Current authenticated transport for the same Engine.
+   * @param kind - Create or retire the binding for this generation.
+   * @returns Verified result from the Runtime host.
+   */
+  private toolPackRootAction(
+    plan: ProvisionPlan,
+    runtime: RuntimeAccess,
+    kind: RuntimeToolPackKind.Prepare | RuntimeToolPackKind.Release,
+  ): Promise<RuntimeToolPackResult> {
+    if (!runtime.toolPackAction)
+      throw new Error("Runtime tool pack capability is unavailable");
+    return runtime.toolPackAction({
+      kind,
+      requestId: randomUUID(),
+      installationId: plan.identity.installationId,
+      runtimeIdentityId: plan.identity.runtimeIdentityId,
+      nativeEngineId: runtime.engineId,
+      allocationId: plan.identity.allocationId,
+      generation: plan.identity.generation,
+    });
   }
 
   async create(
@@ -303,6 +383,10 @@ export class PortainerExecutionProvider implements ExecutionPort {
       Object.keys(portBindings).map((port) => [port, {}]),
     );
     await journal.assertActive?.();
+    const toolRoot: string | undefined = priorContainer
+      ? undefined
+      : await this.prepareToolRoot(plan, runtime);
+    await journal.assertActive?.();
     const container = priorContainer
       ? { Id: priorContainer.id }
       : await this.createNative(
@@ -355,6 +439,9 @@ export class PortainerExecutionProvider implements ExecutionPort {
                   ReadOnly: m.mode === "read_only",
                   BindOptions: { Propagation: "rprivate", NonRecursive: true },
                 })),
+                ...(toolRoot === undefined
+                  ? []
+                  : [containerToolRootMount(toolRoot)]),
                 {
                   Type: "volume",
                   Source: volumeName,
@@ -688,6 +775,11 @@ export class PortainerExecutionProvider implements ExecutionPort {
         (o) => o.kind === "container" && o.details?.memberName === member.name,
       );
       const labelsForMember = { ...labels, "io.hitchlet.member": member.name };
+      await journal.assertActive?.();
+      const toolRoot: string | undefined = priorContainer
+        ? undefined
+        : await this.prepareToolRoot(member.plan, runtime);
+      await journal.assertActive?.();
       const container = priorContainer
         ? { Id: priorContainer.id }
         : await this.createNative(
@@ -706,6 +798,7 @@ export class PortainerExecutionProvider implements ExecutionPort {
               member.name === "gateway"
                 ? plan.containerGroup!.gateway.environment
                 : undefined,
+              toolRoot,
             ),
             member.name === "gateway" ? "container_gateway" : undefined,
           );
@@ -1862,6 +1955,12 @@ export class PortainerExecutionProvider implements ExecutionPort {
         throw new Error(
           "Owned containers must be absent before network removal",
         );
+      if (hasPortainerToolRoot(plan))
+        await this.toolPackRootAction(
+          plan,
+          runtime,
+          RuntimeToolPackKind.Release,
+        );
       const detail = await this.request(
         runtime,
         "GET",
@@ -2315,25 +2414,14 @@ export class PortainerExecutionProvider implements ExecutionPort {
         "Registry distribution descriptor differs from the frozen artifact digest",
       );
     if (
-      typeof descriptor.mediaType !== "string" ||
-      !descriptor.mediaType.includes("manifest")
-    )
-      throw new Error(
-        "Registry did not resolve the pinned artifact to a manifest",
-      );
-    const platforms = Array.isArray(distribution.Platforms)
-      ? distribution.Platforms.map(record)
-      : [];
-    if (
-      platforms.length > 0 &&
-      !platforms.some(
-        (p) =>
-          p.os === "linux" &&
-          dockerArchitecture(p.architecture) === architecture,
+      !supportsDockerDistributionPlatform(
+        descriptor.mediaType,
+        distribution.Platforms,
+        architecture,
       )
     )
       throw new Error(
-        "Registry artifact has no platform matching the selected Docker Engine",
+        "Registry artifact has no manifest matching the selected Docker Engine",
       );
   }
 
@@ -2715,6 +2803,10 @@ function containerMatchesFrozen(
   const workspace = mounts.find(
     (mount) => mount.Destination === (plan.ownedVolumeTarget ?? "/workspace"),
   );
+  const toolRequired: boolean = hasPortainerToolRoot(plan);
+  const toolRoot = mounts.find(
+    (mount) => mount.Destination === runtimeToolRoot,
+  );
   const capAdd = Array.isArray(host.CapAdd) ? host.CapAdd : [];
   const expectedPorts = bindingsFor(plan);
   const actualPorts = record(host.PortBindings);
@@ -2741,7 +2833,13 @@ function containerMatchesFrozen(
         (plan.gatewayIpv4Forwarding ? "1" : undefined)) &&
     Array.isArray(host.Binds) &&
     host.Binds.length === 0 &&
-    mounts.length === 1 + plan.resolved.mounts.length &&
+    mounts.length === 1 + plan.resolved.mounts.length + Number(toolRequired) &&
+    (!toolRequired ||
+      (toolRoot?.Type === "bind" &&
+        typeof toolRoot.Source === "string" &&
+        matchesToolRootSource(toolRoot.Source, plan) &&
+        toolRoot.RW === false &&
+        toolRoot.Propagation === "rslave")) &&
     plan.resolved.mounts.every((expected) =>
       mounts.some(
         (actual) =>

@@ -3,6 +3,7 @@ import type {
   RuntimeNetworkPlan,
 } from "@hitchlet/contracts/internal";
 import type { OwnedResource, ProvisionPlan } from "./port.js";
+import { containerToolRootMount } from "./runtime-tool-packs.js";
 
 export function containerMembers(plan: ProvisionPlan) {
   if (!plan.containerGroup) return [{ name: "workload" as const, plan }];
@@ -189,6 +190,7 @@ export function groupContainerBody(
   ipv4: string,
   labels: Record<string, string>,
   environment?: Readonly<Record<string, string>>,
+  toolRoot?: string,
 ) {
   const gateway = name === "gateway";
   return {
@@ -254,6 +256,7 @@ export function groupContainerBody(
           ReadOnly: m.mode === "read_only",
           BindOptions: { Propagation: "rprivate", NonRecursive: true },
         })),
+        ...(toolRoot === undefined ? [] : [containerToolRootMount(toolRoot)]),
         {
           Type: "volume",
           Source: volume,

@@ -6,9 +6,11 @@ import {
   admissionOpen,
 } from "./application/maintenance.js";
 import {
+  runtimeAgentTransport,
   runtimeClient,
   tartRuntimeFactsForRevision,
 } from "./providers/runtime-credentials.js";
+import { performRuntimeToolPackAction } from "./providers/runtime-tool-packs.js";
 import { RotatingLog } from "./rotating-log.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -31,6 +33,8 @@ import { PersistentSimulator } from "./providers/simulator.js";
 import { LocalSecretStore } from "./storage/secret-store.js";
 import { SQLiteAccessMaterialStore } from "./storage/access-material-store.js";
 import { PortainerExecutionProvider } from "./providers/portainer-provider.js";
+import { attachPortainerToolPack } from "./providers/runtime-tool-packs.js";
+import type { VsCodeRuntimeTarget } from "./application/foundation-vscode-tools.js";
 import { createTartExecutionComposition } from "./providers/tart-runtime-composition.js";
 import { ExecutionProviderDispatcher } from "./providers/execution-dispatcher.js";
 import type { ExecutionMode } from "./providers/execution-dispatcher.js";
@@ -632,6 +636,7 @@ try {
             tartRuntimeFactsForRevision(input, secrets),
           hyperVFactsForRevision: (input) =>
             hyperVRuntimeFactsForRevision(input, secrets),
+          mountVsCode: mountVsCodeOnPortainer,
         }
       : {}),
   });
@@ -736,7 +741,40 @@ async function resolvePortainerRuntime(
     storageFacts: (
       request: import("@hitchlet/contracts/internal").RuntimeStorageRequest,
     ) => network.storageFacts(request),
+    toolPackAction: (
+      action: import("@hitchlet/contracts/internal").RuntimeToolPackAction,
+    ) =>
+      performRuntimeToolPackAction(
+        runtimeAgentTransport(runtimeProfile, secrets, 30_000),
+        action,
+      ),
   };
+}
+
+/**
+ * Sends a mount command under the current Controller installation identity.
+ * @param target - Frozen original container subject.
+ * @param digest - Registered immutable package.
+ * @param operationId - Approved durable mount action identity.
+ */
+async function mountVsCodeOnPortainer(
+  target: VsCodeRuntimeTarget,
+  digest: string,
+  operationId: string,
+): Promise<void> {
+  const installation = await storage.get<{ installation_id: string }>(
+    "SELECT installation_id FROM installations WHERE singleton=1",
+  );
+  if (!secrets || !installation)
+    throw new Error("Controller tool Runtime is unavailable");
+  await attachPortainerToolPack(
+    storage,
+    secrets,
+    installation.installation_id,
+    target,
+    digest,
+    operationId,
+  );
 }
 
 const close = async () => app?.close();

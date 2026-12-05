@@ -1,5 +1,9 @@
-import { storageRootSchema } from "@hitchlet/contracts/internal";
+import {
+  runtimeToolDigestSchema,
+  storageRootSchema,
+} from "@hitchlet/contracts/internal";
 import { RuntimeStorageFacts } from "./storage.js";
+import { RuntimeToolPacks } from "./tool-packs.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { FileJournal } from "./journal.js";
@@ -19,6 +23,15 @@ const configSchema = z
     dockerHost: z.string().startsWith("unix://"),
     ipv6SysctlRoot: z.string().min(1),
     storageRoots: z.array(storageRootSchema).default([]),
+    toolPacks: z
+      .object({
+        directory: z
+          .string()
+          .regex(/^\/(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+$/u),
+        vscodeDigests: z.array(runtimeToolDigestSchema).min(1).max(20),
+      })
+      .strict()
+      .optional(),
     journalFile: z.string().min(1),
     tokenFile: z.string().min(1),
     caFile: z.string().min(1),
@@ -57,15 +70,16 @@ async function start(): Promise<void> {
     engine,
     new IptablesFirewall(),
   );
+  const identity = {
+    installationId: parsed.installationId,
+    runtimeIdentityId: parsed.runtimeIdentityId,
+    nativeEngineId: parsed.nativeEngineId,
+  };
   const server = await createRuntimeServer(
     parsed,
     worker,
     new RuntimeStorageFacts(
-      {
-        installationId: parsed.installationId,
-        runtimeIdentityId: parsed.runtimeIdentityId,
-        nativeEngineId: parsed.nativeEngineId,
-      },
+      identity,
       parsed.storageRoots,
       engine,
       undefined,
@@ -74,6 +88,10 @@ async function start(): Promise<void> {
       () => journal.epoch,
       process.env.TURBOCLI_WORKSPACE_MOUNT_FACTS_DIRECTORY,
     ),
+    undefined,
+    parsed.toolPacks
+      ? new RuntimeToolPacks(identity, engine, parsed.toolPacks)
+      : undefined,
   );
   const address = await listenRuntimeServer(server, parsed.host, parsed.port);
   process.stdout.write(

@@ -47,7 +47,7 @@ export type ProvisionIdentity = RuntimeBinding &
     generation: number;
     operationId: string;
     controlVersion: number;
-    purpose: "tenant" | "validation";
+    purpose: "tenant" | "validation" | "infrastructure";
   }>;
 export type ProvisionPlan = Readonly<{
   deadlineMs: number;
@@ -157,6 +157,8 @@ export type Inspection =
         state: "healthy" | "lost";
         reason?: string;
       }>;
+      /** Reverified native identity of a platform-owned Hyper-V guest. */
+      infrastructure?: NonNullable<ReadyReceipt["infrastructure"]>;
       /** Provider-verified endpoint refresh for the existing ready receipt. */
       accessEndpointUpdate?: Readonly<{ host: string; port?: number }>;
     }
@@ -196,6 +198,11 @@ export type ReadyReceipt = Readonly<{
   accessProtocol: "ssh" | "rdp" | "none";
   bootstrapComplete: true;
   offlineLeaseEnforcement: "unsupported";
+  infrastructure?: Readonly<{
+    vmId: string;
+    guestSystemUuid: string;
+    engineId: string;
+  }>;
   access?: Readonly<{
     host: string;
     port: number;

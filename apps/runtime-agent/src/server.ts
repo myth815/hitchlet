@@ -1,5 +1,6 @@
 import type { RuntimeStorageFacts } from "./storage.js";
 import type { RuntimeWorkloadFacts } from "./workloads.js";
+import type { RuntimeToolPacks } from "./tool-packs.js";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -8,6 +9,7 @@ import {
   runtimeNetworkCommandSchema,
   runtimeNetworkResultSchema,
   runtimeWorkloadRequestSchema,
+  runtimeToolPackActionSchema,
 } from "@hitchlet/contracts/internal";
 import { equalSecret } from "./canonical.js";
 import type { NetworkWorker } from "./worker.js";
@@ -27,6 +29,7 @@ export async function createRuntimeServer(
   worker: NetworkWorker,
   storage?: RuntimeStorageFacts,
   workloads?: RuntimeWorkloadFacts,
+  toolPacks?: RuntimeToolPacks,
 ): Promise<https.Server> {
   const [tokenText, ca, cert, key] = await Promise.all([
     readFile(config.tokenFile, "utf8"),
@@ -45,7 +48,8 @@ export async function createRuntimeServer(
           request.method !== "POST" ||
           (request.url !== "/v1/network-actions" &&
             request.url !== "/v1/storage-facts" &&
-            request.url !== "/v1/workload-facts")
+            request.url !== "/v1/workload-facts" &&
+            request.url !== "/v1/tool-pack-actions")
         ) {
           response.writeHead(404).end();
           return;
@@ -71,6 +75,42 @@ export async function createRuntimeServer(
           json = JSON.parse(raw);
         } catch {
           response.writeHead(400).end();
+          return;
+        }
+        if (request.url === "/v1/tool-pack-actions") {
+          const action = runtimeToolPackActionSchema.safeParse(json);
+          if (!toolPacks) {
+            response.writeHead(404).end();
+            return;
+          }
+          if (!action.success) {
+            response.writeHead(400).end();
+            return;
+          }
+          try {
+            const result = await toolPacks.execute(action.data);
+            response
+              .writeHead(200, {
+                "content-type": "application/json",
+                "cache-control": "no-store",
+              })
+              .end(JSON.stringify(result));
+          } catch (error) {
+            response
+              .writeHead(409, {
+                "content-type": "application/json",
+                "cache-control": "no-store",
+              })
+              .end(
+                JSON.stringify({
+                  error: runtimeFailure(
+                    error,
+                    "tool_pack",
+                    action.data.requestId,
+                  ),
+                }),
+              );
+          }
           return;
         }
         if (request.url === "/v1/workload-facts") {

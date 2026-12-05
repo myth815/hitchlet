@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { isIPv4 } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import ssh2 from "ssh2";
+import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
 import {
   hyperVInspectionSchema,
   hyperVGuestBootstrapRequestSchema,
@@ -12,7 +14,10 @@ import {
 } from "@hitchlet/contracts/internal";
 import type { SQLiteAccessMaterialStore } from "../storage/access-material-store.js";
 import { resourceManifest } from "../domain/resource-manifest.js";
-import { createHyperVReadinessPorts } from "./hyperv-ssh-readiness.js";
+import {
+  createHyperVReadinessPorts,
+  probeHyperVInfrastructure,
+} from "./hyperv-ssh-readiness.js";
 import { ExecutionProviderDispatcher } from "./execution-dispatcher.js";
 import type {
   ExecutionMode,
@@ -62,6 +67,11 @@ export type ResolvedHyperVRuntime = Binding &
     switchName: string;
     runtime: HyperVRuntimePort;
     sshRelay?: HyperVSshRelayProfile;
+    infrastructureGuest?: Readonly<{
+      username: string;
+      hostPublicKey: string;
+      privateKey: string;
+    }>;
   }>;
 export type ResolvedHyperVCleanupRuntime = Binding &
   Readonly<{
@@ -104,6 +114,7 @@ export type HyperVExecutionProviderOptions = Readonly<{
     ): Promise<HyperVSshEvidence>;
   };
   endpoints?: HyperVSshEndpointPort;
+  verifyInfrastructure?: typeof probeHyperVInfrastructure;
   now?: () => number;
 }>;
 /** Existing ExecutionPort adapter; native execution and guest initialization remain explicit ports. */
@@ -162,10 +173,11 @@ export class HyperVExecutionProvider implements ExecutionPort {
     let failureReason: Extract<Inspection, { presence: "unknown" }>["reason"] =
       "runtime_resolution_failed";
     try {
-      const resolved =
+      const provisionRuntime =
         plan.executionPhase === "cleanup"
-          ? await this.cleanupRuntime(plan)
+          ? undefined
           : await this.runtime(plan);
+      const resolved = provisionRuntime ?? (await this.cleanupRuntime(plan));
       failureReason = "native_inventory_failed";
       const got = await inspect(resolved.runtime, plan);
       if (got.presence === "unknown")
@@ -198,6 +210,31 @@ export class HyperVExecutionProvider implements ExecutionPort {
       if (plan.executionPhase !== "cleanup") {
         failureReason = "native_facts_unverified";
         assertVm(got, plan);
+      }
+      if (
+        plan.executionPhase === "observe" &&
+        plan.identity.purpose === "infrastructure" &&
+        provisionRuntime
+      ) {
+        assertVm(got, plan);
+        failureReason = "ssh_verification_failed";
+        const { evidence, observation } = await this.infrastructureEvidence(
+          plan,
+          provisionRuntime,
+          got,
+          false,
+        );
+        return {
+          presence: "present",
+          evidence: {
+            completeness: "complete",
+            identity: plan.identity,
+            runtime: binding(plan),
+            objects: [this.resource(plan, observation)],
+          },
+          integrity: { state: "healthy" },
+          infrastructure: evidence,
+        };
       }
       if (plan.executionPhase === "observe") {
         const receipt = got.bootstrapReceipt;
@@ -332,6 +369,18 @@ export class HyperVExecutionProvider implements ExecutionPort {
     )
       throw Error("Hyper-V ready inventory changed");
     assertIdentity(objects[0]!.identity, plan.identity);
+    if (plan.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP) {
+      const { evidence, observation } = await this.infrastructureEvidence(
+        plan,
+        resolved,
+        got,
+        true,
+      );
+      return {
+        ...this.readyReceipt(plan, observation),
+        infrastructure: evidence,
+      };
+    }
     const access = await this.options.accessMaterials.getOrCreate(
       plan.identity.allocationId,
     );
@@ -409,13 +458,116 @@ export class HyperVExecutionProvider implements ExecutionPort {
       !equal(final.bootstrapReceipt, receipt)
     )
       throw Error("Hyper-V endpoint changed during readiness");
-    const resource = this.resource(plan, final);
+    return {
+      ...this.readyReceipt(plan, final),
+      access: {
+        ...endpoint,
+        username: plan.access.account,
+        hostKeyFingerprint: receipt.hostKeyFingerprint,
+        clientPublicKeyFingerprint: access.fingerprint,
+      },
+    };
+  }
+
+  /** Check the management channel and match it to the host's native VM inventory. */
+  private async infrastructureEvidence(
+    plan: ProvisionPlan,
+    resolved: ResolvedHyperVRuntime,
+    initial: RunningHyperVInspection,
+    waitForBoot: boolean,
+  ): Promise<
+    Readonly<{
+      evidence: NonNullable<ReadyReceipt["infrastructure"]>;
+      observation: RunningHyperVInspection;
+    }>
+  > {
+    const guest = resolved.infrastructureGuest;
+    if (!guest)
+      throw Error("Hyper-V infrastructure guest credentials are unavailable");
+    const hostKeyFingerprint = fingerprint(guest.hostPublicKey);
+    const clientPublicKeyFingerprint = fingerprint(guest.privateKey, true);
+    const verify =
+      this.options.verifyInfrastructure ?? probeHyperVInfrastructure;
+    const expires =
+      performance.now() +
+      (waitForBoot ? Math.min(75_000, plan.deadlineMs - this.now()) : 0);
+    let current = initial;
+    for (;;) {
+      const { id, ipv4, biosUuid, ethernetMac } = current.vm;
+      if (id !== initial.vm.id)
+        throw Error(
+          "Hyper-V infrastructure VM identity changed during readiness",
+        );
+      const host = ipv4.find(isIPv4);
+      if (host && biosUuid && ethernetMac) {
+        const actual = await (async () => {
+          const endpoint = await this.endpoint(plan, resolved, id, host);
+          return verify(
+            {
+              ...endpoint,
+              ...guest,
+              hostKeyFingerprint,
+              clientPublicKeyFingerprint,
+              deadlineMs: plan.deadlineMs,
+            },
+            this.now,
+          );
+        })().catch((error: unknown) => {
+          if (!waitForBoot || performance.now() >= expires) throw error;
+          return undefined;
+        });
+        if (actual) {
+          if (
+            actual.guestSystemUuid !== biosUuid ||
+            !actual.ethernetMacs.includes(ethernetMac)
+          )
+            throw Error(
+              "Hyper-V infrastructure guest does not match the native VM identity",
+            );
+          const observation = await inspect(resolved.runtime, plan);
+          assertVm(observation, plan);
+          if (
+            observation.vm.id !== id ||
+            observation.vm.biosUuid !== biosUuid ||
+            observation.vm.ethernetMac !== ethernetMac ||
+            !observation.vm.ipv4.includes(host) ||
+            this.now() >= plan.deadlineMs
+          )
+            throw Error(
+              "Hyper-V infrastructure endpoint changed during readiness",
+            );
+          return {
+            observation,
+            evidence: {
+              vmId: id,
+              guestSystemUuid: biosUuid,
+              engineId: actual.engineId,
+            },
+          };
+        }
+      }
+      if (performance.now() >= expires || this.now() >= plan.deadlineMs)
+        throw Error(
+          "Hyper-V infrastructure Ubuntu boot did not expose its native Docker Engine",
+        );
+      await delay(Math.min(1_000, Math.max(1, expires - performance.now())));
+      const refreshed = await inspect(resolved.runtime, plan);
+      assertVm(refreshed, plan);
+      current = refreshed;
+    }
+  }
+
+  /** Construct the common VM receipt after provider-owned readiness checks. */
+  private readyReceipt(
+    plan: ProvisionPlan,
+    final: RunningHyperVInspection,
+  ): ReadyReceipt {
     return {
       identity: plan.identity,
       artifactDigest: plan.artifact.digest,
       contractHash: plan.resolved.contractHash,
-      ...resourceManifest(plan, [resource]),
-      objectIds: [vmId],
+      ...resourceManifest(plan, [this.resource(plan, final)]),
+      objectIds: [final.vm.id],
       effectiveResources: {
         limits: {
           cpuMillis: final.vm.cpus * 1000,
@@ -430,15 +582,9 @@ export class HyperVExecutionProvider implements ExecutionPort {
       networkRevisionId: plan.resolved.network.revisionId,
       networkContractHash: hash(plan.resolved.network),
       mountContractHash: hash(plan.resolved.mounts),
-      accessProtocol: "ssh",
+      accessProtocol: plan.accessProtocol,
       bootstrapComplete: true,
       offlineLeaseEnforcement: "unsupported",
-      access: {
-        ...endpoint,
-        username: plan.access.account,
-        hostKeyFingerprint: receipt.hostKeyFingerprint,
-        clientPublicKeyFingerprint: access.fingerprint,
-      },
     };
   }
   async revokeStop(plan: ProvisionPlan): Promise<void> {
@@ -556,7 +702,7 @@ export class HyperVExecutionProvider implements ExecutionPort {
         resourcesHash: hash(plan.resources),
         networkHash: hash(plan.resolved.network),
         mountsHash: hash(plan.resolved.mounts),
-        accessProtocol: "ssh",
+        accessProtocol: plan.accessProtocol,
       },
       details: {
         // Correlate the pre-create intent while retaining Hyper-V’s actual GUID as id.
@@ -564,6 +710,8 @@ export class HyperVExecutionProvider implements ExecutionPort {
         nativeVmId: got.vm.id,
         state: got.vm.state,
         ipv4: got.vm.ipv4,
+        ...(got.vm.biosUuid ? { biosUuid: got.vm.biosUuid } : {}),
+        ...(got.vm.ethernetMac ? { ethernetMac: got.vm.ethernetMac } : {}),
         ...(got.bootstrapReceipt
           ? { bootstrapReceipt: got.bootstrapReceipt }
           : {}),
@@ -591,6 +739,8 @@ export function registerHyperVExecutionProvider(
   };
 }
 function assertPlan(p: ProvisionPlan) {
+  const infrastructure =
+    p.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP;
   if (
     !["windows", "linux"].includes(p.artifact.guestOS ?? "") ||
     p.artifact.architecture !== "amd64" ||
@@ -606,12 +756,18 @@ function assertPlan(p: ProvisionPlan) {
     p.resolved.network.enforcement !== "hyperv_nat" ||
     p.resolved.network.verificationRequired ||
     p.resolved.network.ipv6 !== "not_enforced" ||
-    p.accessProtocol !== "ssh" ||
-    p.bootstrap.mechanism !== "hyperv-guest-bootstrap-v1" ||
-    p.bootstrap.contractVersion !== "1" ||
-    p.access.account.length === 0 ||
-    !equal(p.access.ports, [22]) ||
-    !equal(p.access.accessProtocols, ["ssh"])
+    (infrastructure
+      ? p.identity.purpose === "tenant" ||
+        p.artifact.guestOS !== "linux" ||
+        p.accessProtocol !== "none" ||
+        p.bootstrap.contractVersion !== "1"
+      : p.accessProtocol !== "ssh" ||
+        p.identity.purpose === "infrastructure" ||
+        p.bootstrap.mechanism !== "hyperv-guest-bootstrap-v1" ||
+        p.bootstrap.contractVersion !== "1" ||
+        p.access.account.length === 0 ||
+        !equal(p.access.ports, [22]) ||
+        !equal(p.access.accessProtocols, ["ssh"]))
   )
     throw Error(
       "Hyper-V supports whole-CPU amd64 SSH VMs on an existing trusted network without platform mounts",
@@ -641,10 +797,13 @@ async function inspect(
   assertIdentity(o.identity, p.identity);
   return o;
 }
+type RunningHyperVInspection = HyperVInspection & {
+  vm: NonNullable<HyperVInspection["vm"]>;
+};
 function assertVm(
   o: HyperVInspection,
   p: ProvisionPlan,
-): asserts o is HyperVInspection & { vm: NonNullable<HyperVInspection["vm"]> } {
+): asserts o is RunningHyperVInspection {
   if (
     o.presence !== "present" ||
     !o.inventoryComplete ||
@@ -702,10 +861,12 @@ function equal(a: unknown, b: unknown) {
 function hash(v: unknown) {
   return createHash("sha256").update(JSON.stringify(v)).digest("hex");
 }
-function fingerprint(key: string) {
+function fingerprint(key: string, privateKey = false) {
   const parsed = ssh2.utils.parseKey(key);
-  if (parsed instanceof Error || parsed.isPrivateKey())
-    throw Error("Hyper-V public key invalid");
+  if (parsed instanceof Error || parsed.isPrivateKey() !== privateKey)
+    throw Error(
+      privateKey ? "Hyper-V private key invalid" : "Hyper-V public key invalid",
+    );
   return (
     "SHA256:" +
     createHash("sha256")

@@ -62,7 +62,12 @@ export type PortainerFailure = z.infer<typeof PortainerFailureSchema>;
 export const RuntimeFailureSchema = z
   .object({
     provider: z.literal("runtime"),
-    stage: z.enum(["network_action", "storage_facts", "workload_facts"]),
+    stage: z.enum([
+      "network_action",
+      "storage_facts",
+      "workload_facts",
+      "tool_pack",
+    ]),
     category: z.enum([
       "identity_mismatch",
       "stale_command",

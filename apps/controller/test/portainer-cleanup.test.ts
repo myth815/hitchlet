@@ -372,138 +372,148 @@ describe("Portainer partial cleanup recovery", () => {
       expect(mutations).toEqual([]);
     },
   );
-  it("journals all three fixed native create calls before POST and gives the container a stable native name", async () => {
-    const effects: CreateEffect[] = [];
-    const records: OwnedResource[] = [];
-    let containerBody: Record<string, unknown> = {};
-    let labels: Record<string, unknown> = {};
-    const networkId = "a".repeat(64),
-      name = "hitchlet-test-allocation-1";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: URL, init?: RequestInit) => {
-        const url = new URL(String(input)),
-          path = url.pathname.split("/docker/")[1] ?? "",
-          method = init?.method ?? "GET";
-        const json = (value: unknown) =>
-          new Response(JSON.stringify(value), { status: 200 });
-        if (url.pathname === "/api/system/version")
-          return json({ ServerVersion: "2.45.2" });
-        if (path === "info")
-          return json({
-            ID: "test-engine",
-            Architecture: "amd64",
-            ServerVersion: "29.0.0",
-          });
-        if (path === "containers/json" || path === "networks") return json([]);
-        if (path === "volumes") return json({ Volumes: [] });
-        if (path.startsWith("distribution/"))
-          return json({
-            Descriptor: {
-              digest: plan.artifact.digest,
-              mediaType: "application/vnd.docker.distribution.manifest.v2+json",
-            },
-            Platforms: [{ architecture: "amd64", os: "linux" }],
-          });
-        if (path.startsWith("images/"))
-          return json({
-            Id: "image-id",
-            RepoDigests: [plan.artifact.ref],
-            Architecture: "amd64",
-            Os: "linux",
-          });
-        if (
-          method === "POST" &&
-          ["networks/create", "volumes/create", "containers/create"].includes(
-            path,
-          )
-        ) {
-          const kind = path.startsWith("networks")
-            ? "network_policy"
-            : path.startsWith("volumes")
-              ? "volume"
-              : "container";
-          labels = JSON.parse(String(init!.body)).Labels;
-          const effect = effects.find((item) => item.kind === kind);
-          expect(effect).toBeDefined();
-          expect(effect!.requestHash).toMatch(/^[a-f0-9]{64}$/);
-          if (kind === "container") {
-            containerBody = JSON.parse(String(init!.body));
-            expect(url.searchParams.get("name")).toBe(name);
-            return json({ Id: "container-id" });
+  it.each([
+    "application/vnd.docker.distribution.manifest.v2+json",
+    "application/vnd.oci.image.index.v1+json",
+  ])(
+    "journals native creates with stable ownership using %s",
+    async (mediaType) => {
+      const effects: CreateEffect[] = [];
+      const records: OwnedResource[] = [];
+      let containerBody: Record<string, unknown> = {};
+      let labels: Record<string, unknown> = {};
+      const networkId = "a".repeat(64),
+        name = "hitchlet-test-allocation-1";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: URL, init?: RequestInit) => {
+          const url = new URL(String(input)),
+            path = url.pathname.split("/docker/")[1] ?? "",
+            method = init?.method ?? "GET";
+          const json = (value: unknown) =>
+            new Response(JSON.stringify(value), { status: 200 });
+          if (url.pathname === "/api/system/version")
+            return json({ ServerVersion: "2.45.2" });
+          if (path === "info")
+            return json({
+              ID: "test-engine",
+              Architecture: "amd64",
+              ServerVersion: "29.0.0",
+            });
+          if (path === "containers/json" || path === "networks")
+            return json([]);
+          if (path === "volumes") return json({ Volumes: [] });
+          if (path.startsWith("distribution/"))
+            return json({
+              Descriptor: {
+                digest: plan.artifact.digest,
+                mediaType,
+              },
+              Platforms: [
+                { architecture: "unknown", os: "unknown" },
+                { architecture: "amd64", os: "linux" },
+              ],
+            });
+          if (path.startsWith("images/"))
+            return json({
+              Id: "image-id",
+              RepoDigests: [plan.artifact.ref],
+              Architecture: "amd64",
+              Os: "linux",
+            });
+          if (
+            method === "POST" &&
+            ["networks/create", "volumes/create", "containers/create"].includes(
+              path,
+            )
+          ) {
+            const kind = path.startsWith("networks")
+              ? "network_policy"
+              : path.startsWith("volumes")
+                ? "volume"
+                : "container";
+            labels = JSON.parse(String(init!.body)).Labels;
+            const effect = effects.find((item) => item.kind === kind);
+            expect(effect).toBeDefined();
+            expect(effect!.requestHash).toMatch(/^[a-f0-9]{64}$/);
+            if (kind === "container") {
+              containerBody = JSON.parse(String(init!.body));
+              expect(url.searchParams.get("name")).toBe(name);
+              return json({ Id: "container-id" });
+            }
+            return kind === "network_policy"
+              ? json({ Id: networkId })
+              : json({ Name: `${name}-workspace` });
           }
-          return kind === "network_policy"
-            ? json({ Id: networkId })
-            : json({ Name: `${name}-workspace` });
-        }
-        if (method === "PUT" && path.includes("/archive")) return json({});
-        if (path === `networks/${networkId}`)
-          return json({
-            Id: networkId,
-            Name: name,
-            Labels: labels,
-            Options: { "com.docker.network.bridge.name": "br-aaaaaaaaaaaa" },
-            IPAM: {
-              Config: [{ Subnet: "172.30.1.0/24", Gateway: "172.30.1.1" }],
+          if (method === "PUT" && path.includes("/archive")) return json({});
+          if (path === `networks/${networkId}`)
+            return json({
+              Id: networkId,
+              Name: name,
+              Labels: labels,
+              Options: { "com.docker.network.bridge.name": "br-aaaaaaaaaaaa" },
+              IPAM: {
+                Config: [{ Subnet: "172.30.1.0/24", Gateway: "172.30.1.1" }],
+              },
+            });
+          if (path === `volumes/${name}-workspace`)
+            return json({ Name: `${name}-workspace`, Labels: labels });
+          if (path === "containers/container-id/json")
+            return json({
+              Id: "container-id",
+              Name: `/${name}`,
+              Config: containerBody,
+              HostConfig: containerBody.HostConfig,
+              State: { Running: false },
+              NetworkSettings: { Ports: {} },
+            });
+          throw new Error(`Unexpected fixture request ${method} ${path}`);
+        }),
+      );
+      const execution = provider({
+        getOrCreate: async () => ({
+          privateKey: "private-fixture",
+          publicKey: "public-fixture",
+          fingerprint: "test-fingerprint",
+          secretRef: "test-secret",
+        }),
+        ensure: async () => {
+          throw new Error("stop after fixed creates");
+        },
+      });
+      await expect(
+        execution.create(
+          {
+            ...plan,
+            executionPhase: "provision",
+            deadlineMs: Date.now() + 60_000,
+          },
+          {
+            beforeCreate: async (effect) => {
+              effects.push(effect);
             },
-          });
-        if (path === `volumes/${name}-workspace`)
-          return json({ Name: `${name}-workspace`, Labels: labels });
-        if (path === "containers/container-id/json")
-          return json({
-            Id: "container-id",
-            Name: `/${name}`,
-            Config: containerBody,
-            HostConfig: containerBody.HostConfig,
-            State: { Running: false },
-            NetworkSettings: { Ports: {} },
-          });
-        throw new Error(`Unexpected fixture request ${method} ${path}`);
-      }),
-    );
-    const execution = provider({
-      getOrCreate: async () => ({
-        privateKey: "private-fixture",
-        publicKey: "public-fixture",
-        fingerprint: "test-fingerprint",
-        secretRef: "test-secret",
-      }),
-      ensure: async () => {
-        throw new Error("stop after fixed creates");
-      },
-    });
-    await expect(
-      execution.create(
-        {
-          ...plan,
-          executionPhase: "provision",
-          deadlineMs: Date.now() + 60_000,
-        },
-        {
-          beforeCreate: async (effect) => {
-            effects.push(effect);
+            recordCreated: async (item) => {
+              records.push(item);
+            },
           },
-          recordCreated: async (item) => {
-            records.push(item);
-          },
-        },
-      ),
-    ).rejects.toThrow("stop after fixed creates");
-    expect(effects.map((e) => [e.kind, e.name])).toEqual([
-      ["network_policy", name],
-      ["volume", `${name}-workspace`],
-      ["container", name],
-    ]);
-    for (const effect of effects)
-      expect(
-        records.some(
-          (item) =>
-            item.kind === effect.kind &&
-            item.details?.nativeName === effect.name,
         ),
-      ).toBe(true);
-    expect(JSON.stringify(effects)).not.toContain("private-fixture");
-  });
+      ).rejects.toThrow("stop after fixed creates");
+      expect(effects.map((e) => [e.kind, e.name])).toEqual([
+        ["network_policy", name],
+        ["volume", `${name}-workspace`],
+        ["container", name],
+      ]);
+      for (const effect of effects)
+        expect(
+          records.some(
+            (item) =>
+              item.kind === effect.kind &&
+              item.details?.nativeName === effect.name,
+          ),
+        ).toBe(true);
+      expect(JSON.stringify(effects)).not.toContain("private-fixture");
+    },
+  );
 
   it("treats a bound Agent unknown/null-hash inspection as lost network assurance", async () => {
     const name = "hitchlet-test-allocation-1";

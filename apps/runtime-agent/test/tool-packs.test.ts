@@ -1,0 +1,362 @@
+import { createHash } from "node:crypto";
+import {
+  RuntimeToolPackKind,
+  runtimeToolPackActionSchema,
+  runtimeToolRoot,
+  runtimeVsCodeMount,
+} from "@hitchlet/contracts/internal";
+import { afterEach, expect, it, vi } from "vitest";
+import { RuntimeToolPacks } from "../src/tool-packs.js";
+
+const fixture = vi.hoisted(() => ({
+  binds: new Map<string, string>(),
+  shared: new Map<string, number>(),
+  retired: new Set<string>(),
+  bytes: Buffer.from("scoped tool fixture"),
+  image: "",
+  loseFirstPrivateCommand: false,
+  operations: [] as string[][],
+}));
+
+vi.mock("node:fs", async (original) => ({
+  ...(await original<typeof import("node:fs")>()),
+  createReadStream: (): AsyncIterable<Buffer> =>
+    (async function* contents() {
+      yield fixture.bytes;
+    })(),
+}));
+
+/**
+ * Returns the mountinfo record emitted by the native test substitute.
+ * @param source - Current host identity for the bind or loop device.
+ * @param target - Exact mount point being inspected.
+ * @param device - Kernel device identity to report.
+ * @param id - Mount ID in the selected namespace.
+ * @param parentId - Actual kernel parent of this mount.
+ * @param root - Directory within the backing filesystem.
+ * @param readOnly - Whether the selected mount is read-only.
+ * @returns One line of synthetic kernel mount facts.
+ */
+function mountLine(
+  source: string,
+  target: string,
+  device: string,
+  id: number,
+  parentId: number = 1,
+  root: string = "/",
+  readOnly: boolean = source === "/dev/loop8",
+): string {
+  const group: number | undefined = fixture.shared.get(target);
+  const optional: string = group ? ` shared:${group}` : "";
+  const options: string = readOnly ? "ro" : "rw";
+  return `${id} ${parentId} ${device} ${root} ${target} ${options}${optional} - ext4 ${source} ${options}`;
+}
+
+vi.mock("node:fs/promises", async (original) => ({
+  ...(await original<typeof import("node:fs/promises")>()),
+  mkdir: vi.fn(),
+  rmdir: vi.fn(),
+  realpath: async (path: string): Promise<string> => path,
+  readlink: async (): Promise<string> => "mnt:[1]",
+  writeFile: async (path: string): Promise<void> => {
+    fixture.retired.add(path);
+  },
+  lstat: async (path: string, options?: { bigint?: boolean }) => {
+    if (path.includes("/retired/") && !fixture.retired.has(path))
+      throw Object.assign(new Error("Not found"), { code: "ENOENT" });
+    const isImage: boolean = path.endsWith(".ext4");
+    return {
+      isFile: () => isImage,
+      isDirectory: () => !isImage,
+      uid: options?.bigint ? 0n : 0,
+      mode: options?.bigint ? 0o444n : 0o755,
+      dev: 1n,
+      ino: 1n,
+      ctimeNs: 1n,
+    };
+  },
+  readFile: async (path: string): Promise<string> => {
+    if (path.endsWith("backing_file")) return fixture.image;
+    if (path.endsWith("/ro")) return "1";
+    if (path === "/proc/self/mountinfo") {
+      const entries: readonly [string, string][] = [...fixture.binds.entries()];
+      return [
+        mountLine("/dev/sda1", "/", "8:1", 1),
+        ...entries.flatMap(([target, source], index) => {
+          const loop: boolean = source === "/dev/loop8";
+          const root: string = target.slice(0, target.lastIndexOf("/"));
+          const parentIndex: number = entries.findIndex(
+            ([point]): boolean => point === root,
+          );
+          const line: string = mountLine(
+            source,
+            target,
+            loop ? "7:8" : "8:1",
+            index + 8,
+            parentIndex === -1 ? 1 : parentIndex + 8,
+            loop ? "/" : source,
+          );
+          // The live Linux guest exposed a second, identical path from the outer shared peer.
+          return target.endsWith("/first-1/vscode")
+            ? [mountLine(source, target, "7:8", 99), line]
+            : [line];
+        }),
+      ].join("\n");
+    }
+    const scope: string =
+      path === "/proc/30001/mountinfo" ? "first-1" : "second-1";
+    const usesPack: boolean = [...fixture.binds.keys()].some(
+      (target: string): boolean => target.endsWith(`/${scope}/vscode`),
+    );
+    return usesPack
+      ? [
+          mountLine(
+            "/dev/sda1",
+            runtimeToolRoot,
+            "8:1",
+            15,
+            1,
+            `/${scope}`,
+            true,
+          ),
+          mountLine("/dev/loop8", runtimeVsCodeMount, "7:8", 51, 15),
+        ].join("\n")
+      : "";
+  },
+}));
+
+vi.mock("../src/command-exec.js", async (original) => ({
+  ...(await original<typeof import("../src/command-exec.js")>()),
+  runFixedCommand: async (
+    name: string,
+    args: readonly string[],
+  ): Promise<void> => {
+    fixture.operations.push([name, ...args]);
+    const target: string = args.at(-1)!;
+    if (name === "umount") fixture.binds.delete(target);
+    else if (args[0] === "--make-private") {
+      if (fixture.loseFirstPrivateCommand) {
+        fixture.loseFirstPrivateCommand = false;
+        throw new Error("Interrupted before isolating the new self-bind");
+      }
+      fixture.shared.delete(target);
+    } else if (args[0] === "--make-shared")
+      fixture.shared.set(target, fixture.operations.length + 5);
+    else if (args[0] === "-t") {
+      fixture.image = args.at(-2)!;
+      fixture.binds.set(target, "/dev/loop8");
+    } else if (args[0] === "--bind") {
+      fixture.binds.set(target, fixture.binds.get(args[1]!) ?? args[1]!);
+      if (args[1] === target)
+        fixture.shared.set(target, fixture.shared.get("/")!);
+    }
+  },
+}));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  fixture.binds.clear();
+  fixture.shared.clear();
+  fixture.retired.clear();
+  fixture.image = "";
+  fixture.loseFirstPrivateCommand = false;
+  fixture.operations.length = 0;
+});
+
+/** Constructs the original two workload identities in a host with a shared root. */
+function setupRuntime() {
+  vi.stubGlobal("process", { ...process, platform: "linux", geteuid: () => 0 });
+  fixture.shared.set("/", 1);
+  const directory: string = "/var/lib/test-hitchlet-tools";
+  const firstId: string = "a".repeat(64);
+  const secondId: string = "b".repeat(64);
+  const digest: string = `sha256:${createHash("sha256").update(fixture.bytes).digest("hex")}`;
+  const identity = {
+    installationId: "sample-installation",
+    nativeEngineId: "sample-engine",
+    runtimeIdentityId: "sample-runtime",
+  };
+  const owners: Set<string> = new Set<string>();
+  const engine = {
+    assertEngine: async (): Promise<string> => identity.nativeEngineId,
+    toolPackAllocationContainers: async (
+      allocationId: string,
+    ): Promise<readonly string[]> =>
+      owners.has(allocationId) ? [firstId] : [],
+    inspectToolPackContainer: async (containerId: string): Promise<unknown> => {
+      const allocation: string = containerId === firstId ? "first" : "second";
+      return {
+        id: containerId,
+        pid: containerId === firstId ? 30001 : 30002,
+        running: true,
+        startedAt: "stable",
+        labels: {
+          "io.hitchlet.installation": identity.installationId,
+          "io.hitchlet.runtime": identity.runtimeIdentityId,
+          "io.hitchlet.allocation": allocation,
+          "io.hitchlet.generation": "1",
+          "io.hitchlet.purpose": "tenant",
+        },
+        mounts: [
+          {
+            Type: "bind",
+            Source: `${directory}/allocations/${allocation}-1`,
+            Destination: runtimeToolRoot,
+            RW: false,
+            Propagation: "rslave",
+          },
+        ],
+      };
+    },
+  };
+  /**
+   * Starts a Runtime worker over the same host filesystem state.
+   * @param approved - Current list of digests eligible for attachment.
+   * @returns A worker targeting the fixture Engine.
+   */
+  function makeWorker(
+    approved: readonly string[] = [digest],
+  ): RuntimeToolPacks {
+    return new RuntimeToolPacks(identity, engine, {
+      directory,
+      vscodeDigests: approved,
+    });
+  }
+  const common = {
+    ...identity,
+    requestId: "02aa18c2-cce4-4d65-a911-cb1aba4394e7",
+    generation: 1,
+  };
+  const first = { ...common, allocationId: "first" };
+  const second = { ...common, allocationId: "second" };
+  const attachFirst = {
+    ...first,
+    kind: RuntimeToolPackKind.Attach as const,
+    containerId: firstId,
+    digest,
+  };
+  return {
+    directory,
+    first,
+    second,
+    attachFirst,
+    owners,
+    secondId,
+    digest,
+    makeWorker,
+  };
+}
+
+it("qualifies both original mount namespaces, reuses one ext4 and retires only the returned generation", async () => {
+  const { first, second, attachFirst, owners, secondId, digest, makeWorker } =
+    setupRuntime();
+  const worker: RuntimeToolPacks = makeWorker();
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+  await worker.execute({ ...second, kind: RuntimeToolPackKind.Prepare });
+  owners.add("first");
+  owners.add("second");
+  await expect(worker.execute(attachFirst)).resolves.toMatchObject({
+    mount: { readOnly: true, target: runtimeVsCodeMount },
+  });
+  await expect(worker.execute(attachFirst)).resolves.toMatchObject({
+    mount: { id: "51" },
+  });
+  await worker.execute({
+    ...second,
+    containerId: secondId,
+    digest,
+    kind: RuntimeToolPackKind.Attach,
+  });
+  expect(
+    fixture.operations.filter(
+      (operation: string[]): boolean => operation[1] === "-t",
+    ),
+  ).toHaveLength(1);
+  await expect(
+    worker.execute({ ...first, kind: RuntimeToolPackKind.Release }),
+  ).rejects.toThrow("until its Docker containers are absent");
+  owners.delete("first");
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Release });
+  await expect(worker.execute(attachFirst)).rejects.toThrow(
+    "has been returned",
+  );
+  expect(
+    [...fixture.binds.keys()].some((path: string): boolean =>
+      path.endsWith("/second-1/vscode"),
+    ),
+  ).toBe(true);
+  expect(
+    [...fixture.binds.keys()].some((path: string): boolean =>
+      path.includes("/cache/"),
+    ),
+  ).toBe(true);
+  owners.delete("second");
+  // The Runtime can be restarted with a new allowlist while the old pack is mounted.
+  // Retirement still recognizes the previous verified cache without authorizing new attaches.
+  const restarted: RuntimeToolPacks = makeWorker([`sha256:${"b".repeat(64)}`]);
+  await restarted.execute({ ...second, kind: RuntimeToolPackKind.Release });
+  expect(fixture.binds.size).toBe(0);
+  expect(
+    runtimeToolPackActionSchema.safeParse({ ...attachFirst, path: "/tmp/any" })
+      .success,
+  ).toBe(false);
+});
+
+it("resumes an interrupted self-bind by moving it out of the host peer group", async () => {
+  const { directory, first, makeWorker } = setupRuntime();
+  const root: string = `${directory}/allocations/first-1`;
+  const request = { ...first, kind: RuntimeToolPackKind.Prepare as const };
+  fixture.loseFirstPrivateCommand = true;
+  await expect(makeWorker().execute(request)).rejects.toThrow(
+    "Interrupted before isolating",
+  );
+  expect(fixture.shared.get(root)).toBe(fixture.shared.get("/"));
+  await expect(makeWorker().execute(request)).resolves.toMatchObject({
+    rootSource: root,
+  });
+  expect(fixture.shared.get(root)).not.toBe(fixture.shared.get("/"));
+  expect(
+    fixture.operations.filter(
+      (entry: string[]): boolean => entry[1] === "--bind",
+    ),
+  ).toHaveLength(1);
+});
+
+it("keeps a generation in cleanup when the observed root belongs to a foreign bind", async () => {
+  const { directory, first, makeWorker } = setupRuntime();
+  const root: string = `${directory}/allocations/first-1`;
+  fixture.binds.set(root, "/unrelated-data");
+  await expect(
+    makeWorker().execute({ ...first, kind: RuntimeToolPackKind.Release }),
+  ).rejects.toThrow("does not bind the original allocation directory");
+  expect(fixture.binds.get(root)).toBe("/unrelated-data");
+  expect(fixture.operations).toHaveLength(0);
+});
+
+it("retries cleanup after proving that the surviving child uses its original managed cache", async () => {
+  const { directory, first, attachFirst, owners, digest, makeWorker } =
+    setupRuntime();
+  const worker: RuntimeToolPacks = makeWorker();
+  const request = { ...first, kind: RuntimeToolPackKind.Release as const };
+  const cache: string = `${directory}/cache/${digest.slice(7)}`;
+  const target: string = `${directory}/allocations/first-1/vscode`;
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+  owners.add("first");
+  await worker.execute(attachFirst);
+  owners.delete("first");
+  fixture.binds.delete(cache);
+  await expect(worker.execute(request)).rejects.toThrow(
+    "does not use the host's managed cache",
+  );
+  expect(fixture.binds.get(target)).toBe("/dev/loop8");
+  expect(
+    fixture.operations.some(
+      (entry: string[]): boolean => entry[0] === "umount",
+    ),
+  ).toBe(false);
+  fixture.binds.set(cache, "/dev/loop8");
+  await expect(makeWorker().execute(request)).resolves.toMatchObject({
+    kind: RuntimeToolPackKind.Release,
+  });
+  expect(fixture.binds.size).toBe(0);
+});

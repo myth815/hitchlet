@@ -5,6 +5,9 @@ import {
   PowerExecutionViewSchema,
   HostPowerEventSchema,
   HostPowerDirectiveSchema,
+  HyperVUbuntuDockerRequestSchema,
+  HyperVUbuntuRequestSchema,
+  HyperVUbuntuViewSchema,
 } from "@hitchlet/contracts/admin";
 import {
   DiagnosticsSchema,
@@ -23,6 +26,8 @@ import {
   ConsoleCredentialViewSchema,
   ConsoleCommandSchema,
   ConsoleResultSchema,
+  VsCodeMountRequestSchema,
+  VsCodeMountReceiptSchema,
 } from "@hitchlet/contracts";
 import { toPublicJsonSchema } from "@hitchlet/contracts";
 import { z } from "zod";
@@ -73,6 +78,8 @@ export function openApiDocument() {
   schemas.ConsoleCredentialView = z.toJSONSchema(ConsoleCredentialViewSchema);
   schemas.ConsoleCommand = z.toJSONSchema(ConsoleCommandSchema);
   schemas.ConsoleResult = z.toJSONSchema(ConsoleResultSchema);
+  schemas.VsCodeMountRequest = z.toJSONSchema(VsCodeMountRequestSchema);
+  schemas.VsCodeMountReceipt = z.toJSONSchema(VsCodeMountReceiptSchema);
   const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
   const json = (schema: unknown) => ({ "application/json": { schema } });
   const response = (description: string, schema?: unknown) => ({
@@ -630,6 +637,20 @@ export function openApiDocument() {
           requestBody: body("AccessCommandRequest"),
         }),
       },
+      "/v1/tickets/{ticketId}/tools/vscode": {
+        post: operation(
+          "Mount the VS Code tool package in the original lease",
+          "200",
+          "VsCodeMountReceipt",
+          {
+            parameters: [
+              pathId("ticketId"),
+              parameter("Idempotency-Key", "header", { type: "string" }),
+            ],
+            requestBody: body("VsCodeMountRequest"),
+          },
+        ),
+      },
       "/v1/tickets/{ticketId}/events": {
         get: operation("List own ticket events", "200", "ResourceEventPage", {
           parameters: [
@@ -966,6 +987,40 @@ export function openApiDocument() {
           AdminSchemas.NodeAdmissionModeSchema,
           AdminSchemas.NodeAdmissionModeReceiptSchema,
           [pathId("nodeId")],
+        ),
+      },
+      "/v1/infrastructure/hyperv-ubuntu/{allocationId}": {
+        put: adminOperation(
+          "Reserve and provision a Hyper-V Ubuntu base",
+          "202",
+          HyperVUbuntuRequestSchema,
+          HyperVUbuntuViewSchema,
+          [pathId("allocationId")],
+        ),
+        get: adminOperation(
+          "Read the base, root claims and Docker child pool",
+          "200",
+          undefined,
+          HyperVUbuntuViewSchema,
+          [pathId("allocationId")],
+        ),
+      },
+      "/v1/infrastructure/hyperv-ubuntu/{allocationId}/release": {
+        post: adminOperation(
+          "Drain the Docker child pool and release the base",
+          "202",
+          undefined,
+          HyperVUbuntuViewSchema,
+          [pathId("allocationId")],
+        ),
+      },
+      "/v1/infrastructure/hyperv-ubuntu/{allocationId}/docker-runtime": {
+        put: adminOperation(
+          "Bind the verified guest Engine and create a backed child pool",
+          "200",
+          HyperVUbuntuDockerRequestSchema,
+          HyperVUbuntuViewSchema,
+          [pathId("allocationId")],
         ),
       },
       "/v1/nodes": {

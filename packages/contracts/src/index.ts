@@ -5,6 +5,10 @@ export {
 } from "./ready-inventory.js";
 export { HealthResponseSchema } from "./health.js";
 export {
+  VsCodeMountRequestSchema,
+  VsCodeMountReceiptSchema,
+} from "./tool-pack.js";
+export {
   CleanupProofQuerySchema,
   CleanupProofHttpQuerySchema,
   TicketCleanupProofSchema,

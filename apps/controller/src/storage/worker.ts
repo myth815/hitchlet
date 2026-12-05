@@ -18,7 +18,7 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let migrating = false;
-const storageSchemaVersion: number = 9;
+const storageSchemaVersion: number = 11;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -263,12 +263,44 @@ async function open(): Promise<void> {
   }
   // Version 8 was used by separate candidates. This additive migration also
   // runs on their databases and retains any existing Foundation ledger table.
-  if (applied && applied.version < BigInt(storageSchemaVersion)) {
+  if (applied && applied.version < 9n) {
     db.exec(
       await readFile(
         join(
           dirname(fileURLToPath(import.meta.url)),
           "migrations/009-foundation-ticket-ledgers.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 9n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/010-ticket-tool-mounts.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 10n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/011-hyperv-ubuntu-bases.sql",
         ),
         "utf8",
       ),

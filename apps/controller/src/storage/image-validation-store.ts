@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Storage } from "./index.js";
 import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
 import { containerGroupFromRequirements } from "@hitchlet/contracts/internal";
+import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
 import {
   hash,
   integer,
@@ -568,6 +569,14 @@ function draftPlatform(input: {
       ? (requirements as Record<string, unknown>).bootstrap
       : undefined);
   const access = input.access as Record<string, unknown> | null;
+  const mechanism =
+    bootstrap && typeof bootstrap === "object" && !Array.isArray(bootstrap)
+      ? (bootstrap as Record<string, unknown>).mechanism
+      : undefined;
+  const platformBootstrap =
+    backendKind === "hyperv" &&
+    guestOs === "linux" &&
+    mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP;
   if (
     kind !== "vm" ||
     input.architecture !== (backendKind === "hyperv" ? "amd64" : "arm64") ||
@@ -580,10 +589,11 @@ function draftPlatform(input: {
     !bootstrap ||
     typeof bootstrap !== "object" ||
     Array.isArray(bootstrap) ||
-    (bootstrap as Record<string, unknown>).mechanism !==
-      (backendKind === "hyperv"
-        ? "hyperv-guest-bootstrap-v1"
-        : "tart-guest-bootstrap-v1") ||
+    (!platformBootstrap &&
+      mechanism !==
+        (backendKind === "hyperv"
+          ? "hyperv-guest-bootstrap-v1"
+          : "tart-guest-bootstrap-v1")) ||
     (bootstrap as Record<string, unknown>).contractVersion !== "1" ||
     (bootstrap as Record<string, unknown>).identityReset !== true ||
     !access ||

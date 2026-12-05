@@ -273,9 +273,12 @@ export function parseMountInfo(text: string) {
         throw new Error("Invalid mountinfo");
       return {
         id: fields[0],
+        parentId: fields[1]!,
         device: fields[2]!,
         root: decode(fields[3]!),
         point: decode(fields[4]),
+        options: fields[5]?.split(",") ?? [],
+        optional: fields.slice(6),
         fs: tail[0],
         source: decode(tail[1]),
       };

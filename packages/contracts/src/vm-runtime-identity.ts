@@ -10,7 +10,7 @@ export const vmAllocationIdentitySchema = z
     generation: z.number().int().positive(),
     operationId: z.string().min(1).max(200),
     controlVersion: z.number().int().positive(),
-    purpose: z.enum(["tenant", "validation"]),
+    purpose: z.enum(["tenant", "validation", "infrastructure"]),
   })
   .strict();
 export const vmResourceSpecSchema = z
@@ -22,7 +22,14 @@ export const vmResourceSpecSchema = z
 export type VmAllocationIdentity = z.infer<typeof vmAllocationIdentitySchema>;
 export function vmAllocationOwnerTuple(
   identity: VmAllocationIdentity,
-): readonly [string, string, string, string, number, "tenant" | "validation"] {
+): readonly [
+  string,
+  string,
+  string,
+  string,
+  number,
+  VmAllocationIdentity["purpose"],
+] {
   return [
     identity.installationId,
     identity.runtimeIdentityId,

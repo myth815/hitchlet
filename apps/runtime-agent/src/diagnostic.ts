@@ -20,6 +20,7 @@ export function runtimeFailure(
   else if (
     [
       "Storage identity mismatch",
+      "Tool Runtime identity mismatch",
       "Workload Runtime identity mismatch",
       "Engine changed",
       "Native Engine identity mismatch",
@@ -66,6 +67,8 @@ export function runtimeFailure(
   else if (
     [
       "Docker iptables firewall backend is required",
+      "Tool-pack mounts require the native Linux host Runtime",
+      "Tool root is not prepared for host-to-container propagation",
       "Cannot verify Docker firewall capabilities",
       "Linux br_netfilter module is not loaded",
       "Allocation bridge iptables hooks are not enabled",

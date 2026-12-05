@@ -35,6 +35,7 @@ import { ImageValidationService } from "./image-validation.js";
 import { ResourceContractSchema } from "@hitchlet/contracts/schemas";
 import { SQLiteValidationStore } from "../storage/validation-store.js";
 import { SQLiteOperationStore } from "../storage/operation-store.js";
+import { SQLiteHyperVUbuntuStore } from "../storage/hyperv-ubuntu-store.js";
 import type { ExecutionSelection } from "../providers/execution-dispatcher.js";
 
 type Row = Record<string, string | number | bigint | null>;
@@ -59,6 +60,7 @@ export class OperationWorker {
   /** Reconciles contract recall using the original resource termination and proof. */
   private readonly contracts: FoundationLeaseContracts;
   private readonly validations: SQLiteValidationStore;
+  private readonly ubuntu: SQLiteHyperVUbuntuStore;
   private readonly createCalls: AllocationCreateCalls;
   constructor(
     private readonly options: {
@@ -73,6 +75,7 @@ export class OperationWorker {
     },
   ) {
     this.store = new SQLiteOperationStore(options.storage);
+    this.ubuntu = new SQLiteHyperVUbuntuStore(options.storage);
     this.contracts = new FoundationLeaseContracts(
       options.storage,
       options.now ?? Date.now,
@@ -86,6 +89,7 @@ export class OperationWorker {
     return (this.options.now ?? Date.now)();
   }
   async reconcile(): Promise<number> {
+    await this.ubuntu.scheduleDrained(this.now());
     const rows = await this.store.dueOperations(
       this.options.installationId,
       this.options.controllerEpoch ?? 1,
@@ -108,7 +112,7 @@ export class OperationWorker {
     if (typeof operationId !== "string") return 0;
     return (await this.run(operationId)) ? 1 : 0;
   }
-  /** Read-only Portainer integrity audits use the provision operation as their
+  /** Read-only integrity audits use the provision operation as their
    * durable cursor. They never transition it out of succeeded or call create. */
   private async reconcileIntegrityAudits(): Promise<number> {
     const epoch = this.options.controllerEpoch ?? 1;
@@ -127,6 +131,10 @@ export class OperationWorker {
       });
       if (!op) continue;
       worked++;
+      if (op.purpose === "infrastructure") {
+        await this.reconcileInfrastructureAudit(op, token, epoch);
+        continue;
+      }
       const now = this.now();
       const allocationId = stringField(val(op, "allocation_id"));
       const ticketId = stringField(val(op, "ticket_id"));
@@ -258,6 +266,68 @@ export class OperationWorker {
     }
     return worked;
   }
+  /** Rechecks the VM and its original Engine without creating or releasing resources. */
+  private async reconcileInfrastructureAudit(
+    op: Row,
+    token: string,
+    epoch: number,
+  ): Promise<void> {
+    const operationId: string = stringField(val(op, "id"));
+    let observed: "running" | "stopped" | "absent" | "unknown" = "unknown";
+    let diagnostic: string | null = "integrity_observation_failed";
+    try {
+      const base: ProvisionPlan = await this.plan(op, operationId);
+      const inspection: Inspection = await this.inspect({
+        ...base,
+        deadlineMs: this.now() + 15_000,
+        executionPhase: "observe",
+        integritySnapshot: op.actual_resources_json,
+      });
+      if (inspection.presence === "absent") {
+        observed = "absent";
+        diagnostic = "native_vm_missing";
+      } else if (inspection.presence === "unknown") {
+        diagnostic = inspection.reason;
+      } else if (inspection.integrity?.reason === "native_vm_not_running") {
+        observed = "stopped";
+        diagnostic = inspection.integrity.reason;
+      } else if (
+        inspection.integrity?.state === "healthy" &&
+        inspection.infrastructure
+      ) {
+        const receipt: Record<string, unknown> = parseObject(op.result_json);
+        const expected: Record<string, unknown> = objectValue(
+          receipt.infrastructure,
+        );
+        const actual: NonNullable<ReadyReceipt["infrastructure"]> =
+          inspection.infrastructure;
+        if (
+          actual.vmId === expected.vmId &&
+          actual.guestSystemUuid === expected.guestSystemUuid &&
+          actual.engineId === expected.engineId &&
+          resourceManifest(base, inspection.evidence.objects).manifestHash ===
+            receipt.manifestHash
+        ) {
+          observed = "running";
+          diagnostic = null;
+        } else diagnostic = "native_guest_identity_changed";
+      }
+    } catch {
+      // Uncertain evidence leaves the parent claim in place and pauses new admissions.
+    }
+    await this.store.recordInfrastructureAudit({
+      operationId,
+      allocationId: stringField(val(op, "allocation_id")),
+      token,
+      operationVersion: Number(op.version),
+      controlVersion: Number(op.control_version),
+      epoch,
+      now: this.now(),
+      observed,
+      diagnostic,
+    });
+  }
+
   private async recordAuditUnknown(
     op: Row,
     token: string,
@@ -565,7 +635,8 @@ export class OperationWorker {
     const subject = operationSubject(op);
     if (subject.kind === "tenant")
       await this.store.markProvisioning(subject.ticketId, now);
-    else await this.validations.markRunning(subject.validationId, now);
+    else if (subject.kind === "validation")
+      await this.validations.markRunning(subject.validationId, now);
     if (
       op.desired_state !== "present" ||
       Number(op.control_version) !== Number(op.allocation_control_version) ||
@@ -641,6 +712,27 @@ export class OperationWorker {
       );
     if (!validReceipt(plan, inspection.evidence.objects, receipt))
       return this.defer(op, token, "ready_evidence_mismatch");
+    if (subject.kind === "infrastructure") {
+      if (
+        !receipt.infrastructure ||
+        !inspection.evidence.objects.some(
+          (resource) =>
+            resource.kind === "vm" &&
+            resource.ownership === "owned" &&
+            resource.id === receipt.infrastructure?.vmId,
+        )
+      )
+        return this.defer(op, token, "ubuntu_vm_identity_mismatch");
+      await this.store.completeInfrastructure({
+        op,
+        token,
+        receipt,
+        objects: inspection.evidence.objects,
+        contractId: plan.resolved.id,
+        now: this.now(),
+      });
+      return;
+    }
     if (subject.kind === "validation") {
       await this.validations.completeTest({
         validationId: subject.validationId,
@@ -776,6 +868,11 @@ export class OperationWorker {
         parseObject(stringField(val(row, "requirements_json"))),
         parseObject(stringField(val(row, "access_recipe_json"))),
       );
+    const platformUbuntu =
+      executionMode === "hyperv" &&
+      objectValue(
+        parseObject(stringField(val(row, "requirements_json"))).bootstrap ?? {},
+      ).mechanism === "hyperv-platform-ubuntu-v1";
     const accepted =
       subject.kind === "tenant"
         ? (AcceptedAcquireRequestSchema.parse(
@@ -786,7 +883,10 @@ export class OperationWorker {
               frozen.resources,
             ) as ResourceContract,
             access: {
-              protocol: entrypointOnly ? ("none" as const) : ("ssh" as const),
+              protocol:
+                entrypointOnly || platformUbuntu
+                  ? ("none" as const)
+                  : ("ssh" as const),
             },
           };
     const network = objectValue(frozen.network);
@@ -997,6 +1097,8 @@ export class OperationWorker {
       allocationId: stringField(val(op, "allocation_id")),
       generation: Number(op.generation),
       controlVersion: Number(op.control_version),
+      operationId,
+      ownerToken: stringField(val(op, "owner_token")),
     });
     return plan;
   }
@@ -1171,12 +1273,14 @@ export class OperationWorker {
 
 type OperationSubject =
   | { kind: "tenant"; ticketId: string }
-  | { kind: "validation"; validationId: string };
+  | { kind: "validation"; validationId: string }
+  | { kind: "infrastructure" };
 function operationSubject(op: Row): OperationSubject {
   if (op.purpose === "tenant" && typeof op.ticket_id === "string")
     return { kind: "tenant", ticketId: op.ticket_id };
   if (op.purpose === "validation" && typeof op.image_validation_id === "string")
     return { kind: "validation", validationId: op.image_validation_id };
+  if (op.purpose === "infrastructure") return { kind: "infrastructure" };
   throw new Error("Operation allocation subject is invalid");
 }
 function parseObject(value: unknown): Record<string, unknown> {

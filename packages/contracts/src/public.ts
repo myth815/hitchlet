@@ -85,3 +85,4 @@ export type {
 } from "./consumer.js";
 
 export * from "./console.js";
+export type { VsCodeMountRequest, VsCodeMountReceipt } from "./tool-pack.js";

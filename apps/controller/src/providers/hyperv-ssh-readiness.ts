@@ -2,10 +2,63 @@ import type {
   HyperVExecutionProviderOptions,
   HyperVSshEvidence,
 } from "./hyperv-provider.js";
-import { runSshReadinessCommand } from "./ssh-readiness-command.js";
+import {
+  runSshReadinessCommand,
+  type SshReadinessInput,
+} from "./ssh-readiness-command.js";
 
 const LINUX_CHECK =
   "id -un && uname -s && uname -m && test -w /tmp && printf 'hitchlet-scratch-writable\\n'";
+const INFRASTRUCTURE_CHECK = [
+  "uname -m",
+  "systemd-detect-virt --vm",
+  "sed -n 's/^ID=//p' /etc/os-release",
+  "sudo -n cat /sys/class/dmi/id/product_uuid",
+  "sudo -n docker --host unix:///var/run/docker.sock info --format '{{.ID}}'",
+  "cat /sys/class/net/*/address",
+].join(" && ");
+
+/** Read the Ubuntu identity and local Docker Engine over the pinned guest SSH channel. */
+export async function probeHyperVInfrastructure(
+  input: SshReadinessInput,
+  now = Date.now,
+): Promise<
+  Readonly<{
+    guestSystemUuid: string;
+    engineId: string;
+    ethernetMacs: readonly string[];
+  }>
+> {
+  const output = await runSshReadinessCommand(
+    input,
+    INFRASTRUCTURE_CHECK,
+    "Hyper-V",
+    now,
+  );
+  const [architecture, virtualization, os, rawUuid, engineId, ...macs] =
+    output.stdout.trimEnd().split("\n");
+  const guestSystemUuid = rawUuid?.trim().toLowerCase();
+  if (
+    output.exitCode !== 0 ||
+    architecture !== "x86_64" ||
+    virtualization !== "microsoft" ||
+    os !== "ubuntu" ||
+    !guestSystemUuid ||
+    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(guestSystemUuid) ||
+    !engineId ||
+    !/^[A-Za-z0-9:._-]{1,120}$/.test(engineId)
+  )
+    throw Error(
+      "Hyper-V Ubuntu guest or native Docker Engine was not verified",
+    );
+  return {
+    guestSystemUuid,
+    engineId,
+    ethernetMacs: macs.map((mac) =>
+      mac.replaceAll(":", "").trim().toLowerCase(),
+    ),
+  };
+}
 // Fixed public source, never interpolates a path, credential or command from a tenant.
 // Only the guest's random one-byte TEMP file is written; it is deleted in finally.
 const WINDOWS_SCRIPT = String.raw`

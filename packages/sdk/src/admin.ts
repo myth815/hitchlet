@@ -28,6 +28,13 @@ import {
 import type { HttpTransport } from "./transport.js";
 import { InventoryCommands } from "./inventory.js";
 import { ManagementCommands } from "./management.js";
+import {
+  HyperVUbuntuDockerRequestSchema,
+  HyperVUbuntuRequestSchema,
+  HyperVUbuntuViewSchema,
+  type HyperVUbuntuDockerRequest,
+  type HyperVUbuntuRequest,
+} from "@hitchlet/contracts/admin";
 
 /** Narrow management API backed by the controller's shared runtime schemas. */
 export class AdminCommands {
@@ -36,6 +43,48 @@ export class AdminCommands {
   constructor(private readonly http: HttpTransport) {
     this.inventory = new InventoryCommands(http);
     this.management = new ManagementCommands(http);
+  }
+  /** Reserve a platform-owned VM. Retry the original input with the same allocation ID. */
+  prepareHyperVUbuntu(allocationId: string, input: HyperVUbuntuRequest) {
+    return this.http.request(
+      hypervUbuntuPath(allocationId),
+      "PUT",
+      HyperVUbuntuRequestSchema.parse(input),
+      (value) => parseResponse(HyperVUbuntuViewSchema, value),
+      { key: `hyperv-ubuntu:${allocationId}:prepare` },
+    );
+  }
+  /** Read provisioning, root claim, child pool and release progress. */
+  hyperVUbuntu(allocationId: string) {
+    return this.http.request(
+      hypervUbuntuPath(allocationId),
+      "GET",
+      undefined,
+      (value) => parseResponse(HyperVUbuntuViewSchema, value),
+    );
+  }
+  /** Connect a previously discovered Portainer Engine attested inside this VM. */
+  attachHyperVUbuntuDocker(
+    allocationId: string,
+    input: HyperVUbuntuDockerRequest,
+  ) {
+    return this.http.request(
+      hypervUbuntuPath(allocationId) + "/docker-runtime",
+      "PUT",
+      HyperVUbuntuDockerRequestSchema.parse(input),
+      (value) => parseResponse(HyperVUbuntuViewSchema, value),
+      { key: `hyperv-ubuntu:${allocationId}:attach` },
+    );
+  }
+  /** Drain the reported child pool and request native release of its parent. */
+  releaseHyperVUbuntu(allocationId: string) {
+    return this.http.request(
+      hypervUbuntuPath(allocationId) + "/release",
+      "POST",
+      {},
+      (value) => parseResponse(HyperVUbuntuViewSchema, value),
+      { key: `hyperv-ubuntu:${allocationId}:release` },
+    );
   }
   /** Explicit original-body/key replay. One-time credential/access endpoints are rejected by the shared whitelist. */
   resumeManagement(command: PreparedManagementRequest) {
@@ -604,4 +653,8 @@ export class AdminCommands {
       { key, retry: false, ...(isCancelled ? { isCancelled } : {}) },
     );
   }
+}
+
+function hypervUbuntuPath(allocationId: string): string {
+  return "/v1/infrastructure/hyperv-ubuntu/" + encodeURIComponent(allocationId);
 }

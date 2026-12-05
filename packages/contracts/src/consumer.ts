@@ -666,6 +666,19 @@ export interface ComputeClientError extends Error {
 
 /** 已绑定消费者认证的 SDK。隐藏 Actor、服务端追踪与手工 CAS；不自动执行业务或销毁环境。 */
 export interface TicketClient {
+  /**
+   * Mounts the configured VS Code package inside the original running Docker environment.
+   * @param ticketId - The caller's active Ticket.
+   * @param request - Confirmed lease ID and environment generation.
+   * @param options - An idempotency key to reuse with the exact original request.
+   * @returns The runtime-verified mount receipt. The consumer can now start the IDE process.
+   */
+  mountVsCode(
+    ticketId: Id,
+    request: import("./tool-pack.js").VsCodeMountRequest,
+    options: { readonly idempotencyKey: string },
+  ): Promise<import("./tool-pack.js").VsCodeMountReceipt>;
+
   /** Complete persisted ready manifest for the current own lease. */
   readyInventory(
     ticketId: Id,

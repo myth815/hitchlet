@@ -21,6 +21,7 @@ export type ApplicationErrorCode =
   | "lease_not_accessible"
   | "access_material_unavailable"
   | "access_not_applicable"
+  | "tool_pack_unsupported"
   | "console_credentials_disabled";
 export class ApplicationError extends Error {
   constructor(readonly code: ApplicationErrorCode) {

@@ -94,3 +94,9 @@ Hyper-V guest 私网地址不等于 Studio 可达地址。operator 的 `runtimeP
 ## 2026-11-05 实机状态更新
 
 Windows amd64真实资格、正常验证/发布、唯一Ticket SSH/confirmed续租/结果保存和查实回收已完成。固定Vesta CLI的3项用例实际失败，临时服务和认证已清理；这取代本文前述历史“尚未实机”的状态，不改变其他未验范围。具体修复、运行版本、模板限制及消费者失败证据见 [Windows实机验收](HYPERV-WINDOWS-ACCEPTANCE-2026-11-05.md)。
+
+## 平台托管的 Ubuntu 底座
+
+使用自包含的停止态 Ubuntu amd64 导出包，交给 Hyper-V Runtime 的 `--seal-template`。模板需要按 Hyper-V 网卡驱动取得地址、启用 Hyper-V KVP 集成和本机 Docker 服务，并让克隆重新生成系统与 Docker Engine 身份。镜像配方使用 `hyperv-platform-ubuntu-v1`。操作者在节点 `runtimeProfile.infrastructureGuest` 绑定该模板的 `artifactRef`、管理 `username`、固定 SSH `hostPublicKey` 和 `privateKeySecretRef`。控制器通过同一个 `sshRelay` 访问来宾私网地址。
+
+控制器使用现有 Hyper-V 持久操作创建、限额和启动来宾。就绪检查比对原生 BIOS UUID 与网卡 MAC，通过固定 SSH 探针读取 Ubuntu 本机 Unix socket 上的 Docker Engine ID，并复核当前 VM 和地址。这个 Engine ID 作为建立子池时的后端绑定依据。底座使用平台身份，容器租客通过各自子池与租约操作。

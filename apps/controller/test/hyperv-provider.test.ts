@@ -1,6 +1,7 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import ssh2 from "ssh2";
 import { expect, it, vi } from "vitest";
+import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
 import {
   hyperVGuestBootstrapReceiptSchema,
   type HyperVInspection,
@@ -34,7 +35,10 @@ function key() {
         .replace(/=+$/, ""),
   };
 }
-function fixture(os: "windows" | "linux" = "windows") {
+function fixture(
+  os: "windows" | "linux" = "windows",
+  purpose: ProvisionPlan["identity"]["purpose"] = "validation",
+) {
   const client = key(),
     host = key();
   const identity = {
@@ -45,7 +49,7 @@ function fixture(os: "windows" | "linux" = "windows") {
     generation: 1,
     operationId: "create",
     controlVersion: 1,
-    purpose: "validation" as const,
+    purpose,
   };
   const plan: ProvisionPlan = {
     deadlineMs: Date.now() + 60_000,
@@ -112,6 +116,12 @@ function fixture(os: "windows" | "linux" = "windows") {
     state: "running" as const,
     switchNames: ["Default Switch"],
     dynamicMac: true,
+    ...(os === "linux"
+      ? {
+          biosUuid: "00000000-0000-4000-8000-000000000011",
+          ethernetMac: "00155d412345",
+        }
+      : {}),
     ipv4: ["192.0.2.10"],
   };
   let observation: HyperVInspection = {
@@ -192,6 +202,15 @@ function fixture(os: "windows" | "linux" = "windows") {
       },
       switchName: "Default Switch",
       runtime,
+      ...(os === "linux"
+        ? {
+            infrastructureGuest: {
+              username: "platform",
+              hostPublicKey: host.publicKey,
+              privateKey: client.privateKey,
+            },
+          }
+        : {}),
     })),
     resolveCleanupRuntime: vi.fn(async () => ({ ...binding, runtime })),
     accessMaterials: {
@@ -292,6 +311,47 @@ it.each(["windows", "linux"] as const)(
     expect((await f.dispatcher.inspect(f.cleanup)).presence).toBe("absent");
   },
 );
+it("qualifies and provisions platform Ubuntu only after native VM and Docker identity match", async () => {
+  const f = fixture("linux", "infrastructure");
+  const platform: ProvisionPlan = {
+    ...f.plan,
+    accessProtocol: "none",
+    bootstrap: {
+      ...f.plan.bootstrap,
+      mechanism: HYPERV_UBUNTU_PLATFORM_BOOTSTRAP,
+    },
+  };
+  const evidence = {
+    guestSystemUuid: "00000000-0000-4000-8000-000000000011",
+    ethernetMacs: ["00155d412345"],
+    engineId: "native-docker-fixture",
+  };
+  const verify = vi.fn().mockResolvedValue(evidence);
+  const { execution } = registerHyperVExecutionProvider({
+    ...f.options,
+    verifyInfrastructure: verify,
+  });
+  const objects = await execution.create(platform, f.journal);
+  const receipt = await execution.ready(platform, f.inventory(objects));
+  expect(receipt.infrastructure).toEqual({
+    vmId: objects[0]!.id,
+    guestSystemUuid: evidence.guestSystemUuid,
+    engineId: evidence.engineId,
+  });
+  expect(receipt.access).toBeUndefined();
+  expect(f.runtime.bootstrapApply).not.toHaveBeenCalled();
+  expect(f.options.accessMaterials.getOrCreate).not.toHaveBeenCalled();
+  verify.mockResolvedValue({ ...evidence, ethernetMacs: ["00155d414141"] });
+  await expect(execution.ready(platform, f.inventory(objects))).rejects.toThrow(
+    "does not match the native VM identity",
+  );
+  await expect(
+    execution.create(
+      { ...platform, identity: { ...platform.identity, purpose: "tenant" } },
+      f.journal,
+    ),
+  ).rejects.toThrow();
+});
 it("returns no ready receipt before initialization, and does not create a second VM on recovery", async () => {
   const f = fixture();
   const objects = await f.execution.create(f.plan, f.journal);

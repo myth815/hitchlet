@@ -6,19 +6,20 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { TicketSettlementKind, TicketStatus } from "@differentiableai/foundation/tickets";
-import type { AcquireReceipt, AcquireRequest, PreparedTicketCommand, ReadyTicketView, RenewOutcome, RenewReceipt } from "@hitchlet/contracts";
+import type { AcquireReceipt, AcquireRequest, PreparedTicketCommand, ReadyTicketView, RenewOutcome, RenewReceipt, VsCodeMountRequest } from "@hitchlet/contracts";
 import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import { expect, it } from "vitest";
 import { openStorage, type Storage } from "../dist/storage/index.js";
 import { buildApp } from "../src/app.js";
 import { FoundationLeaseContracts, LeaseContractEvidenceKind, type HitchletLeaseContract } from "../src/application/foundation-lease-contracts.js";
+import type { MountVsCodeAtRuntime, VsCodeRuntimeTarget } from "../src/application/foundation-vscode-tools.js";
 import { LeaseService } from "../src/application/leases.js";
 import { ManagementService } from "../src/application/management.js";
 import { OperationWorker } from "../src/application/operations.js";
 import { TicketService } from "../src/application/tickets.js";
 import { loadConfig } from "../src/config.js";
 import { PersistentSimulator, type SimulatorFault } from "../src/providers/simulator.js";
-import type { SqlValue } from "../src/storage/protocol.js";
+import type { SqlValue, Statement } from "../src/storage/protocol.js";
 
 /** Disposable Simulator inputs. Both the SQLite file and Provider state survive Controller reopen. */
 type LeaseFixture = {
@@ -136,12 +137,14 @@ function seedField(output: string, field: RegExp): string
  * @param fixture - The same durable directories must be supplied on reopen.
  * @param fault - Optional Simulator-side fault, scoped to this worker.
  * @param now - Clock for the worker's deadline lane.
+ * @param mountVsCode - Optional controlled runtime call for the web integration fixture.
  * @returns Controller components and their disposer.
  */
 async function openController(
     fixture: LeaseFixture,
     fault: SimulatorFault = "none",
     now: () => number = Date.now,
+    mountVsCode?: MountVsCodeAtRuntime,
 ): Promise<LeaseController>
 {
     const storage: Storage = await openStorage(fixture.dataDir);
@@ -162,7 +165,8 @@ async function openController(
             DATA_DIR: fixture.dataDir,
             SIMULATOR_DATA_DIR: fixture.simulatorDir,
             EXECUTION_MODE: "simulator",
-        }), { storage });
+            ...(mountVsCode ? { HITCHLET_VSCODE_TOOL_PACK_DIGEST: `sha256:${"a".repeat(64)}` } : {}),
+        }), { storage, ...(mountVsCode ? { mountVsCode } : {}) });
         application = app;
         const origin: string = await app.listen({ host: "127.0.0.1", port: 0 });
         return {
@@ -548,6 +552,130 @@ it("withdraws a queued contract and retains the claim when an unclaimed environm
     {
         await controller?.close();
         await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 15_000);
+
+it("reconciles a lost IDE mount response against the same confirmed Docker lease", async function testSameLeaseToolMount(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    const operationIds: string[] = [];
+    const containerId: string = "b".repeat(64);
+    let controller: LeaseController | undefined;
+    try
+    {
+        controller = await openController(fixture, "none", Date.now, mountRuntime);
+        const sdk: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
+        const acquired: AcquireReceipt = await sdk.tickets.acquire(fixture.request, {idempotencyKey: "tool-test-acquire"});
+        const ticketId: string = acquired.ticket.id;
+        await controller.tickets.refreshSimulatorFixtureObservation();
+        await controller.tickets.reserveNext();
+        await controller.worker.reconcileBeforeScheduling();
+        const ready: ReadyTicketView = await sdk.tickets.waitUntilReady(ticketId, {timeoutMilliseconds: 2_000});
+        const claim: RenewOutcome = await controller.leases.renew(fixture.consumerId, ticketId, "tool-test-claim", {
+            generation: ready.lease.generation, expectedLeaseVersion: ready.lease.version,
+        });
+        expect(claim.outcome).toBe("pending");
+        await controller.leases.reconcilePending();
+        const ownLease: Awaited<ReturnType<typeof sdk.tickets.get>> = await sdk.tickets.get(ticketId);
+        if (ownLease.lease?.claimedAt === null || !ownLease.lease)
+        {
+            throw new Error("Expected a confirmed fixture lease");
+        }
+        const body: VsCodeMountRequest = {leaseId: ownLease.lease.id, generation: ownLease.lease.generation};
+        const key: Readonly<Record<"idempotencyKey", string>> = {idempotencyKey: "tool-test-install"};
+        // The fixture uses the real HTTP/SQLite path. The native effect is isolated behind the approved Runtime callback.
+        await controller.storage.run(`INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,
+                image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,
+                next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
+            SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,
+                controller_epoch,kind,step_key,?,'succeeded',request_hash,json_set(intent_json,'$.executionMode','portainer',
+                    '$.runtimeConfig',json('{"runtimeProfile":{"toolPacksEnabled":true}}')),
+                next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms
+            FROM operations WHERE kind='allocation.provision' AND allocation_id=(SELECT id FROM allocations WHERE ticket_id=?)`,
+            [randomUUID(), "controlled-tool-test-native-observation", ticketId]);
+        await controller.storage.run(`UPDATE managed_resources SET provider_id=? WHERE kind='container'
+            AND allocation_id=(SELECT id FROM allocations WHERE ticket_id=?)`, [containerId, ticketId]);
+        await expect(sdk.tickets.mountVsCode(ticketId, {...body, generation: body.generation + 1}, key)).rejects.toMatchObject({statusCode: 412});
+        const rejected: Response = await fetch(new URL(`/v1/tickets/${ticketId}/tools/vscode`, controller.origin), {
+            method: "POST",
+            headers: {Authorization: `Bearer ${fixture.token}`, "Content-Type": "application/json", "Idempotency-Key": key.idempotencyKey},
+            body: JSON.stringify(body),
+        });
+        expect(rejected.status).toBe(503);
+        expect(await rejected.json()).toMatchObject({error: {code: "tool_pack_mount_unconfirmed", retryable: true}});
+        expect(await controller.storage.get("SELECT mounted_at_ms FROM ticket_vscode_mounts")).toEqual({mounted_at_ms: null});
+        await controller.close();
+        controller = undefined;
+        controller = await openController(fixture, "none", Date.now, mountRuntime);
+        const resumed: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
+        const [left, right]: Awaited<ReturnType<typeof sdk.tickets.mountVsCode>>[] = await Promise.all([
+            resumed.tickets.mountVsCode(ticketId, body, key),
+            resumed.tickets.mountVsCode(ticketId, body, key),
+        ]);
+        expect(left).toEqual(right);
+        expect(left).toMatchObject({...body, ticketId, operationId: operationIds[0], executable: "/opt/hitchlet-tools/vscode/bin/code-server"});
+        expect(operationIds).toEqual([operationIds[0], operationIds[0]]);
+        expect(await resumed.tickets.get(ticketId)).toEqual(ownLease);
+        const storage: Storage = controller.storage;
+        const originalTransaction: Storage["batchTransaction"] = storage.batchTransaction;
+        storage.batchTransaction = returnBeforeConfirmation;
+        const racingKey: string = "tool-test-return-race";
+        await expect(resumed.tickets.mountVsCode(ticketId, body, {idempotencyKey: racingKey})).rejects.toMatchObject({statusCode: 409});
+        expect(await resumed.tickets.get(ticketId)).toMatchObject({phase: "releasing"});
+        expect(await storage.get("SELECT response_status FROM idempotency_keys WHERE route_scope='tickets.tools.vscode' AND idempotency_key=?", [racingKey]))
+            .toEqual({response_status: null});
+        await expect(resumed.tickets.mountVsCode(ticketId, body, key)).rejects.toMatchObject({statusCode: 409});
+        expect(operationIds).toHaveLength(3);
+
+        /**
+         * Lets the real Release transaction win after native observation and just before receipt commit.
+         * @param statements - SQL queued by the tool operation after the native result.
+         * @returns The normal SQLite transaction result.
+         */
+        async function returnBeforeConfirmation(statements: readonly Statement[]): Promise<unknown[]>
+        {
+            if (statements.some(touchesToolReceipt))
+            {
+                storage.batchTransaction = originalTransaction;
+                // Drop the synthetic Portainer observation before normal Simulator return builds its cleanup intent.
+                await storage.run("DELETE FROM operations WHERE dedup_key=?", ["controlled-tool-test-native-observation"]);
+                expect(await resumed.tickets.release(ticketId, {reclaimable: true}, {idempotencyKey: "tool-test-release"})).toMatchObject({phase: "releasing"});
+            }
+            return originalTransaction(statements);
+        }
+
+        /**
+         * Selects the final tool receipt write, leaving other transactions on the original path.
+         * @param statement - SQLite statement proposed by the application.
+         * @returns Whether this is the tool receipt transaction.
+         */
+        function touchesToolReceipt(statement: Statement): boolean
+        {
+            return statement.sql.includes("UPDATE ticket_vscode_mounts");
+        }
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+
+    /**
+     * Simulates loss of the first Runtime response, followed by reobservation of the same mount.
+     * @param target - The workload derived from the real ready ledger.
+     * @param digest - The configured immutable tool package.
+     * @param operationId - The durable request shared across Controller reopen.
+     */
+    async function mountRuntime(target: VsCodeRuntimeTarget, digest: string, operationId: string): Promise<void>
+    {
+        expect(target.containerId).toBe(containerId);
+        expect(digest).toBe(`sha256:${"a".repeat(64)}`);
+        operationIds.push(operationId);
+        if (operationIds.length === 1)
+        {
+            throw new Error("Fixture lost the response after mounting");
+        }
+        await delay(100);
     }
 }, 15_000);
 
