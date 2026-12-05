@@ -21,15 +21,15 @@ server/client 是可测试组合函数，后续已补[可执行启动入口与�
 
 这部分是下一切片的输入/成功标准，**不是已经执行或验证的原生初始化实现**。先满足 Vesta Windows/amd64 一种 guest，不同时实现另一套 Linux/amd64 引导框架。
 
-| 环节 | 最小输入与实际交付要求 |
-| --- | --- |
-| 模板 | 来源/许可明确、关闭状态、完整配置及磁盘身份；准备好 Windows OpenSSH 和对应业务工具。Node/pnpm/Git 是 Vesta 模板内容，不是所有租客必须安装的 runtime。 |
-| 每次 clone | 绑定原生 VM GUID 与既有 allocation/generation/controlVersion；GenerateNewId/动态 MAC 不当作 guest SID、machine-id 或 host-key 已刷新。是否需要 guest 泛化由模板配方决定，不按标签再加通用门槛。 |
-| 引导输入 | 同一 allocation 的 nonce、租客账号、该票公钥及指纹；只送公钥，私钥留控制面现有短期授权流程。重试必须读回同一份冻结输入，不能不断生成新身份。 |
-| 执行渠道 | 首先核模板已有的受支持初始化入口。Windows PowerShell Direct 是候选，但需要有效 **guest** 凭据；宿主管理 token 不自动提供它。本轮没有这个事实，不调用。若模板没有入口，再具体选择一次性 seed/first-boot 配方；不先安装宿主代理或创建长期 guest 账号。 |
-| 初始化回执 | 原生 VM GUID、allocation/nonce、实际 guest Windows 版本/amd64、实际账号、已安装的租客公钥指纹、guest SSH host 公钥/指纹、完成状态；通过所选引导通道与原 VM 绑定取得，不能把模板标签或陌生 IP 上的 banner 当成实际交付。 |
-| 可连接 | 现有 switch 的地址读回后，以 API 交付指纹核 SSH、实际系统/架构、账号及工作目录可写和资源配置。家庭受信任网络按已选现有连接使用，不照搬 Docker iptables/Softnet、禁 IPv6 或默认断网门槛。 |
-| 租用/归还 | 复用现有 Lease/Claim/Operation；续租 confirmed 才更新到期。业务保存小结果后归还，native VM 及 owned 文件缺席才释放 Claim；服务离线严格到期硬停仍无保证。 |
+| 环节       | 最小输入与实际交付要求                                                                                                                                                                                                                               |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 模板       | 来源/许可明确、关闭状态、完整配置及磁盘身份；准备好 Windows OpenSSH 和对应业务工具。Node/pnpm/Git 是 Vesta 模板内容，不是所有租客必须安装的 runtime。                                                                                                |
+| 每次 clone | 绑定原生 VM GUID 与既有 allocation/generation/controlVersion；GenerateNewId/动态 MAC 不当作 guest SID、machine-id 或 host-key 已刷新。是否需要 guest 泛化由模板配方决定，不按标签再加通用门槛。                                                      |
+| 引导输入   | 同一 allocation 的 nonce、租客账号、该票公钥及指纹；只送公钥，私钥留控制面现有短期授权流程。重试必须读回同一份冻结输入，不能不断生成新身份。                                                                                                         |
+| 执行渠道   | 首先核模板已有的受支持初始化入口。Windows PowerShell Direct 是候选，但需要有效 **guest** 凭据；宿主管理 token 不自动提供它。本轮没有这个事实，不调用。若模板没有入口，再具体选择一次性 seed/first-boot 配方；不先安装宿主代理或创建长期 guest 账号。 |
+| 初始化回执 | 原生 VM GUID、allocation/nonce、实际 guest Windows 版本/amd64、实际账号、已安装的租客公钥指纹、guest SSH host 公钥/指纹、完成状态；通过所选引导通道与原 VM 绑定取得，不能把模板标签或陌生 IP 上的 banner 当成实际交付。                              |
+| 可连接     | 现有 switch 的地址读回后，以 API 交付指纹核 SSH、实际系统/架构、账号及工作目录可写和资源配置。家庭受信任网络按已选现有连接使用，不照搬 Docker iptables/Softnet、禁 IPv6 或默认断网门槛。                                                             |
+| 租用/归还  | 复用现有 Lease/Claim/Operation；续租 confirmed 才更新到期。业务保存小结果后归还，native VM 及 owned 文件缺席才释放 Claim；服务离线严格到期硬停仍无保证。                                                                                             |
 
 缺少的实际材料很具体：合法 Windows 模板及完整制品身份、它已有的初始化渠道（若用 PowerShell Direct 则是其既有受保护 guest 认证引用）、已启用的 Hyper-V/可用既有 switch 和专属 E 盘根。未读取/生成这些秘密，没有要求用户现在决定新平台。模板与系统变化留待下一次明确实机范围；独立源码接线不因此等待。
 
