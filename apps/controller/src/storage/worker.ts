@@ -18,7 +18,7 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let migrating = false;
-const storageSchemaVersion: number = 8;
+const storageSchemaVersion: number = 9;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -261,12 +261,14 @@ async function open(): Promise<void> {
       )
       .get() as { version: bigint };
   }
-  if (applied && applied.version < 8n) {
+  // Version 8 was used by separate candidates. This additive migration also
+  // runs on their databases and retains any existing Foundation ledger table.
+  if (applied && applied.version < BigInt(storageSchemaVersion)) {
     db.exec(
       await readFile(
         join(
           dirname(fileURLToPath(import.meta.url)),
-          "migrations/008-foundation-ticket-ledgers.sql",
+          "migrations/009-foundation-ticket-ledgers.sql",
         ),
         "utf8",
       ),

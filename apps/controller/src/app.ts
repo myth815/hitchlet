@@ -1,6 +1,5 @@
 import { AcquireRejectedError } from "./application/errors.js";
-import type { IDisposable } from "@differentiableai/foundation/atom";
-import { DisposableGroup } from "@differentiableai/foundation/lifecycle";
+import { FoundationEventStream } from "./http/foundation-event-stream.js";
 import { TicketReadyInventoryReader } from "./application/ticket-ready-inventory.js";
 import { registerReadyInventoryRoute } from "./http/ready-inventory-route.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
@@ -2071,55 +2070,23 @@ export async function buildApp(
             (request.query as Record<string, unknown>).after,
         }),
       );
-      let after = BigInt(query.after ?? "0");
-      let open = true;
-      const pending: DisposableGroup = new DisposableGroup();
-      /** Finishes any blocked write or delayed poll when the stream closes. */
-      function close(): void {
-        open = false;
-        pending.dispose();
-      }
+      let after: bigint = BigInt(query.after ?? "0");
+      const stream: FoundationEventStream = new FoundationEventStream(
+        reply.raw,
+      );
+      const close: () => void = stream.dispose.bind(stream);
       eventStreams.add(close);
       request.raw.socket.once("close", close);
-      reply.hijack();
-      reply.raw.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-store",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-      });
-      const write = async (frame: string): Promise<boolean> => {
-        if (!open || reply.raw.destroyed || reply.raw.writableEnded)
-          return false;
-        if (reply.raw.write(frame)) return true;
-        return new Promise<boolean>((resolve) => {
-          const writer: IDisposable = { dispose: onClose };
-          /**
-           * Detaches both listeners and resolves the blocked write.
-           * @param written - Whether the stream remained open when it drained.
-           */
-          function finish(written: boolean): void {
-            pending.remove(writer);
-            reply.raw.off("drain", onDrain);
-            reply.raw.off("close", onClose);
-            resolve(written);
-          }
-          /** Finishes a write when the socket can accept more bytes. */
-          function onDrain(): void {
-            finish(open && !reply.raw.destroyed);
-          }
-          /** Finishes a write when the connection ends. */
-          function onClose(): void {
-            finish(false);
-          }
-          reply.raw.once("drain", onDrain);
-          reply.raw.once("close", onClose);
-          pending.add(writer);
-        });
-      };
       try {
-        if (!(await write("retry: 2000\n\n"))) return;
-        while (open && !reply.raw.destroyed) {
+        reply.hijack();
+        reply.raw.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-store",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        });
+        if (!(await stream.write("retry: 2000\n\n"))) return;
+        while (stream.isOpen) {
           // Revalidate the original credential/session every poll. In particular,
           // logout and source credential revocation end an already-open stream.
           try {
@@ -2149,32 +2116,17 @@ export async function buildApp(
               payload: safeJson(row.payload_json),
             });
             if (
-              !(await write(
+              !(await stream.write(
                 `id: ${event.id}\nevent: ${event.eventType}\ndata: ${JSON.stringify(event)}\n\n`,
               ))
             )
               break;
             after = BigInt(event.id);
           }
-          if (!open || reply.raw.destroyed) break;
-          if (rows.length === 0 && !(await write(": keepalive\n\n"))) break;
-          if (open && !reply.raw.destroyed)
-            await new Promise<void>((resolve) => {
-              const timer: ReturnType<typeof setTimeout> = setTimeout(
-                done,
-                rows.length ? 0 : 1000,
-              );
-              const wait: IDisposable = { dispose: done };
-              /** Cancels the poll delay and releases its connection listener. */
-              function done(): void {
-                pending.remove(wait);
-                clearTimeout(timer);
-                reply.raw.off("close", done);
-                resolve();
-              }
-              reply.raw.once("close", done);
-              pending.add(wait);
-            });
+          if (!stream.isOpen) break;
+          if (rows.length === 0 && !(await stream.write(": keepalive\n\n")))
+            break;
+          await stream.wait(rows.length ? 0 : 1000);
         }
       } finally {
         close();

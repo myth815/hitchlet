@@ -40,7 +40,7 @@
 | DirectedGraph                                | 可从同一份一致的 SQL 快照派生容量依赖图，做祖先、环和拓扑校验。设备承载、容量入账、共享底座清退和电源裁决保留现有事务事实。                                                                     |
 | Serializer、数据结构、Variable／TextRenderer | 快照适合新只读诊断导出。现有 Zod、HTTP、哈希、SQLite 和 Runtime 执行日志保留现有格式。没有实际模板消费者就先保留类型化配置和参数。其余容器按真实调用点引入。                                    |
 
-先由 `@hitchlet/controller` 依赖固定 Git 提交打包的 Foundation ESM 制品。公开 SDK、Contracts 和离线 Runtime 先沿用现有依赖闭包。Hitchlet Node 24、TypeScript 5.9 满足版本要求。Controller Dockerfile 在全源码复制前安装，需把 Foundation 制品提前复制到正确路径，再验证 `pnpm deploy --prod` 成品从空目录冷启动。若后来 SDK 或 Runtime 真需要 Foundation，则同步核对独立离线发行包及配对包。改造的手写 TypeScript 按 [Foundation 编码风格](https://github.com/DifferentiableAI/Foundation/blob/55b20271143b9990610f405005affb4fc1b3fc4a/CODING_STYLE.md) 写。现有 Prettier 全仓写回会覆盖 Allman 排版，施工先为改造范围定格式检查边界，风格调整与行为变化用独立提交。 [Controller 构建](../Dockerfile#L4) · [Runtime 打包](../scripts/package-runtime.mjs#L88) · [现有格式命令](../package.json#L14)
+先由 `@hitchlet/controller` 依赖固定 Git 提交打包的 Foundation ESM 制品。公开 SDK、Contracts 和离线 Runtime 先沿用现有依赖闭包。Hitchlet Node 24、TypeScript 5.9 满足版本要求。Controller Dockerfile 在全源码复制前安装，需把 Foundation 制品提前复制到正确路径，再验证 `pnpm deploy --prod` 成品从空目录冷启动。若后来 SDK 或 Runtime 真需要 Foundation，则同步核对独立离线发行包及配对包。改造的手写 TypeScript 按 [Foundation 编码风格](https://github.com/DifferentiableAI/Foundation/blob/55b20271143b9990610f405005affb4fc1b3fc4a/CODING_STYLE.md) 写。Foundation 风格的集成模块及对应测试由 `pnpm foundation:style:check` 检查，避免 Prettier 改写 Allman 排版；现有格式命令继续检查仓库其余内容。风格与行为变化使用独立提交。 [Controller 构建](../Dockerfile#L4) · [Runtime 打包](../scripts/package-runtime.mjs#L88) · [格式命令](../package.json#L14)
 
 ## 5. 施工与验收顺序
 

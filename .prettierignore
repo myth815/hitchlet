@@ -14,9 +14,12 @@ README.md
 scripts/vendor/js-yaml-4.3.2/
 scripts/vendor/picomatch-4.0.7/
 
-# Foundation contract modules use Allman layout and explicit declarations.
+# Foundation modules use Allman layout. Run pnpm foundation:style:check.
 apps/controller/src/application/foundation-lease-contracts.ts
+apps/controller/src/http/foundation-event-stream.ts
+apps/controller/src/storage/foundation-lease-window.ts
 apps/controller/src/storage/foundation-ticket-commit.ts
 apps/controller/src/storage/foundation-ticket-store.ts
 apps/controller/test/foundation-lease.integration.test.ts
+apps/controller/test/foundation-storage-migration.test.ts
 apps/controller/test/foundation-ticket-store.test.ts

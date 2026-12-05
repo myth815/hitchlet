@@ -1,5 +1,6 @@
 import type { Storage } from "./index.js";
 import type { Statement } from "./protocol.js";
+import { initialClaimDeadlineFence } from "./foundation-lease-window.js";
 import { createHash } from "node:crypto";
 type Row = Record<string, string | number | bigint | null>;
 export class SQLiteRenewalStore {
@@ -229,7 +230,10 @@ export class SQLiteRenewalStore {
       },
     ];
     if (write) {
-      await write(statements);
+      const deadlineFence: Statement = initialClaimDeadlineFence(
+        input.renewalId,
+      );
+      await write([deadlineFence, ...statements]);
       return;
     }
     await this.db.batchTransaction(statements);

@@ -4,8 +4,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { TicketSettlementKind, TicketStatus } from "@differentiableai/foundation/tickets";
-import type { AcquireReceipt, AcquireRequest, PreparedTicketCommand, ReadyTicketView, RenewReceipt } from "@hitchlet/contracts";
+import type { AcquireReceipt, AcquireRequest, PreparedTicketCommand, ReadyTicketView, RenewOutcome, RenewReceipt } from "@hitchlet/contracts";
 import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import { expect, it } from "vitest";
 import { openStorage, type Storage } from "../dist/storage/index.js";
@@ -17,28 +18,56 @@ import { OperationWorker } from "../src/application/operations.js";
 import { TicketService } from "../src/application/tickets.js";
 import { loadConfig } from "../src/config.js";
 import { PersistentSimulator, type SimulatorFault } from "../src/providers/simulator.js";
+import type { SqlValue } from "../src/storage/protocol.js";
 
 /** Disposable Simulator inputs. Both the SQLite file and Provider state survive Controller reopen. */
 type LeaseFixture = {
+    /** Temporary root owned by the test. */
     readonly root: string;
+    /** SQLite directory shared by successive Controller instances. */
     readonly dataDir: string;
+    /** Durable simulated Provider directory. */
     readonly simulatorDir: string;
+    /** Bearer token for the initial consumer. */
     readonly token: string;
+    /** Consumer party that owns the test tickets. */
     readonly consumerId: string;
+    /** Operator allowed to rotate the test consumer's credential. */
     readonly adminId: string;
+    /** Ordinary acquisition request accepted by the seeded profiles. */
     readonly request: AcquireRequest;
 };
 
 /** Public API server plus the same application services normally driven by background lanes. */
 type LeaseController = {
+    /** Loopback origin for the SDK. */
     readonly origin: string;
+    /** Live test storage connection. */
     readonly storage: Storage;
+    /** Internal reader for Foundation contract state. */
     readonly contracts: FoundationLeaseContracts;
+    /** Scheduler service bound to this installation. */
     readonly tickets: TicketService;
+    /** Lease confirmation service for advancing the test deterministically. */
     readonly leases: LeaseService;
+    /** Worker that executes pending Simulator work. */
     readonly worker: OperationWorker;
+    /**
+     * Closes the instance before the fixture directory can be removed or reopened.
+     */
     close(): Promise<void>;
 };
+
+/** Selected fields from the durable cleanup operation. */
+interface CleanupOperationRow
+{
+    /** Original cleanup operation identifier. */
+    readonly id: string;
+    /** Allocation control version bound to this operation. */
+    readonly control_version: bigint;
+    /** Persisted execution state of the operation. */
+    readonly state: string;
+}
 
 /**
  * Initializes a fresh database using the real Simulator setup command.
@@ -50,7 +79,7 @@ async function seedFixture(): Promise<LeaseFixture>
     const dataDir: string = join(root, "ledger");
     try
     {
-        const { stdout } = await promisify(execFile)(process.execPath, [resolve("dist/init-simulator.js")], {
+        const { stdout }: Readonly<Record<"stdout", string>> = await promisify(execFile)(process.execPath, [resolve("dist/init-simulator.js")], {
             env: { DATA_DIR: dataDir },
         });
         return {
@@ -108,7 +137,7 @@ async function openController(
     let application: Awaited<ReturnType<typeof buildApp>> | undefined;
     try
     {
-        const installation: { readonly installation_id: string } | undefined = await storage.get(
+        const installation: Readonly<Record<"installation_id", string>> | undefined = await storage.get(
             "SELECT installation_id FROM installations WHERE singleton=1",
         );
         if (installation === undefined)
@@ -148,7 +177,6 @@ async function openController(
 
     /**
      * Closes the API connection before shutting down the SQLite worker.
-     * @returns Completion of both close operations.
      */
     async function close(): Promise<void>
     {
@@ -221,7 +249,7 @@ async function lostCommand(request: Promise<unknown>): Promise<PreparedTicketCom
  */
 async function outstanding(storage: Storage, ticketId: string): Promise<bigint>
 {
-    const result: { readonly n: bigint } | undefined = await storage.get(
+    const result: Readonly<Record<"n", bigint>> | undefined = await storage.get(
         "SELECT count(*) n FROM capacity_claims c JOIN allocations a ON a.id=c.allocation_id WHERE a.ticket_id=? AND c.state<>'released'",
         [ticketId],
     );
@@ -231,6 +259,64 @@ async function outstanding(storage: Storage, ticketId: string): Promise<bigint>
     }
     return result.n;
 }
+
+it("continues reserving queued work when a selected ticket is withdrawn concurrently", async function testQueuedCancellation(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    try
+    {
+        const running: LeaseController = await openController(fixture);
+        controller = running;
+        const sdk: HitchletClient = new HitchletClient(running.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const first: AcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "concurrent-cancel-first" });
+        const second: AcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "concurrent-cancel-second" });
+        const originalGet: Storage["get"] = running.storage.get;
+        let cancelledTicketId: string | undefined;
+        await running.tickets.refreshSimulatorFixtureObservation();
+        running.storage.get = cancelBeforeContractRead;
+
+        const reservation: Awaited<ReturnType<TicketService["reserveNext"]>> = await running.tickets.reserveNext();
+        const cancelled: string | undefined = cancelledTicketId;
+        if (cancelled === undefined)
+        {
+            throw new Error("Scheduler never read a fixture contract");
+        }
+        expect([first.ticket.id, second.ticket.id]).toContain(cancelled);
+        const remainingTicketId: string = cancelled === first.ticket.id ? second.ticket.id : first.ticket.id;
+        expect(reservation).toMatchObject({ ticketId: remainingTicketId });
+        expect(await sdk.tickets.get(cancelled)).toMatchObject({ phase: "released" });
+        expect(await running.contracts.read(cancelled)).toMatchObject({
+            status: TicketStatus.Settled, settlement: { kind: TicketSettlementKind.Withdrawn },
+        });
+        expect(await outstanding(running.storage, cancelled)).toBe(0n);
+        expect(await outstanding(running.storage, remainingTicketId)).toBe(1n);
+
+        /**
+         * Uses an ordinary cancellation after the scheduler takes its queued snapshot.
+         * @param sql - Statement sent to the fixture worker.
+         * @param params - Statement bindings.
+         * @returns The real read after any intervening cancellation completes.
+         */
+        async function cancelBeforeContractRead<TRow>(sql: string, params?: Parameters<Storage["get"]>[1]): Promise<TRow | undefined>
+        {
+            const ticketId: SqlValue | undefined = params?.[0];
+            if (cancelledTicketId === undefined && typeof ticketId === "string"
+                && sql.startsWith("SELECT revision, snapshot_json FROM foundation_ticket_ledgers"))
+            {
+                cancelledTicketId = ticketId;
+                await sdk.tickets.cancel(ticketId, {}, { idempotencyKey: "cancel-during-reservation" });
+                await running.worker.reconcileExpiries();
+            }
+            return originalGet<TRow>(sql, params);
+        }
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 15_000);
 
 it("preserves the original contract and public SDK commands across claim, credential rotation and Controller reopen", async function testLifecycle(): Promise<void>
 {
@@ -250,7 +336,7 @@ it("preserves the original contract and public SDK commands across claim, creden
         {
             throw new Error("Expected the original acquire command");
         }
-        const original: { readonly id: string } | undefined = await controller.storage.get(
+        const original: Readonly<Record<"id", string>> | undefined = await controller.storage.get(
             "SELECT id FROM tickets WHERE consumer_id=?", [fixture.consumerId],
         );
         if (original === undefined)
@@ -361,7 +447,7 @@ it("preserves the original contract and public SDK commands across claim, creden
             id: ticketId, cleanupStatus: "complete",
         });
         expect(await outstanding(controller.storage, ticketId)).toBe(0n);
-        const [cleanup]: readonly { readonly id: string; readonly control_version: bigint; readonly state: string }[] = await controller.storage.all(
+        const [cleanup]: readonly CleanupOperationRow[] = await controller.storage.all(
             `SELECT o.id,o.control_version,o.state FROM operations o JOIN allocations a ON a.id=o.allocation_id
              WHERE a.ticket_id=? AND o.kind='allocation.cleanup'`,
             [ticketId],
@@ -446,6 +532,121 @@ it("withdraws a queued contract and retains the claim when an unclaimed environm
         {
             return claimDeadline;
         }
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 15_000);
+
+it("does not accept a first claim after its deadline passes before the locked SQLite write", async function testLateFirstClaim(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    try
+    {
+        controller = await openController(fixture);
+        const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const acquired: AcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "late-first-claim-acquire" });
+        await controller.tickets.refreshSimulatorFixtureObservation();
+        const reservation: Awaited<ReturnType<TicketService["reserveNext"]>> = await controller.tickets.reserveNext();
+        expect(reservation).toMatchObject({ ticketId: acquired.ticket.id });
+        await controller.worker.reconcileBeforeScheduling();
+        const ready: ReadyTicketView = await sdk.tickets.waitUntilReady(acquired.ticket.id, { timeoutMilliseconds: 2_000 });
+        const pending: RenewOutcome = await controller.leases.renew(
+            fixture.consumerId,
+            acquired.ticket.id,
+            "late-first-claim-renewal",
+            {
+                generation: ready.lease.generation,
+                expectedLeaseVersion: ready.lease.version,
+                requestedTtlSec: 900,
+            },
+        );
+        expect(pending.outcome).toBe("pending");
+        const renewalId: string | undefined = pending.outcome === "pending" ? pending.renewal.id : undefined;
+        if (renewalId === undefined)
+        {
+            throw new Error("Expected the first claim to be pending");
+        }
+
+        let resumeCommit: (() => void) | undefined;
+        let signalCommitStarted: (() => void) | undefined;
+        const commitGate: Promise<void> = new Promise<void>((resolveGate: () => void) =>
+        {
+            resumeCommit = resolveGate;
+        });
+        const commitStarted: Promise<void> = new Promise<void>((resolveStarted: () => void) =>
+        {
+            signalCommitStarted = resolveStarted;
+        });
+        const decisionDeadline: number = Date.now() + 1_000;
+        await controller.storage.run(
+            "UPDATE lease_renewals SET decision_deadline_ms=? WHERE id=? AND state='pending'",
+            [decisionDeadline, renewalId],
+        );
+        const originalCommit: Storage["commitFoundationTicket"] = controller.storage.commitFoundationTicket.bind(controller.storage);
+        controller.storage.commitFoundationTicket = async function pauseBeforeLockedCommit(
+            write: Parameters<Storage["commitFoundationTicket"]>[0],
+        ): ReturnType<Storage["commitFoundationTicket"]>
+        {
+            signalCommitStarted?.();
+            await commitGate;
+            return originalCommit(write);
+        };
+
+        try
+        {
+            const reconciliation: Promise<number> = controller.leases.reconcilePending();
+            const reconciliationFinished: Promise<never> = reconciliation.then(failIfCommitWasSkipped);
+            let rejectTimeout: ((reason: unknown) => void) | undefined;
+            const timeout: Promise<never> = new Promise<never>((
+                _resolveTimeout: (value: never | PromiseLike<never>) => void,
+                reject: (reason: unknown) => void,
+            ) =>
+            {
+                rejectTimeout = reject;
+            });
+            const timeoutHandle: ReturnType<typeof setTimeout> = setTimeout(
+                function rejectIfCommitDidNotStart(): void
+                {
+                    rejectTimeout?.(new Error("First-claim commit did not start"));
+                },
+                3_000,
+            );
+            try
+            {
+                await Promise.race([commitStarted, timeout, reconciliationFinished]);
+            }
+            finally
+            {
+                clearTimeout(timeoutHandle);
+            }
+            await delay(Math.max(0, decisionDeadline - Date.now() + 5));
+            resumeCommit?.();
+            expect(await reconciliation).toBe(0);
+        }
+        finally
+        {
+            resumeCommit?.();
+            controller.storage.commitFoundationTicket = originalCommit;
+        }
+
+        /**
+         * Fails immediately when the worker skips the expected first-claim commit hook.
+         */
+        function failIfCommitWasSkipped(): never
+        {
+            throw new Error("First-claim reconciliation completed before its commit hook");
+        }
+
+        expect(await controller.storage.get("SELECT state FROM lease_renewals WHERE id=?", [renewalId])).toEqual({ state: "pending" });
+        expect(await controller.contracts.read(acquired.ticket.id)).toMatchObject({ status: "offered" });
+        expect(await controller.storage.get("SELECT claimed_at_ms FROM leases WHERE ticket_id=?", [acquired.ticket.id])).toEqual({ claimed_at_ms: null });
+        expect(await controller.leases.reconcilePending()).toBe(1);
+        expect(await controller.storage.get("SELECT state FROM lease_renewals WHERE id=?", [renewalId])).toEqual({ state: "rejected" });
+        expect(await controller.contracts.read(acquired.ticket.id)).toMatchObject({ status: "offered" });
     }
     finally
     {

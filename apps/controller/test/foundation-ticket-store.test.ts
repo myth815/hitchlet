@@ -7,10 +7,13 @@ import {
     TicketErrorCode,
     TicketManager,
     type ITicketPolicy,
+    type ITicketStore,
     type OfferTicketCommand,
     type TicketCommandRecord,
+    type TicketCommitResult,
     type TicketLedger,
     type TicketReceipt,
+    type TicketStoreCommit,
 } from '@differentiableai/foundation/tickets';
 import { afterEach, expect, it } from 'vitest';
 import { FoundationTicketStore } from '../dist/storage/foundation-ticket-store.js';
@@ -114,7 +117,9 @@ function conflictingIntent(record: TicketCommandRecord<Scope, Evidence>): readon
     }];
 }
 
-/** Closes SQLite before disposing its fixture files. */
+/**
+ * Closes SQLite before disposing its fixture files.
+ */
 async function closeFixtures(): Promise<void>
 {
     for (const fixture of fixtures.splice(0))
@@ -126,7 +131,9 @@ async function closeFixtures(): Promise<void>
 
 afterEach(closeFixtures);
 
-/** Verifies committed receipts and companion writes survive controller restart and replay. */
+/**
+ * Verifies committed receipts and companion writes survive controller restart and replay.
+ */
 async function checkRestart(): Promise<void>
 {
     const fixture: Fixture = await openFixture();
@@ -152,7 +159,9 @@ async function checkRestart(): Promise<void>
 
 it('commits a physical intent and its original receipt together, including after restart', checkRestart);
 
-/** Verifies a companion resource CAS rolls back earlier statements and the Foundation receipt. */
+/**
+ * Verifies a companion resource CAS rolls back earlier statements and the Foundation receipt.
+ */
 async function checkCompanionRollback(): Promise<void>
 {
     const fixture: Fixture = await openFixture();
@@ -181,7 +190,9 @@ function earlyClock(): number
     return 1;
 }
 
-/** Verifies SQLite can refuse a deadline the application thought was still in the future. */
+/**
+ * Verifies SQLite can refuse a deadline the application thought was still in the future.
+ */
 async function checkDatabaseClock(): Promise<void>
 {
     const fixture: Fixture = await openFixture();
@@ -216,7 +227,9 @@ async function checkDatabaseClock(): Promise<void>
 
 it('uses the database clock and writes nothing outside the commit window', checkDatabaseClock);
 
-/** Verifies concurrent writers read the winning revision and append their own records once. */
+/**
+ * Verifies concurrent writers read the winning revision and append their own records once.
+ */
 async function checkRevisionRace(): Promise<void>
 {
     const fixture: Fixture = await openFixture();
@@ -234,7 +247,9 @@ async function checkRevisionRace(): Promise<void>
 
 it('resolves competing ledger revisions without duplicating physical intents', checkRevisionRace);
 
-/** Verifies that a matching revision cannot overwrite a previously issued receipt. */
+/**
+ * Verifies that a matching revision cannot overwrite a previously issued receipt.
+ */
 async function checkHistoryImmutable(): Promise<void>
 {
     const fixture: Fixture = await openFixture();
@@ -262,3 +277,66 @@ async function checkHistoryImmutable(): Promise<void>
 }
 
 it('rejects rewritten command history even when the expected revision matches', checkHistoryImmutable);
+
+/**
+ * Verifies the locked adapter rejects candidates whose projection or receipt does not match replay.
+ */
+async function checkInvalidAppendProjection(): Promise<void>
+{
+    const fixture: Fixture = await openFixture();
+    const store: FoundationTicketStore<Scope, Evidence> = new FoundationTicketStore<Scope, Evidence>(
+        fixture.storage,
+        'root',
+        physicalIntent,
+    );
+    const manager: TicketManager<Scope, Evidence> = new TicketManager<Scope, Evidence>(store, policy);
+    await manager.execute(offer('original'));
+    const before: TicketLedger<Scope, Evidence> = await store.load();
+    let staged: TicketStoreCommit<Scope, Evidence> | undefined;
+    const preview: ITicketStore<Scope, Evidence> = {
+        load: () => store.load(),
+        async commit(request: TicketStoreCommit<Scope, Evidence>): Promise<TicketCommitResult>
+        {
+            staged = request;
+            return { kind: 'committed', committedAt: Date.now() };
+        },
+    };
+    await new TicketManager<Scope, Evidence>(preview, policy).execute(offer('next'));
+    expect(staged).toBeDefined();
+    if (staged === undefined)
+    {
+        throw new Error('The fixture did not capture its prepared Foundation append');
+    }
+
+    const invalidProjection: TicketLedger<Scope, Evidence> = {
+        ...staged.next,
+        tickets: before.tickets,
+    };
+    await expect(store.commit({ ...staged, next: invalidProjection })).rejects.toMatchObject({
+        code: 'STORAGE_QUERY_FAILED',
+    });
+
+    const lastRecord: TicketCommandRecord<Scope, Evidence> | undefined = staged.next.commands.at(-1);
+    if (lastRecord === undefined)
+    {
+        throw new Error('The fixture append did not include a command record');
+    }
+    const invalidReceipt: TicketCommandRecord<Scope, Evidence> = {
+        ...lastRecord,
+        receipt: { ...lastRecord.receipt, changes: [] },
+    };
+    const invalidReceiptLedger: TicketLedger<Scope, Evidence> = {
+        ...staged.next,
+        commands: [...staged.next.commands.slice(0, -1), invalidReceipt],
+    };
+    await expect(store.commit({ ...staged, next: invalidReceiptLedger })).rejects.toMatchObject({
+        code: 'STORAGE_QUERY_FAILED',
+    });
+
+    expect(await store.load()).toEqual(before);
+    expect(await fixture.storage.all('SELECT command_id FROM fixture_intents ORDER BY command_id')).toEqual([
+        { command_id: 'offer-original' },
+    ]);
+}
+
+it('rejects a mismatched projection or appended receipt before writing either ledger', checkInvalidAppendProjection);

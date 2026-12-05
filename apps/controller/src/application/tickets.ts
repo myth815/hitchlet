@@ -202,7 +202,9 @@ export class TicketService {
         storageGrantIds: storageRows.map((s) => s.grantId),
         key,
       };
-      const issue = this.contracts.issue.bind(
+      const issue: NonNullable<
+        Parameters<SQLiteTicketStore["createQueuedTicket"]>[1]
+      > = this.contracts.issue.bind(
         this.contracts,
         {
           ticketId,
@@ -681,15 +683,21 @@ export class TicketService {
               contract.lease.provisioningTimeoutSeconds,
             ),
           };
-          const begin = this.contracts.begin.bind(this.contracts, {
-            kind: LeaseContractEvidenceKind.Provision,
-            ticketId: reservation.ticketId,
-            allocationId: reservation.allocationId,
-            leaseId: reservation.leaseId,
-            generation: reservation.generation,
-            controlVersion: 1,
-            operationId: reservation.operationId,
-          });
+          const begin: NonNullable<
+            Parameters<SQLiteTicketStore["reserve"]>[1]
+          > = this.contracts.begin.bind(
+            this.contracts,
+            {
+              kind: LeaseContractEvidenceKind.Provision,
+              ticketId: reservation.ticketId,
+              allocationId: reservation.allocationId,
+              leaseId: reservation.leaseId,
+              generation: reservation.generation,
+              controlVersion: 1,
+              operationId: reservation.operationId,
+            },
+            reservation.ticketVersion,
+          );
           await this.store.reserve(reservation, begin);
           return {
             ticketId: String(ticket.id),

@@ -192,7 +192,6 @@ export class FoundationLeaseContracts
      * @param scope - Frozen resource envelope.
      * @param consumerId - Party entitled to claim the resulting lease.
      * @param statements - Existing ticket, idempotency and grant writes.
-     * @returns Completion of the combined write.
      */
     public async issue(scope: LeaseContractScope, consumerId: string, statements: readonly Statement[]): Promise<void>
     {
@@ -212,10 +211,11 @@ export class FoundationLeaseContracts
     /**
      * Binds external fulfillment to the exact allocation, claim and provision intent.
      * @param reference - Values frozen by the existing reservation transaction.
+     * @param expectedTicketVersion - Version of the queued physical ticket seen by the scheduler.
      * @param statements - Original physical reservation writes.
-     * @returns Completion of the original reservation and any contract write.
+     * @throws {StorageError} The queued reservation candidate changed before the contract command.
      */
-    public async begin(reference: LeaseContractEvidence, statements: readonly Statement[]): Promise<void>
+    public async begin(reference: LeaseContractEvidence, expectedTicketVersion: number, statements: readonly Statement[]): Promise<void>
     {
         const ticket: HitchletLeaseContract | undefined = await this.read(reference.ticketId);
         if (ticket === undefined)
@@ -223,14 +223,32 @@ export class FoundationLeaseContracts
             await this.storage.batchTransaction(statements);
             return;
         }
-        await this.execute({
-            id: `provision:${reference.operationId}`,
-            kind: TicketCommandKind.BeginFulfillment,
-            ticketId: ticket.id,
-            expectedRevision: ticket.revision,
-            actorId: executionParty,
-            evidence: reference,
-        }, statements);
+        try
+        {
+            await this.execute({
+                id: `provision:${reference.operationId}`,
+                kind: TicketCommandKind.BeginFulfillment,
+                ticketId: ticket.id,
+                expectedRevision: ticket.revision,
+                actorId: executionParty,
+                evidence: reference,
+            }, statements);
+        }
+        catch (error: unknown)
+        {
+            if (error instanceof TicketError && error.code === TicketErrorCode.InvalidState)
+            {
+                const queued: Readonly<Record<"id", string>> | undefined = await this.storage.get(
+                    "SELECT id FROM tickets WHERE id = ? AND version = ? AND phase = 'queued'",
+                    [reference.ticketId, expectedTicketVersion],
+                );
+                if (queued === undefined)
+                {
+                    throw new StorageError("STORAGE_CAS_FAILED", "Queued reservation candidate changed before fulfillment");
+                }
+            }
+            throw error;
+        }
     }
 
     /**
@@ -239,7 +257,6 @@ export class FoundationLeaseContracts
      * @param consumerId - Authenticated consumer that submitted the claim.
      * @param renewalId - Persisted proposal supplying stable command identity.
      * @param statements - Existing confirmed-receipt and lease writes.
-     * @returns Completion of the original confirmation and any contract write.
      */
     public async accept(ticketId: string, consumerId: string, renewalId: string, statements: readonly Statement[]): Promise<void>
     {
@@ -295,7 +312,6 @@ export class FoundationLeaseContracts
     /**
      * Records the original recall and settles it only from verified cleanup.
      * @param fact - Termination and, when available, the exact cleanup operation.
-     * @returns Completion of applicable contract writes.
      */
     private async reconcileTermination(fact: TerminationFact): Promise<void>
     {

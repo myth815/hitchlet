@@ -11,7 +11,8 @@
     "typecheck": "pnpm --filter @hitchlet/sdk... build && pnpm -r exec tsc --noEmit -p tsconfig.json",
     "test": "pnpm run build && pnpm -r exec vitest run",
     "dev": "node scripts/dev.mjs",
-    "format:check": "prettier --check .",
+    "foundation:style:check": "node scripts/check-foundation-style.mjs",
+    "format:check": "pnpm foundation:style:check && prettier --check .",
     "format": "prettier --write ."
   },
   "devDependencies": {
