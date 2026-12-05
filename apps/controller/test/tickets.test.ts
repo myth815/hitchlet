@@ -117,12 +117,11 @@ function tartNetworkCleanupReceipt(
 
 const dirs: string[] = [];
 const opened: Awaited<ReturnType<typeof openStorage>>[] = [];
-async function fixture(tartMode?: "isolated") {
+async function fixture(tartMode?: "isolated", now: number = 1_790_000_000_000) {
   const dir = await mkdtemp(join(tmpdir(), "hitchlet-tickets-"));
   dirs.push(dir);
   const storage = await openStorage(dir);
   opened.push(storage);
-  const now = 1_790_000_000_000;
   const auth = JSON.stringify({
     imageIds: "all",
     nodeIds: ["40000000-0000-4000-8000-000000000001"],
@@ -139,13 +138,13 @@ async function fixture(tartMode?: "isolated") {
   await storage.batchTransaction([
     {
       kind: "run",
-      sql: "INSERT INTO consumers(id,name,kind,authorization_json,quota_json,created_at_ms) VALUES('10000000-0000-4000-8000-000000000001','one','agent',?,?,?)",
-      params: [auth, quota, now],
+      sql: "INSERT INTO consumers(id,name,kind,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES('10000000-0000-4000-8000-000000000001','one','agent',?,?,?,?)",
+      params: [auth, quota, now, now],
     },
     {
       kind: "run",
-      sql: "INSERT INTO consumers(id,name,kind,authorization_json,quota_json,created_at_ms) VALUES('10000000-0000-4000-8000-000000000002','two','agent',?,?,?)",
-      params: [auth, quota, now],
+      sql: "INSERT INTO consumers(id,name,kind,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES('10000000-0000-4000-8000-000000000002','two','agent',?,?,?,?)",
+      params: [auth, quota, now, now],
     },
     {
       kind: "run",
@@ -2856,7 +2855,10 @@ describe("Tart VM ticket ledger integration", () => {
       storage,
       dir,
       now,
-    } = await fixture(networkMode === "isolated" ? "isolated" : undefined);
+    } = await fixture(
+      networkMode === "isolated" ? "isolated" : undefined,
+      Date.now(),
+    );
     const consumerId = "10000000-0000-4000-8000-000000000001";
     const installId = "tart-test-installation";
     const nodeId = "40000000-0000-4000-8000-000000000002";
