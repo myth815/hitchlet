@@ -1,0 +1,22 @@
+{
+  "id": "storage-ledger",
+  "writeSet": {
+    "implementation": [
+      "src/persistence/index.ts",
+      "src/persistence/protocol.ts",
+      "src/persistence/index.ts",
+      "scripts/copy-schema.mjs"
+    ],
+    "tests": ["test/storage.test.ts", "test/fixtures/crash-worker.mjs"],
+    "assets": [
+      "src/persistence/README.md",
+      "../../packages/sqlite/src/migrations/001-initial.sql",
+      "../../packages/sqlite/src/migrations/004-managed-resource-identities.sql"
+    ]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend test test/storage.test.ts"
+    }
+  ]
+}

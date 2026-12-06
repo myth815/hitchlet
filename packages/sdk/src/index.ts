@@ -17,7 +17,10 @@ import type {
   ImageVersionView,
   Id,
   PageQuery,
+  LegacyTicketClient,
+  TicketCapabilityClient,
   TicketClient,
+  TicketEvidenceClient,
 } from "@hitchlet/contracts/public";
 import type { HealthResponse } from "@hitchlet/contracts/health";
 import {
@@ -27,6 +30,7 @@ import {
   type SdkOptions,
 } from "./transport.js";
 import { TicketCommands } from "./tickets.js";
+import { ConsumerTickets } from "./consumer-tickets.js";
 import { SessionCommands } from "./session.js";
 import { AdminCommands } from "./admin.js";
 import { ManagementSchemas } from "@hitchlet/contracts/admin";
@@ -37,6 +41,8 @@ export {
   TicketCleanupProofSchema,
   ReadyTicketCleanupProofSchema,
   PreReadyTicketCleanupProofSchema,
+  PreparedConsumerAcquireCommandSchema,
+  PreparedConsumerEndCommandSchema,
 } from "@hitchlet/contracts";
 export { AdminCommands } from "./admin.js";
 export { OperationFailureSchema } from "@hitchlet/contracts/admin";
@@ -102,6 +108,12 @@ export class HitchletClient implements ComputeClient {
   readonly admin: AdminCommands;
   readonly session: Pick<SessionCommands, "create" | "me" | "logout">;
   readonly tickets: TicketClient;
+  /** Operations on an environment already assigned to the consumer. */
+  readonly ticketCapabilities: TicketCapabilityClient;
+  /** Delivery and closure evidence for an integration that manages attached resources. */
+  readonly ticketEvidence: TicketEvidenceClient;
+  /** @deprecated Existing integrations only. New workflows use tickets. */
+  readonly legacyTickets: LegacyTicketClient;
   readonly environments: {
     list(query?: EnvironmentListQuery): Promise<CursorPage<EnvironmentView>>;
     get(environmentId: Id): Promise<EnvironmentView>;
@@ -133,7 +145,27 @@ export class HitchletClient implements ComputeClient {
     this.http = new HttpTransport(baseUrl, options);
     this.admin = new AdminCommands(this.http);
     this.session = new SessionCommands(this.http);
-    this.tickets = new TicketCommands(this.http);
+    const lifecycle: TicketCommands = new TicketCommands(this.http);
+    const consumer: ConsumerTickets = new ConsumerTickets(this.http);
+    this.tickets = {
+      acquire: consumer.acquire.bind(consumer),
+      get: consumer.get.bind(consumer),
+      end: consumer.end.bind(consumer),
+      list: consumer.list.bind(consumer),
+    };
+    this.legacyTickets = lifecycle;
+    this.ticketCapabilities = {
+      getAccess: lifecycle.getAccess.bind(lifecycle),
+      console: lifecycle.console.bind(lifecycle),
+      mountVsCode: lifecycle.mountVsCode.bind(lifecycle),
+      prepareConsoleCredentials:
+        lifecycle.prepareConsoleCredentials.bind(lifecycle),
+      getConsoleCredentials: lifecycle.getConsoleCredentials.bind(lifecycle),
+    };
+    this.ticketEvidence = {
+      readyInventory: lifecycle.readyInventory.bind(lifecycle),
+      cleanupProof: lifecycle.cleanupProof.bind(lifecycle),
+    };
     this.environments = {
       list: async (query = {}) =>
         this.http.request(

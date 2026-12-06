@@ -1,14 +1,20 @@
 import React from "react";
-import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
+import {
+  ComputeClientError,
+  HitchletClient,
+  PreparedConsumerAcquireCommandSchema,
+  PreparedConsumerEndCommandSchema,
+} from "@hitchlet/sdk";
 import type {
   AuthenticatedPrincipal,
   AcquireRequest,
   PreparedTicketCommand,
-  TicketSummary,
-  TicketView,
+  ConsumerTicketSummary,
+  ConsumerTicketView,
 } from "@hitchlet/sdk";
 import {
   cleanupLabel,
+  consumerTicketLabel,
   dateLabel,
   phaseLabel,
   reasonLabel,
@@ -19,6 +25,7 @@ import {
   preparedHint,
   readPrepared,
   savePrepared,
+  type BrowserTicketCommand,
 } from "./prepared.js";
 import {
   AcquirePanel,
@@ -131,7 +138,7 @@ function TicketCleanupEvidence({
   environmentId: string;
 }) {
   const [result, setResult] = React.useState<Awaited<
-    ReturnType<HitchletClient["tickets"]["cleanupProof"]>
+    ReturnType<HitchletClient["ticketEvidence"]["cleanupProof"]>
   > | null>(null);
   const [message, setMessage] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -140,7 +147,7 @@ function TicketCleanupEvidence({
     setMessage("");
     try {
       setResult(
-        await client.tickets.cleanupProof(id, {
+        await client.ticketEvidence.cleanupProof(id, {
           leaseId,
           generation,
           expected: { allocationId: environmentId },
@@ -261,7 +268,9 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const [issuedCredential, setIssuedCredential] = React.useState("");
   const [health, setHealth] = React.useState<Health | null>(null);
   const [healthError, setHealthError] = React.useState("");
-  const [tickets, setTickets] = React.useState<readonly TicketSummary[]>([]);
+  const [tickets, setTickets] = React.useState<
+    readonly ConsumerTicketSummary[]
+  >([]);
   const [listLoading, setListLoading] = React.useState(false);
   const [listError, setListError] = React.useState("");
   const previousCursors = React.useRef(new Map<string, string | null>());
@@ -269,7 +278,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     ? previousCursors.current.get(JSON.stringify([phase, cursor]))
     : undefined;
   const [nextCursor, setNextCursor] = React.useState<string | null>(null);
-  const [detail, setDetail] = React.useState<TicketView | null>(null);
+  const [detail, setDetail] = React.useState<ConsumerTicketView | null>(null);
   const [detailError, setDetailError] = React.useState("");
   const [images, setImages] = React.useState<
     Awaited<ReturnType<typeof client.images.list>>["items"]
@@ -292,7 +301,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     hostKeyFingerprint: string | null;
     expiresAt: string;
   } | null>(null);
-  const [reclaimConfirmed, setReclaimConfirmed] = React.useState(false);
   const [loginToken, setLoginToken] = React.useState("");
   const principalRef = React.useRef(principal);
   const sessionEpoch = React.useRef(0);
@@ -301,25 +309,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const detailRequest = React.useRef(0);
   const writeLock = React.useRef(false);
   const accessTimer = React.useRef<number | undefined>(undefined);
-  const mounted = React.useRef(true);
 
   React.useEffect(() => {
-    mounted.current = true;
     return () => {
-      mounted.current = false;
       if (accessTimer.current !== undefined)
         window.clearTimeout(accessTimer.current);
     };
   }, []);
-
-  const waitForRelease = React.useCallback(
-    (ticketId: string, epoch: number) =>
-      client.tickets.waitUntilReleased(ticketId, {
-        timeoutMilliseconds: 300_000,
-        isCancelled: () => !mounted.current || epoch !== sessionEpoch.current,
-      }),
-    [client],
-  );
 
   const clearSession = React.useCallback(() => {
     sessionEpoch.current += 1;
@@ -340,7 +336,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     setCommands([]);
     setGrant(null);
     setIssuedCredential("");
-    setReclaimConfirmed(false);
     setBusy("");
     setNotice("");
     setError("");
@@ -619,7 +614,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     setGrant(null);
     if (accessTimer.current !== undefined)
       window.clearTimeout(accessTimer.current);
-    setReclaimConfirmed(false);
     if (!selectedId || !principal) return;
     void refreshDetail(selectedId);
     const timer = window.setInterval(() => {
@@ -632,13 +626,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   }, [selectedId, principal, refreshDetail]);
 
   React.useEffect(() => {
-    if (detail?.phase === "ready" && detail.lease?.state === "active") return;
+    if (detail?.status === "ready" && detail.lease?.state === "active") return;
     if (accessTimer.current !== undefined) {
       window.clearTimeout(accessTimer.current);
       accessTimer.current = undefined;
     }
     setGrant(null);
-  }, [detail?.phase, detail?.lease?.state]);
+  }, [detail?.status, detail?.lease?.state]);
 
   const completeCommand = (consumerId: string, key: string) => {
     forgetPrepared(consumerId, key);
@@ -649,7 +643,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     const epoch = sessionEpoch.current;
     let key: string | undefined;
     return {
-      onPrepared: async (command: PreparedTicketCommand): Promise<void> => {
+      onPrepared: async (command: BrowserTicketCommand): Promise<void> => {
         if (
           epoch !== sessionEpoch.current ||
           principalRef.current?.consumerId !== consumerId
@@ -791,26 +785,37 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   async function resumeCommand(item: ReturnType<typeof readPrepared>[number]) {
     if (!principal) return;
     const hint = preparedHint(item.command);
-    const epoch = sessionEpoch.current;
     await runWrite(
       "恢复原请求中",
-      async () => {
-        // The SDK validates this untrusted sessionStorage value with the shared runtime schema.
-        const command = item.command as PreparedTicketCommand;
-        const result = await client.tickets.resume(command);
-        if (
-          (hint.kind === "release" || hint.kind === "cancel") &&
-          hint.ticketId
-        )
-          await waitForRelease(hint.ticketId, epoch);
-        return result;
+      async (): Promise<string | null> => {
+        const acquire = PreparedConsumerAcquireCommandSchema.safeParse(
+          item.command,
+        );
+        if (acquire.success) {
+          const receipt = await client.tickets.acquire(acquire.data.request, {
+            idempotencyKey: acquire.data.idempotencyKey,
+          });
+          return receipt.ticket.id;
+        }
+        const end = PreparedConsumerEndCommandSchema.safeParse(item.command);
+        if (end.success) {
+          const current = await client.tickets.end(end.data.ticketId, {
+            idempotencyKey: end.data.idempotencyKey,
+          });
+          return current.id;
+        }
+        // This browser may have saved a request before the consumer API migration.
+        const old = await client.legacyTickets.resume(
+          item.command as PreparedTicketCommand,
+        );
+        return "ticket" in old ? old.ticket.id : hint.ticketId;
       },
-      () => {
+      (ticketId) => {
         if (hint.idempotencyKey)
           completeCommand(principal.consumerId, hint.idempotencyKey);
-        setNotice("原准备请求已恢复并取得服务端结果。");
-        navigate(workspaceHref("tickets", hint.ticketId ?? null));
-        if (hint.ticketId) void refreshDetail(hint.ticketId);
+        setNotice("已取得原请求的服务端结果。");
+        navigate(workspaceHref("tickets", ticketId));
+        if (ticketId) void refreshDetail(ticketId);
       },
     );
   }
@@ -823,7 +828,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     generation: number;
   } | null>(null);
   currentAccess.current =
-    ticket?.phase === "ready" && lease?.state === "active"
+    ticket?.status === "ready" && lease?.state === "active"
       ? { ticketId: ticket.id, leaseId: lease.id, generation: lease.generation }
       : null;
   const grant =
@@ -845,33 +850,16 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     principal.role !== "viewer" &&
     principal.scopes.includes("tickets:write") &&
     ticket?.consumerId === principal.consumerId;
-  const canClaim =
-    canOperate &&
-    ticket?.phase === "ready" &&
-    lease?.state === "active" &&
-    !lease.claimedAt &&
-    !ticket.renewalPending;
-  const canRenew =
-    canOperate &&
-    ticket?.phase === "ready" &&
-    lease?.state === "active" &&
-    !!lease.claimedAt &&
-    !ticket.renewalPending;
   const canAccess =
     canOperate &&
-    ticket?.phase === "ready" &&
+    ticket?.status === "ready" &&
     ticket.acceptedRequest.access.protocol !== "none" &&
     lease?.state === "active" &&
     !!lease.claimedAt;
-  const canCancel =
+  const canEnd =
     canRequestTermination &&
-    !!ticket &&
-    !["releasing", "released"].includes(ticket.phase);
-  const canRelease =
-    canRequestTermination &&
-    ticket?.phase === "ready" &&
-    lease?.state === "active";
-  const pendingFor = (kind: PreparedTicketCommand["kind"], ticketId?: string) =>
+    (ticket?.status === "pending" || ticket?.status === "ready");
+  const pendingFor = (kind: BrowserTicketCommand["kind"], ticketId?: string) =>
     commands.some((item) => {
       const hint = preparedHint(item.command);
       return hint.kind === kind && (!ticketId || hint.ticketId === ticketId);
@@ -888,23 +876,19 @@ export function App({ client: injected }: { client?: HitchletClient }) {
           : "环境工作台";
   const nextStep = !ticket
     ? ""
-    : ticket.cleanupStatus === "blocked"
-      ? "回收受阻，容量仍被占用。查看下方原因并联系管理员查实。"
-      : ticket.phase === "queued"
-        ? "正在等待匹配与容量；可查看阻断原因，或取消申请。"
-        : ticket.renewalPending
-          ? "续租提案仍在裁决；原租期截止仍有效。等待原提案裁决后刷新详情。"
-          : ticket.phase === "reserved" || ticket.phase === "provisioning"
-            ? "资源已预留，正在准备环境。准备完成后才能接用。"
-            : ticket.phase === "ready" && !lease?.claimedAt
-              ? "环境已就绪，请在首次接用截止前接用。"
-              : ticket.phase === "ready"
-                ? ticket.acceptedRequest.access.protocol === "none"
-                  ? "环境已接用。可以续租，或保存数据后归还。"
-                  : "环境已接用。可获取连接材料、续租，或保存数据后归还。"
-                : ticket.phase === "releasing"
-                  ? "正在查实回收。完成前仍占用容量，请等待确认。"
-                  : "环境已释放。需要继续工作时，请重新申请环境。";
+    : {
+        pending:
+          ticket.progress === "queued"
+            ? "等待可用容量。"
+            : "Hitchlet 正在准备环境。",
+        ready: "环境已可用。用完后可以主动归还。",
+        closing:
+          ticket.cleanupStatus === "blocked"
+            ? "回收仍在核对，请查看后续进度。"
+            : "环境正在回收，完成后会更新这张票。",
+        closed: "这张票已结束。",
+        failed: "环境未能交付，请查看票据原因。",
+      }[ticket.status];
 
   return (
     <ConsoleShell
@@ -1204,10 +1188,12 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                       <div>
                         <div className="section-kicker">Ticket 详情</div>
                         <h2>
-                          {ticket.phase === "ready" && lease?.claimedAt
-                            ? "使用中"
-                            : phaseLabel(ticket.phase)}{" "}
-                          <span className="version-tag">v{ticket.version}</span>
+                          {consumerTicketLabel(ticket.status, ticket.progress)}
+                          {!tenantOnly ? (
+                            <span className="version-tag">
+                              v{ticket.version}
+                            </span>
+                          ) : null}
                         </h2>
                       </div>
                       <button
@@ -1251,13 +1237,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                         <dt>申请</dt>
                         <dd>{dateLabel(ticket.createdAt)}</dd>
                       </div>
-                      {ticket.readyAt ? (
+                      {ticket.status === "ready" && ticket.readyAt ? (
                         <div>
                           <dt>环境就绪</dt>
                           <dd>{dateLabel(ticket.readyAt)}</dd>
                         </div>
                       ) : null}
-                      {lease?.claimedAt ? (
+                      {!tenantOnly && lease?.claimedAt ? (
                         <div>
                           <dt>接用</dt>
                           <dd>{dateLabel(lease.claimedAt)}</dd>
@@ -1270,277 +1256,203 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                         </div>
                       ) : null}
                     </dl>
-                    <ol className="lifecycle-steps" aria-label="环境生命周期">
-                      {(
-                        [
-                          "queued",
-                          "reserved",
-                          "provisioning",
-                          "ready",
-                          "releasing",
-                          "released",
-                        ] as const
-                      ).map((step) => (
-                        <li
-                          key={step}
-                          aria-current={
-                            ticket.phase === step ? "step" : undefined
-                          }
-                        >
-                          {step === "ready" && lease?.claimedAt
-                            ? "使用中"
-                            : phaseLabel(step)}
-                        </li>
-                      ))}
-                    </ol>
+                    {!tenantOnly ? (
+                      <ol className="lifecycle-steps" aria-label="环境生命周期">
+                        {(
+                          [
+                            "queued",
+                            "reserved",
+                            "provisioning",
+                            "ready",
+                            "releasing",
+                            "released",
+                          ] as const
+                        ).map((step) => (
+                          <li
+                            key={step}
+                            aria-current={
+                              ticket.phase === step ? "step" : undefined
+                            }
+                          >
+                            {step === "ready" && lease?.claimedAt
+                              ? "使用中"
+                              : phaseLabel(step)}
+                          </li>
+                        ))}
+                      </ol>
+                    ) : null}
                     <div className="next-step">
                       <b>下一步</b>
                       <p>{nextStep}</p>
-                      {lease && ticket.phase === "ready" ? (
+                      {ticket.status === "ready" && ticket.expiresAt ? (
                         <p>
-                          <strong>
-                            {lease.claimedAt ? "当前到期" : "首次接用截止"}：
-                            {dateLabel(
-                              lease.claimedAt ? lease.expiresAt : lease.claimBy,
-                            )}
-                          </strong>
+                          <strong>可用至 {dateLabel(ticket.expiresAt)}</strong>
                         </p>
+                      ) : null}
+                      {ticket.terminalReason ? (
+                        <p>{terminalLabel(ticket.terminalReason)}</p>
+                      ) : ticket.reason ? (
+                        <p>{reasonLabel(ticket.reason)}</p>
                       ) : null}
                     </div>
                     {tenantOnly ? (
                       <TicketEnvironmentSection
                         client={client}
                         ticketId={ticket.id}
-                        environmentId={ticket.environmentId}
+                        environmentId={
+                          ticket.status === "pending"
+                            ? null
+                            : ticket.environmentId
+                        }
                         refreshRevision={refreshRevision}
                         onUnauthorized={safeError}
                       />
                     ) : null}
-                    <details className="technical-details">
-                      <summary>
-                        {tenantOnly ? "资源与租约明细" : "资源、放置与租约明细"}
-                      </summary>
-                      {ticket.networkMode === "trusted_nat" ? (
-                        <p>
-                          受信任 NAT：可访问网络资源，不提供强网络隔离，不实施
-                          Profile 来源、出口或 IPv6 限制。
-                        </p>
-                      ) : ticket.networkMode === "isolated_vm" ? (
-                        <p>
-                          Softnet 强隔离：按冻结网络 Profile
-                          实施来源和出口限制。
-                        </p>
-                      ) : null}
-                      <div className="detail-grid">
-                        <div>
-                          <small>镜像版本</small>
-                          <b>{ticket.acceptedRequest.image.versionId}</b>
-                        </div>
-                        <div>
-                          <small>资源合同 · request / limit</small>
-                          <b>
-                            {ticket.acceptedRequest.resources.request.cpuMillis}{" "}
-                            / {ticket.acceptedRequest.resources.limit.cpuMillis}
-                            m CPU ·{" "}
-                            {ticket.acceptedRequest.resources.request.memoryMiB}{" "}
-                            / {ticket.acceptedRequest.resources.limit.memoryMiB}{" "}
-                            MiB 内存 ·{" "}
-                            {
-                              ticket.acceptedRequest.resources.request
-                                .scratchMiB
-                            }{" "}
-                            /{" "}
-                            {ticket.acceptedRequest.resources.limit.scratchMiB}{" "}
-                            MiB 临时盘
-                          </b>
-                          <span>
-                            {ticket.acceptedRequest.resources
-                              .scratchEnforcement === "required"
-                              ? "要求硬限额"
-                              : "空间预算，不保证硬限额"}
-                          </span>
-                        </div>
-                        {!tenantOnly ? (
+                    {!tenantOnly ? (
+                      <details className="technical-details">
+                        <summary>资源、放置与租约明细</summary>
+                        {ticket.networkMode === "trusted_nat" ? (
+                          <p>
+                            受信任 NAT：可访问网络资源，不提供强网络隔离，不实施
+                            Profile 来源、出口或 IPv6 限制。
+                          </p>
+                        ) : ticket.networkMode === "isolated_vm" ? (
+                          <p>
+                            Softnet 强隔离：按冻结网络 Profile
+                            实施来源和出口限制。
+                          </p>
+                        ) : null}
+                        <div className="detail-grid">
                           <div>
-                            <small>放置</small>
+                            <small>镜像版本</small>
+                            <b>{ticket.acceptedRequest.image.versionId}</b>
+                          </div>
+                          <div>
+                            <small>资源合同 · request / limit</small>
                             <b>
-                              {ticket.placement
-                                ? `${ticket.placement.guestOs ?? "OS 未报告"} · ${ticket.placement.architecture} · ${ticket.placement.provider}`
-                                : "尚未分配"}
+                              {
+                                ticket.acceptedRequest.resources.request
+                                  .cpuMillis
+                              }{" "}
+                              /{" "}
+                              {ticket.acceptedRequest.resources.limit.cpuMillis}
+                              m CPU ·{" "}
+                              {
+                                ticket.acceptedRequest.resources.request
+                                  .memoryMiB
+                              }{" "}
+                              /{" "}
+                              {ticket.acceptedRequest.resources.limit.memoryMiB}{" "}
+                              MiB 内存 ·{" "}
+                              {
+                                ticket.acceptedRequest.resources.request
+                                  .scratchMiB
+                              }{" "}
+                              /{" "}
+                              {
+                                ticket.acceptedRequest.resources.limit
+                                  .scratchMiB
+                              }{" "}
+                              MiB 临时盘
                             </b>
                             <span>
-                              {ticket.placement
-                                ? `Node ${ticket.placement.nodeId}`
-                                : "等待调度"}
+                              {ticket.acceptedRequest.resources
+                                .scratchEnforcement === "required"
+                                ? "要求硬限额"
+                                : "空间预算，不保证硬限额"}
                             </span>
                           </div>
+                          {!tenantOnly ? (
+                            <div>
+                              <small>放置</small>
+                              <b>
+                                {ticket.placement
+                                  ? `${ticket.placement.guestOs ?? "OS 未报告"} · ${ticket.placement.architecture} · ${ticket.placement.provider}`
+                                  : "尚未分配"}
+                              </b>
+                              <span>
+                                {ticket.placement
+                                  ? `Node ${ticket.placement.nodeId}`
+                                  : "等待调度"}
+                              </span>
+                            </div>
+                          ) : null}
+                          <div>
+                            <small>Lease generation / version</small>
+                            <b>
+                              {lease
+                                ? `${lease.generation} / ${lease.version}`
+                                : "尚未建立"}
+                            </b>
+                            <span>
+                              接用：
+                              {lease?.claimedAt
+                                ? dateLabel(lease.claimedAt)
+                                : "尚未接用"}
+                            </span>
+                          </div>
+                          <div>
+                            <small>首次接用截止</small>
+                            <b>{dateLabel(lease?.claimBy ?? null)}</b>
+                          </div>
+                          <div>
+                            <small>当前到期 / 总寿命截止</small>
+                            <b>{dateLabel(lease?.expiresAt ?? null)}</b>
+                            <span>
+                              续租上限：{dateLabel(lease?.renewUntil ?? null)}
+                            </span>
+                          </div>
+                        </div>
+                      </details>
+                    ) : null}
+                    {!tenantOnly ? (
+                      <div className="explain-box">
+                        <b>
+                          环境状态：
+                          {
+                            (
+                              {
+                                unknown: "尚未查实",
+                                preparing: "准备中",
+                                healthy: "正常",
+                                degraded: "异常",
+                                lost: "已失联",
+                              } as const
+                            )[ticket.health.state]
+                          }
+                        </b>
+                        <p>
+                          技术健康只说明执行环境的观测结果，不代表你的业务任务成功或数据已保存。
+                        </p>
+                        {ticket.scheduling.reasonCodes.length ? (
+                          <p>
+                            等待原因：
+                            {ticket.scheduling.reasonCodes
+                              .map(reasonLabel)
+                              .join("、")}
+                          </p>
                         ) : null}
-                        <div>
-                          <small>Lease generation / version</small>
-                          <b>
-                            {lease
-                              ? `${lease.generation} / ${lease.version}`
-                              : "尚未建立"}
-                          </b>
-                          <span>
-                            接用：
-                            {lease?.claimedAt
-                              ? dateLabel(lease.claimedAt)
-                              : "尚未接用"}
-                          </span>
-                        </div>
-                        <div>
-                          <small>首次接用截止</small>
-                          <b>{dateLabel(lease?.claimBy ?? null)}</b>
-                        </div>
-                        <div>
-                          <small>当前到期 / 总寿命截止</small>
-                          <b>{dateLabel(lease?.expiresAt ?? null)}</b>
-                          <span>
-                            续租上限：{dateLabel(lease?.renewUntil ?? null)}
-                          </span>
-                        </div>
-                      </div>
-                    </details>
-                    <div className="explain-box">
-                      <b>
-                        环境状态：
-                        {
-                          (
-                            {
-                              unknown: "尚未查实",
-                              preparing: "准备中",
-                              healthy: "正常",
-                              degraded: "异常",
-                              lost: "已失联",
-                            } as const
-                          )[ticket.health.state]
-                        }
-                      </b>
-                      <p>
-                        技术健康只说明执行环境的观测结果，不代表你的业务任务成功或数据已保存。
-                      </p>
-                      {ticket.scheduling.reasonCodes.length ? (
+                        {ticket.cleanupBlockedResources.length ? (
+                          <p className="error-inline">
+                            回收阻塞：
+                            {ticket.cleanupBlockedResources
+                              .flatMap((r) => r.reasonCodes)
+                              .map(reasonLabel)
+                              .join("、") || "资源仍未查实"}
+                          </p>
+                        ) : null}
                         <p>
-                          等待原因：
-                          {ticket.scheduling.reasonCodes
-                            .map(reasonLabel)
-                            .join("、")}
-                        </p>
-                      ) : null}
-                      {ticket.cleanupBlockedResources.length ? (
-                        <p className="error-inline">
-                          回收阻塞：
-                          {ticket.cleanupBlockedResources
-                            .flatMap((r) => r.reasonCodes)
-                            .map(reasonLabel)
-                            .join("、") || "资源仍未查实"}
-                        </p>
-                      ) : null}
-                      <p>
-                        终止原因：{terminalLabel(ticket.terminalReason)} ·
-                        清理：
-                        {cleanupLabel(ticket.cleanupStatus)}
-                        {ticket.releasedAt
-                          ? `（${dateLabel(ticket.releasedAt)}）`
-                          : ""}
-                      </p>
-                    </div>
-                    {ticket.renewalPending ? (
-                      <div className="explain-box" role="status">
-                        <b>续租待裁决 · 尚未延期</b>
-                        <p>
-                          候选 Lease 版本：v
-                          {ticket.renewalPending.proposedLeaseVersion}
-                        </p>
-                        <p>
-                          当前已确认截止：
-                          {dateLabel(
-                            ticket.renewalPending.lastConfirmedExpiresAt,
-                          )}
-                        </p>
-                        <p>
-                          候选截止（尚未生效）：
-                          {dateLabel(ticket.renewalPending.proposedExpiresAt)}
-                        </p>
-                        <p>
-                          最后确认期限仍以当前租约到期时间为准；服务端须在
-                          {dateLabel(ticket.renewalPending.decisionDeadline)}
-                          前完成裁决。
+                          终止原因：{terminalLabel(ticket.terminalReason)} ·
+                          清理：
+                          {cleanupLabel(ticket.cleanupStatus)}
+                          {ticket.releasedAt
+                            ? `（${dateLabel(ticket.releasedAt)}）`
+                            : ""}
                         </p>
                       </div>
                     ) : null}
                     <div className="action-area">
                       <div className="action-buttons">
-                        <button
-                          className="primary-button"
-                          disabled={
-                            !canClaim ||
-                            !!busy ||
-                            pendingFor("renew", ticket.id)
-                          }
-                          onClick={() =>
-                            void runWrite(
-                              "首次接用中",
-                              async () => {
-                                const preparation = prepareCommand(
-                                  principal.consumerId,
-                                );
-                                const result = await client.tickets.claim(
-                                  ticket.id,
-                                  {
-                                    onPrepared: preparation.onPrepared,
-                                  },
-                                );
-                                preparation.confirm();
-                                return result;
-                              },
-                              () => {
-                                setNotice(
-                                  "首次接用已确认，租约截止时间已更新。",
-                                );
-                                void refreshDetail(ticket.id);
-                              },
-                            )
-                          }
-                        >
-                          {busy === "首次接用中"
-                            ? "确认中…"
-                            : "首次接用 / Claim"}
-                        </button>
-                        <button
-                          className="secondary-button"
-                          disabled={
-                            !canRenew ||
-                            !!busy ||
-                            pendingFor("renew", ticket.id)
-                          }
-                          onClick={() =>
-                            void runWrite(
-                              "续租确认中",
-                              async () => {
-                                const preparation = prepareCommand(
-                                  principal.consumerId,
-                                );
-                                const result = await client.tickets.renew(
-                                  ticket.id,
-                                  {},
-                                  {
-                                    onPrepared: preparation.onPrepared,
-                                  },
-                                );
-                                preparation.confirm();
-                                return result;
-                              },
-                              () => {
-                                setNotice("续租已确认，详情中的期限将更新。");
-                                void refreshDetail(ticket.id);
-                              },
-                            )
-                          }
-                        >
-                          手动续租
-                        </button>
                         <button
                           className="secondary-button"
                           disabled={
@@ -1555,12 +1467,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                                 const preparation = prepareCommand(
                                   principal.consumerId,
                                 );
-                                const value = await client.tickets.getAccess(
-                                  ticket.id,
-                                  {
-                                    onPrepared: preparation.onPrepared,
-                                  },
-                                );
+                                const value =
+                                  await client.ticketCapabilities.getAccess(
+                                    ticket.id,
+                                    {
+                                      onPrepared: preparation.onPrepared,
+                                    },
+                                  );
                                 preparation.confirm();
                                 return value;
                               },
@@ -1614,135 +1527,48 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                             )
                           }
                         >
-                          获取接用材料
+                          获取访问材料
                         </button>
-                        <button
-                          className="danger-button"
-                          disabled={
-                            !canCancel ||
-                            !!busy ||
-                            pendingFor("cancel", ticket.id)
-                          }
-                          onClick={() => {
-                            if (
-                              window.confirm(
-                                "取消此 Ticket？如环境已创建，服务端会进入必要的清理流程。",
-                              )
-                            )
+                        {canEnd ? (
+                          <button
+                            className="danger-button"
+                            disabled={!!busy || pendingFor("end", ticket.id)}
+                            onClick={() => {
+                              const message =
+                                ticket.status === "ready"
+                                  ? "确认已保存所需数据并归还环境？Hitchlet 将回收临时资源。"
+                                  : "撤回这张 Ticket 的申请？";
+                              if (!window.confirm(message)) return;
                               void runWrite(
-                                "取消处理中",
+                                "结束申请中",
                                 async () => {
                                   const preparation = prepareCommand(
                                     principal.consumerId,
                                   );
-                                  const result = await client.tickets.cancel(
+                                  const current = await client.tickets.end(
                                     ticket.id,
-                                    {},
-                                    {
-                                      onPrepared: preparation.onPrepared,
-                                    },
+                                    { onPrepared: preparation.onPrepared },
                                   );
                                   preparation.confirm();
-                                  return result;
+                                  return current;
                                 },
-                                () => {
+                                (current) => {
                                   setNotice(
-                                    "取消请求已受理；请等待清理状态确认。",
+                                    current.status === "closing"
+                                      ? "已受理，环境正在回收。"
+                                      : "Ticket 已结束。",
                                   );
                                   void refreshDetail(ticket.id);
+                                  void refreshList();
                                 },
                               );
-                          }}
-                        >
-                          取消 Ticket
-                        </button>
-                        {ticket.phase === "releasing" ? (
-                          <button
-                            className="secondary-button"
-                            disabled={!!busy}
-                            onClick={() =>
-                              void runWrite(
-                                "等待清理完成",
-                                () =>
-                                  waitForRelease(
-                                    ticket.id,
-                                    sessionEpoch.current,
-                                  ),
-                                () => {
-                                  setNotice(
-                                    "服务端已确认环境释放，临时资源清理完成。",
-                                  );
-                                  void refreshDetail(ticket.id);
-                                },
-                              )
-                            }
+                            }}
                           >
-                            等待回收完成
+                            {ticket.status === "ready"
+                              ? "归还环境"
+                              : "撤回申请"}
                           </button>
                         ) : null}
-                      </div>
-                      <div className="release-confirm">
-                        <label className="check-row">
-                          <input
-                            type="checkbox"
-                            checked={reclaimConfirmed}
-                            onChange={(e) =>
-                              setReclaimConfirmed(e.target.checked)
-                            }
-                          />
-                          我已保存需要保留的数据，同意删除这个临时环境及未保存的数据
-                        </label>
-                        <button
-                          className="danger-button"
-                          disabled={
-                            !canRelease ||
-                            !reclaimConfirmed ||
-                            !!busy ||
-                            pendingFor("release", ticket.id)
-                          }
-                          onClick={() => {
-                            const actionEpoch = sessionEpoch.current;
-                            void runWrite(
-                              "归还并等待回收",
-                              async () => {
-                                const preparation = prepareCommand(
-                                  principal.consumerId,
-                                );
-                                await client.tickets.release(
-                                  ticket.id,
-                                  { reclaimable: true },
-                                  {
-                                    onPrepared: preparation.onPrepared,
-                                  },
-                                );
-                                if (
-                                  actionEpoch === sessionEpoch.current &&
-                                  mounted.current
-                                )
-                                  setNotice(
-                                    "归还已请求，环境正在回收；容量释放须等服务端确认。",
-                                  );
-                                const released = await waitForRelease(
-                                  ticket.id,
-                                  actionEpoch,
-                                );
-                                preparation.confirm();
-                                return released;
-                              },
-                              () => {
-                                setNotice(
-                                  "服务端已确认环境释放，临时资源清理完成。",
-                                );
-                                void refreshDetail(ticket.id);
-                                void refreshList();
-                              },
-                            );
-                          }}
-                        >
-                          {busy === "归还并等待回收"
-                            ? "等待回收确认…"
-                            : "确认归还并删除临时环境"}
-                        </button>
                       </div>
                       {grant ? (
                         <div className="access-card">

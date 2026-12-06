@@ -7,8 +7,8 @@ import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { FileJournal } from "../src/journal.js";
 import { currentCommandDeadlineMs } from "../src/command-exec.js";
-import { HyperVRuntimeHttpClient } from "../../controller/src/providers/hyperv-runtime-client.js";
-import { RuntimeAgentHttpTransport } from "../../controller/src/providers/runtime-network-client.js";
+import { HyperVRuntimeHttpClient } from "../../backend/src/execution/adapters/hyperv/hyperv-runtime-client.js";
+import { RuntimeAgentHttpTransport } from "../../backend/src/execution/adapters/runtime/runtime-network-client.js";
 import { createHyperVRuntimeServer } from "../src/hyperv-server.js";
 import type {
   VmAllocationIdentity as TartAllocationIdentity,

@@ -68,7 +68,7 @@ describe("independent SDK protocol review", () => {
       ),
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await expect(client.tickets.resume(command)).rejects.toMatchObject({
+    await expect(client.legacyTickets.resume(command)).rejects.toMatchObject({
       code: "renewal_in_progress",
       statusCode: 409,
       recovery: { command, idempotencyKey: command.idempotencyKey },

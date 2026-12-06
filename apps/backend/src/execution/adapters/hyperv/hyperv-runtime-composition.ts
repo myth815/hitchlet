@@ -1,0 +1,114 @@
+import { HyperVSshRelay } from "./hyperv-ssh-relay.js";
+import {
+  AllocationCreateCalls,
+  OperationWorker,
+} from "../../operations/operation-worker.js";
+import {
+  LeaseService,
+  TicketService,
+  type TicketLifecycleEvents,
+} from "../../../tickets/index.js";
+import {
+  ExecutionProviderDispatcher,
+  type ExecutionMode,
+  type ExecutionSelection,
+} from "../../dispatch/execution-dispatcher.js";
+import type { Storage } from "../../../persistence/index.js";
+import { SQLiteAccessMaterialStore } from "../../../access/storage/access-material-store.js";
+import type { LocalSecretStore } from "../../../identity/secrets/secret-store.js";
+import type { ExecutionPort } from "../../ports/execution-port.js";
+import {
+  HyperVExecutionProvider,
+  type HyperVExecutionProviderOptions,
+} from "./hyperv-provider.js";
+import {
+  createHyperVReadinessPorts,
+  resolveHyperVCleanupRuntime,
+  resolveHyperVExecutionRuntime,
+} from "./hyperv-runtime-resolver.js";
+
+export type HyperVExecutionCompositionOptions = Readonly<{
+  storage: Storage;
+  secrets: LocalSecretStore;
+  /** Wakes the issuing controller after committed provider delivery. */
+  events?: TicketLifecycleEvents;
+  installationId: string;
+  controllerEpoch: number;
+  enabledExecutionMode?: ExecutionSelection;
+  otherExecutionProviders?: Partial<Record<ExecutionMode, ExecutionPort>>;
+  now?: () => number;
+  /** Narrow fake-runtime seam for synthetic ledger tests. */
+  resolveRuntime?: HyperVExecutionProviderOptions["resolveRuntime"];
+  /** Narrow fake cleanup-runtime seam for synthetic ownership tests. */
+  resolveCleanupRuntime?: HyperVExecutionProviderOptions["resolveCleanupRuntime"];
+  /** Narrow SSH probe seam for synthetic ledger tests. */
+  ssh?: HyperVExecutionProviderOptions["ssh"];
+}>;
+
+/** Compose the real HyperV provider with the controller's shared durable ticket/operation/lease services. */
+export function createHyperVExecutionComposition(
+  options: HyperVExecutionCompositionOptions,
+) {
+  const now = options.now ?? Date.now;
+  const readiness = createHyperVReadinessPorts();
+  const endpoints = new HyperVSshRelay(options.secrets, now);
+  const execution = new HyperVExecutionProvider({
+    resolveRuntime:
+      options.resolveRuntime ??
+      ((plan) =>
+        resolveHyperVExecutionRuntime(
+          options.storage,
+          options.secrets,
+          plan,
+          options.controllerEpoch,
+          now(),
+        )),
+    resolveCleanupRuntime:
+      options.resolveCleanupRuntime ??
+      ((plan, authorization) =>
+        resolveHyperVCleanupRuntime(
+          options.storage,
+          options.secrets,
+          plan,
+          authorization,
+          options.controllerEpoch,
+          now(),
+        )),
+    accessMaterials: new SQLiteAccessMaterialStore(
+      options.storage,
+      options.secrets,
+      now,
+    ),
+    ssh: options.ssh ?? readiness.ssh,
+    endpoints,
+    now,
+  });
+  const worker = new OperationWorker({
+    createCalls: new AllocationCreateCalls(),
+    ...(options.events ? { events: options.events } : {}),
+    storage: options.storage,
+    execution: new ExecutionProviderDispatcher(
+      { ...options.otherExecutionProviders, hyperv: execution },
+      options.enabledExecutionMode ?? "hyperv",
+    ),
+    installationId: options.installationId,
+    controllerEpoch: options.controllerEpoch,
+    enabledExecutionMode: options.enabledExecutionMode ?? "hyperv",
+    now,
+  });
+  const tickets = new TicketService({
+    storage: options.storage,
+    installationId: options.installationId,
+    controllerEpoch: options.controllerEpoch,
+    enabledExecutionMode: options.enabledExecutionMode ?? "hyperv",
+    now,
+  });
+  const leases = new LeaseService(options.storage, now);
+  return {
+    execution,
+    worker,
+    tickets,
+    leases,
+    close: () => endpoints.closeAll(),
+  } as const;
+}

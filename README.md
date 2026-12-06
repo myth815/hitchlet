@@ -38,22 +38,24 @@ StudioARM / Colima Docker 与 Runtime 镜像的发布候选准备和后续验收
 
 ## 当前架构与权威索引
 
-控制器保持模块化单体：一个常驻进程、一个本地 SQLite 账本；容量和所有权由账本裁决，Provider回执或GUI观测不能替代删除查实。依赖方向为 `gui → sdk → contracts`、`controller → contracts`。
+后端 `apps/backend`（工作区包 `@hitchlet/backend`）保持模块化单体：一个常驻进程、一个本地 SQLite 账本；容量和所有权由账本裁决，Provider回执或GUI观测不能替代删除查实。GUI 通过 SDK 与共享契约调用后端。后端装配可独立引用的领域包，再连接 SQLite、HTTP 和原生 Provider。逐文件职责见 [后端源码语义索引](docs/HITCHLET-BACKEND-MAP.md)。
 
 | 责任 | 当前权威 |
 | --- | --- |
 | DTO、运行时校验、可恢复管理命令白名单 | `packages/contracts/src`；管理协议在 `admin.ts` / `management.ts`，OpenAPI复用这些schema |
 | 浏览器/Node传输、认证与原命令恢复 | `packages/sdk/src`；GUI只通过SDK访问控制器 |
-| HTTP认证、CSRF、角色投影与响应 | `apps/controller/src/app.ts`、`http/`；不直接编排SQL或Provider副作用 |
-| 用例与恢复编排 | `apps/controller/src/application`；纯规则位于无HTTP/SQLite依赖的 `domain/` |
-| 持久事务与版本fence | `apps/controller/src/storage`；实际DDL以 `migrations/001–007` 为准 |
-| 原生执行、Runtime/Host协议 | `apps/controller/src/providers`、`apps/runtime-agent`；Docker经Portainer管理，代理只执行批准的动作 |
+| HTTP认证、CSRF、角色投影与响应 | `bootstrap/app.ts` 装配，`entrypoints/` 与各业务模块注册路由；不直接编排SQL或Provider副作用 |
+| 用例与恢复编排 | `apps/backend/src/workflows`；各业务模块持有自己的规则和存储 |
+| 持久事务与版本fence | `@hitchlet/sqlite` 运行 SQLite Worker；实际 DDL 以 [SQL 迁移](packages/sqlite/src/migrations) 为准 |
+| 原生执行、Runtime/Host协议 | `apps/backend/src/execution/adapters`、`apps/runtime-agent`；Docker经Portainer管理，代理只执行批准的动作 |
 | 当前部署证据与限制 | [Docker验收](docs/DOCKER-ACCEPTANCE.md)、[运行手册](docs/runbook.md)；[实施记录](docs/IMPLEMENTATION.md)与设计VERIFICATION保留历史批次事实 |
 
 设计目录描述行为和后置扩展；设计内部类型不是SQLite行对象的一对一映射。JSON合同、manifest、证据和结果保存在既有JSON列，关联与关键不变量由SQL列、约束和短事务共同维护。`GET /healthz` 的 `stage: "D05"` 是兼容既有客户端的协议标记，不是当前M2验收状态。
 
 ## 从这里开始
 
+- [Hitchlet 后端模块拆分实施计划](docs/HITCHLET-BACKEND-MODULARIZATION.md)
+- [工作区包与数据库边界](docs/HITCHLET-PACKAGE-BOUNDARIES.md)
 - [混合云与环境交付开工计划](docs/HITCHLET-HYBRID-IMPLEMENTATION.md)
 - [Hitchlet 前端重写施工计划](docs/HITCHLET-FRONTEND-REWRITE.md)
 - [完整设计与分阶段开发计划](docs/design/README.md)

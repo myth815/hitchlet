@@ -1,0 +1,3891 @@
+import Database from "better-sqlite3";
+import { TicketQueries } from "../dist/tickets/read/queries.js";
+import { EnvironmentQueries } from "../dist/environments/index.js";
+import { SQLiteEnvironmentReadStore } from "../dist/environments/storage/read-store.js";
+import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
+import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
+import { SQLiteOperationStore } from "../dist/execution/storage/operation-store.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openStorage } from "../dist/persistence/index.js";
+import { TicketService } from "../dist/tickets/lifecycle/tickets.js";
+import { OperationWorker } from "../dist/execution/operations/operation-worker.js";
+import { PersistentSimulator } from "../dist/execution/adapters/simulator.js";
+import { LeaseService } from "../src/tickets/lifecycle/leases.js";
+import { AccessService } from "../src/access/issuance/access.js";
+import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
+import type { ProvisionPlan } from "../src/execution/ports/execution-port.js";
+import { createHash } from "node:crypto";
+import { createEd25519Fixture } from "./fixtures/ed25519.js";
+import type {
+  TartAllocationIdentity,
+  TartGuestBootstrapReceipt,
+  TartGuestBootstrapRequest,
+  TartInspection,
+  TartNetworkCleanupReceipt,
+  TartNetworkPlan,
+  TartReconcileRequest,
+} from "@hitchlet/contracts/internal";
+import { createTartExecutionComposition } from "../src/execution/adapters/tart/tart-runtime-composition.js";
+import { resolveTartCleanupRuntime } from "../src/execution/adapters/tart/tart-runtime-resolver.js";
+import type { RuntimeAgentJsonTransport } from "../src/execution/adapters/runtime/runtime-network-client.js";
+import { TicketService as SourceTicketService } from "../src/tickets/lifecycle/tickets.js";
+import { ManagementService as SourceManagementService } from "../src/workflows/manage-platform/management.js";
+
+function tartNetworkObservation(
+  identity: TartAllocationIdentity,
+  network: TartNetworkPlan,
+  vmName: string,
+  at: number,
+) {
+  if (network.mode === "trusted_nat")
+    return {
+      backend: "nat" as const,
+      status: "not_enforced" as const,
+      identity,
+      revisionId: network.revisionId,
+      contractHash: network.contractHash,
+      vm: {
+        vmName,
+        device: "41",
+        inode: "2048",
+        macAddress: "02:00:00:00:00:41",
+      },
+      observedAt: new Date(at).toISOString(),
+    };
+  const readback = {
+    allow: ["in proto tcp 192.0.2.0/24 port 22"],
+    block: ["out 0.0.0.0/0"],
+    ruleCount: 2,
+  };
+  return {
+    backend: "softnet" as const,
+    status: "policy_match" as const,
+    identity,
+    revisionId: network.revisionId,
+    contractHash: network.contractHash,
+    policyHash: `sha256:${createHash("sha256")
+      .update(
+        JSON.stringify({
+          allow: [...readback.allow].sort(),
+          block: [...readback.block].sort(),
+        }),
+      )
+      .digest("hex")}`,
+    vm: {
+      vmName,
+      device: "41",
+      inode: "2048",
+      macAddress: "02:00:00:00:00:41",
+    },
+    process: { pid: 321, startedAt: new Date(at - 1000).toISOString() },
+    control: { transport: "unix_stream_fd" as const, connected: true as const },
+    readback,
+    observedAt: new Date(at).toISOString(),
+  };
+}
+
+function tartNetworkCleanupReceipt(
+  identity: TartAllocationIdentity,
+  network: TartNetworkPlan,
+  vmName: string,
+  at: number,
+): TartNetworkCleanupReceipt {
+  return {
+    backend: "softnet",
+    status: "removed",
+    identity,
+    revisionId: network.revisionId,
+    contractHash: network.contractHash,
+    policyHash: `sha256:${"c".repeat(64)}`,
+    vm: {
+      vmName,
+      device: "41",
+      inode: "2048",
+      macAddress: "02:00:00:00:00:41",
+    },
+    process: { pid: 321, startedAt: new Date(at - 1000).toISOString() },
+    processExitObserved: true,
+    readback: {
+      allow: [],
+      block: ["in 0.0.0.0/0", "out 0.0.0.0/0"],
+      ruleCount: 2,
+    },
+    observedAt: new Date(at).toISOString(),
+  };
+}
+
+const dirs: string[] = [];
+const opened: Awaited<ReturnType<typeof openStorage>>[] = [];
+async function fixture(tartMode?: "isolated", now: number = 1_790_000_000_000) {
+  const dir = await mkdtemp(join(tmpdir(), "hitchlet-tickets-"));
+  dirs.push(dir);
+  const storage = await openStorage(dir);
+  opened.push(storage);
+  const auth = JSON.stringify({
+    imageIds: "all",
+    nodeIds: ["40000000-0000-4000-8000-000000000001"],
+    networkProfileIds: ["30000000-0000-4000-8000-000000000001"],
+    storageProfileIds: "all",
+  });
+  const quota = JSON.stringify({
+    maxQueuedTickets: 10,
+    maxActiveTickets: 2,
+    maxLeaseTtlSeconds: 1800,
+    maxLifetimeSeconds: 86400,
+    maxResources: { cpuMillis: 8000, memoryMiB: 16000, scratchMiB: 100000 },
+  });
+  await storage.batchTransaction([
+    {
+      kind: "run",
+      sql: "INSERT INTO consumers(id,name,kind,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES('10000000-0000-4000-8000-000000000001','one','agent',?,?,?,?)",
+      params: [auth, quota, now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO consumers(id,name,kind,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES('10000000-0000-4000-8000-000000000002','two','agent',?,?,?,?)",
+      params: [auth, quota, now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO images(id,name,created_at_ms) VALUES('20000000-0000-4000-8000-000000000001','image',?)",
+      params: [now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO image_versions(id,image_id,version,status,manifest_json,created_at_ms,published_at_ms) VALUES('20000000-0000-4000-8000-000000000002','20000000-0000-4000-8000-000000000001','1','published','{}',?,?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO image_versions(id,image_id,version,status,manifest_json,created_at_ms,published_at_ms) VALUES('20000000-0000-4000-8000-000000000003','20000000-0000-4000-8000-000000000001','2','published','{}',?,?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO image_aliases(image_id,alias,image_version_id) VALUES('20000000-0000-4000-8000-000000000001','stable','20000000-0000-4000-8000-000000000002')",
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO network_profiles(id,name,created_at_ms) VALUES('30000000-0000-4000-8000-000000000001','network',?)",
+      params: [now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO network_profile_revisions(id,profile_id,revision,policy_json,created_at_ms) VALUES('30000000-0000-4000-8000-000000000002','30000000-0000-4000-8000-000000000001',1,?,?)",
+      params: [
+        JSON.stringify({
+          allowedEgress: [],
+          allowedIngressSourceCidrs: [],
+          ipv6: "disabled",
+          ...(tartMode ? { tartMode } : {}),
+        }),
+        now,
+      ],
+    },
+    {
+      kind: "run",
+      sql: "UPDATE network_profiles SET current_revision_id='30000000-0000-4000-8000-000000000002' WHERE id='30000000-0000-4000-8000-000000000001'",
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO storage_profiles(id,name,created_at_ms) VALUES('b0000000-0000-4000-8000-000000000001','storage',?)",
+      params: [now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO storage_profile_revisions(id,profile_id,revision,kind,config_json,created_at_ms) VALUES('b0000000-0000-4000-8000-000000000002','b0000000-0000-4000-8000-000000000001',1,'nfs',?,?)",
+      params: [
+        JSON.stringify({
+          sourceRef: "nas://projects",
+          allowedModes: ["read_write"],
+          allowedSubpaths: ["project-a"],
+        }),
+        now,
+      ],
+    },
+    {
+      kind: "run",
+      sql: "UPDATE storage_profiles SET current_revision_id='b0000000-0000-4000-8000-000000000002' WHERE id='b0000000-0000-4000-8000-000000000001'",
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO platform_network_deny_revisions(id,revision,management_deny_rules_json,reason,created_by_consumer_id,created_at_ms) VALUES('70000000-0000-4000-8000-000000000001',1,'[]','fixture','10000000-0000-4000-8000-000000000001',?)",
+      params: [now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO policies(id,name,kind,config_json,created_at_ms,updated_at_ms) VALUES('70000000-0000-4000-8000-000000000002','destroy','lifecycle','{}',?,?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES('80000000-0000-4000-8000-000000000001','portainer','docker_engine','engine-1',?)",
+      params: [now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES('80000000-0000-4000-8000-000000000002','portainer','80000000-0000-4000-8000-000000000001',?,?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES('80000000-0000-4000-8000-000000000003','80000000-0000-4000-8000-000000000002',1,'fixture','1','80000000-0000-4000-8000-000000000001',?,'{}',?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "UPDATE provider_connections SET current_revision_id='80000000-0000-4000-8000-000000000003' WHERE id='80000000-0000-4000-8000-000000000002'",
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO machines(id,name,usage_mode,host_os,architecture,admission,observed_power,labels_json,created_at_ms,updated_at_ms) VALUES('50000000-0000-4000-8000-000000000001','machine','dedicated','linux','amd64','enabled','on','{}',?,?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO capacity_pools(id,machine_id,total_cpu_millis,total_memory_mib,total_scratch_mib,system_cpu_millis,system_memory_mib,system_scratch_mib,created_at_ms,updated_at_ms) VALUES('90000000-0000-4000-8000-000000000001','50000000-0000-4000-8000-000000000001',4000,8192,10000,1000,1024,1000,?,?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,created_at_ms,updated_at_ms) VALUES('40000000-0000-4000-8000-000000000001','50000000-0000-4000-8000-000000000001','node','portainer','80000000-0000-4000-8000-000000000002','80000000-0000-4000-8000-000000000001','90000000-0000-4000-8000-000000000001','enabled','healthy',?, ?,?,?)",
+      params: [
+        JSON.stringify({
+          observedAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 600_000).toISOString(),
+          providerVersion: "fixture",
+          admissionMode: "constant_online_manual_inventory",
+          resourceKinds: ["container"],
+          guestOs: ["linux"],
+          architectures: ["amd64"],
+          cpuHardLimit: "verified",
+          memoryHardLimit: "verified",
+          scratchHardLimit: "unverified",
+          offlineLeaseEnforcement: "unsupported",
+          networkPolicyEnforcement: "verified",
+          supportedAccess: ["ssh"],
+          verifiedNetworkProfileRevisionIds: [
+            "30000000-0000-4000-8000-000000000002",
+          ],
+          verifiedStorageProfileRevisionIds: [],
+          accelerators: [],
+          reportId: "70000000-0000-4000-8000-000000000003",
+        }),
+        now,
+        now,
+        now,
+      ],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES('a0000000-0000-4000-8000-000000000001','20000000-0000-4000-8000-000000000002','portainer','container','amd64','linux','alpine@sha256:x','sha256:abc',1,1,0,'{\"accessProtocols\":[\"ssh\",\"rdp\"]}',?)",
+      params: [now],
+    },
+    {
+      kind: "run",
+      sql: "UPDATE nodes SET config_json=json_object('executionMode','simulator') WHERE id='40000000-0000-4000-8000-000000000001'",
+    },
+  ]);
+  const serviceOptions = {
+    storage,
+    now: () => now,
+    id: (() => {
+      let i = 0;
+      return () => `60000000-0000-4000-8000-${String(++i).padStart(12, "0")}`;
+    })(),
+  };
+  return {
+    dir,
+    now,
+    storage,
+    service: new TicketService(serviceOptions),
+    sourceService: new SourceTicketService(serviceOptions),
+  };
+}
+
+async function addChildNode(
+  storage: Awaited<ReturnType<typeof openStorage>>,
+  now: number,
+  parentObservedState: "running" | "stopped" = "running",
+) {
+  const capabilities =
+    (
+      await storage.get<{ capabilities_json: string }>(
+        "SELECT capabilities_json FROM nodes WHERE id='40000000-0000-4000-8000-000000000001'",
+      )
+    )?.capabilities_json ?? "{}";
+  await storage.batchTransaction([
+    {
+      kind: "run",
+      sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES('80000000-0000-4000-8000-000000000004','portainer','docker_engine','engine-child',?)",
+      params: [now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES('80000000-0000-4000-8000-000000000005','portainer','80000000-0000-4000-8000-000000000004',?,?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES('80000000-0000-4000-8000-000000000006','80000000-0000-4000-8000-000000000005',1,'fixture','2','80000000-0000-4000-8000-000000000004',?,'{}',?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "UPDATE provider_connections SET current_revision_id='80000000-0000-4000-8000-000000000006' WHERE id='80000000-0000-4000-8000-000000000005'",
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES('a0000000-0000-4000-8000-000000000007','20000000-0000-4000-8000-000000000002','hyperv','vm','amd64','linux','fixture-vm','sha256:vm',1,1,0,'{\"accessProtocols\":[\"ssh\",\"rdp\"]}',?)",
+      params: [now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO allocations(id,purpose,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,control_version,desired_state,observed_state,cleanup_status,resource_contract_json,ownership_json,created_at_ms,updated_at_ms) VALUES('a0000000-0000-4000-8000-000000000004','infrastructure','50000000-0000-4000-8000-000000000001','40000000-0000-4000-8000-000000000001','80000000-0000-4000-8000-000000000001','a0000000-0000-4000-8000-000000000007',1,1,'present',?,'pending','{}','{}',?,?)",
+      params: [parentObservedState, now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO capacity_claims(id,allocation_id,pool_id,component,state,cpu_millis,memory_mib,scratch_mib,created_at_ms,updated_at_ms) VALUES('a0000000-0000-4000-8000-000000000005','a0000000-0000-4000-8000-000000000004','90000000-0000-4000-8000-000000000001','combined','committed',3000,4096,6000,?,?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO capacity_pools(id,machine_id,parent_allocation_id,total_cpu_millis,total_memory_mib,total_scratch_mib,system_cpu_millis,system_memory_mib,system_scratch_mib,created_at_ms,updated_at_ms) VALUES('90000000-0000-4000-8000-000000000002','50000000-0000-4000-8000-000000000001','a0000000-0000-4000-8000-000000000004',2500,4096,5000,500,512,500,?,?)",
+      params: [now, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,created_at_ms,updated_at_ms) VALUES('40000000-0000-4000-8000-000000000002','50000000-0000-4000-8000-000000000001','child','portainer','80000000-0000-4000-8000-000000000005','80000000-0000-4000-8000-000000000004','90000000-0000-4000-8000-000000000002','enabled','healthy',?,?,?,?)",
+      params: [capabilities, now, now, now],
+    },
+    {
+      kind: "run",
+      sql: "UPDATE consumers SET authorization_json=json_set(authorization_json,'$.nodeIds',json_array('40000000-0000-4000-8000-000000000001','40000000-0000-4000-8000-000000000002')) WHERE id='10000000-0000-4000-8000-000000000001'",
+    },
+  ]);
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.all(
+    opened.splice(0).map((db) => db.close().catch(() => undefined)),
+  );
+  await Promise.all(
+    dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })),
+  );
+});
+const request = (seconds = 900) => ({
+  image: { imageId: "20000000-0000-4000-8000-000000000001", alias: "stable" },
+  resources: { cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 0 },
+  networkProfileId: "30000000-0000-4000-8000-000000000001",
+  lease: { requestedSeconds: seconds },
+});
+const heavierRequest = (cpuMillis: number) => ({
+  image: { imageId: "20000000-0000-4000-8000-000000000001", alias: "stable" },
+  resources: { cpuMillis, memoryMiB: 1024, scratchMiB: 0 },
+  networkProfileId: "30000000-0000-4000-8000-000000000001",
+});
+
+describe("independent admission review", () => {
+  const consumerId = "10000000-0000-4000-8000-000000000001";
+  it("accepts a zero scratch quota without admitting a positive scratch request", async () => {
+    const { service, storage } = await fixture();
+    await storage.run(
+      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxResources.scratchMiB',0) WHERE id=?",
+      [consumerId],
+    );
+    expect(await service.preview(consumerId, request())).toMatchObject({
+      availability: "available",
+    });
+    const accepted = await service.acquire(consumerId, "no-scratch", request());
+    expect(accepted.phase).toBe("queued");
+    expect(await service.reserveNext()).toMatchObject({
+      ticketId: accepted.ticketId,
+    });
+    await expect(
+      service.acquire(consumerId, "positive-scratch", {
+        ...request(),
+        resources: { ...request().resources, scratchMiB: 1 },
+      }),
+    ).rejects.toThrow("scratchMiB exceeds the authorized maximum");
+    expect(await storage.get("SELECT count(*) n FROM tickets")).toMatchObject({
+      n: 1n,
+    });
+  });
+  it("keeps authorized requests queued while a machine temporarily drains", async () => {
+    const { service, storage } = await fixture();
+    await storage.run(
+      "UPDATE machines SET admission='draining',version=version+1",
+    );
+    const ticket = await service.acquire(consumerId, "review-drain", request());
+    expect(ticket.phase).toBe("queued");
+    expect(await service.reserveNext()).toBeNull();
+  });
+  it("does not reserve a node without verified CPU, memory, and network enforcement", async () => {
+    for (const [capability, key] of [
+      ["cpuHardLimit", "cpu"],
+      ["memoryHardLimit", "memory"],
+      ["networkPolicyEnforcement", "network"],
+    ] as const) {
+      const { service, storage } = await fixture();
+      await storage.run(
+        `UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.${capability}','unverified'),version=version+1`,
+      );
+      await service.acquire(consumerId, `review-${key}`, request());
+      expect(await service.reserveNext()).toBeNull();
+    }
+  });
+  it("does not silently downgrade required scratch enforcement", async () => {
+    const { service } = await fixture();
+    const base = request();
+    await service.acquire(consumerId, "review-scratch", {
+      ...base,
+      resources: {
+        ...base.resources,
+        scratchMiB: 1024,
+        scratchEnforcement: "required",
+      },
+    });
+    expect(await service.reserveNext()).toBeNull();
+  });
+  it("does not allocate a CPU-only node for an accelerator request", async () => {
+    const { service } = await fixture();
+    const base = request();
+    await expect(
+      service.acquire(consumerId, "review-accelerator", {
+        ...base,
+        resources: {
+          ...base.resources,
+          accelerators: [{ api: "cuda", requiredFeatures: [] }],
+        },
+      }),
+    ).rejects.toThrow("Accelerator requests are not supported");
+  });
+  it("rejects invalid capability expiry instead of treating NaN as fresh", async () => {
+    const { service, storage } = await fixture();
+    await storage.run(
+      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.expiresAt','invalid-date'),version=version+1",
+    );
+    await service.acquire(consumerId, "review-expiry", request());
+    expect(await service.reserveNext()).toBeNull();
+  });
+  it("keeps local-only tickets off cloud machines at admission and reservation", async () => {
+    const beforeAcquire = await fixture();
+    await beforeAcquire.storage.run(
+      "UPDATE machines SET source='cloud',version=version+1",
+    );
+    await expect(
+      beforeAcquire.service.acquire(consumerId, "cloud-directory", request()),
+    ).rejects.toThrow("No authorized node can run this image version");
+
+    const beforeReserve = await fixture();
+    await beforeReserve.service.acquire(consumerId, "cloud-reserve", request());
+    await beforeReserve.storage.run(
+      "UPDATE machines SET source='cloud',version=version+1",
+    );
+    expect(await beforeReserve.service.reserveNext()).toBeNull();
+  });
+  it("requires both verified node and artifact access protocol support", async () => {
+    for (const [sql, label] of [
+      [
+        "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.supportedAccess',json_array('rdp')),version=version+1",
+        "node-access",
+      ],
+      [
+        "UPDATE image_artifacts SET access_recipe_json=json_set(access_recipe_json,'$.accessProtocols',json_array('rdp'))",
+        "artifact-access",
+      ],
+    ] as const) {
+      const { service, storage } = await fixture();
+      await storage.run(sql);
+      await expect(
+        service.acquire(consumerId, label, request()),
+      ).rejects.toMatchObject({ code: "environment_unsupported" });
+      expect(await service.reserveNext()).toBeNull();
+    }
+  });
+});
+
+describe("queued ticket fairness", () => {
+  it("blocks a queued request for a disabled backend before capacity reservation", async () => {
+    const unsupported = await fixture();
+    const closed = new SourceTicketService({
+      storage: unsupported.storage,
+      now: () => unsupported.now,
+      enabledExecutionMode: "portainer",
+    });
+    await closed.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "unsupported-backend",
+      request(),
+    );
+    expect(await closed.reserveNext()).toBeNull();
+    const preview = await new SourceManagementService(
+      unsupported.storage,
+      () => unsupported.now,
+      "portainer",
+    ).feasibility("10000000-0000-4000-8000-000000000001", request());
+    expect(preview.reasons).toContain("execution_mode_disabled");
+    expect(
+      Number(
+        (await unsupported.storage.get<{ n: bigint }>(
+          "SELECT count(*) n FROM capacity_claims WHERE state<>'released'",
+        ))!.n,
+      ),
+    ).toBe(0);
+
+    const simulator = await fixture();
+    const enabled = new SourceTicketService({
+      storage: simulator.storage,
+      now: () => simulator.now,
+      enabledExecutionMode: "simulator",
+    });
+    const ticket = await enabled.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "enabled-simulator",
+      request(),
+    );
+    expect((await enabled.reserveNext())?.ticketId).toBe(ticket.ticketId);
+  });
+
+  it("rotates consumers by the latest durable reservation event and keeps FIFO within each consumer", async () => {
+    const { service, storage, now } = await fixture();
+    const a1 = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "fair-a1",
+      request(),
+    );
+    const a2 = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "fair-a2",
+      request(),
+    );
+    const b1 = await service.acquire(
+      "10000000-0000-4000-8000-000000000002",
+      "fair-b1",
+      request(),
+    );
+    await storage.run("UPDATE tickets SET created_at_ms=? WHERE id=?", [
+      now - 3,
+      a1.ticketId,
+    ]);
+    await storage.run("UPDATE tickets SET created_at_ms=? WHERE id=?", [
+      now - 2,
+      a2.ticketId,
+    ]);
+    await storage.run("UPDATE tickets SET created_at_ms=? WHERE id=?", [
+      now - 1,
+      b1.ticketId,
+    ]);
+    expect((await service.reserveNext())?.ticketId).toBe(a1.ticketId);
+    // Consumer B gets its turn even though A's second request is older.
+    expect((await service.reserveNext())?.ticketId).toBe(b1.ticketId);
+    expect((await service.reserveNext())?.ticketId).toBe(a2.ticketId);
+    expect(await service.reserveNext()).toBeNull();
+  });
+
+  it("continues reserving an accepted queued ticket after its consumer is disabled", async () => {
+    const { service, storage } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "disabled-after-acceptance",
+      request(),
+    );
+    await storage.run(
+      "UPDATE consumers SET status='disabled',version=version+1 WHERE id='10000000-0000-4000-8000-000000000001'",
+    );
+    expect((await service.reserveNext())?.ticketId).toBe(ticket.ticketId);
+  });
+});
+
+describe("queued scheduling explanations", () => {
+  const consumerId = "10000000-0000-4000-8000-000000000001";
+
+  it.each([
+    ["pause", "UPDATE system_maintenance SET paused=1"],
+    ["disk", "UPDATE system_maintenance SET disk_state='low'"],
+    ["recovery", "UPDATE system_maintenance SET recovery_json='{}'"],
+    [
+      "node-health",
+      "UPDATE nodes SET observed_health='degraded',version=version+1",
+    ],
+    [
+      "node-admission",
+      "UPDATE nodes SET admission='draining',version=version+1",
+    ],
+  ])(
+    "preserves the %s admission gate while explaining a matching Node",
+    async (gate, mutation) => {
+      const { service, storage, now } = await fixture();
+      const waiting = await service.acquire(consumerId, gate, request());
+      await storage.run(mutation);
+      expect(await service.reserveNext()).toBeNull();
+      const code =
+        gate === "node-health"
+          ? "node_health_unavailable"
+          : gate === "node-admission"
+            ? "node_admission_blocked"
+            : "admission_closed";
+      expect(
+        (
+          await new TicketQueries(storage, () => now).get(
+            consumerId,
+            waiting.ticketId,
+          )
+        )?.scheduling,
+      ).toMatchObject({
+        matchingNodeCount: 1,
+        reasonCodes: expect.arrayContaining([code]),
+      });
+      expect(
+        await storage.get("SELECT count(*) AS n FROM allocations"),
+      ).toMatchObject({ n: 0n });
+      expect(
+        await storage.get("SELECT count(*) AS n FROM capacity_claims"),
+      ).toMatchObject({ n: 0n });
+    },
+  );
+
+  it("reports a matching Node blocked by retained capacity and clears its explanation after capacity returns", async () => {
+    const { service, storage, now } = await fixture();
+    await service.acquire(consumerId, "capacity-first", heavierRequest(2000));
+    const reserved = await service.reserveNext();
+    expect(reserved).not.toBeNull();
+    const waiting = await service.acquire(
+      consumerId,
+      "capacity-waiting",
+      heavierRequest(2000),
+    );
+    expect(await service.reserveNext()).toBeNull();
+    const queries = new TicketQueries(storage, () => now);
+    expect(
+      (await queries.get(consumerId, waiting.ticketId))?.scheduling,
+    ).toMatchObject({
+      checkedAt: new Date(now).toISOString(),
+      matchingNodeCount: 1,
+      reasonCodes: expect.arrayContaining(["capacity_exhausted"]),
+    });
+    await service.cancel(reserved!.ticketId, consumerId);
+    // Cancellation keeps the claim occupied until cleanup confirms removal.
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      (await queries.get(consumerId, waiting.ticketId))?.scheduling
+        .matchingNodeCount,
+    ).toBe(1);
+    await storage.run(
+      "UPDATE capacity_pools SET total_cpu_millis=5000,version=version+1",
+    );
+    expect((await service.reserveNext())?.ticketId).toBe(waiting.ticketId);
+    expect(
+      (await queries.get(consumerId, waiting.ticketId))?.scheduling.reasonCodes,
+    ).toEqual([]);
+  });
+
+  it("counts distinct matching Nodes when multiple image variants are blocked", async () => {
+    const { service, storage, now } = await fixture();
+    const waiting = await service.acquire(consumerId, "variants", request());
+    await storage.run(`INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,variant,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms)
+      SELECT 'a0000000-0000-4000-8000-000000000002',image_version_id,backend_kind,environment_kind,architecture,guest_os,'second',artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms FROM image_artifacts`);
+    await storage.run(
+      "UPDATE machines SET admission='draining',version=version+1",
+    );
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      (
+        await new TicketQueries(storage, () => now).get(
+          consumerId,
+          waiting.ticketId,
+        )
+      )?.scheduling,
+    ).toMatchObject({
+      matchingNodeCount: 1,
+      reasonCodes: ["machine_admission_blocked"],
+    });
+  });
+
+  it("keeps hard matching separate from unavailable Host evidence and draining admission", async () => {
+    const { service, storage, now } = await fixture();
+    await storage.run(
+      "UPDATE nodes SET capabilities_json=json_remove(capabilities_json,'$.admissionMode'),version=version+1",
+    );
+    const waiting = await service.acquire(
+      consumerId,
+      "host-waiting",
+      request(),
+    );
+    expect(await service.reserveNext()).toBeNull();
+    const queries = new TicketQueries(storage, () => now);
+    expect(
+      (await queries.get(consumerId, waiting.ticketId))?.scheduling,
+    ).toMatchObject({
+      matchingNodeCount: 1,
+      reasonCodes: expect.arrayContaining(["host_observation_missing"]),
+    });
+    await storage.run(
+      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.admissionMode','constant_online_manual_inventory'),version=version+1",
+    );
+    await storage.run(
+      "UPDATE machines SET admission='draining',version=version+1",
+    );
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      (await queries.get(consumerId, waiting.ticketId))?.scheduling,
+    ).toMatchObject({
+      matchingNodeCount: 1,
+      reasonCodes: ["machine_admission_blocked"],
+    });
+    await storage.run(
+      "UPDATE machines SET admission='enabled',version=version+1",
+    );
+    expect((await service.reserveNext())?.ticketId).toBe(waiting.ticketId);
+  });
+
+  it.each([
+    [
+      "capability",
+      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.memoryHardLimit','unverified'),version=version+1",
+      "capabilities_unavailable",
+    ],
+    ["image", "DELETE FROM image_artifacts", "image_artifact_unavailable"],
+    [
+      "provider",
+      "UPDATE provider_connections SET enabled=0",
+      "provider_connection_unavailable",
+    ],
+  ])(
+    "reports the actual %s exclusion instead of silently dropping the candidate",
+    async (name, mutation, code) => {
+      const { service, storage, now } = await fixture();
+      const waiting = await service.acquire(consumerId, name, request());
+      await storage.run(mutation);
+      expect(await service.reserveNext()).toBeNull();
+      expect(
+        (
+          await new TicketQueries(storage, () => now).get(
+            consumerId,
+            waiting.ticketId,
+          )
+        )?.scheduling,
+      ).toMatchObject({
+        matchingNodeCount: name === "provider" ? 1 : 0,
+        reasonCodes: [code],
+      });
+      expect(
+        await storage.get("SELECT count(*) AS n FROM allocations"),
+      ).toMatchObject({ n: 0n });
+    },
+  );
+
+  it("reports missing verification for the frozen storage revision and reserves only after it is verified", async () => {
+    const { service, storage, now } = await fixture();
+    const waiting = await service.acquire(consumerId, "storage-waiting", {
+      ...request(),
+      storage: [
+        {
+          storageProfileId: "b0000000-0000-4000-8000-000000000001",
+          authorizedSubpath: "project-a/work",
+          mountPath: "/workspace/data",
+          mode: "read_write",
+        },
+      ],
+    });
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      (
+        await new TicketQueries(storage, () => now).get(
+          consumerId,
+          waiting.ticketId,
+        )
+      )?.scheduling,
+    ).toMatchObject({
+      matchingNodeCount: 0,
+      reasonCodes: ["storage_profile_unverified"],
+    });
+    await storage.run(
+      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.verifiedStorageProfileRevisionIds',json('[\"b0000000-0000-4000-8000-000000000002\"]')),version=version+1",
+    );
+    expect((await service.reserveNext())?.ticketId).toBe(waiting.ticketId);
+  });
+
+  it("reports the live active-ticket quota with matching capacity still available", async () => {
+    const { service, storage, now } = await fixture();
+    await storage.run(
+      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxActiveTickets',1) WHERE id=?",
+      [consumerId],
+    );
+    await service.acquire(consumerId, "quota-first", request());
+    expect(await service.reserveNext()).not.toBeNull();
+    const waiting = await service.acquire(
+      consumerId,
+      "quota-waiting",
+      request(),
+    );
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      (
+        await new TicketQueries(storage, () => now).get(
+          consumerId,
+          waiting.ticketId,
+        )
+      )?.scheduling,
+    ).toMatchObject({
+      matchingNodeCount: 1,
+      reasonCodes: ["consumer_active_quota_exceeded"],
+    });
+  });
+});
+
+describe("SQLite Ticket admission", () => {
+  it("replays by consumer/key, rejects changed bodies, and isolates owners", async () => {
+    const { service, storage } = await fixture();
+    const first = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "same",
+      request(),
+    );
+    expect(
+      await service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "same",
+        request(),
+      ),
+    ).toMatchObject({ ticketId: first.ticketId, replayed: true });
+    await expect(
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "same",
+        request(901),
+      ),
+    ).rejects.toMatchObject({ code: "idempotency_key_reused" });
+    const other = await service.acquire(
+      "10000000-0000-4000-8000-000000000002",
+      "same",
+      request(),
+    );
+    expect(other.ticketId).not.toBe(first.ticketId);
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM events WHERE aggregate_type='ticket'",
+      ),
+    ).toMatchObject({ n: 2n });
+  });
+  it("checks idempotency before alias resolution and freezes accepted TTL", async () => {
+    const { service, storage } = await fixture();
+    const first = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "stable-key",
+      request(),
+    );
+    await storage.run(
+      "UPDATE image_aliases SET image_version_id='20000000-0000-4000-8000-000000000003' WHERE image_id='20000000-0000-4000-8000-000000000001' AND alias='stable'",
+    );
+    await storage.run(
+      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxLeaseTtlSeconds',100) WHERE id='10000000-0000-4000-8000-000000000001'",
+    );
+    expect(
+      await service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "stable-key",
+        request(),
+      ),
+    ).toMatchObject({ ticketId: first.ticketId, replayed: true });
+    const stored = await storage.get<{
+      request_json: string;
+      accepted_contract_json: string;
+      image_version_id: string;
+    }>(
+      "SELECT request_json,accepted_contract_json,image_version_id FROM tickets WHERE id=?",
+      [first.ticketId],
+    );
+    expect(stored?.image_version_id).toBe(
+      "20000000-0000-4000-8000-000000000002",
+    );
+    expect(
+      JSON.parse(stored?.request_json ?? "{}").lease.maximumTtlSeconds,
+    ).toBe(1800);
+    expect(
+      JSON.parse(stored?.accepted_contract_json ?? "{}").selectionHash,
+    ).toMatch(/^[a-f0-9]{64}$/);
+  });
+  it("freezes exact storage revision and rejects paths or modes outside its allowlist", async () => {
+    const { sourceService: service, storage } = await fixture();
+    const good = {
+      ...request(),
+      storage: [
+        {
+          storageProfileId: "b0000000-0000-4000-8000-000000000001",
+          authorizedSubpath: "project-a/work",
+          mountPath: "/workspace/data",
+          mode: "read_write" as const,
+        },
+      ],
+    };
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "storage-good",
+      good,
+    );
+    const saved = await storage.get<{ accepted_contract_json: string }>(
+      "SELECT accepted_contract_json FROM tickets WHERE id=?",
+      [ticket.ticketId],
+    );
+    expect(
+      JSON.parse(saved?.accepted_contract_json ?? "{}").storage[0],
+    ).toMatchObject({
+      storageProfileRevisionId: "b0000000-0000-4000-8000-000000000002",
+      protocol: "nfs",
+      approvedSourceRef: "nas://projects",
+    });
+    await expect(
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "storage-bad-path",
+        {
+          ...good,
+          storage: [{ ...good.storage[0], authorizedSubpath: "other/path" }],
+        },
+      ),
+    ).rejects.toThrow(/authorization/);
+    await expect(
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "storage-traversal",
+        {
+          ...good,
+          storage: [
+            { ...good.storage[0], authorizedSubpath: "project-a/../escape" },
+          ],
+        },
+      ),
+    ).rejects.toThrow();
+    await expect(
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "storage-bad-mode",
+        { ...good, storage: [{ ...good.storage[0], mode: "read_only" }] },
+      ),
+    ).rejects.toThrow(/authorization/);
+  });
+  it("reserves against the live SQLite capacity pool and links ticket, allocation, claim, and event atomically", async () => {
+    const { service, storage } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "reserve",
+      request(),
+    );
+    const reservation = await service.reserveNext();
+    expect(reservation?.ticketId).toBe(ticket.ticketId);
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "reserved" });
+    expect(
+      await storage.get(
+        "SELECT state,cpu_millis FROM capacity_claims WHERE allocation_id=?",
+        [reservation?.allocationId],
+      ),
+    ).toMatchObject({ state: "reserved", cpu_millis: 1000n });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM events WHERE aggregate_id=? AND event_type='ticket.reserved'",
+        [ticket.ticketId],
+      ),
+    ).toMatchObject({ n: 1n });
+  });
+  it("serializes concurrent requests for the last capacity and leaves the loser queued", async () => {
+    const { service, storage } = await fixture();
+    const [left, right] = await Promise.all([
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "left",
+        heavierRequest(2000),
+      ),
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "right",
+        heavierRequest(2000),
+      ),
+    ]);
+    const outcomes = await Promise.all([
+      service.reserveNext(),
+      service.reserveNext(),
+    ]);
+    expect(outcomes.filter(Boolean)).toHaveLength(1);
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM allocations WHERE purpose='tenant'",
+      ),
+    ).toMatchObject({ n: 1n });
+    expect(
+      await storage.get(
+        "SELECT sum(cpu_millis) AS n FROM capacity_claims WHERE state<>'released'",
+      ),
+    ).toMatchObject({ n: 2000n });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM tickets WHERE phase='queued' AND id IN (?,?)",
+        [left.ticketId, right.ticketId],
+      ),
+    ).toMatchObject({ n: 1n });
+  });
+  it("concurrently replays one owner-scoped idempotency key as one ticket", async () => {
+    const { service, storage } = await fixture();
+    const outcomes = await Promise.all([
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "parallel-key",
+        request(),
+      ),
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "parallel-key",
+        request(),
+      ),
+    ]);
+    expect(outcomes[0]?.ticketId).toBe(outcomes[1]?.ticketId);
+    expect(outcomes.filter((x) => x.replayed)).toHaveLength(1);
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM tickets WHERE consumer_id='10000000-0000-4000-8000-000000000001'",
+      ),
+    ).toMatchObject({ n: 1n });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM events WHERE event_type='ticket.queued'",
+      ),
+    ).toMatchObject({ n: 1n });
+  });
+  it("applies consumer active-ticket quota inside the reservation transaction", async () => {
+    const { service, storage } = await fixture();
+    await storage.run(
+      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxActiveTickets',1) WHERE id='10000000-0000-4000-8000-000000000001'",
+    );
+    const [left, right] = await Promise.all([
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "q-left",
+        request(),
+      ),
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "q-right",
+        request(),
+      ),
+    ]);
+    const outcomes = await Promise.all([
+      service.reserveNext(),
+      service.reserveNext(),
+    ]);
+    expect(outcomes.filter(Boolean)).toHaveLength(1);
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM tickets WHERE phase='reserved' AND id IN (?,?)",
+        [left.ticketId, right.ticketId],
+      ),
+    ).toMatchObject({ n: 1n });
+  });
+  it("applies consumer resource quota atomically across concurrent reservations", async () => {
+    const { service, storage } = await fixture();
+    await storage.run(
+      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxResources.cpuMillis',2500) WHERE id='10000000-0000-4000-8000-000000000001'",
+    );
+    const [left, right] = await Promise.all([
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "resource-left",
+        heavierRequest(2000),
+      ),
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "resource-right",
+        heavierRequest(2000),
+      ),
+    ]);
+    const outcomes = await Promise.all([
+      service.reserveNext(),
+      service.reserveNext(),
+    ]);
+    expect(outcomes.filter(Boolean)).toHaveLength(1);
+    expect(
+      await storage.get(
+        "SELECT sum(cpu_millis) AS n FROM capacity_claims c JOIN allocations a ON a.id=c.allocation_id JOIN tickets t ON t.id=a.ticket_id WHERE t.consumer_id='10000000-0000-4000-8000-000000000001' AND c.state<>'released'",
+      ),
+    ).toMatchObject({ n: 2000n });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM tickets WHERE phase='queued' AND id IN (?,?)",
+        [left.ticketId, right.ticketId],
+      ),
+    ).toMatchObject({ n: 1n });
+  });
+  it("rolls the full reservation back when a later event write fails", async () => {
+    const { service, storage } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "rollback",
+      request(),
+    );
+    await storage.run(
+      "CREATE TRIGGER fail_reserved_event BEFORE INSERT ON events WHEN NEW.event_type='ticket.reserved' BEGIN SELECT RAISE(ABORT,'forced event failure'); END",
+    );
+    await expect(service.reserveNext()).rejects.toThrow();
+    expect(
+      await storage.get("SELECT phase,version FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "queued", version: 1n });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM allocations WHERE ticket_id=?",
+        [ticket.ticketId],
+      ),
+    ).toMatchObject({ n: 0n });
+    expect(
+      await storage.get("SELECT count(*) AS n FROM leases WHERE ticket_id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ n: 0n });
+    expect(
+      await storage.get("SELECT count(*) AS n FROM capacity_claims"),
+    ).toMatchObject({ n: 0n });
+    expect(
+      await storage.get(
+        "SELECT version FROM capacity_pools WHERE id='90000000-0000-4000-8000-000000000001'",
+      ),
+    ).toMatchObject({ version: 1n });
+  });
+  it("keeps expected-off nodes queued until verified wake and healthy observations exist", async () => {
+    const { service, storage } = await fixture();
+    await storage.run(
+      "UPDATE machines SET observed_power='unknown',power_lifecycle='off_expected',power_cycle_id='cycle-unverified',power_transition_id='transition-unverified',shutdown_accepted_at_ms=1789999880000,wake_not_before_ms=1790000000000,power_transition_deadline_ms=1790000600000,version=version+1 WHERE id='50000000-0000-4000-8000-000000000001'",
+    );
+    await storage.run(
+      "UPDATE nodes SET observed_health='unknown',version=version+1 WHERE id='40000000-0000-4000-8000-000000000001'",
+    );
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "offline-unverified",
+      request(),
+    );
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "queued" });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM allocations WHERE purpose='tenant'",
+      ),
+    ).toMatchObject({ n: 0n });
+    expect(await storage.get("SELECT count(*) AS n FROM leases")).toMatchObject(
+      { n: 0n },
+    );
+  });
+  it("keeps manual inventory offline queued despite old wake evidence, then reserves and binds after manual online observation", async () => {
+    const { service, storage } = await fixture();
+    const now = 1_790_000_000_000;
+    await storage.batchTransaction([
+      {
+        kind: "run",
+        sql: "INSERT INTO policies(id,name,kind,config_json,created_at_ms,updated_at_ms) VALUES('70000000-0000-4000-8000-000000000003','wake','machine',?,?,?)",
+        params: [
+          JSON.stringify({
+            enabled: true,
+            dryRun: false,
+            wakeOnDemand: true,
+            maximumWakeAttempts: 3,
+            permitForcedPhysicalPowerOff: false,
+          }),
+          now,
+          now,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO agents(id,machine_id,kind,credential_hash) VALUES('70000000-0000-4000-8000-000000000005','50000000-0000-4000-8000-000000000001','host','hash')",
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,created_at_ms,updated_at_ms) VALUES('70000000-0000-4000-8000-000000000006','50000000-0000-4000-8000-000000000001',1,1,'machine.shutdown','cycle-1','shutdown-cycle-1','succeeded',?,'{}',?,?,?)",
+        params: ["a".repeat(64), now, now, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO agent_commands(id,agent_id,operation_id,sequence,controller_epoch,machine_epoch,kind,payload_json,request_hash,state,not_after_ms,created_at_ms) VALUES('70000000-0000-4000-8000-000000000007','70000000-0000-4000-8000-000000000005','70000000-0000-4000-8000-000000000006',1,1,1,'machine.shutdown','{}',?,'completed',?,?)",
+        params: ["a".repeat(64), now + 60_000, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO agent_receipts(id,command_id,agent_id,agent_boot_id,receipt_sequence,phase,request_hash,result_json,observed_at_ms,received_at_ms) VALUES('70000000-0000-4000-8000-000000000008','70000000-0000-4000-8000-000000000007','70000000-0000-4000-8000-000000000005','boot-1',0,'accepted',?,'{}',?,?)",
+        params: ["a".repeat(64), now, now],
+      },
+      {
+        kind: "run",
+        sql: "UPDATE machines SET observed_power='unknown',power_lifecycle='off_expected',power_cycle_id='cycle-1',power_transition_id='shutdown-1',shutdown_operation_id='70000000-0000-4000-8000-000000000006',accepted_shutdown_receipt_id='70000000-0000-4000-8000-000000000008',shutdown_accepted_at_ms=?,wake_not_before_ms=?,power_transition_deadline_ms=?,policy_id='70000000-0000-4000-8000-000000000003',capabilities_json=?,version=version+1 WHERE id='50000000-0000-4000-8000-000000000001'",
+        params: [
+          now - 120_000,
+          now,
+          now + 600_000,
+          JSON.stringify({
+            coldBoot: "verified",
+            wolWhilePossiblyOn: "verified",
+            wakeFromSleep: "unsupported",
+            wakeRouteRef: "wol-route",
+            verificationReportIds: ["70000000-0000-4000-8000-000000000004"],
+          }),
+        ],
+      },
+      {
+        kind: "run",
+        sql: "UPDATE nodes SET observed_health='unknown',version=version+1 WHERE id='40000000-0000-4000-8000-000000000001'",
+      },
+    ]);
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "verified-cold-wake",
+      request(),
+    );
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "queued" });
+    await storage.run(
+      "UPDATE machines SET observed_power='on',power_lifecycle='idle',version=version+1 WHERE id='50000000-0000-4000-8000-000000000001'",
+    );
+    await storage.run(
+      "UPDATE nodes SET observed_health='healthy',observed_at_ms=?,version=version+1 WHERE id='40000000-0000-4000-8000-000000000001'",
+      [now],
+    );
+    const allocation = await service.reserveNext();
+    expect(allocation?.ticketId).toBe(ticket.ticketId);
+    expect(
+      await storage.get(
+        "SELECT state,claim_by_ms,expires_at_ms FROM leases WHERE ticket_id=?",
+        [ticket.ticketId],
+      ),
+    ).toMatchObject({ state: "pending", expires_at_ms: null });
+    const stored = await storage.get<{
+      version: bigint;
+      accepted_contract_json: string;
+    }>("SELECT version,accepted_contract_json FROM tickets WHERE id=?", [
+      ticket.ticketId,
+    ]);
+    const selectionHash = JSON.parse(stored?.accepted_contract_json ?? "{}")
+      .selectionHash as string;
+    const contractId = "a0000000-0000-4000-8000-000000000010";
+    await storage.run(
+      "INSERT INTO resolved_provision_contracts(id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json) VALUES(?,?,?,?,'30000000-0000-4000-8000-000000000002','70000000-0000-4000-8000-000000000001',?,'[]','{}')",
+      [contractId, allocation?.nodeId, selectionHash, now, "1".repeat(64)],
+    );
+    await storage.run(
+      "UPDATE machines SET observed_power='on',power_lifecycle='idle',out_of_band_evidence_id=NULL,version=version+1 WHERE id='50000000-0000-4000-8000-000000000001'",
+    );
+    await storage.run(
+      "UPDATE nodes SET observed_health='healthy',observed_at_ms=?,version=version+1 WHERE id='40000000-0000-4000-8000-000000000001'",
+      [now],
+    );
+    await service.bindProvisionContract({
+      allocationId: allocation?.allocationId ?? "",
+      ticketVersion: Number(stored?.version),
+      nodeVersion: 5,
+      generation: 1,
+      controlVersion: 1,
+      contractId,
+      selectionHash,
+    });
+    expect(
+      await storage.get(
+        "SELECT resolved_provision_contract_id FROM allocations WHERE id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ resolved_provision_contract_id: contractId });
+  });
+  it("keeps unknown claims occupied and subtracts platform reserve once per pool", async () => {
+    const { service, storage } = await fixture();
+    const first = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "unknown-1",
+      heavierRequest(2000),
+    );
+    const reservation = await service.reserveNext();
+    expect(reservation?.ticketId).toBe(first.ticketId);
+    await storage.run(
+      "UPDATE capacity_claims SET state='quarantined' WHERE allocation_id=?",
+      [reservation?.allocationId],
+    );
+    const second = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "unknown-2",
+      heavierRequest(2000),
+    );
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM allocations WHERE purpose='tenant'",
+      ),
+    ).toMatchObject({ n: 1n });
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        second.ticketId,
+      ]),
+    ).toMatchObject({ phase: "queued" });
+  });
+  it("subtracts the system and human-reserved pool budget exactly once", async () => {
+    const { service, storage } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "reserve-after-platform",
+      heavierRequest(3000),
+    );
+    expect((await service.reserveNext())?.ticketId).toBe(ticket.ticketId);
+    expect(
+      await storage.get(
+        "SELECT cpu_millis FROM capacity_claims WHERE pool_id='90000000-0000-4000-8000-000000000001' AND state<>'released'",
+      ),
+    ).toMatchObject({ cpu_millis: 3000n });
+  });
+  it("does not double charge a child-pool tenant claim to its root budget", async () => {
+    const { service, storage } = await fixture();
+    await addChildNode(storage, 1_790_000_000_000);
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "child",
+      heavierRequest(2000),
+    );
+    const allocation = await service.reserveNext();
+    expect(allocation?.ticketId).toBe(ticket.ticketId);
+    expect(allocation?.nodeId).toBe("40000000-0000-4000-8000-000000000002");
+    expect(
+      await storage.get(
+        "SELECT sum(cpu_millis) AS n FROM capacity_claims WHERE pool_id='90000000-0000-4000-8000-000000000001' AND state<>'released'",
+      ),
+    ).toMatchObject({ n: 3000n });
+    expect(
+      await storage.get(
+        "SELECT sum(cpu_millis) AS n FROM capacity_claims WHERE pool_id='90000000-0000-4000-8000-000000000002' AND state<>'released'",
+      ),
+    ).toMatchObject({ n: 2000n });
+    const projection = (
+      await new SQLiteMachineNodeStore(
+        storage,
+        () => 1_790_000_000_000,
+      ).listMachineDependencies()
+    )[0]!;
+    expect(projection.physicalUsage.cpuMillis).toBe(3000);
+    expect(projection.workloadUsage.cpuMillis).toBe(2000);
+    expect(
+      projection.dependencyTree.find(
+        (item) => item.id === "90000000-0000-4000-8000-000000000002",
+      )?.parentKey,
+    ).toBe("allocation:a0000000-0000-4000-8000-000000000004");
+  });
+  it("does not reserve from a child pool when its infrastructure parent is stopped", async () => {
+    const { service, storage } = await fixture();
+    await addChildNode(storage, 1_790_000_000_000, "stopped");
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "child-parent-stopped",
+      heavierRequest(2000),
+    );
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "queued" });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM allocations WHERE purpose='tenant'",
+      ),
+    ).toMatchObject({ n: 0n });
+  });
+  it("binds the verified provision contract once with ticket, node, generation, control, and frozen-selection CAS", async () => {
+    const { service, storage } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "bind",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    expect(
+      await storage.get(
+        "SELECT resolved_provision_contract_id FROM allocations WHERE id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ resolved_provision_contract_id: null });
+    const t = await storage.get<{
+      version: bigint;
+      accepted_contract_json: string;
+    }>("SELECT version,accepted_contract_json FROM tickets WHERE id=?", [
+      ticket.ticketId,
+    ]);
+    const selectionHash = JSON.parse(t?.accepted_contract_json ?? "{}")
+      .selectionHash as string;
+    const cid = "a0000000-0000-4000-8000-000000000002";
+    await storage.run(
+      "INSERT INTO resolved_provision_contracts(id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json) VALUES(?,?,?,?,'30000000-0000-4000-8000-000000000002','70000000-0000-4000-8000-000000000001',?,'[]','{}')",
+      [cid, allocation?.nodeId, selectionHash, 1, "b".repeat(64)],
+    );
+    const args = {
+      allocationId: allocation?.allocationId ?? "",
+      ticketVersion: Number(t?.version),
+      nodeVersion: 2,
+      generation: 1,
+      controlVersion: 1,
+      contractId: cid,
+      selectionHash,
+    };
+    await expect(
+      service.bindProvisionContract({ ...args, selectionHash: "c".repeat(64) }),
+    ).rejects.toThrow();
+    await service.bindProvisionContract(args);
+    await expect(service.bindProvisionContract(args)).rejects.toThrow();
+    expect(
+      await storage.get(
+        "SELECT resolved_provision_contract_id FROM allocations WHERE id=?",
+        [args.allocationId],
+      ),
+    ).toMatchObject({ resolved_provision_contract_id: cid });
+  });
+  it("rejects binding until the reserved node has fresh healthy and online evidence", async () => {
+    const { service, storage } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "bind-health",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const t = await storage.get<{
+      version: bigint;
+      accepted_contract_json: string;
+    }>("SELECT version,accepted_contract_json FROM tickets WHERE id=?", [
+      ticket.ticketId,
+    ]);
+    const selectionHash = JSON.parse(t?.accepted_contract_json ?? "{}")
+      .selectionHash as string;
+    const cid = "a0000000-0000-4000-8000-000000000009";
+    await storage.run(
+      "INSERT INTO resolved_provision_contracts(id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json) VALUES(?,?,?,?,'30000000-0000-4000-8000-000000000002','70000000-0000-4000-8000-000000000001',?,'[]','{}')",
+      [cid, allocation?.nodeId, selectionHash, 1, "f".repeat(64)],
+    );
+    await storage.run(
+      "UPDATE nodes SET observed_health='unknown',version=version+1 WHERE id=?",
+      [allocation?.nodeId],
+    );
+    await expect(
+      service.bindProvisionContract({
+        allocationId: allocation?.allocationId ?? "",
+        ticketVersion: Number(t?.version),
+        nodeVersion: 3,
+        generation: 1,
+        controlVersion: 1,
+        contractId: cid,
+        selectionHash,
+      }),
+    ).rejects.toThrow();
+    expect(
+      await storage.get(
+        "SELECT resolved_provision_contract_id FROM allocations WHERE id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ resolved_provision_contract_id: null });
+  });
+  it("cancellation fences a delayed provision-contract bind and preserves its claim", async () => {
+    const { service, storage } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "cancel-bind",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const t = await storage.get<{
+      version: bigint;
+      accepted_contract_json: string;
+    }>("SELECT version,accepted_contract_json FROM tickets WHERE id=?", [
+      ticket.ticketId,
+    ]);
+    const selectionHash = JSON.parse(t?.accepted_contract_json ?? "{}")
+      .selectionHash as string;
+    const cid = "a0000000-0000-4000-8000-000000000003";
+    await storage.run(
+      "INSERT INTO resolved_provision_contracts(id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json) VALUES(?,?,?,?,'30000000-0000-4000-8000-000000000002','70000000-0000-4000-8000-000000000001',?,'[]','{}')",
+      [cid, allocation?.nodeId, selectionHash, 1, "d".repeat(64)],
+    );
+    await service.cancel(
+      ticket.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    await expect(
+      service.bindProvisionContract({
+        allocationId: allocation?.allocationId ?? "",
+        ticketVersion: Number(t?.version),
+        nodeVersion: 2,
+        generation: 1,
+        controlVersion: 1,
+        contractId: cid,
+        selectionHash,
+      }),
+    ).rejects.toThrow();
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "releasing" });
+    expect(
+      await storage.get(
+        "SELECT resolved_provision_contract_id,control_version FROM allocations WHERE id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({
+      resolved_provision_contract_id: null,
+      control_version: 2n,
+    });
+    expect(
+      await storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "reserved" });
+  });
+  it("stores no ticket or event when the queued quota guard fails", async () => {
+    const { service, storage } = await fixture();
+    await storage.run(
+      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxQueuedTickets',0) WHERE id='10000000-0000-4000-8000-000000000001'",
+    );
+    await expect(
+      service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        "full",
+        request(),
+      ),
+    ).rejects.toThrow();
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM tickets WHERE consumer_id='10000000-0000-4000-8000-000000000001'",
+      ),
+    ).toMatchObject({ n: 0n });
+  });
+});
+
+describe("persistent simulator lifecycle", () => {
+  it("review: upgrades native resource primary keys, preserves UUID parents and evidence, and projects blocked cleanup using UUIDs", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "native-resource-upgrade",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation!.allocationId],
+    );
+    const external = join(dir, "upgrade-external");
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(external),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(operation!.id);
+    const before = await storage.all<{
+      id: string;
+      provider_id: string;
+      kind: string;
+      allocation_id: string;
+      node_id: string;
+      generation: bigint;
+      ownership: string;
+      ownership_json: string;
+      details_json: string;
+    }>("SELECT * FROM managed_resources ORDER BY kind");
+    expect(
+      before.every(
+        (r) => /^[a-f0-9-]{36}$/.test(r.id) && r.id !== r.provider_id,
+      ),
+    ).toBe(true);
+    const preserved = before.find((r) => r.kind === "container")!,
+      parent = before.find((r) => r.kind === "network_policy")!,
+      child = before.find((r) => r.kind === "endpoint")!;
+    const evidence = await storage.get(
+      "SELECT actual_resources_json FROM allocations WHERE id=?",
+      [allocation!.allocationId],
+    );
+    await storage.close();
+    const raw = new Database(join(dir, "hitchlet.sqlite"));
+    raw.pragma("foreign_keys=ON");
+    raw.exec("BEGIN; PRAGMA defer_foreign_keys=ON;");
+    raw
+      .prepare(
+        "UPDATE managed_resources SET id=provider_id WHERE kind<>'container'",
+      )
+      .run();
+    raw
+      .prepare(
+        "UPDATE managed_resources SET parent_resource_id=? WHERE provider_id=?",
+      )
+      .run(parent.provider_id, child.provider_id);
+    raw
+      .prepare("UPDATE managed_resources SET provider_id=NULL WHERE id=?")
+      .run(child.provider_id);
+    raw.exec(
+      `DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases;
+       DROP TABLE ticket_vscode_mounts;
+       DROP TABLE foundation_ticket_ledgers;
+       DROP TRIGGER cache_maintenance_gate; DROP TRIGGER ticket_maintenance_gate; DROP TRIGGER allocation_maintenance_gate; DROP TRIGGER allocation_runtime_disk_gate; DROP TABLE system_maintenance; DROP INDEX machine_plug_binding_id;
+       DROP INDEX machine_plug_device_id;
+       DROP INDEX machine_plug_mac;
+       DROP INDEX machine_active_power_intent;
+       DROP TABLE agent_boots;
+       ALTER TABLE agents DROP COLUMN host_identity;
+       ALTER TABLE agents DROP COLUMN enrollment_hash;
+       ALTER TABLE agents DROP COLUMN enrollment_expires_at_ms;
+       ALTER TABLE agents DROP COLUMN session_epoch;
+       ALTER TABLE agents DROP COLUMN enrollment_consumed;
+       ALTER TABLE machine_snapshots DROP COLUMN heartbeat_json;
+       ALTER TABLE machine_snapshots DROP COLUMN heartbeat_hash;
+       ALTER TABLE machine_snapshots DROP COLUMN session_epoch;
+       DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3; COMMIT;`,
+    );
+    raw.close();
+    const recovered = await openStorage(dir);
+    opened.push(recovered);
+    const after = await recovered.all<{
+      id: string;
+      provider_id: string;
+      parent_resource_id: string | null;
+    }>(
+      "SELECT id,provider_id,parent_resource_id FROM managed_resources ORDER BY provider_id",
+    );
+    expect(after.every((r) => /^[a-f0-9-]{36}$/.test(r.id))).toBe(true);
+    expect(after.find((r) => r.provider_id === preserved.provider_id)!.id).toBe(
+      preserved.id,
+    );
+    expect(
+      after.find((r) => r.provider_id === child.provider_id)!
+        .parent_resource_id,
+    ).toBe(after.find((r) => r.provider_id === parent.provider_id)!.id);
+    expect(await recovered.all("PRAGMA foreign_key_check")).toEqual([]);
+    expect(
+      await recovered.get(
+        "SELECT actual_resources_json FROM allocations WHERE id=?",
+        [allocation!.allocationId],
+      ),
+    ).toEqual(evidence);
+    const store = new SQLiteOperationStore(recovered);
+    for (const r of before)
+      await store.recordResource({
+        id: r.provider_id,
+        allocationId: r.allocation_id,
+        nodeId: r.node_id,
+        generation: Number(r.generation),
+        kind: r.kind,
+        ownership: r.ownership,
+        ownershipJson: r.ownership_json,
+        detailsJson: r.details_json,
+        observedAtMs: now + 1,
+      });
+    expect(
+      await recovered.all(
+        "SELECT id,provider_id,parent_resource_id FROM managed_resources ORDER BY provider_id",
+      ),
+    ).toEqual(after);
+    const native = await store.cleanupResources(allocation!.allocationId, 1);
+    expect(native.map((r) => r.id).sort()).toEqual(
+      before.map((r) => r.provider_id).sort(),
+    );
+    const resumed = new TicketService({
+      storage: recovered,
+      now: () => now + 1,
+    });
+    const second = await resumed.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "native-owner-conflict",
+      request(),
+    );
+    const secondAllocation = await resumed.reserveNext();
+    expect(secondAllocation!.ticketId).toBe(second.ticketId);
+    const resource = before[0]!;
+    await expect(
+      store.recordResource({
+        id: resource.provider_id,
+        allocationId: secondAllocation!.allocationId,
+        nodeId: resource.node_id,
+        generation: 1,
+        kind: resource.kind,
+        ownership: resource.ownership,
+        ownershipJson: resource.ownership_json,
+        detailsJson: resource.details_json,
+        observedAtMs: now + 1,
+      }),
+    ).rejects.toMatchObject({ code: "STORAGE_CONSTRAINT" });
+    await resumed.cancel(
+      ticket.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    const cleanup = await recovered.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation!.allocationId],
+    );
+    await new OperationWorker({
+      storage: recovered,
+      execution: new PersistentSimulator(external, "delete_failure"),
+      installationId: "test-installation",
+      now: () => now + 1,
+    }).run(cleanup!.id);
+    const view = await new TicketQueries(recovered, () => now + 1).getAny(
+      ticket.ticketId,
+    );
+    expect(view!.phase).toBe("releasing");
+    expect(view!.cleanupBlockedResources.length).toBeGreaterThan(0);
+    for (const item of view!.cleanupBlockedResources)
+      expect(after.some((r) => r.id === item.managedResourceId)).toBe(true);
+    await recovered.close();
+    const restarted = await openStorage(dir);
+    opened.push(restarted);
+    expect(
+      await restarted.all(
+        "SELECT id,provider_id,parent_resource_id FROM managed_resources WHERE allocation_id=? ORDER BY provider_id",
+        [allocation!.allocationId],
+      ),
+    ).toEqual(after);
+  });
+
+  it("review: two allocations of the same FrozenSelection have independent manifest identities and actual inventory digests", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const simulator = new PersistentSimulator(join(dir, "shared-selection"));
+    const worker = new OperationWorker({
+      storage,
+      execution: simulator,
+      installationId: "test-installation",
+      now: () => now,
+    });
+    const tickets = [];
+    for (const key of ["manifest-one", "manifest-two"]) {
+      const ticket = await service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        key,
+        request(),
+      );
+      tickets.push(ticket.ticketId);
+      const allocation = await service.reserveNext();
+      const op = await storage.get<{ id: string }>(
+        "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+        [allocation!.allocationId],
+      );
+      expect(await worker.run(op!.id)).toBe(true);
+    }
+    const rows = await storage.all<{
+      manifest_id: string;
+      selection_hash: string;
+      actual_resources_json: string;
+      phase: string;
+    }>(
+      "SELECT a.manifest_id,c.selection_hash,a.actual_resources_json,t.phase FROM allocations a JOIN tickets t ON t.id=a.ticket_id JOIN resolved_provision_contracts c ON c.id=a.resolved_provision_contract_id ORDER BY a.id",
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.phase === "ready")).toBe(true);
+    expect(rows[0]!.selection_hash).toBe(rows[1]!.selection_hash);
+    expect(rows[0]!.manifest_id).not.toBe(rows[1]!.manifest_id);
+    const receipts = rows.map(
+      (r) => JSON.parse(r.actual_resources_json).receipt,
+    );
+    expect(receipts[0].manifestHash).not.toBe(receipts[1].manifestHash);
+    for (let i = 0; i < rows.length; i++) {
+      expect(rows[i]!.manifest_id).toBe(receipts[i].manifestId);
+      expect(receipts[i].manifestHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(receipts[i].manifestHash).not.toBe(rows[i]!.selection_hash);
+    }
+  });
+
+  it("review: exhausted provisioning can finish read-only readiness without another create or stale success diagnostic", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "ready-after-exhaustion",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const op = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation!.allocationId],
+    );
+    const simulator = new PersistentSimulator(join(dir, "exhausted-ready"));
+    const realReady = simulator.ready.bind(simulator),
+      realCreate = simulator.create.bind(simulator);
+    let readyCalls = 0,
+      createCalls = 0,
+      clock = now;
+    simulator.create = async (...args) => {
+      createCalls++;
+      return realCreate(...args);
+    };
+    simulator.ready = async (...args) => {
+      readyCalls++;
+      if (readyCalls <= 4) throw new Error("transient ready transport");
+      return realReady(...args);
+    };
+    const worker = new OperationWorker({
+      storage,
+      execution: simulator,
+      installationId: "test-installation",
+      now: () => clock,
+    });
+    for (let i = 0; i < 5; i++) {
+      await worker.run(op!.id);
+      clock += 20_000;
+    }
+    expect(readyCalls).toBe(5);
+    expect(createCalls).toBe(4);
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "ready" });
+    const result = await storage.get<{ state: string; result_json: string }>(
+      "SELECT state,result_json FROM operations WHERE id=?",
+      [op!.id],
+    );
+    expect(result!.state).toBe("succeeded");
+    expect(JSON.parse(result!.result_json).diagnostic).toBeUndefined();
+    expect(JSON.parse(result!.result_json).code).toBeUndefined();
+  });
+
+  it("review: exhausted cleanup retains capacity but is still inspected at low frequency", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "review-exhausted",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simRoot = join(dir, "sim-exhausted");
+    let clock = now;
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simRoot),
+      installationId: "test-installation",
+      now: () => clock,
+    }).run(operation?.id ?? "");
+    await service.cancel(
+      ticket.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    const cleanup = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation?.allocationId],
+    );
+    const failing = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simRoot, "delete_failure"),
+      installationId: "test-installation",
+      now: () => clock,
+    });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await failing.run(cleanup?.id ?? "");
+      clock += 300_001;
+    }
+    expect(
+      await storage.get("SELECT state FROM operations WHERE id=?", [
+        cleanup?.id,
+      ]),
+    ).toMatchObject({ state: "failed" });
+    expect(
+      await storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).not.toMatchObject({ state: "released" });
+    const recoveredSimulator = new PersistentSimulator(simRoot);
+    const inspect = recoveredSimulator.inspect.bind(recoveredSimulator);
+    let inspections = 0;
+    recoveredSimulator.inspect = async (plan) => {
+      inspections++;
+      return inspect(plan);
+    };
+    await new OperationWorker({
+      storage,
+      execution: recoveredSimulator,
+      installationId: "test-installation",
+      now: () => clock,
+    }).reconcile();
+    expect(inspections).toBeGreaterThan(0);
+  });
+
+  it("review: an operator can retry exhausted cleanup with an audited reason", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "review-explicit-retry",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const provision = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simulatorPath = join(dir, "sim-explicit-retry");
+    let clock = now;
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simulatorPath),
+      installationId: "test-installation",
+      now: () => clock,
+    }).run(provision?.id ?? "");
+    await service.cancel(
+      ticket.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    const cleanup = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation?.allocationId],
+    );
+    const failing = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simulatorPath, "delete_failure"),
+      installationId: "test-installation",
+      now: () => clock,
+    });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await failing.run(cleanup?.id ?? "");
+      clock += 300_001;
+    }
+    const recovered = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simulatorPath),
+      installationId: "test-installation",
+      now: () => clock,
+    });
+    await recovered.retryFailedOperation(
+      cleanup?.id ?? "",
+      "Delete failure was resolved by the operator",
+    );
+    expect(await recovered.reconcile()).toBe(1);
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "released" });
+    expect(
+      await storage.get(
+        "SELECT event_type,payload_json FROM events WHERE aggregate_id=? AND event_type='operation.retry_requested'",
+        [ticket.ticketId],
+      ),
+    ).toMatchObject({
+      event_type: "operation.retry_requested",
+      payload_json: expect.stringContaining(
+        "Delete failure was resolved by the operator",
+      ),
+    });
+  });
+
+  it("review: an actual delayed create cannot recreate resources after cancellation and cleanup", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "review-delayed-create",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simulator = new PersistentSimulator(join(dir, "sim-delayed-create"));
+    const create = simulator.create.bind(simulator);
+    let unblock!: () => void;
+    let signalEntered!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      signalEntered = resolve;
+    });
+    simulator.create = async (plan, journal) => {
+      signalEntered();
+      await gate;
+      return create(plan, journal);
+    };
+    let clock = now;
+    const worker = new OperationWorker({
+      storage,
+      execution: simulator,
+      installationId: "test-installation",
+      now: () => clock,
+    });
+    const original = worker.run(operation?.id ?? "").catch(() => false);
+    try {
+      await entered;
+      await service.cancel(
+        ticket.ticketId,
+        "10000000-0000-4000-8000-000000000001",
+      );
+      clock += 31_000;
+      const cleanup = await storage.get<{ id: string }>(
+        "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+        [allocation?.allocationId],
+      );
+      await worker.run(cleanup?.id ?? "");
+      expect(
+        await storage.get("SELECT phase FROM tickets WHERE id=?", [
+          ticket.ticketId,
+        ]),
+      ).toMatchObject({ phase: "released" });
+    } finally {
+      unblock();
+    }
+    await original;
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "released" });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM managed_resources WHERE allocation_id=? AND observed_state='present'",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ n: 0n });
+    const externalFiles = await readdir(
+      join(dir, "sim-delayed-create", "resources"),
+      { recursive: true },
+    );
+    expect(
+      externalFiles.filter(
+        (file) => file.endsWith(".json") && !file.endsWith("revoked.json"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("review: simulator never executes a node explicitly assigned to a real backend", async () => {
+    const { service, storage, dir, now } = await fixture();
+    await storage.run(
+      "UPDATE nodes SET config_json=json_object('executionMode','portainer'),version=version+1",
+    );
+    await storage.run(
+      "UPDATE image_artifacts SET requirements_json=?,access_recipe_json=?",
+      [
+        JSON.stringify({
+          bootstrap: {
+            mechanism: "hitchlet-node-ssh-v1",
+            contractVersion: "1",
+            identityReset: true,
+          },
+        }),
+        JSON.stringify({
+          accessProtocols: ["ssh"],
+          ports: [22],
+          account: "workspace",
+          discovery: "portainer-published-port",
+          readiness: "ssh-public-key-authenticated-fingerprint",
+        }),
+      ],
+    );
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "review-real-node",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(join(dir, "sim-real-node")),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(operation?.id ?? "");
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).not.toMatchObject({ phase: "ready" });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM managed_resources WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ n: 0n });
+  });
+
+  it("review: simulator does not execute a node with no explicit execution mode", async () => {
+    const { service, storage, dir, now } = await fixture();
+    await storage.run("UPDATE nodes SET config_json='{}',version=version+1");
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "review-unconfigured-node",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const intent = await storage.get<{ intent_json: string }>(
+      "SELECT intent_json FROM operations WHERE id=?",
+      [operation?.id],
+    );
+    expect(intent?.intent_json).toContain('"executionMode":"unconfigured"');
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(join(dir, "sim-unconfigured-node")),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(operation?.id ?? "");
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).not.toMatchObject({ phase: "ready" });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM managed_resources WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ n: 0n });
+  });
+
+  it("review: provider receives the full frozen resource contract, including required enforcement", async () => {
+    const { service, storage, dir, now } = await fixture();
+    await storage.run(
+      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.scratchHardLimit','verified'),version=version+1",
+    );
+    const base = request();
+    await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "review-provider-resources",
+      {
+        ...base,
+        resources: {
+          ...base.resources,
+          scratchMiB: 1024,
+          scratchEnforcement: "required",
+        },
+      },
+    );
+    const allocation = await service.reserveNext();
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simulator = new PersistentSimulator(join(dir, "sim-full-contract"));
+    const create = simulator.create.bind(simulator);
+    let resources: unknown;
+    simulator.create = async (plan, journal) => {
+      resources = plan.resources;
+      return create(plan, journal);
+    };
+    await new OperationWorker({
+      storage,
+      execution: simulator,
+      installationId: "test-installation",
+      now: () => now,
+    }).run(operation?.id ?? "");
+    expect(resources).toMatchObject({
+      scratchEnforcement: "required",
+      isolation: "shared_kernel",
+      request: { ...base.resources, scratchMiB: 1024 },
+      limit: { ...base.resources, scratchMiB: 1024 },
+    });
+  });
+
+  it("reserves with an operation intent, recovers ready state, then cleans up before releasing capacity", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const owner = "10000000-0000-4000-8000-000000000001";
+    const ticket = await service.acquire(owner, "sim-lifecycle", request());
+    const queries = new TicketQueries(storage);
+    const environmentQueries = new EnvironmentQueries(
+      new SQLiteEnvironmentReadStore(storage),
+    );
+    expect(
+      (await queries.get(owner, ticket.ticketId))?.environmentId,
+    ).toBeNull();
+    const allocation = await service.reserveNext();
+    if (!allocation) throw new Error("Expected the reservation");
+    expect((await queries.get(owner, ticket.ticketId))?.environmentId).toBe(
+      allocation.allocationId,
+    );
+    expect(
+      await environmentQueries.environment(
+        owner,
+        false,
+        allocation.allocationId,
+      ),
+    ).toMatchObject({
+      id: allocation.allocationId,
+      ticketId: ticket.ticketId,
+      ticketPhase: "reserved",
+      kind: "tenant",
+      parentEnvironmentId: null,
+      poolId: null,
+      runtimeId: null,
+    });
+    const other = "10000000-0000-4000-8000-000000000002";
+    expect(
+      await environmentQueries.environment(
+        other,
+        false,
+        allocation.allocationId,
+      ),
+    ).toBeNull();
+    expect(await environmentQueries.environments(other, false, {})).toEqual({
+      items: [],
+      nextCursor: null,
+    });
+    const operation = await storage.get<{
+      id: string;
+      kind: string;
+      state: string;
+    }>("SELECT id,kind,state FROM operations WHERE allocation_id=?", [
+      allocation?.allocationId,
+    ]);
+    expect(operation).toMatchObject({
+      kind: "allocation.provision",
+      state: "planned",
+    });
+    const simDir = join(dir, "simulator-external");
+    const first = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now,
+    });
+    expect(await first.run(operation?.id ?? "")).toBe(true);
+    const opAfterRun = await storage.get(
+      "SELECT state,result_json FROM operations WHERE id=?",
+      [operation?.id],
+    );
+    expect(opAfterRun).toMatchObject({ state: "succeeded" });
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "ready" });
+    expect(
+      await storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "committed" });
+
+    await storage.close();
+    const recovered = await openStorage(dir);
+    opened.push(recovered);
+    const restartWorker = new OperationWorker({
+      storage: recovered,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now + 1,
+    });
+    expect(await restartWorker.reconcile()).toBe(0);
+    const restartedService = new TicketService({
+      storage: recovered,
+      now: () => now + 1,
+    });
+    await restartedService.cancel(
+      ticket.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    const cleanup = await recovered.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation?.allocationId],
+    );
+    expect(cleanup?.id).toBeTruthy();
+    expect(await restartWorker.run(cleanup?.id ?? "")).toBe(true);
+    expect(
+      await recovered.get(
+        "SELECT phase,cleanup_status FROM tickets WHERE id=?",
+        [ticket.ticketId],
+      ),
+    ).toMatchObject({ phase: "released", cleanup_status: "complete" });
+    expect(
+      await recovered.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "released" });
+    const historicalQueries = new TicketQueries(recovered);
+    expect(
+      (await historicalQueries.get(owner, ticket.ticketId))?.environmentId,
+    ).toBe(allocation.allocationId);
+    expect(
+      await new EnvironmentQueries(
+        new SQLiteEnvironmentReadStore(recovered),
+      ).environment(owner, false, allocation.allocationId),
+    ).toMatchObject({
+      id: allocation.allocationId,
+      ticketId: ticket.ticketId,
+      ticketPhase: "released",
+      observedState: "absent",
+      cleanupStatus: "complete",
+    });
+  });
+
+  it("reconciles a partial external create after controller and simulator reconstruction", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "sim-partial",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simDir = join(dir, "simulator-external");
+    const interrupted = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir, "create_after_first_object"),
+      installationId: "test-installation",
+      now: () => now,
+    });
+    await interrupted.run(operation?.id ?? "");
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "provisioning" });
+    await storage.close();
+    const recovered = await openStorage(dir);
+    opened.push(recovered);
+    const worker = new OperationWorker({
+      storage: recovered,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now + 2_000,
+    });
+    expect(await worker.reconcile()).toBe(1);
+    expect(
+      await recovered.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "ready" });
+    expect(
+      await recovered.get(
+        "SELECT count(*) AS n FROM managed_resources WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ n: 3n });
+  });
+
+  it("recognizes a completed create when its response is lost and the controller restarts", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "sim-response-lost",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const op = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simDir = join(dir, "simulator-external");
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir, "create_response_lost"),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(op?.id ?? "");
+    expect(
+      await storage.get("SELECT state FROM operations WHERE id=?", [op?.id]),
+    ).toMatchObject({ state: "unknown" });
+    const stale = await storage.get<{ version: bigint }>(
+      "SELECT version FROM operations WHERE id=?",
+      [op?.id],
+    );
+    await storage.run(
+      "UPDATE operations SET state='running',owner_token='stale-worker',locked_until_ms=?,version=version+1 WHERE id=?",
+      [now - 1, op?.id],
+    );
+    await storage.close();
+    const recovered = await openStorage(dir);
+    opened.push(recovered);
+    const worker = new OperationWorker({
+      storage: recovered,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now + 2_000,
+    });
+    expect(await worker.reconcile()).toBe(1);
+    expect(
+      await recovered.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "ready" });
+    expect(
+      await recovered.get(
+        "SELECT count(*) AS n FROM managed_resources WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ n: 3n });
+    await expect(
+      recovered.batchTransaction([
+        {
+          kind: "run",
+          sql: "UPDATE operations SET state='succeeded' WHERE id=? AND owner_token='stale-worker' AND version=?",
+          params: [op?.id, stale?.version],
+          expectChanges: 1,
+        },
+      ]),
+    ).rejects.toThrow(/Compare-and-swap/);
+  });
+
+  it("reconciles an external object written before its SQLite resource receipt", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "sim-resource-receipt-lost",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simDir = join(dir, "simulator-receipt-lost");
+    const interrupted = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir, "create_receipt_lost"),
+      installationId: "test-installation",
+      now: () => now,
+    });
+    await interrupted.run(operation?.id ?? "");
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM managed_resources WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ n: 0n });
+    await storage.close();
+    const recovered = await openStorage(dir);
+    opened.push(recovered);
+    const worker = new OperationWorker({
+      storage: recovered,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now + 2_000,
+    });
+    expect(await worker.reconcile()).toBe(1);
+    expect(
+      await recovered.get(
+        "SELECT count(*) AS n FROM managed_resources WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ n: 3n });
+    expect(
+      await recovered.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "ready" });
+  });
+
+  it("fences a started create with no objects before cleanup can release its claim", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "sim-before-create",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const op = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simDir = join(dir, "simulator-external");
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir, "create_before_first_object"),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(op?.id ?? "");
+    expect(
+      await storage.get("SELECT state FROM operations WHERE id=?", [op?.id]),
+    ).toMatchObject({ state: "unknown" });
+    await storage.close();
+    const recovered = await openStorage(dir);
+    opened.push(recovered);
+    const restarted = new TicketService({
+      storage: recovered,
+      now: () => now + 2_000,
+    });
+    await restarted.cancel(
+      ticket.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    const cleanup = await recovered.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation?.allocationId],
+    );
+    await new OperationWorker({
+      storage: recovered,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now + 2_000,
+    }).run(cleanup?.id ?? "");
+    expect(
+      await recovered.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "released" });
+    expect(
+      await recovered.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "released" });
+  });
+
+  it("cancellation after a partial create fences late readiness and removes only its allocation", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "sim-cancel-partial",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const op = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simDir = join(dir, "simulator-external");
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir, "create_after_first_object"),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(op?.id ?? "");
+    await service.cancel(
+      ticket.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    const cleanup = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation?.allocationId],
+    );
+    const worker = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now + 2_000,
+    });
+    await worker.run(cleanup?.id ?? "");
+    expect(
+      await storage.get(
+        "SELECT phase,terminal_reason FROM tickets WHERE id=?",
+        [ticket.ticketId],
+      ),
+    ).toMatchObject({ phase: "released", terminal_reason: "consumer_cancel" });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM managed_resources WHERE allocation_id=? AND observed_state='present'",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ n: 0n });
+  });
+
+  it("keeps capacity occupied when the final cleanup transaction fails, then resumes", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "sim-cleanup-db-failure",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const provision = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simDir = join(dir, "simulator-external");
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(provision?.id ?? "");
+    await service.cancel(
+      ticket.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    const cleanup = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation?.allocationId],
+    );
+    await storage.run(
+      "CREATE TRIGGER block_ticket_release BEFORE UPDATE OF phase ON tickets WHEN NEW.phase='released' BEGIN SELECT RAISE(ABORT,'blocked release'); END",
+    );
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(cleanup?.id ?? "");
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "releasing" });
+    expect(
+      await storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "committed" });
+    await storage.run("DROP TRIGGER block_ticket_release");
+    const recovered = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now + 2_000,
+    });
+    expect(await recovered.reconcile()).toBe(1);
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "released" });
+    expect(
+      await storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "released" });
+  });
+
+  it("keeps capacity occupied when runtime identity or inventory completeness is unknown", async () => {
+    for (const fault of ["wrong_runtime", "incomplete_inventory"] as const) {
+      const { service, storage, dir, now } = await fixture();
+      const ticket = await service.acquire(
+        "10000000-0000-4000-8000-000000000001",
+        `unknown-${fault}`,
+        request(),
+      );
+      const allocation = await service.reserveNext();
+      const op = await storage.get<{ id: string }>(
+        "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+        [allocation?.allocationId],
+      );
+      await new OperationWorker({
+        storage,
+        execution: new PersistentSimulator(
+          join(dir, "simulator-external"),
+          fault,
+        ),
+        installationId: "test-installation",
+        now: () => now,
+      }).run(op?.id ?? "");
+      expect(
+        await storage.get("SELECT phase FROM tickets WHERE id=?", [
+          ticket.ticketId,
+        ]),
+      ).toMatchObject({ phase: "provisioning" });
+      expect(
+        await storage.get(
+          "SELECT state FROM capacity_claims WHERE allocation_id=?",
+          [allocation?.allocationId],
+        ),
+      ).toMatchObject({ state: "reserved" });
+      expect(
+        await storage.get("SELECT state FROM operations WHERE id=?", [op?.id]),
+      ).toMatchObject({ state: "unknown" });
+    }
+  });
+
+  it("keeps a failed deletion occupied and resumes cleanup after restart", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "delete-retry",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const create = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const simDir = join(dir, "simulator-external");
+    const worker = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now,
+    });
+    await worker.run(create?.id ?? "");
+    await service.cancel(
+      ticket.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    const cleanup = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation?.allocationId],
+    );
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir, "delete_failure"),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(cleanup?.id ?? "");
+    expect(
+      await storage.get("SELECT phase,cleanup_status FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "releasing", cleanup_status: "blocked" });
+    expect(
+      await storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "committed" });
+    const recovered = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now + 2_000,
+    });
+    expect(await recovered.reconcile()).toBe(1);
+    expect(
+      await storage.get("SELECT phase,cleanup_status FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "released", cleanup_status: "complete" });
+  });
+
+  it("treats a provisioning deadline equal to now as expired and never ready", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const ticket = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "deadline-equality",
+      request(),
+    );
+    const allocation = await service.reserveNext();
+    const op = await storage.get<{ id: string; deadline_ms: bigint }>(
+      "SELECT id,deadline_ms FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const deadline = await storage.get<{ provision_deadline_ms: bigint }>(
+      "SELECT provision_deadline_ms FROM tickets WHERE id=?",
+      [ticket.ticketId],
+    );
+    const atDeadline = Number(deadline?.provision_deadline_ms);
+    const worker = new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(join(dir, "simulator-external")),
+      installationId: "test-installation",
+      now: () => atDeadline,
+    });
+    expect(atDeadline).toBe(Number(op?.deadline_ms));
+    expect(await worker.expireDue()).toBe(1);
+    expect(
+      await storage.get(
+        "SELECT phase,terminal_reason FROM tickets WHERE id=?",
+        [ticket.ticketId],
+      ),
+    ).toMatchObject({
+      phase: "releasing",
+      terminal_reason: "provision_timeout",
+    });
+    const cleanup = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation?.allocationId],
+    );
+    await worker.run(cleanup?.id ?? "");
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "released" });
+  });
+
+  it("releases only its own ticket and detaches a simulated NAS reference without destroying the external reference", async () => {
+    const { service, storage, dir, now } = await fixture();
+    await storage.run(
+      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.verifiedStorageProfileRevisionIds',json_array('b0000000-0000-4000-8000-000000000002')),version=version+1",
+    );
+    const first = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "ref-one",
+      {
+        ...request(),
+        storage: [
+          {
+            storageProfileId: "b0000000-0000-4000-8000-000000000001",
+            authorizedSubpath: "project-a",
+            mountPath: "/data",
+            mode: "read_write",
+          },
+        ],
+      },
+    );
+    const firstAllocation = await service.reserveNext();
+    expect(firstAllocation?.ticketId).toBe(first.ticketId);
+    const second = await service.acquire(
+      "10000000-0000-4000-8000-000000000001",
+      "ref-two",
+      request(),
+    );
+    const secondAllocation = await service.reserveNext();
+    expect(secondAllocation?.ticketId).toBe(second.ticketId);
+    const simDir = join(dir, "simulator-external");
+    for (const allocation of [firstAllocation, secondAllocation]) {
+      const op = await storage.get<{ id: string }>(
+        "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+        [allocation?.allocationId],
+      );
+      await new OperationWorker({
+        storage,
+        execution: new PersistentSimulator(simDir),
+        installationId: "test-installation",
+        now: () => now,
+      }).run(op?.id ?? "");
+    }
+    const reference = await storage.get<{ id: string }>(
+      "SELECT id FROM managed_resources WHERE allocation_id=? AND ownership='reference'",
+      [firstAllocation?.allocationId],
+    );
+    expect(reference?.id).toBeTruthy();
+    await service.cancel(
+      first.ticketId,
+      "10000000-0000-4000-8000-000000000001",
+    );
+    const cleanup = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [firstAllocation?.allocationId],
+    );
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(simDir),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(cleanup?.id ?? "");
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        first.ticketId,
+      ]),
+    ).toMatchObject({ phase: "released" });
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        second.ticketId,
+      ]),
+    ).toMatchObject({ phase: "ready" });
+    expect(
+      await storage.get(
+        "SELECT ownership,cleanup_policy,observed_state FROM managed_resources WHERE id=?",
+        [reference?.id],
+      ),
+    ).toMatchObject({
+      ownership: "reference",
+      cleanup_policy: "keep",
+      observed_state: "absent",
+    });
+    expect(
+      await storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [secondAllocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "committed" });
+  });
+});
+
+describe("Tart VM ticket ledger integration", () => {
+  const tartModes = it.each(["isolated", "trusted_nat"] as const);
+  tartModes("Tart lifecycle: %s", async (networkMode) => {
+    const {
+      sourceService: service,
+      storage,
+      dir,
+      now,
+    } = await fixture(
+      networkMode === "isolated" ? "isolated" : undefined,
+      Date.now(),
+    );
+    const consumerId = "10000000-0000-4000-8000-000000000001";
+    const installId = "tart-test-installation";
+    const nodeId = "40000000-0000-4000-8000-000000000002";
+    const runtimeId = "80000000-0000-4000-8000-000000000009";
+    const connectionId = "80000000-0000-4000-8000-00000000000a";
+    const revisionId = "80000000-0000-4000-8000-00000000000b";
+    const networkRevisionId = "30000000-0000-4000-8000-000000000002";
+    await storage.batchTransaction([
+      {
+        kind: "run",
+        sql: "INSERT INTO installations(singleton,installation_id,controller_epoch,created_at_ms) VALUES(1,?,1,?)",
+        params: [installId, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO machines(id,name,usage_mode,host_os,architecture,admission,observed_power,labels_json,created_at_ms,updated_at_ms) VALUES('50000000-0000-4000-8000-000000000002','synthetic Tart host','dedicated','macos','arm64','enabled','on','{}',?,?)",
+        params: [now, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO capacity_pools(id,machine_id,total_cpu_millis,total_memory_mib,total_scratch_mib,system_cpu_millis,system_memory_mib,system_scratch_mib,created_at_ms,updated_at_ms) VALUES('90000000-0000-4000-8000-000000000002','50000000-0000-4000-8000-000000000002',8000,16384,10000,1000,1024,1000,?,?)",
+        params: [now, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES(?,'tart','tart_host','80000000-0000-4000-8000-00000000000f',?)",
+        params: [runtimeId, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES(?,'tart',?,?,?)",
+        params: [connectionId, runtimeId, now, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES(?,?,1,'synthetic://test','test-host',?,?,?,?)",
+        params: [
+          revisionId,
+          connectionId,
+          runtimeId,
+          now,
+          JSON.stringify({ testFixture: true }),
+          now,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "UPDATE provider_connections SET current_revision_id=? WHERE id=?",
+        params: [revisionId, connectionId],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,config_json,observed_at_ms,created_at_ms,updated_at_ms) VALUES(?,'50000000-0000-4000-8000-000000000002','synthetic Tart node','tart',?,?,'90000000-0000-4000-8000-000000000002','enabled','healthy',?,?, ?,?,?)",
+        params: [
+          nodeId,
+          connectionId,
+          runtimeId,
+          JSON.stringify({
+            observedAt: new Date(now).toISOString(),
+            expiresAt: new Date(now + 600_000).toISOString(),
+            providerVersion: "synthetic fixture only",
+            admissionMode: "constant_online_manual_inventory",
+            resourceKinds: ["vm"],
+            guestOs: ["macos"],
+            architectures: ["arm64"],
+            cpuHardLimit: "verified",
+            memoryHardLimit: "verified",
+            scratchHardLimit: "verified",
+            offlineLeaseEnforcement: "unsupported",
+            networkMode,
+            networkPolicyEnforcement:
+              networkMode === "trusted_nat" ? "unsupported" : "verified",
+            supportedAccess: ["ssh"],
+            verifiedNetworkProfileRevisionIds:
+              networkMode === "trusted_nat" ? [] : [networkRevisionId],
+            verifiedStorageProfileRevisionIds: [],
+            accelerators: [],
+            reportId: "synthetic-test-only",
+          }),
+          JSON.stringify({
+            executionMode: "tart",
+            runtimeProfile: {
+              runtimeAgent: {
+                id: "80000000-0000-4000-8000-00000000000c",
+                baseUrl: "https://runtime-agent.test.invalid",
+                tokenSecretRef: `secret:${"1".repeat(32)}`,
+                caSecretRef: `secret:${"2".repeat(32)}`,
+                clientCertSecretRef: `secret:${"3".repeat(32)}`,
+                clientKeySecretRef: `secret:${"4".repeat(32)}`,
+              },
+              managementDenyRevisionId: "80000000-0000-4000-8000-00000000000d",
+              managementDenyRules: [],
+            },
+          }),
+          now,
+          now,
+          now,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms) VALUES('a0000000-0000-4000-8000-000000000011','20000000-0000-4000-8000-000000000003','tart','vm','arm64','macos','synthetic-vm-template','sha256:synthetic-vm',1000,1024,0,?,?,?)",
+        params: [
+          JSON.stringify({
+            bootstrap: {
+              mechanism: "tart-guest-bootstrap-v1",
+              contractVersion: "1",
+              identityReset: true,
+            },
+          }),
+          JSON.stringify({
+            accessProtocols: ["ssh"],
+            ports: [22],
+            account: "hitchlet",
+            discovery: "guest_ipv4",
+            readiness: "authenticated_ssh",
+          }),
+          now,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "UPDATE consumers SET authorization_json=json_set(authorization_json,'$.nodeIds',json_array(?, '40000000-0000-4000-8000-000000000001')) WHERE id=?",
+        params: [nodeId, consumerId],
+      },
+    ]);
+
+    // One public image version offers two distinct environment implementations.
+    // All execution below is controlled fixture/Simulator work, not a real VM.
+    await storage.run(`INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms)
+      SELECT 'a0000000-0000-4000-8000-000000000012','20000000-0000-4000-8000-000000000003',backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms
+      FROM image_artifacts WHERE id='a0000000-0000-4000-8000-000000000001'`);
+
+    let clock = now;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    expect(
+      await service.preview(consumerId, {
+        image: { versionId: "20000000-0000-4000-8000-000000000003" },
+        kind: "vm",
+        allowedProviders: ["tart"],
+        allowedArchitectures: ["arm64"],
+        resources: {
+          cpuMillis: 1500,
+          memoryMiB: 2048,
+          scratchMiB: 0,
+          isolation: "virtual_machine",
+        },
+        networkProfileId: "30000000-0000-4000-8000-000000000001",
+      }),
+    ).toMatchObject({
+      availability: "unsupported",
+      reasons: expect.arrayContaining(["tart_contract_unsupported"]),
+    });
+    const vmRequest = {
+      image: { versionId: "20000000-0000-4000-8000-000000000003" },
+      kind: "vm" as const,
+      guestOs: "macos" as const,
+      resources: {
+        cpuMillis: 2000,
+        memoryMiB: 2048,
+        scratchMiB: 0,
+        isolation: "virtual_machine" as const,
+      },
+      networkProfileId: "30000000-0000-4000-8000-000000000001",
+      lease: { requestedSeconds: 900 },
+    };
+    const ticket = await service.acquire(
+      consumerId,
+      "tart-vm-lifecycle",
+      vmRequest,
+    );
+    const projected = await new TicketQueries(storage, () => now).get(
+      consumerId,
+      ticket.ticketId,
+    );
+    expect(projected?.networkMode).toBe(
+      networkMode === "trusted_nat" ? "trusted_nat" : "isolated_vm",
+    );
+    const allocation = await service.reserveNext();
+    expect(allocation).toMatchObject({ ticketId: ticket.ticketId, nodeId });
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    const secretKeyPath = join(dir, "test-master.key");
+    await writeFile(secretKeyPath, Buffer.alloc(32, 23), { mode: 0o600 });
+    const secrets = await LocalSecretStore.open(dir, secretKeyPath);
+    const { publicKey: hostPublicKey, fingerprint: hostKeyFingerprint } =
+      createEd25519Fixture();
+    const hash = (value: unknown) =>
+      createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const vmNameFor = (identity: TartAllocationIdentity) => {
+      const ownerTuple = [
+        identity.installationId,
+        identity.runtimeIdentityId,
+        identity.connectionRevisionId,
+        identity.allocationId,
+        identity.generation,
+        identity.purpose,
+      ];
+      return `hitchlet-${createHash("sha256").update(JSON.stringify(ownerTuple)).digest("hex").slice(0, 32)}`;
+    };
+    let observation: TartInspection | undefined;
+    let savedBootstrap: TartGuestBootstrapRequest | undefined;
+    let savedNetwork: TartNetworkPlan | undefined;
+    let networkCleanupReceipt: TartNetworkCleanupReceipt | undefined;
+    let cloneCount = 0;
+    let loseFirstBootstrapResponse = true;
+    let cleanupInventoryUnknown = false;
+    let cleanupStopUnverified = false;
+    let auditInventoryUnknown = false;
+    const runtime = {
+      async inspect(identity: TartAllocationIdentity): Promise<TartInspection> {
+        if (auditInventoryUnknown)
+          return {
+            presence: "unknown",
+            identity,
+            reason: "synthetic audit inventory unavailable",
+          };
+        if (cleanupInventoryUnknown)
+          return {
+            presence: "unknown",
+            identity,
+            reason: "synthetic cleanup inventory unavailable",
+          };
+        if (observation?.presence === "present")
+          observation = {
+            ...observation,
+            network: {
+              ...observation.network,
+              observedAt: new Date(clock).toISOString(),
+            },
+          };
+        return structuredClone(
+          observation ?? {
+            presence: "absent",
+            identity,
+            inventoryCompleteness: "complete",
+          },
+        );
+      },
+      async reconcile(request: TartReconcileRequest): Promise<TartInspection> {
+        savedBootstrap = request.bootstrap ?? savedBootstrap;
+        savedNetwork = request.network;
+        if (!observation || observation.presence === "absent") cloneCount++;
+        observation = {
+          presence: "present",
+          identity: request.identity,
+          vmName: vmNameFor(request.identity),
+          state: "running",
+          resources: request.resources,
+          bootstrapStatus: savedBootstrap ? "pending" : "not_requested",
+          network: tartNetworkObservation(
+            request.identity,
+            request.network,
+            vmNameFor(request.identity),
+            clock,
+          ),
+          ...(networkCleanupReceipt ? { networkCleanupReceipt } : {}),
+          ipAddress: "192.0.2.44",
+        };
+        if (request.bootstrap && loseFirstBootstrapResponse) {
+          loseFirstBootstrapResponse = false;
+          throw new Error(
+            "synthetic Tart reconcile response lost after VM and bootstrap intent persisted",
+          );
+        }
+        return structuredClone(observation);
+      },
+      async bootstrapApply(
+        identity: TartAllocationIdentity,
+        request: TartGuestBootstrapRequest,
+      ): Promise<TartInspection> {
+        expect(request).toEqual(savedBootstrap);
+        const receipt: TartGuestBootstrapReceipt = {
+          status: "applied",
+          identity,
+          nonce: request.nonce,
+          account: request.account,
+          clientPublicKeyFingerprint: request.clientPublicKeyFingerprint,
+          hostPublicKey,
+          hostKeyFingerprint,
+          networkEvidenceReference: request.networkEvidence.reference,
+          networkEvidenceExpiresAt: request.networkEvidence.expiresAt,
+          observedAt: new Date(clock).toISOString(),
+        };
+        if (!savedNetwork) throw new Error("network plan missing");
+        observation = {
+          presence: "present",
+          identity,
+          vmName: vmNameFor(identity),
+          state: "running",
+          resources: { cpus: 2, memoryMiB: 2048 },
+          bootstrapStatus: "applied",
+          network: tartNetworkObservation(
+            identity,
+            savedNetwork,
+            vmNameFor(identity),
+            clock,
+          ),
+          bootstrapReceipt: receipt,
+          ipAddress: "192.0.2.44",
+        };
+        return structuredClone(observation);
+      },
+      async revokeNetwork(
+        identity: TartAllocationIdentity,
+        network: TartNetworkPlan,
+      ): Promise<TartInspection> {
+        if (cleanupInventoryUnknown)
+          return {
+            presence: "unknown",
+            identity,
+            reason: "synthetic network removal outcome unknown",
+          };
+        if (network.contractHash !== savedNetwork?.contractHash)
+          throw new Error("synthetic network plan mismatch");
+        networkCleanupReceipt =
+          networkMode === "trusted_nat"
+            ? undefined
+            : tartNetworkCleanupReceipt(
+                identity,
+                network,
+                vmNameFor(identity),
+                clock,
+              );
+        if (observation?.presence === "present")
+          observation = {
+            ...observation,
+            ...(networkMode === "trusted_nat"
+              ? {
+                  state: cleanupStopUnverified
+                    ? ("running" as const)
+                    : ("stopped" as const),
+                }
+              : {}),
+            identity,
+            network: {
+              backend: "softnet",
+              status: "unknown",
+              identity,
+              revisionId: network.revisionId,
+              contractHash: network.contractHash,
+              reason: "synthetic_control_closed",
+              observedAt: new Date(clock).toISOString(),
+            },
+            ...(networkCleanupReceipt ? { networkCleanupReceipt } : {}),
+          };
+        return structuredClone(
+          observation ?? {
+            presence: "absent",
+            identity,
+            inventoryCompleteness: "complete",
+            ...(networkCleanupReceipt ? { networkCleanupReceipt } : {}),
+          },
+        );
+      },
+      async destroy(identity: TartAllocationIdentity): Promise<TartInspection> {
+        if (cleanupInventoryUnknown)
+          return {
+            presence: "unknown",
+            identity,
+            reason: "synthetic deletion outcome unknown",
+          };
+        observation = {
+          presence: "absent",
+          identity,
+          inventoryCompleteness: "complete",
+          ...(networkCleanupReceipt ? { networkCleanupReceipt } : {}),
+        };
+        return structuredClone(observation);
+      },
+    };
+    let wrongNativeNamespace = false;
+    let cleanupAuthorizationChecksPassed = false;
+    let cleanupActionOwnerCheckPassed = false;
+    let cleanupActionCount = 0;
+    const cleanupTransport: RuntimeAgentJsonTransport = {
+      async exchangeJson(path, payload) {
+        const request = payload as {
+          requestNonce: string;
+          installationId: string;
+          runtimeIdentityId: string;
+          action?: {
+            kind: string;
+            identity?: TartAllocationIdentity;
+            network?: TartNetworkPlan;
+          };
+        };
+        if (path === "/v1/tart/facts")
+          return {
+            requestNonce: request.requestNonce,
+            installationId: request.installationId,
+            runtimeIdentityId: request.runtimeIdentityId,
+            facts: {
+              nativeRuntimeNamespaceId: wrongNativeNamespace
+                ? "80000000-0000-4000-8000-000000000010"
+                : "80000000-0000-4000-8000-00000000000f",
+              tartVersion: "2.41.1",
+              hostOS: "macos",
+              hostArch: "arm64",
+              hostCpuCount: 8,
+              hostMemoryBytes: 16 * 1024 * 1024 * 1024,
+              templates: [],
+            },
+          };
+        if (path !== "/v1/tart/actions" || !request.action?.identity)
+          throw new Error("unexpected synthetic Runtime Agent request");
+        cleanupActionCount += 1;
+        let result: TartInspection;
+        switch (request.action.kind) {
+          case "inspect":
+            result = await runtime.inspect(request.action.identity);
+            break;
+          case "network.revoke":
+            if (!request.action.network)
+              throw new Error("network plan missing from cleanup action");
+            result = await runtime.revokeNetwork(
+              request.action.identity,
+              request.action.network,
+            );
+            break;
+          case "destroy":
+            result = await runtime.destroy(request.action.identity);
+            break;
+          default:
+            throw new Error("cleanup transport exposed a non-cleanup action");
+        }
+        return {
+          requestNonce: request.requestNonce,
+          installationId: request.installationId,
+          runtimeIdentityId: request.runtimeIdentityId,
+          result,
+        };
+      },
+    };
+    const composition = createTartExecutionComposition({
+      storage,
+      secrets,
+      installationId: installId,
+      controllerEpoch: 1,
+      enabledExecutionMode: ["simulator", "tart"],
+      otherExecutionProviders: {
+        simulator: new PersistentSimulator(join(dir, "mixed-container")),
+      },
+      now: () => clock,
+      resolveRuntime: async (plan) => ({
+        runtimeIdentityId: plan.identity.runtimeIdentityId,
+        connectionRevisionId: plan.identity.connectionRevisionId,
+        artifactDigest: plan.artifact.digest,
+        template: {
+          source: "local",
+          name: plan.artifact.ref,
+          guestOS: "darwin",
+          guestArch: "arm64",
+          configSha256: "a".repeat(64),
+        },
+        runtime,
+      }),
+      resolveCleanupRuntime: async (plan, authorization) => {
+        if (!cleanupAuthorizationChecksPassed) {
+          for (const badAuthorization of [
+            { ...authorization, ownerToken: "wrong-owner-token" },
+            {
+              ...authorization,
+              operationVersion: authorization.operationVersion + 1,
+            },
+            {
+              ...authorization,
+              cleanupOperationId: "80000000-0000-4000-8000-0000000000ff",
+            },
+          ])
+            await expect(
+              resolveTartCleanupRuntime(
+                storage,
+                secrets,
+                plan,
+                badAuthorization,
+                1,
+                clock,
+                cleanupTransport,
+              ),
+            ).rejects.toThrow(
+              "Exact Tart cleanup operation or current revision is unavailable",
+            );
+          for (const wrongIdentity of [
+            {
+              ...plan.identity,
+              runtimeIdentityId: "80000000-0000-4000-8000-0000000000ff",
+            },
+            {
+              ...plan.identity,
+              connectionRevisionId: "80000000-0000-4000-8000-0000000000ff",
+            },
+            { ...plan.identity, generation: plan.identity.generation + 1 },
+            {
+              ...plan.identity,
+              controlVersion: plan.identity.controlVersion + 1,
+            },
+            { ...plan.identity, installationId: "wrong-installation" },
+          ])
+            await expect(
+              resolveTartCleanupRuntime(
+                storage,
+                secrets,
+                { ...plan, identity: wrongIdentity },
+                authorization,
+                1,
+                clock,
+                cleanupTransport,
+              ),
+            ).rejects.toThrow(
+              "Exact Tart cleanup operation or current revision is unavailable",
+            );
+          await expect(
+            resolveTartCleanupRuntime(
+              storage,
+              secrets,
+              plan,
+              authorization,
+              1,
+              clock,
+            ),
+          ).rejects.toThrow();
+          const failingTransport: RuntimeAgentJsonTransport = {
+            async exchangeJson() {
+              throw new Error("synthetic mTLS exchange failure");
+            },
+          };
+          await expect(
+            resolveTartCleanupRuntime(
+              storage,
+              secrets,
+              plan,
+              authorization,
+              1,
+              clock,
+              failingTransport,
+            ),
+          ).rejects.toThrow("synthetic mTLS exchange failure");
+          wrongNativeNamespace = true;
+          await expect(
+            resolveTartCleanupRuntime(
+              storage,
+              secrets,
+              plan,
+              authorization,
+              1,
+              clock,
+              cleanupTransport,
+            ),
+          ).rejects.toThrow("Tart cleanup Runtime Agent identity changed");
+          wrongNativeNamespace = false;
+          cleanupAuthorizationChecksPassed = true;
+        }
+        const resolved = await resolveTartCleanupRuntime(
+          storage,
+          secrets,
+          plan,
+          authorization,
+          1,
+          clock,
+          cleanupTransport,
+        );
+        if (!cleanupActionOwnerCheckPassed) {
+          const before = cleanupActionCount;
+          await expect(() =>
+            resolved.runtime.inspect({
+              ...plan.identity,
+              allocationId: "80000000-0000-4000-8000-0000000000ff",
+            }),
+          ).toThrow(
+            "Tart cleanup action identity differs from its authorization",
+          );
+          expect(cleanupActionCount).toBe(before);
+          cleanupActionOwnerCheckPassed = true;
+        }
+        return resolved;
+      },
+      ssh: {
+        async verify(input) {
+          expect(input.host).toBe("192.0.2.44");
+          expect(input.port).toBe(22);
+          expect(input.hostPublicKey).toBe(hostPublicKey);
+          expect(input.hostKeyFingerprint).toBe(hostKeyFingerprint);
+          expect(input.privateKey).toContain("BEGIN OPENSSH PRIVATE KEY");
+          expect(input.guestOS).toBe("macos");
+          expect(input.architecture).toBe("arm64");
+          return {
+            authenticated: true,
+            username: input.username,
+            hostKeyFingerprint: input.hostKeyFingerprint,
+            clientPublicKeyFingerprint: input.clientPublicKeyFingerprint,
+            guestOS: input.guestOS,
+            architecture: input.architecture,
+            scratchWritable: true,
+          };
+        },
+      },
+    });
+    const { worker, leases } = composition;
+    expect(await worker.run(operation?.id ?? "")).toBe(true);
+    expect(cloneCount).toBe(1);
+    clock += 3_000;
+    expect(await worker.run(operation?.id ?? "")).toBe(true);
+    expect(cloneCount).toBe(1);
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "ready" });
+
+    expect(await worker.reconcile()).toBe(1);
+    expect(
+      await storage.get<{ state: string }>(
+        "SELECT json_extract(result_json,'$.integrity.state') AS state FROM operations WHERE id=?",
+        [operation?.id],
+      ),
+    ).toEqual({ state: "healthy" });
+    clock += 30_001;
+    auditInventoryUnknown = true;
+    expect(await worker.reconcile()).toBe(1);
+    expect(
+      await storage.get<{ state: string }>(
+        "SELECT json_extract(result_json,'$.integrity.state') AS state FROM operations WHERE id=?",
+        [operation?.id],
+      ),
+    ).toEqual({ state: "unknown" });
+    auditInventoryUnknown = false;
+    clock += 30_001;
+    expect(await worker.reconcile()).toBe(1);
+    expect(
+      await storage.get<{ state: string }>(
+        "SELECT json_extract(result_json,'$.integrity.state') AS state FROM operations WHERE id=?",
+        [operation?.id],
+      ),
+    ).toEqual({ state: "healthy" });
+    expect(
+      await storage.get<{
+        phase: string;
+        lease_state: string;
+        observed_state: string;
+        expires_at_ms: bigint;
+      }>(
+        "SELECT t.phase,l.state AS lease_state,a.observed_state,l.expires_at_ms FROM tickets t JOIN leases l ON l.ticket_id=t.id JOIN allocations a ON a.id=l.allocation_id WHERE t.id=?",
+        [ticket.ticketId],
+      ),
+    ).toMatchObject({
+      phase: "ready",
+      lease_state: "active",
+      observed_state: "running",
+    });
+
+    const claim = await leases.renew(
+      consumerId,
+      ticket.ticketId,
+      "tart-claim",
+      { generation: 1, expectedLeaseVersion: 2, maximumTtlSeconds: 900 },
+    );
+    expect(claim.outcome).toBe("pending");
+    if (claim.outcome !== "pending")
+      throw new Error("claim did not enter ledger");
+    expect(await leases.reconcilePending()).toBe(1);
+    expect(
+      (await leases.get(consumerId, ticket.ticketId, claim.renewal.id))?.state,
+    ).toBe("confirmed");
+    const access = await new AccessService(storage, () => clock, secrets).get(
+      consumerId,
+      ticket.ticketId,
+      "tart-access",
+      1,
+    );
+    expect(access.access.host).toBe("192.0.2.44");
+    expect(access.authentication.kind).toBe("ephemeral_private_key");
+    const renewal = await leases.renew(
+      consumerId,
+      ticket.ticketId,
+      "tart-renew",
+      { generation: 1, expectedLeaseVersion: 3, maximumTtlSeconds: 900 },
+    );
+    expect(renewal.outcome).toBe("pending");
+    if (renewal.outcome !== "pending")
+      throw new Error("renewal did not enter ledger");
+    expect(await leases.reconcilePending()).toBe(1);
+    expect(
+      (await leases.get(consumerId, ticket.ticketId, renewal.renewal.id))
+        ?.state,
+    ).toBe("confirmed");
+
+    await composition.tickets.cancel(ticket.ticketId, consumerId);
+    const replacementRevisionId = "80000000-0000-4000-8000-00000000000e";
+    await storage.batchTransaction([
+      {
+        kind: "run",
+        sql: "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES(?,?,2,'synthetic://replacement','test-host',?,?,?,?)",
+        params: [
+          replacementRevisionId,
+          connectionId,
+          runtimeId,
+          clock,
+          JSON.stringify({ testFixture: true }),
+          clock,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "UPDATE provider_connections SET enabled=0,current_revision_id=? WHERE id=?",
+        params: [replacementRevisionId, connectionId],
+      },
+    ]);
+    const cleanup = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
+      [allocation?.allocationId],
+    );
+    cleanupInventoryUnknown = true;
+    expect(await worker.run(cleanup?.id ?? "")).toBe(true);
+    expect(cleanupAuthorizationChecksPassed).toBe(true);
+    expect(cleanupActionOwnerCheckPassed).toBe(true);
+    expect(
+      await storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "committed" });
+    cleanupInventoryUnknown = false;
+    if (networkMode === "trusted_nat") {
+      cleanupStopUnverified = true;
+      clock += 30_000;
+      expect(await worker.run(cleanup?.id ?? "")).toBe(true);
+      expect(
+        await storage.get(
+          "SELECT state FROM capacity_claims WHERE allocation_id=?",
+          [allocation?.allocationId],
+        ),
+      ).toMatchObject({ state: "committed" });
+      cleanupStopUnverified = false;
+    }
+    clock += 30_000;
+    expect(await worker.run(cleanup?.id ?? "")).toBe(true);
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        ticket.ticketId,
+      ]),
+    ).toMatchObject({ phase: "released" });
+    expect(
+      await storage.get(
+        "SELECT state FROM capacity_claims WHERE allocation_id=?",
+        [allocation?.allocationId],
+      ),
+    ).toMatchObject({ state: "released" });
+    expect(cloneCount).toBe(1);
+    // No host/provider/node hint: same image version, Linux container request,
+    // same composed services. Disabled Tart connection must not affect Docker.
+    const containerRequest = {
+      ...request(),
+      image: { versionId: "20000000-0000-4000-8000-000000000003" },
+      kind: "container",
+      guestOs: "linux",
+    };
+    // The preceding recovery advances the fixture clock; refresh the synthetic
+    // container observation as the real background observer would do.
+    await storage.run(
+      "UPDATE nodes SET observed_at_ms=?,version=version+1 WHERE id='40000000-0000-4000-8000-000000000001'",
+      [clock],
+    );
+    const container = await composition.tickets.acquire(
+      consumerId,
+      "mixed-linux",
+      containerRequest,
+    );
+    const containerAllocation = await composition.tickets.reserveNext();
+    expect(containerAllocation?.nodeId).toBe(
+      "40000000-0000-4000-8000-000000000001",
+    );
+    await worker.reconcile();
+    const containerView = await new TicketQueries(storage, () => clock).get(
+      consumerId,
+      container.ticketId,
+    );
+    expect(containerView).toMatchObject({
+      phase: "ready",
+      placement: {
+        provider: "portainer",
+        guestOs: "linux",
+        architecture: "amd64",
+      },
+    });
+    expect(
+      (
+        await new TicketQueries(storage, () => clock).get(
+          consumerId,
+          ticket.ticketId,
+        )
+      )?.placement,
+    ).toMatchObject({
+      provider: "tart",
+      guestOs: "macos",
+      architecture: "arm64",
+    });
+    expect(cloneCount).toBe(1);
+    await composition.tickets.cancel(container.ticketId, consumerId);
+    await worker.reconcileCleanupLane();
+    expect(
+      await new TicketQueries(storage, () => clock).get(
+        consumerId,
+        container.ticketId,
+      ),
+    ).toMatchObject({ phase: "released", cleanupStatus: "complete" });
+    expect(
+      await storage.get(
+        "SELECT count(*) n FROM capacity_claims WHERE state<>'released'",
+      ),
+    ).toMatchObject({ n: 0n });
+    const profile = await storage.get<{ version: bigint }>(
+      "SELECT version FROM network_profiles WHERE id=?",
+      [vmRequest.networkProfileId],
+    );
+    await new SQLiteProfileStore(storage, () => clock).newProfileRevision(
+      "network",
+      vmRequest.networkProfileId,
+      Number(profile!.version),
+      {
+        config: {
+          allowedEgress: [
+            {
+              cidr: "203.0.113.10/32",
+              protocol: "tcp",
+              ports: [8443],
+              destinationScope: "host",
+            },
+          ],
+          allowedIngressSourceCidrs: [],
+          ipv6: "disabled",
+          ...(networkMode === "isolated" ? { tartMode: "isolated" } : {}),
+        },
+      },
+    );
+    await expect(
+      service.acquire(consumerId, "host-scope-is-not-a-vm-grant", vmRequest),
+    ).rejects.toMatchObject({ code: "environment_unsupported" });
+  });
+});
+
+describe("environment request selection", () => {
+  const consumerId = "10000000-0000-4000-8000-000000000001";
+  it("selects by guest OS without a host/provider hint and reports the allocated artifact OS", async () => {
+    const { service, storage, now } = await fixture();
+    // Physical host OS is unrelated to the container OS.
+    await storage.run("UPDATE machines SET host_os='macos'");
+    const acquired = await service.acquire(consumerId, "guest-linux", {
+      ...request(),
+      guestOs: "linux",
+    });
+    expect(await service.reserveNext()).not.toBeNull();
+    const ticket = await new TicketQueries(storage, () => now).get(
+      consumerId,
+      acquired.ticketId,
+    );
+    expect(ticket?.acceptedRequest.guestOs).toBe("linux");
+    expect(ticket?.placement?.guestOs).toBe("linux");
+    // Replay must not require current availability or produce another Ticket.
+    await storage.run("UPDATE nodes SET admission='disabled'");
+    expect(
+      (
+        await service.acquire(consumerId, "guest-linux", {
+          ...request(),
+          guestOs: "linux",
+        })
+      ).ticketId,
+    ).toBe(acquired.ticketId);
+  });
+  it("rejects absent guest OS capability without making a Ticket, but queues compatible capacity pressure", async () => {
+    const { service, storage, now } = await fixture();
+    expect(
+      await service.preview(consumerId, { ...request(), guestOs: "windows" }),
+    ).toMatchObject({ availability: "unsupported", eligibleNodeIds: [] });
+    await expect(
+      service.acquire(consumerId, "guest-windows", {
+        ...request(),
+        guestOs: "windows",
+      }),
+    ).rejects.toMatchObject({ code: "environment_unsupported" });
+    await expect(
+      service.acquire(consumerId, "future-provider", {
+        ...request(),
+        allowedProviders: ["future_vm"],
+      }),
+    ).rejects.toMatchObject({ code: "environment_unsupported" });
+    expect(await storage.get("SELECT count(*) n FROM tickets")).toMatchObject({
+      n: 0n,
+    });
+    await service.acquire(
+      consumerId,
+      "os-capacity-first",
+      heavierRequest(2000),
+    );
+    await service.reserveNext();
+    expect(
+      await service.preview(consumerId, {
+        ...heavierRequest(2000),
+        guestOs: "linux",
+      }),
+    ).toMatchObject({ availability: "temporarily_unavailable" });
+    const next = await service.acquire(consumerId, "os-capacity-second", {
+      ...heavierRequest(2000),
+      guestOs: "linux",
+    });
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      (
+        await new TicketQueries(storage, () => now).get(
+          consumerId,
+          next.ticketId,
+        )
+      )?.scheduling,
+    ).toMatchObject({
+      availability: "temporarily_unavailable",
+      matchingNodeCount: 1,
+      reasonCodes: expect.arrayContaining(["capacity_exhausted"]),
+    });
+  });
+  it("classifies stale observation as temporary, not an unsupported OS", async () => {
+    const { service, storage } = await fixture();
+    await storage.run(
+      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.expiresAt','2000-01-01T00:00:00.000Z')",
+    );
+    expect(
+      await service.preview(consumerId, { ...request(), guestOs: "linux" }),
+    ).toMatchObject({
+      availability: "temporarily_unavailable",
+      reasons: expect.arrayContaining(["capabilities_expired"]),
+    });
+  });
+});
+
+it.each([
+  ["smb", ["."], true],
+  ["smb", ["project-a"], false],
+  ["local", ["."], false],
+  ["nfs", ["."], false],
+] as const)(
+  "SMB root selection requires an exact profile grant (%s %j)",
+  async (kind, paths, allowed) => {
+    const f = await fixture();
+    const consumerId = "10000000-0000-4000-8000-000000000001";
+    await f.storage.run(
+      "INSERT INTO storage_profile_revisions(id,profile_id,revision,kind,config_json,created_at_ms) VALUES('b0000000-0000-4000-8000-000000000003','b0000000-0000-4000-8000-000000000001',2,?,?,?)",
+      [
+        kind,
+        JSON.stringify({
+          sourceRef: "/exact-smb-library",
+          allowedModes: ["read_write"],
+          allowedSubpaths: paths,
+        }),
+        f.now,
+      ],
+    );
+    await f.storage.run(
+      "UPDATE storage_profiles SET current_revision_id='b0000000-0000-4000-8000-000000000003' WHERE id='b0000000-0000-4000-8000-000000000001'",
+    );
+    const attempt = f.sourceService.acquire(consumerId, "explicit-root", {
+      ...request(),
+      storage: [
+        {
+          storageProfileId: "b0000000-0000-4000-8000-000000000001",
+          authorizedSubpath: ".",
+          mountPath: "/workspace/library",
+          mode: "read_write",
+        },
+      ],
+    });
+    if (allowed) {
+      expect(await attempt).toMatchObject({ ticketId: expect.any(String) });
+    } else
+      await expect(attempt).rejects.toThrow("frozen profile authorization");
+  },
+);

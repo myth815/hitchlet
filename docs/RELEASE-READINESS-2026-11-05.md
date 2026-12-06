@@ -28,7 +28,7 @@ Temporal 1.17.1 的固定源码列出 Windows x64 MSVC 目标，同版本 CI 包
 | 稳定运行             | 周期 Runtime facts 刷新与资格证据有效期分开；VM 目前采用固定人工预算，`observed_host` 提升逻辑限于 Portainer     | 自动接入要使用实际主机观测与共享预算；资格过期/变化应能自动处理，不能只装好后靠人定期重做，也不能仅刷新时间冒充复验 |
 | 升级、失败恢复、移除 | Ticket 的恢复/回收已实现；新安装流程没有统一持久检查点与升级卸载入口                                             | 网络中断和重启继续原安装，不重复注册；更新失败可恢复；移除节点先停止新分配、清理已有租用，再卸载专属组件            |
 
-代码定位：`apps/gui/src/InventorySetup.tsx`、`ImageSetup.tsx`；`apps/runtime-agent/src/host-main.ts`、`tart-main.ts`、`hyperv-main.ts`；`apps/controller/src/providers/hyperv-ssh-relay.ts`；`apps/controller/src/domain/attested-capability.ts`；`apps/controller/src/application/admin.ts`；`scripts/package-runtime.mjs`。
+代码定位：`apps/gui/src/InventorySetup.tsx`、`ImageSetup.tsx`；`apps/runtime-agent/src/host-main.ts`、`tart-main.ts`、`hyperv-main.ts`；`apps/backend/src/execution/adapters/hyperv/hyperv-ssh-relay.ts`；`apps/backend/src/inventory/capabilities/attested-capability.ts`；`apps/backend/src/workflows/manage-platform/inventory-admin.ts`；`scripts/package-runtime.mjs`。
 
 这些是一个“新主机到可租用”的交付链，不拆成相互阻断的新产品或通用工作流框架。复用现有身份、账本、Provider 和验证接口；不另造第二套租约或调度器。
 

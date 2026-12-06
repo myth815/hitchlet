@@ -1,3 +1,25 @@
+import type { ConsumerTicketStatus } from "@hitchlet/sdk";
+
+/**
+ * Labels the consumer-visible Ticket result or preparation step.
+ * @param status - The verified public Ticket status.
+ * @param progress - The server's optional pending detail.
+ * @returns A display label for the Ticket.
+ */
+export function consumerTicketLabel(
+  status: ConsumerTicketStatus,
+  progress?: "queued" | "preparing",
+): string {
+  if (status === "pending")
+    return progress === "preparing" ? "准备环境" : "等待中";
+  return {
+    ready: "环境可用",
+    closing: "回收中",
+    closed: "已结束",
+    failed: "交付失败",
+  }[status];
+}
+
 export function phaseLabel(phase: string) {
   return (
     (

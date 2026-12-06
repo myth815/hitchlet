@@ -1,0 +1,17 @@
+{
+  "id": "tart-vm",
+  "writeSet": {
+    "implementation": [
+      "src/inventory/capabilities/tart-facts.ts",
+      "src/execution/reconciliation/tart-recovery.ts",
+      "src/execution/adapters/tart/tart-*.ts"
+    ],
+    "tests": ["test/tart-*.test.ts"],
+    "assets": []
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend test test/tart-admin-publication.test.ts test/tart-nat-qualification.test.ts test/tart-provider.test.ts test/tart-recovery.test.ts test/tart-runtime-client.test.ts test/tart-ssh-readiness.test.ts"
+    }
+  ]
+}

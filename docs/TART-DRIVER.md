@@ -75,7 +75,7 @@ Tart Node 通过认证 facts、当前 revision、native namespace、版本、模
 ```sh
 pnpm --filter @hitchlet/contracts exec vitest run test/tart-runtime.test.ts test/tart-transport.test.ts
 pnpm --filter @hitchlet/runtime-agent exec vitest run test/tart-network.test.ts test/tart-driver.test.ts test/tart-main.test.ts test/tart-server.test.ts test/tart-guest-bootstrap.test.ts
-pnpm --filter @hitchlet/controller exec vitest run test/tart-provider.test.ts test/tart-runtime-client.test.ts test/tart-ssh-readiness.test.ts test/tart-admin-publication.test.ts test/validation-lifecycle.test.ts
+pnpm --filter @hitchlet/backend exec vitest run test/tart-provider.test.ts test/tart-runtime-client.test.ts test/tart-ssh-readiness.test.ts test/tart-admin-publication.test.ts test/validation-lifecycle.test.ts
 ```
 
 上述命令是针对受控源码测试的入口；Studio 两种 ARM guest 的真实安装、初始化和 VM 验收证据见页首独立报告，不由假 CLI 测试替代。本批网络源码、证据含义与恢复限制见 [Tart 网络接线](TART-NETWORK.md)。真实资格仍需固定工具/模板及资源、SSH、回收验收；只有可选强隔离模式才需要其网络正反验证，不能注入合成成功。具体 Studio 工具、模板、权限和单票预算见 [实机验收方案](TART-STUDIO-ACCEPTANCE-PLAN.md)。

@@ -1,0 +1,16 @@
+{
+  "id": "provider-connections",
+  "writeSet": {
+    "implementation": [
+      "src/execution/connections/provider-connections.ts",
+      "src/execution/connections/provider-connection-store.ts"
+    ],
+    "tests": ["test/connection-revision-race.test.ts"],
+    "assets": []
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend test test/connection-revision-race.test.ts"
+    }
+  ]
+}

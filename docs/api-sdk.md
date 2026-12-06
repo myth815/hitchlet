@@ -106,19 +106,25 @@ if (preview.availability === "unsupported")
 const receipt = await client.tickets.acquire(request, options);
 const ticketId = receipt.ticket.id;
 await rm(commandFile, { force: true });
-await client.tickets.waitUntilReady(ticketId, { timeoutMilliseconds: 300000 });
-await client.tickets.claim(ticketId, options);
+const ready = await waitFor("ready");
+// Use ready.environmentId and ready.expiresAt. Connection material, when
+// required, comes from client.ticketCapabilities with the original lease.
+// Save the consumer's work before authorizing the return.
+await client.tickets.end(ticketId, options);
+await waitFor("closed");
 await rm(commandFile, { force: true });
-// When needed: await client.tickets.getAccess(ticketId, options).
-// Copy connection material only to protected memory/files; never log it.
-await client.tickets.renew(ticketId, {}, options);
-await rm(commandFile, { force: true });
-// Only after saving work and agreeing to delete the temporary environment:
-await client.tickets.release(ticketId, { reclaimable: true }, options);
-await client.tickets.waitUntilReleased(ticketId, {
-  timeoutMilliseconds: 300000,
-});
-await rm(commandFile, { force: true });
+
+async function waitFor(status) {
+  const deadline = Date.now() + 300_000;
+  for (;;) {
+    const ticket = await client.tickets.get(ticketId);
+    if (ticket.status === status) return ticket;
+    if (ticket.status === "failed" || ticket.status === "closed")
+      throw new Error(`Ticket ${ticket.status}: ${ticket.reason ?? "unknown"}`);
+    if (Date.now() >= deadline) throw new Error(`Still waiting on ${ticketId}`);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
 ```
 
 资源必须在消费者累计上限内；上例不自动提高配额。预检复用真实申请归一化、profile 授权和候选资格规则，包括网络/存储取证、Host 准入、架构、协议和必要能力。并发配额、物理/子池剩余容量和版本仍在实际预留事务重检，预检不作容量保证。等待超时只停止本地等待，不能自动释放或申请第二张票。
@@ -140,7 +146,7 @@ if (profile)
 
 这段应在预检/acquire 前应用；不要将 NAS source、宿主路径、Docker socket 或挂载选项放入申请。子路径必须安全且在授权前缀内；模式须获授权，容器目标有服务端白名单校验。数据持久引用只解绑，不随临时容器删除。
 
-`NETWORK_RESULT_UNKNOWN`、`INVALID_RESPONSE` 或进程退出后，读取受保护的原命令文件，并先用 `PreparedTicketCommandSchema` 校验，再 `client.tickets.resume(original)`；不要调用一次新的 acquire。续租 `pending` 使用原 `renewalId` 调用 `getRenewal`，当前有效期仍为最后确认值；历史 404 不证明成功。`cancel(ticketId, {}, options)` 撤销尚未结束的租用，必要时继续清理；`release` 要求真实数据保存/删除同意，不能用管理撤销假造消费者同意。
+请求结果未知时，读取受保护的原命令文件，用 `PreparedConsumerAcquireCommandSchema` 或 `PreparedConsumerEndCommandSchema` 校验，再用原请求和原幂等键重试 `acquire` 或 `end`。收到票号后继续查同一张票。首次接用在 Hitchlet 内完成。只传 `lease.requestedSeconds` 时授予一个租期。显式约定 `lease.maximumLifetimeSeconds` 时，Hitchlet 可在已确认的期限上限内自动续期，最新有效期始终从票上读取。`end` 表达消费者结束使用并授权回收。
 
 ## 管理入口对应关系
 

@@ -12,7 +12,7 @@
   "parameters": {
     "member": {
       "type": "string",
-      "description": "准确的包名，例如 @hitchlet/controller",
+      "description": "准确的包名，例如 @hitchlet/backend",
       "required": true
     }
   },

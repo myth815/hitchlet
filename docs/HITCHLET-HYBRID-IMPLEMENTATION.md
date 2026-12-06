@@ -37,13 +37,13 @@
 - 直接使用 Windows 的租约交付专用执行身份、工作区与受管进程或会话。共享策略使用现有人员占用、接单开关和资源保留；人在使用时按规则限制或暂停接收冲突的新租。归还只清理本次分配名下的临时资源。电源判断归实体设备所有，仍须考虑人在使用、后代环境、外部占用和未决清理。
 - 云端分开记录账号、区域、受管实例、可申请的供给、预算和已观测费用。公有云 VM 可直接交付或承载 Docker。Provision/inspect/return 用统一状态和原操作身份，厂商规格、镜像、配额、网络接线和计费差异留在适配器。创建结果未知时先查原实例和回执，避免再购买一台。销毁核对平台拥有的实例及其临时关联资源，保留用户持久卷。预算校验使用已知承诺与报价，费用展示标明账单观测时间。
 
-**先动的入口**为[契约桥接](../apps/controller/src/application/foundation-lease-contracts.ts)、[节点和父子池登记](../apps/controller/src/storage/machine-node-store.ts)、[预留事务](../apps/controller/src/storage/ticket-store.ts)、[持久执行器](../apps/controller/src/application/operations.ts)、[操作与清理事务](../apps/controller/src/storage/operation-store.ts)。当下 `infrastructure` 只在账本中有部分承载约束，正常节点登记走根池，执行器只认租客和镜像验证。第一批接通这一条正式路径，再用现有 Host/Runtime 事实驱动 UI。
+**先动的入口**为[契约桥接](../apps/backend/src/tickets/contract/foundation-lease-contracts.ts)、[节点和父子池登记](../apps/backend/src/inventory/storage/machine-node-store.ts)、[预留事务](../apps/backend/src/tickets/storage/ticket-store.ts)、[持久执行器](../apps/backend/src/execution/operations/operation-worker.ts)、[操作与清理事务](../apps/backend/src/execution/storage/operation-store.ts)。当下 `infrastructure` 只在账本中有部分承载约束，正常节点登记走根池，执行器只认租客和镜像验证。第一批接通这一条正式路径，再用现有 Host/Runtime 事实驱动 UI。
 
 ## 4. 统一网络访问
 
 统一身份使用环境 ID 与服务 ID。端点记录协议、可用路径、路由修订、主机身份与授权到期，实际地址随运行态更新。把管理通道、环境网络策略和消费者访问分开处理。默认复用站点 LAN 或已有 VPN 直达，跨 NAT 或私网地址重叠时由 Runtime/站点侧走已登记的中继，按站点与 Runtime 身份寻址。SSH/RDP 沿现有协议；Web 服务由受理该租约的入口代理。公网业务发布使用显式的服务入口配置。用户数据传输走其原有或明确选择的路径。
 
-- **接线**由 [`AccessService`](../apps/controller/src/application/access.ts) 和 [`AccessGrantSchema`](../packages/contracts/src/schemas.ts) 起步。沿用租约材料、凭据校验及 `/v1` SSH/RDP 能力；新的服务端点和操作在 `contracts` 定义独立投影，SDK 与两端界面共用。运行态路径变化可重查端点修订，需重连时从已确认租约恢复。UI 和 SSE 展示协议、可达状态与原因，访问材料由已鉴权入口获取。
+- **接线**由 [`AccessService`](../apps/backend/src/access/issuance/access.ts) 和 [`AccessGrantSchema`](../packages/contracts/src/schemas.ts) 起步。沿用租约材料、凭据校验及 `/v1` SSH/RDP 能力；新的服务端点和操作在 `contracts` 定义独立投影，SDK 与两端界面共用。运行态路径变化可重查端点修订，需重连时从已确认租约恢复。UI 和 SSE 展示协议、可达状态与原因，访问材料由已鉴权入口获取。
 - **验收**从 Controller、TurboCli Worker 和实际浏览器或普通 SDK 各取证。控制器可探通只是其自身视角。基础设施网络变化后，使用原环境身份重查到正确端点，确认 SSH 主机身份与 HTTP/WebSocket；重复私网地址选对站点。续租使用最后确认的期限，归还或到期撤销本租约入口并关闭已有代理会话，另一租约的入口持续可用。Hitchlet 和 TurboCli 对同一段失败显示相同的对象及原因。
 
 ## 5. 工具目录、共享制品与运行中加载
@@ -57,7 +57,7 @@
 
 ### Linux Docker 热挂载主线
 
-现有容器 bind 来自创建时的冻结计划，普通挂载使用 `rprivate` 和 `NonRecursive`。创建基础容器时给每个环境预留专用工具挂载根，先在首条联验的原生 Ubuntu 内核上验证受控的宿主到容器单向传播、目标路径和实际只读。如果该组合不可用，改用该 Linux Runtime 自己具备并能验证的受控挂载能力。Runtime 只发布已登记的制品及目标，不让应用容器取得宿主挂载权限。沿用现有工作区和用户目录的挂载策略。预挂载后点击只启动可作为其他后端的独立能力。 [当前容器挂载](../apps/controller/src/providers/container-group.ts) · [Runtime 存储能力](../apps/runtime-agent/README.md) · [Docker 绑定与传播语义](https://docs.docker.com/engine/storage/bind-mounts/)
+现有容器 bind 来自创建时的冻结计划，普通挂载使用 `rprivate` 和 `NonRecursive`。创建基础容器时给每个环境预留专用工具挂载根，先在首条联验的原生 Ubuntu 内核上验证受控的宿主到容器单向传播、目标路径和实际只读。如果该组合不可用，改用该 Linux Runtime 自己具备并能验证的受控挂载能力。Runtime 只发布已登记的制品及目标，不让应用容器取得宿主挂载权限。沿用现有工作区和用户目录的挂载策略。预挂载后点击只启动可作为其他后端的独立能力。 [当前容器挂载](../apps/backend/src/execution/adapters/docker/container-group.ts) · [Runtime 存储能力](../apps/runtime-agent/README.md) · [Docker 绑定与传播语义](https://docs.docker.com/engine/storage/bind-mounts/)
 
 点击「打开 VS Code」时，TurboCli 在当前环境提交工具操作，Controller 验证该租约与能力并记录原操作，Runtime 取得共享包并完成该容器内的只读挂载，Worker 在原环境启动 `code-server`。服务探测成功后，浏览器走既有的 Center 同源 HTTP/WebSocket 路径。替换当前按 `default|ide` 选择镜像的界面决定，复用 IDE 代理、访问授权和 `/work`、`/persist/home`。在真实热挂载路径尚未证实前，首条联验仍为待完成。
 

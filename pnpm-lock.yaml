@@ -18,7 +18,7 @@ importers:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
-  apps/controller:
+  apps/backend:
     dependencies:
       '@differentiableai/foundation':
         specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
@@ -26,12 +26,60 @@ importers:
       '@fastify/static':
         specifier: 10.1.2
         version: 10.1.2
+      '@hitchlet/access':
+        specifier: workspace:*
+        version: link:../../packages/access
+      '@hitchlet/audit':
+        specifier: workspace:*
+        version: link:../../packages/audit
+      '@hitchlet/capacity':
+        specifier: workspace:*
+        version: link:../../packages/capacity
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
-      better-sqlite3:
-        specifier: 13.0.3
-        version: 13.0.3
+      '@hitchlet/environment-lifecycle':
+        specifier: workspace:*
+        version: link:../../packages/environment-lifecycle
+      '@hitchlet/environments':
+        specifier: workspace:*
+        version: link:../../packages/environments
+      '@hitchlet/execution-contract':
+        specifier: workspace:*
+        version: link:../../packages/execution-contract
+      '@hitchlet/execution-engine':
+        specifier: workspace:*
+        version: link:../../packages/execution-engine
+      '@hitchlet/identity':
+        specifier: workspace:*
+        version: link:../../packages/identity
+      '@hitchlet/images':
+        specifier: workspace:*
+        version: link:../../packages/images
+      '@hitchlet/inventory':
+        specifier: workspace:*
+        version: link:../../packages/inventory
+      '@hitchlet/maintenance':
+        specifier: workspace:*
+        version: link:../../packages/maintenance
+      '@hitchlet/resources':
+        specifier: workspace:*
+        version: link:../../packages/resources
+      '@hitchlet/scheduling':
+        specifier: workspace:*
+        version: link:../../packages/scheduling
+      '@hitchlet/sqlite':
+        specifier: workspace:*
+        version: link:../../packages/sqlite
+      '@hitchlet/ticket-lifecycle':
+        specifier: workspace:*
+        version: link:../../packages/ticket-lifecycle
+      '@hitchlet/ticket-policy':
+        specifier: workspace:*
+        version: link:../../packages/ticket-policy
+      '@hitchlet/tooling':
+        specifier: workspace:*
+        version: link:../../packages/tooling
       fastify:
         specifier: 5.12.7
         version: 5.12.7
@@ -54,6 +102,9 @@ importers:
       '@types/ssh2':
         specifier: 1.15.6
         version: 1.15.6
+      better-sqlite3:
+        specifier: 13.0.3
+        version: 13.0.3
       tsx:
         specifier: 4.20.6
         version: 4.20.6
@@ -116,6 +167,40 @@ importers:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
+  packages/access:
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/audit:
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/capacity:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
   packages/contracts:
     dependencies:
       zod:
@@ -129,10 +214,239 @@ importers:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
+  packages/environment-lifecycle:
+    dependencies:
+      '@hitchlet/execution-contract':
+        specifier: workspace:*
+        version: link:../execution-contract
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/environments:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/execution-contract':
+        specifier: workspace:*
+        version: link:../execution-contract
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/execution-contract:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/resources':
+        specifier: workspace:*
+        version: link:../resources
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/execution-engine:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/execution-contract':
+        specifier: workspace:*
+        version: link:../execution-contract
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/identity:
+    dependencies:
+      '@hitchlet/access':
+        specifier: workspace:*
+        version: link:../access
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/images:
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/inventory:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/maintenance:
+    dependencies:
+      '@hitchlet/capacity':
+        specifier: workspace:*
+        version: link:../capacity
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/resources:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/scheduling:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:0.1.0
+        version: link:../contracts
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
   packages/sdk:
     dependencies:
       '@hitchlet/contracts':
         specifier: workspace:0.1.0
+        version: link:../contracts
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/sqlite:
+    dependencies:
+      '@differentiableai/foundation':
+        specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+        version: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+      better-sqlite3:
+        specifier: 13.0.3
+        version: 13.0.3
+    devDependencies:
+      '@types/better-sqlite3':
+        specifier: 9.6.0
+        version: 9.6.0
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/ticket-lifecycle:
+    dependencies:
+      '@differentiableai/foundation':
+        specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+        version: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/ticket-policy':
+        specifier: workspace:*
+        version: link:../ticket-policy
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/ticket-policy:
+    dependencies:
+      '@differentiableai/foundation':
+        specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+        version: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+      '@hitchlet/contracts':
+        specifier: workspace:0.1.0
+        version: link:../contracts
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/tooling:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
         version: link:../contracts
     devDependencies:
       typescript:

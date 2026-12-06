@@ -117,6 +117,115 @@ function acquireRequest() {
     networkProfileId: ids.network,
   };
 }
+
+it("uses the consumer Ticket contract for apply, read, end and list", async () => {
+  const initial = ticket("queued", {
+    status: "pending",
+    progress: "queued",
+    expiresAt: null,
+  });
+  const usable = ticket("ready", { status: "ready", expiresAt: at });
+  const ending = {
+    ...usable,
+    phase: "releasing",
+    status: "closing",
+    expiresAt: null,
+  };
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(
+      response({ ticket: initial, idempotencyKey: "apply-key" }, 202),
+    )
+    .mockResolvedValueOnce(response(usable))
+    .mockRejectedValueOnce(new Error("response lost"))
+    .mockResolvedValueOnce(response(ending, 202))
+    .mockResolvedValueOnce(
+      response({
+        items: [
+          {
+            id: ids.ticket,
+            consumerId: ids.consumer,
+            phase: "ready",
+            status: "ready",
+            version: 1,
+            pinnedImageVersionId: ids.image,
+            terminalReason: null,
+            cleanupStatus: "not_needed",
+            createdAt: at,
+            updatedAt: at,
+            readyAt: at,
+            releasedAt: null,
+          },
+        ],
+        nextCursor: null,
+      }),
+    );
+  const client = new HitchletClient("https://hitchlet.invalid", {
+    fetch: fetcher,
+    auth: { kind: "cookie", csrfToken: "test-csrf" },
+  });
+  expect(Object.keys(client.tickets).sort()).toEqual([
+    "acquire",
+    "end",
+    "get",
+    "list",
+  ]);
+  await expect(
+    client.tickets.acquire(acquireRequest(), {
+      idempotencyKey: "apply-key",
+      async onPrepared(command) {
+        expect(fetcher).not.toHaveBeenCalled();
+        expect(command).toMatchObject({
+          kind: "acquire",
+          contract: "consumer",
+          idempotencyKey: "apply-key",
+        });
+        expect(Object.isFrozen(command.request)).toBe(true);
+      },
+    }),
+  ).resolves.toMatchObject({ ticket: { status: "pending" } });
+  await expect(client.tickets.get(ids.ticket)).resolves.toMatchObject({
+    status: "ready",
+    expiresAt: at,
+  });
+  await expect(
+    client.tickets.end(ids.ticket, {
+      idempotencyKey: "end-key",
+      async onPrepared(command) {
+        expect(fetcher).toHaveBeenCalledTimes(2);
+        expect(command).toMatchObject({
+          kind: "end",
+          ticketId: ids.ticket,
+          request: { desiredState: "closed" },
+        });
+      },
+    }),
+  ).resolves.toMatchObject({ status: "closing" });
+  await expect(client.tickets.list()).resolves.toMatchObject({
+    items: [{ id: ids.ticket, status: "ready" }],
+  });
+  expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual([
+    "POST",
+    "GET",
+    "PATCH",
+    "PATCH",
+    "GET",
+  ]);
+  expect(
+    fetcher.mock.calls.every(
+      ([, init]) =>
+        new Headers(init?.headers).get("hitchlet-ticket-contract") ===
+        "consumer",
+    ),
+  ).toBe(true);
+  for (const [, request] of fetcher.mock.calls.slice(2, 4)) {
+    expect(new Headers(request?.headers).get("idempotency-key")).toBe(
+      "end-key",
+    );
+    expect(new Headers(request?.headers).get("x-csrf-token")).toBe("test-csrf");
+    expect(request?.body).toBe(JSON.stringify({ desiredState: "closed" }));
+  }
+});
 function pendingRenewal(state: "pending" | "confirmed" = "pending") {
   const receipt = {
     renewalId: ids.renewal,
@@ -193,7 +302,7 @@ describe("HitchletClient consumer surface", () => {
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
 
-    await expect(client.tickets.resume(command)).resolves.toMatchObject({
+    await expect(client.legacyTickets.resume(command)).resolves.toMatchObject({
       renewalId: ids.renewal,
       leaseVersion: 2,
     });
@@ -225,7 +334,7 @@ describe("HitchletClient consumer surface", () => {
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
 
-    await expect(client.tickets.resume(command)).resolves.toMatchObject({
+    await expect(client.legacyTickets.resume(command)).resolves.toMatchObject({
       renewalId: ids.renewal,
       leaseVersion: 2,
     });
@@ -258,7 +367,7 @@ describe("HitchletClient consumer surface", () => {
       fetch: cookieFetch,
       auth: { kind: "cookie", csrfToken: "csrf-secret" },
     });
-    await cookie.tickets.cancel(ids.ticket);
+    await cookie.legacyTickets.cancel(ids.ticket);
     const init = cookieFetch.mock.calls[0]?.[1];
     expect(init?.credentials).toBe("include");
     expect(new Headers(init?.headers).get("X-CSRF-Token")).toBe("csrf-secret");
@@ -280,7 +389,7 @@ describe("HitchletClient consumer surface", () => {
       },
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    const receipt = await client.tickets.acquire(acquireRequest(), {
+    const receipt = await client.legacyTickets.acquire(acquireRequest(), {
       onPrepared: async (command) => {
         expect(Object.isFrozen(command)).toBe(true);
         saved = true;
@@ -294,7 +403,7 @@ describe("HitchletClient consumer surface", () => {
       fetch: failingFetch,
     });
     await expect(
-      failing.tickets.acquire(acquireRequest(), {
+      failing.legacyTickets.acquire(acquireRequest(), {
         onPrepared: async () => {
           throw new Error("disk full");
         },
@@ -319,7 +428,7 @@ describe("HitchletClient consumer surface", () => {
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
     const saved: PreparedTicketCommand[] = [];
-    const operation = client.tickets.acquire(mutable, {
+    const operation = client.legacyTickets.acquire(mutable, {
       idempotencyKey: "acquire-key",
       onPrepared: async (command) => {
         saved.push(command);
@@ -369,7 +478,7 @@ describe("HitchletClient consumer surface", () => {
       now: () => Date.parse(at),
       sleep: async () => undefined,
     });
-    const receipt = await client.tickets.resume(command);
+    const receipt = await client.legacyTickets.resume(command);
     expect(receipt.renewalId).toBe(ids.renewal);
     expect(urls).toHaveLength(2);
     expect(urls.every((url) => !url.endsWith(`/tickets/${ids.ticket}`))).toBe(
@@ -387,10 +496,10 @@ describe("HitchletClient consumer surface", () => {
     };
     const fetcher = vi.fn(async () => response(ticket("queued"), 202));
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await client.tickets.resume(command);
+    await client.legacyTickets.resume(command);
     expect(Object.isFrozen(command)).toBe(false);
     const invalid = { ...command, surprise: true };
-    await expect(client.tickets.resume(invalid)).rejects.toMatchObject({
+    await expect(client.legacyTickets.resume(invalid)).rejects.toMatchObject({
       code: "INVALID_PREPARED_COMMAND",
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -399,20 +508,20 @@ describe("HitchletClient consumer surface", () => {
   it("rejects same-key changed intent and a same-key command for another Ticket", async () => {
     const fetcher = vi.fn(async () => response(ticket("queued"), 202));
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await client.tickets.cancel(
+    await client.legacyTickets.cancel(
       ids.ticket,
       { reason: "done" },
       { idempotencyKey: "cancel-key" },
     );
     await expect(
-      client.tickets.cancel(
+      client.legacyTickets.cancel(
         ids.ticket,
         { reason: "different" },
         { idempotencyKey: "cancel-key" },
       ),
     ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT" });
     await expect(
-      client.tickets.cancel(
+      client.legacyTickets.cancel(
         ids.consumer,
         { reason: "done" },
         { idempotencyKey: "cancel-key" },
@@ -450,7 +559,7 @@ describe("HitchletClient consumer surface", () => {
       ticketId: ids.ticket,
       request: { generation: 1, expectedLeaseVersion: 1, requestedTtlSec: 900 },
     };
-    const error = await client.tickets
+    const error = await client.legacyTickets
       .resume(command)
       .catch((value: unknown) => value);
     expect(error).toBeInstanceOf(ComputeClientError);
@@ -465,7 +574,7 @@ describe("HitchletClient consumer surface", () => {
     });
     const conflictingCommand = { ...command, ticketId: ids.consumer };
     await expect(
-      client.tickets.resume(conflictingCommand),
+      client.legacyTickets.resume(conflictingCommand),
     ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT" });
   });
 
@@ -492,7 +601,7 @@ describe("HitchletClient consumer surface", () => {
       return response(ticket("ready"));
     });
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await expect(client.tickets.claim(ids.ticket)).rejects.toMatchObject({
+    await expect(client.legacyTickets.claim(ids.ticket)).rejects.toMatchObject({
       code: "VERSION_CONFLICT",
     });
     expect(reads).toBe(1);
@@ -526,7 +635,7 @@ describe("HitchletClient consumer surface", () => {
     });
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
     await expect(
-      client.tickets.claim(ids.ticket, { idempotencyKey: "claim-key" }),
+      client.legacyTickets.claim(ids.ticket, { idempotencyKey: "claim-key" }),
     ).rejects.toMatchObject({
       code: "quota_changed",
       statusCode: 409,
@@ -566,7 +675,7 @@ describe("HitchletClient consumer surface", () => {
         now += ms;
       },
     });
-    const error = await client.tickets
+    const error = await client.legacyTickets
       .claim(ids.ticket, { idempotencyKey: "claim-key" })
       .catch((value: unknown) => value);
     expect(error).toMatchObject({
@@ -708,38 +817,40 @@ describe("HitchletClient consumer surface", () => {
       },
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await expect(client.tickets.get(ids.ticket)).resolves.toMatchObject({
+    await expect(client.legacyTickets.get(ids.ticket)).resolves.toMatchObject({
       id: ids.ticket,
     });
-    await expect(client.tickets.list()).resolves.toMatchObject({
+    await expect(client.legacyTickets.list()).resolves.toMatchObject({
       items: [{ id: ids.ticket }],
       nextCursor: null,
     });
     await expect(
-      client.tickets.waitUntilReady(ids.ticket),
+      client.legacyTickets.waitUntilReady(ids.ticket),
     ).resolves.toMatchObject({
       phase: "ready",
       lease: { state: "active" },
       placement: { nodeId: ids.node },
     });
     await expect(
-      client.tickets.claim(ids.ticket, { idempotencyKey: "claim-key" }),
+      client.legacyTickets.claim(ids.ticket, { idempotencyKey: "claim-key" }),
     ).resolves.toEqual(receipt);
     await expect(
-      client.tickets.getRenewal(ids.ticket, ids.renewal),
+      client.legacyTickets.getRenewal(ids.ticket, ids.renewal),
     ).resolves.toMatchObject({ state: "confirmed" });
     await expect(
-      client.tickets.getAccess(ids.ticket, { idempotencyKey: "access-key" }),
+      client.legacyTickets.getAccess(ids.ticket, {
+        idempotencyKey: "access-key",
+      }),
     ).resolves.toEqual(access);
     await expect(
-      client.tickets.release(
+      client.legacyTickets.release(
         ids.ticket,
         { reclaimable: true },
         { idempotencyKey: "release-key" },
       ),
     ).resolves.toMatchObject({ phase: "releasing" });
     await expect(
-      client.tickets.waitUntilReleased(ids.ticket),
+      client.legacyTickets.waitUntilReleased(ids.ticket),
     ).resolves.toMatchObject({ phase: "released", cleanupStatus: "complete" });
     await expect(
       client.images.getVersion("00000000-0000-4000-8000-00000000000a"),
@@ -765,7 +876,9 @@ describe("HitchletClient consumer surface", () => {
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
     await expect(
-      client.tickets.waitUntilReady(ids.ticket, { timeoutMilliseconds: 20 }),
+      client.legacyTickets.waitUntilReady(ids.ticket, {
+        timeoutMilliseconds: 20,
+      }),
     ).rejects.toMatchObject({ code: "WAIT_TIMEOUT" });
     expect(
       fetcher.mock.calls.every(([, init]) => init?.method !== "POST"),
@@ -787,7 +900,7 @@ describe("HitchletClient consumer surface", () => {
       cancelled = true;
     }, 5);
     await expect(
-      cancelledClient.tickets.waitUntilReady(ids.ticket, {
+      cancelledClient.legacyTickets.waitUntilReady(ids.ticket, {
         timeoutMilliseconds: 1000,
         isCancelled: () => cancelled,
       }),
@@ -851,8 +964,8 @@ describe("original-key preparation and rejection boundaries", () => {
         };
         const result =
           kind === "claim"
-            ? await client.tickets.claim(ids.ticket, options)
-            : await client.tickets.renew(ids.ticket, {}, options);
+            ? await client.legacyTickets.claim(ids.ticket, options)
+            : await client.legacyTickets.renew(ids.ticket, {}, options);
         expect(result.leaseVersion).toBe(2);
         expect(writes).toEqual([
           {
@@ -885,7 +998,9 @@ describe("original-key preparation and rejection boundaries", () => {
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
     await expect(
-      client.tickets.acquire(acquireRequest(), { idempotencyKey: "same" }),
+      client.legacyTickets.acquire(acquireRequest(), {
+        idempotencyKey: "same",
+      }),
     ).rejects.toMatchObject({
       code: "invalid_request",
       operationOutcome: null,
@@ -906,8 +1021,10 @@ describe("original-key preparation and rejection boundaries", () => {
           422,
         ),
     });
-    await expect(unrelated.tickets.get(ids.ticket)).rejects.toMatchObject({
-      operationOutcome: null,
-    });
+    await expect(unrelated.legacyTickets.get(ids.ticket)).rejects.toMatchObject(
+      {
+        operationOutcome: null,
+      },
+    );
   });
 });

@@ -1,6 +1,6 @@
 // Resume the retained, isolated Studio acceptance installation; never initializes data.
 import { execFileSync } from "node:child_process";
-import { readFileSync, accessSync } from "node:fs";
+import { accessSync, existsSync, readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import http from "node:http";
@@ -96,13 +96,16 @@ async function resume({ checkOnly = false } = {}) {
     const dir = file
       ? resolve(JSON.parse(readFileSync(file, "utf8")).releaseDirectory)
       : repo;
+    // An explicitly selected frozen release may still use the former source layout.
+    const backend = resolve(dir, "apps/backend/dist/server.js");
+    const backendEntry =
+      file && !existsSync(backend)
+        ? resolve(dir, "apps/controller/dist/server.js")
+        : backend;
     // Resolve the release before stopping anything; a typo cannot take down a healthy child.
-    for (const entry of [
-      "apps/controller/dist/server.js",
-      "apps/runtime-agent/dist/host-main.js",
-    ])
-      accessSync(resolve(dir, entry));
-    return dir;
+    accessSync(backendEntry);
+    accessSync(resolve(dir, "apps/runtime-agent/dist/host-main.js"));
+    return { dir, backendEntry };
   }
   const proxy = https.createServer(
     {
@@ -156,12 +159,12 @@ async function resume({ checkOnly = false } = {}) {
     if (stopping || reloading) return;
     reloading = true;
     try {
-      const dir = releaseDirectory();
+      const { dir, backendEntry } = releaseDirectory();
       await children.stop();
       if (stopping) return;
       failed = false;
       start(
-        "apps/controller/dist/server.js",
+        backendEntry,
         {
           HOST: "127.0.0.1",
           PORT: "33100",

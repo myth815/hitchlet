@@ -1,0 +1,55 @@
+{
+  "name": "@hitchlet/backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node ../../scripts/clean-package-dist.mjs @hitchlet/backend && tsc -p tsconfig.json",
+    "typecheck": "pnpm --filter @hitchlet/backend^... build && tsc --noEmit -p tsconfig.json",
+    "test": "pnpm --filter @hitchlet/backend... build && vitest run",
+    "dev": "node scripts/dev-watch.mjs",
+    "init:simulator": "pnpm --filter @hitchlet/backend^... build && pnpm build && node dist/cli/init-simulator.js",
+    "init:admin": "pnpm --filter @hitchlet/backend^... build && pnpm build && node dist/cli/init-admin.js",
+    "secret:add": "pnpm --filter @hitchlet/backend^... build && pnpm build && node dist/cli/secret-cli.js add",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "@differentiableai/foundation": "file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz",
+    "@fastify/static": "10.1.2",
+    "@hitchlet/access": "workspace:*",
+    "@hitchlet/audit": "workspace:*",
+    "@hitchlet/capacity": "workspace:*",
+    "@hitchlet/contracts": "workspace:*",
+    "@hitchlet/environment-lifecycle": "workspace:*",
+    "@hitchlet/environments": "workspace:*",
+    "@hitchlet/execution-contract": "workspace:*",
+    "@hitchlet/execution-engine": "workspace:*",
+    "@hitchlet/identity": "workspace:*",
+    "@hitchlet/images": "workspace:*",
+    "@hitchlet/inventory": "workspace:*",
+    "@hitchlet/maintenance": "workspace:*",
+    "@hitchlet/resources": "workspace:*",
+    "@hitchlet/scheduling": "workspace:*",
+    "@hitchlet/sqlite": "workspace:*",
+    "@hitchlet/ticket-lifecycle": "workspace:*",
+    "@hitchlet/ticket-policy": "workspace:*",
+    "@hitchlet/tooling": "workspace:*",
+    "fastify": "5.12.7",
+    "ssh2": "1.17.0",
+    "zod": "4.1.12"
+  },
+  "devDependencies": {
+    "@hitchlet/sdk": "workspace:*",
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "24.10.0",
+    "@types/ssh2": "1.15.6",
+    "tsx": "4.20.6",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4",
+    "better-sqlite3": "13.0.3"
+  },
+  "files": [
+    "dist",
+    "package.json"
+  ]
+}

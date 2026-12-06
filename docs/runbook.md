@@ -17,9 +17,9 @@ export HITCHLET_LAB_ROOT="$(mktemp -d)"
 export DATA_DIR="$HITCHLET_LAB_ROOT/controller"
 export SIMULATOR_DATA_DIR="$HITCHLET_LAB_ROOT/simulator"
 mkdir -m 700 "$DATA_DIR" "$SIMULATOR_DATA_DIR"
-pnpm --filter @hitchlet/controller init:simulator
+pnpm --filter @hitchlet/backend init:simulator
 HOST=127.0.0.1 COOKIE_SECURE=false EXECUTION_MODE=simulator \
-GUI_DIR="$PWD/apps/gui/dist" pnpm --filter @hitchlet/controller start
+GUI_DIR="$PWD/apps/gui/dist" pnpm --filter @hitchlet/backend start
 ```
 
 The initializer prints one consumer token and one administrator token once.
@@ -58,7 +58,7 @@ API requests to the loopback published port do not require a browser cookie.
 ```sh
 cp .env.example .env
 docker compose build
-docker compose run --rm --no-deps hitchlet node dist/init-admin.js
+docker compose run --rm --no-deps hitchlet node dist/cli/init-admin.js
 docker compose up -d
 ```
 
@@ -82,7 +82,7 @@ stdin, not argv. For example, with a protected Portainer key file:
 
 ```sh
 docker compose -f compose.yaml -f compose.portainer.yaml run --rm --no-deps -T \
-  hitchlet node dist/secret-cli.js add < /safe/portainer-service-key
+  hitchlet node dist/cli/secret-cli.js add < /safe/portainer-service-key
 ```
 
 Record only the printed `secret:...` version ref. Add Runtime bearer/CA/client
@@ -116,7 +116,7 @@ real Portainer/Runtime remains forbidden; use validated TLS/private CA trust.
 
 ## Real installation bootstrap and Portainer credential handling
 
-`pnpm --filter @hitchlet/controller init:admin` bootstraps only the installation identity and one administrator credential in an empty data directory. Capture the one-time `hcl_...` output in a password manager. It creates an explicit empty platform management-deny baseline, but does not seed a Simulator, runtime identity, node, or capability. Read the installation ID, controller epoch and current baseline from the full-admin, no-store `GET /v1/admin/installation` endpoint. The empty baseline is not proof that management destinations have been inventoried. A non-empty database is rejected.
+`pnpm --filter @hitchlet/backend init:admin` bootstraps only the installation identity and one administrator credential in an empty data directory. Capture the one-time `hcl_...` output in a password manager. It creates an explicit empty platform management-deny baseline, but does not seed a Simulator, runtime identity, node, or capability. Read the installation ID, controller epoch and current baseline from the full-admin, no-store `GET /v1/admin/installation` endpoint. The empty baseline is not proof that management destinations have been inventoried. A non-empty database is rejected.
 
 Create a separate 32-byte master-key file on the controller host, protect it from other users, and back it up separately from the SQLite directory. For a native Linux installation first create `/etc/hitchlet` owned by the controller service account, then run as that account:
 
@@ -129,7 +129,7 @@ Set `HITCHLET_SECRET_KEY_FILE=/etc/hitchlet/secret-master.key` for the controlle
 
 ```sh
 read -rs PORTAINER_API_KEY
-printf '%s' "$PORTAINER_API_KEY" | DATA_DIR=/var/lib/hitchlet HITCHLET_SECRET_KEY_FILE=/etc/hitchlet/secret-master.key pnpm --filter @hitchlet/controller secret:add
+printf '%s' "$PORTAINER_API_KEY" | DATA_DIR=/var/lib/hitchlet HITCHLET_SECRET_KEY_FILE=/etc/hitchlet/secret-master.key pnpm --filter @hitchlet/backend secret:add
 unset PORTAINER_API_KEY
 ```
 
@@ -202,7 +202,7 @@ that already contains an installation; it does not reset or migrate user data.
 Run this from the repository root:
 
 ```sh
-DATA_DIR=/absolute/path/hitchlet-data pnpm --filter @hitchlet/controller init:simulator
+DATA_DIR=/absolute/path/hitchlet-data pnpm --filter @hitchlet/backend init:simulator
 ```
 
 The command builds the shared contracts and controller, applies the SQLite migrations, and seeds an
@@ -238,7 +238,7 @@ DATA_DIR=/absolute/path/hitchlet-data \
 EXECUTION_MODE=simulator \
 SIMULATOR_DATA_DIR=/absolute/path/hitchlet-simulator \
 GUI_DIR="$PWD/apps/gui/dist" \
-pnpm --filter @hitchlet/controller start
+pnpm --filter @hitchlet/backend start
 ```
 
 The initializer builds `dist`, so the `start` command uses the compiled
@@ -319,7 +319,7 @@ IP.
 ## Migrations, shutdown, and limitations
 
 The controller applies migrations from
-`apps/controller/src/storage/migrations/`. Migration 001 is the frozen v1
+`packages/sqlite/src/migrations/`. Migration 001 is the frozen v1
 baseline; migration 002 adds the issuing-credential link for browser sessions.
 On upgrade, old v1 session rows have no source credential and are rejected;
 the existing Consumer, Ticket, Event, and migration ledger data remain in
@@ -387,11 +387,11 @@ normal backup facility. Independently protect the encrypted `DATA_DIR/secrets`
 directory and inject its original read-only master key file separately; the
 controller never bundles that key into a backup or diagnostics response.
 
-Offline restore sequence (run from `apps/controller`, Node24, compiled dist):
+Offline restore sequence (run from `apps/backend`, Node24, compiled dist):
 
 1. Stop and disable restart of the old controller. Preserve its whole fault data
    directory. Restore is allowed only into an empty, separate destination.
-2. `BACKUP_FILE=/safe/snapshot.sqlite RESTORE_DATA_DIR=/new/isolated-data OLD_CONTROLLER_STOPPED=true RESTORE_SECRETS_DIR=/safe/encrypted-secrets HITCHLET_SECRET_KEY_FILE=/separate/master-key node dist/recovery-cli.js restore`.
+2. `BACKUP_FILE=/safe/snapshot.sqlite RESTORE_DATA_DIR=/new/isolated-data OLD_CONTROLLER_STOPPED=true RESTORE_SECRETS_DIR=/safe/encrypted-secrets HITCHLET_SECRET_KEY_FILE=/separate/master-key node dist/cli/recovery-cli.js restore`.
    Secret directory may be omitted only when no encrypted backend secrets are
    needed. The fresh admin token is emitted once to the controlled terminal.
    Migration/integrity/FK failure leaves the isolated destination closed and the
@@ -415,7 +415,7 @@ Offline restore sequence (run from `apps/controller`, Node24, compiled dist):
 5. Stop the restored controller. Write a protected CONTROL_TAKEOVER_FILE JSON:
    `{ "oldControllerStopped": true, "connections": [{ "connectionId": "...", "revisionId": "new-current-revision" }], "runtimes": [{ "nodeId": "...", "runtimeProfile": { "...": "complete NodeRuntimeConfig including new bearer ref" } }] }`.
    Supply one new revision per logical connection and one Runtime profile per
-   Node. `DATA_DIR=/new/isolated-data HITCHLET_SECRET_KEY_FILE=/separate/master-key CONTROL_TAKEOVER_FILE=/safe/plan.json node dist/recovery-cli.js takeover`.
+   Node. `DATA_DIR=/new/isolated-data HITCHLET_SECRET_KEY_FILE=/separate/master-key CONTROL_TAKEOVER_FILE=/safe/plan.json node dist/cli/recovery-cli.js takeover`.
    This performs read-only authenticated old-key rejection, same-Engine and owned
    inventory checks. Extra native objects, including reappearing completed
    allocations, quarantine their Node; none is destroyed automatically.

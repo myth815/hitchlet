@@ -22,7 +22,7 @@
 | [verify-schema.cjs](verify-schema.cjs) | 用临时数据库重复验证DDL、关键约束和示例记账事务；只依赖Node与sqlite3命令 |
 | [VERIFICATION.md](VERIFICATION.md) | 本次设计交付的校验方法、结果和未覆盖范围 |
 
-正文规定行为；当前公开与管理DTO以 packages/contracts 运行时schema为权威，SDK、GUI与OpenAPI复用它们。实际SQLite升级以 apps/controller/src/storage/migrations 为权威；本目录DDL保留初始模型校验，内部设计接口不能当作逐列ORM映射，冻结合同、manifest、观测及操作结果使用既有JSON列。本文的超时、额度和性能数字是**设计默认或容量估算**，不是已实测的设备能力。文中 v1 指协议与行为基线，具体在哪个发布阶段实现以第19节为准；VM设计先保留，不要求当前编码。
+正文规定行为；当前公开与管理DTO以 packages/contracts 运行时schema为权威，SDK、GUI与OpenAPI复用它们。实际SQLite升级以 packages/sqlite/src/migrations 为权威；本目录DDL保留初始模型校验，内部设计接口不能当作逐列ORM映射，冻结合同、manifest、观测及操作结果使用既有JSON列。本文的超时、额度和性能数字是**设计默认或容量估算**，不是已实测的设备能力。文中 v1 指协议与行为基线，具体在哪个发布阶段实现以第19节为准；VM设计先保留，不要求当前编码。
 
 `siteId` 是安装内逻辑键，默认值为 `local`；也可使用管理员登记的非空字符串。它不代表独立 Site 实体或 UUID。
 

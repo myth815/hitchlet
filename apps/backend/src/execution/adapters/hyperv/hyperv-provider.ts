@@ -1,0 +1,877 @@
+import { createHash } from "node:crypto";
+import { isIPv4 } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
+import ssh2 from "ssh2";
+import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
+import {
+  hyperVInspectionSchema,
+  hyperVGuestBootstrapRequestSchema,
+  hyperVGuestBootstrapReceiptSchema,
+  type HyperVInspection,
+  type HyperVRequest,
+  type HyperVGuestBootstrapRequest,
+  type VmAllocationIdentity,
+} from "@hitchlet/contracts/internal";
+import type { SQLiteAccessMaterialStore } from "../../../access/storage/access-material-store.js";
+import { resourceManifest } from "../../../environments/index.js";
+import {
+  createHyperVReadinessPorts,
+  probeHyperVInfrastructure,
+} from "./hyperv-ssh-readiness.js";
+import { ExecutionProviderDispatcher } from "../../dispatch/execution-dispatcher.js";
+import type {
+  ExecutionMode,
+  ExecutionSelection,
+} from "../../dispatch/execution-registry.js";
+import type {
+  ExecutionPort,
+  ProvisionPlan,
+  ResourceJournal,
+  OwnedResource,
+  InventoryEvidence,
+  ReadyReceipt,
+  CleanupReceipt,
+  Inspection,
+} from "../../ports/execution-port.js";
+
+export type HyperVRuntimePort = Readonly<{
+  inspect(identity: VmAllocationIdentity): Promise<HyperVInspection>;
+  reconcile(request: HyperVRequest): Promise<HyperVInspection>;
+  bootstrapApply(
+    request: HyperVGuestBootstrapRequest,
+  ): Promise<HyperVInspection>;
+  stop(identity: VmAllocationIdentity): Promise<HyperVInspection>;
+  destroy(identity: VmAllocationIdentity): Promise<HyperVInspection>;
+}>;
+export type HyperVSshRelayProfile =
+  import("@hitchlet/contracts/admin").HyperVNodeRuntimeConfigInput["sshRelay"];
+export type HyperVSshEndpoint = Readonly<{ host: string; port: number }>;
+export type HyperVSshEndpointPort = Readonly<{
+  ensure(input: {
+    identity: VmAllocationIdentity;
+    vmId: string;
+    guestHost: string;
+    profile: NonNullable<HyperVSshRelayProfile>;
+    deadlineMs: number;
+  }): Promise<HyperVSshEndpoint>;
+  close(identity: VmAllocationIdentity): Promise<void>;
+}>;
+type Binding = {
+  runtimeIdentityId: string;
+  connectionRevisionId: string;
+  artifactDigest: string;
+};
+export type ResolvedHyperVRuntime = Binding &
+  Readonly<{
+    template: HyperVRequest["template"];
+    switchName: string;
+    runtime: HyperVRuntimePort;
+    sshRelay?: HyperVSshRelayProfile;
+    infrastructureGuest?: Readonly<{
+      username: string;
+      hostPublicKey: string;
+      privateKey: string;
+    }>;
+  }>;
+export type ResolvedHyperVCleanupRuntime = Binding &
+  Readonly<{
+    runtime: Pick<HyperVRuntimePort, "inspect" | "stop" | "destroy">;
+  }>;
+export type HyperVSshEvidence = Readonly<{
+  authenticated: true;
+  username: string;
+  hostKeyFingerprint: string;
+  clientPublicKeyFingerprint: string;
+  guestOs: "windows" | "linux";
+  architecture: "amd64";
+  scratchWritable: true;
+}>;
+export type HyperVExecutionProviderOptions = Readonly<{
+  resolveRuntime(plan: ProvisionPlan): Promise<ResolvedHyperVRuntime>;
+  /** Caller verifies the exact durable cleanup Operation and effective credentials; no template/publish qualification needed. */
+  resolveCleanupRuntime(
+    plan: ProvisionPlan,
+    authorization: NonNullable<ProvisionPlan["cleanupAuthorization"]>,
+  ): Promise<ResolvedHyperVCleanupRuntime>;
+  accessMaterials: Pick<
+    SQLiteAccessMaterialStore,
+    "getOrCreate" | "readExisting"
+  >;
+  ssh: {
+    verify(
+      input: Readonly<{
+        host: string;
+        port: number;
+        username: string;
+        privateKey: string;
+        hostPublicKey: string;
+        hostKeyFingerprint: string;
+        clientPublicKeyFingerprint: string;
+        guestOs: "windows" | "linux";
+        architecture: "amd64";
+        deadlineMs: number;
+      }>,
+    ): Promise<HyperVSshEvidence>;
+  };
+  endpoints?: HyperVSshEndpointPort;
+  verifyInfrastructure?: typeof probeHyperVInfrastructure;
+  now?: () => number;
+}>;
+/** Existing ExecutionPort adapter; native execution and guest initialization remain explicit ports. */
+export class HyperVExecutionProvider implements ExecutionPort {
+  private readonly now: () => number;
+  constructor(private readonly options: HyperVExecutionProviderOptions) {
+    this.now = options.now ?? Date.now;
+  }
+  async resolveMounts(plan: ProvisionPlan) {
+    assertPlan(plan);
+    return [];
+  }
+  async create(
+    plan: ProvisionPlan,
+    journal: ResourceJournal,
+  ): Promise<readonly OwnedResource[]> {
+    assertNewWork(plan);
+    assertPlan(plan);
+    if (!journal.beforeCreate || !journal.assertActive)
+      throw Error("Hyper-V requires a durable resource journal");
+    const resolved = await this.runtime(plan);
+    let observed = await inspect(resolved.runtime, plan);
+    if (observed.presence === "unknown")
+      throw Error("Hyper-V creation inventory is unknown");
+    if (observed.presence === "absent")
+      await journal.beforeCreate({
+        kind: "vm",
+        name: "hyperv-" + hash(owner(plan.identity)),
+        requestHash: hash({
+          identity: plan.identity,
+          template: resolved.template,
+          switchName: resolved.switchName,
+          resources: plan.resources,
+        }),
+      });
+    else await journal.recordCreated(this.resource(plan, observed));
+    await journal.assertActive();
+    observed = hyperVInspectionSchema.parse(
+      await resolved.runtime.reconcile({
+        identity: plan.identity,
+        template: resolved.template,
+        switchName: resolved.switchName,
+        resources: {
+          cpus: plan.resources.limit.cpuMillis / 1000,
+          memoryMiB: plan.resources.limit.memoryMiB,
+        },
+      }),
+    );
+    assertIdentity(observed.identity, plan.identity);
+    assertVm(observed, plan);
+    const resource = this.resource(plan, observed);
+    await journal.recordCreated(resource);
+    return [resource];
+  }
+  async inspect(plan: ProvisionPlan): Promise<Inspection> {
+    let failureReason: Extract<Inspection, { presence: "unknown" }>["reason"] =
+      "runtime_resolution_failed";
+    try {
+      const provisionRuntime =
+        plan.executionPhase === "cleanup"
+          ? undefined
+          : await this.runtime(plan);
+      const resolved = provisionRuntime ?? (await this.cleanupRuntime(plan));
+      failureReason = "native_inventory_failed";
+      const got = await inspect(resolved.runtime, plan);
+      if (got.presence === "unknown")
+        return unknown("native_inventory_incomplete");
+      if (got.presence === "absent") {
+        if (plan.executionPhase === "cleanup") {
+          failureReason = "ssh_endpoint_failed";
+          await this.options.endpoints?.close(plan.identity);
+        }
+        return {
+          presence: "absent",
+          evidence: {
+            completeness: "complete",
+            identity: plan.identity,
+            runtime: binding(plan),
+          },
+        };
+      }
+      if (plan.executionPhase === "observe" && got.vm?.state !== "running")
+        return {
+          presence: "present",
+          evidence: {
+            completeness: "complete",
+            identity: plan.identity,
+            runtime: binding(plan),
+            objects: [this.resource(plan, got)],
+          },
+          integrity: { state: "lost", reason: "native_vm_not_running" },
+        };
+      if (plan.executionPhase !== "cleanup") {
+        failureReason = "native_facts_unverified";
+        assertVm(got, plan);
+      }
+      if (
+        plan.executionPhase === "observe" &&
+        plan.identity.purpose === "infrastructure" &&
+        provisionRuntime
+      ) {
+        assertVm(got, plan);
+        failureReason = "ssh_verification_failed";
+        const { evidence, observation } = await this.infrastructureEvidence(
+          plan,
+          provisionRuntime,
+          got,
+          false,
+        );
+        return {
+          presence: "present",
+          evidence: {
+            completeness: "complete",
+            identity: plan.identity,
+            runtime: binding(plan),
+            objects: [this.resource(plan, observation)],
+          },
+          integrity: { state: "healthy" },
+          infrastructure: evidence,
+        };
+      }
+      if (plan.executionPhase === "observe") {
+        const receipt = got.bootstrapReceipt;
+        failureReason = "access_facts_changed";
+        const material = await this.options.accessMaterials.readExisting(
+          plan.identity.allocationId,
+        );
+        if (
+          got.bootstrapStatus !== "applied" ||
+          !receipt ||
+          !material ||
+          !got.vm
+        )
+          return {
+            presence: "present",
+            evidence: {
+              completeness: "complete",
+              identity: plan.identity,
+              runtime: binding(plan),
+              objects: [this.resource(plan, got)],
+            },
+            integrity: {
+              state: "lost",
+              reason: "guest_bootstrap_or_access_material_missing",
+            },
+          };
+        assertIdentity(receipt.identity, plan.identity);
+        const host = got.vm.ipv4.find(isIPv4);
+        if (
+          !host ||
+          receipt.vmId !== got.vm.id ||
+          receipt.account !== plan.access.account ||
+          receipt.guestOs !== plan.artifact.guestOS ||
+          receipt.architecture !== "amd64" ||
+          fingerprint(receipt.hostPublicKey) !== receipt.hostKeyFingerprint ||
+          fingerprint(material.publicKey) !==
+            receipt.clientPublicKeyFingerprint ||
+          receipt.clientPublicKeyFingerprint !== material.fingerprint ||
+          this.now() >= plan.deadlineMs
+        )
+          throw Error("Hyper-V observed access facts changed");
+        failureReason = "ssh_endpoint_failed";
+        const endpoint = await this.endpoint(plan, resolved, got.vm.id, host);
+        failureReason = "ssh_verification_failed";
+        const probe = await this.options.ssh.verify({
+          ...endpoint,
+          username: receipt.account,
+          privateKey: material.privateKey,
+          hostPublicKey: receipt.hostPublicKey,
+          hostKeyFingerprint: receipt.hostKeyFingerprint,
+          clientPublicKeyFingerprint: material.fingerprint,
+          guestOs: receipt.guestOs,
+          architecture: "amd64",
+          deadlineMs: plan.deadlineMs,
+        });
+        if (
+          probe.authenticated !== true ||
+          probe.username !== receipt.account ||
+          probe.guestOs !== receipt.guestOs ||
+          probe.architecture !== "amd64" ||
+          probe.scratchWritable !== true ||
+          probe.hostKeyFingerprint !== receipt.hostKeyFingerprint ||
+          probe.clientPublicKeyFingerprint !== material.fingerprint ||
+          this.now() >= plan.deadlineMs
+        )
+          throw Error("Hyper-V observed SSH evidence mismatch");
+        failureReason = "final_native_recheck_failed";
+        const final = await inspect(resolved.runtime, plan);
+        assertVm(final, plan);
+        if (
+          final.vm.id !== got.vm.id ||
+          !final.vm.ipv4.includes(host) ||
+          !equal(final.bootstrapReceipt, receipt)
+        )
+          throw Error("Hyper-V observed native identity changed");
+        return {
+          presence: "present",
+          evidence: {
+            completeness: "complete",
+            identity: plan.identity,
+            runtime: binding(plan),
+            objects: [this.resource(plan, final)],
+          },
+          integrity: { state: "healthy" },
+          accessEndpointUpdate: endpoint,
+        };
+      }
+      return {
+        presence: "present",
+        evidence: {
+          completeness: "complete",
+          identity: plan.identity,
+          runtime: binding(plan),
+          objects: [this.resource(plan, got)],
+        },
+      };
+    } catch (error) {
+      return unknown(
+        error instanceof RuntimeIdentityMismatch
+          ? "runtime_identity_mismatch"
+          : failureReason,
+      );
+    }
+  }
+  async ready(
+    plan: ProvisionPlan,
+    inventory: InventoryEvidence,
+  ): Promise<ReadyReceipt> {
+    assertNewWork(plan);
+    assertPlan(plan);
+    const resolved = await this.runtime(plan);
+    assertIdentity(inventory.identity, plan.identity);
+    if (
+      inventory.completeness !== "complete" ||
+      inventory.runtime.runtimeIdentityId !== plan.identity.runtimeIdentityId ||
+      inventory.runtime.connectionRevisionId !==
+        plan.identity.connectionRevisionId
+    )
+      throw Error("Hyper-V ready inventory is incomplete");
+    let got = await inspect(resolved.runtime, plan);
+    assertVm(got, plan);
+    const vmId = got.vm.id;
+    const objects = inventory.objects.filter(
+      (o) => o.kind === "vm" && o.ownership === "owned",
+    );
+    if (
+      objects.length !== 1 ||
+      objects[0]!.id !== vmId ||
+      objects[0]!.contractHash !== plan.resolved.contractHash ||
+      !sameOwner(objects[0]!.identity, plan.identity) ||
+      !equal(objects[0]!.evidence, this.resource(plan, got).evidence)
+    )
+      throw Error("Hyper-V ready inventory changed");
+    assertIdentity(objects[0]!.identity, plan.identity);
+    if (plan.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP) {
+      const { evidence, observation } = await this.infrastructureEvidence(
+        plan,
+        resolved,
+        got,
+        true,
+      );
+      return {
+        ...this.readyReceipt(plan, observation),
+        infrastructure: evidence,
+      };
+    }
+    const access = await this.options.accessMaterials.getOrCreate(
+      plan.identity.allocationId,
+    );
+    if (fingerprint(access.publicKey) !== access.fingerprint)
+      throw Error("Hyper-V client key fingerprint mismatch");
+    const request = hyperVGuestBootstrapRequestSchema.parse({
+      identity: plan.identity,
+      vmId,
+      nonce: hash({
+        identity: plan.identity,
+        contract: plan.resolved.contractHash,
+      }),
+      account: plan.access.account,
+      guestOs: plan.artifact.guestOS,
+      architecture: plan.artifact.architecture,
+      clientPublicKey: access.publicKey,
+      clientPublicKeyFingerprint: access.fingerprint,
+    });
+    got = hyperVInspectionSchema.parse(
+      await resolved.runtime.bootstrapApply(request),
+    );
+    assertIdentity(got.identity, plan.identity);
+    assertVm(got, plan);
+    const receipt = hyperVGuestBootstrapReceiptSchema.parse(
+      got.bootstrapReceipt,
+    );
+    if (
+      got.bootstrapStatus !== "applied" ||
+      receipt.vmId !== vmId ||
+      receipt.nonce !== request.nonce ||
+      receipt.account !== request.account ||
+      receipt.guestOs !== request.guestOs ||
+      receipt.architecture !== request.architecture ||
+      receipt.clientPublicKeyFingerprint !==
+        request.clientPublicKeyFingerprint ||
+      fingerprint(receipt.hostPublicKey) !== receipt.hostKeyFingerprint
+    )
+      throw Error("Hyper-V bootstrap receipt mismatch");
+    assertIdentity(receipt.identity, plan.identity);
+    const readback = await inspect(resolved.runtime, plan);
+    assertVm(readback, plan);
+    if (readback.vm.id !== vmId || !equal(readback.bootstrapReceipt, receipt))
+      throw Error("Hyper-V bootstrap readback changed");
+    const host = readback.vm.ipv4.find(isIPv4);
+    if (!host || this.now() >= plan.deadlineMs)
+      throw Error("Hyper-V SSH endpoint is unavailable");
+    const endpoint = await this.endpoint(plan, resolved, vmId, host);
+    const ssh = await this.options.ssh.verify({
+      ...endpoint,
+      username: plan.access.account,
+      privateKey: access.privateKey,
+      hostPublicKey: receipt.hostPublicKey,
+      hostKeyFingerprint: receipt.hostKeyFingerprint,
+      clientPublicKeyFingerprint: access.fingerprint,
+      guestOs: request.guestOs,
+      architecture: "amd64",
+      deadlineMs: plan.deadlineMs,
+    });
+    if (
+      this.now() >= plan.deadlineMs ||
+      ssh.authenticated !== true ||
+      ssh.username !== plan.access.account ||
+      ssh.hostKeyFingerprint !== receipt.hostKeyFingerprint ||
+      ssh.clientPublicKeyFingerprint !== access.fingerprint ||
+      ssh.guestOs !== request.guestOs ||
+      ssh.architecture !== "amd64" ||
+      ssh.scratchWritable !== true
+    )
+      throw Error("Hyper-V authenticated guest facts mismatch");
+    const final = await inspect(resolved.runtime, plan);
+    assertVm(final, plan);
+    if (
+      final.vm.id !== vmId ||
+      !final.vm.ipv4.includes(host) ||
+      !equal(final.bootstrapReceipt, receipt)
+    )
+      throw Error("Hyper-V endpoint changed during readiness");
+    return {
+      ...this.readyReceipt(plan, final),
+      access: {
+        ...endpoint,
+        username: plan.access.account,
+        hostKeyFingerprint: receipt.hostKeyFingerprint,
+        clientPublicKeyFingerprint: access.fingerprint,
+      },
+    };
+  }
+
+  /** Check the management channel and match it to the host's native VM inventory. */
+  private async infrastructureEvidence(
+    plan: ProvisionPlan,
+    resolved: ResolvedHyperVRuntime,
+    initial: RunningHyperVInspection,
+    waitForBoot: boolean,
+  ): Promise<
+    Readonly<{
+      evidence: NonNullable<ReadyReceipt["infrastructure"]>;
+      observation: RunningHyperVInspection;
+    }>
+  > {
+    const guest = resolved.infrastructureGuest;
+    if (!guest)
+      throw Error("Hyper-V infrastructure guest credentials are unavailable");
+    const hostKeyFingerprint = fingerprint(guest.hostPublicKey);
+    const clientPublicKeyFingerprint = fingerprint(guest.privateKey, true);
+    const verify =
+      this.options.verifyInfrastructure ?? probeHyperVInfrastructure;
+    const expires =
+      performance.now() +
+      (waitForBoot ? Math.min(75_000, plan.deadlineMs - this.now()) : 0);
+    let current = initial;
+    for (;;) {
+      const { id, ipv4, biosUuid, ethernetMac } = current.vm;
+      if (id !== initial.vm.id)
+        throw Error(
+          "Hyper-V infrastructure VM identity changed during readiness",
+        );
+      const host = ipv4.find(isIPv4);
+      if (host && biosUuid && ethernetMac) {
+        const actual = await (async () => {
+          const endpoint = await this.endpoint(plan, resolved, id, host);
+          return verify(
+            {
+              ...endpoint,
+              ...guest,
+              hostKeyFingerprint,
+              clientPublicKeyFingerprint,
+              deadlineMs: plan.deadlineMs,
+            },
+            this.now,
+          );
+        })().catch((error: unknown) => {
+          if (!waitForBoot || performance.now() >= expires) throw error;
+          return undefined;
+        });
+        if (actual) {
+          if (
+            actual.guestSystemUuid !== biosUuid ||
+            !actual.ethernetMacs.includes(ethernetMac)
+          )
+            throw Error(
+              "Hyper-V infrastructure guest does not match the native VM identity",
+            );
+          const observation = await inspect(resolved.runtime, plan);
+          assertVm(observation, plan);
+          if (
+            observation.vm.id !== id ||
+            observation.vm.biosUuid !== biosUuid ||
+            observation.vm.ethernetMac !== ethernetMac ||
+            !observation.vm.ipv4.includes(host) ||
+            this.now() >= plan.deadlineMs
+          )
+            throw Error(
+              "Hyper-V infrastructure endpoint changed during readiness",
+            );
+          return {
+            observation,
+            evidence: {
+              vmId: id,
+              guestSystemUuid: biosUuid,
+              engineId: actual.engineId,
+            },
+          };
+        }
+      }
+      if (performance.now() >= expires || this.now() >= plan.deadlineMs)
+        throw Error(
+          "Hyper-V infrastructure Ubuntu boot did not expose its native Docker Engine",
+        );
+      await delay(Math.min(1_000, Math.max(1, expires - performance.now())));
+      const refreshed = await inspect(resolved.runtime, plan);
+      assertVm(refreshed, plan);
+      current = refreshed;
+    }
+  }
+
+  /** Construct the common VM receipt after provider-owned readiness checks. */
+  private readyReceipt(
+    plan: ProvisionPlan,
+    final: RunningHyperVInspection,
+  ): ReadyReceipt {
+    return {
+      identity: plan.identity,
+      artifactDigest: plan.artifact.digest,
+      contractHash: plan.resolved.contractHash,
+      ...resourceManifest(plan, [this.resource(plan, final)]),
+      objectIds: [final.vm.id],
+      effectiveResources: {
+        limits: {
+          cpuMillis: final.vm.cpus * 1000,
+          memoryMiB: final.vm.memoryMiB,
+          scratchMiB: plan.resources.limit.scratchMiB,
+        },
+        cpuEnforcement: "hard",
+        memoryEnforcement: "hard",
+        scratchEnforcement: "best_effort",
+        acceleratorAssignments: [],
+      },
+      networkRevisionId: plan.resolved.network.revisionId,
+      networkContractHash: hash(plan.resolved.network),
+      mountContractHash: hash(plan.resolved.mounts),
+      accessProtocol: plan.accessProtocol,
+      bootstrapComplete: true,
+      offlineLeaseEnforcement: "unsupported",
+    };
+  }
+  async revokeStop(plan: ProvisionPlan): Promise<void> {
+    const resolved = await this.cleanupRuntime(plan);
+    await this.options.endpoints?.close(plan.identity);
+    const got = hyperVInspectionSchema.parse(
+      await resolved.runtime.stop(plan.identity),
+    );
+    assertIdentity(got.identity, plan.identity);
+    const readback = await inspect(resolved.runtime, plan);
+    if (
+      [got, readback].some(
+        (o) =>
+          o.presence === "unknown" ||
+          (o.presence === "present" && o.vm?.state !== "stopped"),
+      )
+    )
+      throw Error("Hyper-V stop is not confirmed");
+  }
+  async destroy(
+    plan: ProvisionPlan,
+    resource: OwnedResource,
+  ): Promise<CleanupReceipt> {
+    if (
+      resource.kind !== "vm" ||
+      resource.ownership !== "owned" ||
+      !sameOwner(resource.identity, plan.identity) ||
+      resource.contractHash !== plan.resolved.contractHash ||
+      resource.identity.operationId !==
+        plan.cleanupAuthorization?.createOperationId ||
+      resource.identity.controlVersion > plan.identity.controlVersion
+    )
+      throw Error("Hyper-V cleanup resource owner mismatch");
+    const resolved = await this.cleanupRuntime(plan);
+    const before = await inspect(resolved.runtime, plan);
+    if (before.presence === "present" && before.vm?.id !== resource.id)
+      throw Error("Hyper-V cleanup native identity unknown");
+    await this.options.endpoints?.close(plan.identity);
+    const got = hyperVInspectionSchema.parse(
+      await resolved.runtime.destroy(plan.identity),
+    );
+    assertIdentity(got.identity, plan.identity);
+    const after = await inspect(resolved.runtime, plan);
+    if (got.presence !== "absent" || after.presence !== "absent")
+      throw Error("Hyper-V cleanup absence not confirmed");
+    return {
+      resourceId: resource.id,
+      kind: "vm",
+      runtime: binding(plan),
+      identity: plan.identity,
+      presence: "absent",
+      networkRules: "not_applicable",
+      verifiedAtMs: this.now(),
+    };
+  }
+  private async endpoint(
+    plan: ProvisionPlan,
+    resolved: ResolvedHyperVRuntime | ResolvedHyperVCleanupRuntime,
+    vmId: string,
+    host: string,
+  ): Promise<HyperVSshEndpoint> {
+    if (!("sshRelay" in resolved) || !resolved.sshRelay)
+      return { host, port: 22 };
+    if (!this.options.endpoints)
+      throw Error("Hyper-V SSH relay transport is not configured");
+    return this.options.endpoints.ensure({
+      identity: plan.identity,
+      vmId,
+      guestHost: host,
+      profile: resolved.sshRelay,
+      deadlineMs: plan.deadlineMs,
+    });
+  }
+  private async runtime(plan: ProvisionPlan) {
+    assertPlan(plan);
+    const r = await this.options.resolveRuntime(plan);
+    assertBinding(r, plan);
+    if (
+      r.template.guestOs !== plan.artifact.guestOS ||
+      r.template.architecture !== plan.artifact.architecture
+    )
+      throw Error("Hyper-V template environment mismatch");
+    return r;
+  }
+  private async cleanupRuntime(plan: ProvisionPlan) {
+    if (
+      plan.executionPhase !== "cleanup" ||
+      !plan.cleanupAuthorization ||
+      plan.cleanupAuthorization.createOperationId !==
+        plan.identity.operationId ||
+      !plan.cleanupAuthorization.cleanupOperationId ||
+      !plan.cleanupAuthorization.ownerToken ||
+      !Number.isSafeInteger(plan.cleanupAuthorization.operationVersion) ||
+      plan.cleanupAuthorization.operationVersion < 1
+    )
+      throw Error("Hyper-V cleanup requires its durable operation");
+    const r = await this.options.resolveCleanupRuntime(
+      plan,
+      plan.cleanupAuthorization,
+    );
+    assertBinding(r, plan);
+    return r;
+  }
+  private resource(plan: ProvisionPlan, got: HyperVInspection): OwnedResource {
+    if (got.presence !== "present" || !got.vm)
+      throw Error("Hyper-V resource is not present");
+    return {
+      id: got.vm.id,
+      kind: "vm",
+      ownership: "owned",
+      identity: plan.identity,
+      contractHash: plan.resolved.contractHash,
+      evidence: {
+        artifactDigest: plan.artifact.digest,
+        resourcesHash: hash(plan.resources),
+        networkHash: hash(plan.resolved.network),
+        mountsHash: hash(plan.resolved.mounts),
+        accessProtocol: plan.accessProtocol,
+      },
+      details: {
+        // Correlate the pre-create intent while retaining Hyper-V’s actual GUID as id.
+        nativeName: "hyperv-" + hash(owner(plan.identity)),
+        nativeVmId: got.vm.id,
+        state: got.vm.state,
+        ipv4: got.vm.ipv4,
+        ...(got.vm.biosUuid ? { biosUuid: got.vm.biosUuid } : {}),
+        ...(got.vm.ethernetMac ? { ethernetMac: got.vm.ethernetMac } : {}),
+        ...(got.bootstrapReceipt
+          ? { bootstrapReceipt: got.bootstrapReceipt }
+          : {}),
+      },
+    };
+  }
+}
+/** Explicit local composition, not automatic registration of an unqualified node. */
+export function registerHyperVExecutionProvider(
+  options: Omit<HyperVExecutionProviderOptions, "ssh"> &
+    Partial<Pick<HyperVExecutionProviderOptions, "ssh">>,
+  other: Partial<Record<ExecutionMode, ExecutionPort>> = {},
+  selection: ExecutionSelection = ["hyperv"],
+) {
+  const execution = new HyperVExecutionProvider({
+    ...options,
+    ssh: options.ssh ?? createHyperVReadinessPorts().ssh,
+  });
+  return {
+    execution,
+    dispatcher: new ExecutionProviderDispatcher(
+      { ...other, hyperv: execution },
+      selection,
+    ),
+  };
+}
+function assertPlan(p: ProvisionPlan) {
+  const infrastructure =
+    p.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP;
+  if (
+    !["windows", "linux"].includes(p.artifact.guestOS ?? "") ||
+    p.artifact.architecture !== "amd64" ||
+    p.resources.isolation !== "virtual_machine" ||
+    p.resources.scratchEnforcement !== "best_effort" ||
+    p.resources.accelerators.length ||
+    p.resources.limit.cpuMillis % 1000 ||
+    p.resources.limit.cpuMillis !== p.resources.request.cpuMillis ||
+    p.resources.limit.memoryMiB !== p.resources.request.memoryMiB ||
+    p.resources.limit.scratchMiB !== p.resources.request.scratchMiB ||
+    p.resolved.mounts.length ||
+    p.resolved.network.mode !== "trusted_nat" ||
+    p.resolved.network.enforcement !== "hyperv_nat" ||
+    p.resolved.network.verificationRequired ||
+    p.resolved.network.ipv6 !== "not_enforced" ||
+    (infrastructure
+      ? p.identity.purpose === "tenant" ||
+        p.artifact.guestOS !== "linux" ||
+        p.accessProtocol !== "none" ||
+        p.bootstrap.contractVersion !== "1"
+      : p.accessProtocol !== "ssh" ||
+        p.identity.purpose === "infrastructure" ||
+        p.bootstrap.mechanism !== "hyperv-guest-bootstrap-v1" ||
+        p.bootstrap.contractVersion !== "1" ||
+        p.access.account.length === 0 ||
+        !equal(p.access.ports, [22]) ||
+        !equal(p.access.accessProtocols, ["ssh"]))
+  )
+    throw Error(
+      "Hyper-V supports whole-CPU amd64 SSH VMs on an existing trusted network without platform mounts",
+    );
+}
+function assertNewWork(p: ProvisionPlan) {
+  if (
+    p.executionPhase === "cleanup" ||
+    p.executionPhase === "observe" ||
+    p.cleanupAuthorization
+  )
+    throw Error("Only provision plans can create or bootstrap Hyper-V");
+}
+function assertBinding(r: Binding, p: ProvisionPlan) {
+  if (
+    r.runtimeIdentityId !== p.identity.runtimeIdentityId ||
+    r.connectionRevisionId !== p.identity.connectionRevisionId ||
+    r.artifactDigest !== p.artifact.digest
+  )
+    throw Error("Hyper-V runtime binding mismatch");
+}
+async function inspect(
+  r: Pick<HyperVRuntimePort, "inspect">,
+  p: ProvisionPlan,
+) {
+  const o = hyperVInspectionSchema.parse(await r.inspect(p.identity));
+  assertIdentity(o.identity, p.identity);
+  return o;
+}
+type RunningHyperVInspection = HyperVInspection & {
+  vm: NonNullable<HyperVInspection["vm"]>;
+};
+function assertVm(
+  o: HyperVInspection,
+  p: ProvisionPlan,
+): asserts o is RunningHyperVInspection {
+  if (
+    o.presence !== "present" ||
+    !o.inventoryComplete ||
+    !o.vm ||
+    o.vm.state !== "running" ||
+    o.vm.dynamicMemory ||
+    o.vm.cpus * 1000 !== p.resources.limit.cpuMillis ||
+    o.vm.memoryMiB !== p.resources.limit.memoryMiB ||
+    o.requestedEnvironment?.guestOs !== p.artifact.guestOS ||
+    o.requestedEnvironment?.architecture !== p.artifact.architecture
+  )
+    throw Error("Hyper-V native resources/environment are not verified");
+}
+function owner(i: VmAllocationIdentity) {
+  const { operationId: _, controlVersion: __, ...value } = i;
+  return value;
+}
+function sameOwner(a: VmAllocationIdentity, b: VmAllocationIdentity) {
+  return equal(owner(a), owner(b));
+}
+function assertIdentity(a: VmAllocationIdentity, b: VmAllocationIdentity) {
+  if (!equal(a, b)) throw new RuntimeIdentityMismatch();
+}
+class RuntimeIdentityMismatch extends Error {
+  constructor() {
+    super("Hyper-V action identity mismatch");
+  }
+}
+function unknown(
+  reason: Extract<Inspection, { presence: "unknown" }>["reason"],
+): Inspection {
+  return { presence: "unknown", reason };
+}
+function binding(p: ProvisionPlan) {
+  return {
+    runtimeIdentityId: p.identity.runtimeIdentityId,
+    connectionRevisionId: p.identity.connectionRevisionId,
+  };
+}
+function canonical(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
+  return (
+    "{" +
+    Object.entries(v)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => JSON.stringify(k) + ":" + canonical(v))
+      .join(",") +
+    "}"
+  );
+}
+function equal(a: unknown, b: unknown) {
+  return canonical(a) === canonical(b);
+}
+function hash(v: unknown) {
+  return createHash("sha256").update(JSON.stringify(v)).digest("hex");
+}
+function fingerprint(key: string, privateKey = false) {
+  const parsed = ssh2.utils.parseKey(key);
+  if (parsed instanceof Error || parsed.isPrivateKey() !== privateKey)
+    throw Error(
+      privateKey ? "Hyper-V private key invalid" : "Hyper-V public key invalid",
+    );
+  return (
+    "SHA256:" +
+    createHash("sha256")
+      .update(parsed.getPublicSSH())
+      .digest("base64")
+      .replace(/=+$/, "")
+  );
+}

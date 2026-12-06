@@ -1,0 +1,25 @@
+{
+  "id": "resource-evidence",
+  "writeSet": {
+    "implementation": [
+      "src/tickets/fulfillment/group-inventory.ts",
+      "src/tickets/fulfillment/pre-ready-cleanup-proof.ts",
+      "src/tickets/fulfillment/ticket-cleanup-proof.ts",
+      "src/tickets/fulfillment/ticket-ready-inventory.ts",
+      "src/tickets/http/cleanup-proof-route.ts",
+      "src/tickets/http/ready-inventory-route.ts"
+    ],
+    "tests": [
+      "test/cleanup-proof-retention.test.ts",
+      "test/ticket-cleanup-proof.test.ts",
+      "test/ticket-proof-provider-integration.test.ts",
+      "test/ticket-ready-inventory.test.ts"
+    ],
+    "assets": []
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend test test/cleanup-proof-retention.test.ts test/ticket-cleanup-proof.test.ts test/ticket-proof-provider-integration.test.ts test/ticket-ready-inventory.test.ts"
+    }
+  ]
+}

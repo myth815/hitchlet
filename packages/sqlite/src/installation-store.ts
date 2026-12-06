@@ -1,0 +1,48 @@
+import type { Storage } from "./index.js";
+
+/** Installed controller identity and current durable execution epoch. */
+export interface InstallationIdentity {
+  readonly installationId: string;
+  readonly controllerEpoch: bigint;
+}
+
+interface InstallationRow {
+  readonly installation_id: string;
+  readonly controller_epoch: bigint;
+}
+
+/** SQLite implementation for controller identity and startup fencing. */
+export class SQLiteInstallationStore {
+  /**
+   * Connects to the serving SQLite worker.
+   * @param database - Shared worker connection for this installation.
+   */
+  public constructor(private readonly database: Pick<Storage, "get" | "run">) {}
+
+  /**
+   * Reads the identity and epoch from the same ledger row.
+   * @returns Installed identity, or undefined before initialization.
+   */
+  public async read(): Promise<InstallationIdentity | undefined> {
+    const row: InstallationRow | undefined =
+      await this.database.get<InstallationRow>(
+        "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
+      );
+    return (
+      row && {
+        installationId: row.installation_id,
+        controllerEpoch: row.controller_epoch,
+      }
+    );
+  }
+
+  /**
+   * Claims a new execution epoch for a serving process.
+   * @returns Resolves when the epoch has advanced.
+   */
+  public async advanceControllerEpoch(): Promise<void> {
+    await this.database.run(
+      "UPDATE installations SET controller_epoch=controller_epoch+1 WHERE singleton=1",
+    );
+  }
+}

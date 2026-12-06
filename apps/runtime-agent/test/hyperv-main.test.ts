@@ -12,8 +12,8 @@ import {
   createHyperVRuntimeApplication,
 } from "../src/hyperv-main.js";
 import { listenRuntimeServer } from "../src/server.js";
-import { RuntimeAgentHttpTransport } from "../../controller/src/providers/runtime-network-client.js";
-import { HyperVRuntimeHttpClient } from "../../controller/src/providers/hyperv-runtime-client.js";
+import { RuntimeAgentHttpTransport } from "../../backend/src/execution/adapters/runtime/runtime-network-client.js";
+import { HyperVRuntimeHttpClient } from "../../backend/src/execution/adapters/hyperv/hyperv-runtime-client.js";
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0))

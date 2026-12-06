@@ -527,7 +527,7 @@ async function main() {
             "Cannot replace state while a prepared command remains unresolved.",
           );
         if (state.ticketId) {
-          const previous = await client.tickets.get(state.ticketId);
+          const previous = await client.legacyTickets.get(state.ticketId);
           if (previous.phase !== "released")
             throw new ExampleError(
               "PREPARED_COMMAND_UNRESOLVED",
@@ -564,7 +564,7 @@ async function main() {
         if (state.ticketId) {
           safeOutput({
             ticketId: state.ticketId,
-            phase: (await client.tickets.get(state.ticketId)).phase,
+            phase: (await client.legacyTickets.get(state.ticketId)).phase,
             action: "existing-ticket",
           });
           return;
@@ -575,8 +575,8 @@ async function main() {
             "Run preview before acquire-or-resume.",
           );
         const receipt = state.prepared
-          ? await client.tickets.resume(state.prepared)
-          : await client.tickets.acquire(
+          ? await client.legacyTickets.resume(state.prepared)
+          : await client.legacyTickets.acquire(
               state.request,
               preparedOptions(state.acquireIdempotencyKey),
             );
@@ -592,7 +592,7 @@ async function main() {
       }
       case "status": {
         const ticket = state.ticketId
-          ? await client.tickets.get(state.ticketId)
+          ? await client.legacyTickets.get(state.ticketId)
           : null;
         safeOutput({
           ticketId: state.ticketId,
@@ -611,9 +611,12 @@ async function main() {
         return;
       }
       case "wait-ready": {
-        const ready = await client.tickets.waitUntilReady(ticketIdRequired(), {
-          timeoutMilliseconds: 60_000,
-        });
+        const ready = await client.legacyTickets.waitUntilReady(
+          ticketIdRequired(),
+          {
+            timeoutMilliseconds: 60_000,
+          },
+        );
         safeOutput({
           ticketId: ready.id,
           phase: ready.phase,
@@ -630,7 +633,7 @@ async function main() {
             "PREPARED_COMMAND_UNRESOLVED",
             "A prepared command is unresolved; run resume explicitly first.",
           );
-        const receipt = await client.tickets.claim(
+        const receipt = await client.legacyTickets.claim(
           ticketIdRequired(),
           preparedOptions(randomUUID()),
         );
@@ -660,7 +663,7 @@ async function main() {
             "INVALID_ARGUMENTS",
             "Renewal seconds must be a positive integer.",
           );
-        const receipt = await client.tickets.renew(
+        const receipt = await client.legacyTickets.renew(
           ticketIdRequired(),
           seconds === undefined ? {} : { requestedTtlSec: seconds },
           preparedOptions(randomUUID()),
@@ -682,8 +685,8 @@ async function main() {
             "A different prepared command is unresolved; run resume explicitly first.",
           );
         const grant = state.prepared
-          ? await client.tickets.resume(state.prepared)
-          : await client.tickets.getAccess(
+          ? await client.legacyTickets.resume(state.prepared)
+          : await client.legacyTickets.getAccess(
               ticketIdRequired(),
               preparedOptions(randomUUID()),
             );
@@ -709,7 +712,7 @@ async function main() {
       }
       case "resume": {
         if (!state.prepared && state.lastDecision) {
-          const ticket = await client.tickets.get(ticketIdRequired());
+          const ticket = await client.legacyTickets.get(ticketIdRequired());
           safeOutput({
             ticketId: ticket.id,
             phase: ticket.phase,
@@ -734,7 +737,7 @@ async function main() {
               "PREPARED_TICKET_MISMATCH",
               "The prepared command targets a different Ticket than the saved consumer state.",
             );
-          const ticket = await client.tickets.get(prepared.ticketId);
+          const ticket = await client.legacyTickets.get(prepared.ticketId);
           if (
             ticket.id !== prepared.ticketId ||
             ticket.consumerId !== identity.consumerId
@@ -770,7 +773,7 @@ async function main() {
         }
         let result;
         try {
-          result = await client.tickets.resume(prepared);
+          result = await client.legacyTickets.resume(prepared);
         } catch (error) {
           if (
             prepared.kind === "renew" &&
@@ -782,7 +785,7 @@ async function main() {
               prepared.idempotencyKey &&
             error.recovery.renewalId
           ) {
-            const renewal = await client.tickets.getRenewal(
+            const renewal = await client.legacyTickets.getRenewal(
               prepared.ticketId,
               error.recovery.renewalId,
             );
@@ -811,7 +814,7 @@ async function main() {
           state.lastConfirmedLeaseExpiresAt = result.expiresAt;
         }
         if (prepared.kind === "release" || prepared.kind === "cancel") {
-          const released = await client.tickets.waitUntilReleased(
+          const released = await client.legacyTickets.waitUntilReleased(
             ticketIdRequired(),
             { timeoutMilliseconds: 60_000 },
           );
@@ -865,9 +868,9 @@ async function main() {
             "Resolve the original Acquire / Ticket identity before cancelling.",
           );
         if (pending && ["release", "cancel"].includes(pending.kind))
-          await client.tickets.resume(pending);
+          await client.legacyTickets.resume(pending);
         else
-          await client.tickets.cancel(
+          await client.legacyTickets.cancel(
             id,
             args.reason === undefined ? {} : { reason: args.reason },
             {
@@ -890,7 +893,7 @@ async function main() {
               },
             },
           );
-        const released = await client.tickets.waitUntilReleased(id, {
+        const released = await client.legacyTickets.waitUntilReleased(id, {
           timeoutMilliseconds: 60_000,
         });
         state.lastDecision = {
@@ -932,14 +935,14 @@ async function main() {
             "Resume the existing prepared command before release.",
           );
         if (!state.prepared)
-          await client.tickets.release(
+          await client.legacyTickets.release(
             state.ticketId,
             { reclaimable: true },
             preparedOptions(randomUUID()),
           );
-        else await client.tickets.resume(state.prepared);
+        else await client.legacyTickets.resume(state.prepared);
         await persist();
-        const released = await client.tickets.waitUntilReleased(
+        const released = await client.legacyTickets.waitUntilReleased(
           state.ticketId,
           { timeoutMilliseconds: 60_000 },
         );

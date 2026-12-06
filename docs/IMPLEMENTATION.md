@@ -72,7 +72,7 @@ D01/D02 基础已提交为 `a363d8e` 并同步公开仓库。D03 的首个 Luna 
 
 D03 当前差异覆盖纯 Ticket/租期/容量规则、持久目录解析与 AcceptedAcquireRequest 冻结、消费者范围幂等、节点/制品/已验证能力筛选、SQLite 原子预留与版本/配额/池预算重检，以及一次性 provision contract 绑定和取消竞态。SQLite 适配集中于 controller 的 `SQLiteTicketStore`；应用层负责校验、冻结、筛选与编排。`local_only` 受理和预留均排除 cloud 来源机器；Node 的 `supportedAccess` 与 Artifact recipe 的 `accessProtocols` 都必须匹配请求。CPU、内存、网络执行要求 verified；要求临时盘硬限制时 `scratchHardLimit` 也必须 verified；GPU/加速器未支持时明确拒绝。子池仅在基础 infrastructure Allocation 仍运行且已提交父 Claim 覆盖子池总预算时可预留。离线候选仅在持久 PowerPolicy、能力、最新观测及匹配的停机操作/回执/安全唤醒证据满足条件时可预留；D03 不执行唤醒或 Provider 操作。
 
-Node 24.22.0 / pnpm 10.28.2 最终检查：`pnpm typecheck` 通过；`pnpm test` 通过（contracts 8、controller 44、SDK 3、GUI 2，共 57）；`pnpm build` 通过并复制当时的初始 `docs/design/schema.sql`；`pnpm format:check` 与 `git diff --check` 通过。D05 后运行 migration 权威改为 `apps/controller/src/storage/migrations/`，`docs/design/schema.sql` 是当前完整 schema 快照。Controller 测试使用真实迁移 SQLite worker 与固定时钟，覆盖末份容量/并发幂等/两类消费者配额竞态、draining 排队、verified 硬能力与过期时间、加速器拒绝、local/cloud 边界、连接协议交集、root-child 预算和已停止父分配、reserve 事务回滚、unknown/quarantined claim、离线有证据预留后健康上线绑定、取消/换绑与版本 fencing。以上是 D03 实现测试，不证明 HTTP/鉴权/OpenAPI、Simulator、Provider/VM 或真实机器电源能力；M0/M1/M2 仍未完成。
+Node 24.22.0 / pnpm 10.28.2 最终检查：`pnpm typecheck` 通过；`pnpm test` 通过（contracts 8、controller 44、SDK 3、GUI 2，共 57）；`pnpm build` 通过并复制当时的初始 `docs/design/schema.sql`；`pnpm format:check` 与 `git diff --check` 通过。D05 后运行 migration 权威改为 `apps/backend/src/persistence/migrations/`，`docs/design/schema.sql` 是当前完整 schema 快照。Controller 测试使用真实迁移 SQLite worker 与固定时钟，覆盖末份容量/并发幂等/两类消费者配额竞态、draining 排队、verified 硬能力与过期时间、加速器拒绝、local/cloud 边界、连接协议交集、root-child 预算和已停止父分配、reserve 事务回滚、unknown/quarantined claim、离线有证据预留后健康上线绑定、取消/换绑与版本 fencing。以上是 D03 实现测试，不证明 HTTP/鉴权/OpenAPI、Simulator、Provider/VM 或真实机器电源能力；M0/M1/M2 仍未完成。
 
 主审独立复现最初5项反向验收失败，退回同一 Luna / high 修正；同时关闭本地范围、连接协议和父分配有效性缺口。最终由主智能体独立执行上述全部门禁，57项通过，原设计类型示例和86项SQL检查亦通过。D03放行的是尚未暴露HTTP的应用/账本模块；后续 D04 将预留与持久执行意图原子关联，并在调用执行端前写入意图。D04主审证据见下。
 
@@ -279,7 +279,7 @@ M1稳定提交`05199e8`已推送。D20按默认Luna/low启动；子智能体只�
 
 2026-10-20 按用户仅 D21 的例外授权完成本固定范围，源码与全仓 dist 已冻结；未继续委派、未 commit/push、未操作实际机器、Docker 或电源，也未读取/使用私有实验凭据。本段仅记录交接，不修改文首放行状态；独立实机与 GUI 证据由主审追加。
 
-`domain/human-use.ts` 集中人员、新鲜度、压力、保留量和物理/子池准入规则；`storage/human-use-guard.ts` 集中完整 Machine 输入的确定性读取及事务内精确比较。tenant 和内部 validation 写入共用这一守卫，覆盖不增加 Machine.version 的 Host 心跳、controller/agent 栅栏、策略、Node/pool、所有未释放 Claim、底座和 Hold 变化。Claim 只在既有查实回收路径释放；降低上限可以保存并阻止新增，不改变已有 Claim 或入口。根池系统保留包含人的最低保留，只扣一次；父底座占物理预算，子池不得再次加到根池，必须有运行底座的 committed 背书且兄弟池不超同一背书。仅保留活跃 Claim 所需及仍被子池引用的 Allocation 输入，避免把已回收历史全部加入每次准入。
+`domain/resources/human-use.ts` 集中人员、新鲜度、压力、保留量和物理/子池准入规则；`storage/infrastructure/human-use-guard.ts` 集中完整 Machine 输入的确定性读取及事务内精确比较。tenant 和内部 validation 写入共用这一守卫，覆盖不增加 Machine.version 的 Host 心跳、controller/agent 栅栏、策略、Node/pool、所有未释放 Claim、底座和 Hold 变化。Claim 只在既有查实回收路径释放；降低上限可以保存并阻止新增，不改变已有 Claim 或入口。根池系统保留包含人的最低保留，只扣一次；父底座占物理预算，子池不得再次加到根池，必须有运行底座的 committed 背书且兄弟池不超同一背书。仅保留活跃 Claim 所需及仍被子池引用的 Allocation 输入，避免把已回收历史全部加入每次准入。
 
 `SQLiteMachineNodeStore` 提供实际 Machine→root pool→Node→infrastructure Allocation→child pool→Node→tenant/validation 的结构化依赖视图、开机保护 Hold、预算与策略预演/CAS。contracts/admin 是 HumanUsePolicy 与管理 DTO/schema 权威，设计同名类型改为 re-export；HTTP 只鉴权、schema 和调用用例，SDK 与 GUI 使用同一公开合同，不投影凭据、原始会话主体或内部源地址。管理入口为 machines 列表/current dry-run、策略 proposed dry-run/PUT，以及带 Node version 和理由的 admission-mode PUT；切换模式不伪造能力验证，后台健康观察支持两种模式且不续期能力证明。
 

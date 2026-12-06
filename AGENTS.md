@@ -29,8 +29,8 @@
 
 用户明确要求架构优雅。这里的具体含义是依赖清晰、接口稳定、职责集中和维护成本低，不以层数或文件数量衡量。
 
-- 保持模块化单体：控制器一个常驻服务、一个本地 SQLite 账本。当前只抽取真正共享的 `contracts` 与 `sdk` 包。
-- 依赖方向是 `gui → sdk → contracts`，`controller → contracts`。共享运行时 schema 与公开 DTO 归 contracts；SDK 不定义另一套服务端协议。
+- 保持模块化单体：控制器一个常驻服务、一个本地 SQLite 账本。可独立验证、可由调用方引用的业务能力放在工作区包，HTTP、原生 Provider 和跨域事务仍按 Hitchlet 的真实流程装配。
+- 依赖方向是 `gui → sdk → contracts`，`backend → 工作区业务包 → 共享契约`。共享运行时 schema 与公开 DTO 归 contracts；SDK 不定义另一套服务端协议。
 - controller 内将纯领域规则、应用用例、存储和 Provider 适配分开。领域规则不导入 Fastify、SQLite 驱动或厂商 SDK；HTTP 层不直接编排 SQL 和后端副作用。
 - 仅在实际替换、测试或职责边界需要时定义端口。不要为每个函数增加 interface/service/repository，也不引入通用框架或服务定位器。
 - 使用普通 `src → dist` 构建布局和标准包导出。运行产物不依赖设计文档目录或 TypeScript 源码即时转译。
@@ -42,5 +42,6 @@
 - 使用 TypeScript strict、noUncheckedIndexedAccess、exactOptionalPropertyTypes。外部输入用运行时 schema 验证，不能用类型断言替代校验。
 - 保留 Ticket 冻结请求、版本裁决、幂等恢复、资源原子预留，以及删除查实前不释放容量等关键行为。
 - 做与风险相称的测试：领域/数据库不变量、API/SDK 契约、恢复故障和 GUI 真实流程。避免只复述实现的测试，以及无实际需求的安全层。
+- 单个子域施工时构建该包及它的依赖，运行该包测试。改动公开契约、恢复边界或跨包接点时补对应消费者与集成用例。统一基线推送前复验全仓。
 - Node 24、构建、格式、类型和测试均须实际执行。Docker 能力必须有真实 Docker 证据，Simulator 不能代替。
 - 不提交真实凭据、本机个人路径、数据库、工作数据、缓存或测试日志。不能因未经验证的接口或测试替身而宣称节点能力已支持。

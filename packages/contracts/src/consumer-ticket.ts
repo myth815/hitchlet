@@ -1,0 +1,170 @@
+import type { CursorPage, Id, UtcTimestamp } from "./common.js";
+import type {
+  AcquireReceipt,
+  AcquireRequest,
+  LegacyTicketClient,
+  TicketListQuery,
+  TicketSummary,
+  TicketView,
+} from "./consumer.js";
+import type { ConsoleCredentialView } from "./console.js";
+
+/** Header used to select the consumer workflow contract during migration. */
+export const consumerTicketContractHeader: string = "hitchlet-ticket-contract";
+
+/** Header value for the four consumer workflow operations. */
+export const consumerTicketContractValue: string = "consumer";
+
+/** Progress a consumer can act on. */
+export type ConsumerTicketStatus =
+  | "pending"
+  | "ready"
+  | "closing"
+  | "closed"
+  | "failed";
+
+/** Hitchlet's verified progress on the original Ticket. */
+export interface ConsumerTicketProgress {
+  /** The state of delivery, usage or return visible to the consumer. */
+  readonly status: ConsumerTicketStatus;
+  /** Useful additional detail while the consumer is waiting. */
+  readonly progress?: "queued" | "preparing";
+  /** A stable reason for waiting, failure or closure when available. */
+  readonly reason?: string;
+}
+
+/** Summary for the current consumer's Ticket list. */
+export interface ConsumerTicketSummary
+  extends TicketSummary,
+    ConsumerTicketProgress {}
+
+/** Original Ticket and verified delivery information. */
+export interface ConsumerTicketView extends TicketView, ConsumerTicketProgress {
+  /** The latest confirmed expiration time, null before first use. */
+  readonly expiresAt: UtcTimestamp | null;
+}
+
+/** Result of submitting a consumer application. */
+export interface ConsumerAcquireReceipt extends AcquireReceipt {
+  /** The current view of the original application. */
+  readonly ticket: ConsumerTicketView;
+}
+
+/** A consumer request to withdraw or return a Ticket. */
+export interface ConsumerTicketEndRequest {
+  /** Consent to end usage and reclaim any resulting temporary resources. */
+  readonly desiredState: "closed";
+}
+
+/** Information needed to repeat one consumer write. */
+interface PreparedConsumerTicketWrite {
+  /** The contract used when the original write was prepared. */
+  readonly contract: "consumer";
+  /** Persistence format version. */
+  readonly schemaVersion: 1;
+  /** Original request key to reuse when retrying. */
+  readonly idempotencyKey: string;
+}
+
+/** Save the request and key to recover an application with an unknown result. */
+export interface PreparedConsumerAcquireCommand
+  extends PreparedConsumerTicketWrite {
+  /** Identifies the application write. */
+  readonly kind: "acquire";
+  /** The original application to submit again. */
+  readonly request: AcquireRequest;
+}
+
+/** Save the Ticket and key to recover an early end with an unknown result. */
+export interface PreparedConsumerEndCommand
+  extends PreparedConsumerTicketWrite {
+  /** Identifies the early end write. */
+  readonly kind: "end";
+  /** The original Ticket to end. */
+  readonly ticketId: Id;
+  /** The original intent to end use and allow recovery. */
+  readonly request: ConsumerTicketEndRequest;
+}
+
+/** SDK options for a durable consumer write. */
+export interface ConsumerTicketWriteOptions<
+  Command extends PreparedConsumerAcquireCommand | PreparedConsumerEndCommand,
+> {
+  /** The original key when repeating a request. The SDK creates a key if omitted. */
+  readonly idempotencyKey?: string;
+  /** Save the original write before the SDK sends the request. */
+  readonly onPrepared?: (command: Command) => Promise<void>;
+}
+
+/** A consumer applies, follows the same Ticket, and may end it early. */
+export interface TicketClient {
+  /**
+   * Submit an application for an environment.
+   * @param request - The required environment and requested usage time.
+   * @param options - An optional durable request key and persistence callback.
+   * @returns The application receipt and original Ticket.
+   */
+  acquire(
+    request: AcquireRequest,
+    options?: ConsumerTicketWriteOptions<PreparedConsumerAcquireCommand>,
+  ): Promise<ConsumerAcquireReceipt>;
+
+  /**
+   * Check the progress of the original Ticket.
+   * @param ticketId - The consumer's original Ticket ID.
+   * @returns Verified progress, delivery or return information.
+   */
+  get(ticketId: Id): Promise<ConsumerTicketView>;
+
+  /**
+   * Withdraw the application or allow Hitchlet to reclaim the environment.
+   * @param ticketId - The consumer's original Ticket ID.
+   * @param options - An optional durable request key and persistence callback.
+   * @returns The current Ticket after the end request has been handled.
+   */
+  end(
+    ticketId: Id,
+    options?: ConsumerTicketWriteOptions<PreparedConsumerEndCommand>,
+  ): Promise<ConsumerTicketView>;
+
+  /**
+   * List Tickets owned by the current consumer.
+   * @param query - Optional pagination and filtering.
+   * @returns One page of the consumer's Tickets.
+   */
+  list(query?: TicketListQuery): Promise<CursorPage<ConsumerTicketSummary>>;
+}
+
+/** Optional delivery and return evidence for consumers that manage related resources. */
+export type TicketEvidenceClient = Pick<
+  LegacyTicketClient,
+  "readyInventory" | "cleanupProof"
+>;
+
+/** Capabilities the consumer may choose to use on an acquired environment. */
+export interface TicketCapabilityClient
+  extends Pick<LegacyTicketClient, "getAccess" | "console" | "mountVsCode"> {
+  /**
+   * Prepare the one-time credential for a console connection.
+   * @param ticketId - The consumer's original Ticket ID.
+   * @param generation - The generation of the authorized environment.
+   * @param options - The original request's idempotency key.
+   * @returns The credential receipt.
+   */
+  prepareConsoleCredentials(
+    ticketId: Id,
+    generation: number,
+    options: { readonly idempotencyKey: string },
+  ): Promise<ConsoleCredentialView>;
+
+  /**
+   * Read a previously prepared console credential.
+   * @param ticketId - The consumer's original Ticket ID.
+   * @param generation - The generation of the authorized environment.
+   * @returns The credential receipt for that generation.
+   */
+  getConsoleCredentials(
+    ticketId: Id,
+    generation: number,
+  ): Promise<ConsoleCredentialView>;
+}

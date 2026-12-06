@@ -14,7 +14,7 @@
       "command": "pnpm --filter @hitchlet/contracts test test/schemas.test.ts"
     },
     {
-      "command": "pnpm --filter @hitchlet/controller test test/ticket-ready-inventory.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/ticket-ready-inventory.test.ts"
     }
   ]
 }

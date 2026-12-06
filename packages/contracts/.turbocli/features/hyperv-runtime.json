@@ -14,7 +14,7 @@
       "command": "pnpm --filter @hitchlet/contracts test test/hyperv-runtime.test.ts"
     },
     {
-      "command": "pnpm --filter @hitchlet/controller test test/hyperv-console.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/hyperv-console.test.ts"
     },
     {
       "command": "pnpm --filter @hitchlet/runtime-agent test test/hyperv-server.test.ts"

@@ -28,7 +28,9 @@ it("console SDK preserves caller command identity without provisioning or automa
     commandId: "5a0f42b6-94d1-462c-953a-e8cc1622981c",
     action: { kind: "key" as const, keyCode: 13 },
   };
-  expect((await client.tickets.console("t", command)).status).toBe("unknown");
+  expect((await client.ticketCapabilities.console("t", command)).status).toBe(
+    "unknown",
+  );
   expect(calls).toEqual([
     { url: "https://hitchlet.invalid/v1/tickets/t/console", body: command },
   ]);
@@ -56,10 +58,10 @@ it("interactive SDK prepares once and recovers by GET with caller key and genera
       );
     },
   });
-  await client.tickets.prepareConsoleCredentials("t", 1, {
+  await client.ticketCapabilities.prepareConsoleCredentials("t", 1, {
     idempotencyKey: "persisted-key",
   });
-  await client.tickets.getConsoleCredentials("t", 1);
+  await client.ticketCapabilities.getConsoleCredentials("t", 1);
   expect(calls).toEqual([
     {
       url: "https://hitchlet.invalid/v1/tickets/t/console-credentials",

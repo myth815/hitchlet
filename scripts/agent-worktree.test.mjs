@@ -453,7 +453,7 @@ test("nested YAML and JSON5 packages belong to their own module, including when 
   ]);
 });
 
-test("a bare worker prepares the declared pnpm and frozen member dependencies before running tests", async (t) => {
+test("a bare worker installs and builds the member dependency closure before running tests", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "hitchlet-worker-package-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const member = "@hitchlet/contracts";
@@ -470,6 +470,7 @@ test("a bare worker prepares the declared pnpm and frozen member dependencies be
       "const args=process.argv.slice(2);",
       'fs.appendFileSync(process.env.HITCHLET_TOOL_CALLS, JSON.stringify(args)+"\\n");',
       'if (process.env.FAIL_INSTALL && args.includes("install")) process.exit(19);',
+      'if (process.env.FAIL_BUILD && args.includes("build")) process.exit(20);',
     ].join("\n"),
     { mode: 0o755 },
   );
@@ -487,10 +488,17 @@ test("a bare worker prepares the declared pnpm and frozen member dependencies be
       .map((line) => JSON.parse(line));
   const success = invoke(env);
   assert.equal(success.status, 0, success.stderr);
-  const [install, test] = await readCalls();
+  const [install, build, test] = await readCalls();
   assert.ok(install.includes("--package=pnpm@10.28.2"));
   assert.ok(install.includes("--frozen-lockfile"));
   assert.equal(install[install.indexOf("--filter") + 1], member + "...");
+  assert.deepEqual(build.slice(-5), [
+    "--filter",
+    member + "...",
+    "--fail-if-no-match",
+    "run",
+    "build",
+  ]);
   assert.deepEqual(test.slice(-5), [
     "--filter",
     member,
@@ -499,5 +507,13 @@ test("a bare worker prepares the declared pnpm and frozen member dependencies be
     "test",
   ]);
   assert.equal(invoke({ ...env, FAIL_INSTALL: "1" }).status, 19);
-  assert.deepEqual(await readCalls(), [install, test, install]);
+  assert.equal(invoke({ ...env, FAIL_BUILD: "1" }).status, 20);
+  assert.deepEqual(await readCalls(), [
+    install,
+    build,
+    test,
+    install,
+    install,
+    build,
+  ]);
 });

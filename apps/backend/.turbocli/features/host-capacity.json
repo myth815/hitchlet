@@ -1,0 +1,25 @@
+{
+  "id": "host-capacity",
+  "writeSet": {
+    "implementation": [
+      "src/inventory/agents/host-agents.ts",
+      "src/maintenance/holds/maintenance-holds.ts",
+      "src/capacity/host-admission/human-use.ts",
+      "src/inventory/storage/host-agent-store.ts",
+      "src/capacity/host-admission/human-use-guard.ts",
+      "src/inventory/storage/machine-node-store.ts"
+    ],
+    "tests": [
+      "test/host-agents.test.ts",
+      "test/human-use.test.ts",
+      "test/machine-policy.test.ts",
+      "test/maintenance-holds.test.ts"
+    ],
+    "assets": ["../../packages/sqlite/src/migrations/005-host-observations.sql"]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend test test/host-agents.test.ts test/human-use.test.ts test/machine-policy.test.ts test/maintenance-holds.test.ts"
+    }
+  ]
+}

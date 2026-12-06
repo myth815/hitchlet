@@ -76,13 +76,28 @@ export type {
   AcquireReceipt,
   ClientRenewRequest,
   ComputeClientError,
-  TicketClient,
+  LegacyTicketClient,
   ImageSummary,
   ImageArtifactView,
   ImageVersionView,
   ImageCatalogClient,
   ComputeClient,
 } from "./consumer.js";
+
+export type {
+  ConsumerAcquireReceipt,
+  ConsumerTicketEndRequest,
+  ConsumerTicketProgress,
+  ConsumerTicketStatus,
+  ConsumerTicketSummary,
+  ConsumerTicketView,
+  ConsumerTicketWriteOptions,
+  PreparedConsumerAcquireCommand,
+  PreparedConsumerEndCommand,
+  TicketCapabilityClient,
+  TicketClient,
+  TicketEvidenceClient,
+} from "./consumer-ticket.js";
 
 export * from "./console.js";
 export type { VsCodeMountRequest, VsCodeMountReceipt } from "./tool-pack.js";

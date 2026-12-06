@@ -1,0 +1,37 @@
+{
+  "protocolVersion": "1.0",
+  "featureRoom": {
+    "scope": {
+      "implementation": ["src/**/*.ts", "scripts/**/*.mjs"],
+      "tests": ["test/**/*.test.ts", "test/fixtures/**/*.mjs"],
+      "assets": [
+        "package.json",
+        "tsconfig.json",
+        "src/persistence/*.md",
+        "../../packages/sqlite/src/migrations/*.sql"
+      ]
+    },
+    "shared": [
+      "src/common/application-error.ts",
+      "src/environments/evidence/resource-manifest.ts",
+      "src/execution/ports/execution-port.ts",
+      "src/persistence/row-values.ts",
+      "src/persistence/idempotency-store.ts"
+    ],
+    "projectLevel": [
+      "src/bootstrap/app.ts",
+      "src/bootstrap/config.ts",
+      "src/cli/init-simulator.ts",
+      "src/bootstrap/logging/rotating-log.ts",
+      "src/bootstrap/server.ts",
+      "src/entrypoints/http/openapi.ts",
+      "scripts/dev-watch.mjs",
+      "package.json",
+      "tsconfig.json",
+      "test/app.test.ts",
+      "test/config.test.ts",
+      "test/sdk-example.test.ts"
+    ],
+    "exclude": []
+  }
+}

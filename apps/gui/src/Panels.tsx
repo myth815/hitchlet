@@ -4,12 +4,12 @@ import type {
   AcquireRequest,
   HitchletClient,
   ImageSummary,
-  TicketSummary,
+  ConsumerTicketSummary,
 } from "@hitchlet/sdk";
 import {
-  cleanupLabel,
+  consumerTicketLabel,
   dateLabel,
-  phaseLabel,
+  reasonLabel,
   terminalLabel,
 } from "./format.js";
 import { preparedHint, type SavedCommand } from "./prepared.js";
@@ -148,7 +148,7 @@ export function TicketListPanel({
   onSelect,
   onAcquire,
 }: {
-  tickets: readonly TicketSummary[];
+  tickets: readonly ConsumerTicketSummary[];
   loading: boolean;
   error: string;
   phase: string;
@@ -176,21 +176,9 @@ export function TicketListPanel({
         </button>
       </div>
       <div className="filter-row">
-        <label>
-          阶段筛选
-          <select
-            value={phase}
-            onChange={(event) => onPhase(event.target.value)}
-          >
-            <option value="">全部阶段</option>
-            <option value="queued">排队中</option>
-            <option value="reserved">已预留</option>
-            <option value="provisioning">准备环境</option>
-            <option value="ready">可接用</option>
-            <option value="releasing">回收中</option>
-            <option value="released">已释放</option>
-          </select>
-        </label>
+        {phase ? (
+          <button onClick={() => onPhase("")}>查看全部 Ticket</button>
+        ) : null}
         <div className="pager">
           <button disabled={!hasCursor || loading} onClick={onPrevious}>
             {hasCursor && !hasPreviousCursor ? "返回第一页" : "上一页"}
@@ -220,21 +208,20 @@ export function TicketListPanel({
               aria-current={selectedId === item.id ? "true" : undefined}
               onClick={() => onSelect(item.id)}
             >
-              <span className={`phase-dot phase-${item.phase}`} />
+              <span
+                className={`phase-dot phase-${item.status === "pending" && item.phase === "ready" ? "provisioning" : item.phase}`}
+              />
               <span className="ticket-main">
-                <b>
-                  {item.phase === "ready" ? "环境就绪" : phaseLabel(item.phase)}
-                </b>
+                <b>{consumerTicketLabel(item.status, item.progress)}</b>
                 <small>{item.id}</small>
               </span>
               <span className="ticket-meta">
                 <small>更新于 {dateLabel(item.updatedAt)}</small>
-                <small>
-                  {item.terminalReason
-                    ? `终止：${terminalLabel(item.terminalReason)}`
-                    : "未终止"}{" "}
-                  · {cleanupLabel(item.cleanupStatus)}
-                </small>
+                {item.terminalReason ? (
+                  <small>{terminalLabel(item.terminalReason)}</small>
+                ) : item.reason ? (
+                  <small>{reasonLabel(item.reason)}</small>
+                ) : null}
               </span>
               <span className="row-arrow">查看详情 →</span>
             </button>
@@ -246,7 +233,7 @@ export function TicketListPanel({
           <p>
             {phase
               ? "切换阶段筛选可查看其他票据。"
-              : "选择镜像并申请，随后在这里接用、续租和归还。"}
+              : "选择镜像并申请，随后在这里查看进度和归还。"}
           </p>
           {!phase ? (
             <button className="primary-button" onClick={onAcquire}>

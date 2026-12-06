@@ -10,7 +10,7 @@
       "command": "pnpm --filter @hitchlet/contracts test test/host-observation.test.ts"
     },
     {
-      "command": "pnpm --filter @hitchlet/controller test test/host-agents.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/host-agents.test.ts"
     }
   ]
 }

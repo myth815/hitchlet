@@ -70,7 +70,7 @@ const stable = (value: unknown): string =>
       );
     return item;
   });
-function freezeDeep<T>(value: T): T {
+export function freezeDeep<T>(value: T): T {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
     Object.freeze(value);
     for (const child of Object.values(value)) freezeDeep(child);
@@ -86,7 +86,7 @@ function readResponse<T>(
 ): T {
   return parseResponse(schema, value);
 }
-function readRequest<T>(
+export function readRequest<T>(
   schema: { parse(value: unknown): T },
   value: unknown,
 ): T {
@@ -100,7 +100,7 @@ function readRequest<T>(
     });
   }
 }
-function randomKey(): string {
+export function randomKey(): string {
   if (!globalThis.crypto?.randomUUID)
     throw new ComputeClientError({
       code: "SDK_RANDOMNESS_UNAVAILABLE",
@@ -281,7 +281,7 @@ export class TicketCommands {
           "POST",
           command.request,
           (v) => readResponse(AcquireReceiptSchema, v),
-          context,
+          { ...context, ticketContract: "legacy" },
         );
         if (receipt.idempotencyKey !== command.idempotencyKey)
           throw new ComputeClientError({
@@ -380,6 +380,8 @@ export class TicketCommands {
       await this.http.sleep(
         Math.min(500, Math.max(1, deadline - this.http.now())),
       );
+      const remaining = deadline - this.http.now();
+      if (remaining <= 0) break;
       renewal = await this.http.request(
         `/v1/tickets/${encodeURIComponent(command.ticketId)}/renewals/${encodeURIComponent(renewal.id)}`,
         "GET",
@@ -391,10 +393,7 @@ export class TicketCommands {
         {
           ...this.context(command),
           renewalId: renewal.id,
-          timeoutMilliseconds: Math.max(
-            1,
-            Math.min(30_000, deadline - this.http.now()),
-          ),
+          timeoutMilliseconds: Math.min(30_000, remaining),
         },
       );
     }
@@ -529,7 +528,7 @@ export class TicketCommands {
       "GET",
       undefined,
       (v) => readResponse(TicketViewSchema, v),
-      { ticketId },
+      { ticketId, ticketContract: "legacy" },
     );
   }
 
@@ -559,6 +558,7 @@ export class TicketCommands {
       "GET",
       undefined,
       (v) => readResponse(TicketSummaryPageSchema, v),
+      { ticketContract: "legacy" },
     );
   }
 
@@ -617,6 +617,7 @@ export class TicketCommands {
           (value) => readResponse(TicketViewSchema, value),
           {
             ticketId,
+            ticketContract: "legacy",
             timeoutMilliseconds: Math.max(
               1,
               Math.min(30_000, deadline - this.http.now()),
@@ -726,7 +727,7 @@ export class TicketCommands {
       "GET",
       undefined,
       (value) => readResponse(TicketViewSchema, value),
-      { ticketId },
+      { ticketId, ticketContract: "legacy" },
     );
     if (!ticket.lease)
       throw new ComputeClientError({

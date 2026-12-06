@@ -1,0 +1,23 @@
+{
+  "id": "maintenance-and-recovery",
+  "writeSet": {
+    "implementation": [
+      "src/maintenance/data-maintenance/maintenance.ts",
+      "src/maintenance/recovery/controller-recovery.ts",
+      "src/execution/adapters/runtime/recovery-control.ts",
+      "src/cli/recovery-cli.ts",
+      "src/maintenance/storage/history-retention.ts",
+      "src/maintenance/storage/maintenance-store.ts",
+      "src/maintenance/storage/recovery-store.ts"
+    ],
+    "tests": ["test/maintenance.test.ts"],
+    "assets": [
+      "../../packages/sqlite/src/migrations/007-operations-maintenance.sql"
+    ]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend test test/maintenance.test.ts"
+    }
+  ]
+}

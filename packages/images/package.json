@@ -1,0 +1,27 @@
+{
+  "name": "@hitchlet/images",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Portable image-cache execution orchestration and artifact rules",
+  "type": "module",
+  "files": [
+    "dist/**"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "vitest": "3.2.4",
+    "@types/node": "24.10.0"
+  }
+}

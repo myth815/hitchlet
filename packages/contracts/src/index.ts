@@ -22,6 +22,10 @@ export {
 export type { HealthResponse } from "./health.js";
 export type * from "./public.js";
 export {
+  consumerTicketContractHeader,
+  consumerTicketContractValue,
+} from "./consumer-ticket.js";
+export {
   AcquireRequestSchema,
   ResourceAmountsSchema,
   RequestedResourcesSchema,
@@ -44,6 +48,14 @@ export {
   ApiErrorResponseSchema,
   TicketSummarySchema,
   TicketSummaryPageSchema,
+  ConsumerTicketStatusSchema,
+  ConsumerTicketSummarySchema,
+  ConsumerTicketSummaryPageSchema,
+  ConsumerTicketViewSchema,
+  ConsumerAcquireReceiptSchema,
+  ConsumerTicketEndRequestSchema,
+  PreparedConsumerAcquireCommandSchema,
+  PreparedConsumerEndCommandSchema,
   CursorPageSchema,
   AcceptedAcquireRequestSchema,
   TicketViewSchema,

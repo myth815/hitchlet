@@ -1,6 +1,7 @@
 import {
   ApiErrorResponseSchema,
   ResourceEventSchema,
+  consumerTicketContractHeader,
   type ResourceEvent,
   type ApiErrorResponse,
 } from "@hitchlet/contracts";
@@ -84,6 +85,8 @@ export class ComputeClientError extends Error {
 }
 
 export interface RequestContext {
+  /** Selects the Ticket representation during the consumer contract migration. */
+  readonly ticketContract?: "consumer" | "legacy";
   /** Quoted numeric version required by the controller for immutable-revision activation. */
   readonly expectedVersion?: number;
   readonly command?: PreparedTicketCommand;
@@ -149,7 +152,7 @@ export class HttpTransport {
 
   async request<T>(
     path: string,
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     body: unknown,
     parse: (value: unknown, response: Response) => T,
     context: RequestContext = {},
@@ -169,6 +172,9 @@ export class HttpTransport {
       idempotencyKey: context.key ?? null,
     };
     const headers = new Headers({ Accept: "application/json" });
+    if (context.ticketContract !== undefined) {
+      headers.set(consumerTicketContractHeader, context.ticketContract);
+    }
     if (context.expectedVersion !== undefined) {
       if (
         !Number.isSafeInteger(context.expectedVersion) ||
@@ -200,10 +206,10 @@ export class HttpTransport {
         `Bearer ${auth.token}`,
         recovery,
       );
-    if (
-      (method === "POST" || method === "PUT") &&
-      context.authExchangeToken === undefined
-    ) {
+    const sendsJson =
+      (method === "POST" || method === "PUT" || method === "PATCH") &&
+      context.authExchangeToken === undefined;
+    if (sendsJson) {
       headers.set("Content-Type", "application/json");
       if (!context.key)
         throw new ComputeClientError({
@@ -214,7 +220,7 @@ export class HttpTransport {
       headers.set("Idempotency-Key", context.key);
     }
     if (
-      (method === "POST" || method === "PUT" || method === "DELETE") &&
+      (sendsJson || method === "DELETE") &&
       context.authExchangeToken === undefined &&
       (method === "DELETE" || auth?.kind === "cookie")
     ) {
@@ -247,10 +253,7 @@ export class HttpTransport {
     const init: RequestInit = {
       method,
       headers,
-      ...((method === "POST" || method === "PUT") &&
-      context.authExchangeToken === undefined
-        ? { body: JSON.stringify(body) }
-        : {}),
+      ...(sendsJson ? { body: JSON.stringify(body) } : {}),
       credentials:
         context.authExchangeToken !== undefined || auth?.kind === "cookie"
           ? "include"
@@ -299,7 +302,7 @@ export class HttpTransport {
     let bodyReadFailed = false;
     let responseTimedOut = false;
     let responseCancelled = false;
-    // One bounded retry is safe for GET and an idempotent POST with the same body/key.
+    // Retry writes with the same body and idempotency key.
     const maxAttempts =
       context.retry === false || context.authExchangeToken !== undefined
         ? 1

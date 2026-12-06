@@ -136,9 +136,29 @@ function response(body: unknown, status = 200, headers?: HeadersInit) {
   });
 }
 
+function publicTicket(value: ReturnType<typeof ticket>) {
+  const ready = value.phase === "ready" && !!value.lease?.claimedAt;
+  const status = ready
+    ? "ready"
+    : value.phase === "releasing"
+      ? "closing"
+      : value.phase === "released"
+        ? "closed"
+        : "pending";
+  return {
+    ...value,
+    status,
+    ...(status === "pending"
+      ? { progress: value.phase === "queued" ? "queued" : "preparing" }
+      : {}),
+    expiresAt: ready ? value.lease?.expiresAt : null,
+  };
+}
+
 function harness(
   options: {
     initialTicket?: boolean;
+    initialPhase?: "ready" | "queued";
     initiallyAuthenticated?: boolean;
     beforeEnvironment?: () => Promise<void>;
     beforeLogout?: () => Promise<void>;
@@ -153,9 +173,7 @@ function harness(
     beforeAccess?: () => Promise<void>;
     otherTicketId?: string;
     recoveryState?: "ready" | "recovering" | "unavailable";
-    malformedReleaseResponse?: boolean;
-    rejectedRenewal?: boolean;
-    renewalHttpStatus?: number;
+    malformedEndResponse?: boolean;
   } = {},
 ) {
   let authPrincipal = options.authPrincipal ?? principal;
@@ -163,8 +181,8 @@ function harness(
   let force401 = false;
   let currentTicket = options.initialTicket
     ? ticket(
-        "ready",
-        options.claimedAt === undefined ? null : options.claimedAt,
+        options.initialPhase ?? "ready",
+        options.claimedAt === undefined ? at : options.claimedAt,
         options.renewalPending ?? null,
         options.networkMode,
       )
@@ -458,6 +476,7 @@ function harness(
               id: ids.ticket,
               consumerId: ids.consumer,
               phase: currentTicket.phase,
+              status: publicTicket(currentTicket).status,
               version: 1,
               pinnedImageVersionId: ids.image,
               terminalReason: currentTicket.terminalReason,
@@ -528,95 +547,52 @@ function harness(
       currentTicket = ticket("queued", null);
       return response(
         {
-          ticket: currentTicket,
+          ticket:
+            headers.get("hitchlet-ticket-contract") === "legacy"
+              ? currentTicket
+              : publicTicket(currentTicket),
           idempotencyKey: headers.get("Idempotency-Key"),
         },
         202,
       );
     }
-    if (url.pathname.includes("/renewals/"))
-      return response(
-        {
-          id: "00000000-0000-4000-8000-000000000008",
-          leaseId: ids.lease,
-          proposedVersion: 2,
-          proposedExpiresAt: "2026-10-19T02:00:00.000Z",
-          isInitialClaim: true,
-          decisionDeadline: "2026-12-20T00:01:00.000Z",
-          createdAt: at,
-          updatedAt: at,
-          state: "rejected",
-          reasonCode: "quota_changed",
-          confirmedReceipt: null,
-        },
-        200,
-      );
     if (
       url.pathname === `/v1/tickets/${ids.ticket}` &&
-      init?.method !== "POST"
+      init?.method === "PATCH"
+    ) {
+      expect(JSON.parse(String(init.body))).toEqual({ desiredState: "closed" });
+      const queued = currentTicket.phase === "queued";
+      currentTicket = ticket(queued ? "released" : "releasing", at);
+      if (options.malformedEndResponse)
+        return new Response("{", {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        });
+      return response(publicTicket(currentTicket), queued ? 200 : 202);
+    }
+    if (
+      url.pathname === `/v1/tickets/${ids.ticket}` &&
+      init?.method === "GET"
     ) {
       if (currentTicket.phase === "releasing" && releasingPolls++ > 0)
         currentTicket = ticket("released", at);
-      return response(currentTicket);
+      return response(
+        headers.get("hitchlet-ticket-contract") === "legacy"
+          ? currentTicket
+          : publicTicket(currentTicket),
+      );
     }
     if (
       options.otherTicketId &&
       url.pathname === `/v1/tickets/${options.otherTicketId}`
-    )
-      return response({
-        ...currentTicket,
-        id: options.otherTicketId,
-        environmentId: null,
-      });
-    if (url.pathname.endsWith("/renew") && init?.method === "POST") {
-      if (options.renewalHttpStatus)
-        return response(
-          {
-            error: {
-              code: "forbidden",
-              message: "forbidden",
-              details: {},
-              retryable: false,
-              requestId: ids.ticket,
-            },
-          },
-          options.renewalHttpStatus,
-        );
-      if (options.rejectedRenewal)
-        return response(
-          {
-            outcome: "pending",
-            renewal: {
-              id: "00000000-0000-4000-8000-000000000008",
-              leaseId: ids.lease,
-              proposedVersion: 2,
-              proposedExpiresAt: "2026-10-19T02:00:00.000Z",
-              isInitialClaim: true,
-              decisionDeadline: "2026-12-20T00:01:00.000Z",
-              createdAt: at,
-              updatedAt: at,
-              state: "pending",
-              reasonCode: null,
-              confirmedReceipt: null,
-            },
-            location: `/v1/tickets/${ids.ticket}/renewals/00000000-0000-4000-8000-000000000008`,
-            lastConfirmedExpiresAt: at,
-          },
-          202,
-        );
-      currentTicket = ticket("ready", at);
-      return response({
-        renewalId: "00000000-0000-4000-8000-000000000008",
-        ticketId: ids.ticket,
-        generation: 1,
-        leaseId: ids.lease,
-        leaseVersion: 2,
-        claimedAt: at,
-        expiresAt: "2026-10-19T02:00:00.000Z",
-        renewUntil: "2026-10-20T00:00:00.000Z",
-        offlineEnforcement: "not_guaranteed",
-        guardAcknowledgementId: null,
-      });
+    ) {
+      return response(
+        publicTicket({
+          ...currentTicket,
+          id: options.otherTicketId,
+          environmentId: null,
+        }),
+      );
     }
     if (url.pathname.endsWith("/access") && init?.method === "POST") {
       await options.beforeAccess?.();
@@ -641,23 +617,6 @@ function harness(
           password: "short-secret",
         },
       });
-    }
-    if (url.pathname.endsWith("/release") && init?.method === "POST") {
-      expect(JSON.parse(String(init.body))).toMatchObject({
-        reclaimable: true,
-        generation: 1,
-      });
-      currentTicket = ticket("releasing", at);
-      if (options.malformedReleaseResponse)
-        return new Response("{", {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      return response(currentTicket);
-    }
-    if (url.pathname.endsWith("/cancel") && init?.method === "POST") {
-      currentTicket = ticket("releasing", at);
-      return response(currentTicket);
     }
     return response(
       {
@@ -802,7 +761,7 @@ describe("consumer console", () => {
     await submit(element, ".acquire-form");
     expect(active()).toBe("我的 Ticket");
     expect(location.pathname).toBe(`/tickets/${ids.ticket}`);
-    expect(element.textContent).toContain("正在等待匹配与容量");
+    expect(element.textContent).toContain("等待可用容量");
     expect(
       h.calls.filter((c) => c.url === "/v1/tickets" && c.method === "POST"),
     ).toHaveLength(1);
@@ -958,7 +917,7 @@ describe("consumer console", () => {
     const element = await mount(h.client, `/tickets/${ids.ticket}`);
     await enter(element, "粘贴一次性显示的 token", "token");
     await submit(element, ".login-card form");
-    await click(element, "获取接用材料");
+    await click(element, "获取访问材料");
     expect(finishAccess).toBeTypeOf("function");
     await act(async () => {
       history.pushState(null, "", `/tickets/${otherTicketId}`);
@@ -1041,7 +1000,7 @@ describe("consumer console", () => {
         }),
     });
     const element = await mount(h.client, `/tickets/${ids.ticket}`);
-    await click(element, "获取接用材料");
+    await click(element, "获取访问材料");
     expect(finishAccess).toHaveLength(1);
     await click(element, "退出");
     await enter(element, "粘贴一次性显示的 token", "replacement-session");
@@ -1050,7 +1009,7 @@ describe("consumer console", () => {
       history.pushState(null, "", `/tickets/${otherTicketId}`);
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
-    await click(element, "获取接用材料");
+    await click(element, "获取访问材料");
     expect(finishAccess).toHaveLength(2);
     const pending = () =>
       JSON.parse(
@@ -1440,90 +1399,39 @@ describe("consumer console", () => {
     ).toContain(commands[8]!.command.idempotencyKey);
   });
 
-  it("keeps the original write command when a successful response is unreadable", async () => {
-    const h = harness({ initialTicket: true, malformedReleaseResponse: true });
-    const element = await mount(h.client);
+  it("keeps the original end command if the response cannot be read", async () => {
+    const h = harness({ initialTicket: true, malformedEndResponse: true });
+    const element = await mount(h.client, `/tickets/${ids.ticket}`);
     await enter(element, "粘贴一次性显示的 token", "token");
     await submit(element, ".login-card form");
-    await click(element, "环境就绪");
-    const acknowledgement = [
-      ...element.querySelectorAll("input[type=checkbox]"),
-    ].find((input) =>
-      input.closest("label")?.textContent?.includes("同意删除这个临时环境"),
-    ) as HTMLInputElement;
-    await act(async () => acknowledgement.click());
-    await click(element, "确认归还并删除");
-
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await click(element, "归还环境");
     const saved = JSON.parse(
       sessionStorage.getItem(`hitchlet.prepared.v1.${ids.consumer}`) ?? "[]",
     );
     expect(saved).toHaveLength(1);
     expect(saved[0].command).toMatchObject({
-      kind: "release",
+      kind: "end",
+      contract: "consumer",
       ticketId: ids.ticket,
-      request: { reclaimable: true, generation: 1 },
+      request: { desiredState: "closed" },
     });
     expect(element.textContent).toContain("INVALID_RESPONSE");
-    expect(
-      h.calls.filter((item) => item.url.endsWith("/release")),
-    ).toHaveLength(1);
+    expect(h.calls.filter((item) => item.method === "PATCH")).toHaveLength(1);
   });
 
-  it("clears a prepared renewal only after an explicit rejected poll result", async () => {
-    const h = harness({ initialTicket: true, rejectedRenewal: true });
-    const element = await mount(h.client);
+  it("shows ready access and returns the same Ticket with one confirmed end request", async () => {
+    const h = harness({ initialTicket: true });
+    const element = await mount(h.client, `/tickets/${ids.ticket}`);
     await enter(element, "粘贴一次性显示的 token", "token");
     await submit(element, ".login-card form");
-    await click(element, "环境就绪");
-    await click(element, "首次接用 / Claim");
-    await act(async () => new Promise((resolve) => setTimeout(resolve, 600)));
-
-    expect(element.textContent).toContain(
-      "The original renewal proposal was rejected.",
-    );
-    expect(
-      JSON.parse(
-        sessionStorage.getItem(`hitchlet.prepared.v1.${ids.consumer}`) ?? "[]",
-      ),
-    ).toEqual([]);
-    expect(h.calls.filter((item) => item.url.endsWith("/renew"))).toHaveLength(
-      1,
-    );
-  });
-
-  it("retains a prepared renewal after an HTTP refusal that cannot settle an earlier attempt", async () => {
-    const h = harness({ initialTicket: true, renewalHttpStatus: 403 });
-    const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
-    await click(element, "环境就绪");
-    await click(element, "首次接用 / Claim");
-
-    const saved = JSON.parse(
-      sessionStorage.getItem(`hitchlet.prepared.v1.${ids.consumer}`) ?? "[]",
-    );
-    expect(saved).toHaveLength(1);
-    expect(saved[0].command.kind).toBe("renew");
-    expect(element.textContent).toContain("forbidden");
-  });
-
-  it("requires one clear release acknowledgement, exposes access briefly and waits for released", async () => {
-    const h = harness({ initialTicket: true, networkMode: "trusted_nat" });
-    const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
-    await click(element, "环境就绪");
-    expect(element.textContent).toContain(
-      "受信任 NAT：可访问网络资源，不提供强网络隔离",
-    );
-    expect(element.textContent).toContain("技术健康只说明");
-    await click(element, "首次接用 / Claim");
-    expect(element.textContent).toContain("首次接用已确认");
-    const releaseButton = [...element.querySelectorAll("button")].find((item) =>
-      item.textContent?.includes("确认归还并删除"),
-    ) as HTMLButtonElement;
-    expect(releaseButton.disabled).toBe(true);
-    await click(element, "获取接用材料");
+    expect(element.textContent).toContain("环境可用");
+    expect(element.textContent).not.toContain("手动续租");
+    expect(element.textContent).not.toContain("首次接用 / Claim");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await click(element, "归还环境");
+    expect(h.calls.some((item) => item.method === "PATCH")).toBe(false);
+    await click(element, "获取访问材料");
     expect(element.textContent).toContain("short-secret");
     expect(element.textContent).toContain(
       "SSH 主机指纹：SHA256:fixtureHostKeyFingerprint",
@@ -1550,157 +1458,77 @@ describe("consumer console", () => {
       else Reflect.deleteProperty(navigator, "clipboard");
     }
     expect(
-      JSON.parse(
-        sessionStorage.getItem(`hitchlet.prepared.v1.${ids.consumer}`) ?? "[]",
-      ),
-    ).toEqual([]);
-    expect(
       sessionStorage.getItem(`hitchlet.prepared.v1.${ids.consumer}`),
     ).not.toContain("short-secret");
-    const checks = [...element.querySelectorAll("input[type=checkbox]")].filter(
-      (input) =>
-        input.closest("label")?.textContent?.includes("同意删除这个临时环境"),
-    ) as HTMLInputElement[];
-    expect(checks).toHaveLength(1);
-    expect(element.textContent).toContain(
-      "我已保存需要保留的数据，同意删除这个临时环境及未保存的数据",
-    );
-    await act(async () => {
-      checks.forEach((input) => input.click());
-    });
-    await click(element, "确认归还并删除");
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 320));
-    });
-    expect(h.calls.some((item) => item.url.endsWith("/release"))).toBe(true);
-    expect(
-      h.calls.some(
-        (item) =>
-          item.url.endsWith("/release") &&
-          JSON.parse(item.body ?? "{}").reclaimable === true,
-      ),
-    ).toBe(true);
-    expect(element.textContent).toContain("服务端已确认环境释放");
-    expect(element.textContent).toContain("已释放");
+    confirm.mockReturnValue(true);
+    await click(element, "归还环境");
+    const writes = h.calls.filter((item) => item.method === "PATCH");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.url).toBe(`/v1/tickets/${ids.ticket}`);
+    expect(JSON.parse(writes[0]!.body!)).toEqual({ desiredState: "closed" });
+    expect(h.calls.some((item) => item.url.endsWith("/renew"))).toBe(false);
+    await click(element, "刷新详情");
+    expect(element.textContent).toContain("已结束");
     expect(element.querySelector(".access-card")).toBeNull();
     expect(element.textContent).not.toContain("short-secret");
-    expect(element.textContent).not.toContain("fixtureHostKeyFingerprint");
   });
 
-  it("allows an authorized consumer to submit durable cancel intent while recovery is unavailable", async () => {
-    const h = harness({ initialTicket: true, recoveryState: "unavailable" });
-    const element = await mount(h.client);
+  it.each(["queued", "ready"] as const)(
+    "uses the same end request for a %s Ticket while recovery is unavailable",
+    async (phase) => {
+      const h = harness({
+        initialTicket: true,
+        initialPhase: phase,
+        recoveryState: "unavailable",
+      });
+      const element = await mount(h.client, `/tickets/${ids.ticket}`);
+      await enter(element, "粘贴一次性显示的 token", "token");
+      await submit(element, ".login-card form");
+      vi.spyOn(window, "confirm").mockReturnValue(true);
+      await click(element, phase === "queued" ? "撤回申请" : "归还环境");
+      expect(h.calls.find((item) => item.method === "PATCH")?.url).toBe(
+        `/v1/tickets/${ids.ticket}`,
+      );
+      expect(element.textContent).toContain(
+        phase === "queued" ? "Ticket 已结束" : "已受理，环境正在回收",
+      );
+    },
+  );
+
+  it("shows the confirmed deadline and a missing SSH fingerprint", async () => {
+    const h = harness({ initialTicket: true, accessFingerprint: null });
+    const element = await mount(h.client, `/tickets/${ids.ticket}`);
     await enter(element, "粘贴一次性显示的 token", "token");
     await submit(element, ".login-card form");
-    await click(element, "环境就绪");
-    const cancel = [...element.querySelectorAll("button")].find((item) =>
-      item.textContent?.includes("取消 Ticket"),
-    ) as HTMLButtonElement;
-    expect(cancel.disabled).toBe(false);
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-    await click(element, "取消 Ticket");
-    expect(h.calls.some((item) => item.url.endsWith("/cancel"))).toBe(true);
-    expect(element.textContent).toContain("取消请求已受理");
-  });
-
-  it("allows an authorized consumer to submit durable release intent while recovery is unavailable", async () => {
-    const h = harness({ initialTicket: true, recoveryState: "unavailable" });
-    const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
-    await click(element, "环境就绪");
-    const checks = [
-      ...element.querySelectorAll("input[type=checkbox]"),
-    ] as HTMLInputElement[];
-    await act(async () => checks.forEach((input) => input.click()));
-    const release = [...element.querySelectorAll("button")].find((item) =>
-      item.textContent?.includes("确认归还并删除"),
-    ) as HTMLButtonElement;
-    expect(release.disabled).toBe(false);
-    await click(element, "确认归还并删除");
-    expect(h.calls.some((item) => item.url.endsWith("/release"))).toBe(true);
-    expect(element.textContent).toContain("归还已请求，环境正在回收");
-  });
-
-  it("shows an unavailable SSH host fingerprint explicitly and renders pending renewal deadlines without claiming success", async () => {
-    const pending = {
-      renewalId: "00000000-0000-4000-8000-000000000010",
-      proposedLeaseVersion: 2,
-      proposedExpiresAt: "2026-10-19T02:00:00.000Z",
-      lastConfirmedExpiresAt: "2026-10-19T01:00:00.000Z",
-      decisionDeadline: "2026-10-19T00:05:00.000Z",
-    };
-    const h = harness({
-      initialTicket: true,
-      claimedAt: at,
-      renewalPending: pending,
-      accessFingerprint: null,
-    });
-    const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
-    await click(element, "环境就绪");
-
-    expect(element.textContent).toContain("续租待裁决 · 尚未延期");
     expect(element.textContent).toContain(
-      "续租提案仍在裁决；原租期截止仍有效。等待原提案裁决后刷新详情。",
+      new Date("2026-10-19T01:00:00.000Z").toLocaleString("zh-CN"),
     );
-    expect(element.textContent).toContain("候选 Lease 版本：v2");
-    expect(element.textContent).toContain("当前已确认截止");
-    expect(element.textContent).toContain("候选截止（尚未生效）");
-    expect(element.textContent).toContain(
-      "最后确认期限仍以当前租约到期时间为准",
-    );
-    expect(element.textContent).toContain(
-      new Date(pending.lastConfirmedExpiresAt).toLocaleString("zh-CN"),
-    );
-    expect(element.textContent).toContain(
-      new Date(pending.proposedExpiresAt).toLocaleString("zh-CN"),
-    );
-    expect(element.textContent).toContain(
-      new Date(pending.decisionDeadline).toLocaleString("zh-CN"),
-    );
-    const renewButton = [...element.querySelectorAll("button")].find((item) =>
-      item.textContent?.includes("手动续租"),
-    ) as HTMLButtonElement;
-    expect(renewButton.disabled).toBe(true);
-
-    await click(element, "获取接用材料");
+    await click(element, "获取访问材料");
     expect(element.textContent).toContain(
       "SSH 主机指纹：服务未提供（不可据此验证主机身份）",
     );
-    expect(h.calls.some((item) => item.url.endsWith("/renew"))).toBe(false);
   });
 
-  it("does not allow initial claim while its renewal proposal is pending", async () => {
-    const pending: NonNullable<TicketView["renewalPending"]> = {
-      renewalId: "00000000-0000-4000-8000-000000000010",
-      proposedLeaseVersion: 2,
-      proposedExpiresAt: "2026-10-19T02:00:00.000Z",
-      lastConfirmedExpiresAt: "2026-10-19T01:00:00.000Z",
-      decisionDeadline: "2026-10-19T00:05:00.000Z",
-    };
-    const h = harness({ initialTicket: true, renewalPending: pending });
-    const element = await mount(h.client);
+  it("waits for Hitchlet to confirm delivery without exposing claim or access", async () => {
+    const h = harness({ initialTicket: true, claimedAt: null });
+    const element = await mount(h.client, `/tickets/${ids.ticket}`);
     await enter(element, "粘贴一次性显示的 token", "token");
     await submit(element, ".login-card form");
-    await click(element, "环境就绪");
-
-    expect(element.textContent).toContain("续租提案仍在裁决；原租期截止仍有效");
-    const claimButton = [...element.querySelectorAll("button")].find((item) =>
-      item.textContent?.includes("首次接用 / Claim"),
-    ) as HTMLButtonElement;
-    expect(claimButton.disabled).toBe(true);
-    expect(
-      h.calls.some(
-        (item) => item.url.endsWith("/claim") || item.url.endsWith("/renew"),
-      ),
-    ).toBe(false);
+    expect(element.textContent).toContain("准备环境");
+    expect(element.querySelector(".workbench-detail h2")?.textContent).toBe(
+      "准备环境",
+    );
+    const access = [...element.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("获取访问材料"),
+    );
+    expect(access?.disabled).toBe(true);
+    expect(h.calls.some((item) => item.url.endsWith("/renew"))).toBe(false);
   });
 
   it("resumes a saved command with its exact original key and body", async () => {
     const command = {
       schemaVersion: 1,
+      contract: "consumer",
       kind: "acquire",
       idempotencyKey: "original-idempotency-key",
       request: {

@@ -56,6 +56,14 @@ import type {
   ReleasedTicketView,
   PreparedTicketCommand,
 } from "./consumer.js";
+import type {
+  ConsumerAcquireReceipt,
+  ConsumerTicketEndRequest,
+  ConsumerTicketSummary,
+  ConsumerTicketView,
+  PreparedConsumerAcquireCommand,
+  PreparedConsumerEndCommand,
+} from "./consumer-ticket.js";
 
 const id = z.string().uuid();
 const siteKey = z
@@ -326,6 +334,25 @@ export function CursorPageSchema<T extends z.ZodType>(item: T) {
     .strict();
 }
 export const TicketSummaryPageSchema = CursorPageSchema(TicketSummarySchema);
+export const ConsumerTicketStatusSchema = z.enum([
+  "pending",
+  "ready",
+  "closing",
+  "closed",
+  "failed",
+]);
+const consumerTicketProgressShape = {
+  status: ConsumerTicketStatusSchema,
+  progress: z.enum(["queued", "preparing"]).optional(),
+  reason: z.string().min(1).max(256).optional(),
+};
+export const ConsumerTicketSummarySchema: z.ZodType<ConsumerTicketSummary> =
+  TicketSummarySchema.extend(
+    consumerTicketProgressShape,
+  ) as z.ZodType<ConsumerTicketSummary>;
+export const ConsumerTicketSummaryPageSchema = CursorPageSchema(
+  ConsumerTicketSummarySchema,
+);
 export const ResourceEventSchema: z.ZodType<ResourceEvent> = z
   .object({
     id: eventCursor,
@@ -497,6 +524,11 @@ const ticketViewObjectSchema = TicketSummarySchema.extend({
 // The object schema performs full strict runtime validation; this annotation preserves exactOptionalPropertyTypes at the public DTO boundary.
 export const TicketViewSchema: z.ZodType<TicketView> =
   ticketViewObjectSchema as z.ZodType<TicketView>;
+export const ConsumerTicketViewSchema: z.ZodType<ConsumerTicketView> =
+  ticketViewObjectSchema.extend({
+    ...consumerTicketProgressShape,
+    expiresAt: utc.nullable(),
+  }) as z.ZodType<ConsumerTicketView>;
 
 /** A visible allocation and its durable links. Topology-only references are null for tenants. */
 export const EnvironmentViewSchema = z
@@ -619,6 +651,36 @@ export const AcquireReceiptSchema: z.ZodType<AcquireReceipt> = z
     idempotencyKey: z.string().min(1).max(200),
   })
   .strict() as z.ZodType<AcquireReceipt>;
+export const ConsumerAcquireReceiptSchema: z.ZodType<ConsumerAcquireReceipt> = z
+  .object({
+    ticket: ConsumerTicketViewSchema,
+    idempotencyKey: z.string().min(1).max(200),
+  })
+  .strict();
+export const ConsumerTicketEndRequestSchema: z.ZodType<ConsumerTicketEndRequest> =
+  z.object({ desiredState: z.literal("closed") }).strict();
+const preparedConsumerTicketWriteShape = {
+  contract: z.literal("consumer"),
+  schemaVersion: z.literal(1),
+  idempotencyKey: z.string().min(1).max(200),
+};
+export const PreparedConsumerAcquireCommandSchema: z.ZodType<PreparedConsumerAcquireCommand> =
+  z
+    .object({
+      ...preparedConsumerTicketWriteShape,
+      kind: z.literal("acquire"),
+      request: AcquireRequestSchema,
+    })
+    .strict() as unknown as z.ZodType<PreparedConsumerAcquireCommand>;
+export const PreparedConsumerEndCommandSchema: z.ZodType<PreparedConsumerEndCommand> =
+  z
+    .object({
+      ...preparedConsumerTicketWriteShape,
+      kind: z.literal("end"),
+      ticketId: id,
+      request: ConsumerTicketEndRequestSchema,
+    })
+    .strict();
 const renewalBaseShape = {
   id,
   leaseId: id,
@@ -882,6 +944,11 @@ export const PublicSchemas = {
   ResourceEventPage: ResourceEventPageSchema,
   TicketSummary: TicketSummarySchema,
   TicketSummaryPage: TicketSummaryPageSchema,
+  ConsumerTicketSummary: ConsumerTicketSummarySchema,
+  ConsumerTicketSummaryPage: ConsumerTicketSummaryPageSchema,
+  ConsumerTicketView: ConsumerTicketViewSchema,
+  ConsumerAcquireReceipt: ConsumerAcquireReceiptSchema,
+  ConsumerTicketEndRequest: ConsumerTicketEndRequestSchema,
   AcceptedAcquireRequest: AcceptedAcquireRequestSchema,
   TicketView: TicketViewSchema,
   EnvironmentView: EnvironmentViewSchema,

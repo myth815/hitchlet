@@ -1,10 +1,40 @@
 import { readdir, readFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const workspace = fileURLToPath(new URL("../", import.meta.url));
-const roots = ["apps/controller/src", "apps/controller/test"];
+const alignedPackages = [
+  "packages/access/",
+  "packages/audit/",
+  "packages/environment-lifecycle/",
+  "packages/execution-engine/",
+  "packages/identity/",
+  "packages/images/",
+  "packages/inventory/",
+  "packages/maintenance/",
+  "packages/ticket-lifecycle/",
+  "packages/resources/",
+  "packages/scheduling/",
+  "packages/ticket-policy/",
+  "packages/tooling/",
+];
+const roots = [
+  "apps/backend/src",
+  "apps/backend/test",
+  "packages/environments/src",
+  "packages/sqlite/src",
+  ...alignedPackages,
+];
+const alignedFiles = new Set([
+  "apps/backend/src/tooling/activations/foundation-vscode-store.ts",
+  "packages/environments/src/provision-contract.ts",
+]);
+// These existing power implementations keep their Prettier formatting after their move.
+const prettierAlignedFiles = new Set([
+  "packages/maintenance/src/power/power-execution-policy.ts",
+  "packages/maintenance/src/power/power-policy.ts",
+]);
 const excludedDirectories = new Set([
   "node_modules",
   "dist",
@@ -80,8 +110,16 @@ async function collectFiles(directory, files) {
     const path = join(directory, entry.name);
     if (entry.isDirectory() && !excludedDirectories.has(entry.name)) {
       await collectFiles(path, files);
-    } else if (entry.isFile() && /^foundation-.*\.ts$/u.test(entry.name)) {
-      files.push(path);
+    } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+      const localPath = relative(workspace, path).split(sep).join("/");
+      if (prettierAlignedFiles.has(localPath)) continue;
+      if (
+        /^foundation-.*\.ts$/u.test(entry.name) ||
+        alignedFiles.has(localPath) ||
+        alignedPackages.some((directory) => localPath.startsWith(directory))
+      ) {
+        files.push(path);
+      }
     }
   }
 }

@@ -1,16 +1,26 @@
-import type { PreparedTicketCommand } from "@hitchlet/sdk";
+import type {
+  PreparedConsumerAcquireCommand,
+  PreparedConsumerEndCommand,
+  PreparedTicketCommand,
+} from "@hitchlet/sdk";
+
+/** Persist commands before the original browser request is sent. */
+export type BrowserTicketCommand =
+  | PreparedConsumerAcquireCommand
+  | PreparedConsumerEndCommand
+  | PreparedTicketCommand;
 
 const PREFIX = "hitchlet.prepared.v1.";
 const MAX_COMMANDS = 8;
 
 export interface SavedCommand {
-  // Kept untrusted until HitchletClient.tickets.resume applies the shared schema.
+  // Untrusted until validated against the shared command schema during recovery.
   readonly command: unknown;
   readonly savedAt: string;
 }
 
 export interface PreparedCommandHint {
-  readonly kind: PreparedTicketCommand["kind"] | null;
+  readonly kind: BrowserTicketCommand["kind"] | null;
   readonly idempotencyKey: string | null;
   readonly ticketId: string | null;
 }
@@ -25,9 +35,10 @@ export function preparedHint(command: unknown): PreparedCommandHint {
     "release",
     "cancel",
     "access",
+    "end",
   ].includes(String(candidate.kind));
   return {
-    kind: validKind ? (candidate.kind as PreparedTicketCommand["kind"]) : null,
+    kind: validKind ? (candidate.kind as BrowserTicketCommand["kind"]) : null,
     idempotencyKey:
       typeof candidate.idempotencyKey === "string"
         ? candidate.idempotencyKey
@@ -61,7 +72,7 @@ export function readPrepared(consumerId: string): readonly SavedCommand[] {
 
 export function savePrepared(
   consumerId: string,
-  command: PreparedTicketCommand,
+  command: BrowserTicketCommand,
 ) {
   const existing = readPrepared(consumerId);
   const current = existing.filter(

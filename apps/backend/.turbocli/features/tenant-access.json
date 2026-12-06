@@ -1,0 +1,27 @@
+{
+  "id": "tenant-access",
+  "writeSet": {
+    "implementation": [
+      "src/access/issuance/access.ts",
+      "src/access/console/console-credentials.ts",
+      "src/access/console/console.ts",
+      "src/access/console/console-frame.ts",
+      "src/execution/adapters/ssh/ssh-readiness-command.ts",
+      "src/execution/adapters/ssh/ssh-readiness.ts",
+      "src/access/storage/access-material-store.ts",
+      "src/access/storage/console-credential-store.ts"
+    ],
+    "tests": [
+      "test/access-material-store.test.ts",
+      "test/console-credentials.test.ts",
+      "test/console.test.ts",
+      "test/ssh-readiness.test.ts"
+    ],
+    "assets": []
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend test test/access-material-store.test.ts test/console-credentials.test.ts test/console.test.ts test/ssh-readiness.test.ts"
+    }
+  ]
+}

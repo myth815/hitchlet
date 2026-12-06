@@ -14,7 +14,7 @@
       "command": "pnpm --filter @hitchlet/gui test src/AdminPanel.test.tsx src/Management.test.tsx"
     },
     {
-      "command": "pnpm --filter @hitchlet/controller test test/admin.test.ts test/image-cache-worker.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/admin.test.ts test/image-cache-worker.test.ts"
     }
   ]
 }

@@ -3,7 +3,11 @@ import { resolve } from "node:path";
 import { PACKAGE_DIRS, REPO_ROOT } from "./package-provenance.mjs";
 
 const [packageName] = process.argv.slice(2);
-const packageDirectory = PACKAGE_DIRS[packageName];
+const buildDirectories = {
+  ...PACKAGE_DIRS,
+  "@hitchlet/backend": "apps/backend",
+};
+const packageDirectory = buildDirectories[packageName];
 if (!packageDirectory) {
   console.error("Usage: node scripts/clean-package-dist.mjs <package-name>");
   process.exitCode = 2;

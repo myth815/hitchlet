@@ -1,0 +1,19 @@
+{
+  "id": "host-power",
+  "writeSet": {
+    "implementation": [
+      "src/maintenance/power/power.ts",
+      "src/maintenance/power/power-execution.ts",
+      "src/maintenance/power/power-policy.ts",
+      "src/maintenance/power/power-execution-policy.ts",
+      "src/maintenance/storage/power*.ts"
+    ],
+    "tests": ["test/power*.test.ts"],
+    "assets": ["../../packages/sqlite/src/migrations/006-power-dry-run.sql"]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend test test/power-domain.test.ts test/power-execution.test.ts test/power.test.ts"
+    }
+  ]
+}

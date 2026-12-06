@@ -27,6 +27,11 @@ import type {
   TicketState,
   UtcTimestamp,
 } from "./common.js";
+import type {
+  TicketCapabilityClient,
+  TicketClient,
+  TicketEvidenceClient,
+} from "./consumer-ticket.js";
 
 /** 对外资源事件信封；payload经过授权和脱敏，禁止放入秘密或原始Provider输出。 */
 export interface ResourceEvent {
@@ -666,8 +671,8 @@ export interface ComputeClientError extends Error {
   };
 }
 
-/** 已绑定消费者认证的 SDK。隐藏 Actor、服务端追踪与手工 CAS；不自动执行业务或销毁环境。 */
-export interface TicketClient {
+/** Existing low-level lifecycle client for integrations that have yet to migrate. */
+export interface LegacyTicketClient {
   /**
    * Mounts the configured VS Code package inside the original running Docker environment.
    * @param ticketId - The caller's active Ticket.
@@ -843,6 +848,10 @@ export interface ImageCatalogClient {
 export interface ComputeClient {
   /** 租用环境的消费者客户端。 */
   readonly tickets: TicketClient;
+  /** 已交付租用环境的可选能力。 */
+  readonly ticketCapabilities: TicketCapabilityClient;
+  /** 管理关联资源时所需的交付和归还证据。 */
+  readonly ticketEvidence: TicketEvidenceClient;
   /** 只读镜像目录客户端。 */
   readonly images: ImageCatalogClient;
 }

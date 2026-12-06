@@ -1,0 +1,37 @@
+{
+  "id": "ticket-lifecycle",
+  "writeSet": {
+    "implementation": [
+      "src/tickets/index.ts",
+      "src/tickets/contract/foundation-lease-contracts.ts",
+      "src/tickets/events/ticket-lifecycle-events.ts",
+      "src/tickets/http/ticket-routes.ts",
+      "src/tickets/lifecycle/commands.ts",
+      "src/tickets/lifecycle/consumer-ticket-lifecycle.ts",
+      "src/tickets/lifecycle/leases.ts",
+      "src/tickets/lifecycle/ticket-deadlines.ts",
+      "src/tickets/read/queries.ts",
+      "src/tickets/lifecycle/tickets.ts",
+      "src/tickets/domain/admission.ts",
+      "src/tickets/domain/ticket.ts",
+      "src/tickets/storage/read-store.ts",
+      "src/tickets/storage/renewal-store.ts",
+      "src/tickets/storage/termination-context.ts",
+      "src/tickets/storage/ticket-deadline-store.ts",
+      "src/tickets/storage/ticket-store.ts"
+    ],
+    "tests": [
+      "test/admission.test.ts",
+      "test/d05-review.test.ts",
+      "test/lease-background.test.ts",
+      "test/ticket-domain.test.ts",
+      "test/tickets.test.ts"
+    ],
+    "assets": []
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend test test/admission.test.ts test/d05-review.test.ts test/lease-background.test.ts test/ticket-domain.test.ts test/tickets.test.ts"
+    }
+  ]
+}

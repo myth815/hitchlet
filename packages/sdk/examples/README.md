@@ -1,12 +1,6 @@
-# Resumable Node tenant example
+# Resumable Node tenant fixture
 
-`resumable-tenant.mjs` is a small consumer-side workflow built only on the public
-`@hitchlet/sdk` API. It shows environment selection from the authorized catalog, a read-only preview,
-durable ticket-command recovery, confirmed lease tracking, an access handoff, and
-confirmed cleanup. It does not initialize or authorize a platform, publish images,
-or perform work on the tenant's behalf.
-It is intended for a recoverable experimental deployment, not production
-operations.
+`resumable-tenant.mjs` exercises the original lease commands through `legacyTickets` against the legacy Simulator fixture. Current consumer applications use `client.tickets.acquire`, `get`, `end`, and `list`. The [SDK guide](../README.md) shows that workflow.
 
 ## Install the SDK in a separate consumer project
 
@@ -79,7 +73,7 @@ public contracts, SDK, and controller packages:
 pnpm install --frozen-lockfile
 pnpm --filter @hitchlet/contracts build
 pnpm --filter @hitchlet/sdk build
-pnpm --filter @hitchlet/controller build
+pnpm --filter @hitchlet/backend... build
 ```
 
 The repeatable isolated demonstration is covered by the controller test command
@@ -88,7 +82,7 @@ server and CLI subprocess restarts, then removes the temporary fixture; it does
 not start a real stack:
 
 ```sh
-pnpm --filter @hitchlet/controller exec vitest run test/sdk-example.test.ts
+pnpm --filter @hitchlet/backend exec vitest run test/sdk-example.test.ts
 ```
 
 Inspect the authorized catalog and choose the exact existing version and

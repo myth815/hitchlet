@@ -54,8 +54,8 @@ Controller 离线严格到期硬停仍不支持。Linux guest、动态网络修�
 ```sh
 pnpm --filter @hitchlet/contracts test
 pnpm --filter @hitchlet/runtime-agent exec vitest run test/tart-network.test.ts test/tart-driver.test.ts test/tart-main.test.ts test/tart-server.test.ts test/tart-guest-bootstrap.test.ts
-pnpm --filter @hitchlet/controller exec vitest run test/tart-provider.test.ts test/tart-runtime-client.test.ts test/config.test.ts
-pnpm --filter @hitchlet/controller exec vitest run test/tickets.test.ts test/validation-lifecycle.test.ts -t Tart
+pnpm --filter @hitchlet/backend exec vitest run test/tart-provider.test.ts test/tart-runtime-client.test.ts test/config.test.ts
+pnpm --filter @hitchlet/backend exec vitest run test/tickets.test.ts test/validation-lifecycle.test.ts -t Tart
 ```
 
 使用假 CLI、受管临时子进程/Unix stream、loopback HTTPS、合成端口与临时 SQLite。Controller composition 默认是正常 resolver/mTLS/SSH，测试只替换 Runtime 与 SSH 窄端口，仍走真实 Tart provider 和 worker。实机步骤、许可、单票预算与 owned DHCP 回滚见 [Studio 方案](TART-STUDIO-ACCEPTANCE-PLAN.md)。

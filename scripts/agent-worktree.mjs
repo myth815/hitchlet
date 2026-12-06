@@ -338,18 +338,25 @@ function runPackage(member, task) {
             ...args,
           ]);
 
-  if (
-    pnpm([
-      "--filter",
-      member + "...",
-      "--fail-if-no-match",
-      "install",
-      "--frozen-lockfile",
-      "--prefer-offline",
-      "--optimistic-repeat-install",
-    ])
-  )
-    pnpm(["--filter", member, "--fail-if-no-match", "run", task]);
+  const prepared = pnpm([
+    "--filter",
+    member + "...",
+    "--fail-if-no-match",
+    "install",
+    "--frozen-lockfile",
+    "--prefer-offline",
+    "--optimistic-repeat-install",
+  ]);
+  if (!prepared) return;
+  const built = pnpm([
+    "--filter",
+    member + "...",
+    "--fail-if-no-match",
+    "run",
+    "build",
+  ]);
+  if (built && task === "test")
+    pnpm(["--filter", member, "--fail-if-no-match", "run", "test"]);
 }
 
 function applyPatch(patch) {
