@@ -38,6 +38,7 @@ export class ConsumerTicketLifecycle
    */
   public async reconcile(): Promise<void>
   {
+    const failures: unknown[] = [];
     for (const candidate of await this.work.automaticCandidates(this.now()))
     {
       try
@@ -59,10 +60,18 @@ export class ConsumerTicketLifecycle
             expectedClaimConflicts.has(error.code)
           )
         )
-  {
-          throw error;
+        {
+          failures.push(error);
         }
       }
+    }
+    if (failures.length === 1)
+    {
+      throw failures[0];
+    }
+    if (failures.length > 1)
+    {
+      throw new AggregateError(failures, "Automatic lease reconciliation failed for " + failures.length + " Tickets");
     }
   }
 }
