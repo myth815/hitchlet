@@ -9,7 +9,7 @@ import {
 import { AcquireRequestSchema, type AcquireRequest } from "@hitchlet/contracts";
 import { SQLiteManagementStore } from "./storage/management-store.js";
 import { SQLiteMachineNodeStore } from "../../inventory/storage/machine-node-store.js";
-import { SQLiteOperationStore } from "../../execution/storage/operation-store.js";
+import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import type { Storage } from "../../persistence/index.js";
 import { integer, type Row } from "../../persistence/row-values.js";
 import { TicketQueries, TicketService } from "../../tickets/index.js";

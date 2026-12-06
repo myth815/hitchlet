@@ -22,3 +22,31 @@ export {
   supportsDockerDistributionPlatform,
 } from "./catalog/docker-image-reference.js";
 export { supportsNodeSshRecipe } from "./catalog/docker-recipe.js";
+export { ImageValidationService } from "./qualification.js";
+export type {
+  BlockedImageValidation,
+  ImageValidationContext,
+  ImageValidationReceipt,
+  ImageValidationStore,
+  ImageValidationExecutionMode,
+  ImageValidationExecutionSelection,
+  PersistImageValidationSchedule,
+  ScheduleImageValidation,
+  ValidationConsumer,
+  ValidationDenyRevision,
+  ValidationIds,
+  ValidationNetworkProfile,
+  ValidationNodeSnapshot,
+  ValidationStorageBinding,
+  ValidationStorageProfile,
+  RetryImageValidation,
+  TartRuntimeFactsRequest,
+  HyperVRuntimeFactsRequest,
+  ValidationProofExpectation,
+  ValidationProofMatchers,
+  ImageMinimumResources,
+  ImageValidationReservation,
+  AcceptedValidationStorageBinding,
+  ValidationStorageGrant,
+  ValidationEgressDestination,
+} from "./qualification/types.js";

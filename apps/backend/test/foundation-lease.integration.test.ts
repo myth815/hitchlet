@@ -11,11 +11,11 @@ import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import { expect, it } from "vitest";
 import { openStorage, type Storage } from "../dist/persistence/index.js";
 import { buildApp } from "../src/bootstrap/app.js";
-import { ConsumerTicketLifecycle } from "../src/tickets/lifecycle/consumer-ticket-lifecycle.js";
+import { createConsumerTicketLifecycle, type ConsumerTicketLifecycle } from "../src/tickets/lifecycle/consumer-ticket-lifecycle.js";
 import { TicketLifecycleEvent, TicketLifecycleEvents } from "../src/tickets/events/ticket-lifecycle-events.js";
 import { FoundationLeaseContracts, LeaseContractEvidenceKind, type HitchletLeaseContract } from "../src/tickets/contract/foundation-lease-contracts.js";
 import type { MountVsCodeAtRuntime, VsCodeRuntimeTarget } from "../src/tooling/activations/foundation-vscode-tools.js";
-import { LeaseService } from "../src/tickets/lifecycle/leases.js";
+import { createLeaseService, type LeaseService } from "../src/tickets/lifecycle/leases.js";
 import { ManagementService } from "../src/workflows/manage-platform/management.js";
 import { OperationWorker } from "../src/execution/operations/operation-worker.js";
 import { TicketService, type AcquireResult } from "../src/tickets/lifecycle/tickets.js";
@@ -200,7 +200,7 @@ async function openController(
             storage,
             contracts: new FoundationLeaseContracts(storage),
             tickets: new TicketService({ storage, installationId: installation.installation_id }),
-            leases: new LeaseService(storage),
+            leases: createLeaseService(storage),
             worker: new OperationWorker({
                 storage,
                 installationId: installation.installation_id,
@@ -378,7 +378,7 @@ it("accepts only enrolled Tickets after restart and preserves their approved dur
 
         await controller.close();
         controller = await openController(fixture);
-        const lifecycle: ConsumerTicketLifecycle = new ConsumerTicketLifecycle(controller.storage, controller.leases);
+        const lifecycle: ConsumerTicketLifecycle = createConsumerTicketLifecycle(controller.storage, controller.leases);
         await lifecycle.reconcile();
         expect(await controller.leases.reconcilePending()).toBe(1);
         expect(await controller.contracts.read(automatic.ticketId)).toMatchObject({ status: TicketStatus.Active });
@@ -388,8 +388,8 @@ it("accepts only enrolled Tickets after restart and preserves their approved dur
         expect(await controller.storage.get("SELECT state,claimed_at_ms FROM leases WHERE ticket_id=?", [legacy.ticketId]))
             .toEqual({ state: "active", claimed_at_ms: null });
         const nearExpiry: number = Number(before.expires_at_ms) - 2_000;
-        const lateLeases: LeaseService = new LeaseService(controller.storage, atNearExpiry);
-        const lateLifecycle: ConsumerTicketLifecycle = new ConsumerTicketLifecycle(controller.storage, lateLeases, atNearExpiry);
+        const lateLeases: LeaseService = createLeaseService(controller.storage, atNearExpiry);
+        const lateLifecycle: ConsumerTicketLifecycle = createConsumerTicketLifecycle(controller.storage, lateLeases, atNearExpiry);
         await lateLifecycle.reconcile();
         expect(await lateLeases.reconcilePending()).toBe(0);
         expect(await controller.storage.get("SELECT count(*) n FROM idempotency_keys WHERE ticket_id=? AND route_scope='tickets.lease_automatic'", [automatic.ticketId]))
@@ -442,7 +442,7 @@ it("recovers original provisioning and cleanup when committed Ticket wakes are n
         expect(await controller.tickets.reserveNext()).toBeNull();
         await controller.worker.reconcileBeforeScheduling();
         expect(provisioned).toEqual([ticketId]);
-        const lifecycle: ConsumerTicketLifecycle = new ConsumerTicketLifecycle(controller.storage, controller.leases);
+        const lifecycle: ConsumerTicketLifecycle = createConsumerTicketLifecycle(controller.storage, controller.leases);
         await lifecycle.reconcile();
         await controller.leases.reconcilePending();
         expect((await resumedClient.tickets.get(ticketId)).status).toBe("ready");
@@ -556,8 +556,8 @@ it("renews without a consumer command only to the explicit lifetime horizon", as
         expect(initial.expires_at_ms - initial.starts_at_ms).toBe(60_000n);
         expect(initial.renew_until_ms - initial.starts_at_ms).toBe(150_000n);
 
-        const leases: LeaseService = new LeaseService(controller.storage, readClock);
-        const lifecycle: ConsumerTicketLifecycle = new ConsumerTicketLifecycle(controller.storage, leases, readClock);
+        const leases: LeaseService = createLeaseService(controller.storage, readClock);
+        const lifecycle: ConsumerTicketLifecycle = createConsumerTicketLifecycle(controller.storage, leases, readClock);
         clock = Number(initial.starts_at_ms);
         await lifecycle.reconcile();
         expect(await leases.reconcilePending()).toBe(1);
@@ -617,7 +617,7 @@ it("records a consumer return when acceptance wins the race with early end", asy
         await running.tickets.refreshSimulatorFixtureObservation();
         expect(await running.tickets.reserveNext()).toMatchObject({ ticketId });
         await running.worker.reconcileBeforeScheduling();
-        const lifecycle: ConsumerTicketLifecycle = new ConsumerTicketLifecycle(running.storage, running.leases);
+        const lifecycle: ConsumerTicketLifecycle = createConsumerTicketLifecycle(running.storage, running.leases);
         await lifecycle.reconcile();
         expect(await sdk.tickets.get(ticketId)).toMatchObject({ status: "pending" });
 
@@ -1300,7 +1300,7 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
                 return originalBatch(statements);
             },
         };
-        const delayedLeases: LeaseService = new LeaseService(delayedStorage);
+        const delayedLeases: LeaseService = createLeaseService(delayedStorage);
         expect(await delayedLeases.reconcilePending()).toBe(0);
         expect(batchStartedAt).toBeDefined();
         expect(batchReachedStorageAt).toBeGreaterThan(lockedDeadline);

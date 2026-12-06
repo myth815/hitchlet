@@ -1,0 +1,29 @@
+{
+  "name": "@hitchlet/runtime-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Authenticated Hitchlet Runtime Agent client and command encoding",
+  "type": "module",
+  "files": [
+    "dist/**"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "pnpm build && vitest run"
+  },
+  "dependencies": {
+    "@hitchlet/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  }
+}

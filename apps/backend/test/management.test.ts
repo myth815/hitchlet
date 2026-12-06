@@ -21,8 +21,8 @@ import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/pro
 import { AdminCommandJournal } from "../src/audit/admin-actions/admin-command-journal.js";
 import type { ConsumerInput } from "@hitchlet/contracts/admin";
 import { OperationWorker } from "../src/execution/operations/operation-worker.js";
-import { LeaseService } from "../src/tickets/lifecycle/leases.js";
-import { ConsumerTicketLifecycle } from "../src/tickets/lifecycle/consumer-ticket-lifecycle.js";
+import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
+import { createConsumerTicketLifecycle } from "../src/tickets/lifecycle/consumer-ticket-lifecycle.js";
 import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
@@ -386,7 +386,7 @@ describe("profile grant administration and management replay", () => {
       "SELECT generation,version,expires_at_ms FROM leases WHERE ticket_id=?",
       [t.ticketId],
     ))!;
-    const leases = new LeaseService(f.db);
+    const leases = createLeaseService(f.db);
     const pending = await leases.renew(
       f.consumerId,
       t.ticketId,
@@ -836,8 +836,8 @@ describe("D24 management and safe consumer directory", () => {
         installationId: installation,
         execution: new PersistentSimulator(join(f.dir, "external")),
       }),
-      leases = new LeaseService(f.db);
-    const consumerLifecycle = new ConsumerTicketLifecycle(f.db, leases);
+      leases = createLeaseService(f.db);
+    const consumerLifecycle = createConsumerTicketLifecycle(f.db, leases);
     vi.stubGlobal(
       "fetch",
       async (input: string | URL | Request, init?: RequestInit) => {
@@ -1725,9 +1725,7 @@ it.each(["rejection", "creation"] as const)(
   "fences concurrent same-key acquire so %s wins without a contradictory outcome",
   async (winner) => {
     const f = await fixture();
-    const { SQLiteTicketStore } = await import(
-      "../src/tickets/storage/ticket-store.js"
-    );
+    const { SQLiteTicketStore } = await import("@hitchlet/sqlite/tickets");
     const request = ordinaryRequest(f),
       key = randomUUID();
     const originalQuota = JSON.stringify(f.owner.quota);
@@ -1843,9 +1841,7 @@ it("keeps a lost acquire and failed original-key lookup unknown, then recovers t
 
 it("does not claim rejection if the original-key fence cannot be persisted", async () => {
   const f = await fixture();
-  const { SQLiteTicketStore } = await import(
-    "../src/tickets/storage/ticket-store.js"
-  );
+  const { SQLiteTicketStore } = await import("@hitchlet/sqlite/tickets");
   const fail = vi
     .spyOn(SQLiteTicketStore.prototype, "rejectAcquire")
     .mockRejectedValue(new Error("synthetic unavailable ledger"));

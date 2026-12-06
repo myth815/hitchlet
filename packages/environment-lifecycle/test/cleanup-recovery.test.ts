@@ -1,0 +1,150 @@
+import { expect, it, vi } from "vitest";
+import type { Inspection, OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
+import {
+    recoverCleanup,
+    type CleanupRecoveryResult,
+    type CleanupRecoveryEffects,
+    type CleanupRecoveryFacts,
+} from "../src/cleanup-recovery.js";
+
+const identity: OwnedResource["identity"] = {
+    installationId: "installation",
+    allocationId: "allocation",
+    generation: 1,
+    operationId: "create-operation",
+    controlVersion: 2,
+    purpose: "tenant",
+    runtimeIdentityId: "runtime",
+    connectionRevisionId: "connection",
+};
+
+/**
+ * Builds a minimal owned-resource fixture for cleanup reconciliation.
+ * @param id - Stable provider resource identifier.
+ * @param kind - Kind of the provider resource.
+ * @returns Owned resource with fixture identity and evidence.
+ */
+function resource(id: string, kind: OwnedResource["kind"]): OwnedResource
+{
+    return {
+        id,
+        kind,
+        ownership: "owned",
+        identity,
+        contractHash: "contract",
+        evidence: {
+            artifactDigest: "artifact",
+            resourcesHash: "resources",
+            networkHash: "network",
+            mountsHash: "mounts",
+            accessProtocol: "none",
+        },
+    };
+}
+
+const plan: ProvisionPlan = {} as ProvisionPlan;
+const present: Inspection = {
+    presence: "present",
+    evidence: {
+        completeness: "complete",
+        runtime: { runtimeIdentityId: "runtime", connectionRevisionId: "connection" },
+        identity,
+        objects: [resource("policy", "network_policy"), resource("vm", "vm")],
+    },
+};
+const absent: Inspection = {
+    presence: "absent",
+    evidence: {
+        completeness: "complete",
+        runtime: { runtimeIdentityId: "runtime", connectionRevisionId: "connection" },
+        identity,
+    },
+};
+
+/** Recorded calls and configured effects for one cleanup test. */
+interface CleanupFixture
+{
+    /** Effect invocation order. */
+    readonly calls: string[];
+    /** Provider and persistence effects under test. */
+    readonly effects: CleanupRecoveryEffects;
+}
+
+/**
+ * Creates cleanup effects whose call order can be asserted in isolation.
+ * @param overrides - Effect replacements for a specific cleanup scenario.
+ * @returns Recorded calls and the configured effects.
+ */
+function fixture(overrides: Partial<CleanupRecoveryEffects> = {}): CleanupFixture
+{
+    const calls: string[] = [];
+    const effects: CleanupRecoveryEffects = {
+        now: () => 100,
+        createPlan: vi.fn(async () => plan),
+        cleanupPlan: vi.fn(async () => plan),
+        journaledResources: vi.fn(async () => []),
+        inspect: vi.fn(async () => absent),
+        revokeStop: vi.fn(async () =>
+            { calls.push("stop"); }),
+        recordObserved: vi.fn(async () =>
+            { calls.push("record"); }),
+        hasUnknownCreateEffects: vi.fn(async () => false),
+        destroy: vi.fn(async (_plan: ProvisionPlan, item: OwnedResource) =>
+            { calls.push(item.kind); return undefined; }),
+        defer: vi.fn(async (reason: string | undefined) =>
+            { calls.push(`defer:${reason ?? "default"}`); }),
+        ...overrides,
+    };
+    return { calls, effects };
+}
+
+const activeCreate: CleanupRecoveryFacts = {
+    create: {
+        state: "succeeded",
+        attemptCount: 1,
+        leaseExpiresAtMs: 0,
+        hasResolvedContract: true,
+    },
+};
+
+it("skips provider work only when the durable create facts prove no external create", async () =>
+    {
+    const f: ReturnType<typeof fixture> = fixture();
+    const result: CleanupRecoveryResult = await recoverCleanup({
+        create: {
+            state: "cancelled",
+            attemptCount: 0,
+            leaseExpiresAtMs: 0,
+            hasResolvedContract: false,
+        },
+    }, f.effects);
+    expect(result.state).toBe("verified_absent");
+    expect(f.effects.inspect).not.toHaveBeenCalled();
+});
+
+it("reconciles inventory, destroys dependent resources in safe order, then requires absence", async () =>
+    {
+    const f: ReturnType<typeof fixture> = fixture({
+        journaledResources: vi.fn(async () => [resource("container", "container")]),
+        inspect: vi.fn<CleanupRecoveryEffects["inspect"]>()
+            .mockResolvedValueOnce(present)
+            .mockResolvedValueOnce(absent),
+    });
+    const result: CleanupRecoveryResult = await recoverCleanup(activeCreate, f.effects);
+    expect(result.state).toBe("verified_absent");
+    expect(f.effects.recordObserved).toHaveBeenCalledWith(present.evidence.objects);
+    expect(f.calls.slice(0, 2)).toEqual(["record", "stop"]);
+    expect(f.calls.slice(2).sort()).toEqual(["container", "network_policy", "vm"]);
+    expect(f.calls.indexOf("network_policy")).toBeGreaterThan(f.calls.indexOf("vm"));
+});
+
+it("defers unknown runtime identity without attempting cleanup", async () =>
+    {
+    const f: ReturnType<typeof fixture> = fixture({
+        inspect: vi.fn(async () => ({ presence: "unknown", reason: "runtime_identity_mismatch" })),
+    });
+    const result: CleanupRecoveryResult = await recoverCleanup(activeCreate, f.effects);
+    expect(result).toEqual({ state: "deferred" });
+    expect(f.effects.revokeStop).not.toHaveBeenCalled();
+    expect(f.effects.defer).toHaveBeenCalledWith("create_runtime_unknown");
+});

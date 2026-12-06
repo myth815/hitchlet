@@ -1,5 +1,5 @@
 import type { Storage } from "../../persistence/index.js";
-import type { ReadRow } from "../../persistence/read-projection.js";
+import type { ReadRow } from "@hitchlet/sqlite/read-projection";
 
 /** Reads durable resource events in cursor order within a consumer's scope. */
 export class ResourceEventReader {

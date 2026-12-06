@@ -10,7 +10,7 @@ import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { MaintenanceHoldService } from "../src/maintenance/holds/maintenance-holds.js";
-import { loadMachineAdmission } from "../src/capacity/host-admission/human-use-guard.js";
+import { loadMachineAdmission } from "@hitchlet/sqlite/tickets";
 import { evaluateMachineAdmission } from "../src/capacity/host-admission/human-use.js";
 import { SQLitePowerStore } from "../src/maintenance/storage/power-store.js";
 import { shutdownReasons } from "../src/maintenance/power/power-policy.js";

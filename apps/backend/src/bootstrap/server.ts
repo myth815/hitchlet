@@ -25,8 +25,8 @@ import { loadConfig } from "./config.js";
 import { openStorage } from "../persistence/index.js";
 import { OperationWorker, AllocationCreateCalls } from "../execution/index.js";
 import {
-  ConsumerTicketLifecycle,
-  LeaseService,
+  createConsumerTicketLifecycle,
+  createLeaseService,
   TicketLifecycleEvent,
   TicketLifecycleEvents,
   TicketService,
@@ -35,7 +35,7 @@ import { createTartRecoveryTick } from "../execution/reconciliation/tart-recover
 import { PersistentSimulator } from "../execution/adapters/simulator.js";
 import { LocalSecretStore } from "../identity/secrets/secret-store.js";
 import { SQLiteAccessMaterialStore } from "../access/storage/access-material-store.js";
-import { PortainerExecutionProvider } from "../execution/adapters/docker/portainer-provider.js";
+import { PortainerExecutionProvider } from "@hitchlet/provider-portainer/provider";
 import { attachPortainerToolPack } from "../execution/adapters/runtime/runtime-tool-packs.js";
 import type { VsCodeRuntimeTarget } from "../tooling/index.js";
 import { createTartExecutionComposition } from "../execution/adapters/tart/tart-runtime-composition.js";
@@ -43,10 +43,10 @@ import { ExecutionProviderDispatcher } from "../execution/dispatch/execution-dis
 import type { ExecutionMode } from "../execution/dispatch/execution-dispatcher.js";
 import { NodeRuntimeConfigSchema } from "../entrypoints/management-http/admin-protocol.js";
 import { AdminService } from "../workflows/manage-platform/inventory-admin.js";
-import { probePortainer } from "../execution/adapters/docker/portainer-probe.js";
+import { probePortainer } from "@hitchlet/provider-portainer/probe";
 import { ImageCacheWorker } from "../images/cache/image-cache.js";
 import { SQLiteImageCacheStore } from "../images/storage/image-cache-store.js";
-import { PortainerImageCacheProvider } from "../execution/adapters/docker/portainer-cache.js";
+import { PortainerImageCacheProvider } from "@hitchlet/provider-portainer/cache";
 import type {
   ExecutionPort,
   ProvisionPlan,
@@ -207,8 +207,8 @@ try {
       controllerEpoch: Number(installation.controllerEpoch),
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     });
-    const leases = new LeaseService(storage);
-    const consumerLifecycle = new ConsumerTicketLifecycle(storage, leases);
+    const leases = createLeaseService(storage);
+    const consumerLifecycle = createConsumerTicketLifecycle(storage, leases);
     await tickets.refreshSimulatorFixtureObservation();
     await worker.reconcileBeforeScheduling();
     await leases.reconcilePending();
@@ -373,8 +373,8 @@ try {
       controllerEpoch: epoch,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     });
-    const leases = new LeaseService(storage);
-    const consumerLifecycle = new ConsumerTicketLifecycle(storage, leases);
+    const leases = createLeaseService(storage);
+    const consumerLifecycle = createConsumerTicketLifecycle(storage, leases);
     let mainWorkHealthy = false;
     let cleanupWorkHealthy = false;
     let intentWorkHealthy = false;
@@ -538,7 +538,7 @@ try {
       },
     });
     const { worker, tickets, leases } = composition;
-    const consumerLifecycle = new ConsumerTicketLifecycle(storage, leases);
+    const consumerLifecycle = createConsumerTicketLifecycle(storage, leases);
     const admin = new AdminService(
       storage,
       probePortainer,

@@ -12,7 +12,7 @@ import type { NetworkWorker } from "../src/worker.js";
 import {
   RuntimeAgentHttpTransport,
   readRuntimeWorkloadFacts,
-} from "../../backend/src/execution/adapters/runtime/runtime-network-client.js";
+} from "@hitchlet/runtime-client";
 import {
   runtimeWorkloadResultSchema,
   type RuntimeNativeWorkload,

@@ -125,8 +125,19 @@ export class TicketDeadlineService
             const reason: string = this.reasonFor(row);
             if (row.phase === "queued")
             {
-                await this.store.releaseExpiredQueued(row.id, row.version, now, reason);
-                expired++;
+                try
+                {
+                    await this.store.releaseExpiredQueued(row.id, row.version, now, reason);
+                    expired++;
+                }
+                catch (error: unknown)
+                {
+                    if (!this.isConcurrentUpdate(error))
+                    {
+                        throw error;
+                    }
+                    // A concurrent lifecycle write wins; the next scan sees its durable state.
+                }
                 continue;
             }
             try

@@ -19,16 +19,20 @@ import {
   ReturnEnvironment,
   type ConsumerEndCommand,
   type RevokeEnvironmentInput,
-} from "../../workflows/return-environment/return-environment.js";
+} from "@hitchlet/ticket-lifecycle/termination";
 import { FoundationLeaseContracts } from "../contract/foundation-lease-contracts.js";
 import type { TicketLifecycleEvents } from "../events/ticket-lifecycle-events.js";
 import { TicketQueries } from "../read/queries.js";
 import type {
   IdempotencyCompletionRef,
   TerminationContext,
-} from "../storage/termination-context.js";
-import { SQLiteTicketStore } from "../storage/ticket-store.js";
-import { TicketCommandService } from "./commands.js";
+} from "@hitchlet/ticket-lifecycle/termination";
+import { SQLiteTicketStore } from "@hitchlet/sqlite/tickets";
+import { TicketCommandService } from "@hitchlet/ticket-lifecycle/commands";
+import {
+  SQLiteTicketCommandJournal,
+  SQLiteTicketTerminationStore,
+} from "@hitchlet/sqlite/tickets";
 
 export type { AcquireResult } from "../../workflows/rent-environment/request-environment.js";
 
@@ -94,15 +98,19 @@ export class TicketService {
       controllerEpoch: options.controllerEpoch,
     });
     const ownerCommands: TicketCommandService = new TicketCommandService(
-      options.storage,
+      new SQLiteTicketCommandJournal(options.storage),
       new TicketQueries(options.storage),
       now,
     );
-    this.returns = new ReturnEnvironment(store, ownerCommands, {
-      now,
-      id,
-      events: options.events,
-    });
+    this.returns = new ReturnEnvironment(
+      new SQLiteTicketTerminationStore(options.storage),
+      ownerCommands,
+      {
+        now,
+        id,
+        events: options.events,
+      },
+    );
   }
 
   /**

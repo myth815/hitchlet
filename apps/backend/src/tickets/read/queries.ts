@@ -19,8 +19,8 @@ import {
   json,
   projectLease,
   type ReadRow,
-} from "../../persistence/read-projection.js";
-import { SQLiteTicketReadStore } from "../storage/read-store.js";
+} from "@hitchlet/sqlite/read-projection";
+import { SQLiteTicketReadStore } from "@hitchlet/sqlite/tickets";
 
 type Row = ReadRow;
 type TicketPageQuery = {

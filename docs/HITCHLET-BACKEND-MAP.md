@@ -6,26 +6,26 @@ Hitchlet 后端应用位于 [`apps/backend`](../apps/backend)，工作区包为 
 
 从 [源码根目录](../apps/backend/src) 按业务找代码。根部的 `server.ts` 调用 `bootstrap/`。`cli/` 保留运维命令入口。各功能的持久化与 HTTP 适配随业务模块归位。可以单独引用的业务实现链接到[工作区包](HITCHLET-PACKAGE-BOUNDARIES.md)。
 
-| 功能                          | 目录与主要入口                                                                                                                                                                          |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ticket、租约、消费者入口      | [`tickets/`](../apps/backend/src/tickets) · [`index.ts`](../apps/backend/src/tickets/index.ts)                                                                                          |
-| 申请、交付与归还              | [`workflows/rent-environment/`](../apps/backend/src/workflows/rent-environment) · [`@hitchlet/environment-lifecycle`](../packages/environment-lifecycle/src/index.ts)                   |
-| 归还与期限恢复                | [`workflows/return-environment/`](../apps/backend/src/workflows/return-environment) · [`return-environment.ts`](../apps/backend/src/workflows/return-environment/return-environment.ts) |
-| 队列、匹配与预留              | [`scheduling/`](../apps/backend/src/scheduling) · [`index.ts`](../apps/backend/src/scheduling/index.ts)                                                                                 |
-| 计算规格与限额                | [`compute/`](../apps/backend/src/compute) · [`index.ts`](../apps/backend/src/compute/index.ts)                                                                                          |
-| 网络策略与计划                | [`network/`](../apps/backend/src/network) · [`index.ts`](../apps/backend/src/network/index.ts)                                                                                          |
-| 存储授权与挂载                | [`storage/`](../apps/backend/src/storage) · [`index.ts`](../apps/backend/src/storage/index.ts)                                                                                          |
-| 环境合同、查询与拓扑          | [`environments/`](../apps/backend/src/environments) · [`index.ts`](../apps/backend/src/environments/index.ts)                                                                           |
-| Hyper-V Ubuntu 与 Docker 子池 | [`workflows/manage-infrastructure/`](../apps/backend/src/workflows/manage-infrastructure) · [`index.ts`](../apps/backend/src/workflows/manage-infrastructure/index.ts)                  |
-| VS Code 工具绑定              | [`tooling/`](../apps/backend/src/tooling) · [`index.ts`](../apps/backend/src/tooling/index.ts)                                                                                          |
-| Provider、操作与回执          | [`execution/`](../apps/backend/src/execution) · [`index.ts`](../apps/backend/src/execution/index.ts)                                                                                    |
-| 节点与容量                    | [`inventory/`](../apps/backend/src/inventory) · [`storage/machine-node-store.ts`](../apps/backend/src/inventory/storage/machine-node-store.ts)                                          |
-| 容量和主机准入                | [`capacity/`](../apps/backend/src/capacity) · [`index.ts`](../apps/backend/src/capacity/index.ts)                                                                                       |
-| 镜像与资格                    | [`images/`](../apps/backend/src/images) · [`catalog/image-queries.ts`](../apps/backend/src/images/catalog/image-queries.ts)                                                             |
-| 身份、访问、审计              | [`identity/`](../apps/backend/src/identity) · [`index.ts`](../apps/backend/src/identity/index.ts)                                                                                       |
-| 运维、备份和电源              | [`maintenance/`](../apps/backend/src/maintenance) · [`data-maintenance/maintenance.ts`](../apps/backend/src/maintenance/data-maintenance/maintenance.ts)                                |
-| SQLite、迁移与备份            | [`persistence/`](../apps/backend/src/persistence) · [`index.ts`](../apps/backend/src/persistence/index.ts)                                                                              |
-| HTTP、后台通道、启动装配      | [`bootstrap/`](../apps/backend/src/bootstrap) · [`app.ts`](../apps/backend/src/bootstrap/app.ts)                                                                                        |
+| 功能                          | 目录与主要入口                                                                                                                                                         |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ticket、租约、消费者入口      | [`tickets/`](../apps/backend/src/tickets) · [`index.ts`](../apps/backend/src/tickets/index.ts)                                                                         |
+| 申请、交付与归还              | [`workflows/rent-environment/`](../apps/backend/src/workflows/rent-environment) · [`@hitchlet/environment-lifecycle`](../packages/environment-lifecycle/src/index.ts)  |
+| 归还与期限恢复                | [`workflows/return-environment/`](../apps/backend/src/workflows/return-environment) · [`return-environment.ts`](../packages/ticket-lifecycle/src/termination.ts)       |
+| 队列、匹配与预留              | [`scheduling/`](../apps/backend/src/scheduling) · [`index.ts`](../apps/backend/src/scheduling/index.ts)                                                                |
+| 计算规格与限额                | [`compute/`](../apps/backend/src/compute) · [`index.ts`](../apps/backend/src/compute/index.ts)                                                                         |
+| 网络策略与计划                | [`network/`](../apps/backend/src/network) · [`index.ts`](../apps/backend/src/network/index.ts)                                                                         |
+| 存储授权与挂载                | [`storage/`](../apps/backend/src/storage) · [`index.ts`](../apps/backend/src/storage/index.ts)                                                                         |
+| 环境合同、查询与拓扑          | [`environments/`](../apps/backend/src/environments) · [`index.ts`](../apps/backend/src/environments/index.ts)                                                          |
+| Hyper-V Ubuntu 与 Docker 子池 | [`workflows/manage-infrastructure/`](../apps/backend/src/workflows/manage-infrastructure) · [`index.ts`](../apps/backend/src/workflows/manage-infrastructure/index.ts) |
+| VS Code 工具绑定              | [`tooling/`](../apps/backend/src/tooling) · [`index.ts`](../apps/backend/src/tooling/index.ts)                                                                         |
+| Provider、操作与回执          | [`execution/`](../apps/backend/src/execution) · [`index.ts`](../apps/backend/src/execution/index.ts)                                                                   |
+| 节点与容量                    | [`inventory/`](../apps/backend/src/inventory) · [`storage/machine-node-store.ts`](../apps/backend/src/inventory/storage/machine-node-store.ts)                         |
+| 容量和主机准入                | [`capacity/`](../apps/backend/src/capacity) · [`index.ts`](../apps/backend/src/capacity/index.ts)                                                                      |
+| 镜像与资格                    | [`images/`](../apps/backend/src/images) · [`catalog/image-queries.ts`](../apps/backend/src/images/catalog/image-queries.ts)                                            |
+| 身份、访问、审计              | [`identity/`](../apps/backend/src/identity) · [`index.ts`](../apps/backend/src/identity/index.ts)                                                                      |
+| 运维、备份和电源              | [`maintenance/`](../apps/backend/src/maintenance) · [`data-maintenance/maintenance.ts`](../apps/backend/src/maintenance/data-maintenance/maintenance.ts)               |
+| SQLite、迁移与备份            | [`persistence/`](../apps/backend/src/persistence) · [`index.ts`](../apps/backend/src/persistence/index.ts)                                                             |
+| HTTP、后台通道、启动装配      | [`bootstrap/`](../apps/backend/src/bootstrap) · [`app.ts`](../apps/backend/src/bootstrap/app.ts)                                                                       |
 
 调度、计算、网络和存储的业务调用走模块入口。跨域写入仍由工作流协调，以一个 SQLite 事务提交 Ticket、环境、容量和操作意图。
 
@@ -33,7 +33,7 @@ Hitchlet 后端应用位于 [`apps/backend`](../apps/backend)，工作区包为 
 
 1. [`bootstrap/server.ts`](../apps/backend/src/bootstrap/server.ts) 启动进程，装载配置、账本、执行适配器和后台工作。
 2. [`tickets/http/ticket-routes.ts`](../apps/backend/src/tickets/http/ticket-routes.ts) 接收申请，核对身份与权限后交给 [`tickets/lifecycle/tickets.ts`](../apps/backend/src/tickets/lifecycle/tickets.ts) 预检、匹配和冻结执行计划。
-3. [`tickets/storage/ticket-store.ts`](../apps/backend/src/tickets/storage/ticket-store.ts) 原子写入分配、租约、容量预留与待执行操作。[应用层的 Foundation 桥接](../apps/backend/src/tickets/contract/foundation-lease-contracts.ts) 和 [账本提交](../packages/sqlite/src/foundation-ticket-commit.ts) 把通用契约与实际资源记录接起来。
+3. [`tickets/storage/ticket-store.ts`](../packages/sqlite/src/tickets/reservation-store.ts) 原子写入分配、租约、容量预留与待执行操作。[应用层的 Foundation 桥接](../apps/backend/src/tickets/contract/foundation-lease-contracts.ts) 和 [账本提交](../packages/sqlite/src/foundation-ticket-commit.ts) 把通用契约与实际资源记录接起来。
 4. [`execution/operations/operation-worker.ts`](../apps/backend/src/execution/operations/operation-worker.ts) 接手持久操作，[执行调度器](../apps/backend/src/execution/dispatch/execution-dispatcher.ts) 选定 Portainer、Tart、Hyper-V 或 Simulator。Docker 容器生命周期由 Portainer 执行，节点侧的网络和工具挂载交给 Runtime Agent。
 5. [`tickets/read/queries.ts`](../apps/backend/src/tickets/read/queries.ts) 读取账本生成 Ticket 视图，关联环境由[环境查询](../packages/environments/src/environment-queries.ts)提供。清理先核实原资源已释放，再确认收回容量。
 
@@ -88,7 +88,7 @@ Hitchlet 后端应用位于 [`apps/backend`](../apps/backend)，工作区包为 
 | 文件                                                                                                                       | 职责                                                                     |
 | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | [`tickets/lifecycle/tickets.ts`](../apps/backend/src/tickets/lifecycle/tickets.ts)                                         | 编排预检、申请、调度匹配、资源预留、执行契约冻结、取消和管理撤销。       |
-| [`tickets/lifecycle/commands.ts`](../apps/backend/src/tickets/lifecycle/commands.ts)                                       | 编排针对已有 Ticket 的命令，并维护原请求的幂等回执。                     |
+| [`ticket-lifecycle/src/commands.ts`](../packages/ticket-lifecycle/src/commands.ts)                                         | 编排针对已有 Ticket 的命令，并维护原请求的幂等回执。                     |
 | [`tickets/lifecycle/leases.ts`](../apps/backend/src/tickets/lifecycle/leases.ts)                                           | 处理续租提案、有效期裁决与未确认续租对账。                               |
 | [`tickets/lifecycle/ticket-deadlines.ts`](../apps/backend/src/tickets/lifecycle/ticket-deadlines.ts)                       | 裁决排队、交付、接用和租约到期并记录终止。                               |
 | [`tickets/contract/foundation-lease-contracts.ts`](../apps/backend/src/tickets/contract/foundation-lease-contracts.ts)     | 将 Foundation Ticket 契约接入 Hitchlet 租约、履行和资源回收账本。        |
@@ -125,47 +125,47 @@ Hitchlet 后端应用位于 [`apps/backend`](../apps/backend)，工作区包为 
 
 ## 持久化与权威记录
 
-| 文件                                                                                                                                                   | 职责                                                                  |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| [`persistence/index.ts`](../apps/backend/src/persistence/index.ts)                                                                                     | SQLite Worker 的调用入口，负责启动、请求、备份、完整性检查和关闭。    |
-| [`persistence/worker.ts`](../packages/sqlite/src/worker.ts)                                                                                            | 单连接串行执行数据库读写、短事务、CAS、迁移和备份。                   |
-| [`persistence/protocol.ts`](../apps/backend/src/persistence/protocol.ts)                                                                               | 定义主进程与 SQLite Worker 的请求、回执和错误协议。                   |
-| [`workflows/manage-platform/storage/admin-stores.ts`](../apps/backend/src/workflows/manage-platform/storage/admin-stores.ts)                           | 集中导出管理员相关的存储模块。                                        |
-| [`persistence/row-values.ts`](../apps/backend/src/persistence/row-values.ts)                                                                           | 处理 SQL 值、稳定 JSON、配置和制品校验及证据字段投影。                |
-| [`tickets/storage/ticket-store.ts`](../apps/backend/src/tickets/storage/ticket-store.ts)                                                               | 持久化入队、调度候选、原子容量预留和 Ticket 终止。                    |
-| [`tickets/storage/renewal-store.ts`](../apps/backend/src/tickets/storage/renewal-store.ts)                                                             | 持久化首次接用和续租提案，在写锁内裁决时间窗与版本。                  |
-| [`tickets/storage/ticket-deadline-store.ts`](../apps/backend/src/tickets/storage/ticket-deadline-store.ts)                                             | 在短事务内登记到期、资源丢失和后续回收操作。                          |
-| [`tickets/storage/foundation-lease-window.ts`](../apps/backend/src/tickets/storage/foundation-lease-window.ts)                                         | 用数据库时间核对提案和当前租约的有效窗口。                            |
-| [`tickets/storage/foundation-ticket-store.ts`](../apps/backend/src/tickets/storage/foundation-ticket-store.ts)                                         | 读取 Foundation 契约快照，并按账本 revision 校验提交。                |
-| [`tickets/storage/foundation-ticket-commit.ts`](../packages/sqlite/src/foundation-ticket-commit.ts)                                                    | 在同一写事务内提交 Foundation 契约快照与 Hitchlet 配套记录。          |
-| [`tickets/storage/termination-context.ts`](../apps/backend/src/tickets/storage/termination-context.ts)                                                 | 组织终止条件、幂等完成记录及清理相关的持久化数据。                    |
-| [`execution/storage/operation-store.ts`](../apps/backend/src/execution/storage/operation-store.ts)                                                     | 维护持久操作、重试、原生资源、就绪与清理回执及完整性对账。            |
-| [`tickets/storage/read-store.ts`](../apps/backend/src/tickets/storage/read-store.ts)                                                                   | 按授权范围读取 Ticket 和关联租约、分配的事实。                        |
-| [`identity/storage/identity-store.ts`](../apps/backend/src/identity/storage/identity-store.ts)                                                         | 保存 Bearer 凭据、浏览器会话及签发链路。                              |
-| [`inventory/storage/host-agent-store.ts`](../apps/backend/src/inventory/storage/host-agent-store.ts)                                                   | 保存物理机代理配对、登记、启动代次、心跳与观测。                      |
-| [`persistence/idempotency-store.ts`](../apps/backend/src/persistence/idempotency-store.ts)                                                             | 保存消费者原请求键、请求身份与已确认结果。                            |
-| [`audit/admin-actions/admin-command-store.ts`](../apps/backend/src/audit/admin-actions/admin-command-store.ts)                                         | 保存管理员操作的去重键、未确认或已完成回执及人工核对。                |
-| [`identity/secrets/secret-store.ts`](../apps/backend/src/identity/secrets/secret-store.ts)                                                             | 保存版本化加密秘密，并按引用读取。                                    |
-| [`access/storage/access-material-store.ts`](../apps/backend/src/access/storage/access-material-store.ts)                                               | 生成、保存、读取分配专属的 SSH 访问材料。                             |
-| [`access/storage/console-credential-store.ts`](../apps/backend/src/access/storage/console-credential-store.ts)                                         | 按 Ticket 和环境代次保存控制台凭据的签发与清理记录。                  |
-| [`inventory/storage/machine-node-store.ts`](../apps/backend/src/inventory/storage/machine-node-store.ts)                                               | 保存 Machine、Node、容量池、人机共用策略和能力与资源拓扑事实。        |
-| [`capacity/host-admission/human-use-guard.ts`](../apps/backend/src/capacity/host-admission/human-use-guard.ts)                                         | 从 Host 观察、策略、Hold 和其他分配读取共享机器准入所需的同一组事实。 |
-| [`execution/connections/provider-connection-store.ts`](../apps/backend/src/execution/connections/provider-connection-store.ts)                         | 持久化连接发现记录、修订和启用状态。                                  |
-| [`inventory/storage/hyperv-admin-store.ts`](../apps/backend/src/inventory/storage/hyperv-admin-store.ts)                                               | 保存 Hyper-V Runtime 配置、探测与模板证明。                           |
-| [`workflows/manage-infrastructure/storage/hyperv-ubuntu-store.ts`](../apps/backend/src/workflows/manage-infrastructure/storage/hyperv-ubuntu-store.ts) | 持久化平台 Ubuntu、子容量池、Docker 接入和排空回收。                  |
-| [`maintenance/storage/power-store.ts`](../apps/backend/src/maintenance/storage/power-store.ts)                                                         | 保存电源策略、能力、绑定、计划及预演记录。                            |
-| [`maintenance/storage/power-execution-store.ts`](../apps/backend/src/maintenance/storage/power-execution-store.ts)                                     | 保存真实电源动作的资格、执行状态和回执。                              |
-| [`images/storage/image-validation-store.ts`](../apps/backend/src/images/storage/image-validation-store.ts)                                             | 保存镜像草稿、制品、缓存计划与验证请求。                              |
-| [`images/storage/validation-store.ts`](../apps/backend/src/images/storage/validation-store.ts)                                                         | 保存镜像验证分配的调度、事实、终止与清理。                            |
-| [`images/storage/image-publication-store.ts`](../apps/backend/src/images/storage/image-publication-store.ts)                                           | 在写锁内核对资格证据，发布镜像并移动标签。                            |
-| [`images/storage/image-cache-store.ts`](../apps/backend/src/images/storage/image-cache-store.ts)                                                       | 保存缓存任务认领、就绪、缺失和驱逐回执。                              |
-| [`workflows/manage-platform/storage/profile-store.ts`](../apps/backend/src/workflows/manage-platform/storage/profile-store.ts)                         | 保存网络、存储 Profile 及其修订。                                     |
-| [`workflows/manage-platform/storage/profile-revocation-store.ts`](../apps/backend/src/workflows/manage-platform/storage/profile-revocation-store.ts)   | 按冻结授权找出受影响的租约，提交撤销及清理。                          |
-| [`images/storage/admin-read-store.ts`](../apps/backend/src/images/storage/admin-read-store.ts)                                                         | 生成管理侧镜像和镜像验证历史的授权读模型。                            |
-| [`workflows/manage-platform/storage/management-store.ts`](../apps/backend/src/workflows/manage-platform/storage/management-store.ts)                   | 持久化消费者、配额、策略、准入、授权范围和管理审计。                  |
-| [`maintenance/storage/maintenance-store.ts`](../apps/backend/src/maintenance/storage/maintenance-store.ts)                                             | 保存磁盘观测、暂停与恢复准入、备份、诊断和凭据轮换。                  |
-| [`maintenance/storage/history-retention.ts`](../apps/backend/src/maintenance/storage/history-retention.ts)                                             | 按保留规则清理满足条件的历史记录。                                    |
-| [`maintenance/storage/recovery-store.ts`](../apps/backend/src/maintenance/storage/recovery-store.ts)                                                   | 处理离线账本恢复、更新安装代次及控制权对账。                          |
+| 文件                                                                                                                                                 | 职责                                                                  |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| [`persistence/index.ts`](../apps/backend/src/persistence/index.ts)                                                                                   | SQLite Worker 的调用入口，负责启动、请求、备份、完整性检查和关闭。    |
+| [`persistence/worker.ts`](../packages/sqlite/src/worker.ts)                                                                                          | 单连接串行执行数据库读写、短事务、CAS、迁移和备份。                   |
+| [`persistence/protocol.ts`](../apps/backend/src/persistence/protocol.ts)                                                                             | 定义主进程与 SQLite Worker 的请求、回执和错误协议。                   |
+| [`workflows/manage-platform/storage/admin-stores.ts`](../apps/backend/src/workflows/manage-platform/storage/admin-stores.ts)                         | 集中导出管理员相关的存储模块。                                        |
+| [`persistence/row-values.ts`](../apps/backend/src/persistence/row-values.ts)                                                                         | 处理 SQL 值、稳定 JSON、配置和制品校验及证据字段投影。                |
+| [`tickets/storage/ticket-store.ts`](../packages/sqlite/src/tickets/reservation-store.ts)                                                             | 持久化入队、调度候选、原子容量预留和 Ticket 终止。                    |
+| [`tickets/storage/renewal-store.ts`](../packages/sqlite/src/tickets/renewal-store.ts)                                                                | 持久化首次接用和续租提案，在写锁内裁决时间窗与版本。                  |
+| [`tickets/storage/ticket-deadline-store.ts`](../apps/backend/src/tickets/storage/ticket-deadline-store.ts)                                           | 在短事务内登记到期、资源丢失和后续回收操作。                          |
+| [`tickets/storage/foundation-lease-window.ts`](../packages/sqlite/src/tickets/foundation-lease-window.ts)                                            | 用数据库时间核对提案和当前租约的有效窗口。                            |
+| [`tickets/storage/foundation-ticket-store.ts`](../packages/sqlite/src/tickets/foundation-ticket-store.ts)                                            | 读取 Foundation 契约快照，并按账本 revision 校验提交。                |
+| [`tickets/storage/foundation-ticket-commit.ts`](../packages/sqlite/src/foundation-ticket-commit.ts)                                                  | 在同一写事务内提交 Foundation 契约快照与 Hitchlet 配套记录。          |
+| [`tickets/storage/termination-context.ts`](../apps/backend/src/tickets/storage/termination-context.ts)                                               | 组织终止条件、幂等完成记录及清理相关的持久化数据。                    |
+| [`execution/storage/operation-store.ts`](../packages/sqlite/src/execution/operation-store.ts)                                                        | 维护持久操作、重试、原生资源、就绪与清理回执及完整性对账。            |
+| [`sqlite/src/tickets/read-store.ts`](../packages/sqlite/src/tickets/read-store.ts)                                                                   | 按授权范围读取 Ticket 和关联租约、分配的事实。                        |
+| [`identity/storage/identity-store.ts`](../apps/backend/src/identity/storage/identity-store.ts)                                                       | 保存 Bearer 凭据、浏览器会话及签发链路。                              |
+| [`inventory/storage/host-agent-store.ts`](../apps/backend/src/inventory/storage/host-agent-store.ts)                                                 | 保存物理机代理配对、登记、启动代次、心跳与观测。                      |
+| [`persistence/idempotency-store.ts`](../apps/backend/src/persistence/idempotency-store.ts)                                                           | 保存消费者原请求键、请求身份与已确认结果。                            |
+| [`audit/admin-actions/admin-command-store.ts`](../apps/backend/src/audit/admin-actions/admin-command-store.ts)                                       | 保存管理员操作的去重键、未确认或已完成回执及人工核对。                |
+| [`identity/secrets/secret-store.ts`](../apps/backend/src/identity/secrets/secret-store.ts)                                                           | 保存版本化加密秘密，并按引用读取。                                    |
+| [`access/storage/access-material-store.ts`](../apps/backend/src/access/storage/access-material-store.ts)                                             | 生成、保存、读取分配专属的 SSH 访问材料。                             |
+| [`access/storage/console-credential-store.ts`](../apps/backend/src/access/storage/console-credential-store.ts)                                       | 按 Ticket 和环境代次保存控制台凭据的签发与清理记录。                  |
+| [`inventory/storage/machine-node-store.ts`](../apps/backend/src/inventory/storage/machine-node-store.ts)                                             | 保存 Machine、Node、容量池、人机共用策略和能力与资源拓扑事实。        |
+| [`capacity/host-admission/human-use-guard.ts`](../packages/sqlite/src/tickets/machine-admission.ts)                                                  | 从 Host 观察、策略、Hold 和其他分配读取共享机器准入所需的同一组事实。 |
+| [`execution/connections/provider-connection-store.ts`](../apps/backend/src/execution/connections/provider-connection-store.ts)                       | 持久化连接发现记录、修订和启用状态。                                  |
+| [`inventory/storage/hyperv-admin-store.ts`](../apps/backend/src/inventory/storage/hyperv-admin-store.ts)                                             | 保存 Hyper-V Runtime 配置、探测与模板证明。                           |
+| [`workflows/manage-infrastructure/storage/hyperv-ubuntu-store.ts`](../packages/sqlite/src/execution/hyperv-ubuntu-store.ts)                          | 持久化平台 Ubuntu、子容量池、Docker 接入和排空回收。                  |
+| [`maintenance/storage/power-store.ts`](../apps/backend/src/maintenance/storage/power-store.ts)                                                       | 保存电源策略、能力、绑定、计划及预演记录。                            |
+| [`maintenance/storage/power-execution-store.ts`](../apps/backend/src/maintenance/storage/power-execution-store.ts)                                   | 保存真实电源动作的资格、执行状态和回执。                              |
+| [`images/storage/image-validation-store.ts`](../apps/backend/src/images/storage/image-validation-store.ts)                                           | 保存镜像草稿、制品、缓存计划与验证请求。                              |
+| [`images/storage/validation-store.ts`](../apps/backend/src/images/storage/validation-store.ts)                                                       | 保存镜像验证分配的调度、事实、终止与清理。                            |
+| [`images/storage/image-publication-store.ts`](../apps/backend/src/images/storage/image-publication-store.ts)                                         | 在写锁内核对资格证据，发布镜像并移动标签。                            |
+| [`images/storage/image-cache-store.ts`](../apps/backend/src/images/storage/image-cache-store.ts)                                                     | 保存缓存任务认领、就绪、缺失和驱逐回执。                              |
+| [`workflows/manage-platform/storage/profile-store.ts`](../apps/backend/src/workflows/manage-platform/storage/profile-store.ts)                       | 保存网络、存储 Profile 及其修订。                                     |
+| [`workflows/manage-platform/storage/profile-revocation-store.ts`](../apps/backend/src/workflows/manage-platform/storage/profile-revocation-store.ts) | 按冻结授权找出受影响的租约，提交撤销及清理。                          |
+| [`images/storage/admin-read-store.ts`](../apps/backend/src/images/storage/admin-read-store.ts)                                                       | 生成管理侧镜像和镜像验证历史的授权读模型。                            |
+| [`workflows/manage-platform/storage/management-store.ts`](../apps/backend/src/workflows/manage-platform/storage/management-store.ts)                 | 持久化消费者、配额、策略、准入、授权范围和管理审计。                  |
+| [`maintenance/storage/maintenance-store.ts`](../apps/backend/src/maintenance/storage/maintenance-store.ts)                                           | 保存磁盘观测、暂停与恢复准入、备份、诊断和凭据轮换。                  |
+| [`maintenance/storage/history-retention.ts`](../apps/backend/src/maintenance/storage/history-retention.ts)                                           | 按保留规则清理满足条件的历史记录。                                    |
+| [`maintenance/storage/recovery-store.ts`](../apps/backend/src/maintenance/storage/recovery-store.ts)                                                 | 处理离线账本恢复、更新安装代次及控制权对账。                          |
 
 ## 执行适配
 
@@ -177,24 +177,24 @@ Hitchlet 后端应用位于 [`apps/backend`](../apps/backend)，工作区包为 
 | [`images/cache/image-cache-port.ts`](../apps/backend/src/images/cache/image-cache-port.ts)                                               | 定义不同 Provider 共用的镜像缓存接口。                                   |
 | [`execution/adapters/runtime/recovery-control.ts`](../apps/backend/src/execution/adapters/runtime/recovery-control.ts)                   | 核实恢复过程中旧控制权撤销与原资源归属。                                 |
 | [`execution/adapters/runtime/runtime-credentials.ts`](../apps/backend/src/execution/adapters/runtime/runtime-credentials.ts)             | 按已批准的节点和连接修订选取凭据及远端客户端。                           |
-| [`execution/adapters/docker/portainer-provider.ts`](../apps/backend/src/execution/adapters/docker/portainer-provider.ts)                 | 经 Portainer 创建、观察、停止和清理容器及网络，并协调 Runtime 本地能力。 |
-| [`execution/adapters/docker/container-group.ts`](../apps/backend/src/execution/adapters/docker/container-group.ts)                       | 组织容器组成员、网络地址和创建参数。                                     |
-| [`execution/adapters/docker/portainer-cache.ts`](../apps/backend/src/execution/adapters/docker/portainer-cache.ts)                       | 核对 Docker 镜像 digest，拉取、检查使用状态及清除缓存。                  |
-| [`execution/adapters/docker/portainer-probe.ts`](../apps/backend/src/execution/adapters/docker/portainer-probe.ts)                       | 只读检查 Portainer 连通性、目标 Engine 和其身份。                        |
+| [`provider-portainer/src/portainer-provider.ts`](../packages/provider-portainer/src/portainer-provider.ts)                               | 经 Portainer 创建、观察、停止和清理容器及网络，并协调 Runtime 本地能力。 |
+| [`provider-portainer/src/container-group.ts`](../packages/provider-portainer/src/container-group.ts)                                     | 组织容器组成员、网络地址和创建参数。                                     |
+| [`provider-portainer/src/portainer-cache.ts`](../packages/provider-portainer/src/portainer-cache.ts)                                     | 核对 Docker 镜像 digest，拉取、检查使用状态及清除缓存。                  |
+| [`provider-portainer/src/portainer-probe.ts`](../packages/provider-portainer/src/portainer-probe.ts)                                     | 只读检查 Portainer 连通性、目标 Engine 和其身份。                        |
 | [`execution/adapters/docker/portainer-request-error.ts`](../apps/backend/src/execution/adapters/docker/portainer-request-error.ts)       | 把 Portainer 调用错误映射到阶段及统一错误类别。                          |
 | [`execution/adapters/runtime/runtime-network-port.ts`](../apps/backend/src/execution/adapters/runtime/runtime-network-port.ts)           | 定义节点侧网络的确保、检查、撤销和移除接口。                             |
 | [`execution/adapters/runtime/runtime-network-client.ts`](../apps/backend/src/execution/adapters/runtime/runtime-network-client.ts)       | 发送已认证的 Runtime 请求并读取网络、存储和工作负载事实。                |
 | [`execution/adapters/runtime/runtime-tool-packs.ts`](../apps/backend/src/execution/adapters/runtime/runtime-tool-packs.ts)               | 按原租约和容器身份挂载或卸载节点侧只读工具包。                           |
 | [`execution/adapters/ssh/ssh-readiness.ts`](../apps/backend/src/execution/adapters/ssh/ssh-readiness.ts)                                 | 通过实际 SSH 核验容器主机指纹、用户身份和工作目录。                      |
 | [`execution/adapters/hyperv/hyperv-provider.ts`](../apps/backend/src/execution/adapters/hyperv/hyperv-provider.ts)                       | 经 Hyper-V Runtime 协调 VM 的预配、就绪、停止和销毁。                    |
-| [`execution/adapters/hyperv/hyperv-runtime-client.ts`](../apps/backend/src/execution/adapters/hyperv/hyperv-runtime-client.ts)           | 实现到 Hyper-V Runtime 的认证 HTTP 请求与响应校验。                      |
+| [`provider-hyperv/src/hyperv-runtime-client.ts`](../packages/provider-hyperv/src/hyperv-runtime-client.ts)                               | 实现到 Hyper-V Runtime 的认证 HTTP 请求与响应校验。                      |
 | [`execution/adapters/hyperv/hyperv-runtime-composition.ts`](../apps/backend/src/execution/adapters/hyperv/hyperv-runtime-composition.ts) | 装配 Hyper-V 执行、回收和来宾就绪检查依赖。                              |
 | [`execution/adapters/hyperv/hyperv-runtime-resolver.ts`](../apps/backend/src/execution/adapters/hyperv/hyperv-runtime-resolver.ts)       | 从冻结的分配事实和原操作选择 Hyper-V Runtime 与清理通道。                |
 | [`execution/adapters/hyperv/hyperv-ssh-readiness.ts`](../apps/backend/src/execution/adapters/hyperv/hyperv-ssh-readiness.ts)             | 核验 Hyper-V 来宾登录、Ubuntu 身份及需要时的 Docker Engine 事实。        |
 | [`execution/adapters/hyperv/hyperv-ssh-relay.ts`](../apps/backend/src/execution/adapters/hyperv/hyperv-ssh-relay.ts)                     | 建立绑定指定 VM 的短期本地 SSH 转发。                                    |
 | [`execution/adapters/hyperv/hyperv-console.ts`](../apps/backend/src/execution/adapters/hyperv/hyperv-console.ts)                         | 经同一 Hyper-V Runtime 核对控制台接入或来宾凭据。                        |
-| [`execution/adapters/tart/tart-provider.ts`](../apps/backend/src/execution/adapters/tart/tart-provider.ts)                               | 经 Tart Runtime 协调 VM 预配、就绪、网络撤销和删除。                     |
-| [`execution/adapters/tart/tart-runtime-client.ts`](../apps/backend/src/execution/adapters/tart/tart-runtime-client.ts)                   | 实现到 Tart Runtime 的认证 HTTP 请求与响应校验。                         |
+| [`provider-tart/src/tart-provider.ts`](../packages/provider-tart/src/tart-provider.ts)                                                   | 经 Tart Runtime 协调 VM 预配、就绪、网络撤销和删除。                     |
+| [`provider-tart/src/tart-runtime-client.ts`](../packages/provider-tart/src/tart-runtime-client.ts)                                       | 实现到 Tart Runtime 的认证 HTTP 请求与响应校验。                         |
 | [`execution/adapters/tart/tart-runtime-composition.ts`](../apps/backend/src/execution/adapters/tart/tart-runtime-composition.ts)         | 装配 Tart 执行、回收和来宾就绪检查依赖。                                 |
 | [`execution/adapters/tart/tart-runtime-resolver.ts`](../apps/backend/src/execution/adapters/tart/tart-runtime-resolver.ts)               | 按分配计划与已确认节点选择 Tart Runtime。                                |
 | [`execution/adapters/tart/tart-ssh-readiness.ts`](../apps/backend/src/execution/adapters/tart/tart-ssh-readiness.ts)                     | 通过固定 SSH 检查核验 Tart 来宾就绪。                                    |

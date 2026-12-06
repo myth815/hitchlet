@@ -12,7 +12,7 @@ vi.mock("ssh2", async (original) => {
 });
 import ssh2 from "ssh2";
 import { encodeEd25519OpenSshKey } from "../src/access/storage/access-material-store.js";
-import { probeHyperVSsh } from "../src/execution/adapters/hyperv/hyperv-ssh-readiness.js";
+import { probeHyperVSsh } from "@hitchlet/provider-hyperv/ssh-readiness";
 class TestClient extends EventEmitter {
   connect = vi.fn();
   end = vi.fn();
@@ -61,7 +61,7 @@ function setup(os: "windows" | "linux" = "windows") {
 }
 it("loads the compiled Hyper-V readiness port with native Node ESM", () => {
   const url = pathToFileURL(
-    resolve("dist/execution/adapters/hyperv/hyperv-ssh-readiness.js"),
+    resolve("../../packages/provider-hyperv/dist/hyperv-ssh-readiness.js"),
   ).href;
   const r = spawnSync(
     process.execPath,

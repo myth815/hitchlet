@@ -8,13 +8,13 @@ import {
 import type {
   ResolvedTartCleanupRuntime,
   ResolvedTartRuntime,
-} from "./tart-provider.js";
+} from "@hitchlet/provider-tart/provider";
 import type { ProvisionPlan } from "../../ports/execution-port.js";
-import type { TartExecutionProviderOptions } from "./tart-provider.js";
-import { probeTartSsh } from "./tart-ssh-readiness.js";
+import type { TartExecutionProviderOptions } from "@hitchlet/provider-tart/provider";
+import { probeTartSsh } from "@hitchlet/provider-tart/ssh-readiness";
 import type { LocalSecretStore } from "../../../identity/secrets/secret-store.js";
 import type { Storage } from "../../../persistence/index.js";
-import type { RuntimeAgentJsonTransport } from "../runtime/runtime-network-client.js";
+import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 
 const TART_FACTS_TIMEOUT_MS = 30_000;
 

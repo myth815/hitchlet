@@ -17,7 +17,7 @@ import {
     type LeaseContractEvidence,
     type LeaseContractScope,
 } from "@hitchlet/ticket-policy";
-import { FoundationTicketStore } from "../storage/foundation-ticket-store.js";
+import { FoundationTicketStore } from "@hitchlet/sqlite/tickets";
 import { StorageError, type Storage } from "../../persistence/index.js";
 import type { Statement } from "../../persistence/protocol.js";
 

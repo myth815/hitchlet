@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { PortainerProbe } from "../ports/execution-port.js";
+import type { PortainerProbe } from "@hitchlet/provider-portainer";
 import { SQLiteProviderConnectionStore } from "../../workflows/manage-platform/storage/admin-stores.js";
 import {
   TartConnectionInputSchema,

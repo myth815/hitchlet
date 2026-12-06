@@ -2,7 +2,7 @@ import { SQLiteInstallationStore } from "@hitchlet/sqlite";
 import { randomUUID } from "node:crypto";
 import type { Storage } from "../../persistence/index.js";
 import { StorageError } from "../../persistence/index.js";
-import type { PortainerEvidence } from "../ports/execution-port.js";
+import type { PortainerEvidence } from "@hitchlet/provider-portainer";
 import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
 import {
   hash,

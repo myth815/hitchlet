@@ -1,7 +1,7 @@
 import { TicketDeadlineService } from "@hitchlet/ticket-lifecycle";
+import { SQLiteTicketDeadlineStore } from "@hitchlet/sqlite/tickets";
 import type { TicketLifecycleEvents } from "../events/ticket-lifecycle-events.js";
 import { StorageError, type Storage } from "../../persistence/index.js";
-import { SQLiteTicketDeadlineStore } from "../storage/ticket-deadline-store.js";
 
 /** Connects portable Ticket deadline rules to the backend's atomic SQLite operations. */
 export class TicketDeadlines extends TicketDeadlineService {

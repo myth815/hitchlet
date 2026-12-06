@@ -1,6 +1,6 @@
 import type { Storage } from "../../persistence/index.js";
 import { SQLiteImageReadStore } from "../storage/read-store.js";
-import { isRecord, json } from "../../persistence/read-projection.js";
+import { isRecord, json } from "@hitchlet/sqlite/read-projection";
 
 /** Reads a consumer's authorized published images and current version details. */
 export class ImageQueries {

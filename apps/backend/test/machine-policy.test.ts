@@ -11,7 +11,7 @@ import {
   loadMachineAdmission,
   machineAdmissionFence,
   prepareMachineAdmission,
-} from "../src/capacity/host-admission/human-use-guard.js";
+} from "@hitchlet/sqlite/tickets";
 import { HostAgents } from "../src/inventory/agents/host-agents.js";
 import { TicketService } from "../src/tickets/lifecycle/tickets.js";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";

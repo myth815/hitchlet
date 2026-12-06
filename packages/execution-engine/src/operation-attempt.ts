@@ -1,0 +1,335 @@
+import type { Inspection, OwnedResource } from "@hitchlet/execution-contract";
+import type { ExecutionFailure } from "@hitchlet/contracts/internal";
+
+/**
+ * Tracks create calls still executing in this controller process.
+ * @remarks The guard cannot establish whether a remote request completed.
+ */
+export class AllocationCreateCalls
+{
+    /** Allocation keys with an active create call. */
+    private readonly active: Set<string> = new Set<string>();
+
+    /**
+     * Reports whether an allocation has an active create.
+     * @param allocationKey - Installation-qualified allocation identifier.
+     * @returns Whether this process still owns an active create call.
+     */
+    public has(allocationKey: string): boolean
+    {
+        return this.active.has(allocationKey);
+    }
+
+    /**
+     * Marks a create call as active in this process.
+     * @param allocationKey - Installation-qualified allocation identifier.
+     */
+    public enter(allocationKey: string): void
+    {
+        this.active.add(allocationKey);
+    }
+
+    /**
+     * Releases the local create guard after the call has returned.
+     * @param allocationKey - Installation-qualified allocation identifier.
+     */
+    public leave(allocationKey: string): void
+    {
+        this.active.delete(allocationKey);
+    }
+}
+
+/** Claimed attempt's facts needed to select the next operation. */
+export interface AllocationAttempt
+{
+    /** Installation-qualified allocation identifier. */
+    readonly allocationKey: string;
+    /** Whether this intent creates the allocation. Other allocation intents clean it up. */
+    readonly provision: boolean;
+    /** Whether the allocation is still intended to exist. */
+    readonly desiredPresent: boolean;
+    /** Number of attempts counted by the durable claim. */
+    readonly attemptCount: number;
+}
+
+/** Safe reason and timing supplied by the provider failure translator. */
+export interface AllocationAttemptFailure
+{
+    /** Durable failure or pending diagnostic code. */
+    readonly diagnostic: string;
+    /** Provider detail safe to include in the operation history. */
+    readonly detail?: ExecutionFailure;
+    /** Deadline for the current readiness wait, if applicable. */
+    readonly waitUntil?: number;
+    /** Whether qualification failed and must also enter termination. */
+    readonly terminateValidation?: boolean;
+}
+
+/** Effects bound to one claimed operation by the controller. */
+export interface AllocationAttemptEffects
+{
+    /**
+     * Reads the frozen execution mode for the attempt.
+     * @returns The mode when recorded.
+     */
+    mode(): string | undefined;
+
+    /**
+     * Checks whether this create can be reconciled through its durable journal.
+     * @returns Whether the claimed operation includes the supported journal.
+     */
+    hasCreateJournal(): boolean;
+
+    /**
+     * Revalidates and renews the existing ownership fence without extending the original deadline.
+     */
+    renew(): Promise<void>;
+
+    /**
+     * Performs or reconciles the original provision operation.
+     */
+    provision(): Promise<void>;
+
+    /**
+     * Inspects actual resources after reaching the provider attempt budget.
+     */
+    inspectExhaustedProvision(): Promise<void>;
+
+    /**
+     * Cleans up or reconciles the original allocation.
+     */
+    cleanup(): Promise<void>;
+
+    /**
+     * Records a deferred attempt using the current ownership fence.
+     * @param diagnostic - Reason for deferral.
+     * @param detail - Safe provider details, when available.
+     * @param waitUntil - Existing overall deadline for a pending readiness check.
+     */
+    defer(diagnostic: string, detail?: ExecutionFailure, waitUntil?: number): Promise<void>;
+
+    /**
+     * Converts a provider failure to results understood by the execution engine.
+     * @param error - Error reported by the current attempt.
+     * @returns Normalized result for the original operation.
+     */
+    classifyFailure(error: unknown): AllocationAttemptFailure;
+
+    /**
+     * Records termination of the existing qualification after an execution failure.
+     */
+    terminateValidation(): Promise<void>;
+}
+
+/**
+ * Executes one claimed intent and preserves the local guard until provider work returns.
+ * @param calls - Shared in-process guard for existing allocation creates.
+ * @param attempt - Current durable claim information relevant to dispatch.
+ * @param effects - Controller operations bound to the claimed identity.
+ */
+export async function executeAllocationAttempt(
+    calls: AllocationCreateCalls,
+    attempt: AllocationAttempt,
+    effects: AllocationAttemptEffects,
+): Promise<void>
+{
+    if (calls.has(attempt.allocationKey))
+    {
+        await effects.defer("create_call_in_flight");
+        return;
+    }
+
+    const mode: string | undefined = effects.mode();
+    const trackFlight: boolean = attempt.provision && (mode === "portainer" || mode === "tart" || mode === "hyperv");
+    if (trackFlight)
+    {
+        calls.enter(attempt.allocationKey);
+    }
+
+    try
+    {
+        if (!attempt.provision)
+        {
+            await effects.cleanup();
+            return;
+        }
+
+        if (!attempt.desiredPresent)
+        {
+            await effects.defer("allocation_terminated");
+            return;
+        }
+
+        if (trackFlight && !effects.hasCreateJournal())
+        {
+            await effects.defer("untracked_create_outcome_unknown");
+            return;
+        }
+
+        if (trackFlight)
+        {
+            await withProvisionLease(effects.renew, provisionOrInspect.bind(undefined, effects, mode, attempt.attemptCount));
+        }
+        else
+        {
+            await provisionOrInspect(effects, mode, attempt.attemptCount);
+        }
+    }
+    catch (error: unknown)
+    {
+        const failure: AllocationAttemptFailure = effects.classifyFailure(error);
+        await effects.defer(failure.diagnostic, failure.detail, failure.waitUntil);
+        if (failure.terminateValidation)
+        {
+            await effects.terminateValidation();
+        }
+    }
+    finally
+    {
+        if (trackFlight)
+        {
+            calls.leave(attempt.allocationKey);
+        }
+    }
+}
+
+/** Effects for reconciling a provider attempt after the bounded attempt budget. */
+export interface ExhaustedProvisionEffects
+{
+    /**
+     * Inspects provider state after create attempts are exhausted.
+     * @returns Current provider inspection.
+     */
+    inspect(): Promise<Inspection>;
+    /**
+     * Persists resources confirmed by the final inspection.
+     * @param resources - Complete resource set from the final inspection.
+     */
+    recordObserved(resources: readonly OwnedResource[]): Promise<void>;
+    /**
+     * Checks whether any create intent remains unresolved.
+     * @returns Whether an unresolved create effect remains.
+     */
+    hasUnknownCreateEffects(): Promise<boolean>;
+    /**
+     * Completes provisioning when the final inspection found usable resources.
+     */
+    provisionObserved(): Promise<void>;
+    /**
+     * Terminates the existing validation after its final attempt failed.
+     */
+    terminateValidation(): Promise<void>;
+    /**
+     * Defers the operation with the final recovery reason.
+     * @param reason - Final recovery diagnostic.
+     */
+    defer(reason: string): Promise<void>;
+}
+
+/**
+ * Reconciles the final attempt without issuing another provider create call.
+ * @param purpose - Whether a failed validation should be terminated after unresolved recovery.
+ * @param effects - Operations tied to the original allocation and its durable claim.
+ */
+export async function recoverExhaustedProvision(
+    purpose: "validation" | "other",
+    effects: ExhaustedProvisionEffects,
+): Promise<void>
+{
+    const inspection: Inspection = await effects.inspect();
+    if (inspection.presence === "present")
+    {
+        await effects.recordObserved(inspection.evidence.objects);
+        if (!(await effects.hasUnknownCreateEffects()))
+        {
+            await effects.provisionObserved();
+            return;
+        }
+    }
+    if (purpose === "validation")
+    {
+        await effects.terminateValidation();
+        await effects.defer("validation_execution_failed");
+        return;
+    }
+    await effects.defer(
+        inspection.presence === "unknown"
+            ? `exhausted_inspection_${inspection.reason}`
+            : inspection.presence === "present"
+                ? "exhausted_inspection_found_resources"
+                : "exhausted_inspection_absent",
+    );
+}
+
+/**
+ * Selects another provision attempt or an inspection of the exhausted attempt.
+ * @param effects - Current attempt's actual provider work.
+ * @param mode - Frozen execution mode.
+ * @param count - Attempt count recorded by the durable claim.
+ * @remarks Portainer reconciles the actual create journal and Engine inventory.
+ */
+async function provisionOrInspect(effects: AllocationAttemptEffects, mode: string | undefined, count: number): Promise<void>
+{
+    if (mode !== "portainer" && count >= 5)
+    {
+        await effects.inspectExhaustedProvision();
+    }
+    else
+    {
+        await effects.provision();
+    }
+}
+
+/**
+ * Renews the current owner fence while awaiting the provider.
+ * @param renew - Revalidates and renews the same operation lease.
+ * @param execute - Work protected by the current owner's fence.
+ * @remarks A failed renewal stops the heartbeat. The provider result still goes through the existing durable fences.
+ */
+async function withProvisionLease(renew: () => Promise<void>, execute: () => Promise<void>): Promise<void>
+{
+    await renew();
+
+    let pending: Promise<void> | undefined;
+    let failed: unknown;
+
+    /**
+     * Renews only after the previous renewal finishes.
+     */
+    function tick(): void
+    {
+        if (!pending && !failed)
+        {
+            pending = renew().catch(markFailure).finally(clearPending);
+        }
+    }
+
+    /**
+     * Records the first failed renewal and stops further heartbeats.
+     * @param error - Failure reported while renewing this owner's fence.
+     */
+    function markFailure(error: unknown): void
+    {
+        failed = error;
+    }
+
+    /**
+     * Stops tracking the settled renewal.
+     */
+    function clearPending(): void
+    {
+        pending = undefined;
+    }
+
+    const timer: ReturnType<typeof setInterval> = setInterval(tick, 10_000);
+    timer.unref();
+    try
+    {
+        await execute();
+    }
+    finally
+    {
+        clearInterval(timer);
+        await pending;
+    }
+}

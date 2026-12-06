@@ -1,17 +1,13 @@
-import {
-  AcceptedAcquireRequestSchema,
-  AccessGrantSchema,
-} from "@hitchlet/contracts";
-import { isLeaseAccessible } from "@hitchlet/access";
+import { issueLeaseAccessGrant, LeaseAccessIssueError } from "@hitchlet/access";
 import type { Storage } from "../../persistence/index.js";
 import { readLeaseAccessContext } from "../storage/lease-access-reader.js";
 import { toLeaseAccessFacts } from "../storage/lease-access-facts.js";
-import { createHash } from "node:crypto";
-import { SQLiteIdempotencyStore } from "../../persistence/idempotency-store.js";
+import { SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
 import { conflict, notFound } from "../../common/application-error.js";
 import type { LocalSecretStore } from "../../identity/secrets/secret-store.js";
-type Row = Record<string, string | number | bigint | null>;
-/** Owner-scoped access grant; Portainer private material is resolved only from the encrypted local store. */
+import type { ReadRow } from "@hitchlet/sqlite/read-projection";
+
+/** Backend adapter for lease access issuance; domain decisions live in @hitchlet/access. */
 export class AccessService {
   private readonly idempotency: SQLiteIdempotencyStore;
   constructor(
@@ -27,111 +23,63 @@ export class AccessService {
     key: string,
     generation: number,
   ) {
-    const hash = createHash("sha256")
-      .update(JSON.stringify({ ticketId, generation }))
-      .digest("hex");
-    const reservation = await this.idempotency.reserve({
-      consumerId,
-      scope: "tickets.access",
-      key,
-      hash,
-      ticketId,
-      now: this.now(),
-    });
-    if (reservation.row.request_hash !== hash)
-      throw conflict("idempotency_key_reused");
-    const row = await readLeaseAccessContext(
-      this.storage,
-      ticketId,
-      consumerId,
-    );
-    if (!row) throw notFound();
-    const simulator = row.execution_mode === "simulator";
-    if (
-      !simulator &&
-      row.execution_mode !== "portainer" &&
-      row.execution_mode !== "tart" &&
-      row.execution_mode !== "hyperv"
-    )
-      throw conflict("execution_mode_unsupported");
-    const facts = toLeaseAccessFacts(row);
-    if (facts.networkRevoked === true || facts.storageRevoked === true)
-      throw conflict("profile_grant_revoked");
-    if (!isLeaseAccessible(facts, generation, this.now()))
-      throw conflict("lease_not_accessible");
-    const expires = facts.expiresAtMs;
-    const request = AcceptedAcquireRequestSchema.parse(
-      parseJson(row.request_json),
-    );
-    const protocol = request.access.protocol;
-    if (protocol === "none") throw conflict("access_not_applicable");
-    let access: Record<string, unknown>;
-    let authentication: Record<string, unknown>;
-    if (simulator) {
-      access = {
-        protocol,
-        host: "simulator.invalid",
-        port: protocol === "ssh" ? 22 : 3389,
-        username: "simulator",
-        hostKeyFingerprint: protocol === "ssh" ? "SIMULATOR_ONLY" : null,
-        expiresAt: new Date(expires).toISOString(),
-      };
-      authentication = {
-        kind: "ephemeral_password",
-        password: "SIMULATOR_ONLY_NO_NETWORK_ENDPOINT",
-      };
-    } else {
-      if (
-        !this.secrets ||
-        typeof row.access_secret_ref !== "string" ||
-        typeof row.actual_resources_json !== "string"
-      )
-        throw conflict("access_material_unavailable");
-      const actual = parseJson(row.actual_resources_json);
-      const evidence =
-        typeof actual === "object" && actual !== null && "receipt" in actual
-          ? (actual as { receipt?: unknown }).receipt
-          : undefined;
-      const readyAccess =
-        typeof evidence === "object" &&
-        evidence !== null &&
-        "access" in evidence
-          ? (evidence as { access?: unknown }).access
-          : undefined;
-      if (!readyAccess || typeof readyAccess !== "object")
-        throw conflict("access_material_unavailable");
-      const endpoint = readyAccess as Record<string, unknown>;
-      const privateKey = await this.secrets.get(row.access_secret_ref);
-      access = {
-        protocol,
-        host: endpoint.host,
-        port: endpoint.port,
-        username: endpoint.username,
-        hostKeyFingerprint: endpoint.hostKeyFingerprint,
-        expiresAt: new Date(expires).toISOString(),
-      };
-      authentication = { kind: "ephemeral_private_key", privateKey };
+    try {
+      return await issueLeaseAccessGrant(
+        {
+          idempotency: {
+            reserve: async (input) => {
+              const reservation = await this.idempotency.reserve(input);
+              return {
+                requestHash:
+                  typeof reservation.row.request_hash === "string"
+                    ? reservation.row.request_hash
+                    : "",
+              };
+            },
+            finish: async (input) => {
+              await this.idempotency.finish(input);
+            },
+          },
+          readLeaseAccessContext: async (
+            requestedTicketId,
+            requestedConsumerId,
+          ) => {
+            const row: ReadRow | undefined = await readLeaseAccessContext(
+              this.storage,
+              requestedTicketId,
+              requestedConsumerId,
+            );
+            if (!row) return undefined;
+            return {
+              leaseId: String(row.lease_id),
+              leaseVersion: Number(row.lease_version),
+              executionMode:
+                typeof row.execution_mode === "string"
+                  ? row.execution_mode
+                  : null,
+              requestJson:
+                typeof row.request_json === "string" ? row.request_json : null,
+              actualResourcesJson:
+                typeof row.actual_resources_json === "string"
+                  ? row.actual_resources_json
+                  : null,
+              accessSecretRef:
+                typeof row.access_secret_ref === "string"
+                  ? row.access_secret_ref
+                  : null,
+              facts: toLeaseAccessFacts(row),
+            };
+          },
+          ...(this.secrets
+            ? { readPrivateKey: (ref: string) => this.secrets!.get(ref) }
+            : {}),
+        },
+        { consumerId, ticketId, key, generation, now: this.now },
+      );
+    } catch (error) {
+      if (!(error instanceof LeaseAccessIssueError)) throw error;
+      if (error.code === "not_found") throw notFound();
+      throw conflict(error.code);
     }
-    const grant = AccessGrantSchema.parse({
-      ticketId,
-      leaseId: row.lease_id,
-      leaseVersion: Number(row.lease_version),
-      generation,
-      access,
-      authentication,
-    });
-    await this.idempotency.finish({
-      consumerId,
-      scope: "tickets.access",
-      key,
-      hash,
-      status: 200,
-      ticketId,
-    });
-    return grant;
   }
-}
-function parseJson(value: unknown): unknown {
-  if (typeof value !== "string") throw new Error("Ticket contract unavailable");
-  return JSON.parse(value) as unknown;
 }

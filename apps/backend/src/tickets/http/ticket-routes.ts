@@ -32,9 +32,10 @@ import type { ResourceEventReader } from "../../audit/resource-history/resource-
 import type { TicketLifecycleEvents } from "../events/ticket-lifecycle-events.js";
 import { TicketCleanupProofReader } from "../fulfillment/ticket-cleanup-proof.js";
 import { TicketReadyInventoryReader } from "../fulfillment/ticket-ready-inventory.js";
-import { TicketCommandService } from "../lifecycle/commands.js";
+import { TicketCommandService } from "@hitchlet/ticket-lifecycle/commands";
+import { SQLiteTicketCommandJournal } from "@hitchlet/sqlite/tickets";
 import { isAutomaticConsumerTicket } from "../lifecycle/consumer-ticket-lifecycle.js";
-import { LeaseService } from "../lifecycle/leases.js";
+import { createLeaseService, type LeaseService } from "../lifecycle/leases.js";
 import { TicketService } from "../lifecycle/tickets.js";
 import { TicketQueries, consumerTicket } from "../read/queries.js";
 import { registerCleanupProofRoute } from "./cleanup-proof-route.js";
@@ -106,10 +107,10 @@ export function registerTicketRoutes(
   });
   const queries: TicketQueries = new TicketQueries(storage);
   const ticketCommands: TicketCommandService = new TicketCommandService(
-    storage,
+    new SQLiteTicketCommandJournal(storage),
     queries,
   );
-  const leases: LeaseService = new LeaseService(storage);
+  const leases: LeaseService = createLeaseService(storage);
 
   /**
    * Selects a Ticket representation from the request's contract preference.

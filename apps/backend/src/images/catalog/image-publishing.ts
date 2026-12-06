@@ -1,5 +1,5 @@
 import { hyperVTemplateProofMatches } from "../../inventory/capabilities/hyperv-facts.js";
-import type { PortainerProbe } from "../../execution/ports/execution-port.js";
+import type { PortainerProbe } from "@hitchlet/provider-portainer";
 import { ApplicationError } from "../../common/application-error.js";
 import type { Storage } from "../../persistence/index.js";
 import { SQLiteImagePublicationStore } from "../storage/image-publication-store.js";

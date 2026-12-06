@@ -1,14 +1,29 @@
+import {
+  AllocationCreateCalls,
+  buildProvisionPlan,
+  executeProvisionLifecycle,
+  recoverExhaustedProvision,
+  reconcileRuntimeIntegrity,
+  executeAllocationAttempt,
+  type AllocationAttemptFailure,
+  type IntegrityAuditCandidate,
+  type IntegrityAuditClaim,
+  type IntegrityManifestEntry,
+  validateExecutionInspection,
+} from "@hitchlet/execution-engine";
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
-import { RuntimeAgentResponseError } from "../adapters/runtime/runtime-network-client.js";
+import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
 import {
   PortainerRequestError,
   PortainerValidationHealthError,
-} from "../adapters/docker/portainer-request-error.js";
+} from "@hitchlet/provider-portainer/errors";
 import { supportsContainerEntrypoint } from "@hitchlet/contracts/internal";
 import { admissionOpen } from "../../maintenance/data-maintenance/maintenance.js";
 import {
   completeReturn,
+  matchesReadyReceipt,
   DeliverEnvironment,
+  recoverCleanup,
   type TicketReturns,
 } from "@hitchlet/environment-lifecycle";
 import {
@@ -16,9 +31,7 @@ import {
   type TicketLifecycleEvents,
 } from "../../tickets/events/ticket-lifecycle-events.js";
 import { createTicketReturns } from "../../workflows/return-environment/reconcile-ticket-returns.js";
-import { planCompute, provisionLimitsMatch } from "../../compute/index.js";
 import {
-  assembleProvisionPlan,
   resourceManifest,
   withResolvedProvisionMounts,
 } from "../../environments/index.js";
@@ -43,28 +56,15 @@ import type {
   ReadyReceipt,
 } from "../ports/execution-port.js";
 import { createHash } from "node:crypto";
-import { ImageValidationService } from "../../images/qualification/image-validation.js";
+import { ImageValidationService } from "@hitchlet/images";
 import { ResourceContractSchema } from "@hitchlet/contracts/schemas";
 import { SQLiteValidationStore } from "../../images/storage/validation-store.js";
-import { SQLiteOperationStore } from "../storage/operation-store.js";
-import { SQLiteHyperVUbuntuStore } from "../../workflows/manage-infrastructure/storage/hyperv-ubuntu-store.js";
+import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
+import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import type { ExecutionSelection } from "../dispatch/execution-dispatcher.js";
 
 type Row = Record<string, string | number | bigint | null>;
-/** A controller owns this guard only for calls still executing in its own process.
- * It is not persisted and is never evidence that a remote request has completed. */
-export class AllocationCreateCalls {
-  private readonly active = new Set<string>();
-  has(allocationId: string): boolean {
-    return this.active.has(allocationId);
-  }
-  enter(allocationId: string): void {
-    this.active.add(allocationId);
-  }
-  leave(allocationId: string): void {
-    this.active.delete(allocationId);
-  }
-}
+export { AllocationCreateCalls } from "@hitchlet/execution-engine";
 
 /** Shared durable executor for tenant and internal validation allocations. */
 export class OperationWorker {
@@ -140,231 +140,156 @@ export class OperationWorker {
   /** Read-only integrity audits use the provision operation as their
    * durable cursor. They never transition it out of succeeded or call create. */
   private async reconcileIntegrityAudits(): Promise<number> {
-    const epoch = this.options.controllerEpoch ?? 1;
-    const due = await this.store.dueIntegrityAudits(this.now());
-    let worked = 0;
-    for (const candidate of due) {
-      if (typeof candidate.id !== "string") continue;
-      const token = (this.options.id ?? randomUUID)();
-      const op = await this.store.claimIntegrityAudit({
-        operationId: candidate.id,
-        operationVersion: Number(candidate.version),
-        token,
-        epoch,
-        now: this.now(),
-        intervalMs: 30_000,
-      });
-      if (!op) continue;
-      worked++;
-      if (op.purpose === "infrastructure") {
-        await this.reconcileInfrastructureAudit(op, token, epoch);
-        continue;
-      }
-      const now = this.now();
-      const allocationId = stringField(val(op, "allocation_id"));
-      const ticketId = stringField(val(op, "ticket_id"));
-      const controlVersion = Number(op.control_version);
-      try {
-        const base = await this.plan(op, stringField(val(op, "id")));
-        const observationPlan: ProvisionPlan = {
-          ...base,
-          deadlineMs: now + 15_000,
-          executionPhase: "observe",
-          integritySnapshot: op.actual_resources_json,
-        };
-        const inspection = await this.inspect(observationPlan);
-        let loss: string | undefined;
-        if (inspection.presence === "absent") loss = "RESOURCE_MISSING";
-        else if (inspection.presence === "present") {
-          if (inspection.integrity?.state === "lost")
-            loss = inspection.integrity.reason ?? "RESOURCE_INTEGRITY_LOST";
-          else if (inspection.integrity?.state !== "healthy")
-            await this.recordAuditUnknown(
-              op,
-              token,
-              allocationId,
-              ticketId,
-              controlVersion,
-              "integrity_evidence_incomplete",
-            );
-          else {
-            const expected = expectedManifest(op.actual_resources_json);
-            const journalRows = await this.store.integrityManifest(
-              allocationId,
-              Number(op.generation),
-            );
-            const journal = journalRows
-              .filter(
-                (item) =>
-                  item.ownership === "owned" &&
-                  item.observed_state === "present",
-              )
-              .map((item) => `${item.kind}:${item.id}`)
-              .sort();
-            if (
-              !expected ||
-              journalRows.some((item) => item.observed_state !== "present") ||
-              JSON.stringify(expected) !== JSON.stringify(journal)
-            ) {
-              await this.recordAuditUnknown(
-                op,
-                token,
-                allocationId,
-                ticketId,
-                controlVersion,
-                "persisted_resource_manifest_incomplete",
-              );
-              continue;
-            }
-            const actual = inspection.evidence.objects
-              .filter((item) => item.ownership === "owned")
-              .map((item) => `${item.kind}:${item.id}`)
-              .sort();
-            if (JSON.stringify(expected) !== JSON.stringify(actual)) {
-              const expectedSet = new Set(expected);
-              const ownedOrphans = actual.filter(
-                (item) => !expectedSet.has(item),
-              );
-              loss = ownedOrphans.length
-                ? `RESOURCE_MANIFEST_DRIFT; ownedOrphans=${ownedOrphans.join(",")}`
-                : "RESOURCE_MANIFEST_DRIFT";
-            } else
-              await this.store.recordIntegrityAudit({
-                operationId: stringField(val(op, "id")),
-                allocationId,
-                ticketId,
-                token,
-                operationVersion: Number(op.version),
-                controlVersion,
-                epoch,
-                now: this.now(),
-                state: "healthy",
-                ...(inspection.accessEndpointUpdate
-                  ? {
-                      endpointHost: inspection.accessEndpointUpdate.host,
-                      ...(inspection.accessEndpointUpdate.port !== undefined
-                        ? { endpointPort: inspection.accessEndpointUpdate.port }
-                        : {}),
-                    }
-                  : {}),
-              });
+    const epoch: number = this.options.controllerEpoch ?? 1;
+    const claimedRows: Map<string, Row> = new Map<string, Row>();
+    return reconcileRuntimeIntegrity({
+      now: () => this.now(),
+      dueCandidates: async () => {
+        const rows: Row[] = await this.store.dueIntegrityAudits(this.now());
+        const candidates: IntegrityAuditCandidate[] = [];
+        for (const row of rows) {
+          if (typeof row.id === "string") {
+            candidates.push({
+              operationId: row.id,
+              operationVersion: Number(row.version),
+            });
           }
-        } else {
-          await this.recordAuditUnknown(
-            op,
-            token,
-            allocationId,
-            ticketId,
-            controlVersion,
-            inspection.reason,
-          );
         }
-        if (loss) {
-          await this.ticketReturns.reportResourceLost({
-            id: ticketId,
-            version: Number(op.ticket_version),
-            detail: loss,
-            expectedControlVersion: controlVersion,
-            expectedEpoch: epoch,
-            auditOperationId: stringField(val(op, "id")),
-            auditToken: token,
-            auditOperationVersion: Number(op.version),
-          });
-        }
-      } catch {
-        await this.recordAuditUnknown(
-          op,
+        return candidates;
+      },
+      claim: async (candidate): Promise<IntegrityAuditClaim | undefined> => {
+        const token: string = (this.options.id ?? randomUUID)();
+        const row: Row | undefined = await this.store.claimIntegrityAudit({
+          operationId: candidate.operationId,
+          operationVersion: candidate.operationVersion,
           token,
-          allocationId,
-          ticketId,
-          controlVersion,
-          "integrity_observation_failed",
+          epoch,
+          now: this.now(),
+          intervalMs: 30_000,
+        });
+        if (!row) return undefined;
+        const operationId: string = stringField(val(row, "id"));
+        const infrastructure: boolean = val(row, "purpose") === "infrastructure";
+        const receipt: Record<string, unknown> = parseObject(row.result_json);
+        const expectedInfrastructure: Record<string, unknown> = infrastructure
+          ? objectValue(receipt.infrastructure)
+          : {};
+        const claim: IntegrityAuditClaim = {
+          operationId,
+          allocationId: stringField(val(row, "allocation_id")),
+          ticketId:
+            typeof row.ticket_id === "string" ? row.ticket_id : undefined,
+          generation: Number(row.generation),
+          ticketVersion: Number(row.ticket_version),
+          token,
+          operationVersion: Number(row.version),
+          controlVersion: Number(row.control_version),
+          epoch,
+          kind: infrastructure ? "infrastructure" : "ticket",
+          integritySnapshot: row.actual_resources_json,
+          expectedManifest: infrastructure
+            ? undefined
+            : expectedManifest(row.actual_resources_json),
+          expectedInfrastructureIdentity: {
+            vmId:
+              typeof expectedInfrastructure.vmId === "string"
+                ? expectedInfrastructure.vmId
+                : undefined,
+            guestSystemUuid:
+              typeof expectedInfrastructure.guestSystemUuid === "string"
+                ? expectedInfrastructure.guestSystemUuid
+                : undefined,
+            engineId:
+              typeof expectedInfrastructure.engineId === "string"
+                ? expectedInfrastructure.engineId
+                : undefined,
+          },
+          expectedInfrastructureManifestHash:
+            typeof receipt.manifestHash === "string"
+              ? receipt.manifestHash
+              : undefined,
+        };
+        if (!infrastructure) stringField(claim.ticketId);
+        claimedRows.set(token, row);
+        return claim;
+      },
+      plan: async (claim) => {
+        const row: Row | undefined = claimedRows.get(claim.token);
+        if (!row) throw new Error("Integrity audit claim row is unavailable");
+        return this.plan(row, claim.operationId);
+      },
+      inspect: (plan) => this.inspect(plan),
+      integrityManifest: async (claim) => {
+        const rows: Row[] = await this.store.integrityManifest(
+          claim.allocationId,
+          claim.generation,
         );
-      }
-    }
-    return worked;
-  }
-  /** Rechecks the VM and its original Engine without creating or releasing resources. */
-  private async reconcileInfrastructureAudit(
-    op: Row,
-    token: string,
-    epoch: number,
-  ): Promise<void> {
-    const operationId: string = stringField(val(op, "id"));
-    let observed: "running" | "stopped" | "absent" | "unknown" = "unknown";
-    let diagnostic: string | null = "integrity_observation_failed";
-    try {
-      const base: ProvisionPlan = await this.plan(op, operationId);
-      const inspection: Inspection = await this.inspect({
-        ...base,
-        deadlineMs: this.now() + 15_000,
-        executionPhase: "observe",
-        integritySnapshot: op.actual_resources_json,
-      });
-      if (inspection.presence === "absent") {
-        observed = "absent";
-        diagnostic = "native_vm_missing";
-      } else if (inspection.presence === "unknown") {
-        diagnostic = inspection.reason;
-      } else if (inspection.integrity?.reason === "native_vm_not_running") {
-        observed = "stopped";
-        diagnostic = inspection.integrity.reason;
-      } else if (
-        inspection.integrity?.state === "healthy" &&
-        inspection.infrastructure
-      ) {
-        const receipt: Record<string, unknown> = parseObject(op.result_json);
-        const expected: Record<string, unknown> = objectValue(
-          receipt.infrastructure,
-        );
-        const actual: NonNullable<ReadyReceipt["infrastructure"]> =
-          inspection.infrastructure;
-        if (
-          actual.vmId === expected.vmId &&
-          actual.guestSystemUuid === expected.guestSystemUuid &&
-          actual.engineId === expected.engineId &&
-          resourceManifest(base, inspection.evidence.objects).manifestHash ===
-            receipt.manifestHash
-        ) {
-          observed = "running";
-          diagnostic = null;
-        } else diagnostic = "native_guest_identity_changed";
-      }
-    } catch {
-      // Uncertain evidence leaves the parent claim in place and pauses new admissions.
-    }
-    await this.store.recordInfrastructureAudit({
-      operationId,
-      allocationId: stringField(val(op, "allocation_id")),
-      token,
-      operationVersion: Number(op.version),
-      controlVersion: Number(op.control_version),
-      epoch,
-      now: this.now(),
-      observed,
-      diagnostic,
-    });
-  }
-
-  private async recordAuditUnknown(
-    op: Row,
-    token: string,
-    allocationId: string,
-    ticketId: string,
-    controlVersion: number,
-    reason: string,
-  ): Promise<void> {
-    await this.store.recordIntegrityAudit({
-      operationId: stringField(val(op, "id")),
-      allocationId,
-      ticketId,
-      token,
-      operationVersion: Number(op.version),
-      controlVersion,
-      epoch: this.options.controllerEpoch ?? 1,
-      now: this.now(),
-      state: "unknown",
-      reason,
+        return rows.map((row: Row): IntegrityManifestEntry => ({
+          key: `${stringField(val(row, "kind"))}:${stringField(val(row, "id"))}`,
+          ownership: val(row, "ownership") === "owned" ? "owned" : "reference",
+          observed:
+            val(row, "observed_state") === "present" ? "present" : "missing",
+        }));
+      },
+      manifestHash: (plan, resources) =>
+        resourceManifest(plan, resources).manifestHash,
+      recordTicketAudit: async (claim, result) => {
+        try {
+          await this.store.recordIntegrityAudit({
+            operationId: claim.operationId,
+            allocationId: claim.allocationId,
+            ticketId: stringField(claim.ticketId),
+            token: claim.token,
+            operationVersion: claim.operationVersion,
+            controlVersion: claim.controlVersion,
+            epoch: claim.epoch,
+            now: this.now(),
+            state: result.state,
+            ...(result.reason !== undefined ? { reason: result.reason } : {}),
+            ...(result.endpointHost !== undefined
+              ? { endpointHost: result.endpointHost }
+              : {}),
+            ...(result.endpointPort !== undefined
+              ? { endpointPort: result.endpointPort }
+              : {}),
+          });
+        } finally {
+          claimedRows.delete(claim.token);
+        }
+      },
+      reportResourceLost: async (claim, reason) => {
+        try {
+          await this.ticketReturns.reportResourceLost({
+            id: stringField(claim.ticketId),
+            version: claim.ticketVersion,
+            detail: reason,
+            expectedControlVersion: claim.controlVersion,
+            expectedEpoch: claim.epoch,
+            auditOperationId: claim.operationId,
+            auditToken: claim.token,
+            auditOperationVersion: claim.operationVersion,
+          });
+        } finally {
+          claimedRows.delete(claim.token);
+        }
+      },
+      recordInfrastructureAudit: async (claim, result) => {
+        try {
+          await this.store.recordInfrastructureAudit({
+            operationId: claim.operationId,
+            allocationId: claim.allocationId,
+            token: claim.token,
+            operationVersion: claim.operationVersion,
+            controlVersion: claim.controlVersion,
+            epoch: claim.epoch,
+            now: this.now(),
+            observed: result.observed,
+            diagnostic: result.diagnostic,
+          });
+        } finally {
+          claimedRows.delete(claim.token);
+        }
+      },
     });
   }
   /** Run before scheduling on startup and periodically; deadlines are strict (equality is expired). */
@@ -406,163 +331,67 @@ export class OperationWorker {
       typeof op.node_id !== "string"
     )
       return false;
-    const flightKey = `${this.options.installationId}:${op.allocation_id}`;
-    if (this.createCalls.has(flightKey)) {
-      await this.defer(op, token, "create_call_in_flight");
-      return true;
-    }
-    const executionMode = parseObject(op.intent_json).executionMode;
-    const trackFlight =
-      executionMode === "portainer" ||
-      executionMode === "tart" ||
-      executionMode === "hyperv";
-    if (op.kind === "allocation.provision" && trackFlight)
-      this.createCalls.enter(flightKey);
-    try {
-      if (op.kind === "allocation.provision" && op.desired_state !== "present")
-        await this.defer(op, token, "allocation_terminated");
-      else if (
-        op.kind === "allocation.provision" &&
-        trackFlight &&
-        parseObject(op.result_json).createJournalVersion !== 1
-      )
-        await this.defer(op, token, "untracked_create_outcome_unknown");
-      else if (op.kind === "allocation.provision") {
-        const execute = async () => {
-          // Docker retries reconcile the actual create journal and Engine
-          // inventory. An attempt counter cannot replace their outcome or the
-          // caller's frozen provision deadline.
-          if (executionMode !== "portainer" && Number(op.attempt_count) >= 5)
-            await this.inspectExhaustedProvision(op, token);
-          else
-            await this.provision(op, await this.plan(op, operationId), token);
-        };
-        if (trackFlight) await this.withProvisionLease(op, token, execute);
-        else await execute();
-      } else await this.cleanup(op, token);
-    } catch (error) {
-      if (
-        error instanceof PortainerValidationHealthError &&
-        op.kind === "allocation.provision" &&
-        typeof op.image_validation_id === "string"
-      ) {
-        if (error.pending) {
-          await this.defer(
-            op,
+    await executeAllocationAttempt(
+      this.createCalls,
+      {
+        allocationKey: `${this.options.installationId}:${op.allocation_id}`,
+        provision: op.kind === "allocation.provision",
+        desiredPresent: op.desired_state === "present",
+        attemptCount: Number(op.attempt_count),
+      },
+      {
+        mode: () => executionMode(op.intent_json),
+        hasCreateJournal: () =>
+          parseObject(op.result_json).createJournalVersion === 1,
+        renew: () =>
+          this.store.assertProvisionActive(
+            String(op.id),
             token,
-            "container_healthcheck_pending",
-            undefined,
-            Number(op.deadline_ms),
-          );
-        } else {
-          await this.defer(
-            op,
-            token,
-            error.diagnostic.category === "process_exited"
-              ? "container_process_exited"
-              : "container_healthcheck_unhealthy",
-            error.diagnostic,
-          );
-          await this.validations.terminate(
-            op.image_validation_id,
-            "execution_failed",
+            Number(op.version),
             this.now(),
-          );
-        }
-        return true;
-      }
-      await this.defer(
-        op,
-        token,
-        "execution_error",
-        error instanceof PortainerRequestError
-          ? error.diagnostic
-          : error instanceof RuntimeAgentResponseError && error.diagnostic
-            ? { ...error.diagnostic, statusCode: error.statusCode }
-            : {
-                provider: "execution",
-                stage:
-                  op.kind === "allocation.provision" ? "provision" : "cleanup",
-                category: "unclassified_error",
-              },
-      );
-    } finally {
-      if (op.kind === "allocation.provision" && trackFlight)
-        this.createCalls.leave(flightKey);
-    }
+          ),
+        provision: this.provisionClaimed.bind(this, op, operationId, token),
+        inspectExhaustedProvision: this.inspectExhaustedProvision.bind(
+          this,
+          op,
+          token,
+        ),
+        cleanup: this.cleanup.bind(this, op, token),
+        defer: this.defer.bind(this, op, token),
+        classifyFailure: classifyAttemptFailure.bind(undefined, op),
+        terminateValidation: this.terminateFailedValidation.bind(this, op),
+      },
+    );
     return true;
   }
+
+  private async provisionClaimed(
+    op: Row,
+    operationId: string,
+    token: string,
+  ): Promise<void> {
+    await this.provision(op, await this.plan(op, operationId), token);
+  }
+
+  private async terminateFailedValidation(op: Row): Promise<void> {
+    if (typeof op.image_validation_id === "string") {
+      await this.validations.terminate(
+        op.image_validation_id,
+        "execution_failed",
+        this.now(),
+      );
+    }
+  }
+
   /** Explicit operator retry. The reason is persisted in both Operation and Ticket event history. */
   retryFailedOperation(operationId: string, reason: string): Promise<void> {
     return this.store.retryFailedOperation(operationId, reason, this.now());
   }
   private async inspect(plan: ProvisionPlan): Promise<Inspection> {
-    const result = await this.options.execution.inspect(plan);
-    if (result.presence === "unknown") return result;
-    const evidence = result.evidence;
-    const expected = plan.identity;
-    const identityMatches = (identity: ProvisionPlan["identity"]) =>
-      identity.installationId === expected.installationId &&
-      identity.allocationId === expected.allocationId &&
-      identity.generation === expected.generation &&
-      identity.operationId === expected.operationId &&
-      identity.purpose === expected.purpose &&
-      identity.runtimeIdentityId === expected.runtimeIdentityId &&
-      identity.connectionRevisionId === expected.connectionRevisionId;
-    if (
-      evidence.completeness !== "complete" ||
-      !identityMatches(evidence.identity) ||
-      evidence.identity.controlVersion !== expected.controlVersion ||
-      evidence.runtime.runtimeIdentityId !== expected.runtimeIdentityId ||
-      evidence.runtime.connectionRevisionId !== expected.connectionRevisionId
-    )
-      return { presence: "unknown", reason: "inventory_incomplete" };
-    if (
-      result.presence === "present" &&
-      result.evidence.objects.some(
-        (item) =>
-          !identityMatches(item.identity) ||
-          item.contractHash !== plan.resolved.contractHash,
-      )
-    )
-      return { presence: "unknown", reason: "inventory_incomplete" };
-    return result;
-  }
-
-  /** Keep this controller's bounded lease alive during slow external readiness checks.
-   * Renewal cannot extend the original provision deadline or revive an expired owner. */
-  private async withProvisionLease(
-    op: Row,
-    token: string,
-    execute: () => Promise<void>,
-  ): Promise<void> {
-    const renew = () =>
-      this.store.assertProvisionActive(
-        String(op.id),
-        token,
-        Number(op.version),
-        this.now(),
-      );
-    await renew();
-    let pending: Promise<void> | undefined;
-    let failed: unknown;
-    const timer = setInterval(() => {
-      if (pending || failed) return;
-      pending = renew()
-        .catch((error: unknown) => {
-          failed = error;
-        })
-        .finally(() => {
-          pending = undefined;
-        });
-    }, 10_000);
-    timer.unref();
-    try {
-      await execute();
-    } finally {
-      clearInterval(timer);
-      await pending;
-    }
+    return validateExecutionInspection(
+      plan,
+      await this.options.execution.inspect(plan),
+    );
   }
 
   private async inspectExhaustedProvision(
@@ -570,33 +399,25 @@ export class OperationWorker {
     token: string,
   ): Promise<void> {
     const plan = await this.plan(op, stringField(val(op, "id")));
-    const inspection = await this.inspect(plan);
-    if (inspection.presence === "present") {
-      await this.recordObjects(op, inspection.evidence.objects);
-      if (!(await this.store.unknownCreateEffects(String(op.allocation_id)))) {
-        // Exhaustion forbids another create call, but verified existing resources may still become ready.
-        await this.provision(op, plan, token, false);
-        return;
-      }
-    }
     const subject = operationSubject(op);
-    if (subject.kind === "validation") {
-      await this.validations.terminate(
-        subject.validationId,
-        "execution_failed",
-        this.now(),
-      );
-      await this.defer(op, token, "validation_execution_failed");
-      return;
-    }
-    await this.defer(
-      op,
-      token,
-      inspection.presence === "unknown"
-        ? `exhausted_inspection_${inspection.reason}`
-        : inspection.presence === "present"
-          ? "exhausted_inspection_found_resources"
-          : "exhausted_inspection_absent",
+    await recoverExhaustedProvision(
+      subject.kind === "validation" ? "validation" : "other",
+      {
+        inspect: () => this.inspect(plan),
+        recordObserved: (resources) => this.recordObjects(op, resources),
+        hasUnknownCreateEffects: () =>
+          this.store.unknownCreateEffects(String(op.allocation_id)),
+        provisionObserved: () => this.provision(op, plan, token, false),
+        terminateValidation: () =>
+          subject.kind === "validation"
+            ? this.validations.terminate(
+                subject.validationId,
+                "execution_failed",
+                this.now(),
+              )
+            : Promise.resolve(),
+        defer: (reason) => this.defer(op, token, reason),
+      },
     );
   }
   private async provision(
@@ -607,38 +428,57 @@ export class OperationWorker {
   ): Promise<void> {
     const now = this.now();
     const subject = operationSubject(op);
-    if (subject.kind === "tenant")
-      await this.delivery.begin(subject.ticketId, now);
-    else if (subject.kind === "validation")
-      await this.validations.markRunning(subject.validationId, now);
-    if (
-      op.desired_state !== "present" ||
-      Number(op.control_version) !== Number(op.allocation_control_version) ||
-      Number(op.deadline_ms) <= now
-    )
-      return this.defer(op, token);
-    let inspection = await this.inspect(plan);
-    if (inspection.presence === "unknown") return this.defer(op, token);
-    if (
-      allowCreate &&
-      parseObject(op.result_json ?? "{}").awaitedContainerHealthcheck !==
-        true &&
-      (await admissionOpen(
-        this.options.storage,
-        String(op.node_id),
-        this.now(),
-      )) &&
-      (inspection.presence === "absent" || inspection.presence === "present")
-    ) {
-      await this.options.execution.create(plan, {
-        beforeCreate: (effect) =>
-          this.store.beforeCreate({
-            operationId: String(op.id),
-            token,
-            operationVersion: Number(op.version),
-            effect,
-            now: this.now(),
-          }),
+    const intent = parseObject(op.intent_json);
+    const executionMode = intent.executionMode;
+    await executeProvisionLifecycle(
+      {
+        subject: subject.kind,
+        desiredPresent: op.desired_state === "present",
+        controlCurrent:
+          Number(op.control_version) === Number(op.allocation_control_version),
+        beforeDeadline: Number(op.deadline_ms) > now,
+        allowCreate,
+        containerHealthcheckPending:
+          parseObject(op.result_json ?? "{}").awaitedContainerHealthcheck ===
+          true,
+        requireOwnershipFence:
+          executionMode === "portainer" ||
+          executionMode === "tart" ||
+          executionMode === "hyperv",
+      },
+      {
+        begin: async () => {
+          if (subject.kind === "tenant")
+            await this.delivery.begin(subject.ticketId, now);
+          else if (subject.kind === "validation")
+            await this.validations.markRunning(subject.validationId, now);
+        },
+        inspect: () => this.inspect(plan),
+        admissionOpen: () =>
+          admissionOpen(this.options.storage, String(op.node_id), this.now()),
+        create: async () => {
+          await this.options.execution.create(plan, {
+            beforeCreate: (effect) =>
+              this.store.beforeCreate({
+                operationId: String(op.id),
+                token,
+                operationVersion: Number(op.version),
+                effect,
+                now: this.now(),
+              }),
+            assertActive: () =>
+              this.store.assertProvisionActive(
+                String(op.id),
+                token,
+                Number(op.version),
+                this.now(),
+              ),
+            recordCreated: (resource) => this.recordResource(op, resource),
+          });
+        },
+        recordObserved: (resources) => this.recordObjects(op, resources),
+        hasUnknownCreateEffects: () =>
+          this.store.unknownCreateEffects(String(op.allocation_id)),
         assertActive: () =>
           this.store.assertProvisionActive(
             String(op.id),
@@ -646,93 +486,53 @@ export class OperationWorker {
             Number(op.version),
             this.now(),
           ),
-        recordCreated: (resource) => this.recordResource(op, resource),
-      });
-      inspection = await this.inspect(plan);
-    }
-    if (
-      inspection.presence !== "present" ||
-      inspection.evidence.completeness !== "complete"
-    )
-      return this.defer(op, token);
-    await this.recordObjects(op, inspection.evidence.objects);
-    if (await this.store.unknownCreateEffects(String(op.allocation_id)))
-      return this.defer(op, token, "create_effect_outcome_unknown");
-    if (
-      parseObject(op.intent_json).executionMode === "portainer" ||
-      parseObject(op.intent_json).executionMode === "tart" ||
-      parseObject(op.intent_json).executionMode === "hyperv"
-    )
-      await this.store.assertProvisionActive(
-        String(op.id),
-        token,
-        Number(op.version),
-        this.now(),
-      );
-    const receipt = await this.options.execution.ready(
-      plan,
-      inspection.evidence,
+        ready: (inspection) =>
+          this.options.execution.ready(plan, inspection.evidence),
+        receiptMatches: (resources, receipt) =>
+          matchesReadyReceipt(plan, resources, receipt),
+        completeInfrastructure: async (receipt, resources) => {
+          await this.store.completeInfrastructure({
+            op,
+            token,
+            receipt,
+            objects: resources,
+            contractId: plan.resolved.id,
+            now: this.now(),
+          });
+        },
+        completeValidation: async (receipt, resources) => {
+          if (subject.kind !== "validation")
+            throw new Error("Validation subject changed during provision");
+          await this.validations.completeTest({
+            validationId: subject.validationId,
+            op,
+            token,
+            receipt,
+            objects: resources,
+            now: this.now(),
+          });
+        },
+        completeTenant: async (receipt, resources) => {
+          if (subject.kind !== "tenant")
+            throw new Error("Tenant subject changed during provision");
+          return this.delivery.confirm({
+            receipt,
+            executionMode: String(executionMode),
+            provisionDeadline: Number(op.deadline_ms),
+            operationId: stringField(val(op, "id")),
+            token,
+            operationVersion: Number(op.version),
+            allocationId: stringField(val(op, "allocation_id")),
+            generation: Number(op.generation),
+            controlVersion: Number(op.control_version),
+            ticketId: subject.ticketId,
+            contractId: plan.resolved.id,
+            objects: resources,
+          });
+        },
+        defer: (reason) => this.defer(op, token, reason),
+      },
     );
-    if (
-      parseObject(op.intent_json).executionMode === "portainer" ||
-      parseObject(op.intent_json).executionMode === "tart" ||
-      parseObject(op.intent_json).executionMode === "hyperv"
-    )
-      await this.store.assertProvisionActive(
-        String(op.id),
-        token,
-        Number(op.version),
-        this.now(),
-      );
-    if (!validReceipt(plan, inspection.evidence.objects, receipt))
-      return this.defer(op, token, "ready_evidence_mismatch");
-    if (subject.kind === "infrastructure") {
-      if (
-        !receipt.infrastructure ||
-        !inspection.evidence.objects.some(
-          (resource) =>
-            resource.kind === "vm" &&
-            resource.ownership === "owned" &&
-            resource.id === receipt.infrastructure?.vmId,
-        )
-      )
-        return this.defer(op, token, "ubuntu_vm_identity_mismatch");
-      await this.store.completeInfrastructure({
-        op,
-        token,
-        receipt,
-        objects: inspection.evidence.objects,
-        contractId: plan.resolved.id,
-        now: this.now(),
-      });
-      return;
-    }
-    if (subject.kind === "validation") {
-      await this.validations.completeTest({
-        validationId: subject.validationId,
-        op,
-        token,
-        receipt,
-        objects: inspection.evidence.objects,
-        now: this.now(),
-      });
-      return;
-    }
-    const delivered: boolean = await this.delivery.confirm({
-      receipt,
-      executionMode: String(parseObject(op.intent_json).executionMode),
-      provisionDeadline: Number(op.deadline_ms),
-      operationId: stringField(val(op, "id")),
-      token,
-      operationVersion: Number(op.version),
-      allocationId: stringField(val(op, "allocation_id")),
-      generation: Number(op.generation),
-      controlVersion: Number(op.control_version),
-      ticketId: subject.ticketId,
-      contractId: plan.resolved.id,
-      objects: inspection.evidence.objects,
-    });
-    if (!delivered) await this.defer(op, token);
   }
   private async recordObjects(
     op: Row,
@@ -855,16 +655,6 @@ export class OperationWorker {
     const accessRecipe = objectValue(
       parseObject(stringField(val(row, "access_recipe_json"))),
     );
-    const compute = planCompute({
-      resources: accepted.resources,
-      artifactId: stringField(val(op, "image_artifact_id")),
-      artifactRef: row.artifact_ref,
-      artifactDigest: row.content_digest,
-      mode: executionMode,
-      guestOS: row.guest_os,
-      architecture: row.architecture,
-      requirements: requirementsRow,
-    });
     const selectionHash = stringField(frozen.selectionHash);
     const boundId =
       typeof row.resolved_provision_contract_id === "string"
@@ -881,8 +671,18 @@ export class OperationWorker {
     }
     const networkContract = decodeProvisionNetwork(network, executionMode);
     const binding = stringField(val(op, "connection_revision_id"));
-    let plan = assembleProvisionPlan(
-      {
+    let plan = buildProvisionPlan({
+      executionMode,
+      compute: {
+        resources: accepted.resources,
+        artifactId: stringField(val(op, "image_artifact_id")),
+        artifactRef: row.artifact_ref,
+        artifactDigest: row.content_digest,
+        guestOS: row.guest_os,
+        architecture: row.architecture,
+        requirements: requirementsRow,
+      },
+      plan: {
         deadlineMs: Number(op.deadline_ms),
         runtimeConfig: { ...frozenConfig, executionMode },
         identity: {
@@ -895,7 +695,6 @@ export class OperationWorker {
           runtimeIdentityId: row.runtime_identity_id,
           connectionRevisionId: binding,
         },
-        ...compute,
         accessProtocol: accepted.access.protocol,
         bootstrap: {
           mechanism: stringField(requirements.mechanism),
@@ -926,14 +725,14 @@ export class OperationWorker {
               : "simulator",
         },
       },
-      {
+      components: {
         boundId,
         nodeId: row.node_id,
         selectionHash,
         network: networkContract,
         mounts,
       },
-    );
+    });
     if (
       boundId === null &&
       mounts.length &&
@@ -982,113 +781,69 @@ export class OperationWorker {
     const createOperation = await this.store.createOperation(
       stringField(val(op, "allocation_id")),
     );
-    if (!createOperation) return this.defer(op, token, "missing_create_intent");
-    if (
-      createOperation.state === "running" &&
-      Number(createOperation.locked_until_ms) > this.now()
-    )
-      return this.defer(op, token, "create_worker_lease_active");
-    let cleanupEvidence: Record<string, unknown> = {
-      verifiedAbsentAtMs: this.now(),
-      noExternalCreate: true,
-    };
-    const noExternalCreate =
-      (createOperation.state === "cancelled" &&
-        Number(createOperation.attempt_count) === 0) ||
-      (typeof op.resolved_provision_contract_id !== "string" &&
-        createOperation.state !== "succeeded");
-    if (!noExternalCreate) {
-      const baseCreatePlan = await this.plan(
-        op,
-        stringField(createOperation.id),
-      );
-      const journaled = await this.store.cleanupResources(
-        stringField(val(op, "allocation_id")),
-        Number(op.generation),
-      );
-      const journaledObjects = journaled.map((row) =>
-        journaledOwnedResource(baseCreatePlan, row),
-      );
-      const createPlan: ProvisionPlan = {
-        ...baseCreatePlan,
+    let baseCleanupPlan: ProvisionPlan | undefined;
+    const loadBaseCleanupPlan = async (): Promise<ProvisionPlan> => {
+      if (baseCleanupPlan) return baseCleanupPlan;
+      if (!createOperation)
+        throw new Error("Cleanup create intent is unavailable");
+      const plan = await this.plan(op, stringField(val(createOperation, "id")));
+      baseCleanupPlan = {
+        ...plan,
         deadlineMs: this.now() + 30_000,
-        executionPhase: "cleanup" as const,
+        executionPhase: "cleanup",
         cleanupAuthorization: {
           cleanupOperationId: stringField(val(op, "id")),
           createOperationId: stringField(val(createOperation, "id")),
           ownerToken: token,
           operationVersion: Number(op.version),
         },
-        cleanupResources: journaledObjects,
       };
-      let createInspection = await this.inspect(createPlan);
-      if (
-        createInspection.presence === "unknown" &&
-        createInspection.reason === "runtime_identity_mismatch"
-      )
-        return this.defer(op, token, "create_runtime_unknown");
-      if (createInspection.presence === "unknown") {
-        await this.options.execution.revokeStop(createPlan);
-        createInspection = await this.inspect(createPlan);
-      }
-      if (createInspection.presence === "unknown")
-        return this.defer(op, token, "create_inventory_unknown");
-      if (createInspection.presence === "present")
-        await this.recordObjects(op, createInspection.evidence.objects);
-      if (await this.store.unknownCreateEffects(String(op.allocation_id)))
-        return this.defer(op, token, "create_effect_outcome_unknown");
-      const knownObjects =
-        createInspection.presence === "present"
-          ? createInspection.evidence.objects.filter(
-              (item) => item.ownership === "owned",
-            )
-          : [];
-      for (const row of journaled) {
-        const resource = journaledOwnedResource(createPlan, row);
-        const index = knownObjects.findIndex(
-          (item) => item.id === resource.id && item.kind === resource.kind,
-        );
-        if (index < 0) knownObjects.push(resource);
-        else
-          knownObjects[index] = {
-            ...knownObjects[index]!,
-            details: { ...knownObjects[index]!.details, ...resource.details },
-          };
-      }
-      const cleanupPlan: ProvisionPlan = {
-        ...createPlan,
-        cleanupResources: knownObjects,
-      };
-      await this.options.execution.revokeStop(cleanupPlan);
-      const rank = (item: OwnedResource) =>
-        item.kind === "container" || item.kind === "vm"
-          ? 0
-          : item.kind === "network_policy"
-            ? 2
-            : 1;
-      knownObjects.sort((a, b) => rank(a) - rank(b));
-      const destructionReceipts = [];
-      for (const item of knownObjects) {
-        const receipt = await this.options.execution.destroy(cleanupPlan, item);
-        if (receipt) destructionReceipts.push(receipt);
-      }
-      const after = await this.inspect(cleanupPlan);
-      if (after.presence !== "absent") return this.defer(op, token);
-      cleanupEvidence = {
-        verifiedAbsentAtMs: this.now(),
-        inventory: after.evidence,
-        resources: knownObjects.map((item) => ({
-          id: item.id,
-          kind: item.kind,
-          ownership: item.ownership,
-        })),
-        destructionReceipts,
-      };
-    }
+      return baseCleanupPlan;
+    };
+    const recovery = await recoverCleanup(
+      {
+        create: createOperation
+          ? {
+              state: cleanupCreateState(createOperation.state),
+              attemptCount: Number(createOperation.attempt_count),
+              leaseExpiresAtMs: Number(createOperation.locked_until_ms),
+              hasResolvedContract:
+                typeof op.resolved_provision_contract_id === "string",
+            }
+          : undefined,
+      },
+      {
+        now: this.now.bind(this),
+        createPlan: loadBaseCleanupPlan,
+        journaledResources: async (plan) => {
+          const rows = await this.store.cleanupResources(
+            stringField(val(op, "allocation_id")),
+            Number(op.generation),
+          );
+          return rows.map((row) => journaledOwnedResource(plan, row));
+        },
+        cleanupPlan: async (resources) => ({
+          ...(await loadBaseCleanupPlan()),
+          cleanupResources: resources,
+        }),
+        inspect: this.inspect.bind(this),
+        revokeStop: this.options.execution.revokeStop.bind(
+          this.options.execution,
+        ),
+        recordObserved: async (resources) => this.recordObjects(op, resources),
+        hasUnknownCreateEffects: () =>
+          this.store.unknownCreateEffects(
+            stringField(val(op, "allocation_id")),
+          ),
+        destroy: this.options.execution.destroy.bind(this.options.execution),
+        defer: (reason) => this.defer(op, token, reason),
+      },
+    );
+    if (recovery.state === "deferred") return;
     const completed: boolean = await completeReturn(
       this.store,
       {
-        cleanupEvidence,
+        cleanupEvidence: recovery.evidence,
         operationId: stringField(val(op, "id")),
         allocationId: stringField(val(op, "allocation_id")),
         ticketId: typeof op.ticket_id === "string" ? op.ticket_id : null,
@@ -1153,6 +908,66 @@ type OperationSubject =
   | { kind: "tenant"; ticketId: string }
   | { kind: "validation"; validationId: string }
   | { kind: "infrastructure" };
+function executionMode(value: unknown): string | undefined {
+  const mode = parseObject(value).executionMode;
+  return typeof mode === "string" ? mode : undefined;
+}
+
+function cleanupCreateState(
+  value: unknown,
+): "planned" | "unknown" | "running" | "succeeded" | "failed" | "cancelled" {
+  if (
+    value === "planned" ||
+    value === "unknown" ||
+    value === "running" ||
+    value === "succeeded" ||
+    value === "failed" ||
+    value === "cancelled"
+  )
+    return value;
+  throw new Error("Persisted create intent state is invalid");
+}
+
+function classifyAttemptFailure(
+  op: Row,
+  error: unknown,
+): AllocationAttemptFailure {
+  if (
+    error instanceof PortainerValidationHealthError &&
+    op.kind === "allocation.provision" &&
+    typeof op.image_validation_id === "string"
+  ) {
+    if (error.pending) {
+      return {
+        diagnostic: "container_healthcheck_pending",
+        waitUntil: Number(op.deadline_ms),
+      };
+    }
+    return {
+      diagnostic:
+        error.diagnostic.category === "process_exited"
+          ? "container_process_exited"
+          : "container_healthcheck_unhealthy",
+      detail: error.diagnostic,
+      terminateValidation: true,
+    };
+  }
+  return {
+    diagnostic: "execution_error",
+    detail:
+      error instanceof PortainerRequestError
+        ? error.diagnostic
+        : error instanceof RuntimeAgentResponseError && error.diagnostic
+          ? { ...error.diagnostic, statusCode: error.statusCode }
+          : {
+              provider: "execution",
+              stage:
+                op.kind === "allocation.provision" ? "provision" : "cleanup",
+              category: "unclassified_error",
+            },
+  };
+}
+
 function operationSubject(op: Row): OperationSubject {
   if (op.purpose === "tenant" && typeof op.ticket_id === "string")
     return { kind: "tenant", ticketId: op.ticket_id };
@@ -1218,39 +1033,6 @@ function requiredTrue(value: unknown): true {
   if (value !== true)
     throw new Error("Persisted verification requirement is missing");
   return true;
-}
-function validReceipt(
-  plan: ProvisionPlan,
-  objects: readonly OwnedResource[],
-  receipt: ReadyReceipt,
-): boolean {
-  const identity = plan.identity;
-  const ids = objects.map((item) => item.id).sort();
-  return (
-    receipt.bootstrapComplete === true &&
-    receipt.offlineLeaseEnforcement === "unsupported" &&
-    receipt.identity.installationId === identity.installationId &&
-    receipt.identity.purpose === identity.purpose &&
-    receipt.manifestId === resourceManifest(plan, objects).manifestId &&
-    receipt.manifestHash === resourceManifest(plan, objects).manifestHash &&
-    receipt.identity.allocationId === identity.allocationId &&
-    receipt.identity.generation === identity.generation &&
-    receipt.identity.operationId === identity.operationId &&
-    receipt.identity.controlVersion === identity.controlVersion &&
-    receipt.identity.runtimeIdentityId === identity.runtimeIdentityId &&
-    receipt.identity.connectionRevisionId === identity.connectionRevisionId &&
-    receipt.artifactDigest === plan.artifact.digest &&
-    receipt.contractHash === plan.resolved.contractHash &&
-    receipt.networkRevisionId === plan.resolved.network.revisionId &&
-    receipt.networkContractHash === hash(plan.resolved.network) &&
-    receipt.mountContractHash === hash(plan.resolved.mounts) &&
-    receipt.accessProtocol === plan.accessProtocol &&
-    provisionLimitsMatch(plan.resources, receipt.effectiveResources) &&
-    ids.length > 0 &&
-    new Set(ids).size === ids.length &&
-    receipt.objectIds.length === ids.length &&
-    receipt.objectIds.every((id, index) => id === ids[index])
-  );
 }
 function journaledOwnedResource(plan: ProvisionPlan, row: Row): OwnedResource {
   const id = stringField(val(row, "id"));

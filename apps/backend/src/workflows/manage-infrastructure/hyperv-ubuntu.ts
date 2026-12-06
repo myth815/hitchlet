@@ -6,7 +6,7 @@ import {
   type HyperVUbuntuView,
 } from "@hitchlet/contracts/admin";
 import type { ResourceContract } from "@hitchlet/contracts";
-import { SQLiteHyperVUbuntuStore } from "./storage/hyperv-ubuntu-store.js";
+import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import { StorageError, type Storage } from "../../persistence/index.js";
 import {
   executionEnabled,

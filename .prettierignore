@@ -18,11 +18,11 @@ scripts/vendor/picomatch-4.0.7/
 apps/backend/src/tickets/contract/foundation-lease-contracts.ts
 apps/backend/src/tooling/activations/foundation-vscode-tools.ts
 apps/backend/src/entrypoints/http/foundation-event-stream.ts
-apps/backend/src/tickets/storage/foundation-lease-window.ts
-apps/backend/src/tickets/storage/foundation-ticket-store.ts
+packages/sqlite/src/tickets/foundation-lease-window.ts
+packages/sqlite/src/tickets/foundation-ticket-store.ts
 apps/backend/test/foundation-lease.integration.test.ts
 apps/backend/test/foundation-storage-migration.test.ts
-apps/backend/test/foundation-ticket-store.test.ts
+packages/sqlite/test/foundation-ticket-store.test.ts
 apps/backend/src/tooling/activations/foundation-vscode-store.ts
 packages/resources/**/*.ts
 packages/scheduling/**/*.ts

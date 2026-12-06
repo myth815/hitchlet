@@ -1,20 +1,5 @@
-export type PortainerEvidence = Readonly<{
-  engineId: string;
-  dockerVersion: string;
-  apiVersion: string;
-  minimumApiVersion: string;
-  os: string;
-  architecture: string;
-  portainerVersion: string;
-  cpuCount: number;
-  memoryBytes: number;
-  containerCount: number;
-  unmanagedContainerCount: number;
-}>;
-export type PortainerProbe = (input: {
-  endpointUrl: string;
-  environmentId: string;
-  apiKey: string;
-}) => Promise<PortainerEvidence>;
-
+export type {
+  PortainerEvidence,
+  PortainerProbe,
+} from "@hitchlet/provider-portainer";
 export type * from "@hitchlet/execution-contract";

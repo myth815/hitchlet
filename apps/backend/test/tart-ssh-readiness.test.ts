@@ -17,7 +17,7 @@ vi.mock("ssh2", async (importOriginal) => {
   };
 });
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
-import { probeTartSsh } from "../src/execution/adapters/tart/tart-ssh-readiness.js";
+import { probeTartSsh } from "@hitchlet/provider-tart/ssh-readiness";
 
 class TestClient extends EventEmitter {
   end = vi.fn();
@@ -29,7 +29,7 @@ afterEach(() => vi.useRealTimers());
 
 it("loads the compiled provider through Node's native ESM loader", () => {
   const moduleUrl = pathToFileURL(
-    resolve("dist/execution/adapters/tart/tart-ssh-readiness.js"),
+    resolve("../../packages/provider-tart/dist/tart-ssh-readiness.js"),
   ).href;
   const result = spawnSync(
     process.execPath,

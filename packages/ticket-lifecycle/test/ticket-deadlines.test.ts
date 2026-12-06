@@ -78,4 +78,53 @@ describe("TicketDeadlineService", () =>
         );
         await expect(failing.expireDue()).rejects.toThrow("revision conflict");
     });
+
+    it("continues the expiry pass after a queued Ticket loses its compare-and-set", async () =>
+    {
+        const queuedRace: Error = new Error("revision conflict");
+        const store: TicketDeadlineStore = {
+            expiredTickets: vi.fn(async (): Promise<readonly TicketDeadline[]> => [
+                { id: "queued", phase: "queued", version: 2, claimedAtMs: null },
+                { id: "ready", phase: "ready", version: 4, claimedAtMs: 100 },
+            ]),
+            releaseExpiredQueued: vi.fn(async () =>
+            {
+                throw queuedRace;
+            }),
+            terminateExpired: vi.fn(async () => undefined),
+        };
+        const conflictClassifier: TicketDeadlineConflict = (error: unknown): boolean =>
+            error === queuedRace;
+        const lifecycle: TicketDeadlineService = new TicketDeadlineService(
+            store,
+            () => 1_000,
+            () => "cleanup-id",
+            undefined,
+            conflictClassifier,
+        );
+
+        await expect(lifecycle.expireDue()).resolves.toBe(1);
+        expect(store.terminateExpired).toHaveBeenCalledWith(expect.objectContaining({
+            id: "ready",
+            reason: "lease_expired",
+        }));
+
+        const failing: TicketDeadlineService = new TicketDeadlineService(
+            {
+                ...store,
+                expiredTickets: vi.fn(async (): Promise<readonly TicketDeadline[]> => [
+                    { id: "queued", phase: "queued", version: 2, claimedAtMs: null },
+                ]),
+                releaseExpiredQueued: vi.fn(async () =>
+                {
+                    throw new Error("disk full");
+                }),
+            },
+            () => 1_000,
+            () => "cleanup-id",
+            undefined,
+            conflictClassifier,
+        );
+        await expect(failing.expireDue()).rejects.toThrow("disk full");
+    });
 });

@@ -62,15 +62,30 @@ importers:
       '@hitchlet/maintenance':
         specifier: workspace:*
         version: link:../../packages/maintenance
+      '@hitchlet/provider-hyperv':
+        specifier: workspace:*
+        version: link:../../packages/provider-hyperv
+      '@hitchlet/provider-portainer':
+        specifier: workspace:*
+        version: link:../../packages/provider-portainer
+      '@hitchlet/provider-tart':
+        specifier: workspace:*
+        version: link:../../packages/provider-tart
       '@hitchlet/resources':
         specifier: workspace:*
         version: link:../../packages/resources
+      '@hitchlet/runtime-client':
+        specifier: workspace:*
+        version: link:../../packages/runtime-client
       '@hitchlet/scheduling':
         specifier: workspace:*
         version: link:../../packages/scheduling
       '@hitchlet/sqlite':
         specifier: workspace:*
         version: link:../../packages/sqlite
+      '@hitchlet/ticket-admission':
+        specifier: workspace:*
+        version: link:../../packages/ticket-admission
       '@hitchlet/ticket-lifecycle':
         specifier: workspace:*
         version: link:../../packages/ticket-lifecycle
@@ -157,6 +172,12 @@ importers:
         specifier: 4.1.12
         version: 4.1.12
     devDependencies:
+      '@hitchlet/provider-hyperv':
+        specifier: workspace:*
+        version: link:../../packages/provider-hyperv
+      '@hitchlet/runtime-client':
+        specifier: workspace:*
+        version: link:../../packages/runtime-client
       '@types/node':
         specifier: 24.10.0
         version: 24.10.0
@@ -168,6 +189,10 @@ importers:
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
   packages/access:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
     devDependencies:
       '@types/node':
         specifier: 24.10.0
@@ -216,9 +241,15 @@ importers:
 
   packages/environment-lifecycle:
     dependencies:
+      '@hitchlet/environments':
+        specifier: workspace:*
+        version: link:../environments
       '@hitchlet/execution-contract':
         specifier: workspace:*
         version: link:../execution-contract
+      '@hitchlet/resources':
+        specifier: workspace:*
+        version: link:../resources
     devDependencies:
       '@types/node':
         specifier: 24.10.0
@@ -270,10 +301,19 @@ importers:
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@hitchlet/environments':
+        specifier: workspace:*
+        version: link:../environments
       '@hitchlet/execution-contract':
         specifier: workspace:*
         version: link:../execution-contract
+      '@hitchlet/resources':
+        specifier: workspace:*
+        version: link:../resources
     devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
       typescript:
         specifier: 5.9.3
         version: 5.9.3
@@ -298,6 +338,19 @@ importers:
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
   packages/images:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/execution-engine':
+        specifier: workspace:*
+        version: link:../execution-engine
+      '@hitchlet/inventory':
+        specifier: workspace:*
+        version: link:../inventory
+      zod:
+        specifier: 4.1.12
+        version: 4.1.12
     devDependencies:
       '@types/node':
         specifier: 24.10.0
@@ -344,12 +397,140 @@ importers:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
+  packages/provider-hyperv:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/environments':
+        specifier: workspace:*
+        version: link:../environments
+      '@hitchlet/execution-contract':
+        specifier: workspace:*
+        version: link:../execution-contract
+      '@hitchlet/provider-ssh':
+        specifier: workspace:*
+        version: link:../provider-ssh
+      ssh2:
+        specifier: 1.17.0
+        version: 1.17.0
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      '@types/ssh2':
+        specifier: 1.15.6
+        version: 1.15.6
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/provider-portainer:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/environments':
+        specifier: workspace:*
+        version: link:../environments
+      '@hitchlet/execution-contract':
+        specifier: workspace:*
+        version: link:../execution-contract
+      '@hitchlet/images':
+        specifier: workspace:*
+        version: link:../images
+      '@hitchlet/provider-ssh':
+        specifier: workspace:*
+        version: link:../provider-ssh
+      '@hitchlet/runtime-client':
+        specifier: workspace:*
+        version: link:../runtime-client
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/provider-ssh:
+    dependencies:
+      ssh2:
+        specifier: 1.17.0
+        version: 1.17.0
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      '@types/ssh2':
+        specifier: 1.15.6
+        version: 1.15.6
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/provider-tart:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/environments':
+        specifier: workspace:*
+        version: link:../environments
+      '@hitchlet/execution-contract':
+        specifier: workspace:*
+        version: link:../execution-contract
+      '@hitchlet/provider-ssh':
+        specifier: workspace:*
+        version: link:../provider-ssh
+      ssh2:
+        specifier: 1.17.0
+        version: 1.17.0
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      '@types/ssh2':
+        specifier: 1.15.6
+        version: 1.15.6
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
   packages/resources:
     dependencies:
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
     devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/runtime-client:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
       typescript:
         specifier: 5.9.3
         version: 5.9.3
@@ -388,6 +569,30 @@ importers:
       '@differentiableai/foundation':
         specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
         version: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+      '@hitchlet/capacity':
+        specifier: workspace:*
+        version: link:../capacity
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/environment-lifecycle':
+        specifier: workspace:*
+        version: link:../environment-lifecycle
+      '@hitchlet/environments':
+        specifier: workspace:*
+        version: link:../environments
+      '@hitchlet/execution-contract':
+        specifier: workspace:*
+        version: link:../execution-contract
+      '@hitchlet/inventory':
+        specifier: workspace:*
+        version: link:../inventory
+      '@hitchlet/ticket-lifecycle':
+        specifier: workspace:*
+        version: link:../ticket-lifecycle
+      '@hitchlet/ticket-policy':
+        specifier: workspace:*
+        version: link:../ticket-policy
       better-sqlite3:
         specifier: 13.0.3
         version: 13.0.3
@@ -395,6 +600,31 @@ importers:
       '@types/better-sqlite3':
         specifier: 9.6.0
         version: 9.6.0
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/ticket-admission:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/resources':
+        specifier: workspace:*
+        version: link:../resources
+      '@hitchlet/scheduling':
+        specifier: workspace:*
+        version: link:../scheduling
+      '@hitchlet/ticket-policy':
+        specifier: workspace:*
+        version: link:../ticket-policy
+    devDependencies:
       '@types/node':
         specifier: 24.10.0
         version: 24.10.0

@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { openStorage } from "../dist/persistence/index.js";
 import { TicketService } from "../dist/tickets/lifecycle/tickets.js";
 import { TicketQueries } from "../dist/tickets/read/queries.js";
-import { LeaseService } from "../dist/tickets/lifecycle/leases.js";
+import { createLeaseService } from "../dist/tickets/lifecycle/leases.js";
 import { OperationWorker } from "../dist/execution/operations/operation-worker.js";
 import { PersistentSimulator } from "../dist/execution/adapters/simulator.js";
 import { buildApp } from "../dist/bootstrap/app.js";
@@ -57,7 +57,7 @@ async function fixture() {
     execution: new PersistentSimulator(join(dir, "external")),
     now,
   });
-  const leases = new LeaseService(storage, now);
+  const leases = createLeaseService(storage, now);
   const queries = new TicketQueries(storage, now);
   const accepted = await tickets.acquire(consumerId, "fixture-acquire", {
     image: { versionId },
@@ -499,7 +499,7 @@ describe("independent D05 protocol and lease review", () => {
     await f.storage.close();
     const storage = await openStorage(f.dataDir);
     cleanup.push(() => storage.close());
-    await new LeaseService(storage).reconcilePending();
+    await createLeaseService(storage).reconcilePending();
     const portainerApp = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
@@ -532,7 +532,7 @@ describe("independent D05 protocol and lease review", () => {
       payload: nextRequest,
     });
     expect(renewal.statusCode).toBe(202);
-    await new LeaseService(storage).reconcilePending();
+    await createLeaseService(storage).reconcilePending();
     const renewalReplay = await portainerApp.inject({
       method: "POST",
       url: `/v1/tickets/${f.ready.id}/renew`,
@@ -1356,7 +1356,7 @@ describe("independent D05 protocol and lease review", () => {
         renewalId,
         lastConfirmedExpiresAt: f.ready.lease?.expiresAt,
       });
-      await new LeaseService(f.storage).reconcilePending();
+      await createLeaseService(f.storage).reconcilePending();
       const renewal = await app.inject({
         url: `/v1/tickets/${f.ready.id}/renewals/${renewalId}`,
         headers,

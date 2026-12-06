@@ -13,12 +13,12 @@ import { tartAllocationOwnerTuple } from "@hitchlet/contracts/internal";
 import type {
   ProvisionPlan,
   ResourceJournal,
-} from "../src/execution/ports/execution-port.js";
+} from "@hitchlet/execution-contract";
 import {
   TartExecutionProvider,
   tartNetworkPlanFor,
   type TartExecutionProviderOptions,
-} from "../src/execution/adapters/tart/tart-provider.js";
+} from "@hitchlet/provider-tart/provider";
 import { assertFactsMatchPlan } from "../src/execution/adapters/tart/tart-runtime-resolver.js";
 
 function networkObservation(

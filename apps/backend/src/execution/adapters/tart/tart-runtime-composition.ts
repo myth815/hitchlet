@@ -3,7 +3,7 @@ import {
   OperationWorker,
 } from "../../operations/operation-worker.js";
 import {
-  LeaseService,
+  createLeaseService,
   TicketService,
   type TicketLifecycleEvents,
 } from "../../../tickets/index.js";
@@ -19,7 +19,7 @@ import type { ExecutionPort } from "../../ports/execution-port.js";
 import {
   TartExecutionProvider,
   type TartExecutionProviderOptions,
-} from "./tart-provider.js";
+} from "@hitchlet/provider-tart/provider";
 import {
   createTartReadinessPorts,
   resolveTartCleanupRuntime,
@@ -100,6 +100,6 @@ export function createTartExecutionComposition(
     enabledExecutionMode: options.enabledExecutionMode ?? "tart",
     now,
   });
-  const leases = new LeaseService(options.storage, now);
+  const leases = createLeaseService(options.storage, now);
   return { execution, worker, tickets, leases } as const;
 }

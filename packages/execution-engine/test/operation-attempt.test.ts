@@ -1,0 +1,141 @@
+import { expect, it, vi } from "vitest";
+import {
+    AllocationCreateCalls,
+    executeAllocationAttempt,
+} from "@hitchlet/execution-engine";
+import { recoverExhaustedProvision } from "../src/operation-attempt.js";
+import type { Inspection, OwnedResource } from "@hitchlet/execution-contract";
+import type { AllocationAttempt, AllocationAttemptEffects, ExhaustedProvisionEffects } from "../src/operation-attempt.js";
+
+const attempt: AllocationAttempt = {
+    allocationKey: "installation:allocation",
+    provision: true,
+    desiredPresent: true,
+    attemptCount: 5,
+};
+
+/**
+ * Supplies one isolated claim and its bound operations.
+ * @param mode - Frozen provider mode.
+ * @param journal - Whether the claim can be reconciled through the journal.
+ * @returns Effects whose calls can be asserted without a database or provider.
+ */
+function effectsFor(mode: string, journal: boolean): AllocationAttemptEffects
+{
+    return {
+        mode: (): string => mode,
+        hasCreateJournal: (): boolean => journal,
+        renew: vi.fn<AllocationAttemptEffects["renew"]>(),
+        provision: vi.fn<AllocationAttemptEffects["provision"]>(),
+        inspectExhaustedProvision: vi.fn<AllocationAttemptEffects["inspectExhaustedProvision"]>(),
+        cleanup: vi.fn<AllocationAttemptEffects["cleanup"]>(),
+        defer: vi.fn<AllocationAttemptEffects["defer"]>(),
+        classifyFailure: vi.fn<AllocationAttemptEffects["classifyFailure"]>(),
+        terminateValidation: vi.fn<AllocationAttemptEffects["terminateValidation"]>(),
+    };
+}
+
+it("reconciles a Portainer journal beyond the attempt budget and inspects other exhausted providers", async () =>
+{
+    const calls: AllocationCreateCalls = new AllocationCreateCalls();
+    const docker: AllocationAttemptEffects = effectsFor("portainer", true);
+    const hyperv: AllocationAttemptEffects = effectsFor("hyperv", true);
+    await executeAllocationAttempt(calls, attempt, docker);
+    await executeAllocationAttempt(calls, attempt, hyperv);
+
+    expect(docker.renew).toHaveBeenCalledTimes(1);
+    expect(docker.provision).toHaveBeenCalledTimes(1);
+    expect(docker.inspectExhaustedProvision).not.toHaveBeenCalled();
+    expect(hyperv.renew).toHaveBeenCalledTimes(1);
+    expect(hyperv.inspectExhaustedProvision).toHaveBeenCalledTimes(1);
+    expect(hyperv.provision).not.toHaveBeenCalled();
+    expect(calls.has(attempt.allocationKey)).toBe(false);
+});
+
+it("defers cleanup during an active create and forbids replay without a create journal", async () =>
+{
+    const calls: AllocationCreateCalls = new AllocationCreateCalls();
+    const docker: AllocationAttemptEffects = effectsFor("portainer", false);
+    calls.enter(attempt.allocationKey);
+    await executeAllocationAttempt(calls, { ...attempt, provision: false }, docker);
+    expect(docker.cleanup).not.toHaveBeenCalled();
+    expect(docker.defer).toHaveBeenLastCalledWith("create_call_in_flight");
+
+    calls.leave(attempt.allocationKey);
+    await executeAllocationAttempt(calls, attempt, docker);
+    expect(docker.defer).toHaveBeenLastCalledWith("untracked_create_outcome_unknown");
+    expect(docker.provision).not.toHaveBeenCalled();
+    expect(calls.has(attempt.allocationKey)).toBe(false);
+});
+
+it("reuses verified objects after exhaustion only when create effects are resolved", async () =>
+    {
+    const resource: OwnedResource = {
+        id: "vm-1",
+        kind: "vm",
+        ownership: "owned",
+        identity: {
+            installationId: "installation",
+            allocationId: "allocation",
+            generation: 1,
+            operationId: "operation",
+            controlVersion: 1,
+            purpose: "tenant",
+            runtimeIdentityId: "runtime",
+            connectionRevisionId: "connection",
+        },
+        contractHash: "contract",
+        evidence: {
+            artifactDigest: "artifact",
+            resourcesHash: "resources",
+            networkHash: "network",
+            mountsHash: "mounts",
+            accessProtocol: "none",
+        },
+    };
+    const inspection: Inspection = {
+        presence: "present",
+        evidence: {
+            completeness: "complete",
+            runtime: { runtimeIdentityId: "runtime", connectionRevisionId: "connection" },
+            identity: resource.identity,
+            objects: [resource],
+        },
+    };
+    const effects: ExhaustedProvisionEffects = {
+        inspect: vi.fn(async () => inspection),
+        recordObserved: vi.fn(async () => undefined),
+        hasUnknownCreateEffects: vi.fn(async () => false),
+        provisionObserved: vi.fn(async () => undefined),
+        terminateValidation: vi.fn(async () => undefined),
+        defer: vi.fn(async () => undefined),
+    };
+    await recoverExhaustedProvision("other", effects);
+    expect(effects.recordObserved).toHaveBeenCalledWith([resource]);
+    expect(effects.provisionObserved).toHaveBeenCalledOnce();
+    expect(effects.defer).not.toHaveBeenCalled();
+});
+
+it("defers unresolved exhausted validation after terminating its validation record", async () =>
+    {
+    const effects: ExhaustedProvisionEffects = {
+        inspect: vi.fn(async (): Promise<Inspection> => ({ presence: "absent", evidence: {
+            completeness: "complete",
+            runtime: { runtimeIdentityId: "runtime", connectionRevisionId: "connection" },
+            identity: {
+                installationId: "installation", allocationId: "allocation", generation: 1,
+                operationId: "operation", controlVersion: 1, purpose: "validation",
+                runtimeIdentityId: "runtime", connectionRevisionId: "connection",
+            },
+        } })),
+        recordObserved: vi.fn(async () => undefined),
+        hasUnknownCreateEffects: vi.fn(async () => true),
+        provisionObserved: vi.fn(async () => undefined),
+        terminateValidation: vi.fn(async () => undefined),
+        defer: vi.fn(async () => undefined),
+    };
+    await recoverExhaustedProvision("validation", effects);
+    expect(effects.terminateValidation).toHaveBeenCalledOnce();
+    expect(effects.defer).toHaveBeenCalledWith("validation_execution_failed");
+    expect(effects.provisionObserved).not.toHaveBeenCalled();
+});

@@ -1,4 +1,4 @@
-import { RuntimeAgentResponseError } from "../src/execution/adapters/runtime/runtime-network-client.js";
+import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
 // Synthetic Portainer/SSH/Runtime transports; real ordinary Ticket, Provider,
 // OperationWorker, migrated SQLite journal and proof readers. No host operations.
 import { afterEach, expect, it, vi } from "vitest";
@@ -13,9 +13,8 @@ import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/pro
 import { TicketService } from "../src/tickets/lifecycle/tickets.js";
 import { TicketQueries } from "../src/tickets/read/queries.js";
 import { OperationWorker } from "../src/execution/operations/operation-worker.js";
-import { LeaseService } from "../src/tickets/lifecycle/leases.js";
+import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import { AccessService } from "../src/access/issuance/access.js";
-import { probeSsh } from "../src/execution/adapters/ssh/ssh-readiness.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
@@ -23,8 +22,8 @@ import { HitchletClient } from "../../../packages/sdk/dist/index.js";
 import { SQLiteImagePublicationStore } from "../src/images/storage/image-publication-store.js";
 import { TicketReadyInventoryReader } from "../src/tickets/fulfillment/ticket-ready-inventory.js";
 import { TicketCleanupProofReader } from "../src/tickets/fulfillment/ticket-cleanup-proof.js";
-import { PortainerExecutionProvider } from "../src/execution/adapters/docker/portainer-provider.js";
-import { hashRuntimeNetworkRules } from "../src/execution/adapters/runtime/runtime-network-client.js";
+import { PortainerExecutionProvider } from "@hitchlet/provider-portainer/provider";
+import { hashRuntimeNetworkRules } from "@hitchlet/runtime-client";
 import type {
   RuntimeNetworkCommand,
   RuntimeNetworkResult,
@@ -32,9 +31,7 @@ import type {
   ContainerGroup,
 } from "@hitchlet/contracts/internal";
 
-vi.mock("../src/execution/adapters/ssh/ssh-readiness.js", () => ({
-  probeSsh: vi.fn(async () => {}),
-}));
+const probeSsh = vi.fn(async (): Promise<void> => undefined);
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   vi.unstubAllGlobals();
@@ -722,6 +719,7 @@ async function fixture(
     }),
     { getOrCreate },
     clock,
+    probeSsh,
   );
   const tickets = new TicketService({
     storage,
@@ -856,7 +854,7 @@ it.each([
       .soft(before)
       .toMatchObject({ value: { ticketId, completeness: "complete" } });
     if ("value" in before) expect(before.value!.objects).toHaveLength(3);
-    const leases = new LeaseService(f.storage, f.clock);
+    const leases = createLeaseService(f.storage, f.clock);
     const mismatch = await f.tickets.preview(f.consumerId, {
       image: { versionId: f.ready.pinnedImageVersionId },
       resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
@@ -1077,7 +1075,7 @@ it.each([false, true])(
     }
     expect(f.getOrCreate).not.toHaveBeenCalled();
     expect(probeSsh).not.toHaveBeenCalled();
-    const leases = new LeaseService(f.storage, f.clock);
+    const leases = createLeaseService(f.storage, f.clock);
     await leases.renew(f.consumerId, f.ready.id, "group-auto-claim", {
       generation: query.generation,
       expectedLeaseVersion: f.ready.lease!.version,
@@ -1173,7 +1171,7 @@ it("freezes explicit host scope through Provider and cleanup despite a newer emp
       egress: endpoints.map(({ destinationScope: _, ...r }) => r),
     }),
   ).not.toBe(ensure.plan.expectedRulesetHash);
-  const leases = new LeaseService(f.storage, f.clock);
+  const leases = createLeaseService(f.storage, f.clock);
   await leases.renew(f.consumerId, f.ready.id, "synthetic-host-claim", {
     generation: query.generation,
     expectedLeaseVersion: f.ready.lease!.version,
@@ -2180,7 +2178,7 @@ it("keeps claim, renew and cleanup independent of historical Docker report dates
     "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.expiresAt',?)",
     [new Date(f.clock() - 1).toISOString()],
   );
-  const leases = new LeaseService(f.storage, f.clock);
+  const leases = createLeaseService(f.storage, f.clock);
   await leases.renew(f.consumerId, f.ready.id, "claim-after-report-date", {
     generation: f.ready.lease!.generation,
     expectedLeaseVersion: f.ready.lease!.version,

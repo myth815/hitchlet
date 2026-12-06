@@ -7,7 +7,7 @@ import type {
 } from "@hitchlet/tooling";
 import { conflict, notFound } from "../../common/application-error.js";
 import type { Storage } from "../../persistence/index.js";
-import { SQLiteIdempotencyStore } from "../../persistence/idempotency-store.js";
+import { SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
 
 /** Owner-scoped lease and provision facts projected by SQLite. */
 interface ToolLeaseRow

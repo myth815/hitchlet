@@ -191,7 +191,7 @@ SQLite Worker 继续单写。用例提供类型化输入，各模块在自己的
 
 执行保留原 `OperationId`、请求摘要、分配代次、控制版本、连接修订及执行权 epoch。收到迟到回执时按原操作归档，与当前代次不符的内容不得推动现役状态。回执未知时先按原有标记和 Provider/Agent 账本核对实际对象及归属，再恢复原操作。任意阶段的 HTTP 重试使用原请求身份和当前调用者授权。保留创建、租期、清理、缓存的独立通道，慢 Provider 调用期间按时处理到期。
 
-复用[分配写事务](../apps/backend/src/tickets/storage/ticket-store.ts)、[Foundation 契约提交](../packages/sqlite/src/foundation-ticket-commit.ts)、[原操作与清理证据](../apps/backend/src/execution/storage/operation-store.ts)及[宿主共享准入](../apps/backend/src/capacity/host-admission/human-use-guard.ts)。
+复用[分配写事务](../packages/sqlite/src/tickets/reservation-store.ts)、[Foundation 契约提交](../packages/sqlite/src/foundation-ticket-commit.ts)、[原操作与清理证据](../packages/sqlite/src/execution/operation-store.ts)及[宿主共享准入](../packages/sqlite/src/tickets/machine-admission.ts)。
 
 ## 6. 迁移顺序与开工任务
 

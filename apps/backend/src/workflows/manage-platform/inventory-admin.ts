@@ -1,7 +1,7 @@
 import {
   PortainerRequestError,
   failureCategory,
-} from "../../execution/adapters/docker/portainer-request-error.js";
+} from "@hitchlet/provider-portainer/errors";
 import { SQLiteHyperVAdminStore } from "../../inventory/storage/hyperv-admin-store.js";
 import { hyperVTemplateProofMatches } from "../../inventory/capabilities/hyperv-facts.js";
 import { SQLiteProfileRevocationStore } from "./storage/profile-revocation-store.js";
@@ -16,9 +16,10 @@ import {
 import type {
   PortainerEvidence,
   PortainerProbe,
-} from "../../execution/ports/execution-port.js";
+} from "@hitchlet/provider-portainer";
 import { PortainerConnectionService } from "../../execution/connections/provider-connections.js";
-import { ImageValidationService } from "../../images/qualification/image-validation.js";
+import { ImageValidationService } from "@hitchlet/images";
+import type { ImageValidationReceipt } from "@hitchlet/images";
 import { SQLiteValidationStore } from "../../images/storage/validation-store.js";
 import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
 import { SQLiteAdminReadStore } from "../../images/storage/admin-read-store.js";
@@ -101,6 +102,7 @@ export class AdminService {
       tartFactsForRevision,
       enabledExecutionMode,
       hyperVFactsForRevision,
+      { tart: tartTemplateProofMatches, hyperV: hyperVTemplateProofMatches },
     );
   }
   discover(input: Parameters<PortainerConnectionService["discover"]>[0]) {
@@ -624,7 +626,7 @@ export class AdminService {
   }
   scheduleValidation(
     input: ImageValidationRequest & { versionId: string; requestedBy: string },
-  ) {
+  ): Promise<ImageValidationReceipt> {
     return this.validations.schedule(input);
   }
   publishVersion(id: string, expected: number) {

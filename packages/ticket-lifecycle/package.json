@@ -14,6 +14,18 @@
     "./events": {
       "types": "./dist/events.d.ts",
       "import": "./dist/events.js"
+    },
+    "./termination": {
+      "types": "./dist/termination.d.ts",
+      "import": "./dist/termination.js"
+    },
+    "./commands": {
+      "types": "./dist/commands.d.ts",
+      "import": "./dist/commands.js"
+    },
+    "./renewals": {
+      "types": "./dist/renewals.d.ts",
+      "import": "./dist/renewals.js"
     }
   },
   "scripts": {

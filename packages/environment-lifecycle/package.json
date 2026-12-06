@@ -18,7 +18,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@hitchlet/execution-contract": "workspace:*"
+    "@hitchlet/environments": "workspace:*",
+    "@hitchlet/execution-contract": "workspace:*",
+    "@hitchlet/resources": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "24.10.0",

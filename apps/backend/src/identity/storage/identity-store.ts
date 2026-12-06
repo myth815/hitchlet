@@ -3,7 +3,7 @@ import type {
   IdentityCredentialStore,
 } from "@hitchlet/identity";
 import type { Storage } from "../../persistence/index.js";
-import { json } from "../../persistence/read-projection.js";
+import { json } from "@hitchlet/sqlite/read-projection";
 
 interface IdentityRow {
   readonly id: string;

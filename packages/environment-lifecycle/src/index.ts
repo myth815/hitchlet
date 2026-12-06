@@ -16,3 +16,12 @@ export {
     type LostAllocationTermination,
     type ReturnReconciliationPort,
 } from "./ticket-returns.js";
+export { matchesReadyReceipt } from "./readiness.js";
+export {
+    recoverCleanup,
+    type CleanupCreateFacts,
+    type CleanupRecoveryEffects,
+    type CleanupRecoveryFacts,
+    type CleanupRecoveryResult,
+    type VerifiedCleanupEvidence,
+} from "./cleanup-recovery.js";

@@ -4,7 +4,7 @@ Hitchlet 后端在一个服务中装配工作区包。包公开的是业务输�
 
 ## 业务目录和可独立引用的包
 
-`apps/backend/src` 按业务组织。排查租用时，从 `tickets` 找 HTTP 与存储适配，从 `workflows` 找跨域装配，从 `execution` 找运行时执行器与原生 Provider。工作区包持有能单独运行的代码，通过显式端口接收用户身份、数据、时钟和外部操作。这样可以沿业务目录定位整条链路，也可在独立包内维护其中的稳定能力。
+`apps/backend/src` 是可执行应用的入口，目录按业务组织。最终由它选定数据库、Provider、时钟和配置，装配业务与 HTTP、CLI、后台进程。工作区包拥有规则、用例、状态和依赖端口。原生 Provider 和数据库实现也属于工作区包。业务包可以脱离后端、驱动及公网服务独立测试。当前后端还持有下文列出的待迁实现。
 
 ### 第一批
 
@@ -51,7 +51,7 @@ pnpm --filter @hitchlet/environment-lifecycle test
 - 交付接收已获批的租期，网络、存储计划接收解码后的配置。SQLite 列名、`bigint`、原始 JSON 字符串和错误解释放在对应适配器。既有资源快照与哈希编码继续按原格式保存。
 - 持久化实现内部可以使用参数化 SQL。各领域继续把具体 SQL 放在自己的存储适配中，SQLite 的驱动、连接、写锁、迁移和备份统一由 `@hitchlet/sqlite` 提供。启动和 Provider、Host、维护适配共用一个安装身份及 epoch 查询，事务中的条件仍在写锁内判断。
 - 申请占位和归还结案共享数据库事务。预留、分配、票据状态和执行意图一起提交。回收证据确认后提交容量释放和契约结案。Foundation 回执、版本检查和时钟裁决沿用同一写入边界。
-- 当前数据库继续使用既有 schema 和数据。换数据库时，先为已定义的仓储和事务端口实现新方言，再迁移并核对原 ID、版本、时间、幂等回执、尚未结束的租约与操作，以及父子容量。用同一组并发、原子性、恢复和迁移用例比较两个实现。尚未迁到具名端口的 SQL 按实际业务适配逐项转移。
+- 业务包定义读事实与写意图所需的接口。数据库替换时，应用入口接入提供相同端口的新适配器。端口以领域事实和操作结果为参数，不暴露表名、行对象、驱动错误、数据库时间语法或跨应用传递的事务句柄。测试比较同一组并发、原子性和恢复契约。需要处理原有数据时，资产、账本、回执与活动租约的迁移另作为适配层工作。
 
 ## 第二批验收
 
@@ -71,15 +71,43 @@ pnpm --filter @hitchlet/environment-lifecycle test
 
 配套 SDK 在独立生产制品的 Simulator 模式中沿同一张原票完成申请、列表、查询和提前结束。重复申请、重复结束、分配及成功清理各只有一条原记录。终态为已关闭，已清除分配并释放全部本轮容量。原生 Provider 凭据继续以各自实机报告为准。
 
-## 剩余迁出顺序
+## 当前边界
 
-子域包应该能单独读、写、测试。代理拿到一个子域任务时，输入是该包的公开契约、依赖的事实、允许修改的文件和需要验证的接点。上层沿已经存在的入口验证组合后的业务流程。
+| 能力                                           | 业务包及端口                                                                                                                                                                                                | 适配与装配                                                                                                                                                                                                                                                                                                                                                    |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ticket 提前结束、撤回及命令回执                | [终止用例](../packages/ticket-lifecycle/src/termination.ts) 使用 `TicketTerminationStore`，[回执与重放](../packages/ticket-lifecycle/src/commands.ts) 使用 `TicketCommandJournal` 和 `TicketCommandReads`。 | [SQLite 终止](../packages/sqlite/src/tickets/termination-store.ts) 负责投影授权范围、事务版本和原子写，翻译版本竞争。入口实例化适配器。事件在成功提交后通知。                                                                                                                                                                                                 |
+| 队列调度                                       | [队列编排](../packages/scheduling/src/queue.ts)按候选顺序尝试预留，接收候选和事务结果、记录版本变化后的评估。                                                                                               | [调度装配](../apps/backend/src/scheduling/queue/ticket-scheduler.ts)读取带冻结授予的票和候选，保留现有 SQLite 与 Foundation 的共同事务。                                                                                                                                                                                                                      |
+| Ticket 入队、预留、读取、续租、Foundation 账本 | Foundation 持有账本语义。现阶段候选事实适配和票据读模型仍读取 SQLite 投影。                                                                                                                                 | [SQLite 适配入口](../packages/sqlite/src/tickets/index.ts) 持有这些短事务、主机准入快照和写锁校验。预留、分配、容量、租约和执行意图仍在原事务内。                                                                                                                                                                                                             |
+| 租约访问签发                                   | [访问签发用例](../packages/access/src/lease-access-issuance.ts)处理签发、权限复查、回执与私钥读取时机。                                                                                                     | [访问装配](../apps/backend/src/access/issuance/access.ts)从 SQLite 投影当前租约与权限，接入由应用提供的密钥读取。                                                                                                                                                                                                                                             |
+| 镜像资格                                       | [资格用例](../packages/images/src/qualification.ts)消费已解码的镜像、运行时与授权事实，生成原资格意图和后续检查。                                                                                           | [SQLite 验证适配](../apps/backend/src/images/storage/validation-store.ts)持有解码、版本栅栏和原子预留。                                                                                                                                                                                                                                                       |
+| 运行时执行尝试                                 | [执行引擎](../packages/execution-engine/src/operation-attempt.ts) 持有进程内并发保护、重试与提供者回读选择。接受已领取的操作事实和绑定到原操作的效果。                                                      | [当前 Worker](../apps/backend/src/execution/operations/operation-worker.ts) 仍编排操作领取、计划重建、交付与清理对账；[操作仓储](../packages/sqlite/src/execution/operation-store.ts)负责 SQLite 领取和写入。提供者异常转换为执行引擎的语义事实。                                                                                                             |
+| Portainer、Hyper-V 和 Tart                     | 使用既有 `ExecutionPort`。Provider 从注入的端口取得运行时组件与访问材料。                                                                                                                                   | [Portainer](../packages/provider-portainer/src/index.ts)、[Hyper-V](../packages/provider-hyperv/src/index.ts) 和 [Tart](../packages/provider-tart/src/index.ts) 各自持有原生调用与回执，共用 [SSH 就绪传输](../packages/provider-ssh/src/index.ts)和 [Runtime 客户端](../packages/runtime-client/src/index.ts)。应用解析运行时连接和凭据，再装配各 Provider。 |
 
-1. **Portainer 执行适配器。** 现在的 [Portainer Provider](../apps/backend/src/execution/adapters/docker/portainer-provider.ts) 同时持有容器组、镜像缓存、资源回执和故障恢复，优先提为独立适配器包。用现有 `ExecutionPort`、`ResourceJournal`、运行时网络和访问材料端口接线。[工具包适配](../apps/backend/src/execution/adapters/runtime/runtime-tool-packs.ts)中的容器挂载判定可复用 `@hitchlet/tooling`。后端解析运行时凭据、注册 Provider，并在原事务中提交容量释放。先迁回收、未知结果、能力和镜像缓存的定向测试，再用同一张原生 Docker 票验接缝。Tart 和 Hyper-V 按各自的运行时契约分别迁出。
-2. **Ticket 交付证据。** [就绪清单](../apps/backend/src/tickets/fulfillment/ticket-ready-inventory.ts)和[清理凭据](../apps/backend/src/tickets/fulfillment/ticket-cleanup-proof.ts)中的主体、代次、资源和冻结回执匹配适合归入 `@hitchlet/environment-lifecycle`。后端通过同一授权快照提供证据。包内验证错误代次、权限、缺失项及资源冲突，SDK 集成测试确认同票读回。
-3. **执行恢复。** [运行执行器](../apps/backend/src/execution/operations/operation-worker.ts)的回执判断、重试和对账规则适合放进 `@hitchlet/execution-engine`。通过原操作、执行器和时钟接口测试崩溃恢复、结果未知和迟到对象。[操作仓储](../apps/backend/src/execution/storage/operation-store.ts)继续在同一原子事务确认资源缺席、释放容量、关闭租约并保存 Foundation 契约回执。
-4. **镜像资格。** [验证](../apps/backend/src/images/qualification/image-validation.ts)和[发布](../apps/backend/src/images/catalog/image-publishing.ts)的兼容、资格与回执判定适合放进 `@hitchlet/images`。通过有限探测及仓储接口验证不可变镜像、运行报告、清理和并发发布。版本检查与验证资源预留继续由后端事务负责。其后再处理库存观测和节点晋升规则。
+迁移判断以真实依赖方向为准。一个包能从自己的入口编译、用替代端口运行，并只从公开入口被上层引用，才算把对应职责迁出。旧目录中剩余的消费端接线仍应能定位到它使用的业务包、共享事务和物理适配。
 
-[应用入口](../apps/backend/src/bootstrap/app.ts)和 Fastify 错误映射保留在后端。入口内部可按 HTTP 职责拆成独立注册函数。跨域依赖通过公开包入口，在应用里组装。
+## 剩余业务边界和迁出次序
 
-迭代时构建目标包和依赖，运行目标包测试。涉及公开接口、事务、恢复或依赖方向时，增加直接消费者或集成场景。共享基线推送前重新验证全仓和正常部署入口。
+| 子域                   | 业务所有权与需要的端口                                                                                                                                                                                                                                                                                        | 写入与恢复边界                                                                                                                                   |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 申请、冻结授权与调度   | `ticket-policy` 处理接受和授权规则，`scheduling` 负责有序候选和层级容量可用性。迁出 [申请工作流](../apps/backend/src/workflows/rent-environment/request-environment.ts) 和 [候选事实装配](../apps/backend/src/scheduling/matching/ticket-candidate.ts) 前，以具名请求、不可变授予与候选事实代替 SQLite 投影。 | 申请重放、受理与原拒绝回执一次判定。预览由活跃候选提供；预留适配器在同一写锁重验候选、主机同意、容量与版本，并保存 Foundation 命令和原执行意图。 |
+| 接用、续租与读模型     | `ticket-lifecycle` 持有接用、续租及重放状态，消费命令和租期事实。读模型以专用查询端口读校验过的 Ticket、资源和租约。                                                                                                                                                                                          | 新提案、旧租期、决策截止、接用窗口在写锁内核验。迟到回执读原操作。                                                                               |
+| 环境、交付与归还证据   | `environments` 组合计算、网络和存储。资源包负责各自的计划与约束；`environment-lifecycle` 解释 [就绪](../apps/backend/src/tickets/fulfillment/ticket-ready-inventory.ts) 和 [清理](../apps/backend/src/tickets/fulfillment/ticket-cleanup-proof.ts) 所需的证据。环境查询从仓储取得节点和关系。                 | 版本、身份、代次、运行时修订与冻结契约来自同一快照。资源缺席、解除未知创建、释放父子容量和契约结案由适配器原子写入。                             |
+| 资源执行与恢复         | `execution-engine` 接手剩余的计划重建、未知结果恢复和回执采信。原生 Provider 报告资源身份与实际证据，机器与连接通过具名事实端口读取。                                                                                                                                                                         | 操作 ID、owner token、操作版本和控制版本随效果回传。Provider 调用在写锁外进行。释放和接管从原持久操作恢复。                                      |
+| 镜像、库存与维护       | `images` 持有镜像资格和发布语义，`inventory` 持有登记、心跳、节点能力，`maintenance` 持有维护与电源语义。管理入口负责鉴权与装配。                                                                                                                                                                             | 镜像预留、发布的版本条件及资源退场保留原子边界。主机 epoch、序列和观测一起提交。维护标记、Admission 及已有分配在同一次决策中验证。               |
+| 身份、访问、工具和审计 | `identity`、`access`、`tooling` 和 `audit` 接管剩余的业务服务、回执和投影。密钥载体和置备客户端由适配器提供。                                                                                                                                                                                                 | 访问发放、工具开关和权限撤销沿用原租约与 generation。审计和回执随原操作保存。                                                                    |
+
+对外 Ticket 接口继续用 SDK 的申请、单张查询、我的票和提前结束。包内测试分别验证状态、竞态、权限和恢复。每次迁移再运行直接消费者或现有 Simulator 路径。真实 Windows → Hyper-V Ubuntu → Docker → TurboCli 联验单独留下构建、同票、资源和回执证据。
+
+## 本次申请、续租与执行恢复接续
+
+- [Ticket admission](../packages/ticket-admission/src/index.ts)持有受理、拒绝、同键重放、预览和候选优先级。授权与资源冻结从具名事实端口读入。原票与 Foundation 账本、请求回执仍在原事务落盘，并发时返回实际获胜的 Ticket。
+- [续租](../packages/ticket-lifecycle/src/renewals.ts)持有提案、竞态结果、首领用、自动续租与决策。业务包读取 [RenewalStore](../packages/ticket-lifecycle/src/renewal-store.ts) 的语义快照。SQLite 检查原租约期限、提案截止、版本和首次接受窗口，首次接受与 Foundation 契约同一事务提交。Ticket 的到期扫描和写入由 [SQLite 适配包](../packages/sqlite/src/tickets/deadline-store.ts)衔接。排队票发生预期的并发更新时，后续到期票仍继续处理。
+- [执行引擎](../packages/execution-engine/src/index.ts)持有计划、库存身份核验、耗尽尝试后的恢复、从操作栅栏到交付确认的流程，以及巡检扫描、认领、原环境身份与证据决策。[环境生命周期](../packages/environment-lifecycle/src/cleanup-recovery.ts)处理未知创建、资源回收次序和读回缺席。执行 Worker 按原事务映射 SQLite 效果。一般执行队列认领、交付写入及验证预约重试仍有应用编排。
+- 当前候选的后端进程与配对 SDK 在 Studio 的独立存储上走通同一张票。重复申请和提前结束返回同一张票，状态依次为等待、就绪、归还中、已关闭。这次使用 Simulator 执行器。
+- Windows 主机通过只读预检，封存 Ubuntu 模板关机且可找到，Default Switch 在位，隔离端口检查为空。该预检未开启新来宾，不能替代本候选的实机执行与归还。
+
+## 本轮本机证据
+
+- Node.js 24.22.1。冻结离线安装、后端依赖构建、Foundation 风格与 Prettier 检查通过。工作区生产依赖无环。
+- 12 个相关包共 132 项通过；后端 16 套相关测试共 389 项通过。覆盖真实 SDK 请求、归还与回执重放、续租截止竞态、持久操作恢复、镜像审查、Provider 模拟、访问签发及同租约 IDE 重放。
+- 独立后端生产制品从装包目录导入 15 个工作区入口，SQLite 在临时目录成功执行并读回 10 份随包迁移。物理 Hyper-V、Portainer、Tart 本轮使用隔离夹具，实机链路待重跑。

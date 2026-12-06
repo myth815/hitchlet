@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
-import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
+import type {
+  ImageValidationContext,
+  ImageValidationStore,
+  PersistImageValidationSchedule,
+  ScheduleImageValidation,
+  ValidationStorageProfile,
+  ValidationNodeSnapshot,
+  ValidationNetworkProfile,
+  ValidationConsumer,
+  ValidationDenyRevision,
+  BlockedImageValidation,
+} from "@hitchlet/images";
 import { prepareMachineAdmission } from "../../capacity/index.js";
 import type { Storage } from "../../persistence/index.js";
 import {
@@ -9,38 +20,15 @@ import {
   type Row,
 } from "../../persistence/row-values.js";
 
-type ScheduleRequest = ImageValidationRequest & {
-  versionId: string;
-  requestedBy: string;
-};
-
-type ValidationBinding = {
-  storageProfileId: string;
-  storageProfileRevisionId: string;
-  profileVersion: number;
-  protocol: string;
-  sourceRef: string;
-  authorizedSubpath: string;
-  mountPath: string;
-  mode: "read_only" | "read_write";
-  secretVersionRef: string | null;
-};
-
-export type ValidationContext = {
-  readonly consumer: Row | undefined;
-  readonly network: Row | undefined;
-  readonly storageProfiles: ReadonlyMap<string, Row | undefined>;
-  readonly target: Row | undefined;
-  readonly deny: Row | undefined;
-};
-
-export class SQLiteValidationStore {
+export class SQLiteValidationStore implements ImageValidationStore {
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
   ) {}
 
-  async loadContext(input: ScheduleRequest): Promise<ValidationContext> {
+  async loadContext(
+    input: ScheduleImageValidation,
+  ): Promise<ImageValidationContext> {
     const [consumer, network, target, deny] = await Promise.all([
       this.db.get<Row>(
         "SELECT authorization_json,version,status,role FROM consumers WHERE id=?",
@@ -58,50 +46,167 @@ export class SQLiteValidationStore {
         "SELECT * FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1",
       ),
     ]);
-    const storageProfiles = new Map<string, Row | undefined>();
+    const mapConsumer = (
+      row: Row | undefined,
+    ): ValidationConsumer | undefined =>
+      row
+        ? {
+            id: input.requestedBy,
+            authorization: parseJson(String(row.authorization_json)),
+            version: integer(row.version),
+            status: String(row.status),
+            role: String(row.role),
+          }
+        : undefined;
+    const mapNetwork = (
+      row: Row | undefined,
+    ): ValidationNetworkProfile | undefined =>
+      row
+        ? {
+            id: String(row.id),
+            currentRevisionId:
+              typeof row.current_revision_id === "string"
+                ? row.current_revision_id
+                : null,
+            version: integer(row.version),
+            status: String(row.status),
+            policy: parseJson(String(row.policy_json)),
+          }
+        : undefined;
+    const mapStorage = (
+      row: Row | undefined,
+    ): ValidationStorageProfile | undefined =>
+      row
+        ? {
+            id: String(row.id),
+            currentRevisionId:
+              typeof row.current_revision_id === "string"
+                ? row.current_revision_id
+                : null,
+            version: integer(row.version),
+            status: String(row.status),
+            protocol: String(row.kind),
+            configuration: parseJson(String(row.config_json)),
+            secretVersionRef:
+              typeof row.secret_version_ref === "string"
+                ? row.secret_version_ref
+                : null,
+          }
+        : undefined;
+    const mapTarget = (
+      row: Row | undefined,
+    ): ValidationNodeSnapshot | undefined =>
+      row
+        ? {
+            artifactId: String(row.id),
+            backendKind: String(row.backend_kind),
+            environmentKind: String(row.environment_kind),
+            variant: String(row.variant),
+            artifactReference: String(row.artifact_ref),
+            manifest: parseJson(String(row.manifest_json)),
+            providerEvidence: parseJson(String(row.provider_evidence_json)),
+            runtimeConfiguration: parseJson(String(row.config_json)),
+            imageVersionId: String(row.image_version_id),
+            imageId: String(row.image_id),
+            imageVersionStatus: String(row.version_status),
+            imageVersionEntityVersion: integer(row.version_entity_version),
+            architecture: String(row.architecture),
+            guestOs: String(row.guest_os),
+            contentDigest: String(row.content_digest),
+            minimumCpuMillis: integer(row.minimum_cpu_millis),
+            minimumMemoryMiB: integer(row.minimum_memory_mib),
+            minimumScratchMiB: integer(row.minimum_scratch_mib),
+            requirements: parseJson(String(row.requirements_json)),
+            accessRecipe: parseJson(String(row.access_recipe_json)),
+            nodeId: String(row.node_id),
+            machineId: String(row.machine_id),
+            poolId: String(row.pool_id),
+            runtimeIdentityId: String(row.runtime_identity_id),
+            nativeRuntimeNamespaceId: String(row.native_runtime_namespace_id),
+            providerConnectionId: String(row.provider_connection_id),
+            connectionRevisionId: String(row.connection_revision_id),
+            nodeAdmission: String(row.admission),
+            nodeHealth: String(row.observed_health),
+            nodeObservedAtMs:
+              row.observed_at_ms === null ? null : integer(row.observed_at_ms),
+            nodeVersion: integer(row.node_version),
+            capabilities: parseJson(String(row.capabilities_json)),
+            machineArchitecture: String(row.machine_arch),
+            machineHostOs: String(row.machine_os),
+            machineAdmission: String(row.machine_admission),
+            machinePower: String(row.observed_power),
+            machineSource: String(row.machine_source),
+            machineVersion: integer(row.machine_version),
+            connectionEnabled: integer(row.connection_enabled) === 1,
+            connectionVersion: integer(row.connection_version),
+            poolVersion: integer(row.pool_version),
+            installationId: String(row.installation_id),
+          }
+        : undefined;
+    const mapDeny = (
+      row: Row | undefined,
+    ): ValidationDenyRevision | undefined =>
+      row
+        ? {
+            id: String(row.id),
+            managementDenyRules: JSON.parse(
+              String(row.management_deny_rules_json),
+            ) as unknown,
+          }
+        : undefined;
+    const storageProfiles = new Map<
+      string,
+      ValidationStorageProfile | undefined
+    >();
     for (const request of input.storage) {
       if (storageProfiles.has(request.storageProfileId)) continue;
       storageProfiles.set(
         request.storageProfileId,
-        await this.db.get<Row>(
-          "SELECT p.id,p.current_revision_id,p.version,p.status,r.kind,r.config_json,r.secret_version_ref FROM storage_profiles p LEFT JOIN storage_profile_revisions r ON r.id=p.current_revision_id WHERE p.id=? AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations pr WHERE pr.storage_profile_revision_id=r.id)",
-          [request.storageProfileId],
+        mapStorage(
+          await this.db.get<Row>(
+            "SELECT p.id,p.current_revision_id,p.version,p.status,r.kind,r.config_json,r.secret_version_ref FROM storage_profiles p LEFT JOIN storage_profile_revisions r ON r.id=p.current_revision_id WHERE p.id=? AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations pr WHERE pr.storage_profile_revision_id=r.id)",
+            [request.storageProfileId],
+          ),
         ),
       );
     }
-    return { consumer, network, storageProfiles, target, deny };
+    return {
+      consumer: mapConsumer(consumer),
+      network: mapNetwork(network),
+      storageProfiles,
+      target: mapTarget(target),
+      deny: mapDeny(deny),
+    };
   }
 
-  frozenStorage(profileId: string, revisionId: string) {
-    return this.db.get<Row>(
+  async frozenStorage(profileId: string, revisionId: string) {
+    const row = await this.db.get<Row>(
       "SELECT p.id,r.id current_revision_id,p.version,p.status,r.kind,r.config_json,r.secret_version_ref FROM storage_profiles p JOIN storage_profile_revisions r ON r.profile_id=p.id WHERE p.id=? AND r.id=? AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations pr WHERE pr.storage_profile_revision_id=r.id)",
       [profileId, revisionId],
     );
+    if (!row) return undefined;
+    return {
+      id: String(row.id),
+      currentRevisionId: String(row.current_revision_id),
+      version: integer(row.version),
+      status: String(row.status),
+      protocol: String(row.kind),
+      configuration: parseJson(String(row.config_json)),
+      secretVersionRef:
+        typeof row.secret_version_ref === "string"
+          ? row.secret_version_ref
+          : null,
+    };
   }
 
-  async persistSchedule(input: {
-    readonly request: ScheduleRequest;
-    readonly context: ValidationContext;
-    readonly bindings: readonly ValidationBinding[];
-    readonly contract: Readonly<Record<string, unknown>>;
-    readonly blockReason: string | null;
-    readonly ids: {
-      readonly validationId: string;
-      readonly allocationId: string;
-      readonly claimId: string;
-      readonly operationId: string;
-    };
-    readonly now: number;
-    readonly deadlineMs: number;
-    readonly retry?: boolean;
-  }) {
+  async persistSchedule(input: PersistImageValidationSchedule) {
     const { request, context, bindings, contract, ids, now, deadlineMs } =
       input;
     const { consumer, network, target } = context;
     if (!consumer || !network || !target)
       throw new RangeError("Validation snapshot is incomplete");
     const resources = request.resources.request;
-    const networkRevisionId = String(network.current_revision_id);
+    const networkRevisionId = String(network.currentRevisionId);
     const storageFences = bindings
       .map(
         () =>
@@ -165,31 +270,31 @@ export class SQLiteValidationStore {
             ids.allocationId,
             ids.validationId,
             request.nodeId,
-            String(target.machine_id),
-            String(target.runtime_identity_id),
+            String(target.machineId),
+            String(target.runtimeIdentityId),
             request.imageArtifactId,
             JSON.stringify(request.resources),
             JSON.stringify({ validationId: ids.validationId }),
             now,
             now,
-            String(target.pool_id),
+            String(target.poolId),
             resources.cpuMillis,
             resources.memoryMiB,
             resources.scratchMiB,
-            Number(target.pool_version),
+            Number(target.poolVersion),
             request.imageArtifactId,
             request.requestedBy,
             request.networkProfileId,
             request.nodeId,
-            Number(target.node_version),
+            Number(target.nodeVersion),
             now,
-            String(target.capabilities_json),
-            Number(target.machine_version),
-            Number(target.connection_version),
-            String(target.connection_revision_id),
-            Number(target.version_entity_version),
+            JSON.stringify(target.capabilities),
+            Number(target.machineVersion),
+            Number(target.connectionVersion),
+            String(target.connectionRevisionId),
+            Number(target.imageVersionEntityVersion),
             Number(consumer.version),
-            String(consumer.authorization_json),
+            JSON.stringify(consumer.authorization),
             Number(network.version),
             networkRevisionId,
             networkRevisionId,
@@ -203,7 +308,7 @@ export class SQLiteValidationStore {
           params: [
             ids.claimId,
             ids.allocationId,
-            String(target.pool_id),
+            String(target.poolId),
             resources.cpuMillis,
             resources.memoryMiB,
             resources.scratchMiB,
@@ -222,15 +327,13 @@ export class SQLiteValidationStore {
             `validation:${ids.validationId}`,
             hash(JSON.stringify(contract)),
             JSON.stringify({
-              executionMode: String(target.backend_kind),
+              executionMode: String(target.backendKind),
               purpose: "validation",
               executionSnapshot: {
-                capabilities: parseJson(String(target.capabilities_json)),
-                nodeVersion: Number(target.node_version),
-                config: parseJson(String(target.config_json)),
-                providerEvidence: parseJson(
-                  String(target.provider_evidence_json),
-                ),
+                capabilities: target.capabilities,
+                nodeVersion: Number(target.nodeVersion),
+                config: target.runtimeConfiguration,
+                providerEvidence: target.providerEvidence,
               },
               validationId: ids.validationId,
               allocationId: ids.allocationId,
@@ -240,8 +343,8 @@ export class SQLiteValidationStore {
             deadlineMs,
             now,
             now,
-            String(target.runtime_identity_id),
-            String(target.connection_revision_id),
+            String(target.runtimeIdentityId),
+            String(target.connectionRevisionId),
             request.imageArtifactId,
             ids.allocationId,
           ],
@@ -252,8 +355,8 @@ export class SQLiteValidationStore {
           sql: "UPDATE image_versions SET status='validating',entity_version=entity_version+1,updated_at_ms=? WHERE id=? AND status IN ('draft','validating') AND entity_version=? AND EXISTS(SELECT 1 FROM allocations WHERE id=?)",
           params: [
             now,
-            String(target.image_version_id),
-            Number(target.version_entity_version),
+            String(target.imageVersionId),
+            Number(target.imageVersionEntityVersion),
             ids.allocationId,
           ],
           expectChanges: 1,
@@ -267,7 +370,7 @@ export class SQLiteValidationStore {
         statements.unshift(
           await prepareMachineAdmission(
             this.db,
-            String(target.machine_id),
+            String(target.machineId),
             request.nodeId,
             resources,
             now,
@@ -525,17 +628,32 @@ export class SQLiteValidationStore {
     );
   }
 
-  frozenNetwork(revisionId: string) {
-    return this.db.get<Row>(
+  async frozenNetwork(
+    revisionId: string,
+  ): Promise<ValidationNetworkProfile | undefined> {
+    const row = await this.db.get<Row>(
       "SELECT p.id,r.id AS current_revision_id,p.version,p.status,r.policy_json FROM network_profiles p JOIN network_profile_revisions r ON r.profile_id=p.id WHERE r.id=? AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations pr WHERE pr.network_profile_revision_id=r.id)",
       [revisionId],
     );
+    if (!row) return undefined;
+    return {
+      id: String(row.id),
+      currentRevisionId: String(row.current_revision_id),
+      version: integer(row.version),
+      status: String(row.status),
+      policy: parseJson(String(row.policy_json)),
+    };
   }
 
-  blockedRuns() {
-    return this.db.all<Row>(
+  async blockedRuns(): Promise<readonly BlockedImageValidation[]> {
+    const rows = await this.db.all<Row>(
       "SELECT v.* FROM image_validations v WHERE v.state='queued' AND NOT EXISTS(SELECT 1 FROM allocations a WHERE a.image_validation_id=v.id) ORDER BY created_at_ms LIMIT 32",
     );
+    return rows.map((row) => ({
+      id: String(row.id),
+      acceptedContract: parseJson(String(row.accepted_contract_json)),
+      deadlineMs: integer(row.deadline_ms),
+    }));
   }
 
   async getValidation(id: string) {

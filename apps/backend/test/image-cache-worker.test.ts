@@ -5,7 +5,7 @@ import {
 } from "../src/images/cache/image-cache.js";
 import type { ClaimedImageCacheOperation } from "../src/images/storage/image-cache-store.js";
 import type { ImageCacheExecutionPort } from "../src/images/cache/image-cache-port.js";
-import { PortainerImageCacheProvider } from "../src/execution/adapters/docker/portainer-cache.js";
+import { PortainerImageCacheProvider } from "@hitchlet/provider-portainer/cache";
 
 const operation: ClaimedImageCacheOperation = {
   operationId: "op-cache",

@@ -1,17 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { posix } from "node:path";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import {
   RuntimeToolPackKind,
   runtimeToolPackActionSchema,
   runtimeToolPackResultSchema,
-  runtimeToolRoot,
   type RuntimeToolPackAction,
   type RuntimeToolPackResult,
 } from "@hitchlet/contracts/internal";
 import type { Storage } from "../../../persistence/index.js";
-import type { ProvisionPlan } from "../../ports/execution-port.js";
-import type { RuntimeAgentJsonTransport } from "./runtime-network-client.js";
+import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 import { runtimeAgentTransport } from "./runtime-credentials.js";
 
 /** Immutable Controller binding of a current owned Docker workload. */
@@ -23,57 +20,6 @@ export type PortainerToolPackTarget = Readonly<{
   runtimeIdentityId: string;
   nodeId: string;
 }>;
-
-/**
- * Tests the tool capability frozen when the tenant workload was reserved.
- * @param plan - Provider plan built from the original provision transaction.
- * @returns Whether a dedicated ToolPack binding is part of this container.
- */
-export function hasPortainerToolRoot(plan: ProvisionPlan): boolean {
-  const profile: unknown = plan.runtimeConfig?.runtimeProfile;
-  return (
-    plan.identity.purpose === "tenant" &&
-    plan.containerRole !== "gateway" &&
-    typeof profile === "object" &&
-    profile !== null &&
-    "toolPacksEnabled" in profile &&
-    profile.toolPacksEnabled === true
-  );
-}
-
-/**
- * Verifies that the Runtime source belongs to the exact provision generation.
- * @param source - Host path returned by the Runtime Agent or Docker inspect.
- * @param plan - Workload ownership and allocation generation.
- * @returns Whether the path is canonical and keyed to this allocation.
- */
-export function matchesToolRootSource(
-  source: string,
-  plan: ProvisionPlan,
-): boolean {
-  return (
-    source.startsWith("/") &&
-    posix.normalize(source) === source &&
-    posix.basename(source) ===
-      `${plan.identity.allocationId}-${plan.identity.generation}` &&
-    posix.basename(posix.dirname(source)) === "allocations"
-  );
-}
-
-/**
- * Builds the dedicated extra binding without changing ordinary data mounts.
- * @param source - Protected, shared host directory prepared for this allocation.
- * @returns Docker mount configuration limited to one-way child propagation.
- */
-export function containerToolRootMount(source: string) {
-  return {
-    Type: "bind",
-    Source: source,
-    Target: runtimeToolRoot,
-    ReadOnly: true,
-    BindOptions: { Propagation: "rslave" },
-  } as const;
-}
 
 /**
  * Calls the authenticated fixed Runtime tool route and binds the response to the command.

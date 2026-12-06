@@ -1,10 +1,10 @@
-import { HyperVSshRelay } from "./hyperv-ssh-relay.js";
+import { HyperVSshRelay } from "@hitchlet/provider-hyperv/ssh-relay";
 import {
   AllocationCreateCalls,
   OperationWorker,
 } from "../../operations/operation-worker.js";
 import {
-  LeaseService,
+  createLeaseService,
   TicketService,
   type TicketLifecycleEvents,
 } from "../../../tickets/index.js";
@@ -20,7 +20,7 @@ import type { ExecutionPort } from "../../ports/execution-port.js";
 import {
   HyperVExecutionProvider,
   type HyperVExecutionProviderOptions,
-} from "./hyperv-provider.js";
+} from "@hitchlet/provider-hyperv/provider";
 import {
   createHyperVReadinessPorts,
   resolveHyperVCleanupRuntime,
@@ -103,7 +103,7 @@ export function createHyperVExecutionComposition(
     enabledExecutionMode: options.enabledExecutionMode ?? "hyperv",
     now,
   });
-  const leases = new LeaseService(options.storage, now);
+  const leases = createLeaseService(options.storage, now);
   return {
     execution,
     worker,

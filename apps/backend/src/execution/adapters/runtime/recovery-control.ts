@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type { Storage } from "../../../persistence/index.js";
-import { probePortainer } from "../docker/portainer-probe.js";
+import { probePortainer } from "@hitchlet/provider-portainer/probe";
 import { runtimeClient } from "./runtime-credentials.js";
 
 /** Read-only proof of credential revocation and immutable runtime ownership. */

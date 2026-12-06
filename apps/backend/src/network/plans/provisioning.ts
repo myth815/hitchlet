@@ -8,7 +8,7 @@ import {
 } from "@hitchlet/resources/network";
 import { ApplicationError } from "../../common/application-error.js";
 import type { ExecutionMode } from "../../execution/dispatch/execution-registry.js";
-import { json } from "../../persistence/read-projection.js";
+import { json } from "@hitchlet/sqlite/read-projection";
 
 type StoredNetworkGrant = Omit<NetworkGrantInput, "policy" | "denyRules"> &
   Readonly<{ policyJson: unknown; denyRulesJson: unknown }>;

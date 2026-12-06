@@ -19,7 +19,7 @@ import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { TicketService } from "../src/tickets/lifecycle/tickets.js";
 import { OperationWorker } from "../src/execution/operations/operation-worker.js";
-import { LeaseService } from "../src/tickets/lifecycle/leases.js";
+import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
 
 const runNode = promisify(execFile);
@@ -71,7 +71,7 @@ it("recovers public SDK CLI processes after accepted writes lose responses, with
       installationId: installation!.installation_id,
       execution: new PersistentSimulator(simulatorDir),
     });
-    const leases = new LeaseService(db);
+    const leases = createLeaseService(db);
     let pauseRenewals = false;
     let pauseReservations = false;
     const tick = () => {

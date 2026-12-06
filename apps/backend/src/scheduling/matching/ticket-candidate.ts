@@ -19,8 +19,8 @@ import {
   environmentContractReason,
   executionEnabled,
 } from "../../execution/dispatch/execution-registry.js";
-import type { ReadRow as Row } from "../../persistence/read-projection.js";
-import type { SQLiteTicketStore } from "../../tickets/storage/ticket-store.js";
+import type { ReadRow as Row } from "@hitchlet/sqlite/read-projection";
+import type { SQLiteTicketStore } from "@hitchlet/sqlite/tickets";
 import {
   object,
   parseJson,

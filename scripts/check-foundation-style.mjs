@@ -24,6 +24,7 @@ const roots = [
   "apps/backend/test",
   "packages/environments/src",
   "packages/sqlite/src",
+  "packages/sqlite/test",
   ...alignedPackages,
 ];
 const alignedFiles = new Set([

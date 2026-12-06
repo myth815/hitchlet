@@ -8,11 +8,11 @@ import {
   RuntimeNetworkHttpClient,
   type RuntimeAgentJsonTransport,
   type RuntimeNetworkCredentials,
-} from "./runtime-network-client.js";
+} from "@hitchlet/runtime-client";
 import {
   readTartRuntimeFacts,
   TartRuntimeHttpClient,
-} from "../tart/tart-runtime-client.js";
+} from "@hitchlet/provider-tart/runtime-client";
 
 type SecretReader = { get(ref: string): Promise<string> };
 const TART_ACTION_TIMEOUT_MS = 240_000;
@@ -169,7 +169,7 @@ export async function hyperVRuntimeFactsForNode(
   transport?: RuntimeAgentJsonTransport,
 ) {
   const { readHyperVRuntimeFacts } = await import(
-    "../hyperv/hyperv-runtime-client.js"
+    "@hitchlet/provider-hyperv/runtime-client"
   );
   return readHyperVRuntimeFacts(
     transport ?? runtimeAgentTransport(input.profile, input.secrets, timeoutMs),
@@ -207,7 +207,7 @@ export async function createHyperVRuntimeClient(
   transport?: RuntimeAgentJsonTransport,
 ) {
   const { HyperVRuntimeHttpClient } = await import(
-    "../hyperv/hyperv-runtime-client.js"
+    "@hitchlet/provider-hyperv/runtime-client"
   );
   const remaining = input.deadlineMs - Date.now();
   if (remaining < 1) throw Error("Hyper-V Runtime deadline expired");

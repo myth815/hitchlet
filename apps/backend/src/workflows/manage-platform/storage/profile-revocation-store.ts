@@ -8,7 +8,8 @@ import { ApplicationError } from "../../../common/application-error.js";
 import { StorageError, type Storage } from "../../../persistence/index.js";
 import type { Statement } from "../../../persistence/protocol.js";
 import type { Row } from "../../../persistence/row-values.js";
-import { SQLiteTicketStore } from "../../../tickets/storage/ticket-store.js";
+import { SQLiteTicketTerminationStore } from "@hitchlet/sqlite/tickets";
+import type { TicketPhase } from "@hitchlet/ticket-policy";
 import { SQLiteValidationStore } from "../../../images/storage/validation-store.js";
 
 /** The immutable grant is the fence. Existing termination builders retain ownership and capacity until verified cleanup. */
@@ -183,7 +184,7 @@ export class SQLiteProfileRevocationStore {
         params: [id, query.revision, input.reason, actorId, operationId, now],
       },
     );
-    const ticketStore = new SQLiteTicketStore(this.db);
+    const ticketStore = new SQLiteTicketTerminationStore(this.db);
     for (const t of tickets) {
       if (t.phase === "releasing") continue;
       const common = {
@@ -191,7 +192,7 @@ export class SQLiteProfileRevocationStore {
         consumerId: String(t.consumer_id),
         version: Number(t.version),
         now,
-        reason: "admin_revoke",
+        reason: "admin_revoke" as const,
         audit: { actorId, requestId, reason: input.reason },
       };
       statements.push(
@@ -199,7 +200,7 @@ export class SQLiteProfileRevocationStore {
           ? ticketStore.queuedTerminationStatements(common)
           : ticketStore.allocatedTerminationStatements({
               ...common,
-              phase: String(t.phase),
+              phase: String(t.phase) as TicketPhase,
               generation: Number(t.generation),
               expectedGeneration: Number(t.generation),
               operationId: randomUUID(),

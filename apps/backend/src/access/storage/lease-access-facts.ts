@@ -1,5 +1,5 @@
 import type { LeaseAccessFacts } from "@hitchlet/access";
-import { integer, type ReadRow } from "../../persistence/read-projection.js";
+import { integer, type ReadRow } from "@hitchlet/sqlite/read-projection";
 
 /**
  * Maps the SQLite projection into the database-neutral access policy input.

@@ -1,0 +1,317 @@
+import type { Inspection, OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
+import {
+    classifyInfrastructureAudit,
+    classifyIntegrityAudit,
+    type InfrastructureAuditIdentity,
+} from "./integrity-audit.js";
+
+/** Candidate selected by the durable due-integrity scan. */
+export interface IntegrityAuditCandidate
+{
+    /** Stable operation identifier selected by the scan. */
+    readonly operationId: string;
+    /** Version observed by the scan and checked again during claim. */
+    readonly operationVersion: number;
+}
+
+/** Semantic facts returned only after the adapter acquires the audit claim. */
+export interface IntegrityAuditClaim
+{
+    /** Provision operation used as the durable audit cursor. */
+    readonly operationId: string;
+    /** Allocation whose provider state is being observed. */
+    readonly allocationId: string;
+    /** Related Ticket, when this allocation belongs to a Ticket. */
+    readonly ticketId: string | undefined;
+    /** Allocation generation bound to the original provision. */
+    readonly generation: number;
+    /** Current Ticket version used by the lost-resource transaction. */
+    readonly ticketVersion: number;
+    /** Token acquired for this audit attempt. */
+    readonly token: string;
+    /** Version held by the claimed operation. */
+    readonly operationVersion: number;
+    /** Allocation control version held by the provision operation. */
+    readonly controlVersion: number;
+    /** Controller epoch that owns this claim. */
+    readonly epoch: number;
+    /** Allocation category selecting the infrastructure audit path. */
+    readonly kind: "ticket" | "infrastructure";
+    /** Serialized successful provider receipt passed through to provider inspection. */
+    readonly integritySnapshot: unknown;
+    /** Expected owned-resource manifest decoded from the successful receipt. */
+    readonly expectedManifest: readonly string[] | undefined;
+    /** Expected VM identity decoded from the successful receipt. */
+    readonly expectedInfrastructureIdentity: InfrastructureAuditIdentity;
+    /** Expected manifest hash decoded from the successful receipt. */
+    readonly expectedInfrastructureManifestHash: string | undefined;
+}
+
+/** One resource journal entry reduced to facts used by the audit decision. */
+export interface IntegrityManifestEntry
+{
+    /** Resource kind and stable provider identifier. */
+    readonly key: string;
+    /** Whether the resource is owned by this allocation. */
+    readonly ownership: "owned" | "reference";
+    /** Whether the journal confirms that the resource is still present. */
+    readonly observed: "present" | "missing" | "unknown";
+}
+
+/** Persisted result of reconciling a claimed integrity audit. */
+export interface IntegrityAuditWrite
+{
+    /** Result committed to the provision operation's integrity cursor. */
+    readonly state: "healthy" | "unknown";
+    /** Diagnostic persisted for an uncertain result. */
+    readonly reason?: string;
+    /** Refreshed SSH host from a healthy provider observation. */
+    readonly endpointHost?: string;
+    /** Refreshed SSH port from a healthy provider observation. */
+    readonly endpointPort?: number;
+}
+
+/** Persisted result of reconciling an infrastructure guest audit. */
+export interface InfrastructureAuditWrite
+{
+    /** Current observed state of the original guest. */
+    readonly observed: "running" | "stopped" | "absent" | "unknown";
+    /** Durable diagnostic for a non-running result. */
+    readonly diagnostic: string | null;
+}
+
+/** Provider and persistence operations bound to the existing audit claim. */
+export interface RuntimeRecoveryEffects
+{
+    /**
+     * Reads the current clock in epoch milliseconds.
+     * @returns Current time in epoch milliseconds.
+     */
+    now(): number;
+    /**
+     * Reads the due audit candidates in the persistence adapter.
+     * @returns Due operation candidates in persistence order.
+     */
+    dueCandidates(): Promise<readonly IntegrityAuditCandidate[]>;
+    /**
+     * Atomically claims one candidate and maps its stored facts into this package's semantic type.
+     * @param candidate - Due operation candidate to claim.
+     * @returns Semantic claim facts, or undefined when another worker owns it.
+     */
+    claim(candidate: IntegrityAuditCandidate): Promise<IntegrityAuditClaim | undefined>;
+    /**
+     * Builds the frozen plan from the claimed allocation facts.
+     * @param claim - Current audit claim.
+     * @returns Frozen provision plan for read-only inspection.
+     */
+    plan(claim: IntegrityAuditClaim): Promise<ProvisionPlan>;
+    /**
+     * Performs the provider's read-only inspection.
+     * @param plan - Observation plan with bounded deadline and receipt snapshot.
+     * @returns Provider inventory and integrity evidence.
+     */
+    inspect(plan: ProvisionPlan): Promise<Inspection>;
+    /**
+     * Reads the allocation's resource journal as audit facts.
+     * @param claim - Current audit claim.
+     * @returns Resource ownership and observation facts.
+     */
+    integrityManifest(claim: IntegrityAuditClaim): Promise<readonly IntegrityManifestEntry[]>;
+    /**
+     * Computes the stable manifest hash for the inspected resources.
+     * @param plan - Frozen allocation plan.
+     * @param resources - Provider-observed owned resources.
+     * @returns Stable hash of the resource manifest.
+     */
+    manifestHash(plan: ProvisionPlan, resources: readonly OwnedResource[]): string;
+    /**
+     * Writes a healthy or uncertain Ticket allocation audit using its current claim.
+     * @param claim - Current audit claim.
+     * @param result - Persisted audit result.
+     */
+    recordTicketAudit(claim: IntegrityAuditClaim, result: IntegrityAuditWrite): Promise<void>;
+    /**
+     * Reports confirmed resource loss through the existing Ticket return path.
+     * @param claim - Current audit claim.
+     * @param reason - Confirmed resource-loss diagnostic.
+     */
+    reportResourceLost(claim: IntegrityAuditClaim, reason: string): Promise<void>;
+    /**
+     * Writes the observed state of an infrastructure allocation using its current claim.
+     * @param claim - Current audit claim.
+     * @param result - Persisted observed state and diagnostic.
+     */
+    recordInfrastructureAudit(claim: IntegrityAuditClaim, result: InfrastructureAuditWrite): Promise<void>;
+}
+
+/**
+ * Scans and reconciles due integrity audits one claimed operation at a time.
+ * @param effects - Due-scan, claim, provider-inspection, and persistence ports.
+ * @returns Number of audit claims acquired during this pass.
+ */
+export async function reconcileRuntimeIntegrity(
+    effects: RuntimeRecoveryEffects,
+): Promise<number>
+{
+    const candidates: readonly IntegrityAuditCandidate[] = await effects.dueCandidates();
+    let worked: number = 0;
+    for (const candidate of candidates)
+    {
+        const claim: IntegrityAuditClaim | undefined = await effects.claim(candidate);
+        if (!claim)
+        {
+            continue;
+        }
+        worked += 1;
+        if (claim.kind === "infrastructure")
+        {
+            await reconcileInfrastructure(claim, effects);
+        }
+        else
+        {
+            await reconcileAllocation(claim, effects);
+        }
+    }
+    return worked;
+}
+
+/**
+ * Reconciles a Ticket-backed allocation and commits its integrity decision.
+ * @param claim - Current audit claim.
+ * @param effects - Provider and persistence ports for the audit.
+ */
+async function reconcileAllocation(
+    claim: IntegrityAuditClaim,
+    effects: RuntimeRecoveryEffects,
+): Promise<void>
+{
+    try
+    {
+        const basePlan: ProvisionPlan = await effects.plan(claim);
+        const observationPlan: ProvisionPlan = observePlan(basePlan, claim, effects.now());
+        const inspection: Inspection = await effects.inspect(observationPlan);
+        let journal: string[] = [];
+        let journalComplete: boolean = true;
+        let observed: string[] = [];
+        if (inspection.presence === "present" && inspection.integrity?.state === "healthy")
+        {
+            const entries: readonly IntegrityManifestEntry[] = await effects.integrityManifest(claim);
+            journal = entries
+                .filter((entry: IntegrityManifestEntry) => entry.ownership === "owned" && entry.observed === "present")
+                .map((entry: IntegrityManifestEntry) => entry.key)
+                .sort();
+            journalComplete = entries.every((entry: IntegrityManifestEntry) => entry.observed === "present");
+            observed = inspection.evidence.objects
+                .filter((resource: OwnedResource) => resource.ownership === "owned")
+                .map((resource: OwnedResource) => `${resource.kind}:${resource.id}`)
+                .sort();
+        }
+        const decision: ReturnType<typeof classifyIntegrityAudit> = classifyIntegrityAudit({
+            presence: inspection.presence,
+            ...(inspection.presence === "unknown" ? { observationReason: inspection.reason } : {}),
+            ...(inspection.presence === "present" && inspection.integrity ? { integrity: inspection.integrity } : {}),
+            expectedManifest: claim.expectedManifest,
+            journalManifest: journal,
+            journalComplete,
+            observedManifest: observed,
+        });
+        if (decision.state === "lost")
+        {
+            await effects.reportResourceLost(claim, decision.reason);
+            return;
+        }
+        if (decision.state === "unknown")
+        {
+            await effects.recordTicketAudit(claim, { state: "unknown", reason: decision.reason });
+            return;
+        }
+        await effects.recordTicketAudit(claim, {
+            state: "healthy",
+            ...(inspection.presence === "present" && inspection.accessEndpointUpdate
+                ? {
+                    endpointHost: inspection.accessEndpointUpdate.host,
+                    ...(inspection.accessEndpointUpdate.port !== undefined
+                        ? { endpointPort: inspection.accessEndpointUpdate.port }
+                        : {}),
+                }
+                : {}),
+        });
+    }
+    catch
+    {
+        await effects.recordTicketAudit(claim, {
+            state: "unknown",
+            reason: "integrity_observation_failed",
+        });
+    }
+}
+
+/**
+ * Rechecks the original VM identity without creating or releasing resources.
+ * @param claim - Current audit claim.
+ * @param effects - Provider and persistence ports for the audit.
+ */
+async function reconcileInfrastructure(
+    claim: IntegrityAuditClaim,
+    effects: RuntimeRecoveryEffects,
+): Promise<void>
+{
+    let result: InfrastructureAuditWrite = {
+        observed: "unknown",
+        diagnostic: "integrity_observation_failed",
+    };
+    try
+    {
+        const basePlan: ProvisionPlan = await effects.plan(claim);
+        const observationPlan: ProvisionPlan = observePlan(basePlan, claim, effects.now());
+        const inspection: Inspection = await effects.inspect(observationPlan);
+        if (
+            inspection.presence === "present" &&
+            inspection.integrity?.state === "healthy" &&
+            inspection.infrastructure
+        )
+        {
+            const observedManifestHash: string = effects.manifestHash(basePlan, inspection.evidence.objects);
+            result = classifyInfrastructureAudit({
+                presence: inspection.presence,
+                integrity: inspection.integrity,
+                expectedIdentity: claim.expectedInfrastructureIdentity,
+                observedIdentity: inspection.infrastructure,
+                expectedManifestHash: claim.expectedInfrastructureManifestHash,
+                observedManifestHash,
+            });
+        }
+        else
+        {
+            result = classifyInfrastructureAudit({
+                presence: inspection.presence,
+                ...(inspection.presence === "unknown" ? { observationReason: inspection.reason } : {}),
+                ...(inspection.presence === "present" && inspection.integrity ? { integrity: inspection.integrity } : {}),
+                expectedIdentity: claim.expectedInfrastructureIdentity,
+                expectedManifestHash: claim.expectedInfrastructureManifestHash,
+            });
+        }
+    }
+    catch
+    {
+        // Uncertain evidence leaves the durable parent claim in place.
+    }
+    await effects.recordInfrastructureAudit(claim, result);
+}
+
+/**
+ * Binds an audit observation to the existing plan, receipt, and bounded deadline.
+ * @param plan - Frozen provision plan for the claimed allocation.
+ * @param claim - Receipt snapshot associated with the audit claim.
+ * @param now - Current time used to create the observation deadline.
+ * @returns Observation-only plan with a fresh bounded deadline.
+ */
+function observePlan(plan: ProvisionPlan, claim: IntegrityAuditClaim, now: number): ProvisionPlan
+{
+    return {
+        ...plan,
+        deadlineMs: now + 15_000,
+        executionPhase: "observe",
+        integritySnapshot: claim.integritySnapshot,
+    };
+}

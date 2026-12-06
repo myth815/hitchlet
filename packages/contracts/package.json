@@ -30,6 +30,10 @@
     "./admin": {
       "types": "./dist/admin.d.ts",
       "import": "./dist/admin.js"
+    },
+    "./application-errors": {
+      "types": "./dist/application-errors.d.ts",
+      "import": "./dist/application-errors.js"
     }
   },
   "scripts": {

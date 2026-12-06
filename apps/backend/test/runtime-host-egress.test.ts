@@ -15,7 +15,7 @@ import {
   buildRuntimeNetworkCommand,
   assertRuntimeNetworkResponse,
   hashRuntimeNetworkRules,
-} from "../src/execution/adapters/runtime/runtime-network-client.js";
+} from "@hitchlet/runtime-client";
 import {
   compileRules,
   IptablesFirewall,

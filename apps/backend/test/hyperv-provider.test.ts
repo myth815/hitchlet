@@ -7,10 +7,8 @@ import {
   type HyperVInspection,
   type HyperVGuestBootstrapRequest,
 } from "@hitchlet/contracts/internal";
-import {
-  registerHyperVExecutionProvider,
-  type HyperVExecutionProviderOptions,
-} from "../src/execution/adapters/hyperv/hyperv-provider.js";
+import { registerHyperVExecutionProvider } from "../src/execution/adapters/hyperv/hyperv-provider.js";
+import type { HyperVExecutionProviderOptions } from "@hitchlet/provider-hyperv/provider";
 import { encodeEd25519OpenSshKey } from "../src/access/storage/access-material-store.js";
 import type {
   ProvisionPlan,

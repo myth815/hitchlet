@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { openStorage } from "../dist/persistence/index.js";
 import { TicketService } from "../src/tickets/lifecycle/tickets.js";
 import { TicketQueries } from "../src/tickets/read/queries.js";
-import { LeaseService } from "../src/tickets/lifecycle/leases.js";
+import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import {
   AllocationCreateCalls,
   OperationWorker,
@@ -75,7 +75,7 @@ async function fixture(withRenewal = true) {
     now,
     createCalls,
   });
-  const leases = new LeaseService(storage, now);
+  const leases = createLeaseService(storage, now);
   const accepted = await tickets.acquire(consumerId, "f1-acquire", {
     image: { versionId },
     resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 1 },

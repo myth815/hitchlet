@@ -12,13 +12,13 @@ import {
 import type {
   ResolvedHyperVCleanupRuntime,
   ResolvedHyperVRuntime,
-} from "./hyperv-provider.js";
+} from "@hitchlet/provider-hyperv/provider";
 import type { ProvisionPlan } from "../../ports/execution-port.js";
-import type { HyperVExecutionProviderOptions } from "./hyperv-provider.js";
-import { probeHyperVSsh } from "./hyperv-ssh-readiness.js";
+import type { HyperVExecutionProviderOptions } from "@hitchlet/provider-hyperv/provider";
+import { probeHyperVSsh } from "@hitchlet/provider-hyperv/ssh-readiness";
 import type { LocalSecretStore } from "../../../identity/secrets/secret-store.js";
 import type { Storage } from "../../../persistence/index.js";
-import type { RuntimeAgentJsonTransport } from "../runtime/runtime-network-client.js";
+import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 
 const HYPERV_FACTS_TIMEOUT_MS = 30_000;
 

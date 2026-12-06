@@ -19,9 +19,12 @@
   },
   "dependencies": {
     "@hitchlet/contracts": "workspace:*",
-    "@hitchlet/execution-contract": "workspace:*"
+    "@hitchlet/execution-contract": "workspace:*",
+    "@hitchlet/environments": "workspace:*",
+    "@hitchlet/resources": "workspace:*"
   },
   "devDependencies": {
+    "@types/node": "24.10.0",
     "typescript": "5.9.3",
     "vitest": "3.2.4"
   }

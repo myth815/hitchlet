@@ -1,3 +1,4 @@
+import { TicketWriteConflict } from "@hitchlet/ticket-lifecycle/termination";
 import { HyperVUbuntuService } from "../workflows/manage-infrastructure/index.js";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
 import { AcquireRejectedError } from "../common/application-error.js";
@@ -72,7 +73,7 @@ import {
   type TicketLifecycleEvents,
 } from "../tickets/index.js";
 import { EnvironmentQueries } from "../environments/index.js";
-import { SQLiteEnvironmentReadStore } from "../environments/storage/read-store.js";
+import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
 import { registerEnvironmentRoutes } from "../environments/http/environment-routes.js";
 import { ImageQueries } from "../images/catalog/image-queries.js";
 import { ResourceEventReader } from "../audit/resource-history/resource-event-reader.js";
@@ -159,7 +160,7 @@ import {
   MaintenanceHoldReceiptSchema,
 } from "../entrypoints/management-http/admin-protocol.js";
 import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
-import { probePortainer } from "../execution/adapters/docker/portainer-probe.js";
+import { probePortainer } from "@hitchlet/provider-portainer/probe";
 import type { TartFactsForRevision } from "../execution/adapters/runtime/runtime-credentials.js";
 import { LocalSecretStore } from "../identity/secrets/secret-store.js";
 import { StorageError } from "../persistence/index.js";
@@ -243,7 +244,8 @@ export async function buildApp(
               errorCode === "STORAGE_READ_ONLY" ||
               errorCode === "STORAGE_BUSY"
             ? 503
-            : errorCode === "STORAGE_CAS_FAILED"
+            : error instanceof TicketWriteConflict ||
+                errorCode === "STORAGE_CAS_FAILED"
               ? 412
               : errorCode === "STORAGE_CONSTRAINT"
                 ? 409

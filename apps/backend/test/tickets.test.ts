@@ -1,10 +1,10 @@
 import Database from "better-sqlite3";
 import { TicketQueries } from "../dist/tickets/read/queries.js";
 import { EnvironmentQueries } from "../dist/environments/index.js";
-import { SQLiteEnvironmentReadStore } from "../dist/environments/storage/read-store.js";
+import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
 import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
 import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
-import { SQLiteOperationStore } from "../dist/execution/storage/operation-store.js";
+import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -30,7 +30,7 @@ import type {
 } from "@hitchlet/contracts/internal";
 import { createTartExecutionComposition } from "../src/execution/adapters/tart/tart-runtime-composition.js";
 import { resolveTartCleanupRuntime } from "../src/execution/adapters/tart/tart-runtime-resolver.js";
-import type { RuntimeAgentJsonTransport } from "../src/execution/adapters/runtime/runtime-network-client.js";
+import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 import { TicketService as SourceTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { ManagementService as SourceManagementService } from "../src/workflows/manage-platform/management.js";
 

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { SQLiteOperationStore } from "../src/execution/storage/operation-store.js";
+import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import { StorageError, type Storage } from "../src/persistence/index.js";
 import type { Statement } from "../src/persistence/protocol.js";
 

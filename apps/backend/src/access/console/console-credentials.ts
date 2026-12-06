@@ -13,7 +13,7 @@ import {
   ConsoleCredentialStore,
   type ConsoleCredentialIntent,
 } from "../storage/console-credential-store.js";
-import { SQLiteIdempotencyStore } from "../../persistence/idempotency-store.js";
+import { SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
 import { readLeaseAccessContext } from "../storage/lease-access-reader.js";
 import { readConsoleLease } from "./console.js";
 import { conflict, notFound } from "../../common/application-error.js";

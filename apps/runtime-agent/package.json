@@ -14,6 +14,8 @@
   },
   "devDependencies": {
     "@types/node": "24.10.0",
+    "@hitchlet/provider-hyperv": "workspace:*",
+    "@hitchlet/runtime-client": "workspace:*",
     "typescript": "5.9.3",
     "vitest": "3.2.4"
   },

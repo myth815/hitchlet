@@ -1,0 +1,30 @@
+{
+  "name": "@hitchlet/provider-ssh",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Authenticated readiness transport shared by Hitchlet provider adapters",
+  "type": "module",
+  "files": [
+    "dist/**"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "pnpm build && vitest run"
+  },
+  "dependencies": {
+    "ssh2": "1.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "@types/ssh2": "1.15.6",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  }
+}

@@ -15,6 +15,22 @@
     "./protocol": {
       "types": "./dist/protocol.d.ts",
       "import": "./dist/protocol.js"
+    },
+    "./tickets": {
+      "types": "./dist/tickets/index.d.ts",
+      "import": "./dist/tickets/index.js"
+    },
+    "./execution": {
+      "types": "./dist/execution/index.d.ts",
+      "import": "./dist/execution/index.js"
+    },
+    "./environments": {
+      "types": "./dist/environment-read-store.d.ts",
+      "import": "./dist/environment-read-store.js"
+    },
+    "./read-projection": {
+      "types": "./dist/read-projection.d.ts",
+      "import": "./dist/read-projection.js"
     }
   },
   "scripts": {
@@ -24,6 +40,14 @@
   },
   "dependencies": {
     "@differentiableai/foundation": "file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz",
+    "@hitchlet/capacity": "workspace:*",
+    "@hitchlet/contracts": "workspace:*",
+    "@hitchlet/environment-lifecycle": "workspace:*",
+    "@hitchlet/environments": "workspace:*",
+    "@hitchlet/execution-contract": "workspace:*",
+    "@hitchlet/inventory": "workspace:*",
+    "@hitchlet/ticket-lifecycle": "workspace:*",
+    "@hitchlet/ticket-policy": "workspace:*",
     "better-sqlite3": "13.0.3"
   },
   "devDependencies": {
