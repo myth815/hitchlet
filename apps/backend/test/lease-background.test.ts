@@ -119,6 +119,69 @@ async function fixture(withRenewal = true) {
 }
 
 describe("lease decision scheduling alongside slow work", () => {
+  it("runs expiry reconciliation after a pending renewal fails and rethrows the original error", async () => {
+    const calls: string[] = [];
+    const failure: Error = new Error("renewal failed");
+
+    await expect(
+      reconcileLeaseAndExpiryIntents(
+        {
+          async reconcilePending(): Promise<number> {
+            calls.push("renewal");
+            throw failure;
+          },
+        },
+        {
+          async reconcileExpiries(): Promise<number> {
+            calls.push("expiry");
+            return 0;
+          },
+        },
+        {
+          async reconcile(): Promise<void> {
+            calls.push("automatic");
+          },
+        },
+      ),
+    ).rejects.toBe(failure);
+    expect(calls).toEqual(["automatic", "renewal", "expiry"]);
+  });
+
+  it("reports every lease reconciliation error in execution order", async () => {
+    const calls: string[] = [];
+    const automaticFailure: Error = new Error("automatic lease failed");
+    const renewalFailure: Error = new Error("renewal failed");
+    const expiryFailure: Error = new Error("expiry failed");
+    const pass: Promise<void> = reconcileLeaseAndExpiryIntents(
+      {
+        async reconcilePending(): Promise<number> {
+          calls.push("renewal");
+          throw renewalFailure;
+        },
+      },
+      {
+        async reconcileExpiries(): Promise<number> {
+          calls.push("expiry");
+          throw expiryFailure;
+        },
+      },
+      {
+        async reconcile(): Promise<void> {
+          calls.push("automatic");
+          throw automaticFailure;
+        },
+      },
+    );
+
+    await expect(pass).rejects.toBeInstanceOf(AggregateError);
+    await expect(pass).rejects.toHaveProperty("errors", [
+      automaticFailure,
+      renewalFailure,
+      expiryFailure,
+    ]);
+    expect(calls).toEqual(["automatic", "renewal", "expiry"]);
+  });
+
   it("confirms a real pending renewal while the main Portainer reconciliation is blocked", async () => {
     const f = await fixture();
     vi.useFakeTimers();

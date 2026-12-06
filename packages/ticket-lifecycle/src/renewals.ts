@@ -189,16 +189,33 @@ export class LeaseService
     /**
      * Reconciles pending decisions from their durable identity.
      * @returns Number of lease decisions recorded in the pass.
+     * @throws The original failure or an aggregate of failures, reported after the pass.
      */
     public async reconcilePending(): Promise<number>
     {
         let decided: number = 0;
+        const failures: unknown[] = [];
         for (const proposal of await this.store.pending(this.now()))
         {
-            if (await this.decide(proposal, this.now()))
+            try
             {
-                decided++;
+                if (await this.decide(proposal, this.now()))
+                {
+                    decided++;
+                }
             }
+            catch (error: unknown)
+            {
+                failures.push(error);
+            }
+        }
+        if (failures.length === 1)
+        {
+            throw failures[0];
+        }
+        if (failures.length > 1)
+        {
+            throw new AggregateError(failures, "Pending renewal reconciliation failed");
         }
         return decided;
     }

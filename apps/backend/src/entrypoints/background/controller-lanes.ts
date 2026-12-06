@@ -30,17 +30,40 @@ type ControllerBackgroundOptions = Readonly<{
   cleanupIntervalMs?: number;
 }>;
 
-/** The durable renewal and deadline intents that must bypass external operation I/O. */
+/**
+ * Runs the durable lease passes in order, independently of external operation I/O.
+ * @param leases - Reconciles pending renewal decisions.
+ * @param worker - Reconciles Ticket expiry.
+ * @param automatic - Reconciles automatic lease acceptance and renewal when configured.
+ * @returns Resolves after all configured passes finish successfully.
+ * @throws The original failure or an aggregate of failures, reported after all passes.
+ */
 export async function reconcileLeaseAndExpiryIntents(
   leases: Pick<LeaseService, "reconcilePending">,
   worker: Pick<OperationWorker, "reconcileExpiries">,
   automatic?: Pick<ConsumerTicketLifecycle, "reconcile">,
 ): Promise<void> {
-  try {
-    await automatic?.reconcile();
-  } finally {
-    await leases.reconcilePending();
-    await worker.reconcileExpiries();
+  const passes: readonly (() => Promise<number | void> | undefined)[] = [
+    () => automatic?.reconcile(),
+    () => leases.reconcilePending(),
+    () => worker.reconcileExpiries(),
+  ];
+  const failures: unknown[] = [];
+  for (const pass of passes) {
+    try {
+      await pass();
+    } catch (error: unknown) {
+      failures.push(error);
+    }
+  }
+  if (failures.length === 1) {
+    throw failures[0];
+  }
+  if (failures.length > 1) {
+    throw new AggregateError(
+      failures,
+      "Lease and expiry reconciliation failed",
+    );
   }
 }
 
