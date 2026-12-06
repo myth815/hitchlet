@@ -19,7 +19,7 @@
   "modelTuning": [],
   "modelStrategy": {
     "kind": "single",
-    "modelRef": "c04fc8be-25e5-4a2e-8a16-f2fe078ee24c"
+    "modelRef": "b10adae8-4148-4f32-8d83-dcd534d8a90e"
   },
   "tools": [],
   "lifecycle": {
@@ -30,7 +30,12 @@
     "policyRef": "pending",
     "mode": "stacked"
   },
-  "builtins": ["time", "branch", "commit", "model"],
+  "builtins": [
+    "time",
+    "branch",
+    "commit",
+    "model"
+  ],
   "template": {
     "path": ".turbocli/roles/baseline-integrator.method.md",
     "sha256": "fd8add563c49cb51591714bb95f5ccc9bd7a09cb6f4a8354d9b38b10ba2826c5"

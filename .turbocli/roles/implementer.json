@@ -37,7 +37,7 @@
   "modelTuning": [],
   "modelStrategy": {
     "kind": "single",
-    "modelRef": "c04fc8be-25e5-4a2e-8a16-f2fe078ee24c"
+    "modelRef": "b10adae8-4148-4f32-8d83-dcd534d8a90e"
   },
   "tools": [],
   "lifecycle": {
@@ -48,7 +48,12 @@
     "policyRef": "pending",
     "mode": "stacked"
   },
-  "builtins": ["time", "branch", "commit", "model"],
+  "builtins": [
+    "time",
+    "branch",
+    "commit",
+    "model"
+  ],
   "template": {
     "path": ".turbocli/roles/implementer.method.md",
     "sha256": "7ab1dd2a8b16392bd7d3078755e9b8d58215983f7bffa5f082b786bf0c3353e3"
