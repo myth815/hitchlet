@@ -1,3 +1,4 @@
+export { ImageQueries, type ConsumerImageScope, type ImageCatalogReadStore } from "./catalog/image-queries.js";
 export {
   ImageCachePortError,
   type ImageCacheExecutionPort,

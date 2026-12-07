@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openStorage } from "../dist/persistence/index.js";
+import { openStorage } from "@hitchlet/sqlite";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";

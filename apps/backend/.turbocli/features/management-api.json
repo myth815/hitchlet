@@ -2,18 +2,9 @@
   "id": "management-api",
   "writeSet": {
     "implementation": [
-      "src/audit/admin-actions/admin-command-journal.ts",
-      "src/workflows/manage-platform/inventory-admin.ts",
-      "src/workflows/manage-platform/management.ts",
-      "src/entrypoints/management-http/admin-protocol.ts",
-      "src/entrypoints/management-http/management-openapi.ts",
-      "src/entrypoints/management-http/management-routes.ts",
-      "src/audit/admin-actions/admin-command-store.ts",
-      "src/images/storage/admin-read-store.ts",
-      "src/workflows/manage-platform/storage/admin-stores.ts",
-      "src/workflows/manage-platform/storage/management-store.ts",
-      "src/workflows/manage-platform/storage/profile-revocation-store.ts",
-      "src/workflows/manage-platform/storage/profile-store.ts"
+      "src/bootstrap/admin-command-journal.ts",
+      "src/workflows/manage-platform/*.ts",
+      "src/entrypoints/management-http/*.ts"
     ],
     "tests": [
       "test/admin-read-api.test.ts",

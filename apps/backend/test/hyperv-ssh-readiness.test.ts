@@ -11,7 +11,7 @@ vi.mock("ssh2", async (original) => {
   return { ...actual, default: { ...d, Client: vi.fn(() => fixture.client) } };
 });
 import ssh2 from "ssh2";
-import { encodeEd25519OpenSshKey } from "../src/access/storage/access-material-store.js";
+import { encodeEd25519OpenSshKey } from "@hitchlet/sqlite/access";
 import { probeHyperVSsh } from "@hitchlet/provider-hyperv/ssh-readiness";
 class TestClient extends EventEmitter {
   connect = vi.fn();

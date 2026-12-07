@@ -4,27 +4,27 @@ import { promisify } from "node:util";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { openStorage } from "../dist/persistence/index.js";
+import { openStorage } from "@hitchlet/sqlite";
 import {
   createTicketService,
   type TicketService,
-} from "../src/tickets/lifecycle/tickets.js";
+} from "../src/bootstrap/tickets/tickets.js";
 import {
   createTicketQueries,
   type TicketQueries,
-} from "../src/tickets/read/queries.js";
-import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
+} from "../src/bootstrap/tickets/queries.js";
+import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
 import {
   AllocationCreateCalls,
   createOperationWorker,
-} from "../src/execution/operations/compose-operation-worker.js";
-import { ImageCacheWorker } from "../src/images/cache/image-cache.js";
+} from "../src/bootstrap/providers/operation-worker.js";
+import { ImageCacheWorker } from "@hitchlet/images";
 import { ImageValidationService } from "@hitchlet/images";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
-import type { ImageCacheExecutionPort } from "../src/images/cache/image-cache-port.js";
-import { SQLiteImageValidationStore } from "../src/images/storage/image-validation-store.js";
-import { SQLiteImageCacheStore } from "../src/images/storage/image-cache-store.js";
-import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
+import type { ImageCacheExecutionPort } from "@hitchlet/images";
+import { SQLiteImageValidationStore } from "@hitchlet/sqlite/images";
+import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
+import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import {
   ControllerBackgroundLoops,
   reconcileLeaseAndExpiryIntents,

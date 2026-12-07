@@ -1,7 +1,4 @@
-import {
-  openStorageWithWorker,
-  type Storage,
-} from "../../src/persistence/index.js";
+import { openStorageWithWorker, type Storage } from "@hitchlet/sqlite";
 
 /**
  * Opens an isolated SQLite fixture whose real writers may contend for the file lock.

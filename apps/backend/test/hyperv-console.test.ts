@@ -1,12 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
-import type { Storage } from "../src/persistence/index.js";
-import type { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
+import type { Storage } from "@hitchlet/sqlite";
+import type { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 const runtime = vi.hoisted(() => ({ create: vi.fn(), console: vi.fn() }));
-vi.mock("../src/execution/adapters/runtime/runtime-credentials.js", () => ({
+vi.mock("../src/bootstrap/providers/runtime/runtime-credentials.js", () => ({
   createHyperVRuntimeClient: runtime.create,
 }));
-import { createHyperVConsoleExecutor } from "../src/execution/adapters/hyperv/hyperv-console.js";
+import { createHyperVConsoleExecutor } from "../src/bootstrap/providers/hyperv/hyperv-console.js";
 const roots: DatabaseSync[] = [];
 afterEach(() => {
   roots.splice(0).forEach((d) => d.close());

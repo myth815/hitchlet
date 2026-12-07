@@ -1,4 +1,8 @@
 export {
+  InventoryNodeAdmission,
+} from "./node-admission.js";
+export { InventoryHyperVQualification } from "./hyperv-qualification.js";
+export {
   HostAgents,
   HostAgentAuthenticationError,
   type HostAgentRepository,
@@ -34,3 +38,5 @@ export {
   type RegisteredInventoryNode,
   type RegistrationHardware,
 } from "./node-registration.js";
+
+export { registrationHardware } from "./node-registration-hardware.js";

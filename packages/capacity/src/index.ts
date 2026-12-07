@@ -1,6 +1,7 @@
 export {
   addResources,
   evaluateMachineAdmission,
+  evaluateObservedHostAdmission,
   manualInventoryPolicy,
   resourceKeys,
   zeroResources,
@@ -26,7 +27,10 @@ export {
   delegatedPoolCapacity,
   type ChildEngineCapacity,
 } from "./delegated-pool.js";
-export { isNodeObservationFresh } from "./observation.js";
+export {
+  isNodeObservationFresh,
+  NODE_OBSERVATION_MAX_AGE_MS,
+} from "./observation.js";
 export {
   hasValidUnmanagedComputeConsent,
   machinePolicyUpdateReasons,

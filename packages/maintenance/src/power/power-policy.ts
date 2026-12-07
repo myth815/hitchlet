@@ -8,6 +8,7 @@ import type {
 } from "@hitchlet/contracts/admin";
 import {
   evaluateMachineAdmission,
+  isNodeObservationFresh,
   type MachineAdmissionContext,
 } from "@hitchlet/capacity";
 
@@ -99,9 +100,7 @@ export function shutdownReasons(c: PowerContext, now: number): string[] {
     c.admission.nodes.some(
       (n) =>
         n.observedHealth !== "healthy" ||
-        n.observedAtMs === null ||
-        n.observedAtMs > now ||
-        now - n.observedAtMs >= 120000,
+        !isNodeObservationFresh(n.observedAtMs, now),
     )
   )
     reasons.push("Node or infrastructure readiness is unknown");

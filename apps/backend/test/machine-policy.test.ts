@@ -5,21 +5,21 @@ import { promisify } from "node:util";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { openStorage, type Storage } from "../dist/persistence/index.js";
-import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
+import { openStorage, type Storage } from "@hitchlet/sqlite";
+import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
 import {
   loadMachineAdmission,
   machineAdmissionFence,
   prepareMachineAdmission,
 } from "@hitchlet/sqlite/tickets";
-import { HostAgents } from "../src/inventory/agents/host-agents.js";
-import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
+import { HostAgents } from "../src/bootstrap/host-agents.js";
+import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import type { HostHeartbeat } from "@hitchlet/contracts/internal";
 import { MachineDependencyViewSchema } from "@hitchlet/contracts/admin";
-import { isNodeObservationFresh } from "../src/capacity/host-admission/human-use.js";
+import { isNodeObservationFresh } from "@hitchlet/capacity";
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();

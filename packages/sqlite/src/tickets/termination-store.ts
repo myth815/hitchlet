@@ -11,6 +11,7 @@ import {
   type TicketOperatorScope,
   type TicketRevocationOperator,
   type TicketRevocationTarget,
+  type TicketTerminationIntent,
   type TicketTerminationStore,
 } from "@hitchlet/tickets/termination";
 import { StorageError, type Storage } from "../index.js";
@@ -182,6 +183,31 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
   }
   public cancelQueued(input: QueuedTicketEnd): Promise<void> {
     return this.write(this.queuedTerminationStatements(input));
+  }
+
+  /**
+   * Adds the source grant to an already decided Ticket termination.
+   * @param intent - Versioned Ticket write supplied by the Ticket use case.
+   * @param revocationId - The parent revocation created in the same transaction.
+   * @returns Ticket effects to batch with the source grant and caller receipt.
+   */
+  public profileRevocationStatements(
+    intent: TicketTerminationIntent,
+    revocationId: string,
+  ): Statement[] {
+    const termination: Statement[] =
+      intent.kind === "queued"
+        ? this.queuedTerminationStatements(intent.write)
+        : this.allocatedTerminationStatements(intent.write);
+    return [
+      ...termination,
+      {
+        kind: "run",
+        sql: "UPDATE tickets SET scheduling_reason_json=json_object('code','PROFILE_GRANT_REVOKED','profileRevocationId',?) WHERE id=?",
+        params: [revocationId, intent.write.ticketId],
+        expectChanges: 1,
+      },
+    ];
   }
   public queuedTerminationStatements(input: QueuedTicketEnd): Statement[] {
     return [

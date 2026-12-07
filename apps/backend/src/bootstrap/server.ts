@@ -1,65 +1,66 @@
+import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
+import {
+  recoveryControlsReady,
+  replaceRuntimeDiskObservations,
+} from "@hitchlet/sqlite/maintenance";
 import { SQLiteInstallationStore } from "@hitchlet/sqlite";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import {
   ConsoleCredentialStore,
   SQLiteConsoleCredentialIdempotencyStore,
-} from "../access/storage/console-credential-store.js";
-import { createHyperVExecutionComposition } from "../execution/adapters/hyperv/hyperv-runtime-composition.js";
-import { hyperVRuntimeFactsForRevision } from "../execution/adapters/runtime/runtime-credentials.js";
-import { configuredExecutionModes } from "../execution/dispatch/execution-registry.js";
+} from "@hitchlet/sqlite/access";
+import { createHyperVExecutionComposition } from "./providers/hyperv/hyperv-runtime-composition.js";
+import { hyperVRuntimeFactsForRevision } from "./providers/runtime/runtime-credentials.js";
+import { configuredExecutionModes } from "./providers/execution-registry.js";
 import {
   MaintenanceService,
   admissionOpen,
-} from "../maintenance/data-maintenance/maintenance.js";
+} from "../workflows/maintain-controller/maintenance.js";
 import {
   runtimeAgentTransport,
   runtimeClient,
   tartRuntimeFactsForRevision,
-} from "../execution/adapters/runtime/runtime-credentials.js";
-import { performRuntimeToolPackAction } from "../execution/adapters/runtime/runtime-tool-packs.js";
+} from "./providers/runtime/runtime-credentials.js";
+import { performRuntimeToolPackAction } from "./providers/runtime/runtime-tool-packs.js";
 import { backgroundFailureLogFields } from "./logging/background-failures.js";
 import { RotatingLog } from "./logging/rotating-log.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { ConsoleCredentialService } from "../access/console/console-credentials.js";
+import { ConsoleCredentialService } from "@hitchlet/access";
+import { LeaseTiming } from "@hitchlet/leases";
 import {
   createHyperVCredentialExecutor,
   createHyperVConsoleExecutor,
-} from "../execution/adapters/hyperv/hyperv-console.js";
+} from "./providers/hyperv/hyperv-console.js";
 import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
-import { openStorage } from "../persistence/index.js";
-import {
-  createOperationWorker,
-  AllocationCreateCalls,
-} from "../execution/index.js";
-import {
-  createConsumerTicketLifecycle,
-  createLeaseService,
-  TicketLifecycleEvent,
-  TicketLifecycleEvents,
-  createTicketService,
-} from "../tickets/index.js";
-import { createTartRecoveryTick } from "../execution/reconciliation/tart-recovery.js";
-import { PersistentSimulator } from "../execution/adapters/simulator.js";
-import { LocalSecretStore } from "../identity/secrets/secret-store.js";
-import { SQLiteAccessMaterialStore } from "../access/storage/access-material-store.js";
+import { openStorage } from "@hitchlet/sqlite";
+import { createOperationWorker } from "./providers/operation-worker.js";
+import { AllocationCreateCalls } from "@hitchlet/execution-engine";
+import { createConsumerTicketLifecycle } from "./tickets/consumer-ticket-lifecycle.js";
+import { createLeaseService } from "./tickets/leases.js";
+import { TicketLifecycleEvent, TicketLifecycleEvents } from "@hitchlet/tickets";
+import { createTicketService } from "./tickets/tickets.js";
+import { createTartRecoveryTick } from "../workflows/recover-execution/tart-recovery.js";
+import { PersistentSimulator } from "./providers/simulator.js";
+import { LocalSecretStore } from "./local-secret-store.js";
+import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import { PortainerExecutionProvider } from "@hitchlet/provider-portainer/provider";
-import { attachPortainerToolPack } from "../execution/adapters/runtime/runtime-tool-packs.js";
-import type { VsCodeRuntimeTarget } from "../tooling/index.js";
-import { createTartExecutionComposition } from "../execution/adapters/tart/tart-runtime-composition.js";
-import { ExecutionProviderDispatcher } from "../execution/dispatch/execution-dispatcher.js";
-import type { ExecutionMode } from "../execution/dispatch/execution-dispatcher.js";
-import { NodeRuntimeConfigSchema } from "../entrypoints/management-http/admin-protocol.js";
+import { attachPortainerToolPack } from "./providers/runtime/runtime-tool-packs.js";
+import type { VsCodeRuntimeTarget } from "./access/vscode-tools.js";
+import { createTartExecutionComposition } from "./providers/tart/tart-runtime-composition.js";
+import { ExecutionProviderDispatcher } from "@hitchlet/execution-engine";
+import type { ExecutionMode } from "@hitchlet/execution-engine";
+import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import { AdminService } from "../workflows/manage-platform/inventory-admin.js";
 import { probePortainer } from "@hitchlet/provider-portainer/probe";
-import { ImageCacheWorker } from "../images/cache/image-cache.js";
-import { SQLiteImageCacheStore } from "../images/storage/image-cache-store.js";
+import { ImageCacheWorker } from "@hitchlet/images";
+import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
 import { PortainerImageCacheProvider } from "@hitchlet/provider-portainer/cache";
 import type {
   ExecutionPort,
   ProvisionPlan,
-} from "../execution/ports/execution-port.js";
+} from "@hitchlet/execution-contract";
 import {
   ControllerBackgroundLoops,
   reconcileLeaseAndExpiryIntents,
@@ -77,6 +78,8 @@ function composeHyperV(
 const config = loadConfig(process.env);
 const storage = await openStorage(config.DATA_DIR);
 const installations = new SQLiteInstallationStore(storage);
+const runtimeBindings = new SQLiteRuntimeBindings(storage);
+const imageCacheStore = new SQLiteImageCacheStore(storage);
 const ticketEvents: TicketLifecycleEvents = new TicketLifecycleEvents();
 const maintenance = new MaintenanceService(
   storage,
@@ -133,12 +136,7 @@ const maintenanceTick = () => {
 };
 const maintenanceTimer = setInterval(maintenanceTick, 5_000);
 maintenanceTimer.unref();
-const recoveryRow = await storage.get<{ recovery_json: string | null }>(
-  "SELECT recovery_json FROM system_maintenance WHERE singleton=1",
-);
-const controlsReady =
-  !recoveryRow?.recovery_json ||
-  JSON.parse(recoveryRow.recovery_json).stage === "reconciling";
+const controlsReady = await recoveryControlsReady(storage);
 const secrets = config.HITCHLET_SECRET_KEY_FILE
   ? await LocalSecretStore.open(
       config.DATA_DIR,
@@ -152,6 +150,7 @@ consoleCredentials = secrets
       new SQLiteLeaseAccessReadStore(storage),
       secrets,
       createHyperVCredentialExecutor(storage, secrets),
+      new LeaseTiming(),
       config.HITCHLET_CONSOLE_PASSWORDS,
     )
   : undefined;
@@ -341,7 +340,7 @@ try {
       configuredExecutionModes(config.EXECUTION_MODE),
     );
     const imageCache = new ImageCacheWorker(
-      new SQLiteImageCacheStore(storage),
+      imageCacheStore,
       new PortainerImageCacheProvider(async (operation) => {
         if (!operation.secretVersionRef)
           throw new Error("Frozen cache connection credential is unavailable");
@@ -354,20 +353,15 @@ try {
       }),
       async (operation) => {
         if (!(await admissionOpen(storage))) return undefined;
-        const node = await storage.get<{
-          config_json: string;
-          installation_id: string;
-        }>(
-          "SELECT n.config_json,i.installation_id FROM nodes n JOIN installations i ON i.singleton=1 WHERE n.id=? AND n.runtime_identity_id=?",
-          [operation.nodeId, operation.runtimeIdentityId],
+        const node = await runtimeBindings.nodeRuntimeProfile(
+          operation.nodeId,
+          operation.runtimeIdentityId,
         );
         if (!node) return undefined;
-        const profile = NodeRuntimeConfigSchema.parse(
-          JSON.parse(node.config_json).runtimeProfile,
-        );
+        const profile = NodeRuntimeConfigSchema.parse(node.runtimeProfile);
         const facts = await runtimeClient(profile, secrets).storageFacts({
           requestId: randomUUID(),
-          installationId: node.installation_id,
+          installationId: node.installationId,
           runtimeIdentityId: operation.runtimeIdentityId,
           nativeEngineId: operation.nativeEngineId,
           mounts: [],
@@ -416,26 +410,19 @@ try {
           await admin.refreshTartObservations();
           await admin.refreshHyperVObservations();
         }
-        const nodes = await storage.all<{
-          id: string;
-          runtime_identity_id: string;
-          native_id: string;
-          config_json: string;
-        }>(
-          "SELECT n.id,n.runtime_identity_id,r.native_id,n.config_json FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.backend_kind='portainer'",
-        );
+        const nodes = await runtimeBindings.portainerNodes();
         const disks: Record<string, unknown> = {};
         for (const node of nodes) {
           const observedAtMs = Date.now();
           try {
             const profile = NodeRuntimeConfigSchema.parse(
-              JSON.parse(node.config_json).runtimeProfile,
+              node.runtimeProfile(),
             );
             const facts = await runtimeClient(profile, secrets).storageFacts({
               requestId: randomUUID(),
               installationId: installation!.installationId,
-              runtimeIdentityId: node.runtime_identity_id,
-              nativeEngineId: node.native_id,
+              runtimeIdentityId: node.runtimeIdentityId,
+              nativeEngineId: node.nativeEngineId,
               mounts: [],
             });
             const availableMiB = facts.imageStore.availableMiB;
@@ -454,16 +441,14 @@ try {
               reserveMiB: config.DISK_RESERVE_MIB,
             };
             if (state !== "healthy") {
-              const candidates = await storage.all<{
-                image_artifact_id: string;
-              }>(
-                "SELECT c.image_artifact_id FROM image_caches c JOIN image_artifacts artifact ON artifact.id=c.image_artifact_id WHERE c.node_id=? AND c.observed_state='ready' AND (c.pinned_until_ms IS NULL OR c.pinned_until_ms<=?) ORDER BY COALESCE((SELECT max(a.updated_at_ms) FROM allocations a JOIN image_artifacts used ON used.id=a.image_artifact_id WHERE a.node_id=c.node_id AND used.content_digest=artifact.content_digest),c.digest_verified_at_ms,0) LIMIT 8",
-                [node.id, Date.now()],
+              const candidates = await imageCacheStore.evictionCandidates(
+                node.id,
+                Date.now(),
               );
               for (const candidate of candidates)
                 await admin.planCacheEviction({
                   nodeId: node.id,
-                  artifactId: candidate.image_artifact_id,
+                  artifactId: candidate,
                 });
             }
           } catch {
@@ -476,10 +461,7 @@ try {
             };
           }
         }
-        await storage.run(
-          "UPDATE system_maintenance SET runtime_disks_json=? WHERE singleton=1",
-          [JSON.stringify(disks)],
-        );
+        await replaceRuntimeDiskObservations(storage, disks);
       },
       reconcile: () =>
         reconcileTicketScheduling(
@@ -693,24 +675,9 @@ async function resolvePortainerRuntime(
   // Resource identity and network/storage meaning stay frozen. Transport keys
   // follow the current activated connection and Agent credentials on the exact
   // Node, so revoking an old key does not strand an accepted cleanup obligation.
-  const row = await storage.get<
-    Record<string, string | number | bigint | null>
-  >(
-    "SELECT r.id actual_revision_id,r.endpoint_ref,r.provider_endpoint_id,r.secret_version_ref,r.verified_runtime_identity_id,r.evidence_json,ri.native_id,n.config_json,(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1) AS effective_deny_id,(SELECT management_deny_rules_json FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1) AS effective_deny_rules FROM provider_connection_revisions r JOIN runtime_identities ri ON ri.id=r.verified_runtime_identity_id JOIN allocations a ON a.id=? AND a.runtime_identity_id=ri.id JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=ri.id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=ri.id WHERE r.id=pc.current_revision_id AND r.verified_runtime_identity_id=? AND ri.id=? AND n.backend_kind='portainer'",
-    [
-      plan.identity.allocationId,
-      plan.identity.runtimeIdentityId,
-      plan.identity.runtimeIdentityId,
-    ],
-  );
-  if (
-    !row ||
-    typeof row.endpoint_ref !== "string" ||
-    typeof row.provider_endpoint_id !== "string" ||
-    typeof row.secret_version_ref !== "string" ||
-    typeof row.native_id !== "string" ||
-    typeof row.config_json !== "string"
-  )
+  const binding = new SQLiteRuntimeBindings(storage);
+  const row = await binding.portainerAllocation(plan.identity);
+  if (!row)
     throw new Error(
       "The operation's frozen Portainer connection revision or exact Node is unavailable",
     );
@@ -721,36 +688,32 @@ async function resolvePortainerRuntime(
     );
   const runtimeProfile = NodeRuntimeConfigSchema.parse({
     ...NodeRuntimeConfigSchema.parse(nodeConfig.runtimeProfile),
-    runtimeAgent: NodeRuntimeConfigSchema.parse(
-      JSON.parse(row.config_json).runtimeProfile,
-    ).runtimeAgent,
+    runtimeAgent: NodeRuntimeConfigSchema.parse(row.runtimeProfile)
+      .runtimeAgent,
   });
-  if (
-    typeof row.effective_deny_id !== "string" ||
-    typeof row.effective_deny_rules !== "string"
-  )
+  if (!row.protection)
     throw new Error("Current platform management protection is unavailable");
   const effectiveProtection = NodeRuntimeConfigSchema.parse({
     ...runtimeProfile,
-    managementDenyRevisionId: row.effective_deny_id,
-    managementDenyRules: JSON.parse(row.effective_deny_rules),
+    managementDenyRevisionId: row.protection.revisionId,
+    managementDenyRules: row.protection.rules,
   });
   if (plan.executionPhase !== "cleanup")
     for (const mount of plan.resolved.mounts)
       if (mount.secretVersionRef) await secrets.get(mount.secretVersionRef);
-  const apiKey = await secrets.get(row.secret_version_ref);
+  const apiKey = await secrets.get(row.secretVersionRef);
   const agent = runtimeProfile.runtimeAgent;
   const network = runtimeClient(runtimeProfile, secrets);
-  await storage.run(
-    "UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),'$.transportRevisionId',?) WHERE id=?",
-    [row.actual_revision_id!, plan.identity.operationId],
+  await binding.recordTransportRevision(
+    plan.identity.operationId,
+    row.revisionId,
   );
   return {
-    endpointUrl: row.endpoint_ref,
-    environmentId: row.provider_endpoint_id,
+    endpointUrl: row.endpointRef,
+    environmentId: row.providerEndpointId,
     apiKey,
-    engineId: row.native_id,
-    providerEvidence: JSON.parse(String(row.evidence_json)),
+    engineId: row.nativeEngineId,
+    providerEvidence: row.providerEvidence,
     agentId: agent.id,
     controllerEpoch,
     networkCidrBase: runtimeProfile.networkCidrBase,

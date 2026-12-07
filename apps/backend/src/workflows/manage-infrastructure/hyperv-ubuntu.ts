@@ -27,8 +27,8 @@ import {
 import {
   executionEnabled,
   type ExecutionSelection,
-} from "../../execution/dispatch/execution-registry.js";
-import { ApplicationError } from "../../common/application-error.js";
+} from "../../bootstrap/providers/execution-registry.js";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
 
 /** Orchestrates a reusable Hyper-V Ubuntu base without issuing a consumer lease. */
 export class HyperVUbuntuService {

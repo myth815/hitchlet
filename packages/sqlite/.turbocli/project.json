@@ -1,0 +1,18 @@
+{
+  "protocolVersion": "1.0",
+  "featureRoom": {
+    "scope": {
+      "implementation": ["src/**/*.ts"],
+      "tests": ["test/**"],
+      "assets": [
+        "package.json",
+        "tsconfig.json",
+        "README.md",
+        "src/migrations/*.sql"
+      ]
+    },
+    "shared": [],
+    "projectLevel": ["package.json", "tsconfig.json"],
+    "exclude": []
+  }
+}

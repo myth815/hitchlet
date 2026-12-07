@@ -8,19 +8,19 @@ import { promisify } from "node:util";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { openStorage } from "../dist/persistence/index.js";
-import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
-import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
-import { createTicketQueries } from "../src/tickets/read/queries.js";
-import { createOperationWorker } from "../src/execution/operations/compose-operation-worker.js";
-import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
-import { AccessService } from "../src/access/issuance/access.js";
+import { openStorage } from "@hitchlet/sqlite";
+import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
+import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
+import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
+import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
+import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { HitchletClient } from "../../../packages/sdk/dist/index.js";
-import { SQLiteImagePublicationStore } from "../src/images/storage/image-publication-store.js";
+import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
 import { ImagePublicationService } from "@hitchlet/images";
 import {
   TicketReadyInventoryReader,

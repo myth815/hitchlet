@@ -1,11 +1,7 @@
 {
   "id": "runtime-network-and-storage",
   "writeSet": {
-    "implementation": [
-      "src/execution/adapters/runtime/runtime-credentials.ts",
-      "src/execution/adapters/runtime/runtime-network-client.ts",
-      "src/execution/adapters/runtime/runtime-network-port.ts"
-    ],
+    "implementation": ["src/bootstrap/providers/runtime/*.ts"],
     "tests": [
       "test/runtime-host-egress.test.ts",
       "test/runtime-network-client.test.ts",

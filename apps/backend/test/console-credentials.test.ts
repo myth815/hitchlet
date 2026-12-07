@@ -1,13 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { afterEach, expect, it } from "vitest";
-import { ConsoleCredentialService } from "../src/access/console/console-credentials.js";
-import { CONSOLE_CREDENTIAL_SCOPE } from "../src/access/storage/console-credential-store.js";
+import { ConsoleCredentialService } from "@hitchlet/access";
+import { LeaseTiming } from "@hitchlet/leases";
+import { CONSOLE_CREDENTIAL_SCOPE } from "@hitchlet/sqlite/access";
 import {
   ConsoleCredentialStore,
   SQLiteConsoleCredentialIdempotencyStore,
-} from "../src/access/storage/console-credential-store.js";
-import type { Storage } from "../src/persistence/index.js";
+} from "@hitchlet/sqlite/access";
+import type { Storage } from "@hitchlet/sqlite";
 import type { HyperVInteractiveRequest } from "@hitchlet/contracts/internal";
 import { loadConfig } from "../src/bootstrap/config.js";
 const databases: DatabaseSync[] = [];
@@ -113,6 +114,7 @@ function fixture(enabled = true) {
     leases,
     secrets,
     execute,
+    new LeaseTiming(),
     enabled,
     () => clock,
   );
@@ -130,6 +132,7 @@ function fixture(enabled = true) {
         leases,
         secrets,
         execute,
+        new LeaseTiming(),
         enabled,
         () => clock,
       ),

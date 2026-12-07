@@ -1,3 +1,8 @@
 export { SQLiteOperationStore } from "./operation-store.js";
 export { SQLiteHyperVUbuntuStore } from "./hyperv-ubuntu-store.js";
 export { sqliteCurrentTimeMs } from "../transaction-clock.js";
+export * from "./provider-connection-store.js";
+export {
+  SQLiteRuntimeBindings,
+  type VmRuntimeFacts,
+} from "./runtime-bindings.js";

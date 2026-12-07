@@ -1,0 +1,755 @@
+import { randomUUID } from "node:crypto";
+import {
+  EnvironmentLifecycleAction,
+  type EnvironmentActionTarget,
+  type EnvironmentLifecycleFacts,
+} from "@hitchlet/contracts/environment-lifecycle";
+import type { ExecutionFailure } from "@hitchlet/contracts/internal";
+import type { EnvironmentDeliveryPort } from "@hitchlet/contracts/lease-environment";
+import type { LostAllocation } from "@hitchlet/contracts/ticket-return";
+import {
+  completeReturn,
+  matchesReadyReceipt,
+  recoverCleanup,
+  type CleanupCompletion,
+  type CleanupRecoveryResult,
+} from "@hitchlet/environment-lifecycle";
+import { Environment } from "@hitchlet/environments";
+import type {
+  ClaimedOperation,
+  CreateEffect,
+  JournaledResource,
+  ProvisionAttemptFacts,
+  ExecutionPort,
+  Inspection,
+  OwnedResource,
+  ProvisionPlan,
+  ReadyReceipt,
+} from "@hitchlet/execution-contract";
+import { FrozenProvisionPlanner } from "./frozen-provision-planner.js";
+import { validateExecutionInspection } from "./inspection.js";
+import {
+  AllocationCreateCalls,
+  executeAllocationAttempt,
+  recoverExhaustedProvision,
+  type AllocationAttemptFailure,
+} from "./operation-attempt.js";
+import {
+  creationJournalRequired,
+  executionMode,
+  journaledOwnedResource,
+  operationSubject,
+  type OperationSubject,
+} from "./operation-evidence.js";
+import { OperationRecovery } from "./operation-recovery.js";
+import { classifyAttemptFailure, type ProviderFailureEvidence } from "./operation-failure.js";
+import type { ExecutionImageValidations, OperationWorkerStore } from "./operation-store.js";
+import { AllocationIntegrityAuditPass } from "./allocation-integrity-audit.js";
+import { executeProvisionLifecycle, type ProvisionLifecycleEffects } from "./provision-lifecycle.js";
+
+/** Runtime and identity used by the durable execution worker. */
+export interface OperationWorkerOptions
+{
+  /** Installed native execution provider. */
+  readonly execution: ExecutionPort;
+  /** Controller installation bound to each operation. */
+  readonly installationId: string;
+  /** Running controller epoch; defaults to the initial epoch. */
+  readonly controllerEpoch?: number;
+  /**
+   * Clock for durable execution deadlines.
+   * @returns Controller time in epoch milliseconds.
+   */
+  readonly now?: () => number;
+  /**
+   * Source of claim tokens for this installation.
+   * @returns A fresh token for each claim.
+   */
+  readonly id?: () => string;
+  /** Shared in-process guard, where workers use the same installation. */
+  readonly createCalls?: AllocationCreateCalls;
+}
+
+/** Cross-domain effects composed by the application with its atomic transactions. */
+export interface OperationLifecycle
+{
+  /** Environment-authorized delivery of an original Ticket. */
+  readonly delivery: EnvironmentDeliveryPort<ReadyReceipt, OwnedResource>;
+
+  /**
+   * Records that the environment reserved for a Ticket entered provisioning.
+   * @param ticketId - Original Ticket from the claimed operation.
+   * @param now - Time of the worker's original attempt.
+   */
+  beginTenantProvisioning(ticketId: string, now: number): Promise<void>;
+
+  /**
+   * Commits verified physical return and the associated lifecycle writes.
+   * @param input - Native absence evidence and the original operation's fence.
+   */
+  finishEnvironmentCleanup(input: CleanupCompletion): Promise<void>;
+
+  /**
+   * Forwards verified loss to the Ticket owner.
+   * @param input - Original Ticket and audit identity.
+   */
+  reportResourceLost(input: LostAllocation): Promise<void>;
+}
+
+/** Durable execution dependencies selected by the application. */
+export interface OperationWorkerDependencies
+{
+  /** Persistence of the original operation and its provider evidence. */
+  readonly store: OperationWorkerStore;
+  /** Image qualification effects owned by the Images module. */
+  readonly validations: ExecutionImageValidations;
+  /** Cross-domain delivery and return effects. */
+  readonly lifecycle: OperationLifecycle;
+
+  /**
+   * Checks dynamic admission before a new provider side effect.
+   * @param nodeId - Original selected node.
+   * @param now - Current controller time.
+   * @returns Whether this node still admits work.
+   */
+  canAdmit(nodeId: string, now: number): Promise<boolean>;
+
+  /**
+   * Reads the registered provider's attempt policy.
+   * @param mode - Mode frozen with the original request.
+   * @returns Attempt limit, or null when ownership recovery controls attempts.
+   */
+  createAttemptLimit(mode: unknown): number | null;
+
+  /**
+   * Translates native error classes into safe provider evidence.
+   * @param error - Error reported by the native operation.
+   * @returns Normalized evidence, if the provider supplied it.
+   */
+  providerFailure(error: unknown): ProviderFailureEvidence | undefined;
+}
+
+/** Claims and recovers durable operations without choosing storage or provider implementations. */
+export class OperationWorker
+{
+  /**
+   * Clock used by operation steps.
+   * @returns Controller time in epoch milliseconds.
+   */
+  private readonly clock: () => number;
+  /** Guards external create calls in this controller process. */
+  private readonly createCalls: AllocationCreateCalls;
+  /** Reuses the frozen plan for provision, audit and cleanup. */
+  private readonly planner: FrozenProvisionPlanner;
+
+  /**
+   * Connects the worker to its frozen inputs and lifecycle effects.
+   * @param options - Execution adapter, identity, and runtime settings.
+   * @param dependencies - Durable operations and cross-domain effects.
+   */
+  public constructor(
+    private readonly options: OperationWorkerOptions,
+    private readonly dependencies: OperationWorkerDependencies,
+  )
+  {
+    this.clock = options.now ?? Date.now;
+    this.createCalls = options.createCalls ?? new AllocationCreateCalls();
+    this.planner = new FrozenProvisionPlanner(
+      dependencies.store,
+      options.installationId,
+      this.clock,
+      options.execution.resolveMounts?.bind(options.execution),
+    );
+  }
+
+  /**
+   * Reads the current clock used by operation fences.
+   * @returns Controller time in epoch milliseconds.
+   */
+  private now(): number
+  {
+    return this.clock();
+  }
+
+  /**
+   * Runs due original operations and audits previously delivered allocations.
+   * @returns The number of operations and audits processed.
+   */
+  public async reconcile(): Promise<number>
+  {
+    const due: readonly string[] = await this.dependencies.store.dueOperations(
+      this.options.installationId,
+      this.options.controllerEpoch ?? 1,
+      this.now(),
+    );
+    let worked: number = 0;
+    for (const operationId of due)
+    {
+      if (await this.run(operationId))
+      {
+        worked++;
+      }
+    }
+    worked += await this.reconcileIntegrityAudits();
+    return worked;
+  }
+  /**
+   * Runs one due cleanup independently of provisioning.
+   * @returns The number of cleanup operations processed.
+   */
+  public async reconcileCleanupLane(): Promise<number>
+  {
+    const due: readonly string[] =
+      await this.dependencies.store.dueCleanupOperations(
+        this.options.installationId,
+        this.options.controllerEpoch ?? 1,
+        this.now(),
+      );
+    const operationId: string | undefined = due[0];
+    if (typeof operationId !== "string")
+    {
+      return 0;
+    }
+    return (await this.run(operationId)) ? 1 : 0;
+  }
+  /**
+   * Reconciles integrity in a separate pass whose tokens cannot leak between scans.
+   * @returns The number of integrity audits processed.
+   */
+  private reconcileIntegrityAudits(): Promise<number>
+  {
+    const pass: AllocationIntegrityAuditPass = new AllocationIntegrityAuditPass(
+      this.dependencies.store,
+      this.planner,
+      this.options.controllerEpoch ?? 1,
+      this.options.id ?? randomUUID,
+      this.clock,
+      this.inspect.bind(this),
+      this.dependencies.lifecycle.reportResourceLost.bind(this.dependencies.lifecycle),
+    );
+    return pass.reconcile();
+  }
+
+  /**
+   * Claims an original operation and dispatches provision or cleanup under its current fence.
+   * @param operationId - Durable operation identity.
+   * @returns Whether this call acquired the operation.
+   */
+  public async run(operationId: string): Promise<boolean>
+  {
+    const now: number = this.now();
+    const token: string = (this.options.id ?? randomUUID)();
+    const op: ClaimedOperation | undefined = await this.dependencies.store.claimOperation({
+      operationId,
+      installationId: this.options.installationId,
+      epoch: this.options.controllerEpoch ?? 1,
+      token,
+      now,
+    });
+    if (!op)
+    {
+      return false;
+    }
+    const provision: boolean = op.kind === "allocation.provision";
+    const target: EnvironmentActionTarget = {
+      allocationId: op.allocationId,
+      generation: op.generation,
+      controlVersion: op.controlVersion,
+    };
+    const environment: EnvironmentLifecycleFacts | undefined =
+      await this.dependencies.store.readEnvironmentLifecycle(
+        target.allocationId,
+      );
+    if (
+      !environment ||
+      !new Environment(environment).allows(
+        provision
+          ? EnvironmentLifecycleAction.BeginProvisioning
+          : EnvironmentLifecycleAction.Reclaim,
+        target,
+      )
+    )
+    {
+      await this.defer(
+        op,
+        token,
+        provision ? "allocation_terminated" : "cleanup_not_current",
+      );
+      return true;
+    }
+    await executeAllocationAttempt(
+      this.createCalls,
+      {
+        allocationKey: `${this.options.installationId}:${op.allocationId}`,
+        provision,
+        desiredPresent: environment.desiredState === "present",
+        attemptCount: op.attemptCount,
+        requiresCreateJournal: creationJournalRequired(op.result),
+        createAttemptLimit: this.dependencies.createAttemptLimit(executionMode(op.intent)),
+      },
+      {
+        hasCreateJournal: () => op.result.createJournalVersion === 1,
+        renew: () =>
+          this.dependencies.store.assertProvisionActive(
+            op.id,
+            token,
+            op.version,
+            this.now(),
+          ),
+        provision: this.provisionClaimed.bind(this, op, operationId, token),
+        inspectExhaustedProvision: this.inspectExhaustedProvision.bind(
+          this,
+          op,
+          token,
+        ),
+        cleanup: this.cleanup.bind(this, op, token),
+        defer: this.defer.bind(this, op, token),
+        classifyFailure: (error: unknown): AllocationAttemptFailure => classifyAttemptFailure(op, this.dependencies.providerFailure(error)),
+        terminateValidation: this.terminateFailedValidation.bind(this, op),
+      },
+    );
+    return true;
+  }
+
+  /**
+   * Resolves frozen inputs and starts the originally claimed provision.
+   * @param op - Claimed operation.
+   * @param operationId - Original provision identity.
+   * @param token - Current owner token.
+   */
+  private async provisionClaimed(
+    op: ClaimedOperation,
+    operationId: string,
+    token: string,
+  ): Promise<void>
+  {
+    await this.provision(op, await this.planner.resolve(op, operationId), token);
+  }
+
+  /**
+   * Reports a native qualification failure to the Images owner.
+   * @param op - Operation whose qualification can be terminated.
+   */
+  private async terminateFailedValidation(op: ClaimedOperation): Promise<void>
+  {
+    if (typeof op.validationId === "string")
+    {
+      await this.dependencies.validations.terminate(
+        op.validationId,
+        "execution_failed",
+        this.now(),
+      );
+    }
+  }
+
+  /**
+   * Requests another attempt of the same failed operation.
+   * @param operationId - Original operation identity.
+   * @param reason - Operator's explanation to record with the retry.
+   */
+  public async retryFailedOperation(
+    operationId: string,
+    reason: string,
+  ): Promise<void>
+  {
+    if (
+      !(await OperationRecovery.retry(
+        this.dependencies.store,
+        operationId,
+        reason,
+        this.now(),
+      ))
+    )
+    {
+      throw new Error("Failed allocation operation was not found");
+    }
+  }
+  /**
+   * Observes the original plan and rejects incompatible provider evidence.
+   * @param plan - Immutable plan for the allocation.
+   * @returns Validated provider observations.
+   */
+  private async inspect(plan: ProvisionPlan): Promise<Inspection>
+  {
+    return validateExecutionInspection(
+      plan,
+      await this.options.execution.inspect(plan),
+    );
+  }
+
+  /**
+   * Reconciles a provision that reached its normal attempt limit by observing native resources.
+   * @param op - Claimed operation.
+   * @param token - Current owner token.
+   */
+  private async inspectExhaustedProvision(
+    op: ClaimedOperation,
+    token: string,
+  ): Promise<void>
+  {
+    const plan: ProvisionPlan = await this.planner.resolve(op, op.id);
+    const subject: OperationSubject = operationSubject(op);
+    await recoverExhaustedProvision(
+      subject.kind === "validation" ? "validation" : "other",
+      {
+        inspect: () => this.inspect(plan),
+        recordObserved: (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
+        hasUnknownCreateEffects: () =>
+          this.dependencies.store.unknownCreateEffects(op.allocationId),
+        provisionObserved: () => this.provision(op, plan, token, false),
+        terminateValidation: () =>
+          subject.kind === "validation"
+            ? this.dependencies.validations.terminate(
+                subject.validationId,
+                "execution_failed",
+                this.now(),
+              )
+            : Promise.resolve(),
+        defer: (reason: string) => this.defer(op, token, reason),
+      },
+    );
+  }
+  /**
+   * Executes the original provision and hands verified evidence to the correct delivery owner.
+   * @param op - Claimed operation.
+   * @param plan - Immutable plan for the original allocation.
+   * @param token - Current owner token.
+   * @param allowCreate - Whether this attempt may issue another create call.
+   */
+  private async provision(
+    op: ClaimedOperation,
+    plan: ProvisionPlan,
+    token: string,
+    allowCreate: boolean = true,
+  ): Promise<void>
+  {
+    const now: number = this.now();
+    const subject: OperationSubject = operationSubject(op);
+    const mode: string | undefined = executionMode(op.intent);
+    await executeProvisionLifecycle(
+      {
+        subject: subject.kind,
+        desiredPresent: op.desiredState === "present",
+        controlCurrent: op.controlVersion === op.allocationControlVersion,
+        beforeDeadline: op.deadlineMs > now,
+        allowCreate,
+        containerHealthcheckPending:
+          op.result.awaitedContainerHealthcheck === true,
+        requireOwnershipFence: creationJournalRequired(op.result),
+      },
+      {
+        begin: async () =>
+        {
+          if (subject.kind === "tenant")
+          {
+            await this.dependencies.lifecycle.beginTenantProvisioning(subject.ticketId, now);
+          }
+          else if (subject.kind === "validation")
+          {
+            await this.dependencies.validations.markRunning(
+              subject.validationId,
+              now,
+            );
+          }
+        },
+        inspect: () => this.inspect(plan),
+        admissionOpen: () => this.dependencies.canAdmit(op.nodeId, this.now()),
+        create: async () =>
+        {
+          await this.options.execution.create(plan, {
+            beforeCreate: (effect: CreateEffect) =>
+              this.dependencies.store.beforeCreate({
+                operationId: op.id,
+                token,
+                operationVersion: op.version,
+                effect,
+                now: this.now(),
+              }),
+            assertActive: () =>
+              this.dependencies.store.assertProvisionActive(
+                op.id,
+                token,
+                op.version,
+                this.now(),
+              ),
+            recordCreated: (resource: OwnedResource) => this.recordResource(op, resource),
+          });
+        },
+        recordObserved: (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
+        hasUnknownCreateEffects: () =>
+          this.dependencies.store.unknownCreateEffects(op.allocationId),
+        assertActive: () =>
+          this.dependencies.store.assertProvisionActive(
+            op.id,
+            token,
+            op.version,
+            this.now(),
+          ),
+        ready: (inspection: Parameters<ProvisionLifecycleEffects["ready"]>[0]) =>
+          this.options.execution.ready(plan, inspection.evidence),
+        receiptMatches: (resources: readonly OwnedResource[], receipt: ReadyReceipt) =>
+          matchesReadyReceipt(plan, resources, receipt),
+        completeInfrastructure: async (receipt: ReadyReceipt, resources: readonly OwnedResource[]) =>
+        {
+          await this.dependencies.store.completeInfrastructure({
+            claim: op,
+            token,
+            receipt,
+            objects: resources,
+            contractId: plan.resolved.id,
+            now: this.now(),
+          });
+        },
+        completeValidation: async (receipt: ReadyReceipt, resources: readonly OwnedResource[]) =>
+        {
+          if (subject.kind !== "validation")
+          {
+            throw new Error("Validation subject changed during provision");
+          }
+          await this.dependencies.validations.completeTest({
+            validationId: subject.validationId,
+            claim: op,
+            token,
+            receipt,
+            objects: resources,
+            now: this.now(),
+          });
+        },
+        completeTenant: async (receipt: ReadyReceipt, resources: readonly OwnedResource[]) =>
+        {
+          if (subject.kind !== "tenant")
+          {
+            throw new Error("Tenant subject changed during provision");
+          }
+          return this.dependencies.lifecycle.delivery.confirm({
+            receipt,
+            executionMode: String(mode),
+            provisionDeadline: op.deadlineMs,
+            operationId: op.id,
+            token,
+            operationVersion: op.version,
+            allocationId: op.allocationId,
+            generation: op.generation,
+            controlVersion: op.controlVersion,
+            ticketId: subject.ticketId,
+            contractId: plan.resolved.id,
+            objects: resources,
+          });
+        },
+        defer: (reason: string | undefined) => this.defer(op, token, reason),
+      },
+    );
+  }
+  /**
+   * Adds verified provider objects to the original allocation journal.
+   * @param op - Operations claim.
+   * @param objects - Observed resources.
+   */
+  private async recordObjects(
+    op: ClaimedOperation,
+    objects: readonly OwnedResource[],
+  ): Promise<void>
+  {
+    for (const item of objects)
+    {
+      await this.recordResource(op, item);
+    }
+  }
+  /**
+   * Records one verified native resource under the original operation context.
+   * @param op - Claimed operation.
+   * @param item - Provider evidence for the resource.
+   */
+  private async recordResource(
+    op: ClaimedOperation,
+    item: OwnedResource,
+  ): Promise<void>
+  {
+    await this.dependencies.store.recordResource({
+      id: item.id,
+      allocationId: op.allocationId,
+      nodeId: op.nodeId,
+      generation: op.generation,
+      kind: item.kind,
+      ownership: item.ownership,
+      identity: {
+        ...item.identity,
+        referenceKey: item.referenceKey ?? null,
+      },
+      observedAtMs: this.now(),
+      details: {
+        ...item.details,
+        contractHash: item.contractHash,
+        ...(item.details
+          ? {}
+          : {
+              ...(op.intent.executionMode === "simulator"
+                ? { simulator: true }
+                : {}),
+              detachedOnly: item.ownership === "reference",
+            }),
+      },
+    });
+  }
+  /**
+   * Recovers cleanup by inspecting only the original allocation and its known effects.
+   * @param op - Claimed cleanup operation.
+   * @param token - Current owner token.
+   */
+  private async cleanup(op: ClaimedOperation, token: string): Promise<void>
+  {
+    const createOperation: ProvisionAttemptFacts | undefined = await this.dependencies.store.createOperation(
+      op.allocationId,
+    );
+    let baseCleanupPlan: ProvisionPlan | undefined;
+    const loadBaseCleanupPlan: () => Promise<ProvisionPlan> = async (): Promise<ProvisionPlan> =>
+    {
+      if (baseCleanupPlan)
+      {
+        return baseCleanupPlan;
+      }
+      if (!createOperation)
+      {
+        throw new Error("Cleanup create intent is unavailable");
+      }
+      const plan: ProvisionPlan = await this.planner.resolve(op, createOperation.id);
+      baseCleanupPlan = {
+        ...plan,
+        deadlineMs: this.now() + 30_000,
+        executionPhase: "cleanup",
+        cleanupAuthorization: {
+          cleanupOperationId: op.id,
+          createOperationId: createOperation.id,
+          ownerToken: token,
+          operationVersion: op.version,
+        },
+      };
+      return baseCleanupPlan;
+    };
+    const recovery: CleanupRecoveryResult = await recoverCleanup(
+      {
+        create: createOperation
+          ? {
+              state: createOperation.state,
+              attemptCount: createOperation.attemptCount,
+              leaseExpiresAtMs: createOperation.leaseExpiresAtMs,
+              hasResolvedContract: op.resolvedContractId !== null,
+            }
+          : undefined,
+      },
+      {
+        now: this.now.bind(this),
+        createPlan: loadBaseCleanupPlan,
+        journaledResources: async (plan: ProvisionPlan) =>
+        {
+          const rows: readonly JournaledResource[] = await this.dependencies.store.cleanupResources(
+            op.allocationId,
+            op.generation,
+          );
+          return rows.map((row: JournaledResource) => journaledOwnedResource(plan, row));
+        },
+        cleanupPlan: async (resources: readonly OwnedResource[]) => ({
+          ...(await loadBaseCleanupPlan()),
+          cleanupResources: resources,
+        }),
+        inspect: this.inspect.bind(this),
+        revokeStop: this.options.execution.revokeStop.bind(
+          this.options.execution,
+        ),
+        recordObserved: async (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
+        hasUnknownCreateEffects: () =>
+          this.dependencies.store.unknownCreateEffects(op.allocationId),
+        destroy: this.options.execution.destroy.bind(this.options.execution),
+        defer: (reason: string | undefined) => this.defer(op, token, reason),
+      },
+    );
+    if (recovery.state === "deferred")
+    {
+      return;
+    }
+    const completed: boolean = await completeReturn(
+      {
+        readEnvironmentLifecycle:
+          this.dependencies.store.readEnvironmentLifecycle.bind(
+            this.dependencies.store,
+          ),
+        unknownCreateEffects: this.dependencies.store.unknownCreateEffects.bind(
+          this.dependencies.store,
+        ),
+        finishCleanup: this.dependencies.lifecycle.finishEnvironmentCleanup.bind(this.dependencies.lifecycle),
+      },
+      {
+        cleanupEvidence: recovery.evidence,
+        operationId: op.id,
+        allocationId: op.allocationId,
+        generation: op.generation,
+        ticketId: typeof op.ticketId === "string" ? op.ticketId : null,
+        ...(typeof op.validationId === "string"
+          ? { validationId: op.validationId }
+          : {}),
+        token,
+        operationVersion: op.version,
+        controlVersion: op.controlVersion,
+      },
+      this.clock,
+    );
+    if (!completed)
+    {
+      await this.defer(op, token, "create_effect_outcome_unknown");
+    }
+  }
+  /**
+   * Records the attempt decision and preserves the first classified provider failure.
+   * @param op - Claimed operation.
+   * @param token - Current owner token.
+   * @param diagnostic - Stable reason to defer.
+   * @param failure - Optional classified provider failure.
+   * @param healthDeadline - Deadline already assigned to a pending readiness observation.
+   */
+  private async defer(
+    op: ClaimedOperation,
+    token: string,
+    diagnostic: string = "operation_not_ready",
+    failure?: ExecutionFailure,
+    healthDeadline?: number,
+  ): Promise<void>
+  {
+    const now: number = this.now();
+    const attempt: number = op.attemptCount;
+    await this.dependencies.store.deferOperation({
+      operationId: op.id,
+      allocationId: op.allocationId,
+      ticketId: typeof op.ticketId === "string" ? op.ticketId : null,
+      ...(typeof op.validationId === "string"
+        ? { validationId: op.validationId }
+        : {}),
+      controlVersion: op.controlVersion,
+      token,
+      operationVersion: op.version,
+      now,
+      decision: OperationRecovery.defer(
+        attempt,
+        now,
+        diagnostic,
+        healthDeadline,
+      ),
+      ...(failure && op.result.firstExecutionFailure === undefined
+        ? {
+            firstExecutionFailure: {
+              ...failure,
+              ...(failure.provider === "runtime" && failure.operationId
+                ? { runtimeOperationId: failure.operationId }
+                : {}),
+              operationId: op.id,
+              observedAtMs: now,
+              attempt,
+              operation:
+                op.kind === "allocation.provision"
+                  ? ("provision" as const)
+                  : ("cleanup" as const),
+            },
+          }
+        : {}),
+    });
+  }
+}

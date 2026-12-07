@@ -4,7 +4,7 @@ import {
 } from "@hitchlet/contracts/admin";
 import type { FastifyInstance } from "fastify";
 import { parseInput, uuidParam } from "../../../entrypoints/http/requests.js";
-import type { IdentifyRequest } from "../../../identity/index.js";
+import type { IdentifyRequest } from "../../../entrypoints/http/http-authenticator.js";
 import type { HyperVUbuntuService } from "../hyperv-ubuntu.js";
 
 /**

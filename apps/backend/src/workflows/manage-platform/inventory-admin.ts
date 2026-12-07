@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
 import {
+  InventoryHyperVQualification,
   InventoryNodeRegistration,
   type RegisterInventoryNode,
 } from "@hitchlet/inventory";
@@ -8,42 +9,40 @@ import {
   PortainerRequestError,
   failureCategory,
 } from "@hitchlet/provider-portainer/errors";
-import { SQLiteHyperVAdminStore } from "../../inventory/storage/hyperv-admin-store.js";
-import { hyperVTemplateProofMatches } from "../../inventory/capabilities/hyperv-facts.js";
-import { SQLiteProfileRevocationStore } from "./storage/profile-revocation-store.js";
+import { SQLiteHyperVAdminStore } from "@hitchlet/sqlite/inventory";
+import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
+import { SQLiteProfileRevocationStore } from "@hitchlet/sqlite/administration";
 import { ProfileGrantRevocationPolicy } from "@hitchlet/resources/profile-revocation";
-import { ImagePublishingService } from "../../images/catalog/image-publishing.js";
-import type { Storage } from "../../persistence/index.js";
-import {
-  SQLiteImageValidationStore,
-  SQLiteMachineNodeStore,
-  SQLiteProfileStore,
-  SQLiteProviderConnectionStore,
-} from "./storage/admin-stores.js";
+import { ImagePublishingService } from "./image-publishing.js";
+import type { Storage } from "@hitchlet/sqlite";
+import { SQLiteImageValidationStore } from "@hitchlet/sqlite/images";
+import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
+import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
+import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
 import type {
   PortainerEvidence,
   PortainerProbe,
 } from "@hitchlet/provider-portainer";
-import { PortainerConnectionService } from "../../execution/connections/provider-connections.js";
+import { PortainerConnectionService } from "./provider-connections.js";
 import { ImageValidationService } from "@hitchlet/images";
 import type { ImageValidationReceipt } from "@hitchlet/images";
-import { SQLiteValidationStore } from "../../images/storage/validation-store.js";
+import { SQLiteValidationStore } from "@hitchlet/sqlite/images";
 import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
-import { SQLiteAdminReadStore } from "../../images/storage/admin-read-store.js";
-import { SQLiteImageCacheStore } from "../../images/storage/image-cache-store.js";
+import { SQLiteAdminReadStore } from "@hitchlet/sqlite/images";
+import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
 import {
   validAttestedCapability,
   portainerCapabilityMatches,
   validTartAttestedCapability,
   validHyperVAttestedCapability,
-} from "../../inventory/capabilities/attested-capability.js";
-import type { TartFactsForRevision } from "../../execution/adapters/runtime/runtime-credentials.js";
-import type { ExecutionSelection } from "../../execution/dispatch/execution-dispatcher.js";
+} from "@hitchlet/inventory";
+import type { TartFactsForRevision } from "../../bootstrap/providers/runtime/runtime-credentials.js";
+import type { ExecutionSelection } from "@hitchlet/execution-engine";
 import type {
   NodeCapabilityAttestationInput,
   TartNodeRuntimeConfigInput,
 } from "@hitchlet/contracts/admin";
-import { tartTemplateProofMatches } from "../../inventory/capabilities/tart-facts.js";
+import { tartTemplateProofMatches } from "../../bootstrap/providers/tart/tart-facts.js";
 import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
 
 export type Probe = PortainerProbe;
@@ -77,9 +76,13 @@ export class AdminService {
     private readonly readSecret?: (versionRef: string) => Promise<string>,
     private readonly tartFactsForRevision?: TartFactsForRevision,
     enabledExecutionMode?: ExecutionSelection,
-    private readonly hyperVFactsForRevision?: import("../../execution/adapters/runtime/runtime-credentials.js").HyperVFactsForRevision,
+    private readonly hyperVFactsForRevision?: import("../../bootstrap/providers/runtime/runtime-credentials.js").HyperVFactsForRevision,
   ) {
-    this.hyperv = new SQLiteHyperVAdminStore(db, now);
+    this.hyperv = new SQLiteHyperVAdminStore(
+      db,
+      now,
+      new InventoryHyperVQualification(hyperVTemplateProofMatches),
+    );
     this.reads = new SQLiteAdminReadStore(db);
     this.cacheReads = new SQLiteImageCacheStore(db, now);
     this.publishing = new ImagePublishingService(
@@ -176,19 +179,6 @@ export class AdminService {
       nodeId: input.nodeId,
       config: JSON.parse(String(target.config_json)),
     });
-    if (
-      !hyperVTemplateProofMatches(facts, {
-        nativeRuntimeNamespaceId: String(target.native_id),
-        artifactRef: input.templateRef,
-        digest: input.templateDigest,
-        architecture: input.architecture,
-        guestOs: input.guestOs,
-      }) ||
-      facts.hyperVVersion !== input.expectedHyperVVersion
-    )
-      throw RangeError(
-        "Hyper-V qualification does not match current template/host facts",
-      );
     return this.hyperv.attestCapabilities({
       ...input,
       networkProfileRevisionIds: input.networkProfileRevisionIds ?? [],

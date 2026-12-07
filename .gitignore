@@ -19,9 +19,6 @@ coverage/
 *.sqlite3-shm
 data/
 secrets/
-!/apps/backend/src/identity/secrets/
-/apps/backend/src/identity/secrets/*
-!/apps/backend/src/identity/secrets/secret-store.ts
 !/packages/identity/src/secrets/
 /packages/identity/src/secrets/*
 !/packages/identity/src/secrets/index.ts

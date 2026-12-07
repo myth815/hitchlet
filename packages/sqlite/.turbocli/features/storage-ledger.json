@@ -1,0 +1,18 @@
+{
+  "id": "storage-ledger",
+  "writeSet": {
+    "implementation": ["src/**/*.ts"],
+    "tests": ["test/**"],
+    "assets": [
+      "package.json",
+      "tsconfig.json",
+      "README.md",
+      "src/migrations/*.sql"
+    ]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/sqlite... build && pnpm --filter @hitchlet/sqlite exec vitest run"
+    }
+  ]
+}

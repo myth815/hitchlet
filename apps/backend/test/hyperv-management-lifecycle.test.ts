@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
-import { openStorage } from "../dist/persistence/index.js";
-import { AccessService } from "../src/access/issuance/access.js";
+import { openStorage } from "@hitchlet/sqlite";
+import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
-import { createTicketQueries } from "../src/tickets/read/queries.js";
+import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
-import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
-import { createHyperVExecutionComposition } from "../src/execution/adapters/hyperv/hyperv-runtime-composition.js";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
+import { createHyperVExecutionComposition } from "../src/bootstrap/providers/hyperv/hyperv-runtime-composition.js";
 import type {
   HyperVInspection,
   HyperVRuntimeFacts,

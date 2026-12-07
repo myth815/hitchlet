@@ -1,14 +1,7 @@
 {
   "id": "resource-evidence",
   "writeSet": {
-    "implementation": [
-      "src/tickets/fulfillment/group-inventory.ts",
-      "src/tickets/fulfillment/pre-ready-cleanup-proof.ts",
-      "src/tickets/fulfillment/ticket-cleanup-proof.ts",
-      "src/tickets/fulfillment/ticket-ready-inventory.ts",
-      "src/tickets/http/cleanup-proof-route.ts",
-      "src/tickets/http/ready-inventory-route.ts"
-    ],
+    "implementation": ["src/entrypoints/http/tickets/*-route.ts"],
     "tests": [
       "test/cleanup-proof-retention.test.ts",
       "test/ticket-cleanup-proof.test.ts",

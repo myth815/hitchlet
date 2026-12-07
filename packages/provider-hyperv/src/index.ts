@@ -23,6 +23,7 @@ export {
   type HyperVSshProbeInput,
 } from "./hyperv-ssh-readiness.js";
 export { HyperVSshRelay } from "./hyperv-ssh-relay.js";
+export { hyperVTemplateProofMatches } from "./template-proof.js";
 
 export {
   hypervExecutionPolicy,

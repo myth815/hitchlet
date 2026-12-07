@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { portainerCapabilityMatches } from "../src/inventory/capabilities/attested-capability.js";
+import { portainerCapabilityMatches } from "@hitchlet/inventory";
 
 const binding = {
   engineId: "synthetic-engine",

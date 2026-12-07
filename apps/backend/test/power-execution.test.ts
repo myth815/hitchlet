@@ -5,11 +5,11 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { openStorage } from "../dist/persistence/index.js";
-import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
-import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
-import { HostAgents } from "../src/inventory/agents/host-agents.js";
-import { PowerExecutionService } from "../src/maintenance/power/power-execution.js";
+import { openStorage } from "@hitchlet/sqlite";
+import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
+import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { HostAgents } from "../src/bootstrap/host-agents.js";
+import { PowerExecutionService } from "../src/workflows/maintain-controller/power-execution.js";
 import { PowerInstallationSchema } from "@hitchlet/contracts/admin";
 import {
   hostHeartbeatSchema,
@@ -648,9 +648,7 @@ describe("persisted native power qualification (synthetic OS/WOL ports)", () => 
     expect(s.context.admission.observation?.snapshot.activeInteraction).toBe(
       true,
     );
-    const { evaluateMachineAdmission } = await import(
-      "../src/capacity/host-admission/human-use.js"
-    );
+    const { evaluateMachineAdmission } = await import("@hitchlet/capacity");
     expect(
       evaluateMachineAdmission(
         {

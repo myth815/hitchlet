@@ -1,4 +1,6 @@
 export { roleScopes, type AccessRole } from "./role-scopes.js";
+export { ConsoleCredentialService, type ConsoleCredentialExecutor } from "./console-credential-service.js";
+export { ConsoleService, type ConsoleExecutor } from "./console-service.js";
 export {
     canDestroyConsoleCredential,
     ConsoleCredentialIntentSchema,

@@ -45,3 +45,12 @@ export {
   type ExhaustedProvisionEffects,
 } from "./operation-attempt.js";
 export { OperationRecovery } from "./operation-recovery.js";
+export {
+  OperationWorker,
+  type OperationLifecycle,
+  type OperationWorkerDependencies,
+  type OperationWorkerOptions,
+} from "./operation-worker.js";
+export { FrozenProvisionPlanner } from "./frozen-provision-planner.js";
+export type { ProviderFailureEvidence } from "./operation-failure.js";
+export type { ExecutionImageValidations, OperationWorkerStore } from "./operation-store.js";

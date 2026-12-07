@@ -1,15 +1,15 @@
 import {
   configuredExecutionModes,
   environmentContractReason,
-} from "../src/execution/dispatch/execution-registry.js";
+} from "../src/bootstrap/providers/execution-registry.js";
 import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
 import { normalizeAcquireRequest } from "@hitchlet/tickets";
 import { describe, expect, it, vi } from "vitest";
 import type {
   ExecutionPort,
   ProvisionPlan,
-} from "../src/execution/ports/execution-port.js";
-import { ExecutionProviderDispatcher } from "../src/execution/dispatch/execution-dispatcher.js";
+} from "@hitchlet/execution-contract";
+import { ExecutionProviderDispatcher } from "@hitchlet/execution-engine";
 
 function plan(
   mode: "simulator" | "portainer" | "tart" | "hyperv",

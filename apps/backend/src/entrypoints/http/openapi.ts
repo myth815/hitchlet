@@ -49,7 +49,7 @@ import {
   hostSnapshotViewSchema,
 } from "@hitchlet/contracts/internal";
 import { PowerSchemas } from "@hitchlet/contracts/admin";
-import { AdminSchemas } from "../management-http/admin-protocol.js";
+import { AdminSchemas } from "@hitchlet/contracts/admin";
 import { managementApiPaths } from "../management-http/management-openapi.js";
 
 export function openApiDocument() {

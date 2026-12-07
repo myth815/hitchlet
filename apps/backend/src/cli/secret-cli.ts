@@ -1,4 +1,4 @@
-import { LocalSecretStore } from "../identity/secrets/secret-store.js";
+import { LocalSecretStore } from "../bootstrap/local-secret-store.js";
 
 const root = process.env.DATA_DIR;
 const keyFile = process.env.HITCHLET_SECRET_KEY_FILE;

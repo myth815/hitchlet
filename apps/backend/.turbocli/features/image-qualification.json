@@ -1,19 +1,7 @@
 {
   "id": "image-qualification",
   "writeSet": {
-    "implementation": [
-      "src/images/cache/image-cache.ts",
-      "src/images/catalog/image-publishing.ts",
-      "src/images/qualification/image-validation.ts",
-      "src/inventory/capabilities/attested-capability.ts",
-      "src/images/catalog/docker-image-reference.ts",
-      "src/images/catalog/docker-recipe.ts",
-      "src/images/cache/image-cache-port.ts",
-      "src/images/storage/image-cache-store.ts",
-      "src/images/storage/image-publication-store.ts",
-      "src/images/storage/image-validation-store.ts",
-      "src/images/storage/validation-store.ts"
-    ],
+    "implementation": ["src/workflows/manage-platform/image-publishing.ts"],
     "tests": [
       "test/capability-validity.test.ts",
       "test/docker-image-reference.test.ts",
@@ -21,9 +9,7 @@
       "test/validation-lifecycle.test.ts",
       "test/fixtures/validation-process.mjs"
     ],
-    "assets": [
-      "../../packages/sqlite/src/migrations/003-validation-evidence.sql"
-    ]
+    "assets": []
   },
   "testEntries": [
     {

@@ -5,27 +5,27 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { openStorage, type Storage } from "../dist/persistence/index.js";
+import { openStorage, type Storage } from "@hitchlet/sqlite";
 import {
   MaintenanceService,
   admissionOpen,
-} from "../src/maintenance/data-maintenance/maintenance.js";
+} from "../src/workflows/maintain-controller/maintenance.js";
 import {
   restoreBackup,
   acceptRecoveryControls,
   approveRecovery,
-} from "../dist/maintenance/recovery/controller-recovery.js";
-import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
-import { createOperationWorker } from "../src/execution/operations/compose-operation-worker.js";
-import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
-import { createTicketQueries } from "../src/tickets/read/queries.js";
-import { SQLiteIdentityStore } from "../src/identity/storage/identity-store.js";
-import { pruneHistory } from "../src/maintenance/storage/history-retention.js";
+} from "../dist/workflows/maintain-controller/controller-recovery.js";
+import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
+import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
+import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
+import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
+import { pruneHistory } from "@hitchlet/sqlite/maintenance";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { recoveryControlVerifier } from "../src/execution/adapters/runtime/recovery-control.js";
-import { SQLiteImageCacheStore } from "../src/images/storage/image-cache-store.js";
-import { SQLiteImageValidationStore } from "../src/images/storage/image-validation-store.js";
+import { recoveryControlVerifier } from "../src/bootstrap/providers/runtime/recovery-control.js";
+import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
+import { SQLiteImageValidationStore } from "@hitchlet/sqlite/images";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { RotatingLog } from "../src/bootstrap/logging/rotating-log.js";
 
@@ -1218,9 +1218,7 @@ it("credential API authenticates and binds generation/key, validates input and n
 });
 
 it("credential reservation uses the real migrated ledger constraints and stable generation slot", async () => {
-  const { ConsoleCredentialStore } = await import(
-    "../src/access/storage/console-credential-store.js"
-  );
+  const { ConsoleCredentialStore } = await import("@hitchlet/sqlite/access");
   const f = await fixture(),
     now = Date.now();
   const receipt = await f.tickets.acquire(

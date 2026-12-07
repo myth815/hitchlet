@@ -7,11 +7,9 @@ import {
   FoundationTicketReturnReconciler,
   TicketReturns,
 } from "@hitchlet/tickets";
-import type { Storage } from "../../persistence/index.js";
-import {
-  TicketDeadlines,
-  type TicketLifecycleEvents,
-} from "../../tickets/index.js";
+import type { Storage } from "@hitchlet/sqlite";
+import { TicketDeadlines } from "../../bootstrap/tickets/ticket-deadlines.js";
+import { type TicketLifecycleEvents } from "@hitchlet/tickets";
 
 /**
  * Composes the Ticket return workflow with its durable evidence and ledger.

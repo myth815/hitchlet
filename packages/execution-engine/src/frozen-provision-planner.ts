@@ -1,0 +1,293 @@
+import {
+  AcceptedAcquireRequestSchema,
+  type AcceptedAcquireRequest,
+  type ResourceContract,
+} from "@hitchlet/contracts";
+import { ResourceContractSchema } from "@hitchlet/contracts/schemas";
+import { supportsContainerEntrypoint } from "@hitchlet/contracts/internal";
+import type {
+  BoundProvisionContract,
+  ClaimedOperation,
+  ExecutionPort,
+  FrozenProvisionInputs,
+  ProvisionPlan,
+} from "@hitchlet/execution-contract";
+import { withResolvedProvisionMounts } from "@hitchlet/environments";
+import { decodeProvisionNetwork, type ProvisionNetwork } from "@hitchlet/resources/network";
+import {
+  decodeProvisionMounts,
+  restoreProvisionMounts,
+  validateProvisionMounts,
+  type ResolvedStorageMount,
+} from "@hitchlet/resources/storage";
+import { buildProvisionPlan } from "./provision-planning.js";
+import { isExecutionMode, type ExecutionMode } from "./execution-registry.js";
+import type { OperationWorkerStore } from "./operation-store.js";
+import { objectValue, operationSubject, stringField, type OperationSubject } from "./operation-evidence.js";
+
+/** Loads and binds the original provider plan without owning database rows. */
+export class FrozenProvisionPlanner
+{
+  /**
+   * Connects frozen facts and contract binding to native mount resolution.
+   * @param store - Allocation plan facts and guarded contract write.
+   * @param installationId - Controller installation bound to the operation.
+   * @param now - Controller clock for the contract write.
+   * @param resolveMounts - Optional native mount resolution.
+   */
+  public constructor(
+    private readonly store: Pick<OperationWorkerStore, "provisionInputs" | "resolvedContract" | "bindResolvedContract">,
+    private readonly installationId: string,
+    private readonly now: () => number,
+    private readonly resolveMounts: ExecutionPort["resolveMounts"],
+  )
+  {
+  }
+
+  /**
+   * Resolves the original accepted request into the immutable provider plan.
+   * @param op - Claimed operation and its frozen placement details.
+   * @param operationId - Original provision identity, including during cleanup.
+   * @returns The validated plan, bound to the original allocation.
+   */
+  public async resolve(
+    op: ClaimedOperation,
+    operationId: string,
+  ): Promise<ProvisionPlan>
+  {
+    const inputs: FrozenProvisionInputs | undefined = await this.store.provisionInputs(
+      op.allocationId,
+    );
+    if (!inputs)
+    {
+      throw new Error("Persisted provision inputs are incomplete");
+    }
+    const subject: OperationSubject = operationSubject(op);
+    const frozen: Readonly<Record<string, unknown>> = inputs.acceptance;
+    const frozenConfig: Readonly<Record<string, unknown>> =
+      inputs.runtimeConfig;
+    const frozenMode: unknown = frozenConfig.executionMode;
+    const intentMode: unknown = op.intent.executionMode;
+    if (
+      isExecutionMode(frozenMode) &&
+      isExecutionMode(intentMode) &&
+      frozenMode !== intentMode
+    )
+    {
+      throw new Error(
+        "Frozen execution configuration disagrees with operation intent",
+      );
+    }
+    const executionMode: ExecutionMode | undefined = isExecutionMode(frozenMode)
+      ? frozenMode
+      : isExecutionMode(intentMode)
+        ? intentMode
+        : undefined;
+    if (!executionMode)
+    {
+      throw new Error("Persisted provision execution mode is unavailable");
+    }
+    const entrypointOnly: boolean =
+      executionMode === "portainer" &&
+      supportsContainerEntrypoint(inputs.requirements, inputs.access);
+    const platformUbuntu: boolean =
+      executionMode === "hyperv" &&
+      objectValue(inputs.requirements.bootstrap ?? {}).mechanism ===
+        "hyperv-platform-ubuntu-v1";
+    const accepted: Pick<AcceptedAcquireRequest, "resources" | "access"> =
+      subject.kind === "tenant"
+        ? (AcceptedAcquireRequestSchema.parse(
+            inputs.request,
+          ) as unknown as AcceptedAcquireRequest)
+        : {
+            resources: ResourceContractSchema.parse(
+              frozen.resources,
+            ) as ResourceContract,
+            access: {
+              protocol:
+                entrypointOnly || platformUbuntu
+                  ? ("none" as const)
+                  : ("ssh" as const),
+            },
+          };
+    const network: Record<string, unknown> = objectValue(frozen.network);
+    const storage: Record<string, unknown>[] = Array.isArray(frozen.storage)
+      ? frozen.storage.map(objectValue)
+      : [];
+    const requirementsRow: Readonly<Record<string, unknown>> =
+      inputs.requirements;
+    const requirements: Record<string, unknown> = objectValue(
+      requirementsRow.bootstrap ?? {
+        mechanism: "simulator",
+        contractVersion: "1",
+        identityReset: true,
+      },
+    );
+    const accessRecipe: Readonly<Record<string, unknown>> = inputs.access;
+    const selectionHash: string = stringField(frozen.selectionHash);
+    const boundId: string | null = inputs.resolvedContractId;
+    let mounts: ResolvedStorageMount[] = decodeProvisionMounts(storage, boundId !== null);
+    const bound: BoundProvisionContract | undefined = boundId === null ? undefined : await this.store.resolvedContract(boundId);
+    if (boundId !== null && mounts.length)
+    {
+      mounts = restoreProvisionMounts(
+        mounts,
+        bound?.storageBindings,
+        executionMode === "simulator",
+      );
+    }
+    const networkContract: ProvisionNetwork = decodeProvisionNetwork(network, executionMode === "hyperv" ? "hyperv_nat" : undefined);
+    const binding: string = stringField(op.connectionRevisionId);
+    let plan: ProvisionPlan = buildProvisionPlan({
+      executionMode,
+      compute: {
+        resources: accepted.resources,
+        artifactId: stringField(op.imageArtifactId),
+        artifactRef: inputs.artifactRef,
+        artifactDigest: inputs.artifactDigest,
+        guestOS: inputs.guestOs,
+        architecture: inputs.architecture,
+        requirements: requirementsRow,
+      },
+      plan: {
+        deadlineMs: op.deadlineMs,
+        runtimeConfig: { ...frozenConfig, executionMode },
+        identity: {
+          installationId: this.installationId,
+          allocationId: op.allocationId,
+          generation: op.generation,
+          operationId,
+          purpose: subject.kind,
+          controlVersion: op.controlVersion,
+          runtimeIdentityId: inputs.runtimeIdentityId,
+          connectionRevisionId: binding,
+        },
+        accessProtocol: accepted.access.protocol,
+        bootstrap: {
+          mechanism: stringField(requirements.mechanism),
+          contractVersion: stringField(requirements.contractVersion),
+          identityReset: requiredTrue(requirements.identityReset),
+        },
+        access: {
+          accessProtocols: stringList(
+            accessRecipe.accessProtocols ?? [accepted.access.protocol],
+          ) as ("ssh" | "rdp")[],
+          ports: numberList(
+            accessRecipe.ports ?? [
+              accepted.access.protocol === "ssh" ? 22 : 3389,
+            ],
+          ),
+          account:
+            typeof accessRecipe.account === "string"
+              ? accessRecipe.account
+              : "simulator",
+          allowedSourceCidrs: stringList(accessRecipe.allowedSourceCidrs ?? []),
+          discovery:
+            typeof accessRecipe.discovery === "string"
+              ? accessRecipe.discovery
+              : "simulator",
+          readiness:
+            typeof accessRecipe.readiness === "string"
+              ? accessRecipe.readiness
+              : "simulator",
+        },
+      },
+      components: {
+        boundId,
+        nodeId: inputs.nodeId,
+        selectionHash,
+        network: networkContract,
+        mounts,
+      },
+    });
+    if (
+      boundId === null &&
+      mounts.length &&
+      (executionMode === "portainer" ||
+        executionMode === "tart" ||
+        executionMode === "hyperv")
+    )
+    {
+      if (!this.resolveMounts)
+      {
+        throw new Error("Runtime storage facts unavailable");
+      }
+      mounts = validateProvisionMounts(
+        await this.resolveMounts(plan),
+      );
+      plan = withResolvedProvisionMounts(plan, inputs.nodeId, mounts);
+    }
+    const { id: contractId, contractHash }: ProvisionPlan["resolved"] = plan.resolved;
+    if (boundId !== null)
+    {
+      if (
+        !bound ||
+        bound.contractHash !== contractHash ||
+        bound.selectionHash !== selectionHash ||
+        bound.nodeId !== inputs.nodeId
+      )
+      {
+        throw new Error("Resolved contract identity mismatch");
+      }
+      return plan;
+    }
+    const now: number = this.now();
+    await this.store.bindResolvedContract({
+      contractId,
+      selectionHash,
+      now,
+      networkRevisionId: networkContract.revisionId,
+      denyRevisionId: stringField(network.platformDenyRevisionId),
+      contractHash,
+      storageBindings: mounts.length ? mounts : storage,
+      networkBinding: network,
+      allocationId: op.allocationId,
+      generation: op.generation,
+      controlVersion: op.controlVersion,
+      operationId,
+      operationVersion: op.version,
+      nodeVersion: inputs.nodeVersion,
+      subjectVersion: inputs.subjectVersion,
+      ownerToken: stringField(op.ownerToken),
+    });
+    return plan;
+  }
+}
+
+/**
+ * Validates the strings used by the frozen access recipe.
+ * @param value - Value from the frozen recipe.
+ * @returns The recorded list of strings.
+ */
+function stringList(value: unknown): string[]
+{
+  if (!Array.isArray(value) || value.some((item: unknown) => typeof item !== "string"))
+  {
+    throw new Error("Persisted string list is invalid");
+  }
+  return value as string[];
+}
+/**
+ * Reads recorded integer ports from the frozen recipe.
+ * @param value - Value from the frozen recipe.
+ * @returns The recorded integer list, or an empty list for an invalid record.
+ */
+function numberList(value: unknown): number[]
+{
+  return Array.isArray(value) && value.every(Number.isSafeInteger)
+    ? (value as number[])
+    : [];
+}
+/**
+ * Validates the recorded identity reset requirement.
+ * @param value - Frozen identity reset field.
+ * @returns The literal verified true value.
+ */
+function requiredTrue(value: unknown): true
+{
+  if (value !== true)
+  {
+    throw new Error("Persisted verification requirement is missing");
+  }
+  return true;
+}

@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ImageCacheWorker,
   type ImageCacheOperationStore,
-} from "../src/images/cache/image-cache.js";
-import type { ClaimedImageCacheOperation } from "../src/images/storage/image-cache-store.js";
-import type { ImageCacheExecutionPort } from "../src/images/cache/image-cache-port.js";
+} from "@hitchlet/images";
+import type { ClaimedImageCacheOperation } from "@hitchlet/sqlite/images";
+import type { ImageCacheExecutionPort } from "@hitchlet/images";
 import { PortainerImageCacheProvider } from "@hitchlet/provider-portainer/cache";
 
 const operation: ClaimedImageCacheOperation = {

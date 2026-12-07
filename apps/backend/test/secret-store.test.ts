@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 
 const dirs: string[] = [];
 afterEach(async () => {

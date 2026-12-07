@@ -1,8 +1,8 @@
 import Database from "better-sqlite3";
 import { expect, it } from "vitest";
-import { SQLiteProviderConnectionStore } from "../src/execution/connections/provider-connection-store.js";
-import type { Storage } from "../src/persistence/index.js";
-import type { Statement } from "../src/persistence/protocol.js";
+import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
+import type { Storage } from "@hitchlet/sqlite";
+import type { Statement } from "@hitchlet/sqlite/protocol";
 
 it("rolls back a late revision when the original probe already completed", async () => {
   const db = new Database(":memory:");

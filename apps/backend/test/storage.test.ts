@@ -3,13 +3,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
-import { SQLiteIdentityStore } from "../dist/identity/storage/identity-store.js";
+import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
 import {
   openStorage,
   openStorageWithWorker,
   StorageError,
-} from "../dist/persistence/index.js";
-import type { Storage } from "../dist/persistence/index.js";
+} from "@hitchlet/sqlite";
+import type { Storage } from "@hitchlet/sqlite";
 
 const dirs: string[] = [];
 const opened: Storage[] = [];

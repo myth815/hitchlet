@@ -46,3 +46,10 @@ export {
     type PowerMachinePatch,
     type PowerMaintenanceHoldReleaseEffect,
 } from "./power/power-execution.js";
+export {
+    MaintenanceHoldService,
+    type HoldActor,
+    type HoldAcquireWrite,
+    type HoldReleaseWrite,
+    type MaintenanceHoldStore,
+} from "./maintenance-holds.js";

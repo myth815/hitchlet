@@ -2,11 +2,9 @@
   "id": "allocation-execution",
   "writeSet": {
     "implementation": [
-      "src/execution/operations/operation-worker.ts",
-      "src/execution/dispatch/execution-dispatcher.ts",
-      "src/execution/dispatch/execution-registry.ts",
-      "src/execution/adapters/simulator.ts",
-      "src/execution/storage/operation-store.ts"
+      "src/workflows/provision-environment/operation-coordination.ts",
+      "src/bootstrap/providers/operation-worker.ts",
+      "src/bootstrap/providers/simulator.ts"
     ],
     "tests": [
       "test/execution-dispatcher.test.ts",

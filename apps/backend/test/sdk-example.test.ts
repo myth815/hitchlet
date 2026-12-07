@@ -15,13 +15,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { openStorage } from "../dist/persistence/index.js";
+import { openStorage } from "@hitchlet/sqlite";
 import { buildLegacyTicketFixtureApp as buildApp } from "./fixtures/legacy-ticket-app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
-import { createOperationWorker } from "../src/execution/operations/compose-operation-worker.js";
-import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
-import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
+import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
+import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
+import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 
 const runNode = promisify(execFile);
 

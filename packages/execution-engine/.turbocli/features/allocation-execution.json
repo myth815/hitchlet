@@ -1,0 +1,13 @@
+{
+  "id": "allocation-execution",
+  "writeSet": {
+    "implementation": ["src/**/*.ts"],
+    "tests": ["test/**"],
+    "assets": ["package.json", "tsconfig.json", "README.md"]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/execution-engine test"
+    }
+  ]
+}

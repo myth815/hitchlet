@@ -19,7 +19,7 @@ import {
   tartNetworkPlanFor,
   type TartExecutionProviderOptions,
 } from "@hitchlet/provider-tart/provider";
-import { assertFactsMatchPlan } from "../src/execution/adapters/tart/tart-runtime-resolver.js";
+import { assertFactsMatchPlan } from "../src/bootstrap/providers/tart/tart-runtime-resolver.js";
 
 function networkObservation(
   identity: TartAllocationIdentity,

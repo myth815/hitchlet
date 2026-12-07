@@ -7,9 +7,9 @@ import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import {
   SQLiteAccessMaterialStore,
   encodeEd25519OpenSshKey,
-} from "../src/access/storage/access-material-store.js";
-import type { Storage } from "../src/persistence/index.js";
-import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
+} from "@hitchlet/sqlite/access";
+import type { Storage } from "@hitchlet/sqlite";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 
 const dirs: string[] = [];
 afterEach(async () => {

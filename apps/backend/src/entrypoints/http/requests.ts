@@ -3,7 +3,7 @@ import {
   type ApiErrorResponse,
 } from "@hitchlet/contracts";
 import { ZodError, type ZodType, type z } from "zod";
-import { ApplicationError } from "../../common/application-error.js";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
 
 /**
  * Builds the common HTTP error envelope.

@@ -1,10 +1,10 @@
-import { AccessService } from "../src/access/issuance/access.js";
+import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import {
   HumanUsePolicySchema,
   type PreparedManagementRequest,
 } from "@hitchlet/contracts/admin";
-import { SQLiteProfileRevocationStore } from "../src/workflows/manage-platform/storage/profile-revocation-store.js";
+import { SQLiteProfileRevocationStore } from "@hitchlet/sqlite/administration";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -13,22 +13,22 @@ import { mkdtemp, rm, readFile, access, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { openStorage } from "../dist/persistence/index.js";
+import { openStorage } from "@hitchlet/sqlite";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { ManagementService } from "../src/workflows/manage-platform/management.js";
-import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
-import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
-import { AdminCommandJournal } from "../src/audit/admin-actions/admin-command-journal.js";
+import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
+import { AdminCommandJournal } from "../src/bootstrap/admin-command-journal.js";
 import type { ConsumerInput } from "@hitchlet/contracts/admin";
-import { createOperationWorker } from "../src/execution/operations/compose-operation-worker.js";
-import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
-import { createConsumerTicketLifecycle } from "../src/tickets/lifecycle/consumer-ticket-lifecycle.js";
-import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
+import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
+import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
+import { createConsumerTicketLifecycle } from "../src/bootstrap/tickets/consumer-ticket-lifecycle.js";
+import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { NodeCapabilityAttestationReceiptSchema } from "@hitchlet/contracts/admin";
-import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {

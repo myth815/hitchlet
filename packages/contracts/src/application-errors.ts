@@ -30,6 +30,17 @@ export class ApplicationError extends Error {
     this.name = "ApplicationError";
   }
 }
+
+/** Authentication or request authorization failure understood by the serving boundary. */
+export class AuthFailure extends Error {
+  /**
+   * Creates an authentication or authorization error.
+   * @param code - Reason to report at the serving boundary.
+   */
+  constructor(readonly code: "unauthenticated" | "forbidden" | "csrf_failed") {
+    super(code);
+  }
+}
 export const notFound = () => new ApplicationError("not_found");
 export const conflict = (code: ApplicationErrorCode = "conflict") =>
   new ApplicationError(code);

@@ -1,11 +1,7 @@
 {
   "id": "hyperv-vm",
   "writeSet": {
-    "implementation": [
-      "src/inventory/capabilities/hyperv-facts.ts",
-      "src/execution/adapters/hyperv/hyperv-*.ts",
-      "src/inventory/storage/hyperv-admin-store.ts"
-    ],
+    "implementation": ["src/bootstrap/providers/hyperv/hyperv-*.ts"],
     "tests": ["test/hyperv-*.test.ts"],
     "assets": []
   },

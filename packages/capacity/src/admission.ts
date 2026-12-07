@@ -89,6 +89,31 @@ export type MachineAdmissionContext = {
 };
 
 /**
+ * Evaluates the target against the observed Host envelope before a mode change commits.
+ * @param context - Current machine and Node observations and capacity claims.
+ * @param now - Controller time in Unix milliseconds.
+ * @param nodeId - Node whose planned mode is observed-host admission.
+ * @returns Capacity and evidence decision for that planned mode.
+ */
+export function evaluateObservedHostAdmission(
+  context: MachineAdmissionContext,
+  now: number,
+  nodeId: string,
+): ReturnType<typeof evaluateMachineAdmission> {
+  return evaluateMachineAdmission(
+    {
+      ...context,
+      nodes: context.nodes.map(
+        (node: DependencyNode): DependencyNode =>
+          node.id === nodeId ? { ...node, manualInventory: false } : node,
+      ),
+    },
+    now,
+    nodeId,
+  );
+}
+
+/**
  * Builds the conservative policy for constant-online manual inventory.
  *
  * @param root - The administrator's configured physical root pool.

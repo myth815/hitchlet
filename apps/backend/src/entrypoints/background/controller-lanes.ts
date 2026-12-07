@@ -1,9 +1,7 @@
-import type { OperationWorker } from "../../execution/index.js";
-import type {
-  ConsumerTicketLifecycle,
-  LeaseService,
-  TicketService,
-} from "../../tickets/index.js";
+import type { BackendOperationWorker } from "../../workflows/provision-environment/operation-coordination.js";
+import type { ConsumerTicketLifecycle } from "../../bootstrap/tickets/consumer-ticket-lifecycle.js";
+import type { LeaseService } from "../../bootstrap/tickets/leases.js";
+import type { TicketService } from "../../bootstrap/tickets/tickets.js";
 
 type BackgroundKind =
   | "observation"
@@ -39,7 +37,7 @@ type ControllerBackgroundOptions = Readonly<{
  * @returns Completion of this scheduling pass.
  */
 export async function reconcileTicketScheduling(
-  worker: Pick<OperationWorker, "reconcileScheduledWork" | "reconcile">,
+  worker: Pick<BackendOperationWorker, "reconcileScheduledWork" | "reconcile">,
   tickets: Pick<TicketService, "reserveNext">,
   onValidationFailure?: (error: unknown) => void,
 ): Promise<void> {
@@ -60,7 +58,7 @@ export async function reconcileTicketScheduling(
  */
 export async function reconcileLeaseAndExpiryIntents(
   leases: Pick<LeaseService, "reconcilePending">,
-  worker: Pick<OperationWorker, "reconcileExpiries">,
+  worker: Pick<BackendOperationWorker, "reconcileExpiries">,
   automatic?: Pick<ConsumerTicketLifecycle, "reconcile">,
 ): Promise<void> {
   const passes: readonly (() => Promise<number | void> | undefined)[] = [

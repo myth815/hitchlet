@@ -15,6 +15,7 @@ import type {
   HyperVUbuntuWriteOutcome,
   ReserveHyperVUbuntu,
 } from "@hitchlet/environments";
+import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import { prepareMachineAdmission } from "../tickets/machine-admission.js";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
@@ -70,7 +71,7 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
          JOIN network_profile_revisions nr ON nr.id=net.current_revision_id AND nr.profile_id=net.id
          JOIN platform_network_deny_revisions deny ON deny.id=(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1)
         WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='enabled'
-          AND n.observed_health='healthy' AND n.observed_at_ms BETWEEN ?-120000 AND ?
+          AND n.observed_health='healthy' AND n.observed_at_ms>?-${NODE_OBSERVATION_MAX_AGE_MS} AND n.observed_at_ms<=?
           AND json_extract(n.config_json,'$.executionMode')='hyperv'
           AND m.host_os='windows' AND m.architecture='amd64' AND m.source='local'
           AND m.admission='enabled' AND m.observed_power='on'

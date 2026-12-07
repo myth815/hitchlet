@@ -1,3 +1,4 @@
+import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
 import type {
@@ -68,7 +69,7 @@ const provisionAdmissionFence = `EXISTS (
            WHERE n.id=a.node_id
              AND n.admission='enabled' AND m.admission='enabled' AND m.observed_power='on' AND n.observed_health='healthy'
              AND n.observed_at_ms<=(SELECT now_ms FROM operation_clock)
-             AND n.observed_at_ms+120000>(SELECT now_ms FROM operation_clock) AND pc.enabled=1
+             AND n.observed_at_ms+${NODE_OBSERVATION_MAX_AGE_MS}>(SELECT now_ms FROM operation_clock) AND pc.enabled=1
         )
    )
    AND EXISTS (SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL)
@@ -784,7 +785,7 @@ export class SQLiteOperationStore
            WHERE a.id=? AND a.generation=? AND a.control_version=?
              AND a.desired_state='present' AND a.resolved_provision_contract_id IS NULL
              AND n.version=? AND n.observed_health='healthy'
-             AND n.observed_at_ms<=c.now_ms AND n.observed_at_ms+120000>c.now_ms
+             AND n.observed_at_ms<=c.now_ms AND n.observed_at_ms+${NODE_OBSERVATION_MAX_AGE_MS}>c.now_ms
              AND m.observed_power='on'
              AND o.id=? AND o.owner_token=? AND o.version=? AND o.state='running'
              AND o.generation=a.generation AND o.control_version=a.control_version

@@ -1,5 +1,78 @@
+import { isIP } from "node:net";
 import type { ResourceKind } from "@hitchlet/contracts";
 import { networkDestinationSchema, type NetworkDestination } from "@hitchlet/contracts/internal";
+
+/**
+ * Verifies the isolation and address constraints of a network profile before persistence.
+ * @param value - Candidate network profile policy.
+ * @throws RangeError when the policy cannot be enforced as declared.
+ */
+export function validateNetworkProfile(value: unknown): void
+{
+    if (!value || typeof value !== "object" || Array.isArray(value))
+    {
+        throw new RangeError("Network profile must be a structured policy");
+    }
+    const profile: Record<string, unknown> = value as Record<string, unknown>;
+    const egress: unknown = profile.allowedEgress;
+    const ingress: unknown = profile.allowedIngressSourceCidrs;
+    if (!Array.isArray(egress) || !Array.isArray(ingress) ||
+        !new Set<string>(["disabled", "verified_equivalent"]).has(String(profile.ipv6)))
+    {
+        throw new RangeError("Network profile must declare allowed egress, ingress sources, and IPv6 policy");
+    }
+    if (profile.dockerMode !== undefined && profile.dockerMode !== "bridge" && profile.dockerMode !== "filtered")
+    {
+        throw new RangeError("Invalid Docker network mode");
+    }
+    if (profile.dockerMode === "bridge" && (egress.length || ingress.length || profile.ipv6 !== "disabled"))
+    {
+        throw new RangeError("Docker bridge mode does not declare fine-grained ingress/egress rules");
+    }
+    for (const entry of egress)
+    {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry))
+        {
+            throw new RangeError("Invalid network egress rule");
+        }
+        const rule: Record<string, unknown> = entry as Record<string, unknown>;
+        if (!isFixedCidr(rule.cidr) || !networkDestinationSchema.safeParse(rule).success)
+        {
+            throw new RangeError("Invalid network egress rule");
+        }
+    }
+    if (ingress.some(isInvalidCidr))
+    {
+        throw new RangeError("Ingress sources must use fixed CIDRs");
+    }
+}
+
+/**
+ * Checks whether a policy entry fails the fixed CIDR grammar.
+ * @param candidate - Candidate ingress address range.
+ * @returns True if the address range cannot be used as a fixed CIDR.
+ */
+function isInvalidCidr(candidate: unknown): boolean
+{
+    return !isFixedCidr(candidate);
+}
+
+/**
+ * Checks the address family and prefix range of a fixed CIDR.
+ * @param candidate - Candidate address range.
+ * @returns True for valid IPv4 or IPv6 network notation.
+ */
+function isFixedCidr(candidate: unknown): boolean
+{
+    if (typeof candidate !== "string")
+    {
+        return false;
+    }
+    const [address, prefix, extra]: string[] = candidate.split("/");
+    const family: number = isIP(address ?? "");
+    return family > 0 && prefix !== undefined && extra === undefined &&
+        /^\d+$/.test(prefix) && Number(prefix) <= (family === 4 ? 32 : 128);
+}
 
 /** Network policy for a management destination. */
 export type NetworkDenyRule =

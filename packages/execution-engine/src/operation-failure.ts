@@ -1,0 +1,54 @@
+import type { ExecutionFailure } from "@hitchlet/contracts/internal";
+import type { ClaimedOperation } from "@hitchlet/execution-contract";
+import type { AllocationAttemptFailure } from "./operation-attempt.js";
+
+/** Portable provider diagnostic and, when available, native validation readiness. */
+export interface ProviderFailureEvidence
+{
+    /** Sanitized native diagnostic. */
+    readonly detail: ExecutionFailure;
+    /** Only supplied for a native validation readiness report. */
+    readonly validationHealthPending?: boolean;
+}
+
+/**
+ * Chooses how the original execution attempt responds to provider evidence.
+ * @param operation - Original durable claim and its deadline.
+ * @param evidence - Provider evidence translated by the application.
+ * @returns Durable failure, deferral, or qualification termination decision.
+ */
+export function classifyAttemptFailure(
+    operation: ClaimedOperation,
+    evidence: ProviderFailureEvidence | undefined,
+): AllocationAttemptFailure
+{
+    if (
+        evidence?.validationHealthPending !== undefined &&
+        operation.kind === "allocation.provision" &&
+        typeof operation.validationId === "string"
+    )
+    {
+        if (evidence.validationHealthPending)
+        {
+            return {
+                diagnostic: "container_healthcheck_pending",
+                waitUntil: operation.deadlineMs,
+            };
+        }
+        return {
+            diagnostic: evidence.detail.category === "process_exited"
+                ? "container_process_exited"
+                : "container_healthcheck_unhealthy",
+            detail: evidence.detail,
+            terminateValidation: true,
+        };
+    }
+    return {
+        diagnostic: "execution_error",
+        detail: evidence?.detail ?? {
+            provider: "execution",
+            stage: operation.kind === "allocation.provision" ? "provision" : "cleanup",
+            category: "unclassified_error",
+        },
+    };
+}

@@ -8,22 +8,24 @@ import {
   type ManagementTicketQuery,
 } from "@hitchlet/contracts/admin";
 import { AcquireRequestSchema, type AcquireRequest } from "@hitchlet/contracts";
-import { SQLiteManagementStore } from "./storage/management-store.js";
-import { SQLiteMachineNodeStore } from "../../inventory/storage/machine-node-store.js";
+import { SQLiteManagementStore } from "@hitchlet/sqlite/administration";
+import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
-import { executionCreateJournalPolicy } from "../../execution/dispatch/execution-registry.js";
-import type { Storage } from "../../persistence/index.js";
-import { integer, type Row } from "../../persistence/row-values.js";
+import { executionCreateJournalPolicy } from "../../bootstrap/providers/execution-registry.js";
+import type { Storage } from "@hitchlet/sqlite";
+import { integer, type Row } from "@hitchlet/sqlite/admin-row-values";
 import {
   createTicketQueries,
   type TicketQueries,
+} from "../../bootstrap/tickets/queries.js";
+import {
   createTicketService,
   type TicketService,
-} from "../../tickets/index.js";
-import { ApplicationError } from "../../common/application-error.js";
-import { roleScopes } from "../../access/authorization/role-scopes.js";
-import { isNodeObservationFresh } from "../../capacity/index.js";
-import type { ExecutionSelection } from "../../execution/dispatch/execution-dispatcher.js";
+} from "../../bootstrap/tickets/tickets.js";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import { roleScopes } from "@hitchlet/access";
+import { isNodeObservationFresh } from "@hitchlet/capacity";
+import type { ExecutionSelection } from "@hitchlet/execution-engine";
 
 export type ManagementActor = {
   consumerId: string;

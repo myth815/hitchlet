@@ -2,14 +2,8 @@
   "id": "tenant-access",
   "writeSet": {
     "implementation": [
-      "src/access/issuance/access.ts",
-      "src/access/console/console-credentials.ts",
-      "src/access/console/console.ts",
-      "src/access/console/console-frame.ts",
-      "src/execution/adapters/ssh/ssh-readiness-command.ts",
-      "src/execution/adapters/ssh/ssh-readiness.ts",
-      "src/access/storage/access-material-store.ts",
-      "src/access/storage/console-credential-store.ts"
+      "src/bootstrap/access/ssh-access.ts",
+      "src/bootstrap/providers/hyperv/hyperv-console.ts"
     ],
     "tests": [
       "test/access-material-store.test.ts",

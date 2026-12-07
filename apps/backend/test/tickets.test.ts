@@ -1,25 +1,25 @@
 import Database from "better-sqlite3";
-import { createTicketQueries } from "../dist/tickets/read/queries.js";
-import { EnvironmentQueries } from "../dist/environments/index.js";
+import { createTicketQueries } from "../dist/bootstrap/tickets/queries.js";
+import { EnvironmentQueries } from "@hitchlet/environments";
 import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
-import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
-import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
+import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
+import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
-import { executionCreateJournalPolicy } from "../src/execution/dispatch/execution-registry.js";
+import { executionCreateJournalPolicy } from "../src/bootstrap/providers/execution-registry.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
-import { openStorage } from "../dist/persistence/index.js";
-import { createTicketService } from "../dist/tickets/lifecycle/tickets.js";
-import { createOperationWorker } from "../dist/execution/operations/compose-operation-worker.js";
-import { PersistentSimulator } from "../dist/execution/adapters/simulator.js";
-import { LeaseService } from "../src/tickets/lifecycle/leases.js";
-import { AccessService } from "../src/access/issuance/access.js";
+import { openStorage } from "@hitchlet/sqlite";
+import { createTicketService } from "../dist/bootstrap/tickets/tickets.js";
+import { createOperationWorker } from "../dist/bootstrap/providers/operation-worker.js";
+import { PersistentSimulator } from "../dist/bootstrap/providers/simulator.js";
+import { LeaseService } from "../src/bootstrap/tickets/leases.js";
+import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
-import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
-import type { ProvisionPlan } from "../src/execution/ports/execution-port.js";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
+import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import { createHash } from "node:crypto";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
 import { openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
@@ -32,10 +32,10 @@ import type {
   TartNetworkPlan,
   TartReconcileRequest,
 } from "@hitchlet/contracts/internal";
-import { createTartExecutionComposition } from "../src/execution/adapters/tart/tart-runtime-composition.js";
-import { resolveTartCleanupRuntime } from "../src/execution/adapters/tart/tart-runtime-resolver.js";
+import { createTartExecutionComposition } from "../src/bootstrap/providers/tart/tart-runtime-composition.js";
+import { resolveTartCleanupRuntime } from "../src/bootstrap/providers/tart/tart-runtime-resolver.js";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
-import { createTicketService as createSourceTicketService } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketService as createSourceTicketService } from "../src/bootstrap/tickets/tickets.js";
 import { ManagementService as SourceManagementService } from "../src/workflows/manage-platform/management.js";
 
 function tartNetworkObservation(

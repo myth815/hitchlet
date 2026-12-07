@@ -10,9 +10,9 @@ import {
   powerConditionKey,
   advancePowerPreview,
   type PowerContext,
-} from "../src/maintenance/power/power-policy.js";
+} from "@hitchlet/maintenance";
 import { HumanUsePolicySchema } from "@hitchlet/contracts/admin";
-import { evaluateMachineAdmission } from "../src/capacity/host-admission/human-use.js";
+import { evaluateMachineAdmission } from "@hitchlet/capacity";
 const now = 1792454400000;
 const amounts = (n: number) => ({ cpuMillis: n, memoryMiB: n, scratchMiB: n });
 function context(): PowerContext {

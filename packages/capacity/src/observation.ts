@@ -1,4 +1,5 @@
-const nodeObservationMaxAgeMs: number = 120_000;
+/** Maximum age of a Node observation, with the expiry instant excluded. */
+export const NODE_OBSERVATION_MAX_AGE_MS: number = 120_000;
 
 /**
  * Returns the exclusive validity boundary of a Node observation.
@@ -9,7 +10,7 @@ export function nodeObservationValidBefore(
   observedAtMs: number | null,
 ): number | null {
   return observedAtMs !== null && Number.isSafeInteger(observedAtMs)
-    ? observedAtMs + nodeObservationMaxAgeMs
+    ? observedAtMs + NODE_OBSERVATION_MAX_AGE_MS
     : null;
 }
 

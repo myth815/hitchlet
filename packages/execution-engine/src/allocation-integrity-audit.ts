@@ -1,0 +1,244 @@
+import type { LostAllocation } from "@hitchlet/contracts/ticket-return";
+import { resourceManifest } from "@hitchlet/environments";
+import type {
+  ClaimedIntegrityAudit,
+  ClaimedOperation,
+  Inspection,
+  OwnedResource,
+  ProvisionPlan,
+} from "@hitchlet/execution-contract";
+import type { FrozenProvisionPlanner } from "./frozen-provision-planner.js";
+import { expectedManifest, objectValue, stringField } from "./operation-evidence.js";
+import type { OperationWorkerStore } from "./operation-store.js";
+import {
+  reconcileRuntimeIntegrity,
+  type InfrastructureAuditWrite,
+  type IntegrityAuditCandidate,
+  type IntegrityAuditClaim,
+  type IntegrityAuditWrite,
+} from "./runtime-recovery.js";
+
+/** Keeps the claims of one integrity pass tied to their original successful provisions. */
+export class AllocationIntegrityAuditPass
+{
+  /** Original provision operations claimed during this pass, keyed by their audit token. */
+  private readonly claimedOperations: Map<string, ClaimedOperation> = new Map<string, ClaimedOperation>();
+
+  /**
+   * Sets up one pass against the original execution store and native observations.
+   * @param store - Durable audit operations and ownership evidence.
+   * @param planner - Provider plans frozen at allocation time.
+   * @param epoch - Active controller epoch.
+   * @param nextToken - Source of audit claim tokens.
+   * @param now - Controller clock used by the audit fence.
+   * @param inspect - Provider observation already checked against the original plan.
+   * @param reportLoss - Ticket return operation for verified loss evidence.
+   */
+  public constructor(
+    private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest">,
+    private readonly planner: FrozenProvisionPlanner,
+    private readonly epoch: number,
+    private readonly nextToken: () => string,
+    private readonly now: () => number,
+    private readonly inspect: (plan: ProvisionPlan) => Promise<Inspection>,
+    private readonly reportLoss: (input: LostAllocation) => Promise<void>,
+  )
+  {
+  }
+
+  /**
+   * Reconciles previously delivered allocations through their durable audit cursors.
+   * @returns Number of audit claims acquired.
+   */
+  public async reconcile(): Promise<number>
+  {
+    return reconcileRuntimeIntegrity({
+      now: this.now,
+      dueCandidates: (): Promise<readonly IntegrityAuditCandidate[]> => this.store.dueIntegrityAudits(this.now()),
+      claim: this.claim.bind(this),
+      plan: this.plan.bind(this),
+      inspect: this.inspect,
+      integrityManifest: (claim: IntegrityAuditClaim) =>
+        this.store.integrityManifest(claim.allocationId, claim.generation),
+      manifestHash: (plan: ProvisionPlan, resources: readonly OwnedResource[]) =>
+        resourceManifest(plan, resources).manifestHash,
+      recordTicketAudit: this.recordTicketAudit.bind(this),
+      reportResourceLost: this.reportResourceLost.bind(this),
+      recordInfrastructureAudit: this.recordInfrastructureAudit.bind(this),
+    });
+  }
+
+  /**
+   * Acquires the durable audit claim and its original successful operation.
+   * @param candidate - Due audit cursor from storage.
+   * @returns Current claim facts, or undefined when another worker won.
+   */
+  private async claim(candidate: IntegrityAuditCandidate): Promise<IntegrityAuditClaim | undefined>
+  {
+    const token: string = (this.nextToken)();
+    const stored: ClaimedIntegrityAudit | undefined =
+      await this.store.claimIntegrityAudit({
+        operationId: candidate.operationId,
+        operationVersion: candidate.operationVersion,
+        token,
+        epoch: this.epoch,
+        now: this.now(),
+        intervalMs: 30_000,
+      });
+    if (!stored)
+    {
+      return undefined;
+    }
+    const {
+      operation,
+      ticketVersion,
+      receiptSnapshot,
+    }: ClaimedIntegrityAudit = stored;
+    const infrastructure: boolean = operation.purpose === "infrastructure";
+    const receipt: Readonly<Record<string, unknown>> = operation.result;
+    const expectedInfrastructure: Record<string, unknown> = infrastructure
+      ? objectValue(receipt.infrastructure)
+      : {};
+    const claim: IntegrityAuditClaim = {
+      operationId: operation.id,
+      allocationId: operation.allocationId,
+      ticketId: operation.ticketId ?? undefined,
+      generation: operation.generation,
+      ticketVersion,
+      token,
+      operationVersion: operation.version,
+      controlVersion: operation.controlVersion,
+      epoch: this.epoch,
+      kind: infrastructure ? "infrastructure" : "ticket",
+      integritySnapshot: receiptSnapshot,
+      expectedManifest: infrastructure
+        ? undefined
+        : expectedManifest(receiptSnapshot),
+      expectedInfrastructureIdentity: {
+        vmId:
+          typeof expectedInfrastructure.vmId === "string"
+            ? expectedInfrastructure.vmId
+            : undefined,
+        guestSystemUuid:
+          typeof expectedInfrastructure.guestSystemUuid === "string"
+            ? expectedInfrastructure.guestSystemUuid
+            : undefined,
+        engineId:
+          typeof expectedInfrastructure.engineId === "string"
+            ? expectedInfrastructure.engineId
+            : undefined,
+      },
+      expectedInfrastructureManifestHash:
+        typeof receipt.manifestHash === "string"
+          ? receipt.manifestHash
+          : undefined,
+    };
+    if (!infrastructure)
+    {
+      stringField(claim.ticketId);
+    }
+    this.claimedOperations.set(token, operation);
+    return claim;
+  }
+
+  /**
+   * Builds the frozen plan without issuing a native operation.
+   * @param claim - Acquired audit ownership.
+   * @returns The original provider plan.
+   */
+  private async plan(claim: IntegrityAuditClaim): Promise<ProvisionPlan>
+  {
+    const operation: ClaimedOperation | undefined = this.claimedOperations.get(
+      claim.token,
+    );
+    if (!operation)
+    {
+      throw new Error("Integrity audit claim is unavailable");
+    }
+    return this.planner.resolve(operation, claim.operationId);
+  }
+
+  /**
+   * Records a Ticket audit under its observed operation fence.
+   * @param claim - Acquired audit ownership.
+   * @param result - Observation to record.
+   */
+  private async recordTicketAudit(claim: IntegrityAuditClaim, result: IntegrityAuditWrite): Promise<void>
+  {
+    try
+    {
+      await this.store.recordIntegrityAudit({
+        operationId: claim.operationId,
+        allocationId: claim.allocationId,
+        ticketId: stringField(claim.ticketId),
+        token: claim.token,
+        operationVersion: claim.operationVersion,
+        controlVersion: claim.controlVersion,
+        epoch: claim.epoch,
+        now: this.now(),
+        state: result.state,
+        ...(result.reason !== undefined ? { reason: result.reason } : {}),
+        ...(result.endpointHost !== undefined
+          ? { endpointHost: result.endpointHost }
+          : {}),
+        ...(result.endpointPort !== undefined
+          ? { endpointPort: result.endpointPort }
+          : {}),
+      });
+    } finally
+    {
+      this.claimedOperations.delete(claim.token);
+    }
+  }
+
+  /**
+   * Reports verified native resource loss to the Ticket owner.
+   * @param claim - Acquired audit ownership.
+   * @param reason - Evidence-backed loss diagnostic.
+   */
+  private async reportResourceLost(claim: IntegrityAuditClaim, reason: string): Promise<void>
+  {
+    try
+    {
+      await this.reportLoss({
+        id: stringField(claim.ticketId),
+        version: claim.ticketVersion,
+        detail: reason,
+        expectedControlVersion: claim.controlVersion,
+        expectedEpoch: claim.epoch,
+        auditOperationId: claim.operationId,
+        auditToken: claim.token,
+        auditOperationVersion: claim.operationVersion,
+      });
+    } finally
+    {
+      this.claimedOperations.delete(claim.token);
+    }
+  }
+
+  /**
+   * Records an infrastructure audit under its observed operation fence.
+   * @param claim - Acquired audit ownership.
+   * @param result - Original infrastructure state and diagnostic.
+   */
+  private async recordInfrastructureAudit(claim: IntegrityAuditClaim, result: InfrastructureAuditWrite): Promise<void>
+  {
+    try
+    {
+      await this.store.recordInfrastructureAudit({
+        operationId: claim.operationId,
+        allocationId: claim.allocationId,
+        token: claim.token,
+        operationVersion: claim.operationVersion,
+        controlVersion: claim.controlVersion,
+        epoch: claim.epoch,
+        now: this.now(),
+        observed: result.observed,
+        diagnostic: result.diagnostic,
+      });
+    } finally
+    {
+      this.claimedOperations.delete(claim.token);
+    }
+  }
+}

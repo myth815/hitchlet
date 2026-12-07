@@ -4,7 +4,7 @@ import {
   evaluateMachineAdmission,
   zeroResources,
   type MachineAdmissionContext,
-} from "../src/capacity/host-admission/human-use.js";
+} from "@hitchlet/capacity";
 
 const now = Date.parse("2026-10-20T00:00:00Z");
 const amounts = (

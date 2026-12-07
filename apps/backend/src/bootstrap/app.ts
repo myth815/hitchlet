@@ -1,16 +1,19 @@
 import { TicketWriteConflict } from "@hitchlet/tickets/termination";
-import { HyperVUbuntuService } from "../workflows/manage-infrastructure/index.js";
+import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-ubuntu.js";
 import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
-import { AcquireRejectedError } from "../common/application-error.js";
-import { VsCodeTools, type MountVsCodeAtRuntime } from "../tooling/index.js";
-import { registerVsCodeRoutes } from "../tooling/http/vscode-routes.js";
+import { AcquireRejectedError } from "@hitchlet/contracts/application-errors";
+import {
+  VsCodeTools,
+  type MountVsCodeAtRuntime,
+} from "./access/vscode-tools.js";
+import { registerVsCodeRoutes } from "../entrypoints/http/vscode-routes.js";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
-import { configuredExecutionModes } from "../execution/dispatch/execution-registry.js";
+import { configuredExecutionModes } from "./providers/execution-registry.js";
 import { readFile, stat } from "node:fs/promises";
-import { PowerExecutionService } from "../maintenance/power/power-execution.js";
-import { MaintenanceHoldService } from "../maintenance/holds/maintenance-holds.js";
-import { PowerExecutionStore } from "../maintenance/storage/power-execution-store.js";
+import { PowerExecutionService } from "../workflows/maintain-controller/power-execution.js";
+import { MaintenanceHoldService } from "@hitchlet/maintenance";
+import { SQLiteMaintenanceHoldStore } from "@hitchlet/sqlite/maintenance";
 import {
   PowerInstallationSchema,
   PowerExecutionStartSchema,
@@ -18,12 +21,12 @@ import {
   PowerExecutionViewSchema,
   HostPowerEventSchema,
 } from "@hitchlet/contracts/admin";
-import { roleScopes } from "../access/authorization/role-scopes.js";
+import { roleScopes } from "@hitchlet/access";
 import {
   MaintenanceService,
   admissionOpen,
-} from "../maintenance/data-maintenance/maintenance.js";
-import { approveRecovery } from "../maintenance/recovery/controller-recovery.js";
+} from "../workflows/maintain-controller/maintenance.js";
+import { approveRecovery } from "../workflows/maintain-controller/controller-recovery.js";
 import {
   DiagnosticsSchema,
   CredentialListSchema,
@@ -40,7 +43,7 @@ import {
 import {
   PowerService,
   startPowerRecovery,
-} from "../maintenance/power/power.js";
+} from "../workflows/maintain-controller/power.js";
 import { PowerSchemas } from "@hitchlet/contracts/admin";
 import { HealthResponseSchema } from "@hitchlet/contracts/health";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
@@ -55,10 +58,9 @@ import {
   EventQuerySchema,
   PageQuerySchema,
   ImageSummaryPageSchema,
-  ImageVersionViewSchema,
   AuthenticatedPrincipalSchema,
 } from "@hitchlet/contracts";
-import { HostAgents } from "../inventory/agents/host-agents.js";
+import { HostAgents } from "./host-agents.js";
 import {
   hostPairingRequestSchema,
   hostEnrollRequestSchema,
@@ -66,24 +68,25 @@ import {
   hostHeartbeatSchema,
   hostRevokeRequestSchema,
 } from "@hitchlet/contracts/internal";
-import type { Storage } from "../persistence/index.js";
+import type { Storage } from "@hitchlet/sqlite";
+import { createTicketQueries } from "./tickets/queries.js";
+import { createTicketService } from "./tickets/tickets.js";
 import {
-  createTicketQueries,
-  createTicketService,
   isExistingTicketRoute,
   registerTicketRoutes,
-  type TicketLifecycleEvents,
-} from "../tickets/index.js";
+} from "../entrypoints/http/tickets/ticket-routes.js";
+import { type TicketLifecycleEvents } from "@hitchlet/tickets";
 import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
 import {
   TicketCleanupProofReader,
   TicketReadyInventoryReader,
 } from "@hitchlet/tickets/fulfillment";
 import { resourceManifest } from "@hitchlet/environments";
-import { EnvironmentQueries } from "../environments/index.js";
+import { EnvironmentQueries } from "@hitchlet/environments";
 import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
-import { registerEnvironmentRoutes } from "../environments/http/environment-routes.js";
-import { ImageQueries } from "../images/catalog/image-queries.js";
+import { registerEnvironmentRoutes } from "../entrypoints/http/environment-routes.js";
+import { ImageQueries } from "@hitchlet/images";
+import { SQLiteImageReadStore } from "@hitchlet/sqlite/images";
 import { ResourceEventHistory } from "@hitchlet/audit";
 import { SQLiteResourceEventSource } from "@hitchlet/sqlite/resource-events";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
@@ -91,29 +94,29 @@ import {
   apiError,
   normalizeLimitQuery,
   parseInput,
-  safeJson,
   uuidParam,
 } from "../entrypoints/http/requests.js";
 import {
   Authenticator,
   AuthFailure,
   type Principal,
-} from "../identity/index.js";
+} from "../entrypoints/http/http-authenticator.js";
 import { openApiDocument } from "../entrypoints/http/openapi.js";
 import {
   ConsoleService,
+  type ConsoleCredentialService,
   type ConsoleExecutor,
-} from "../access/console/console.js";
-import type { ConsoleCredentialService } from "../access/console/console-credentials.js";
+} from "@hitchlet/access";
+import { LeaseTiming } from "@hitchlet/leases";
 import {
   ConsoleCredentialRequestSchema,
   ConsoleCommandSchema,
 } from "@hitchlet/contracts";
-import { AccessService } from "../access/issuance/access.js";
-import { ApplicationError } from "../common/application-error.js";
+import { AccessService } from "./access/ssh-access.js";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { AdminService } from "../workflows/manage-platform/inventory-admin.js";
 import { ManagementService } from "../workflows/manage-platform/management.js";
-import { AdminCommandJournal } from "../audit/admin-actions/admin-command-journal.js";
+import { AdminCommandJournal } from "./admin-command-journal.js";
 import { registerManagementRoutes } from "../entrypoints/management-http/management-routes.js";
 import {
   managementRequestContract,
@@ -172,13 +175,13 @@ import {
   MaintenanceHoldInputSchema,
   MaintenanceHoldReleaseSchema,
   MaintenanceHoldReceiptSchema,
-} from "../entrypoints/management-http/admin-protocol.js";
+} from "@hitchlet/contracts/admin";
 import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
 import { probePortainer } from "@hitchlet/provider-portainer/probe";
-import type { TartFactsForRevision } from "../execution/adapters/runtime/runtime-credentials.js";
-import { LocalSecretStore } from "../identity/secrets/secret-store.js";
-import { SQLiteIdentityStore } from "../identity/storage/identity-store.js";
-import { StorageError } from "../persistence/index.js";
+import type { TartFactsForRevision } from "./providers/runtime/runtime-credentials.js";
+import { LocalSecretStore } from "./local-secret-store.js";
+import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
+import { StorageError } from "@hitchlet/sqlite";
 import { z } from "zod";
 
 /** Optional protocol wiring used by isolated application regression fixtures. */
@@ -216,7 +219,7 @@ export interface AppRuntime {
   /** Explicit transport fixture supplied by an in-process regression test. */
   readonly ticketProtocolFixture?: TicketProtocolFixture;
   readonly tartFactsForRevision?: TartFactsForRevision;
-  readonly hyperVFactsForRevision?: import("../execution/adapters/runtime/runtime-credentials.js").HyperVFactsForRevision;
+  readonly hyperVFactsForRevision?: import("./providers/runtime/runtime-credentials.js").HyperVFactsForRevision;
 }
 type Row = Record<string, string | number | bigint | null>;
 export async function buildApp(
@@ -351,13 +354,15 @@ export async function buildApp(
     const environmentQueries = new EnvironmentQueries(
       new SQLiteEnvironmentReadStore(runtime.storage),
     );
-    const imageQueries = new ImageQueries(runtime.storage);
+    const imageQueries = new ImageQueries(
+      new SQLiteImageReadStore(runtime.storage),
+    );
     const eventReader = new ResourceEventHistory(
       new SQLiteResourceEventSource(runtime.storage),
     );
     const leaseAccess = new SQLiteLeaseAccessReadStore(runtime.storage);
     const consoleService = runtime.console
-      ? new ConsoleService(leaseAccess, runtime.console)
+      ? new ConsoleService(leaseAccess, runtime.console, new LeaseTiming())
       : undefined;
     const access = new AccessService(
       runtime.storage,
@@ -386,8 +391,7 @@ export async function buildApp(
       runtime.hyperVFactsForRevision,
     );
     const maintenanceHolds = new MaintenanceHoldService(
-      runtime.storage,
-      new PowerExecutionStore(runtime.storage),
+      new SQLiteMaintenanceHoldStore(runtime.storage),
     );
     const hypervUbuntu = new HyperVUbuntuService(
       new SQLiteHyperVUbuntuStore(runtime.storage),
@@ -1794,11 +1798,7 @@ export async function buildApp(
         cursor?.id ?? null,
         limit + 1,
       );
-      const items = rows.slice(0, limit).map((row) => ({
-        id: row.id,
-        name: row.name,
-        description: row.description,
-      }));
+      const items = rows.slice(0, limit);
       const nextCursor =
         rows.length > limit && items.length
           ? encodeCursor(String(items.at(-1)!.id))
@@ -1884,26 +1884,7 @@ export async function buildApp(
         );
         if (!result)
           return reply.code(404).send(apiError(request.id, "not_found", false));
-        return ImageVersionViewSchema.parse({
-          id: result.version.id,
-          imageId: result.version.image_id,
-          version: result.version.version,
-          status: result.version.status,
-          minimumResources: {
-            cpuMillis: Number(result.version.minimum_cpu_millis),
-            memoryMiB: Number(result.version.minimum_memory_mib),
-            scratchMiB: Number(result.version.minimum_scratch_mib),
-          },
-          artifacts: result.artifacts.map((a) => ({
-            id: a.id,
-            provider: a.backend_kind,
-            kind: a.environment_kind,
-            architecture: a.architecture,
-            guestOs: a.guest_os,
-            digest: a.content_digest,
-            accessProtocols: readProtocols(a.access_recipe_json),
-          })),
-        });
+        return result;
       },
     );
     app.get("/v1/events", async (request, reply) => {
@@ -2045,19 +2026,6 @@ function decodeCursor(value?: string): { id: string } | null {
     /* malformed opaque cursors are rejected by the caller */
   }
   return null;
-}
-function readProtocols(value: unknown): ("ssh" | "rdp")[] {
-  const recipe = safeJson(value);
-  if (
-    typeof recipe !== "object" ||
-    recipe === null ||
-    !("accessProtocols" in recipe) ||
-    !Array.isArray(recipe.accessProtocols)
-  )
-    return [];
-  return recipe.accessProtocols.filter(
-    (item): item is "ssh" | "rdp" => item === "ssh" || item === "rdp",
-  );
 }
 function ifMatchVersion(value: string | string[] | undefined): number {
   if (typeof value !== "string")

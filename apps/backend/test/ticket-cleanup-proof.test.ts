@@ -5,12 +5,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
 import { TicketCleanupProofReader } from "@hitchlet/tickets/fulfillment";
 import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
-import { registerCleanupProofRoute } from "../src/tickets/http/cleanup-proof-route.js";
-import { resourceManifest } from "../src/environments/index.js";
+import { registerCleanupProofRoute } from "../src/entrypoints/http/tickets/cleanup-proof-route.js";
+import { resourceManifest } from "@hitchlet/environments";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { openApiDocument } from "../src/entrypoints/http/openapi.js";
 import { TicketCleanupProofSchema } from "@hitchlet/contracts";
-import type { Principal } from "../src/identity/authentication/http-authenticator.js";
+import type { Principal } from "../src/entrypoints/http/http-authenticator.js";
 
 const id = (n: number) =>
   "00000000-0000-4000-8000-" + String(n).padStart(12, "0");

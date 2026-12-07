@@ -3,16 +3,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openStorage } from "../dist/persistence/index.js";
+import { openStorage } from "@hitchlet/sqlite";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
-import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
+import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { ImageCacheWorker } from "../src/images/cache/image-cache.js";
+import { ImageCacheWorker } from "@hitchlet/images";
 import {
   SQLiteImageCacheStore,
   type ImageCacheOperationReceipt,
-} from "../src/images/storage/image-cache-store.js";
+} from "@hitchlet/sqlite/images";
 
 const dirs: string[] = [];
 const dbs: Awaited<ReturnType<typeof openStorage>>[] = [];

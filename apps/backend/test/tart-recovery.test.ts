@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { createTartRecoveryTick } from "../src/execution/reconciliation/tart-recovery.js";
+import { createTartRecoveryTick } from "../src/workflows/recover-execution/tart-recovery.js";
 import { ControllerBackgroundLoops } from "../src/entrypoints/background/controller-lanes.js";
 
 it("starts lease and cleanup lanes while slow startup replay holds scheduling", async () => {

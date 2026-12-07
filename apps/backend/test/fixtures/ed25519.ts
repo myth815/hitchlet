@@ -1,6 +1,6 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import ssh2 from "ssh2";
-import { encodeEd25519OpenSshKey } from "../../src/access/storage/access-material-store.js";
+import { encodeEd25519OpenSshKey } from "@hitchlet/sqlite/access";
 
 export function createEd25519Fixture() {
   const privateKey = encodeEd25519OpenSshKey(

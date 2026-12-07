@@ -311,6 +311,9 @@ importers:
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@hitchlet/environment-lifecycle':
+        specifier: workspace:*
+        version: link:../environment-lifecycle
       '@hitchlet/environments':
         specifier: workspace:*
         version: link:../environments
@@ -349,6 +352,9 @@ importers:
 
   packages/images:
     dependencies:
+      '@hitchlet/capacity':
+        specifier: workspace:*
+        version: link:../capacity
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
@@ -541,6 +547,9 @@ importers:
         specifier: workspace:*
         version: link:../contracts
     devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
       typescript:
         specifier: 5.9.3
         version: 5.9.3
@@ -595,6 +604,12 @@ importers:
       '@differentiableai/foundation':
         specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
         version: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+      '@hitchlet/access':
+        specifier: workspace:*
+        version: link:../access
+      '@hitchlet/audit':
+        specifier: workspace:*
+        version: link:../audit
       '@hitchlet/capacity':
         specifier: workspace:*
         version: link:../capacity
@@ -610,18 +625,42 @@ importers:
       '@hitchlet/execution-contract':
         specifier: workspace:*
         version: link:../execution-contract
+      '@hitchlet/identity':
+        specifier: workspace:*
+        version: link:../identity
+      '@hitchlet/images':
+        specifier: workspace:*
+        version: link:../images
       '@hitchlet/inventory':
         specifier: workspace:*
         version: link:../inventory
       '@hitchlet/leases':
         specifier: workspace:*
         version: link:../leases
+      '@hitchlet/maintenance':
+        specifier: workspace:*
+        version: link:../maintenance
+      '@hitchlet/provider-portainer':
+        specifier: workspace:*
+        version: link:../provider-portainer
+      '@hitchlet/resources':
+        specifier: workspace:*
+        version: link:../resources
       '@hitchlet/tickets':
         specifier: workspace:*
         version: link:../tickets
+      '@hitchlet/tooling':
+        specifier: workspace:*
+        version: link:../tooling
       better-sqlite3:
         specifier: 13.0.3
         version: 13.0.3
+      ssh2:
+        specifier: 1.17.0
+        version: 1.17.0
+      zod:
+        specifier: 4.1.12
+        version: 4.1.12
     devDependencies:
       '@types/better-sqlite3':
         specifier: 9.6.0
@@ -629,6 +668,9 @@ importers:
       '@types/node':
         specifier: 24.10.0
         version: 24.10.0
+      '@types/ssh2':
+        specifier: 1.15.6
+        version: 1.15.6
       typescript:
         specifier: 5.9.3
         version: 5.9.3

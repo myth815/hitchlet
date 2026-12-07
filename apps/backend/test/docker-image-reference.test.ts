@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dockerImageReferencePath } from "../src/images/catalog/docker-image-reference.js";
+import { dockerImageReferencePath } from "@hitchlet/images";
 
 describe("Portainer CE 2.45 Docker image proxy path regression", () => {
   it("keeps repository slashes literal for both image inspect and distribution routes", () => {

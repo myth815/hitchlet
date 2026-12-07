@@ -1,0 +1,13 @@
+{
+  "id": "tenant-access",
+  "writeSet": {
+    "implementation": ["src/**/*.ts"],
+    "tests": ["test/**"],
+    "assets": ["package.json", "tsconfig.json", "README.md"]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/access test"
+    }
+  ]
+}

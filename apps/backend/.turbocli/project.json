@@ -4,19 +4,12 @@
     "scope": {
       "implementation": ["src/**/*.ts", "scripts/**/*.mjs"],
       "tests": ["test/**/*.test.ts", "test/fixtures/**/*.mjs"],
-      "assets": [
-        "package.json",
-        "tsconfig.json",
-        "src/persistence/*.md",
-        "../../packages/sqlite/src/migrations/*.sql"
-      ]
+      "assets": ["README.md", "package.json", "tsconfig.json"]
     },
     "shared": [
-      "src/common/application-error.ts",
-      "src/environments/evidence/resource-manifest.ts",
-      "src/execution/ports/execution-port.ts",
-      "src/persistence/row-values.ts",
-      "src/persistence/idempotency-store.ts"
+      "src/entrypoints/http/requests.ts",
+      "src/entrypoints/http/http-authenticator.ts",
+      "src/bootstrap/providers/operation-worker.ts"
     ],
     "projectLevel": [
       "src/bootstrap/app.ts",

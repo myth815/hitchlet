@@ -6,15 +6,15 @@ import { promisify } from "node:util";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { openStorage, type Storage } from "../dist/persistence/index.js";
-import { SQLitePowerStore } from "../src/maintenance/storage/power-store.js";
+import { openStorage, type Storage } from "@hitchlet/sqlite";
+import { SQLitePowerStore } from "@hitchlet/sqlite/maintenance";
 import {
   PowerService,
   startPowerRecovery,
-} from "../src/maintenance/power/power.js";
-import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
-import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
-import { HostAgents } from "../src/inventory/agents/host-agents.js";
+} from "../src/workflows/maintain-controller/power.js";
+import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
+import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { HostAgents } from "../src/bootstrap/host-agents.js";
 import {
   PowerPolicySchema,
   PowerConfigurationSchema,

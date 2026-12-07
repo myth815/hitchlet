@@ -5,16 +5,16 @@ import { promisify } from "node:util";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { openStorage, type Storage } from "../dist/persistence/index.js";
+import { openStorage, type Storage } from "@hitchlet/sqlite";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { MaintenanceHoldService } from "../src/maintenance/holds/maintenance-holds.js";
+import { MaintenanceHoldService } from "@hitchlet/maintenance";
+import { SQLiteMaintenanceHoldStore } from "@hitchlet/sqlite/maintenance";
 import { loadMachineAdmission } from "@hitchlet/sqlite/tickets";
-import { evaluateMachineAdmission } from "../src/capacity/host-admission/human-use.js";
-import { SQLitePowerStore } from "../src/maintenance/storage/power-store.js";
-import { shutdownReasons } from "../src/maintenance/power/power-policy.js";
-import { PowerExecutionStore } from "../src/maintenance/storage/power-execution-store.js";
+import { evaluateMachineAdmission } from "@hitchlet/capacity";
+import { SQLitePowerStore } from "@hitchlet/sqlite/maintenance";
+import { shutdownReasons } from "@hitchlet/maintenance";
 
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -295,8 +295,7 @@ describe("collaborator maintenance Holds", () => {
     const f = await fixture(),
       now = Date.now();
     const service = new MaintenanceHoldService(
-      f.db,
-      new PowerExecutionStore(f.db),
+      new SQLiteMaintenanceHoldStore(f.db),
       () => now,
     );
     await f.db.run("UPDATE machines SET power_lifecycle='unknown' WHERE id=?", [
@@ -385,8 +384,7 @@ describe("collaborator maintenance Holds", () => {
         now,
       ),
       service = new MaintenanceHoldService(
-        f.db,
-        new PowerExecutionStore(f.db),
+        new SQLiteMaintenanceHoldStore(f.db),
         () => now,
       ),
       actor = { consumerId: f.holderId, scopes: ["tickets:write"] };

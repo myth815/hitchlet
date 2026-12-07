@@ -15,10 +15,13 @@ import type { TicketCommandService } from "./commands.js";
 import {
     TicketWriteConflict,
     type TicketEndTarget,
+    type TicketEndWrite,
+    type QueuedTicketEnd,
     type TicketOperatorScope,
     type TicketRevocationOperator,
     type TicketRevocationTarget,
     type TicketTerminationStore,
+    type TicketTerminationIntent,
 } from "./termination-store.js";
 
 export type {
@@ -266,7 +269,68 @@ export class ReturnEnvironment implements TicketEndOperations
         context: TerminationContext,
     ): Promise<void>
     {
-        const now: number = this.options.now();
+        const intent: TicketTerminationIntent = ReturnEnvironment.prepareEnd(
+            ticketId, consumerId, ticket, reason, context, this.options.now(), this.options.id.bind(this.options),
+        );
+        if (intent.kind === "queued")
+        {
+            await this.store.cancelQueued(intent.write);
+            return;
+        }
+
+        await this.store.cancelAllocated(intent.write);
+        this.options.events?.publish(TicketLifecycleEvent.Closing, ticketId);
+    }
+
+    /**
+     * Prepares a termination for an already authorized revocation of a bound resource grant.
+     * @param ticket - Affected Ticket and owner from the frozen grant snapshot.
+     * @param audit - Attribution for the authorized revocation.
+     * @param now - Time of the parent revocation.
+     * @param operationId - Supplies a cleanup identity when physical resources are assigned.
+     * @returns The versioned intent for the parent transaction, or undefined for a Ticket already closing.
+     * @remarks The caller commits the intent with the grant revocation and rechecks the affected set under its write lock.
+     */
+    public static prepareProfileRevocation(
+        ticket: TicketEndTarget & Pick<TicketEndWrite, "ticketId" | "consumerId">,
+        audit: NonNullable<TerminationContext["audit"]>,
+        now: number,
+        operationId: () => string,
+    ): TicketTerminationIntent | undefined
+    {
+        const lifecycle: TicketLifecycle = new TicketLifecycle(ticket);
+        if (!lifecycle.canEnd())
+        {
+            return undefined;
+        }
+
+        return ReturnEnvironment.prepareEnd(ticket.ticketId, ticket.consumerId, ticket, "admin_revoke", {
+            expectedGeneration: ticket.generation,
+            audit,
+        }, now, operationId);
+    }
+
+    /**
+     * Converts the Ticket lifecycle decision to a versioned termination write.
+     * @param ticketId - Original Ticket identity.
+     * @param consumerId - Original owner.
+     * @param ticket - Snapshot used for the write predicates.
+     * @param reason - Explicit termination reason, or null when the Ticket selects it.
+     * @param context - Authority and write preconditions.
+     * @param now - Time attributed to the write.
+     * @param operationId - Generates the cleanup operation identity when needed.
+     * @returns A queued close or an allocated cleanup intent.
+     */
+    private static prepareEnd(
+        ticketId: string,
+        consumerId: string,
+        ticket: TicketEndTarget,
+        reason: TerminalReason | null,
+        context: TerminationContext,
+        now: number,
+        operationId: () => string,
+    ): TicketTerminationIntent
+    {
         if (context.expectedTicketVersion !== undefined && ticket.version !== context.expectedTicketVersion)
         {
             throw preconditionFailed("ticket_version_conflict");
@@ -275,15 +339,15 @@ export class ReturnEnvironment implements TicketEndOperations
         const transition: TicketTerminationTransition = new TicketLifecycle({
             ticketId, phase: ticket.phase, version: ticket.version, firstUseConfirmed: ticket.firstUseConfirmed,
         }).end(reason ?? undefined);
-        const auditAndCompletion: Pick<TerminationContext, "audit" | "completion"> = {
+        const write: QueuedTicketEnd = {
+            ticketId, consumerId, version: transition.expectedVersion, now, reason: transition.reason,
             ...(context.audit ? { audit: context.audit } : {}),
             ...(context.completion ? { completion: context.completion } : {}),
         };
 
         if (transition.to === "released")
         {
-            await this.store.cancelQueued({ ticketId, consumerId, version: transition.expectedVersion, now, reason: transition.reason, ...auditAndCompletion });
-            return;
+            return { kind: "queued", write };
         }
 
         if (context.expectedGeneration !== undefined && context.expectedGeneration !== (ticket.generation ?? 0))
@@ -291,20 +355,17 @@ export class ReturnEnvironment implements TicketEndOperations
             throw preconditionFailed("generation_conflict");
         }
 
-        await this.store.cancelAllocated({
-            ticketId,
-            consumerId,
-            phase: transition.from,
-            version: transition.expectedVersion,
-            generation: ticket.generation ?? 1,
-            now,
-            reason: transition.reason,
-            ...(transition.expectedFirstUse === undefined ? {} : { expectedFirstUse: transition.expectedFirstUse }),
-            operationId: this.options.id(),
-            ...(context.expectedGeneration !== undefined ? { expectedGeneration: context.expectedGeneration } : {}),
-            ...auditAndCompletion,
-        });
-        this.options.events?.publish(TicketLifecycleEvent.Closing, ticketId);
+        return {
+            kind: "allocated",
+            write: {
+                ...write,
+                phase: transition.from,
+                generation: ticket.generation ?? 1,
+                ...(transition.expectedFirstUse === undefined ? {} : { expectedFirstUse: transition.expectedFirstUse }),
+                operationId: operationId(),
+                ...(context.expectedGeneration !== undefined ? { expectedGeneration: context.expectedGeneration } : {}),
+            },
+        };
     }
 
     /**

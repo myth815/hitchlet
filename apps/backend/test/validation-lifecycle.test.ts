@@ -1,6 +1,6 @@
-import { SQLiteImagePublicationStore } from "../src/images/storage/image-publication-store.js";
+import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
 import { ImagePublicationService } from "@hitchlet/images";
-import { validAttestedCapability } from "../src/inventory/capabilities/attested-capability.js";
+import { validAttestedCapability } from "@hitchlet/inventory";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -9,18 +9,18 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openStorage } from "../dist/persistence/index.js";
-import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
+import { openStorage } from "@hitchlet/sqlite";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import {
   createOperationWorker,
   AllocationCreateCalls,
-} from "../src/execution/operations/compose-operation-worker.js";
+} from "../src/bootstrap/providers/operation-worker.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
+import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import { TartExecutionProvider } from "@hitchlet/provider-tart/provider";
-import { SQLiteAccessMaterialStore } from "../src/access/storage/access-material-store.js";
+import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import { ManagementService } from "../src/workflows/manage-platform/management.js";
 import { NodeCapabilityAttestationSchema } from "@hitchlet/contracts/admin";
 import type {
@@ -38,7 +38,7 @@ import type {
   ReadyReceipt,
   OwnedResource,
   ProvisionPlan,
-} from "../src/execution/ports/execution-port.js";
+} from "@hitchlet/execution-contract";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {

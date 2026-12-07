@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { pruneHistory } from "../src/maintenance/storage/history-retention.js";
-import type { Storage } from "../src/persistence/index.js";
+import { pruneHistory } from "@hitchlet/sqlite/maintenance";
+import type { Storage } from "@hitchlet/sqlite";
 
 it("retains tenant cleanup evidence with its ticket while pruning other old details", async () => {
   const db = new Database(":memory:");

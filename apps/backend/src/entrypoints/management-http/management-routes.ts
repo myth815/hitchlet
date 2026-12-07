@@ -5,12 +5,12 @@ import {
   AdminInstallationViewSchema,
 } from "@hitchlet/contracts/admin";
 import { TicketViewSchema } from "@hitchlet/contracts";
-import type { Principal } from "../../identity/index.js";
-import { AuthFailure } from "../../identity/index.js";
+import type { Principal } from "../http/http-authenticator.js";
+import { AuthFailure } from "../http/http-authenticator.js";
 import { ManagementService } from "../../workflows/manage-platform/management.js";
-import { AdminCommandJournal } from "../../audit/admin-actions/admin-command-journal.js";
-import type { Storage } from "../../persistence/index.js";
-import { ApplicationError } from "../../common/application-error.js";
+import { AdminCommandJournal } from "../../bootstrap/admin-command-journal.js";
+import type { Storage } from "@hitchlet/sqlite";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { z } from "zod";
 
 /** Narrow HTTP adapters; all projection, scope and persistence work belongs to the management use cases. */

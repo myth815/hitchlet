@@ -1,0 +1,13 @@
+{
+  "id": "node-qualification",
+  "writeSet": {
+    "implementation": ["src/**/*.ts"],
+    "tests": ["test/**"],
+    "assets": ["package.json", "tsconfig.json", "README.md"]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/inventory test"
+    }
+  ]
+}

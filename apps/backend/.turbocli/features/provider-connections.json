@@ -1,10 +1,7 @@
 {
   "id": "provider-connections",
   "writeSet": {
-    "implementation": [
-      "src/execution/connections/provider-connections.ts",
-      "src/execution/connections/provider-connection-store.ts"
-    ],
+    "implementation": ["src/workflows/manage-platform/provider-connections.ts"],
     "tests": ["test/connection-revision-race.test.ts"],
     "assets": []
   },

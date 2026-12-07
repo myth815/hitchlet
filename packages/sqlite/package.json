@@ -29,8 +29,8 @@
       "import": "./dist/environment-read-store.js"
     },
     "./access": {
-      "types": "./dist/lease-access-read-store.d.ts",
-      "import": "./dist/lease-access-read-store.js"
+      "types": "./dist/access/index.d.ts",
+      "import": "./dist/access/index.js"
     },
     "./resource-events": {
       "types": "./dist/resource-events.d.ts",
@@ -39,6 +39,38 @@
     "./read-projection": {
       "types": "./dist/read-projection.d.ts",
       "import": "./dist/read-projection.js"
+    },
+    "./administration": {
+      "types": "./dist/administration/index.d.ts",
+      "import": "./dist/administration/index.js"
+    },
+    "./audit": {
+      "types": "./dist/audit/index.d.ts",
+      "import": "./dist/audit/index.js"
+    },
+    "./identity": {
+      "types": "./dist/identity/index.d.ts",
+      "import": "./dist/identity/index.js"
+    },
+    "./images": {
+      "types": "./dist/images/index.d.ts",
+      "import": "./dist/images/index.js"
+    },
+    "./inventory": {
+      "types": "./dist/inventory/index.d.ts",
+      "import": "./dist/inventory/index.js"
+    },
+    "./maintenance": {
+      "types": "./dist/maintenance/index.d.ts",
+      "import": "./dist/maintenance/index.js"
+    },
+    "./tooling": {
+      "types": "./dist/tooling/index.d.ts",
+      "import": "./dist/tooling/index.js"
+    },
+    "./admin-row-values": {
+      "types": "./dist/admin-row-values.d.ts",
+      "import": "./dist/admin-row-values.js"
     }
   },
   "scripts": {
@@ -48,20 +80,31 @@
   },
   "dependencies": {
     "@differentiableai/foundation": "file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz",
+    "@hitchlet/access": "workspace:*",
+    "@hitchlet/audit": "workspace:*",
     "@hitchlet/capacity": "workspace:*",
     "@hitchlet/contracts": "workspace:*",
     "@hitchlet/environment-lifecycle": "workspace:*",
     "@hitchlet/environments": "workspace:*",
     "@hitchlet/execution-contract": "workspace:*",
+    "@hitchlet/identity": "workspace:*",
+    "@hitchlet/images": "workspace:*",
     "@hitchlet/inventory": "workspace:*",
     "@hitchlet/leases": "workspace:*",
+    "@hitchlet/maintenance": "workspace:*",
+    "@hitchlet/provider-portainer": "workspace:*",
+    "@hitchlet/resources": "workspace:*",
     "@hitchlet/tickets": "workspace:*",
-    "better-sqlite3": "13.0.3"
+    "@hitchlet/tooling": "workspace:*",
+    "better-sqlite3": "13.0.3",
+    "ssh2": "1.17.0",
+    "zod": "4.1.12"
   },
   "devDependencies": {
-    "typescript": "5.9.3",
-    "vitest": "3.2.4",
+    "@types/better-sqlite3": "9.6.0",
     "@types/node": "24.10.0",
-    "@types/better-sqlite3": "9.6.0"
+    "@types/ssh2": "1.15.6",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
   }
 }

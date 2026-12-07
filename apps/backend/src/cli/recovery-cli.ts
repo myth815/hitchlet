@@ -3,10 +3,10 @@ import {
   restoreBackup,
   acceptRecoveryControls,
   RecoveryControlPlanSchema,
-} from "../maintenance/recovery/controller-recovery.js";
-import { LocalSecretStore } from "../identity/secrets/secret-store.js";
-import { openStorage } from "../persistence/index.js";
-import { recoveryControlVerifier } from "../execution/adapters/runtime/recovery-control.js";
+} from "../workflows/maintain-controller/controller-recovery.js";
+import { LocalSecretStore } from "../bootstrap/local-secret-store.js";
+import { openStorage } from "@hitchlet/sqlite";
+import { recoveryControlVerifier } from "../bootstrap/providers/runtime/recovery-control.js";
 
 // Offline operational commands deliberately have no HTTP database-replacement equivalent.
 const mode = process.argv[2];

@@ -3,7 +3,7 @@ import {
   availableCapacity,
   claimConsumesCapacity,
   fits,
-} from "../src/capacity/claims/capacity.js";
+} from "@hitchlet/capacity";
 import { leaseDeadline, terminalReasonFor } from "@hitchlet/tickets";
 
 describe("Ticket and capacity rules", () => {

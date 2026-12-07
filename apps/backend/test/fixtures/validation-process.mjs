@@ -1,13 +1,13 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { openStorage } from "../../dist/persistence/index.js";
+import { openStorage } from "@hitchlet/sqlite";
 import {
   createOperationWorker,
   AllocationCreateCalls,
-} from "../../dist/execution/operations/compose-operation-worker.js";
+} from "../../dist/bootstrap/providers/operation-worker.js";
 import { AdminService } from "../../dist/workflows/manage-platform/inventory-admin.js";
-import { SQLiteValidationStore } from "../../dist/images/storage/validation-store.js";
-import { PersistentSimulator } from "../../dist/execution/adapters/simulator.js";
+import { SQLiteValidationStore } from "@hitchlet/sqlite/images";
+import { PersistentSimulator } from "../../dist/bootstrap/providers/simulator.js";
 
 const input = JSON.parse(await readFile(process.argv[2], "utf8"));
 const db = await openStorage(input.dir);

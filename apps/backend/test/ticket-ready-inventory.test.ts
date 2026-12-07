@@ -4,11 +4,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
 import { TicketReadyInventoryReader } from "@hitchlet/tickets/fulfillment";
 import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
-import { registerReadyInventoryRoute } from "../src/tickets/http/ready-inventory-route.js";
-import { resourceManifest } from "../src/environments/index.js";
+import { registerReadyInventoryRoute } from "../src/entrypoints/http/tickets/ready-inventory-route.js";
+import { resourceManifest } from "@hitchlet/environments";
 import { HitchletClient } from "../../../packages/sdk/dist/index.js";
 import { openApiDocument } from "../src/entrypoints/http/openapi.js";
-import type { Principal } from "../src/identity/authentication/http-authenticator.js";
+import type { Principal } from "../src/entrypoints/http/http-authenticator.js";
 const id = (n: number) =>
   "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const ids = {

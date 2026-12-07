@@ -1,3 +1,4 @@
+import { isNodeObservationFresh } from "@hitchlet/capacity";
 import { sha256Hex } from "./hash.js";
 import type { PowerContext } from "./power-policy.js";
 import { powerConditionKey, shutdownReasons } from "./power-policy.js";
@@ -82,9 +83,7 @@ export function powerReadyReasons(c: PowerContext, now: number) {
     c.admission.nodes.some(
       (n) =>
         n.observedHealth !== "healthy" ||
-        n.observedAtMs === null ||
-        now - n.observedAtMs >= 120000 ||
-        n.observedAtMs > now,
+        !isNodeObservationFresh(n.observedAtMs, now),
     )
   )
     reasons.push("Registered Node dependencies are not healthy/fresh");

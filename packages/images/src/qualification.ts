@@ -8,6 +8,7 @@ import {
   type HyperVRuntimeFacts,
 } from "@hitchlet/contracts/internal";
 import { validAttestedCapability } from "@hitchlet/inventory";
+import { isNodeObservationFresh } from "@hitchlet/capacity";
 import { z } from "zod";
 import type {
   ImageValidationStore,
@@ -439,7 +440,7 @@ export class ImageValidationService
       target.machineAdmission !== "enabled" ||
       !target.connectionEnabled ||
       target.nodeHealth !== "healthy" ||
-      Number(target.nodeObservedAtMs ?? 0) + 120_000 <= this.now() ||
+      !isNodeObservationFresh(target.nodeObservedAtMs, this.now()) ||
       target.machinePower !== "on";
     let blockReason: string | null =
       isHyperV && !hyperVProofVerified

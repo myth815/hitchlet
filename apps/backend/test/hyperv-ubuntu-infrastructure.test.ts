@@ -7,19 +7,21 @@ import {
   type HyperVUbuntuRequest,
 } from "@hitchlet/contracts/admin";
 import { HitchletClient } from "@hitchlet/sdk";
+import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
+import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import { expect, it } from "vitest";
 import { buildApp } from "../dist/bootstrap/app.js";
-import { createOperationWorker } from "../dist/execution/operations/compose-operation-worker.js";
+import { createOperationWorker } from "../dist/bootstrap/providers/operation-worker.js";
 import { loadConfig } from "../dist/bootstrap/config.js";
-import { resourceManifest } from "../dist/environments/index.js";
-import { roleScopes } from "../dist/access/authorization/role-scopes.js";
+import { resourceManifest } from "@hitchlet/environments";
+import { roleScopes } from "@hitchlet/access";
 import type {
   ExecutionPort,
   Inspection,
   OwnedResource,
   ProvisionPlan,
-} from "../dist/execution/ports/execution-port.js";
-import { openStorage, type Storage } from "../dist/persistence/index.js";
+} from "@hitchlet/execution-contract";
+import { openStorage, type Storage } from "@hitchlet/sqlite";
 
 /** Hashes the same JSON material passed across the execution provider boundary. */
 function hash(value: unknown): string {
@@ -380,6 +382,33 @@ async function seedInventory(db: Storage) {
     childArtifactId,
   };
 }
+
+it("excludes Hyper-V candidates at the exact Capacity observation deadline and before observation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-freshness-"));
+  const db = await openStorage(directory);
+  try {
+    const fixture = await seedInventory(db);
+    const request: HyperVUbuntuRequest = {
+      nodeId: fixture.nodeId,
+      imageVersionId: fixture.imageVersionId,
+      networkProfileId: fixture.networkProfileId,
+      capacity: { cpuMillis: 6_000, memoryMiB: 8_192, scratchMiB: 32_768 },
+    };
+    const observation = await db.get<{ observed_at_ms: bigint }>(
+      "SELECT observed_at_ms FROM nodes WHERE id=?",
+      [fixture.nodeId],
+    );
+    const observedAt = Number(observation?.observed_at_ms);
+    const deadline = observedAt + NODE_OBSERVATION_MAX_AGE_MS;
+    const store = new SQLiteHyperVUbuntuStore(db);
+    expect(await store.candidates(request, observedAt - 1)).toEqual([]);
+    expect(await store.candidates(request, deadline - 1)).toHaveLength(1);
+    expect(await store.candidates(request, deadline)).toEqual([]);
+  } finally {
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim only to the child pool", async () => {
   const dir: string = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-ubuntu-"));

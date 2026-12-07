@@ -17,9 +17,9 @@ import {
 } from "@hitchlet/tickets/contract";
 import { FoundationTicketStore, SQLiteHitchletTicketLedger } from "@hitchlet/sqlite/tickets";
 import { FoundationTicketReturnReconciler } from "@hitchlet/tickets";
-import { openStorage, openStorageForRestore, type Storage } from "../dist/persistence/index.js";
+import { openStorage, openStorageForRestore, type Storage } from "@hitchlet/sqlite";
 import type { HitchletLeaseContract } from "@hitchlet/tickets/contract";
-import type { Statement } from "../src/persistence/protocol.js";
+import type { Statement } from "@hitchlet/sqlite/protocol";
 
 it("adds the Foundation schema to a Host Setup v8 backup without removing its entries", checkHostSetupUpgrade);
 it("keeps existing Foundation v8 contracts and receipts when reopening a candidate database", checkLedgerUpgrade);

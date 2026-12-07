@@ -12,13 +12,11 @@ import type {
 } from "@hitchlet/contracts/lease-environment";
 import type { LegacyTicketOwnerEnd } from "@hitchlet/contracts/ticket-lifecycle";
 import { apiError, parseInput } from "../../src/entrypoints/http/requests.js";
-import type { Principal } from "../../src/identity/index.js";
+import type { Principal } from "../../src/entrypoints/http/http-authenticator.js";
 import type { TicketProtocolFixture } from "../../src/bootstrap/app.js";
-import type { Storage } from "../../src/persistence/index.js";
-import {
-  createLeaseService,
-  createTicketService,
-} from "../../src/tickets/index.js";
+import type { Storage } from "@hitchlet/sqlite";
+import { createLeaseService } from "../../src/bootstrap/tickets/leases.js";
+import { createTicketService } from "../../src/bootstrap/tickets/tickets.js";
 import { SQLiteRenewalStore } from "@hitchlet/sqlite/tickets";
 
 const legacyTicketFixtureRoutes: ReadonlySet<string> = new Set([

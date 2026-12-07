@@ -1,0 +1,155 @@
+import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
+import { randomUUID } from "node:crypto";
+import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
+import {
+  RuntimeToolPackKind,
+  runtimeToolPackActionSchema,
+  runtimeToolPackResultSchema,
+  type RuntimeToolPackAction,
+  type RuntimeToolPackResult,
+} from "@hitchlet/contracts/internal";
+import type { Storage } from "@hitchlet/sqlite";
+import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
+import { runtimeAgentTransport } from "./runtime-credentials.js";
+
+/** Immutable Controller binding of a current owned Docker workload. */
+export type PortainerToolPackTarget = Readonly<{
+  allocationId: string;
+  generation: number;
+  containerId: string;
+  connectionRevisionId: string;
+  runtimeIdentityId: string;
+  nodeId: string;
+}>;
+
+/**
+ * Calls the authenticated fixed Runtime tool route and binds the response to the command.
+ * @param transport - Existing mTLS/Bearer Runtime transport.
+ * @param action - Request issued for one allocation and Engine.
+ * @returns Verified native mount facts for that action.
+ */
+export async function performRuntimeToolPackAction(
+  transport: RuntimeAgentJsonTransport,
+  action: RuntimeToolPackAction,
+): Promise<RuntimeToolPackResult> {
+  const request: RuntimeToolPackAction =
+    runtimeToolPackActionSchema.parse(action);
+  const result: RuntimeToolPackResult = runtimeToolPackResultSchema.parse(
+    await transport.exchangeJson("/v1/tool-pack-actions", request),
+  );
+  const returned: Record<string, unknown> = result;
+  if (
+    Object.entries(request).some(
+      ([key, value]): boolean => returned[key] !== value,
+    )
+  )
+    throw new Error("Runtime tool response identity mismatch");
+  return result;
+}
+
+type SecretReader = Readonly<{ get(ref: string): Promise<string> }>;
+
+/**
+ * Resolves the frozen tenant workload through the currently approved Runtime credentials.
+ * @param storage - Controller SQLite storage.
+ * @param secrets - Current versioned Runtime credentials.
+ * @param installationId - This Controller's confirmed installation ID.
+ * @param target - Original allocation and Docker workload from the lease ledger.
+ * @returns Current Runtime transport with a request bound to the exact Engine.
+ */
+async function resolveToolRuntime(
+  storage: Storage,
+  secrets: SecretReader,
+  installationId: string,
+  target: PortainerToolPackTarget,
+) {
+  const runtime = await new SQLiteRuntimeBindings(storage).toolRuntime(target);
+  if (!runtime)
+    throw new Error(
+      "The original workload does not have a managed tool binding",
+    );
+  const profile = NodeRuntimeConfigSchema.parse(runtime.runtimeProfile);
+  return {
+    transport: runtimeAgentTransport(profile, secrets, 30_000),
+    request: {
+      requestId: randomUUID(),
+      installationId,
+      runtimeIdentityId: target.runtimeIdentityId,
+      nativeEngineId: runtime.nativeEngineId,
+      allocationId: target.allocationId,
+      generation: target.generation,
+      containerId: target.containerId,
+    },
+  };
+}
+
+/**
+ * Attaches one pinned package inside the exact live workload through its Linux Runtime.
+ * @param storage - Controller SQLite storage.
+ * @param secrets - Current versioned Runtime credentials.
+ * @param installationId - Confirmed Controller installation ID.
+ * @param target - Original owned Docker workload from the active lease.
+ * @param digest - Pinned content digest registered on the selected Runtime.
+ * @param operationId - Durable application operation identity to reuse on retries.
+ * @returns Read-only mount evidence from the original container namespace.
+ */
+export async function attachPortainerToolPack(
+  storage: Storage,
+  secrets: SecretReader,
+  installationId: string,
+  target: PortainerToolPackTarget,
+  digest: string,
+  operationId: string,
+): Promise<
+  Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Attach }>
+> {
+  const { transport, request } = await resolveToolRuntime(
+    storage,
+    secrets,
+    installationId,
+    target,
+  );
+  const result: RuntimeToolPackResult = await performRuntimeToolPackAction(
+    transport,
+    {
+      ...request,
+      requestId: operationId,
+      kind: RuntimeToolPackKind.Attach,
+      digest,
+    },
+  );
+  if (result.kind !== RuntimeToolPackKind.Attach)
+    throw new Error("Unexpected tool mount response");
+  return result;
+}
+
+/**
+ * Removes the tool binding while preserving the original running Docker workload.
+ * @param storage - Controller SQLite storage.
+ * @param secrets - Current versioned Runtime credentials.
+ * @param installationId - Confirmed Controller installation ID.
+ * @param target - Original owned Docker workload from the active lease.
+ * @returns Confirmation that the original workload no longer sees the binding.
+ */
+export async function detachPortainerToolPack(
+  storage: Storage,
+  secrets: SecretReader,
+  installationId: string,
+  target: PortainerToolPackTarget,
+): Promise<
+  Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Detach }>
+> {
+  const { transport, request } = await resolveToolRuntime(
+    storage,
+    secrets,
+    installationId,
+    target,
+  );
+  const result: RuntimeToolPackResult = await performRuntimeToolPackAction(
+    transport,
+    { ...request, kind: RuntimeToolPackKind.Detach },
+  );
+  if (result.kind !== RuntimeToolPackKind.Detach)
+    throw new Error("Unexpected tool detach response");
+  return result;
+}

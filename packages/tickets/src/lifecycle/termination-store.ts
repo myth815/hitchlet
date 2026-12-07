@@ -94,6 +94,27 @@ export interface AllocatedTicketEnd extends TicketEndWrite, Pick<TerminationCont
     readonly operationId: string;
 }
 
+/** Direct termination of a Ticket that has no allocation. */
+export interface QueuedTicketTerminationIntent
+{
+    /** The Ticket closes within the original transaction. */
+    readonly kind: "queued";
+    /** Versioned close to commit with the caller's effects. */
+    readonly write: QueuedTicketEnd;
+}
+
+/** Termination of a Ticket whose allocation still needs to be returned. */
+export interface AllocatedTicketTerminationIntent
+{
+    /** The Ticket begins return and schedules physical cleanup. */
+    readonly kind: "allocated";
+    /** Versioned cleanup intent to commit with the caller's effects. */
+    readonly write: AllocatedTicketEnd;
+}
+
+/** A Ticket decision that can join a larger atomic write. */
+export type TicketTerminationIntent = QueuedTicketTerminationIntent | AllocatedTicketTerminationIntent;
+
 /** Persistence operations required by the Ticket termination use case. */
 export interface TicketTerminationStore
 {

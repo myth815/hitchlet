@@ -19,6 +19,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@hitchlet/capacity": "workspace:*",
     "@hitchlet/contracts": "workspace:*",
     "@hitchlet/execution-engine": "workspace:*",
     "@hitchlet/inventory": "workspace:*",

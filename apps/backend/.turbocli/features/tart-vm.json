@@ -2,9 +2,8 @@
   "id": "tart-vm",
   "writeSet": {
     "implementation": [
-      "src/inventory/capabilities/tart-facts.ts",
-      "src/execution/reconciliation/tart-recovery.ts",
-      "src/execution/adapters/tart/tart-*.ts"
+      "src/bootstrap/providers/tart/*.ts",
+      "src/workflows/recover-execution/tart-recovery.ts"
     ],
     "tests": ["test/tart-*.test.ts"],
     "assets": []

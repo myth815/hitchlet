@@ -3,7 +3,7 @@ import { PortainerCapabilityAttestationSchema } from "@hitchlet/contracts/admin"
 import {
   PORTAINER_FILTERED_SCOPES,
   validAttestedCapability,
-} from "../src/inventory/capabilities/attested-capability.js";
+} from "@hitchlet/inventory";
 
 const now = Date.now(),
   id = "10000000-0000-4000-8000-000000000001";

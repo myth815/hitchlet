@@ -3,8 +3,8 @@ import { randomUUID, createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openStorage, type Storage } from "../dist/persistence/index.js";
-import { HostAgents } from "../src/inventory/agents/host-agents.js";
+import { openStorage, type Storage } from "@hitchlet/sqlite";
+import { HostAgents } from "../src/bootstrap/host-agents.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import type { HostHeartbeat } from "@hitchlet/contracts/internal";
@@ -565,7 +565,7 @@ describe("Host pairing recovery and commit races", () => {
       ...f.db,
       get: async <T>(
         sql: string,
-        params?: readonly import("../src/persistence/protocol.js").SqlValue[],
+        params?: readonly import("@hitchlet/sqlite/protocol").SqlValue[],
       ) => {
         const row = await f.db.get<T>(sql, params);
         if (intercept && sql.startsWith("SELECT * FROM agents WHERE")) {

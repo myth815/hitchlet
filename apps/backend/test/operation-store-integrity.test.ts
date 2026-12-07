@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
-import { executionCreateJournalPolicy } from "../src/execution/dispatch/execution-registry.js";
-import { StorageError, type Storage } from "../src/persistence/index.js";
-import type { Statement } from "../src/persistence/protocol.js";
+import { executionCreateJournalPolicy } from "../src/bootstrap/providers/execution-registry.js";
+import { StorageError, type Storage } from "@hitchlet/sqlite";
+import type { Statement } from "@hitchlet/sqlite/protocol";
 
 const directories: string[] = [];
 const databases: Database.Database[] = [];

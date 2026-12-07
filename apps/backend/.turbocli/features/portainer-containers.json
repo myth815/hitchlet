@@ -1,11 +1,7 @@
 {
   "id": "portainer-containers",
   "writeSet": {
-    "implementation": [
-      "src/entrypoints/background/controller-lanes.ts",
-      "src/execution/adapters/docker/container-group.ts",
-      "src/execution/adapters/docker/portainer-*.ts"
-    ],
+    "implementation": ["src/entrypoints/background/controller-lanes.ts"],
     "tests": ["test/portainer-*.test.ts", "test/provider-probe.test.ts"],
     "assets": []
   },

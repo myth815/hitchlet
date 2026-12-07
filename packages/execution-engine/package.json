@@ -20,6 +20,7 @@
   "dependencies": {
     "@hitchlet/contracts": "workspace:*",
     "@hitchlet/execution-contract": "workspace:*",
+    "@hitchlet/environment-lifecycle": "workspace:*",
     "@hitchlet/environments": "workspace:*",
     "@hitchlet/resources": "workspace:*"
   },

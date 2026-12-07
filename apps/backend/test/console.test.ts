@@ -2,9 +2,10 @@ import { DatabaseSync } from "node:sqlite";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { inflateSync } from "node:zlib";
 import { afterEach, expect, it } from "vitest";
-import { ConsoleService } from "../src/access/console/console.js";
-import { rgb565Png } from "../src/access/console/console-frame.js";
-import type { Storage } from "../src/persistence/index.js";
+import { ConsoleService } from "@hitchlet/access";
+import { LeaseTiming } from "@hitchlet/leases";
+import { rgb565Png } from "@hitchlet/access";
+import type { Storage } from "@hitchlet/sqlite";
 const databases: DatabaseSync[] = [];
 afterEach(() => {
   for (const db of databases.splice(0)) db.close();
@@ -60,6 +61,7 @@ function fixture() {
         account: "workspace",
       };
     },
+    new LeaseTiming(),
     () => 5000,
   );
   const command = {
