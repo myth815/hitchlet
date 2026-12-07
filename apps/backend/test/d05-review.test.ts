@@ -6,8 +6,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openStorage } from "../dist/persistence/index.js";
-import { TicketService } from "../dist/tickets/lifecycle/tickets.js";
-import { TicketQueries } from "../dist/tickets/read/queries.js";
+import { createTicketService } from "../dist/tickets/lifecycle/tickets.js";
+import { createTicketQueries } from "../dist/tickets/read/queries.js";
 import { createLeaseService } from "../dist/tickets/lifecycle/leases.js";
 import { OperationWorker } from "../dist/execution/operations/operation-worker.js";
 import { PersistentSimulator } from "../dist/execution/adapters/simulator.js";
@@ -46,7 +46,7 @@ async function fixture() {
   if (!installation) throw new Error("Fixture has no installation");
   let current = Date.now();
   const now = () => current;
-  const tickets = new TicketService({
+  const tickets = createTicketService({
     storage,
     installationId: installation.installation_id,
     now,
@@ -58,7 +58,7 @@ async function fixture() {
     now,
   });
   const leases = createLeaseService(storage, now);
-  const queries = new TicketQueries(storage, now);
+  const queries = createTicketQueries(storage, now);
   const accepted = await tickets.acquire(consumerId, "fixture-acquire", {
     image: { versionId },
     resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },

@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { afterEach, expect, it } from "vitest";
 import { ConsoleCredentialService } from "../src/access/console/console-credentials.js";
 import { CONSOLE_CREDENTIAL_SCOPE } from "../src/access/storage/console-credential-store.js";
@@ -89,8 +90,10 @@ function fixture(enabled = true) {
       status: applied ? "applied" : "not_applied",
     };
   };
+  const leases = new SQLiteLeaseAccessReadStore(storage);
   const service = new ConsoleCredentialService(
     storage,
+    leases,
     secrets,
     execute,
     enabled,
@@ -106,6 +109,7 @@ function fixture(enabled = true) {
     restart: () =>
       new ConsoleCredentialService(
         storage,
+        leases,
         secrets,
         execute,
         enabled,

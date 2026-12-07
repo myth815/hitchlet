@@ -17,7 +17,7 @@ import { pathToFileURL } from "node:url";
 import { openStorage } from "../dist/persistence/index.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { TicketService } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { OperationWorker } from "../src/execution/operations/operation-worker.js";
 import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
@@ -62,7 +62,7 @@ it("recovers public SDK CLI processes after accepted writes lose responses, with
     const installation = await db.get<{ installation_id: string }>(
       "SELECT installation_id FROM installations WHERE singleton=1",
     );
-    const tickets = new TicketService({
+    const tickets = createTicketService({
       storage: db,
       installationId: installation!.installation_id,
     });

@@ -37,12 +37,17 @@ export const tartLocalTemplateRefSchema = z
 
 export const tartResourceSpecSchema = vmResourceSpecSchema;
 
+/** Guest account names accepted by Tart bootstrap requests and receipts. */
+export const tartGuestAccountSchema = z
+  .string()
+  .regex(/^[a-z_][a-z0-9_-]{0,31}$/);
+
 /** Contains client public material only. No private key, password, or passphrase is accepted. */
 export const tartGuestBootstrapRequestSchema = z
   .object({
     identity: tartAllocationIdentitySchema,
     nonce,
-    account: z.string().regex(/^[a-z_][a-z0-9_-]{0,31}$/),
+    account: tartGuestAccountSchema,
     clientPublicKey: publicKey,
     clientPublicKeyFingerprint: fingerprint,
     networkEvidence: z
@@ -61,7 +66,7 @@ export const tartGuestBootstrapReceiptSchema = z.discriminatedUnion("status", [
       status: z.literal("applied"),
       identity: tartAllocationIdentitySchema,
       nonce,
-      account: z.string().regex(/^[a-z_][a-z0-9_-]{0,31}$/),
+      account: tartGuestAccountSchema,
       clientPublicKeyFingerprint: fingerprint,
       hostPublicKey: publicKey,
       hostKeyFingerprint: fingerprint,

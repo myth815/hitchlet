@@ -1,13 +1,11 @@
 import { describe, expect, it, vi, type Mock, type Mocked } from "vitest";
+import type { EnvironmentLifecycleFacts } from "@hitchlet/contracts/environment-lifecycle";
 import {
     completeReturn,
     DeliverEnvironment,
-    TicketReturns,
     type CleanupCompletion,
     type DeliveryStore,
     type Handoff,
-    type LostAllocation,
-    type ReturnReconciliationPort,
     type ReturnStore,
 } from "@hitchlet/environment-lifecycle";
 
@@ -35,32 +33,37 @@ const handoff: Handoff = {
     provisionDeadline: 2000,
 };
 
+const preparing: EnvironmentLifecycleFacts = {
+    allocationId: "allocation",
+    generation: 2,
+    controlVersion: 4,
+    desiredState: "present",
+    observedState: "creating",
+    cleanupStatus: "pending",
+    drainRequested: false,
+    deliveryVerified: false,
+    cleanupRunning: false,
+};
+
 describe("environment lifecycle workspaces", () =>
 {
-    it("only publishes the verified handoff after the store commits it", async () =>
+    it("only hands off current native proof and keeps the original operation intact on retry", async () =>
     {
         const store: Mocked<DeliveryStore> = {
-            markProvisioning: vi.fn<DeliveryStore["markProvisioning"]>(),
-            provisioningLeaseTerms: vi.fn<DeliveryStore["provisioningLeaseTerms"]>().mockResolvedValue({
-                requestedSeconds: 900,
-                maximumLifetimeSeconds: 3600,
-            }),
-            completeReady: vi.fn<DeliveryStore["completeReady"]>()
+            readEnvironmentLifecycle: vi.fn<DeliveryStore["readEnvironmentLifecycle"]>().mockResolvedValue(preparing),
+            commitVerifiedHandoff: vi.fn<DeliveryStore["commitVerifiedHandoff"]>()
                 .mockRejectedValueOnce(new Error("commit failed"))
-                .mockResolvedValueOnce(undefined),
+                .mockResolvedValueOnce(true),
         };
-        const provisioned: Mock<(ticketId: string) => void> = vi.fn();
-        const service: DeliverEnvironment = new DeliverEnvironment(store, () => 1000, provisioned);
+        const service: DeliverEnvironment = new DeliverEnvironment(store);
+        await expect(service.confirm({ ...handoff, operationId: "other-operation" })).resolves.toBe(false);
+        expect(store.commitVerifiedHandoff).not.toHaveBeenCalled();
         await expect(service.confirm(handoff)).rejects.toThrow("commit failed");
-        expect(provisioned).not.toHaveBeenCalled();
         await expect(service.confirm(handoff)).resolves.toBe(true);
-        expect(store.completeReady).toHaveBeenLastCalledWith(expect.objectContaining({
-            operationId: "create", operationVersion: 3, token: "owner",
-            generation: 2, starts: 1000, claimBy: 601000, expires: 901000, renewUntil: 3601000,
-        }));
-        expect(store.completeReady.mock.invocationCallOrder.at(-1))
-            .toBeLessThan(provisioned.mock.invocationCallOrder[0]!);
-        expect(provisioned).toHaveBeenCalledExactlyOnceWith("ticket");
+        expect(store.commitVerifiedHandoff.mock.calls).toEqual([[handoff], [handoff]]);
+        store.readEnvironmentLifecycle.mockResolvedValue({ ...preparing, desiredState: "absent", controlVersion: 5 });
+        await expect(service.confirm(handoff)).resolves.toBe(false);
+        expect(store.commitVerifiedHandoff).toHaveBeenCalledTimes(2);
     });
 
     it("holds capacity for an unknown create, and retries the original cleanup", async () =>
@@ -68,41 +71,22 @@ describe("environment lifecycle workspaces", () =>
         const input: Omit<CleanupCompletion, "now"> = {
             cleanupEvidence: { inventory: "absent" }, operationId: "reclaim",
             allocationId: "allocation", ticketId: "ticket", token: "owner",
-            operationVersion: 13, controlVersion: 9,
+            generation: 2, operationVersion: 13, controlVersion: 9,
         };
         const store: Mocked<ReturnStore> = {
+            readEnvironmentLifecycle: vi.fn<ReturnStore["readEnvironmentLifecycle"]>()
+                .mockResolvedValue({ ...preparing, desiredState: "absent", controlVersion: 9 }),
             unknownCreateEffects: vi.fn<ReturnStore["unknownCreateEffects"]>()
                 .mockResolvedValueOnce(true).mockResolvedValueOnce(false),
             finishCleanup: vi.fn<ReturnStore["finishCleanup"]>().mockResolvedValue(undefined),
         };
         const clock: Mock<() => number> = vi.fn<() => number>().mockReturnValue(5400);
+        await expect(completeReturn(store, { ...input, generation: 5 }, clock)).resolves.toBe(false);
+        expect(store.unknownCreateEffects).not.toHaveBeenCalled();
         await expect(completeReturn(store, input, clock)).resolves.toBe(false);
         expect(store.finishCleanup).not.toHaveBeenCalled();
         expect(clock).not.toHaveBeenCalled();
         await expect(completeReturn(store, input, clock)).resolves.toBe(true);
         expect(store.finishCleanup).toHaveBeenCalledExactlyOnceWith({ ...input, now: 5400 });
-    });
-
-    it("reconciles the original audit, then applies elapsed deadlines before recalls", async () =>
-    {
-        const port: Mocked<ReturnReconciliationPort> = {
-            terminateAllocated: vi.fn<ReturnReconciliationPort["terminateAllocated"]>().mockResolvedValue(undefined),
-            expireDue: vi.fn<ReturnReconciliationPort["expireDue"]>().mockResolvedValue(2),
-            reconcileTerminations: vi.fn<ReturnReconciliationPort["reconcileTerminations"]>().mockResolvedValue(3),
-        };
-        const returns: TicketReturns = new TicketReturns(port, () => 4000, () => "cleanup");
-        const loss: LostAllocation = {
-            id: "ticket", version: 6, expectedControlVersion: 4, expectedEpoch: 2,
-            detail: "absent", auditOperationId: "audit", auditToken: "owner",
-            auditOperationVersion: 3,
-        };
-        await returns.reportResourceLost(loss);
-        expect(port.terminateAllocated).toHaveBeenCalledExactlyOnceWith({
-            ...loss, phase: "ready", reason: "resource_lost", cleanupId: "cleanup", now: 4000,
-            requestHash: expect.stringMatching(/^[a-f0-9]{64}$/u),
-        });
-        await expect(returns.reconcile()).resolves.toBe(2);
-        expect(port.expireDue.mock.invocationCallOrder[0]!)
-            .toBeLessThan(port.reconcileTerminations.mock.invocationCallOrder[0]!);
     });
 });

@@ -29,13 +29,21 @@ async function fixture(input: {
     CREATE TABLE operations (
       id TEXT PRIMARY KEY, allocation_id TEXT, state TEXT, owner_token TEXT,
       version INTEGER, controller_epoch INTEGER, locked_until_ms INTEGER,
-      result_json TEXT, updated_at_ms INTEGER
+      result_json TEXT, updated_at_ms INTEGER, intent_json TEXT, next_check_at_ms INTEGER
     );
     CREATE TABLE allocations (
       id TEXT PRIMARY KEY, ticket_id TEXT, desired_state TEXT, control_version INTEGER,
-      actual_resources_json TEXT, observed_state TEXT, version INTEGER, updated_at_ms INTEGER
+      actual_resources_json TEXT, observed_state TEXT, version INTEGER, updated_at_ms INTEGER,
+      image_validation_id TEXT, cleanup_status TEXT DEFAULT 'pending'
     );
-    CREATE TABLE tickets (id TEXT PRIMARY KEY, phase TEXT, consumer_id TEXT, version INTEGER DEFAULT 1);
+    CREATE TABLE tickets (
+      id TEXT PRIMARY KEY, phase TEXT, consumer_id TEXT, version INTEGER DEFAULT 1,
+      cleanup_status TEXT DEFAULT 'pending', updated_at_ms INTEGER
+    );
+    CREATE TABLE image_validations (
+      id TEXT PRIMARY KEY, state TEXT, cleanup_status TEXT DEFAULT 'pending',
+      checks_json TEXT DEFAULT '{}', version INTEGER DEFAULT 1, updated_at_ms INTEGER
+    );
     CREATE TABLE installations (singleton INTEGER PRIMARY KEY, controller_epoch INTEGER);
     CREATE TABLE events (
       id INTEGER PRIMARY KEY AUTOINCREMENT, aggregate_type TEXT, aggregate_id TEXT,
@@ -64,7 +72,9 @@ async function fixture(input: {
     input.phase ?? "ready",
     "consumer-1",
   );
-  db.prepare("INSERT INTO allocations VALUES(?, ?, ?, ?, ?, ?, ?, ?)").run(
+  db.prepare(
+    "INSERT INTO allocations(id,ticket_id,desired_state,control_version,actual_resources_json,observed_state,version,updated_at_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(
     "allocation-1",
     "ticket-1",
     input.desiredState ?? "present",
@@ -134,6 +144,77 @@ async function fixture(input: {
   };
   return { db, store: new SQLiteOperationStore(storage) };
 }
+
+it.each(["ticket", "validation"] as const)(
+  "journals a stale attempt without changing the current %s return",
+  async (purpose) => {
+    const { db, store } = await fixture({
+      phase: "releasing",
+      desiredState: "absent",
+      controlVersion: 8,
+    });
+    db.prepare("UPDATE operations SET state='running' WHERE id=?").run(
+      "operation-1",
+    );
+    if (purpose === "validation") {
+      db.prepare(
+        "INSERT INTO image_validations(id,state) VALUES(?,'releasing')",
+      ).run("validation-1");
+      db.prepare(
+        "UPDATE allocations SET ticket_id=NULL,image_validation_id=? WHERE id=?",
+      ).run("validation-1", "allocation-1");
+    }
+    const attempt: Parameters<SQLiteOperationStore["deferOperation"]>[0] = {
+      operationId: "operation-1",
+      allocationId: "allocation-1",
+      ticketId: purpose === "ticket" ? "ticket-1" : null,
+      ...(purpose === "validation" ? { validationId: "validation-1" } : {}),
+      controlVersion: 7,
+      operationVersion: 9,
+      token: "audit-token",
+      attempt: 1,
+      now: 110,
+      diagnostic: "late-provision-result",
+    };
+    const aggregate =
+      purpose === "ticket"
+        ? db.prepare(
+            "SELECT cleanup_status,version FROM tickets WHERE id='ticket-1'",
+          )
+        : db.prepare(
+            "SELECT cleanup_status,version FROM image_validations WHERE id='validation-1'",
+          );
+    const allocation = db.prepare(
+      "SELECT cleanup_status,version FROM allocations WHERE id='allocation-1'",
+    );
+    await store.deferOperation(attempt);
+    expect(aggregate.get()).toEqual({ cleanup_status: "pending", version: 1 });
+    expect(allocation.get()).toEqual({ cleanup_status: "pending", version: 4 });
+    expect(
+      db
+        .prepare(
+          "SELECT state,version,json_extract(result_json,'$.diagnostic') AS diagnostic FROM operations WHERE id='operation-1'",
+        )
+        .get(),
+    ).toEqual({
+      state: "unknown",
+      version: 10,
+      diagnostic: "late-provision-result",
+    });
+
+    db.prepare(
+      "UPDATE operations SET state='running',owner_token=? WHERE id=?",
+    ).run("current-owner", "operation-1");
+    await store.deferOperation({
+      ...attempt,
+      operationVersion: 10,
+      token: "current-owner",
+      controlVersion: 8,
+    });
+    expect(aggregate.get()).toEqual({ cleanup_status: "blocked", version: 2 });
+    expect(allocation.get()).toEqual({ cleanup_status: "blocked", version: 5 });
+  },
+);
 
 it.each([undefined, 41001])(
   "refreshes both ready receipt snapshots atomically after endpoint verification (port %s)",

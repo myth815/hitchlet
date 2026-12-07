@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
-import type { TicketPhase } from "@hitchlet/ticket-policy";
+import type { TicketPhase } from "@hitchlet/tickets";
 import {
   TicketWriteConflict,
   type AllocatedTicketEnd,
@@ -11,7 +11,7 @@ import {
   type TicketRevocationOperator,
   type TicketRevocationTarget,
   type TicketTerminationStore,
-} from "@hitchlet/ticket-lifecycle/termination";
+} from "@hitchlet/tickets/termination";
 import { StorageError, type Storage } from "../index.js";
 import type { SqlValue, Statement } from "../protocol.js";
 
@@ -26,7 +26,7 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
     consumerId: string,
   ): Promise<TicketEndTarget | undefined> {
     const row = await this.storage.get<Row>(
-      "SELECT t.phase,t.version,t.consumer_id,a.generation FROM tickets t LEFT JOIN allocations a ON a.ticket_id=t.id WHERE t.id=? AND t.consumer_id=?",
+      "SELECT t.phase,t.version,t.consumer_id,a.generation,(l.claimed_at_ms IS NOT NULL) AS first_use_confirmed FROM tickets t LEFT JOIN allocations a ON a.ticket_id=t.id LEFT JOIN leases l ON l.ticket_id=t.id WHERE t.id=? AND t.consumer_id=?",
       [ticketId, consumerId],
     );
     return row === undefined ? undefined : endTarget(row);
@@ -36,7 +36,7 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
     ticketId: string,
   ): Promise<TicketRevocationTarget | undefined> {
     const row = await this.storage.get<Row>(
-      "SELECT t.phase,t.version,t.consumer_id,t.request_json,i.image_id,a.generation,a.node_id,a.machine_id FROM tickets t JOIN image_versions i ON i.id=t.image_version_id LEFT JOIN allocations a ON a.ticket_id=t.id WHERE t.id=?",
+      "SELECT t.phase,t.version,t.consumer_id,t.request_json,i.image_id,a.generation,a.node_id,a.machine_id,(l.claimed_at_ms IS NOT NULL) AS first_use_confirmed FROM tickets t JOIN image_versions i ON i.id=t.image_version_id LEFT JOIN allocations a ON a.ticket_id=t.id LEFT JOIN leases l ON l.ticket_id=t.id WHERE t.id=?",
       [ticketId],
     );
     if (row === undefined) return undefined;
@@ -137,7 +137,9 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
     return [
       {
         kind: "run",
-        sql: "UPDATE tickets SET phase='releasing',terminal_reason=COALESCE(?,CASE WHEN phase='ready' AND EXISTS(SELECT 1 FROM leases l WHERE l.ticket_id=tickets.id AND l.claimed_at_ms IS NOT NULL) THEN 'consumer_release' ELSE 'consumer_cancel' END),cleanup_status='pending',termination_requested_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND consumer_id=? AND phase=? AND version=?",
+        sql: `UPDATE tickets SET phase='releasing',terminal_reason=?,cleanup_status='pending',termination_requested_at_ms=?,version=version+1,updated_at_ms=?
+        WHERE id=? AND consumer_id=? AND phase=? AND version=?
+          AND (? IS NULL OR EXISTS(SELECT 1 FROM leases l WHERE l.ticket_id=tickets.id AND l.claimed_at_ms IS NOT NULL)=?)`,
         params: [
           input.reason,
           input.now,
@@ -146,6 +148,12 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
           input.consumerId,
           input.phase,
           input.version,
+          input.expectedFirstUse === undefined
+            ? null
+            : Number(input.expectedFirstUse),
+          input.expectedFirstUse === undefined
+            ? null
+            : Number(input.expectedFirstUse),
         ],
         expectChanges: 1,
       },
@@ -251,6 +259,7 @@ function endTarget(row: Row): TicketEndTarget {
   return {
     phase: String(row.phase) as TicketPhase,
     version: Number(row.version),
+    firstUseConfirmed: Number(row.first_use_confirmed) === 1,
     generation:
       typeof row.generation === "number" || typeof row.generation === "bigint"
         ? Number(row.generation)

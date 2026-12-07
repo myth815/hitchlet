@@ -37,7 +37,7 @@
 - 直接使用 Windows 的租约交付专用执行身份、工作区与受管进程或会话。共享策略使用现有人员占用、接单开关和资源保留；人在使用时按规则限制或暂停接收冲突的新租。归还只清理本次分配名下的临时资源。电源判断归实体设备所有，仍须考虑人在使用、后代环境、外部占用和未决清理。
 - 云端分开记录账号、区域、受管实例、可申请的供给、预算和已观测费用。公有云 VM 可直接交付或承载 Docker。Provision/inspect/return 用统一状态和原操作身份，厂商规格、镜像、配额、网络接线和计费差异留在适配器。创建结果未知时先查原实例和回执，避免再购买一台。销毁核对平台拥有的实例及其临时关联资源，保留用户持久卷。预算校验使用已知承诺与报价，费用展示标明账单观测时间。
 
-**先动的入口**为[契约桥接](../apps/backend/src/tickets/contract/foundation-lease-contracts.ts)、[节点和父子池登记](../apps/backend/src/inventory/storage/machine-node-store.ts)、[预留事务](../apps/backend/src/tickets/storage/ticket-store.ts)、[持久执行器](../apps/backend/src/execution/operations/operation-worker.ts)、[操作与清理事务](../apps/backend/src/execution/storage/operation-store.ts)。当下 `infrastructure` 只在账本中有部分承载约束，正常节点登记走根池，执行器只认租客和镜像验证。第一批接通这一条正式路径，再用现有 Host/Runtime 事实驱动 UI。
+**先动的入口**为[契约桥接](../packages/sqlite/src/tickets/hitchlet-ticket-ledger.ts)、[节点和父子池登记](../apps/backend/src/inventory/storage/machine-node-store.ts)、[预留事务](../packages/sqlite/src/tickets/reservation-store.ts)、[持久执行器](../apps/backend/src/execution/operations/operation-worker.ts)、[操作与清理事务](../packages/sqlite/src/execution/operation-store.ts)。当下 `infrastructure` 只在账本中有部分承载约束，正常节点登记走根池，执行器只认租客和镜像验证。第一批接通这一条正式路径，再用现有 Host/Runtime 事实驱动 UI。
 
 ## 4. 统一网络访问
 

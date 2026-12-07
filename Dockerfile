@@ -15,6 +15,7 @@ COPY packages/execution-engine/package.json packages/execution-engine/package.js
 COPY packages/identity/package.json packages/identity/package.json
 COPY packages/images/package.json packages/images/package.json
 COPY packages/inventory/package.json packages/inventory/package.json
+COPY packages/leases/package.json packages/leases/package.json
 COPY packages/maintenance/package.json packages/maintenance/package.json
 COPY packages/provider-hyperv/package.json packages/provider-hyperv/package.json
 COPY packages/provider-portainer/package.json packages/provider-portainer/package.json
@@ -25,9 +26,7 @@ COPY packages/runtime-client/package.json packages/runtime-client/package.json
 COPY packages/scheduling/package.json packages/scheduling/package.json
 COPY packages/sdk/package.json packages/sdk/package.json
 COPY packages/sqlite/package.json packages/sqlite/package.json
-COPY packages/ticket-admission/package.json packages/ticket-admission/package.json
-COPY packages/ticket-lifecycle/package.json packages/ticket-lifecycle/package.json
-COPY packages/ticket-policy/package.json packages/ticket-policy/package.json
+COPY packages/tickets/package.json packages/tickets/package.json
 COPY packages/tooling/package.json packages/tooling/package.json
 COPY vendor/foundation/ vendor/foundation/
 RUN pnpm install --frozen-lockfile

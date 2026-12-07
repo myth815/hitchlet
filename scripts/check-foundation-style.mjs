@@ -13,23 +13,35 @@ const alignedPackages = [
   "packages/images/",
   "packages/inventory/",
   "packages/maintenance/",
-  "packages/ticket-lifecycle/",
+  "packages/leases/",
+  "packages/tickets/src/fulfillment/",
+  "packages/tickets/src/lifecycle/",
+  "packages/tickets/test/admission/",
+  "packages/tickets/test/lifecycle/",
   "packages/resources/",
   "packages/scheduling/",
-  "packages/ticket-policy/",
+  "packages/tickets/src/contract/",
+  "packages/tickets/src/policy/",
+  "packages/tickets/test/policy/",
   "packages/tooling/",
 ];
 const roots = [
   "apps/backend/src",
   "apps/backend/test",
   "packages/environments/src",
+  "packages/environments/test",
+  "packages/tickets/src/admission",
   "packages/sqlite/src",
   "packages/sqlite/test",
   ...alignedPackages,
 ];
 const alignedFiles = new Set([
   "apps/backend/src/tooling/activations/foundation-vscode-store.ts",
+  "packages/environments/src/environment.ts",
   "packages/environments/src/provision-contract.ts",
+  "packages/environments/test/lifecycle.test.ts",
+  "packages/tickets/src/admission/matching.ts",
+  "packages/tickets/src/admission/scheduler.ts",
 ]);
 // These existing power implementations keep their Prettier formatting after their move.
 const prettierAlignedFiles = new Set([

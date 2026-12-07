@@ -3,7 +3,7 @@ import { z } from "zod";
 import { CleanupProofHttpQuerySchema } from "@hitchlet/contracts";
 import type { Principal } from "../../identity/index.js";
 import { AuthFailure } from "../../identity/index.js";
-import type { TicketCleanupProofReader } from "../fulfillment/ticket-cleanup-proof.js";
+import type { TicketCleanupProofPort } from "@hitchlet/contracts/ticket-operations";
 import { ApplicationError } from "../../common/application-error.js";
 
 /** An ordinary GET query; existing authentication and own-ticket scope.
@@ -11,7 +11,7 @@ import { ApplicationError } from "../../common/application-error.js";
 export function registerCleanupProofRoute(
   app: FastifyInstance,
   identify: (request: FastifyRequest, write?: boolean) => Promise<Principal>,
-  reader: TicketCleanupProofReader,
+  reader: TicketCleanupProofPort,
 ) {
   app.get<{ Params: { ticketId: string } }>(
     "/v1/tickets/:ticketId/cleanup-proof",

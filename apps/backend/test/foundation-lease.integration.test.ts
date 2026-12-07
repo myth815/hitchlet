@@ -5,23 +5,30 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
+import Database from "better-sqlite3";
 import { TicketSettlementKind, TicketStatus } from "@differentiableai/foundation/tickets";
-import type { AcquireReceipt, AcquireRequest, ConsumerAcquireReceipt, PreparedTicketCommand, ReadyTicketView, RenewOutcome, RenewReceipt, VsCodeMountRequest } from "@hitchlet/contracts";
+import { RenewOutcomeSchema, ResourceEventPageSchema, type AcquireReceipt, type CursorPage, type AcquireRequest, type ConsumerAcquireReceipt, type EnvironmentView, type LeaseRenewalView, type PreparedTicketCommand, type ReadyTicketView, type RenewOutcome, type RenewReceipt, type RenewRequest, type TicketView, type VsCodeMountRequest } from "@hitchlet/contracts";
+import type { ConfirmLeaseDecision } from "@hitchlet/contracts/lease-environment";
 import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
-import { expect, it } from "vitest";
+import { SQLiteHitchletTicketLedger, SQLiteRenewalStore, SQLiteTicketReturnEvidenceSource } from "@hitchlet/sqlite/tickets";
+import { FoundationTicketReturnReconciler } from "@hitchlet/tickets";
+import { expect, it, vi, type MockInstance } from "vitest";
 import { openStorage, type Storage } from "../dist/persistence/index.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { createConsumerTicketLifecycle, type ConsumerTicketLifecycle } from "../src/tickets/lifecycle/consumer-ticket-lifecycle.js";
 import { TicketLifecycleEvent, TicketLifecycleEvents } from "../src/tickets/events/ticket-lifecycle-events.js";
-import { FoundationLeaseContracts, LeaseContractEvidenceKind, type HitchletLeaseContract } from "../src/tickets/contract/foundation-lease-contracts.js";
+import { LeaseContractEvidenceKind } from "@hitchlet/contracts/ticket-return";
+import type { HitchletLeaseContract } from "@hitchlet/tickets/contract";
 import type { MountVsCodeAtRuntime, VsCodeRuntimeTarget } from "../src/tooling/activations/foundation-vscode-tools.js";
 import { createLeaseService, type LeaseService } from "../src/tickets/lifecycle/leases.js";
+import { TicketDeadlines } from "../src/tickets/lifecycle/ticket-deadlines.js";
 import { ManagementService } from "../src/workflows/manage-platform/management.js";
 import { OperationWorker } from "../src/execution/operations/operation-worker.js";
-import { TicketService, type AcquireResult } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketService, type TicketService, type AcquireResult } from "../src/tickets/lifecycle/tickets.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { PersistentSimulator, type SimulatorFault } from "../src/execution/adapters/simulator.js";
 import type { SqlValue, Statement } from "../src/persistence/protocol.js";
+import { openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
 
 /** Disposable Simulator inputs. Both the SQLite file and Provider state survive Controller reopen. */
 type LeaseFixture = {
@@ -31,6 +38,8 @@ type LeaseFixture = {
     readonly dataDir: string;
     /** Durable simulated Provider directory. */
     readonly simulatorDir: string;
+    /** Optional connection opener for tests that exercise a second SQLite writer. */
+    readonly openStorage?: typeof openStorage;
     /** Bearer token for the initial consumer. */
     readonly token: string;
     /** Consumer party that owns the test tickets. */
@@ -48,7 +57,7 @@ type LeaseController = {
     /** Live test storage connection. */
     readonly storage: Storage;
     /** Internal reader for Foundation contract state. */
-    readonly contracts: FoundationLeaseContracts;
+    readonly contracts: SQLiteHitchletTicketLedger;
     /** Scheduler service bound to this installation. */
     readonly tickets: TicketService;
     /** Lease confirmation service for advancing the test deterministically. */
@@ -173,7 +182,7 @@ async function openController(
     ticketEvents?: TicketLifecycleEvents,
 ): Promise<LeaseController>
 {
-    const storage: Storage = await openStorage(fixture.dataDir);
+    const storage: Storage = await (fixture.openStorage ?? openStorage)(fixture.dataDir);
     let application: Awaited<ReturnType<typeof buildApp>> | undefined;
     try
     {
@@ -198,8 +207,8 @@ async function openController(
         return {
             origin,
             storage,
-            contracts: new FoundationLeaseContracts(storage),
-            tickets: new TicketService({ storage, installationId: installation.installation_id }),
+            contracts: new SQLiteHitchletTicketLedger(storage),
+            tickets: createTicketService({ storage, installationId: installation.installation_id }),
             leases: createLeaseService(storage),
             worker: new OperationWorker({
                 storage,
@@ -466,12 +475,35 @@ it("recovers original provisioning and cleanup when committed Ticket wakes are n
             { kind: "allocation.cleanup", state: "succeeded" },
             { kind: "allocation.provision", state: "succeeded" },
         ]);
+        const historyHeaders: RequestInit = { headers: { authorization: `Bearer ${fixture.token}` } };
+        const eventUrl: string = `${controller.origin}/v1/tickets/${ticketId}/events`;
+        const firstResponse: Response = await fetch(`${eventUrl}?limit=1`, historyHeaders);
+        expect(firstResponse.status).toBe(200);
+        const firstPage: CursorPage<ResourceEvent> = ResourceEventPageSchema.parse(await firstResponse.json());
+        expect(firstPage.nextCursor).toBe(firstPage.items[0]?.id);
+        const globalResponse: Response = await fetch(`${controller.origin}/v1/events?ticketId=${ticketId}&limit=1`, historyHeaders);
+        expect(globalResponse.status).toBe(200);
+        expect(await globalResponse.json()).toEqual(firstPage);
+        const continuation: Response = await fetch(`${eventUrl}?after=${firstPage.nextCursor}`, historyHeaders);
+        expect(continuation.status).toBe(200);
+        const laterEvents: CursorPage<ResourceEvent> = ResourceEventPageSchema.parse(await continuation.json());
+        expect(laterEvents.items.some(isOriginalDelivery)).toBe(true);
     }
     finally
     {
         await controller?.close();
         events.dispose();
         await rm(fixture.root, { recursive: true, force: true });
+    }
+
+    /**
+     * Identifies the committed delivery in the same Ticket history.
+     * @param event - A decoded resource event from the continuation page.
+     * @returns Whether the event reports Ticket readiness.
+     */
+    function isOriginalDelivery(event: ResourceEvent): boolean
+    {
+        return event.eventType === "ticket.ready";
     }
 
     /**
@@ -501,6 +533,369 @@ it("recovers original provisioning and cleanup when committed Ticket wakes are n
         closing.push(notice.ticketId);
     }
 }, 15_000);
+
+/**
+ * Identifies the established delivery batch by its last durable effect.
+ * @param statement - A write from the original transaction.
+ * @returns Whether the write inserts a public readiness event.
+ */
+function writesReadyEvent(statement: Statement): boolean
+{
+    return statement.sql.includes("'ticket.ready'");
+}
+
+/**
+ * Observes the records covered by the atomic tenant delivery.
+ * @param storage - Controller connection whose write batch is under observation.
+ * @param ticketId - Original Ticket receiving the environment.
+ * @returns The joined Ticket, Lease, Allocation, capacity claim and operation.
+ */
+function deliverySnapshot(storage: Storage, ticketId: string): Promise<Record<string, SqlValue> | undefined>
+{
+    return storage.get(
+        "SELECT t.phase AS ticket_phase, t.version AS ticket_version, t.ready_at_ms, " +
+        "l.state AS lease_state, l.version AS lease_version, l.starts_at_ms, l.claim_by_ms, l.expires_at_ms, l.renew_until_ms, " +
+        "c.state AS capacity_state, c.version AS capacity_version, a.manifest_complete, a.manifest_id, a.actual_resources_json, a.version AS allocation_version, " +
+        "o.state AS operation_state, o.owner_token, o.locked_until_ms, o.result_json, o.version AS operation_version " +
+        "FROM tickets t JOIN allocations a ON a.ticket_id=t.id JOIN leases l ON l.ticket_id=t.id " +
+        "JOIN capacity_claims c ON c.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE t.id=?",
+        [ticketId],
+    );
+}
+
+it("rolls back the verified delivery when its durable ready event cannot commit", async function testDeliveryRollback(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    try
+    {
+        controller = await openController(fixture);
+        const { storage, tickets, worker }: LeaseController = controller;
+        const acquired: AcquireResult = await tickets.acquire(fixture.consumerId, "delivery-rollback", fixture.request);
+        await tickets.refreshSimulatorFixtureObservation();
+        expect(await tickets.reserveNext()).toMatchObject({ ticketId: acquired.ticketId });
+        await storage.run("CREATE TRIGGER reject_test_ready BEFORE INSERT ON events WHEN NEW.event_type='ticket.ready' BEGIN SELECT RAISE(ABORT, 'forced delivery rollback'); END");
+
+        const batch: Storage["batchTransaction"] = storage.batchTransaction.bind(storage);
+        let rollback: boolean = false;
+        let observationFailure: unknown;
+        storage.batchTransaction = observeDelivery;
+        await Promise.allSettled([worker.reconcileBeforeScheduling()]);
+        if (observationFailure !== undefined)
+        {
+            throw observationFailure;
+        }
+        expect(rollback).toBe(true);
+        expect((await storage.get("SELECT 1 FROM events WHERE aggregate_id=? AND event_type='ticket.ready'", [acquired.ticketId]))).toBeUndefined();
+
+        /**
+         * Inspects all physical records before the worker can handle the failed handoff.
+         * @param statements - Original write batch.
+         * @returns The underlying transaction result.
+         */
+        async function observeDelivery(statements: readonly Statement[]): Promise<unknown[]>
+        {
+            if (!statements.some(writesReadyEvent))
+            {
+                return batch(statements);
+            }
+            try
+            {
+                const before: Record<string, SqlValue> | undefined = await deliverySnapshot(storage, acquired.ticketId);
+                expect(before).toMatchObject({
+                    ticket_phase: "provisioning", lease_state: "pending",
+                    capacity_state: "reserved", operation_state: "running", manifest_complete: 0n,
+                });
+                const [result]: [PromiseSettledResult<unknown[]>] = await Promise.allSettled([batch(statements)]);
+                expect(result).toMatchObject({ status: "rejected", reason: { code: "STORAGE_CONSTRAINT" } });
+                if (result.status === "fulfilled")
+                {
+                    return result.value;
+                }
+                expect(await deliverySnapshot(storage, acquired.ticketId)).toEqual(before);
+                rollback = true;
+                return Promise.reject(result.reason);
+            }
+            catch (error: unknown)
+            {
+                observationFailure = error;
+                throw error;
+            }
+        }
+
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+});
+
+it.each([
+    ["Ticket provision deadline", "UPDATE tickets SET provision_deadline_ms=? WHERE id=?"],
+    ["operation deadline", "UPDATE operations SET deadline_ms=? WHERE kind='allocation.provision' AND allocation_id=(SELECT id FROM allocations WHERE ticket_id=?)"],
+    ["operation owner lock expiry", "UPDATE operations SET locked_until_ms=? WHERE kind='allocation.provision' AND allocation_id=(SELECT id FROM allocations WHERE ticket_id=?)"],
+] as const)("rejects delivery when its %s passes waiting for the SQLite write lock", async function testDeliveryDeadline(_name: string, setDeadline: string): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    try
+    {
+        controller = await openController({ ...fixture, openStorage: openStorageForWriteLockTest });
+        const { storage, tickets, worker }: LeaseController = controller;
+        const acquired: AcquireResult = await tickets.acquire(fixture.consumerId, "delivery-deadline", fixture.request);
+        await tickets.refreshSimulatorFixtureObservation();
+        expect(await tickets.reserveNext()).toMatchObject({ ticketId: acquired.ticketId });
+
+        const batch: Storage["batchTransaction"] = storage.batchTransaction.bind(storage);
+        let observedExpiry: boolean = false;
+        let observationFailure: unknown;
+        storage.batchTransaction = observeDelivery;
+        await Promise.allSettled([worker.reconcileBeforeScheduling()]);
+        if (observationFailure !== undefined)
+        {
+            throw observationFailure;
+        }
+        expect(observedExpiry).toBe(true);
+        expect(await storage.get("SELECT id FROM events WHERE aggregate_id=? AND event_type='ticket.ready'", [acquired.ticketId])).toBeUndefined();
+
+        /**
+         * Submits the verified handoff while a separate connection holds the write lock.
+         * @param statements - The unchanged batch prepared by the delivery adapter.
+         * @returns The original storage result.
+         */
+        async function observeDelivery(statements: readonly Statement[]): Promise<unknown[]>
+        {
+            if (!statements.some(writesReadyEvent))
+            {
+                return batch(statements);
+            }
+            try
+            {
+                const deadline: number = Date.now() + 750;
+                expect(await storage.run(setDeadline, [deadline, acquired.ticketId])).toMatchObject({ changes: 1n });
+                const before: Record<string, SqlValue> | undefined = await deliverySnapshot(storage, acquired.ticketId);
+                expect(before).toMatchObject({
+                    ticket_phase: "provisioning", lease_state: "pending",
+                    capacity_state: "reserved", operation_state: "running", manifest_complete: 0n,
+                });
+
+                const blocker: Database.Database = new Database(join(fixture.dataDir, "hitchlet.sqlite"), { fileMustExist: true });
+                let result: PromiseSettledResult<unknown[]>;
+                try
+                {
+                    blocker.exec("BEGIN IMMEDIATE");
+                    expect(Date.now()).toBeLessThan(deadline);
+                    const pending: Promise<[PromiseSettledResult<unknown[]>]> = Promise.allSettled([batch(statements)]);
+                    try
+                    {
+                        const settledWhileLocked: boolean = await Promise.race([
+                            pending.then(batchSettled),
+                            delay(Math.max(0, deadline - Date.now() + 20), false),
+                        ]);
+                        expect(settledWhileLocked).toBe(false);
+                        expect(Date.now()).toBeGreaterThanOrEqual(deadline);
+                    }
+                    finally
+                    {
+                        blocker.exec("ROLLBACK");
+                    }
+                    [result] = await pending;
+                }
+                finally
+                {
+                    blocker.close();
+                }
+                expect(result).toMatchObject({ status: "rejected", reason: { code: "STORAGE_CAS_FAILED" } });
+                if (result.status === "fulfilled")
+                {
+                    return result.value;
+                }
+                expect(await deliverySnapshot(storage, acquired.ticketId)).toEqual(before);
+                observedExpiry = true;
+                return Promise.reject(result.reason);
+            }
+            catch (error: unknown)
+            {
+                observationFailure = error;
+                throw error;
+            }
+        }
+
+        /**
+         * Distinguishes an early result from reaching the deadline with the writer blocked.
+         * @returns Whether SQLite already returned the attempted batch result.
+         */
+        function batchSettled(): true
+        {
+            return true;
+        }
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 10_000);
+
+it("keeps return atomic when the cleanup owner expires while waiting for the SQLite write lock", async function testCleanupOwnerExpiry(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    let clockOffsetMs: number = 0;
+    try
+    {
+        const running: LeaseController = await openController({ ...fixture, openStorage: openStorageForWriteLockTest }, "none", readClock);
+        controller = running;
+        const { storage, tickets, worker }: LeaseController = running;
+        const sdk: HitchletClient = new HitchletClient(running.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const ticketId: string = (await sdk.tickets.acquire(fixture.request, { idempotencyKey: "cleanup-owner-expiry" })).ticket.id;
+        await tickets.refreshSimulatorFixtureObservation();
+        expect(await tickets.reserveNext()).toMatchObject({ ticketId });
+        await worker.reconcileBeforeScheduling();
+        await createConsumerTicketLifecycle(storage, running.leases).reconcile();
+        expect(await running.leases.reconcilePending()).toBe(1);
+        const environmentId: string | null | undefined = (await sdk.tickets.get(ticketId)).environmentId;
+        if (!environmentId)
+        {
+            throw new Error("Ticket did not deliver an Environment");
+        }
+        await sdk.tickets.end(ticketId, { idempotencyKey: "cleanup-owner-end" });
+        await worker.reconcileExpiries();
+        expect(await running.contracts.read(ticketId)).toMatchObject({ status: TicketStatus.Recalling, settlement: null });
+
+        const cleanup: Readonly<Record<"id", string>> | undefined = await storage.get(
+            "SELECT o.id FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE a.ticket_id=? AND o.kind='allocation.cleanup'",
+            [ticketId],
+        );
+        if (!cleanup)
+        {
+            throw new Error("Ticket did not record a cleanup operation");
+        }
+        const batch: Storage["batchTransaction"] = storage.batchTransaction.bind(storage);
+        let observedRollback: boolean = false;
+        let observationFailure: unknown;
+        storage.batchTransaction = observeCleanup;
+        try
+        {
+            await worker.run(cleanup.id);
+        }
+        finally
+        {
+            storage.batchTransaction = batch;
+        }
+        if (observationFailure !== undefined)
+        {
+            throw observationFailure;
+        }
+        expect(observedRollback).toBe(true);
+        expect(await outstanding(storage, ticketId)).toBe(1n);
+        expect(await sdk.environments.get(environmentId)).toMatchObject({ lifecycle: { phase: "reclaiming", returnProgress: "blocked" } });
+        expect(await running.contracts.read(ticketId)).toMatchObject({ status: TicketStatus.Recalling, settlement: null });
+
+        clockOffsetMs = 3_000;
+        expect(await worker.run(cleanup.id)).toBe(true);
+        await worker.reconcileExpiries();
+        expect(await sdk.tickets.get(ticketId)).toMatchObject({ status: "closed" });
+        expect(await outstanding(storage, ticketId)).toBe(0n);
+        expect(await running.contracts.read(ticketId)).toMatchObject({
+            status: TicketStatus.Settled, settlement: { kind: TicketSettlementKind.Recalled },
+        });
+        expect(await storage.get("SELECT count(*) AS n FROM events WHERE aggregate_id=? AND event_type='ticket.released'", [ticketId]))
+            .toEqual({ n: 1n });
+
+        /**
+         * Holds the native SQLite write lock past the claimed owner's expiry to force the stale attempt.
+         * @param statements - The original cleanup and release transaction.
+         * @returns The transaction result passed back to the original worker.
+         */
+        async function observeCleanup(statements: readonly Statement[]): Promise<unknown[]>
+        {
+            if (!statements.some(writesReleasedEvent) || !cleanup || !environmentId)
+            {
+                return batch(statements);
+            }
+            try
+            {
+                const expiry: number = Date.now() + 750;
+                expect(await storage.run("UPDATE operations SET locked_until_ms=? WHERE id=?", [expiry, cleanup.id])).toMatchObject({ changes: 1n });
+                const before: Record<string, SqlValue> | undefined = await returnSnapshot();
+                expect(before).toMatchObject({ ticket_phase: "releasing", lease_state: "revoking", capacity_state: "committed", operation_state: "running" });
+                expect(await sdk.environments.get(environmentId)).toMatchObject({ lifecycle: { phase: "reclaiming", returnProgress: "running" } });
+                const blocker: Database.Database = new Database(join(fixture.dataDir, "hitchlet.sqlite"), { fileMustExist: true });
+                let pending: Promise<[PromiseSettledResult<unknown[]>]>;
+                try
+                {
+                    blocker.exec("BEGIN IMMEDIATE");
+                    expect(Date.now()).toBeLessThan(expiry);
+                    pending = Promise.allSettled([batch(statements)]);
+                    const settledWhileLocked: boolean = await Promise.race([
+                        pending.then((): true => true),
+                        delay(Math.max(0, expiry - Date.now() + 20), false),
+                    ]);
+                    expect(settledWhileLocked).toBe(false);
+                }
+                finally
+                {
+                    blocker.close();
+                }
+                const [result]: [PromiseSettledResult<unknown[]>] = await pending;
+                expect(result).toMatchObject({ status: "rejected", reason: { code: "STORAGE_CAS_FAILED" } });
+                expect(await returnSnapshot()).toEqual(before);
+                expect(await sdk.environments.get(environmentId)).toMatchObject({ lifecycle: { phase: "reclaiming", returnProgress: "pending" } });
+                expect(await storage.get("SELECT 1 FROM events WHERE aggregate_id=? AND event_type='ticket.released'", [ticketId])).toBeUndefined();
+                observedRollback = true;
+                return result.status === "fulfilled" ? result.value : Promise.reject(result.reason);
+            }
+            catch (error: unknown)
+            {
+                observationFailure = error;
+                throw error;
+            }
+        }
+
+        /**
+         * Reads the rows covered by the physical return write before deferral can run.
+         * @returns Original operation, Ticket, Lease, allocation and capacity facts.
+         */
+        function returnSnapshot(): Promise<Record<string, SqlValue> | undefined>
+        {
+            return storage.get(
+                `SELECT t.phase AS ticket_phase,t.version AS ticket_version,l.state AS lease_state,l.version AS lease_version,
+                  c.state AS capacity_state,c.version AS capacity_version,a.cleanup_status,a.observed_state,a.version AS allocation_version,
+                  o.state AS operation_state,o.version AS operation_version,o.owner_token,o.result_json
+                  FROM tickets t JOIN allocations a ON a.ticket_id=t.id JOIN leases l ON l.ticket_id=t.id
+                  JOIN capacity_claims c ON c.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.cleanup'
+                  WHERE t.id=?`,
+                [ticketId],
+            );
+        }
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+
+    /**
+     * Recognizes the final effect of the original cleanup transaction.
+     * @param statement - A statement passed to the storage adapter.
+     * @returns Whether the statement records durable Ticket release.
+     */
+    function writesReleasedEvent(statement: Statement): boolean
+    {
+        return statement.sql.includes("'ticket.released'");
+    }
+
+    /**
+     * Advances the worker to the original operation retry window.
+     * @returns The time observed by the fixture's operation worker.
+     */
+    function readClock(): number
+    {
+        return Date.now() + clockOffsetMs;
+    }
+}, 10_000);
 
 it("keeps the original Ticket when a direct end caller changes its argument during the journal read", async function testEndIdentitySnapshot(): Promise<void>
 {
@@ -650,12 +1045,85 @@ it("records a consumer return when acceptance wins the race with early end", asy
         async function confirmAfterClosingSnapshot<TRow>(sql: string, params?: Parameters<Storage["get"]>[1]): Promise<TRow | undefined>
         {
             const result: TRow | undefined = await originalGet<TRow>(sql, params);
-            if (!acceptedDuringEnd && params?.[0] === ticketId && sql.startsWith("SELECT t.phase,t.version,t.consumer_id,a.generation FROM tickets"))
+            if (!acceptedDuringEnd && params?.[0] === ticketId && sql.startsWith("SELECT t.phase,t.version,t.consumer_id,a.generation,") && sql.includes("AS first_use_confirmed"))
             {
                 acceptedDuringEnd = true;
                 expect(await running.leases.reconcilePending()).toBe(1);
             }
             return result;
+        }
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 15_000);
+
+it("keeps the original Ticket active when renewal wins after the expiry scan", async function testConcurrentExpiry(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    try
+    {
+        const running: LeaseController = await openController(fixture);
+        controller = running;
+        const sdk: HitchletClient = new HitchletClient(running.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const ticketId: string = (await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "expiry-renewal-race" })).ticket.id;
+        await running.tickets.refreshSimulatorFixtureObservation();
+        expect(await running.tickets.reserveNext()).toMatchObject({ ticketId });
+        await running.worker.reconcileBeforeScheduling();
+        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(ticketId, { timeoutMilliseconds: 2_000 });
+        const initial: RenewOutcome = await running.leases.renew(fixture.consumerId, ticketId, "expiry-renewal-first-use", {
+            generation: ready.lease.generation, expectedLeaseVersion: ready.lease.version, requestedTtlSec: 600,
+        });
+        expect(initial.outcome).toBe("pending");
+        expect(await running.leases.reconcilePending()).toBe(1);
+
+        const claimed: LeaseVersionExpiryRow | undefined = await running.storage.get<LeaseVersionExpiryRow>(
+            "SELECT generation,version,expires_at_ms FROM leases WHERE ticket_id=?", [ticketId],
+        );
+        if (claimed === undefined)
+        {
+            throw new Error("Expected an active Lease before the deadline scan");
+        }
+        const renewal: RenewOutcome = await running.leases.renew(fixture.consumerId, ticketId, "concurrent-expiry-renewal", {
+            generation: Number(claimed.generation), expectedLeaseVersion: Number(claimed.version), requestedTtlSec: 900,
+        });
+        expect(renewal.outcome).toBe("pending");
+
+        const deadline: number = Number(claimed.expires_at_ms);
+        const originalAll: Storage["all"] = running.storage.all;
+        let renewalWon: boolean = false;
+        const scanned: Storage = { ...running.storage, all: renewAfterScan };
+        const deadlines: TicketDeadlines = new TicketDeadlines(scanned, () => deadline, randomUUID, undefined);
+        expect(await deadlines.expireDue()).toBe(0);
+        expect(renewalWon).toBe(true);
+        expect(await sdk.legacyTickets.get(ticketId)).toMatchObject({ phase: "ready", lease: { state: "active" } });
+        expect(await outstanding(running.storage, ticketId)).toBe(1n);
+        expect(await running.storage.get(
+            "SELECT id FROM events WHERE aggregate_id=? AND event_type='ticket.terminated'", [ticketId],
+        )).toBeUndefined();
+
+        /**
+         * Runs the existing confirmation after the deadline sweep has seen the previous Lease window.
+         * @param sql - Storage statement read by the expiry pass.
+         * @param params - Time and other parameters from the expiry pass.
+         * @returns Rows from the original consistent read.
+         */
+        async function renewAfterScan<TRow>(sql: string, params?: Parameters<Storage["all"]>[1]): Promise<TRow[]>
+        {
+            const rows: TRow[] = await originalAll<TRow>(sql, params);
+            if (!renewalWon && rows.length === 1 && sql.startsWith("SELECT t.id,t.phase,t.version,t.queue_deadline_ms,"))
+            {
+                renewalWon = true;
+                expect(await running.leases.reconcilePending()).toBe(1);
+                const renewed: LeaseVersionExpiryRow | undefined = await running.storage.get<LeaseVersionExpiryRow>(
+                    "SELECT generation,version,expires_at_ms FROM leases WHERE ticket_id=?", [ticketId],
+                );
+                expect(Number(renewed?.expires_at_ms)).toBeGreaterThan(deadline);
+            }
+            return rows;
         }
     }
     finally
@@ -945,6 +1413,122 @@ it("withdraws a queued contract and retains the claim when an unclaimed environm
     }
 }, 15_000);
 
+it("applies Ticket deadlines after image validation errors without scheduling at startup", async function testIndependentDeadlinePasses(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    let workerNow: number = Date.now();
+    try
+    {
+        controller = await openController(fixture, "none", readWorkerClock);
+        const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const queued: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "validation-error-ticket-expiry" });
+        const deadline: Readonly<Record<"queue_deadline_ms", bigint>> | undefined = await controller.storage.get(
+            "SELECT queue_deadline_ms FROM tickets WHERE id=?", [queued.ticket.id],
+        );
+        if (deadline === undefined)
+        {
+            throw new Error("No queue deadline in fixture");
+        }
+        workerNow = Number(deadline.queue_deadline_ms);
+
+        const validationError: Error = new Error("image validation scan interrupted");
+        const readRows: Storage["all"] = controller.storage.all.bind(controller.storage);
+        controller.storage.all = failImageValidationScan;
+        const scheduleWork: MockInstance<OperationWorker["reconcileScheduledWork"]> = vi.spyOn(controller.worker, "reconcileScheduledWork");
+
+        await expect(controller.worker.reconcileBeforeScheduling()).rejects.toBe(validationError);
+        expect(scheduleWork).not.toHaveBeenCalled();
+        expect(await sdk.legacyTickets.get(queued.ticket.id)).toMatchObject({ phase: "released", terminalReason: "queue_timeout" });
+        expect(await controller.contracts.read(queued.ticket.id)).toMatchObject({
+            status: TicketStatus.Settled, settlement: { kind: TicketSettlementKind.Withdrawn },
+        });
+
+        /**
+         * Breaks the image validation deadline query while leaving the Ticket database available.
+         * @param sql - Database query.
+         * @param params - Bound query values.
+         * @returns Result rows for every unaffected read.
+         */
+        async function failImageValidationScan<TRow>(sql: string, params?: Parameters<Storage["all"]>[1]): Promise<TRow[]>
+        {
+            if (sql.startsWith("SELECT id FROM image_validations WHERE state IN"))
+            {
+                throw validationError;
+            }
+            return readRows<TRow>(sql, params);
+        }
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+
+    /**
+     * Gives the worker deterministic time without changing the database clock.
+     * @returns The isolated worker clock in milliseconds.
+     */
+    function readWorkerClock(): number
+    {
+        return workerNow;
+    }
+}, 15_000);
+
+it("reconciles later expired Foundation contracts when an earlier ledger cannot be read", async function testIndependentContractTerminations(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    try
+    {
+        controller = await openController(fixture);
+        const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const first: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "contract-expiry-first" });
+        const second: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "contract-expiry-second" });
+        const [blockedId, otherId]: string[] = [first.ticket.id, second.ticket.id].sort();
+        const now: number = Date.now();
+        await controller.storage.run("UPDATE tickets SET queue_deadline_ms=? WHERE id IN (?,?)", [now, blockedId, otherId]);
+        const deadlines: TicketDeadlines = new TicketDeadlines(controller.storage, (): number => now, randomUUID, undefined);
+        expect(await deadlines.expireDue()).toBe(2);
+
+        const ledger: SQLiteHitchletTicketLedger = new SQLiteHitchletTicketLedger(controller.storage);
+        const returnEvidence: SQLiteTicketReturnEvidenceSource = new SQLiteTicketReturnEvidenceSource(controller.storage);
+        const reconciler: FoundationTicketReturnReconciler = new FoundationTicketReturnReconciler(ledger, returnEvidence);
+        const failure: Error = new Error("earlier Foundation ledger cannot be read");
+        const read: SQLiteHitchletTicketLedger["read"] = ledger.read.bind(ledger);
+        const ledgerReads: MockInstance<SQLiteHitchletTicketLedger["read"]> = vi.spyOn(ledger, "read").mockImplementation(readLedger);
+        await expect(reconciler.reconcileTerminations()).rejects.toBe(failure);
+        expect(await read(blockedId)).toMatchObject({ status: TicketStatus.Offered });
+        expect(await read(otherId)).toMatchObject({
+            status: TicketStatus.Settled, settlement: { kind: TicketSettlementKind.Withdrawn },
+        });
+        ledgerReads.mockRestore();
+        expect(await reconciler.reconcileTerminations()).toBe(1);
+        expect(await ledger.read(blockedId)).toMatchObject({
+            status: TicketStatus.Settled, settlement: { kind: TicketSettlementKind.Withdrawn },
+        });
+
+        /**
+         * Supplies one persistent read failure while leaving the other ledger available.
+         * @param ticketId - Original contract identity.
+         * @returns The durable contract if its ledger is readable.
+         */
+        async function readLedger(ticketId: string): Promise<HitchletLeaseContract | undefined>
+        {
+            if (ticketId === blockedId)
+            {
+                throw failure;
+            }
+            return read(ticketId);
+        }
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 15_000);
+
 it("reconciles a lost IDE mount response against the same confirmed Docker lease", async function testSameLeaseToolMount(): Promise<void>
 {
     const fixture: LeaseFixture = await seedFixture();
@@ -1094,11 +1678,41 @@ it("does not accept a first claim after its deadline passes before the locked SQ
             },
         );
         expect(pending.outcome).toBe("pending");
-        const renewalId: string | undefined = pending.outcome === "pending" ? pending.renewal.id : undefined;
-        if (renewalId === undefined)
+        if (pending.outcome !== "pending")
         {
             throw new Error("Expected the first claim to be pending");
         }
+        const renewalId: string = pending.renewal.id;
+        const mismatched: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, {
+            idempotencyKey: "late-first-claim-mismatched-ticket",
+        });
+        const now: number = Date.now();
+        const decision: ConfirmLeaseDecision = {
+            renewalId,
+            ticketId: acquired.ticket.id,
+            consumerId: fixture.consumerId,
+            now,
+            claimedAt: now,
+            receipt: {
+                renewalId,
+                ticketId: acquired.ticket.id,
+                generation: ready.lease.generation,
+                leaseId: pending.renewal.leaseId,
+                leaseVersion: pending.renewal.proposedVersion,
+                claimedAt: new Date(now).toISOString(),
+                expiresAt: pending.renewal.proposedExpiresAt,
+                renewUntil: ready.lease.renewUntil,
+                offlineEnforcement: "not_guaranteed",
+                guardAcknowledgementId: null,
+            },
+        };
+        const renewals: SQLiteRenewalStore = new SQLiteRenewalStore(controller.storage);
+        await expect(renewals.confirm(decision)).resolves.toBe(false);
+        await expect(renewals.confirmFirstUse({ ...decision, ticketId: mismatched.ticket.id })).resolves.toBe(false);
+        expect(await controller.contracts.read(mismatched.ticket.id)).toMatchObject({ status: "offered" });
+        expect(await controller.contracts.read(acquired.ticket.id)).toMatchObject({ status: "offered" });
+        expect(await controller.storage.get("SELECT state FROM lease_renewals WHERE id=?", [renewalId])).toEqual({ state: "pending" });
+        expect(await controller.storage.get("SELECT claimed_at_ms FROM leases WHERE ticket_id=?", [acquired.ticket.id])).toEqual({ claimed_at_ms: null });
 
         let resumeCommit: (() => void) | undefined;
         let signalCommitStarted: (() => void) | undefined;
@@ -1323,11 +1937,211 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
         expect(await controller.storage.get(
             "SELECT generation,version,expires_at_ms,state FROM leases WHERE ticket_id=?",
             [acquired.ticket.id],
-        )).toEqual({ ...renewed, version: renewed.version + 1n, expires_at_ms: BigInt(lockedDeadline), state: "revoking" });
+        )).toEqual({ ...renewed, expires_at_ms: BigInt(lockedDeadline), state: "active" });
+        expect((await sdk.legacyTickets.get(acquired.ticket.id)).phase).toBe("ready");
+        expect(await outstanding(controller.storage, acquired.ticket.id)).toBe(1n);
+        expect(await controller.worker.reconcileCleanupLane()).toBe(0);
+
+        expect(await controller.worker.reconcileExpiries()).toBe(1);
+        expect(await sdk.legacyTickets.get(acquired.ticket.id)).toMatchObject({
+            phase: "releasing",
+            terminalReason: "lease_expired",
+            lease: { state: "revoking", version: Number(renewed.version) + 1 },
+        });
+        expect(await outstanding(controller.storage, acquired.ticket.id)).toBe(1n);
+        expect(await controller.worker.reconcileCleanupLane()).toBe(1);
+        await controller.worker.reconcileExpiries();
+        expect(await sdk.legacyTickets.get(acquired.ticket.id)).toMatchObject({
+            phase: "released", terminalReason: "lease_expired", cleanupStatus: "complete",
+        });
+        expect(await outstanding(controller.storage, acquired.ticket.id)).toBe(0n);
+        expect(await controller.contracts.read(acquired.ticket.id)).toMatchObject({ status: TicketStatus.Settled });
+        expect(await sdk.legacyTickets.getRenewal(acquired.ticket.id, renewalId)).toMatchObject({
+            id: renewalId, state: "rejected", reasonCode: "decision_deadline_expired",
+        });
     }
     finally
     {
         await controller?.close();
         await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 15_000);
+
+it("replays an ordinary proposal timeout over HTTP while the same lease and environment remain usable", async function testOrdinaryDecisionTimeout(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    try
+    {
+        controller = await openController(fixture);
+        const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const { ticket }: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "renewal-timeout-acquire" });
+        await controller.tickets.refreshSimulatorFixtureObservation();
+        expect(await controller.tickets.reserveNext()).toMatchObject({ ticketId: ticket.id });
+        await controller.worker.reconcileBeforeScheduling();
+        const renewalUrl: string = `${controller.origin}/v1/tickets/${ticket.id}/renew`;
+        const lossy: HitchletClient = new HitchletClient(controller.origin, {
+            auth: { kind: "bearer", token: fixture.token },
+            fetch: dropAcceptedWrite(new URL(renewalUrl).pathname),
+        });
+        const claim: PreparedTicketCommand = await lostCommand(lossy.legacyTickets.claim(ticket.id, { idempotencyKey: "renewal-timeout-claim" }));
+        if (claim.kind !== "renew")
+        {
+            throw new Error("Expected the original claim command");
+        }
+        expect(await controller.leases.reconcilePending()).toBe(1);
+        const confirmed: RenewReceipt = await sdk.legacyTickets.resume(claim);
+        const original: TicketView = await sdk.legacyTickets.get(ticket.id);
+        if (!original.environmentId)
+        {
+            throw new Error("Expected the claimed environment");
+        }
+        const environment: EnvironmentView = await sdk.environments.get(original.environmentId);
+        const contract: HitchletLeaseContract | undefined = await controller.contracts.read(ticket.id);
+        const request: RequestInit = {
+            method: "POST",
+            headers: {
+                authorization: `Bearer ${fixture.token}`,
+                "content-type": "application/json",
+                "idempotency-key": "expired-ordinary-proposal",
+            },
+            body: JSON.stringify({
+                generation: confirmed.generation,
+                expectedLeaseVersion: confirmed.leaseVersion,
+                requestedTtlSec: 1_200,
+            }),
+        };
+        const submitted: Response = await fetch(renewalUrl, request);
+        expect(submitted.status).toBe(202);
+        const pending: RenewOutcome = RenewOutcomeSchema.parse(await submitted.json());
+        if (pending.outcome !== "pending")
+        {
+            throw new Error("Expected an undecided renewal proposal");
+        }
+        const decisionAt: number = Date.parse(pending.renewal.decisionDeadline);
+        expect(decisionAt).toBeLessThan(Date.parse(confirmed.expiresAt));
+        const decisions: LeaseService = createLeaseService(controller.storage, readDecisionClock);
+        const recorded: readonly number[] = await Promise.all([
+            decisions.reconcilePending(), decisions.reconcilePending(),
+        ]);
+        expect(recorded).toContain(1);
+        expect(recorded).toContain(0);
+        expect(await decisions.reconcilePending()).toBe(0);
+
+        const rejected: LeaseRenewalView = await sdk.legacyTickets.getRenewal(ticket.id, pending.renewal.id);
+        expect(rejected).toMatchObject({ id: pending.renewal.id, state: "rejected", reasonCode: "decision_deadline_expired" });
+        expect(await controller.storage.get(
+            `SELECT o.state, i.response_status, json_extract(o.result_json, '$.code') AS code
+             FROM lease_renewals AS r JOIN operations AS o ON o.id=r.operation_id
+             JOIN idempotency_keys AS i ON i.renewal_id=r.id WHERE r.id=?`,
+            [pending.renewal.id],
+        )).toEqual({ state: "failed", response_status: 409n, code: "decision_deadline_expired" });
+        const replay: Response = await fetch(renewalUrl, request);
+        expect(replay.status).toBe(409);
+        expect(RenewOutcomeSchema.parse(await replay.json())).toEqual({
+            outcome: "rejected", reasonCode: "decision_deadline_expired", renewal: rejected,
+        });
+        expect(await sdk.legacyTickets.get(ticket.id)).toMatchObject({
+            phase: "ready", environmentId: original.environmentId, version: original.version, lease: original.lease,
+        });
+        expect(await sdk.environments.get(original.environmentId)).toMatchObject({
+            id: environment.id, generation: environment.generation, desiredState: "present", observedState: "running", lease: environment.lease,
+        });
+        expect(await controller.contracts.read(ticket.id)).toEqual(contract);
+        expect(await outstanding(controller.storage, ticket.id)).toBe(1n);
+        expect(await controller.worker.reconcileCleanupLane()).toBe(0);
+        expect(await sdk.legacyTickets.getAccess(ticket.id, { idempotencyKey: "access-after-proposal-timeout" })).toMatchObject({
+            leaseId: confirmed.leaseId, leaseVersion: confirmed.leaseVersion, access: { expiresAt: confirmed.expiresAt },
+        });
+
+        /**
+         * Advances only the isolated decision lane to the proposal deadline.
+         * @returns The proposal deadline, before the live lease expiry.
+         */
+        function readDecisionClock(): number
+        {
+            return decisionAt;
+        }
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 15_000);
+
+it("rejects a timed-out first use and returns the original Ticket in one transaction", async function testExpiredFirstUseReturn(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    let deadline: number | undefined;
+    try
+    {
+        controller = await openController(fixture, "none", readClock);
+        const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const { ticket }: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "first-use-timeout-acquire" });
+        await controller.tickets.refreshSimulatorFixtureObservation();
+        expect(await controller.tickets.reserveNext()).toMatchObject({ ticketId: ticket.id });
+        const storage: Storage = controller.storage;
+        await controller.worker.reconcileBeforeScheduling();
+        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(ticket.id, { timeoutMilliseconds: 2_000 });
+        const key: string = "first-use-timeout";
+        const request: RenewRequest = { generation: ready.lease.generation, expectedLeaseVersion: ready.lease.version };
+        const pending: RenewOutcome = await controller.leases.renew(fixture.consumerId, ticket.id, key, request);
+        if (pending.outcome !== "pending")
+        {
+            throw new Error("Expected the first-use proposal to await a decision");
+        }
+        deadline = Date.parse(pending.renewal.decisionDeadline);
+        const decisions: LeaseService = createLeaseService(storage, readClock);
+        await storage.run("CREATE TRIGGER reject_test_first_use_return BEFORE INSERT ON events WHEN NEW.event_type='ticket.terminated' BEGIN SELECT RAISE(ABORT, 'forced first-use timeout rollback'); END");
+        await expect(decisions.reconcilePending()).rejects.toMatchObject({ code: "STORAGE_CONSTRAINT" });
+        expect(await sdk.legacyTickets.get(ticket.id)).toMatchObject({ phase: "ready", lease: { claimedAt: null, state: "active" } });
+        expect(await sdk.legacyTickets.getRenewal(ticket.id, pending.renewal.id)).toMatchObject({ state: "pending" });
+        expect(await controller.contracts.read(ticket.id)).toMatchObject({ status: TicketStatus.Offered });
+        expect(await outstanding(storage, ticket.id)).toBe(1n);
+        expect(await storage.get("SELECT id FROM operations WHERE kind='allocation.cleanup'")).toBeUndefined();
+
+        await storage.run("DROP TRIGGER reject_test_first_use_return");
+        const reconciled: readonly number[] = await Promise.all([
+            decisions.reconcilePending(), decisions.reconcilePending(),
+        ]);
+        expect(reconciled).toContain(1);
+        expect(reconciled).toContain(0);
+        expect(await decisions.renew(fixture.consumerId, ticket.id, key, request)).toMatchObject({
+            outcome: "rejected", reasonCode: "decision_deadline_expired", renewal: { id: pending.renewal.id },
+        });
+        expect(await sdk.legacyTickets.get(ticket.id)).toMatchObject({
+            phase: "releasing", terminalReason: "lease_expired", lease: { claimedAt: null, state: "revoking" },
+        });
+        expect(await storage.get(
+            `SELECT count(*) AS n,sum(CASE WHEN c.generation=p.generation AND c.controller_epoch=p.controller_epoch THEN 1 ELSE 0 END) AS same_fence
+             FROM operations c JOIN allocations a ON a.id=c.allocation_id
+             JOIN operations p ON p.allocation_id=a.id AND p.kind='allocation.provision'
+             WHERE a.ticket_id=? AND c.kind='allocation.cleanup'`,
+            [ticket.id],
+        )).toEqual({ n: 1n, same_fence: 1n });
+        expect(await outstanding(storage, ticket.id)).toBe(1n);
+        expect(await controller.worker.reconcileCleanupLane()).toBe(1);
+        await controller.worker.reconcileExpiries();
+        expect(await sdk.legacyTickets.get(ticket.id)).toMatchObject({
+            phase: "released", terminalReason: "lease_expired", cleanupStatus: "complete",
+        });
+        expect(await outstanding(storage, ticket.id)).toBe(0n);
+        expect(await controller.contracts.read(ticket.id)).toMatchObject({ status: TicketStatus.Settled });
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+
+    /**
+     * Reads the isolated Lease decision and Worker clock.
+     * @returns Current test time in Unix milliseconds.
+     */
+    function readClock(): number
+    {
+        return deadline ?? Date.now();
     }
 }, 15_000);

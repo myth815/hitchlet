@@ -11,33 +11,34 @@ import {
   ReleaseRequestSchema,
   RenewReceiptSchema,
   RenewRequestSchema,
-  ResourceEventPageSchema,
   RevokeRequestSchema,
   TicketListQuerySchema,
   consumerTicketContractHeader,
   consumerTicketContractValue,
 } from "@hitchlet/contracts";
-import { ApplicationError } from "../../common/application-error.js";
 import type { Principal } from "../../identity/index.js";
 import {
   apiError,
   normalizeLimitQuery,
   parseInput,
-  safeJson,
   uuidParam,
 } from "../../entrypoints/http/requests.js";
-import type { ExecutionSelection } from "../../execution/dispatch/execution-registry.js";
-import type { Storage } from "../../persistence/index.js";
-import type { ResourceEventReader } from "../../audit/resource-history/resource-event-reader.js";
-import type { TicketLifecycleEvents } from "../events/ticket-lifecycle-events.js";
-import { TicketCleanupProofReader } from "../fulfillment/ticket-cleanup-proof.js";
-import { TicketReadyInventoryReader } from "../fulfillment/ticket-ready-inventory.js";
-import { TicketCommandService } from "@hitchlet/ticket-lifecycle/commands";
-import { SQLiteTicketCommandJournal } from "@hitchlet/sqlite/tickets";
-import { isAutomaticConsumerTicket } from "../lifecycle/consumer-ticket-lifecycle.js";
-import { createLeaseService, type LeaseService } from "../lifecycle/leases.js";
-import { TicketService } from "../lifecycle/tickets.js";
-import { TicketQueries, consumerTicket } from "../read/queries.js";
+import type { TicketApplication } from "@hitchlet/contracts/ticket-admission";
+import type {
+  LeaseEnrollment,
+  LeaseOperations,
+} from "@hitchlet/contracts/lease-environment";
+import type {
+  TicketCleanupProofPort,
+  TicketReadOperations,
+  TicketReadyInventoryPort,
+} from "@hitchlet/contracts/ticket-operations";
+import type {
+  LegacyTicketOwnerEnd,
+  TicketOperatorEnd,
+  TicketOwnerEnd,
+} from "@hitchlet/contracts/ticket-lifecycle";
+import type { ResourceEventHistoryPort } from "@hitchlet/contracts/resource-events";
 import { registerCleanupProofRoute } from "./cleanup-proof-route.js";
 import { registerReadyInventoryRoute } from "./ready-inventory-route.js";
 
@@ -69,10 +70,19 @@ export function isExistingTicketRoute(
 }
 
 interface TicketRouteOptions {
-  /** Ticket storage shared with the controller's workers. */
-  readonly storage: Storage;
-  /** Execution modes permitted for new acquisitions. */
-  readonly enabledExecutionMode: ExecutionSelection;
+  /** Application submission and preview. */
+  readonly applications: TicketApplication;
+  /** Owner and operator termination commands. */
+  readonly endings: TicketOwnerEnd & TicketOperatorEnd & LegacyTicketOwnerEnd;
+  /** Owner-scoped Ticket projections. */
+  readonly queries: TicketReadOperations;
+  /** Legacy Lease requests and receipt lookup. */
+  readonly leases: Pick<LeaseOperations, "renew" | "get">;
+  /** Indicates whether the internal Lease workflow owns the Ticket. */
+  readonly enrollment: LeaseEnrollment;
+  /** Committed handoff and cleanup evidence. */
+  readonly readyInventory: TicketReadyInventoryPort;
+  readonly cleanupProof: TicketCleanupProofPort;
   /** Contract used by requests without an explicit mode header. */
   readonly consumerTicketsByDefault: boolean;
   /** Application authentication and disabled-consumer policy. */
@@ -80,10 +90,8 @@ interface TicketRouteOptions {
     request: FastifyRequest,
     write?: boolean,
   ) => Promise<Principal>;
-  /** Shared reader for resource events, scoped to the current Ticket here. */
-  readonly eventReader: Pick<ResourceEventReader, "events">;
-  /** Optional notifications to the reconciliation workers. */
-  readonly ticketEvents?: TicketLifecycleEvents;
+  /** Durable Ticket events. */
+  readonly eventReader: Pick<ResourceEventHistoryPort, "page">;
   /** Current readiness of the controller's recovery process. */
   readonly recoveryState?: () => "ready" | "recovering" | "unavailable";
 }
@@ -91,26 +99,21 @@ interface TicketRouteOptions {
 /**
  * Registers consumer Tickets, legacy lifecycle commands, and Ticket evidence.
  * @param app - The controller's HTTP server.
- * @param options - Storage, authentication, and controller state used by the routes.
+ * @param options - Assembled Ticket and Lease operations, authentication, and Controller state.
  */
 export function registerTicketRoutes(
   app: FastifyInstance,
   options: TicketRouteOptions,
 ): void {
-  const { storage, identify, eventReader } = options;
-  const commands: TicketService = new TicketService({
-    storage,
-    enabledExecutionMode: options.enabledExecutionMode,
-    ...(options.ticketEvents === undefined
-      ? {}
-      : { events: options.ticketEvents }),
-  });
-  const queries: TicketQueries = new TicketQueries(storage);
-  const ticketCommands: TicketCommandService = new TicketCommandService(
-    new SQLiteTicketCommandJournal(storage),
+  const {
+    applications,
+    endings,
     queries,
-  );
-  const leases: LeaseService = createLeaseService(storage);
+    leases,
+    identify,
+    enrollment,
+    eventReader,
+  } = options;
 
   /**
    * Selects a Ticket representation from the request's contract preference.
@@ -125,29 +128,8 @@ export function registerTicketRoutes(
     throw new RangeError("Invalid Ticket contract");
   }
 
-  /**
-   * Checks whether automatic lease processing owns this Ticket's lifecycle.
-   * @param owner - The authenticated consumer that owns the Ticket.
-   * @param ticketId - The original Ticket identifier.
-   * @returns Whether automatic lifecycle processing is enabled for the Ticket.
-   */
-  function usesInternalLifecycle(
-    owner: string,
-    ticketId: string,
-  ): Promise<boolean> {
-    return isAutomaticConsumerTicket(storage, owner, ticketId);
-  }
-
-  registerReadyInventoryRoute(
-    app,
-    identify,
-    new TicketReadyInventoryReader(storage),
-  );
-  registerCleanupProofRoute(
-    app,
-    identify,
-    new TicketCleanupProofReader(storage),
-  );
+  registerReadyInventoryRoute(app, identify, options.readyInventory);
+  registerCleanupProofRoute(app, identify, options.cleanupProof);
   app.get("/v1/tickets", async (request, reply) => {
     const actor = await identify(request);
     if (actor.scopes.includes("tickets:read")) {
@@ -177,7 +159,7 @@ export function registerTicketRoutes(
         .send(apiError(request.id, "invalid_idempotency_key", false));
     const body = parseInput(AcquireRequestSchema, request.body);
     const automaticLease = consumerContract(request);
-    const result = await commands.acquire(actor.consumerId, key, body, {
+    const result = await applications.acquire(actor.consumerId, key, body, {
       automaticLease,
       replayOnly: options.consumerTicketsByDefault && !automaticLease,
     });
@@ -190,7 +172,7 @@ export function registerTicketRoutes(
       .send(
         automaticLease
           ? ConsumerAcquireReceiptSchema.parse({
-              ticket: consumerTicket(ticket),
+              ticket: queries.forConsumer(ticket),
               idempotencyKey: key,
             })
           : AcquireReceiptSchema.parse({ ticket, idempotencyKey: key }),
@@ -208,7 +190,9 @@ export function registerTicketRoutes(
       );
       if (!ticket)
         return reply.code(404).send(apiError(request.id, "not_found", false));
-      const view = consumerContract(request) ? consumerTicket(ticket) : ticket;
+      const view = consumerContract(request)
+        ? queries.forConsumer(ticket)
+        : ticket;
       const etag = `"${createHash("sha256").update(JSON.stringify(view)).digest("hex")}"`;
       reply.header("ETag", etag).header("Vary", consumerTicketContractHeader);
       if (request.headers["if-none-match"] === etag)
@@ -229,7 +213,7 @@ export function registerTicketRoutes(
           .code(422)
           .send(apiError(request.id, "invalid_idempotency_key", false));
       const body = parseInput(ConsumerTicketEndRequestSchema, request.body);
-      const ticket = await commands.requestConsumerEnd({
+      const ticket = await endings.requestConsumerEnd({
         consumerId: actor.consumerId,
         ticketId,
         key,
@@ -238,7 +222,7 @@ export function registerTicketRoutes(
       return reply
         .code(ticket.phase === "released" ? 200 : 202)
         .header("location", `/v1/tickets/${ticketId}`)
-        .send(consumerTicket(ticket));
+        .send(queries.forConsumer(ticket));
     },
   );
   app.post<{ Params: { ticketId: string } }>(
@@ -248,32 +232,22 @@ export function registerTicketRoutes(
       if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")
         return reply.code(403).send(apiError(request.id, "forbidden", false));
       if (
-        await usesInternalLifecycle(actor.consumerId, request.params.ticketId)
+        await enrollment.isAutomaticTicket(
+          actor.consumerId,
+          request.params.ticketId,
+        )
       )
         return reply.code(404).send(apiError(request.id, "not_found", false));
       const key = request.headers["idempotency-key"];
       if (typeof key !== "string" || !key || key.length > 200)
         throw new RangeError("Invalid Idempotency-Key");
       const body = parseInput(ReleaseRequestSchema, request.body);
-      const ticket = await ticketCommands.idempotent(
-        {
-          consumerId: actor.consumerId,
-          ticketId: request.params.ticketId,
-          scope: "tickets.release",
-          key,
-          body,
-        },
-        async (current, completion) => {
-          if (!current.lease || current.lease.generation !== body.generation)
-            throw new ApplicationError("generation_conflict");
-          await commands.cancel(
-            request.params.ticketId,
-            actor.consumerId,
-            "consumer_release",
-            { expectedGeneration: body.generation, completion },
-          );
-        },
-      );
+      const ticket = await endings.requestRelease({
+        consumerId: actor.consumerId,
+        ticketId: request.params.ticketId,
+        key,
+        body,
+      });
       return reply.code(ticket.phase === "released" ? 200 : 202).send(ticket);
     },
   );
@@ -284,30 +258,22 @@ export function registerTicketRoutes(
       if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")
         return reply.code(403).send(apiError(request.id, "forbidden", false));
       if (
-        await usesInternalLifecycle(actor.consumerId, request.params.ticketId)
+        await enrollment.isAutomaticTicket(
+          actor.consumerId,
+          request.params.ticketId,
+        )
       )
         return reply.code(404).send(apiError(request.id, "not_found", false));
       const key = request.headers["idempotency-key"];
       if (typeof key !== "string" || !key || key.length > 200)
         throw new RangeError("Invalid Idempotency-Key");
-      const body = parseInput(CancelRequestSchema, request.body ?? {});
-      const ticket = await ticketCommands.idempotent(
-        {
-          consumerId: actor.consumerId,
-          ticketId: request.params.ticketId,
-          scope: "tickets.cancel",
-          key,
-          body,
-        },
-        async (_current, completion) => {
-          await commands.cancel(
-            request.params.ticketId,
-            actor.consumerId,
-            "consumer_cancel",
-            { completion },
-          );
-        },
-      );
+      const { reason } = parseInput(CancelRequestSchema, request.body ?? {});
+      const ticket = await endings.requestCancel({
+        consumerId: actor.consumerId,
+        ticketId: request.params.ticketId,
+        key,
+        body: reason === undefined ? {} : { reason },
+      });
       return reply.code(ticket.phase === "released" ? 200 : 202).send(ticket);
     },
   );
@@ -324,37 +290,15 @@ export function registerTicketRoutes(
       if (typeof key !== "string" || !key || key.length > 200)
         throw new RangeError("Invalid Idempotency-Key");
       const body = parseInput(RevokeRequestSchema, request.body);
-      await commands.authorizeRevoke(
-        request.params.ticketId,
-        actor.consumerId,
-        actor.role === "admin",
-      );
-      const ticket = await ticketCommands.idempotent(
-        {
-          consumerId: actor.consumerId,
-          anyOwner: true,
-          ticketId: request.params.ticketId,
-          scope: "tickets.revoke",
-          key,
-          body,
-        },
-        async (current, completion) => {
-          await commands.revoke(current.id, {
-            operatorId: actor.consumerId,
-            admin: actor.role === "admin",
-            termination: {
-              expectedTicketVersion: body.expectedTicketVersion,
-              expectedGeneration: body.generation,
-              audit: {
-                actorId: actor.principalId,
-                requestId: request.id,
-                reason: body.reason,
-              },
-              completion,
-            },
-          });
-        },
-      );
+      const ticket = await endings.requestRevoke({
+        consumerId: actor.consumerId,
+        ticketId: request.params.ticketId,
+        key,
+        body,
+        admin: actor.role === "admin",
+        actorId: actor.principalId,
+        requestId: request.id,
+      });
       return reply.code(ticket.phase === "released" ? 200 : 202).send(ticket);
     },
   );
@@ -365,7 +309,10 @@ export function registerTicketRoutes(
       if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")
         return reply.code(403).send(apiError(request.id, "forbidden", false));
       if (
-        await usesInternalLifecycle(actor.consumerId, request.params.ticketId)
+        await enrollment.isAutomaticTicket(
+          actor.consumerId,
+          request.params.ticketId,
+        )
       )
         return reply.code(404).send(apiError(request.id, "not_found", false));
       const key = request.headers["idempotency-key"];
@@ -399,7 +346,10 @@ export function registerTicketRoutes(
       if (!actor.scopes.includes("tickets:read"))
         return reply.code(403).send(apiError(request.id, "forbidden", false));
       if (
-        await usesInternalLifecycle(actor.consumerId, request.params.ticketId)
+        await enrollment.isAutomaticTicket(
+          actor.consumerId,
+          request.params.ticketId,
+        )
       )
         return reply.code(404).send(apiError(request.id, "not_found", false));
       const renewal = await leases.get(
@@ -424,28 +374,9 @@ export function registerTicketRoutes(
         EventQuerySchema,
         normalizeLimitQuery(request.query),
       );
-      const rows = await eventReader.events(
-        actor.consumerId,
-        BigInt(query.after ?? "0"),
-        request.params.ticketId,
-        (query.limit ?? 50) + 1,
-      );
-      const limit = query.limit ?? 50;
-      const items = rows.slice(0, limit).map((row) => ({
-        id: String(row.id),
-        aggregateType: row.aggregate_type,
-        aggregateId: row.aggregate_id,
-        aggregateVersion: Number(row.aggregate_version),
-        eventType: row.event_type,
-        occurredAt: new Date(Number(row.occurred_at_ms)).toISOString(),
-        payload: safeJson(row.payload_json),
-      }));
-      return ResourceEventPageSchema.parse({
-        items,
-        nextCursor:
-          rows.length > limit && items.length
-            ? String(rows[limit - 1]!.id)
-            : null,
+      return eventReader.page(actor.consumerId, {
+        ...query,
+        ticketId: request.params.ticketId,
       });
     },
   );

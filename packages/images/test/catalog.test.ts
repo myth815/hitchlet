@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { dockerImageReferencePath, supportsDockerDistributionPlatform, supportsNodeSshRecipe } from "@hitchlet/images";
+import {
+    dockerImageReferencePath,
+    supportsDockerDistributionPlatform,
+    supportsNodeSshRecipe,
+    supportsPlacementArtifactAccess,
+} from "@hitchlet/images";
 
 describe("Docker catalog rules", () =>
 {
@@ -56,3 +61,54 @@ describe("Docker catalog rules", () =>
         ).toBe(false);
     });
 });
+
+it("evaluates Tart, Portainer and simulator access using their installed image recipes", testPlacementAccess);
+
+/**
+ * Preserves the preflight distinctions between real access recipes and simulator fixtures.
+ */
+function testPlacementAccess(): void
+{
+    const tart: Parameters<typeof supportsPlacementArtifactAccess>[0] = { provider: "tart", executionMode: "tart" };
+    const portainer: Parameters<typeof supportsPlacementArtifactAccess>[0] = { provider: "portainer", executionMode: "portainer" };
+    const simulator: Parameters<typeof supportsPlacementArtifactAccess>[0] = { provider: "portainer", executionMode: "simulator" };
+    const vm: Parameters<typeof supportsPlacementArtifactAccess>[1] = { kind: "vm", access: { protocol: "ssh" } };
+    const interactive: Parameters<typeof supportsPlacementArtifactAccess>[1] = { kind: "container", access: { protocol: "ssh" } };
+    const noAccess: Parameters<typeof supportsPlacementArtifactAccess>[1] = { kind: "container", access: { protocol: "none" } };
+    const recordedSsh: Parameters<typeof supportsPlacementArtifactAccess>[2] = {
+        requirements: {},
+        accessRecipe: { accessProtocols: ["ssh"], account: "workspace" },
+    };
+    expect(supportsPlacementArtifactAccess(tart, vm, recordedSsh)).toBe(true);
+    expect(supportsPlacementArtifactAccess(tart, vm, {
+        ...recordedSsh,
+        accessRecipe: { ...recordedSsh.accessRecipe, ports: [2222] },
+    })).toBe(false);
+    expect(supportsPlacementArtifactAccess(tart, vm, {
+        ...recordedSsh,
+        accessRecipe: { ...recordedSsh.accessRecipe, account: "Invalid!" },
+    })).toBe(false);
+    expect(supportsPlacementArtifactAccess(simulator, interactive, recordedSsh)).toBe(true);
+    expect(supportsPlacementArtifactAccess(portainer, interactive, recordedSsh)).toBe(false);
+
+    const entrypoint: Parameters<typeof supportsPlacementArtifactAccess>[2] = {
+        requirements: {
+            bootstrap: {
+                mechanism: "hitchlet-container-entrypoint-v1",
+                contractVersion: "1",
+                identityReset: true,
+            },
+        },
+        accessRecipe: {
+            accessProtocols: [],
+            ports: [],
+            account: "workspace",
+            allowedSourceCidrs: [],
+            discovery: "none",
+            readiness: "container-running",
+        },
+    };
+    expect(supportsPlacementArtifactAccess(portainer, noAccess, entrypoint)).toBe(true);
+    expect(supportsPlacementArtifactAccess(portainer, interactive, entrypoint)).toBe(false);
+    expect(supportsPlacementArtifactAccess(simulator, noAccess, entrypoint)).toBe(false);
+}

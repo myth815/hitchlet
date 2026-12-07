@@ -13,7 +13,7 @@ export function consumerTicketLabel(
   if (status === "pending")
     return progress === "preparing" ? "准备环境" : "等待中";
   return {
-    ready: "环境可用",
+    ready: "使用已授权",
     closing: "回收中",
     closed: "已结束",
     failed: "交付失败",

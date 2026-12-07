@@ -1,13 +1,23 @@
-import { TicketReturns } from "@hitchlet/environment-lifecycle";
+import type {
+  TicketReturnEvidenceSource,
+  TicketReturnOperations,
+} from "@hitchlet/contracts/ticket-return";
+import {
+  SQLiteHitchletTicketLedger,
+  SQLiteTicketReturnEvidenceSource,
+} from "@hitchlet/sqlite/tickets";
+import {
+  FoundationTicketReturnReconciler,
+  TicketReturns,
+} from "@hitchlet/tickets";
 import type { Storage } from "../../persistence/index.js";
 import {
-  FoundationLeaseContracts,
   TicketDeadlines,
   type TicketLifecycleEvents,
 } from "../../tickets/index.js";
 
 /**
- * Connects environment return to the backend's durable Ticket and Foundation services.
+ * Composes the Ticket return workflow with its durable evidence and ledger.
  * @param storage - Controller ledger shared by the two services.
  * @param now - Controller clock.
  * @param id - Cleanup operation identifier source.
@@ -19,22 +29,26 @@ export function createTicketReturns(
   now: () => number,
   id: () => string,
   events: TicketLifecycleEvents | undefined,
-): TicketReturns {
+): TicketReturnOperations {
   const deadlines: TicketDeadlines = new TicketDeadlines(
     storage,
     now,
     id,
     events,
   );
-  const contracts: FoundationLeaseContracts = new FoundationLeaseContracts(
-    storage,
-    now,
-  );
+  const returnEvidence: TicketReturnEvidenceSource =
+    new SQLiteTicketReturnEvidenceSource(storage);
+  const reconciliation: FoundationTicketReturnReconciler =
+    new FoundationTicketReturnReconciler(
+      new SQLiteHitchletTicketLedger(storage, now),
+      returnEvidence,
+    );
   return new TicketReturns(
     {
       terminateAllocated: deadlines.terminateAllocated.bind(deadlines),
       expireDue: deadlines.expireDue.bind(deadlines),
-      reconcileTerminations: contracts.reconcileTerminations.bind(contracts),
+      reconcileTerminations:
+        reconciliation.reconcileTerminations.bind(reconciliation),
     },
     now,
     id,

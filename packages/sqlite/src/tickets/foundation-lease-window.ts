@@ -1,4 +1,5 @@
 import type { Statement } from "../protocol.js";
+import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 
 /**
  * Rechecks a pending renewal's lease and decision windows using one SQLite clock reading under the write lock.
@@ -13,8 +14,7 @@ export function renewalDeadlineFence(renewalId: string): Statement
     return {
         kind: "run",
         sql: `WITH database_clock(now_ms) AS MATERIALIZED (
-            SELECT CAST(strftime('%s','now') AS INTEGER) * 1000
-                + CAST(substr(strftime('%f','now'),4,3) AS INTEGER)
+            SELECT ${sqliteCurrentTimeMs}
         )
         UPDATE lease_renewals AS r SET updated_at_ms=r.updated_at_ms
         WHERE r.id=? AND r.state='pending' AND EXISTS (

@@ -1,3 +1,7 @@
+import type { PlacementAvailability, PlacementDecision as CandidateDecision } from "@hitchlet/contracts/ticket-admission";
+
+export type { PlacementDecision as CandidateDecision } from "@hitchlet/contracts/ticket-admission";
+
 import type { HostOs, ResourceAmounts, ResourceContract, ResourceKind } from "@hitchlet/contracts";
 
 /** Normalized accepted placement criteria and the profile revisions they depend on. */
@@ -93,17 +97,6 @@ export interface CandidateEvidence
     readonly verifiedStorageRevisionIds: readonly string[];
     /** Published artifact evidence for this node, or null when unavailable. */
     readonly artifact: CandidateArtifact | null;
-}
-
-/** Candidate decision with a deliberately ordered, deduplicated reason list. */
-export interface CandidateDecision
-{
-    /** Whether the node satisfies the placement checks used by scheduling counts. */
-    readonly matches: boolean;
-    /** Whether the node is structurally capable of the requested environment. */
-    readonly environmentMatches: boolean;
-    /** Current blockers in the order used by scheduling explanations. */
-    readonly reasonCodes: string[];
 }
 
 /** Current connectivity, power and host admission facts. */
@@ -231,7 +224,7 @@ export function applyLivePlacement(decision: CandidateDecision, live: LivePlacem
  * @param ready - Whether one candidate has no blockers.
  * @returns The established public availability category.
  */
-export function availability(matches: boolean, ready: boolean): "unsupported" | "temporarily_unavailable" | "available"
+export function availability(matches: boolean, ready: boolean): PlacementAvailability
 {
     if (!matches)
     {

@@ -1,3 +1,9 @@
+import {
+    EnvironmentLifecycleAction,
+    type EnvironmentLifecycleFacts,
+} from "@hitchlet/contracts/environment-lifecycle";
+import { Environment } from "@hitchlet/environments";
+
 /** Native absence and the operation fence needed to release capacity. */
 export interface CleanupCompletion
 {
@@ -7,6 +13,8 @@ export interface CleanupCompletion
     readonly operationId: string;
     /** Allocation whose resources were removed. */
     readonly allocationId: string;
+    /** Original allocation generation covered by the cleanup evidence. */
+    readonly generation: number;
     /** Original Ticket for tenant allocations. */
     readonly ticketId: string | null;
     /** Original qualification request for validation allocations. */
@@ -24,6 +32,13 @@ export interface CleanupCompletion
 /** Storage boundary for releasing a verified allocation. */
 export interface ReturnStore
 {
+    /**
+     * Reads the current allocation facts before applying a return decision.
+     * @param allocationId - Stable allocation identity under return.
+     * @returns The current allocation facts, if found.
+     */
+    readEnvironmentLifecycle(allocationId: string): Promise<EnvironmentLifecycleFacts | undefined>;
+
     /**
      * Checks for create effects whose outcomes are unresolved.
      * @param allocationId - Allocation being returned.
@@ -54,7 +69,12 @@ export async function completeReturn(
 ): Promise<boolean>
 {
     const handoff: Omit<CleanupCompletion, "now"> = { ...input };
-    if (await store.unknownCreateEffects(handoff.allocationId))
+    const facts: EnvironmentLifecycleFacts | undefined = await store.readEnvironmentLifecycle(handoff.allocationId);
+    if (
+        !facts ||
+        !new Environment(facts).allows(EnvironmentLifecycleAction.ConfirmReturn, handoff) ||
+        await store.unknownCreateEffects(handoff.allocationId)
+    )
     {
         return false;
     }

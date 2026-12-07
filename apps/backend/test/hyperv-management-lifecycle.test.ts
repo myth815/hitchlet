@@ -6,7 +6,8 @@ import { randomUUID } from "node:crypto";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
 import { openStorage } from "../dist/persistence/index.js";
 import { AccessService } from "../src/access/issuance/access.js";
-import { TicketQueries } from "../src/tickets/read/queries.js";
+import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
+import { createTicketQueries } from "../src/tickets/read/queries.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
 import { createHyperVExecutionComposition } from "../src/execution/adapters/hyperv/hyperv-runtime-composition.js";
@@ -451,7 +452,7 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
     [allocation!.allocationId],
   );
   expect(await composition.worker.run(operation!.id)).toBe(true);
-  const queries = new TicketQueries(db, now);
+  const queries = createTicketQueries(db, now);
   const ready = await queries.get(adminId, ticket.ticketId);
   expect(ready).toMatchObject({
     phase: "ready",
@@ -479,12 +480,12 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
     (await composition.leases.get(adminId, ticket.ticketId, claim.renewal.id))
       ?.state,
   ).toBe("confirmed");
-  const access = await new AccessService(db, now, secrets).get(
-    adminId,
-    ticket.ticketId,
-    "access",
-    1,
-  );
+  const access = await new AccessService(
+    db,
+    new SQLiteLeaseAccessReadStore(db),
+    now,
+    secrets,
+  ).get(adminId, ticket.ticketId, "access", 1);
   expect(access.access).toMatchObject({
     host: "192.0.2.7",
     hostKeyFingerprint: fingerprint,

@@ -13,7 +13,7 @@ import {
   prepareMachineAdmission,
 } from "@hitchlet/sqlite/tickets";
 import { HostAgents } from "../src/inventory/agents/host-agents.js";
-import { TicketService } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
@@ -642,7 +642,7 @@ describe("Machine policies and the shared SQLite admission fence", () => {
   });
   it("fences policy-versus-claim races, permits lower ceilings without releasing active claims, and protects reserved capacity", async () => {
     const f = await fixture();
-    const tickets = new TicketService({ storage: f.db, now: () => f.now });
+    const tickets = createTicketService({ storage: f.db, now: () => f.now });
     const version = await f.db.get<{ id: string }>(
       "SELECT id FROM image_versions",
     );

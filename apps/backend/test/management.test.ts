@@ -1,4 +1,5 @@
 import { AccessService } from "../src/access/issuance/access.js";
+import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import {
   HumanUsePolicySchema,
   type PreparedManagementRequest,
@@ -16,7 +17,7 @@ import { openStorage } from "../dist/persistence/index.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { ManagementService } from "../src/workflows/manage-platform/management.js";
-import { TicketService } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
 import { AdminCommandJournal } from "../src/audit/admin-actions/admin-command-journal.js";
 import type { ConsumerInput } from "@hitchlet/contracts/admin";
@@ -65,7 +66,7 @@ async function fixture(withSecrets = false) {
     secrets = await LocalSecretStore.open(dir, keyFile);
   }
   const service = new ManagementService(db),
-    tickets = new TicketService({ storage: db });
+    tickets = createTicketService({ storage: db });
   const app = await buildApp(
     loadConfig({
       DATA_DIR: dir,
@@ -426,7 +427,7 @@ describe("profile grant administration and management replay", () => {
       ))!.expires_at_ms,
     ).toBe(lease.expires_at_ms);
     await expect(
-      new AccessService(f.db).get(
+      new AccessService(f.db, new SQLiteLeaseAccessReadStore(f.db)).get(
         f.consumerId,
         t.ticketId,
         "post-revocation-access",
@@ -1732,16 +1733,26 @@ it.each(["rejection", "creation"] as const)(
     let release!: () => void, started!: () => void;
     const gate = new Promise<void>((r) => (release = r)),
       entered = new Promise<void>((r) => (started = r));
-    const name =
-      winner === "rejection" ? "schedulingCandidates" : "rejectAcquire";
-    const original = SQLiteTicketStore.prototype[name];
-    const spy = vi
-      .spyOn(SQLiteTicketStore.prototype, name)
-      .mockImplementationOnce(async function (...args: any[]) {
-        started();
-        await gate;
-        return (original as Function).apply(this, args);
-      });
+    const candidates = SQLiteTicketStore.prototype.schedulingCandidates;
+    const run = f.db.run.bind(f.db);
+    let rejectionReached = false;
+    const spy =
+      winner === "rejection"
+        ? vi
+            .spyOn(SQLiteTicketStore.prototype, "schedulingCandidates")
+            .mockImplementationOnce(async function (query) {
+              started();
+              await gate;
+              return candidates.call(this, query);
+            })
+        : vi.spyOn(f.db, "run").mockImplementation(async (sql, params) => {
+            if (!rejectionReached && isAcquireRejectionWrite(sql)) {
+              rejectionReached = true;
+              started();
+              await gate;
+            }
+            return run(sql, params);
+          });
     try {
       if (winner === "creation")
         await f.db.run(
@@ -1839,12 +1850,23 @@ it("keeps a lost acquire and failed original-key lookup unknown, then recovers t
   ).toEqual({ n: 1n });
 });
 
+/** Identifies the direct rejected-application receipt write. */
+function isAcquireRejectionWrite(sql: string): boolean {
+  return (
+    sql.startsWith("INSERT INTO idempotency_keys") &&
+    sql.includes("'tickets.acquire'")
+  );
+}
+
 it("does not claim rejection if the original-key fence cannot be persisted", async () => {
   const f = await fixture();
-  const { SQLiteTicketStore } = await import("@hitchlet/sqlite/tickets");
-  const fail = vi
-    .spyOn(SQLiteTicketStore.prototype, "rejectAcquire")
-    .mockRejectedValue(new Error("synthetic unavailable ledger"));
+  const run = f.db.run.bind(f.db);
+  const fail = vi.spyOn(f.db, "run").mockImplementation(async (sql, params) => {
+    if (isAcquireRejectionWrite(sql)) {
+      throw new Error("synthetic unavailable ledger");
+    }
+    return run(sql, params);
+  });
   try {
     await f.db.run(
       "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxResources.cpuMillis',100) WHERE id=?",

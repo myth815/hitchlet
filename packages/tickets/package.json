@@ -1,0 +1,48 @@
+{
+  "name": "@hitchlet/tickets",
+  "version": "0.1.0",
+  "private": true,
+  "files": [
+    "dist/**"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./commands": {
+      "types": "./dist/lifecycle/commands.d.ts",
+      "import": "./dist/lifecycle/commands.js"
+    },
+    "./contract": {
+      "types": "./dist/contract/index.d.ts",
+      "import": "./dist/contract/index.js"
+    },
+    "./fulfillment": {
+      "types": "./dist/fulfillment/index.d.ts",
+      "import": "./dist/fulfillment/index.js"
+    },
+    "./termination": {
+      "types": "./dist/lifecycle/termination.d.ts",
+      "import": "./dist/lifecycle/termination.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "pnpm --filter @hitchlet/tickets... build && vitest run"
+  },
+  "dependencies": {
+    "@differentiableai/foundation": "file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz",
+    "@hitchlet/contracts": "workspace:*",
+    "@hitchlet/resources": "workspace:*",
+    "@hitchlet/scheduling": "workspace:*",
+    "zod": "4.1.12"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  }
+}

@@ -12,6 +12,16 @@ import {
   validateExecutionInspection,
 } from "@hitchlet/execution-engine";
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
+import type {
+  EnvironmentDeliveryPort,
+  InitialLeaseWindow,
+} from "@hitchlet/contracts/lease-environment";
+import {
+  EnvironmentLifecycleAction,
+  type EnvironmentActionTarget,
+  type EnvironmentLifecycleFacts,
+} from "@hitchlet/contracts/environment-lifecycle";
+import type { TicketReturnOperations } from "@hitchlet/contracts/ticket-return";
 import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
 import {
   PortainerRequestError,
@@ -23,9 +33,13 @@ import {
   completeReturn,
   matchesReadyReceipt,
   DeliverEnvironment,
+  type CleanupCompletion,
+  type Handoff,
   recoverCleanup,
-  type TicketReturns,
 } from "@hitchlet/environment-lifecycle";
+import { LeaseTiming } from "@hitchlet/leases";
+import { TicketLifecycle } from "@hitchlet/tickets";
+import type { TicketLifecycleSnapshot } from "@hitchlet/contracts/ticket-lifecycle";
 import {
   TicketLifecycleEvent,
   type TicketLifecycleEvents,
@@ -35,6 +49,7 @@ import {
   resourceManifest,
   withResolvedProvisionMounts,
 } from "../../environments/index.js";
+import { Environment } from "@hitchlet/environments";
 import { decodeProvisionNetwork } from "../../network/index.js";
 import {
   decodeProvisionMounts,
@@ -47,7 +62,7 @@ import {
   type AcceptedAcquireRequest,
   type ResourceContract,
 } from "@hitchlet/contracts";
-import type { Storage } from "../../persistence/index.js";
+import { StorageError, type Storage } from "../../persistence/index.js";
 import type {
   ExecutionPort,
   Inspection,
@@ -69,8 +84,12 @@ export { AllocationCreateCalls } from "@hitchlet/execution-engine";
 /** Shared durable executor for tenant and internal validation allocations. */
 export class OperationWorker {
   private readonly store: SQLiteOperationStore;
-  private readonly delivery: DeliverEnvironment;
-  private readonly ticketReturns: TicketReturns;
+  private readonly delivery: EnvironmentDeliveryPort<
+    ReadyReceipt,
+    OwnedResource
+  >;
+  private readonly ticketReturns: TicketReturnOperations;
+  private readonly leaseTiming: LeaseTiming = new LeaseTiming();
   private readonly clock: () => number;
   private readonly validations: SQLiteValidationStore;
   private readonly ubuntu: SQLiteHyperVUbuntuStore;
@@ -91,14 +110,12 @@ export class OperationWorker {
     this.store = new SQLiteOperationStore(options.storage);
     this.ubuntu = new SQLiteHyperVUbuntuStore(options.storage);
     this.clock = options.now ?? Date.now;
-    this.delivery = new DeliverEnvironment(
-      this.store,
-      this.clock,
-      options.events?.publish.bind(
-        options.events,
-        TicketLifecycleEvent.Provisioned,
+    this.delivery = new DeliverEnvironment({
+      readEnvironmentLifecycle: this.store.readEnvironmentLifecycle.bind(
+        this.store,
       ),
-    );
+      commitVerifiedHandoff: this.commitTenantHandoff.bind(this),
+    });
     this.ticketReturns = createTicketReturns(
       options.storage,
       this.clock,
@@ -112,6 +129,73 @@ export class OperationWorker {
   }
   private now(): number {
     return this.clock();
+  }
+
+  /**
+   * Composes verified delivery with Ticket and Lease writes and publishes after their common commit.
+   * @param handoff - Original native proof and the durable execution fence.
+   * @returns Whether the authorized handoff was still within its eligible window.
+   */
+  private async commitTenantHandoff(handoff: Handoff): Promise<boolean> {
+    const { provisionDeadline, ...evidence }: Handoff = handoff;
+    const context = await this.store.ticketHandoffContext(handoff.ticketId);
+    if (!context || provisionDeadline <= this.now()) return false;
+    const starts: number = this.now();
+    const window: InitialLeaseWindow | undefined =
+      this.leaseTiming.openInitialWindow(context.terms, starts);
+    if (!window || starts >= provisionDeadline) return false;
+
+    const ticket = new TicketLifecycle(context.ticket).confirmDelivery();
+    await this.store.completeReady({ ...evidence, ...window }, ticket);
+    this.options.events?.publish(
+      TicketLifecycleEvent.Provisioned,
+      handoff.ticketId,
+    );
+    return true;
+  }
+
+  /**
+   * Records that the environment reserved for this Ticket entered provisioning.
+   * @param ticketId - Original Ticket from the claimed operation.
+   * @param now - Time of the worker's original attempt.
+   */
+  private async beginTicketProvisioning(
+    ticketId: string,
+    now: number,
+  ): Promise<void> {
+    const snapshot: TicketLifecycleSnapshot | undefined =
+      await this.store.readTicketLifecycle(ticketId);
+    if (snapshot?.phase === "reserved") {
+      await this.store.markProvisioning(
+        new TicketLifecycle(snapshot).beginProvisioning(),
+        now,
+      );
+    }
+  }
+
+  /**
+   * Commits verified physical absence alongside any Ticket completion it authorizes.
+   * @param input - Original return operation and verified absence evidence.
+   */
+  private async finishEnvironmentCleanup(
+    input: CleanupCompletion,
+  ): Promise<void> {
+    if (input.ticketId === null) {
+      await this.store.finishCleanup(input, null);
+      return;
+    }
+    const snapshot: TicketLifecycleSnapshot | undefined =
+      await this.store.readTicketLifecycle(input.ticketId);
+    if (snapshot?.phase !== "releasing") {
+      throw new StorageError(
+        "STORAGE_CAS_FAILED",
+        "Ticket no longer permits verified return",
+      );
+    }
+    await this.store.finishCleanup(
+      input,
+      new TicketLifecycle(snapshot).confirmReturn(),
+    );
   }
   async reconcile(): Promise<number> {
     await this.ubuntu.scheduleDrained(this.now());
@@ -169,7 +253,8 @@ export class OperationWorker {
         });
         if (!row) return undefined;
         const operationId: string = stringField(val(row, "id"));
-        const infrastructure: boolean = val(row, "purpose") === "infrastructure";
+        const infrastructure: boolean =
+          val(row, "purpose") === "infrastructure";
         const receipt: Record<string, unknown> = parseObject(row.result_json);
         const expectedInfrastructure: Record<string, unknown> = infrastructure
           ? objectValue(receipt.infrastructure)
@@ -224,12 +309,15 @@ export class OperationWorker {
           claim.allocationId,
           claim.generation,
         );
-        return rows.map((row: Row): IntegrityManifestEntry => ({
-          key: `${stringField(val(row, "kind"))}:${stringField(val(row, "id"))}`,
-          ownership: val(row, "ownership") === "owned" ? "owned" : "reference",
-          observed:
-            val(row, "observed_state") === "present" ? "present" : "missing",
-        }));
+        return rows.map(
+          (row: Row): IntegrityManifestEntry => ({
+            key: `${stringField(val(row, "kind"))}:${stringField(val(row, "id"))}`,
+            ownership:
+              val(row, "ownership") === "owned" ? "owned" : "reference",
+            observed:
+              val(row, "observed_state") === "present" ? "present" : "missing",
+          }),
+        );
       },
       manifestHash: (plan, resources) =>
         resourceManifest(plan, resources).manifestHash,
@@ -297,10 +385,34 @@ export class OperationWorker {
     await this.reconcileExpiries();
     return this.reconcileScheduledWork();
   }
-  /** Lightweight durable deadline work, kept outside external operation I/O. */
+  /**
+   * Reconciles validation and Ticket deadlines outside external operation I/O.
+   * @returns Number of Tickets ended during the scan.
+   * @throws The original failure or both failures in execution order after both stages run.
+   */
   async reconcileExpiries(): Promise<number> {
-    await this.validations.expireDue(this.now());
-    return this.ticketReturns.reconcile();
+    let expired: number = 0;
+    const failures: unknown[] = [];
+    try {
+      await this.validations.expireDue(this.now());
+    } catch (error: unknown) {
+      failures.push(error);
+    }
+    try {
+      expired = await this.ticketReturns.reconcile();
+    } catch (error: unknown) {
+      failures.push(error);
+    }
+    if (failures.length === 1) {
+      throw failures[0];
+    }
+    if (failures.length > 1) {
+      throw new AggregateError(
+        failures,
+        "Validation and Ticket expiry reconciliation failed",
+      );
+    }
+    return expired;
   }
   /** Retry blocked validation admission and process operations without scanning deadlines. */
   async reconcileScheduledWork(): Promise<number> {
@@ -331,12 +443,36 @@ export class OperationWorker {
       typeof op.node_id !== "string"
     )
       return false;
+    const provision: boolean = op.kind === "allocation.provision";
+    const target: EnvironmentActionTarget = {
+      allocationId: op.allocation_id,
+      generation: Number(op.generation),
+      controlVersion: Number(op.control_version),
+    };
+    const environment: EnvironmentLifecycleFacts | undefined =
+      await this.store.readEnvironmentLifecycle(target.allocationId);
+    if (
+      !environment ||
+      !new Environment(environment).allows(
+        provision
+          ? EnvironmentLifecycleAction.BeginProvisioning
+          : EnvironmentLifecycleAction.Reclaim,
+        target,
+      )
+    ) {
+      await this.defer(
+        op,
+        token,
+        provision ? "allocation_terminated" : "cleanup_not_current",
+      );
+      return true;
+    }
     await executeAllocationAttempt(
       this.createCalls,
       {
         allocationKey: `${this.options.installationId}:${op.allocation_id}`,
-        provision: op.kind === "allocation.provision",
-        desiredPresent: op.desired_state === "present",
+        provision,
+        desiredPresent: environment.desiredState === "present",
         attemptCount: Number(op.attempt_count),
       },
       {
@@ -449,7 +585,7 @@ export class OperationWorker {
       {
         begin: async () => {
           if (subject.kind === "tenant")
-            await this.delivery.begin(subject.ticketId, now);
+            await this.beginTicketProvisioning(subject.ticketId, now);
           else if (subject.kind === "validation")
             await this.validations.markRunning(subject.validationId, now);
         },
@@ -841,11 +977,18 @@ export class OperationWorker {
     );
     if (recovery.state === "deferred") return;
     const completed: boolean = await completeReturn(
-      this.store,
+      {
+        readEnvironmentLifecycle: this.store.readEnvironmentLifecycle.bind(
+          this.store,
+        ),
+        unknownCreateEffects: this.store.unknownCreateEffects.bind(this.store),
+        finishCleanup: this.finishEnvironmentCleanup.bind(this),
+      },
       {
         cleanupEvidence: recovery.evidence,
         operationId: stringField(val(op, "id")),
         allocationId: stringField(val(op, "allocation_id")),
+        generation: Number(op.generation),
         ticketId: typeof op.ticket_id === "string" ? op.ticket_id : null,
         ...(typeof op.image_validation_id === "string"
           ? { validationId: op.image_validation_id }

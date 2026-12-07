@@ -15,10 +15,10 @@ import {
   acceptRecoveryControls,
   approveRecovery,
 } from "../dist/maintenance/recovery/controller-recovery.js";
-import { TicketService } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { OperationWorker } from "../src/execution/operations/operation-worker.js";
 import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
-import { TicketQueries } from "../src/tickets/read/queries.js";
+import { createTicketQueries } from "../src/tickets/read/queries.js";
 import { SQLiteIdentityStore } from "../src/identity/storage/identity-store.js";
 import { pruneHistory } from "../src/maintenance/storage/history-retention.js";
 import { buildApp } from "../src/bootstrap/app.js";
@@ -68,7 +68,7 @@ async function fixture() {
   const token = /Initial admin bearer token \(shown once\): (\S+)/.exec(
     init.stdout,
   )![1]!;
-  const tickets = new TicketService({
+  const tickets = createTicketService({
     storage: db,
     installationId: installation,
   });
@@ -182,7 +182,7 @@ describe("D23 operational lifecycle", () => {
     await f.tickets.reserveNext();
     await f.worker.reconcile();
     expect(
-      (await new TicketQueries(f.db).get(f.consumer, ticket.ticketId))?.phase,
+      (await createTicketQueries(f.db).get(f.consumer, ticket.ticketId))?.phase,
     ).toBe("ready");
     let free = 50;
     const space = async () =>
@@ -205,7 +205,7 @@ describe("D23 operational lifecycle", () => {
     await f.tickets.cancel(ticket.ticketId, f.consumer);
     await f.worker.reconcile();
     expect(
-      (await new TicketQueries(f.db).get(f.consumer, ticket.ticketId))?.phase,
+      (await createTicketQueries(f.db).get(f.consumer, ticket.ticketId))?.phase,
     ).toBe("released");
     expect(
       await f.db.get(

@@ -3,13 +3,13 @@ import { z } from "zod";
 import { ReadyInventoryHttpQuerySchema } from "@hitchlet/contracts";
 import type { Principal } from "../../identity/index.js";
 import { AuthFailure } from "../../identity/index.js";
-import type { TicketReadyInventoryReader } from "../fulfillment/ticket-ready-inventory.js";
+import type { TicketReadyInventoryPort } from "@hitchlet/contracts/ticket-operations";
 import { ApplicationError } from "../../common/application-error.js";
 /** Existing own-ticket authentication; a GET, never a lifecycle command. */
 export function registerReadyInventoryRoute(
   app: FastifyInstance,
   identify: (request: FastifyRequest, write?: boolean) => Promise<Principal>,
-  reader: TicketReadyInventoryReader,
+  reader: TicketReadyInventoryPort,
 ) {
   app.get<{ Params: { ticketId: string } }>(
     "/v1/tickets/:ticketId/ready-inventory",

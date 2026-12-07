@@ -10,18 +10,23 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openStorage } from "../dist/persistence/index.js";
 import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
-import { TicketService } from "../src/tickets/lifecycle/tickets.js";
-import { TicketQueries } from "../src/tickets/read/queries.js";
+import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketQueries } from "../src/tickets/read/queries.js";
 import { OperationWorker } from "../src/execution/operations/operation-worker.js";
 import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import { AccessService } from "../src/access/issuance/access.js";
+import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { HitchletClient } from "../../../packages/sdk/dist/index.js";
 import { SQLiteImagePublicationStore } from "../src/images/storage/image-publication-store.js";
-import { TicketReadyInventoryReader } from "../src/tickets/fulfillment/ticket-ready-inventory.js";
-import { TicketCleanupProofReader } from "../src/tickets/fulfillment/ticket-cleanup-proof.js";
+import {
+  TicketReadyInventoryReader,
+  TicketCleanupProofReader,
+} from "@hitchlet/tickets/fulfillment";
+import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
+import { resourceManifest } from "@hitchlet/environments";
 import { PortainerExecutionProvider } from "@hitchlet/provider-portainer/provider";
 import { hashRuntimeNetworkRules } from "@hitchlet/runtime-client";
 import type {
@@ -30,6 +35,39 @@ import type {
   NetworkDestination,
   ContainerGroup,
 } from "@hitchlet/contracts/internal";
+
+/**
+ * Builds the same ready proof composition used by the Controller.
+ * @param inputs - Isolated Controller storage and clock.
+ * @param diagnostic - Optional sink for the rejection being tested.
+ * @returns The consumer-ready proof reader.
+ */
+function readyProofReader(
+  inputs: Pick<Awaited<ReturnType<typeof fixture>>, "storage" | "clock">,
+  diagnostic?: ConstructorParameters<typeof TicketReadyInventoryReader>[3],
+): TicketReadyInventoryReader {
+  return new TicketReadyInventoryReader(
+    new SQLiteTicketProofStore(inputs.storage),
+    resourceManifest,
+    inputs.clock,
+    diagnostic,
+  );
+}
+
+/**
+ * Builds the same cleanup proof composition used by the Controller.
+ * @param inputs - Isolated Controller storage and clock.
+ * @returns The consumer cleanup proof reader.
+ */
+function cleanupProofReader(
+  inputs: Pick<Awaited<ReturnType<typeof fixture>>, "storage" | "clock">,
+): TicketCleanupProofReader {
+  return new TicketCleanupProofReader(
+    new SQLiteTicketProofStore(inputs.storage),
+    resourceManifest,
+    inputs.clock,
+  );
+}
 
 const probeSsh = vi.fn(async (): Promise<void> => undefined);
 const cleanup: (() => Promise<unknown>)[] = [];
@@ -721,7 +759,7 @@ async function fixture(
     clock,
     probeSsh,
   );
-  const tickets = new TicketService({
+  const tickets = createTicketService({
     storage,
     installationId: installation.installation_id,
     now: clock,
@@ -752,7 +790,7 @@ async function fixture(
   });
   if (!faults.skipReserve) await tickets.reserveNext();
   if (!faults.skipProvision && !faults.skipReserve) await worker.reconcile();
-  const queries = new TicketQueries(storage, clock),
+  const queries = createTicketQueries(storage, clock),
     ready = await queries.get(consumerId, receipt.ticketId);
   if (
     starts &&
@@ -840,11 +878,7 @@ it.each([
       })),
     );
     const rejected: unknown[] = [];
-    const before = await new TicketReadyInventoryReader(
-      f.storage,
-      f.clock,
-      (d) => rejected.push(d),
-    )
+    const before = await readyProofReader(f, (d) => rejected.push(d))
       .read(f.consumerId, ticketId, query)
       .then(
         (value) => ({ value }),
@@ -897,12 +931,11 @@ it.each([
         ),
       ).toBe(true);
       await expect(
-        new AccessService(f.storage, f.clock).get(
-          f.consumerId,
-          ticketId,
-          "synthetic-access",
-          query.generation,
-        ),
+        new AccessService(
+          f.storage,
+          new SQLiteLeaseAccessReadStore(f.storage),
+          f.clock,
+        ).get(f.consumerId, ticketId, "synthetic-access", query.generation),
       ).rejects.toMatchObject({ code: "access_not_applicable" });
       const persisted = await f.storage.get<{
         actual_resources_json: string;
@@ -923,7 +956,7 @@ it.each([
     expect((await f.queries.get(f.consumerId, ticketId))?.phase).toBe(
       "released",
     );
-    const after = await new TicketCleanupProofReader(f.storage, f.clock)
+    const after = await cleanupProofReader(f)
       .read(f.consumerId, ticketId, query)
       .then(
         (value) => ({ value }),
@@ -955,11 +988,10 @@ it("does not mark an exited entrypoint ready and still reclaims its actual owned
   );
   expect(f.transport.deletes).toHaveLength(3);
   expect(
-    await new TicketCleanupProofReader(f.storage, f.clock).read(
-      f.consumerId,
-      f.ready.id,
-      { leaseId: f.ready.lease!.id, generation: f.ready.lease!.generation },
-    ),
+    await cleanupProofReader(f).read(f.consumerId, f.ready.id, {
+      leaseId: f.ready.lease!.id,
+      generation: f.ready.lease!.generation,
+    }),
   ).toMatchObject({
     version: "1.1",
     outcome: "reclaimed",
@@ -997,10 +1029,11 @@ it.each([false, true])(
       leaseId: f.ready.lease!.id,
       generation: f.ready.lease!.generation,
     };
-    const inventory = await new TicketReadyInventoryReader(
-      f.storage,
-      f.clock,
-    ).read(f.consumerId, f.ready.id, query);
+    const inventory = await readyProofReader(f).read(
+      f.consumerId,
+      f.ready.id,
+      query,
+    );
     expect(inventory!.objects).toHaveLength(5);
     expect(
       inventory!.objects.filter((o) => o.kind === "container"),
@@ -1088,7 +1121,7 @@ it.each([false, true])(
     expect((await f.queries.get(f.consumerId, f.ready.id))!.phase).toBe(
       "released",
     );
-    const proof = (await new TicketCleanupProofReader(f.storage, f.clock).read(
+    const proof = (await cleanupProofReader(f).read(
       f.consumerId,
       f.ready.id,
       query,
@@ -1138,11 +1171,7 @@ it("freezes explicit host scope through Provider and cleanup despite a newer emp
     generation: f.ready.lease!.generation,
   };
   expect(
-    await new TicketReadyInventoryReader(f.storage, f.clock).read(
-      f.consumerId,
-      f.ready.id,
-      query,
-    ),
+    await readyProofReader(f).read(f.consumerId, f.ready.id, query),
   ).toMatchObject({ completeness: "complete" });
   const frozen = await f.storage.get<{ accepted_contract_json: string }>(
     "SELECT accepted_contract_json FROM tickets WHERE id=?",
@@ -1205,11 +1234,7 @@ it("freezes explicit host scope through Provider and cleanup despite a newer emp
     f.networkResult.mock.calls.some(([c]) => c.kind === "network.remove"),
   ).toBe(true);
   expect(
-    await new TicketCleanupProofReader(f.storage, f.clock).read(
-      f.consumerId,
-      f.ready.id,
-      query,
-    ),
+    await cleanupProofReader(f).read(f.consumerId, f.ready.id, query),
   ).toMatchObject({ providerCleanup: "complete" });
   expect(f.transport.deletes).toHaveLength(3);
 });
@@ -1460,7 +1485,7 @@ it.each([false, true])(
     await f.worker.reconcile();
     const b = (await f.queries.get(f.consumerId, second.ticketId))!;
     expect(b.phase).toBe("ready");
-    const reader = new TicketReadyInventoryReader(f.storage, f.clock);
+    const reader = readyProofReader(f);
     const aQuery = {
       leaseId: f.ready.lease!.id,
       generation: f.ready.lease!.generation,
@@ -1482,7 +1507,7 @@ it.each([false, true])(
       expectedGeneration: aQuery.generation,
     });
     await f.worker.reconcileCleanupLane();
-    const aProof = (await new TicketCleanupProofReader(f.storage, f.clock).read(
+    const aProof = (await cleanupProofReader(f).read(
       f.consumerId,
       f.ready.id,
       aQuery,
@@ -1508,11 +1533,7 @@ it.each([false, true])(
     });
     await f.worker.reconcileCleanupLane();
     expect(
-      (await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        b.id,
-        bQuery,
-      ))!.receipts,
+      (await cleanupProofReader(f).read(f.consumerId, b.id, bQuery))!.receipts,
     ).toHaveLength(5);
     if (dockerBridge) expect(f.networkResult).not.toHaveBeenCalled();
     expect(f.transport.deletes).toHaveLength(10);
@@ -1552,22 +1573,15 @@ it.each([false, true])(
       generation: ready.lease!.generation,
     };
     expect(
-      await new TicketReadyInventoryReader(f.storage, f.clock).read(
-        f.consumerId,
-        ready.id,
-        query,
-      ),
+      await readyProofReader(f).read(f.consumerId, ready.id, query),
     ).toMatchObject({ completeness: "complete" });
     await f.tickets.cancel(ready.id, f.consumerId, "consumer_release", {
       expectedGeneration: query.generation,
     });
     await f.worker.reconcileCleanupLane();
     expect(
-      (await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        ready.id,
-        query,
-      ))!.receipts,
+      (await cleanupProofReader(f).read(f.consumerId, ready.id, query))!
+        .receipts,
     ).toHaveLength(5);
   },
 );
@@ -1582,7 +1596,7 @@ it("rejects mutated member image, role and state facts from the actual persisted
     "SELECT actual_resources_json FROM allocations WHERE ticket_id=?",
     [f.ready.id],
   ))!.actual_resources_json;
-  const reader = new TicketReadyInventoryReader(f.storage, f.clock);
+  const reader = readyProofReader(f);
   for (const change of [
     { artifactDigest: "sha256:" + "c".repeat(64) },
     { memberName: "workload" },
@@ -1651,11 +1665,10 @@ it.each([
     const lease = f.ready.lease;
     if (lease)
       await expect(
-        new TicketCleanupProofReader(f.storage, f.clock).read(
-          f.consumerId,
-          f.ready.id,
-          { leaseId: lease.id, generation: lease.generation },
-        ),
+        cleanupProofReader(f).read(f.consumerId, f.ready.id, {
+          leaseId: lease.id,
+          generation: lease.generation,
+        }),
       ).rejects.toMatchObject({ code: "conflict" });
     await f.tickets.cancel(
       f.ready.id,
@@ -1714,7 +1727,7 @@ it.each([
       ),
     ).toBeUndefined();
     const query = { leaseId: lease.id, generation: lease.generation };
-    const reader = new TicketCleanupProofReader(f.storage, f.clock);
+    const reader = cleanupProofReader(f);
     const proof = (await reader.read(f.consumerId, ticket.id, query))!;
     expect(proof).toMatchObject({
       version: "1.1",
@@ -1912,7 +1925,7 @@ it.each([
       expectedGeneration: query.generation,
     });
     await f.worker.reconcileCleanupLane();
-    const proof = await new TicketCleanupProofReader(f.storage, f.clock).read(
+    const proof = await cleanupProofReader(f).read(
       f.consumerId,
       f.ready.id,
       query,
@@ -1963,7 +1976,7 @@ it("keeps the accepted native bridge mode through a newer filtered profile and r
     expectedGeneration: query.generation,
   });
   await f.worker.reconcileCleanupLane();
-  const reader = new TicketCleanupProofReader(f.storage, f.clock);
+  const reader = cleanupProofReader(f);
   const proof = (await reader.read(f.consumerId, f.ready.id, query))!;
   expect(
     proof.receipts.find((r) => r.kind === "network_policy")!.networkRules,
@@ -2004,11 +2017,7 @@ it.each(["extraAttachment", "publishedHostPort"] as const)(
     });
     await f.worker.reconcileCleanupLane();
     expect(
-      await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        f.ready.id,
-        query,
-      ),
+      await cleanupProofReader(f).read(f.consumerId, f.ready.id, query),
     ).toMatchObject({
       version: "1.1",
       outcome: "reclaimed",
@@ -2043,11 +2052,7 @@ it.each([
     });
     await f.worker.reconcileCleanupLane();
     expect(
-      await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        f.ready.id,
-        query,
-      ),
+      await cleanupProofReader(f).read(f.consumerId, f.ready.id, query),
     ).toMatchObject({
       version: "1.1",
       outcome: "reclaimed",
@@ -2160,11 +2165,10 @@ it("recovers ordinary Docker provisioning after five transient manifest failures
   await f.worker.reconcileCleanupLane();
   expect(
     (
-      await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        ready.id,
-        { leaseId: ready.lease!.id, generation: ready.lease!.generation },
-      )
+      await cleanupProofReader(f).read(f.consumerId, ready.id, {
+        leaseId: ready.lease!.id,
+        generation: ready.lease!.generation,
+      })
     ).providerCleanup,
   ).toBe("complete");
 });
@@ -2199,11 +2203,10 @@ it("keeps claim, renew and cleanup independent of historical Docker report dates
   await f.worker.reconcileCleanupLane();
   expect(
     (
-      await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        ready.id,
-        { leaseId: ready.lease!.id, generation: ready.lease!.generation },
-      )
+      await cleanupProofReader(f).read(f.consumerId, ready.id, {
+        leaseId: ready.lease!.id,
+        generation: ready.lease!.generation,
+      })
     ).providerCleanup,
   ).toBe("complete");
 });
@@ -2864,11 +2867,10 @@ it.each(["create", "start"] as const)(
         "released",
       );
       expect(
-        await new TicketCleanupProofReader(f.storage, f.clock).read(
-          f.consumerId,
-          f.ready.id,
-          { leaseId: f.ready.lease!.id, generation: f.ready.lease!.generation },
-        ),
+        await cleanupProofReader(f).read(f.consumerId, f.ready.id, {
+          leaseId: f.ready.lease!.id,
+          generation: f.ready.lease!.generation,
+        }),
       ).toMatchObject({ version: "1.1", outcome: "reclaimed" });
     }
   },
@@ -2916,11 +2918,10 @@ it("retains a Runtime conflict on its original operation without changing pre-re
   await f.worker.reconcileCleanupLane();
   expect(
     (
-      await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        pending.id,
-        { leaseId: pending.lease!.id, generation: pending.lease!.generation },
-      )
+      await cleanupProofReader(f).read(f.consumerId, pending.id, {
+        leaseId: pending.lease!.id,
+        generation: pending.lease!.generation,
+      })
     ).providerCleanup,
   ).toBe("complete");
 });
@@ -2959,11 +2960,10 @@ it("retains an opaque execution failure only as its known phase and operation re
   await f.worker.reconcileCleanupLane();
   expect(
     (
-      await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        ticket.id,
-        { leaseId: ticket.lease!.id, generation: ticket.lease!.generation },
-      )
+      await cleanupProofReader(f).read(f.consumerId, ticket.id, {
+        leaseId: ticket.lease!.id,
+        generation: ticket.lease!.generation,
+      })
     ).providerCleanup,
   ).toBe("complete");
 });
@@ -3016,22 +3016,14 @@ it.each([false, true])(
       generation: f.ready.lease!.generation,
     };
     expect(
-      await new TicketReadyInventoryReader(f.storage, f.clock).read(
-        f.consumerId,
-        f.ready.id,
-        query,
-      ),
+      await readyProofReader(f).read(f.consumerId, f.ready.id, query),
     ).toMatchObject({ completeness: "complete" });
     await f.tickets.cancel(f.ready.id, f.consumerId, "consumer_release", {
       expectedGeneration: query.generation,
     });
     await f.worker.reconcileCleanupLane();
     expect(
-      await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        f.ready.id,
-        query,
-      ),
+      await cleanupProofReader(f).read(f.consumerId, f.ready.id, query),
     ).toMatchObject({ providerCleanup: "complete" });
     expect(f.transport.deletes).toHaveLength(group ? 5 : 3);
     expect(f.networkResult).not.toHaveBeenCalled();
@@ -3137,11 +3129,7 @@ it.each([
     });
     await f.worker.reconcileCleanupLane();
     expect(
-      await new TicketCleanupProofReader(f.storage, f.clock).read(
-        f.consumerId,
-        f.ready.id,
-        query,
-      ),
+      await cleanupProofReader(f).read(f.consumerId, f.ready.id, query),
     ).toMatchObject({
       version: "1.1",
       providerCleanup: "complete",

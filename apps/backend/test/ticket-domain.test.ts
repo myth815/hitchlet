@@ -4,10 +4,7 @@ import {
   claimConsumesCapacity,
   fits,
 } from "../src/capacity/claims/capacity.js";
-import {
-  leaseDeadline,
-  terminalReasonFor,
-} from "../src/tickets/domain/ticket.js";
+import { leaseDeadline, terminalReasonFor } from "@hitchlet/tickets";
 
 describe("Ticket and capacity rules", () => {
   it("keeps the first terminal decision and sends allocated Tickets through cleanup", () => {

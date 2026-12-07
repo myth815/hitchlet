@@ -12,7 +12,12 @@ import { SQLiteMachineNodeStore } from "../../inventory/storage/machine-node-sto
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import type { Storage } from "../../persistence/index.js";
 import { integer, type Row } from "../../persistence/row-values.js";
-import { TicketQueries, TicketService } from "../../tickets/index.js";
+import {
+  createTicketQueries,
+  type TicketQueries,
+  createTicketService,
+  type TicketService,
+} from "../../tickets/index.js";
 import { ApplicationError } from "../../common/application-error.js";
 import { roleScopes } from "../../access/authorization/role-scopes.js";
 import { isNodeObservationFresh } from "../../capacity/index.js";
@@ -40,8 +45,8 @@ export class ManagementService {
     this.inventory = new SQLiteMachineNodeStore(db, now);
     this.operationStore = new SQLiteOperationStore(db);
     this.configuration = new SQLiteManagementStore(db, now);
-    this.tickets = new TicketQueries(db, now);
-    this.commands = new TicketService({
+    this.tickets = createTicketQueries(db, now);
+    this.commands = createTicketService({
       storage: db,
       now,
       ...(enabledExecutionMode ? { enabledExecutionMode } : {}),

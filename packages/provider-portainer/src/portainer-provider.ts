@@ -14,7 +14,6 @@ import {
 } from "./portainer-request-error.js";
 import type { PortainerEvidence } from "./types.js";
 import { resourceManifest } from "@hitchlet/environments";
-import { supportsContainerEntrypoint } from "@hitchlet/contracts/internal";
 import { createHash, randomUUID } from "node:crypto";
 import { probeSsh } from "@hitchlet/provider-ssh";
 import type {
@@ -54,8 +53,8 @@ import type {
 import {
   dockerImageReferencePath,
   supportsDockerDistributionPlatform,
+  supportsPortainerImageAccess,
 } from "@hitchlet/images";
-import { supportsNodeSshRecipe } from "@hitchlet/images";
 import {
   containerToolRootMount,
   hasPortainerToolRoot,
@@ -2910,8 +2909,8 @@ function assertDockerRecipe(plan: ProvisionPlan) {
     );
 
   if (
-    plan.accessProtocol === "none" &&
-    supportsContainerEntrypoint(
+    !supportsPortainerImageAccess(
+      plan.accessProtocol,
       {
         bootstrap: plan.bootstrap,
         ...(plan.containerGroup === undefined
@@ -2920,11 +2919,6 @@ function assertDockerRecipe(plan: ProvisionPlan) {
       },
       plan.access,
     )
-  )
-    return;
-  if (
-    plan.accessProtocol !== "ssh" ||
-    !supportsNodeSshRecipe({ bootstrap: plan.bootstrap }, plan.access)
   )
     throw new Error(
       "Only the fixed Docker bootstrap/access recipes are supported by this Provider",

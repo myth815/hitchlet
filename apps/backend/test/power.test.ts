@@ -13,7 +13,7 @@ import {
   startPowerRecovery,
 } from "../src/maintenance/power/power.js";
 import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
-import { TicketService } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { HostAgents } from "../src/inventory/agents/host-agents.js";
 import {
   PowerPolicySchema,
@@ -510,7 +510,7 @@ describe("persistent isolated power previews", () => {
     const network = (await f.db.get<{ id: string }>(
       "SELECT id FROM network_profiles",
     ))!.id;
-    const tickets = new TicketService({ storage: f.db, now: f.clock });
+    const tickets = createTicketService({ storage: f.db, now: f.clock });
     await tickets.acquire(consumer, randomUUID(), {
       image: { versionId: image },
       networkProfileId: network,

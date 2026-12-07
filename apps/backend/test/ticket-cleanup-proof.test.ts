@@ -3,10 +3,8 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
-import {
-  TicketCleanupProofReader,
-  TICKET_CLEANUP_PROOF_SQL,
-} from "../src/tickets/fulfillment/ticket-cleanup-proof.js";
+import { TicketCleanupProofReader } from "@hitchlet/tickets/fulfillment";
+import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
 import { registerCleanupProofRoute } from "../src/tickets/http/cleanup-proof-route.js";
 import { resourceManifest } from "../src/environments/index.js";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
@@ -210,10 +208,11 @@ function reader(f: Fixture, bigint = false) {
   );
   return {
     service: new TicketCleanupProofReader(
-      {
+      new SQLiteTicketProofStore({
         get: async <T>(sql: string, params?: readonly unknown[]) =>
           (await get(sql, params)) as T | undefined,
-      },
+      }),
+      resourceManifest,
       () => 6000,
     ),
     get,
@@ -376,12 +375,12 @@ describe("owner-bound immutable cleanup proof", () => {
       expect(proof!.objects).toHaveLength(3);
       expect(proof!.receipts).toHaveLength(3);
       expect(JSON.stringify(proof)).not.toContain("DO_NOT_DISCLOSE");
-      expect(get).toHaveBeenCalledExactlyOnceWith(TICKET_CLEANUP_PROOF_SQL, [
-        ids.ticket,
-        ids.consumer,
-        ids.lease,
-        1,
-      ]);
+      expect(get).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(
+          "WHERE t.id=? AND t.consumer_id=? AND l.id=? AND l.generation=?",
+        ),
+        [ids.ticket, ids.consumer, ids.lease, 1],
+      );
       expect(() =>
         f.db.prepare("UPDATE tickets SET phase='ready'").run(),
       ).toThrow(/readonly/i);

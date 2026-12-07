@@ -3,6 +3,7 @@ import { isIPv4 } from "node:net";
 import ssh2 from "ssh2";
 import {
   canonicalTartNetworkPlan,
+  hasFixedSshEndpoint,
   tartGuestBootstrapReceiptSchema,
   tartGuestBootstrapRequestSchema,
   tartInspectionSchema,
@@ -928,10 +929,7 @@ function assertSupportedPlan(plan: ProvisionPlan): void {
     plan.access.discovery !== "guest_ipv4" ||
     plan.access.readiness !== "authenticated_ssh" ||
     plan.accessProtocol !== "ssh" ||
-    plan.access.accessProtocols.length !== 1 ||
-    plan.access.accessProtocols[0] !== "ssh" ||
-    plan.access.ports.length !== 1 ||
-    plan.access.ports[0] !== 22 ||
+    !hasFixedSshEndpoint(plan.access.accessProtocols, plan.access.ports) ||
     plan.resolved.mounts.length > 0 ||
     plan.resources.scratchEnforcement === "required" ||
     plan.resources.accelerators.length > 0

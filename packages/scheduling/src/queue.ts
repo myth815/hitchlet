@@ -1,26 +1,19 @@
+import type {
+    PlacementAllocation,
+    PlacementIntent,
+    PlacementReservationOutcome as PlacementCommit,
+    TicketPlacementAssessment as QueueAssessment,
+    TicketReservation,
+} from "@hitchlet/contracts/ticket-admission";
 import { availability, type CandidateDecision } from "./placement.js";
 
-/** Placement of a Ticket that won the original reservation transaction. */
-export interface TicketReservation
-{
-    /** Original queued Ticket. */
-    readonly ticketId: string;
-    /** Newly reserved allocation. */
-    readonly allocationId: string;
-    /** Node selected for the allocation. */
-    readonly nodeId: string;
-}
-
-/** Final assessment of an unchanged queued Ticket. */
-export interface QueueAssessment
-{
-    /** Ordered, deduplicated reasons explaining current availability. */
-    readonly reasonCodes: readonly string[];
-    /** Number of matching nodes, without counting several artifacts per node. */
-    readonly matchingNodeCount: number;
-    /** Whether the environment is supported and currently available. */
-    readonly availability: ReturnType<typeof availability>;
-}
+export type {
+    PlacementAllocation,
+    PlacementIntent,
+    PlacementReservationOutcome as PlacementCommit,
+    TicketPlacementAssessment as QueueAssessment,
+    TicketReservation,
+} from "@hitchlet/contracts/ticket-admission";
 
 /** Queue entry with its adapter's candidate and assessment operations. */
 export interface QueuedPlacement
@@ -81,43 +74,6 @@ interface EligiblePlacement
     readonly kind: "eligible";
     /** Commit capability tied to this candidate snapshot. */
     readonly reservation: PreparedPlacement;
-}
-
-/** Tentative identities assigned to one attempt before testing quota. */
-export interface PlacementAllocation
-{
-    /** New allocation identifier. */
-    readonly allocationId: string;
-    /** Corresponding capacity claim identifier. */
-    readonly claimId: string;
-}
-
-/** Identities for the lease and operation created with the allocation. */
-export interface PlacementIntent extends PlacementAllocation
-{
-    /** Original lease attached to the new allocation. */
-    readonly leaseId: string;
-    /** Original provision intent brokered by the controller. */
-    readonly operationId: string;
-}
-
-/** Result from the transaction that rechecks and attempts to record this reservation. */
-export type PlacementCommit = ReservedPlacement | ChangedPlacement;
-
-/** The reservation and its companion effects committed. */
-interface ReservedPlacement
-{
-    /** The candidate won the versioned transaction. */
-    readonly kind: "reserved";
-}
-
-/** The candidate's original facts changed before it could reserve. */
-interface ChangedPlacement
-{
-    /** A version or admission fence prevented the reservation. */
-    readonly kind: "changed";
-    /** Blockers seen when reading the current reservation facts. */
-    readonly reasons: readonly string[];
 }
 
 /** Commit operation bound to the candidate and the same read snapshot. */

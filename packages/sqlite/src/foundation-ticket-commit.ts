@@ -6,6 +6,7 @@ import {
     type TicketLedger,
 } from '@differentiableai/foundation/tickets';
 import type { FoundationTicketWrite, Statement } from './protocol.js';
+import { sqliteCurrentTimeMs } from './transaction-clock.js';
 
 /** Commit position and original history read while holding SQLite's write lock. */
 interface FoundationTicketPosition
@@ -56,8 +57,7 @@ export function commitFoundationTicket(
             return { kind: 'conflict' };
         }
         const clock: bigint | undefined = database.prepare<[], bigint>(
-            `SELECT CAST(strftime('%s','now') AS INTEGER) * 1000
-                    + CAST(substr(strftime('%f','now'),4,3) AS INTEGER)`,
+            `SELECT ${sqliteCurrentTimeMs}`,
         ).pluck().get();
         if (clock === undefined)
         {

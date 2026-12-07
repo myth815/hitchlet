@@ -4,6 +4,7 @@ import {
   TicketReadyInventorySchema,
 } from "./ready-inventory.js";
 import { z } from "zod";
+import { EnvironmentLifecycleSchema } from "./environment-lifecycle.js";
 import {
   CleanupProofQuerySchema,
   CleanupProofHttpQuerySchema,
@@ -524,6 +525,11 @@ const ticketViewObjectSchema = TicketSummarySchema.extend({
 // The object schema performs full strict runtime validation; this annotation preserves exactOptionalPropertyTypes at the public DTO boundary.
 export const TicketViewSchema: z.ZodType<TicketView> =
   ticketViewObjectSchema as z.ZodType<TicketView>;
+/** Decodes the persisted Ticket DTO fields before health policy interprets the observation. */
+export const TicketDetailFieldsSchema: z.ZodType<Omit<TicketView, "health">> =
+  ticketViewObjectSchema.omit({ health: true }) as z.ZodType<
+    Omit<TicketView, "health">
+  >;
 export const ConsumerTicketViewSchema: z.ZodType<ConsumerTicketView> =
   ticketViewObjectSchema.extend({
     ...consumerTicketProgressShape,
@@ -559,6 +565,7 @@ export const EnvironmentViewSchema = z
       "error",
     ]),
     cleanupStatus: z.enum(["pending", "running", "blocked", "complete"]),
+    lifecycle: EnvironmentLifecycleSchema.optional(),
     drainRequested: z.boolean(),
     createdAt: utc,
     updatedAt: utc,

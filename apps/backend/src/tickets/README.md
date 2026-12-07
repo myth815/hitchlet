@@ -6,7 +6,7 @@ Foundation 负责通用契约、当事人、命令、状态转换、修订和回
 
 ## 1. 从 Foundation 复用什么
 
-现有桥接用 `Ticket<LeaseContractScope, LeaseContractEvidence>` 与 `TicketManager`。Hitchlet 把稳定的消费者 ID 映射为履约方，把控制器映射为签发方，把已认证并核实的执行结果映射为证据提供方。资源范围含 Ticket ID、CPU、内存和临时盘请求。证据绑定原环境分配、租约、代次、控制版本和操作 ID。凭据轮换不会改变契约当事人。[契约桥接与证据政策](./contract/foundation-lease-contracts.ts)
+现有桥接用 `Ticket<LeaseContractScope, LeaseContractEvidence>` 与 `TicketManager`。Hitchlet 把稳定的消费者 ID 映射为履约方，把控制器映射为签发方，把已认证并核实的执行结果映射为证据提供方。资源范围含 Ticket ID、CPU、内存和临时盘请求。证据绑定原环境分配、租约、代次、控制版本和操作 ID。凭据轮换不会改变契约当事人。[契约桥接与证据政策](../../../../packages/sqlite/src/tickets/hitchlet-ticket-ledger.ts)
 
 | 业务事实 | Foundation 语义 | 当前接入 |
 | --- | --- | --- |
@@ -54,14 +54,14 @@ Foundation 负责通用契约、当事人、命令、状态转换、修订和回
 
 | 实现位置 | 职责 |
 | --- | --- |
-| [申请规则](./domain/admission.ts)、[阶段和期限](./domain/ticket.ts) | Ticket 的申请规范、阶段、终止和期限规则。通用容量计算由 [资源域](../capacity/claims/capacity.ts) 提供。 |
+| [申请规则](../../../../packages/tickets/src/policy/admission.ts)、[阶段和期限](../../../../packages/tickets/src/policy/lifecycle.ts) | Ticket 的申请规范、阶段、终止和期限规则。通用容量计算由 [资源域](../capacity/claims/capacity.ts) 提供。 |
 | [`TicketService`](./lifecycle/tickets.ts) | 预检、申请、调度匹配、预留、冻结执行绑定、取消和撤销。Simulator 启动装配通过原服务刷新测试观测。 |
-| [`TicketCommandService`](../../../../packages/ticket-lifecycle/src/commands.ts)、[`LeaseService`](./lifecycle/leases.ts) | 既有票写命令和幂等、首次接用、续租与原提案对账。 |
-| [期限裁决](./lifecycle/ticket-deadlines.ts)、[到期与终止写入](./storage/ticket-deadline-store.ts) | 读取到期票，裁决终止原因并写入原清理意图。共享执行器通过同一入口提交资源丢失的终止证据。 |
-| [Foundation 桥接](./contract/foundation-lease-contracts.ts)、[账本适配器](../../../../packages/sqlite/src/tickets/foundation-ticket-store.ts)、[账本提交](../../../../packages/sqlite/src/foundation-ticket-commit.ts)、[租约提交窗口](../../../../packages/sqlite/src/tickets/foundation-lease-window.ts) | Hitchlet 对 Foundation 工具的接线，包括当事人、证据规则、命令与 SQLite 写入。 |
-| [`SQLiteTicketStore`](../../../../packages/sqlite/src/tickets/reservation-store.ts)、[续租存储](../../../../packages/sqlite/src/tickets/renewal-store.ts)、[终止上下文](../../../../packages/ticket-lifecycle/src/termination-context.ts) | Ticket 和租约的持久化入口，预留与续租所需的短事务。终止事务在 [SQLite 适配包](../../../../packages/sqlite/src/tickets/termination-store.ts)。 |
-| [`TicketQueries`](./read/queries.ts)、[票据读取存储](../../../../packages/sqlite/src/tickets/read-store.ts) | 读取 Ticket 列表、详情、冻结授权和关联环境引用。环境与镜像用各自的查询服务，按票事件复用 [资源事件读取](../audit/resource-history/resource-event-reader.ts)。管理查票经过原授权链。 |
-| [就绪清单](./fulfillment/ticket-ready-inventory.ts)、[容器组清单](./fulfillment/group-inventory.ts)、[回收证明](./fulfillment/ticket-cleanup-proof.ts)、[未就绪回收证明](./fulfillment/pre-ready-cleanup-proof.ts) | 已经查实的票据证据与对外读模型。未就绪分支核对原分配和创建记录，当前实现有 Portainer 证据范围。 |
+| [`TicketCommandService`](../../../../packages/tickets/src/lifecycle/commands.ts)、[`LeaseService`](../../../../packages/leases/src/renewals.ts) | 既有票写命令和幂等、首次接用、续租与原提案对账。 |
+| [期限裁决](../../../../packages/tickets/src/lifecycle/ticket-deadlines.ts)、[到期与终止写入](../../../../packages/sqlite/src/tickets/deadline-store.ts) | 读取到期票，裁决终止原因并写入原清理意图。共享执行器通过同一入口提交资源丢失的终止证据。 |
+| [Foundation 桥接](../../../../packages/sqlite/src/tickets/hitchlet-ticket-ledger.ts)、[账本适配器](../../../../packages/sqlite/src/tickets/foundation-ticket-store.ts)、[账本提交](../../../../packages/sqlite/src/foundation-ticket-commit.ts)、[租约提交窗口](../../../../packages/sqlite/src/tickets/foundation-lease-window.ts) | Hitchlet 对 Foundation 工具的接线，包括当事人、证据规则、命令与 SQLite 写入。 |
+| [`SQLiteTicketStore`](../../../../packages/sqlite/src/tickets/reservation-store.ts)、[续租存储](../../../../packages/sqlite/src/tickets/renewal-store.ts)、[终止上下文](../../../../packages/tickets/src/lifecycle/termination-store.ts) | Ticket 和租约的持久化入口，预留与续租所需的短事务。终止事务在 [SQLite 适配包](../../../../packages/sqlite/src/tickets/termination-store.ts)。 |
+| [`TicketQueries`](../../../../packages/tickets/src/lifecycle/ticket-queries.ts)、[票据读取存储](../../../../packages/sqlite/src/tickets/read-store.ts) | 读取 Ticket 列表、详情、冻结授权和关联环境引用。环境与镜像用各自的查询服务，按票事件复用 [资源事件读取](../../../../packages/audit/src/resource-events.ts)。管理查票经过原授权链。 |
+| [就绪清单](../../../../packages/tickets/src/fulfillment/ticket-ready-inventory.ts)、[容器组清单](../../../../packages/tickets/src/fulfillment/group-inventory.ts)、[回收证明](../../../../packages/tickets/src/fulfillment/ticket-cleanup-proof.ts)、[未就绪回收证明](../../../../packages/tickets/src/fulfillment/pre-ready-cleanup-proof.ts) | Ticket 校验并呈现已查实的证据。查询走[共享接口](../../../../packages/contracts/src/ticket-proof.ts)和 [SQLite 适配器](../../../../packages/sqlite/src/tickets/proof-store.ts)。未就绪分支核对原分配和创建记录，当前覆盖 Portainer 证据。 |
 | [共享执行器](../execution/operations/operation-worker.ts)、[操作存储](../../../../packages/sqlite/src/execution/operation-store.ts)、[后台循环](../entrypoints/background/controller-lanes.ts) | 按持久操作认领、检查、重试及清理，服务租客分配、镜像验证和平台环境。执行器通过 Ticket 入口写回对应契约事实，沿用原子清理事务。 |
 | [访问材料](../access/issuance/access.ts)、[控制台](../access/console/console.ts)、[一次性凭据](../access/console/console-credentials.ts)、[VS Code](../tooling/activations/foundation-vscode-tools.ts) | 由各能力服务处理，并读取当前租约和分配事实以验证授权。 |
 | [管理用例](../workflows/manage-platform/management.ts)、[管理路由](../entrypoints/management-http/management-routes.ts) | 管理侧的授权预检、列表、详情、撤销、时间线和按票诊断复用 Ticket。管理总览、节点、镜像和通用操作入口保留原主管模块。 |
@@ -115,7 +115,7 @@ SDK 的 `resume` 用同一请求、标识和幂等键接续受支持的原命令
 | 准备、读取控制台凭据 | `POST T/console-credentials`、`GET T/console-credentials` | 凭据按当前代次和租约读取。两种动作均要求 `tickets:write`，凭据经受控响应返回。 |
 | 挂载 VS Code `mountVsCode` | `POST T/tools/vscode` | 在支持的运行时上，按当前已接用租约、分配代次和工具包摘要执行挂载，按原操作确认结果。 |
 
-计划中的 `src/tickets` 为调用方提供具名命令、授权查询和租约上下文校验。连接、控制台和工具模块使用同一个租约校验。后端模块用 Foundation 的 `IEventSource.subscribe` 订阅提交后的 Ticket 事实。预留、期限对账、原生结果收口和数据库事务由后台装配调用专用入口。环境服务按 Ticket 提供的环境引用定位拓扑。
+应用的 `src/tickets` 装配 `@hitchlet/tickets` 的具名命令与授权查询，以及 `@hitchlet/leases` 的接用和续租。连接、控制台和工具模块使用同一个租约校验。后端模块用 Foundation 的 `IEventSource.subscribe` 订阅提交后的 Ticket 事实。预留、期限对账、原生结果收口和数据库事务由后台装配调用专用入口。环境服务按 Ticket 提供的环境引用定位拓扑。
 
 [当前 HTTP 装配](../bootstrap/app.ts) · [管理 HTTP](../entrypoints/management-http/management-routes.ts) · [公共 DTO](../../../../packages/contracts/src/consumer.ts) · [SDK 的命令与查询](../../../../packages/sdk/src/tickets.ts)
 
@@ -145,26 +145,15 @@ SDK 的 `resume` 用同一请求、标识和幂等键接续受支持的原命令
 
 TurboCli 现行云线在启动自己的 worker 前会核对实际交付的网关与卷，并在 Hitchlet 回收查实后清理自己负责的配套资源。单票应提供这类交接确实依赖的环境身份、交付结果和回收结果，确有需要时提供相关证据引用。访问凭据、控制台与按需挂载 VS Code 各由对应能力提供，Ticket 提供已授权的环境入口。预检是申请界面的辅助能力，提交直接完成当场能做的裁决。
 
-[现行接用与续租裁决](./lifecycle/leases.ts) · [终止上下文](../../../../packages/ticket-lifecycle/src/termination-context.ts) · [执行与清理记录](../../../../packages/sqlite/src/execution/operation-store.ts)
+[现行接用与续租裁决](./lifecycle/leases.ts) · [终止上下文](../../../../packages/tickets/src/lifecycle/termination-store.ts) · [执行与清理记录](../../../../packages/sqlite/src/execution/operation-store.ts)
 
 ## 4. 包结构
 
-```text
-src/tickets/
-├── index.ts       模块入口，供 HTTP、管理面和后台装配调用
-├── domain/        申请规则、阶段、期限和终止语义
-├── contract/      Foundation 类型、命令映射和证据规则
-├── lifecycle/     申请、预留、接用、续租、到期和终止用例
-├── fulfillment/  交付与回收证明、容器组清单
-├── events/        已提交事实和进程内订阅入口
-├── read/          Ticket 列表、详情与消费者状态投影
-├── storage/       Ticket 与 Foundation 的专属存储和事务拼接
-└── http/          Ticket 路由和 DTO 适配
-```
+[`@hitchlet/tickets`](../../../../packages/tickets/src/index.ts) 是业务入口。其 `admission/` 管申请、截止和预留意图，`contract/` 管单票契约，`lifecycle/` 管查询、命令、到期与收回，`fulfillment/` 校验交付和回收证据。环境健康的原始观察由读取端口提供，消费侧状态由 Ticket 解释。
 
-[`index.ts`](./index.ts) 集中导出路由注册、票据和租约服务以及后台事件。SQLite Worker 直接加载 Ticket 的事务适配器来提交账本。HTTP 调用以已认证身份和原 Ticket 为边界，后台按原操作上下文推进。
+[`@hitchlet/leases`](../../../../packages/leases/src/index.ts) 处理首用、续租和自动对账。[`@hitchlet/environment-lifecycle`](../../../../packages/environment-lifecycle/src/index.ts) 处理物理交付与清理。执行侧通过 Contract 将已核实的资源丢失报告给 [Ticket 归还入口](../../../../packages/tickets/src/lifecycle/ticket-returns.ts)。候选镜像的访问配方由已装配的 Provider 能力接口判定。
 
-共享数据库 Worker、迁移、`allocations`、`capacity_claims`、`operations`、`managed_resources` 和通用幂等底座由当前模块继续提供。它们同时承载租客分配、镜像验证和平台自持基础设施。宿主、父子池、Provider、Agent、网络与存储 Profile、镜像目录、通用 HTTP 和 SDK 继续建立在原接口上。[共享执行接口](../execution/ports/execution-port.ts) · [平台 Ubuntu 环境](../workflows/manage-infrastructure/hyperv-ubuntu.ts) · [共享 SQLite Worker](../../../../packages/sqlite/src/worker.ts)
+Backend 的 [Ticket 入口](./index.ts) 装配服务、订阅和 HTTP 路由，按已认证身份调用业务接口。[SQLite 适配器](../../../../packages/sqlite/src/tickets/index.ts) 解码事实、持有写锁，并在同一事务提交 Foundation 账本、业务写入及回执。共享表继续服务租客分配、镜像验证与平台自持环境。
 
 ## 5. Ticket 提交后广播，业务监听器接续
 

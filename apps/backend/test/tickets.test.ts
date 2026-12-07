@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { TicketQueries } from "../dist/tickets/read/queries.js";
+import { createTicketQueries } from "../dist/tickets/read/queries.js";
 import { EnvironmentQueries } from "../dist/environments/index.js";
 import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
 import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
@@ -8,17 +8,20 @@ import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { openStorage } from "../dist/persistence/index.js";
-import { TicketService } from "../dist/tickets/lifecycle/tickets.js";
+import { createTicketService } from "../dist/tickets/lifecycle/tickets.js";
 import { OperationWorker } from "../dist/execution/operations/operation-worker.js";
 import { PersistentSimulator } from "../dist/execution/adapters/simulator.js";
 import { LeaseService } from "../src/tickets/lifecycle/leases.js";
 import { AccessService } from "../src/access/issuance/access.js";
+import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
 import type { ProvisionPlan } from "../src/execution/ports/execution-port.js";
 import { createHash } from "node:crypto";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
+import { openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
 import type {
   TartAllocationIdentity,
   TartGuestBootstrapReceipt,
@@ -31,7 +34,7 @@ import type {
 import { createTartExecutionComposition } from "../src/execution/adapters/tart/tart-runtime-composition.js";
 import { resolveTartCleanupRuntime } from "../src/execution/adapters/tart/tart-runtime-resolver.js";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
-import { TicketService as SourceTicketService } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketService as createSourceTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { ManagementService as SourceManagementService } from "../src/workflows/manage-platform/management.js";
 
 function tartNetworkObservation(
@@ -119,10 +122,14 @@ function tartNetworkCleanupReceipt(
 
 const dirs: string[] = [];
 const opened: Awaited<ReturnType<typeof openStorage>>[] = [];
-async function fixture(tartMode?: "isolated", now: number = 1_790_000_000_000) {
+async function fixture(
+  tartMode?: "isolated",
+  now: number = Date.now(),
+  open = openStorage,
+) {
   const dir = await mkdtemp(join(tmpdir(), "hitchlet-tickets-"));
   dirs.push(dir);
-  const storage = await openStorage(dir);
+  const storage = await open(dir);
   opened.push(storage);
   const auth = JSON.stringify({
     imageIds: "all",
@@ -301,8 +308,8 @@ async function fixture(tartMode?: "isolated", now: number = 1_790_000_000_000) {
     dir,
     now,
     storage,
-    service: new TicketService(serviceOptions),
-    sourceService: new SourceTicketService(serviceOptions),
+    service: createTicketService(serviceOptions),
+    sourceService: createSourceTicketService(serviceOptions),
   };
 }
 
@@ -513,7 +520,7 @@ describe("independent admission review", () => {
 describe("queued ticket fairness", () => {
   it("blocks a queued request for a disabled backend before capacity reservation", async () => {
     const unsupported = await fixture();
-    const closed = new SourceTicketService({
+    const closed = createSourceTicketService({
       storage: unsupported.storage,
       now: () => unsupported.now,
       enabledExecutionMode: "portainer",
@@ -539,7 +546,7 @@ describe("queued ticket fairness", () => {
     ).toBe(0);
 
     const simulator = await fixture();
-    const enabled = new SourceTicketService({
+    const enabled = createSourceTicketService({
       storage: simulator.storage,
       now: () => simulator.now,
       enabledExecutionMode: "simulator",
@@ -632,7 +639,7 @@ describe("queued scheduling explanations", () => {
             : "admission_closed";
       expect(
         (
-          await new TicketQueries(storage, () => now).get(
+          await createTicketQueries(storage, () => now).get(
             consumerId,
             waiting.ticketId,
           )
@@ -661,7 +668,7 @@ describe("queued scheduling explanations", () => {
       heavierRequest(2000),
     );
     expect(await service.reserveNext()).toBeNull();
-    const queries = new TicketQueries(storage, () => now);
+    const queries = createTicketQueries(storage, () => now);
     expect(
       (await queries.get(consumerId, waiting.ticketId))?.scheduling,
     ).toMatchObject({
@@ -696,7 +703,7 @@ describe("queued scheduling explanations", () => {
     expect(await service.reserveNext()).toBeNull();
     expect(
       (
-        await new TicketQueries(storage, () => now).get(
+        await createTicketQueries(storage, () => now).get(
           consumerId,
           waiting.ticketId,
         )
@@ -718,7 +725,7 @@ describe("queued scheduling explanations", () => {
       request(),
     );
     expect(await service.reserveNext()).toBeNull();
-    const queries = new TicketQueries(storage, () => now);
+    const queries = createTicketQueries(storage, () => now);
     expect(
       (await queries.get(consumerId, waiting.ticketId))?.scheduling,
     ).toMatchObject({
@@ -765,7 +772,7 @@ describe("queued scheduling explanations", () => {
       expect(await service.reserveNext()).toBeNull();
       expect(
         (
-          await new TicketQueries(storage, () => now).get(
+          await createTicketQueries(storage, () => now).get(
             consumerId,
             waiting.ticketId,
           )
@@ -796,7 +803,7 @@ describe("queued scheduling explanations", () => {
     expect(await service.reserveNext()).toBeNull();
     expect(
       (
-        await new TicketQueries(storage, () => now).get(
+        await createTicketQueries(storage, () => now).get(
           consumerId,
           waiting.ticketId,
         )
@@ -827,7 +834,7 @@ describe("queued scheduling explanations", () => {
     expect(await service.reserveNext()).toBeNull();
     expect(
       (
-        await new TicketQueries(storage, () => now).get(
+        await createTicketQueries(storage, () => now).get(
           consumerId,
           waiting.ticketId,
         )
@@ -997,6 +1004,173 @@ describe("SQLite Ticket admission", () => {
       ),
     ).toMatchObject({ n: 1n });
   });
+  it("reserves an earlier healthy Ticket without reading a later invalid queued payload", async () => {
+    const { service, storage, now } = await fixture();
+    const consumerId = "10000000-0000-4000-8000-000000000001";
+    const healthy = await service.acquire(
+      consumerId,
+      "healthy-first",
+      request(),
+    );
+    const laterTicketId = "ee2f9478-249f-4fe1-aa37-f0784c344deb";
+    await storage.run(
+      `INSERT INTO tickets(id,consumer_id,image_version_id,network_profile_revision_id,request_json,request_hash,accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,created_at_ms,updated_at_ms,queue_deadline_ms)
+       SELECT ?,consumer_id,image_version_id,network_profile_revision_id,'{}',request_hash,accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,?,?,queue_deadline_ms
+       FROM tickets WHERE id=?`,
+      [laterTicketId, now + 1, now + 1, healthy.ticketId],
+    );
+
+    expect(await service.reserveNext()).toMatchObject({
+      ticketId: healthy.ticketId,
+    });
+    expect(
+      await storage.get("SELECT phase FROM tickets WHERE id=?", [
+        laterTicketId,
+      ]),
+    ).toMatchObject({ phase: "queued" });
+  });
+
+  it("reserves an earlier healthy candidate without reading a later invalid artifact recipe", async () => {
+    const { service, storage } = await fixture();
+    const artifactId = "a0000000-0000-4000-8000-000000000002";
+    await storage.run(
+      `INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms)
+       SELECT ?,image_version_id,backend_kind,environment_kind,'arm64',guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms
+       FROM image_artifacts WHERE id='a0000000-0000-4000-8000-000000000001'`,
+      [artifactId],
+    );
+    const consumerId = "10000000-0000-4000-8000-000000000001";
+    const ticket = await service.acquire(
+      consumerId,
+      "healthy-candidate-first",
+      request(),
+    );
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM tickets t, json_each(t.request_json,'$.allowedArchitectures') a WHERE t.id=? AND a.value='arm64'",
+        [ticket.ticketId],
+      ),
+    ).toMatchObject({ n: 1n });
+    await storage.run(
+      "UPDATE image_artifacts SET access_recipe_json='[]' WHERE id=?",
+      [artifactId],
+    );
+
+    const reservation = await service.reserveNext();
+    expect(reservation).toMatchObject({ ticketId: ticket.ticketId });
+    expect(
+      await storage.get(
+        "SELECT image_artifact_id FROM allocations WHERE id=?",
+        [reservation?.allocationId],
+      ),
+    ).toMatchObject({
+      image_artifact_id: "a0000000-0000-4000-8000-000000000001",
+    });
+  });
+
+  it("skips a Ticket whose queue deadline passes while waiting for the SQLite write lock", async () => {
+    const { dir, now, service, storage } = await fixture(
+      undefined,
+      Date.now(),
+      openStorageForWriteLockTest,
+    );
+    const consumerId = "10000000-0000-4000-8000-000000000001";
+    const early = await service.acquire(
+      consumerId,
+      "expires-while-locked",
+      request(),
+    );
+    const later = await service.acquire(
+      consumerId,
+      "still-eligible",
+      request(),
+    );
+    const deadline = Date.now() + 1_000;
+    await storage.run(
+      "UPDATE tickets SET created_at_ms=?,queue_deadline_ms=? WHERE id=?",
+      [now - 1, deadline, early.ticketId],
+    );
+    const before = await storage.get(
+      "SELECT revision,snapshot_json FROM foundation_ticket_ledgers WHERE id=?",
+      [early.ticketId],
+    );
+    expect(before).toMatchObject({ revision: 1n });
+    const posted = Promise.withResolvers<number>();
+    const commit = storage.commitFoundationTicket.bind(storage);
+    storage.commitFoundationTicket = (write) => {
+      const attempt = commit(write);
+      if (write.ledgerId === early.ticketId) posted.resolve(Date.now());
+      return attempt;
+    };
+
+    const writer = new Database(join(dir, "hitchlet.sqlite"), {
+      fileMustExist: true,
+    });
+    try {
+      writer.exec("BEGIN IMMEDIATE");
+      const scheduling = service.reserveNext();
+      const postedAt = await Promise.race([
+        posted.promise,
+        scheduling.then(() => {
+          throw new Error(
+            "Scheduler finished without attempting the first reservation",
+          );
+        }),
+      ]);
+      expect(postedAt).toBeLessThan(deadline);
+
+      // The preceding commit and this read share SQLite's one worker queue. The read can only finish after the blocked writer.
+      const behindCommit = storage.get("SELECT 1");
+      const aheadOfRelease = await Promise.race([
+        behindCommit.then(() => true),
+        delay(Math.max(0, deadline - Date.now()) + 20, false),
+      ]);
+      expect(aheadOfRelease).toBe(false);
+      expect(Date.now()).toBeGreaterThanOrEqual(deadline);
+
+      writer.exec("ROLLBACK");
+      await behindCommit;
+      expect(await scheduling).toMatchObject({ ticketId: later.ticketId });
+    } finally {
+      if (writer.inTransaction) writer.exec("ROLLBACK");
+      writer.close();
+      storage.commitFoundationTicket = commit;
+    }
+
+    expect(
+      await storage.get("SELECT phase,version FROM tickets WHERE id=?", [
+        early.ticketId,
+      ]),
+    ).toEqual({ phase: "queued", version: 1n });
+    expect(
+      await storage.get(
+        "SELECT revision,snapshot_json FROM foundation_ticket_ledgers WHERE id=?",
+        [early.ticketId],
+      ),
+    ).toEqual(before);
+    expect(
+      await storage.all(
+        "SELECT ticket_id FROM allocations WHERE purpose='tenant'",
+      ),
+    ).toEqual([{ ticket_id: later.ticketId }]);
+    expect(await storage.all("SELECT ticket_id FROM leases")).toEqual([
+      { ticket_id: later.ticketId },
+    ]);
+    expect(
+      await storage.get("SELECT count(*) AS n FROM capacity_claims"),
+    ).toEqual({ n: 1n });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM operations WHERE kind='allocation.provision'",
+      ),
+    ).toEqual({ n: 1n });
+    expect(
+      await storage.all(
+        "SELECT aggregate_id FROM events WHERE event_type='ticket.reserved'",
+      ),
+    ).toEqual([{ aggregate_id: later.ticketId }]);
+  });
+
   it("serializes concurrent requests for the last capacity and leaves the loser queued", async () => {
     const { service, storage } = await fixture();
     const [left, right] = await Promise.all([
@@ -1160,9 +1334,10 @@ describe("SQLite Ticket admission", () => {
     ).toMatchObject({ version: 1n });
   });
   it("keeps expected-off nodes queued until verified wake and healthy observations exist", async () => {
-    const { service, storage } = await fixture();
+    const { service, storage, now } = await fixture();
     await storage.run(
-      "UPDATE machines SET observed_power='unknown',power_lifecycle='off_expected',power_cycle_id='cycle-unverified',power_transition_id='transition-unverified',shutdown_accepted_at_ms=1789999880000,wake_not_before_ms=1790000000000,power_transition_deadline_ms=1790000600000,version=version+1 WHERE id='50000000-0000-4000-8000-000000000001'",
+      "UPDATE machines SET observed_power='unknown',power_lifecycle='off_expected',power_cycle_id='cycle-unverified',power_transition_id='transition-unverified',shutdown_accepted_at_ms=?,wake_not_before_ms=?,power_transition_deadline_ms=?,version=version+1 WHERE id='50000000-0000-4000-8000-000000000001'",
+      [now - 120_000, now, now + 600_000],
     );
     await storage.run(
       "UPDATE nodes SET observed_health='unknown',version=version+1 WHERE id='40000000-0000-4000-8000-000000000001'",
@@ -1188,8 +1363,7 @@ describe("SQLite Ticket admission", () => {
     );
   });
   it("keeps manual inventory offline queued despite old wake evidence, then reserves and binds after manual online observation", async () => {
-    const { service, storage } = await fixture();
-    const now = 1_790_000_000_000;
+    const { service, storage, now } = await fixture();
     await storage.batchTransaction([
       {
         kind: "run",
@@ -1353,8 +1527,8 @@ describe("SQLite Ticket admission", () => {
     ).toMatchObject({ cpu_millis: 3000n });
   });
   it("does not double charge a child-pool tenant claim to its root budget", async () => {
-    const { service, storage } = await fixture();
-    await addChildNode(storage, 1_790_000_000_000);
+    const { service, storage, now } = await fixture();
+    await addChildNode(storage, now);
     const ticket = await service.acquire(
       "10000000-0000-4000-8000-000000000001",
       "child",
@@ -1376,7 +1550,7 @@ describe("SQLite Ticket admission", () => {
     const projection = (
       await new SQLiteMachineNodeStore(
         storage,
-        () => 1_790_000_000_000,
+        () => now,
       ).listMachineDependencies()
     )[0]!;
     expect(projection.physicalUsage.cpuMillis).toBe(3000);
@@ -1388,8 +1562,8 @@ describe("SQLite Ticket admission", () => {
     ).toBe("allocation:a0000000-0000-4000-8000-000000000004");
   });
   it("does not reserve from a child pool when its infrastructure parent is stopped", async () => {
-    const { service, storage } = await fixture();
-    await addChildNode(storage, 1_790_000_000_000, "stopped");
+    const { service, storage, now } = await fixture();
+    await addChildNode(storage, now, "stopped");
     const ticket = await service.acquire(
       "10000000-0000-4000-8000-000000000001",
       "child-parent-stopped",
@@ -1576,6 +1750,54 @@ describe("SQLite Ticket admission", () => {
 });
 
 describe("persistent simulator lifecycle", () => {
+  it("projects fresh, stale and future observations using the Ticket reader's clock", async () => {
+    const { service, storage, dir, now } = await fixture();
+    const owner: string = "10000000-0000-4000-8000-000000000001";
+    const otherOwner: string = "10000000-0000-4000-8000-000000000002";
+    const { ticketId } = await service.acquire(owner, "health-view", request());
+    const allocation = await service.reserveNext();
+    const operation = await storage.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [allocation?.allocationId],
+    );
+    expect(operation).toBeDefined();
+    await new OperationWorker({
+      storage,
+      execution: new PersistentSimulator(join(dir, "health-external")),
+      installationId: "test-installation",
+      now: () => now,
+    }).run(operation!.id);
+    await storage.run(
+      "UPDATE nodes SET observed_health='degraded',observed_at_ms=? WHERE id=?",
+      [now, allocation?.nodeId],
+    );
+
+    const observedAt: string = new Date(now).toISOString();
+    let readAt: number = now + 30_000;
+    const queries = createTicketQueries(storage, (): number => readAt);
+    expect(await queries.get(owner, ticketId)).toMatchObject({
+      phase: "ready",
+      health: { state: "degraded", observedAt, reasonCodes: ["node_degraded"] },
+    });
+    readAt += 1;
+    expect(await queries.getAny(ticketId)).toMatchObject({
+      health: {
+        state: "unknown",
+        observedAt,
+        reasonCodes: ["observation_stale"],
+      },
+    });
+    readAt = now - 1;
+    expect(await queries.get(owner, ticketId)).toMatchObject({
+      health: {
+        state: "unknown",
+        observedAt,
+        reasonCodes: ["observation_unavailable"],
+      },
+    });
+    expect(await queries.get(otherOwner, ticketId)).toBeNull();
+  });
+
   it("review: upgrades native resource primary keys, preserves UUID parents and evidence, and projects blocked cleanup using UUIDs", async () => {
     const { service, storage, dir, now } = await fixture();
     const ticket = await service.acquire(
@@ -1701,7 +1923,7 @@ describe("persistent simulator lifecycle", () => {
     expect(native.map((r) => r.id).sort()).toEqual(
       before.map((r) => r.provider_id).sort(),
     );
-    const resumed = new TicketService({
+    const resumed = createTicketService({
       storage: recovered,
       now: () => now + 1,
     });
@@ -1740,7 +1962,7 @@ describe("persistent simulator lifecycle", () => {
       installationId: "test-installation",
       now: () => now + 1,
     }).run(cleanup!.id);
-    const view = await new TicketQueries(recovered, () => now + 1).getAny(
+    const view = await createTicketQueries(recovered, () => now + 1).getAny(
       ticket.ticketId,
     );
     expect(view!.phase).toBe("releasing");
@@ -2206,7 +2428,7 @@ describe("persistent simulator lifecycle", () => {
     const { service, storage, dir, now } = await fixture();
     const owner = "10000000-0000-4000-8000-000000000001";
     const ticket = await service.acquire(owner, "sim-lifecycle", request());
-    const queries = new TicketQueries(storage);
+    const queries = createTicketQueries(storage);
     const environmentQueries = new EnvironmentQueries(
       new SQLiteEnvironmentReadStore(storage),
     );
@@ -2224,14 +2446,24 @@ describe("persistent simulator lifecycle", () => {
         false,
         allocation.allocationId,
       ),
+    ).toBeNull();
+    expect(await environmentQueries.environments(owner, false, {})).toEqual({
+      items: [],
+      nextCursor: null,
+    });
+    expect(
+      await environmentQueries.environment(null, true, allocation.allocationId),
     ).toMatchObject({
       id: allocation.allocationId,
       ticketId: ticket.ticketId,
       ticketPhase: "reserved",
       kind: "tenant",
       parentEnvironmentId: null,
-      poolId: null,
-      runtimeId: null,
+      lifecycle: {
+        phase: "preparing",
+        availability: "not_ready",
+        returnProgress: "not_requested",
+      },
     });
     const other = "10000000-0000-4000-8000-000000000002";
     expect(
@@ -2275,6 +2507,13 @@ describe("persistent simulator lifecycle", () => {
       ]),
     ).toMatchObject({ phase: "ready" });
     expect(
+      await environmentQueries.environment(
+        owner,
+        false,
+        allocation.allocationId,
+      ),
+    ).toBeNull();
+    expect(
       await storage.get(
         "SELECT state FROM capacity_claims WHERE allocation_id=?",
         [allocation?.allocationId],
@@ -2291,7 +2530,7 @@ describe("persistent simulator lifecycle", () => {
       now: () => now + 1,
     });
     expect(await restartWorker.reconcile()).toBe(0);
-    const restartedService = new TicketService({
+    const restartedService = createTicketService({
       storage: recovered,
       now: () => now + 1,
     });
@@ -2317,7 +2556,7 @@ describe("persistent simulator lifecycle", () => {
         [allocation?.allocationId],
       ),
     ).toMatchObject({ state: "released" });
-    const historicalQueries = new TicketQueries(recovered);
+    const historicalQueries = createTicketQueries(recovered);
     expect(
       (await historicalQueries.get(owner, ticket.ticketId))?.environmentId,
     ).toBe(allocation.allocationId);
@@ -2331,6 +2570,11 @@ describe("persistent simulator lifecycle", () => {
       ticketPhase: "released",
       observedState: "absent",
       cleanupStatus: "complete",
+      lifecycle: {
+        phase: "released",
+        availability: "unavailable",
+        returnProgress: "complete",
+      },
     });
   });
 
@@ -2519,7 +2763,7 @@ describe("persistent simulator lifecycle", () => {
     await storage.close();
     const recovered = await openStorage(dir);
     opened.push(recovered);
-    const restarted = new TicketService({
+    const restarted = createTicketService({
       storage: recovered,
       now: () => now + 2_000,
     });
@@ -3083,7 +3327,7 @@ describe("Tart VM ticket ledger integration", () => {
       "tart-vm-lifecycle",
       vmRequest,
     );
-    const projected = await new TicketQueries(storage, () => now).get(
+    const projected = await createTicketQueries(storage, () => now).get(
       consumerId,
       ticket.ticketId,
     );
@@ -3578,12 +3822,12 @@ describe("Tart VM ticket ledger integration", () => {
     expect(
       (await leases.get(consumerId, ticket.ticketId, claim.renewal.id))?.state,
     ).toBe("confirmed");
-    const access = await new AccessService(storage, () => clock, secrets).get(
-      consumerId,
-      ticket.ticketId,
-      "tart-access",
-      1,
-    );
+    const access = await new AccessService(
+      storage,
+      new SQLiteLeaseAccessReadStore(storage),
+      () => clock,
+      secrets,
+    ).get(consumerId, ticket.ticketId, "tart-access", 1);
     expect(access.access.host).toBe("192.0.2.44");
     expect(access.authentication.kind).toBe("ephemeral_private_key");
     const renewal = await leases.renew(
@@ -3687,7 +3931,7 @@ describe("Tart VM ticket ledger integration", () => {
       "40000000-0000-4000-8000-000000000001",
     );
     await worker.reconcile();
-    const containerView = await new TicketQueries(storage, () => clock).get(
+    const containerView = await createTicketQueries(storage, () => clock).get(
       consumerId,
       container.ticketId,
     );
@@ -3701,7 +3945,7 @@ describe("Tart VM ticket ledger integration", () => {
     });
     expect(
       (
-        await new TicketQueries(storage, () => clock).get(
+        await createTicketQueries(storage, () => clock).get(
           consumerId,
           ticket.ticketId,
         )
@@ -3715,7 +3959,7 @@ describe("Tart VM ticket ledger integration", () => {
     await composition.tickets.cancel(container.ticketId, consumerId);
     await worker.reconcileCleanupLane();
     expect(
-      await new TicketQueries(storage, () => clock).get(
+      await createTicketQueries(storage, () => clock).get(
         consumerId,
         container.ticketId,
       ),
@@ -3766,7 +4010,7 @@ describe("environment request selection", () => {
       guestOs: "linux",
     });
     expect(await service.reserveNext()).not.toBeNull();
-    const ticket = await new TicketQueries(storage, () => now).get(
+    const ticket = await createTicketQueries(storage, () => now).get(
       consumerId,
       acquired.ticketId,
     );
@@ -3822,7 +4066,7 @@ describe("environment request selection", () => {
     expect(await service.reserveNext()).toBeNull();
     expect(
       (
-        await new TicketQueries(storage, () => now).get(
+        await createTicketQueries(storage, () => now).get(
           consumerId,
           next.ticketId,
         )

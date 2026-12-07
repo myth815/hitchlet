@@ -2,10 +2,8 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
-import {
-  TicketReadyInventoryReader,
-  TICKET_READY_INVENTORY_SQL,
-} from "../src/tickets/fulfillment/ticket-ready-inventory.js";
+import { TicketReadyInventoryReader } from "@hitchlet/tickets/fulfillment";
+import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
 import { registerReadyInventoryRoute } from "../src/tickets/http/ready-inventory-route.js";
 import { resourceManifest } from "../src/environments/index.js";
 import { HitchletClient } from "../../../packages/sdk/dist/index.js";
@@ -206,7 +204,16 @@ function reader(f: Fixture, bigint = false) {
     stmt.setReadBigInts(bigint);
     return stmt.get(...(params as SQLInputValue[])) as T | undefined;
   });
-  return { service: new TicketReadyInventoryReader({ get }, () => 6000), get };
+  const store = new SQLiteTicketProofStore({ get });
+  return {
+    service: new TicketReadyInventoryReader(
+      store,
+      resourceManifest,
+      () => 6000,
+    ),
+    store,
+    get,
+  };
 }
 const query = { leaseId: ids.lease, generation: 1 };
 const read = (service: TicketReadyInventoryReader) =>
@@ -217,6 +224,25 @@ function updateReady(f: Fixture) {
     .run(JSON.stringify(f.ready));
 }
 describe("ordinary same-lease persisted ready inventory", () => {
+  it("validates and hashes the same captured delivery document", async () => {
+    const { service, store } = reader(seed());
+    const facts = await store.readReady({
+      ticketId: ids.ticket,
+      consumerId: ids.consumer,
+      ...query,
+    });
+    if (!facts) throw new Error("The ready fixture must supply proof facts");
+    const readDocument = vi.fn(facts.readReady);
+    vi.spyOn(store, "readReady").mockResolvedValue({
+      ...facts,
+      readReady: readDocument,
+    });
+    await expect(read(service)).resolves.toMatchObject({
+      ticketId: ids.ticket,
+    });
+    expect(readDocument).toHaveBeenCalledOnce();
+  });
+
   it.each([1, 2, 4])(
     "accounts for %i persistent references while returning only the three owned objects before claim",
     async (referenceCount) => {
@@ -318,12 +344,12 @@ describe("ordinary same-lease persisted ready inventory", () => {
       ).toBe(true);
       expect(JSON.stringify(answer)).not.toContain("DO_NOT_DISCLOSE");
       expect(JSON.stringify(answer)).not.toContain("referenceKey");
-      expect(get).toHaveBeenCalledExactlyOnceWith(TICKET_READY_INVENTORY_SQL, [
-        ids.ticket,
-        ids.consumer,
-        ids.lease,
-        1,
-      ]);
+      expect(get).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(
+          "WHERE t.id=? AND t.consumer_id=? AND l.id=? AND l.generation=?",
+        ),
+        [ids.ticket, ids.consumer, ids.lease, 1],
+      );
       expect(() => f.db.exec("UPDATE tickets SET phase='released'")).toThrow(
         /readonly/i,
       );

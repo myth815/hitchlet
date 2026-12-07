@@ -1,25 +1,5 @@
-/** Read-only domain fields used to determine whether a lease grants access. */
-export interface LeaseAccessFacts
-{
-    /** Current allocation phase. */
-    readonly phase: string;
-    /** Contract lifecycle state. */
-    readonly leaseState: string;
-    /** Desired environment state. */
-    readonly desiredState: string;
-    /** Last observed environment state. */
-    readonly observedState: string;
-    /** Time the allocation was claimed, or null before claim. */
-    readonly claimedAtMs: number | null;
-    /** Current lease generation. */
-    readonly generation: number | null;
-    /** Current lease expiration timestamp. */
-    readonly expiresAtMs: number | null;
-    /** Whether network access has been revoked, or null if unknown. */
-    readonly networkRevoked: boolean | null;
-    /** Whether storage access has been revoked, or null if unknown. */
-    readonly storageRevoked: boolean | null;
-}
+import type { LeaseAccessFacts } from "@hitchlet/contracts/lease-access";
+import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
 
 /** Lease facts whose timestamps are available for access issuance. */
 export interface AccessibleLeaseFacts extends LeaseAccessFacts
@@ -31,29 +11,29 @@ export interface AccessibleLeaseFacts extends LeaseAccessFacts
 }
 
 /**
- * Checks the lease state shared by access grants and console operations.
+ * Combines the Lease's use decision with current environment and grant facts.
  * @param facts - Lease state read from the current persisted allocation.
  * @param generation - Generation requested by the caller.
  * @param now - Current time in milliseconds.
+ * @param usage - Lease policy responsible for first use and expiry.
  * @returns Whether the current lease is ready, active, unexpired, and unrevoked.
  */
 export function isLeaseAccessible(
     facts: LeaseAccessFacts,
     generation: number,
     now: number,
+    usage: LeaseUsagePort,
 ): facts is AccessibleLeaseFacts
 {
     return (
         facts.phase === "ready" &&
-        facts.leaseState === "active" &&
         facts.desiredState === "present" &&
         facts.observedState === "running" &&
-        Number.isSafeInteger(facts.claimedAtMs) &&
+        facts.claimedAtMs !== null &&
         Number.isSafeInteger(facts.generation) &&
         facts.generation === generation &&
         facts.expiresAtMs !== null &&
-        Number.isSafeInteger(facts.expiresAtMs) &&
-        facts.expiresAtMs > now &&
+        usage.isUsable({ state: facts.leaseState, claimedAtMs: facts.claimedAtMs, expiresAtMs: facts.expiresAtMs }, now) &&
         facts.networkRevoked === false &&
         facts.storageRevoked === false
     );

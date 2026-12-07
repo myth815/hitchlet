@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { inflateSync } from "node:zlib";
 import { afterEach, expect, it } from "vitest";
 import { ConsoleService } from "../src/access/console/console.js";
@@ -41,10 +42,13 @@ function fixture() {
     all: async (sql: string, params: unknown[] = []) =>
       db.prepare(sql).all(...(params as any[])),
   } as unknown as Storage;
+  const leaseReads: SQLiteLeaseAccessReadStore = new SQLiteLeaseAccessReadStore(
+    storage,
+  );
   let calls = 0;
   let onExecute = () => {};
   const service = new ConsoleService(
-    storage,
+    leaseReads,
     async (r) => {
       calls++;
       onExecute();
@@ -64,6 +68,7 @@ function fixture() {
   };
   return {
     db,
+    leaseReads,
     service,
     command,
     get calls() {
@@ -90,6 +95,31 @@ it("console accepts only the claimed owner and does not invent interactive crede
     f.service.command("different", "ticket", f.command),
   ).rejects.toMatchObject({ code: "not_found" });
   expect(f.calls).toBe(1);
+});
+it("reads console facts without decoding access grant documents", async () => {
+  const f = fixture();
+  f.db.exec(
+    "UPDATE tickets SET request_json='invalid';UPDATE allocations SET actual_resources_json='invalid';",
+  );
+  await expect(
+    f.service.command("owner", "ticket", f.command),
+  ).resolves.toMatchObject({ status: "available" });
+
+  const unreadable = await f.leaseReads.readLeaseAccessContext(
+    "ticket",
+    "owner",
+  );
+  expect(() => unreadable?.readAcceptedRequest()).toThrow(SyntaxError);
+  expect(() => unreadable?.readDeliveryAccess()).toThrow(SyntaxError);
+
+  f.db.exec(
+    "UPDATE tickets SET request_json=NULL;UPDATE allocations SET actual_resources_json=NULL;",
+  );
+  const absent = await f.leaseReads.readLeaseAccessContext("ticket", "owner");
+  expect(() => absent?.readAcceptedRequest()).toThrow(
+    "Ticket contract unavailable",
+  );
+  expect(absent?.readDeliveryAccess()).toBeUndefined();
 });
 it.each([
   ["unclaimed", "UPDATE leases SET claimed_at_ms=NULL"],

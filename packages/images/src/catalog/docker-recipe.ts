@@ -1,3 +1,5 @@
+import { hasFixedSshEndpoint, supportsContainerEntrypoint } from "@hitchlet/contracts/internal";
+
 /**
  * Checks the interactive Docker bootstrap and readiness contract.
  * @param requirements - Declared bootstrap requirements of the image.
@@ -12,18 +14,11 @@ export function supportsNodeSshRecipe(
     const req: Record<string, unknown> = record(requirements);
     const bootstrap: Record<string, unknown> = record(req.bootstrap);
     const recipe: Record<string, unknown> = record(access);
-    const protocols: unknown = recipe.accessProtocols;
-    const ports: unknown = recipe.ports;
     return (
         bootstrap.mechanism === "hitchlet-node-ssh-v1" &&
         bootstrap.contractVersion === "1" &&
         bootstrap.identityReset === true &&
-        Array.isArray(protocols) &&
-        protocols.length === 1 &&
-        protocols[0] === "ssh" &&
-        Array.isArray(ports) &&
-        ports.length === 1 &&
-        ports[0] === 22 &&
+        hasFixedSshEndpoint(recipe.accessProtocols, recipe.ports) &&
         recipe.account === "workspace" &&
         recipe.discovery === "portainer-published-port" &&
         recipe.readiness === "ssh-public-key-authenticated-fingerprint"
@@ -40,4 +35,19 @@ function record(value: unknown): Record<string, unknown>
     return typeof value === "object" && value !== null && !Array.isArray(value)
         ? (value as Record<string, unknown>)
         : {};
+}
+/**
+ * Checks the access recipe for Portainer-backed delivery.
+ * @param protocol - Requested interactive SSH or no published access.
+ * @param requirements - Declared bootstrap and group requirements.
+ * @param access - Declared access recipe.
+ * @returns Whether Portainer supports the requested access.
+ */
+export function supportsPortainerImageAccess(protocol: string, requirements: unknown, access: unknown): boolean
+{
+    if (protocol === "none")
+    {
+        return supportsContainerEntrypoint(requirements, access);
+    }
+    return protocol === "ssh" && supportsNodeSshRecipe(requirements, access);
 }

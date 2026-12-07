@@ -15,7 +15,6 @@ scripts/vendor/js-yaml-4.3.2/
 scripts/vendor/picomatch-4.0.7/
 
 # Foundation modules use Allman layout. Run pnpm foundation:style:check.
-apps/backend/src/tickets/contract/foundation-lease-contracts.ts
 apps/backend/src/tooling/activations/foundation-vscode-tools.ts
 apps/backend/src/entrypoints/http/foundation-event-stream.ts
 packages/sqlite/src/tickets/foundation-lease-window.ts
@@ -26,8 +25,16 @@ packages/sqlite/test/foundation-ticket-store.test.ts
 apps/backend/src/tooling/activations/foundation-vscode-store.ts
 packages/resources/**/*.ts
 packages/scheduling/**/*.ts
-packages/ticket-policy/**/*.ts
+packages/tickets/src/admission/matching.ts
+packages/tickets/src/admission/scheduler.ts
+packages/tickets/src/fulfillment/**/*.ts
+packages/tickets/src/contract/**/*.ts
+packages/tickets/src/policy/**/*.ts
+packages/tickets/test/policy/**/*.ts
+packages/tickets/test/admission/**/*.ts
 packages/tooling/**/*.ts
+packages/environments/src/environment.ts
+packages/environments/test/lifecycle.test.ts
 packages/environments/src/provision-contract.ts
 packages/sqlite/src/foundation-ticket-commit.ts
 packages/access/**/*.ts
@@ -40,4 +47,6 @@ packages/inventory/**/*.ts
 packages/maintenance/**/*.ts
 !packages/maintenance/src/power/power-execution-policy.ts
 !packages/maintenance/src/power/power-policy.ts
-packages/ticket-lifecycle/**/*.ts
+packages/tickets/src/lifecycle/**/*.ts
+packages/tickets/test/lifecycle/**/*.ts
+packages/leases/**/*.ts

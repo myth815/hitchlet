@@ -2,31 +2,15 @@ import {
   AcceptedAcquireRequestSchema,
   AccessGrantSchema,
 } from "@hitchlet/contracts";
+import type { LeaseAccessContext, LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
+import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
 import { createHash } from "node:crypto";
-import { isLeaseAccessible, type LeaseAccessFacts } from "./lease-access.js";
+import { isLeaseAccessible } from "./lease-access.js";
 
 /** Idempotency record required by the domain policy. */
 type IdempotencyReservation = Readonly<{
   /** Existing request hash recorded for the consumer key. */
   requestHash: string;
-}>;
-
-/** Database-neutral lease information required to issue an access grant. */
-export type LeaseAccessContext = Readonly<{
-  /** Current lease identity. */
-  leaseId: string;
-  /** Current lease version. */
-  leaseVersion: number;
-  /** Execution backend selected for this lease. */
-  executionMode: string | null;
-  /** Frozen accepted acquire request JSON. */
-  requestJson: string | null;
-  /** Persisted provider receipt JSON, when present. */
-  actualResourcesJson: string | null;
-  /** Encrypted access-key reference, when present. */
-  accessSecretRef: string | null;
-  /** Current facts used by the shared accessibility rule. */
-  facts: LeaseAccessFacts;
 }>;
 
 /** Semantic idempotency operations needed by lease access issuance. */
@@ -73,20 +57,12 @@ export interface LeaseAccessIdempotency
 }
 
 /** Persistence and secret-reading ports for the access-grant use case. */
-export interface LeaseAccessIssuancePorts
+export interface LeaseAccessIssuancePorts extends LeaseAccessReadPort
 {
+  /** Lease policy evaluates first use and expiry. */
+  readonly usage: LeaseUsagePort;
   /** Owner-scoped command ledger. */
   readonly idempotency: LeaseAccessIdempotency;
-  /**
-   * Reads the ticket and active lease scoped to its authenticated consumer.
-   * @param ticketId - Ticket identity requested by the owner.
-   * @param consumerId - Authenticated owner identity.
-   * @returns The current lease context or undefined when it does not belong to the owner.
-   */
-  readLeaseAccessContext(
-    ticketId: string,
-    consumerId: string,
-  ): Promise<LeaseAccessContext | undefined>;
   /**
    * Reads an encrypted private key by its existing secret reference.
    * @param secretRef - Existing local secret reference.
@@ -194,14 +170,14 @@ export async function issueLeaseAccessGrant(
   {
     throw new LeaseAccessIssueError("profile_grant_revoked");
   }
-  if (!isLeaseAccessible(context.facts, generation, now()))
+  if (!isLeaseAccessible(context.facts, generation, now(), ports.usage))
   {
     throw new LeaseAccessIssueError("lease_not_accessible");
   }
 
   const expires: number = context.facts.expiresAtMs;
   const request: ReturnType<typeof AcceptedAcquireRequestSchema.parse> =
-    AcceptedAcquireRequestSchema.parse(parseJson(context.requestJson));
+    AcceptedAcquireRequestSchema.parse(context.readAcceptedRequest());
   const protocol: typeof request.access.protocol = request.access.protocol;
   if (protocol === "none")
   {
@@ -226,25 +202,11 @@ export async function issueLeaseAccessGrant(
   }
   else
   {
-    if (
-      !ports.readPrivateKey ||
-      !context.accessSecretRef ||
-      !context.actualResourcesJson
-    )
+    if (!ports.readPrivateKey || !context.accessSecretRef)
     {
       throw new LeaseAccessIssueError("access_material_unavailable");
     }
-    const actual: unknown = parseJson(context.actualResourcesJson);
-    const actualRecord: Record<string, unknown> | undefined =
-      typeof actual === "object" && actual !== null && !Array.isArray(actual)
-        ? actual as Record<string, unknown>
-        : undefined;
-    const evidence: unknown = actualRecord?.receipt;
-    const evidenceRecord: Record<string, unknown> | undefined =
-      typeof evidence === "object" && evidence !== null && !Array.isArray(evidence)
-        ? evidence as Record<string, unknown>
-        : undefined;
-    const readyAccess: unknown = evidenceRecord?.access;
+    const readyAccess: unknown = context.readDeliveryAccess();
     if (!readyAccess || typeof readyAccess !== "object")
     {
       throw new LeaseAccessIssueError("access_material_unavailable");
@@ -284,18 +246,4 @@ export async function issueLeaseAccessGrant(
     ticketId,
   });
   return grant;
-}
-
-/**
- * Parses a persisted JSON contract without exposing storage row details.
- * @param value - Persisted JSON string.
- * @returns Parsed JSON value.
- */
-function parseJson(value: unknown): unknown
-{
-  if (typeof value !== "string")
-  {
-    throw new Error("Ticket contract unavailable");
-  }
-  return JSON.parse(value) as unknown;
 }

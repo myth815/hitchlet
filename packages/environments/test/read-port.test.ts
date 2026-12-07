@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { EnvironmentQueryService } from "@hitchlet/contracts/environment-query";
 import {
   EnvironmentQueries,
   cursorEncode,
@@ -12,7 +13,7 @@ describe("portable environment queries", () => {
       environmentDetail: vi.fn().mockResolvedValue(null),
       environmentTicket: vi.fn().mockResolvedValue("ticket-a"),
     };
-    const queries: EnvironmentQueries = new EnvironmentQueries(store);
+    const queries: EnvironmentQueryService = new EnvironmentQueries(store);
 
     await expect(
       queries.environments("owner-a", false, {

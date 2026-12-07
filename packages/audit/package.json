@@ -17,6 +17,9 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "pnpm --filter @hitchlet/audit... build && vitest run"
   },
+  "dependencies": {
+    "@hitchlet/contracts": "workspace:*"
+  },
   "devDependencies": {
     "typescript": "5.9.3",
     "vitest": "3.2.4"

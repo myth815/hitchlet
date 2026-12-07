@@ -4,7 +4,7 @@ import type {
   FinishTicketCommand,
   ReserveTicketCommand,
   ReservedTicketCommand,
-} from "@hitchlet/ticket-lifecycle/commands";
+} from "@hitchlet/tickets/commands";
 import type { Storage } from "../index.js";
 import { SQLiteIdempotencyStore } from "../idempotency-store.js";
 

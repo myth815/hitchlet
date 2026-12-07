@@ -1,5 +1,5 @@
 import { EnvironmentListQuerySchema } from "@hitchlet/contracts";
-import type { EnvironmentQueries } from "@hitchlet/environments";
+import type { EnvironmentQueryService } from "@hitchlet/contracts/environment-query";
 import type { FastifyInstance } from "fastify";
 import { ApplicationError } from "../../common/application-error.js";
 import {
@@ -18,7 +18,7 @@ import type { ManagementService } from "../../workflows/manage-platform/manageme
 interface EnvironmentRouteOptions {
   readonly identify: IdentifyRequest;
   readonly hasFullAdminAccess: (principal: Principal) => boolean;
-  readonly environmentQueries: EnvironmentQueries;
+  readonly environmentQueries: EnvironmentQueryService;
   readonly managementAuthorization: Pick<ManagementService, "authorize">;
 }
 

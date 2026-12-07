@@ -4,7 +4,7 @@ import {
 } from "../../operations/operation-worker.js";
 import {
   createLeaseService,
-  TicketService,
+  createTicketService,
   type TicketLifecycleEvents,
 } from "../../../tickets/index.js";
 import {
@@ -93,7 +93,7 @@ export function createTartExecutionComposition(
     enabledExecutionMode: options.enabledExecutionMode ?? "tart",
     now,
   });
-  const tickets = new TicketService({
+  const tickets = createTicketService({
     storage: options.storage,
     installationId: options.installationId,
     controllerEpoch: options.controllerEpoch,

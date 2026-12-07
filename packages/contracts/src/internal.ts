@@ -1,3 +1,4 @@
+export { canonicalJson } from "./canonical-json.js";
 /** Internal controller-facing shared types; intentionally excluded from the public root. */
 export * from "./execution-diagnostic.js";
 export {
@@ -42,3 +43,4 @@ export * from "./runtime-workload.js";
 export * from "./hyperv-console.js";
 
 export * from "./hyperv-interactive.js";
+export { hasFixedSshEndpoint } from "./ssh-endpoint.js";

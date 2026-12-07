@@ -9,7 +9,7 @@ import { StorageError, type Storage } from "../../../persistence/index.js";
 import type { Statement } from "../../../persistence/protocol.js";
 import type { Row } from "../../../persistence/row-values.js";
 import { SQLiteTicketTerminationStore } from "@hitchlet/sqlite/tickets";
-import type { TicketPhase } from "@hitchlet/ticket-policy";
+import type { TicketPhase } from "@hitchlet/tickets";
 import { SQLiteValidationStore } from "../../../images/storage/validation-store.js";
 
 /** The immutable grant is the fence. Existing termination builders retain ownership and capacity until verified cleanup. */

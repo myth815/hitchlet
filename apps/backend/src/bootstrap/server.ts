@@ -1,4 +1,5 @@
 import { SQLiteInstallationStore } from "@hitchlet/sqlite";
+import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { createHyperVExecutionComposition } from "../execution/adapters/hyperv/hyperv-runtime-composition.js";
 import { hyperVRuntimeFactsForRevision } from "../execution/adapters/runtime/runtime-credentials.js";
 import { configuredExecutionModes } from "../execution/dispatch/execution-registry.js";
@@ -12,6 +13,7 @@ import {
   tartRuntimeFactsForRevision,
 } from "../execution/adapters/runtime/runtime-credentials.js";
 import { performRuntimeToolPackAction } from "../execution/adapters/runtime/runtime-tool-packs.js";
+import { backgroundFailureLogFields } from "./logging/background-failures.js";
 import { RotatingLog } from "./logging/rotating-log.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -29,7 +31,7 @@ import {
   createLeaseService,
   TicketLifecycleEvent,
   TicketLifecycleEvents,
-  TicketService,
+  createTicketService,
 } from "../tickets/index.js";
 import { createTartRecoveryTick } from "../execution/reconciliation/tart-recovery.js";
 import { PersistentSimulator } from "../execution/adapters/simulator.js";
@@ -138,6 +140,7 @@ const secrets = config.HITCHLET_SECRET_KEY_FILE
 consoleCredentials = secrets
   ? new ConsoleCredentialService(
       storage,
+      new SQLiteLeaseAccessReadStore(storage),
       secrets,
       createHyperVCredentialExecutor(storage, secrets),
       config.HITCHLET_CONSOLE_PASSWORDS,
@@ -201,7 +204,7 @@ try {
       controllerEpoch: Number(installation.controllerEpoch),
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     });
-    const tickets = new TicketService({
+    const tickets = createTicketService({
       storage,
       installationId: installation.installationId,
       controllerEpoch: Number(installation.controllerEpoch),
@@ -252,10 +255,7 @@ try {
         if (kind === "lease") intentWorkHealthy = false;
         refreshSimulatorRecovery();
         app?.log.error(
-          {
-            kind,
-            errorName: error instanceof Error ? error.name : "UnknownError",
-          },
+          backgroundFailureLogFields(kind, error),
           "Simulator background work failed",
         );
       },
@@ -367,7 +367,7 @@ try {
       controllerEpoch: epoch,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     });
-    const tickets = new TicketService({
+    const tickets = createTicketService({
       storage,
       installationId: installation.installationId,
       controllerEpoch: epoch,
@@ -484,10 +484,7 @@ try {
         if (kind === "lease") intentWorkHealthy = false;
         refreshPortainerRecovery();
         app?.log.error(
-          {
-            kind,
-            errorName: error instanceof Error ? error.name : "UnknownError",
-          },
+          backgroundFailureLogFields(kind, error),
           kind === "observation"
             ? "Portainer observation refresh failed"
             : kind === "cache"
@@ -591,10 +588,7 @@ try {
         if (kind === "reconcile") initialRecoveryFailed = true;
         refreshTartRecovery();
         app?.log.error(
-          {
-            kind,
-            errorName: error instanceof Error ? error.name : "UnknownError",
-          },
+          backgroundFailureLogFields(kind, error),
           kind === "lease"
             ? "Tart lease and expiry reconciliation failed"
             : kind === "cleanup"

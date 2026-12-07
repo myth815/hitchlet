@@ -1,0 +1,336 @@
+import type {
+    AcceptedTicketApplication as CandidateContract,
+    PlacementAdmission,
+    PlacementArtifactFacts,
+    PlacementCandidateFacts,
+    PlacementCapabilityChecks,
+    PlacementDirectory,
+    PlacementExecutionMode,
+    PlacementPowerFacts,
+    TicketPlacementMatcher,
+} from "@hitchlet/contracts/ticket-admission";
+import { containerGroupFromRequirements } from "@hitchlet/contracts/internal";
+import {
+    applyLivePlacement,
+    assessCandidate,
+    canScheduleWake,
+    wakeObservationEligible,
+    type CandidateArtifact,
+    type CandidateDecision,
+    type WakeObservation,
+} from "@hitchlet/scheduling";
+
+/** Applies one matching decision to admission, previews and reservations. */
+export class TicketCandidateMatcher implements TicketPlacementMatcher
+{
+    /**
+     * Shares inventory and admission sources across all three entry points.
+     * @param directory - Inventory and capacity observations.
+     * @param installed - Installed execution, image, inventory and maintenance checks.
+     */
+    public constructor(
+        private readonly directory: PlacementDirectory,
+        private readonly installed: PlacementCapabilityChecks,
+    )
+    {
+    }
+
+    /**
+     * Finds inventory candidates for the frozen request.
+     * @param contract - The accepted request.
+     * @param imageVersion - The resolved image version ID.
+     * @returns The candidate snapshots in established scheduling order.
+     */
+    public findCandidates(
+        contract: CandidateContract,
+        imageVersion: string,
+    ): Promise<readonly PlacementCandidateFacts[]>
+    {
+        return this.directory.schedulingCandidates({
+            imageVersion,
+            providers: contract.allowedProviders,
+            siteIds: contract.siteIds,
+            nodeIds: contract.allowedNodeIds ?? [],
+            machineIds: contract.allowedMachineIds ?? [],
+            kind: contract.kind,
+            architectures: contract.allowedArchitectures ?? [],
+            ...(contract.guestOs ? { guestOs: contract.guestOs } : {}),
+        });
+    }
+
+    /**
+     * Evaluates the frozen request against structural fit and live host admission.
+     * @param candidate - Inventory and observation for one Node.
+     * @param contract - The accepted resource request.
+     * @param networkRevisionId - Frozen network revision ID.
+     * @param frozen - Frozen network and storage selection.
+     * @param now - Evaluation time used for observation freshness.
+     * @returns Fit and all blockers for this candidate.
+     */
+    public async decide(
+        candidate: PlacementCandidateFacts,
+        contract: CandidateContract,
+        networkRevisionId: string,
+        frozen: Record<string, unknown>,
+        now: number,
+    ): Promise<CandidateDecision>
+    {
+        const mode: PlacementExecutionMode = candidate.executionMode;
+        const caps: Record<string, unknown> = candidate.capabilities;
+        const implementationReason: string | null =
+            this.installed.environmentContractReason(
+                candidate.provider,
+                contract,
+                candidate.artifact?.guestOs ?? null,
+            );
+        const labels: Record<string, unknown> = candidate.labels;
+        const network: Record<string, unknown> = object(frozen.network);
+        const supportsAccess: boolean =
+            contract.access.protocol === "none" ||
+            (network.enforcement !== "docker_bridge" &&
+                stringListRequired(
+                    caps.supportedAccess,
+                    "node access protocols",
+                ).includes(contract.access.protocol));
+        const storageRevisionIds: string[] = Array.isArray(frozen.storage)
+            ? frozen.storage.map(readStorageRevision)
+            : [];
+        const artifact: CandidateArtifact | null =
+            candidate.artifact === null
+                ? null
+                : this.readCandidateArtifact(candidate.artifact, candidate, contract);
+        const decision: CandidateDecision = assessCandidate(
+            {
+                kind: contract.kind,
+                ...(contract.guestOs ? { guestOs: contract.guestOs } : {}),
+                requiredLabels: contract.requiredLabels,
+                requiredCapabilities: contract.requiredCapabilities,
+                requested: contract.resources.request,
+                scratchEnforcement: contract.resources.scratchEnforcement,
+                requiresNetworkVerification:
+                    network.mode !== "trusted_nat" &&
+                    network.enforcement !== "docker_bridge",
+                networkRevisionId,
+                storageRevisionIds,
+            },
+            {
+                executionEnabled: this.installed.executionEnabled(mode),
+                implementationReason,
+                labels,
+                architecture: String(candidate.artifact?.architecture ?? null),
+                guestOs: String(candidate.artifact?.guestOs ?? null),
+                resourceKinds: stringList(caps.resourceKinds),
+                architectures: stringList(caps.architectures),
+                guestOperatingSystems: stringList(caps.guestOs),
+                qualification:
+                    mode === "portainer"
+                        ? {
+                                kind: "attestation",
+                                valid: this.installed.validAttestedCapability(caps),
+                            }
+                        : {
+                                kind: "expiration",
+                                expiresAtMs:
+                                    typeof caps.expiresAt === "string"
+                                        ? Date.parse(caps.expiresAt)
+                                        : Number.NaN,
+                            },
+                cpuHardLimit: caps.cpuHardLimit === "verified",
+                memoryHardLimit: caps.memoryHardLimit === "verified",
+                scratchHardLimit: caps.scratchHardLimit === "verified",
+                networkPolicyEnforcement: caps.networkPolicyEnforcement === "verified",
+                verifiedCapabilities: Object.entries(caps)
+                    .filter(hasVerifiedCapability)
+                    .map(readCapabilityName),
+                supportsAccess,
+                verifiedNetworkRevisionIds: stringList(
+                    caps.verifiedNetworkProfileRevisionIds,
+                ),
+                verifiedStorageRevisionIds: stringList(
+                    caps.verifiedStorageProfileRevisionIds,
+                ),
+                artifact,
+            },
+            now,
+        );
+        const powerAvailable: boolean =
+            candidate.power.observedPower === "on" ||
+            machineCanWake(candidate.power, now);
+        const admissionOpen: boolean = await this.installed.isAdmissionOpen(
+            candidate.nodeId,
+            now,
+        );
+        const admission: PlacementAdmission = await this.directory.machineAdmission(
+            candidate,
+            now,
+            contract.resources.request,
+        );
+        return applyLivePlacement(decision, {
+            connected: candidate.connectionRevisionId !== null,
+            powerAvailable,
+            admissionOpen,
+            admissionReasons: admission.reasonCodes,
+        });
+    }
+
+    /**
+     * Combines the image requirements and the installed access decision.
+     * @param artifact - The published artifact and its access recipe.
+     * @param candidate - Provider and runtime selected for the placement.
+     * @param contract - Accepted resource and access options.
+     * @returns Artifact facts for the independent scheduling decision.
+     */
+    private readCandidateArtifact(
+        artifact: PlacementArtifactFacts,
+        candidate: Pick<PlacementCandidateFacts, "provider" | "executionMode">,
+        contract: CandidateContract,
+    ): CandidateArtifact
+    {
+        const requirements: Record<string, unknown> = artifact.requirements;
+        const group: ReturnType<typeof containerGroupFromRequirements> =
+            containerGroupFromRequirements(requirements);
+        const requiredCapabilities: string[] =
+            requirements.requiredCapabilities === undefined
+                ? []
+                : stringListRequired(
+                        requirements.requiredCapabilities,
+                        "artifact required capabilities",
+                    );
+        return {
+            minimum: artifact.minimum,
+            gateway: group?.gateway.resources,
+            requiredCapabilities,
+            supportsAccess: this.installed.supportsPlacementArtifactAccess(candidate, contract, artifact),
+        };
+    }
+}
+
+/**
+ * Extracts the exact storage revision identifier frozen with the accepted request.
+ * @param value - One frozen storage record.
+ * @returns Its storage profile revision ID.
+ */
+function readStorageRevision(value: unknown): string
+{
+    return String(object(value).storageProfileRevisionId);
+}
+
+/**
+ * Identifies a proof with the persisted verified value.
+ * @param entry - Name and value from normalized Node capability evidence.
+ * @returns Whether the named capability has verified proof.
+ */
+function hasVerifiedCapability(entry: [string, unknown]): boolean
+{
+    return entry[1] === "verified";
+}
+
+/**
+ * Reads the capability name for the placement input.
+ * @param entry - Verified capability field.
+ * @returns The original capability name.
+ */
+function readCapabilityName(entry: [string, unknown]): string
+{
+    return entry[0];
+}
+
+/**
+ * Checks whether a machine has enough current evidence for a verified wake.
+ * @param power - Latest power observation and supporting evidence.
+ * @param now - Existing scheduling timestamp.
+ * @returns Whether placement may wait for a verified wake.
+ */
+function machineCanWake(power: PlacementPowerFacts, now: number): boolean
+{
+    const observation: WakeObservation = {
+        observedPower: power.observedPower,
+        desiredPower: power.desiredPower,
+        updatedAtMs: power.updatedAtMs,
+    };
+    if (!wakeObservationEligible(observation, now))
+    {
+        return false;
+    }
+    const observedCapabilities: unknown = power.capabilities;
+    const observedPolicy: unknown = power.policy;
+    if (observedCapabilities === undefined || observedPolicy === undefined)
+    {
+        return false;
+    }
+    const capabilities: Record<string, unknown> = object(observedCapabilities);
+    const policy: Record<string, unknown> = object(observedPolicy);
+    return canScheduleWake(
+        {
+            observation,
+            lifecycle: power.lifecycle,
+            attempts: power.attempts,
+            policy: {
+                enabled: policy.enabled === true,
+                realActions: policy.dryRun === false,
+                wakeOnDemand: policy.wakeOnDemand === true,
+                forbidsForcedPowerOff: policy.permitForcedPhysicalPowerOff === false,
+                maximumWakeAttempts:
+                    typeof policy.maximumWakeAttempts === "number"
+                        ? policy.maximumWakeAttempts
+                        : undefined,
+            },
+            capabilities: {
+                routeVerified:
+                    typeof capabilities.wakeRouteRef === "string" &&
+                    capabilities.wakeRouteRef.length > 0 &&
+                    stringList(capabilities.verificationReportIds).length > 0,
+                wakeFromSleep: capabilities.wakeFromSleep === "verified",
+                coldBoot: capabilities.coldBoot === "verified",
+                wakeWhilePossiblyOn: capabilities.wolWhilePossiblyOn === "verified",
+            },
+            shutdown: power.shutdown,
+        },
+        now,
+    );
+}
+
+/**
+ * Validates that a parsed value is a JSON object.
+ * @param value - Parsed field or object to check.
+ * @returns The object's fields.
+ */
+function object(value: unknown): Record<string, unknown>
+{
+    if (typeof value !== "object" || value === null || Array.isArray(value))
+    {
+        throw new Error("Expected a JSON object");
+    }
+    return value as Record<string, unknown>;
+}
+
+/**
+ * Reads a required list of non-empty strings.
+ * @param value - List field to validate.
+ * @param label - Field named in an invalid value error.
+ * @returns The validated string list.
+ */
+function stringListRequired(value: unknown, label: string): string[]
+{
+    if (
+        !Array.isArray(value) ||
+        !value.every((item: unknown) => typeof item === "string" && item.length > 0)
+    )
+    {
+        throw new Error(`Invalid ${label}`);
+    }
+    return value;
+}
+
+/**
+ * Reads a permissive string list from stored capability data.
+ * @param value - The stored list field.
+ * @returns The complete string list, or an empty list if its shape is invalid.
+ */
+function stringList(value: unknown): string[]
+{
+    return Array.isArray(value) &&
+        value.every((item: unknown): item is string => typeof item === "string")
+        ? value
+        : [];
+}

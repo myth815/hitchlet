@@ -4,13 +4,16 @@ import {
   type ConsoleCommand,
 } from "@hitchlet/contracts";
 import { isLeaseAccessible, rgb565Png } from "@hitchlet/access";
-import { toLeaseAccessFacts } from "../storage/lease-access-facts.js";
 import {
   hyperVConsoleResultSchema,
   type HyperVConsoleRequest,
 } from "@hitchlet/contracts/internal";
-import type { Storage } from "../../persistence/index.js";
-import { readLeaseAccessContext } from "../storage/lease-access-reader.js";
+import type {
+  ConsoleLeaseReadPort,
+  LeaseAccessFacts,
+} from "@hitchlet/contracts/lease-access";
+import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
+import { LeaseTiming } from "@hitchlet/leases";
 import { conflict } from "../../common/application-error.js";
 import { readConsoleLease } from "./console-policy.js";
 export { readConsoleLease } from "./console-policy.js";
@@ -20,18 +23,20 @@ export type ConsoleExecutor = (
 /** No independent bearer or long-lived console session. Every operation is lease/owner scoped. */
 export class ConsoleService {
   constructor(
-    private readonly storage: Storage,
+    private readonly leases: ConsoleLeaseReadPort,
     private readonly execute: ConsoleExecutor,
     private readonly now = Date.now,
+    private readonly usage: LeaseUsagePort = new LeaseTiming(),
   ) {}
   async command(consumerId: string, ticketId: string, raw: ConsoleCommand) {
     const command = ConsoleCommandSchema.parse(raw);
     const { identity, expires } = await readConsoleLease(
-      this.storage,
+      this.leases,
       consumerId,
       ticketId,
       command.generation,
       this.now,
+      this.usage,
     );
     const result = hyperVConsoleResultSchema.parse(
       await this.execute({
@@ -47,13 +52,13 @@ export class ConsoleService {
     )
       throw conflict("access_material_unavailable");
     // Never return an image/access receipt after a release or expiry that raced the native read.
-    const after = await readLeaseAccessContext(
-      this.storage,
-      ticketId,
-      consumerId,
-    );
-    const facts = after && toLeaseAccessFacts(after);
-    if (!facts || !isLeaseAccessible(facts, command.generation, this.now()))
+    const facts: LeaseAccessFacts | undefined = (
+      await this.leases.readLeaseAccessContext(ticketId, consumerId)
+    )?.facts;
+    if (
+      !facts ||
+      !isLeaseAccessible(facts, command.generation, this.now(), this.usage)
+    )
       throw conflict("lease_not_accessible");
     return ConsoleResultSchema.parse({
       ticketId,

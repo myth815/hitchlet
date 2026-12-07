@@ -4,10 +4,15 @@ import {
 } from "@hitchlet/contracts";
 import type {
   EnvironmentReadStore,
+  EnvironmentReadRecord,
   EnvironmentPageRequest,
   EnvironmentDetailRequest,
 } from "@hitchlet/environments";
 import type { Storage } from "./index.js";
+import {
+  cleanupRunningSql,
+  decodeEnvironmentLifecycle,
+} from "./environment-lifecycle-facts.js";
 import {
   integer,
   isRecord,
@@ -18,7 +23,8 @@ import {
 } from "./read-projection.js";
 
 const environmentProjection = `SELECT a.id,a.purpose,a.ticket_id,t.consumer_id,t.phase,
-  a.generation,a.desired_state,a.observed_state,a.cleanup_status,a.created_at_ms,a.updated_at_ms,
+  a.generation,a.control_version,a.desired_state,a.observed_state,a.cleanup_status,a.manifest_complete,
+  ${cleanupRunningSql} AS cleanup_running,a.created_at_ms,a.updated_at_ms,
   a.machine_id,a.node_id,a.runtime_identity_id,a.resource_contract_json,t.request_json,
   base.release_requested_at_ms,
   p.id AS pool_id,parent.id AS parent_allocation_id,
@@ -47,7 +53,9 @@ const environmentProjection = `SELECT a.id,a.purpose,a.ticket_id,t.consumer_id,t
       AND candidate.control_version=a.control_version
     ORDER BY candidate.updated_at_ms DESC,candidate.id LIMIT 1)
   LEFT JOIN ticket_vscode_mounts v ON v.allocation_id=a.id AND v.generation=a.generation
-  WHERE a.purpose IN ('tenant','infrastructure') AND (? IS NULL OR t.consumer_id=?)`;
+  WHERE a.purpose IN ('tenant','infrastructure')
+    AND (? IS NULL OR (t.consumer_id=? AND
+      (t.phase IN ('releasing','released') OR (t.phase='ready' AND l.claimed_at_ms IS NOT NULL))))`;
 
 /** Maps SQLite rows to the environment package's read port. */
 export class SQLiteEnvironmentReadStore implements EnvironmentReadStore {
@@ -55,7 +63,7 @@ export class SQLiteEnvironmentReadStore implements EnvironmentReadStore {
 
   public async environmentPage(
     request: EnvironmentPageRequest,
-  ): Promise<EnvironmentView[]> {
+  ): Promise<EnvironmentReadRecord[]> {
     const {
       consumerId,
       filter,
@@ -82,22 +90,19 @@ export class SQLiteEnvironmentReadStore implements EnvironmentReadStore {
         limit,
       ],
     );
-    return rows.map(
-      (row: ReadRow): EnvironmentView =>
-        projectEnvironment(row, includeTopology),
-    );
+    return rows.map(projectEnvironment.bind(undefined, includeTopology));
   }
 
   public async environmentDetail(
     request: EnvironmentDetailRequest,
-  ): Promise<EnvironmentView | null> {
+  ): Promise<EnvironmentReadRecord | null> {
     const { id, consumerId, includeTopology }: EnvironmentDetailRequest =
       request;
     const row: ReadRow | undefined = await this.storage.get<ReadRow>(
       `${environmentProjection} AND a.id=?`,
       [consumerId, consumerId, id],
     );
-    return row ? projectEnvironment(row, includeTopology) : null;
+    return row ? projectEnvironment(includeTopology, row) : null;
   }
 
   public async environmentTicket(id: string): Promise<string | null> {
@@ -111,9 +116,9 @@ export class SQLiteEnvironmentReadStore implements EnvironmentReadStore {
 
 /** Maps only public allocation facts and omits administrator topology references for tenants. */
 function projectEnvironment(
-  row: ReadRow,
   includeTopology: boolean,
-): EnvironmentView {
+  row: ReadRow,
+): EnvironmentReadRecord {
   const contract = EnvironmentViewSchema.shape.resources.safeParse(
     json(row.resource_contract_json),
   );
@@ -125,7 +130,7 @@ function projectEnvironment(
           isRecord(request) ? (request.resources ?? null) : null,
         );
   const mountedAt = iso(row.vscode_mounted_at_ms);
-  return EnvironmentViewSchema.parse({
+  const view: EnvironmentView = EnvironmentViewSchema.parse({
     id: row.id,
     name: row.name,
     kind: row.purpose,
@@ -176,4 +181,5 @@ function projectEnvironment(
           },
     storage: json(row.storage_grants),
   });
+  return { view, lifecycleFacts: decodeEnvironmentLifecycle(row) };
 }

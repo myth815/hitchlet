@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
 import {
     isLeaseAccessible,
     rgb565Png,
@@ -17,23 +18,26 @@ const lease: LeaseAccessFacts = {
     storageRevoked: false,
 };
 
+const permitUse: LeaseUsagePort = { isUsable: () => true };
+
 describe("access policy", () =>
 {
     it("requires a current lease and no revoked grant", () =>
     {
-        expect(isLeaseAccessible(lease, 3, 499)).toBe(true);
-        expect(isLeaseAccessible(lease, 4, 499)).toBe(false);
+        expect(isLeaseAccessible(lease, 3, 499, permitUse)).toBe(true);
+        expect(isLeaseAccessible(lease, 4, 499, permitUse)).toBe(false);
+        expect(isLeaseAccessible(lease, 3, 499, { isUsable: () => false })).toBe(false);
         expect(
-            isLeaseAccessible({ ...lease, storageRevoked: true }, 3, 499),
+            isLeaseAccessible({ ...lease, storageRevoked: true }, 3, 499, permitUse),
         ).toBe(false);
         expect(
-            isLeaseAccessible({ ...lease, claimedAtMs: null }, 3, 499),
+            isLeaseAccessible({ ...lease, claimedAtMs: null }, 3, 499, permitUse),
         ).toBe(false);
         expect(
-            isLeaseAccessible({ ...lease, networkRevoked: null }, 3, 499),
+            isLeaseAccessible({ ...lease, networkRevoked: null }, 3, 499, permitUse),
         ).toBe(false);
         expect(
-            isLeaseAccessible({ ...lease, expiresAtMs: null }, 3, 499),
+            isLeaseAccessible({ ...lease, expiresAtMs: null }, 3, 499, permitUse),
         ).toBe(false);
     });
 

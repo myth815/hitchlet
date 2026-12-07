@@ -119,3 +119,31 @@ it("keeps the tool and environment state bound to the current Ticket and marks h
   expect(element.textContent).toContain("无法确认这个环境与当前 Ticket 的关联");
   expect(element.textContent).not.toContain("Second allocation");
 });
+
+it("uses the Environment lifecycle returned by the server for availability", async () => {
+  const client = new HitchletClient("http://localhost", {
+    fetch: async () =>
+      Response.json({
+        ...allocation(firstId, firstTicket, "First allocation", false),
+        lifecycle: {
+          phase: "delivered",
+          availability: "unknown",
+          returnProgress: "not_requested",
+        },
+      }),
+  });
+  const element = document.createElement("div");
+  root = createRoot(element);
+  await act(async () => {
+    root?.render(
+      <TicketEnvironmentSection
+        client={client}
+        ticketId={firstTicket}
+        environmentId={firstId}
+        refreshRevision={0}
+        onUnauthorized={() => {}}
+      />,
+    );
+  });
+  expect(element.textContent).toContain("待查实");
+});

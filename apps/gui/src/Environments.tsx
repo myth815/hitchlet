@@ -39,6 +39,17 @@ function capacity(value: {
 }
 
 function environmentStatus(environment: EnvironmentView): string {
+  const lifecycle = environment.lifecycle;
+  if (lifecycle) {
+    if (lifecycle.phase === "released") return "已释放";
+    if (lifecycle.returnProgress === "blocked") return "清理受阻";
+    if (lifecycle.phase === "reclaiming") return "回收中";
+    if (lifecycle.phase === "draining") return "排空中";
+    if (lifecycle.availability === "available") return "运行中";
+    if (lifecycle.availability === "unknown") return "待查实";
+    if (lifecycle.availability === "unavailable") return "当前不可用";
+    return "准备中";
+  }
   if (environment.cleanupStatus === "complete") return "已释放";
   if (environment.cleanupStatus === "blocked") return "清理受阻";
   if (
@@ -50,6 +61,21 @@ function environmentStatus(environment: EnvironmentView): string {
   return (
     environmentStates[environment.observedState] ?? environment.observedState
   );
+}
+
+/** Displays return progress independently of the environment's technical state. */
+function environmentReturnLabel(environment: EnvironmentView): string {
+  const progress = environment.lifecycle?.returnProgress;
+  if (
+    progress === "not_requested" ||
+    (progress === undefined &&
+      environment.desiredState !== "absent" &&
+      environment.ticketPhase !== "releasing" &&
+      environment.cleanupStatus !== "complete")
+  ) {
+    return "尚未开始归还";
+  }
+  return cleanupLabel(progress ?? environment.cleanupStatus);
 }
 
 /** Reports an expired management session before forwarding a read failure. */
@@ -513,12 +539,7 @@ function EnvironmentDetail({
         </div>
         <div>
           <dt>归还确认</dt>
-          <dd>
-            {entry.desiredState !== "absent" &&
-            entry.cleanupStatus === "pending"
-              ? "尚未开始归还"
-              : cleanupLabel(entry.cleanupStatus)}
-          </dd>
+          <dd>{environmentReturnLabel(entry)}</dd>
         </div>
         <div>
           <dt>租约到期</dt>

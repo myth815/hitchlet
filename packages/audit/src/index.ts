@@ -1,3 +1,5 @@
+export { ResourceEventHistory } from "./resource-events.js";
+
 /** Receipt returned to a management client reviewing a prior command. */
 export interface ManagementCommandReceipt
 {

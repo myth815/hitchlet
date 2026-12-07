@@ -7,6 +7,12 @@ import {
   hyperVInteractiveReceiptSchema,
   type HyperVInteractiveRequest,
 } from "@hitchlet/contracts/internal";
+import type {
+  ConsoleLeaseReadPort,
+  LeaseAccessContext,
+} from "@hitchlet/contracts/lease-access";
+import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
+import { LeaseTiming } from "@hitchlet/leases";
 import type { Storage } from "../../persistence/index.js";
 import type { LocalSecretStore } from "../../identity/secrets/secret-store.js";
 import {
@@ -14,7 +20,6 @@ import {
   type ConsoleCredentialIntent,
 } from "../storage/console-credential-store.js";
 import { SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
-import { readLeaseAccessContext } from "../storage/lease-access-reader.js";
 import { readConsoleLease } from "./console.js";
 import { conflict, notFound } from "../../common/application-error.js";
 export type ConsoleCredentialExecutor = (
@@ -26,7 +31,8 @@ export class ConsoleCredentialService {
   private readonly keys: SQLiteIdempotencyStore;
   private readonly locks = new Map<string, Promise<unknown>>();
   constructor(
-    private readonly db: Storage,
+    db: Storage,
+    private readonly leases: ConsoleLeaseReadPort,
     private readonly secrets: Pick<
       LocalSecretStore,
       "get" | "getOrCreate" | "remove"
@@ -34,6 +40,7 @@ export class ConsoleCredentialService {
     private readonly execute: ConsoleCredentialExecutor,
     private readonly enabled = false,
     private readonly now = Date.now,
+    private readonly usage: LeaseUsagePort = new LeaseTiming(),
   ) {
     this.intents = new ConsoleCredentialStore(db);
     this.keys = new SQLiteIdempotencyStore(db);
@@ -61,11 +68,12 @@ export class ConsoleCredentialService {
       return Promise.reject(conflict("console_credentials_disabled"));
     return this.locked(owner, ticket, generation, async () => {
       const lease = await readConsoleLease(
-        this.db,
+        this.leases,
         owner,
         ticket,
         generation,
         this.now,
+        this.usage,
       );
       const hash = createHash("sha256")
         .update(JSON.stringify({ ticket, generation }))
@@ -113,13 +121,15 @@ export class ConsoleCredentialService {
   }
   read(owner: string, ticket: string, generation: number) {
     return this.locked(owner, ticket, generation, async () => {
-      const row = await readLeaseAccessContext(this.db, ticket, owner);
-      if (!row) throw notFound();
+      const lease: LeaseAccessContext | undefined =
+        await this.leases.readLeaseAccessContext(ticket, owner);
+      if (!lease) throw notFound();
       const intent = await this.intents.get(owner, ticket, generation);
+      const expiresAtMs: number = lease.facts.expiresAtMs ?? 0;
       const base = {
         ticketId: ticket,
         generation,
-        expiresAt: new Date(Number(row.expires_at_ms)).toISOString(),
+        expiresAt: new Date(expiresAtMs).toISOString(),
       };
       if (!intent)
         return ConsoleCredentialViewSchema.parse({
@@ -134,10 +144,16 @@ export class ConsoleCredentialService {
             intent.state === "destroyed" ? "destroyed" : "cleanup_pending",
         });
       if (
-        row.phase !== "ready" ||
-        row.lease_state !== "active" ||
-        Number(row.generation) !== generation ||
-        Number(row.expires_at_ms) <= this.now()
+        lease.facts.phase !== "ready" ||
+        lease.facts.generation !== generation ||
+        !this.usage.isUsable(
+          {
+            state: lease.facts.leaseState,
+            claimedAtMs: lease.facts.claimedAtMs,
+            expiresAtMs: lease.facts.expiresAtMs,
+          },
+          this.now(),
+        )
       )
         return ConsoleCredentialViewSchema.parse({
           ...base,
@@ -145,7 +161,14 @@ export class ConsoleCredentialService {
           status: "cleanup_pending",
         });
       // A released lease never exposes its former password, even while deletion proof is pending.
-      await readConsoleLease(this.db, owner, ticket, generation, this.now);
+      await readConsoleLease(
+        this.leases,
+        owner,
+        ticket,
+        generation,
+        this.now,
+        this.usage,
+      );
       if (intent.state === "reserved")
         return ConsoleCredentialViewSchema.parse({
           ...base,
@@ -162,11 +185,12 @@ export class ConsoleCredentialService {
     mode: "inspect" | "prepare",
   ): Promise<ConsoleCredentialView> {
     const lease = await readConsoleLease(
-      this.db,
+      this.leases,
       owner,
       ticket,
       intent.generation,
       this.now,
+      this.usage,
     );
     if (lease.identity.allocationId !== intent.allocationId)
       throw conflict("lease_not_accessible");
@@ -205,11 +229,12 @@ export class ConsoleCredentialService {
       state: status === "applied" ? "applied" : "unknown",
     });
     const after = await readConsoleLease(
-      this.db,
+      this.leases,
       owner,
       ticket,
       intent.generation,
       this.now,
+      this.usage,
     );
     return ConsoleCredentialViewSchema.parse({
       ticketId: ticket,

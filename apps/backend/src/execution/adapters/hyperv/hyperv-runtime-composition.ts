@@ -5,7 +5,7 @@ import {
 } from "../../operations/operation-worker.js";
 import {
   createLeaseService,
-  TicketService,
+  createTicketService,
   type TicketLifecycleEvents,
 } from "../../../tickets/index.js";
 import {
@@ -96,7 +96,7 @@ export function createHyperVExecutionComposition(
     enabledExecutionMode: options.enabledExecutionMode ?? "hyperv",
     now,
   });
-  const tickets = new TicketService({
+  const tickets = createTicketService({
     storage: options.storage,
     installationId: options.installationId,
     controllerEpoch: options.controllerEpoch,

@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from "node:crypto";
 import {
+  hasFixedSshEndpoint,
   runtimeStorageMountSchema,
   supportsContainerEntrypoint,
   networkDestinationSchema,
@@ -453,11 +454,7 @@ export class ImageValidationService
       (input.storage.length > 0 ||
         requested.cpuMillis % 1000 !== 0 ||
         input.resources.scratchEnforcement === "required" ||
-        accessProtocols.length !== 1 ||
-        accessProtocols[0] !== "ssh" ||
-        !Array.isArray(recipe.ports) ||
-        recipe.ports.length !== 1 ||
-        recipe.ports[0] !== 22 ||
+        !hasFixedSshEndpoint(accessProtocols, recipe.ports) ||
         recipe.discovery !== "guest_ipv4" ||
         recipe.readiness !== "authenticated_ssh")
     )

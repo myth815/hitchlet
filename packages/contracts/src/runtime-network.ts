@@ -130,24 +130,7 @@ export type RuntimeNetworkPlan = z.infer<typeof runtimeNetworkPlanSchema>;
 export type RuntimeNetworkCommand = z.infer<typeof runtimeNetworkCommandSchema>;
 export type RuntimeNetworkResult = z.infer<typeof runtimeNetworkResultSchema>;
 
-/** Canonical JSON shared by the controller signer and the Linux executor. */
-export function canonicalRuntimeNetworkValue(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value))
-    return "[" + value.map(canonicalRuntimeNetworkValue).join(",") + "]";
-  const record = value as Record<string, unknown>;
-  return (
-    "{" +
-    Object.keys(record)
-      .sort()
-      .map(
-        (key) =>
-          JSON.stringify(key) + ":" + canonicalRuntimeNetworkValue(record[key]),
-      )
-      .join(",") +
-    "}"
-  );
-}
+export { canonicalJson as canonicalRuntimeNetworkValue } from "./canonical-json.js";
 
 export type RuntimeNetworkRuleSet = Readonly<{
   inputHost: string;

@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { openStorage } from "../dist/persistence/index.js";
 import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
-import { TicketService } from "../src/tickets/lifecycle/tickets.js";
+import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { HostAgents } from "../src/inventory/agents/host-agents.js";
 import { PowerExecutionService } from "../src/maintenance/power/power-execution.js";
 import { PowerInstallationSchema } from "@hitchlet/contracts/admin";
@@ -183,7 +183,7 @@ async function fixture() {
       network = (await db.get<{ id: string }>(
         "SELECT id FROM network_profiles",
       ))!.id;
-    const tickets = new TicketService({ storage: db, now: clock });
+    const tickets = createTicketService({ storage: db, now: clock });
     return tickets.acquire(consumer, randomUUID(), {
       image: { versionId: image },
       networkProfileId: network,

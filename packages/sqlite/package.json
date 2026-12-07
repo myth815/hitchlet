@@ -28,6 +28,14 @@
       "types": "./dist/environment-read-store.d.ts",
       "import": "./dist/environment-read-store.js"
     },
+    "./access": {
+      "types": "./dist/lease-access-read-store.d.ts",
+      "import": "./dist/lease-access-read-store.js"
+    },
+    "./resource-events": {
+      "types": "./dist/resource-events.d.ts",
+      "import": "./dist/resource-events.js"
+    },
     "./read-projection": {
       "types": "./dist/read-projection.d.ts",
       "import": "./dist/read-projection.js"
@@ -46,8 +54,8 @@
     "@hitchlet/environments": "workspace:*",
     "@hitchlet/execution-contract": "workspace:*",
     "@hitchlet/inventory": "workspace:*",
-    "@hitchlet/ticket-lifecycle": "workspace:*",
-    "@hitchlet/ticket-policy": "workspace:*",
+    "@hitchlet/leases": "workspace:*",
+    "@hitchlet/tickets": "workspace:*",
     "better-sqlite3": "13.0.3"
   },
   "devDependencies": {

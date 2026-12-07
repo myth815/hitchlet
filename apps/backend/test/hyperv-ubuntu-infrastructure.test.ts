@@ -244,7 +244,7 @@ async function seedInventory(db: Storage) {
   await db.batchTransaction([
     {
       kind: "run",
-      sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'fixture','human','admin',?,'{}',?,?)",
+      sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'fixture','human','admin',?,?,?,?)",
       params: [
         actor,
         JSON.stringify({
@@ -252,6 +252,18 @@ async function seedInventory(db: Storage) {
           nodeIds: "all",
           networkProfileIds: "all",
           storageProfileIds: "all",
+        }),
+        JSON.stringify({
+          maxQueuedTickets: 10,
+          maxActiveTickets: 10,
+          maxLeaseTtlSeconds: 600,
+          maxLifetimeSeconds: 900,
+          maxResources: {
+            cpuMillis: 8_000,
+            memoryMiB: 8192,
+            scratchMiB: 32_768,
+          },
+          defaultExpiryPolicyId: randomUUID(),
         }),
         now,
         now,
@@ -636,8 +648,8 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
         params: [claimId, childAllocation, child.poolId, now, now],
       },
     ]);
-    const childEnvironment = await sdk.environments.get(childAllocation);
-    expect(childEnvironment).toMatchObject({
+    const reservedEnvironment = await sdk.environments.get(childAllocation);
+    expect(reservedEnvironment).toMatchObject({
       id: childAllocation,
       ticketId: childTicket,
       environmentType: "container",
@@ -645,12 +657,49 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
       poolId: child.poolId,
       runtimeId: docker.runtimeId,
       parentEnvironmentId: allocationId,
+      lifecycle: { phase: "preparing", availability: "not_ready" },
     });
     expect(await narrowed.environments.get(childAllocation)).toEqual({
-      ...childEnvironment,
+      ...reservedEnvironment,
       poolId: null,
       runtimeId: null,
       parentEnvironmentId: null,
+    });
+    expect(await narrowed.environments.list()).toEqual({
+      items: [],
+      nextCursor: null,
+    });
+    await db.batchTransaction([
+      {
+        kind: "run",
+        sql: "UPDATE tickets SET phase='ready',ready_at_ms=? WHERE id=?",
+        params: [now, childTicket],
+      },
+      {
+        kind: "run",
+        sql: "UPDATE allocations SET observed_state='running',manifest_id=?,manifest_complete=1 WHERE id=?",
+        params: [randomUUID(), childAllocation],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO leases(id,ticket_id,allocation_id,generation,state,created_at_ms,updated_at_ms,claim_by_ms,claimed_at_ms,expires_at_ms,renew_until_ms) VALUES(?,?,?,1,'active',?,?,?,?,?,?)",
+        params: [
+          randomUUID(),
+          childTicket,
+          childAllocation,
+          now,
+          now,
+          now + 30_000,
+          now,
+          now + 60_000,
+          now + 90_000,
+        ],
+      },
+    ]);
+    const childEnvironment = await sdk.environments.get(childAllocation);
+    expect(childEnvironment.lifecycle).toMatchObject({
+      phase: "delivered",
+      availability: "available",
     });
     await db.run("UPDATE consumers SET status='disabled' WHERE id=?", [
       fixture.actor,

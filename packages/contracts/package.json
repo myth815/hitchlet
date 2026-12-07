@@ -27,6 +27,46 @@
       "types": "./dist/internal.d.ts",
       "import": "./dist/internal.js"
     },
+    "./resource-events": {
+      "types": "./dist/resource-events.d.ts",
+      "import": "./dist/resource-events.js"
+    },
+    "./ticket-admission": {
+      "types": "./dist/ticket-admission.d.ts",
+      "import": "./dist/ticket-admission.js"
+    },
+    "./ticket-lifecycle": {
+      "types": "./dist/ticket-lifecycle.d.ts",
+      "import": "./dist/ticket-lifecycle.js"
+    },
+    "./ticket-operations": {
+      "types": "./dist/ticket-operations.d.ts",
+      "import": "./dist/ticket-operations.js"
+    },
+    "./ticket-proof": {
+      "types": "./dist/ticket-proof.d.ts",
+      "import": "./dist/ticket-proof.js"
+    },
+    "./ticket-return": {
+      "types": "./dist/ticket-return.d.ts",
+      "import": "./dist/ticket-return.js"
+    },
+    "./lease-environment": {
+      "types": "./dist/lease-environment.d.ts",
+      "import": "./dist/lease-environment.js"
+    },
+    "./lease-access": {
+      "types": "./dist/lease-access.d.ts",
+      "import": "./dist/lease-access.js"
+    },
+    "./environment-query": {
+      "types": "./dist/environment-query.d.ts",
+      "import": "./dist/environment-query.js"
+    },
+    "./environment-lifecycle": {
+      "types": "./dist/environment-lifecycle.d.ts",
+      "import": "./dist/environment-lifecycle.js"
+    },
     "./admin": {
       "types": "./dist/admin.d.ts",
       "import": "./dist/admin.js"

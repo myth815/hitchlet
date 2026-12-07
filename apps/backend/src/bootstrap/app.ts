@@ -1,4 +1,4 @@
-import { TicketWriteConflict } from "@hitchlet/ticket-lifecycle/termination";
+import { TicketWriteConflict } from "@hitchlet/tickets/termination";
 import { HyperVUbuntuService } from "../workflows/manage-infrastructure/index.js";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
 import { AcquireRejectedError } from "../common/application-error.js";
@@ -54,8 +54,6 @@ import {
   PageQuerySchema,
   ImageSummaryPageSchema,
   ImageVersionViewSchema,
-  ResourceEventPageSchema,
-  ResourceEventSchema,
   AuthenticatedPrincipalSchema,
 } from "@hitchlet/contracts";
 import { HostAgents } from "../inventory/agents/host-agents.js";
@@ -68,15 +66,29 @@ import {
 } from "@hitchlet/contracts/internal";
 import type { Storage } from "../persistence/index.js";
 import {
+  createLeaseService,
+  createTicketQueries,
+  createTicketService,
   isExistingTicketRoute,
   registerTicketRoutes,
   type TicketLifecycleEvents,
 } from "../tickets/index.js";
+import {
+  SQLiteRenewalStore,
+  SQLiteTicketProofStore,
+} from "@hitchlet/sqlite/tickets";
+import {
+  TicketCleanupProofReader,
+  TicketReadyInventoryReader,
+} from "@hitchlet/tickets/fulfillment";
+import { resourceManifest } from "@hitchlet/environments";
 import { EnvironmentQueries } from "../environments/index.js";
 import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
 import { registerEnvironmentRoutes } from "../environments/http/environment-routes.js";
 import { ImageQueries } from "../images/catalog/image-queries.js";
-import { ResourceEventReader } from "../audit/resource-history/resource-event-reader.js";
+import { ResourceEventHistory } from "@hitchlet/audit";
+import { SQLiteResourceEventSource } from "@hitchlet/sqlite/resource-events";
+import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import {
   apiError,
   normalizeLimitQuery,
@@ -316,12 +328,16 @@ export async function buildApp(
       new SQLiteEnvironmentReadStore(runtime.storage),
     );
     const imageQueries = new ImageQueries(runtime.storage);
-    const eventReader = new ResourceEventReader(runtime.storage);
+    const eventReader = new ResourceEventHistory(
+      new SQLiteResourceEventSource(runtime.storage),
+    );
+    const leaseAccess = new SQLiteLeaseAccessReadStore(runtime.storage);
     const consoleService = runtime.console
-      ? new ConsoleService(runtime.storage, runtime.console)
+      ? new ConsoleService(leaseAccess, runtime.console)
       : undefined;
     const access = new AccessService(
       runtime.storage,
+      leaseAccess,
       Date.now,
       runtime.secrets,
     );
@@ -1511,13 +1527,29 @@ export async function buildApp(
           `${request.method} ${request.routeOptions.url}`,
         ) || isExistingTicketRoute(request.method, request.routeOptions.url),
       );
-    registerTicketRoutes(app, {
+    const ticketOperations = createTicketService({
       storage: runtime.storage,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
+      ...(runtime.ticketEvents ? { events: runtime.ticketEvents } : {}),
+    });
+    const ticketProofStore = new SQLiteTicketProofStore(runtime.storage);
+    registerTicketRoutes(app, {
+      applications: ticketOperations,
+      endings: ticketOperations,
+      queries: createTicketQueries(runtime.storage),
+      leases: createLeaseService(runtime.storage),
+      enrollment: new SQLiteRenewalStore(runtime.storage),
+      readyInventory: new TicketReadyInventoryReader(
+        ticketProofStore,
+        resourceManifest,
+      ),
+      cleanupProof: new TicketCleanupProofReader(
+        ticketProofStore,
+        resourceManifest,
+      ),
       consumerTicketsByDefault: runtime.consumerTicketsByDefault ?? false,
       identify,
       eventReader,
-      ...(runtime.ticketEvents ? { ticketEvents: runtime.ticketEvents } : {}),
       ...(runtime.recoveryState
         ? { recoveryState: runtime.recoveryState }
         : {}),
@@ -1850,29 +1882,7 @@ export async function buildApp(
         EventQuerySchema,
         normalizeLimitQuery(request.query),
       );
-      const rows = await eventReader.events(
-        actor.consumerId,
-        BigInt(query.after ?? "0"),
-        query.ticketId ?? null,
-        (query.limit ?? 50) + 1,
-      );
-      const selected = rows.slice(0, query.limit ?? 50);
-      const items = selected.map((row) => ({
-        id: String(row.id),
-        aggregateType: row.aggregate_type,
-        aggregateId: row.aggregate_id,
-        aggregateVersion: Number(row.aggregate_version),
-        eventType: row.event_type,
-        occurredAt: new Date(Number(row.occurred_at_ms)).toISOString(),
-        payload: safeJson(row.payload_json),
-      }));
-      return ResourceEventPageSchema.parse({
-        items,
-        nextCursor:
-          rows.length > (query.limit ?? 50) && selected.length
-            ? String(selected.at(-1)!.id)
-            : null,
-      });
+      return eventReader.page(actor.consumerId, query);
     });
     app.get("/v1/events/stream", async (request, reply) => {
       const actor = await identify(request);
@@ -1892,7 +1902,7 @@ export async function buildApp(
             (request.query as Record<string, unknown>).after,
         }),
       );
-      let after: bigint = BigInt(query.after ?? "0");
+      let after: string = query.after ?? "0";
       const stream: FoundationEventStream = new FoundationEventStream(
         reply.raw,
       );
@@ -1921,34 +1931,24 @@ export async function buildApp(
           } catch {
             break;
           }
-          const rows = await eventReader.events(
-            actor.consumerId,
+          const rows = await eventReader.readAfter(actor.consumerId, {
+            ...query,
             after,
-            query.ticketId ?? null,
-            query.limit ?? 50,
-          );
-          for (const row of rows) {
-            const event = ResourceEventSchema.parse({
-              id: String(row.id),
-              aggregateType: row.aggregate_type,
-              aggregateId: row.aggregate_id,
-              aggregateVersion: Number(row.aggregate_version),
-              eventType: row.event_type,
-              occurredAt: new Date(Number(row.occurred_at_ms)).toISOString(),
-              payload: safeJson(row.payload_json),
-            });
+          });
+          let hasEvents = false;
+          for (const event of rows) {
+            hasEvents = true;
             if (
               !(await stream.write(
                 `id: ${event.id}\nevent: ${event.eventType}\ndata: ${JSON.stringify(event)}\n\n`,
               ))
             )
               break;
-            after = BigInt(event.id);
+            after = event.id;
           }
           if (!stream.isOpen) break;
-          if (rows.length === 0 && !(await stream.write(": keepalive\n\n")))
-            break;
-          await stream.wait(rows.length ? 0 : 1000);
+          if (!hasEvents && !(await stream.write(": keepalive\n\n"))) break;
+          await stream.wait(hasEvents ? 0 : 1000);
         }
       } finally {
         close();

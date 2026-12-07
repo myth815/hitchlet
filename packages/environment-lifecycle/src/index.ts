@@ -10,12 +10,6 @@ export {
     type CleanupCompletion,
     type ReturnStore,
 } from "./complete-return.js";
-export {
-    TicketReturns,
-    type LostAllocation,
-    type LostAllocationTermination,
-    type ReturnReconciliationPort,
-} from "./ticket-returns.js";
 export { matchesReadyReceipt } from "./readiness.js";
 export {
     recoverCleanup,

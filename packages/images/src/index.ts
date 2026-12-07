@@ -21,7 +21,8 @@ export {
   dockerImageReferencePath,
   supportsDockerDistributionPlatform,
 } from "./catalog/docker-image-reference.js";
-export { supportsNodeSshRecipe } from "./catalog/docker-recipe.js";
+export { supportsNodeSshRecipe, supportsPortainerImageAccess } from "./catalog/docker-recipe.js";
+export { supportsPlacementArtifactAccess } from "./catalog/placement-access.js";
 export { ImageValidationService } from "./qualification.js";
 export type {
   BlockedImageValidation,

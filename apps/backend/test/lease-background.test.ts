@@ -5,8 +5,14 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openStorage } from "../dist/persistence/index.js";
-import { TicketService } from "../src/tickets/lifecycle/tickets.js";
-import { TicketQueries } from "../src/tickets/read/queries.js";
+import {
+  createTicketService,
+  type TicketService,
+} from "../src/tickets/lifecycle/tickets.js";
+import {
+  createTicketQueries,
+  type TicketQueries,
+} from "../src/tickets/read/queries.js";
 import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import {
   AllocationCreateCalls,
@@ -62,7 +68,7 @@ async function fixture(withRenewal = true) {
   if (!installation) throw new Error("Fixture has no installation");
   let current = Date.now();
   const now = () => current;
-  const tickets = new TicketService({
+  const tickets = createTicketService({
     storage,
     installationId: installation.installation_id,
     now,
@@ -76,16 +82,17 @@ async function fixture(withRenewal = true) {
     createCalls,
   });
   const leases = createLeaseService(storage, now);
-  const accepted = await tickets.acquire(consumerId, "f1-acquire", {
+  const request: Parameters<TicketService["acquire"]>[2] = {
     image: { versionId },
     resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 1 },
     networkProfileId,
     lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600 },
-  });
+  };
+  const accepted = await tickets.acquire(consumerId, "f1-acquire", request);
   await tickets.refreshSimulatorFixtureObservation();
   await tickets.reserveNext();
   await worker.reconcileBeforeScheduling();
-  const ready = await new TicketQueries(storage, now).get(
+  const ready = await createTicketQueries(storage, now).get(
     consumerId,
     accepted.ticketId,
   );
@@ -109,6 +116,7 @@ async function fixture(withRenewal = true) {
     tickets,
     externalDir: join(dir, "external"),
     now,
+    request,
     ticketId: accepted.ticketId,
     consumerId,
     renewalId: renewal?.outcome === "pending" ? renewal.renewal.id : undefined,
@@ -180,6 +188,90 @@ describe("lease decision scheduling alongside slow work", () => {
       expiryFailure,
     ]);
     expect(calls).toEqual(["automatic", "renewal", "expiry"]);
+  });
+
+  it("rolls back a failed SQLite renewal while committing a later decision and an expired Ticket", async () => {
+    const f = await fixture();
+    expect(await f.leases.reconcilePending()).toBe(1);
+    const second = await f.tickets.acquire(
+      f.consumerId,
+      "f1-second",
+      f.request,
+    );
+    await f.tickets.refreshSimulatorFixtureObservation();
+    expect(await f.tickets.reserveNext()).toMatchObject({
+      ticketId: second.ticketId,
+    });
+    await f.worker.reconcileBeforeScheduling();
+    const queued = await f.tickets.acquire(
+      f.consumerId,
+      "f1-expired",
+      f.request,
+    );
+    const queries: TicketQueries = createTicketQueries(f.storage, f.now);
+    const firstReady = await queries.get(f.consumerId, f.ticketId);
+    const secondReady = await queries.get(f.consumerId, second.ticketId);
+    if (!firstReady?.lease || !secondReady?.lease)
+      throw new Error("Expected both fixture leases to be ready");
+
+    const ordinary = await f.leases.renew(
+      f.consumerId,
+      f.ticketId,
+      "f1-ordinary",
+      {
+        generation: firstReady.lease.generation,
+        expectedLeaseVersion: firstReady.lease.version,
+        requestedTtlSec: 1_200,
+      },
+    );
+    f.setTime(f.now() + 1);
+    const firstUse = await f.leases.renew(
+      f.consumerId,
+      second.ticketId,
+      "f1-second-claim",
+      {
+        generation: secondReady.lease.generation,
+        expectedLeaseVersion: secondReady.lease.version,
+        requestedTtlSec: 900,
+      },
+    );
+    if (ordinary.outcome !== "pending" || firstUse.outcome !== "pending")
+      throw new Error("Expected both fixture decisions to be pending");
+    await f.storage.run("UPDATE tickets SET queue_deadline_ms=? WHERE id=?", [
+      f.now(),
+      queued.ticketId,
+    ]);
+    await f.storage.run(`
+      CREATE TRIGGER fail_ordinary_renewal_event BEFORE INSERT ON events
+      WHEN NEW.event_type='lease.renewed' AND EXISTS (
+        SELECT 1 FROM lease_renewals WHERE id=json_extract(NEW.payload_json,'$.renewalId') AND is_initial_claim=0
+      )
+      BEGIN SELECT RAISE(ABORT,'forced ordinary renewal event failure'); END
+    `);
+
+    await expect(
+      reconcileLeaseAndExpiryIntents(f.leases, f.worker),
+    ).rejects.toMatchObject({ code: "STORAGE_CONSTRAINT" });
+
+    expect(await queries.get(f.consumerId, f.ticketId)).toMatchObject({
+      lease: firstReady.lease,
+    });
+    expect(
+      await f.leases.get(f.consumerId, f.ticketId, ordinary.renewal.id),
+    ).toMatchObject({ state: "pending" });
+    expect(
+      await f.storage.get(
+        "SELECT state FROM operations WHERE id=(SELECT operation_id FROM lease_renewals WHERE id=?)",
+        [ordinary.renewal.id],
+      ),
+    ).toEqual({ state: "planned" });
+    expect(
+      await f.leases.get(f.consumerId, second.ticketId, firstUse.renewal.id),
+    ).toMatchObject({ state: "confirmed" });
+    expect(await queries.get(f.consumerId, queued.ticketId)).toMatchObject({
+      phase: "released",
+      terminalReason: "queue_timeout",
+    });
   });
 
   it("confirms a real pending renewal while the main Portainer reconciliation is blocked", async () => {

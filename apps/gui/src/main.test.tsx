@@ -1425,7 +1425,7 @@ describe("consumer console", () => {
     const element = await mount(h.client, `/tickets/${ids.ticket}`);
     await enter(element, "粘贴一次性显示的 token", "token");
     await submit(element, ".login-card form");
-    expect(element.textContent).toContain("环境可用");
+    expect(element.textContent).toContain("使用已授权");
     expect(element.textContent).not.toContain("手动续租");
     expect(element.textContent).not.toContain("首次接用 / Claim");
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);

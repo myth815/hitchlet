@@ -1,4 +1,4 @@
-import { TicketDeadlineService } from "@hitchlet/ticket-lifecycle";
+import { TicketDeadlineService } from "@hitchlet/tickets";
 import { SQLiteTicketDeadlineStore } from "@hitchlet/sqlite/tickets";
 import type { TicketLifecycleEvents } from "../events/ticket-lifecycle-events.js";
 import { StorageError, type Storage } from "../../persistence/index.js";

@@ -1,0 +1,200 @@
+import {
+    ConsumerTicketSummaryPageSchema,
+    ConsumerTicketViewSchema,
+    TicketSummaryPageSchema,
+    type ConsumerTicketSummary,
+    type ConsumerTicketView,
+    type CursorPage,
+    type TicketSummary,
+    type TicketView,
+} from "@hitchlet/contracts";
+import type { LeaseUsageFacts, LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
+import type {
+    TicketDetailFacts,
+    TicketHealthObservation,
+    TicketListEntry,
+    TicketPageRequest,
+    TicketReadOperations,
+    TicketViewReader,
+} from "@hitchlet/contracts/ticket-operations";
+import type { ConsumerTicketProgress } from "@hitchlet/contracts/ticket-lifecycle";
+import { TicketLifecycle } from "./ticket-lifecycle.js";
+
+const maximumHealthObservationAgeMs: number = 30_000;
+
+/** Projects committed Ticket and Lease facts into the owner's view. */
+export class TicketQueries implements TicketReadOperations
+{
+    /**
+     * Connects decoding-free Ticket queries to the Lease usage policy.
+     * @param reader - Authorized Ticket and lease facts.
+     * @param leaseUsage - Lease policy for confirming current usage.
+     * @param now - Observation clock.
+     */
+    public constructor(
+        private readonly reader: TicketViewReader,
+        private readonly leaseUsage: LeaseUsagePort,
+        private readonly now: () => number = Date.now,
+    )
+    {
+    }
+
+    /**
+     * Reads a page of the owner's Ticket summaries.
+     * @param consumerId - Authenticated consumer.
+     * @param query - Page cursor and filters.
+     * @returns The requested page.
+     */
+    public async list(consumerId: string, query: TicketPageRequest): Promise<CursorPage<TicketSummary>>
+    {
+        const { items, nextCursor }: CursorPage<TicketListEntry> = await this.reader.page(consumerId, query);
+        return TicketSummaryPageSchema.parse({ items: items.map(this.summary), nextCursor });
+    }
+
+    /**
+     * Reads the corresponding consumer lifecycle for every Ticket on the page.
+     * @param consumerId - Authenticated consumer.
+     * @param query - Page cursor and filters.
+     * @returns The consumer-visible page.
+     */
+    public async listConsumer(consumerId: string, query: TicketPageRequest): Promise<CursorPage<ConsumerTicketSummary>>
+    {
+        const { items, nextCursor }: CursorPage<TicketListEntry> = await this.reader.page(consumerId, query);
+        const now: number = this.now();
+        return ConsumerTicketSummaryPageSchema.parse({
+            items: items.map(this.consumerSummary.bind(this, now)),
+            nextCursor,
+        });
+    }
+
+    /**
+     * Extracts the Ticket summary from the joined page.
+     * @param entry - Ticket summary and Lease facts from the same read.
+     * @returns The Ticket summary.
+     */
+    private summary(entry: TicketListEntry): TicketSummary
+    {
+        return entry.ticket;
+    }
+
+    /**
+     * Projects the consumer status from a page entry.
+     * @param now - Shared page observation time.
+     * @param entry - Ticket summary and Lease facts from the same read.
+     * @returns The consumer summary.
+     */
+    private consumerSummary(now: number, entry: TicketListEntry): ConsumerTicketSummary
+    {
+        return { ...entry.ticket, ...this.progress(entry.ticket, entry.lease, now) };
+    }
+
+    /**
+     * Reads an authorized Ticket view.
+     * @param consumerId - Authenticated consumer.
+     * @param ticketId - Original Ticket identity.
+     * @returns The owned Ticket when present.
+     */
+    public async get(consumerId: string, ticketId: string): Promise<TicketView | null>
+    {
+        return this.projectDetail(await this.reader.get(consumerId, ticketId));
+    }
+
+    /**
+     * Reads a Ticket after a privileged caller has been authorized.
+     * @param ticketId - Original Ticket identity.
+     * @returns The Ticket when present.
+     */
+    public async getAny(ticketId: string): Promise<TicketView | null>
+    {
+        return this.projectDetail(await this.reader.getAny(ticketId));
+    }
+
+    /**
+     * Assembles the authorized detail with health evaluated at the time of the read.
+     * @param detail - Persisted detail and its environment observation.
+     * @returns The public Ticket detail, or null when the reader found no accessible Ticket.
+     */
+    private projectDetail(detail: TicketDetailFacts | null): TicketView | null
+    {
+        if (detail === null)
+        {
+            return null;
+        }
+        return {
+            ...detail.ticket,
+            health: this.projectHealth(detail.ticket.phase, detail.observation, this.now()),
+        };
+    }
+
+    /**
+     * Applies Ticket phase and freshness rules to the recorded environment observation.
+     * @param phase - Current phase of the Ticket.
+     * @param observation - Raw environment health and observation time.
+     * @param now - Current time in epoch milliseconds.
+     * @returns Health and status reasons visible in the Ticket detail.
+     */
+    private projectHealth(phase: TicketSummary["phase"], observation: TicketHealthObservation, now: number): TicketView["health"]
+    {
+        const timestamp: number | null = observation.observedAtMs;
+        const observedAt: string | null = timestamp === null ? null : new Date(timestamp).toISOString();
+        if (phase === "provisioning")
+        {
+            return { state: "preparing", observedAt, reasonCodes: [] };
+        }
+        const stale: boolean = timestamp !== null && now - timestamp > maximumHealthObservationAgeMs;
+        if (phase !== "ready" || timestamp === null || timestamp > now || stale)
+        {
+            return {
+                state: "unknown",
+                observedAt,
+                reasonCodes: [stale ? "observation_stale" : "observation_unavailable"],
+            };
+        }
+        const observed: string | null = observation.state;
+        const state: TicketView["health"]["state"] =
+            observed === "healthy" || observed === "degraded" || observed === "lost" ? observed : "unknown";
+        return { state, observedAt, reasonCodes: state === "healthy" ? [] : [`node_${state}`] };
+    }
+
+    /**
+     * Projects the same committed Ticket into the consumer lifecycle.
+     * @param ticket - Authorized Ticket view.
+     * @returns Current consumer progress without a lifecycle write.
+     */
+    public forConsumer(ticket: TicketView): ConsumerTicketView
+    {
+        const lease: TicketView["lease"] = ticket.lease;
+        const expiresAt: string | null = lease?.expiresAt ?? null;
+        const facts: LeaseUsageFacts = {
+            claimedAtMs: lease?.claimedAt == null ? null : Date.parse(lease.claimedAt),
+            expiresAtMs: expiresAt === null ? null : Date.parse(expiresAt),
+            state: lease?.state ?? null,
+        };
+        const state: ConsumerTicketProgress = this.progress(ticket, facts, this.now(), ticket.scheduling?.reasonCodes[0]);
+        return ConsumerTicketViewSchema.parse({
+            ...ticket,
+            ...state,
+            expiresAt: facts.claimedAtMs === null ? null : expiresAt,
+            environmentId: state.status === "pending" ? null : ticket.environmentId,
+        });
+    }
+
+    /**
+     * Maps Ticket and Lease decisions to the observable lifecycle.
+     * @param ticket - Original Ticket facts.
+     * @param lease - Confirmed lease usage facts.
+     * @param now - Shared observation time.
+     * @param pendingReason - Optional scheduling reason in the detail projection.
+     * @returns The consumer lifecycle and its reason when available.
+     */
+    private progress(ticket: TicketSummary, lease: LeaseUsageFacts, now: number, pendingReason?: string): ConsumerTicketProgress
+    {
+        return new TicketLifecycle({
+            ticketId: ticket.id,
+            phase: ticket.phase,
+            version: ticket.version,
+            firstUseConfirmed: lease.claimedAtMs !== null,
+            terminalReason: ticket.terminalReason,
+        }).consumerProgress(ticket.phase === "ready" && this.leaseUsage.isUsable(lease, now), pendingReason);
+    }
+}

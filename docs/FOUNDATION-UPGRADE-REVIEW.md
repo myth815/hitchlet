@@ -25,9 +25,9 @@
 
 ## 3. 存储、回执和身份
 
-- 在 Controller 实现 Hitchlet 专用 SQLite `ITicketStore`。优先复用现有写事务，将契约、回执和启动外部动作所需的原意图绑定。现有 `reserve` 继续原子提交 allocation、pending lease、operation、capacity claim 和 Ticket 事件。取得 SQLite 写锁后按真实时间窗裁决，写事务限于核对和落盘。Provider 调用在事务外进行，随后的写回核对分配、代次和控制版本。若实际事务入口无法一次提交，只使用现有操作账本保留可按原 ID 恢复的持久交接，并验证两侧提交后响应丢失。 [原子预留](../apps/backend/src/tickets/storage/ticket-store.ts#L636) · [原子回收](../apps/backend/src/execution/storage/operation-store.ts#L815)
+- 在 Controller 实现 Hitchlet 专用 SQLite `ITicketStore`。优先复用现有写事务，将契约、回执和启动外部动作所需的原意图绑定。现有 `reserve` 继续原子提交 allocation、pending lease、operation、capacity claim 和 Ticket 事件。取得 SQLite 写锁后按真实时间窗裁决，写事务限于核对和落盘。Provider 调用在事务外进行，随后的写回核对分配、代次和控制版本。若实际事务入口无法一次提交，只使用现有操作账本保留可按原 ID 恢复的持久交接，并验证两侧提交后响应丢失。 [原子预留](../packages/sqlite/src/tickets/reservation-store.ts) · [原子回收](../apps/backend/src/execution/storage/operation-store.ts#L815)
 - 契约当事人映射到稳定的消费者、个人或组织 ID。具体凭据、会话、记录操作者和授权仍由 Hitchlet 认证。按现有 `(consumer, route, key)` 规则生成并持久保存原命令 ID 和原输入。轮换凭据后，同一当事人能读回自己确认提交的命令。验不同当事人隔离、同键异输入和重启后重复请求。 [现有身份读取](../apps/backend/src/identity/storage/identity-store.ts#L12) · [原回执读取契约](https://github.com/DifferentiableAI/Foundation/blob/55b20271143b9990610f405005affb4fc1b3fc4a/packages/foundation/src/Tickets/Engine/TicketManager.ts#L440)
-- 收回证据引用已认证报告者、原租约、allocation、generation、control version，以及关联的 create、cleanup 和资源清单。报告者被许可和证据被查实是两次不同判断。创建可能迟到或清理结果未知时，继续占用容量并沿原恢复记录对账。原 NAS 数据只按授权解绑，出盘结果单独读回。 [清理证明](../apps/backend/src/tickets/fulfillment/ticket-cleanup-proof.ts#L183) · [接用前归还证明](PRE-READY-CLEANUP-PROOF.md)
+- 收回证据引用已认证报告者、原租约、allocation、generation、control version，以及关联的 create、cleanup 和资源清单。报告者被许可和证据被查实是两次不同判断。创建可能迟到或清理结果未知时，继续占用容量并沿原恢复记录对账。原 NAS 数据只按授权解绑，出盘结果单独读回。 [清理证明](../packages/tickets/src/fulfillment/ticket-cleanup-proof.ts) · [接用前归还证明](PRE-READY-CLEANUP-PROOF.md)
 - `TicketManager` 提交事件可用于本地唤醒。持久操作扫描、事件游标、SSE 重连和 Runtime 重启仍读持久记录。测典型与较长历史下的延迟、写入量和并发下的 SQLite 锁时间，因为当前 `ITicketStore` 加载完整账本。只有实测出现问题，才决定按权责独立的租用域划分或讨论增量接口。同一转租树和共享物理容量仍须分别维持各自的一致性边界。 [存储端口](https://github.com/DifferentiableAI/Foundation/blob/55b20271143b9990610f405005affb4fc1b3fc4a/packages/foundation/src/Tickets/Model/Contracts.ts#L363)
 
 ## 4. 其他可复用的 Foundation 模块
