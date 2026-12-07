@@ -1331,10 +1331,11 @@ describe("consumer console", () => {
     const saved = Array.from({ length: 8 }, (_, index) => ({
       command: {
         schemaVersion: 1,
-        kind: "release",
+        contract: "consumer",
+        kind: "end",
         idempotencyKey: `pending-${index}`,
         ticketId: ids.ticket,
-        request: { reclaimable: true },
+        request: { desiredState: "closed" },
       },
       savedAt: at,
     }));
@@ -1366,6 +1367,7 @@ describe("consumer console", () => {
     const commands = Array.from({ length: 9 }, (_, index) => ({
       command: {
         schemaVersion: 1,
+        contract: "consumer",
         kind: "acquire",
         idempotencyKey: `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
         request: {
@@ -1397,6 +1399,38 @@ describe("consumer console", () => {
           item.command.idempotencyKey,
       ),
     ).toContain(commands[8]!.command.idempotencyKey);
+  });
+
+  it("retains retired requests without blocking current acquisitions", async () => {
+    const saved = Array.from({ length: 8 }, (_, index) => ({
+      command: {
+        schemaVersion: 1,
+        kind: "acquire",
+        idempotencyKey: `retired-${index}`,
+        request: {
+          image: { versionId: ids.image },
+          resources: amounts,
+          networkProfileId: ids.network,
+        },
+      },
+      savedAt: at,
+    }));
+    const h = harness();
+    const key = `hitchlet.prepared.v1.${ids.consumer}`;
+    sessionStorage.setItem(key, JSON.stringify(saved));
+    const element = await mount(h.client);
+    await enter(element, "粘贴一次性显示的 token", "token");
+    await submit(element, ".login-card form");
+    expect(element.textContent).toContain("原协议已退役");
+    await click(element, "申请环境");
+    await click(element, "可行性预检");
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.filter(
+        (item) => item.url === "/v1/tickets" && item.method === "POST",
+      ),
+    ).toHaveLength(1);
+    expect(JSON.parse(sessionStorage.getItem(key) ?? "[]")).toEqual(saved);
   });
 
   it("keeps the original end command if the response cannot be read", async () => {
@@ -1547,6 +1581,34 @@ describe("consumer console", () => {
     );
     expect(post?.headers.get("Idempotency-Key")).toBe(command.idempotencyKey);
     expect(JSON.parse(post!.body!)).toEqual(command.request);
+    expect(sessionStorage.getItem(`hitchlet.prepared.v1.${ids.consumer}`)).toBe(
+      "[]",
+    );
+  });
+
+  it("shows access recovered for the original Ticket without persisting the material", async () => {
+    const command = {
+      schemaVersion: 1,
+      kind: "access",
+      ticketId: ids.ticket,
+      idempotencyKey: "saved-access",
+      request: { generation: 1 },
+    };
+    const h = harness({
+      initialTicket: true,
+      prepared: { command, savedAt: at },
+    });
+    const element = await mount(h.client, `/tickets/${ids.ticket}`);
+    await enter(element, "粘贴一次性显示的 token", "token");
+    await submit(element, ".login-card form");
+    await click(element, "恢复原操作");
+    const write = h.calls.find(
+      (item) =>
+        item.url === `/v1/tickets/${ids.ticket}/access` &&
+        item.method === "POST",
+    );
+    expect(write?.headers.get("Idempotency-Key")).toBe(command.idempotencyKey);
+    expect(element.textContent).toContain("short-secret");
     expect(sessionStorage.getItem(`hitchlet.prepared.v1.${ids.consumer}`)).toBe(
       "[]",
     );

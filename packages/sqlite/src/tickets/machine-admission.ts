@@ -12,6 +12,7 @@ import {
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
+import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 
 export const collaboratorMaintenanceHoldMarker = (id: string) =>
   `[collaborator-maintenance:${id}] `;
@@ -208,22 +209,12 @@ export async function prepareMachineAdmission(
   if (!evaluation.allowed)
     throw new StorageError("STORAGE_CAS_FAILED", evaluation.reasons.join("; "));
   const fence = machineAdmissionFence(snapshot);
-  if (!evaluation.unmanagedComputeConsent) return fence;
-  const observation = snapshot.context.observation!;
-  const ageMs =
-    Math.min(snapshot.context.policy!.maximumObservationAgeSeconds, 30) * 1000;
-  const deadline = Math.min(
-    snapshot.context.policy!.unmanagedComputeConsentUntilMs!,
-    observation.receivedAtMs + ageMs,
-    Date.parse(observation.snapshot.observedAt) + ageMs,
-  );
-  // An immutable preview is not a permit after consent expires while waiting for the DB writer.
+  const validBeforeMs: number | null = evaluation.validBeforeMs;
+  if (validBeforeMs === null) return fence;
   return {
     ...fence,
-    sql:
-      fence.sql +
-      " AND CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) < ?",
-    params: [...(fence.params ?? []), deadline],
+    sql: fence.sql + ` AND max(?,${sqliteCurrentTimeMs}) < ?`,
+    params: [...(fence.params ?? []), now, validBeforeMs],
   };
 }
 export function policyContext(

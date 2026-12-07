@@ -66,7 +66,8 @@ export class LeaseTiming implements InitialLeaseWindowPort, LeaseUsagePort
             && facts.state === "active"
             && facts.expiresAtMs !== null
             && Number.isSafeInteger(facts.expiresAtMs)
-            && facts.expiresAtMs > now;
+            && (facts.authorityUntilMs === undefined || Number.isSafeInteger(facts.authorityUntilMs))
+            && Math.min(facts.expiresAtMs, facts.authorityUntilMs ?? facts.expiresAtMs) > now;
     }
 
     /**
@@ -77,13 +78,18 @@ export class LeaseTiming implements InitialLeaseWindowPort, LeaseUsagePort
      */
     public openInitialWindow(terms: ProvisioningLeaseTerms, starts: number): InitialLeaseWindow | undefined
     {
-        const claimBy: number = starts + 600_000;
-        const expires: number = starts + terms.requestedSeconds * 1000;
-        const renewUntil: number = starts + terms.maximumLifetimeSeconds * 1000;
-        if (![starts, claimBy, expires, renewUntil].every(Number.isSafeInteger) || expires <= starts || renewUntil < expires)
+        const initialClaimBy: number = starts + 600_000;
+        const initialExpiry: number = starts + terms.requestedSeconds * 1000;
+        const maximumRenewal: number = starts + terms.maximumLifetimeSeconds * 1000;
+        const authority: number = terms.authorityUntilMs ?? maximumRenewal;
+        if (![starts, initialClaimBy, initialExpiry, maximumRenewal, authority].every(Number.isSafeInteger)
+            || initialExpiry <= starts || maximumRenewal < initialExpiry || authority <= starts)
         {
             return undefined;
         }
+        const claimBy: number = Math.min(initialClaimBy, terms.authorityUntilMs ?? initialClaimBy);
+        const expires: number = Math.min(initialExpiry, authority);
+        const renewUntil: number = Math.min(maximumRenewal, authority);
         return { starts, claimBy, expires, renewUntil };
     }
 }

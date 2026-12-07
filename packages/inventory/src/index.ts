@@ -10,6 +10,7 @@ export {
   validAttestedCapability,
   validHyperVAttestedCapability,
   validTartAttestedCapability,
+  vmAttestationValidBefore,
 } from "./attestation.js";
 export {
   classifyFreshHumanPresence,
@@ -23,3 +24,13 @@ export {
   type PortainerQualification,
   type PortainerQualificationInput,
 } from "./portainer-qualification.js";
+export {
+  InventoryNodeRegistration,
+  type NodeRegistrationDecision,
+  type NodeRegistrationOperator,
+  type NodeRegistrationStore,
+  type NodeRegistrationTarget,
+  type RegisterInventoryNode,
+  type RegisteredInventoryNode,
+  type RegistrationHardware,
+} from "./node-registration.js";

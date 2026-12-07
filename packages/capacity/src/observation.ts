@@ -1,3 +1,18 @@
+const nodeObservationMaxAgeMs: number = 120_000;
+
+/**
+ * Returns the exclusive validity boundary of a Node observation.
+ * @param observedAtMs - Controller time of the latest observation, when known.
+ * @returns The first millisecond at which this observation is stale, or null for an unknown observation.
+ */
+export function nodeObservationValidBefore(
+  observedAtMs: number | null,
+): number | null {
+  return observedAtMs !== null && Number.isSafeInteger(observedAtMs)
+    ? observedAtMs + nodeObservationMaxAgeMs
+    : null;
+}
+
 /**
  * Checks whether a Node runtime observation is current.
  *
@@ -10,11 +25,12 @@ export function isNodeObservationFresh(
   observedAtMs: number | null,
   now: number,
 ): boolean {
+  const validBeforeMs: number | null = nodeObservationValidBefore(observedAtMs);
   return (
     observedAtMs !== null &&
-    Number.isSafeInteger(observedAtMs) &&
+    validBeforeMs !== null &&
     Number.isSafeInteger(now) &&
     observedAtMs <= now &&
-    now - observedAtMs < 120_000
+    now < validBeforeMs
   );
 }

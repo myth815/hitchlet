@@ -6,8 +6,24 @@ import {
   type HyperVUbuntuView,
 } from "@hitchlet/contracts/admin";
 import type { ResourceContract } from "@hitchlet/contracts";
-import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
-import { StorageError, type Storage } from "../../persistence/index.js";
+import {
+  HyperVUbuntuEnvironment,
+  HyperVUbuntuReclamation,
+  type HyperVUbuntuBaseRecord,
+  type HyperVUbuntuCandidate,
+  type HyperVUbuntuStore,
+} from "@hitchlet/environments";
+import {
+  fits,
+  allowsDelegatedPool,
+  delegatedPoolCapacity,
+} from "@hitchlet/capacity";
+import { hyperVUbuntuDockerCapacity } from "@hitchlet/provider-portainer";
+import { supportsHyperVUbuntuBaseArtifact } from "@hitchlet/provider-hyperv";
+import {
+  freezeHyperVUbuntuNetworkGrant,
+  type FrozenNetworkGrant,
+} from "@hitchlet/resources/network";
 import {
   executionEnabled,
   type ExecutionSelection,
@@ -16,47 +32,44 @@ import { ApplicationError } from "../../common/application-error.js";
 
 /** Orchestrates a reusable Hyper-V Ubuntu base without issuing a consumer lease. */
 export class HyperVUbuntuService {
-  private readonly store: SQLiteHyperVUbuntuStore;
+  private readonly reclamation: HyperVUbuntuReclamation;
 
   constructor(
-    storage: Storage,
+    private readonly store: HyperVUbuntuStore,
     private readonly modes: ExecutionSelection,
     private readonly now = Date.now,
   ) {
-    this.store = new SQLiteHyperVUbuntuStore(storage);
+    this.reclamation = new HyperVUbuntuReclamation(store);
   }
 
   /** Reads the actual allocation, proof, and claims scoped to this base. */
   async get(id: string): Promise<HyperVUbuntuView> {
-    const row = await this.store.base(id);
+    const row: HyperVUbuntuBaseRecord | undefined = await this.store.base(id);
     if (!row) throw new ApplicationError("not_found");
-    const phase =
-      row.cleanup_status === "complete"
-        ? "released"
-        : row.desired_state === "absent"
-          ? row.cleanup_status === "blocked"
-            ? "blocked"
-            : "releasing"
-          : row.release_requested_at_ms !== null
-            ? "draining"
-            : row.observed_state === "running"
-              ? "running"
-              : row.provision_state === "failed" ||
-                  row.provision_state === "succeeded"
-                ? "blocked"
-                : "preparing";
+    return this.view(row);
+  }
+
+  /**
+   * Projects a decoded infrastructure record using Environment lifecycle rules.
+   * @param row - The consistent base, guest, claims and Docker child read.
+   * @returns The existing administrator DTO.
+   */
+  private view(row: HyperVUbuntuBaseRecord): HyperVUbuntuView {
+    const phase: HyperVUbuntuView["phase"] = new HyperVUbuntuEnvironment(
+      row.lifecycleFacts,
+    ).phase();
     return HyperVUbuntuViewSchema.parse({
-      allocationId: id,
-      generation: Number(row.generation),
-      nodeId: row.node_id,
-      machineId: row.machine_id,
-      provisionOperationId: row.provision_id,
-      provisionDiagnostic: row.diagnostic,
+      allocationId: row.id,
+      generation: row.generation,
+      nodeId: row.nodeId,
+      machineId: row.machineId,
+      provisionOperationId: row.provisionOperationId,
+      provisionDiagnostic: row.provisionDiagnostic,
       phase,
-      rootClaim: JSON.parse(String(row.root_claim)),
-      rootPoolId: row.root_pool_id,
-      guest: row.guest === null ? null : JSON.parse(String(row.guest)),
-      docker: row.docker === null ? null : JSON.parse(String(row.docker)),
+      rootClaim: row.rootClaim,
+      rootPoolId: row.rootPoolId,
+      guest: row.guest,
+      docker: row.docker,
     });
   }
 
@@ -70,65 +83,64 @@ export class HyperVUbuntuService {
     actorId: string,
   ): Promise<HyperVUbuntuView> {
     const hash = digest(input);
-    const replay = await this.store.base(id);
+    const replay: HyperVUbuntuBaseRecord | undefined =
+      await this.store.base(id);
     if (replay) {
-      if (replay.request_hash !== hash) throw new ApplicationError("conflict");
+      if (replay.requestHash !== hash) throw new ApplicationError("conflict");
       return this.get(id);
     }
     if (!executionEnabled(this.modes, "hyperv"))
       throw new ApplicationError("conflict");
     const now = this.now();
-    const candidates = await this.store.candidates(input, now);
-    const [target] = candidates;
-    if (!target || candidates.length !== 1)
-      throw new ApplicationError("conflict");
-    const resources: ResourceContract = {
-      request: input.capacity,
-      limit: input.capacity,
-      isolation: "virtual_machine",
-      scratchEnforcement: "best_effort",
-      accelerators: [],
-    };
-    const network = {
-      grantId: `infrastructure:${id}`,
-      networkProfileRevisionId: String(target.network_id),
-      platformDenyRevisionId: String(target.deny_id),
-      mode: "trusted_nat",
-      enforcement: "hyperv_nat",
-      ipv6: "not_enforced",
-      allowedEgress: [],
-      allowedIngressSourceCidrs: [],
-      managementDenyRules: [],
-      verificationRequired: false,
-    };
+    const candidates: readonly HyperVUbuntuCandidate[] =
+      await this.store.candidates(input, now);
+    let selection:
+      | { target: HyperVUbuntuCandidate; network: FrozenNetworkGrant }
+      | undefined;
+    for (const candidate of candidates) {
+      if (
+        !supportsHyperVUbuntuBaseArtifact(candidate) ||
+        !fits(input.capacity, candidate.minimum)
+      )
+        continue;
+      const network: FrozenNetworkGrant | undefined =
+        freezeHyperVUbuntuNetworkGrant({
+          grantId: `infrastructure:${id}`,
+          networkRevisionId: candidate.networkRevisionId,
+          denyRevisionId: candidate.denyRevisionId,
+          policy: candidate.networkPolicy,
+        });
+      if (!network) continue;
+      if (selection) throw new ApplicationError("conflict");
+      selection = { target: candidate, network };
+    }
+    if (!selection) throw new ApplicationError("conflict");
+    const { target, network } = selection;
+    const resources: ResourceContract =
+      HyperVUbuntuEnvironment.resourcesForProvision(input.capacity);
     const frozen = {
       resources,
       network,
       storage: [],
-      artifactRef: String(target.artifact_ref),
-      digest: String(target.content_digest),
-      requirements: JSON.parse(String(target.requirements_json)) as unknown,
-      access: JSON.parse(String(target.access_recipe_json)) as unknown,
+      artifactRef: target.artifactRef,
+      digest: target.contentDigest,
+      requirements: target.requirements,
+      access: target.access,
     };
-    try {
-      await this.store.reserve({
-        id,
-        nodeId: input.nodeId,
-        hash,
-        target,
-        resources,
-        accepted: { ...frozen, selectionHash: digest(frozen) },
-        actorId,
-        now,
-      });
-    } catch (error) {
-      if (
-        !(error instanceof StorageError) ||
-        !["STORAGE_CAS_FAILED", "STORAGE_CONSTRAINT"].includes(error.code)
-      )
-        throw error;
-      const winner = await this.store.base(id);
-      if (!winner || winner.request_hash !== hash)
+    const outcome = await this.store.reserve({
+      id,
+      nodeId: input.nodeId,
+      hash,
+      target,
+      resources,
+      accepted: { ...frozen, selectionHash: digest(frozen) },
+      actorId,
+      now,
+    });
+    if (outcome === "conflict") {
+      const winner: HyperVUbuntuBaseRecord | undefined =
+        await this.store.base(id);
+      if (!winner || winner.requestHash !== hash)
         throw new ApplicationError("conflict");
     }
     return this.get(id);
@@ -141,70 +153,50 @@ export class HyperVUbuntuService {
     actorId: string,
   ): Promise<HyperVUbuntuView> {
     const hash = digest(input);
-    const base = await this.get(id);
-    const row = await this.store.base(id);
+    const row: HyperVUbuntuBaseRecord | undefined = await this.store.base(id);
+    if (!row) throw new ApplicationError("not_found");
+    const base: HyperVUbuntuView = this.view(row);
     if (base.docker) {
-      if (row?.docker_request_hash !== hash)
+      if (row?.dockerRequestHash !== hash)
         throw new ApplicationError("conflict");
       return base;
     }
-    if (base.phase !== "running" || !base.guest)
-      throw new ApplicationError("conflict");
     const connection = await this.store.dockerConnection(input.connectionId);
-    if (!connection || connection.native_id !== base.guest.engineId)
+    if (!connection) throw new ApplicationError("conflict");
+    const guestEngineId: string | undefined = row.guest?.engineId;
+    if (!guestEngineId) throw new ApplicationError("conflict");
+    const environment: HyperVUbuntuEnvironment = new HyperVUbuntuEnvironment(
+      row.lifecycleFacts,
+    );
+    const now: number = this.now();
+    const validBeforeMs: number | undefined =
+      environment.dockerAttachmentValidBefore(connection.nativeId, now);
+    if (validBeforeMs === undefined) throw new ApplicationError("conflict");
+    const engine: ReturnType<typeof hyperVUbuntuDockerCapacity> =
+      hyperVUbuntuDockerCapacity(connection.evidence);
+    if (!engine) throw new ApplicationError("conflict");
+    const total = delegatedPoolCapacity(row.rootClaim, engine);
+    if (!allowsDelegatedPool(total, input.reserve))
       throw new ApplicationError("conflict");
-    const hardware: {
-      os?: unknown;
-      architecture?: unknown;
-      cpuCount?: unknown;
-      memoryBytes?: unknown;
-    } = JSON.parse(String(connection.evidence_json));
-    if (
-      hardware.os !== "linux" ||
-      hardware.architecture !== "amd64" ||
-      typeof hardware.cpuCount !== "number" ||
-      !Number.isSafeInteger(hardware.cpuCount) ||
-      typeof hardware.memoryBytes !== "number" ||
-      !Number.isSafeInteger(hardware.memoryBytes)
-    ) {
-      throw new ApplicationError("conflict");
-    }
-    const total = {
-      cpuMillis: Math.min(base.rootClaim.cpuMillis, hardware.cpuCount * 1_000),
-      memoryMiB: Math.min(
-        base.rootClaim.memoryMiB,
-        Math.floor(hardware.memoryBytes / 1024 ** 2),
-      ),
-      scratchMiB: base.rootClaim.scratchMiB,
-    };
-    if (
-      input.reserve.cpuMillis >= total.cpuMillis ||
-      input.reserve.memoryMiB >= total.memoryMiB ||
-      input.reserve.scratchMiB >= total.scratchMiB
-    )
-      throw new ApplicationError("conflict");
-    try {
-      await this.store.bindDocker({
-        id,
-        hash,
-        name: input.name,
-        connectionId: input.connectionId,
-        connection,
-        machineId: base.machineId,
-        guestEngineId: base.guest.engineId,
-        total,
-        reserve: input.reserve,
-        actorId,
-        now: this.now(),
-      });
-    } catch (error) {
-      if (
-        !(error instanceof StorageError) ||
-        !["STORAGE_CAS_FAILED", "STORAGE_CONSTRAINT"].includes(error.code)
-      )
-        throw error;
-      const winner = await this.store.base(id);
-      if (!winner || winner.docker_request_hash !== hash)
+    const outcome = await this.store.bindDocker({
+      id,
+      hash,
+      name: input.name,
+      connectionId: input.connectionId,
+      connection,
+      machineId: row.machineId,
+      allocationVersion: row.allocationVersion,
+      guestEngineId,
+      total,
+      reserve: input.reserve,
+      actorId,
+      validBeforeMs,
+      now,
+    });
+    if (outcome === "conflict") {
+      const winner: HyperVUbuntuBaseRecord | undefined =
+        await this.store.base(id);
+      if (!winner || winner.dockerRequestHash !== hash)
         throw new ApplicationError("conflict");
     }
     return this.get(id);
@@ -215,7 +207,7 @@ export class HyperVUbuntuService {
     await this.get(id);
     const now = this.now();
     await this.store.requestRelease(id, now);
-    await this.store.scheduleDrained(now);
+    await this.reclamation.scheduleDrained(now);
     return this.get(id);
   }
 }

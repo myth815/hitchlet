@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
+import type { TicketTerminationAudit } from "@hitchlet/contracts/ticket-operations";
 import type { TicketPhase } from "@hitchlet/tickets";
 import {
   TicketWriteConflict,
@@ -210,19 +211,7 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
         ],
       },
       ...(input.audit
-        ? [
-            {
-              kind: "run" as const,
-              sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('controller',?,'ticket.revoke','ticket',?,?,?,?)",
-              params: [
-                input.audit.actorId,
-                input.ticketId,
-                input.audit.requestId,
-                input.now,
-                JSON.stringify({ reason: input.audit.reason }),
-              ],
-            },
-          ]
+        ? [terminationAudit(input.audit, input.ticketId, input.now)]
         : []),
     ];
   }
@@ -271,22 +260,38 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
       }),
       ...(input.completion ? [completionStatement(input.completion, 202)] : []),
       ...(input.audit
-        ? [
-            {
-              kind: "run" as const,
-              sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('controller',?,'ticket.revoke','ticket',?,?,?,?)",
-              params: [
-                input.audit.actorId,
-                input.ticketId,
-                input.audit.requestId,
-                input.now,
-                JSON.stringify({ reason: input.audit.reason }),
-              ],
-            },
-          ]
+        ? [terminationAudit(input.audit, input.ticketId, input.now)]
         : []),
     ];
   }
+}
+
+/**
+ * Persists the authorized actor and action in the same transaction as termination.
+ * @param audit - Attribution supplied by the Ticket use case.
+ * @param ticketId - Ticket affected by the action.
+ * @param now - Unix milliseconds used by the original termination.
+ * @returns The audit statement associated with this transition.
+ */
+function terminationAudit(
+  audit: TicketTerminationAudit,
+  ticketId: string,
+  now: number,
+): Statement {
+  const delegation: boolean = audit.kind === "delegation_recall";
+  return {
+    kind: "run",
+    sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES(?,?,?,'ticket',?,?,?,?)",
+    params: [
+      delegation ? "consumer" : "controller",
+      audit.actorId,
+      delegation ? "ticket.delegation.recall" : "ticket.revoke",
+      ticketId,
+      audit.requestId,
+      now,
+      JSON.stringify({ reason: audit.reason }),
+    ],
+  };
 }
 
 function completionStatement(

@@ -1,8 +1,8 @@
 import { HyperVSshRelay } from "@hitchlet/provider-hyperv/ssh-relay";
 import {
   AllocationCreateCalls,
-  OperationWorker,
-} from "../../operations/operation-worker.js";
+  createOperationWorker,
+} from "../../operations/compose-operation-worker.js";
 import {
   createLeaseService,
   createTicketService,
@@ -83,7 +83,7 @@ export function createHyperVExecutionComposition(
     endpoints,
     now,
   });
-  const worker = new OperationWorker({
+  const worker = createOperationWorker({
     createCalls: new AllocationCreateCalls(),
     ...(options.events ? { events: options.events } : {}),
     storage: options.storage,

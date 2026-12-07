@@ -129,7 +129,11 @@ export class ConsoleCredentialService {
         await this.leases.readLeaseAccessContext(ticket, owner);
       if (!lease) throw notFound();
       const intent = await this.intents.get(owner, ticket, generation);
-      const expiresAtMs: number = lease.facts.expiresAtMs ?? 0;
+      const leaseExpiry: number = lease.facts.expiresAtMs ?? 0;
+      const expiresAtMs: number = Math.min(
+        leaseExpiry,
+        lease.facts.authorityUntilMs ?? leaseExpiry,
+      );
       const base = {
         ticketId: ticket,
         generation,
@@ -155,6 +159,9 @@ export class ConsoleCredentialService {
             state: lease.facts.leaseState,
             claimedAtMs: lease.facts.claimedAtMs,
             expiresAtMs: lease.facts.expiresAtMs,
+            ...(lease.facts.authorityUntilMs === undefined
+              ? {}
+              : { authorityUntilMs: lease.facts.authorityUntilMs }),
           },
           this.now(),
         )

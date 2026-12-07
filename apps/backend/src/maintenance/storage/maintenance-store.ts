@@ -1,5 +1,5 @@
 import { SQLiteInstallationStore } from "@hitchlet/sqlite";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmod,
   open,
@@ -15,7 +15,6 @@ import {
 import { join } from "node:path";
 import {
   DiagnosticsSchema,
-  CredentialListSchema,
   BackupViewSchema,
   SystemHealthSchema,
   type BackupView,
@@ -57,6 +56,17 @@ export async function admissionOpen(
   return true;
 }
 
+/** Filesystem data needed to calculate space available to the Controller. */
+export interface FilesystemSpace {
+  /** Number of blocks available to the running account. */
+  readonly bavail: number | bigint;
+  /** Size in bytes of each available block. */
+  readonly bsize: number | bigint;
+}
+
+/** Reads disk space at the active Controller data directory. */
+export type FilesystemSpaceProbe = (path: string) => Promise<FilesystemSpace>;
+
 /** Operational state gates new work only. Cleanup and accepted lease handling keep their existing paths. */
 export class LocalMaintenanceStore {
   private readonly activeBackups = new Map<string, Promise<BackupView>>();
@@ -65,7 +75,7 @@ export class LocalMaintenanceStore {
     private readonly dataDir: string,
     private readonly limits = { lowWaterMiB: 1024, reserveMiB: 128 },
     private readonly now = Date.now,
-    private readonly space = statfs,
+    private readonly space: FilesystemSpaceProbe = statfs,
     private readonly retention = { dailyCopies: 7, weeklyCopies: 4 },
   ) {}
   async sampleDisk() {
@@ -427,94 +437,6 @@ export class LocalMaintenanceStore {
       cleanupBacklog: Number(row?.cleanup),
       latestBackup: (await this.backups())[0] ?? null,
     });
-  }
-  async credentials(consumerId?: string) {
-    const rows = await this.db.all<{
-      id: string;
-      consumer_id: string;
-      name: string;
-      token_prefix: string;
-      created_at_ms: bigint;
-      expires_at_ms: bigint | null;
-      last_used_at_ms: bigint | null;
-      revoked_at_ms: bigint | null;
-    }>(
-      "SELECT cc.id,cc.consumer_id,c.name,cc.token_prefix,cc.created_at_ms,cc.expires_at_ms,cc.last_used_at_ms,cc.revoked_at_ms FROM consumer_credentials cc JOIN consumers c ON c.id=cc.consumer_id WHERE (? IS NULL OR cc.consumer_id=?) ORDER BY cc.created_at_ms DESC,cc.id LIMIT 200",
-      [consumerId ?? null, consumerId ?? null],
-    );
-    return CredentialListSchema.parse(
-      rows.map((r) => ({
-        credentialId: r.id,
-        consumerId: r.consumer_id,
-        consumerName: r.name,
-        tokenPrefix: r.token_prefix,
-        status:
-          r.revoked_at_ms !== null
-            ? "revoked"
-            : r.expires_at_ms !== null && Number(r.expires_at_ms) <= this.now()
-              ? "expired"
-              : "active",
-        createdAtMs: Number(r.created_at_ms),
-        expiresAtMs: r.expires_at_ms === null ? null : Number(r.expires_at_ms),
-        lastUsedAtMs:
-          r.last_used_at_ms === null ? null : Number(r.last_used_at_ms),
-      })),
-    );
-  }
-  async rotateCredential(
-    consumerId: string,
-    credentialId: string,
-    actor = consumerId,
-    requestId: string = randomUUID(),
-  ) {
-    const existing = await this.db.get<{ scopes_json: string }>(
-      "SELECT cc.scopes_json FROM consumer_credentials cc JOIN consumers c ON c.id=cc.consumer_id WHERE cc.id=? AND cc.consumer_id=? AND c.status='active'",
-      [credentialId, consumerId],
-    );
-    if (!existing) throw new RangeError("Current credential not found");
-    const token = randomBytes(32).toString("base64url"),
-      id = randomUUID(),
-      now = this.now();
-    await this.db.batchTransaction([
-      {
-        kind: "run",
-        sql: "UPDATE consumer_credentials SET revoked_at_ms=COALESCE(revoked_at_ms,?) WHERE id=? AND consumer_id=? AND (revoked_at_ms IS NULL OR NOT EXISTS(SELECT 1 FROM consumer_credentials active WHERE active.consumer_id=consumer_credentials.consumer_id AND active.revoked_at_ms IS NULL AND (active.expires_at_ms IS NULL OR active.expires_at_ms>?)))",
-        params: [now, credentialId, consumerId, now],
-        expectChanges: 1,
-      },
-      {
-        kind: "run",
-        sql: "UPDATE gui_sessions SET revoked_at_ms=? WHERE source_credential_id=? AND revoked_at_ms IS NULL",
-        params: [now, credentialId],
-      },
-      {
-        kind: "run",
-        sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-        params: [
-          id,
-          consumerId,
-          token.slice(0, 12),
-          createHash("sha256").update(token).digest("hex"),
-          existing.scopes_json,
-          now,
-        ],
-      },
-      {
-        kind: "run",
-        sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('consumer',?,'credential.rotated','consumer',?,?,?,?)",
-        params: [
-          actor,
-          consumerId,
-          requestId,
-          now,
-          JSON.stringify({
-            oldCredentialId: credentialId,
-            newCredentialId: id,
-          }),
-        ],
-      },
-    ]);
-    return { credentialId: id, token, consumerId };
   }
 }
 

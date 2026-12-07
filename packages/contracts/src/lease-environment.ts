@@ -27,6 +27,8 @@ export interface LeaseUsageFacts {
   readonly claimedAtMs: number | null;
   /** Current confirmed expiry in Unix milliseconds. */
   readonly expiresAtMs: number | null;
+  /** Effective delegation cutoff in Unix milliseconds when this Ticket is a child. */
+  readonly authorityUntilMs?: number;
 }
 
 /** Lease-owned interpretation of committed first-use and expiry facts. */
@@ -46,6 +48,8 @@ export interface ProvisioningLeaseTerms {
   readonly requestedSeconds: number;
   /** Maximum total duration approved for renewal, in seconds. */
   readonly maximumLifetimeSeconds: number;
+  /** Effective delegation cutoff in Unix milliseconds when this Ticket is a child. */
+  readonly authorityUntilMs?: number;
 }
 
 /** Lease window to commit with the verified environment handoff. */

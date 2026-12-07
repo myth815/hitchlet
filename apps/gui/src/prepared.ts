@@ -1,14 +1,17 @@
-import type {
-  PreparedConsumerAcquireCommand,
-  PreparedConsumerEndCommand,
-  PreparedTicketCommand,
+import {
+  PreparedConsumerAcquireCommandSchema,
+  PreparedConsumerEndCommandSchema,
+  PreparedTicketAccessSchema,
+  type PreparedConsumerAcquireCommand,
+  type PreparedConsumerEndCommand,
+  type PreparedTicketAccess,
 } from "@hitchlet/sdk";
 
 /** Persist commands before the original browser request is sent. */
 export type BrowserTicketCommand =
   | PreparedConsumerAcquireCommand
   | PreparedConsumerEndCommand
-  | PreparedTicketCommand;
+  | PreparedTicketAccess;
 
 const PREFIX = "hitchlet.prepared.v1.";
 const MAX_COMMANDS = 8;
@@ -25,20 +28,30 @@ export interface PreparedCommandHint {
   readonly ticketId: string | null;
 }
 
+/**
+ * Recognizes a saved command the current SDK can repeat.
+ * @param command - Untrusted data from session storage.
+ * @returns The original command when its protocol is still supported.
+ */
+export function decodePrepared(
+  command: unknown,
+): BrowserTicketCommand | undefined {
+  const acquire = PreparedConsumerAcquireCommandSchema.safeParse(command);
+  if (acquire.success) return acquire.data;
+  const end = PreparedConsumerEndCommandSchema.safeParse(command);
+  if (end.success) return end.data;
+  const access = PreparedTicketAccessSchema.safeParse(command);
+  return access.success ? access.data : undefined;
+}
+
 export function preparedHint(command: unknown): PreparedCommandHint {
   if (typeof command !== "object" || command === null)
     return { kind: null, idempotencyKey: null, ticketId: null };
   const candidate = command as Record<string, unknown>;
-  const validKind = [
-    "acquire",
-    "renew",
-    "release",
-    "cancel",
-    "access",
-    "end",
-  ].includes(String(candidate.kind));
+  const kind = candidate.kind;
+  const validKind = kind === "acquire" || kind === "end" || kind === "access";
   return {
-    kind: validKind ? (candidate.kind as BrowserTicketCommand["kind"]) : null,
+    kind: validKind ? kind : null,
     idempotencyKey:
       typeof candidate.idempotencyKey === "string"
         ? candidate.idempotencyKey
@@ -79,7 +92,10 @@ export function savePrepared(
     (item) =>
       preparedHint(item.command).idempotencyKey !== command.idempotencyKey,
   );
-  if (current.length >= MAX_COMMANDS)
+  if (
+    current.filter((item) => decodePrepared(item.command) !== undefined)
+      .length >= MAX_COMMANDS
+  )
     throw new Error(
       "待恢复操作已达 8 条上限，请先恢复或确认旧请求结果。新请求未发送。",
     );

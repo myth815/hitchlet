@@ -9,9 +9,9 @@ import { openStorage } from "../dist/persistence/index.js";
 import { createTicketService } from "../dist/tickets/lifecycle/tickets.js";
 import { createTicketQueries } from "../dist/tickets/read/queries.js";
 import { createLeaseService } from "../dist/tickets/lifecycle/leases.js";
-import { OperationWorker } from "../dist/execution/operations/operation-worker.js";
+import { createOperationWorker } from "../dist/execution/operations/compose-operation-worker.js";
 import { PersistentSimulator } from "../dist/execution/adapters/simulator.js";
-import { buildApp } from "../dist/bootstrap/app.js";
+import { buildLegacyTicketFixtureApp as buildApp } from "./fixtures/legacy-ticket-app.js";
 import { loadConfig } from "../dist/bootstrap/config.js";
 import { LocalSecretStore } from "../dist/identity/secrets/secret-store.js";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
@@ -51,7 +51,7 @@ async function fixture() {
     installationId: installation.installation_id,
     now,
   });
-  const worker = new OperationWorker({
+  const worker = createOperationWorker({
     storage,
     installationId: installation.installation_id,
     execution: new PersistentSimulator(join(dir, "external")),
@@ -230,7 +230,7 @@ describe("independent D05 protocol and lease review", () => {
       "UPDATE installations SET controller_epoch=controller_epoch+1 WHERE singleton=1",
     );
     f.setTime(f.now() + 31_000);
-    const restarted = new OperationWorker({
+    const restarted = createOperationWorker({
       storage: f.storage,
       execution,
       installationId: (await f.storage.get<{ installation_id: string }>(
@@ -308,7 +308,7 @@ describe("independent D05 protocol and lease review", () => {
     }>(
       "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
     );
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage: f.storage,
       execution,
       installationId: installation!.installation_id,
@@ -387,7 +387,7 @@ describe("independent D05 protocol and lease review", () => {
     }>(
       "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
     );
-    await new OperationWorker({
+    await createOperationWorker({
       storage: f.storage,
       execution,
       installationId: installation!.installation_id,

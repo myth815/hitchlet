@@ -1,11 +1,8 @@
 import { validAttestedCapability } from "../inventory/capabilities/attested-capability.js";
-import { dockerImageReferencePath } from "../images/catalog/docker-image-reference.js";
 import {
   hyperVRuntimeFactsSchema,
   tartRuntimeFactsSchema,
-  supportsContainerEntrypoint,
   networkDestinationSchema,
-  containerGroupFromRequirements,
 } from "@hitchlet/contracts/internal";
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
@@ -103,92 +100,6 @@ export function projectCapabilities(value: string, now = Date.now()) {
       ? c.supportedAccess.filter((x) => x === "ssh" || x === "rdp")
       : [],
   };
-}
-export function validateArtifact(ref: string, digest: string) {
-  dockerImageReferencePath(ref);
-  if (
-    !/^sha256:[a-f0-9]{64}$/.test(digest) ||
-    !/^.+@sha256:[a-f0-9]{64}$/.test(ref) ||
-    !ref.endsWith(`@${digest}`)
-  )
-    throw new RangeError(
-      "Artifact reference and digest must pin the same OCI manifest by SHA-256 digest",
-    );
-}
-export function normalizeDraftRequirements(value: unknown) {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new RangeError("Draft requirements must be an object");
-  const input = value as Record<string, unknown>;
-  const bootstrap = input.bootstrap !== undefined ? input.bootstrap : input;
-  const capabilities = input.requiredCapabilities ?? [];
-  if (
-    !Array.isArray(capabilities) ||
-    capabilities.some(
-      (capability) =>
-        typeof capability !== "string" || capability.trim().length === 0,
-    )
-  )
-    throw new RangeError("Required capabilities must be named strings");
-  const containerGroup = containerGroupFromRequirements({
-    ...input,
-    bootstrap,
-  });
-  return {
-    bootstrap,
-    requiredCapabilities: capabilities as string[],
-    ...(containerGroup === undefined ? {} : { containerGroup }),
-  };
-}
-export function validateBootstrapAndAccess(
-  bootstrap: unknown,
-  access: unknown,
-  containerGroup?: unknown,
-) {
-  const requirements = {
-    bootstrap,
-    ...(containerGroup === undefined ? {} : { containerGroup }),
-  };
-  containerGroupFromRequirements(requirements);
-  if (supportsContainerEntrypoint(requirements, access)) return;
-  if (
-    !bootstrap ||
-    typeof bootstrap !== "object" ||
-    Array.isArray(bootstrap) ||
-    !access ||
-    typeof access !== "object" ||
-    Array.isArray(access)
-  )
-    throw new RangeError("Bootstrap and access contracts are required");
-  const b = bootstrap as Record<string, unknown>,
-    a = access as Record<string, unknown>;
-  if (
-    typeof b.mechanism !== "string" ||
-    !b.mechanism.trim() ||
-    typeof b.contractVersion !== "string" ||
-    !b.contractVersion.trim() ||
-    b.identityReset !== true
-  )
-    throw new RangeError(
-      "Bootstrap requires a versioned mechanism and identity reset contract",
-    );
-  if (
-    !Array.isArray(a.accessProtocols) ||
-    a.accessProtocols.length === 0 ||
-    a.accessProtocols.some((x) => x !== "ssh" && x !== "rdp") ||
-    !Array.isArray(a.ports) ||
-    a.ports.length === 0 ||
-    a.ports.some((x) => !Number.isInteger(x) || x < 1 || x > 65535) ||
-    typeof a.account !== "string" ||
-    !a.account.trim() ||
-    !Array.isArray(a.allowedSourceCidrs) ||
-    typeof a.discovery !== "string" ||
-    !a.discovery.trim() ||
-    typeof a.readiness !== "string" ||
-    !a.readiness.trim()
-  )
-    throw new RangeError(
-      "Access contract requires protocols, ports, account, allowed sources, discovery, and readiness",
-    );
 }
 export function validateNetworkProfile(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value))

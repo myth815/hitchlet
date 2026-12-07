@@ -17,9 +17,9 @@ import type {
   ImageVersionView,
   Id,
   PageQuery,
-  LegacyTicketClient,
   TicketCapabilityClient,
   TicketClient,
+  TicketDelegationClient,
   TicketEvidenceClient,
 } from "@hitchlet/contracts/public";
 import type { HealthResponse } from "@hitchlet/contracts/health";
@@ -29,8 +29,9 @@ import {
   queryString,
   type SdkOptions,
 } from "./transport.js";
-import { TicketCommands } from "./tickets.js";
+import { TicketCapabilities } from "./tickets.js";
 import { ConsumerTickets } from "./consumer-tickets.js";
+import { TicketDelegations } from "./ticket-delegations.js";
 import { SessionCommands } from "./session.js";
 import { AdminCommands } from "./admin.js";
 import { ManagementSchemas } from "@hitchlet/contracts/admin";
@@ -43,6 +44,8 @@ export {
   PreReadyTicketCleanupProofSchema,
   PreparedConsumerAcquireCommandSchema,
   PreparedConsumerEndCommandSchema,
+  PreparedTicketAccessSchema,
+  PreparedTicketDelegationSchema,
 } from "@hitchlet/contracts";
 export { AdminCommands } from "./admin.js";
 export { OperationFailureSchema } from "@hitchlet/contracts/admin";
@@ -117,8 +120,8 @@ export class HitchletClient implements ComputeClient {
   readonly ticketCapabilities: TicketCapabilityClient;
   /** Delivery and closure evidence for an integration that manages attached resources. */
   readonly ticketEvidence: TicketEvidenceClient;
-  /** @deprecated Existing integrations only. New workflows use tickets. */
-  readonly legacyTickets: LegacyTicketClient;
+  /** Child grants issued by a Ticket holder. */
+  readonly ticketDelegations: TicketDelegationClient;
   readonly environments: {
     list(query?: EnvironmentListQuery): Promise<CursorPage<EnvironmentView>>;
     get(environmentId: Id): Promise<EnvironmentView>;
@@ -150,26 +153,36 @@ export class HitchletClient implements ComputeClient {
     this.http = new HttpTransport(baseUrl, options);
     this.admin = new AdminCommands(this.http);
     this.session = new SessionCommands(this.http);
-    const lifecycle: TicketCommands = new TicketCommands(this.http);
     const consumer: ConsumerTickets = new ConsumerTickets(this.http);
+    const capabilities: TicketCapabilities = new TicketCapabilities(
+      this.http,
+      consumer.get.bind(consumer),
+    );
     this.tickets = {
       acquire: consumer.acquire.bind(consumer),
       get: consumer.get.bind(consumer),
       end: consumer.end.bind(consumer),
       list: consumer.list.bind(consumer),
     };
-    this.legacyTickets = lifecycle;
     this.ticketCapabilities = {
-      getAccess: lifecycle.getAccess.bind(lifecycle),
-      console: lifecycle.console.bind(lifecycle),
-      mountVsCode: lifecycle.mountVsCode.bind(lifecycle),
+      getAccess: capabilities.getAccess.bind(capabilities),
+      resumeAccess: capabilities.resumeAccess.bind(capabilities),
+      console: capabilities.console.bind(capabilities),
+      mountVsCode: capabilities.mountVsCode.bind(capabilities),
       prepareConsoleCredentials:
-        lifecycle.prepareConsoleCredentials.bind(lifecycle),
-      getConsoleCredentials: lifecycle.getConsoleCredentials.bind(lifecycle),
+        capabilities.prepareConsoleCredentials.bind(capabilities),
+      getConsoleCredentials:
+        capabilities.getConsoleCredentials.bind(capabilities),
     };
     this.ticketEvidence = {
-      readyInventory: lifecycle.readyInventory.bind(lifecycle),
-      cleanupProof: lifecycle.cleanupProof.bind(lifecycle),
+      readyInventory: capabilities.readyInventory.bind(capabilities),
+      cleanupProof: capabilities.cleanupProof.bind(capabilities),
+    };
+    const delegations: TicketDelegations = new TicketDelegations(this.http);
+    this.ticketDelegations = {
+      grant: delegations.grant.bind(delegations),
+      list: delegations.list.bind(delegations),
+      recall: delegations.recall.bind(delegations),
     };
     this.environments = {
       list: async (query = {}) =>

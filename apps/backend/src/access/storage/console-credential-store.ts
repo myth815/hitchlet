@@ -6,7 +6,11 @@ import {
   type ConsoleCredentialIntent,
   type ConsoleCredentialIntentPort,
 } from "@hitchlet/access";
-import { SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
+import {
+  delegatedAuthorityUntilSql,
+  SQLiteIdempotencyStore,
+} from "@hitchlet/sqlite/tickets";
+import { sqliteCurrentTimeMs } from "@hitchlet/sqlite/execution";
 import type { Storage } from "../../persistence/index.js";
 export const CONSOLE_CREDENTIAL_SCOPE = "tickets.console.credentials.intent";
 export { type ConsoleCredentialIntent } from "@hitchlet/access";
@@ -59,7 +63,8 @@ export class ConsoleCredentialStore implements ConsoleCredentialIntentPort {
     await this.db.run(
       `INSERT INTO idempotency_keys(consumer_id,route_scope,idempotency_key,request_hash,ticket_id,safe_response_json,created_at_ms,retain_until_ms)
  SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM tickets t JOIN leases l ON l.ticket_id=t.id JOIN allocations a ON a.id=l.allocation_id
- WHERE t.id=? AND t.consumer_id=? AND t.phase='ready' AND l.state='active' AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms>?
+ WHERE t.id=? AND t.consumer_id=? AND t.phase='ready' AND l.state='active' AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms>max(?, ${sqliteCurrentTimeMs})
+ AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>max(?, ${sqliteCurrentTimeMs})
  AND a.id=? AND a.generation=? AND l.generation=a.generation AND a.desired_state='present' AND a.observed_state='running')
  ON CONFLICT(consumer_id,route_scope,idempotency_key) DO NOTHING`,
       [
@@ -80,6 +85,7 @@ export class ConsoleCredentialStore implements ConsoleCredentialIntentPort {
         now + 180 * 86400000,
         ticket,
         owner,
+        now,
         now,
         value.allocationId,
         value.generation,

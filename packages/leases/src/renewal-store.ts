@@ -39,6 +39,8 @@ export interface RenewableLease
     readonly expiresAt: number | null;
     /** Upper lifetime bound in Unix milliseconds. */
     readonly renewUntil: number | null;
+    /** Effective absolute deadline from parent and ancestor leases, when delegated. */
+    readonly authorityUntilMs?: number;
 }
 
 /** An authority snapshot for a new renewal request. */

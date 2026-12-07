@@ -1,7 +1,4 @@
-import type {
-  TicketReturnEvidenceSource,
-  TicketReturnOperations,
-} from "@hitchlet/contracts/ticket-return";
+import type { TicketReturnOperations } from "@hitchlet/contracts/ticket-return";
 import {
   SQLiteHitchletTicketLedger,
   SQLiteTicketReturnEvidenceSource,
@@ -36,12 +33,15 @@ export function createTicketReturns(
     id,
     events,
   );
-  const returnEvidence: TicketReturnEvidenceSource =
+  const returnEvidence: SQLiteTicketReturnEvidenceSource =
     new SQLiteTicketReturnEvidenceSource(storage);
   const reconciliation: FoundationTicketReturnReconciler =
     new FoundationTicketReturnReconciler(
       new SQLiteHitchletTicketLedger(storage, now),
       returnEvidence,
+      returnEvidence,
+      now,
+      id,
     );
   return new TicketReturns(
     {

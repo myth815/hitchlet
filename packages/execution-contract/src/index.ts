@@ -253,3 +253,20 @@ export interface ExecutionPort {
     resource: OwnedResource,
   ): Promise<CleanupReceipt | void>;
 }
+
+export type {
+  BoundProvisionContract,
+  ClaimedIntegrityAudit,
+  ClaimedOperation,
+  FrozenProvisionInputs,
+  FailedOperationFacts,
+  OperationDeferral,
+  OperationRetryIntent,
+  OperationRetryStore,
+  JournaledResource,
+  ProvisionAttemptFacts,
+  ProvisionCompletionClaim,
+  ProvisionContractBinding,
+  ResourceJournalEntry,
+  ValidationCompletionClaim,
+} from "./operation-facts.js";

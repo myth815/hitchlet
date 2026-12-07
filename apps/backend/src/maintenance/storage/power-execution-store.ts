@@ -15,6 +15,7 @@ import {
   type PowerActor,
 } from "./power-store.js";
 import { ApplicationError } from "../../common/application-error.js";
+import { sqliteCurrentTimeMs } from "@hitchlet/sqlite/execution";
 
 export class PowerExecutionStore {
   readonly safety: SQLitePowerStore;
@@ -58,6 +59,7 @@ export class PowerExecutionStore {
       requestId: p.id,
       actorType: "controller",
     },
+    validBeforeMs: number | null = null,
   ) {
     const terminal = ["ready", "cancelled", "manual"].includes(p.phase);
     const state = terminal
@@ -71,13 +73,17 @@ export class PowerExecutionStore {
         previous
           ? {
               kind: "run",
-              sql: "UPDATE operations SET result_json=?,state=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND state='running'",
+              sql: `UPDATE operations SET result_json=?,state=?,version=version+1,updated_at_ms=?
+                WHERE id=? AND version=? AND state='running' AND (? IS NULL OR max(?, ${sqliteCurrentTimeMs})<?)`,
               params: [
                 JSON.stringify(p),
                 state,
                 p.updatedAtMs,
                 p.id,
                 previous.version,
+                validBeforeMs,
+                p.updatedAtMs,
+                validBeforeMs,
               ],
               expectChanges: 1,
             }

@@ -13,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { openStorage } from "../dist/persistence/index.js";
 import { createTicketService } from "../dist/tickets/lifecycle/tickets.js";
-import { OperationWorker } from "../dist/execution/operations/operation-worker.js";
+import { createOperationWorker } from "../dist/execution/operations/compose-operation-worker.js";
 import { PersistentSimulator } from "../dist/execution/adapters/simulator.js";
 import { LeaseService } from "../src/tickets/lifecycle/leases.js";
 import { AccessService } from "../src/access/issuance/access.js";
@@ -312,6 +312,56 @@ async function fixture(
     service: createTicketService(serviceOptions),
     sourceService: createSourceTicketService(serviceOptions),
   };
+}
+
+async function prepareProvisionBinding(
+  storage: Awaited<ReturnType<typeof openStorage>>,
+  allocationId: string | undefined,
+  contractId: string,
+  now: number,
+  contractHash: string,
+) {
+  if (!allocationId) throw new Error("Ticket has no reservation");
+  const installation = await storage.get<{
+    installation_id: string;
+    controller_epoch: number | bigint;
+  }>(
+    "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
+  );
+  const store = new SQLiteOperationStore(storage, executionCreateJournalPolicy);
+  const original = await store.createOperation(allocationId);
+  if (!original) throw new Error("Provision operation is missing");
+  const ownerToken = "binding-fixture";
+  const claim = await store.claimOperation({
+    operationId: original.id,
+    token: ownerToken,
+    installationId: installation?.installation_id ?? "binding-fixture",
+    epoch: Number(installation?.controller_epoch ?? 1),
+    now,
+  });
+  const inputs = await store.provisionInputs(allocationId);
+  if (!claim || !inputs)
+    throw new Error("Provision claim or facts are missing");
+  const network = inputs.acceptance.network as Record<string, unknown>;
+  const binding: Parameters<SQLiteOperationStore["bindResolvedContract"]>[0] = {
+    allocationId,
+    contractId,
+    contractHash,
+    controlVersion: claim.controlVersion,
+    denyRevisionId: String(network.platformDenyRevisionId),
+    generation: claim.generation,
+    networkBinding: network,
+    networkRevisionId: String(network.networkProfileRevisionId),
+    nodeVersion: inputs.nodeVersion,
+    now,
+    operationId: claim.id,
+    operationVersion: claim.version,
+    ownerToken,
+    selectionHash: String(inputs.acceptance.selectionHash),
+    storageBindings: [],
+    subjectVersion: inputs.subjectVersion,
+  };
+  return { store, binding };
 }
 
 async function addChildNode(
@@ -1447,19 +1497,6 @@ describe("SQLite Ticket admission", () => {
         [ticket.ticketId],
       ),
     ).toMatchObject({ state: "pending", expires_at_ms: null });
-    const stored = await storage.get<{
-      version: bigint;
-      accepted_contract_json: string;
-    }>("SELECT version,accepted_contract_json FROM tickets WHERE id=?", [
-      ticket.ticketId,
-    ]);
-    const selectionHash = JSON.parse(stored?.accepted_contract_json ?? "{}")
-      .selectionHash as string;
-    const contractId = "a0000000-0000-4000-8000-000000000010";
-    await storage.run(
-      "INSERT INTO resolved_provision_contracts(id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json) VALUES(?,?,?,?,'30000000-0000-4000-8000-000000000002','70000000-0000-4000-8000-000000000001',?,'[]','{}')",
-      [contractId, allocation?.nodeId, selectionHash, now, "1".repeat(64)],
-    );
     await storage.run(
       "UPDATE machines SET observed_power='on',power_lifecycle='idle',out_of_band_evidence_id=NULL,version=version+1 WHERE id='50000000-0000-4000-8000-000000000001'",
     );
@@ -1467,15 +1504,15 @@ describe("SQLite Ticket admission", () => {
       "UPDATE nodes SET observed_health='healthy',observed_at_ms=?,version=version+1 WHERE id='40000000-0000-4000-8000-000000000001'",
       [now],
     );
-    await service.bindProvisionContract({
-      allocationId: allocation?.allocationId ?? "",
-      ticketVersion: Number(stored?.version),
-      nodeVersion: 5,
-      generation: 1,
-      controlVersion: 1,
+    const contractId = "a0000000-0000-4000-8000-000000000010";
+    const { store, binding } = await prepareProvisionBinding(
+      storage,
+      allocation?.allocationId,
       contractId,
-      selectionHash,
-    });
+      now,
+      "1".repeat(64),
+    );
+    await store.bindResolvedContract(binding);
     expect(
       await storage.get(
         "SELECT resolved_provision_contract_id FROM allocations WHERE id=?",
@@ -1583,7 +1620,7 @@ describe("SQLite Ticket admission", () => {
     ).toMatchObject({ n: 0n });
   });
   it("binds the verified provision contract once with ticket, node, generation, control, and frozen-selection CAS", async () => {
-    const { service, storage } = await fixture();
+    const { service, storage, now } = await fixture();
     const ticket = await service.acquire(
       "10000000-0000-4000-8000-000000000001",
       "bind",
@@ -1596,74 +1633,50 @@ describe("SQLite Ticket admission", () => {
         [allocation?.allocationId],
       ),
     ).toMatchObject({ resolved_provision_contract_id: null });
-    const t = await storage.get<{
-      version: bigint;
-      accepted_contract_json: string;
-    }>("SELECT version,accepted_contract_json FROM tickets WHERE id=?", [
-      ticket.ticketId,
-    ]);
-    const selectionHash = JSON.parse(t?.accepted_contract_json ?? "{}")
-      .selectionHash as string;
     const cid = "a0000000-0000-4000-8000-000000000002";
-    await storage.run(
-      "INSERT INTO resolved_provision_contracts(id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json) VALUES(?,?,?,?,'30000000-0000-4000-8000-000000000002','70000000-0000-4000-8000-000000000001',?,'[]','{}')",
-      [cid, allocation?.nodeId, selectionHash, 1, "b".repeat(64)],
+    const { store, binding } = await prepareProvisionBinding(
+      storage,
+      allocation?.allocationId,
+      cid,
+      now,
+      "b".repeat(64),
     );
-    const args = {
-      allocationId: allocation?.allocationId ?? "",
-      ticketVersion: Number(t?.version),
-      nodeVersion: 2,
-      generation: 1,
-      controlVersion: 1,
-      contractId: cid,
-      selectionHash,
-    };
     await expect(
-      service.bindProvisionContract({ ...args, selectionHash: "c".repeat(64) }),
+      store.bindResolvedContract({ ...binding, selectionHash: "c".repeat(64) }),
     ).rejects.toThrow();
-    await service.bindProvisionContract(args);
-    await expect(service.bindProvisionContract(args)).rejects.toThrow();
+    await store.bindResolvedContract(binding);
+    await expect(store.bindResolvedContract(binding)).rejects.toThrow();
     expect(
       await storage.get(
         "SELECT resolved_provision_contract_id FROM allocations WHERE id=?",
-        [args.allocationId],
+        [binding.allocationId],
       ),
     ).toMatchObject({ resolved_provision_contract_id: cid });
   });
   it("rejects binding until the reserved node has fresh healthy and online evidence", async () => {
-    const { service, storage } = await fixture();
+    const { service, storage, now } = await fixture();
     const ticket = await service.acquire(
       "10000000-0000-4000-8000-000000000001",
       "bind-health",
       request(),
     );
     const allocation = await service.reserveNext();
-    const t = await storage.get<{
-      version: bigint;
-      accepted_contract_json: string;
-    }>("SELECT version,accepted_contract_json FROM tickets WHERE id=?", [
-      ticket.ticketId,
-    ]);
-    const selectionHash = JSON.parse(t?.accepted_contract_json ?? "{}")
-      .selectionHash as string;
     const cid = "a0000000-0000-4000-8000-000000000009";
-    await storage.run(
-      "INSERT INTO resolved_provision_contracts(id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json) VALUES(?,?,?,?,'30000000-0000-4000-8000-000000000002','70000000-0000-4000-8000-000000000001',?,'[]','{}')",
-      [cid, allocation?.nodeId, selectionHash, 1, "f".repeat(64)],
+    const { store, binding } = await prepareProvisionBinding(
+      storage,
+      allocation?.allocationId,
+      cid,
+      now,
+      "f".repeat(64),
     );
     await storage.run(
       "UPDATE nodes SET observed_health='unknown',version=version+1 WHERE id=?",
       [allocation?.nodeId],
     );
     await expect(
-      service.bindProvisionContract({
-        allocationId: allocation?.allocationId ?? "",
-        ticketVersion: Number(t?.version),
-        nodeVersion: 3,
-        generation: 1,
-        controlVersion: 1,
-        contractId: cid,
-        selectionHash,
+      store.bindResolvedContract({
+        ...binding,
+        nodeVersion: binding.nodeVersion + 1,
       }),
     ).rejects.toThrow();
     expect(
@@ -1674,41 +1687,26 @@ describe("SQLite Ticket admission", () => {
     ).toMatchObject({ resolved_provision_contract_id: null });
   });
   it("cancellation fences a delayed provision-contract bind and preserves its claim", async () => {
-    const { service, storage } = await fixture();
+    const { service, storage, now } = await fixture();
     const ticket = await service.acquire(
       "10000000-0000-4000-8000-000000000001",
       "cancel-bind",
       request(),
     );
     const allocation = await service.reserveNext();
-    const t = await storage.get<{
-      version: bigint;
-      accepted_contract_json: string;
-    }>("SELECT version,accepted_contract_json FROM tickets WHERE id=?", [
-      ticket.ticketId,
-    ]);
-    const selectionHash = JSON.parse(t?.accepted_contract_json ?? "{}")
-      .selectionHash as string;
     const cid = "a0000000-0000-4000-8000-000000000003";
-    await storage.run(
-      "INSERT INTO resolved_provision_contracts(id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json) VALUES(?,?,?,?,'30000000-0000-4000-8000-000000000002','70000000-0000-4000-8000-000000000001',?,'[]','{}')",
-      [cid, allocation?.nodeId, selectionHash, 1, "d".repeat(64)],
+    const { store, binding } = await prepareProvisionBinding(
+      storage,
+      allocation?.allocationId,
+      cid,
+      now,
+      "d".repeat(64),
     );
     await service.cancel(
       ticket.ticketId,
       "10000000-0000-4000-8000-000000000001",
     );
-    await expect(
-      service.bindProvisionContract({
-        allocationId: allocation?.allocationId ?? "",
-        ticketVersion: Number(t?.version),
-        nodeVersion: 2,
-        generation: 1,
-        controlVersion: 1,
-        contractId: cid,
-        selectionHash,
-      }),
-    ).rejects.toThrow();
+    await expect(store.bindResolvedContract(binding)).rejects.toThrow();
     expect(
       await storage.get("SELECT phase FROM tickets WHERE id=?", [
         ticket.ticketId,
@@ -1762,7 +1760,7 @@ describe("persistent simulator lifecycle", () => {
       [allocation?.allocationId],
     );
     expect(operation).toBeDefined();
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(join(dir, "health-external")),
       installationId: "test-installation",
@@ -1812,7 +1810,7 @@ describe("persistent simulator lifecycle", () => {
       [allocation!.allocationId],
     );
     const external = join(dir, "upgrade-external");
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(external),
       installationId: "test-installation",
@@ -1860,6 +1858,7 @@ describe("persistent simulator lifecycle", () => {
       .run(child.provider_id);
     raw.exec(
       `DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases;
+       DROP TABLE hitchlet_ticket_relations;
        DROP TABLE ticket_vscode_mounts;
        DROP TABLE foundation_ticket_ledgers;
        DROP TRIGGER cache_maintenance_gate; DROP TRIGGER ticket_maintenance_gate; DROP TRIGGER allocation_maintenance_gate; DROP TRIGGER allocation_runtime_disk_gate; DROP TABLE system_maintenance; DROP INDEX machine_plug_binding_id;
@@ -1914,8 +1913,8 @@ describe("persistent simulator lifecycle", () => {
         generation: Number(r.generation),
         kind: r.kind,
         ownership: r.ownership,
-        ownershipJson: r.ownership_json,
-        detailsJson: r.details_json,
+        identity: JSON.parse(r.ownership_json) as Record<string, unknown>,
+        details: JSON.parse(r.details_json) as Record<string, unknown>,
         observedAtMs: now + 1,
       });
     expect(
@@ -1947,8 +1946,11 @@ describe("persistent simulator lifecycle", () => {
         generation: 1,
         kind: resource.kind,
         ownership: resource.ownership,
-        ownershipJson: resource.ownership_json,
-        detailsJson: resource.details_json,
+        identity: JSON.parse(resource.ownership_json) as Record<
+          string,
+          unknown
+        >,
+        details: JSON.parse(resource.details_json) as Record<string, unknown>,
         observedAtMs: now + 1,
       }),
     ).rejects.toMatchObject({ code: "STORAGE_CONSTRAINT" });
@@ -1960,7 +1962,7 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
       [allocation!.allocationId],
     );
-    await new OperationWorker({
+    await createOperationWorker({
       storage: recovered,
       execution: new PersistentSimulator(external, "delete_failure"),
       installationId: "test-installation",
@@ -1987,7 +1989,7 @@ describe("persistent simulator lifecycle", () => {
   it("review: two allocations of the same FrozenSelection have independent manifest identities and actual inventory digests", async () => {
     const { service, storage, dir, now } = await fixture();
     const simulator = new PersistentSimulator(join(dir, "shared-selection"));
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage,
       execution: simulator,
       installationId: "test-installation",
@@ -2058,7 +2060,7 @@ describe("persistent simulator lifecycle", () => {
       if (readyCalls <= 4) throw new Error("transient ready transport");
       return realReady(...args);
     };
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage,
       execution: simulator,
       installationId: "test-installation",
@@ -2098,7 +2100,7 @@ describe("persistent simulator lifecycle", () => {
     );
     const simRoot = join(dir, "sim-exhausted");
     let clock = now;
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(simRoot),
       installationId: "test-installation",
@@ -2112,7 +2114,7 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
       [allocation?.allocationId],
     );
-    const failing = new OperationWorker({
+    const failing = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simRoot, "delete_failure"),
       installationId: "test-installation",
@@ -2140,7 +2142,7 @@ describe("persistent simulator lifecycle", () => {
       inspections++;
       return inspect(plan);
     };
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: recoveredSimulator,
       installationId: "test-installation",
@@ -2163,7 +2165,7 @@ describe("persistent simulator lifecycle", () => {
     );
     const simulatorPath = join(dir, "sim-explicit-retry");
     let clock = now;
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(simulatorPath),
       installationId: "test-installation",
@@ -2177,7 +2179,7 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
       [allocation?.allocationId],
     );
-    const failing = new OperationWorker({
+    const failing = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simulatorPath, "delete_failure"),
       installationId: "test-installation",
@@ -2187,7 +2189,7 @@ describe("persistent simulator lifecycle", () => {
       await failing.run(cleanup?.id ?? "");
       clock += 300_001;
     }
-    const recovered = new OperationWorker({
+    const recovered = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simulatorPath),
       installationId: "test-installation",
@@ -2244,7 +2246,7 @@ describe("persistent simulator lifecycle", () => {
       return create(plan, journal);
     };
     let clock = now;
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage,
       execution: simulator,
       installationId: "test-installation",
@@ -2328,7 +2330,7 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
       [allocation?.allocationId],
     );
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(join(dir, "sim-real-node")),
       installationId: "test-installation",
@@ -2365,7 +2367,7 @@ describe("persistent simulator lifecycle", () => {
       [operation?.id],
     );
     expect(intent?.intent_json).toContain('"executionMode":"unconfigured"');
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(join(dir, "sim-unconfigured-node")),
       installationId: "test-installation",
@@ -2414,7 +2416,7 @@ describe("persistent simulator lifecycle", () => {
       resources = plan.resources;
       return create(plan, journal);
     };
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: simulator,
       installationId: "test-installation",
@@ -2493,7 +2495,7 @@ describe("persistent simulator lifecycle", () => {
       state: "planned",
     });
     const simDir = join(dir, "simulator-external");
-    const first = new OperationWorker({
+    const first = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2527,7 +2529,7 @@ describe("persistent simulator lifecycle", () => {
     await storage.close();
     const recovered = await openStorage(dir);
     opened.push(recovered);
-    const restartWorker = new OperationWorker({
+    const restartWorker = createOperationWorker({
       storage: recovered,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2595,7 +2597,7 @@ describe("persistent simulator lifecycle", () => {
       [allocation?.allocationId],
     );
     const simDir = join(dir, "simulator-external");
-    const interrupted = new OperationWorker({
+    const interrupted = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir, "create_after_first_object"),
       installationId: "test-installation",
@@ -2610,7 +2612,7 @@ describe("persistent simulator lifecycle", () => {
     await storage.close();
     const recovered = await openStorage(dir);
     opened.push(recovered);
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage: recovered,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2643,7 +2645,7 @@ describe("persistent simulator lifecycle", () => {
       [allocation?.allocationId],
     );
     const simDir = join(dir, "simulator-external");
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir, "create_response_lost"),
       installationId: "test-installation",
@@ -2663,7 +2665,7 @@ describe("persistent simulator lifecycle", () => {
     await storage.close();
     const recovered = await openStorage(dir);
     opened.push(recovered);
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage: recovered,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2706,7 +2708,7 @@ describe("persistent simulator lifecycle", () => {
       [allocation?.allocationId],
     );
     const simDir = join(dir, "simulator-receipt-lost");
-    const interrupted = new OperationWorker({
+    const interrupted = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir, "create_receipt_lost"),
       installationId: "test-installation",
@@ -2722,7 +2724,7 @@ describe("persistent simulator lifecycle", () => {
     await storage.close();
     const recovered = await openStorage(dir);
     opened.push(recovered);
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage: recovered,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2755,7 +2757,7 @@ describe("persistent simulator lifecycle", () => {
       [allocation?.allocationId],
     );
     const simDir = join(dir, "simulator-external");
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir, "create_before_first_object"),
       installationId: "test-installation",
@@ -2779,7 +2781,7 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
       [allocation?.allocationId],
     );
-    await new OperationWorker({
+    await createOperationWorker({
       storage: recovered,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2811,7 +2813,7 @@ describe("persistent simulator lifecycle", () => {
       [allocation?.allocationId],
     );
     const simDir = join(dir, "simulator-external");
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir, "create_after_first_object"),
       installationId: "test-installation",
@@ -2825,7 +2827,7 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
       [allocation?.allocationId],
     );
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2859,7 +2861,7 @@ describe("persistent simulator lifecycle", () => {
       [allocation?.allocationId],
     );
     const simDir = join(dir, "simulator-external");
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2876,7 +2878,7 @@ describe("persistent simulator lifecycle", () => {
     await storage.run(
       "CREATE TRIGGER block_ticket_release BEFORE UPDATE OF phase ON tickets WHEN NEW.phase='released' BEGIN SELECT RAISE(ABORT,'blocked release'); END",
     );
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2894,7 +2896,7 @@ describe("persistent simulator lifecycle", () => {
       ),
     ).toMatchObject({ state: "committed" });
     await storage.run("DROP TRIGGER block_ticket_release");
-    const recovered = new OperationWorker({
+    const recovered = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2927,7 +2929,7 @@ describe("persistent simulator lifecycle", () => {
         "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
         [allocation?.allocationId],
       );
-      await new OperationWorker({
+      await createOperationWorker({
         storage,
         execution: new PersistentSimulator(
           join(dir, "simulator-external"),
@@ -2966,7 +2968,7 @@ describe("persistent simulator lifecycle", () => {
       [allocation?.allocationId],
     );
     const simDir = join(dir, "simulator-external");
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -2981,7 +2983,7 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
       [allocation?.allocationId],
     );
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir, "delete_failure"),
       installationId: "test-installation",
@@ -2998,7 +3000,7 @@ describe("persistent simulator lifecycle", () => {
         [allocation?.allocationId],
       ),
     ).toMatchObject({ state: "committed" });
-    const recovered = new OperationWorker({
+    const recovered = createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",
@@ -3029,7 +3031,7 @@ describe("persistent simulator lifecycle", () => {
       [ticket.ticketId],
     );
     const atDeadline = Number(deadline?.provision_deadline_ms);
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage,
       execution: new PersistentSimulator(join(dir, "simulator-external")),
       installationId: "test-installation",
@@ -3093,7 +3095,7 @@ describe("persistent simulator lifecycle", () => {
         "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
         [allocation?.allocationId],
       );
-      await new OperationWorker({
+      await createOperationWorker({
         storage,
         execution: new PersistentSimulator(simDir),
         installationId: "test-installation",
@@ -3113,7 +3115,7 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
       [firstAllocation?.allocationId],
     );
-    await new OperationWorker({
+    await createOperationWorker({
       storage,
       execution: new PersistentSimulator(simDir),
       installationId: "test-installation",

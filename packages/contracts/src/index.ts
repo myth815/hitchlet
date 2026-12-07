@@ -80,8 +80,23 @@ export {
   ImageVersionViewSchema,
   ImageSummaryPageSchema,
   PreparedTicketCommandSchema,
+  PreparedTicketAccessSchema,
   PublicSchemas,
   toPublicJsonSchema,
 } from "./schemas.js";
 
 export * from "./console.js";
+
+export {
+  PreparedTicketDelegationSchema,
+  TicketDelegationEntrySchema,
+  TicketDelegationReceiptSchema,
+  TicketDelegationRequestSchema,
+  type PreparedTicketDelegation,
+  type TicketDelegationClient,
+  type TicketDelegationEntry,
+  type TicketDelegationReceipt,
+  type TicketDelegationRequest,
+  type TicketDelegationIntent,
+} from "./ticket-delegation.js";
+export type { TicketDelegationDirectory } from "./ticket-delegation.js";

@@ -750,6 +750,28 @@ describe("same-controller confirmed local cancellation", () => {
       expect(await f.get()).toEqual(finished);
     },
   );
+  it("caps preparation at the original drain deadline and rejects a late prepared event", async () => {
+    const f = await fixture();
+    await f.drain();
+    const pending = await f.get();
+    const deadlineMs = pending.deadlineMs!;
+    f.advance(deadlineMs - f.clock() - 100);
+    await f.heartbeat();
+    expect(await f.service.hostEvent(f.agentId, f.event("poll"))).toMatchObject(
+      {
+        action: "prepare",
+        expiresAtMs: deadlineMs,
+      },
+    );
+    f.advance(100);
+    const response = await f.service.hostEvent(
+      f.agentId,
+      f.event("prepared", pending.id, randomUUID()),
+    );
+    expect(response.action).toBe("cancel");
+    expect(await f.get()).toMatchObject({ phase: "cancel_pending" });
+  });
+
   it("recovers a brief same-epoch outage through durable Runtime fact, lost ACK and process restart, without blocking a new cycle", async () => {
     const f = await fixture();
     let journal: PowerJournal | null = null;

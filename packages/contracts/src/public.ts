@@ -76,7 +76,6 @@ export type {
   AcquireReceipt,
   ClientRenewRequest,
   ComputeClientError,
-  LegacyTicketClient,
   ImageSummary,
   ImageArtifactView,
   ImageVersionView,
@@ -94,6 +93,8 @@ export type {
   ConsumerTicketWriteOptions,
   PreparedConsumerAcquireCommand,
   PreparedConsumerEndCommand,
+  PreparedTicketAccess,
+  TicketAccessOptions,
   TicketCapabilityClient,
   TicketClient,
   TicketEvidenceClient,
@@ -102,3 +103,11 @@ export type {
 export * from "./console.js";
 export type { VsCodeMountRequest, VsCodeMountReceipt } from "./tool-pack.js";
 export type { EnvironmentListQuery, EnvironmentView } from "./schemas.js";
+
+export type {
+  PreparedTicketDelegation,
+  TicketDelegationClient,
+  TicketDelegationEntry,
+  TicketDelegationReceipt,
+  TicketDelegationRequest,
+} from "./ticket-delegation.js";

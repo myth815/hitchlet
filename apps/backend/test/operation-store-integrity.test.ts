@@ -1,3 +1,4 @@
+import { OperationRecovery } from "@hitchlet/execution-engine";
 import Database from "better-sqlite3";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -176,9 +177,8 @@ it.each(["ticket", "validation"] as const)(
       controlVersion: 7,
       operationVersion: 9,
       token: "audit-token",
-      attempt: 1,
       now: 110,
-      diagnostic: "late-provision-result",
+      decision: OperationRecovery.defer(1, 110, "late-provision-result"),
     };
     const aggregate =
       purpose === "ticket"

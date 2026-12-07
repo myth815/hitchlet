@@ -18,7 +18,6 @@ import type {
   NetworkAdmissionFacts,
   NetworkDenyAdmissionFacts,
   StorageAdmissionFacts,
-  BindProvisionContractInput,
   PlacementAdmission,
   PlacementCandidateFacts,
   PlacementDirectory,
@@ -36,7 +35,12 @@ import {
   LeaseContractEvidenceKind,
   type LeaseContractEvidence,
 } from "@hitchlet/contracts/ticket-return";
-import type { LeaseContractScope } from "@hitchlet/tickets/contract";
+import {
+  leaseContractScopeFor,
+  type LeaseContractScope,
+} from "@hitchlet/tickets/contract";
+import type { TicketDelegationIntent } from "@hitchlet/contracts";
+import { delegatedAuthorityUntilSql } from "./delegation-authority.js";
 import type { ReadRow as Row } from "../read-projection.js";
 import {
   parseJson,
@@ -103,6 +107,7 @@ export interface ReservationWrite {
 interface QueuedTicketWrite {
   readonly issued: IssuedTicket;
   readonly consumerId: string;
+  readonly receiptOwnerId: string;
   readonly versionId: string;
   readonly networkRevisionId: string;
   readonly networkProfileId: string;
@@ -136,6 +141,14 @@ interface ReservationContractWriter {
     scope: LeaseContractScope,
     consumerId: string,
     statements: readonly Statement[],
+    canDelegate?: boolean,
+  ): Promise<void>;
+  issueChild(
+    scope: LeaseContractScope,
+    consumerId: string,
+    grant: TicketDelegationIntent,
+    statements: readonly Statement[],
+    canDelegate: boolean,
   ): Promise<void>;
   begin(
     reference: LeaseContractEvidence,
@@ -167,7 +180,7 @@ export class SQLiteTicketStore
   public async admit(
     command: AdmissionCommitCommand,
   ): Promise<AdmissionCommitOutcome> {
-    const { consumerId, key, requestHash, issued } = command;
+    const { consumerId, receiptOwnerId, key, requestHash, issued } = command;
     const { ticketId } = issued;
     const { prepared } = command;
     const {
@@ -183,6 +196,7 @@ export class SQLiteTicketStore
     const queued: QueuedTicketWrite = {
       issued,
       consumerId,
+      receiptOwnerId,
       versionId,
       networkRevisionId: prepared.networkRevisionId,
       networkProfileId,
@@ -203,22 +217,34 @@ export class SQLiteTicketStore
       storageGrantIds: storageGrants.map((selection) => selection.grantId),
       key,
     };
+    const scope: LeaseContractScope = leaseContractScopeFor(
+      ticketId,
+      contract,
+      prepared.networkRevisionId,
+    );
+    const delegation: TicketDelegationIntent | undefined = command.delegation;
     const issue: (statements: readonly Statement[]) => Promise<void> =
-      this.contracts.issue.bind(
-        this.contracts,
-        {
-          ticketId,
-          cpuMillis: queued.cpuMillis,
-          memoryMiB: queued.memoryMiB,
-          scratchMiB: queued.scratchMiB,
-        },
-        consumerId,
-      );
+      delegation === undefined
+        ? (statements: readonly Statement[]): Promise<void> =>
+            this.contracts.issue(
+              scope,
+              consumerId,
+              statements,
+              command.delegable === true,
+            )
+        : (statements: readonly Statement[]): Promise<void> =>
+            this.contracts.issueChild(
+              scope,
+              consumerId,
+              delegation,
+              statements,
+              command.delegable === true,
+            );
     try {
       await this.createQueuedTicket(queued, issue);
       return { kind: "created", ticketId };
     } catch (error: unknown) {
-      const won = await this.idempotency(consumerId, key);
+      const won = await this.idempotency(receiptOwnerId, key);
       if (won) return { kind: "receipt", receipt: projectReceipt(won) };
       let consumerActive: boolean | undefined;
       if (
@@ -501,7 +527,7 @@ export class SQLiteTicketStore
         kind: "run",
         sql: "INSERT INTO idempotency_keys(consumer_id,route_scope,idempotency_key,request_hash,ticket_id,response_status,safe_response_json,created_at_ms,retain_until_ms) VALUES(?,'tickets.acquire',?,?,?,202,?,?,?)",
         params: [
-          input.consumerId,
+          input.receiptOwnerId,
           input.key,
           input.requestHash,
           ticketId,
@@ -529,12 +555,13 @@ export class SQLiteTicketStore
   ): Promise<readonly QueuedTicketPlacement[]> {
     const rows: Row[] = await this.storage.all<Row>(
       `SELECT t.* FROM tickets t WHERE t.phase='queued' AND t.queue_deadline_ms>?
+         AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>?
        ORDER BY coalesce((SELECT max(e.rowid) FROM events e
                           JOIN tickets r ON r.id=e.aggregate_id
                           WHERE r.consumer_id=t.consumer_id
                             AND e.aggregate_type='ticket' AND e.event_type='ticket.reserved'),0),
                 t.created_at_ms,t.id`,
-      [now],
+      [now, now],
     );
     return rows.map(projectQueuedPlacement);
   }
@@ -633,31 +660,6 @@ export class SQLiteTicketStore
         now,
       ],
     );
-  }
-  public async bindProvisionContract(
-    input: BindProvisionContractInput,
-    now: number,
-  ): Promise<void> {
-    await this.storage.batchTransaction([
-      {
-        kind: "run",
-        sql: "UPDATE allocations SET resolved_provision_contract_id=?,version=version+1,updated_at_ms=? WHERE id=? AND generation=? AND control_version=? AND resolved_provision_contract_id IS NULL AND EXISTS(SELECT 1 FROM tickets t WHERE t.id=allocations.ticket_id AND t.phase IN ('reserved','provisioning') AND t.version=? AND json_extract(t.accepted_contract_json,'$.selectionHash')=? AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id) AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)) AND EXISTS(SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE n.id=allocations.node_id AND n.version=? AND n.observed_health='healthy' AND n.observed_at_ms+120000>? AND m.observed_power='on') AND EXISTS(SELECT 1 FROM resolved_provision_contracts c WHERE c.id=? AND c.node_id=allocations.node_id AND c.selection_hash=? AND c.selection_hash=json_extract((SELECT accepted_contract_json FROM tickets WHERE id=allocations.ticket_id),'$.selectionHash'))",
-        params: [
-          input.contractId,
-          now,
-          input.allocationId,
-          input.generation,
-          input.controlVersion,
-          input.ticketVersion,
-          input.selectionHash,
-          input.nodeVersion,
-          now,
-          input.contractId,
-          input.selectionHash,
-        ],
-        expectChanges: 1,
-      },
-    ]);
   }
   public async reservationBlockers(
     input: PlacementReservationCheck,
@@ -798,12 +800,18 @@ export class SQLiteTicketStore
         kind: "run",
         // This allocation CAS runs inside the same IMMEDIATE transaction as Foundation and all reservation writes.
         sql:
-          `INSERT INTO allocations(id,purpose,ticket_id,machine_id,node_id,runtime_identity_id,resolved_provision_contract_id,image_artifact_id,generation,control_version,desired_state,observed_state,cleanup_status,resource_contract_json,ownership_json,version,created_at_ms,updated_at_ms) SELECT ?, 'tenant', ?, ?, ?, ?, NULL, ?, ?,1,'present','unknown','pending',?,'{}',1,?,? WHERE EXISTS(SELECT 1 FROM tickets t WHERE t.id=? AND t.phase=? AND t.version=? AND t.queue_deadline_ms>max(?,${sqliteCurrentTimeMs}) AND json_extract(t.request_json,'$.locality')='local_only' AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=t.consumer_id AND c.version=? AND c.quota_json=?) AND ` +
+          `WITH reservation_clock(now_ms) AS MATERIALIZED (SELECT max(?,${sqliteCurrentTimeMs}))
+           INSERT INTO allocations(id,purpose,ticket_id,machine_id,node_id,runtime_identity_id,resolved_provision_contract_id,image_artifact_id,generation,control_version,desired_state,observed_state,cleanup_status,resource_contract_json,ownership_json,version,created_at_ms,updated_at_ms)
+           SELECT ?, 'tenant', ?, ?, ?, ?, NULL, ?, ?,1,'present','unknown','pending',?,'{}',1,?,?
+           WHERE EXISTS(SELECT 1 FROM tickets t CROSS JOIN reservation_clock c
+             WHERE t.id=? AND t.phase=? AND t.version=? AND t.queue_deadline_ms>c.now_ms
+             AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>c.now_ms AND json_extract(t.request_json,'$.locality')='local_only' AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=t.consumer_id AND c.version=? AND c.quota_json=?) AND ` +
           frozenProfilesAvailable +
           ") AND EXISTS(SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN capacity_pools p ON p.id=n.pool_id WHERE n.id=? AND n.version=? AND m.id=? AND m.version=? AND m.source='local' AND m.admission='enabled' AND n.admission='enabled' AND p.version=? AND p.id=? AND (p.parent_allocation_id IS NULL OR EXISTS(SELECT 1 FROM allocations pa JOIN image_artifacts pai ON pai.id=pa.image_artifact_id WHERE pa.id=p.parent_allocation_id AND pa.machine_id=m.id AND pa.purpose='infrastructure' AND pai.environment_kind='vm' AND pa.desired_state='present' AND pa.observed_state='running' AND pa.cleanup_status IN ('pending','running') AND p.total_cpu_millis<=(SELECT coalesce(sum(c.cpu_millis),0) FROM capacity_claims c WHERE c.allocation_id=pa.id AND c.state='committed') AND p.total_memory_mib<=(SELECT coalesce(sum(c.memory_mib),0) FROM capacity_claims c WHERE c.allocation_id=pa.id AND c.state='committed') AND p.total_scratch_mib<=(SELECT coalesce(sum(c.scratch_mib),0) FROM capacity_claims c WHERE c.allocation_id=pa.id AND c.state='committed'))) AND " +
           capCheck +
           `) AND ${activeCount} < ? AND ${consumerUsage("cpu_millis")} + ? <= ? AND ${consumerUsage("memory_mib")} + ? <= ? AND ${consumerUsage("scratch_mib")} + ? <= ? AND ${imageCacheAvailable}`,
         params: [
+          input.now,
           input.allocationId,
           input.ticketId,
           input.machineId,
@@ -817,7 +825,6 @@ export class SQLiteTicketStore
           input.ticketId,
           input.transition.from,
           input.transition.expectedVersion,
-          input.now,
           input.consumerVersion,
           input.quotaJson,
           input.nodeId,

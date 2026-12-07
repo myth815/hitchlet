@@ -1,5 +1,8 @@
 import { statfs } from "node:fs/promises";
-import { LocalMaintenanceStore } from "../storage/maintenance-store.js";
+import {
+  LocalMaintenanceStore,
+  type FilesystemSpaceProbe,
+} from "../storage/maintenance-store.js";
 import { pruneHistory } from "../storage/history-retention.js";
 import { StorageError } from "../../persistence/index.js";
 import type { Storage } from "../../persistence/index.js";
@@ -15,7 +18,7 @@ export class MaintenanceService {
     dataDir: string,
     limits = { lowWaterMiB: 1024, reserveMiB: 128 },
     private readonly now = Date.now,
-    space = statfs,
+    space: FilesystemSpaceProbe = statfs,
     retention = { dailyCopies: 7, weeklyCopies: 4 },
   ) {
     this.store = new LocalMaintenanceStore(
@@ -63,22 +66,6 @@ export class MaintenanceService {
   }
   retainBackups() {
     return this.store.retainBackups();
-  }
-  credentials(consumerId?: string) {
-    return this.store.credentials(consumerId);
-  }
-  rotateCredential(
-    consumerId: string,
-    credentialId: string,
-    actor = consumerId,
-    requestId?: string,
-  ) {
-    return this.store.rotateCredential(
-      consumerId,
-      credentialId,
-      actor,
-      requestId,
-    );
   }
   async maintain() {
     return this.coordinator.maintain();

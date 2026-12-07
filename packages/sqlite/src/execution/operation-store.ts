@@ -1,3 +1,4 @@
+import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
 import type {
   CleanupCompletion,
@@ -16,6 +17,7 @@ import { createHash } from "node:crypto";
 import type { Statement } from "../protocol.js";
 import { StorageError, type Storage } from "../index.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
+import { childReturnsSettledSql } from "../tickets/branch-return-fence.js";
 import {
   cleanupRunningSql,
   decodeEnvironmentLifecycle,
@@ -24,7 +26,29 @@ import type {
   OwnedResource,
   ReadyReceipt,
   CreateEffect,
+  BoundProvisionContract,
+  ClaimedIntegrityAudit,
+  ClaimedOperation,
+  FrozenProvisionInputs,
+  FailedOperationFacts,
+  OperationDeferral,
+  OperationRetryIntent,
+  JournaledResource,
+  ProvisionAttemptFacts,
+  ProvisionCompletionClaim,
+  ProvisionContractBinding,
+  ResourceJournalEntry,
 } from "@hitchlet/execution-contract";
+
+import {
+  decodeBoundContract,
+  decodeClaim,
+  decodeJournaledResource,
+  decodeProvisionAttempt,
+  decodeProvisionInputs,
+  storedString,
+  textOrNull,
+} from "./operation-facts.js";
 
 type Row = Record<string, string | number | bigint | null>;
 
@@ -32,6 +56,38 @@ type Row = Record<string, string | number | bigint | null>;
 const operationWriteClock = `WITH operation_clock(now_ms) AS MATERIALIZED (
   SELECT max(?, ${sqliteCurrentTimeMs})
 )`;
+
+// A provider may create only while the same allocation, node, and runtime are eligible.
+const provisionAdmissionFence = `EXISTS (
+     SELECT 1 FROM allocations a
+      WHERE a.id=operations.allocation_id AND a.desired_state='present' AND a.control_version=operations.control_version
+        AND COALESCE(${delegatedAuthorityUntilSql("a.ticket_id")},9223372036854775807)>(SELECT now_ms FROM operation_clock)
+        AND EXISTS (
+          SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id
+          JOIN provider_connections pc ON pc.id=n.provider_connection_id
+           WHERE n.id=a.node_id
+             AND n.admission='enabled' AND m.admission='enabled' AND m.observed_power='on' AND n.observed_health='healthy'
+             AND n.observed_at_ms<=(SELECT now_ms FROM operation_clock)
+             AND n.observed_at_ms+120000>(SELECT now_ms FROM operation_clock) AND pc.enabled=1
+        )
+   )
+   AND EXISTS (SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL)
+   AND NOT EXISTS (
+     SELECT 1 FROM allocations a JOIN nodes n ON n.id=a.node_id
+      WHERE a.id=operations.allocation_id AND json_extract(n.config_json,'$.executionMode')='portainer'
+        AND NOT EXISTS (
+          SELECT 1 FROM system_maintenance s,json_each(s.runtime_disks_json) d
+           WHERE d.key=n.id AND json_extract(d.value,'$.state')='healthy'
+             AND json_extract(d.value,'$.observedAtMs')<=(SELECT now_ms FROM operation_clock)
+             AND json_extract(d.value,'$.observedAtMs')+30000>=(SELECT now_ms FROM operation_clock)
+             AND json_extract(d.value,'$.availableMiB')-json_extract(d.value,'$.reserveMiB')>=json_extract(a.resource_contract_json,'$.request.scratchMiB'))
+   )
+   AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`;
+
+// An ancestor's cleanup cannot occupy a claim slot until its child contracts settle.
+const cleanupBranchReadySql = childReturnsSettledSql(
+  "(SELECT a.ticket_id FROM allocations a WHERE a.id=operations.allocation_id)",
+);
 
 /**
  * Resolves the immutable journal decision or the registered capability for an existing plan.
@@ -56,30 +112,39 @@ export class SQLiteOperationStore
     this.executionPolicyJson = JSON.stringify(executionPolicy);
   }
 
-  dueOperations(
+  async dueOperations(
     installationId: string,
     epoch: number,
     now: number,
-  ): Promise<Row[]> {
-    return this.db.all<Row>(
-      "SELECT id FROM operations WHERE kind IN ('allocation.provision','allocation.cleanup') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=?) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32",
+  ): Promise<string[]> {
+    const rows: Row[] = await this.db.all<Row>(
+      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND kind IN ('allocation.provision','allocation.cleanup') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=?) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
       [this.executionPolicyJson, installationId, epoch, epoch, now, now],
+    );
+    return rows.flatMap((row: Row): string[] =>
+      typeof row.id === "string" ? [row.id] : [],
     );
   }
 
-  dueCleanupOperations(
+  async dueCleanupOperations(
     installationId: string,
     epoch: number,
     now: number,
-  ): Promise<Row[]> {
-    return this.db.all<Row>(
-      "SELECT id FROM operations WHERE kind='allocation.cleanup' AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=?) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 1",
+  ): Promise<string[]> {
+    const rows: Row[] = await this.db.all<Row>(
+      `SELECT id FROM operations WHERE ${cleanupBranchReadySql} AND kind='allocation.cleanup' AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=?) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 1`,
       [this.executionPolicyJson, installationId, epoch, epoch, now, now],
+    );
+    return rows.flatMap((row: Row): string[] =>
+      typeof row.id === "string" ? [row.id] : [],
     );
   }
 
-  dueIntegrityAudits(now: number, limit = 16): Promise<Row[]> {
-    return this.db.all<Row>(
+  async dueIntegrityAudits(
+    now: number,
+    limit = 16,
+  ): Promise<{ operationId: string; operationVersion: number }[]> {
+    const rows: Row[] = await this.db.all<Row>(
       `SELECT o.id,o.version,o.allocation_id,o.control_version,o.controller_epoch
          FROM operations o JOIN allocations a ON a.id=o.allocation_id
          LEFT JOIN tickets t ON t.id=a.ticket_id
@@ -91,13 +156,32 @@ export class SQLiteOperationStore
         ORDER BY COALESCE(json_extract(o.result_json,'$.integrity.nextCheckAtMs'),0),o.id LIMIT ?`,
       [this.executionPolicyJson, now, limit],
     );
+    return rows.flatMap((row: Row) =>
+      typeof row.id === "string"
+        ? [{ operationId: row.id, operationVersion: Number(row.version) }]
+        : [],
+    );
   }
 
-  integrityManifest(allocationId: string, generation: number): Promise<Row[]> {
-    return this.db.all<Row>(
+  async integrityManifest(
+    allocationId: string,
+    generation: number,
+  ): Promise<
+    {
+      key: string;
+      ownership: "owned" | "reference";
+      observed: "present" | "missing";
+    }[]
+  > {
+    const rows: Row[] = await this.db.all<Row>(
       "SELECT COALESCE(provider_id,id) AS id,kind,ownership,observed_state,ownership_json FROM managed_resources WHERE allocation_id=? AND generation=? ORDER BY kind,id",
       [allocationId, generation],
     );
+    return rows.map((row: Row) => ({
+      key: `${storedString(row.kind)}:${storedString(row.id)}`,
+      ownership: row.ownership === "owned" ? "owned" : "reference",
+      observed: row.observed_state === "present" ? "present" : "missing",
+    }));
   }
 
   async claimIntegrityAudit(input: {
@@ -107,42 +191,55 @@ export class SQLiteOperationStore
     epoch: number;
     now: number;
     intervalMs: number;
-  }): Promise<Row | undefined> {
+  }): Promise<ClaimedIntegrityAudit | undefined> {
     const { operationId, operationVersion, token, epoch, now, intervalMs } =
       input;
-    const result = await this.db.run(
-      `UPDATE operations SET controller_epoch=?,owner_token=?,locked_until_ms=?,version=version+1,updated_at_ms=?
-        WHERE id=? AND kind='allocation.provision' AND state='succeeded' AND version=? AND controller_epoch<=?
-          AND (SELECT controller_epoch FROM installations WHERE singleton=1)=?
-          AND (owner_token IS NULL OR locked_until_ms<=?) AND COALESCE(json_extract(result_json,'$.integrity.nextCheckAtMs'),0)<=?
-          AND EXISTS(SELECT 1 FROM allocations a LEFT JOIN tickets t ON t.id=a.ticket_id
-                     LEFT JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
-                      WHERE a.id=operations.allocation_id AND a.desired_state='present' AND a.control_version=operations.control_version
-                        AND (t.phase='ready' OR (b.allocation_id IS NOT NULL AND b.release_requested_at_ms IS NULL)))`,
-      [
-        epoch,
-        token,
-        now + 30_000,
-        now,
-        operationId,
-        operationVersion,
-        epoch,
-        epoch,
-        now,
-        now,
-      ],
-    );
-    if (result.changes !== 1n) return undefined;
-    // Reserve the next check time before the network call, so a transient
-    // failure cannot cause a hot loop.
-    await this.db.run(
-      "UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),'$.integrity',json_object('state','checking','nextCheckAtMs',?)) WHERE id=? AND owner_token=?",
-      [now + intervalMs, operationId, token],
-    );
-    return this.db.get<Row>(
-      "SELECT o.*,a.ticket_id,a.image_validation_id,a.purpose,a.node_id,a.control_version AS allocation_control_version,a.desired_state,a.runtime_identity_id,a.resolved_provision_contract_id,a.actual_resources_json,t.version AS ticket_version,t.phase AS ticket_phase FROM operations o JOIN allocations a ON a.id=o.allocation_id LEFT JOIN tickets t ON t.id=a.ticket_id WHERE o.id=? AND o.owner_token=?",
-      [operationId, token],
-    );
+    // Reserve the next observation time with its claim so recovery cannot see
+    // the replacement epoch paired with an integrity result from the old epoch.
+    const [result, stored]: unknown[] = await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `${operationWriteClock}
+          UPDATE operations
+             SET controller_epoch=?,owner_token=?,locked_until_ms=(SELECT now_ms FROM operation_clock)+30000,
+                 version=version+1,updated_at_ms=(SELECT now_ms FROM operation_clock),
+                 result_json=json_set(COALESCE(result_json,'{}'),'$.integrity',json_object('state','checking','nextCheckAtMs',(SELECT now_ms FROM operation_clock)+?))
+           WHERE id=? AND kind='allocation.provision' AND state='succeeded' AND version=? AND controller_epoch<=?
+             AND (SELECT controller_epoch FROM installations WHERE singleton=1)=?
+             AND (owner_token IS NULL OR locked_until_ms<=(SELECT now_ms FROM operation_clock))
+             AND COALESCE(json_extract(result_json,'$.integrity.nextCheckAtMs'),0)<=(SELECT now_ms FROM operation_clock)
+             AND EXISTS(SELECT 1 FROM allocations a LEFT JOIN tickets t ON t.id=a.ticket_id
+                        LEFT JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
+                         WHERE a.id=operations.allocation_id AND a.desired_state='present' AND a.control_version=operations.control_version
+                           AND (t.phase='ready' OR (b.allocation_id IS NOT NULL AND b.release_requested_at_ms IS NULL)))`,
+        params: [
+          now,
+          epoch,
+          token,
+          intervalMs,
+          operationId,
+          operationVersion,
+          epoch,
+          epoch,
+        ],
+      },
+      {
+        kind: "get",
+        sql: "SELECT o.*,a.ticket_id,a.image_validation_id,a.purpose,a.node_id,a.control_version AS allocation_control_version,a.desired_state,a.runtime_identity_id,a.resolved_provision_contract_id,a.actual_resources_json,t.version AS ticket_version,t.phase AS ticket_phase FROM operations o JOIN allocations a ON a.id=o.allocation_id LEFT JOIN tickets t ON t.id=a.ticket_id WHERE o.id=? AND o.owner_token=?",
+        params: [operationId, token],
+      },
+    ]);
+    if ((result as { changes: bigint }).changes !== 1n) return undefined;
+    const row: Row | undefined = stored as Row | undefined;
+    const operation: ClaimedOperation | undefined = row
+      ? decodeClaim(row)
+      : undefined;
+    if (!row || !operation) return undefined;
+    return {
+      operation,
+      ticketVersion: Number(row.ticket_version),
+      receiptSnapshot: textOrNull(row.actual_resources_json),
+    };
   }
 
   /** Records guest observations without changing desired state or releasing claims. */
@@ -176,7 +273,7 @@ export class SQLiteOperationStore
                   owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
                 WHERE id=? AND allocation_id=? AND state='succeeded' AND owner_token=? AND version=?
                   AND controller_epoch=? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
-                  AND locked_until_ms>?`,
+                  AND locked_until_ms>max(?,${sqliteCurrentTimeMs})`,
           params: [
             JSON.stringify({
               state:
@@ -282,7 +379,7 @@ export class SQLiteOperationStore
       await this.db.batchTransaction([
         {
           kind: "run",
-          sql: `UPDATE operations SET result_json=${operationResult},owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=? WHERE id=? AND state='succeeded' AND owner_token=? AND version=? AND controller_epoch=? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) AND EXISTS(SELECT 1 FROM allocations a JOIN tickets t ON t.id=a.ticket_id WHERE a.id=operations.allocation_id AND a.id=? AND a.ticket_id=? AND a.desired_state='present' AND a.control_version=? AND t.phase='ready')`,
+          sql: `UPDATE operations SET result_json=${operationResult},owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=? WHERE id=? AND state='succeeded' AND owner_token=? AND version=? AND controller_epoch=? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) AND locked_until_ms>max(?,${sqliteCurrentTimeMs}) AND EXISTS(SELECT 1 FROM allocations a JOIN tickets t ON t.id=a.ticket_id WHERE a.id=operations.allocation_id AND a.id=? AND a.ticket_id=? AND a.desired_state='present' AND a.control_version=? AND t.phase='ready')`,
           params: [
             ...operationParams,
             input.now,
@@ -290,6 +387,7 @@ export class SQLiteOperationStore
             input.token,
             input.operationVersion,
             input.epoch,
+            input.now,
             input.allocationId,
             input.ticketId,
             input.controlVersion,
@@ -351,35 +449,49 @@ export class SQLiteOperationStore
     epoch: number;
     token: string;
     now: number;
-  }): Promise<Row | undefined> {
+  }): Promise<ClaimedOperation | undefined> {
     const { operationId, installationId, epoch, token, now } = input;
-    const claimed = await this.db.run(
-      `UPDATE operations SET result_json=CASE
-        WHEN kind<>'allocation.provision' THEN result_json
-        WHEN ${requiresCreateJournalSql("intent_json", "result_json")} AND attempt_count=0
-          THEN json_set(COALESCE(result_json,'{}'),'$.requiresCreateJournal',1,'$.createJournalVersion',1)
-        ELSE json_set(COALESCE(result_json,'{}'),'$.requiresCreateJournal',${requiresCreateJournalSql("intent_json", "result_json")}) END,state='running',controller_epoch=?,owner_token=?,locked_until_ms=?,attempt_count=attempt_count+1,version=version+1,updated_at_ms=? WHERE id=? AND kind IN ('allocation.provision','allocation.cleanup') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=?) OR (state='running' AND locked_until_ms<=?))`,
-      [
-        this.executionPolicyJson,
-        this.executionPolicyJson,
-        epoch,
-        token,
-        now + 30_000,
-        now,
-        operationId,
-        this.executionPolicyJson,
-        installationId,
-        epoch,
-        epoch,
-        now,
-        now,
-      ],
-    );
-    if (claimed.changes !== 1n) return undefined;
-    return this.db.get<Row>(
-      "SELECT o.*,a.ticket_id,a.image_validation_id,a.purpose,a.node_id,a.control_version AS allocation_control_version,a.desired_state,a.runtime_identity_id,a.resolved_provision_contract_id FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE o.id=? AND o.owner_token=?",
-      [operationId, token],
-    );
+    const [claimed, row]: unknown[] = await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `${operationWriteClock}
+          UPDATE operations SET result_json=CASE
+              WHEN kind<>'allocation.provision' THEN result_json
+              WHEN ${requiresCreateJournalSql("intent_json", "result_json")} AND attempt_count=0
+                THEN json_set(COALESCE(result_json,'{}'),'$.requiresCreateJournal',1,'$.createJournalVersion',1)
+              ELSE json_set(COALESCE(result_json,'{}'),'$.requiresCreateJournal',${requiresCreateJournalSql("intent_json", "result_json")})
+            END,state='running',controller_epoch=?,owner_token=?,locked_until_ms=(SELECT now_ms FROM operation_clock)+30000,
+                attempt_count=attempt_count+1,version=version+1,updated_at_ms=(SELECT now_ms FROM operation_clock)
+           WHERE id=? AND kind IN ('allocation.provision','allocation.cleanup')
+             AND (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql})
+             AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?))
+             AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=?
+             AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1)
+               OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))
+             AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=(SELECT now_ms FROM operation_clock))
+               OR (state='running' AND locked_until_ms<=(SELECT now_ms FROM operation_clock)))`,
+        params: [
+          now,
+          this.executionPolicyJson,
+          this.executionPolicyJson,
+          epoch,
+          token,
+          operationId,
+          this.executionPolicyJson,
+          installationId,
+          epoch,
+          epoch,
+        ],
+      },
+      {
+        kind: "get",
+        sql: "SELECT o.*,a.ticket_id,a.image_validation_id,a.purpose,a.node_id,a.control_version AS allocation_control_version,a.desired_state,a.runtime_identity_id,a.resolved_provision_contract_id FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE o.id=? AND o.owner_token=?",
+        params: [operationId, token],
+      },
+    ]);
+    if ((claimed as { changes: bigint }).changes !== 1n || !row)
+      return undefined;
+    return decodeClaim(row as Row);
   }
 
   async assertProvisionActive(
@@ -388,12 +500,14 @@ export class SQLiteOperationStore
     version: number,
     now: number,
   ) {
-    const renewed = await this.db.run(
-      "UPDATE operations SET locked_until_ms=? WHERE id=? AND owner_token=? AND version=? AND state='running' AND locked_until_ms>? AND deadline_ms>? AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id AND a.desired_state='present' AND a.control_version=operations.control_version AND EXISTS(SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id WHERE n.id=a.node_id AND n.admission='enabled' AND m.admission='enabled' AND m.observed_power='on' AND n.observed_health='healthy' AND n.observed_at_ms+120000>? AND pc.enabled=1)) AND EXISTS(SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL) AND NOT EXISTS(SELECT 1 FROM allocations a JOIN nodes n ON n.id=a.node_id WHERE a.id=operations.allocation_id AND json_extract(n.config_json,'$.executionMode')='portainer' AND NOT EXISTS(SELECT 1 FROM system_maintenance s,json_each(s.runtime_disks_json) d WHERE d.key=n.id AND json_extract(d.value,'$.state')='healthy' AND json_extract(d.value,'$.observedAtMs')<=? AND json_extract(d.value,'$.observedAtMs')+30000>=? AND json_extract(d.value,'$.availableMiB')-json_extract(d.value,'$.reserveMiB')>=json_extract(a.resource_contract_json,'$.request.scratchMiB'))) AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)",
-      [now + 30_000, operationId, token, version, now, now, now, now, now],
-    );
-    if (renewed.changes !== 1n)
-      throw new Error("Provision operation fence is no longer active");
+    await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `${operationWriteClock} UPDATE operations SET locked_until_ms=(SELECT now_ms FROM operation_clock)+30000 WHERE id=? AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock) AND deadline_ms>(SELECT now_ms FROM operation_clock) AND ${provisionAdmissionFence}`,
+        params: [now, operationId, token, version],
+        expectChanges: 1,
+      },
+    ]);
   }
 
   async beforeCreate(input: {
@@ -404,29 +518,27 @@ export class SQLiteOperationStore
     now: number;
   }) {
     const path = `$.createEffects.${input.effect.key ?? input.effect.kind}`;
-    const result = await this.db.run(
-      "UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),?,json(?)) WHERE id=? AND kind='allocation.provision' AND owner_token=? AND version=? AND state='running' AND locked_until_ms>? AND deadline_ms>? AND EXISTS(SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL) AND NOT EXISTS(SELECT 1 FROM allocations a JOIN nodes n ON n.id=a.node_id WHERE a.id=operations.allocation_id AND json_extract(n.config_json,'$.executionMode')='portainer' AND NOT EXISTS(SELECT 1 FROM system_maintenance s,json_each(s.runtime_disks_json) d WHERE d.key=n.id AND json_extract(d.value,'$.state')='healthy' AND json_extract(d.value,'$.observedAtMs')<=? AND json_extract(d.value,'$.observedAtMs')+30000>=? AND json_extract(d.value,'$.availableMiB')-json_extract(d.value,'$.reserveMiB')>=json_extract(a.resource_contract_json,'$.request.scratchMiB'))) AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) AND json_extract(result_json,'$.createJournalVersion')=1 AND json_type(result_json,?) IS NULL AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id AND a.desired_state='present' AND a.control_version=operations.control_version)",
-      [
-        path,
-        JSON.stringify({
-          ...input.effect,
-          state: "unknown",
-          requestedAtMs: input.now,
-        }),
-        input.operationId,
-        input.token,
-        input.operationVersion,
-        input.now,
-        input.now,
-        input.now,
-        input.now,
-        path,
-      ],
-    );
-    if (result.changes !== 1n)
-      throw new Error(
-        "Create intent already exists or the operation fence is no longer active",
-      );
+    await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `${operationWriteClock} UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),?,json(?)) WHERE id=? AND kind='allocation.provision' AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock) AND deadline_ms>(SELECT now_ms FROM operation_clock) AND ${provisionAdmissionFence} AND json_extract(result_json,'$.createJournalVersion')=1 AND json_type(result_json,?) IS NULL`,
+        params: [
+          input.now,
+          path,
+          JSON.stringify({
+            ...input.effect,
+            state: "unknown",
+            // The evidence timeline uses the operation clock supplied by the worker.
+            requestedAtMs: input.now,
+          }),
+          input.operationId,
+          input.token,
+          input.operationVersion,
+          path,
+        ],
+        expectChanges: 1,
+      },
+    ]);
   }
 
   async unknownCreateEffects(allocationId: string): Promise<boolean> {
@@ -444,10 +556,17 @@ export class SQLiteOperationStore
     >,
     now: number,
   ): Promise<void> {
-    await this.db.run(
-      "UPDATE tickets SET phase=?,version=version+1,updated_at_ms=? WHERE id=? AND phase=? AND version=? AND provision_deadline_ms>?",
-      [move.to, now, move.ticketId, move.from, move.expectedVersion, now],
-    );
+    await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `${operationWriteClock}
+          UPDATE tickets SET phase=?,version=version+1,updated_at_ms=(SELECT now_ms FROM operation_clock)
+           WHERE id=? AND phase=? AND version=? AND provision_deadline_ms>(SELECT now_ms FROM operation_clock)
+             AND COALESCE(${delegatedAuthorityUntilSql("tickets.id")},9223372036854775807)>(SELECT now_ms FROM operation_clock)`,
+        params: [now, move.to, move.ticketId, move.from, move.expectedVersion],
+        expectChanges: 1,
+      },
+    ]);
   }
 
   public async readTicketLifecycle(
@@ -483,8 +602,13 @@ export class SQLiteOperationStore
     | { ticket: TicketLifecycleSnapshot; terms: ProvisioningLeaseTerms }
     | undefined
   > {
-    const row = await this.db.get<{ request_json: string; version: bigint }>(
-      "SELECT request_json,version FROM tickets WHERE id=? AND phase='provisioning'",
+    const row = await this.db.get<{
+      request_json: string;
+      version: bigint;
+      authority_until_ms: bigint | null;
+    }>(
+      `SELECT t.request_json,t.version,${delegatedAuthorityUntilSql("t.id")} AS authority_until_ms
+         FROM tickets t WHERE t.id=? AND t.phase='provisioning'`,
       [ticketId],
     );
     if (!row) return undefined;
@@ -497,20 +621,17 @@ export class SQLiteOperationStore
       terms: {
         requestedSeconds: Number(lease.requestedSeconds),
         maximumLifetimeSeconds: Number(lease.maximumLifetimeSeconds),
+        ...(row.authority_until_ms === null
+          ? {}
+          : { authorityUntilMs: Number(row.authority_until_ms) }),
       },
     };
   }
-  async recordResource(input: {
-    id: string;
-    allocationId: string;
-    nodeId: string;
-    generation: number;
-    kind: string;
-    ownership: string;
-    ownershipJson: string;
-    detailsJson: string;
-    observedAtMs: number;
-  }): Promise<{ changes: bigint }> {
+  async recordResource(input: ResourceJournalEntry): Promise<void> {
+    const kind: string =
+      input.kind === "storage_reference" ? "volume" : input.kind;
+    const ownershipJson: string = JSON.stringify(input.identity);
+    const detailsJson: string = JSON.stringify(input.details);
     // Upgraded rows retain their assigned UUID. A repeated receipt locates only the same owner.
     const existing = await this.db.get<{ id: string }>(
       "SELECT id FROM managed_resources WHERE allocation_id=? AND generation=? AND node_id=? AND kind=? AND provider_id=? AND ownership=?",
@@ -518,7 +639,7 @@ export class SQLiteOperationStore
         input.allocationId,
         input.generation,
         input.nodeId,
-        input.kind,
+        kind,
         input.id,
         input.ownership,
       ],
@@ -530,7 +651,7 @@ export class SQLiteOperationStore
           input.allocationId,
           input.generation,
           input.nodeId,
-          input.kind,
+          kind,
           input.ownership,
           input.id,
         ]),
@@ -551,26 +672,25 @@ export class SQLiteOperationStore
           input.allocationId,
           input.nodeId,
           input.generation,
-          input.kind,
+          kind,
           input.id,
           input.ownership,
-          input.ownershipJson,
+          ownershipJson,
           input.ownership === "reference" ? "keep" : "destroy",
-          input.detailsJson,
+          detailsJson,
         ],
         expectChanges: 1,
       },
     ];
     if (
       input.ownership === "owned" &&
-      ["network_policy", "volume", "container", "vm"].includes(input.kind)
+      ["network_policy", "volume", "container", "vm"].includes(kind)
     ) {
-      const member = JSON.parse(input.detailsJson).memberName;
+      const member: unknown = input.details.memberName;
       const key =
-        member === "gateway" &&
-        (input.kind === "container" || input.kind === "volume")
-          ? `${input.kind}_gateway`
-          : input.kind;
+        member === "gateway" && (kind === "container" || kind === "volume")
+          ? `${kind}_gateway`
+          : kind;
       const path = `$.createEffects.${key}`;
       statements.push({
         kind: "run",
@@ -581,31 +701,32 @@ export class SQLiteOperationStore
           input.id,
           `${path}.observedAtMs`,
           input.observedAtMs,
-          input.ownershipJson,
+          ownershipJson,
           input.allocationId,
           input.generation,
-          input.ownershipJson,
-          input.ownershipJson,
+          ownershipJson,
+          ownershipJson,
           `${path}.name`,
-          input.detailsJson,
+          detailsJson,
           `${path}.state`,
           `${path}.state`,
           `${path}.resourceId`,
           input.id,
-          input.detailsJson,
+          detailsJson,
         ],
       });
     }
     await this.db.batchTransaction(statements);
-    return { changes: 1n };
   }
-  provisionInputs(allocationId: string): Promise<Row | undefined> {
-    return this.db.get<Row>(
+  async provisionInputs(
+    allocationId: string,
+  ): Promise<FrozenProvisionInputs | undefined> {
+    const row: Row | undefined = await this.db.get<Row>(
       `SELECT COALESCE(json_extract(pr.intent_json,'$.runtimeConfig'),json_extract(pr.intent_json,'$.executionSnapshot.config')) AS frozen_config_json,
               a.purpose,COALESCE(t.request_json,json_extract(v.accepted_contract_json,'$.request'),
                 CASE WHEN a.purpose='infrastructure' THEN a.resource_contract_json END) AS request_json,
               COALESCE(t.accepted_contract_json,v.accepted_contract_json,json_extract(pr.intent_json,'$.infrastructure')) AS accepted_contract_json,
-              a.node_id,a.resolved_provision_contract_id,a.runtime_identity_id,
+              a.node_id,a.resolved_provision_contract_id,a.runtime_identity_id,n.version AS node_version,COALESCE(t.version,v.version) AS subject_version,
               CASE a.purpose WHEN 'validation' THEN json_extract(v.accepted_contract_json,'$.artifactRef')
                 WHEN 'infrastructure' THEN json_extract(pr.intent_json,'$.infrastructure.artifactRef') ELSE art.artifact_ref END AS artifact_ref,
               CASE a.purpose WHEN 'validation' THEN json_extract(v.accepted_contract_json,'$.digest')
@@ -615,59 +736,110 @@ export class SQLiteOperationStore
                 WHEN 'infrastructure' THEN json_extract(pr.intent_json,'$.infrastructure.requirements') ELSE art.requirements_json END AS requirements_json,
               CASE a.purpose WHEN 'validation' THEN json_extract(v.accepted_contract_json,'$.access')
                 WHEN 'infrastructure' THEN json_extract(pr.intent_json,'$.infrastructure.access') ELSE art.access_recipe_json END AS access_recipe_json
-         FROM allocations a LEFT JOIN tickets t ON a.ticket_id=t.id
+         FROM allocations a JOIN nodes n ON n.id=a.node_id LEFT JOIN tickets t ON a.ticket_id=t.id
          LEFT JOIN image_validations v ON v.id=a.image_validation_id
          JOIN image_artifacts art ON art.id=a.image_artifact_id
          LEFT JOIN operations pr ON pr.allocation_id=a.id AND pr.kind='allocation.provision' WHERE a.id=?`,
       [allocationId],
     );
+    return row ? decodeProvisionInputs(row) : undefined;
   }
-  cleanupResources(allocationId: string, generation: number): Promise<Row[]> {
-    return this.db.all<Row>(
+  async cleanupResources(
+    allocationId: string,
+    generation: number,
+  ): Promise<JournaledResource[]> {
+    const rows: Row[] = await this.db.all<Row>(
       "SELECT COALESCE(provider_id,id) AS id,kind,ownership,ownership_json,details_json FROM managed_resources WHERE allocation_id=? AND generation=? AND ownership='owned' ORDER BY CASE kind WHEN 'container' THEN 1 WHEN 'vm' THEN 1 WHEN 'network_policy' THEN 2 ELSE 3 END,id",
       [allocationId, generation],
     );
+    return rows.map(decodeJournaledResource);
   }
-  resolvedContract(id: string): Promise<Row | undefined> {
-    return this.db.get<Row>(
+  async resolvedContract(
+    id: string,
+  ): Promise<BoundProvisionContract | undefined> {
+    const row: Row | undefined = await this.db.get<Row>(
       "SELECT contract_hash,selection_hash,node_id,storage_bindings_json FROM resolved_provision_contracts WHERE id=?",
       [id],
     );
+    return row ? decodeBoundContract(row) : undefined;
   }
-  async bindResolvedContract(input: {
-    contractId: string;
-    selectionHash: string;
-    now: number;
-    networkRevisionId: string;
-    denyRevisionId: string;
-    contractHash: string;
-    storageJson: string;
-    networkJson: string;
-    allocationId: string;
-    generation: number;
-    controlVersion: number;
-    operationId: string;
-    ownerToken: string;
-  }): Promise<void> {
+  async bindResolvedContract(input: ProvisionContractBinding): Promise<void> {
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: "INSERT INTO resolved_provision_contracts(id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json) SELECT ?,a.node_id,?,?,?, ?,?,?,? FROM allocations a LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN image_validations v ON v.id=a.image_validation_id WHERE a.id=? AND a.resolved_provision_contract_id IS NULL AND a.control_version=? AND a.desired_state='present' AND ((a.purpose='tenant' AND t.phase IN ('reserved','provisioning')) OR (a.purpose='validation' AND v.state IN ('queued','running') AND v.deadline_ms>?) OR (a.purpose='infrastructure' AND EXISTS(SELECT 1 FROM hyperv_ubuntu_bases b JOIN operations o ON o.allocation_id=b.allocation_id WHERE b.allocation_id=a.id AND b.release_requested_at_ms IS NULL AND o.id=? AND o.owner_token=? AND o.kind='allocation.provision' AND o.state='running' AND o.generation=a.generation AND o.control_version=a.control_version AND o.deadline_ms>? AND json_extract(o.intent_json,'$.infrastructure.network.networkProfileRevisionId')=?))) AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=COALESCE(t.network_profile_revision_id,json_extract(v.accepted_contract_json,'$.networkRevisionId'),CASE WHEN a.purpose='infrastructure' THEN ? END)) AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id) AND NOT EXISTS(SELECT 1 FROM json_each(v.accepted_contract_json,'$.storageBindings') b JOIN profile_grant_revocations r ON r.storage_profile_revision_id=json_extract(b.value,'$.storageProfileRevisionId'))",
+        sql: `${operationWriteClock}
+          INSERT INTO resolved_provision_contracts(
+            id,node_id,selection_hash,resolved_at_ms,network_profile_revision_id,
+            platform_deny_revision_id,contract_hash,storage_bindings_json,network_binding_json
+          )
+          SELECT ?,a.node_id,?,c.now_ms,?,?,?,?,?
+            FROM allocations a
+            JOIN nodes n ON n.id=a.node_id
+            JOIN machines m ON m.id=n.machine_id
+            JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision'
+            LEFT JOIN tickets t ON t.id=a.ticket_id
+            LEFT JOIN image_validations v ON v.id=a.image_validation_id
+            LEFT JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
+            CROSS JOIN operation_clock c
+           WHERE a.id=? AND a.generation=? AND a.control_version=?
+             AND a.desired_state='present' AND a.resolved_provision_contract_id IS NULL
+             AND n.version=? AND n.observed_health='healthy'
+             AND n.observed_at_ms<=c.now_ms AND n.observed_at_ms+120000>c.now_ms
+             AND m.observed_power='on'
+             AND o.id=? AND o.owner_token=? AND o.version=? AND o.state='running'
+             AND o.generation=a.generation AND o.control_version=a.control_version
+             AND o.locked_until_ms>c.now_ms AND o.deadline_ms>c.now_ms
+             AND (o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
+               OR (json_extract(o.intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))
+             AND (CASE a.purpose
+                   WHEN 'tenant' THEN json_extract(t.accepted_contract_json,'$.selectionHash')
+                   WHEN 'validation' THEN json_extract(v.accepted_contract_json,'$.selectionHash')
+                   WHEN 'infrastructure' THEN json_extract(o.intent_json,'$.infrastructure.selectionHash')
+                  END)=?
+             AND json_extract(COALESCE(t.accepted_contract_json,v.accepted_contract_json,
+                   json_extract(o.intent_json,'$.infrastructure')),'$.network.networkProfileRevisionId')=?
+             AND json_extract(COALESCE(t.accepted_contract_json,v.accepted_contract_json,
+                   json_extract(o.intent_json,'$.infrastructure')),'$.network.platformDenyRevisionId')=?
+             AND (
+               (a.purpose='tenant' AND t.phase IN ('reserved','provisioning') AND t.version=? AND t.provision_deadline_ms>c.now_ms
+                 AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>c.now_ms)
+               OR (a.purpose='validation' AND v.state IN ('queued','running') AND v.version=? AND v.deadline_ms>c.now_ms)
+               OR (a.purpose='infrastructure' AND b.allocation_id IS NOT NULL AND b.release_requested_at_ms IS NULL
+                 AND json_extract(o.intent_json,'$.infrastructure.network.networkProfileRevisionId')=?)
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM profile_grant_revocations r
+                WHERE r.network_profile_revision_id=COALESCE(t.network_profile_revision_id,json_extract(v.accepted_contract_json,'$.networkRevisionId'),?)
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r ON r.storage_profile_revision_id=g.storage_profile_revision_id
+                WHERE g.ticket_id=t.id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM json_each(v.accepted_contract_json,'$.storageBindings') binding
+                JOIN profile_grant_revocations r ON r.storage_profile_revision_id=json_extract(binding.value,'$.storageProfileRevisionId')
+             )`,
         params: [
+          input.now,
           input.contractId,
           input.selectionHash,
-          input.now,
           input.networkRevisionId,
           input.denyRevisionId,
           input.contractHash,
-          input.storageJson,
-          input.networkJson,
+          JSON.stringify(input.storageBindings),
+          JSON.stringify(input.networkBinding),
           input.allocationId,
+          input.generation,
           input.controlVersion,
-          input.now,
+          input.nodeVersion,
           input.operationId,
           input.ownerToken,
-          input.now,
+          input.operationVersion,
+          input.selectionHash,
+          input.networkRevisionId,
+          input.denyRevisionId,
+          input.subjectVersion,
+          input.subjectVersion,
           input.networkRevisionId,
           input.networkRevisionId,
         ],
@@ -675,64 +847,105 @@ export class SQLiteOperationStore
       },
       {
         kind: "run",
-        sql: "UPDATE allocations SET resolved_provision_contract_id=?,version=version+1,updated_at_ms=? WHERE id=? AND generation=? AND control_version=? AND desired_state='present' AND resolved_provision_contract_id IS NULL AND (EXISTS(SELECT 1 FROM tickets t WHERE t.id=allocations.ticket_id AND t.phase IN ('reserved','provisioning')) OR EXISTS(SELECT 1 FROM image_validations v WHERE v.id=allocations.image_validation_id AND v.state IN ('queued','running')) OR EXISTS(SELECT 1 FROM hyperv_ubuntu_bases b WHERE b.allocation_id=allocations.id AND b.release_requested_at_ms IS NULL)) AND EXISTS(SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE n.id=allocations.node_id AND n.observed_health='healthy' AND n.observed_at_ms+120000>? AND m.observed_power='on')",
+        sql: "UPDATE allocations SET resolved_provision_contract_id=?,version=version+1,updated_at_ms=? WHERE id=? AND generation=? AND control_version=? AND desired_state='present' AND resolved_provision_contract_id IS NULL",
         params: [
           input.contractId,
           input.now,
           input.allocationId,
           input.generation,
           input.controlVersion,
-          input.now,
         ],
         expectChanges: 1,
       },
     ]);
   }
-  createOperation(allocationId: string): Promise<Row | undefined> {
-    return this.db.get<Row>(
+  async createOperation(
+    allocationId: string,
+  ): Promise<ProvisionAttemptFacts | undefined> {
+    const row: Row | undefined = await this.db.get<Row>(
       "SELECT id,state,locked_until_ms,attempt_count FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
       [allocationId],
     );
+    return row ? decodeProvisionAttempt(row) : undefined;
   }
 
-  async retryFailedOperation(
+  async readFailedOperation(
     operationId: string,
-    reason: string,
-    now: number,
-    expectedVersion?: number,
-    audit?: { actorId: string; requestId: string },
-  ): Promise<void> {
-    if (!reason.trim() || reason.length > 500)
-      throw new RangeError("Retry reason must contain 1-500 characters");
-    const operation = await this.db.get<Row>(
-      "SELECT o.version,o.attempt_count,a.ticket_id,a.image_validation_id,COALESCE(t.version,v.version) AS subject_version FROM operations o JOIN allocations a ON a.id=o.allocation_id LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN image_validations v ON v.id=a.image_validation_id WHERE o.id=? AND o.state='failed' AND o.kind IN ('allocation.provision','allocation.cleanup') AND json_extract(o.intent_json,'$.executionMode') IN (SELECT key FROM json_each(?))",
+  ): Promise<FailedOperationFacts | undefined> {
+    const operation: Row | undefined = await this.db.get<Row>(
+      `SELECT o.version,o.attempt_count,a.purpose,a.id AS allocation_id,a.ticket_id,a.image_validation_id,
+              CASE a.purpose WHEN 'tenant' THEN t.version WHEN 'validation' THEN v.version ELSE a.version END AS subject_version
+         FROM operations o JOIN allocations a ON a.id=o.allocation_id
+         LEFT JOIN tickets t ON t.id=a.ticket_id
+         LEFT JOIN image_validations v ON v.id=a.image_validation_id
+        WHERE o.id=? AND o.state='failed' AND o.kind IN ('allocation.provision','allocation.cleanup')
+          AND json_extract(o.intent_json,'$.executionMode') IN (SELECT key FROM json_each(?))`,
       [operationId, this.executionPolicyJson],
     );
-    if (!operation)
-      throw new Error("Failed allocation operation was not found");
-    if (
-      expectedVersion !== undefined &&
-      Number(operation.version) !== expectedVersion
-    )
-      throw new StorageError(
-        "STORAGE_CAS_FAILED",
-        "Operation version conflict",
-      );
+    if (!operation) return undefined;
+    let kind: FailedOperationFacts["subject"]["kind"];
+    let id: string;
+    switch (operation.purpose) {
+      case "tenant":
+        kind = "ticket";
+        id = storedString(operation.ticket_id);
+        break;
+      case "validation":
+        kind = "image_validation";
+        id = storedString(operation.image_validation_id);
+        break;
+      case "infrastructure":
+        kind = "environment";
+        id = storedString(operation.allocation_id);
+        break;
+      default:
+        throw new Error("Invalid allocation operation subject");
+    }
+    return {
+      id: operationId,
+      version: Number(operation.version),
+      attemptCount: Number(operation.attempt_count),
+      subject: { kind, id, version: Number(operation.subject_version) },
+    };
+  }
+
+  async commitRetry(input: OperationRetryIntent): Promise<void> {
+    const {
+      id: operationId,
+      version,
+      attemptCount,
+      subject,
+      reason,
+      now,
+      audit,
+    }: OperationRetryIntent = input;
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `UPDATE operations SET state='unknown',attempt_count=CASE WHEN ${requiresCreateJournalSql("intent_json", "result_json")} AND COALESCE(json_extract(result_json,'$.createJournalVersion'),0)<>1 THEN MAX(attempt_count,1) ELSE 0 END,next_check_at_ms=?,owner_token=NULL,locked_until_ms=NULL,result_json=json_patch(COALESCE(result_json,'{}'),json(?)),version=version+1,updated_at_ms=? WHERE id=? AND state='failed' AND version=?`,
+        sql: `UPDATE operations SET state='unknown',attempt_count=CASE WHEN ${requiresCreateJournalSql("intent_json", "result_json")} AND COALESCE(json_extract(result_json,'$.createJournalVersion'),0)<>1 THEN MAX(attempt_count,1) ELSE 0 END,next_check_at_ms=?,owner_token=NULL,locked_until_ms=NULL,result_json=json_patch(COALESCE(result_json,'{}'),json(?)),version=version+1,updated_at_ms=?
+          WHERE id=? AND state='failed' AND version=? AND EXISTS (
+            SELECT 1 FROM allocations a
+            LEFT JOIN tickets t ON t.id=a.ticket_id
+            LEFT JOIN image_validations v ON v.id=a.image_validation_id
+            WHERE a.id=operations.allocation_id
+              AND (CASE a.purpose WHEN 'tenant' THEN 'ticket' WHEN 'validation' THEN 'image_validation' ELSE 'environment' END)=?
+              AND (CASE a.purpose WHEN 'tenant' THEN t.id WHEN 'validation' THEN v.id ELSE a.id END)=?
+              AND (CASE a.purpose WHEN 'tenant' THEN t.version WHEN 'validation' THEN v.version ELSE a.version END)=?
+          )`,
         params: [
           this.executionPolicyJson,
           now,
           JSON.stringify({
             code: "operator_retry_requested",
-            reason: reason.trim(),
-            previousAttempts: Number(operation.attempt_count),
+            reason: reason,
+            previousAttempts: attemptCount,
           }),
           now,
           operationId,
-          Number(operation.version),
+          version,
+          subject.kind,
+          subject.id,
+          subject.version,
         ],
         expectChanges: 1,
       },
@@ -740,16 +953,14 @@ export class SQLiteOperationStore
         kind: "run",
         sql: "INSERT INTO events(aggregate_type,aggregate_id,aggregate_version,event_type,occurred_at_ms,payload_json) VALUES(?,?,?,'operation.retry_requested',?,?)",
         params: [
-          typeof operation.ticket_id === "string"
-            ? "ticket"
-            : "image_validation",
-          operation.ticket_id ?? operation.image_validation_id ?? null,
-          Number(operation.subject_version),
+          subject.kind,
+          subject.id,
+          subject.version,
           now,
           JSON.stringify({
             operationId,
-            reason: reason.trim(),
-            previousAttempts: Number(operation.attempt_count),
+            reason: reason,
+            previousAttempts: attemptCount,
           }),
         ],
       },
@@ -764,8 +975,8 @@ export class SQLiteOperationStore
                 audit.requestId,
                 now,
                 JSON.stringify({
-                  reason: reason.trim(),
-                  expectedVersion: Number(operation.version),
+                  reason: reason,
+                  expectedVersion: version,
                 }),
               ],
             },
@@ -812,7 +1023,10 @@ export class SQLiteOperationStore
           WHERE id=? AND owner_token=? AND version=? AND state='running'
             AND locked_until_ms>(SELECT now_ms FROM operation_clock)
             AND deadline_ms>(SELECT now_ms FROM operation_clock)
-            AND EXISTS(SELECT 1 FROM tickets t CROSS JOIN operation_clock c WHERE t.id=? AND t.phase=? AND t.version=? AND t.provision_deadline_ms>c.now_ms)
+            AND EXISTS(SELECT 1 FROM tickets t CROSS JOIN operation_clock c
+              WHERE t.id=? AND t.phase=? AND t.version=? AND t.provision_deadline_ms>c.now_ms
+                AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>=?
+                AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>c.now_ms)
             AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')
             AND (controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))`,
         params: [
@@ -825,6 +1039,7 @@ export class SQLiteOperationStore
           ticket.ticketId,
           ticket.from,
           ticket.expectedVersion,
+          renewUntil,
         ],
         expectChanges: 1,
       },
@@ -898,16 +1113,16 @@ export class SQLiteOperationStore
   }
 
   /** Commits both root claims only after the managed VM and guest Engine are verified. */
-  completeInfrastructure(input: {
-    op: Row;
+  async completeInfrastructure(input: {
+    claim: ProvisionCompletionClaim;
     token: string;
     receipt: ReadyReceipt;
     objects: readonly OwnedResource[];
     contractId: string;
     now: number;
-  }): Promise<unknown[]> {
-    const { op, token, receipt, objects, contractId, now } = input;
-    return this.db.batchTransaction([
+  }): Promise<void> {
+    const { claim, token, receipt, objects, contractId, now } = input;
+    await this.db.batchTransaction([
       {
         kind: "run",
         sql: `${operationWriteClock}
@@ -921,9 +1136,9 @@ export class SQLiteOperationStore
           now,
           JSON.stringify(receipt),
           now,
-          String(op.id),
+          claim.id,
           token,
-          Number(op.version),
+          claim.version,
         ],
         expectChanges: 1,
       },
@@ -939,9 +1154,9 @@ export class SQLiteOperationStore
             objects,
           }),
           now,
-          String(op.allocation_id),
-          Number(op.generation),
-          Number(op.control_version),
+          claim.allocationId,
+          claim.generation,
+          claim.controlVersion,
           contractId,
         ],
         expectChanges: 1,
@@ -949,7 +1164,7 @@ export class SQLiteOperationStore
       {
         kind: "run",
         sql: "UPDATE capacity_claims SET state='committed',version=version+1,updated_at_ms=? WHERE allocation_id=? AND state='reserved'",
-        params: [now, String(op.allocation_id)],
+        params: [now, claim.allocationId],
         expectChanges: 2,
       },
     ]);
@@ -962,6 +1177,7 @@ export class SQLiteOperationStore
       "releasing",
       "released"
     > | null,
+    validation?: import("@hitchlet/contracts/internal").ImageValidationCleanupTransition,
   ): Promise<void> {
     const {
       operationId,
@@ -979,12 +1195,19 @@ export class SQLiteOperationStore
         "Cleanup targets a different Ticket",
       );
     }
+    if ((validation?.validationId ?? null) !== (input.validationId ?? null)) {
+      throw new StorageError(
+        "STORAGE_CAS_FAILED",
+        "Cleanup targets a different image validation",
+      );
+    }
     await this.db.batchTransaction([
       {
         kind: "run",
         sql: `${operationWriteClock}
           UPDATE operations SET state='succeeded',result_json=json_patch(json_remove(COALESCE(result_json,'{}'),'$.code','$.diagnostic','$.reason'),json(?)),owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
           WHERE id=? AND kind='allocation.cleanup' AND allocation_id=? AND generation=? AND control_version=?
+            AND ${cleanupBranchReadySql}
             AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock)
             AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')
             AND (controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))`,
@@ -1035,16 +1258,19 @@ export class SQLiteOperationStore
         sql: "UPDATE leases SET state='revoked',revoked_at_ms=?,version=version+1,updated_at_ms=? WHERE ticket_id=? AND state='revoking'",
         params: [now, now, ticketId],
       },
-      ...(input.validationId
+      ...(validation
         ? [
             {
               kind: "run" as const,
-              sql: "UPDATE image_validations SET state=CASE WHEN json_extract(checks_json,'$.terminationReason') IN ('cancelled','PROFILE_GRANT_REVOKED') THEN 'cancelled' WHEN json_extract(checks_json,'$.testedEvidence.outcome')='passed' THEN 'succeeded' ELSE 'failed' END,test_outcome=CASE WHEN json_extract(checks_json,'$.terminationReason') IN ('cancelled','PROFILE_GRANT_REVOKED') THEN 'failed' WHEN json_extract(checks_json,'$.testedEvidence.outcome')='passed' THEN 'passed' ELSE 'failed' END,cleanup_status='complete',report_id=id,finished_at_ms=?,version=version+1,checks_json=json_set(checks_json,'$.scheduler','complete','$.cleanupEvidence',json(?)),updated_at_ms=? WHERE id=? AND state='releasing'",
+              sql: "UPDATE image_validations SET state=?,test_outcome=?,cleanup_status='complete',report_id=id,finished_at_ms=?,version=version+1,checks_json=json_set(checks_json,'$.scheduler','complete','$.cleanupEvidence',json(?)),updated_at_ms=? WHERE id=? AND state='releasing' AND version=?",
               params: [
+                validation.terminalState,
+                validation.testOutcome,
                 now,
                 JSON.stringify({ ...input.cleanupEvidence, operationId }),
                 now,
-                input.validationId,
+                validation.validationId,
+                validation.expectedVersion,
               ],
               expectChanges: 1,
             },
@@ -1082,10 +1308,8 @@ export class SQLiteOperationStore
     controlVersion: number;
     token: string;
     operationVersion: number;
-    attempt: number;
     now: number;
-    diagnostic: string;
-    healthDeadline?: number;
+    decision: OperationDeferral;
     firstExecutionFailure?: ExecutionFailure &
       Readonly<{
         operationId: string;
@@ -1101,36 +1325,26 @@ export class SQLiteOperationStore
       ticketId,
       token,
       operationVersion,
-      attempt,
       now,
-      diagnostic,
+      decision,
     } = input;
-    const delay =
-      attempt >= 5
-        ? 300_000
-        : Math.min(300_000, 2_000 * 2 ** Math.min(attempt - 1, 8));
-    const blocked = input.healthDeadline === undefined && attempt >= 5;
-    const nextCheck =
-      input.healthDeadline === undefined
-        ? now + delay
-        : Math.min(input.healthDeadline, now + 2_000);
     await this.db.batchTransaction([
       {
         kind: "run",
         sql: "UPDATE operations SET state=?,result_json=json_patch(COALESCE(result_json,'{}'),json(?)),next_check_at_ms=?,owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=? WHERE id=? AND owner_token=? AND version=? AND (controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))",
         params: [
-          blocked ? "failed" : "unknown",
+          decision.state,
           JSON.stringify({
             code: "operation_pending",
-            diagnostic: diagnostic.slice(0, 160),
-            ...(input.healthDeadline === undefined
-              ? {}
-              : { awaitedContainerHealthcheck: true }),
+            diagnostic: decision.diagnostic,
+            ...(decision.healthcheckPending
+              ? { awaitedContainerHealthcheck: true }
+              : {}),
             ...(input.firstExecutionFailure
               ? { firstExecutionFailure: input.firstExecutionFailure }
               : {}),
           }),
-          nextCheck,
+          decision.nextCheckAtMs,
           now,
           operationId,
           token,

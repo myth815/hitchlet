@@ -104,10 +104,16 @@ export class LeaseService implements LeaseOperations
         }
 
         const now: number = this.now();
-        const { expiresAt, renewUntil, claimBy, claimedAt }: RenewalContext = lease;
+        const { expiresAt, renewUntil, claimBy, claimedAt, authorityUntilMs }: RenewalContext = lease;
         if (expiresAt === null || expiresAt <= now || renewUntil === null || renewUntil <= now)
         {
             throw conflict("lease_expired");
+        }
+
+        const renewalLimit: number = Math.min(renewUntil, authorityUntilMs ?? renewUntil);
+        if (renewalLimit <= now)
+        {
+            throw conflict("lease_lifetime_exhausted");
         }
 
         const terms: RenewalTerms = lease.readTerms();
@@ -129,11 +135,11 @@ export class LeaseService implements LeaseOperations
         }
 
         const horizon: number = lease.startsAt !== null && lease.automaticHorizonSeconds !== null
-            ? Math.min(lease.startsAt + lease.automaticHorizonSeconds * 1000, renewUntil)
-            : expiresAt;
+            ? Math.min(lease.startsAt + lease.automaticHorizonSeconds * 1000, renewalLimit)
+            : Math.min(expiresAt, renewalLimit);
         const proposedExpiresAt: number = automatic && initial
-            ? expiresAt
-            : Math.min(now + ttl * 1000, automatic ? horizon : renewUntil);
+            ? Math.min(expiresAt, renewalLimit)
+            : Math.min(now + ttl * 1000, automatic ? horizon : renewalLimit);
         if (automatic && !initial && proposedExpiresAt <= expiresAt)
         {
             throw conflict("lease_not_renewable");
@@ -143,7 +149,7 @@ export class LeaseService implements LeaseOperations
             throw conflict("lease_lifetime_exhausted");
         }
 
-        const decisionDeadline: number = Math.min(expiresAt, now + 10_000, initial && claimBy !== null ? claimBy : Infinity);
+        const decisionDeadline: number = Math.min(expiresAt, renewalLimit, now + 10_000, initial && claimBy !== null ? claimBy : Infinity);
         if (now >= decisionDeadline)
         {
             throw conflict("renewal_deadline_expired");
@@ -229,7 +235,7 @@ export class LeaseService implements LeaseOperations
      */
     private async decide(proposal: PendingRenewal, now: number): Promise<boolean>
     {
-        const { decisionDeadline, expiresAt, proposedExpiresAt, claimBy }: PendingRenewal = proposal;
+        const { decisionDeadline, expiresAt, proposedExpiresAt, claimBy, authorityUntilMs }: PendingRenewal = proposal;
         if (decisionDeadline !== null && decisionDeadline <= now)
         {
             if (!proposal.initial)
@@ -244,6 +250,7 @@ export class LeaseService implements LeaseOperations
             || !proposal.executionMode || proposal.version !== proposal.expectedVersion
             || proposal.grantRevoked || decisionDeadline === null
             || expiresAt === null || expiresAt <= now || proposedExpiresAt === null || proposedExpiresAt <= now
+            || (authorityUntilMs !== undefined && (authorityUntilMs <= now || proposedExpiresAt > authorityUntilMs))
             || (proposal.initial && (claimBy === null || claimBy <= now))
         )
         {
@@ -260,7 +267,9 @@ export class LeaseService implements LeaseOperations
             leaseVersion: proposal.proposedVersion,
             claimedAt: iso(claimedAt),
             expiresAt: iso(proposedExpiresAt),
-            renewUntil: iso(proposal.renewUntil),
+            renewUntil: iso(proposal.renewUntil === null
+                ? null
+                : Math.min(proposal.renewUntil, authorityUntilMs ?? proposal.renewUntil)),
             offlineEnforcement: "not_guaranteed",
             guardAcknowledgementId: null,
         };

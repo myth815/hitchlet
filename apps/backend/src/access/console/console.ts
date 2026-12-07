@@ -3,7 +3,11 @@ import {
   ConsoleResultSchema,
   type ConsoleCommand,
 } from "@hitchlet/contracts";
-import { isLeaseAccessible, rgb565Png } from "@hitchlet/access";
+import {
+  effectiveLeaseAccessExpiry,
+  isLeaseAccessible,
+  rgb565Png,
+} from "@hitchlet/access";
 import {
   hyperVConsoleResultSchema,
   type HyperVConsoleRequest,
@@ -64,7 +68,7 @@ export class ConsoleService {
       ticketId,
       generation: command.generation,
       commandId: command.commandId,
-      expiresAt: new Date(facts.expiresAtMs).toISOString(),
+      expiresAt: new Date(effectiveLeaseAccessExpiry(facts)).toISOString(),
       protocol: "console",
       status: result.status,
       authentication: {

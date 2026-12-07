@@ -35,6 +35,7 @@ export type TartFactsForRevision = (
 function credentialLoader(
   profile: RuntimeAgentProfile,
   secrets: SecretReader,
+  revalidateAccess?: () => Promise<void>,
 ): () => Promise<RuntimeNetworkCredentials> {
   const agent = profile.runtimeAgent;
   return async () => {
@@ -44,6 +45,7 @@ function credentialLoader(
       secrets.get(agent.clientCertSecretRef),
       secrets.get(agent.clientKeySecretRef),
     ]);
+    if (revalidateAccess) await revalidateAccess();
     return {
       token,
       ca: Buffer.from(ca),
@@ -70,10 +72,11 @@ export function runtimeAgentTransport(
   profile: RuntimeAgentProfile,
   secrets: SecretReader,
   timeoutMs: number,
+  revalidateAccess?: () => Promise<void>,
 ) {
   return new RuntimeAgentHttpTransport({
     baseUrl: profile.runtimeAgent.baseUrl,
-    loadCredentials: credentialLoader(profile, secrets),
+    loadCredentials: credentialLoader(profile, secrets, revalidateAccess),
     timeoutMs,
   });
 }
@@ -203,6 +206,7 @@ export async function createHyperVRuntimeClient(
     runtimeIdentityId: string;
     controllerEpoch: number;
     deadlineMs: number;
+    revalidateAccess?: () => Promise<void>;
   },
   transport?: RuntimeAgentJsonTransport,
 ) {
@@ -218,6 +222,7 @@ export async function createHyperVRuntimeClient(
         input.profile,
         input.secrets,
         Math.min(240000, remaining),
+        input.revalidateAccess,
       ),
     installationId: input.installationId,
     runtimeIdentityId: input.runtimeIdentityId,

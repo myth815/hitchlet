@@ -1,15 +1,55 @@
 import {
     TicketEvidenceKind,
     type ITicketPolicy,
+    type OfferTicketCommand,
     type Ticket,
     type TicketPolicyContext,
 } from "@differentiableai/foundation/tickets";
+import type { AcceptedAcquireRequest } from "@hitchlet/contracts";
+import type { AcceptedTicketApplication } from "@hitchlet/contracts/ticket-admission";
 import {
     LeaseContractEvidenceKind,
     type LeaseContractEvidence,
 } from "@hitchlet/contracts/ticket-return";
 
 export { LeaseContractEvidenceKind, type LeaseContractEvidence } from "@hitchlet/contracts/ticket-return";
+
+/** Frozen constraints that a downstream consumer may only narrow. */
+export interface LeaseContractPlacement
+{
+    /** Immutable image version from the original admission. */
+    readonly imageVersionId: string;
+    /** Frozen revision of the granted network policy. */
+    readonly networkRevisionId: string;
+    /** Kind of environment authorized by this contract. */
+    readonly kind: AcceptedAcquireRequest["kind"];
+    /** Required host access protocol without consumer credential material. */
+    readonly accessProtocol: AcceptedAcquireRequest["access"]["protocol"];
+    /** Explicit guest OS restriction, when selected. */
+    readonly guestOs: NonNullable<AcceptedAcquireRequest["guestOs"]> | null;
+    /** Admissible CPU architectures. */
+    readonly architectures: readonly string[];
+    /** Admissible provider types. */
+    readonly providers: readonly string[];
+    /** Admissible sites within the current installation. */
+    readonly sites: readonly string[];
+    /** Admissible physical machines. Null means no explicit machine restriction. */
+    readonly machines: readonly string[] | null;
+    /** Admissible placement nodes. Null means no explicit node restriction. */
+    readonly nodes: readonly string[] | null;
+    /** Additional exact placement labels required by the upstream grant. */
+    readonly labels: Readonly<Record<string, string>>;
+    /** Verified platform capabilities required by the upstream grant. */
+    readonly capabilities: readonly string[];
+    /** Isolation required by this contract. */
+    readonly isolation: AcceptedAcquireRequest["resources"]["isolation"];
+    /** Scratch enforcement required by this contract. */
+    readonly scratchEnforcement: AcceptedAcquireRequest["resources"]["scratchEnforcement"];
+    /** Number of persistent mounts reserved for this environment. */
+    readonly storageMounts: number;
+    /** Number of accelerator requests bound to the original environment. */
+    readonly acceleratorRequests: number;
+}
 
 /** The resource envelope granted by one ordinary Hitchlet Ticket. */
 export interface LeaseContractScope
@@ -22,6 +62,45 @@ export interface LeaseContractScope
     readonly memoryMiB: number;
     /** Frozen scratch request in MiB. */
     readonly scratchMiB: number;
+    /** Original application constraints retained for delegation. */
+    readonly placement?: LeaseContractPlacement;
+}
+
+/**
+ * Captures the admitted envelope used by the Foundation contract.
+ * @param ticketId - Original Ticket identity.
+ * @param contract - Request already normalized against the recipient's admission.
+ * @param networkRevisionId - Immutable network revision frozen by admission.
+ * @returns The contract scope without credentials or private storage details.
+ */
+export function leaseContractScopeFor(
+    ticketId: string,
+    contract: AcceptedTicketApplication,
+    networkRevisionId: string,
+): LeaseContractScope
+{
+    return {
+        ticketId,
+        ...contract.resources.request,
+        placement: {
+            imageVersionId: contract.image.versionId,
+            networkRevisionId,
+            kind: contract.kind,
+            accessProtocol: contract.access.protocol,
+            guestOs: contract.guestOs ?? null,
+            architectures: [...contract.allowedArchitectures],
+            providers: [...contract.allowedProviders],
+            sites: [...contract.siteIds],
+            machines: contract.allowedMachineIds === undefined ? null : [...contract.allowedMachineIds],
+            nodes: contract.allowedNodeIds === undefined ? null : [...contract.allowedNodeIds],
+            labels: { ...contract.requiredLabels },
+            capabilities: [...contract.requiredCapabilities],
+            isolation: contract.resources.isolation,
+            scratchEnforcement: contract.resources.scratchEnforcement,
+            storageMounts: contract.storage.length,
+            acceleratorRequests: contract.resources.accelerators.length,
+        },
+    };
 }
 
 /** Holds the original queued contract and any later external intent or proof. */
@@ -81,6 +160,151 @@ function validateEvidence(
     return false;
 }
 
+/** Keys counted across unsettled sibling grants. */
+const delegatedAmounts: readonly ("cpuMillis" | "memoryMiB" | "scratchMiB")[] = ["cpuMillis", "memoryMiB", "scratchMiB"];
+
+/**
+ * Checks that an amount can participate in integer budget accounting.
+ * @param amount - A capacity amount from one Foundation scope.
+ * @returns Whether subtracting it from the remaining budget is well-defined.
+ */
+function validAmount(amount: number): boolean
+{
+    return Number.isSafeInteger(amount) && amount >= 0;
+}
+
+/**
+ * Checks that a downstream allowed set fits inside the upstream allowed set.
+ * @param child - Allowed values on the proposed child, or unrestricted.
+ * @param parent - Allowed values on the parent, or unrestricted.
+ * @returns Whether the child retains the restriction when the parent has one.
+ */
+function restricts(child: readonly string[] | null, parent: readonly string[] | null): boolean
+{
+    if (parent === null)
+    {
+        return true;
+    }
+    if (child === null || child.length === 0)
+    {
+        return false;
+    }
+    for (const value of child)
+    {
+        if (!parent.includes(value))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Checks that a proposed placement only uses privileges available upstream.
+ * @param parent - Frozen upstream placement constraints, when recorded.
+ * @param child - Placement of a proposed child pool reservation.
+ * @returns Whether the child fits the original placement.
+ */
+function placementWithin(
+    parent: LeaseContractPlacement | undefined,
+    child: LeaseContractPlacement | undefined,
+): boolean
+{
+    if (child === undefined)
+    {
+        return parent === undefined;
+    }
+    // Persistent mounts and accelerator identities are bound to the original
+    // environment. Child environments are provisioned without those attachments.
+    if (child.storageMounts !== 0 || child.acceleratorRequests !== 0)
+    {
+        return false;
+    }
+    if (parent === undefined)
+    {
+        return true;
+    }
+    if (
+        child.imageVersionId !== parent.imageVersionId ||
+        child.networkRevisionId !== parent.networkRevisionId ||
+        child.kind !== parent.kind ||
+        (child.accessProtocol !== "none" && child.accessProtocol !== parent.accessProtocol) ||
+        (parent.guestOs !== null && child.guestOs !== parent.guestOs) ||
+        child.isolation !== parent.isolation ||
+        (parent.scratchEnforcement !== "best_effort" && child.scratchEnforcement !== parent.scratchEnforcement) ||
+        !restricts(child.architectures, parent.architectures) ||
+        !restricts(child.providers, parent.providers) ||
+        !restricts(child.sites, parent.sites.length === 0 ? null : parent.sites) ||
+        !restricts(child.machines, parent.machines) ||
+        !restricts(child.nodes, parent.nodes)
+    )
+    {
+        return false;
+    }
+    for (const [label, value] of Object.entries(parent.labels))
+    {
+        if (!Object.hasOwn(child.labels, label) || child.labels[label] !== value)
+        {
+            return false;
+        }
+    }
+    for (const capability of parent.capabilities)
+    {
+        if (!child.capabilities.includes(capability))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Debits a proposed grant and all still-open direct siblings from the parent envelope.
+ * @param parent - Active upstream contract and its original grant.
+ * @param offer - Child grant signed by the parent holder.
+ * @param siblings - The other live direct children from the same Foundation ledger revision.
+ * @returns Whether the ledger may append the child offer.
+ */
+function allowsDelegation(
+    parent: HitchletLeaseContract,
+    offer: OfferTicketCommand<LeaseContractScope>,
+    siblings: readonly HitchletLeaseContract[],
+): boolean
+{
+    const upstream: LeaseContractScope = parent.terms.scope;
+    const proposed: LeaseContractScope = offer.terms.scope;
+    const expiresAt: number | null = offer.terms.expiresAt;
+    if (
+        proposed.ticketId !== offer.ticketId ||
+        expiresAt === null ||
+        !Number.isSafeInteger(expiresAt) ||
+        expiresAt < 0 ||
+        !placementWithin(upstream.placement, proposed.placement)
+    )
+    {
+        return false;
+    }
+    for (const key of delegatedAmounts)
+    {
+        let remaining: number = upstream[key];
+        if (!validAmount(remaining) || !validAmount(proposed[key]) || proposed[key] > remaining)
+        {
+            return false;
+        }
+        remaining -= proposed[key];
+        for (const sibling of siblings)
+        {
+            const amount: number = sibling.terms.scope[key];
+            if (!validAmount(amount) || amount > remaining)
+            {
+                return false;
+            }
+            remaining -= amount;
+        }
+    }
+    return true;
+}
+
 /** Evidence rules for ordinary Hitchlet resource contracts, independent of their storage. */
 export const leaseContractPolicy: Readonly<ITicketPolicy<LeaseContractScope, LeaseContractEvidence>> = Object.freeze({
     /**
@@ -94,13 +318,6 @@ export const leaseContractPolicy: Readonly<ITicketPolicy<LeaseContractScope, Lea
     {
         return actorId === leaseContractExecutionParty;
     },
-    /**
-     * Ordinary allocations use the existing reservation and access path.
-     * @returns Whether this entry point can grant a subordinate allocation.
-     */
-    canDelegate(): boolean
-    {
-        return false;
-    },
+    canDelegate: allowsDelegation,
     validateEvidence,
 });

@@ -2,12 +2,23 @@ import type { CursorPage, Id, UtcTimestamp } from "./common.js";
 import type {
   AcquireReceipt,
   AcquireRequest,
-  LegacyTicketClient,
+  AccessGrant,
+  PreparedTicketCommand,
   TicketListQuery,
   TicketSummary,
   TicketView,
 } from "./consumer.js";
-import type { ConsoleCredentialView } from "./console.js";
+import type {
+  ConsoleCommand,
+  ConsoleCredentialView,
+  ConsoleResult,
+} from "./console.js";
+import type { CleanupProofQuery, TicketCleanupProof } from "./cleanup-proof.js";
+import type {
+  ReadyInventoryQuery,
+  TicketReadyInventory,
+} from "./ready-inventory.js";
+import type { VsCodeMountRequest, VsCodeMountReceipt } from "./tool-pack.js";
 
 /** Header used to select the consumer workflow contract during migration. */
 export const consumerTicketContractHeader: string = "hitchlet-ticket-contract";
@@ -136,14 +147,77 @@ export interface TicketClient {
 }
 
 /** Optional delivery and return evidence for consumers that manage related resources. */
-export type TicketEvidenceClient = Pick<
-  LegacyTicketClient,
-  "readyInventory" | "cleanupProof"
+export interface TicketEvidenceClient {
+  /**
+   * Reads the original owned allocation's verified delivery inventory.
+   * @param ticketId - Consumer Ticket being integrated.
+   * @param query - Original lease and allocation generation.
+   * @returns The verified manifest and identity evidence.
+   */
+  readyInventory(
+    ticketId: Id,
+    query: ReadyInventoryQuery,
+  ): Promise<TicketReadyInventory>;
+  /**
+   * Reads verified resource absence for the original owned allocation.
+   * @param ticketId - Consumer Ticket being integrated.
+   * @param query - Original lease and allocation generation.
+   * @returns The verified cleanup evidence.
+   */
+  cleanupProof(
+    ticketId: Id,
+    query: CleanupProofQuery,
+  ): Promise<TicketCleanupProof>;
+}
+
+/** A prepared access request frozen to its original environment generation. */
+export type PreparedTicketAccess = Extract<
+  PreparedTicketCommand,
+  { kind: "access" }
 >;
 
+/** Durable request options for issuing access to a current environment. */
+export interface TicketAccessOptions {
+  /** Stable key identifying the request across retries. */
+  readonly idempotencyKey?: string;
+  /** Persists only the intent before sending the request. */
+  readonly onPrepared?: (command: PreparedTicketAccess) => Promise<void>;
+}
+
 /** Capabilities the consumer may choose to use on an acquired environment. */
-export interface TicketCapabilityClient
-  extends Pick<LegacyTicketClient, "getAccess" | "console" | "mountVsCode"> {
+export interface TicketCapabilityClient {
+  /**
+   * Issues access to the consumer's active environment.
+   * @param ticketId - The consumer's original Ticket ID.
+   * @param options - Options for persisting and repeating the original request.
+   * @returns Short-lived access material.
+   */
+  getAccess(ticketId: Id, options?: TicketAccessOptions): Promise<AccessGrant>;
+  /**
+   * Replays a prepared access request using its original generation and key.
+   * @param command - Previously persisted access intent.
+   * @returns Short-lived access material for that request.
+   */
+  resumeAccess(command: PreparedTicketAccess): Promise<AccessGrant>;
+  /**
+   * Sends a bounded console command identified by its original command ID.
+   * @param ticketId - The consumer's original Ticket ID.
+   * @param command - Console request and replay identity.
+   * @returns Verified console command result.
+   */
+  console(ticketId: Id, command: ConsoleCommand): Promise<ConsoleResult>;
+  /**
+   * Mounts the selected VS Code package within the existing environment.
+   * @param ticketId - The consumer's original Ticket ID.
+   * @param request - Current lease and environment generation.
+   * @param options - Original idempotency key.
+   * @returns Verified tool mount receipt.
+   */
+  mountVsCode(
+    ticketId: Id,
+    request: VsCodeMountRequest,
+    options: { readonly idempotencyKey: string },
+  ): Promise<VsCodeMountReceipt>;
   /**
    * Prepare the one-time credential for a console connection.
    * @param ticketId - The consumer's original Ticket ID.

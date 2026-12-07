@@ -422,6 +422,11 @@ export class ImageCacheWorker
         {
             return "deferred";
         }
+        if (local.presence === "absent" && operation.deleteConfirmed)
+        {
+            const recorded: boolean = await this.store.recordAbsent(operation);
+            return recorded ? "succeeded" : "deferred";
+        }
         if (!(await this.store.markDeleteStarted(operation, imageId)))
         {
             return "deferred";

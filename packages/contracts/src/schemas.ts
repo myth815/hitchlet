@@ -179,6 +179,7 @@ export const AccessRequestSchema = z
   });
 export const AcquireRequestSchema = z
   .object({
+    delegable: z.boolean().optional(),
     image: ImageSelectorSchema,
     resources: RequestedResourcesSchema,
     networkProfileId: id,
@@ -879,6 +880,15 @@ const preparedCommon = {
   idempotencyKey: z.string().min(1).max(200),
   ticketId: id,
 };
+/** Persisted environment access intent with its original key and generation. */
+export const PreparedTicketAccessSchema = z
+  .object({
+    ...preparedCommon,
+    kind: z.literal("access"),
+    request: AccessCommandRequestSchema,
+  })
+  .strict();
+
 const preparedTicketCommandUnion = z.discriminatedUnion("kind", [
   z
     .object({
@@ -909,13 +919,7 @@ const preparedTicketCommandUnion = z.discriminatedUnion("kind", [
       request: CancelRequestSchema,
     })
     .strict(),
-  z
-    .object({
-      ...preparedCommon,
-      kind: z.literal("access"),
-      request: AccessCommandRequestSchema,
-    })
-    .strict(),
+  PreparedTicketAccessSchema,
 ]);
 // The raw union above is the runtime/OpenAPI authority and is compared with the DTO below.
 // This public bridge only removes Zod's optional-property `undefined` output widening under exactOptionalPropertyTypes.

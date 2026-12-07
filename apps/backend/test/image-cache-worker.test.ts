@@ -233,6 +233,30 @@ describe("image cache operation worker", () => {
     expect(sql.recordAbsent).toHaveBeenCalledWith(evict);
   });
 
+  it("recovers a confirmed absent image without issuing a second delete", async () => {
+    const evict: ClaimedImageCacheOperation = {
+      ...operation,
+      kind: "image-cache.evict",
+      deleteAttempted: true,
+      deleteConfirmed: true,
+      deleteImageId: "sha256:image-id",
+    };
+    const sql = store({ claimDue: vi.fn(async () => [evict]) });
+    const port = provider({
+      inspectLocal: vi.fn(async () => ({ presence: "absent" as const })),
+    });
+    const worker = new ImageCacheWorker(sql, port, async () => undefined);
+    await expect(worker.reconcile()).resolves.toEqual({
+      claimed: 1,
+      succeeded: 1,
+      deferred: 0,
+    });
+    expect(port.imageInUse).toHaveBeenCalledWith(evict, evict.deleteImageId);
+    expect(sql.markDeleteStarted).not.toHaveBeenCalled();
+    expect(port.removePinned).not.toHaveBeenCalled();
+    expect(sql.recordAbsent).toHaveBeenCalledWith(evict);
+  });
+
   it("treats a missing exact-digest image as absent and fails a pull closed without capacity proof", async () => {
     vi.stubGlobal(
       "fetch",

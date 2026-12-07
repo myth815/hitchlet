@@ -1,17 +1,21 @@
-import type { TicketCommand } from "@differentiableai/foundation/tickets";
+import { createHash, randomUUID } from "node:crypto";
+import { TicketError, TicketErrorCode, type TicketCommand } from "@differentiableai/foundation/tickets";
 import type {
     LeaseContractEvidence,
+    TicketBranchClosure,
+    TicketBranchReturnStore,
     TicketReturnCandidate,
     TicketReturnEvidenceSource,
     TicketReturnLedger,
 } from "@hitchlet/contracts/ticket-return";
 import {
     HitchletTicket,
-    leaseContractControllerParty,
     leaseContractExecutionParty,
     type HitchletLeaseContract,
     type LeaseContractScope,
 } from "../contract/index.js";
+import { TicketLifecycle } from "./ticket-lifecycle.js";
+import type { TicketTerminationTransition } from "@hitchlet/contracts/ticket-lifecycle";
 
 /** Command for a committed Hitchlet Ticket, validated by Foundation. */
 type TicketReturnCommand = TicketCommand<LeaseContractScope, LeaseContractEvidence>;
@@ -23,10 +27,16 @@ export class FoundationTicketReturnReconciler
      * Uses the contract ledger and the verified physical return facts.
      * @param ledger - Read and command ports for the original Ticket.
      * @param evidence - Ordered terminations and available cleanup evidence.
+     * @param branches - Optional delegated authority and operational termination port.
+     * @param now - Controller clock used for authority expiry and lifecycle events.
+     * @param id - Identifier generator for the original cleanup operation.
      */
     public constructor(
         private readonly ledger: TicketReturnLedger<HitchletLeaseContract, TicketReturnCommand>,
         private readonly evidence: TicketReturnEvidenceSource,
+        private readonly branches?: TicketBranchReturnStore,
+        private readonly now: () => number = Date.now,
+        private readonly id: () => string = randomUUID,
     )
     {
     }
@@ -38,8 +48,17 @@ export class FoundationTicketReturnReconciler
      */
     public async reconcileTerminations(): Promise<number>
     {
-        const facts: readonly TicketReturnCandidate[] = await this.evidence.pendingReturns();
         const failures: unknown[] = [];
+        await this.reconcileBranches(failures);
+        let facts: readonly TicketReturnCandidate[] = [];
+        try
+        {
+            facts = await this.evidence.pendingReturns();
+        }
+        catch (error: unknown)
+        {
+            failures.push(error);
+        }
         for (const fact of facts)
         {
             try
@@ -48,7 +67,11 @@ export class FoundationTicketReturnReconciler
             }
             catch (error: unknown)
             {
-                failures.push(error);
+                // Other commands in this root ledger may commit first; reload on the next pass.
+                if (!(error instanceof TicketError && error.code === TicketErrorCode.RevisionConflict))
+                {
+                    failures.push(error);
+                }
             }
         }
         if (failures.length === 1)
@@ -63,6 +86,50 @@ export class FoundationTicketReturnReconciler
     }
 
     /**
+     * Ends operational Tickets even when Foundation already withdrew an unallocated offer.
+     * @param failures - Errors accumulated while independently advancing eligible Tickets.
+     */
+    private async reconcileBranches(failures: unknown[]): Promise<void>
+    {
+        const branches: TicketBranchReturnStore | undefined = this.branches;
+        if (!branches)
+        {
+            return;
+        }
+        const now: number = this.now();
+        let candidates: readonly TicketBranchClosure[];
+        try
+        {
+            candidates = await branches.pendingBranchReturns(now);
+        }
+        catch (error: unknown)
+        {
+            failures.push(error);
+            return;
+        }
+        for (const candidate of candidates)
+        {
+            try
+            {
+                const transition: TicketTerminationTransition = new TicketLifecycle(candidate).end(
+                    candidate.cause === "delegation_expired" ? "lease_expired" : "admin_revoke",
+                );
+                await branches.terminateBranchTicket({
+                    transition,
+                    cause: candidate.cause,
+                    now,
+                    cleanupId: this.id(),
+                    requestHash: createHash("sha256").update(`${candidate.ticketId}:${candidate.cause}`).digest("hex"),
+                });
+            }
+            catch (error: unknown)
+            {
+                failures.push(error);
+            }
+        }
+    }
+
+    /**
      * Records recall, reloads the committed Ticket before the next command, and settles after verified cleanup.
      * @param fact - Termination and, when available, the matching verified cleanup operation.
      */
@@ -70,7 +137,7 @@ export class FoundationTicketReturnReconciler
     {
         let ticket: HitchletTicket | undefined = await this.loadTicket(fact.ticketId);
         const recall: TicketReturnCommand | undefined =
-            ticket?.recall(`recall:${fact.ticketId}`, leaseContractControllerParty, fact.reason);
+            ticket?.recallByIssuer(`recall:${fact.ticketId}`, fact.reason);
         if (recall !== undefined)
         {
             await this.ledger.execute(recall);
@@ -89,10 +156,20 @@ export class FoundationTicketReturnReconciler
             ticket = await this.loadTicket(fact.ticketId);
         }
         const settlement: TicketReturnCommand | undefined =
-            ticket?.settleReturn(`settle:${evidence.operationId}`, leaseContractControllerParty, evidence);
+            ticket?.settleReturnByIssuer(`settle:${evidence.operationId}`, evidence);
         if (settlement !== undefined)
         {
-            await this.ledger.execute(settlement);
+            try
+            {
+                await this.ledger.execute(settlement);
+            }
+            catch (error: unknown)
+            {
+                if (!(error instanceof TicketError && error.code === TicketErrorCode.ChildrenOutstanding))
+                {
+                    throw error;
+                }
+            }
         }
     }
 

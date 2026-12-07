@@ -28,6 +28,71 @@ export class IdentityFailure extends Error
 /** Roles supported by Hitchlet principals. */
 export type IdentityRole = AccessRole;
 
+/** Candidate bearer credential generated before a fenced persistence write. */
+export interface BearerCredentialDraft
+{
+    /** New credential identity. */
+    readonly id: string;
+    /** Secret returned to the caller only after the transaction succeeds. */
+    readonly token: string;
+    /** Public lookup prefix persisted beside the digest. */
+    readonly prefix: string;
+    /** SHA-256 digest for later authentication. */
+    readonly hash: string;
+    /** Source authorization narrowed to the current role ceiling. */
+    readonly scopes: readonly string[];
+}
+
+/**
+ * Validates the stored role against the roles accepted by Identity.
+ * @param value - The role read from the current consumer record.
+ * @returns Whether the role is defined by the shared Access policy.
+ */
+function isIdentityRole(value: string): value is IdentityRole
+{
+    return value === "viewer" || value === "consumer" ||
+        value === "operator" || value === "admin";
+}
+
+/**
+ * Applies the same role ceiling to authorization and credential rotation.
+ * @param role - The current consumer role.
+ * @param scopes - Scopes granted by the persisted credential.
+ * @returns Effective scopes without promoting any grant from a previous role.
+ */
+function boundedCredentialScopes(
+    role: IdentityRole,
+    scopes: readonly string[],
+): readonly string[]
+{
+    const ceiling: string[] = roleScopes(role);
+    return scopes.filter((scope: string): boolean => ceiling.includes(scope));
+}
+
+/**
+ * Prepares replacement bearer material from a valid source grant.
+ * @param role - The active consumer's current role.
+ * @param scopes - Decoded source credential scope document.
+ * @returns A new credential whose authorization stays within the current role.
+ * @remarks The caller must check the original scope document and role in the write transaction.
+ */
+export function prepareCredentialRotation(role: string, scopes: unknown): BearerCredentialDraft
+{
+    if (!isIdentityRole(role) || !Array.isArray(scopes) ||
+        !scopes.every((scope: unknown): scope is string => typeof scope === "string"))
+    {
+        throw new TypeError("Invalid credential role or scopes");
+    }
+    const token: string = randomBytes(32).toString("base64url");
+    return {
+        id: randomUUID(),
+        token,
+        prefix: token.slice(0, 12),
+        hash: digest(token),
+        scopes: boundedCredentialScopes(role, scopes),
+    };
+}
+
 /** Consumer states returned with an authenticated identity. */
 export type CredentialStatus = "active" | "disabled";
 
@@ -303,11 +368,7 @@ export class IdentityAuthenticator
         );
         const credential: ValidatedCredentialRecord =
             requireConsumer(row, allowDisabled);
-        if (credential.scopes === undefined)
-        {
-            throw new IdentityFailure("unauthenticated");
-        }
-        return principal(credential, "bearer", undefined, credential.scopes);
+        return principal(credential, "bearer");
     }
 }
 
@@ -387,34 +448,26 @@ function digest(value: string): string
  * @param row - Credential record returned from the identity store.
  * @param source - Credential transport that authenticated this principal.
  * @param csrfHash - Optional persisted CSRF hash for a browser session.
- * @param scopes - Optional scopes encoded on a bearer credential.
  * @returns The principal with validated role and effective scopes.
  */
 function principal(
     row: ValidatedCredentialRecord,
     source: "bearer" | "session",
     csrfHash?: string,
-    scopes?: readonly string[],
 ): Principal
 {
     const role: string = row.role;
-    if (
-        role !== "viewer" &&
-        role !== "consumer" &&
-        role !== "operator" &&
-        role !== "admin"
-    )
+    if (!isIdentityRole(role) || row.scopes === undefined)
     {
         throw new IdentityFailure("unauthenticated");
     }
-    const typedRole: IdentityRole = role;
     return {
         principalId: row.principalId,
         consumerId: row.consumerId,
         consumerStatus: row.status,
-        role: typedRole,
+        role,
         source,
-        scopes: scopes ?? roleScopes(typedRole),
+        scopes: boundedCredentialScopes(role, row.scopes),
         ...(csrfHash ? { csrfHash } : {}),
     };
 }

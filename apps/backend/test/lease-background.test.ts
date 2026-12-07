@@ -16,8 +16,8 @@ import {
 import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import {
   AllocationCreateCalls,
-  OperationWorker,
-} from "../src/execution/operations/operation-worker.js";
+  createOperationWorker,
+} from "../src/execution/operations/compose-operation-worker.js";
 import { ImageCacheWorker } from "../src/images/cache/image-cache.js";
 import { ImageValidationService } from "@hitchlet/images";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
@@ -77,7 +77,7 @@ async function fixture(withRenewal = true) {
     now,
   });
   const createCalls = new AllocationCreateCalls();
-  const worker = new OperationWorker({
+  const worker = createOperationWorker({
     storage,
     installationId: installation.installation_id,
     execution: new PersistentSimulator(join(dir, "external")),
@@ -158,8 +158,12 @@ describe("lease decision scheduling alongside slow work", () => {
       token: "fixture-owner",
       now: f.now(),
     });
-    expect(claimed?.intent_json).toBe(operation.intent_json);
-    expect(JSON.parse(String(claimed?.result_json))).toMatchObject({
+    const saved = await f.storage.get<{ intent_json: string }>(
+      "SELECT intent_json FROM operations WHERE id=?",
+      [operation.id],
+    );
+    expect(saved?.intent_json).toBe(operation.intent_json);
+    expect(claimed?.result).toMatchObject({
       createJournalVersion: 1,
       requiresCreateJournal: 1,
     });
@@ -176,20 +180,20 @@ describe("lease decision scheduling alongside slow work", () => {
   });
 
   it("delivers a waiting Ticket when image admission retries fail in the same pass", async () => {
-    const f = await fixture(false);
-    const waiting = await f.tickets.acquire(
-      f.consumerId,
-      "image-retry-isolation",
-      f.request,
-    );
-    const error = new Error(
-      "independent image admission could not be recovered",
-    );
-    const retry = vi
-      .spyOn(ImageValidationService.prototype, "retryBlocked")
-      .mockRejectedValueOnce(error);
-    const onValidationFailure = vi.fn<(error: unknown) => void>();
+    const retry = vi.spyOn(ImageValidationService.prototype, "retryBlocked");
     try {
+      const f = await fixture(false);
+      const waiting = await f.tickets.acquire(
+        f.consumerId,
+        "image-retry-isolation",
+        f.request,
+      );
+      const error = new Error(
+        "independent image admission could not be recovered",
+      );
+      retry.mockClear();
+      retry.mockRejectedValueOnce(error);
+      const onValidationFailure = vi.fn<(error: unknown) => void>();
       await reconcileTicketScheduling(f.worker, f.tickets, onValidationFailure);
       expect(retry).toHaveBeenCalledOnce();
       expect(onValidationFailure).toHaveBeenCalledExactlyOnceWith(error);

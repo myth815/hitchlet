@@ -25,6 +25,7 @@ const identity = {
 function fixture() {
   const db = new DatabaseSync(":memory:");
   roots.push(db);
+  const expiresAtMs = Date.now() + 60000;
   db.exec(`CREATE TABLE allocations(id TEXT,node_id TEXT,runtime_identity_id TEXT,generation INTEGER,control_version INTEGER,desired_state TEXT,observed_state TEXT);
  CREATE TABLE operations(id TEXT,allocation_id TEXT,kind TEXT,state TEXT,control_version INTEGER,generation INTEGER,connection_revision_id TEXT);
  CREATE TABLE nodes(id TEXT,runtime_identity_id TEXT,backend_kind TEXT,provider_connection_id TEXT,config_json TEXT);
@@ -33,15 +34,18 @@ function fixture() {
  CREATE TABLE provider_connection_revisions(id TEXT,connection_id TEXT,verified_runtime_identity_id TEXT);
  CREATE TABLE installations(singleton INTEGER,installation_id TEXT,controller_epoch INTEGER);
  CREATE TABLE leases(allocation_id TEXT,state TEXT,claimed_at_ms INTEGER,ticket_id TEXT,expires_at_ms INTEGER);
- CREATE TABLE tickets(id TEXT,phase TEXT);
+ CREATE TABLE tickets(id TEXT,phase TEXT,network_profile_revision_id TEXT);
+ CREATE TABLE hitchlet_ticket_relations(ticket_id TEXT,parent_ticket_id TEXT,authority_until_ms INTEGER);
+ CREATE TABLE profile_grant_revocations(network_profile_revision_id TEXT,storage_profile_revision_id TEXT);
+ CREATE TABLE ticket_storage_grants(ticket_id TEXT,storage_profile_revision_id TEXT);
  INSERT INTO allocations VALUES('a','node','r',1,1,'present','running');
  INSERT INTO operations VALUES('o','a','allocation.provision','succeeded',1,1,'c');
  INSERT INTO runtime_identities VALUES('r','hyperv');
  INSERT INTO provider_connections VALUES('connection',1,'r','current','hyperv');
  INSERT INTO provider_connection_revisions VALUES('current','connection','r'),('c','connection','r');
  INSERT INTO installations VALUES(1,'i',3);
- INSERT INTO leases VALUES('a','active',1,'ticket',${Date.now() + 60000});
- INSERT INTO tickets VALUES('ticket','ready');`);
+ INSERT INTO leases VALUES('a','active',1,'ticket',${expiresAtMs});
+ INSERT INTO tickets VALUES('ticket','ready','network');`);
   const ref = "secret:" + "a".repeat(32);
   const profile = {
     switchName: "Default Switch",
@@ -68,7 +72,7 @@ function fixture() {
   const request = {
     identity,
     commandId: "5a0f42b6-94d1-462c-953a-e8cc1622981c",
-    expiresAt: new Date(Date.now() + 60000).toISOString(),
+    expiresAt: new Date(expiresAtMs).toISOString(),
     action: { kind: "access" as const },
   };
   return {
@@ -113,3 +117,32 @@ it.each([
     expect(runtime.console).not.toHaveBeenCalled();
   },
 );
+
+it("rechecks the original Lease when preparing native credentials races an ancestor return", async () => {
+  const f = fixture();
+  f.db.prepare("INSERT INTO tickets VALUES('parent','ready','network')").run();
+  const expiresAtMs = Date.parse(f.request.expiresAt);
+  f.db
+    .prepare(
+      "INSERT INTO leases VALUES('parent-allocation','active',1,'parent',?)",
+    )
+    .run(expiresAtMs);
+  f.db
+    .prepare(
+      "INSERT INTO hitchlet_ticket_relations VALUES('ticket','parent',?)",
+    )
+    .run(expiresAtMs);
+  runtime.create.mockImplementationOnce(
+    async (options: { revalidateAccess(): Promise<void> }) => ({
+      console: async (request: typeof f.request) => {
+        f.db.exec("UPDATE tickets SET phase='releasing' WHERE id='parent'");
+        await options.revalidateAccess();
+        return runtime.console(request);
+      },
+    }),
+  );
+  await expect(f.execute(f.request)).rejects.toThrow(
+    "active allocation unavailable",
+  );
+  expect(runtime.console).not.toHaveBeenCalled();
+});

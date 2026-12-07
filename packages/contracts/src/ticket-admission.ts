@@ -1,3 +1,4 @@
+import type { TicketDelegationIntent } from "./ticket-delegation.js";
 import type { ResourceAmounts } from "./common.js";
 import type { AcquireRequest } from "./consumer.js";
 import type { AcceptedAcquireRequestSchema } from "./schemas.js";
@@ -18,6 +19,8 @@ export interface AcquireOptions {
   readonly automaticLease?: boolean;
   /** Whether the caller may recover an existing application without starting a new one. */
   readonly replayOnly?: boolean;
+  /** Authenticated parent grant when issuing a delegated Ticket. */
+  readonly delegation?: TicketDelegationIntent;
 }
 
 /** Accepted application receipt returned after an atomic write or replay. */
@@ -48,7 +51,10 @@ export interface AcquireReceipt {
 
 /** Candidate accepted request and frozen grants passed to the persistence adapter. */
 export interface AdmissionCommitCommand {
+  /** Consumer who will hold the admitted Ticket. */
   readonly consumerId: string;
+  /** Principal who owns the submitted key and can recover its decision. */
+  readonly receiptOwnerId: string;
   readonly key: string;
   readonly requestHash: string;
   /** The accepted Ticket's initial phase, identity, and revision. */
@@ -57,6 +63,10 @@ export interface AdmissionCommitCommand {
   readonly frozenSelection: Record<string, unknown>;
   /** Absolute queue deadline calculated from the accepted policy. */
   readonly queueDeadlineMs: number;
+  /** Whether the recipient may later grant its own child Tickets. */
+  readonly delegable?: boolean;
+  /** Authenticated grant and caller idempotency when this is a child. */
+  readonly delegation?: TicketDelegationIntent;
 }
 
 /** Persistence result keeps transaction details behind the application boundary. */
@@ -640,26 +650,6 @@ export interface TicketPlacementPersistence {
     now: number,
     assessment: TicketPlacementAssessment,
   ): Promise<void>;
-  /**
-   * Binds the resolved provision contract to its original reservation.
-   * @param input - Allocation identity and expected generation, selection and versions.
-   * @param now - Time for the final freshness check.
-   */
-  bindProvisionContract(
-    input: BindProvisionContractInput,
-    now: number,
-  ): Promise<void>;
-}
-
-/** Identifies the reservation and selection versions expected during plan binding. */
-export interface BindProvisionContractInput {
-  readonly contractId: string;
-  readonly allocationId: string;
-  readonly generation: number;
-  readonly controlVersion: number;
-  readonly ticketVersion: number;
-  readonly selectionHash: string;
-  readonly nodeVersion: number;
 }
 
 /** A Ticket and allocation placed atomically on the selected Node. */
@@ -676,9 +666,4 @@ export interface TicketPlacement {
    * @returns The committed allocation or null when none can proceed.
    */
   reserveNext(): Promise<TicketReservation | null>;
-  /**
-   * Binds the resolved provision contract to its original reservation.
-   * @param input - Allocation identity and expected generation, selection and versions.
-   */
-  bindProvisionContract(input: BindProvisionContractInput): Promise<void>;
 }

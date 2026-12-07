@@ -4,7 +4,10 @@ import {
 } from "@hitchlet/contracts/admin";
 import type { HostSnapshot } from "@hitchlet/contracts/internal";
 import { classifyFreshHumanPresence } from "@hitchlet/inventory";
-import { isNodeObservationFresh } from "./observation.js";
+import {
+  isNodeObservationFresh,
+  nodeObservationValidBefore,
+} from "./observation.js";
 
 export type Resources = {
   cpuMillis: number;
@@ -119,7 +122,7 @@ export function manualInventoryPolicy(root: PoolBudget): HumanUsePolicy {
  * @param now - Controller time used for lease and observation checks.
  * @param nodeId - The Node that would receive the request, if one is specified.
  * @param requested - The new CPU, memory and scratch allocation to evaluate.
- * @returns Admission, reasons, observation assurance and capacity budgets.
+ * @returns Admission, reasons, capacity budgets and the exclusive validity boundary of an allowed decision.
  * @remarks Callers making a persistent allocation must fence this snapshot at write time.
  */
 export function evaluateMachineAdmission(
@@ -542,7 +545,35 @@ export function evaluateMachineAdmission(
     shutdownReasons.push("Unmanaged activity is unknown or held");
   shutdownReasons.push(...context.holds.map((h) => `Hold: ${h.reason}`));
   if (active.length) shutdownReasons.push("Unreleased capacity claims remain");
+  const validityBoundaries: number[] = [];
+  const nodeValidBeforeMs: number | null = nodeObservationValidBefore(
+    node?.observedAtMs ?? null,
+  );
+  if (nodeValidBeforeMs !== null) validityBoundaries.push(nodeValidBeforeMs);
+  if (
+    node &&
+    node.capabilityProofValid === undefined &&
+    node.capabilityExpiresAtMs !== null &&
+    Number.isFinite(node.capabilityExpiresAtMs)
+  )
+    validityBoundaries.push(node.capabilityExpiresAtMs);
+  // Static manual inventory uses the attended envelope. Positive Host observations
+  // can veto that path but a stale observation cannot make an allowed decision unsafe.
+  if (!manual && fresh && observation)
+    validityBoundaries.push(
+      Math.min(observedAt, observation.receivedAtMs) + maximumAge + 1,
+    );
+  if (
+    unmanagedComputeConsent &&
+    policy?.unmanagedComputeConsentUntilMs !== undefined
+  )
+    validityBoundaries.push(policy.unmanagedComputeConsentUntilMs);
+  const validBeforeMs: number | null =
+    reasons.length === 0 && validityBoundaries.length > 0
+      ? Math.min(...validityBoundaries)
+      : null;
   return {
+    validBeforeMs,
     admissionAssurance,
     limitations,
     unmanagedComputeConsent,

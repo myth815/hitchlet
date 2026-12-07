@@ -22,6 +22,7 @@ import type {
 import { leaseDeadline } from "../policy/lifecycle.js";
 import type { IssuedTicket } from "@hitchlet/contracts/ticket-lifecycle";
 import { TicketLifecycle } from "../lifecycle/ticket-lifecycle.js";
+import { delegationAdmissionKeyPrefix } from "../lifecycle/command-content.js";
 import {
   prepareAdmission,
   type AdmissionPreparationOptions,
@@ -98,22 +99,28 @@ export class RequestAdmission implements TicketApplication {
     input: unknown,
     options: AcquireOptions = {},
   ): Promise<AcquireResult> {
-    if (!key || key.length > 200)
+    if (
+      !key ||
+      key.length > 200 ||
+      (!options.delegation && key.startsWith(delegationAdmissionKeyPrefix))
+    )
       throw new RangeError("Invalid idempotency key");
     const request = AcquireRequestSchema.parse(
       input,
     ) as unknown as AcquireRequest;
-    const automaticLease = options.automaticLease === true;
-    const requestHash = hashRequest(request, automaticLease);
+    const automaticLease: boolean = options.automaticLease === true;
+    const receiptOwnerId: string = options.delegation?.issuerId ?? consumerId;
+    const requestHash: string =
+      options.delegation?.requestHash ?? hashRequest(request, automaticLease);
     if (options.replayOnly) {
-      const prior = await this.port.receipt(consumerId, key);
-      if (!prior) throw new ApplicationError("invalid_request");
+      const prior = await this.port.receipt(receiptOwnerId, key);
+      if (!prior) throw new ApplicationError("not_found");
       return replay(prior, requestHash);
     }
 
     let prepared: PreparedAdmission;
     try {
-      const prior = await this.port.receipt(consumerId, key);
+      const prior = await this.port.receipt(receiptOwnerId, key);
       if (prior) return replay(prior, requestHash);
       if ((request.resources.accelerators?.length ?? 0) > 0)
         throw new RangeError("Accelerator requests are not supported");
@@ -122,7 +129,7 @@ export class RequestAdmission implements TicketApplication {
       if (!candidates.some(({ decision }) => decision.environmentMatches))
         throw new ApplicationError("environment_unsupported");
     } catch (error) {
-      return this.rejectError(consumerId, key, requestHash, error);
+      return this.rejectError(receiptOwnerId, key, requestHash, error);
     }
 
     const issued: IssuedTicket = TicketLifecycle.issue(this.port.id());
@@ -143,11 +150,14 @@ export class RequestAdmission implements TicketApplication {
       committed = await this.port.commit({
         command: {
           consumerId,
+          receiptOwnerId,
           key,
           requestHash,
           issued,
           prepared,
           frozenSelection,
+          ...(request.delegable === true ? { delegable: true } : {}),
+          ...(options.delegation ? { delegation: options.delegation } : {}),
           queueDeadlineMs: leaseDeadline(
             prepared.observedAtMs,
             prepared.contract.lease.queueTimeoutSeconds,
@@ -155,26 +165,31 @@ export class RequestAdmission implements TicketApplication {
         },
       });
     } catch (error) {
-      return this.rejectError(consumerId, key, requestHash, error);
+      return this.rejectError(receiptOwnerId, key, requestHash, error);
     }
     if (committed.kind === "receipt")
       return replay(committed.receipt, requestHash);
     if (committed.kind === "write_failed") {
       if (committed.consumerActive === false) {
-        return this.rejectCode(consumerId, key, requestHash, "not_found");
+        return this.rejectCode(receiptOwnerId, key, requestHash, "not_found");
       }
       if (
         committed.queuedCount !== undefined &&
         committed.queuedCount >= prepared.commitFacts.maxQueued
       ) {
         return this.rejectCode(
-          consumerId,
+          receiptOwnerId,
           key,
           requestHash,
           "queue_limit_exceeded",
         );
       }
-      return this.rejectError(consumerId, key, requestHash, committed.error);
+      return this.rejectError(
+        receiptOwnerId,
+        key,
+        requestHash,
+        committed.error,
+      );
     }
     if (automaticLease) this.port.queued(committed.ticketId);
     return {

@@ -4,6 +4,7 @@ export type ApplicationErrorCode =
   | "environment_unsupported"
   | "invalid_request"
   | "not_found"
+  | "forbidden"
   | "conflict"
   | "queue_limit_exceeded"
   | "idempotency_key_reused"

@@ -179,27 +179,32 @@ export class PowerExecutionService {
   async start(machineId: string, qualification: boolean, actor?: PowerActor) {
     const g = this.grant(machineId),
       now = this.now();
-    if (!g?.enabled || (!qualification && !(await this.verified(g))))
+    const verified =
+      g?.enabled && !qualification ? await this.verified(g) : false;
+    if (!g?.enabled || (!qualification && !verified))
       throw new ApplicationError("execution_mode_unsupported");
     const s = await this.store.safety.load(machineId, now),
       c = s.context,
       host = c.admission.observation;
-    if (
-      !s.data.maintenance ||
-      s.data.maintenance.paused !== 0 ||
-      s.data.maintenance.diskState !== "healthy" ||
-      s.data.maintenance.recovering !== 0
-    )
-      throw new ApplicationError("conflict");
-    if (
-      s.data.demands.length ||
-      !host?.authenticated ||
-      !host.snapshot.osBootId ||
-      host.snapshot.agentId !== g.agentId ||
-      s.admission.data.machine?.admission !== "enabled" ||
-      s.data.operations.some((o) => o.kind.startsWith("power."))
-    )
-      throw new ApplicationError("conflict");
+    const hostBootId: string | undefined = host?.snapshot.osBootId;
+    const canStart = this.lifecycle.canStart({
+      enabled: g.enabled,
+      qualification,
+      verified,
+      maintenanceReady:
+        !!s.data.maintenance &&
+        s.data.maintenance.paused === 0 &&
+        s.data.maintenance.diskState === "healthy" &&
+        s.data.maintenance.recovering === 0,
+      hasDemand: s.data.demands.length > 0,
+      hostAuthenticated: !!host?.authenticated && !!hostBootId,
+      hostMatchesAgent: host?.snapshot.agentId === g.agentId,
+      machineEnabled: s.admission.data.machine?.admission === "enabled",
+      hasPowerOperation: s.data.operations.some((o) =>
+        o.kind.startsWith("power."),
+      ),
+    });
+    if (!canStart || !hostBootId) throw new ApplicationError("conflict");
     const p = PowerExecutionSchema.parse({
       id: randomUUID(),
       machineId,
@@ -213,7 +218,7 @@ export class PowerExecutionService {
       machineEpoch: c.machineEpoch,
       controllerEpoch: c.controllerEpoch,
       machineVersion: c.machineVersion,
-      bootId: host.snapshot.osBootId,
+      bootId: hostBootId,
       conditionKey: executionConditionKey(c),
       idleSinceMs: null,
       lastEvaluationAtMs: now,
@@ -297,12 +302,7 @@ export class PowerExecutionService {
     const s = await this.store.safety.load(machineId, this.now());
     if (action === "cancel")
       return this.cancel(s, p, "Operator cancelled power cycle", false, actor);
-    if (
-      !["off_expected", "waking"].includes(p.phase) ||
-      !p.acceptedReceiptId ||
-      !p.acceptedAtMs ||
-      this.now() - p.acceptedAtMs < 120000
-    )
+    if (!this.lifecycle.canRequestWake(p, this.now()))
       throw new ApplicationError("conflict");
     const transition = this.lifecycle.requestWake(p, this.now(), deadline);
     await this.store.write(
@@ -393,12 +393,24 @@ export class PowerExecutionService {
         await this.store.write(s, transition.execution, p, transition.effects);
         return;
       }
+      const eligibleDemand = s.data.demands.some((d) => d.deadlineMs > now);
+      const canExpectOff = this.lifecycle.canExpectOff(
+        p,
+        host?.receivedAtMs,
+        now,
+      );
+      const verified =
+        p.resumeWakeOnDemand && canExpectOff && eligibleDemand && g?.automatic
+          ? await this.verified(g)
+          : false;
       if (
-        p.resumeWakeOnDemand &&
-        this.lifecycle.canExpectOff(p, host?.receivedAtMs, now) &&
-        s.data.demands.some((d) => d.deadlineMs > now) &&
-        g?.automatic &&
-        (await this.verified(g))
+        this.lifecycle.canResumeWakeAfterCancellation({
+          resumeWakeOnDemand: p.resumeWakeOnDemand,
+          canExpectOff,
+          hasEligibleDemand: eligibleDemand,
+          automatic: g?.automatic === true,
+          verified,
+        })
       ) {
         const transition = this.lifecycle.expectOff(p, now);
         const n = { ...transition.execution, reasons: [] };
@@ -408,11 +420,18 @@ export class PowerExecutionService {
     }
     const demands = s.data.demands.filter((d) => d.deadlineMs > now);
     if (demands.length) {
+      const verified =
+        p.phase === "off_expected" && g?.automatic
+          ? await this.verified(g)
+          : false;
       if (
-        p.phase === "off_expected" &&
-        g?.automatic &&
-        (await this.verified(g)) &&
-        this.fence(s, p, g)
+        this.lifecycle.canWakeOnDemand({
+          phase: p.phase,
+          hasEligibleDemand: demands.length > 0,
+          automatic: g?.automatic === true,
+          verified,
+          fenced: this.fence(s, p, g),
+        })
       ) {
         const transition = this.lifecycle.requestWake(
           p,
@@ -499,7 +518,10 @@ export class PowerExecutionService {
     await this.store.write(s, transition.execution, p, transition.effects);
   }
   /** Caller has authenticated the Host credential/session. No administrative synthetic receipt path. */
-  async hostEvent(agentId: string, event: HostPowerEvent) {
+  async hostEvent(
+    agentId: string,
+    event: HostPowerEvent,
+  ): Promise<HostPowerDirective> {
     const p = (await this.store.active()).find(
       (p) =>
         p.agentId === agentId && (!event.cycleId || p.id === event.cycleId),
@@ -518,42 +540,25 @@ export class PowerExecutionService {
       s.context.admission.observation?.snapshot.osBootId !== event.osBootId
     )
       throw new ApplicationError("conflict");
-    if (p.phase === "cancel_pending") {
-      // This is the existing ACK of an explicit controller cancel. A new live OS boot can
-      // confirm the old shutdown cannot remain pending; it is distinct from an unsolicited fact.
-      if (event.event === "cancelled") {
-        await this.finishCancellation(s, p);
-        return none;
-      }
-      return {
-        action: "cancel",
-        cycleId: p.id,
-        machineEpoch: p.machineEpoch,
-        token: null,
-        expiresAtMs: null,
-      };
-    }
-    if (
-      event.event === "cancelled" &&
-      event.cycleId === p.id &&
-      event.osBootId === p.bootId &&
-      ["draining", "committing", "shutdown_requested"].includes(p.phase)
-    ) {
+    const eventNow = this.now();
+    const safetyValid =
+      this.fence(s, p, this.grant(p.machineId)) &&
+      !s.data.demands.some((d) => d.deadlineMs > eventNow) &&
+      this.shutdownReasons(s, eventNow, p).length === 0 &&
+      executionConditionKey(s.context, p) === p.conditionKey &&
+      event.osBootId === p.bootId;
+    const decision = this.lifecycle.decideHostEvent({
+      current: p,
+      event,
+      safetyValid,
+      now: eventNow,
+      receiptId: randomUUID(),
+    });
+    if (decision.action === "finish-cancellation") {
       await this.finishCancellation(s, p);
       return none;
     }
-    if (
-      ["idle", "shutdown_requested", "off_expected", "waking"].includes(p.phase)
-    )
-      return none;
-    if (
-      !this.fence(s, p, this.grant(p.machineId)) ||
-      s.data.demands.some((d) => d.deadlineMs > this.now()) ||
-      this.shutdownReasons(s, this.now(), p).length ||
-      executionConditionKey(s.context, p) !== p.conditionKey ||
-      event.osBootId !== p.bootId
-    ) {
-      await this.cancel(s, p, "Final controller safety recheck failed");
+    if (decision.action === "cancel-directive") {
       return {
         action: "cancel",
         cycleId: p.id,
@@ -562,52 +567,46 @@ export class PowerExecutionService {
         expiresAtMs: null,
       };
     }
-    if (event.event === "rejected") {
-      await this.cancel(s, p, "Host refused local final check");
-      return none;
+    if (decision.action === "ignore") return none;
+    if (decision.action === "cancel") {
+      await this.cancel(s, p, decision.reason);
+      return decision.respondWithCancel
+        ? {
+            action: "cancel",
+            cycleId: p.id,
+            machineEpoch: p.machineEpoch,
+            token: null,
+            expiresAtMs: null,
+          }
+        : none;
     }
-    if (p.phase === "draining") {
-      if (event.event === "prepared" && event.token) {
-        const transition = this.lifecycle.markCommitting(
-          p,
-          this.now(),
-          event.token,
-        );
-        await this.store.write(s, transition.execution, p, transition.effects);
-        return {
-          action: "commit",
-          cycleId: p.id,
-          machineEpoch: p.machineEpoch,
-          token: transition.execution.token,
-          expiresAtMs: transition.execution.tokenExpiresAtMs,
-        };
-      }
+    if (decision.action === "prepare") {
       return {
         action: "prepare",
         cycleId: p.id,
         machineEpoch: p.machineEpoch,
         token: null,
-        expiresAtMs: this.now() + 5000,
+        expiresAtMs: decision.expiresAtMs,
       };
     }
-    // A commit is delivered once. Poll/retry cannot issue another OS request.
-    if (
-      event.event === "accepted" &&
-      p.phase === "committing" &&
-      event.token === p.token &&
-      p.tokenExpiresAtMs !== null &&
-      this.now() <= p.tokenExpiresAtMs
-    ) {
-      const transition = this.lifecycle.acceptShutdown(p, {
-        now: this.now(),
-        receiptId: randomUUID(),
-        agentBootId: event.bootId,
-        observedAtMs: this.now(),
-        receivedAtMs: this.now(),
-      });
-      await this.store.write(s, transition.execution, p, transition.effects);
-      return none;
-    }
-    return none;
+    const transition = decision.transition;
+    await this.store.write(
+      s,
+      transition.execution,
+      p,
+      transition.effects,
+      undefined,
+      decision.action === "commit"
+        ? transition.execution.tokenExpiresAtMs
+        : null,
+    );
+    if (decision.action === "accepted") return none;
+    return {
+      action: "commit",
+      cycleId: p.id,
+      machineEpoch: p.machineEpoch,
+      token: transition.execution.token,
+      expiresAtMs: transition.execution.tokenExpiresAtMs,
+    };
   }
 }

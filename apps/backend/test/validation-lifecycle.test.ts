@@ -13,9 +13,9 @@ import { openStorage } from "../dist/persistence/index.js";
 import { LocalSecretStore } from "../src/identity/secrets/secret-store.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import {
-  OperationWorker,
+  createOperationWorker,
   AllocationCreateCalls,
-} from "../src/execution/operations/operation-worker.js";
+} from "../src/execution/operations/compose-operation-worker.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
@@ -424,7 +424,7 @@ async function fixture(
   // These workers are explicitly part of the same live controller instance.
   const createCalls = new AllocationCreateCalls();
   const worker = (execution: ExecutionPort = simulator, epoch = 1) =>
-    new OperationWorker({
+    createOperationWorker({
       createCalls,
       storage: db,
       execution,
@@ -1465,7 +1465,7 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     await f.db.run(
       "UPDATE capacity_pools SET total_cpu_millis=4000,version=version+1",
     );
-    const disabledWorker = new OperationWorker({
+    const disabledWorker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
       storage: f.db,
       execution: f.simulator,

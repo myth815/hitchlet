@@ -44,7 +44,7 @@ async function checkHostSetupUpgrade(): Promise<void>
         markVersionEight(directory, "Durable physical host installation and removal progress", true);
 
         storage = await openStorageForRestore(directory);
-        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 11n });
+        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 12n });
         expect(await storage.get("SELECT id FROM host_setups")).toEqual({ id: "host-fixture" });
         expect(await storage.all("SELECT id FROM foundation_ticket_ledgers")).toEqual([]);
         const backups: string[] = await readdir(join(directory, "backups"));
@@ -80,7 +80,7 @@ async function checkLedgerUpgrade(): Promise<void>
         markVersionEight(directory, "Foundation resource contract ledgers", false);
 
         storage = await openStorage(directory);
-        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 11n });
+        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 12n });
         expect(await new SQLiteHitchletTicketLedger(storage).read("fixture")).toEqual(before);
         expect(await storage.get("SELECT snapshot_json FROM foundation_ticket_ledgers WHERE id = ?", ["fixture"])).toEqual(snapshot);
     }
@@ -235,7 +235,7 @@ function markVersionEight(directory: string, description: string, hostSetup: boo
     const raw: Database.Database = new Database(join(directory, "hitchlet.sqlite"), { fileMustExist: true });
     try
     {
-        raw.exec("DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases; DROP TABLE ticket_vscode_mounts; DELETE FROM schema_migrations WHERE version >= 10;");
+        raw.exec("DROP TABLE hitchlet_ticket_relations; DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases; DROP TABLE ticket_vscode_mounts; DELETE FROM schema_migrations WHERE version >= 10;");
         if (hostSetup)
         {
             raw.exec("DROP TABLE foundation_ticket_ledgers");

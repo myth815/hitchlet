@@ -1,51 +1,24 @@
 # 租客按需求选择环境：可重复的 VM CLI 测试配方
 
-本配方复用公开 SDK 和 `packages/sdk/examples/resumable-tenant.mjs`，不在 Hitchlet 增加 Vesta 测试调度。消费者负责源码、命令、结果质量和重跑；平台负责环境、Ticket、租约和真实回收。
+本配方复用公开 SDK。消费者负责源码、命令、结果质量和重跑，平台负责环境、Ticket、租约和真实回收。旧手动租约 CLI 作为 [Simulator 回归夹具](../packages/sdk/test/fixtures/resumable-tenant.md) 保留。
 
 ## 当前可复用的证据与运行条件
 
-Studio 已完成 Tart 2.41.1 / Tahoe macOS 26.6.2 / arm64、4 vCPU / 8 GiB 的正常注册、资格、镜像验证发布及一张真实 CLI Ticket。记录见 [实机验收](TART-STUDIO-CLI-ACCEPTANCE-2026-11-03.md)。工具、封存模板与缓存保留；临时控制面和 Runtime 已关闭，临时认证已清理。旧测试 URL、Ticket 和目录 ID 不是持续在线服务的接入承诺。 Ubuntu 24.04.5 / Linux ARM 的同一固定 CLI 用例也已真实通过，见 [Linux 验收](TART-LINUX-ARM-ACCEPTANCE-2026-11-03.md)；其 4 vCPU / 4 GiB / 20 GB 模板已保留。选择该版本时改为 `--guest-os linux --memory-mib 4096`，仍由 catalog 选择当前实际逻辑版本。Linux 报告的 MemTotal 扣除内核保留，不把它当分配值不足。两次测试分别为独立临时栈，均已关闭。
+Studio 已完成 Tart 2.41.1 / Tahoe macOS 26.6.2 / arm64、4 vCPU / 8 GiB 的正常注册、资格、镜像验证发布及一张真实 CLI Ticket。记录见 [实机验收](TART-STUDIO-CLI-ACCEPTANCE-2026-11-03.md)。工具、封存模板与缓存保留；临时控制面和 Runtime 已关闭，临时认证已清理。旧测试 URL、Ticket 和目录 ID 不是持续在线服务的接入承诺。 Ubuntu 24.04.5 / Linux ARM 的同一固定 CLI 用例也已真实通过，见 [Linux 验收](TART-LINUX-ARM-ACCEPTANCE-2026-11-03.md)；其 4 vCPU / 4 GiB / 20 GB 模板已保留。选择该版本时申请 Linux 和 4096 MiB 内存，镜像版本仍来自当前 catalog。Linux 报告的 MemTotal 扣除内核保留，不把它当分配值不足。两次测试分别为独立临时栈，均已关闭。
 
 下一次运行由运维在具体允许的范围内开启专属服务和认证，返回当前 origin、授权 catalog 和配套 SDK/contracts。消费者不负责注册主机、重建账本或修改网络。现有 Docker 影音服务仍为 `0039abe` 合同：它不接受新 `guestOs` 请求字段。新服务兼容旧 Docker 请求，不等于旧服务能接受新字段；不自动升级现有服务。
 
 2026-11-05 已另行完成 8 vCPU / 16 GiB / 100 GB Ubuntu ARM Docker 模板的真实资格、正常验证发布，以及同票 Vesta/Prism 两次服务启停与重启数据保留，见 [Docker 服务实机回归](TART-DOCKER-SERVICES-ACCEPTANCE-2026-11-05.md)。模板内为 Docker 29.9.3、Compose 5.7.0；它是消费者在 Tart VM 内使用 Docker 的已验证选择。临时栈已关闭，不能把历史 image version 或 Ticket 直接当作当前接入信息。
 
-## 1. 只声明需求
+## 1. 申请并等待环境
 
-沿既有保护渠道向进程提供 `HITCHLET_TOKEN`；不要写入任务 spec、源码、日志或 shell 历史。每次逻辑租用使用独立的私有 `HITCHLET_DEMO_STATE_DIR`，恢复时继续相同目录、origin 和消费者身份。
+从当前授权 catalog 选择镜像和网络。构造已验收的资源需求，例如 macOS ARM64、4 vCPU、8 GiB，或 Ubuntu ARM64、4 vCPU、4 GiB。使用 [SDK](../packages/sdk/README.md) 的 `client.tickets.acquire`，发送前保存 `onPrepared` 给出的原请求和幂等键。响应丢失时用原请求和键重试，取得 Ticket 后查询同一 ID，等到 `ready`。环境要求无法满足时以原 Ticket 的状态和原因作准。
 
-```sh
-EXAMPLE=/absolute/path/to/resumable-tenant.mjs
-node "$EXAMPLE" catalog
-node "$EXAMPLE" preview \
-  --version "$VERSION_ID" --network "$NETWORK_PROFILE_ID" \
-  --kind vm --guest-os macos --architecture arm64 \
-  --cpu-millis 4000 --memory-mib 8192 --scratch-mib 0 \
-  --lease-seconds 900 --max-lifetime-seconds 3600
-node "$EXAMPLE" acquire-or-resume
-node "$EXAMPLE" wait-ready
-node "$EXAMPLE" status
-```
+## 2. 使用已交付的环境
 
-IDs 来自当前 catalog，不复制历史验收 IDs。默认没有 Node、Machine 或 provider 约束；版本、guest OS、CPU 架构和资源是各自独立的要求。资源参数不静默夹到配额或镜像最小值；由同一 preview / admission 判定给出真实原因。
+通过 `client.ticketCapabilities.getAccess` 获取访问材料，使用 API 提供的 SSH 指纹核验服务端。Hitchlet 负责接用、续期和到期，消费者用 `client.tickets.get` 读取当前使用窗口，按已确认的期限安排命令和业务检查点。连接失败后，先核对原任务结果和原 Ticket。需要恢复访问时用 `resumeAccess` 重放原代次和幂等键。
 
-`availability=unsupported` 表示没有对应可交付能力，不创建 Ticket 来掩盖；`temporarily_unavailable` 可使用原请求排队。preview 不预留容量。连接异常、等待超时都继续原 prepared command / Ticket，不再次 acquire。
-
-`status` 和 `wait-ready` 显示实际 `placement`（含已返回的 guestOs / architecture / provider）、固定 `resourceContract` 和网络模式。`resourceContract` 是已接受的资源约定，不是运行时物理观测；实际测试另记录 guest OS、CPU、内存和工具版本。旧服务缺失 guestOs 时，不从宿主 macOS/Windows 推导 Linux 容器或 VM 的系统。
-
-## 2. 接用和 confirmed 续租
-
-```sh
-node "$EXAMPLE" claim
-node "$EXAMPLE" renew 1200
-node "$EXAMPLE" access-with-adapter --adapter /absolute/path/to/consumer-adapter.mjs
-```
-
-adapter 为消费者模块，接收 `{grant, verifyServerHostKey, confirmedExpiresAt}`。按 API 主机指纹确认 SSH 服务端，短期材料仅在内存中用于 SSH，不打印或写到状态文件。`ssh-access-adapter.mjs` 只是 id/UID/GID 连接探针，不要求 guest 安装 Node，不能把它的成功当作 Vesta 测试通过。
-
-真正测试的 adapter / 调用 Agent 使用普通 SSH/SFTP：传固定 Git bundle 与校验清单，运行消费者命令，收小日志和报告。平台无需新的媒体或 Vesta API。一次 access 结果未知后，adapter 可能再次被调用；消费者命令须先查询原 run 的结果/检查点，不盲目重跑。
-
-示例不会自动续租；`access-with-adapter` 持有本地状态锁，不支持另开同目录进程在其阻塞期间续租。短测试先 confirmed 续租并把命令时限控制在剩余期限内。本轮真实命令采用此方式。长期任务需消费者在同一执行器中监督 SDK renew / getRenewal 与业务检查点，不能只延长 SSH timeout 或开第二张票。pending 不延长最后确认期限；`resume` 恢复原裁决。controller 离线严格到期强停仍不保证。
+用普通 SSH 或 SFTP 传固定 Git bundle 与校验清单、运行消费者命令、收集日志和报告。现有 [SSH 探针](../packages/sdk/examples/ssh-access-adapter.mjs) 仅检查连通与 UID/GID。短期访问材料留在内存中。
 
 ## 3. Vesta CLI 的已验消费者配方
 
@@ -70,27 +43,13 @@ TypeScript 链接可能已由 pnpm 创建，核同一目标后复用，不重复
 
 消费者结果清单至少包含：源 commit/tree、test 与 lockfile SHA256、实际 guest OS/arch/CPU/内存、Node/pnpm/Git 版本、TAP、退出码、各结果文件 bytes/SHA256，以及 Ticket/generation 与 confirmed expiry。该用例会清自己的 fixture，因此外层 TAP/报告必须放在 fixture 外。先在 guest 生成结果清单，SFTP 取回小结果并逐项核对，不下载整个 guest 工作盘。
 
-## 4. 归还或取消
+## 4. 结束并核对归还
 
-保存、回读并验证输出后：
-
-```sh
-node "$EXAMPLE" confirm-output-and-release --output-saved
-```
-
-如果决定放弃任务而非保留业务输出，可以明确取消原票：
-
-```sh
-node "$EXAMPLE" cancel --reason 'test no longer needed'
-```
-
-取消可能终止未完成工作，不附加“已保存输出”的虚假声明。取消和归还都保存 prepared command；只有认证查询或 `waitUntilReleased` 查实 released 才显示 cleanupConfirmed。未知结果用 `resume`，查询失败保留原状态。同票 access/renew 结果未知时仍可明确 cancel；示例原子保留旧命令引用后提交取消，不强迫先解决不再需要的接用/续租，也不把旧命令记为成功。资源清理 unknown 不清 Claim，不用新票代替旧票。
-
-最后由运维核原生 VM 缺席、Claim 0 和本次临时服务/认证的关闭；模板和缓存是否保留按该次范围说明。消费者业务失败不等于平台释放失败，二者分开记录。本轮新增示例行为用 localhost Simulator 回归验证；真实 macOS ARM 证据与后续 Ubuntu Linux ARM 证据分列；后者测试驱动在输出保存后遇到 SFTP 关闭错误，原票归还意图恢复完成。没有实机 VM 取消或完整矩阵通过的声明。
+保存且回读业务输出后，用 `client.tickets.end(ticketId)` 提前结束原票。放弃业务时也用同一入口。通过 `onPrepared` 保存原结束请求，响应未知时重放原票和原幂等键。持续查询同一张票，`closing` 表示尚在归还，`closed` 表示归还已确认。集成方可读取 `ticketEvidence.cleanupProof` 核对原分配。运维继续核对原生 VM 缺席、容量归零与相关临时服务。此前的真实 macOS 和 Ubuntu ARM 证据保留在各自验收记录里。
 
 ## Docker 影音接入
 
-影音线确认现有 catalog/preview、正常 Ticket/confirmed renew/getAccess、SSH/SFTP、持久存储和 release 接口足够，不需要平台业务 API。镜像按实际 Engine 可达的固定 manifest 使用，loopback registry 不当跨主机地址。源码修正后需重新制品化，不能沿旧 digest 宣称包含新代码。
+影音线确认现有 catalog、Ticket 生命周期、环境访问、SSH/SFTP 和持久存储足够，不需要平台业务 API。镜像按实际 Engine 可达的固定 manifest 使用，loopback registry 不当跨主机地址。源码修正后需重新制品化，不能沿旧 digest 宣称包含新代码。
 
 工具与任务仍由 AI/消费者选择：FFmpeg/ffprobe、FLAC/metaflac、sacd_extract、需要时的 MKVToolNix/MakeMKV，或既有 MediaToolbox 六个 CLI。大媒体留持久位置，收小报告与流式 hash；真实 NAS、外部服务和凭据只按具体任务授予。本次没有访问媒体、更新镜像或创建真实挂载。
 

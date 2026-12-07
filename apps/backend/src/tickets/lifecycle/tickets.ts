@@ -9,6 +9,7 @@ import { ReturnEnvironment } from "@hitchlet/tickets/termination";
 import {
   SQLiteHitchletTicketLedger,
   SQLiteTicketCommandJournal,
+  SQLiteTicketDelegationDirectory,
   SQLiteTicketStore,
   SQLiteTicketTerminationStore,
 } from "@hitchlet/sqlite/tickets";
@@ -24,6 +25,7 @@ import {
   leaseDeadline,
   RequestAdmission,
   TicketCandidateMatcher,
+  TicketDelegations,
   TicketScheduler,
 } from "@hitchlet/tickets";
 import type { Storage } from "../../persistence/index.js";
@@ -62,6 +64,7 @@ export interface TicketService
   extends TicketApplication,
     TicketPlacement,
     TicketEndOperations {
+  readonly delegations: TicketDelegations;
   refreshSimulatorFixtureObservation(): Promise<void>;
 }
 
@@ -117,10 +120,14 @@ export function createTicketService(
     { now, id, events: options.events },
   );
   return {
+    delegations: new TicketDelegations(
+      new SQLiteTicketDelegationDirectory(options.storage),
+      requests,
+      returns,
+    ),
     acquire: requests.acquire.bind(requests),
     preview: requests.preview.bind(requests),
     reserveNext: scheduler.reserveNext.bind(scheduler),
-    bindProvisionContract: scheduler.bindProvisionContract.bind(scheduler),
     refreshSimulatorFixtureObservation: refreshSimulatorFixtureObservation.bind(
       undefined,
       store,

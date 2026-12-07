@@ -34,6 +34,8 @@ export interface TicketListEntry {
 export interface TicketDetailFacts {
   readonly ticket: Omit<TicketView, "health" | "cleanupBlockedResources">;
   readonly observation: TicketHealthObservation;
+  /** Live inherited authority for the access projection of a delegated Ticket. */
+  readonly authorityUntilMs?: number;
   readonly cleanupBlockers: readonly TicketCleanupBlockerFact[];
 }
 
@@ -106,8 +108,10 @@ export interface IdempotencyCompletionRef {
   readonly ticketId: string;
 }
 
-/** Attribution for an authorized administrative termination. */
+/** Attribution for an authorized Ticket termination. */
 export interface TicketTerminationAudit {
+  /** Distinguishes recall by a grant issuer from revocation by the Controller. */
+  readonly kind?: "delegation_recall";
   readonly actorId: string;
   readonly requestId: string;
   readonly reason: string;

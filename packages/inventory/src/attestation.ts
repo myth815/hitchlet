@@ -41,6 +41,22 @@ export function passedCapabilityScopes(
 }
 
 /**
+ * Determines how long a Hyper-V or Tart report may authorize an attestation write.
+ * @param checkedAtMs - Report time provided by the verification workflow.
+ * @param now - Controller time at preliminary validation.
+ * @returns The exclusive report deadline, when the timestamp is within the accepted window.
+ */
+export function vmAttestationValidBefore(checkedAtMs: number, now: number): number | undefined
+{
+    if (!Number.isSafeInteger(checkedAtMs) || checkedAtMs > now + 30_000)
+    {
+        return undefined;
+    }
+    const validBeforeMs: number = checkedAtMs + 30 * 60_000 + 1;
+    return now < validBeforeMs ? validBeforeMs : undefined;
+}
+
+/**
   * Checks base Docker health and any attested network and SSH capabilities.
   * @param value - Reported Portainer capability.
   * @returns Whether all advertised capabilities have verification evidence.

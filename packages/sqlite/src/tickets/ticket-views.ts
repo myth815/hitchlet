@@ -48,16 +48,18 @@ export class SQLiteTicketViewReader implements TicketViewReader {
       ? cursorEncode(integer(last.created_at_ms)!, String(last.id))
       : null;
     return {
-      items: page.map(
-        (row): TicketListEntry => ({
+      items: page.map((row): TicketListEntry => {
+        const authorityUntilMs: number | null = integer(row.authority_until_ms);
+        return {
           ticket: summary(row),
           lease: {
             claimedAtMs: integer(row.claimed_at_ms),
             expiresAtMs: integer(row.expires_at_ms),
             state: typeof row.lease_state === "string" ? row.lease_state : null,
+            ...(authorityUntilMs === null ? {} : { authorityUntilMs }),
           },
-        }),
-      ),
+        };
+      }),
       nextCursor,
     };
   }
@@ -150,8 +152,10 @@ export class SQLiteTicketViewReader implements TicketViewReader {
       renewalPending: pending,
       cleanupBlockedResources: [],
     });
+    const authorityUntilMs: number | null = integer(row.authority_until_ms);
     return {
       ticket,
+      ...(authorityUntilMs === null ? {} : { authorityUntilMs }),
       observation: {
         state:
           typeof row.observed_health === "string" ? row.observed_health : null,

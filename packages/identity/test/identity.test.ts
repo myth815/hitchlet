@@ -126,12 +126,13 @@ describe("IdentityAuthenticator", () =>
         });
     });
 
-    it("requires matching CSRF cookie, header, and persisted digest on writes", async () =>
+    it("keeps browser authorization within the credential grant and requires matching CSRF", async () =>
     {
         const store: MemoryIdentityStore = new MemoryIdentityStore({
             principalId: "principal",
             consumerId: "consumer",
-            role: "consumer",
+            role: "admin",
+            scopes: ["tickets:read"],
             status: "active",
         });
         const authenticator: IdentityAuthenticator = new IdentityAuthenticator(
@@ -148,6 +149,7 @@ describe("IdentityAuthenticator", () =>
         await expect(authenticator.authenticate(request, true)).resolves.toMatchObject({
             source: "session",
             consumerId: "consumer",
+            scopes: ["tickets:read"],
         });
         await expect(
             authenticator.authenticate({ ...request, csrfToken: "wrong" }, true),

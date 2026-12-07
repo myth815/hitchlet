@@ -1,4 +1,4 @@
-import type { PowerExecution } from "@hitchlet/contracts/admin";
+import type { HostPowerEvent, PowerExecution } from "@hitchlet/contracts/admin";
 import { evaluateMachineAdmission } from "@hitchlet/capacity";
 import { powerReadyReasons } from "./power-execution-policy.js";
 import type { PowerContext } from "./power-policy.js";
@@ -193,11 +193,260 @@ type PowerObservationDecision =
     readonly action: "wait";
   };
 
+/** A Host handshake outcome selected from authenticated Host facts and lifecycle state. */
+export type HostPowerHandshakeDecision =
+    | HostPowerFinishCancellationDecision
+    | HostPowerCancelDirectiveDecision
+    | HostPowerIgnoreDecision
+    | HostPowerCancelDecision
+    | HostPowerPrepareDecision
+    | HostPowerCommitDecision
+    | HostPowerAcceptedDecision;
+
+/** Host confirmed an explicit cancellation. */
+export interface HostPowerFinishCancellationDecision
+{
+    /** Decision identifier. */
+    readonly action: "finish-cancellation";
+}
+
+/** Controller must repeat the explicit cancel directive. */
+export interface HostPowerCancelDirectiveDecision
+{
+    /** Decision identifier. */
+    readonly action: "cancel-directive";
+}
+
+/** Event does not advance this lifecycle. */
+export interface HostPowerIgnoreDecision
+{
+    /** Decision identifier. */
+    readonly action: "ignore";
+}
+
+/** Host event invalidates the current execution. */
+export interface HostPowerCancelDecision
+{
+    /** Decision identifier. */
+    readonly action: "cancel";
+    /** Reason recorded for cancellation. */
+    readonly reason: string;
+    /** Whether the Host should receive a cancel directive. */
+    readonly respondWithCancel: boolean;
+}
+
+/** Host should prepare the final shutdown check. */
+export interface HostPowerPrepareDecision
+{
+    /** Decision identifier. */
+    readonly action: "prepare";
+    /** Latest time for the Host to prepare the shutdown. */
+    readonly expiresAtMs: number;
+}
+
+/** Prepared Host token is ready for one commit delivery. */
+export interface HostPowerCommitDecision
+{
+    /** Decision identifier. */
+    readonly action: "commit";
+    /** Lifecycle transition to persist atomically. */
+    readonly transition: PowerExecutionTransition;
+}
+
+/** Host accepted the shutdown command. */
+export interface HostPowerAcceptedDecision
+{
+    /** Decision identifier. */
+    readonly action: "accepted";
+    /** Lifecycle transition containing the accepted receipt. */
+    readonly transition: PowerExecutionTransition;
+}
+
 /**
  * Owns legal lifecycle transitions for one persisted power execution.
  */
 export class PowerExecutionLifecycle
 {
+  /**
+   * Determines whether a new power execution may be initiated from current installation and Host facts.
+   * @param input - Trusted installation, maintenance, demand, Host, and operation facts.
+   * @returns Whether a cycle can start under the current observed conditions.
+   */
+  public canStart(input: {
+    /** Whether trusted installation configuration enables native power. */
+    readonly enabled: boolean;
+    /** Whether this is a qualification cycle that may establish verification. */
+    readonly qualification: boolean;
+    /** Whether the current installation binding passed qualification. */
+    readonly verified: boolean;
+    /** Whether maintenance is active, storage is healthy, and recovery is clear. */
+    readonly maintenanceReady: boolean;
+    /** Whether queued demands currently exist. */
+    readonly hasDemand: boolean;
+    /** Whether current Host evidence is authenticated and has an OS boot identifier. */
+    readonly hostAuthenticated: boolean;
+    /** Whether the observed Host identity matches the installed Agent. */
+    readonly hostMatchesAgent: boolean;
+    /** Whether machine admission currently permits work. */
+    readonly machineEnabled: boolean;
+    /** Whether an unresolved power execution already exists. */
+    readonly hasPowerOperation: boolean;
+  }): boolean
+  {
+    return input.enabled &&
+      (input.qualification || input.verified) &&
+      input.maintenanceReady &&
+      !input.hasDemand &&
+      input.hostAuthenticated &&
+      input.hostMatchesAgent &&
+      input.machineEnabled &&
+      !input.hasPowerOperation;
+  }
+
+  /**
+   * Determines whether a requested wake is legal for the current execution.
+   * @param current - Current execution state.
+   * @param now - Current time in milliseconds.
+   * @returns Whether the accepted shutdown has aged enough for an explicit wake request.
+   */
+  public canRequestWake(current: PowerExecution, now: number): boolean
+  {
+    return ["off_expected", "waking"].includes(current.phase) &&
+      current.acceptedReceiptId !== null &&
+      current.acceptedAtMs !== null &&
+      Boolean(current.acceptedAtMs) &&
+      now - current.acceptedAtMs >= 120_000;
+  }
+
+  /**
+   * Determines whether a queued demand may wake an expected-off machine automatically.
+   * @param input - Execution phase, demand, trusted automatic setting, qualification, and current fence facts.
+   * @returns Whether automatic wake work may be requested.
+   */
+  public canWakeOnDemand(input: {
+    /** Current execution phase. */
+    readonly phase: string;
+    /** Whether any queued demand remains eligible. */
+    readonly hasEligibleDemand: boolean;
+    /** Whether trusted installation configuration permits automatic wake. */
+    readonly automatic: boolean;
+    /** Whether the exact installation binding remains qualified. */
+    readonly verified: boolean;
+    /** Whether execution and machine epochs still match. */
+    readonly fenced: boolean;
+  }): boolean
+  {
+    return input.phase === "off_expected" &&
+      input.hasEligibleDemand &&
+      input.automatic &&
+      input.verified &&
+      input.fenced;
+  }
+
+  /**
+   * Determines whether cancellation may finish as expected-off to resume an accepted wake demand.
+   * @param input - Cancellation state, Host freshness facts, queued demand, and installation eligibility.
+   * @returns Whether the cancellation observation can transition to expected-off.
+   */
+  public canResumeWakeAfterCancellation(input: {
+    /** Whether the original shutdown requested wake-on-demand resumption. */
+    readonly resumeWakeOnDemand: boolean;
+    /** Whether Host evidence permits treating the machine as expected-off. */
+    readonly canExpectOff: boolean;
+    /** Whether an eligible queued demand remains. */
+    readonly hasEligibleDemand: boolean;
+    /** Whether trusted installation configuration permits automatic wake. */
+    readonly automatic: boolean;
+    /** Whether the exact installation binding remains qualified. */
+    readonly verified: boolean;
+  }): boolean
+  {
+    return input.resumeWakeOnDemand &&
+      input.canExpectOff &&
+      input.hasEligibleDemand &&
+      input.automatic &&
+      input.verified;
+  }
+
+  /**
+   * Selects the lifecycle response to an authenticated Host power event.
+   * @param input - Current execution, Host event, safety result, time, and receipt identity.
+   * @returns The state transition or directive action for the backend to persist or return.
+   */
+  public decideHostEvent(input: {
+    /** Current execution. */
+    readonly current: PowerExecution;
+    /** Authenticated Host event. */
+    readonly event: HostPowerEvent;
+    /** Whether current controller safety and execution fences still match. */
+    readonly safetyValid: boolean;
+    /** Current time in milliseconds. */
+    readonly now: number;
+    /** New receipt identifier allocated by the backend. */
+    readonly receiptId: string;
+  }): HostPowerHandshakeDecision
+  {
+    const current: PowerExecution = input.current;
+    const event: HostPowerEvent = input.event;
+    if (current.phase === "cancel_pending")
+    {
+      return event.event === "cancelled" ? { action: "finish-cancellation" } : { action: "cancel-directive" };
+    }
+    if (
+      event.event === "cancelled" &&
+      event.cycleId === current.id &&
+      event.osBootId === current.bootId &&
+      ["draining", "committing", "shutdown_requested"].includes(current.phase)
+    )
+    {
+      return { action: "finish-cancellation" };
+    }
+    if (["idle", "shutdown_requested", "off_expected", "waking"].includes(current.phase))
+    {
+      return { action: "ignore" };
+    }
+    if (current.phase === "draining" && (current.deadlineMs === null || input.now >= current.deadlineMs))
+    {
+      return { action: "cancel", reason: "Shutdown preparation deadline elapsed", respondWithCancel: true };
+    }
+    if (!input.safetyValid)
+    {
+      return { action: "cancel", reason: "Final controller safety recheck failed", respondWithCancel: true };
+    }
+    if (event.event === "rejected")
+    {
+      return { action: "cancel", reason: "Host refused local final check", respondWithCancel: false };
+    }
+    if (current.phase === "draining")
+    {
+      if (event.event === "prepared" && event.token)
+      {
+        return { action: "commit", transition: this.markCommitting(current, input.now, event.token) };
+      }
+      return { action: "prepare", expiresAtMs: Math.min(input.now + 5000, current.deadlineMs ?? input.now) };
+    }
+    if (
+      event.event === "accepted" &&
+      current.phase === "committing" &&
+      event.token === current.token &&
+      current.tokenExpiresAtMs !== null &&
+      input.now <= current.tokenExpiresAtMs
+    )
+    {
+      return {
+        action: "accepted",
+        transition: this.acceptShutdown(current, {
+          now: input.now,
+          receiptId: input.receiptId,
+          agentBootId: event.bootId,
+          observedAtMs: input.now,
+          receivedAtMs: input.now,
+        }),
+      };
+    }
+    return { action: "ignore" };
+  }
+
   /**
    * Records an authorized wake request without extending the original cycle deadline.
    * @param current - Current power execution.
@@ -235,7 +484,7 @@ export class PowerExecutionLifecycle
         updatedAtMs: now,
         phase: "committing",
         token,
-        tokenExpiresAtMs: now + 5000,
+        tokenExpiresAtMs: Math.min(now + 5000, current.deadlineMs ?? now),
       },
       effects: [],
     };

@@ -1,5 +1,6 @@
 import { TicketWriteConflict } from "@hitchlet/tickets/termination";
 import { HyperVUbuntuService } from "../workflows/manage-infrastructure/index.js";
+import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
 import { AcquireRejectedError } from "../common/application-error.js";
 import { VsCodeTools, type MountVsCodeAtRuntime } from "../tooling/index.js";
@@ -42,7 +43,7 @@ import {
 } from "../maintenance/power/power.js";
 import { PowerSchemas } from "@hitchlet/contracts/admin";
 import { HealthResponseSchema } from "@hitchlet/contracts/health";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -67,17 +68,13 @@ import {
 } from "@hitchlet/contracts/internal";
 import type { Storage } from "../persistence/index.js";
 import {
-  createLeaseService,
   createTicketQueries,
   createTicketService,
   isExistingTicketRoute,
   registerTicketRoutes,
   type TicketLifecycleEvents,
 } from "../tickets/index.js";
-import {
-  SQLiteRenewalStore,
-  SQLiteTicketProofStore,
-} from "@hitchlet/sqlite/tickets";
+import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
 import {
   TicketCleanupProofReader,
   TicketReadyInventoryReader,
@@ -97,7 +94,11 @@ import {
   safeJson,
   uuidParam,
 } from "../entrypoints/http/requests.js";
-import { Authenticator, AuthFailure } from "../identity/index.js";
+import {
+  Authenticator,
+  AuthFailure,
+  type Principal,
+} from "../identity/index.js";
 import { openApiDocument } from "../entrypoints/http/openapi.js";
 import {
   ConsoleService,
@@ -176,8 +177,29 @@ import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
 import { probePortainer } from "@hitchlet/provider-portainer/probe";
 import type { TartFactsForRevision } from "../execution/adapters/runtime/runtime-credentials.js";
 import { LocalSecretStore } from "../identity/secrets/secret-store.js";
+import { SQLiteIdentityStore } from "../identity/storage/identity-store.js";
 import { StorageError } from "../persistence/index.js";
 import { z } from "zod";
+
+/** Optional protocol wiring used by isolated application regression fixtures. */
+export interface TicketProtocolFixture {
+  /**
+   * Checks whether a registered fixture path allows existing owner access.
+   * @param method - HTTP request method.
+   * @param route - Router's canonical route template.
+   * @returns Whether the fixture accepts owner access on the path.
+   */
+  isExistingRoute(method: string, route: string | undefined): boolean;
+  /**
+   * Attaches the regression transport to the in-process application.
+   * @param app - Isolated controller.
+   * @param identify - Current request authenticator.
+   */
+  register(
+    app: FastifyInstance,
+    identify: (request: FastifyRequest, write?: boolean) => Promise<Principal>,
+  ): void;
+}
 
 export interface AppRuntime {
   /** Runtime callback for verified in-place tool attachment. */
@@ -191,8 +213,8 @@ export interface AppRuntime {
   readonly secrets?: LocalSecretStore;
   /** Shares durable lifecycle wake signals with the controller workers. */
   readonly ticketEvents?: TicketLifecycleEvents;
-  /** Uses the consumer contract for requests without an explicit contract header. */
-  readonly consumerTicketsByDefault?: boolean;
+  /** Explicit transport fixture supplied by an in-process regression test. */
+  readonly ticketProtocolFixture?: TicketProtocolFixture;
   readonly tartFactsForRevision?: TartFactsForRevision;
   readonly hyperVFactsForRevision?: import("../execution/adapters/runtime/runtime-credentials.js").HyperVFactsForRevision;
 }
@@ -219,19 +241,21 @@ export async function buildApp(
       error instanceof Error && "code" in error ? error.code : undefined;
     const applicationStatus =
       error instanceof ApplicationError
-        ? error.code === "not_found"
-          ? 404
-          : error.code === "invalid_request" ||
-              error.code === "environment_unsupported"
-            ? 422
-            : error.code === "queue_limit_exceeded"
-              ? 429
-              : error.code === "agent_epoch_conflict" ||
-                  error.code === "generation_conflict" ||
-                  error.code === "lease_version_conflict" ||
-                  error.code === "ticket_version_conflict"
-                ? 412
-                : 409
+        ? error.code === "forbidden"
+          ? 403
+          : error.code === "not_found"
+            ? 404
+            : error.code === "invalid_request" ||
+                error.code === "environment_unsupported"
+              ? 422
+              : error.code === "queue_limit_exceeded"
+                ? 429
+                : error.code === "agent_epoch_conflict" ||
+                    error.code === "generation_conflict" ||
+                    error.code === "lease_version_conflict" ||
+                    error.code === "ticket_version_conflict"
+                  ? 412
+                  : 409
         : undefined;
     const inputParserStatus =
       errorCode === "FST_ERR_CTP_INVALID_JSON_BODY" ||
@@ -303,9 +327,7 @@ export async function buildApp(
       recoveryState: runtime.recoveryState?.() ?? "ready",
     }),
   );
-  app.get("/v1/openapi.json", async () =>
-    openApiDocument(runtime.consumerTicketsByDefault),
-  );
+  app.get("/v1/openapi.json", async () => openApiDocument());
 
   if (runtime.storage) {
     const maintenance =
@@ -325,6 +347,7 @@ export async function buildApp(
         },
       );
     const auth = new Authenticator(runtime.storage);
+    const identities = new SQLiteIdentityStore(runtime.storage);
     const environmentQueries = new EnvironmentQueries(
       new SQLiteEnvironmentReadStore(runtime.storage),
     );
@@ -367,7 +390,7 @@ export async function buildApp(
       new PowerExecutionStore(runtime.storage),
     );
     const hypervUbuntu = new HyperVUbuntuService(
-      runtime.storage,
+      new SQLiteHyperVUbuntuStore(runtime.storage),
       configuredExecutionModes(config.EXECUTION_MODE),
     );
     const fullAdminScopes = roleScopes("admin");
@@ -573,7 +596,7 @@ export async function buildApp(
       const query = parseInput(CredentialQuerySchema, request.query);
       reply.header("Cache-Control", "no-store");
       return CredentialListSchema.parse(
-        await maintenance.credentials(query.consumerId),
+        await identities.credentials(query.consumerId),
       );
     });
     app.post("/v1/system/credentials/rotate", async (request, reply) => {
@@ -581,7 +604,7 @@ export async function buildApp(
       const body = parseInput(CredentialRotationSchema, request.body);
       reply.header("Cache-Control", "no-store");
       return CredentialReceiptSchema.parse(
-        await maintenance.rotateCredential(
+        await identities.rotateCredential(
           body.consumerId,
           body.credentialId,
           actor.consumerId,
@@ -1529,7 +1552,12 @@ export async function buildApp(
         write,
         existingApplicationRoutes.has(
           `${request.method} ${request.routeOptions.url}`,
-        ) || isExistingTicketRoute(request.method, request.routeOptions.url),
+        ) ||
+          isExistingTicketRoute(request.method, request.routeOptions.url) ||
+          runtime.ticketProtocolFixture?.isExistingRoute(
+            request.method,
+            request.routeOptions.url,
+          ) === true,
       );
     const ticketOperations = createTicketService({
       storage: runtime.storage,
@@ -1539,10 +1567,10 @@ export async function buildApp(
     const ticketProofStore = new SQLiteTicketProofStore(runtime.storage);
     registerTicketRoutes(app, {
       applications: ticketOperations,
+      delegations: ticketOperations.delegations,
       endings: ticketOperations,
       queries: createTicketQueries(runtime.storage),
-      leases: createLeaseService(runtime.storage),
-      enrollment: new SQLiteRenewalStore(runtime.storage),
+      ...(runtime.ticketProtocolFixture ? { fixturePresentation: true } : {}),
       readyInventory: new TicketReadyInventoryReader(
         ticketProofStore,
         resourceManifest,
@@ -1551,13 +1579,13 @@ export async function buildApp(
         ticketProofStore,
         resourceManifest,
       ),
-      consumerTicketsByDefault: runtime.consumerTicketsByDefault ?? false,
       identify,
       eventReader,
       ...(runtime.recoveryState
         ? { recoveryState: runtime.recoveryState }
         : {}),
     });
+    runtime.ticketProtocolFixture?.register(app, identify);
     app.post("/v1/auth/session", async (request, reply) => {
       const ip = request.ip;
       const now = Date.now();

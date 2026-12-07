@@ -30,6 +30,8 @@ import type {
 } from "@hitchlet/leases";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
+import { sqliteCurrentTimeMs } from "../transaction-clock.js";
+import { delegatedAuthorityUntilSql } from "./delegation-authority.js";
 import { SQLiteHitchletTicketLedger } from "./hitchlet-ticket-ledger.js";
 import { renewalDeadlineFence } from "./foundation-lease-window.js";
 import { SQLiteTicketTerminationStore } from "./termination-store.js";
@@ -328,7 +330,8 @@ export class SQLiteRenewalStore
       `SELECT t.id,t.consumer_id,t.phase,t.request_json,json_extract(t.accepted_contract_json,'$.automaticLease') AS automatic_lease,
       json_extract(t.accepted_contract_json,'$.automaticLeaseHorizonSeconds') AS automatic_lease_horizon_seconds,
       l.id AS lease_id,l.generation,l.version AS lease_version,l.state AS lease_state,
-      l.starts_at_ms,l.claim_by_ms,l.claimed_at_ms,l.expires_at_ms,l.renew_until_ms,l.allocation_id,a.control_version,a.runtime_identity_id,a.image_artifact_id,
+      l.starts_at_ms,l.claim_by_ms,l.claimed_at_ms,l.expires_at_ms,l.renew_until_ms,l.allocation_id,
+      ${delegatedAuthorityUntilSql("t.id")} AS authority_until_ms,a.control_version,a.runtime_identity_id,a.image_artifact_id,
       (SELECT json_extract(o.intent_json,'$.executionMode') FROM operations o WHERE o.allocation_id=a.id AND o.kind='allocation.provision' ORDER BY o.created_at_ms DESC LIMIT 1) AS execution_mode,
       EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id) AS network_revoked,
       EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id) AS storage_revoked
@@ -359,15 +362,18 @@ export class SQLiteRenewalStore
       FROM tickets t JOIN leases l ON l.ticket_id=t.id
       WHERE t.phase='ready' AND json_extract(t.accepted_contract_json,'$.automaticLease')=1
       AND l.state='active' AND l.expires_at_ms>? AND l.renew_until_ms>?
+      AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>?
       AND ((l.claimed_at_ms IS NULL AND l.claim_by_ms>?) OR
         (l.claimed_at_ms IS NOT NULL
-          AND l.expires_at_ms<MIN(l.renew_until_ms,l.starts_at_ms+1000*json_extract(t.accepted_contract_json,'$.automaticLeaseHorizonSeconds'))
+          AND l.expires_at_ms<MIN(l.renew_until_ms,l.starts_at_ms+1000*json_extract(t.accepted_contract_json,'$.automaticLeaseHorizonSeconds'),
+            COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807))
           AND l.expires_at_ms<=?+MAX(?,MIN(?,?*json_extract(t.request_json,'$.lease.requestedSeconds')))))
       AND NOT EXISTS(SELECT 1 FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending')
       AND NOT EXISTS(SELECT 1 FROM idempotency_keys k WHERE k.consumer_id=t.consumer_id AND k.ticket_id=t.id
         AND k.route_scope='tickets.lease_automatic' AND k.idempotency_key=t.id||':'||l.generation||':'||l.version)
       ORDER BY CASE WHEN l.claimed_at_ms IS NULL THEN MIN(l.expires_at_ms,l.claim_by_ms) ELSE l.expires_at_ms END,t.id LIMIT 100`,
       [
+        criteria.nowMs,
         criteria.nowMs,
         criteria.nowMs,
         criteria.nowMs,
@@ -404,7 +410,8 @@ export class SQLiteRenewalStore
   private pendingRows(now: number): Promise<Row[]> {
     return this.db.all<Row>(
       `SELECT r.*,l.id AS lease_id,l.generation,l.version AS lease_version,l.state AS lease_state,l.claimed_at_ms,l.claim_by_ms,l.expires_at_ms,l.renew_until_ms,
-      t.id AS ticket_id,t.consumer_id,t.phase,t.request_json,a.control_version,a.id AS allocation_id,o.intent_json,json_extract(o.intent_json,'$.executionMode') AS execution_mode,
+      t.id AS ticket_id,t.consumer_id,t.phase,t.request_json,
+      ${delegatedAuthorityUntilSql("t.id")} AS authority_until_ms,a.control_version,a.id AS allocation_id,o.intent_json,json_extract(o.intent_json,'$.executionMode') AS execution_mode,
       EXISTS(SELECT 1 FROM profile_grant_revocations p WHERE p.network_profile_revision_id=t.network_profile_revision_id) AS network_revoked,
       EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations p ON p.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id) AS storage_revoked
       FROM lease_renewals r JOIN leases l ON l.id=r.lease_id JOIN tickets t ON t.id=l.ticket_id JOIN allocations a ON a.id=l.allocation_id JOIN operations o ON o.id=r.operation_id WHERE r.state='pending' ORDER BY r.created_at_ms LIMIT 100`,
@@ -437,6 +444,8 @@ export class SQLiteRenewalStore
         kind: "run",
         sql: `INSERT INTO lease_renewals(id,lease_id,operation_id,expected_version,proposed_version,proposed_expires_at_ms,is_initial_claim,decision_deadline_ms,state,version,created_at_ms,updated_at_ms)
         SELECT ?,l.id,?,?,?, ?,? ,?,'pending',1,?,? FROM leases l JOIN tickets t ON t.id=l.ticket_id WHERE t.id=? AND t.consumer_id=? AND t.phase='ready' AND l.generation=? AND l.version=? AND l.state='active' AND l.expires_at_ms>? AND ?>? AND NOT EXISTS(SELECT 1 FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending')
+        AND (NOT EXISTS(SELECT 1 FROM hitchlet_ticket_relations rel WHERE rel.ticket_id=t.id) OR
+          (?<=${delegatedAuthorityUntilSql("t.id")} AND ?>${sqliteCurrentTimeMs}))
         AND (?=0 OR (json_extract(t.accepted_contract_json,'$.automaticLease')=1 AND
           ((?=1 AND l.claimed_at_ms IS NULL) OR
            (?=0 AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms<? AND
@@ -460,6 +469,8 @@ export class SQLiteRenewalStore
           input.now,
           input.decisionDeadline,
           input.now,
+          input.proposedExpiresAt,
+          input.decisionDeadline,
           input.idempotencyScope === "tickets.lease_automatic" ? 1 : 0,
           input.initial ? 1 : 0,
           input.initial ? 1 : 0,
@@ -511,7 +522,7 @@ export class SQLiteRenewalStore
     }: ConfirmLeaseDecision = input;
     const receiptJson: string = JSON.stringify(receipt);
     const statements: readonly Statement[] = [
-      renewalDeadlineFence(renewalId),
+      renewalDeadlineFence(renewalId, Date.parse(receipt.renewUntil)),
       {
         kind: "run",
         sql: `UPDATE leases SET claimed_at_ms=coalesce(claimed_at_ms,?),last_renewed_at_ms=?,expires_at_ms=(SELECT proposed_expires_at_ms FROM lease_renewals WHERE id=?),version=version+1,updated_at_ms=? WHERE id=(SELECT lease_id FROM lease_renewals WHERE id=?) AND state='active' AND version=(SELECT expected_version FROM lease_renewals WHERE id=?) AND expires_at_ms>? AND EXISTS(
@@ -633,7 +644,9 @@ function projectAutomaticCandidate(row: Row): AutomaticLeaseCandidate {
 }
 
 function leaseFacts(row: Row): RenewableLease {
+  const authorityUntilMs: number | null = milliseconds(row.authority_until_ms);
   return {
+    ...(authorityUntilMs === null ? {} : { authorityUntilMs }),
     phase: String(row.phase),
     state: String(row.lease_state),
     grantRevoked:

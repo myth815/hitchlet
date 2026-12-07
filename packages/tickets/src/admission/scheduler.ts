@@ -1,5 +1,4 @@
 import type {
-    BindProvisionContractInput,
     PlacementCandidateFacts,
     PlacementIntent,
     PlacementQuota,
@@ -86,15 +85,6 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
     {
         const tickets: readonly QueuedTicketPlacement[] = await this.store.queuedTickets(now);
         return tickets.map(this.queuedPlacement.bind(this));
-    }
-
-    /**
-     * Binds the resolved provision contract once for the original reservation.
-     * @param input - Reserved allocation identity, versions and selection.
-     */
-    public async bindProvisionContract(input: BindProvisionContractInput): Promise<void>
-    {
-        await this.store.bindProvisionContract(input, this.options.now());
     }
 
     /**

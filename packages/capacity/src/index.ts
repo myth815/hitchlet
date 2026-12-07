@@ -17,9 +17,15 @@ export {
   availableCapacity,
   claimConsumesCapacity,
   fits,
+  fitsObservedHostBudget,
   type Capacity,
   type CapacityClaimState,
 } from "./claims.js";
+export {
+  allowsDelegatedPool,
+  delegatedPoolCapacity,
+  type ChildEngineCapacity,
+} from "./delegated-pool.js";
 export { isNodeObservationFresh } from "./observation.js";
 export {
   hasValidUnmanagedComputeConsent,

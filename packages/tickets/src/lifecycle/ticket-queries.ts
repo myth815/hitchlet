@@ -122,9 +122,47 @@ export class TicketQueries implements TicketReadOperations
         }
         return {
             ...detail.ticket,
+            lease: this.projectLease(detail),
             health: this.projectHealth(detail.ticket.phase, detail.observation, this.now()),
             cleanupBlockedResources: detail.cleanupBlockers.map(this.projectCleanupBlocker),
         };
+    }
+
+    /**
+     * Caps current access times while retaining the original Lease facts for closed Tickets.
+     * @param detail - Captured Ticket, Lease, and live inherited authority.
+     * @returns The Lease view with its currently available deadlines.
+     */
+    private projectLease(detail: TicketDetailFacts): TicketView["lease"]
+    {
+        const { lease, phase }: TicketDetailFacts["ticket"] = detail.ticket;
+        const authorityUntilMs: number | undefined = detail.authorityUntilMs;
+        if (phase !== "ready" || lease === null || authorityUntilMs === undefined)
+        {
+            return lease;
+        }
+        if (authorityUntilMs <= 0)
+        {
+            return { ...lease, claimBy: null, expiresAt: null, renewUntil: null };
+        }
+        const authorityUntil: string = new Date(authorityUntilMs).toISOString();
+        return {
+            ...lease,
+            claimBy: this.boundLeaseDeadline(lease.claimBy, authorityUntil),
+            expiresAt: this.boundLeaseDeadline(lease.expiresAt, authorityUntil),
+            renewUntil: this.boundLeaseDeadline(lease.renewUntil, authorityUntil),
+        };
+    }
+
+    /**
+     * Clamps an available Lease deadline to the current inherited authority.
+     * @param deadline - Confirmed duration deadline, if present.
+     * @param authority - Absolute limit inherited from the ancestor chain.
+     * @returns The earlier timestamp or null when the Lease has no deadline.
+     */
+    private boundLeaseDeadline(deadline: string | null, authority: string): string | null
+    {
+        return deadline !== null && Date.parse(deadline) > Date.parse(authority) ? authority : deadline;
     }
 
     /**

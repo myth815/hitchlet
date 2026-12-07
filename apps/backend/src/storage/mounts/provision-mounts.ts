@@ -60,7 +60,7 @@ function readStorageConfiguration(value: string): unknown {
 /**
  * Restores an allocation's bound mount facts using its frozen execution mode.
  * @param initial - Provisional bindings from the accepted grant selection.
- * @param storedBindings - JSON stored with the resolved contract.
+ * @param storedBindings - Storage facts bound with the resolved contract.
  * @param expectedRuntime - Frozen execution mode.
  * @returns Validated bindings for replay.
  */
@@ -71,7 +71,7 @@ export function restoreProvisionMounts(
 ): ResolvedStorageMount[] {
   return restoreMountBindings(
     initial,
-    JSON.parse(String(storedBindings)) as unknown,
+    storedBindings,
     expectedRuntime === "simulator",
   );
 }

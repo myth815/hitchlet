@@ -147,6 +147,60 @@ export function freezeNetworkGrant(input: NetworkGrantInput): FrozenNetworkGrant
     };
 }
 
+/** Network revision and current platform baseline for a managed Hyper-V parent. */
+export interface HyperVUbuntuNetworkFacts
+{
+    /** Identity of the prefrozen authorization. */
+    readonly grantId: string;
+    /** Selected profile revision. */
+    readonly networkRevisionId: string;
+    /** Current platform deny revision. */
+    readonly denyRevisionId: string;
+    /** Decoded profile policy. */
+    readonly policy: unknown;
+}
+
+/**
+ * Freezes the managed Hyper-V parent's Default Switch network grant.
+ * @param facts - Profile and platform revision observed at placement.
+ * @returns The grant when this policy can be fulfilled by Hyper-V NAT.
+ */
+export function freezeHyperVUbuntuNetworkGrant(facts: HyperVUbuntuNetworkFacts): FrozenNetworkGrant | undefined
+{
+    const policy: Record<string, unknown> = record(facts.policy, "Invalid Hyper-V network profile");
+    if (
+        (policy.tartMode ?? "trusted_nat") !== "trusted_nat" ||
+        (policy.ipv6 ?? "disabled") !== "disabled" ||
+        !isEmptyPolicyList(policy.allowedEgress) ||
+        !isEmptyPolicyList(policy.allowedIngressSourceCidrs)
+    )
+    {
+        return undefined;
+    }
+    return {
+        grantId: facts.grantId,
+        networkProfileRevisionId: facts.networkRevisionId,
+        platformDenyRevisionId: facts.denyRevisionId,
+        mode: "trusted_nat",
+        enforcement: "hyperv_nat",
+        ipv6: "not_enforced",
+        allowedEgress: [],
+        allowedIngressSourceCidrs: [],
+        managementDenyRules: [],
+        verificationRequired: false,
+    };
+}
+
+/**
+ * Recognizes a missing or empty optional list in a profile.
+ * @param value - Raw policy field from the selected profile.
+ * @returns Whether the field requests no network rules.
+ */
+function isEmptyPolicyList(value: unknown): boolean
+{
+    return value === undefined || value === null || (Array.isArray(value) && value.length === 0);
+}
+
 /**
  * Restores the frozen network grant with the enforcement selected for the actual runtime.
  * @param network - Network data from the accepted provision selection.

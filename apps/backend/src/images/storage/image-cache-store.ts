@@ -1,3 +1,5 @@
+import { sqliteCurrentTimeMs } from "@hitchlet/sqlite/execution";
+import { localImageEvictionBlockedSql } from "./cache-eviction-references.js";
 import { randomUUID } from "node:crypto";
 import type {
   ClaimedImageCacheOperation,
@@ -12,6 +14,17 @@ export type {
   ImageCacheOperationReceipt,
 } from "@hitchlet/images";
 import type { Storage } from "../../persistence/index.js";
+
+const evictionScope = {
+  nodeId: "cache.node_id",
+  artifactId: "cache.image_artifact_id",
+  digest: "artifact.content_digest",
+};
+
+/** A cache must remain the reserved, unpinned reference while delete is authorized. */
+const reservedEvictionSql = `cache.desired_state='absent' AND cache.observed_state='evicting'
+    AND cache.digest_verified_at_ms IS NOT NULL AND cache.local_ref=artifact.content_digest
+    AND (cache.pinned_until_ms IS NULL OR cache.pinned_until_ms<=max(?, ${sqliteCurrentTimeMs}))`;
 
 const DIAGNOSTICS = new Set<ImageCacheDiagnostic>([
   "runtime_identity_mismatch",
@@ -114,14 +127,15 @@ export class SQLiteImageCacheStore {
     for (const candidate of due) {
       const ownerToken = randomUUID();
       const result = await this.db.run(
-        `UPDATE operations SET state='running',owner_token=?,locked_until_ms=?,attempt_count=attempt_count+1,
+        `WITH claim_clock(now_ms) AS MATERIALIZED (SELECT max(?, ${sqliteCurrentTimeMs}))
+         UPDATE operations SET state='running',owner_token=?,locked_until_ms=(SELECT now_ms FROM claim_clock)+?,attempt_count=attempt_count+1,
               controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1),
-              version=version+1,updated_at_ms=?
+              version=version+1,updated_at_ms=(SELECT now_ms FROM claim_clock)
          WHERE id=? AND kind IN ('image-cache.pull','image-cache.evict')
            AND controller_epoch<=(SELECT controller_epoch FROM installations WHERE singleton=1)
-           AND ((state IN ('planned','unknown') AND next_check_at_ms<=?)
-             OR (state='running' AND locked_until_ms<=?))`,
-        [ownerToken, now + this.leaseMs, now, String(candidate.id), now, now],
+           AND ((state IN ('planned','unknown') AND next_check_at_ms<=(SELECT now_ms FROM claim_clock))
+             OR (state='running' AND locked_until_ms<=(SELECT now_ms FROM claim_clock)))`,
+        [now, ownerToken, this.leaseMs, String(candidate.id)],
       );
       if (result.changes !== 1n) continue;
       const row = await this.db.get<Record<string, unknown>>(
@@ -202,12 +216,15 @@ export class SQLiteImageCacheStore {
   async assertCurrent(op: ClaimedImageCacheOperation): Promise<boolean> {
     const now = this.now();
     const renewed = await this.db.run(
-      `UPDATE operations SET locked_until_ms=? WHERE id=? AND node_id=? AND runtime_identity_id=? AND connection_revision_id=?
+      `WITH claim_clock(now_ms) AS MATERIALIZED (SELECT max(?, ${sqliteCurrentTimeMs}))
+       UPDATE operations SET locked_until_ms=(SELECT now_ms FROM claim_clock)+?
+        WHERE id=? AND node_id=? AND runtime_identity_id=? AND connection_revision_id=?
          AND image_artifact_id=? AND kind=? AND state='running' AND owner_token=? AND version=?
-         AND locked_until_ms>? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
+         AND locked_until_ms>(SELECT now_ms FROM claim_clock) AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
          AND EXISTS(SELECT 1 FROM image_artifacts a WHERE a.id=operations.image_artifact_id AND a.content_digest=?)`,
       [
-        now + this.leaseMs,
+        now,
+        this.leaseMs,
         op.operationId,
         op.nodeId,
         op.runtimeIdentityId,
@@ -216,7 +233,6 @@ export class SQLiteImageCacheStore {
         op.kind,
         op.ownerToken,
         op.version,
-        now,
         op.digest,
       ],
     );
@@ -240,38 +256,13 @@ export class SQLiteImageCacheStore {
   async evictionBlock(
     op: ClaimedImageCacheOperation,
   ): Promise<"cache_referenced" | "image_in_use" | undefined> {
-    const cache = await this.db.get<Record<string, unknown>>(
-      `SELECT 1 AS blocked FROM image_caches c JOIN image_artifacts a ON a.id=c.image_artifact_id
-       WHERE c.node_id=? AND c.image_artifact_id=? AND c.desired_state='absent' AND c.observed_state='evicting'
-         AND c.local_ref=a.content_digest AND a.content_digest=?
-         AND (c.pinned_until_ms IS NULL OR c.pinned_until_ms<=?)`,
+    const available = await this.db.get<{ ready: bigint }>(
+      `SELECT 1 AS ready FROM image_caches cache JOIN image_artifacts artifact ON artifact.id=cache.image_artifact_id
+        WHERE cache.node_id=? AND cache.image_artifact_id=? AND artifact.content_digest=?
+          AND ${reservedEvictionSql} AND NOT ${localImageEvictionBlockedSql(evictionScope)}`,
       [op.nodeId, op.artifactId, op.digest, this.now()],
     );
-    if (!cache) return "cache_referenced";
-    const refs = await this.db.get<Record<string, unknown>>(
-      `SELECT 1 AS blocked WHERE
-         EXISTS(SELECT 1 FROM allocations x JOIN image_artifacts a ON a.id=x.image_artifact_id WHERE a.content_digest=? AND x.cleanup_status<>'complete')
-         OR EXISTS(SELECT 1 FROM image_validations v JOIN image_artifacts a ON a.id=v.image_artifact_id WHERE a.content_digest=?
-           AND v.state IN ('queued','running','releasing')
-           AND json_extract(v.checks_json,'$.scheduler') IN ('queued','running'))
-         OR EXISTS(SELECT 1 FROM image_caches c JOIN image_artifacts a ON a.id=c.image_artifact_id
-           WHERE a.content_digest=? AND c.node_id=? AND c.observed_state NOT IN ('missing','invalid')
-             AND NOT (c.node_id=? AND c.image_artifact_id=?))
-         OR EXISTS(SELECT 1 FROM operations other JOIN image_artifacts oa ON oa.id=other.image_artifact_id WHERE oa.content_digest=?
-           AND other.node_id=? AND other.id<>? AND other.kind='image-cache.pull' AND other.state IN ('planned','running','unknown'))`,
-      [
-        op.digest,
-        op.digest,
-        op.digest,
-        op.nodeId,
-        op.nodeId,
-        op.artifactId,
-        op.digest,
-        op.nodeId,
-        op.operationId,
-      ],
-    );
-    return refs ? "cache_referenced" : undefined;
+    return available ? undefined : "cache_referenced";
   }
 
   async recordReady(
@@ -287,7 +278,7 @@ export class SQLiteImageCacheStore {
         {
           kind: "run",
           sql: `UPDATE image_caches SET desired_state='present',observed_state='ready',local_ref=?,size_mib=?,digest_verified_at_ms=?,last_error_json=NULL
-                WHERE node_id=? AND image_artifact_id=? AND EXISTS(SELECT 1 FROM operations o WHERE o.id=? AND o.state='running' AND o.owner_token=? AND o.version=? AND o.locked_until_ms>? AND o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1))`,
+                WHERE node_id=? AND image_artifact_id=? AND EXISTS(SELECT 1 FROM operations o WHERE o.id=? AND o.state='running' AND o.owner_token=? AND o.version=? AND o.locked_until_ms>max(?, ${sqliteCurrentTimeMs}) AND o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1))`,
           params: [
             localRef,
             sizeMiB,
@@ -304,7 +295,7 @@ export class SQLiteImageCacheStore {
         {
           kind: "run",
           sql: `UPDATE operations SET state='succeeded',result_json=json_object('verifiedDigest',?,'sizeMiB',?),owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
-                WHERE id=? AND state='running' AND owner_token=? AND version=? AND locked_until_ms>? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
+                WHERE id=? AND state='running' AND owner_token=? AND version=? AND locked_until_ms>max(?, ${sqliteCurrentTimeMs}) AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
           params: [
             op.digest,
             sizeMiB,
@@ -331,7 +322,7 @@ export class SQLiteImageCacheStore {
           kind: "run",
           sql: `UPDATE image_caches SET desired_state='absent',observed_state='missing',local_ref=NULL,size_mib=NULL,digest_verified_at_ms=NULL,last_error_json=NULL
                 WHERE node_id=? AND image_artifact_id=? AND observed_state='evicting'
-                  AND EXISTS(SELECT 1 FROM operations o WHERE o.id=? AND o.state='running' AND o.owner_token=? AND o.version=? AND o.locked_until_ms>? AND o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1))`,
+                  AND EXISTS(SELECT 1 FROM operations o WHERE o.id=? AND o.state='running' AND o.owner_token=? AND o.version=? AND o.locked_until_ms>max(?, ${sqliteCurrentTimeMs}) AND o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1))`,
           params: [
             op.nodeId,
             op.artifactId,
@@ -346,7 +337,7 @@ export class SQLiteImageCacheStore {
           kind: "run",
           sql: `UPDATE operations SET state='succeeded',result_json=json_object('removedDigest',?),owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
                 WHERE id=? AND state='running' AND owner_token=? AND version=? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
-                  AND locked_until_ms>? AND (COALESCE(json_extract(result_json,'$.deleteAttempted'),0)=0 OR COALESCE(json_extract(result_json,'$.deleteConfirmed'),0)=1)`,
+                  AND locked_until_ms>max(?, ${sqliteCurrentTimeMs}) AND (COALESCE(json_extract(result_json,'$.deleteAttempted'),0)=0 OR COALESCE(json_extract(result_json,'$.deleteConfirmed'),0)=1)`,
           params: [
             op.digest,
             now,
@@ -368,19 +359,50 @@ export class SQLiteImageCacheStore {
     op: ClaimedImageCacheOperation,
     imageId: string,
   ): Promise<boolean> {
-    const result = await this.db.run(
-      `UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),'$.deleteAttempted',1,'$.deleteImageId',?)
-       WHERE id=? AND state='running' AND owner_token=? AND version=? AND locked_until_ms>? AND kind='image-cache.evict'
-         AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
-      [imageId, op.operationId, op.ownerToken, op.version, this.now()],
-    );
-    return result.changes === 1n;
+    const now: number = this.now();
+    try {
+      await this.db.batchTransaction([
+        {
+          kind: "run",
+          sql: `UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),'$.deleteAttempted',1,'$.deleteImageId',?)
+                WHERE id=? AND state='running' AND owner_token=? AND version=? AND locked_until_ms>max(?, ${sqliteCurrentTimeMs}) AND kind='image-cache.evict'
+                  AND node_id=? AND runtime_identity_id=? AND image_artifact_id=?
+                  AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
+                  AND EXISTS(SELECT 1 FROM image_caches cache JOIN image_artifacts artifact ON artifact.id=cache.image_artifact_id
+                    WHERE cache.node_id=operations.node_id AND cache.image_artifact_id=operations.image_artifact_id AND artifact.content_digest=?
+                      AND ${reservedEvictionSql} AND NOT ${localImageEvictionBlockedSql(evictionScope)})`,
+          params: [
+            imageId,
+            op.operationId,
+            op.ownerToken,
+            op.version,
+            now,
+            op.nodeId,
+            op.runtimeIdentityId,
+            op.artifactId,
+            op.digest,
+            now,
+          ],
+          expectChanges: 1,
+        },
+      ]);
+      return true;
+    } catch (error: unknown) {
+      if (
+        error &&
+        typeof error === "object" &&
+        "code" in error &&
+        error.code === "STORAGE_CAS_FAILED"
+      )
+        return false;
+      throw error;
+    }
   }
 
   async markDeleteConfirmed(op: ClaimedImageCacheOperation): Promise<boolean> {
     const result = await this.db.run(
       `UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),'$.deleteConfirmed',1)
-       WHERE id=? AND state='running' AND owner_token=? AND version=? AND locked_until_ms>? AND kind='image-cache.evict'
+       WHERE id=? AND state='running' AND owner_token=? AND version=? AND locked_until_ms>max(?, ${sqliteCurrentTimeMs}) AND kind='image-cache.evict'
          AND COALESCE(json_extract(result_json,'$.deleteAttempted'),0)=1
          AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
       [op.operationId, op.ownerToken, op.version, this.now()],
@@ -399,7 +421,7 @@ export class SQLiteImageCacheStore {
       {
         kind: "run",
         sql: `UPDATE operations SET state=?,result_json=json_set(COALESCE(result_json,'{}'),'$.diagnostic',?),next_check_at_ms=?,owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
-              WHERE id=? AND kind IN ('image-cache.pull','image-cache.evict') AND state='running' AND owner_token=? AND locked_until_ms>? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
+              WHERE id=? AND kind IN ('image-cache.pull','image-cache.evict') AND state='running' AND owner_token=? AND locked_until_ms>max(?, ${sqliteCurrentTimeMs}) AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
         params: [
           state,
           code,
@@ -436,7 +458,7 @@ export class SQLiteImageCacheStore {
                 digest_verified_at_ms=CASE WHEN ?='ready' THEN digest_verified_at_ms ELSE NULL END,
                 last_error_json=json_object('code',?)
               WHERE node_id=? AND image_artifact_id=?
-                AND EXISTS(SELECT 1 FROM operations o WHERE o.id=? AND o.kind=? AND o.state='running' AND o.owner_token=? AND o.version=? AND o.locked_until_ms>? AND o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1))`,
+                AND EXISTS(SELECT 1 FROM operations o WHERE o.id=? AND o.kind=? AND o.state='running' AND o.owner_token=? AND o.version=? AND o.locked_until_ms>max(?, ${sqliteCurrentTimeMs}) AND o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1))`,
         params: [
           cacheState,
           cacheState,
@@ -457,7 +479,7 @@ export class SQLiteImageCacheStore {
       {
         kind: "run",
         sql: `UPDATE operations SET state='failed',result_json=json_set(COALESCE(result_json,'{}'),'$.diagnostic',?),next_check_at_ms=?,owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
-              WHERE id=? AND state='running' AND owner_token=? AND version=? AND locked_until_ms>? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
+              WHERE id=? AND state='running' AND owner_token=? AND version=? AND locked_until_ms>max(?, ${sqliteCurrentTimeMs}) AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
         params: [
           code,
           now + 60_000,

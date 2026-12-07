@@ -1,3 +1,5 @@
+import type { TicketTerminationTransition } from "./ticket-lifecycle.js";
+
 /** Durable resource action referenced by the Ticket contract. */
 export enum LeaseContractEvidenceKind {
   /** The original allocation and the command that prepared it. */
@@ -41,6 +43,52 @@ export interface TicketReturnEvidenceSource {
    * @returns Ordered termination facts with any verified return of the same Ticket and resource generation.
    */
   pendingReturns(): Promise<readonly TicketReturnCandidate[]>;
+}
+
+/** Cause of the platform closing a delegated Ticket. */
+export type TicketBranchClosureCause =
+  | "parent_ticket_recalled"
+  | "delegation_expired";
+
+/** Operational facts for a delegated Ticket whose inherited authority ended. */
+export interface TicketBranchClosure {
+  /** Ticket identifier in the original Foundation ledger. */
+  readonly ticketId: string;
+  /** Observed operational phase and version awaiting a guarded transition. */
+  readonly phase: "queued" | "reserved" | "provisioning" | "ready";
+  /** Observed Ticket version used in the termination transaction. */
+  readonly version: number;
+  /** Why the Ticket's original authority can no longer be used. */
+  readonly cause: TicketBranchClosureCause;
+}
+
+/** Normal Ticket termination caused by a recall or expiry higher in the branch. */
+export interface TicketBranchTermination {
+  /** Operational transition prepared by the Ticket lifecycle. */
+  readonly transition: TicketTerminationTransition;
+  /** Additional detail identifying the delegated authority that ended. */
+  readonly cause: TicketBranchClosureCause;
+  /** Controller time used for the original termination event. */
+  readonly now: number;
+  /** Identity of the cleanup operation if the Ticket had an allocation. */
+  readonly cleanupId: string;
+  /** Stable reference to the termination for native cleanup. */
+  readonly requestHash: string;
+}
+
+/** Durable branch authority and versioned Ticket termination writes. */
+export interface TicketBranchReturnStore {
+  /**
+   * Finds live Tickets with a closed ancestor or an expired delegated term.
+   * @param now - Controller time used to select due authorities.
+   * @returns Branch terminations ready for lifecycle decisions.
+   */
+  pendingBranchReturns(now: number): Promise<readonly TicketBranchClosure[]>;
+  /**
+   * Rechecks the inherited authority and commits the ordinary termination and cleanup intent.
+   * @param input - The proposed Ticket transition and its durable cleanup identity.
+   */
+  terminateBranchTicket(input: TicketBranchTermination): Promise<void>;
 }
 
 /** Reads and advances a committed Ticket during return reconciliation. */

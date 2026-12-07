@@ -15,10 +15,10 @@ import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { openStorage } from "../dist/persistence/index.js";
-import { buildApp } from "../src/bootstrap/app.js";
+import { buildLegacyTicketFixtureApp as buildApp } from "./fixtures/legacy-ticket-app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
-import { OperationWorker } from "../src/execution/operations/operation-worker.js";
+import { createOperationWorker } from "../src/execution/operations/compose-operation-worker.js";
 import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
 
@@ -29,7 +29,10 @@ it("recovers public SDK CLI processes after accepted writes lose responses, with
   const dataDir = join(root, "ledger");
   const simulatorDir = join(root, "simulator");
   const stateDir = join(root, "consumer-state");
-  const script = resolve("../../packages/sdk/examples/resumable-tenant.mjs");
+  const script = resolve(
+    "../../packages/sdk/test/fixtures/resumable-tenant.mjs",
+  );
+  const sourceLoader: string = import.meta.resolve("tsx");
   let closeApp: (() => Promise<unknown>) | undefined;
   let closeDb: (() => Promise<unknown>) | undefined;
   let closeProxy: (() => Promise<unknown>) | undefined;
@@ -66,7 +69,7 @@ it("recovers public SDK CLI processes after accepted writes lose responses, with
       storage: db,
       installationId: installation!.installation_id,
     });
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage: db,
       installationId: installation!.installation_id,
       execution: new PersistentSimulator(simulatorDir),
@@ -214,10 +217,14 @@ it("recovers public SDK CLI processes after accepted writes lose responses, with
       overrides: Record<string, string> = {},
     ) => {
       try {
-        const result = await runNode(process.execPath, [script, ...args], {
-          env: { ...env, ...overrides },
-          timeout: 25000,
-        });
+        const result = await runNode(
+          process.execPath,
+          ["--import", sourceLoader, script, ...args],
+          {
+            env: { ...env, ...overrides },
+            timeout: 25000,
+          },
+        );
         output.push(result.stdout, result.stderr);
         return { code: 0, ...result };
       } catch (error) {

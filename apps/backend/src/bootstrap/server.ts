@@ -29,7 +29,10 @@ import {
 import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { openStorage } from "../persistence/index.js";
-import { OperationWorker, AllocationCreateCalls } from "../execution/index.js";
+import {
+  createOperationWorker,
+  AllocationCreateCalls,
+} from "../execution/index.js";
 import {
   createConsumerTicketLifecycle,
   createLeaseService,
@@ -213,7 +216,7 @@ try {
         enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       }).execution;
     }
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
       events: ticketEvents,
       storage,
@@ -380,7 +383,7 @@ try {
         };
       },
     );
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
       events: ticketEvents,
       storage,
@@ -631,7 +634,6 @@ try {
   app = await buildApp(config, {
     storage,
     ticketEvents,
-    consumerTicketsByDefault: true,
     maintenance,
     logStream,
     recoveryState: () => recoveryState,

@@ -18,7 +18,7 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let migrating = false;
-const storageSchemaVersion: number = 11;
+const storageSchemaVersion: number = 12;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -301,6 +301,22 @@ async function open(): Promise<void> {
         join(
           dirname(fileURLToPath(import.meta.url)),
           "migrations/011-hyperv-ubuntu-bases.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 11n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/012-ticket-delegations.sql",
         ),
         "utf8",
       ),

@@ -16,7 +16,7 @@ import {
   approveRecovery,
 } from "../dist/maintenance/recovery/controller-recovery.js";
 import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
-import { OperationWorker } from "../src/execution/operations/operation-worker.js";
+import { createOperationWorker } from "../src/execution/operations/compose-operation-worker.js";
 import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
 import { createTicketQueries } from "../src/tickets/read/queries.js";
 import { SQLiteIdentityStore } from "../src/identity/storage/identity-store.js";
@@ -72,7 +72,7 @@ async function fixture() {
     storage: db,
     installationId: installation,
   });
-  const worker = new OperationWorker({
+  const worker = createOperationWorker({
     storage: db,
     installationId: installation,
     execution: new PersistentSimulator(join(dir, "runtime")),
@@ -185,10 +185,7 @@ describe("D23 operational lifecycle", () => {
       (await createTicketQueries(f.db).get(f.consumer, ticket.ticketId))?.phase,
     ).toBe("ready");
     let free = 50;
-    const space = async () =>
-      ({ bavail: free, bsize: 1048576 }) as Awaited<
-        ReturnType<typeof import("node:fs/promises").statfs>
-      >;
+    const space = async () => ({ bavail: free, bsize: 1048576 });
     const maintenance = new MaintenanceService(
       f.db,
       f.dir,
@@ -438,6 +435,56 @@ describe("D23 operational lifecycle", () => {
       await f.db.get("SELECT id FROM events WHERE id=123"),
     ).toBeUndefined();
   });
+  it("rejects a credential rotation based on scopes read before a role change", async () => {
+    const f = await fixture();
+    const credentials = new SQLiteIdentityStore(f.db);
+    const source = (await credentials.credentials(f.consumer))[0]!;
+    const originalBatch = f.db.batchTransaction.bind(f.db);
+    const changed = vi
+      .spyOn(f.db, "batchTransaction")
+      .mockImplementationOnce(async (statements) => {
+        await originalBatch([
+          {
+            kind: "run",
+            sql: "UPDATE consumers SET role='viewer',version=version+1 WHERE id=?",
+            params: [f.consumer],
+            expectChanges: 1,
+          },
+          {
+            kind: "run",
+            sql: "UPDATE consumer_credentials SET scopes_json=? WHERE id=?",
+            params: [
+              JSON.stringify(["tickets:read", "images:read", "events:read"]),
+              source.credentialId,
+            ],
+            expectChanges: 1,
+          },
+        ]);
+        return originalBatch(statements);
+      });
+    try {
+      await expect(
+        credentials.rotateCredential(f.consumer, source.credentialId),
+      ).rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
+    } finally {
+      changed.mockRestore();
+    }
+    expect(await credentials.credentials(f.consumer)).toEqual([source]);
+    const replacement = await credentials.rotateCredential(
+      f.consumer,
+      source.credentialId,
+    );
+    const row = await f.db.get<{ scopes_json: string }>(
+      "SELECT scopes_json FROM consumer_credentials WHERE id=?",
+      [replacement.credentialId],
+    );
+    expect(JSON.parse(row!.scopes_json)).toEqual([
+      "tickets:read",
+      "images:read",
+      "events:read",
+    ]);
+  });
+
   it("replays accepted acquisition during pause and recovers an interrupted backup receipt", async () => {
     const f = await fixture(),
       app = await buildApp(
@@ -446,9 +493,9 @@ describe("D23 operational lifecycle", () => {
       );
     apps.push(app);
     const consumerCredential = (
-      await new MaintenanceService(f.db, f.dir).credentials(f.consumer)
+      await new SQLiteIdentityStore(f.db).credentials(f.consumer)
     )[0]!;
-    const receipt = await new MaintenanceService(f.db, f.dir).rotateCredential(
+    const receipt = await new SQLiteIdentityStore(f.db).rotateCredential(
       f.consumer,
       consumerCredential.credentialId,
     );
@@ -514,10 +561,7 @@ describe("D23 operational lifecycle", () => {
       dir,
       { lowWaterMiB: 10, reserveMiB: 1 },
       Date.now,
-      async () =>
-        ({ bavail: 100, bsize: 1048576 }) as Awaited<
-          ReturnType<typeof import("node:fs/promises").statfs>
-        >,
+      async () => ({ bavail: 100, bsize: 1048576 }),
     ).sampleDisk();
     expect(await admissionOpen(db)).toBe(true);
   });
@@ -668,12 +712,43 @@ describe("D23 operational lifecycle", () => {
     state.oldConnectionRevisions = [];
     // reconciling means all old credentials were rejected and inventory read.
     state.stage = "reconciling";
+    const readAtMs: number = Date.now() - 1_000;
+    state.restoredAtMs = readAtMs - 60_000;
+    const recoverySnapshot: string = JSON.stringify(state);
     await db.run("UPDATE system_maintenance SET recovery_json=?", [
-      JSON.stringify(state),
+      recoverySnapshot,
     ]);
     await db.run("UPDATE allocations SET observed_state='running' WHERE id=?", [
       original!.id,
     ]);
+    const stalledApproval: string = randomUUID();
+    await db.run(
+      "UPDATE operations SET result_json=json_set(result_json,'$.integrity',json(?)),controller_epoch=(SELECT controller_epoch FROM installations) WHERE allocation_id=? AND kind='allocation.provision'",
+      [
+        JSON.stringify({ state: "healthy", observedAtMs: readAtMs - 60_000 }),
+        original!.id,
+      ],
+    );
+    // The report is still valid at the planning clock and stale at the writer.
+    await expect(
+      approveRecovery(
+        db,
+        f.admin,
+        stalledApproval,
+        "read before writer was available",
+        () => readAtMs,
+      ),
+    ).rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
+    expect(
+      await db.get("SELECT recovery_json FROM system_maintenance"),
+    ).toEqual({
+      recovery_json: recoverySnapshot,
+    });
+    expect(
+      await db.get("SELECT id FROM audit_entries WHERE request_id=?", [
+        stalledApproval,
+      ]),
+    ).toBeUndefined();
     await db.run(
       "UPDATE operations SET result_json=json_set(result_json,'$.integrity',json(?)),controller_epoch=(SELECT controller_epoch FROM installations) WHERE allocation_id=? AND kind='allocation.provision'",
       [
@@ -778,10 +853,7 @@ describe("D23 operational lifecycle", () => {
         f.dir,
         { lowWaterMiB: 10, reserveMiB: 1 },
         Date.now,
-        async () =>
-          ({ bavail: 100, bsize: 1048576 }) as Awaited<
-            ReturnType<typeof import("node:fs/promises").statfs>
-          >,
+        async () => ({ bavail: 100, bsize: 1048576 }),
       );
     await maintenance.pause("new admission paused");
     await maintenance.maintain();

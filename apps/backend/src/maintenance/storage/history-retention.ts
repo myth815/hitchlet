@@ -1,9 +1,21 @@
 import type { Storage } from "../../persistence/index.js";
 import type { Statement, SqlValue } from "../../persistence/protocol.js";
-const DAY = 86400000;
+import { HistoryRetentionPolicy } from "@hitchlet/maintenance";
+const retention = new HistoryRetentionPolicy();
 const terminal = "('succeeded','failed','cancelled')";
-// A contract still being reconciled needs its original resource proof.
-const noOpenContract: string = `NOT EXISTS(SELECT 1 FROM foundation_ticket_ledgers f WHERE f.id=tickets.id AND json_extract(f.snapshot_json,'$.tickets[0].status') IS NOT 'settled')`;
+// Preserve the complete chain while any contract needs resource proof or delegation replay.
+const closedTicketLedger: string = `NOT EXISTS (
+  SELECT 1 FROM foundation_ticket_ledgers f
+  JOIN json_each(f.snapshot_json,'$.tickets') contract
+  WHERE f.id=COALESCE((SELECT root_ticket_id FROM hitchlet_ticket_relations WHERE ticket_id=tickets.id),tickets.id)
+    AND json_extract(contract.value,'$.status') IS NOT 'settled'
+) AND NOT EXISTS (
+  SELECT 1 FROM hitchlet_ticket_relations r WHERE r.ticket_id=tickets.id
+    AND NOT EXISTS(SELECT 1 FROM foundation_ticket_ledgers f WHERE f.id=r.root_ticket_id)
+)`;
+const noRetainedChildren: string = `NOT EXISTS (
+  SELECT 1 FROM hitchlet_ticket_relations WHERE parent_ticket_id=tickets.id
+)`;
 
 /** Only ledger history is removed here. No Provider, filesystem or secret deletion is performed. */
 export async function pruneHistory(
@@ -12,13 +24,21 @@ export async function pruneHistory(
 ): Promise<{ tickets: number; renewals: number; events: number }> {
   let tickets = 0,
     renewals = 0;
+  const renewalCutoff: number = retention.cutoff("renewal", now),
+    ticketCutoff: number = retention.cutoff("ticket", now),
+    operationalCutoff: number = retention.cutoff("operational", now);
   // High-frequency renewal history has its own short window; current/unknown
   // guards and Agent dependencies are retained even when the Ticket is released.
-  const oldRenewals = await db.all<{ id: string; operation_id: string }>(
-    `SELECT r.id,r.operation_id FROM lease_renewals r JOIN leases l ON l.id=r.lease_id JOIN tickets t ON t.id=l.ticket_id JOIN operations o ON o.id=r.operation_id WHERE t.phase='released' AND r.state<>'pending' AND r.updated_at_ms<? AND o.state IN ${terminal} AND NOT EXISTS(SELECT 1 FROM agent_commands c WHERE c.operation_id=o.id) LIMIT 200`,
-    [now - 7 * DAY],
+  const oldRenewals = await db.all<{
+    id: string;
+    operation_id: string;
+    updated_at_ms: bigint;
+  }>(
+    `SELECT r.id,r.operation_id,r.updated_at_ms FROM lease_renewals r JOIN leases l ON l.id=r.lease_id JOIN tickets t ON t.id=l.ticket_id JOIN operations o ON o.id=r.operation_id WHERE t.phase='released' AND r.state<>'pending' AND r.updated_at_ms<? AND o.state IN ${terminal} AND NOT EXISTS(SELECT 1 FROM agent_commands c WHERE c.operation_id=o.id) LIMIT 200`,
+    [renewalCutoff],
   );
   for (const r of oldRenewals) {
+    if (!retention.isExpired("renewal", Number(r.updated_at_ms), now)) continue;
     const refs = await referenceGuard(
       db,
       [r.id, r.operation_id],
@@ -32,12 +52,12 @@ export async function pruneHistory(
         {
           kind: "run",
           sql: "DELETE FROM idempotency_keys WHERE renewal_id=? AND created_at_ms<=?",
-          params: [r.id, now - 7 * DAY],
+          params: [r.id, renewalCutoff],
         },
         {
           kind: "run",
           sql: "DELETE FROM lease_renewals WHERE id=? AND state<>'pending' AND updated_at_ms<? AND EXISTS(SELECT 1 FROM leases l JOIN tickets t ON t.id=l.ticket_id WHERE l.id=lease_renewals.lease_id AND t.phase='released')",
-          params: [r.id, now - 7 * DAY],
+          params: [r.id, renewalCutoff],
           expectChanges: 1,
         },
         {
@@ -52,11 +72,12 @@ export async function pruneHistory(
       /* A new FK/JSON dependency retains the entire transaction. */
     }
   }
-  const oldTickets = await db.all<{ id: string }>(
-    `SELECT id FROM tickets WHERE phase='released' AND released_at_ms<? AND cleanup_status IN('complete','not_needed') AND ${noOpenContract} AND NOT EXISTS(SELECT 1 FROM idempotency_keys i WHERE i.ticket_id=tickets.id AND i.route_scope='tickets.console.credentials.intent' AND COALESCE(json_extract(i.safe_response_json,'$.state'),'unknown')<>'destroyed') ORDER BY released_at_ms LIMIT 100`,
-    [now - 180 * DAY],
+  const oldTickets = await db.all<{ id: string; released_at_ms: bigint }>(
+    `SELECT id,released_at_ms FROM tickets WHERE phase='released' AND released_at_ms<? AND cleanup_status IN('complete','not_needed') AND ${closedTicketLedger} AND ${noRetainedChildren} AND NOT EXISTS(SELECT 1 FROM idempotency_keys i WHERE i.ticket_id=tickets.id AND i.route_scope='tickets.console.credentials.intent' AND COALESCE(json_extract(i.safe_response_json,'$.state'),'unknown')<>'destroyed') ORDER BY released_at_ms LIMIT 100`,
+    [ticketCutoff],
   );
   for (const t of oldTickets) {
+    if (!retention.isExpired("ticket", Number(t.released_at_ms), now)) continue;
     const allocations = await db.all<{
       id: string;
       resolved_provision_contract_id: string | null;
@@ -105,12 +126,12 @@ export async function pruneHistory(
       {
         kind: "run",
         sql: `DELETE FROM agent_receipts WHERE command_id IN(SELECT id FROM agent_commands WHERE operation_id IN(${opSub}) AND state IN('completed','expired','cancelled')) AND received_at_ms<?`,
-        params: [t.id, now - 180 * DAY],
+        params: [t.id, ticketCutoff],
       },
       {
         kind: "run",
         sql: `DELETE FROM agent_commands WHERE operation_id IN(${opSub}) AND state IN('completed','expired','cancelled') AND not_after_ms<?`,
-        params: [t.id, now - 180 * DAY],
+        params: [t.id, ticketCutoff],
       },
       {
         kind: "run",
@@ -149,13 +170,24 @@ export async function pruneHistory(
       },
       {
         kind: "run",
-        sql: `DELETE FROM tickets WHERE id=? AND phase='released' AND released_at_ms<? AND ${noOpenContract}`,
-        params: [t.id, now - 180 * DAY],
+        sql: `DELETE FROM hitchlet_ticket_relations WHERE ticket_id=? AND EXISTS (
+          SELECT 1 FROM tickets WHERE id=hitchlet_ticket_relations.ticket_id
+            AND phase='released' AND released_at_ms<? AND ${closedTicketLedger} AND ${noRetainedChildren}
+        )`,
+        params: [t.id, ticketCutoff],
+      },
+      {
+        kind: "run",
+        sql: `DELETE FROM tickets WHERE id=? AND phase='released' AND released_at_ms<? AND ${closedTicketLedger} AND ${noRetainedChildren}`,
+        params: [t.id, ticketCutoff],
         expectChanges: 1,
       },
       {
         kind: "run",
-        sql: "DELETE FROM foundation_ticket_ledgers WHERE id=? AND json_extract(snapshot_json,'$.tickets[0].status')='settled'",
+        sql: `DELETE FROM foundation_ticket_ledgers WHERE id=?
+          AND NOT EXISTS(SELECT 1 FROM json_each(snapshot_json,'$.tickets') contract
+            WHERE json_extract(contract.value,'$.status') IS NOT 'settled')
+          AND NOT EXISTS(SELECT 1 FROM hitchlet_ticket_relations WHERE root_ticket_id=foundation_ticket_ledgers.id)`,
         params: [t.id],
       },
     ];
@@ -178,11 +210,17 @@ export async function pruneHistory(
   }
   // Unpublished, unreferenced completed validation history has the same
   // long retention as Ticket summaries. Published manifests retain their report.
-  const validations = await db.all<{ id: string; report_id: string | null }>(
-    "SELECT id,report_id FROM image_validations WHERE state IN('succeeded','failed','cancelled') AND cleanup_status='complete' AND finished_at_ms<? LIMIT 100",
-    [now - 180 * DAY],
+  const validations = await db.all<{
+    id: string;
+    report_id: string | null;
+    finished_at_ms: bigint;
+  }>(
+    "SELECT id,report_id,finished_at_ms FROM image_validations WHERE state IN('succeeded','failed','cancelled') AND cleanup_status='complete' AND finished_at_ms<? LIMIT 100",
+    [ticketCutoff],
   );
   for (const validation of validations) {
+    if (!retention.isExpired("ticket", Number(validation.finished_at_ms), now))
+      continue;
     const allocations = await db.all<{
       id: string;
       resolved_provision_contract_id: string | null;
@@ -224,12 +262,12 @@ export async function pruneHistory(
       {
         kind: "run",
         sql: `DELETE FROM agent_receipts WHERE command_id IN(SELECT id FROM agent_commands WHERE operation_id IN(${opSub}) AND state IN('completed','expired','cancelled')) AND received_at_ms<?`,
-        params: [validation.id, now - 180 * DAY],
+        params: [validation.id, ticketCutoff],
       },
       {
         kind: "run",
         sql: `DELETE FROM agent_commands WHERE operation_id IN(${opSub}) AND state IN('completed','expired','cancelled') AND not_after_ms<?`,
-        params: [validation.id, now - 180 * DAY],
+        params: [validation.id, ticketCutoff],
       },
       {
         kind: "run",
@@ -254,7 +292,7 @@ export async function pruneHistory(
       {
         kind: "run",
         sql: "DELETE FROM image_validations WHERE id=? AND state IN('succeeded','failed','cancelled') AND cleanup_status='complete' AND finished_at_ms<?",
-        params: [validation.id, now - 180 * DAY],
+        params: [validation.id, ticketCutoff],
         expectChanges: 1,
       },
     ];
@@ -278,12 +316,12 @@ export async function pruneHistory(
   // Keep all still-live, unknown, receipt-dependent and power-recovery records.
   await db.run(
     `UPDATE operations SET result_json=json_object('detailsPrunedAtMs',?,'outcome','succeeded') WHERE state='succeeded' AND updated_at_ms<? AND allocation_id IN(SELECT id FROM allocations WHERE cleanup_status='complete') AND json_type(result_json,'$.detailsPrunedAtMs') IS NULL AND NOT EXISTS(SELECT 1 FROM agent_commands c WHERE c.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM lease_renewals r WHERE r.operation_id=operations.id) AND NOT (kind='allocation.cleanup' AND EXISTS(SELECT 1 FROM allocations a JOIN tickets t ON t.id=a.ticket_id WHERE a.id=operations.allocation_id)) AND NOT EXISTS(SELECT 1 FROM image_versions v WHERE instr(v.manifest_json,operations.id)>0)`,
-    [now, now - 30 * DAY],
+    [now, operationalCutoff],
   );
   // Audit is low-frequency. Configuration revisions/revocations and Agent
   // tombstones remain small permanent evidence; snapshots overwrite in D20.
   await db.run("DELETE FROM audit_entries WHERE occurred_at_ms<?", [
-    now - 180 * DAY,
+    ticketCutoff,
   ]);
   // Completed management receipts follow the same 180-day key horizon. Unknown effects remain recoverable indefinitely.
   await db.run(
@@ -292,13 +330,13 @@ export async function pruneHistory(
   );
   const result = await db.run(
     `DELETE FROM events WHERE occurred_at_ms<? AND aggregate_id NOT IN(SELECT id FROM tickets WHERE phase<>'released' UNION SELECT id FROM allocations WHERE cleanup_status<>'complete' UNION SELECT id FROM operations WHERE state NOT IN ${terminal} UNION SELECT id FROM machines WHERE power_cycle_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.state NOT IN ${terminal} AND (instr(events.payload_json,o.id)>0 OR instr(o.intent_json,events.aggregate_id)>0 OR EXISTS(SELECT 1 FROM json_tree(COALESCE(o.result_json,'{}')) j WHERE j.key IN('eventId','eventCursor','acceptedEventId','restoreEventId') AND CAST(j.value AS TEXT)=CAST(events.id AS TEXT)))) AND NOT EXISTS(SELECT 1 FROM image_versions v WHERE EXISTS(SELECT 1 FROM json_tree(v.manifest_json) j WHERE j.key IN('eventId','eventCursor','acceptedEventId','restoreEventId') AND CAST(j.value AS TEXT)=CAST(events.id AS TEXT)))`,
-    [now - 30 * DAY],
+    [operationalCutoff],
   );
   // Unreferenced successful installation actions can leave after 30 days. All
   // live power cycles/recovery obligations and published reports survive.
   await db.run(
     `DELETE FROM operations WHERE state='succeeded' AND updated_at_ms<? AND kind NOT LIKE 'power.%' AND allocation_id IS NULL AND machine_id IS NULL AND node_id IS NULL AND NOT EXISTS(SELECT 1 FROM idempotency_keys i WHERE i.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM agent_commands c WHERE c.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM image_versions v WHERE instr(v.manifest_json,operations.id)>0)`,
-    [now - 30 * DAY],
+    [operationalCutoff],
   );
   return { tickets, renewals, events: Number(result.changes) };
 }

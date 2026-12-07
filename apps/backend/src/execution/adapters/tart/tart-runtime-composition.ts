@@ -1,7 +1,7 @@
 import {
   AllocationCreateCalls,
-  OperationWorker,
-} from "../../operations/operation-worker.js";
+  createOperationWorker,
+} from "../../operations/compose-operation-worker.js";
 import {
   createLeaseService,
   createTicketService,
@@ -80,7 +80,7 @@ export function createTartExecutionComposition(
     ssh: options.ssh ?? readiness.ssh,
     now,
   });
-  const worker = new OperationWorker({
+  const worker = createOperationWorker({
     createCalls: new AllocationCreateCalls(),
     ...(options.events ? { events: options.events } : {}),
     storage: options.storage,

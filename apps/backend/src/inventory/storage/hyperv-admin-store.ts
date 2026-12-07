@@ -1,3 +1,6 @@
+import { fitsObservedHostBudget } from "@hitchlet/capacity";
+import { vmAttestationValidBefore } from "@hitchlet/inventory";
+import { sqliteCurrentTimeMs } from "@hitchlet/sqlite/execution";
 import { StorageError, type Storage } from "../../persistence/index.js";
 import { ApplicationError } from "../../common/application-error.js";
 import {
@@ -212,7 +215,7 @@ export class SQLiteHyperVAdminStore {
       "cleanupRecovery",
     ];
     const node = await this.db.get<Row>(
-      "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.version,n.backend_kind,m.architecture,m.host_os,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id AND pc.enabled=1 JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv' JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='disabled'",
+      "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.version,n.backend_kind,m.version AS machine_version,m.architecture,m.host_os,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id AND pc.enabled=1 JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv' JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='disabled'",
       [input.nodeId],
     );
     const checkedAt = Date.parse(input.checkedAt),
@@ -232,6 +235,10 @@ export class SQLiteHyperVAdminStore {
       );
     const storedFacts = parseJson(String(node.evidence_json));
     const config = parseJson(String(node.config_json));
+    const reportValidBeforeMs: number | undefined = vmAttestationValidBefore(
+      checkedAt,
+      now,
+    );
     if (
       String(node.native_id) !== input.expectedNamespaceId ||
       String(node.backend_kind) !== "hyperv" ||
@@ -251,10 +258,7 @@ export class SQLiteHyperVAdminStore {
       proof.artifactDigest !== input.templateDigest ||
       proof.template.architecture !== "amd64" ||
       proof.template.guestOs !== input.guestOs ||
-      input.checkedAt === "" ||
-      !Number.isFinite(checkedAt) ||
-      checkedAt > now + 30_000 ||
-      checkedAt < now - 30 * 60_000 ||
+      reportValidBeforeMs === undefined ||
       !Number.isSafeInteger(validForSeconds) ||
       validForSeconds < 3600 ||
       validForSeconds > 30 * 24 * 3600 ||
@@ -276,15 +280,21 @@ export class SQLiteHyperVAdminStore {
     if (node.pool_id === undefined || node.pool_id === null)
       throw new Error("Hyper-V Node capacity pool is unavailable");
     const pool = await this.db.get<Row>(
-      "SELECT total_cpu_millis,total_memory_mib,total_scratch_mib FROM capacity_pools WHERE id=?",
+      "SELECT total_cpu_millis,total_memory_mib,total_scratch_mib,version FROM capacity_pools WHERE id=?",
       [node.pool_id],
     );
     if (!pool) throw new Error("Hyper-V Node capacity pool is unavailable");
     if (
-      input.facts.hostCpuCount < 1 ||
-      Number(pool.total_cpu_millis) > input.facts.hostCpuCount * 1000 ||
-      Number(pool.total_memory_mib) >
-        Math.floor(input.facts.hostMemoryBytes / 1024 ** 2)
+      !fitsObservedHostBudget(
+        {
+          cpuMillis: integer(pool.total_cpu_millis),
+          memoryMiB: integer(pool.total_memory_mib),
+        },
+        {
+          cpuCount: input.facts.hostCpuCount,
+          memoryBytes: input.facts.hostMemoryBytes,
+        },
+      )
     )
       throw new RangeError(
         "Hyper-V capability capacity exceeds authenticated raw host capacity facts",
@@ -342,13 +352,22 @@ export class SQLiteHyperVAdminStore {
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: "UPDATE machines SET admission='enabled',desired_power='on',observed_power='on',power_lifecycle='idle',version=version+1,updated_at_ms=? WHERE id=? AND admission IN('disabled','enabled')",
-        params: [time, String(node.machine_id)],
+        sql: `UPDATE machines SET admission='enabled',desired_power='on',observed_power='on',power_lifecycle='idle',version=version+1,updated_at_ms=?
+          WHERE id=? AND version=? AND admission IN('disabled','enabled')
+            AND max(?,${sqliteCurrentTimeMs})<?
+            AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.machine_id=machines.id AND o.kind='power.execution' AND o.state IN ('planned','running','unknown'))`,
+        params: [
+          time,
+          String(node.machine_id),
+          integer(node.machine_version),
+          time,
+          reportValidBeforeMs,
+        ],
         expectChanges: 1,
       },
       {
         kind: "run",
-        sql: "UPDATE nodes SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='hyperv' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='hyperv') AND EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.id=nodes.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=nodes.runtime_identity_id AND pc.current_revision_id=?)",
+        sql: "UPDATE nodes SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='hyperv' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='hyperv') AND EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.id=nodes.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=nodes.runtime_identity_id AND pc.current_revision_id=?) AND EXISTS(SELECT 1 FROM capacity_pools p WHERE p.id=nodes.pool_id AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?)",
         params: [
           JSON.stringify(capability),
           checkedAt,
@@ -357,6 +376,11 @@ export class SQLiteHyperVAdminStore {
           input.expectedVersion,
           input.expectedNamespaceId,
           input.expectedConnectionRevisionId,
+          node.pool_id,
+          integer(pool.version),
+          integer(pool.total_cpu_millis),
+          integer(pool.total_memory_mib),
+          integer(pool.total_scratch_mib),
         ],
         expectChanges: 1,
       },

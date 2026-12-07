@@ -15,6 +15,7 @@ import {
   type RecoveryControlPlan,
 } from "@hitchlet/contracts/internal";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
+import { sqliteCurrentTimeMs } from "@hitchlet/sqlite/execution";
 import {
   openStorageForRestore,
   restoreVerifiedBackup,
@@ -267,6 +268,7 @@ export class SQLiteRecoveryStore {
       node_id: string;
       version: bigint;
       node_version: bigint;
+      ticket_version: bigint | null;
       operation_version: bigint | null;
       lease_version: bigint | null;
       observed_state: string;
@@ -279,7 +281,7 @@ export class SQLiteRecoveryStore {
       control_version: bigint;
       operation_control: bigint | null;
     }>(
-      "SELECT a.id,a.purpose,a.node_id,a.version,n.version node_version,o.version operation_version,l.version lease_version,a.observed_state,a.control_version,o.control_version operation_control,t.phase,l.state lease_state,l.expires_at_ms,json_extract(o.result_json,'$.integrity') integrity,o.controller_epoch,n.admission FROM allocations a JOIN nodes n ON n.id=a.node_id LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN leases l ON l.allocation_id=a.id LEFT JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.cleanup_status<>'complete'",
+      "SELECT a.id,a.purpose,a.node_id,a.version,n.version node_version,t.version ticket_version,o.version operation_version,l.version lease_version,a.observed_state,a.control_version,o.control_version operation_control,t.phase,l.state lease_state,l.expires_at_ms,json_extract(o.result_json,'$.integrity') integrity,o.controller_epoch,n.admission FROM allocations a JOIN nodes n ON n.id=a.node_id LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN leases l ON l.allocation_id=a.id LEFT JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.cleanup_status<>'complete'",
     );
   }
   epoch() {
@@ -287,11 +289,12 @@ export class SQLiteRecoveryStore {
       "SELECT controller_epoch FROM installations WHERE singleton=1",
     );
   }
-  nodeIsDisabled(nodeId: string) {
-    return this.db.get(
-      "SELECT 1 FROM nodes WHERE id=? AND admission='disabled'",
-      [nodeId],
-    );
+  nodeAdmission(nodeId: string) {
+    return this.db
+      .get<{
+        admission: string;
+      }>("SELECT admission FROM nodes WHERE id=?", [nodeId])
+      .then((row) => row?.admission ?? null);
   }
   async acceptControls(
     row: NonNullable<Awaited<ReturnType<SQLiteRecoveryStore["context"]>>>,
@@ -340,20 +343,28 @@ export class SQLiteRecoveryStore {
     requestId: string,
     reason: string,
     time: number,
+    fence: {
+      readonly controllerEpoch: bigint | null;
+      readonly validBeforeMs: number | null;
+    },
   ) {
     await this.db.batchTransaction([
       ...active.map((a) => ({
         kind: "run" as const,
-        sql: "UPDATE allocations SET version=version WHERE id=? AND version=? AND control_version=? AND observed_state=? AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=allocations.node_id AND n.version=?) AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.allocation_id=allocations.id AND o.kind='allocation.provision')) OR EXISTS(SELECT 1 FROM operations o WHERE o.allocation_id=allocations.id AND o.kind='allocation.provision' AND o.version=?)) AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM leases l WHERE l.allocation_id=allocations.id)) OR EXISTS(SELECT 1 FROM leases l WHERE l.allocation_id=allocations.id AND l.version=?))",
+        sql: `UPDATE allocations SET version=version
+          WHERE id=? AND version=? AND control_version=? AND observed_state=?
+            AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=allocations.node_id AND n.version=?)
+            AND (SELECT t.version FROM tickets t WHERE t.id=allocations.ticket_id) IS ?
+            AND (SELECT o.version FROM operations o WHERE o.allocation_id=allocations.id AND o.kind='allocation.provision') IS ?
+            AND (SELECT l.version FROM leases l WHERE l.allocation_id=allocations.id) IS ?`,
         params: [
           a.id,
           a.version,
           a.control_version,
           a.observed_state,
           a.node_version,
+          a.ticket_version,
           a.operation_version,
-          a.operation_version,
-          a.lease_version,
           a.lease_version,
         ],
         expectChanges: 1,
@@ -371,8 +382,19 @@ export class SQLiteRecoveryStore {
       })),
       {
         kind: "run",
-        sql: "UPDATE system_maintenance SET recovery_json=NULL,reason=?,version=version+1,updated_at_ms=? WHERE singleton=1 AND version=?",
-        params: [reason, time, row.version],
+        sql: `UPDATE system_maintenance SET recovery_json=NULL,reason=?,version=version+1,updated_at_ms=?
+          WHERE singleton=1 AND version=?
+            AND (SELECT controller_epoch FROM installations WHERE singleton=1) IS ?
+            AND (? IS NULL OR max(?,${sqliteCurrentTimeMs})<?)`,
+        params: [
+          reason,
+          time,
+          row.version,
+          fence.controllerEpoch,
+          fence.validBeforeMs,
+          time,
+          fence.validBeforeMs,
+        ],
         expectChanges: 1,
       },
       audit(

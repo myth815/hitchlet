@@ -11,6 +11,16 @@ export interface AccessibleLeaseFacts extends LeaseAccessFacts
 }
 
 /**
+ * Bounds the access receipt by the current Lease and every applicable delegation grant.
+ * @param facts - Accessible Lease timestamps and delegation facts.
+ * @returns The latest authorized millisecond timestamp for the receipt.
+ */
+export function effectiveLeaseAccessExpiry(facts: AccessibleLeaseFacts): number
+{
+    return Math.min(facts.expiresAtMs, facts.authorityUntilMs ?? facts.expiresAtMs);
+}
+
+/**
  * Combines the Lease's use decision with current environment and grant facts.
  * @param facts - Lease state read from the current persisted allocation.
  * @param generation - Generation requested by the caller.
@@ -33,7 +43,12 @@ export function isLeaseAccessible(
         Number.isSafeInteger(facts.generation) &&
         facts.generation === generation &&
         facts.expiresAtMs !== null &&
-        usage.isUsable({ state: facts.leaseState, claimedAtMs: facts.claimedAtMs, expiresAtMs: facts.expiresAtMs }, now) &&
+        usage.isUsable({
+            state: facts.leaseState,
+            claimedAtMs: facts.claimedAtMs,
+            expiresAtMs: facts.expiresAtMs,
+            ...(facts.authorityUntilMs === undefined ? {} : { authorityUntilMs: facts.authorityUntilMs }),
+        }, now) &&
         facts.networkRevoked === false &&
         facts.storageRevoked === false
     );

@@ -29,7 +29,22 @@ Persist the original request and key in `onPrepared` to recover across process r
 
 The client accepts a `fetch` override as its second constructor argument for existing callers, or a `SdkOptions` object for authentication and deterministic wait/fetch dependencies. Responses, requests, and saved prepared commands are validated against shared contracts before use.
 
-Existing integrations can use `legacyTickets` during migration to recover their original lower-level commands.
+Use `client.ticketCapabilities.getAccess()` to request access material. Save the prepared access command before sending and use `resumeAccess()` to recover the same generation and key after an unknown result.
+
+A holder whose Ticket allows delegation can grant a child Ticket to a named consumer. The recipient receives a separate environment and uses their own `client.tickets` to read it. Set `delegable: true` in the child application if the recipient needs to issue another level of grants within their allocation.
+
+```ts
+const receipt = await client.ticketDelegations.grant(
+  parentTicketId,
+  { recipientId, request: childRequest },
+  { onPrepared: saveDelegationCommand },
+);
+
+const children = await client.ticketDelegations.list(parentTicketId);
+await client.ticketDelegations.recall(parentTicketId, receipt.ticketId);
+```
+
+The persistence callback receives `parentTicketId`, `request`, and `idempotencyKey` before the grant is sent. For a lost response, recover those same values from durable storage or `ComputeClientError.recovery.preparedDelegation` and pass them to `grant` again. The receipt echoes the original key. `recall` begins return of the child and its descendants. Use `list` to observe the child's phase while cleanup finishes.
 
 管理端通过 `client.admin.machines()` / `machineDryRun(machineId)` 读取机器、
 Node、容量池和活跃 Allocation 依赖树。`previewHumanUsePolicy(machineId,

@@ -78,3 +78,26 @@ function add(a: Capacity, b: Capacity): Capacity {
     scratchMiB: a.scratchMiB + b.scratchMiB,
   };
 }
+
+/**
+ * Checks the configured host CPU and memory budget against verified hardware.
+ * @param budget - Configured CPU and memory limits for the physical pool.
+ * @param hardware - Native CPU count and memory size observed by the Provider.
+ * @returns Whether the configured limits fit the observed physical host.
+ */
+export function fitsObservedHostBudget(
+  budget: Readonly<Pick<Capacity, "cpuMillis" | "memoryMiB">>,
+  hardware: Readonly<{ cpuCount: unknown; memoryBytes: unknown }>,
+): boolean {
+  const { cpuCount, memoryBytes } = hardware;
+  return (
+    typeof cpuCount === "number" &&
+    Number.isSafeInteger(cpuCount) &&
+    cpuCount > 0 &&
+    typeof memoryBytes === "number" &&
+    Number.isSafeInteger(memoryBytes) &&
+    memoryBytes > 0 &&
+    budget.cpuMillis <= cpuCount * 1000 &&
+    budget.memoryMiB <= Math.floor(memoryBytes / 1024 ** 2)
+  );
+}

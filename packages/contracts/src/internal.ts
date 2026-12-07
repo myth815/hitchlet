@@ -38,3 +38,6 @@ export * from "./hyperv-console.js";
 
 export * from "./hyperv-interactive.js";
 export { hasFixedSshEndpoint } from "./ssh-endpoint.js";
+
+export type { ImageValidationCleanupTransition } from "./image-validation-cleanup.js";
+export type { TicketDelegationOutcome } from "./ticket-delegation.js";

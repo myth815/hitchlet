@@ -3,19 +3,18 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   AcquireReceiptSchema,
   AcquireRequestSchema,
-  CancelRequestSchema,
   ConsumerAcquireReceiptSchema,
   ConsumerTicketEndRequestSchema,
   EventQuerySchema,
-  LeaseRenewalViewSchema,
-  ReleaseRequestSchema,
-  RenewReceiptSchema,
-  RenewRequestSchema,
   RevokeRequestSchema,
   TicketListQuerySchema,
+  TicketDelegationEntrySchema,
+  TicketDelegationReceiptSchema,
+  TicketDelegationRequestSchema,
   consumerTicketContractHeader,
   consumerTicketContractValue,
 } from "@hitchlet/contracts";
+import type { TicketDelegations } from "@hitchlet/tickets";
 import type { Principal } from "../../identity/index.js";
 import {
   apiError,
@@ -25,16 +24,11 @@ import {
 } from "../../entrypoints/http/requests.js";
 import type { TicketApplication } from "@hitchlet/contracts/ticket-admission";
 import type {
-  LeaseEnrollment,
-  LeaseOperations,
-} from "@hitchlet/contracts/lease-environment";
-import type {
   TicketCleanupProofPort,
   TicketReadOperations,
   TicketReadyInventoryPort,
 } from "@hitchlet/contracts/ticket-operations";
 import type {
-  LegacyTicketOwnerEnd,
   TicketOperatorEnd,
   TicketOwnerEnd,
 } from "@hitchlet/contracts/ticket-lifecycle";
@@ -49,11 +43,10 @@ const existingTicketRoutes: ReadonlySet<string> = new Set([
   "PATCH /v1/tickets/:ticketId",
   "GET /v1/tickets/:ticketId/ready-inventory",
   "GET /v1/tickets/:ticketId/cleanup-proof",
-  "POST /v1/tickets/:ticketId/release",
-  "POST /v1/tickets/:ticketId/cancel",
-  "POST /v1/tickets/:ticketId/renew",
-  "GET /v1/tickets/:ticketId/renewals/:renewalId",
   "GET /v1/tickets/:ticketId/events",
+  "POST /v1/tickets/:ticketId/delegations",
+  "GET /v1/tickets/:ticketId/delegations",
+  "DELETE /v1/tickets/:ticketId/delegations/:childTicketId",
 ]);
 
 /**
@@ -72,19 +65,17 @@ export function isExistingTicketRoute(
 interface TicketRouteOptions {
   /** Application submission and preview. */
   readonly applications: TicketApplication;
+  /** Explicit issuance and recall of direct child Tickets. */
+  readonly delegations: Pick<TicketDelegations, "grant" | "list" | "recall">;
   /** Owner and operator termination commands. */
-  readonly endings: TicketOwnerEnd & TicketOperatorEnd & LegacyTicketOwnerEnd;
+  readonly endings: TicketOwnerEnd & TicketOperatorEnd;
   /** Owner-scoped Ticket projections. */
   readonly queries: TicketReadOperations;
-  /** Legacy Lease requests and receipt lookup. */
-  readonly leases: Pick<LeaseOperations, "renew" | "get">;
-  /** Indicates whether the internal Lease workflow owns the Ticket. */
-  readonly enrollment: LeaseEnrollment;
+  /** Isolated protocol fixture for lifecycle regressions. */
+  readonly fixturePresentation?: true;
   /** Committed handoff and cleanup evidence. */
   readonly readyInventory: TicketReadyInventoryPort;
   readonly cleanupProof: TicketCleanupProofPort;
-  /** Contract used by requests without an explicit mode header. */
-  readonly consumerTicketsByDefault: boolean;
   /** Application authentication and disabled-consumer policy. */
   readonly identify: (
     request: FastifyRequest,
@@ -97,7 +88,7 @@ interface TicketRouteOptions {
 }
 
 /**
- * Registers consumer Tickets, legacy lifecycle commands, and Ticket evidence.
+ * Registers consumer Tickets, administrator revocation, and Ticket evidence.
  * @param app - The controller's HTTP server.
  * @param options - Assembled Ticket and Lease operations, authentication, and Controller state.
  */
@@ -107,11 +98,11 @@ export function registerTicketRoutes(
 ): void {
   const {
     applications,
+    delegations,
     endings,
     queries,
-    leases,
+    fixturePresentation,
     identify,
-    enrollment,
     eventReader,
   } = options;
 
@@ -122,9 +113,9 @@ export function registerTicketRoutes(
    */
   function consumerContract(request: FastifyRequest): boolean {
     const contract = request.headers[consumerTicketContractHeader];
-    if (contract === undefined) return options.consumerTicketsByDefault;
+    if (contract === undefined) return fixturePresentation === undefined;
     if (contract === consumerTicketContractValue) return true;
-    if (contract === "legacy") return false;
+    if (contract === "legacy" && fixturePresentation) return false;
     throw new RangeError("Invalid Ticket contract");
   }
 
@@ -161,7 +152,6 @@ export function registerTicketRoutes(
     const automaticLease = consumerContract(request);
     const result = await applications.acquire(actor.consumerId, key, body, {
       automaticLease,
-      replayOnly: options.consumerTicketsByDefault && !automaticLease,
     });
     const ticket = await queries.get(actor.consumerId, result.ticketId);
     if (!ticket) throw new Error("Accepted ticket is unavailable");
@@ -200,6 +190,76 @@ export function registerTicketRoutes(
       return view;
     },
   );
+  app.post<{ Params: { ticketId: string } }>(
+    "/v1/tickets/:ticketId/delegations",
+    async (request, reply) => {
+      if ((options.recoveryState?.() ?? "ready") !== "ready")
+        return reply
+          .code(503)
+          .send(apiError(request.id, "recovery_in_progress", true));
+      const actor: Principal = await identify(request, true);
+      if (actor.role === "viewer" || !actor.scopes.includes("tickets:write"))
+        return reply.code(403).send(apiError(request.id, "forbidden", false));
+      const parentTicketId: string = uuidParam(request.params, "ticketId");
+      const key = TicketDelegationReceiptSchema.shape.idempotencyKey.safeParse(
+        request.headers["idempotency-key"],
+      );
+      if (!key.success)
+        return reply
+          .code(422)
+          .send(apiError(request.id, "invalid_idempotency_key", false));
+      const body = parseInput(TicketDelegationRequestSchema, request.body);
+      const receipt = await delegations.grant(
+        actor.consumerId,
+        parentTicketId,
+        key.data,
+        body,
+        actor.consumerStatus === "disabled",
+      );
+      return reply
+        .header("Cache-Control", "no-store")
+        .code(receipt.replayed ? 200 : 202)
+        .send(
+          TicketDelegationReceiptSchema.parse({
+            ...receipt,
+            idempotencyKey: key.data,
+          }),
+        );
+    },
+  );
+  app.get<{ Params: { ticketId: string } }>(
+    "/v1/tickets/:ticketId/delegations",
+    async (request, reply) => {
+      const actor: Principal = await identify(request);
+      if (!actor.scopes.includes("tickets:read"))
+        return reply.code(403).send(apiError(request.id, "forbidden", false));
+      const parentTicketId: string = uuidParam(request.params, "ticketId");
+      const entries = await delegations.list(actor.consumerId, parentTicketId);
+      return reply
+        .header("Cache-Control", "no-store")
+        .send(TicketDelegationEntrySchema.array().parse(entries));
+    },
+  );
+  app.delete<{ Params: { ticketId: string; childTicketId: string } }>(
+    "/v1/tickets/:ticketId/delegations/:childTicketId",
+    async (request, reply) => {
+      const actor: Principal = await identify(request, true);
+      if (actor.role === "viewer" || !actor.scopes.includes("tickets:write"))
+        return reply.code(403).send(apiError(request.id, "forbidden", false));
+      const parentTicketId: string = uuidParam(request.params, "ticketId");
+      const childTicketId: string = uuidParam(request.params, "childTicketId");
+      const child = await delegations.recall(
+        actor.consumerId,
+        parentTicketId,
+        childTicketId,
+        request.id,
+      );
+      return reply
+        .header("Cache-Control", "no-store")
+        .code(child.phase === "released" ? 200 : 202)
+        .send(TicketDelegationEntrySchema.parse(child));
+    },
+  );
   app.patch<{ Params: { ticketId: string } }>(
     "/v1/tickets/:ticketId",
     async (request, reply) => {
@@ -226,58 +286,6 @@ export function registerTicketRoutes(
     },
   );
   app.post<{ Params: { ticketId: string } }>(
-    "/v1/tickets/:ticketId/release",
-    async (request, reply) => {
-      const actor = await identify(request, true);
-      if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")
-        return reply.code(403).send(apiError(request.id, "forbidden", false));
-      if (
-        await enrollment.isAutomaticTicket(
-          actor.consumerId,
-          request.params.ticketId,
-        )
-      )
-        return reply.code(404).send(apiError(request.id, "not_found", false));
-      const key = request.headers["idempotency-key"];
-      if (typeof key !== "string" || !key || key.length > 200)
-        throw new RangeError("Invalid Idempotency-Key");
-      const body = parseInput(ReleaseRequestSchema, request.body);
-      const ticket = await endings.requestRelease({
-        consumerId: actor.consumerId,
-        ticketId: request.params.ticketId,
-        key,
-        body,
-      });
-      return reply.code(ticket.phase === "released" ? 200 : 202).send(ticket);
-    },
-  );
-  app.post<{ Params: { ticketId: string } }>(
-    "/v1/tickets/:ticketId/cancel",
-    async (request, reply) => {
-      const actor = await identify(request, true);
-      if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")
-        return reply.code(403).send(apiError(request.id, "forbidden", false));
-      if (
-        await enrollment.isAutomaticTicket(
-          actor.consumerId,
-          request.params.ticketId,
-        )
-      )
-        return reply.code(404).send(apiError(request.id, "not_found", false));
-      const key = request.headers["idempotency-key"];
-      if (typeof key !== "string" || !key || key.length > 200)
-        throw new RangeError("Invalid Idempotency-Key");
-      const { reason } = parseInput(CancelRequestSchema, request.body ?? {});
-      const ticket = await endings.requestCancel({
-        consumerId: actor.consumerId,
-        ticketId: request.params.ticketId,
-        key,
-        body: reason === undefined ? {} : { reason },
-      });
-      return reply.code(ticket.phase === "released" ? 200 : 202).send(ticket);
-    },
-  );
-  app.post<{ Params: { ticketId: string } }>(
     "/v1/tickets/:ticketId/revoke",
     async (request, reply) => {
       const actor = await identify(request, true);
@@ -300,74 +308,6 @@ export function registerTicketRoutes(
         requestId: request.id,
       });
       return reply.code(ticket.phase === "released" ? 200 : 202).send(ticket);
-    },
-  );
-  app.post<{ Params: { ticketId: string } }>(
-    "/v1/tickets/:ticketId/renew",
-    async (request, reply) => {
-      const actor = await identify(request, true);
-      if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")
-        return reply.code(403).send(apiError(request.id, "forbidden", false));
-      if (
-        await enrollment.isAutomaticTicket(
-          actor.consumerId,
-          request.params.ticketId,
-        )
-      )
-        return reply.code(404).send(apiError(request.id, "not_found", false));
-      const key = request.headers["idempotency-key"];
-      if (typeof key !== "string" || !key || key.length > 200)
-        throw new RangeError("Invalid Idempotency-Key");
-      const parsed = parseInput(RenewRequestSchema, request.body);
-      const requestBody = {
-        generation: parsed.generation,
-        expectedLeaseVersion: parsed.expectedLeaseVersion,
-        ...(parsed.requestedTtlSec !== undefined
-          ? { requestedTtlSec: parsed.requestedTtlSec }
-          : {}),
-      };
-      const result = await leases.renew(
-        actor.consumerId,
-        request.params.ticketId,
-        key,
-        requestBody,
-      );
-      if (result.outcome === "confirmed")
-        return reply.code(200).send(RenewReceiptSchema.parse(result.receipt));
-      if (result.outcome === "pending") {
-        const location: string = `/v1/tickets/${request.params.ticketId}/renewals/${result.renewal.id}`;
-        return reply
-          .code(202)
-          .header("location", location)
-          .send({
-            ...result,
-            location,
-          });
-      }
-      return reply.code(409).send(result);
-    },
-  );
-  app.get<{ Params: { ticketId: string; renewalId: string } }>(
-    "/v1/tickets/:ticketId/renewals/:renewalId",
-    async (request, reply) => {
-      const actor = await identify(request);
-      if (!actor.scopes.includes("tickets:read"))
-        return reply.code(403).send(apiError(request.id, "forbidden", false));
-      if (
-        await enrollment.isAutomaticTicket(
-          actor.consumerId,
-          request.params.ticketId,
-        )
-      )
-        return reply.code(404).send(apiError(request.id, "not_found", false));
-      const renewal = await leases.get(
-        actor.consumerId,
-        request.params.ticketId,
-        request.params.renewalId,
-      );
-      return renewal
-        ? LeaseRenewalViewSchema.parse(renewal)
-        : reply.code(404).send(apiError(request.id, "not_found", false));
     },
   );
   app.get<{ Params: { ticketId: string } }>(

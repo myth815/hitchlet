@@ -9,6 +9,29 @@ export { RecoveryControlPlanSchema } from "@hitchlet/contracts/internal";
 import { z } from "zod";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type { Storage } from "../../persistence/index.js";
+import {
+  RecoveryApprovalPolicy,
+  type QuarantinedNodeFacts,
+  type RecoveryIsolationFacts,
+  type RestoredAllocationApproval,
+  type RestoredAllocationFacts,
+} from "@hitchlet/maintenance";
+const recoveryApproval = new RecoveryApprovalPolicy();
+
+function integrityFacts(raw: string | null) {
+  if (!raw) return null;
+  const value: unknown = JSON.parse(raw);
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("observedAtMs" in value) ||
+    !("state" in value)
+  )
+    return null;
+  if (typeof value.observedAtMs !== "number" || typeof value.state !== "string")
+    return null;
+  return { observedAtMs: value.observedAtMs, state: value.state };
+}
 
 /** External verification must prove old credentials are rejected, not merely
  * timed out, and new credentials still address the same immutable Engine. */
@@ -121,46 +144,69 @@ export async function approveRecovery(
   const active = await store.activeAllocations();
   const installation = await store.epoch();
   const time = now();
+  const isolation: RecoveryIsolationFacts = {
+    restoredAllocationIds: state.restoredAllocationIds,
+    restoredRuntimeNodeIds: state.oldRuntimeProfiles.map(
+      (profile): string => profile.nodeId,
+    ),
+  };
+  let validBeforeMs: number | null = null;
   for (const allocation of active) {
-    const integrity = allocation.integrity
-      ? JSON.parse(allocation.integrity)
-      : null;
-    const fresh =
-      integrity &&
-      integrity.observedAtMs >= state.restoredAtMs &&
-      integrity.observedAtMs + 60_000 >= time &&
-      allocation.controller_epoch === installation?.controller_epoch &&
-      allocation.operation_control === allocation.control_version;
-    const healthy =
-      fresh &&
-      integrity.state === "healthy" &&
-      allocation.observed_state === "running" &&
-      allocation.phase === "ready" &&
-      allocation.lease_state === "active" &&
-      Number(allocation.expires_at_ms) > time;
+    const facts: RestoredAllocationFacts = {
+      id: allocation.id,
+      purpose: allocation.purpose,
+      nodeId: allocation.node_id,
+      observedState: allocation.observed_state,
+      phase: allocation.phase,
+      leaseState: allocation.lease_state,
+      expiresAtMs:
+        allocation.expires_at_ms === null
+          ? null
+          : Number(allocation.expires_at_ms),
+      integrity: integrityFacts(allocation.integrity),
+      controllerEpoch:
+        allocation.controller_epoch === null
+          ? null
+          : Number(allocation.controller_epoch),
+      admission: allocation.admission,
+      controlVersion: Number(allocation.control_version),
+      operationControlVersion:
+        allocation.operation_control === null
+          ? null
+          : Number(allocation.operation_control),
+    };
     // Validation has no tenant Lease. Its authenticated takeover inventory is
     // sufficient to keep it isolated, never to publish it or release its Claim.
-    const internalIsolated =
-      allocation.purpose !== "tenant" &&
-      state.restoredAllocationIds.includes(allocation.id) &&
-      state.oldRuntimeProfiles.some((r) => r.nodeId === allocation.node_id) &&
-      allocation.observed_state === "unknown" &&
-      allocation.admission === "disabled";
-    const quarantined =
-      internalIsolated ||
-      (fresh &&
-        integrity.state === "unknown" &&
-        allocation.observed_state === "unknown" &&
-        allocation.admission === "disabled");
-    if (!healthy && !quarantined)
+    const approval: RestoredAllocationApproval | undefined =
+      recoveryApproval.approveAllocation(facts, {
+        restoredAtMs: state.restoredAtMs,
+        now: time,
+        controllerEpoch:
+          installation === undefined
+            ? undefined
+            : Number(installation.controller_epoch),
+        isolation,
+      });
+    if (approval === undefined)
       throw new Error(
         "Every restored allocation requires fresh matching integrity evidence or explicit cleanup",
       );
-  }
-  for (const nodeId of state.quarantinedNodes)
-    if (!(await store.nodeIsDisabled(nodeId)))
-      throw new Error(
-        "Unknown resources require their Node to remain disabled",
+    if (approval.validBeforeMs !== null)
+      validBeforeMs = Math.min(
+        validBeforeMs ?? approval.validBeforeMs,
+        approval.validBeforeMs,
       );
-  await store.approve(row, state, active, actor, requestId, reason, time);
+  }
+  const quarantinedNodes: QuarantinedNodeFacts[] = await Promise.all(
+    state.quarantinedNodes.map(async (nodeId) => ({
+      nodeId,
+      admission: await store.nodeAdmission(nodeId),
+    })),
+  );
+  if (!recoveryApproval.keepsQuarantinedNodesDisabled(quarantinedNodes))
+    throw new Error("Unknown resources require their Node to remain disabled");
+  await store.approve(row, state, active, actor, requestId, reason, time, {
+    controllerEpoch: installation?.controller_epoch ?? null,
+    validBeforeMs,
+  });
 }

@@ -21,9 +21,28 @@ export {
   dockerImageReferencePath,
   supportsDockerDistributionPlatform,
 } from "./catalog/docker-image-reference.js";
+export {
+  assertDraftGatewayProvenance,
+  draftGatewayReference,
+  prepareDraftManifest,
+  type AdditionalDraftRequirementsInput,
+  type DraftArtifactPlatformInput,
+  type DraftManifestRequirements,
+  type InitialDraftRequirementsInput,
+  type PreparedDraftManifest,
+} from "./catalog/draft-artifact.js";
 export { supportsNodeSshRecipe, supportsPortainerImageAccess } from "./catalog/docker-recipe.js";
 export { supportsPlacementArtifactAccess } from "./catalog/placement-access.js";
 export { ImageValidationService } from "./qualification.js";
+export {
+  ImageValidationLifecycle,
+  type ImageValidationProvisionEvidence,
+  type ImageValidationTerminationCommand,
+  type ImageValidationTerminationDecision,
+  type ImageValidationTerminationFacts,
+  type ImageValidationTerminationReason,
+  type ImageValidationTerminationState,
+} from "./qualification/termination.js";
 export {
   ImagePublicationQualification,
   type ImagePublicationCandidate,

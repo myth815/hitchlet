@@ -1,14 +1,9 @@
 import React from "react";
-import {
-  ComputeClientError,
-  HitchletClient,
-  PreparedConsumerAcquireCommandSchema,
-  PreparedConsumerEndCommandSchema,
-} from "@hitchlet/sdk";
+import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import type {
+  AccessGrant,
   AuthenticatedPrincipal,
   AcquireRequest,
-  PreparedTicketCommand,
   ConsumerTicketSummary,
   ConsumerTicketView,
 } from "@hitchlet/sdk";
@@ -21,8 +16,8 @@ import {
   terminalLabel,
 } from "./format.js";
 import {
+  decodePrepared,
   forgetPrepared,
-  preparedHint,
   readPrepared,
   savePrepared,
   type BrowserTicketCommand,
@@ -782,44 +777,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     );
   }
 
-  async function resumeCommand(item: ReturnType<typeof readPrepared>[number]) {
-    if (!principal) return;
-    const hint = preparedHint(item.command);
-    await runWrite(
-      "恢复原请求中",
-      async (): Promise<string | null> => {
-        const acquire = PreparedConsumerAcquireCommandSchema.safeParse(
-          item.command,
-        );
-        if (acquire.success) {
-          const receipt = await client.tickets.acquire(acquire.data.request, {
-            idempotencyKey: acquire.data.idempotencyKey,
-          });
-          return receipt.ticket.id;
-        }
-        const end = PreparedConsumerEndCommandSchema.safeParse(item.command);
-        if (end.success) {
-          const current = await client.tickets.end(end.data.ticketId, {
-            idempotencyKey: end.data.idempotencyKey,
-          });
-          return current.id;
-        }
-        // This browser may have saved a request before the consumer API migration.
-        const old = await client.legacyTickets.resume(
-          item.command as PreparedTicketCommand,
-        );
-        return "ticket" in old ? old.ticket.id : hint.ticketId;
-      },
-      (ticketId) => {
-        if (hint.idempotencyKey)
-          completeCommand(principal.consumerId, hint.idempotencyKey);
-        setNotice("已取得原请求的服务端结果。");
-        navigate(workspaceHref("tickets", ticketId));
-        if (ticketId) void refreshDetail(ticketId);
-      },
-    );
-  }
-
   const ticket = detail?.id === selectedId ? detail : null;
   const lease = ticket?.lease;
   const currentAccess = React.useRef<{
@@ -839,6 +796,111 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       ? savedGrant
       : null;
   const accessSelection = ticketSelection.current;
+  /**
+   * Shows credentials in memory for the same visible allocation and session.
+   * @param value - The validated current or recovered access grant.
+   * @param selection - Ticket selection when the operation began.
+   * @returns Whether the current view could show the grant.
+   */
+  function showAccessGrant(
+    value: AccessGrant,
+    selection: { readonly id: string | null },
+  ): boolean {
+    const current = currentAccess.current;
+    if (
+      selection !== ticketSelection.current ||
+      value.ticketId !== current?.ticketId ||
+      value.leaseId !== current.leaseId ||
+      value.generation !== current.generation
+    )
+      return false;
+    const auth = value.authentication;
+    const secret =
+      auth.kind === "ephemeral_password"
+        ? auth.password
+        : auth.kind === "ssh_certificate"
+          ? auth.certificate
+          : auth.kind === "ephemeral_private_key"
+            ? auth.privateKey
+            : auth.publicKeyFingerprint;
+    setGrant({
+      ticketId: value.ticketId,
+      leaseId: value.leaseId,
+      generation: value.generation,
+      host: value.access.host,
+      port: value.access.port,
+      username: value.access.username,
+      secret,
+      protocol: value.access.protocol,
+      hostKeyFingerprint: value.access.hostKeyFingerprint,
+      expiresAt: value.access.expiresAt,
+    });
+    if (accessTimer.current !== undefined)
+      window.clearTimeout(accessTimer.current);
+    accessTimer.current = window.setTimeout(() => setGrant(null), 60_000);
+    setNotice(
+      health?.executionMode === "simulator"
+        ? "访问材料仅在本页内存显示 60 秒。Simulator 无法提供真实 SSH/RDP 连接。"
+        : "访问材料仅在本页内存显示 60 秒，请及时妥善保存。",
+    );
+    return true;
+  }
+
+  /**
+   * Replays a supported saved command under the current consumer session.
+   * @param item - Original command saved before transmission.
+   */
+  async function resumeCommand(
+    item: ReturnType<typeof readPrepared>[number],
+  ): Promise<void> {
+    if (!principal) return;
+    const command = decodePrepared(item.command);
+    if (command === undefined) return;
+    const consumerId = principal.consumerId;
+    if (command.kind === "access") {
+      const selection = ticketSelection.current;
+      if (selection.id !== command.ticketId) {
+        navigate(workspaceHref("tickets", command.ticketId));
+        setNotice("已打开原票。票据显示可用后，可恢复访问材料。");
+        return;
+      }
+      if (currentAccess.current?.ticketId !== command.ticketId) {
+        setNotice("请先确认原票的租约处于可用状态。");
+        return;
+      }
+      await runWrite(
+        "恢复访问材料中",
+        () => client.ticketCapabilities.resumeAccess(command),
+        (value) => {
+          if (showAccessGrant(value, selection))
+            completeCommand(consumerId, command.idempotencyKey);
+          else setNotice("已读回原回执。请打开原票后恢复访问材料。");
+        },
+      );
+      return;
+    }
+    await runWrite(
+      "恢复原请求中",
+      async (): Promise<string> => {
+        const options = { idempotencyKey: command.idempotencyKey };
+        if (command.kind === "acquire") {
+          const receipt = await client.tickets.acquire(
+            command.request,
+            options,
+          );
+          return receipt.ticket.id;
+        }
+        const current = await client.tickets.end(command.ticketId, options);
+        return current.id;
+      },
+      (ticketId) => {
+        completeCommand(consumerId, command.idempotencyKey);
+        setNotice("已取得原请求的服务端结果。");
+        navigate(workspaceHref("tickets", ticketId));
+        void refreshDetail(ticketId);
+      },
+    );
+  }
   const canOperate =
     !!principal &&
     principal.role !== "viewer" &&
@@ -861,8 +923,11 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     (ticket?.status === "pending" || ticket?.status === "ready");
   const pendingFor = (kind: BrowserTicketCommand["kind"], ticketId?: string) =>
     commands.some((item) => {
-      const hint = preparedHint(item.command);
-      return hint.kind === kind && (!ticketId || hint.ticketId === ticketId);
+      const command = decodePrepared(item.command);
+      return (
+        command?.kind === kind &&
+        (!ticketId || ("ticketId" in command && command.ticketId === ticketId))
+      );
     });
 
   const viewTitle = !principal
@@ -1477,53 +1542,8 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                                 preparation.confirm();
                                 return value;
                               },
-                              (value) => {
-                                if (
-                                  accessSelection !== ticketSelection.current ||
-                                  value.ticketId !==
-                                    currentAccess.current?.ticketId ||
-                                  value.leaseId !==
-                                    currentAccess.current.leaseId ||
-                                  value.generation !==
-                                    currentAccess.current.generation
-                                )
-                                  return;
-                                const auth = value.authentication;
-                                const secret =
-                                  auth.kind === "ephemeral_password"
-                                    ? auth.password
-                                    : auth.kind === "ssh_certificate"
-                                      ? auth.certificate
-                                      : auth.kind === "ephemeral_private_key"
-                                        ? auth.privateKey
-                                        : auth.kind === "client_public_key"
-                                          ? auth.publicKeyFingerprint
-                                          : "";
-                                setGrant({
-                                  ticketId: value.ticketId,
-                                  leaseId: value.leaseId,
-                                  generation: value.generation,
-                                  host: value.access.host,
-                                  port: value.access.port,
-                                  username: value.access.username,
-                                  secret,
-                                  protocol: value.access.protocol,
-                                  hostKeyFingerprint:
-                                    value.access.hostKeyFingerprint,
-                                  expiresAt: value.access.expiresAt,
-                                });
-                                if (accessTimer.current !== undefined)
-                                  window.clearTimeout(accessTimer.current);
-                                accessTimer.current = window.setTimeout(
-                                  () => setGrant(null),
-                                  60_000,
-                                );
-                                setNotice(
-                                  health?.executionMode === "simulator"
-                                    ? "访问材料仅在本页内存显示 60 秒；Simulator 不提供真实 SSH/RDP 连接能力。"
-                                    : "访问材料仅在本页内存显示 60 秒，请及时妥善保存。",
-                                );
-                              },
+                              (value) =>
+                                showAccessGrant(value, accessSelection),
                             )
                           }
                         >

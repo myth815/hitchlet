@@ -1,4 +1,5 @@
 import type { Storage } from "../index.js";
+import { delegatedAuthorityUntilSql } from "./delegation-authority.js";
 type ReadRow = Record<string, string | number | bigint | null>;
 
 /** Reads ticket facts and grants without interpreting the consumer workflow. */
@@ -15,7 +16,8 @@ export class SQLiteTicketReadStore {
     return this.storage.all<ReadRow>(
       `SELECT t.id,t.consumer_id,t.phase,t.version,t.image_version_id,t.terminal_reason,t.cleanup_status,
              t.created_at_ms,t.updated_at_ms,t.ready_at_ms,t.released_at_ms,
-             l.state AS lease_state,l.claimed_at_ms,l.expires_at_ms
+             l.state AS lease_state,l.claimed_at_ms,l.expires_at_ms,
+             ${delegatedAuthorityUntilSql("t.id")} AS authority_until_ms
       FROM tickets t LEFT JOIN leases l ON l.ticket_id=t.id
       WHERE t.consumer_id=? AND (? IS NULL OR t.phase=?)
         AND (? IS NULL OR t.created_at_ms<? OR (t.created_at_ms=? AND t.id>?))
@@ -26,7 +28,8 @@ export class SQLiteTicketReadStore {
   ticketDetail(ticketId: string, consumerId: string | null = null) {
     return this.storage.get<ReadRow>(
       `SELECT t.*, l.id AS lease_id,l.generation AS lease_generation,l.version AS lease_version,l.state AS lease_state,
-      l.claim_by_ms,l.claimed_at_ms,l.expires_at_ms,l.renew_until_ms,l.revoked_at_ms,a.id AS environment_id,a.machine_id,a.node_id,a.image_artifact_id,n.backend_kind,ia.architecture,ia.guest_os,
+      l.claim_by_ms,l.claimed_at_ms,l.expires_at_ms,l.renew_until_ms,l.revoked_at_ms,
+      ${delegatedAuthorityUntilSql("t.id")} AS authority_until_ms,a.id AS environment_id,a.machine_id,a.node_id,a.image_artifact_id,n.backend_kind,ia.architecture,ia.guest_os,
       (SELECT id FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending') AS renewal_id,
       (SELECT proposed_version FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending') AS renewal_version,
       (SELECT proposed_expires_at_ms FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending') AS renewal_expires,

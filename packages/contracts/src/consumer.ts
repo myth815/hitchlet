@@ -32,6 +32,7 @@ import type {
   TicketClient,
   TicketEvidenceClient,
 } from "./consumer-ticket.js";
+import type { TicketDelegationClient } from "./ticket-delegation.js";
 
 /** 对外资源事件信封；payload经过授权和脱敏，禁止放入秘密或原始Provider输出。 */
 export interface ResourceEvent {
@@ -142,6 +143,8 @@ export interface AcceptedLeaseRequest extends Required<LeaseRequest> {
 
 /** 精简的公开申请输入。必填仅镜像、资源数量与网络配置；其余字段由服务端在受理时归一化。 */
 export interface AcquireRequest {
+  /** Permits the eventual holder to issue child Tickets within this grant. Defaults to false. */
+  readonly delegable?: boolean;
   /** 按 versionId 申请精确版本，或 imageId+alias；别名在受理时固定。 */
   readonly image: ImageSelector;
   /** 资源数量或已经归一化的合同，依所属类型区分。 */
@@ -671,123 +674,6 @@ export interface ComputeClientError extends Error {
   };
 }
 
-/** Existing low-level lifecycle client for integrations that have yet to migrate. */
-export interface LegacyTicketClient {
-  /**
-   * Mounts the configured VS Code package inside the original running Docker environment.
-   * @param ticketId - The caller's active Ticket.
-   * @param request - Confirmed lease ID and environment generation.
-   * @param options - An idempotency key to reuse with the exact original request.
-   * @returns The runtime-verified mount receipt. The consumer can now start the IDE process.
-   */
-  mountVsCode(
-    ticketId: Id,
-    request: import("./tool-pack.js").VsCodeMountRequest,
-    options: { readonly idempotencyKey: string },
-  ): Promise<import("./tool-pack.js").VsCodeMountReceipt>;
-
-  /** Complete persisted ready manifest for the current own lease. */
-  readyInventory(
-    ticketId: Id,
-    query: import("./ready-inventory.js").ReadyInventoryQuery,
-  ): Promise<import("./ready-inventory.js").TicketReadyInventory>;
-  /** Owner-scoped, read-only cleanup proof. */
-  cleanupProof(
-    ticketId: Id,
-    query: import("./cleanup-proof.js").CleanupProofQuery,
-  ): Promise<import("./cleanup-proof.js").TicketCleanupProof>;
-
-  /** Persist commandId before input. A repeated ID never replays unknown native input. */
-  console(
-    ticketId: Id,
-    command: import("./console.js").ConsoleCommand,
-  ): Promise<import("./console.js").ConsoleResult>;
-
-  /** 校验恢复结构版本后原样重放已准备请求，不重读 generation/Lease.version，不更换幂等键；续租只查询或等待原提案。
-   * @param command 原始受控命令，包含身份、截止与幂等参数。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  resume<C extends PreparedTicketCommand>(
-    command: C,
-  ): Promise<TicketCommandResult<C>>;
-  /** 提交精简申请，返回 Ticket 与实际幂等键。网络重试复用同键，未知结果抛带恢复引用的 ComputeClientError。
-   * @param request 经过边界 schema 校验的输入；权限与跨表不变量仍在用例中检查。
-   * @param options 本次调用选项；省略时使用文档默认。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  acquire(
-    request: AcquireRequest,
-    options?: ClientWriteOptions,
-  ): Promise<AcquireReceipt>;
-  /** 返回经过当前调用者范围校验的对象；不存在或不可见统一映射 404。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  get(ticketId: Id): Promise<TicketView>;
-  /** 按当前身份过滤并返回游标页；默认 50，最多 200。
-   * @param query 经过校验的过滤/分页条件。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  list(query?: TicketListQuery): Promise<CursorPage<TicketSummary>>;
-  /** 通过事件提示和有界轮询等待技术 ready；Ticket 先终止则抛 TICKET_TERMINATED，超时/取消仅停止本地等待。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @param options 本次调用选项；省略时使用文档默认。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  waitUntilReady(ticketId: Id, options?: WaitOptions): Promise<ReadyTicketView>;
-  /** 首次接用：新命令要求尚未接用；相同幂等命令重放返回原确认结果。读取并冻结版本，等待原提案确认。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @param options 本次调用选项；省略时使用文档默认。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  claim(ticketId: Id, options?: ClientWriteOptions): Promise<RenewReceipt>;
-  /** 读取当前 generation/Lease.version，提交一次续租并等待 confirmed。202 仅轮询原提案；版本冲突不自动基于新版本另提案。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @param request 经过边界 schema 校验的输入；权限与跨表不变量仍在用例中检查。
-   * @param options 本次调用选项；省略时使用文档默认。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  renew(
-    ticketId: Id,
-    request?: ClientRenewRequest,
-    options?: ClientWriteOptions,
-  ): Promise<RenewReceipt>;
-  /** 恢复指定续租记录；超出保留期可能 404，不能由此推断延期成功。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @param renewalId 可由 owner 查询的持久续租记录标识。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  getRenewal(ticketId: Id, renewalId: Id): Promise<LeaseRenewalView>;
-  /** 确认当前 Lease 已接用后领取短期访问材料；SDK 不记录或缓存材料。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @param options 本次调用选项；省略时使用文档默认。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  getAccess(ticketId: Id, options?: ClientWriteOptions): Promise<AccessGrant>;
-  /** 显式归还临时环境，reclaimable=true 必填。读取当前 generation；返回 releasing 不代表容量已经释放。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @param request 经过边界 schema 校验的输入；权限与跨表不变量仍在用例中检查。
-   * @param options 本次调用选项；省略时使用文档默认。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  release(
-    ticketId: Id,
-    request: {
-      /** 消费者明确确认临时环境可删；必须字面量 true。 */
-      readonly reclaimable: true;
-    },
-    options?: ClientWriteOptions,
-  ): Promise<TicketView>;
-  /** 取消申请并触发必要回收；省略请求相当于未提供可选理由。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @param request 经过边界 schema 校验的输入；权限与跨表不变量仍在用例中检查。
-   * @param options 本次调用选项；省略时使用文档默认。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  cancel(
-    ticketId: Id,
-    request?: CancelRequest,
-    options?: ClientWriteOptions,
-  ): Promise<TicketView>;
-  /** 等待服务端 confirmed cleanup 完成；超时/取消不改变资源状态。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @param options 本次调用选项；省略时使用文档默认。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  waitUntilReleased(
-    ticketId: Id,
-    options?: WaitOptions,
-  ): Promise<ReleasedTicketView>;
-}
-
 /** 消费者可见的镜像逻辑目录摘要。 */
 export interface ImageSummary {
   /** 该对象的稳定标识。 */
@@ -852,6 +738,8 @@ export interface ComputeClient {
   readonly ticketCapabilities: TicketCapabilityClient;
   /** 管理关联资源时所需的交付和归还证据。 */
   readonly ticketEvidence: TicketEvidenceClient;
+  /** 持票人发放、查看及收回自己签发的子票。 */
+  readonly ticketDelegations: TicketDelegationClient;
   /** 只读镜像目录客户端。 */
   readonly images: ImageCatalogClient;
 }

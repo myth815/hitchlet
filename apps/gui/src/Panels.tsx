@@ -12,7 +12,7 @@ import {
   reasonLabel,
   terminalLabel,
 } from "./format.js";
-import { preparedHint, type SavedCommand } from "./prepared.js";
+import { decodePrepared, preparedHint, type SavedCommand } from "./prepared.js";
 
 export function HealthPanel({
   health,
@@ -279,6 +279,7 @@ export function RecoveryPanel({
       </p>
       {commands.map((item, index) => {
         const hint = preparedHint(item.command);
+        const supported = decodePrepared(item.command) !== undefined;
         return (
           <div
             className="recovery-row"
@@ -296,13 +297,17 @@ export function RecoveryPanel({
                 保存于 {dateLabel(item.savedAt)}
               </small>
             </div>
-            <button
-              className="secondary-button"
-              disabled={busy}
-              onClick={() => onResume(item)}
-            >
-              恢复原操作
-            </button>
+            {supported ? (
+              <button
+                className="secondary-button"
+                disabled={busy}
+                onClick={() => onResume(item)}
+              >
+                恢复原操作
+              </button>
+            ) : (
+              <small>原协议已退役，请从「我的 Ticket」核对结果。</small>
+            )}
           </div>
         );
       })}

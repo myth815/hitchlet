@@ -1,3 +1,4 @@
+import { OperationRecovery } from "@hitchlet/execution-engine";
 import { OperationFailureSchema } from "@hitchlet/contracts/internal";
 import {
   AuthorizedCatalogSchema,
@@ -299,11 +300,11 @@ export class ManagementService {
       updatedAtMs: integer(row.updated_at_ms),
       errorCode: typeof row.error_code === "string" ? row.error_code : null,
       ...(firstExecutionFailure ? { firstExecutionFailure } : {}),
-      retryable:
-        row.state === "failed" &&
-        ["allocation.cleanup", "allocation.provision"].includes(
-          String(row.kind),
-        ),
+      retryable: OperationRecovery.canRetry(
+        row.kind,
+        row.state,
+        row.execution_mode,
+      ),
     });
   }
   async operations(actor: ManagementActor, ticketId?: string, limit = 200) {
@@ -363,13 +364,15 @@ export class ManagementService {
     const operation = await this.operationById(actor, id);
     if (!operation.retryable || operation.version !== input.expectedVersion)
       throw new ApplicationError("conflict");
-    await this.operationStore.retryFailedOperation(
+    const retried: boolean = await OperationRecovery.retry(
+      this.operationStore,
       id,
       input.reason,
       this.now(),
       input.expectedVersion,
       { actorId: actor.consumerId, requestId },
     );
+    if (!retried) throw new ApplicationError("conflict");
     return this.operationById(actor, id);
   }
   async authorizeAdmission(

@@ -21,7 +21,7 @@ import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
 import { AdminCommandJournal } from "../src/audit/admin-actions/admin-command-journal.js";
 import type { ConsumerInput } from "@hitchlet/contracts/admin";
-import { OperationWorker } from "../src/execution/operations/operation-worker.js";
+import { createOperationWorker } from "../src/execution/operations/compose-operation-worker.js";
 import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import { createConsumerTicketLifecycle } from "../src/tickets/lifecycle/consumer-ticket-lifecycle.js";
 import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
@@ -141,7 +141,7 @@ describe("profile grant administration and management replay", () => {
         installation = (await f.db.get<{ installation_id: string }>(
           "SELECT installation_id FROM installations",
         ))!.installation_id;
-      const worker = new OperationWorker({
+      const worker = createOperationWorker({
         storage: f.db,
         installationId: installation,
         execution: new PersistentSimulator(join(f.dir, "external")),
@@ -209,7 +209,7 @@ describe("profile grant administration and management replay", () => {
         await f.db.run(
           "UPDATE installations SET controller_epoch=2 WHERE singleton=1",
         );
-        await new OperationWorker({
+        await createOperationWorker({
           storage: f.db,
           installationId: installation,
           controllerEpoch: 2,
@@ -374,7 +374,7 @@ describe("profile grant administration and management replay", () => {
     const installation = (await f.db.get<{ installation_id: string }>(
       "SELECT installation_id FROM installations",
     ))!.installation_id;
-    await new OperationWorker({
+    await createOperationWorker({
       storage: f.db,
       installationId: installation,
       execution: new PersistentSimulator(join(f.dir, "external")),
@@ -832,7 +832,7 @@ describe("D24 management and safe consumer directory", () => {
       installation = (await f.db.get<{ installation_id: string }>(
         "SELECT installation_id FROM installations WHERE singleton=1",
       ))!.installation_id;
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
         storage: f.db,
         installationId: installation,
         execution: new PersistentSimulator(join(f.dir, "external")),
@@ -1544,7 +1544,7 @@ describe("D24 management and safe consumer directory", () => {
       installation = (await f.db.get<{ installation_id: string }>(
         "SELECT installation_id FROM installations",
       ))!.installation_id,
-      worker = new OperationWorker({
+      worker = createOperationWorker({
         storage: f.db,
         installationId: installation,
         execution: new PersistentSimulator(join(f.dir, "external")),
@@ -1694,7 +1694,7 @@ it("returns the existing Ticket rather than rejection when the same acquire key 
   const { sdk } = await acquireSdk(f);
   const key = randomUUID(),
     request = ordinaryRequest(f);
-  const accepted = await sdk.legacyTickets.acquire(request, {
+  const accepted = await sdk.tickets.acquire(request, {
     idempotencyKey: key,
   });
   await f.db.run(
@@ -1703,12 +1703,12 @@ it("returns the existing Ticket rather than rejection when the same acquire key 
   );
   const second = await acquireSdk(f);
   expect(
-    (await second.sdk.legacyTickets.acquire(request, { idempotencyKey: key }))
-      .ticket.id,
+    (await second.sdk.tickets.acquire(request, { idempotencyKey: key })).ticket
+      .id,
   ).toBe(accepted.ticket.id);
   const changed = await acquireSdk(f);
   await expect(
-    changed.sdk.legacyTickets.acquire(
+    changed.sdk.tickets.acquire(
       { ...request, resources: { ...request.resources, cpuMillis: 501 } },
       { idempotencyKey: key },
     ),
@@ -1826,7 +1826,7 @@ it("keeps a lost acquire and failed original-key lookup unknown, then recovers t
     return result;
   });
   await expect(
-    sdk.legacyTickets.acquire(ordinaryRequest(f), {
+    sdk.tickets.acquire(ordinaryRequest(f), {
       idempotencyKey: "lost-original",
       onPrepared: (c) => {
         saved = c;
@@ -1837,12 +1837,18 @@ it("keeps a lost acquire and failed original-key lookup unknown, then recovers t
     code: "NETWORK_RESULT_UNKNOWN",
   });
   mode = "offline";
-  await expect(sdk.legacyTickets.resume(saved)).rejects.toMatchObject({
+  await expect(
+    sdk.tickets.acquire(saved.request, {
+      idempotencyKey: saved.idempotencyKey,
+    }),
+  ).rejects.toMatchObject({
     operationOutcome: null,
     code: "NETWORK_RESULT_UNKNOWN",
   });
   mode = "online";
-  const recovered = await sdk.legacyTickets.resume(saved);
+  const recovered = await sdk.tickets.acquire(saved.request, {
+    idempotencyKey: saved.idempotencyKey,
+  });
   expect(recovered).toHaveProperty("ticket.id");
   expect(
     await f.db.get("SELECT count(*) n FROM tickets WHERE consumer_id=?", [
@@ -1875,7 +1881,7 @@ it("does not claim rejection if the original-key fence cannot be persisted", asy
     );
     const { sdk } = await acquireSdk(f);
     await expect(
-      sdk.legacyTickets.acquire(ordinaryRequest(f), {
+      sdk.tickets.acquire(ordinaryRequest(f), {
         idempotencyKey: "unfenced-key",
       }),
     ).rejects.toMatchObject({ operationOutcome: null, statusCode: 500 });
@@ -1894,7 +1900,7 @@ it("does not claim rejection if the original-key fence cannot be persisted", asy
   const { sdk } = await acquireSdk(f);
   expect(
     (
-      await sdk.legacyTickets.acquire(ordinaryRequest(f), {
+      await sdk.tickets.acquire(ordinaryRequest(f), {
         idempotencyKey: "unfenced-key",
       })
     ).ticket.id,

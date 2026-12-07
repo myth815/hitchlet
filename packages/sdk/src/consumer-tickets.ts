@@ -20,7 +20,7 @@ import type {
   TicketListQuery,
 } from "@hitchlet/contracts/public";
 import { parseResponse } from "./response.js";
-import { freezeDeep, randomKey, readRequest } from "./tickets.js";
+import { freezeDeep, randomKey, readRequest } from "./request.js";
 import { ComputeClientError, HttpTransport, queryString } from "./transport.js";
 
 type ConsumerWrite =

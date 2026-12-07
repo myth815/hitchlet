@@ -26,6 +26,9 @@ import {
   ConsoleCredentialViewSchema,
   ConsoleCommandSchema,
   ConsoleResultSchema,
+  TicketDelegationEntrySchema,
+  TicketDelegationReceiptSchema,
+  TicketDelegationRequestSchema,
   VsCodeMountRequestSchema,
   VsCodeMountReceiptSchema,
 } from "@hitchlet/contracts";
@@ -49,7 +52,7 @@ import { PowerSchemas } from "@hitchlet/contracts/admin";
 import { AdminSchemas } from "../management-http/admin-protocol.js";
 import { managementApiPaths } from "../management-http/management-openapi.js";
 
-export function openApiDocument(consumerTickets: boolean = false) {
+export function openApiDocument() {
   const converted = toPublicJsonSchema() as {
     properties: Record<string, unknown>;
     $defs?: Record<string, unknown>;
@@ -78,6 +81,17 @@ export function openApiDocument(consumerTickets: boolean = false) {
   schemas.ConsoleCredentialView = z.toJSONSchema(ConsoleCredentialViewSchema);
   schemas.ConsoleCommand = z.toJSONSchema(ConsoleCommandSchema);
   schemas.ConsoleResult = z.toJSONSchema(ConsoleResultSchema);
+  schemas.TicketDelegationEntry = z.toJSONSchema(TicketDelegationEntrySchema);
+  schemas.TicketDelegationList = {
+    type: "array",
+    items: { $ref: "#/components/schemas/TicketDelegationEntry" },
+  };
+  schemas.TicketDelegationReceipt = z.toJSONSchema(
+    TicketDelegationReceiptSchema,
+  );
+  schemas.TicketDelegationRequest = z.toJSONSchema(
+    TicketDelegationRequestSchema,
+  );
   schemas.VsCodeMountRequest = z.toJSONSchema(VsCodeMountRequestSchema);
   schemas.VsCodeMountReceipt = z.toJSONSchema(VsCodeMountReceiptSchema);
   const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
@@ -95,15 +109,6 @@ export function openApiDocument(consumerTickets: boolean = false) {
     "422": response("Invalid request", ref("ApiErrorResponse")),
     "429": response("Admission limit", ref("ApiErrorResponse")),
     "503": response("Recovery or storage unavailable", ref("ApiErrorResponse")),
-  };
-  const errorsExceptConflict = {
-    "401": errors["401"],
-    "403": errors["403"],
-    "404": errors["404"],
-    "412": errors["412"],
-    "422": errors["422"],
-    "429": errors["429"],
-    "503": errors["503"],
   };
   const security = [{ bearerAuth: [] }, { sessionCookie: [] }];
   const parameter = (
@@ -473,55 +478,37 @@ export function openApiDocument(consumerTickets: boolean = false) {
         ),
       },
       "/v1/tickets": {
-        get: operation(
-          "List own tickets",
-          "200",
-          consumerTickets ? "ConsumerTicketSummaryPage" : "TicketSummaryPage",
-          {
-            parameters: [
-              parameter("cursor", "query", { type: "string" }, false),
-              parameter(
-                "limit",
-                "query",
-                { type: "integer", minimum: 1, maximum: 200 },
-                false,
-              ),
-              parameter("phase", "query", { type: "string" }, false),
-            ],
-          },
-        ),
-        post: operation(
-          "Acquire a ticket",
-          "202",
-          consumerTickets ? "ConsumerAcquireReceipt" : "AcquireReceipt",
-          {
-            parameters: [
-              parameter("Idempotency-Key", "header", { type: "string" }),
-            ],
-            requestBody: body("AcquireRequest"),
-          },
-        ),
+        get: operation("List own tickets", "200", "ConsumerTicketSummaryPage", {
+          parameters: [
+            parameter("cursor", "query", { type: "string" }, false),
+            parameter(
+              "limit",
+              "query",
+              { type: "integer", minimum: 1, maximum: 200 },
+              false,
+            ),
+            parameter("phase", "query", { type: "string" }, false),
+          ],
+        }),
+        post: operation("Acquire a ticket", "202", "ConsumerAcquireReceipt", {
+          parameters: [
+            parameter("Idempotency-Key", "header", { type: "string" }),
+          ],
+          requestBody: body("AcquireRequest"),
+        }),
       },
       "/v1/tickets/{ticketId}": {
-        get: operation(
-          "Get own ticket",
-          "200",
-          consumerTickets ? "ConsumerTicketView" : "TicketView",
-          {
-            parameters: [
-              parameter("ticketId", "path", { type: "string", format: "uuid" }),
-              parameter("If-None-Match", "header", { type: "string" }, false),
-            ],
-            responses: {
-              "200": response(
-                "Ticket snapshot",
-                ref(consumerTickets ? "ConsumerTicketView" : "TicketView"),
-              ),
-              "304": response("Ticket has not changed"),
-              ...errors,
-            },
+        get: operation("Get own ticket", "200", "ConsumerTicketView", {
+          parameters: [
+            parameter("ticketId", "path", { type: "string", format: "uuid" }),
+            parameter("If-None-Match", "header", { type: "string" }, false),
+          ],
+          responses: {
+            "200": response("Ticket snapshot", ref("ConsumerTicketView")),
+            "304": response("Ticket has not changed"),
+            ...errors,
           },
-        ),
+        }),
         patch: operation("End own ticket", "202", "ConsumerTicketView", {
           parameters: [
             pathId("ticketId"),
@@ -534,6 +521,68 @@ export function openApiDocument(consumerTickets: boolean = false) {
             ...errors,
           },
         }),
+      },
+      "/v1/tickets/{ticketId}/delegations": {
+        get: operation(
+          "List direct Ticket grants",
+          "200",
+          "TicketDelegationList",
+          {
+            parameters: [pathId("ticketId")],
+          },
+        ),
+        post: operation(
+          "Grant a child Ticket",
+          "202",
+          "TicketDelegationReceipt",
+          {
+            description:
+              "Requires tickets:write. A disabled issuer may recover a committed grant with the original key and request.",
+            parameters: [
+              pathId("ticketId"),
+              parameter(
+                "Idempotency-Key",
+                "header",
+                z.toJSONSchema(
+                  TicketDelegationReceiptSchema.shape.idempotencyKey,
+                ),
+              ),
+            ],
+            requestBody: body("TicketDelegationRequest"),
+            responses: {
+              "200": response(
+                "Original child Ticket",
+                ref("TicketDelegationReceipt"),
+              ),
+              "202": response(
+                "Child Ticket queued",
+                ref("TicketDelegationReceipt"),
+              ),
+              ...errors,
+            },
+          },
+        ),
+      },
+      "/v1/tickets/{ticketId}/delegations/{childTicketId}": {
+        delete: operation(
+          "Recall a directly granted Ticket",
+          "202",
+          "TicketDelegationEntry",
+          {
+            parameters: [pathId("ticketId"), pathId("childTicketId")],
+            responses: {
+              "200": response(
+                "Child Ticket released",
+                ref("TicketDelegationEntry"),
+              ),
+              "202": response(
+                "Child Ticket return requested",
+                ref("TicketDelegationEntry"),
+              ),
+              ...errors,
+            },
+          },
+        ),
       },
       "/v1/tickets/{ticketId}/ready-inventory": {
         get: operation(
@@ -590,47 +639,6 @@ export function openApiDocument(consumerTickets: boolean = false) {
           },
         ),
       },
-      ...(!consumerTickets
-        ? {
-            "/v1/tickets/{ticketId}/release": {
-              post: operation("Release a ticket", "202", "TicketView", {
-                parameters: [
-                  parameter("ticketId", "path", {
-                    type: "string",
-                    format: "uuid",
-                  }),
-                  parameter("Idempotency-Key", "header", { type: "string" }),
-                ],
-                requestBody: body("ReleaseRequest"),
-                responses: {
-                  "200": response("Already released", ref("TicketView")),
-                  "202": response("Reclaim in progress", ref("TicketView")),
-                  ...errors,
-                },
-              }),
-            },
-            "/v1/tickets/{ticketId}/cancel": {
-              post: operation("Cancel a ticket", "202", "TicketView", {
-                parameters: [
-                  parameter("ticketId", "path", {
-                    type: "string",
-                    format: "uuid",
-                  }),
-                  parameter("Idempotency-Key", "header", { type: "string" }),
-                ],
-                requestBody: body("CancelRequest"),
-                responses: {
-                  "200": response("Already released", ref("TicketView")),
-                  "202": response(
-                    "Cancellation or reclaim is in progress",
-                    ref("TicketView"),
-                  ),
-                  ...errors,
-                },
-              }),
-            },
-          }
-        : {}),
       "/v1/tickets/{ticketId}/revoke": {
         post: operation("Revoke a ticket as operator", "202", "TicketView", {
           parameters: [
@@ -648,52 +656,6 @@ export function openApiDocument(consumerTickets: boolean = false) {
           },
         }),
       },
-      ...(!consumerTickets
-        ? {
-            "/v1/tickets/{ticketId}/renew": {
-              post: operation(
-                "Propose a lease renewal",
-                "200",
-                "RenewReceipt",
-                {
-                  parameters: [
-                    parameter("ticketId", "path", {
-                      type: "string",
-                      format: "uuid",
-                    }),
-                    parameter("Idempotency-Key", "header", { type: "string" }),
-                  ],
-                  requestBody: body("RenewRequest"),
-                  responses: {
-                    "200": response("Confirmed renewal", ref("RenewReceipt")),
-                    "202": response("Pending renewal", ref("RenewOutcome")),
-                    "409": response("Rejected renewal", ref("RenewOutcome")),
-                    ...errorsExceptConflict,
-                  },
-                },
-              ),
-            },
-            "/v1/tickets/{ticketId}/renewals/{renewalId}": {
-              get: operation(
-                "Get a renewal decision",
-                "200",
-                "LeaseRenewalView",
-                {
-                  parameters: [
-                    parameter("ticketId", "path", {
-                      type: "string",
-                      format: "uuid",
-                    }),
-                    parameter("renewalId", "path", {
-                      type: "string",
-                      format: "uuid",
-                    }),
-                  ],
-                },
-              ),
-            },
-          }
-        : {}),
       "/v1/tickets/{ticketId}/console-credentials": {
         post: operation(
           "Prepare existing workspace interactive access",

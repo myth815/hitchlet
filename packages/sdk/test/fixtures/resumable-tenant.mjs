@@ -13,6 +13,8 @@ import {
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { HitchletClient, ComputeClientError } from "@hitchlet/sdk";
+import { TicketCommands } from "./legacy-ticket-commands.ts";
+import { HttpTransport } from "../../src/transport.ts";
 
 const help = `Usage: node resumable-tenant.mjs <command> [options]
 
@@ -471,8 +473,11 @@ async function main() {
       "INVALID_CONFIGURATION",
       "HITCHLET_DEMO_STATE_DIR must be an absolute path.",
     );
-  const client = new HitchletClient(origin, {
+  const clientOptions = {
     auth: { kind: "bearer", token },
+  };
+  const client = Object.assign(new HitchletClient(origin, clientOptions), {
+    legacyTickets: new TicketCommands(new HttpTransport(origin, clientOptions)),
   });
   const positional =
     command === "renew" && rawArgs[0] && !rawArgs[0].startsWith("--")

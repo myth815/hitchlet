@@ -8,6 +8,20 @@ import type {
 } from "@hitchlet/contracts/lease-access";
 import type { Storage } from "./index.js";
 import { integer, isRecord, type ReadRow } from "./read-projection.js";
+import { delegatedAuthorityUntilSql } from "./tickets/delegation-authority.js";
+import { sqliteCurrentTimeMs } from "./transaction-clock.js";
+
+/** Current authenticated Runtime transport and lease cutoff for a native console action. */
+export interface HyperVConsoleTarget {
+  /** Node configuration carrying the approved Runtime profile. */
+  readonly configJson: string;
+  /** Current verified Provider connection revision. */
+  readonly connectionRevisionId: string;
+  /** Active Controller epoch. */
+  readonly controllerEpoch: number;
+  /** Latest time authorized by the native allocation and its ancestors. */
+  readonly authorizedUntilMs: number;
+}
 
 /** Reads the owner-scoped Lease and native console target from SQLite. */
 export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
@@ -29,7 +43,7 @@ export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
   ): Promise<LeaseAccessContext | undefined> {
     const row: ReadRow | undefined = await this.storage.get<ReadRow>(
       `SELECT t.phase,t.request_json,l.id AS lease_id,l.generation,l.version AS lease_version,l.state AS lease_state,l.claimed_at_ms,l.expires_at_ms,
-    a.desired_state,a.observed_state,a.ownership_json,a.actual_resources_json,a.access_secret_ref,
+    ${delegatedAuthorityUntilSql("t.id")} AS authority_until_ms,a.desired_state,a.observed_state,a.ownership_json,a.actual_resources_json,a.access_secret_ref,
     (SELECT json_extract(o.intent_json,'$.executionMode') FROM operations o WHERE o.allocation_id=a.id AND o.kind='allocation.provision' ORDER BY o.created_at_ms DESC LIMIT 1) AS execution_mode,
     EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id) AS network_revoked,
     EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id) AS storage_revoked
@@ -38,6 +52,7 @@ export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
       [ticketId, consumerId],
     );
     if (row === undefined) return undefined;
+    const authorityUntilMs: number | null = integer(row.authority_until_ms);
     return {
       leaseId: String(row.lease_id),
       leaseVersion: Number(row.lease_version),
@@ -55,6 +70,7 @@ export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
         claimedAtMs: integer(row.claimed_at_ms),
         generation: integer(row.generation),
         expiresAtMs: integer(row.expires_at_ms),
+        ...(authorityUntilMs === null ? {} : { authorityUntilMs }),
         networkRevoked: revocationFlag(row.network_revoked),
         storageRevoked: revocationFlag(row.storage_revoked),
       },
@@ -66,6 +82,60 @@ export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
         undefined,
         row.actual_resources_json,
       ),
+    };
+  }
+
+  /**
+   * Reads a still-authorized native target for this exact provision operation.
+   * @param identity - Native allocation identity from the persisted delivery.
+   * @returns The current transport and expiry, if the original operation still authorizes access.
+   */
+  public async readHyperVConsoleTarget(
+    identity: VmAllocationIdentity,
+  ): Promise<HyperVConsoleTarget | undefined> {
+    const row = await this.storage.get<{
+      config_json: string;
+      connection_revision_id: string;
+      controller_epoch: bigint | number;
+      authorized_until_ms: bigint | number;
+    }>(
+      `WITH authorized_target AS MATERIALIZED (
+         SELECT n.config_json,current.id AS connection_revision_id,installed.controller_epoch,
+           min(l.expires_at_ms,COALESCE(${delegatedAuthorityUntilSql("t.id")},l.expires_at_ms)) AS authorized_until_ms
+         FROM allocations a
+         JOIN operations o ON o.id=? AND o.allocation_id=a.id AND o.kind='allocation.provision' AND o.state='succeeded'
+         JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id AND n.backend_kind='hyperv'
+         JOIN runtime_identities ri ON ri.id=a.runtime_identity_id AND ri.backend_kind='hyperv'
+         JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=ri.id AND pc.backend_kind='hyperv'
+         JOIN provider_connection_revisions current ON current.id=pc.current_revision_id AND current.connection_id=pc.id AND current.verified_runtime_identity_id=ri.id
+         JOIN provider_connection_revisions frozen ON frozen.id=o.connection_revision_id AND frozen.connection_id=pc.id AND frozen.verified_runtime_identity_id=ri.id
+         JOIN installations installed ON installed.singleton=1
+         JOIN leases l ON l.allocation_id=a.id AND l.state='active' AND l.claimed_at_ms IS NOT NULL
+         JOIN tickets t ON t.id=l.ticket_id AND t.phase='ready'
+         WHERE a.id=? AND a.runtime_identity_id=? AND a.generation=? AND a.control_version=? AND o.control_version=a.control_version
+           AND o.generation=a.generation AND o.connection_revision_id=? AND installed.installation_id=?
+           AND a.desired_state='present' AND a.observed_state='running'
+           AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id)
+           AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r
+             ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)
+       )
+       SELECT * FROM authorized_target WHERE authorized_until_ms>${sqliteCurrentTimeMs}`,
+      [
+        identity.operationId,
+        identity.allocationId,
+        identity.runtimeIdentityId,
+        identity.generation,
+        identity.controlVersion,
+        identity.connectionRevisionId,
+        identity.installationId,
+      ],
+    );
+    if (row === undefined) return undefined;
+    return {
+      configJson: row.config_json,
+      connectionRevisionId: row.connection_revision_id,
+      controllerEpoch: Number(row.controller_epoch),
+      authorizedUntilMs: Number(row.authorized_until_ms),
     };
   }
 

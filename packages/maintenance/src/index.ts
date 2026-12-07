@@ -5,6 +5,18 @@ export {
     type PruneMaintenanceHistory,
 } from "./coordinator.js";
 export {
+    RecoveryApprovalPolicy,
+    type RecoveryIsolationFacts,
+    type QuarantinedNodeFacts,
+    type RestoredAllocationApproval,
+    type RestoredAllocationFacts,
+    type RestoredAllocationIntegrity,
+} from "./recovery-approval.js";
+export {
+    HistoryRetentionPolicy,
+    type HistoryRetentionWindow,
+} from "./history-retention.js";
+export {
     bindingHash,
     executionConditionKey,
     executionContext,
@@ -22,6 +34,14 @@ export {
 export {
     PowerExecutionLifecycle,
     type PowerExecutionEffect,
+    type HostPowerHandshakeDecision,
+    type HostPowerAcceptedDecision,
+    type HostPowerCancelDecision,
+    type HostPowerCancelDirectiveDecision,
+    type HostPowerCommitDecision,
+    type HostPowerFinishCancellationDecision,
+    type HostPowerIgnoreDecision,
+    type HostPowerPrepareDecision,
     type PowerExecutionTransition,
     type PowerMachinePatch,
     type PowerMaintenanceHoldReleaseEffect,

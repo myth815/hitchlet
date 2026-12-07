@@ -1,4 +1,5 @@
 import type { Storage } from "../index.js";
+import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import type {
   TicketDeadline,
   TicketDeadlineStore,
@@ -69,7 +70,12 @@ export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
           WHERE id=? AND phase=? AND version=?
             AND (? IS NULL OR EXISTS(SELECT 1 FROM installations WHERE singleton=1 AND controller_epoch=?))
             AND (? IS NULL OR EXISTS(SELECT 1 FROM allocations a WHERE a.ticket_id=tickets.id AND a.desired_state='present' AND a.control_version=?))
-            AND (? IS NULL OR EXISTS(SELECT 1 FROM operations o WHERE o.id=? AND o.owner_token=? AND o.version=? AND o.state='succeeded' AND o.controller_epoch=?))
+            AND (? IS NULL OR EXISTS(
+              SELECT 1 FROM operations o JOIN allocations own ON own.id=o.allocation_id
+              WHERE o.id=? AND o.kind='allocation.provision' AND own.ticket_id=tickets.id
+                AND o.owner_token=? AND o.version=? AND o.state='succeeded' AND o.controller_epoch=?
+                AND o.locked_until_ms>max(?,${sqliteCurrentTimeMs})
+            ))
             AND (? IS NULL OR CASE WHEN phase='ready' THEN EXISTS(
               SELECT 1 FROM leases l WHERE l.ticket_id=tickets.id AND (l.claimed_at_ms IS NOT NULL)=?
                 AND ((l.claimed_at_ms IS NULL AND l.claim_by_ms<=?) OR l.expires_at_ms<=?)
@@ -90,6 +96,7 @@ export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
           input.auditToken ?? null,
           input.auditOperationVersion ?? null,
           input.expectedEpoch ?? null,
+          now,
           input.verifyDueDeadline === true ? 1 : null,
           input.expectedFirstUse === undefined
             ? null

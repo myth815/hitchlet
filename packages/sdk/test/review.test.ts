@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ComputeClientError, HitchletClient } from "../src/index.js";
+import { ComputeClientError } from "../src/index.js";
+import { LegacyFixtureClient as HitchletClient } from "./fixtures/legacy-client.js";
 import { HttpTransport } from "../src/transport.js";
 import type { PreparedTicketCommand } from "@hitchlet/contracts/public";
 

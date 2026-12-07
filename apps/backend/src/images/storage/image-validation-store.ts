@@ -1,17 +1,24 @@
+import { sqliteCurrentTimeMs } from "@hitchlet/sqlite/execution";
+import {
+  localImageEvictionBlockedSql,
+  localImageInUseSql,
+} from "./cache-eviction-references.js";
 import { randomUUID } from "node:crypto";
 import type { Storage } from "../../persistence/index.js";
-import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
-import { containerGroupFromRequirements } from "@hitchlet/contracts/internal";
-import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
+import {
+  assertDraftGatewayProvenance,
+  draftGatewayReference,
+  prepareDraftManifest,
+  type AdditionalDraftRequirementsInput,
+  type DraftArtifactPlatformInput,
+  type DraftManifestRequirements,
+  type InitialDraftRequirementsInput,
+  type PreparedDraftManifest,
+} from "@hitchlet/images";
 import {
   hash,
   integer,
-  normalizeDraftRequirements,
   parseJson,
-  safeMountPath,
-  safeRelativePath,
-  validateArtifact,
-  validateBootstrapAndAccess,
   type Row,
 } from "../../persistence/row-values.js";
 
@@ -61,62 +68,22 @@ export class SQLiteImageValidationStore {
       })),
     };
   }
-  async createDraft(input: {
-    name: string;
-    description?: string;
-    version: string;
-    backendKind?: "portainer" | "tart" | "hyperv";
-    kind?: "container" | "vm";
-    architecture: "amd64" | "arm64";
-    guestOs?: "linux" | "macos" | "windows";
-    artifactRef: string;
-    digest: string;
-    minimumResources: {
-      cpuMillis: number;
-      memoryMiB: number;
-      scratchMiB: number;
-    };
-    bootstrap: unknown;
-    access: unknown;
-    containerGroup?: unknown;
-    authorizedConsumerIds: readonly string[];
-  }) {
-    const platform = draftPlatform(input);
-    validateBootstrapAndAccess(
-      input.bootstrap,
-      input.access,
-      input.containerGroup,
-    );
-    if (
-      !Object.values(input.minimumResources).every(Number.isSafeInteger) ||
-      input.minimumResources.cpuMillis < 1 ||
-      input.minimumResources.memoryMiB < 1 ||
-      input.minimumResources.scratchMiB < 0
-    )
-      throw new RangeError("Invalid minimum resources");
+  async createDraft(
+    input: DraftArtifactPlatformInput &
+      InitialDraftRequirementsInput & {
+        name: string;
+        description?: string;
+        version: string;
+        authorizedConsumerIds: readonly string[];
+      },
+  ) {
+    const manifest: PreparedDraftManifest = prepareDraftManifest(input);
+    const { platform, requirements }: PreparedDraftManifest = manifest;
+    await verifyGatewaySource(this.db, requirements, platform.architecture);
     const imageId = randomUUID(),
       versionId = randomUUID(),
       artifactId = randomUUID(),
       time = this.now();
-    const requirements = {
-      bootstrap: input.bootstrap,
-      requiredCapabilities: [] as string[],
-      ...(input.containerGroup === undefined
-        ? {}
-        : { containerGroup: input.containerGroup }),
-    };
-    await verifyGatewaySource(this.db, requirements, input.architecture);
-    const manifest = {
-      requirements,
-      access: input.access,
-      platform: {
-        provider: platform.backendKind,
-        kind: platform.kind,
-        architecture: input.architecture,
-        guestOs: platform.guestOs,
-      },
-      minimumResources: input.minimumResources,
-    };
     const statements: import("../../persistence/protocol.js").Statement[] = [
       {
         kind: "run",
@@ -141,7 +108,7 @@ export class SQLiteImageValidationStore {
         params: [
           artifactId,
           versionId,
-          platform.backendKind,
+          platform.provider,
           platform.kind,
           input.architecture,
           platform.guestOs,
@@ -193,31 +160,16 @@ export class SQLiteImageValidationStore {
       architecture: input.architecture,
     };
   }
-  async createVersion(input: {
-    imageId: string;
-    version: string;
-    backendKind?: "portainer" | "tart" | "hyperv";
-    kind?: "container" | "vm";
-    architecture: "amd64" | "arm64";
-    guestOs?: "linux" | "macos" | "windows";
-    artifactRef: string;
-    digest: string;
-    minimumResources: {
-      cpuMillis: number;
-      memoryMiB: number;
-      scratchMiB: number;
-    };
-    requirements: unknown;
-    access: unknown;
-  }) {
-    const platform = draftPlatform(input);
-    const requirements = normalizeDraftRequirements(input.requirements);
-    validateBootstrapAndAccess(
-      requirements.bootstrap,
-      input.access,
-      requirements.containerGroup,
-    );
-    await verifyGatewaySource(this.db, requirements, input.architecture);
+  async createVersion(
+    input: DraftArtifactPlatformInput &
+      AdditionalDraftRequirementsInput & {
+        imageId: string;
+        version: string;
+      },
+  ) {
+    const manifest: PreparedDraftManifest = prepareDraftManifest(input);
+    const { platform, requirements }: PreparedDraftManifest = manifest;
+    await verifyGatewaySource(this.db, requirements, platform.architecture);
     const image = await this.db.get<Row>(
       "SELECT id FROM images WHERE id=? AND status='active'",
       [input.imageId],
@@ -226,17 +178,6 @@ export class SQLiteImageValidationStore {
     const versionId = randomUUID();
     const artifactId = randomUUID();
     const time = this.now();
-    const manifest = {
-      requirements,
-      access: input.access,
-      platform: {
-        provider: platform.backendKind,
-        kind: platform.kind,
-        architecture: input.architecture,
-        guestOs: platform.guestOs,
-      },
-      minimumResources: input.minimumResources,
-    };
     await this.db.batchTransaction([
       {
         kind: "run",
@@ -256,7 +197,7 @@ export class SQLiteImageValidationStore {
         params: [
           artifactId,
           versionId,
-          platform.backendKind,
+          platform.provider,
           platform.kind,
           input.architecture,
           platform.guestOs,
@@ -282,30 +223,11 @@ export class SQLiteImageValidationStore {
   }
   async addDraftArtifact(
     versionId: string,
-    input: {
-      backendKind?: "portainer" | "tart" | "hyperv";
-      kind?: "container" | "vm";
-      architecture: "amd64" | "arm64";
-      guestOs?: "linux" | "macos" | "windows";
-      artifactRef: string;
-      digest: string;
-      minimumResources: {
-        cpuMillis: number;
-        memoryMiB: number;
-        scratchMiB: number;
-      };
-      requirements: unknown;
-      access: unknown;
-    },
+    input: DraftArtifactPlatformInput & AdditionalDraftRequirementsInput,
   ) {
-    const platform = draftPlatform(input);
-    const requirements = normalizeDraftRequirements(input.requirements);
-    validateBootstrapAndAccess(
-      requirements.bootstrap,
-      input.access,
-      requirements.containerGroup,
-    );
-    await verifyGatewaySource(this.db, requirements, input.architecture);
+    const manifest: PreparedDraftManifest = prepareDraftManifest(input);
+    const { platform, requirements }: PreparedDraftManifest = manifest;
+    await verifyGatewaySource(this.db, requirements, platform.architecture);
     const version = await this.db.get<Row>(
       "SELECT status,entity_version FROM image_versions WHERE id=?",
       [versionId],
@@ -321,7 +243,7 @@ export class SQLiteImageValidationStore {
         params: [
           id,
           versionId,
-          platform.backendKind,
+          platform.provider,
           platform.kind,
           input.architecture,
           platform.guestOs,
@@ -392,7 +314,18 @@ export class SQLiteImageValidationStore {
       await this.db.batchTransaction([
         {
           kind: "run",
-          sql: "INSERT INTO operations(id,node_id,runtime_identity_id,connection_revision_id,image_artifact_id,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,created_at_ms,updated_at_ms) SELECT ?,n.id,n.runtime_identity_id,r.id,?,i.controller_epoch,'image-cache.pull',?,?,'planned',?,?,?,?,? FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id JOIN provider_connection_revisions r ON r.id=pc.current_revision_id JOIN installations i ON i.singleton=1 JOIN image_artifacts a ON a.id=? AND a.backend_kind=n.backend_kind WHERE n.id=? AND n.admission='enabled' AND m.admission='enabled' AND m.source='local' AND pc.enabled=1 AND r.verified_runtime_identity_id=n.runtime_identity_id AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.node_id=n.id AND o.image_artifact_id=a.id AND o.kind IN ('image-cache.pull','image-cache.evict') AND o.state IN ('planned','running','unknown')) AND NOT EXISTS(SELECT 1 FROM image_caches c JOIN image_artifacts ca ON ca.id=c.image_artifact_id WHERE c.node_id=n.id AND ca.content_digest=a.content_digest AND c.observed_state='evicting')",
+          sql: `INSERT INTO operations(id,node_id,runtime_identity_id,connection_revision_id,image_artifact_id,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,created_at_ms,updated_at_ms)
+            SELECT ?,n.id,n.runtime_identity_id,r.id,?,i.controller_epoch,'image-cache.pull',?,?,'planned',?,?,?,?,?
+            FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id
+            JOIN provider_connection_revisions r ON r.id=pc.current_revision_id JOIN installations i ON i.singleton=1
+            JOIN image_artifacts a ON a.id=? AND a.backend_kind=n.backend_kind
+            WHERE n.id=? AND n.runtime_identity_id=? AND r.id=? AND a.content_digest=?
+              AND n.admission='enabled' AND m.admission='enabled' AND m.source='local'
+              AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id AND r.verified_runtime_identity_id=n.runtime_identity_id
+              AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.node_id=n.id AND o.image_artifact_id=a.id
+                AND o.kind IN ('image-cache.pull','image-cache.evict') AND o.state IN ('planned','running','unknown'))
+              AND NOT EXISTS(SELECT 1 FROM image_caches c JOIN image_artifacts ca ON ca.id=c.image_artifact_id
+                WHERE c.node_id=n.id AND ca.content_digest=a.content_digest AND c.observed_state='evicting')`,
           params: [
             operationId,
             input.artifactId,
@@ -405,7 +338,11 @@ export class SQLiteImageValidationStore {
             time,
             input.artifactId,
             input.nodeId,
+            String(intent.runtimeIdentityId),
+            String(intent.connectionRevisionId),
+            String(intent.digest),
           ],
+          expectChanges: 1,
         },
         {
           kind: "run",
@@ -416,20 +353,21 @@ export class SQLiteImageValidationStore {
             operationId,
             input.artifactId,
           ],
+          expectChanges: 1,
         },
       ]);
+      return { state: "queued", operationId, digest: target.content_digest };
     } catch (error) {
       if (
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        error.code === "STORAGE_CAS_FAILED"
+        !error ||
+        typeof error !== "object" ||
+        !("code" in error) ||
+        error.code !== "STORAGE_CAS_FAILED"
       )
-        return { state: "conflict" as const };
-      throw error;
+        throw error;
     }
     const active = await this.db.get<Row>(
-      "SELECT id,kind FROM operations WHERE node_id=? AND image_artifact_id=? AND kind IN ('image-cache.pull','image-cache.evict') AND state IN ('planned','running','unknown') ORDER BY created_at_ms DESC LIMIT 1",
+      "SELECT id,kind,json_extract(intent_json,'$.digest') AS digest FROM operations WHERE node_id=? AND image_artifact_id=? AND kind IN ('image-cache.pull','image-cache.evict') AND state IN ('planned','running','unknown') ORDER BY created_at_ms DESC LIMIT 1",
       [input.nodeId, input.artifactId],
     );
     if (!active) return { state: "conflict" as const };
@@ -438,13 +376,26 @@ export class SQLiteImageValidationStore {
     return {
       state: "queued",
       operationId: String(active.id),
-      digest: target.content_digest,
+      digest: active.digest,
     };
   }
 
   async planCacheEviction(input: { nodeId: string; artifactId: string }) {
+    const scope = {
+      nodeId: "c.node_id",
+      artifactId: "c.image_artifact_id",
+      digest: "a.content_digest",
+    };
     const cached = await this.db.get<Row>(
-      "SELECT c.observed_state,c.local_ref,c.digest_verified_at_ms,a.content_digest,n.runtime_identity_id,r.id AS revision_id FROM image_caches c JOIN image_artifacts a ON a.id=c.image_artifact_id JOIN nodes n ON n.id=c.node_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE c.node_id=? AND c.image_artifact_id=? AND c.observed_state='ready' AND c.digest_verified_at_ms IS NOT NULL AND c.local_ref=a.content_digest AND (c.pinned_until_ms IS NULL OR c.pinned_until_ms<=?) AND NOT EXISTS(SELECT 1 FROM allocations x JOIN image_artifacts xa ON xa.id=x.image_artifact_id WHERE xa.content_digest=a.content_digest AND x.cleanup_status<>'complete') AND NOT EXISTS(SELECT 1 FROM image_validations v JOIN image_artifacts va ON va.id=v.image_artifact_id WHERE va.content_digest=a.content_digest AND v.state IN ('queued','running','releasing') AND json_extract(v.checks_json,'$.scheduler') IN ('queued','running'))",
+      `SELECT a.content_digest,n.runtime_identity_id,r.id AS revision_id
+         FROM image_caches c JOIN image_artifacts a ON a.id=c.image_artifact_id
+         JOIN nodes n ON n.id=c.node_id
+         JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id
+         JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id
+        WHERE c.node_id=? AND c.image_artifact_id=? AND c.observed_state='ready'
+          AND c.digest_verified_at_ms IS NOT NULL AND c.local_ref=a.content_digest
+          AND (c.pinned_until_ms IS NULL OR c.pinned_until_ms<=?)
+          AND NOT ${localImageInUseSql(scope)}`,
       [input.nodeId, input.artifactId, this.now()],
     );
     if (!cached)
@@ -479,7 +430,18 @@ export class SQLiteImageValidationStore {
       await this.db.batchTransaction([
         {
           kind: "run",
-          sql: "INSERT INTO operations(id,node_id,runtime_identity_id,connection_revision_id,image_artifact_id,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,created_at_ms,updated_at_ms) SELECT ?,n.id,n.runtime_identity_id,r.id,?,i.controller_epoch,'image-cache.evict',?,?,'planned',?,?,?,?,? FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id JOIN provider_connection_revisions r ON r.id=pc.current_revision_id JOIN installations i ON i.singleton=1 JOIN image_caches c ON c.node_id=n.id AND c.image_artifact_id=? AND c.observed_state='ready' AND c.digest_verified_at_ms IS NOT NULL AND c.local_ref=? AND (c.pinned_until_ms IS NULL OR c.pinned_until_ms<=?) JOIN image_artifacts a ON a.id=c.image_artifact_id WHERE n.id=? AND r.verified_runtime_identity_id=n.runtime_identity_id AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.node_id=n.id AND o.image_artifact_id=c.image_artifact_id AND o.kind IN ('image-cache.pull','image-cache.evict') AND o.state IN ('planned','running','unknown')) AND NOT EXISTS(SELECT 1 FROM allocations x JOIN image_artifacts xa ON xa.id=x.image_artifact_id WHERE xa.content_digest=a.content_digest AND x.cleanup_status<>'complete') AND NOT EXISTS(SELECT 1 FROM image_validations v JOIN image_artifacts va ON va.id=v.image_artifact_id WHERE va.content_digest=a.content_digest AND v.state IN ('queued','running','releasing') AND json_extract(v.checks_json,'$.scheduler') IN ('queued','running'))",
+          sql: `INSERT INTO operations(id,node_id,runtime_identity_id,connection_revision_id,image_artifact_id,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,created_at_ms,updated_at_ms)
+                  SELECT ?,n.id,n.runtime_identity_id,r.id,?,i.controller_epoch,'image-cache.evict',?,?,'planned',?,?,?,?,?
+                    FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id
+                    JOIN provider_connection_revisions r ON r.id=pc.current_revision_id
+                    JOIN installations i ON i.singleton=1
+                    JOIN image_caches c ON c.node_id=n.id
+                    JOIN image_artifacts a ON a.id=c.image_artifact_id
+                   WHERE c.image_artifact_id=? AND c.observed_state='ready' AND c.digest_verified_at_ms IS NOT NULL
+                     AND c.local_ref=? AND c.local_ref=a.content_digest AND (c.pinned_until_ms IS NULL OR c.pinned_until_ms<=max(?, ${sqliteCurrentTimeMs}))
+                     AND n.id=? AND n.runtime_identity_id=? AND r.id=? AND r.verified_runtime_identity_id=n.runtime_identity_id
+                     AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.node_id=n.id AND o.image_artifact_id=c.image_artifact_id AND o.kind='image-cache.evict' AND o.state IN ('planned','running','unknown'))
+                     AND NOT ${localImageEvictionBlockedSql(scope)}`,
           params: [
             operationId,
             input.artifactId,
@@ -494,16 +456,17 @@ export class SQLiteImageValidationStore {
             String(cached.content_digest),
             time,
             input.nodeId,
+            String(cached.runtime_identity_id),
+            String(cached.revision_id),
           ],
+          expectChanges: 1,
         },
         {
           kind: "run",
-          sql: "UPDATE image_caches SET desired_state='absent',observed_state='evicting' WHERE node_id=? AND image_artifact_id=? AND observed_state='ready' AND digest_verified_at_ms IS NOT NULL AND local_ref=? AND (pinned_until_ms IS NULL OR pinned_until_ms<=?) AND NOT EXISTS(SELECT 1 FROM allocations x JOIN image_artifacts xa ON xa.id=x.image_artifact_id WHERE xa.content_digest=(SELECT content_digest FROM image_artifacts WHERE id=image_caches.image_artifact_id) AND x.cleanup_status<>'complete') AND NOT EXISTS(SELECT 1 FROM image_validations v JOIN image_artifacts va ON va.id=v.image_artifact_id WHERE va.content_digest=(SELECT content_digest FROM image_artifacts WHERE id=image_caches.image_artifact_id) AND v.state IN ('queued','running','releasing') AND json_extract(v.checks_json,'$.scheduler') IN ('queued','running')) AND NOT EXISTS(SELECT 1 FROM image_caches other JOIN image_artifacts oa ON oa.id=other.image_artifact_id WHERE oa.content_digest=? AND NOT(other.node_id=image_caches.node_id AND other.image_artifact_id=image_caches.image_artifact_id) AND other.observed_state='ready') AND EXISTS(SELECT 1 FROM operations WHERE id=? AND kind='image-cache.evict' AND state='planned')",
+          sql: "UPDATE image_caches SET desired_state='absent',observed_state='evicting' WHERE node_id=? AND image_artifact_id=? AND observed_state='ready' AND digest_verified_at_ms IS NOT NULL AND local_ref=? AND EXISTS(SELECT 1 FROM operations WHERE id=? AND kind='image-cache.evict' AND state='planned')",
           params: [
             input.nodeId,
             input.artifactId,
-            String(cached.content_digest),
-            time,
             String(cached.content_digest),
             operationId,
           ],
@@ -535,109 +498,31 @@ export class SQLiteImageValidationStore {
   }
 }
 
-function draftPlatform(input: {
-  backendKind?: "portainer" | "tart" | "hyperv";
-  kind?: "container" | "vm";
-  architecture: "amd64" | "arm64";
-  guestOs?: "linux" | "macos" | "windows";
-  artifactRef: string;
-  digest: string;
-  bootstrap?: unknown;
-  requirements?: unknown;
-  access: unknown;
-  minimumResources: {
-    cpuMillis: number;
-    memoryMiB: number;
-    scratchMiB: number;
-  };
-}) {
-  const backendKind = input.backendKind ?? "portainer";
-  const kind = input.kind ?? "container";
-  const guestOs = input.guestOs ?? "linux";
-  if (backendKind === "portainer") {
-    validateArtifact(input.artifactRef, input.digest);
-    if (kind !== "container" || guestOs !== "linux")
-      throw new RangeError("Portainer artifacts must be Linux containers");
-    return { backendKind, kind, guestOs } as const;
-  }
-  const requirements = input.requirements;
-  const bootstrap =
-    input.bootstrap ??
-    (requirements &&
-    typeof requirements === "object" &&
-    !Array.isArray(requirements)
-      ? (requirements as Record<string, unknown>).bootstrap
-      : undefined);
-  const access = input.access as Record<string, unknown> | null;
-  const mechanism =
-    bootstrap && typeof bootstrap === "object" && !Array.isArray(bootstrap)
-      ? (bootstrap as Record<string, unknown>).mechanism
-      : undefined;
-  const platformBootstrap =
-    backendKind === "hyperv" &&
-    guestOs === "linux" &&
-    mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP;
-  if (
-    kind !== "vm" ||
-    input.architecture !== (backendKind === "hyperv" ? "amd64" : "arm64") ||
-    !(
-      backendKind === "hyperv" ? ["linux", "windows"] : ["linux", "macos"]
-    ).includes(guestOs) ||
-    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(input.artifactRef) ||
-    !/^sha256:[a-f0-9]{64}$/.test(input.digest) ||
-    (backendKind === "tart" && input.minimumResources.scratchMiB !== 0) ||
-    !bootstrap ||
-    typeof bootstrap !== "object" ||
-    Array.isArray(bootstrap) ||
-    (!platformBootstrap &&
-      mechanism !==
-        (backendKind === "hyperv"
-          ? "hyperv-guest-bootstrap-v1"
-          : "tart-guest-bootstrap-v1")) ||
-    (bootstrap as Record<string, unknown>).contractVersion !== "1" ||
-    (bootstrap as Record<string, unknown>).identityReset !== true ||
-    !access ||
-    !Array.isArray(access.accessProtocols) ||
-    access.accessProtocols.length !== 1 ||
-    access.accessProtocols[0] !== "ssh" ||
-    !Array.isArray(access.ports) ||
-    access.ports.length !== 1 ||
-    access.ports[0] !== 22 ||
-    access.discovery !== "guest_ipv4" ||
-    access.readiness !== "authenticated_ssh"
-  )
-    throw new RangeError(
-      "VM drafts require a matching local OS/architecture template, backend guest bootstrap and SSH-only access; Tart requires zero scratch minimum",
-    );
-  return { backendKind, kind, guestOs } as const;
-}
-
-/** Optional catalog identifiers are provenance, not a separate lease or approval. */
+/** Reads optional gateway provenance for the Images draft policy. */
 async function verifyGatewaySource(
   db: Storage,
-  requirements: unknown,
-  architecture: string,
-) {
-  const group = containerGroupFromRequirements(requirements);
-  if (!group) return;
-  const g = group.gateway;
-  validateArtifact(g.artifactRef, g.digest);
-  if (!g.imageArtifactId) return;
+  requirements: DraftManifestRequirements,
+  architecture: DraftArtifactPlatformInput["architecture"],
+): Promise<void> {
+  const gateway = draftGatewayReference(requirements);
+  if (!gateway?.imageArtifactId) return;
   const source = await db.get<Row>(
     "SELECT image_version_id,artifact_ref,content_digest,backend_kind,environment_kind,architecture,guest_os FROM image_artifacts WHERE id=?",
-    [g.imageArtifactId],
+    [gateway.imageArtifactId],
   );
-  if (
-    !source ||
-    source.image_version_id !== g.imageVersionId ||
-    source.artifact_ref !== g.artifactRef ||
-    source.content_digest !== g.digest ||
-    source.backend_kind !== "portainer" ||
-    source.environment_kind !== "container" ||
-    source.architecture !== architecture ||
-    source.guest_os !== "linux"
-  )
-    throw new RangeError(
-      "Gateway catalog provenance differs from its frozen artifact",
-    );
+  assertDraftGatewayProvenance(
+    gateway,
+    architecture,
+    source
+      ? {
+          versionId: source.image_version_id,
+          artifactRef: source.artifact_ref,
+          digest: source.content_digest,
+          provider: source.backend_kind,
+          kind: source.environment_kind,
+          architecture: source.architecture,
+          guestOs: source.guest_os,
+        }
+      : undefined,
+  );
 }

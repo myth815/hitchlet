@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HitchletClient, ComputeClientError } from "../src/index.js";
+import {
+  ComputeClientError,
+  HitchletClient as PublicHitchletClient,
+} from "../src/index.js";
+import { LegacyFixtureClient as HitchletClient } from "./fixtures/legacy-client.js";
 import type { PreparedTicketCommand } from "@hitchlet/contracts/public";
 
 const ids = {
@@ -118,6 +122,93 @@ function acquireRequest() {
   };
 }
 
+it("recovers the exact delegation and checks the echoed key for the same parent", async () => {
+  const requested = { recipientId: ids.consumer, request: acquireRequest() };
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockRejectedValueOnce(new Error("response lost"))
+    .mockRejectedValueOnce(new Error("retry response lost"))
+    .mockResolvedValueOnce(
+      response({
+        parentTicketId: ids.ticket,
+        ticketId: ids.lease,
+        idempotencyKey: "another-grant",
+        replayed: true,
+      }),
+    );
+  const { grant } = new PublicHitchletClient("https://hitchlet.invalid", {
+    fetch: fetcher,
+  }).ticketDelegations;
+  const unknown = await grant(ids.ticket, requested, {
+    idempotencyKey: "grant-one",
+  }).catch((error: unknown) => error);
+  expect(unknown).toBeInstanceOf(ComputeClientError);
+  if (!(unknown instanceof ComputeClientError))
+    throw new Error("Expected SDK error");
+  const original = unknown.recovery.preparedDelegation;
+  expect(original).toEqual({
+    parentTicketId: ids.ticket,
+    idempotencyKey: "grant-one",
+    request: requested,
+  });
+  if (original === undefined) throw new Error("Missing original delegation");
+  await expect(
+    grant(original.parentTicketId, original.request, {
+      idempotencyKey: original.idempotencyKey,
+    }),
+  ).rejects.toMatchObject({
+    code: "INVALID_RESPONSE",
+    recovery: { preparedDelegation: original },
+  });
+  for (const [url, init] of fetcher.mock.calls) {
+    expect(String(url)).toBe(
+      `https://hitchlet.invalid/v1/tickets/${ids.ticket}/delegations`,
+    );
+    expect(new Headers(init?.headers).get("idempotency-key")).toBe("grant-one");
+    expect(init?.body).toBe(JSON.stringify(requested));
+  }
+});
+
+it("exposes a durable rejection only for the keyed delegation and rejects invalid keys before sending", async () => {
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
+    response(
+      {
+        error: {
+          code: "environment_unsupported",
+          message: "unsupported",
+          details: {},
+          requestId: ids.renewal,
+          retryable: false,
+          operationOutcome: "rejected",
+        },
+      },
+      409,
+    ),
+  );
+  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+    fetch: fetcher,
+  });
+  const request = { recipientId: ids.consumer, request: acquireRequest() };
+  const onPrepared = vi.fn();
+  await expect(
+    client.ticketDelegations.grant(ids.ticket, request, {
+      idempotencyKey: "grant\ninvalid",
+      onPrepared,
+    }),
+  ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+  expect(onPrepared).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+  await expect(
+    client.ticketDelegations.grant(ids.ticket, request, {
+      idempotencyKey: "grant-two",
+    }),
+  ).rejects.toMatchObject({
+    code: "environment_unsupported",
+    operationOutcome: "rejected",
+    recovery: { preparedDelegation: { idempotencyKey: "grant-two" } },
+  });
+});
+
 it("uses the consumer Ticket contract for apply, read, end and list", async () => {
   const initial = ticket("queued", {
     status: "pending",
@@ -160,10 +251,11 @@ it("uses the consumer Ticket contract for apply, read, end and list", async () =
         nextCursor: null,
       }),
     );
-  const client = new HitchletClient("https://hitchlet.invalid", {
+  const client = new PublicHitchletClient("https://hitchlet.invalid", {
     fetch: fetcher,
     auth: { kind: "cookie", csrfToken: "test-csrf" },
   });
+  expect(client).not.toHaveProperty("legacyTickets");
   expect(Object.keys(client.tickets).sort()).toEqual([
     "acquire",
     "end",
@@ -341,7 +433,7 @@ describe("HitchletClient consumer surface", () => {
   });
 
   it("keeps health available and injects bearer or cookie/CSRF auth without putting credentials in URLs", async () => {
-    const bearerFetch = vi.fn(async () =>
+    const bearerFetch = vi.fn<typeof fetch>(async () =>
       response({
         status: "ok",
         stage: "D05",
@@ -362,7 +454,9 @@ describe("HitchletClient consumer surface", () => {
       new Headers(bearerFetch.mock.calls[0]?.[1]?.headers).get("Authorization"),
     ).toBe("Bearer secret-token");
 
-    const cookieFetch = vi.fn(async () => response(ticket("queued"), 202));
+    const cookieFetch = vi.fn<typeof fetch>(async () =>
+      response(ticket("queued"), 202),
+    );
     const cookie = new HitchletClient("http://localhost:3000", {
       fetch: cookieFetch,
       auth: { kind: "cookie", csrfToken: "csrf-secret" },

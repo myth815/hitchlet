@@ -24,4 +24,7 @@ export {
 } from "./hyperv-ssh-readiness.js";
 export { HyperVSshRelay } from "./hyperv-ssh-relay.js";
 
-export { hypervExecutionPolicy } from "./execution-policy.js";
+export {
+  hypervExecutionPolicy,
+  supportsHyperVUbuntuBaseArtifact,
+} from "./execution-policy.js";

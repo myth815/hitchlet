@@ -7,7 +7,7 @@ import type {
 } from "@hitchlet/tooling";
 import { conflict, notFound } from "../../common/application-error.js";
 import type { Storage } from "../../persistence/index.js";
-import { SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
+import { delegatedAuthorityUntilSql, SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
 
 /** Owner-scoped lease and provision facts projected by SQLite. */
 interface ToolLeaseRow
@@ -34,6 +34,7 @@ const scope: string = "tickets.tools.vscode";
 const databaseClock: string = `CAST(strftime('%s','now') AS INTEGER)*1000 + CAST(substr(strftime('%f','now'),4,3) AS INTEGER)`;
 const activeToolLease: string = `t.phase='ready' AND l.state='active' AND a.desired_state='present' AND a.observed_state='running'
     AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms > (${databaseClock})
+    AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807) > (${databaseClock})
     AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id)
     AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r
         ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)`;

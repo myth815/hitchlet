@@ -16,13 +16,33 @@ export {
     leaseContractControllerParty,
     leaseContractExecutionParty,
     leaseContractPolicy,
+    leaseContractScopeFor,
     LeaseContractEvidenceKind,
     type HitchletLeaseContract,
     type LeaseContractEvidence,
+    type LeaseContractPlacement,
     type LeaseContractScope,
 } from "./lease-contract.js";
 /** Command for one Hitchlet contract, evaluated by the Foundation ledger. */
 type LeaseContractCommand = TicketCommand<LeaseContractScope, LeaseContractEvidence>;
+
+/** Optional terms supplied by the platform when issuing a root Ticket. */
+export interface LeaseContractIssueOptions
+{
+    /** Whether the holder may allocate contained child grants. */
+    readonly canDelegate?: boolean;
+    /** Upper bound on the contract, in Unix milliseconds. */
+    readonly expiresAt?: number | null;
+}
+
+/** Bounded terms for a child signed by the directly upstream holder. */
+export interface LeaseContractDelegationOptions
+{
+    /** Last permitted instant of this delegation, in Unix milliseconds. */
+    readonly expiresAt: number;
+    /** Whether the recipient may sign further contained child grants. */
+    readonly canDelegate?: boolean;
+}
 
 /** Identity of an authenticated command against one committed Ticket revision. */
 interface TicketCommandTarget
@@ -61,9 +81,15 @@ export class HitchletTicket
      * @param commandId - Stable identity of the original offer.
      * @param scope - Terms approved by the caller before a Ticket exists.
      * @param consumerId - Stable identity of the intended recipient.
+     * @param options - Explicit delegation authorization and optional contract deadline.
      * @returns The root offer to commit with the caller's acceptance receipt.
      */
-    public static offer(commandId: string, scope: LeaseContractScope, consumerId: string): OfferTicketCommand<LeaseContractScope>
+    public static offer(
+        commandId: string,
+        scope: LeaseContractScope,
+        consumerId: string,
+        options: LeaseContractIssueOptions = {},
+    ): OfferTicketCommand<LeaseContractScope>
     {
         return HitchletTicket.prepare({
             id: commandId,
@@ -72,7 +98,36 @@ export class HitchletTicket
             actorId: leaseContractControllerParty,
             fulfillerId: HitchletTicket.consumerParty(consumerId),
             parent: null,
-            terms: { scope, expiresAt: null, canDelegate: false },
+            terms: { scope, expiresAt: options.expiresAt ?? null, canDelegate: options.canDelegate ?? false },
+        });
+    }
+
+    /**
+     * Prepares a child offer in this Ticket's own Foundation ledger.
+     * @param commandId - Stable identity of the original delegation.
+     * @param scope - Admitted resource envelope and placement for the child.
+     * @param issuerConsumerId - Authenticated holder of this parent Ticket.
+     * @param recipientConsumerId - Intended recipient of the child environment.
+     * @param options - Absolute expiry and whether the recipient can delegate further.
+     * @returns A child offer tied to the exact observed parent revision.
+     * @remarks Foundation validates the holder, deadline and sibling budget against its current ledger.
+     */
+    public offerChild(
+        commandId: string,
+        scope: LeaseContractScope,
+        issuerConsumerId: string,
+        recipientConsumerId: string,
+        options: LeaseContractDelegationOptions,
+    ): OfferTicketCommand<LeaseContractScope>
+    {
+        return HitchletTicket.prepare({
+            id: commandId,
+            kind: TicketCommandKind.Offer,
+            ticketId: scope.ticketId,
+            actorId: HitchletTicket.consumerParty(issuerConsumerId),
+            fulfillerId: HitchletTicket.consumerParty(recipientConsumerId),
+            parent: { id: this.contract.id, expectedRevision: this.contract.revision },
+            terms: { scope, expiresAt: options.expiresAt, canDelegate: options.canDelegate ?? false },
         });
     }
 
@@ -131,6 +186,17 @@ export class HitchletTicket
     }
 
     /**
+     * Prepares the automatic recall signed by this Ticket's own issuer.
+     * @param commandId - Original identity of the recall.
+     * @param reason - Durable termination reason from the platform.
+     * @returns The recall command if no recall or settlement already governs the Ticket.
+     */
+    public recallByIssuer(commandId: string, reason: string): LeaseContractCommand | undefined
+    {
+        return this.recall(commandId, this.contract.issuerId, reason);
+    }
+
+    /**
      * Prepares confirmation against the Ticket's original open recall.
      * @param commandId - Original identity of the confirmation.
      * @param reporterId - Authenticated Foundation participant reporting the return.
@@ -170,6 +236,17 @@ export class HitchletTicket
             kind: TicketCommandKind.Settle,
             evidence,
         });
+    }
+
+    /**
+     * Prepares automatic settlement signed by this Ticket's own issuer.
+     * @param commandId - Stable identity of the settlement.
+     * @param evidence - Verified and already confirmed cleanup evidence.
+     * @returns The settlement to evaluate when the Ticket is ready for it.
+     */
+    public settleReturnByIssuer(commandId: string, evidence: LeaseContractEvidence): LeaseContractCommand | undefined
+    {
+        return this.settleReturn(commandId, this.contract.issuerId, evidence);
     }
 
     /**

@@ -5,7 +5,7 @@ import {
 import type { LeaseAccessContext, LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
 import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
 import { createHash } from "node:crypto";
-import { isLeaseAccessible } from "./lease-access.js";
+import { effectiveLeaseAccessExpiry, isLeaseAccessible } from "./lease-access.js";
 
 /** Idempotency record required by the domain policy. */
 type IdempotencyReservation = Readonly<{
@@ -175,7 +175,7 @@ export async function issueLeaseAccessGrant(
     throw new LeaseAccessIssueError("lease_not_accessible");
   }
 
-  const expires: number = context.facts.expiresAtMs;
+  const expires: number = effectiveLeaseAccessExpiry(context.facts);
   const request: ReturnType<typeof AcceptedAcquireRequestSchema.parse> =
     AcceptedAcquireRequestSchema.parse(context.readAcceptedRequest());
   const protocol: typeof request.access.protocol = request.access.protocol;
@@ -245,5 +245,21 @@ export async function issueLeaseAccessGrant(
     status: 200,
     ticketId,
   });
+  if (context.facts.authorityUntilMs !== undefined)
+  {
+    const current: LeaseAccessContext | undefined =
+      await ports.readLeaseAccessContext(ticketId, consumerId);
+    if (
+      !current ||
+      current.leaseId !== context.leaseId ||
+      current.leaseVersion !== context.leaseVersion ||
+      current.accessSecretRef !== context.accessSecretRef ||
+      !isLeaseAccessible(current.facts, generation, now(), ports.usage) ||
+      effectiveLeaseAccessExpiry(current.facts) < expires
+    )
+    {
+      throw new LeaseAccessIssueError("lease_not_accessible");
+    }
+  }
   return grant;
 }

@@ -20,6 +20,8 @@ export interface LeaseAccessFacts {
   readonly networkRevoked: boolean | null;
   /** Whether storage access was revoked, or null when unknown. */
   readonly storageRevoked: boolean | null;
+  /** Live deadline of the delegated authority, when applicable. */
+  readonly authorityUntilMs?: number;
 }
 
 /** Owner-scoped Lease and the application facts used to issue access. */

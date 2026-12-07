@@ -44,3 +44,4 @@ export {
   type AllocationAttemptFailure,
   type ExhaustedProvisionEffects,
 } from "./operation-attempt.js";
+export { OperationRecovery } from "./operation-recovery.js";

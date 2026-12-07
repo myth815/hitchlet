@@ -21,3 +21,5 @@ export {
   prepareMachineAdmission,
   type MachineAdmissionSnapshot,
 } from "./machine-admission.js";
+export { delegatedAuthorityUntilSql } from "./delegation-authority.js";
+export { SQLiteTicketDelegationDirectory } from "./delegations.js";

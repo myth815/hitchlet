@@ -1,116 +1,51 @@
 import {
+  AccessGrantSchema,
+  CleanupProofQuerySchema,
+  ConsoleCommandSchema,
   ConsoleCredentialRequestSchema,
   ConsoleCredentialViewSchema,
-  ConsoleCommandSchema,
   ConsoleResultSchema,
-  type ConsoleCommand,
-} from "@hitchlet/contracts";
-import {
+  PreparedTicketAccessSchema,
   ReadyInventoryQuerySchema,
-  TicketReadyInventorySchema,
-  AcquireRequestSchema,
-  CleanupProofQuerySchema,
   TicketCleanupProofSchema,
-  AcquireReceiptSchema,
-  AccessGrantSchema,
-  CancelRequestSchema,
-  LeaseRenewalViewSchema,
-  PreparedTicketCommandSchema,
-  RenewOutcomeSchema,
-  RenewReceiptSchema,
-  ReadyTicketViewSchema,
-  ReleasedTicketViewSchema,
-  ReleaseRequestSchema,
-  RenewRequestSchema,
-  TicketListQuerySchema,
-  TicketSummaryPageSchema,
-  TicketViewSchema,
+  TicketReadyInventorySchema,
   VsCodeMountReceiptSchema,
   VsCodeMountRequestSchema,
+  type ConsoleCommand,
 } from "@hitchlet/contracts";
 import type {
-  ReadyInventoryQuery,
-  TicketReadyInventory,
   AccessGrant,
-  AcquireRequest,
   CleanupProofQuery,
-  TicketCleanupProof,
-  AcquireReceipt,
-  ClientRenewRequest,
-  ClientWriteOptions,
+  ConsumerTicketView,
   Id,
-  LeaseRenewalView,
-  PreparedTicketCommand,
-  ReadyTicketView,
-  ReleasedTicketView,
-  RenewReceipt,
-  TicketCommandResult,
-  TicketListQuery,
-  TicketSummary,
-  TicketView,
-  WaitOptions,
+  PreparedTicketAccess,
+  ReadyInventoryQuery,
+  TicketAccessOptions,
+  TicketCapabilityClient,
+  TicketCleanupProof,
+  TicketEvidenceClient,
+  TicketReadyInventory,
   VsCodeMountReceipt,
   VsCodeMountRequest,
 } from "@hitchlet/contracts/public";
-import { ComputeClientError, HttpTransport, queryString } from "./transport.js";
+import { freezeDeep, randomKey, readRequest } from "./request.js";
 import { parseResponse } from "./response.js";
+import { ComputeClientError, HttpTransport, queryString } from "./transport.js";
 
-const ReadyTicketSchema = ReadyTicketViewSchema;
-const ReleasedTicketSchema = ReleasedTicketViewSchema;
+/** Public operations on an already assigned environment and its fulfillment evidence. */
+export class TicketCapabilities
+  implements TicketCapabilityClient, TicketEvidenceClient
+{
+  private readonly preparedAccess: Map<string, PreparedTicketAccess> = new Map<
+    string,
+    PreparedTicketAccess
+  >();
 
-interface CacheEntry {
-  readonly intent: string;
-  readonly command: PreparedTicketCommand;
-}
-const stable = (value: unknown): string =>
-  JSON.stringify(value, (_key, item: unknown) => {
-    if (item && typeof item === "object" && !Array.isArray(item))
-      return Object.fromEntries(
-        Object.entries(item).sort(([a], [b]) => a.localeCompare(b)),
-      );
-    return item;
-  });
-export function freezeDeep<T>(value: T): T {
-  if (value && typeof value === "object" && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const child of Object.values(value)) freezeDeep(child);
-  }
-  return value;
-}
-function read<T>(schema: { parse(value: unknown): T }, value: unknown): T {
-  return schema.parse(value);
-}
-function readResponse<T>(
-  schema: { parse(value: unknown): T; safeParse(value: unknown): unknown },
-  value: unknown,
-): T {
-  return parseResponse(schema, value);
-}
-export function readRequest<T>(
-  schema: { parse(value: unknown): T },
-  value: unknown,
-): T {
-  try {
-    return read(schema, value);
-  } catch (error) {
-    throw new ComputeClientError({
-      code: "INVALID_REQUEST",
-      message: "The request does not match the public contract.",
-      cause: error,
-    });
-  }
-}
-export function randomKey(): string {
-  if (!globalThis.crypto?.randomUUID)
-    throw new ComputeClientError({
-      code: "SDK_RANDOMNESS_UNAVAILABLE",
-      message:
-        "A cryptographic randomUUID implementation is required to create idempotency keys.",
-    });
-  return globalThis.crypto.randomUUID();
-}
+  constructor(
+    private readonly http: HttpTransport,
+    private readonly readTicket: (ticketId: Id) => Promise<ConsumerTicketView>,
+  ) {}
 
-export class TicketCommands {
   async prepareConsoleCredentials(
     ticketId: Id,
     generation: number,
@@ -121,7 +56,7 @@ export class TicketCommands {
       `/v1/tickets/${encodeURIComponent(ticketId)}/console-credentials`,
       "POST",
       body,
-      (v) => readResponse(ConsoleCredentialViewSchema, v),
+      (v) => parseResponse(ConsoleCredentialViewSchema, v),
       { ticketId, key: options.idempotencyKey },
     );
   }
@@ -131,7 +66,7 @@ export class TicketCommands {
       `/v1/tickets/${encodeURIComponent(ticketId)}/console-credentials?generation=${checked.generation}`,
       "GET",
       undefined,
-      (v) => readResponse(ConsoleCredentialViewSchema, v),
+      (v) => parseResponse(ConsoleCredentialViewSchema, v),
       { ticketId },
     );
   }
@@ -141,348 +76,9 @@ export class TicketCommands {
       `/v1/tickets/${encodeURIComponent(ticketId)}/console`,
       "POST",
       body,
-      (v) => readResponse(ConsoleResultSchema, v),
+      (v) => parseResponse(ConsoleResultSchema, v),
       { ticketId, key: body.commandId },
     );
-  }
-
-  private readonly prepared = new Map<string, CacheEntry>();
-  constructor(private readonly http: HttpTransport) {}
-
-  private scope(
-    kind: PreparedTicketCommand["kind"],
-    _ticketId: string | null,
-    key: string,
-  ): string {
-    return `${kind}:${key}`;
-  }
-
-  private intentFrom(command: PreparedTicketCommand): unknown {
-    switch (command.kind) {
-      case "acquire":
-        return command.request;
-      case "renew":
-        return { requestedTtlSec: command.request.requestedTtlSec };
-      case "release":
-        return { reclaimable: command.request.reclaimable };
-      case "cancel":
-        return command.request;
-      case "access":
-        return {};
-    }
-  }
-
-  private cached<K extends PreparedTicketCommand["kind"]>(
-    kind: K,
-    ticketId: string | null,
-    key: string,
-    intent: unknown,
-  ): Extract<PreparedTicketCommand, { kind: K }> | undefined {
-    const existing = this.prepared.get(this.scope(kind, ticketId, key));
-    if (!existing) return undefined;
-    if (existing.intent !== stable({ ticketId, intent })) {
-      throw new ComputeClientError({
-        code: "IDEMPOTENCY_KEY_CONFLICT",
-        message:
-          "This idempotency key is already bound to a different command.",
-        recovery: { command: existing.command, ticketId, idempotencyKey: key },
-      });
-    }
-    return existing.command as Extract<PreparedTicketCommand, { kind: K }>;
-  }
-
-  private async prepare<K extends PreparedTicketCommand["kind"]>(
-    kind: K,
-    ticketId: string | null,
-    key: string,
-    body: unknown,
-    intent: unknown,
-    onPrepared?: ClientWriteOptions["onPrepared"],
-  ): Promise<Extract<PreparedTicketCommand, { kind: K }>> {
-    const scope = this.scope(kind, ticketId, key);
-    const fingerprint = stable({ ticketId, intent });
-    const existing = this.prepared.get(scope);
-    if (existing) {
-      if (existing.intent !== fingerprint)
-        throw new ComputeClientError({
-          code: "IDEMPOTENCY_KEY_CONFLICT",
-          message:
-            "This idempotency key is already bound to a different command.",
-          recovery: {
-            command: existing.command,
-            ticketId,
-            idempotencyKey: key,
-          },
-        });
-      return existing.command as Extract<PreparedTicketCommand, { kind: K }>;
-    }
-    const candidate = {
-      schemaVersion: 1,
-      kind,
-      idempotencyKey: key,
-      ...(ticketId ? { ticketId } : {}),
-      request: body,
-    };
-    let command: Extract<PreparedTicketCommand, { kind: K }>;
-    try {
-      command = freezeDeep(
-        read(PreparedTicketCommandSchema, candidate),
-      ) as Extract<PreparedTicketCommand, { kind: K }>;
-    } catch (error) {
-      throw new ComputeClientError({
-        code: "INVALID_PREPARED_COMMAND",
-        message: "The SDK could not construct a valid prepared command.",
-        recovery: { ticketId, idempotencyKey: key },
-        cause: error,
-      });
-    }
-    if (onPrepared) {
-      try {
-        await onPrepared(command);
-      } catch (error) {
-        throw new ComputeClientError({
-          code: "PREPARED_COMMAND_SAVE_FAILED",
-          message:
-            "The prepared command was not sent because it could not be persisted.",
-          retryable: true,
-          recovery: { command, ticketId, idempotencyKey: key },
-          cause: error,
-        });
-      }
-    }
-    this.prepared.set(scope, { intent: fingerprint, command });
-    return command;
-  }
-
-  private context(command: PreparedTicketCommand) {
-    return {
-      command,
-      key: command.idempotencyKey,
-      ...("ticketId" in command ? { ticketId: command.ticketId } : {}),
-    };
-  }
-
-  private recovery(command: PreparedTicketCommand) {
-    return {
-      command,
-      ticketId: "ticketId" in command ? command.ticketId : null,
-      idempotencyKey: command.idempotencyKey,
-    };
-  }
-
-  private async send(
-    command: PreparedTicketCommand,
-  ): Promise<TicketCommandResult<typeof command>> {
-    const context = this.context(command);
-    switch (command.kind) {
-      case "acquire": {
-        const receipt = await this.http.request(
-          "/v1/tickets",
-          "POST",
-          command.request,
-          (v) => readResponse(AcquireReceiptSchema, v),
-          { ...context, ticketContract: "legacy" },
-        );
-        if (receipt.idempotencyKey !== command.idempotencyKey)
-          throw new ComputeClientError({
-            code: "INVALID_RESPONSE",
-            message:
-              "The server response idempotency key does not match the prepared command.",
-            recovery: this.recovery(command),
-          });
-        return {
-          ticket: receipt.ticket,
-          idempotencyKey: receipt.idempotencyKey,
-        } as TicketCommandResult<typeof command>;
-      }
-      case "renew":
-        return (await this.submitRenewal(command)) as TicketCommandResult<
-          typeof command
-        >;
-      case "release":
-        return (await this.http.request(
-          `/v1/tickets/${encodeURIComponent(command.ticketId)}/release`,
-          "POST",
-          command.request,
-          (v) => readResponse(TicketViewSchema, v),
-          context,
-        )) as TicketCommandResult<typeof command>;
-      case "cancel":
-        return (await this.http.request(
-          `/v1/tickets/${encodeURIComponent(command.ticketId)}/cancel`,
-          "POST",
-          command.request,
-          (v) => readResponse(TicketViewSchema, v),
-          context,
-        )) as TicketCommandResult<typeof command>;
-      case "access":
-        return (await this.http.request(
-          `/v1/tickets/${encodeURIComponent(command.ticketId)}/access`,
-          "POST",
-          command.request,
-          (v) => readResponse(AccessGrantSchema, v),
-          context,
-        )) as TicketCommandResult<typeof command>;
-    }
-  }
-
-  private async submitRenewal(
-    command: Extract<PreparedTicketCommand, { kind: "renew" }>,
-  ): Promise<RenewReceipt> {
-    // Bound the response/poll wait after submission starts, never the caller's
-    // read or durable command preparation. The server owns lease deadlines.
-    const deadlineAt = this.http.now() + 15_000;
-    let renewalResponseStatus: number | null = null;
-    const submission = await this.http.request(
-      `/v1/tickets/${encodeURIComponent(command.ticketId)}/renew`,
-      "POST",
-      command.request,
-      (value, response) => {
-        renewalResponseStatus = response.status;
-        try {
-          return {
-            kind: "receipt" as const,
-            receipt: readResponse(RenewReceiptSchema, value),
-          };
-        } catch {
-          // The other valid response shape is a renewal outcome envelope.
-        }
-        return {
-          kind: "outcome" as const,
-          outcome: readResponse(RenewOutcomeSchema, value),
-        };
-      },
-      {
-        ...this.context(command),
-        acceptedStatuses: [409],
-        timeoutMilliseconds: 15_000,
-      },
-    );
-    if (submission.kind === "receipt") return freezeDeep(submission.receipt);
-    const outcome = submission.outcome;
-    if (outcome.outcome === "confirmed") return freezeDeep(outcome.receipt);
-    if (outcome.outcome === "rejected")
-      throw new ComputeClientError({
-        code: outcome.reasonCode,
-        message: "The original renewal proposal was rejected.",
-        statusCode: renewalResponseStatus,
-        operationOutcome: "rejected",
-        recovery: {
-          command,
-          ticketId: command.ticketId,
-          renewalId: outcome.renewal.id,
-          idempotencyKey: command.idempotencyKey,
-        },
-      });
-    let renewal: LeaseRenewalView = outcome.renewal;
-    const deadline = Math.min(deadlineAt, Date.parse(renewal.decisionDeadline));
-    while (renewal.state === "pending" && this.http.now() < deadline) {
-      await this.http.sleep(
-        Math.min(500, Math.max(1, deadline - this.http.now())),
-      );
-      const remaining = deadline - this.http.now();
-      if (remaining <= 0) break;
-      renewal = await this.http.request(
-        `/v1/tickets/${encodeURIComponent(command.ticketId)}/renewals/${encodeURIComponent(renewal.id)}`,
-        "GET",
-        undefined,
-        (v, response) => {
-          renewalResponseStatus = response.status;
-          return readResponse(LeaseRenewalViewSchema, v);
-        },
-        {
-          ...this.context(command),
-          renewalId: renewal.id,
-          timeoutMilliseconds: Math.min(30_000, remaining),
-        },
-      );
-    }
-    if (renewal.state === "confirmed" && renewal.confirmedReceipt)
-      return freezeDeep(renewal.confirmedReceipt);
-    if (renewal.state === "rejected" || renewal.state === "cancelled") {
-      throw new ComputeClientError({
-        code: renewal.reasonCode ?? "RENEWAL_REJECTED",
-        message: "The original renewal proposal was rejected.",
-        statusCode: renewalResponseStatus,
-        operationOutcome: "rejected",
-        recovery: {
-          command,
-          ticketId: command.ticketId,
-          renewalId: renewal.id,
-          idempotencyKey: command.idempotencyKey,
-        },
-      });
-    }
-    throw new ComputeClientError({
-      code: "RENEWAL_PENDING",
-      message:
-        "The original renewal is still pending; no extension is confirmed.",
-      retryable: true,
-      recovery: {
-        command,
-        ticketId: command.ticketId,
-        renewalId: renewal.id,
-        idempotencyKey: command.idempotencyKey,
-      },
-    });
-  }
-
-  async resume<C extends PreparedTicketCommand>(
-    command: C,
-  ): Promise<TicketCommandResult<C>> {
-    let parsed: PreparedTicketCommand;
-    try {
-      const validated = read(PreparedTicketCommandSchema, command);
-      parsed = freezeDeep(
-        read(PreparedTicketCommandSchema, structuredClone(validated)),
-      );
-    } catch (error) {
-      throw new ComputeClientError({
-        code: "INVALID_PREPARED_COMMAND",
-        message:
-          "The saved command has an unknown version, invalid body, or unsupported fields.",
-        cause: error,
-      });
-    }
-    const target = "ticketId" in parsed ? parsed.ticketId : null;
-    const intent = stable({
-      ticketId: target,
-      intent: this.intentFrom(parsed),
-    });
-    const scope = this.scope(parsed.kind, target, parsed.idempotencyKey);
-    const existing = this.prepared.get(scope);
-    if (existing && stable(existing.command) !== stable(parsed))
-      throw new ComputeClientError({
-        code: "IDEMPOTENCY_KEY_CONFLICT",
-        message:
-          "This idempotency key is already bound to a different command.",
-        recovery: {
-          command: existing.command,
-          ticketId: "ticketId" in parsed ? parsed.ticketId : null,
-          idempotencyKey: parsed.idempotencyKey,
-        },
-      });
-    this.prepared.set(scope, { intent, command: parsed });
-    return (await this.send(parsed)) as TicketCommandResult<C>;
-  }
-
-  async acquire(
-    request: AcquireRequest,
-    options: ClientWriteOptions = {},
-  ): Promise<AcquireReceipt> {
-    const checked = readRequest(AcquireRequestSchema, request);
-    const key = options.idempotencyKey ?? randomKey();
-    const command =
-      this.cached("acquire", null, key, checked) ??
-      (await this.prepare(
-        "acquire",
-        null,
-        key,
-        checked,
-        checked,
-        options.onPrepared,
-      ));
-    return (await this.send(command)) as AcquireReceipt;
   }
 
   /** Own active lease only; no command key, lifecycle mutation or native side effect. */
@@ -496,7 +92,7 @@ export class TicketCommands {
       "GET",
       undefined,
       (value) => {
-        const result = readResponse(TicketReadyInventorySchema, value);
+        const result = parseResponse(TicketReadyInventorySchema, value);
         const matches = {
           allocationId: result.allocationId,
           controlVersion: result.controlVersion,
@@ -522,16 +118,6 @@ export class TicketCommands {
     );
   }
 
-  async get(ticketId: Id): Promise<TicketView> {
-    return this.http.request(
-      `/v1/tickets/${encodeURIComponent(ticketId)}`,
-      "GET",
-      undefined,
-      (v) => readResponse(TicketViewSchema, v),
-      { ticketId, ticketContract: "legacy" },
-    );
-  }
-
   /** Read only the authenticated owner's completed cleanup evidence. Not a
    * release, retry, stop acknowledgement or a whole-scope write-safety proof. */
   async cleanupProof(
@@ -543,236 +129,11 @@ export class TicketCommands {
       `/v1/tickets/${encodeURIComponent(ticketId)}/cleanup-proof${queryString({ leaseId: input.leaseId, generation: input.generation, ...input.expected })}`,
       "GET",
       undefined,
-      (value) => readResponse(TicketCleanupProofSchema, value),
+      (value) => parseResponse(TicketCleanupProofSchema, value),
       { ticketId },
     );
   }
 
-  async list(query: TicketListQuery = {}): Promise<{
-    readonly items: readonly TicketSummary[];
-    readonly nextCursor: string | null;
-  }> {
-    const checked = readRequest(TicketListQuerySchema, query);
-    return this.http.request(
-      `/v1/tickets${queryString(checked)}`,
-      "GET",
-      undefined,
-      (v) => readResponse(TicketSummaryPageSchema, v),
-      { ticketContract: "legacy" },
-    );
-  }
-
-  async waitUntilReady(
-    ticketId: Id,
-    options: WaitOptions = {},
-  ): Promise<ReadyTicketView> {
-    return this.wait(ticketId, options, 3_600_000, "ready");
-  }
-  async waitUntilReleased(
-    ticketId: Id,
-    options: WaitOptions = {},
-  ): Promise<ReleasedTicketView> {
-    return this.wait(ticketId, options, 300_000, "released");
-  }
-  private wait(
-    ticketId: Id,
-    options: WaitOptions,
-    defaultMs: number,
-    target: "ready",
-  ): Promise<ReadyTicketView>;
-  private wait(
-    ticketId: Id,
-    options: WaitOptions,
-    defaultMs: number,
-    target: "released",
-  ): Promise<ReleasedTicketView>;
-  private async wait(
-    ticketId: Id,
-    options: WaitOptions,
-    defaultMs: number,
-    target: "ready" | "released",
-  ): Promise<ReadyTicketView | ReleasedTicketView> {
-    const timeout = options.timeoutMilliseconds ?? defaultMs;
-    if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 86_400_000)
-      throw new ComputeClientError({
-        code: "INVALID_WAIT_OPTIONS",
-        message: "timeoutMilliseconds must be an integer from 1 to 86400000.",
-      });
-    const deadline = this.http.now() + timeout;
-    let delay = 250;
-    while (this.http.now() < deadline) {
-      if (options.isCancelled?.())
-        throw new ComputeClientError({
-          code: "WAIT_CANCELLED",
-          message:
-            "Local wait cancelled; the server-side Ticket was not changed.",
-          recovery: { ticketId },
-        });
-      let ticket: TicketView;
-      try {
-        ticket = await this.http.request(
-          `/v1/tickets/${encodeURIComponent(ticketId)}`,
-          "GET",
-          undefined,
-          (value) => readResponse(TicketViewSchema, value),
-          {
-            ticketId,
-            ticketContract: "legacy",
-            timeoutMilliseconds: Math.max(
-              1,
-              Math.min(30_000, deadline - this.http.now()),
-            ),
-            ...(options.isCancelled
-              ? { isCancelled: options.isCancelled }
-              : {}),
-          },
-        );
-      } catch (error) {
-        if (
-          error instanceof ComputeClientError &&
-          error.code === "NETWORK_RESULT_UNKNOWN" &&
-          this.http.now() >= deadline
-        )
-          break;
-        throw error;
-      }
-      if (target === "ready") {
-        if (ticket.phase === "ready") {
-          try {
-            return readResponse(ReadyTicketSchema, ticket);
-          } catch (error) {
-            throw new ComputeClientError({
-              code: "INVALID_RESPONSE",
-              message: "Ticket does not satisfy the ready response contract.",
-              recovery: { ticketId },
-              cause: error,
-            });
-          }
-        }
-        if (ticket.phase === "releasing" || ticket.phase === "released")
-          throw new ComputeClientError({
-            code: "TICKET_TERMINATED",
-            message: "Ticket terminated before becoming ready.",
-            recovery: { ticketId },
-          });
-      } else if (ticket.phase === "released") {
-        try {
-          return readResponse(ReleasedTicketSchema, ticket);
-        } catch (error) {
-          throw new ComputeClientError({
-            code: "INVALID_RESPONSE",
-            message: "Ticket does not satisfy the released response contract.",
-            recovery: { ticketId },
-            cause: error,
-          });
-        }
-      }
-      const remaining = deadline - this.http.now();
-      if (remaining <= 0) break;
-      await this.http.sleep(Math.min(delay, remaining));
-      delay = Math.min(Math.round(delay * 1.6), 5_000);
-    }
-    throw new ComputeClientError({
-      code: "WAIT_TIMEOUT",
-      message:
-        "The local wait timed out; the server-side Ticket was not changed.",
-      retryable: true,
-      recovery: { ticketId },
-    });
-  }
-
-  async claim(
-    ticketId: Id,
-    options: ClientWriteOptions = {},
-  ): Promise<RenewReceipt> {
-    return this.renewTicket(ticketId, {}, options, true);
-  }
-  async renew(
-    ticketId: Id,
-    request: ClientRenewRequest = {},
-    options: ClientWriteOptions = {},
-  ): Promise<RenewReceipt> {
-    return this.renewTicket(ticketId, request, options, false);
-  }
-
-  private async renewTicket(
-    ticketId: Id,
-    request: ClientRenewRequest,
-    options: ClientWriteOptions,
-    initial: boolean,
-  ): Promise<RenewReceipt> {
-    if (
-      typeof request !== "object" ||
-      request === null ||
-      Object.keys(request).some((key) => key !== "requestedTtlSec")
-    ) {
-      throw new ComputeClientError({
-        code: "INVALID_REQUEST",
-        message: "Only requestedTtlSec may be set in the renewal preference.",
-      });
-    }
-    const checkedRequest = readRequest(RenewRequestSchema, {
-      generation: 1,
-      expectedLeaseVersion: 1,
-      ...(request.requestedTtlSec === undefined
-        ? {}
-        : { requestedTtlSec: request.requestedTtlSec }),
-    });
-    const key = options.idempotencyKey ?? randomKey();
-    const intent = { requestedTtlSec: checkedRequest.requestedTtlSec };
-    const saved = this.cached("renew", ticketId, key, intent);
-    if (saved) return this.submitRenewal(saved);
-    const ticket = await this.http.request(
-      `/v1/tickets/${encodeURIComponent(ticketId)}`,
-      "GET",
-      undefined,
-      (value) => readResponse(TicketViewSchema, value),
-      { ticketId, ticketContract: "legacy" },
-    );
-    if (!ticket.lease)
-      throw new ComputeClientError({
-        code: "LEASE_NOT_FOUND",
-        message: "Ticket has no lease to renew.",
-        recovery: { ticketId },
-      });
-    if (
-      initial &&
-      (ticket.phase !== "ready" ||
-        ticket.lease.state !== "active" ||
-        ticket.lease.claimedAt !== null)
-    )
-      throw new ComputeClientError({
-        code: "ALREADY_CLAIMED",
-        message:
-          "A new claim requires a ready environment whose lease has not been claimed.",
-        recovery: { ticketId },
-      });
-    const body = readRequest(RenewRequestSchema, {
-      generation: ticket.lease.generation,
-      expectedLeaseVersion: ticket.lease.version,
-      ...(checkedRequest.requestedTtlSec === undefined
-        ? {}
-        : { requestedTtlSec: checkedRequest.requestedTtlSec }),
-    });
-    const command = await this.prepare(
-      "renew",
-      ticketId,
-      key,
-      body,
-      intent,
-      options.onPrepared,
-    );
-    return (await this.submitRenewal(command)) as RenewReceipt;
-  }
-  async getRenewal(ticketId: Id, renewalId: Id): Promise<LeaseRenewalView> {
-    return this.http.request(
-      `/v1/tickets/${encodeURIComponent(ticketId)}/renewals/${encodeURIComponent(renewalId)}`,
-      "GET",
-      undefined,
-      (v) => readResponse(LeaseRenewalViewSchema, v),
-      { ticketId, renewalId },
-    );
-  }
   /**
    * Enables the registered VS Code tool mount within the same lease.
    * @param ticketId - The caller's active Ticket.
@@ -794,7 +155,7 @@ export class TicketCommands {
       "POST",
       body,
       (value: unknown): VsCodeMountReceipt =>
-        readResponse(VsCodeMountReceiptSchema, value),
+        parseResponse(VsCodeMountReceiptSchema, value),
       { key: options.idempotencyKey, ticketId },
     );
     if (
@@ -811,91 +172,129 @@ export class TicketCommands {
     return receipt;
   }
 
+  /**
+   * Issues access to the consumer's current environment.
+   * @param ticketId - Original Ticket to access.
+   * @param options - Stable key and optional durable command persistence.
+   * @returns Short-lived access material for the original generation.
+   */
   async getAccess(
     ticketId: Id,
-    options: ClientWriteOptions = {},
+    options: TicketAccessOptions = {},
   ): Promise<AccessGrant> {
-    const key = options.idempotencyKey ?? randomKey();
-    const cached = this.cached("access", ticketId, key, {});
-    if (cached)
-      return this.http.request(
-        `/v1/tickets/${encodeURIComponent(ticketId)}/access`,
-        "POST",
-        cached.request,
-        (v) => readResponse(AccessGrantSchema, v),
-        this.context(cached),
-      );
-    const ticket = await this.get(ticketId);
-    if (!ticket.lease)
+    const key: string = options.idempotencyKey ?? randomKey();
+    const existing: PreparedTicketAccess | undefined =
+      this.preparedAccess.get(key);
+    if (existing) {
+      this.assertMatchingAccess(existing, ticketId);
+      return this.sendAccess(existing);
+    }
+    const current: ConsumerTicketView = await this.readTicket(ticketId);
+    if (!current.lease)
       throw new ComputeClientError({
         code: "LEASE_NOT_FOUND",
         message: "Ticket has no lease to access.",
         recovery: { ticketId },
       });
-    const command = await this.prepare(
-      "access",
+    const command: PreparedTicketAccess = this.prepareAccess({
+      schemaVersion: 1,
+      kind: "access",
+      idempotencyKey: key,
       ticketId,
-      key,
-      { generation: ticket.lease.generation },
-      {},
-      options.onPrepared,
-    );
-    return (await this.send(command)) as AccessGrant;
-  }
-  async release(
-    ticketId: Id,
-    request: { readonly reclaimable: true },
-    options: ClientWriteOptions = {},
-  ): Promise<TicketView> {
-    const key = options.idempotencyKey ?? randomKey();
-    const cached = this.cached("release", ticketId, key, request);
-    if (cached)
-      return this.http.request(
-        `/v1/tickets/${encodeURIComponent(ticketId)}/release`,
-        "POST",
-        cached.request,
-        (v) => readResponse(TicketViewSchema, v),
-        this.context(cached),
-      );
-    const ticket = await this.get(ticketId);
-    if (!ticket.lease)
-      throw new ComputeClientError({
-        code: "LEASE_NOT_FOUND",
-        message: "Ticket has no lease to release.",
-        recovery: { ticketId },
-      });
-    const checkedRequest = readRequest(ReleaseRequestSchema, {
-      generation: ticket.lease.generation,
-      ...request,
+      request: { generation: current.lease.generation },
     });
-    const body = checkedRequest;
-    const command = await this.prepare(
-      "release",
-      ticketId,
-      key,
-      body,
-      request,
-      options.onPrepared,
-    );
-    return (await this.send(command)) as TicketView;
+    try {
+      await options.onPrepared?.(command);
+    } catch (error: unknown) {
+      throw new ComputeClientError({
+        code: "PREPARED_COMMAND_SAVE_FAILED",
+        message:
+          "The prepared command was not sent because it could not be persisted.",
+        retryable: true,
+        recovery: { command, ticketId, idempotencyKey: key },
+        cause: error,
+      });
+    }
+    return this.resumeAccess(command);
   }
-  async cancel(
+
+  /**
+   * Replays an access command using the originally persisted generation and key.
+   * @param command - Durable access intent.
+   * @returns Short-lived access material for that request.
+   */
+  async resumeAccess(command: PreparedTicketAccess): Promise<AccessGrant> {
+    const original: PreparedTicketAccess = this.prepareAccess(command);
+    const existing: PreparedTicketAccess | undefined = this.preparedAccess.get(
+      original.idempotencyKey,
+    );
+    if (existing) {
+      this.assertMatchingAccess(
+        existing,
+        original.ticketId,
+        original.request.generation,
+      );
+      return this.sendAccess(existing);
+    }
+    this.preparedAccess.set(original.idempotencyKey, original);
+    return this.sendAccess(original);
+  }
+
+  /**
+   * Validates and freezes the original access command before exposing or sending it.
+   * @param value - Command constructed by the SDK or restored by its caller.
+   * @returns Immutable access intent for one Ticket generation.
+   */
+  private prepareAccess(value: unknown): PreparedTicketAccess {
+    const parsed = PreparedTicketAccessSchema.safeParse(value);
+    if (!parsed.success)
+      throw new ComputeClientError({
+        code: "INVALID_PREPARED_COMMAND",
+        message: "The saved request is not an environment access command.",
+        cause: parsed.error,
+      });
+    return freezeDeep(parsed.data);
+  }
+
+  /**
+   * Prevents an existing key from being redirected to another Ticket or generation.
+   * @param original - Existing assignment of the idempotency key.
+   * @param ticketId - Ticket for this invocation.
+   * @param generation - Original generation when replaying a fully formed command.
+   */
+  private assertMatchingAccess(
+    original: PreparedTicketAccess,
     ticketId: Id,
-    request: { readonly reason?: string } = {},
-    options: ClientWriteOptions = {},
-  ): Promise<TicketView> {
-    const body = readRequest(CancelRequestSchema, request);
-    const key = options.idempotencyKey ?? randomKey();
-    const command =
-      this.cached("cancel", ticketId, key, body) ??
-      (await this.prepare(
-        "cancel",
-        ticketId,
-        key,
-        body,
-        body,
-        options.onPrepared,
-      ));
-    return (await this.send(command)) as TicketView;
+    generation?: number,
+  ): void {
+    if (
+      original.ticketId !== ticketId ||
+      (generation !== undefined && generation !== original.request.generation)
+    )
+      throw new ComputeClientError({
+        code: "IDEMPOTENCY_KEY_CONFLICT",
+        message:
+          "This idempotency key is already bound to a different command.",
+        recovery: {
+          command: original,
+          ticketId,
+          idempotencyKey: original.idempotencyKey,
+        },
+      });
+  }
+
+  /**
+   * Sends the immutable access request through the existing HTTP transport.
+   * @param command - Current or restored durable access command.
+   * @returns Access material returned by Hitchlet.
+   */
+  private sendAccess(command: PreparedTicketAccess): Promise<AccessGrant> {
+    return this.http.request(
+      `/v1/tickets/${encodeURIComponent(command.ticketId)}/access`,
+      "POST",
+      command.request,
+      (value: unknown): AccessGrant => parseResponse(AccessGrantSchema, value),
+      { command, ticketId: command.ticketId, key: command.idempotencyKey },
+    );
   }
 }

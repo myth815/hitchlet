@@ -29,7 +29,7 @@ await browser.session.logout();
 
 `readCsrfCookie()` 是调用者读取 `hitchlet_csrf` 的函数，仓库 GUI 已实现。HTTPS 下保留 `COOKIE_SECURE=true`；只有本地原生服务 `HOST=127.0.0.1` 才允许关闭安全 cookie。会话默认 8 小时。退出会话和撤销源凭据会使对应认证失效；cookie 写入仍要求 CSRF。
 
-消费者停用关闭新准入，但不等于凭据撤销。控制器的 `allowDisabled` 白名单保留本人 Ticket 查询，以及当前凭据和 scope 允许的续租、归还、取消、接用、续租结果和 Ticket 事件查询；每个接口仍按调用者 `consumerId` 和所需 scope 校验。`access` 还要求 Ticket 处于可接用状态。`POST /v1/tickets` 只允许原幂等键恢复，不允许新申请。`/v1/catalog`、管理接口和其他不在白名单的路由仍要求 Consumer 为 active。凭据被撤销、会话被注销、scope 被收窄或对象授权改变时，各自的拒绝规则仍生效；停用不会扩大凭据权限。
+停用消费者会关闭新准入。持有效凭据的停用消费者仍可查询、结束本人 Ticket，读取 Ticket 事件、已签发的子票并请求收回，具体动作须具备相应 scope。`access` 还要求 Ticket 已接用且使用授权有效。`POST /v1/tickets` 可用原幂等键恢复已有申请。`/v1/catalog`、管理接口和其他不在白名单的路由要求消费者处于 active 状态。凭据撤销、会话注销和授权收窄仍按各自规则生效。
 
 | 角色     | 读写边界                                                                                          |
 | -------- | ------------------------------------------------------------------------------------------------- |
@@ -147,6 +147,18 @@ if (profile)
 这段应在预检/acquire 前应用；不要将 NAS source、宿主路径、Docker socket 或挂载选项放入申请。子路径必须安全且在授权前缀内；模式须获授权，容器目标有服务端白名单校验。数据持久引用只解绑，不随临时容器删除。
 
 请求结果未知时，读取受保护的原命令文件，用 `PreparedConsumerAcquireCommandSchema` 或 `PreparedConsumerEndCommandSchema` 校验，再用原请求和原幂等键重试 `acquire` 或 `end`。收到票号后继续查同一张票。首次接用在 Hitchlet 内完成。只传 `lease.requestedSeconds` 时授予一个租期。显式约定 `lease.maximumLifetimeSeconds` 时，Hitchlet 可在已确认的期限上限内自动续期，最新有效期始终从票上读取。`end` 表达消费者结束使用并授权回收。
+
+### 转授子票
+
+申请时用 `delegable: true` 开启转授。原票接用后，持有人可给指定消费者签发子票。子票沿用普通分配流程和接用入口，拥有独立环境。持有人只能查询和收回自己直接签发的票，收回一张子票会启动其整条分支的归还。每一层可用的资源范围和期限受上级条款约束，原票的凭据、持久挂载和加速器授权不随票转移。
+
+| 操作             | API                                                         | SDK                                                                  |
+| ---------------- | ----------------------------------------------------------- | -------------------------------------------------------------------- |
+| 签发或恢复原申请 | `POST /v1/tickets/{ticketId}/delegations`                   | `ticketDelegations.grant(parent, { recipientId, request }, options)` |
+| 查询直接子票     | `GET /v1/tickets/{ticketId}/delegations`                    | `ticketDelegations.list(parent)`                                     |
+| 收回直接子票     | `DELETE /v1/tickets/{ticketId}/delegations/{childTicketId}` | `ticketDelegations.recall(parent, child)`                            |
+
+签发前用 `onPrepared` 保存父票号、原请求和幂等键。响应丢失时原样重放，SDK 会核对回执的父票号和原键。签发方停用后仍可凭原键读回已提交的授予。收回请求返回子票当前阶段，等到 `released` 才表示该票的物理清理完成。
 
 ## 管理入口对应关系
 

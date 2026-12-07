@@ -9,7 +9,7 @@ import {
 import { HitchletClient } from "@hitchlet/sdk";
 import { expect, it } from "vitest";
 import { buildApp } from "../dist/bootstrap/app.js";
-import { OperationWorker } from "../dist/execution/operations/operation-worker.js";
+import { createOperationWorker } from "../dist/execution/operations/compose-operation-worker.js";
 import { loadConfig } from "../dist/bootstrap/config.js";
 import { resourceManifest } from "../dist/environments/index.js";
 import { roleScopes } from "../dist/access/authorization/role-scopes.js";
@@ -400,7 +400,7 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     const fixture = await seedInventory(db);
     const engineId: string = "guest-fixture-engine";
     const native = syntheticHyperV(engineId);
-    const worker = new OperationWorker({
+    const worker = createOperationWorker({
       storage: db,
       execution: native.provider,
       installationId: fixture.installationId,

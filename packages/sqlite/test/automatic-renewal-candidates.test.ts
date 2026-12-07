@@ -28,6 +28,11 @@ describe("SQLite automatic Lease candidate lookup", () => {
           expires_at_ms INTEGER NOT NULL,
           renew_until_ms INTEGER NOT NULL
         );
+        CREATE TABLE hitchlet_ticket_relations (
+          ticket_id TEXT PRIMARY KEY,
+          parent_ticket_id TEXT NOT NULL,
+          authority_until_ms INTEGER NOT NULL
+        );
         CREATE TABLE lease_renewals (
           id TEXT PRIMARY KEY,
           lease_id TEXT NOT NULL,
@@ -71,6 +76,25 @@ describe("SQLite automatic Lease candidate lookup", () => {
           JSON.stringify({ lease: { requestedSeconds: 20 } }),
         );
         insertLease.run("lease-due-long", "due-long", 15_000);
+        insertTicket.run(
+          "expired-delegation",
+          "consumer-delegated",
+          JSON.stringify({
+            automaticLease: true,
+            automaticLeaseHorizonSeconds: 1000,
+          }),
+          JSON.stringify({ lease: { requestedSeconds: 20 } }),
+        );
+        insertLease.run(
+          "lease-expired-delegation",
+          "expired-delegation",
+          14_000,
+        );
+        database
+          .prepare(
+            "INSERT INTO hitchlet_ticket_relations(ticket_id,parent_ticket_id,authority_until_ms) VALUES (?,?,?)",
+          )
+          .run("expired-delegation", "due-long", 10_000);
       })();
 
       const storage: Storage = {

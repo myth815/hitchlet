@@ -2,9 +2,9 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { openStorage } from "../../dist/persistence/index.js";
 import {
-  OperationWorker,
+  createOperationWorker,
   AllocationCreateCalls,
-} from "../../dist/execution/operations/operation-worker.js";
+} from "../../dist/execution/operations/compose-operation-worker.js";
 import { AdminService } from "../../dist/workflows/manage-platform/inventory-admin.js";
 import { SQLiteValidationStore } from "../../dist/images/storage/validation-store.js";
 import { PersistentSimulator } from "../../dist/execution/adapters/simulator.js";
@@ -88,7 +88,7 @@ try {
       "UPDATE installations SET controller_epoch=? WHERE singleton=1",
       [input.epoch],
     );
-  const worker = new OperationWorker({
+  const worker = createOperationWorker({
     storage: db,
     execution,
     installationId: input.installationId,
@@ -115,7 +115,16 @@ try {
       try {
         await new SQLiteValidationStore(db, now).completeTest({
           validationId: input.validationId,
-          ...input.snapshot,
+          token: input.snapshot.token,
+          receipt: input.snapshot.receipt,
+          objects: input.snapshot.objects,
+          claim: {
+            id: input.snapshot.op.id,
+            allocationId: input.snapshot.op.allocation_id,
+            version: Number(input.snapshot.op.version),
+            controlVersion: Number(input.snapshot.op.control_version),
+            intent: JSON.parse(input.snapshot.op.intent_json),
+          },
           now: input.now,
         });
       } catch (error) {

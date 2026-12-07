@@ -1,3 +1,6 @@
+import { sqliteCurrentTimeMs } from "@hitchlet/sqlite/execution";
+import type { ImageValidationCleanupTransition } from "@hitchlet/contracts/internal";
+import type { ValidationCompletionClaim } from "@hitchlet/execution-contract";
 import { randomUUID } from "node:crypto";
 import type {
   ImageValidationContext,
@@ -11,6 +14,11 @@ import type {
   ValidationDenyRevision,
   BlockedImageValidation,
 } from "@hitchlet/images";
+import {
+  ImageValidationLifecycle,
+  type ImageValidationTerminationReason,
+  type ImageValidationTerminationState,
+} from "@hitchlet/images";
 import { prepareMachineAdmission } from "../../capacity/index.js";
 import type { Storage } from "../../persistence/index.js";
 import {
@@ -21,6 +29,9 @@ import {
 } from "../../persistence/row-values.js";
 
 export class SQLiteValidationStore implements ImageValidationStore {
+  private readonly lifecycle: ImageValidationLifecycle =
+    new ImageValidationLifecycle();
+
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
@@ -422,22 +433,25 @@ export class SQLiteValidationStore implements ImageValidationStore {
   }
 
   async markRunning(id: string, now: number) {
-    await this.db.run(
-      "UPDATE image_validations SET state='running',checks_json=json_set(checks_json,'$.scheduler','running'),version=version+1,updated_at_ms=? WHERE id=? AND state='queued' AND deadline_ms>?",
-      [now, id, now],
-    );
+    await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `UPDATE image_validations SET state='running',checks_json=json_set(checks_json,'$.scheduler','running'),version=version+1,updated_at_ms=? WHERE id=? AND state='queued' AND deadline_ms>max(?, ${sqliteCurrentTimeMs})`,
+        params: [now, id, now],
+      },
+    ]);
   }
 
   async completeTest(input: {
     validationId: string;
-    op: Row;
+    claim: ValidationCompletionClaim;
     token: string;
     receipt: import("../../execution/ports/execution-port.js").ReadyReceipt;
     objects: readonly import("../../execution/ports/execution-port.js").OwnedResource[];
     now: number;
   }) {
-    const { validationId, op, token, receipt, objects, now } = input;
-    const intent = parseJson(String(op.intent_json));
+    const { validationId, claim, token, receipt, objects, now } = input;
+    const intent = claim.intent;
     const contract = intent.contract;
     const testedEvidence = {
       source: "provider_execution",
@@ -459,22 +473,32 @@ export class SQLiteValidationStore implements ImageValidationStore {
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: "UPDATE operations SET state='succeeded',result_json=json_patch(json_remove(COALESCE(result_json,'{}'),'$.code','$.diagnostic','$.reason'),json(?)),owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=? WHERE id=? AND owner_token=? AND version=? AND state='running' AND locked_until_ms>? AND deadline_ms>? AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown') AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)",
+        sql: `WITH validation_clock(now_ms) AS MATERIALIZED (
+                SELECT max(?, ${sqliteCurrentTimeMs})
+              )
+              UPDATE operations SET state='succeeded',result_json=json_patch(json_remove(COALESCE(result_json,'{}'),'$.code','$.diagnostic','$.reason'),json(?)),owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
+               WHERE id=? AND kind='allocation.provision' AND allocation_id=? AND control_version=? AND owner_token=? AND version=? AND state='running'
+                 AND locked_until_ms>(SELECT now_ms FROM validation_clock) AND deadline_ms>(SELECT now_ms FROM validation_clock)
+                 AND EXISTS(SELECT 1 FROM image_validations v CROSS JOIN validation_clock c WHERE v.id=? AND v.state='running' AND v.deadline_ms>c.now_ms AND json_type(v.checks_json,'$.testedEvidence') IS NULL)
+                 AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')
+                 AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
         params: [
+          now,
           JSON.stringify(receipt),
           now,
-          op.id ?? null,
+          claim.id,
+          claim.allocationId,
+          claim.controlVersion,
           token,
-          Number(op.version),
-          now,
-          now,
+          claim.version,
+          validationId,
         ],
         expectChanges: 1,
       },
       {
         kind: "run",
-        sql: "UPDATE image_validations SET state='releasing',test_outcome='pending',cleanup_status='running',checks_json=json_set(checks_json,'$.scheduler','releasing','$.testedEvidence',json(?)),version=version+1,updated_at_ms=? WHERE id=? AND state='running' AND deadline_ms>? AND json_type(checks_json,'$.testedEvidence') IS NULL",
-        params: [JSON.stringify(testedEvidence), now, validationId, now],
+        sql: "UPDATE image_validations SET state='releasing',test_outcome='pending',cleanup_status='running',checks_json=json_set(checks_json,'$.scheduler','releasing','$.testedEvidence',json(?)),version=version+1,updated_at_ms=? WHERE id=? AND state='running' AND json_type(checks_json,'$.testedEvidence') IS NULL",
+        params: [JSON.stringify(testedEvidence), now, validationId],
         expectChanges: 1,
       },
       {
@@ -484,20 +508,50 @@ export class SQLiteValidationStore implements ImageValidationStore {
           receipt.manifestId,
           JSON.stringify({ receipt, objects }),
           now,
-          op.allocation_id ?? null,
+          claim.allocationId,
           validationId,
-          Number(op.control_version),
+          claim.controlVersion,
         ],
         expectChanges: 1,
       },
       {
         kind: "run",
         sql: "UPDATE capacity_claims SET state='committed',version=version+1,updated_at_ms=? WHERE allocation_id=? AND state='reserved'",
-        params: [now, op.allocation_id ?? null],
+        params: [now, claim.allocationId],
         expectChanges: 1,
       },
       this.cleanupIntent(validationId, now, "tested"),
     ]);
+  }
+
+  /**
+   * Reads the latest Images decision after the runtime has verified allocation absence.
+   * @param validationId - Validation that owned the returned allocation.
+   * @returns The versioned transition to commit with physical absence and capacity release.
+   */
+  async prepareVerifiedCleanup(
+    validationId: string,
+  ): Promise<ImageValidationCleanupTransition> {
+    const row = await this.db.get<{
+      state: string;
+      version: number | bigint;
+      termination_reason: string | null;
+      tested_outcome: string | null;
+    }>(
+      "SELECT state,version,json_extract(checks_json,'$.terminationReason') AS termination_reason,json_extract(checks_json,'$.testedEvidence.outcome') AS tested_outcome FROM image_validations WHERE id=?",
+      [validationId],
+    );
+    if (!row)
+      throw new Error(
+        "Image validation for the returned allocation is unavailable",
+      );
+    return this.lifecycle.settleVerifiedCleanup({
+      validationId,
+      state: this.terminationState(row.state),
+      version: integer(row.version),
+      terminationReason: row.termination_reason,
+      testedOutcome: row.tested_outcome,
+    });
   }
 
   private cleanupIntent(
@@ -522,7 +576,11 @@ export class SQLiteValidationStore implements ImageValidationStore {
     };
   }
 
-  async terminate(id: string, reason: string, now = this.now()) {
+  async terminate(
+    id: string,
+    reason: ImageValidationTerminationReason,
+    now = this.now(),
+  ) {
     await this.db.batchTransaction(
       await this.terminationStatements(id, reason, now),
     );
@@ -530,95 +588,134 @@ export class SQLiteValidationStore implements ImageValidationStore {
 
   async terminationStatements(
     id: string,
-    reason: string,
+    reason: ImageValidationTerminationReason,
     now = this.now(),
   ): Promise<import("../../persistence/protocol.js").Statement[]> {
     const row = await this.db.get<Row>(
       "SELECT v.*,a.id AS allocation_id FROM image_validations v LEFT JOIN allocations a ON a.image_validation_id=v.id WHERE v.id=?",
       [id],
     );
-    if (row?.state === "releasing" && reason === "PROFILE_GRANT_REVOKED")
+    if (!row) return [];
+    const state: ImageValidationTerminationState = this.terminationState(
+      row.state,
+    );
+    const allocationId: string | undefined =
+      typeof row.allocation_id === "string" ? row.allocation_id : undefined;
+    let decision = this.lifecycle.decideTermination(
+      { validationId: id, reason, now },
+      {
+        state,
+        version: integer(row.version),
+        allocationId,
+      },
+    );
+    if (decision.kind === "none") return [];
+    if (decision.kind === "begin-allocation-cleanup") {
+      const operation = await this.db.get<Row>(
+        "SELECT id,controller_epoch,request_hash,result_json,attempt_count FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+        [decision.allocationId],
+      );
+      decision = this.lifecycle.withProvisionEvidence(decision, {
+        operationId:
+          typeof operation?.id === "string" ? operation.id : undefined,
+        controllerEpoch: Number(operation?.controller_epoch),
+        attemptCount: Number(operation?.attempt_count),
+        requestHash:
+          typeof operation?.request_hash === "string"
+            ? operation.request_hash
+            : undefined,
+        lastResult:
+          typeof operation?.result_json === "string"
+            ? parseJson(operation.result_json)
+            : null,
+      });
+    }
+    if (decision.kind === "record-revocation-during-release")
       return [
         {
           kind: "run",
           sql: "UPDATE image_validations SET test_outcome='failed',checks_json=json_set(checks_json,'$.terminationReason',?),version=version+1,updated_at_ms=? WHERE id=? AND state='releasing' AND version=?",
-          params: [reason, now, id, Number(row.version)],
+          params: [
+            decision.reason,
+            decision.now,
+            decision.validationId,
+            decision.expectedVersion,
+          ],
           expectChanges: 1,
         },
       ];
-    if (!row || !["queued", "running"].includes(String(row.state))) return [];
-    if (row.allocation_id === null) {
+    if (decision.kind === "complete-without-allocation") {
       return [
         {
           kind: "run",
-          sql: "UPDATE image_validations SET state=?,test_outcome='failed',cleanup_status='complete',report_id=id,finished_at_ms=?,checks_json=json_set(checks_json,'$.scheduler','complete','$.terminationReason',?,'$.cleanupEvidence',json(?)),version=version+1,updated_at_ms=? WHERE id=? AND version=? AND state='queued'",
+          sql: "UPDATE image_validations SET state=?,test_outcome='failed',cleanup_status='complete',report_id=id,finished_at_ms=?,checks_json=json_set(checks_json,'$.scheduler',?,'$.terminationReason',?,'$.cleanupEvidence',json(?)),version=version+1,updated_at_ms=? WHERE id=? AND version=? AND state='queued'",
           params: [
-            ["cancelled", "PROFILE_GRANT_REVOKED"].includes(reason)
-              ? "cancelled"
-              : "failed",
-            now,
-            reason,
-            JSON.stringify({ noAllocation: true, verifiedAtMs: now }),
-            now,
-            id,
-            Number(row.version),
+            decision.terminalState,
+            decision.now,
+            decision.schedulerState,
+            decision.reason,
+            JSON.stringify(decision.cleanupEvidence),
+            decision.now,
+            decision.validationId,
+            decision.expectedVersion,
           ],
           expectChanges: 1,
         },
       ];
     }
-    const operation = await this.db.get<Row>(
-      "SELECT id,controller_epoch,request_hash,intent_json,result_json,attempt_count FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
-      [row.allocation_id ?? null],
-    );
-    const failureEvidence = {
-      failedAtMs: now,
-      reason,
-      operationId: operation?.id,
-      controllerEpoch: Number(operation?.controller_epoch),
-      attemptCount: Number(operation?.attempt_count),
-      requestHash: operation?.request_hash,
-      lastResult:
-        typeof operation?.result_json === "string"
-          ? parseJson(operation.result_json)
-          : null,
-    };
     return [
       {
         kind: "run",
-        sql: "UPDATE image_validations SET state='releasing',test_outcome='failed',cleanup_status='running',checks_json=json_set(checks_json,'$.scheduler','releasing','$.terminationReason',?,'$.failureEvidence',json(?)),version=version+1,updated_at_ms=? WHERE id=? AND version=? AND state IN ('queued','running')",
+        sql: "UPDATE image_validations SET state='releasing',test_outcome='failed',cleanup_status='running',checks_json=json_set(checks_json,'$.scheduler',?,'$.terminationReason',?,'$.failureEvidence',json(?)),version=version+1,updated_at_ms=? WHERE id=? AND version=? AND state IN ('queued','running')",
         params: [
-          reason,
-          JSON.stringify(failureEvidence),
-          now,
-          id,
-          Number(row.version),
+          decision.schedulerState,
+          decision.reason,
+          JSON.stringify(decision.failureEvidence),
+          decision.now,
+          decision.validationId,
+          decision.expectedVersion,
         ],
         expectChanges: 1,
       },
       {
         kind: "run",
         sql: "UPDATE allocations SET desired_state='absent',control_version=control_version+1,version=version+1,updated_at_ms=? WHERE image_validation_id=? AND desired_state='present'",
-        params: [now, id],
+        params: [decision.now, decision.validationId],
         expectChanges: 1,
       },
       {
         kind: "run",
         sql: "UPDATE operations SET state='cancelled',owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=? WHERE allocation_id=? AND kind='allocation.provision' AND state='planned'",
-        params: [now, row.allocation_id ?? null],
+        params: [decision.now, decision.allocationId],
       },
-      this.cleanupIntent(id, now, reason),
+      this.cleanupIntent(decision.validationId, decision.now, decision.reason),
     ];
+  }
+
+  private terminationState(value: unknown): ImageValidationTerminationState {
+    switch (value) {
+      case "queued":
+      case "running":
+      case "releasing":
+      case "cancelled":
+      case "failed":
+      case "succeeded":
+        return value;
+      default:
+        return "other";
+    }
   }
 
   async expireDue(now: number) {
     const rows = await this.db.all<Row>(
-      "SELECT id FROM image_validations WHERE state IN ('queued','running') AND deadline_ms<=? ORDER BY deadline_ms,id LIMIT 100",
-      [now],
+      "SELECT id,deadline_ms FROM image_validations WHERE state IN ('queued','running') ORDER BY deadline_ms,id LIMIT 100",
     );
-    for (const row of rows)
+    const due = rows.filter((row) =>
+      this.lifecycle.isDeadlineDue(integer(row.deadline_ms), now),
+    );
+    for (const row of due)
       await this.terminate(String(row.id), "deadline_exceeded", now);
-    return rows.length;
+    return due.length;
   }
 
   noteBlocked(id: string, now: number) {

@@ -5,6 +5,7 @@ import type {
 } from "@hitchlet/contracts/internal";
 import type { z } from "zod";
 import { networkDestinationSchema } from "@hitchlet/contracts/internal";
+import type { ImageValidationTerminationReason } from "./termination.js";
 
 /** Request accepted for image qualification with its selected immutable version and actor. */
 export type ScheduleImageValidation = ImageValidationRequest &
@@ -307,7 +308,7 @@ export interface ImageValidationStore
      * @param reason - Stable termination reason.
      * @returns Completion of the durable termination request.
      */
-    terminate(id: string, reason: string): Promise<unknown>;
+    terminate(id: string, reason: ImageValidationTerminationReason): Promise<unknown>;
 
     /**
      * Expires due validations and schedules required cleanup.

@@ -1,19 +1,35 @@
 import { randomUUID } from "node:crypto";
-import type { HyperVUbuntuRequest } from "@hitchlet/contracts/admin";
-import type { ResourceContract } from "@hitchlet/contracts";
+import {
+  HyperVUbuntuViewSchema,
+  type HyperVUbuntuRequest,
+} from "@hitchlet/contracts/admin";
+import type {
+  BindHyperVUbuntuDocker,
+  HyperVUbuntuBaseRecord,
+  HyperVUbuntuCandidate,
+  HyperVUbuntuDockerConnection,
+  HyperVUbuntuDrainDecision,
+  HyperVUbuntuDrainFacts,
+  HyperVUbuntuLifecycleFacts,
+  HyperVUbuntuStore,
+  HyperVUbuntuWriteOutcome,
+  ReserveHyperVUbuntu,
+} from "@hitchlet/environments";
 import { prepareMachineAdmission } from "../tickets/machine-admission.js";
-import type { Storage } from "../index.js";
+import { StorageError, type Storage } from "../index.js";
+import type { Statement } from "../protocol.js";
+import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 
-type Amounts = HyperVUbuntuRequest["capacity"];
-type Row = Record<string, string | bigint | null>;
+type Row = Record<string, string | bigint | null | undefined>;
 
 /** Persists the platform-owned VM and its child pool in the existing resource ledger. */
-export class SQLiteHyperVUbuntuStore {
+export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
   constructor(private readonly db: Storage) {}
 
-  base(id: string) {
-    return this.db.get<Row>(
-      `SELECT b.*,a.generation,a.node_id,a.machine_id,a.desired_state,a.observed_state,a.cleanup_status,
+  async base(id: string): Promise<HyperVUbuntuBaseRecord | undefined> {
+    const row: Row | undefined = await this.db.get<Row>(
+      `SELECT b.*,a.generation,a.version AS allocation_version,a.updated_at_ms AS observed_at_ms,
+              a.node_id,a.machine_id,a.desired_state,a.observed_state,a.cleanup_status,
               p.id AS root_pool_id,pr.id AS provision_id,pr.state AS provision_state,
               COALESCE(json_extract(pr.result_json,'$.integrity.reason'),json_extract(pr.result_json,'$.diagnostic')) AS diagnostic,
               json_extract(pr.result_json,'$.infrastructure') AS guest,
@@ -32,14 +48,19 @@ export class SQLiteHyperVUbuntuStore {
         WHERE b.allocation_id=?`,
       [id],
     );
+    return row ? decodeBase(row) : undefined;
   }
 
-  candidates(input: HyperVUbuntuRequest, now: number) {
-    return this.db.all<Row>(
-      `SELECT n.machine_id,n.version AS node_version,n.config_json,n.runtime_identity_id,
+  async candidates(
+    input: HyperVUbuntuRequest,
+    now: number,
+  ): Promise<readonly HyperVUbuntuCandidate[]> {
+    const rows: Row[] = await this.db.all<Row>(
+      `SELECT n.machine_id,n.version AS node_version,n.config_json,
               pc.current_revision_id,p.id AS pool_id,av.id AS artifact_id,
               av.artifact_ref,av.content_digest,av.requirements_json,av.access_recipe_json,v.entity_version AS image_version,
-              net.current_revision_id AS network_id,deny.id AS deny_id
+              av.guest_os,av.architecture,av.environment_kind,av.minimum_cpu_millis,av.minimum_memory_mib,av.minimum_scratch_mib,
+              net.current_revision_id AS network_id,nr.policy_json AS network_policy,deny.id AS deny_id
          FROM nodes n JOIN machines m ON m.id=n.machine_id
          JOIN capacity_pools p ON p.id=n.pool_id AND p.parent_allocation_id IS NULL
          JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1
@@ -53,51 +74,32 @@ export class SQLiteHyperVUbuntuStore {
           AND json_extract(n.config_json,'$.executionMode')='hyperv'
           AND m.host_os='windows' AND m.architecture='amd64' AND m.source='local'
           AND m.admission='enabled' AND m.observed_power='on'
-          AND COALESCE(json_extract(nr.policy_json,'$.tartMode'),'trusted_nat')='trusted_nat'
-          AND COALESCE(json_extract(nr.policy_json,'$.ipv6'),'disabled')='disabled'
-          AND COALESCE(json_array_length(nr.policy_json,'$.allowedEgress'),0)=0
-          AND COALESCE(json_array_length(nr.policy_json,'$.allowedIngressSourceCidrs'),0)=0
-          AND v.status IN ('draft','validating','published')
-          AND json_extract(av.requirements_json,'$.bootstrap.mechanism')='hyperv-platform-ubuntu-v1'
-          AND av.guest_os='linux' AND av.architecture='amd64' AND av.environment_kind='vm'
-          AND av.minimum_cpu_millis<=? AND av.minimum_memory_mib<=? AND av.minimum_scratch_mib<=?`,
-      [
-        input.imageVersionId,
-        input.networkProfileId,
-        input.nodeId,
-        now,
-        now,
-        input.capacity.cpuMillis,
-        input.capacity.memoryMiB,
-        input.capacity.scratchMiB,
-      ],
+          AND v.status IN ('draft','validating','published')`,
+      [input.imageVersionId, input.networkProfileId, input.nodeId, now, now],
     );
+    return rows.map(decodeCandidate);
   }
 
-  async reserve(input: {
-    id: string;
-    nodeId: string;
-    target: Row;
-    hash: string;
-    accepted: Readonly<Record<string, unknown>>;
-    resources: ResourceContract;
-    actorId: string;
-    now: number;
-  }): Promise<void> {
+  async reserve(input: ReserveHyperVUbuntu): Promise<HyperVUbuntuWriteOutcome> {
     const { id, nodeId, target, hash, accepted, resources, actorId, now } =
       input;
     const capacity = resources.request;
-    const machineId = String(target.machine_id);
-    const poolId = String(target.pool_id);
-    const config = String(target.config_json);
-    const admission = await prepareMachineAdmission(
-      this.db,
-      machineId,
-      nodeId,
-      capacity,
-      now,
-    );
-    await this.db.batchTransaction([
+    const { machineId, poolId }: HyperVUbuntuCandidate = target;
+    let admission: Statement;
+    try {
+      admission = await prepareMachineAdmission(
+        this.db,
+        machineId,
+        nodeId,
+        capacity,
+        now,
+      );
+    } catch (error) {
+      if (error instanceof StorageError && error.code === "STORAGE_CAS_FAILED")
+        return "conflict";
+      throw error;
+    }
+    return this.writePlacement([
       admission,
       {
         kind: "run",
@@ -108,7 +110,7 @@ export class SQLiteHyperVUbuntuStore {
                 JOIN network_profiles np ON np.current_revision_id=? AND np.status='active'
                WHERE n.id=? AND n.version=? AND n.pool_id=? AND pc.current_revision_id=?
                  AND v.status IN ('draft','validating','published') AND v.entity_version=?
-          AND json_extract(av.requirements_json,'$.bootstrap.mechanism')='hyperv-platform-ubuntu-v1'
+                 AND ?=(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1)
                  AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations rev WHERE rev.network_profile_revision_id=np.current_revision_id)
                  AND EXISTS(SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL)`,
         params: [
@@ -116,13 +118,14 @@ export class SQLiteHyperVUbuntuStore {
           JSON.stringify(resources),
           now,
           now,
-          String(target.artifact_id),
-          String(target.network_id),
+          target.artifactId,
+          target.networkRevisionId,
           nodeId,
-          Number(target.node_version),
+          target.nodeVersion,
           poolId,
-          String(target.current_revision_id),
-          Number(target.image_version),
+          target.connectionRevisionId,
+          target.imageVersion,
+          target.denyRevisionId,
         ],
         expectChanges: 1,
       },
@@ -161,11 +164,11 @@ export class SQLiteHyperVUbuntuStore {
                 FROM allocations a CROSS JOIN installations i WHERE a.id=? AND i.singleton=1`,
         params: [
           randomUUID(),
-          String(target.current_revision_id),
+          target.connectionRevisionId,
           hash,
           JSON.stringify({
             executionMode: "hyperv",
-            runtimeConfig: JSON.parse(config),
+            runtimeConfig: target.runtimeConfig,
             purpose: "infrastructure",
             infrastructure: accepted,
           }),
@@ -180,29 +183,29 @@ export class SQLiteHyperVUbuntuStore {
     ]);
   }
 
-  dockerConnection(id: string) {
-    return this.db.get<Row>(
+  async dockerConnection(
+    id: string,
+  ): Promise<HyperVUbuntuDockerConnection | undefined> {
+    const row: Row | undefined = await this.db.get<Row>(
       `SELECT pc.runtime_identity_id,pc.current_revision_id,ri.native_id,r.provider_endpoint_id,r.evidence_json
          FROM provider_connections pc JOIN runtime_identities ri ON ri.id=pc.runtime_identity_id
          JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=ri.id
         WHERE pc.id=? AND pc.enabled=1 AND pc.backend_kind='portainer' AND ri.native_kind='docker_engine'`,
       [id],
     );
+    if (!row) return undefined;
+    return {
+      runtimeIdentityId: requiredText(row.runtime_identity_id),
+      currentRevisionId: requiredText(row.current_revision_id),
+      nativeId: requiredText(row.native_id),
+      providerEndpointId: requiredText(row.provider_endpoint_id),
+      evidence: JSON.parse(requiredText(row.evidence_json)) as unknown,
+    };
   }
 
-  async bindDocker(input: {
-    id: string;
-    hash: string;
-    name: string;
-    connectionId: string;
-    connection: Row;
-    machineId: string;
-    guestEngineId: string;
-    total: Amounts;
-    reserve: Amounts;
-    actorId: string;
-    now: number;
-  }): Promise<void> {
+  async bindDocker(
+    input: BindHyperVUbuntuDocker,
+  ): Promise<HyperVUbuntuWriteOutcome> {
     const {
       id,
       hash,
@@ -210,25 +213,27 @@ export class SQLiteHyperVUbuntuStore {
       connectionId,
       connection,
       machineId,
+      allocationVersion,
       guestEngineId,
       total,
       reserve,
       actorId,
+      validBeforeMs,
       now,
     } = input;
     const pool = randomUUID();
     const node = randomUUID();
-    await this.db.batchTransaction([
+    return this.writePlacement([
       {
         kind: "run",
         sql: `INSERT INTO capacity_pools(id,machine_id,parent_allocation_id,total_cpu_millis,total_memory_mib,total_scratch_mib,system_cpu_millis,system_memory_mib,system_scratch_mib,created_at_ms,updated_at_ms)
             SELECT ?,a.machine_id,a.id,?,?,?,?,?,?,?,? FROM allocations a
             JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
             JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' AND o.state='succeeded'
-            WHERE a.id=? AND a.machine_id=? AND a.desired_state='present' AND a.observed_state='running'
+            WHERE a.id=? AND a.machine_id=? AND a.version=? AND a.desired_state='present' AND a.observed_state='running'
               AND b.release_requested_at_ms IS NULL AND b.docker_node_id IS NULL
               AND json_extract(o.result_json,'$.infrastructure.engineId')=?
-              AND a.updated_at_ms BETWEEN ?-60000 AND ?
+              AND max(?,${sqliteCurrentTimeMs})<?
               AND ?>0 AND ?<=(SELECT coalesce(sum(cpu_millis),0) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state='committed')
               AND ?<=(SELECT coalesce(sum(memory_mib),0) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state='committed')
               AND ?<=(SELECT coalesce(sum(scratch_mib),0) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state='committed')`,
@@ -244,9 +249,10 @@ export class SQLiteHyperVUbuntuStore {
           now,
           id,
           machineId,
+          allocationVersion,
           guestEngineId,
           now,
-          now,
+          validBeforeMs,
           total.cpuMillis,
           total.cpuMillis,
           total.memoryMiB,
@@ -266,14 +272,12 @@ export class SQLiteHyperVUbuntuStore {
           machineId,
           name,
           pool,
-          JSON.stringify({
-            providerEndpointId: connection.provider_endpoint_id,
-          }),
+          JSON.stringify({ providerEndpointId: connection.providerEndpointId }),
           now,
           now,
           connectionId,
           guestEngineId,
-          String(connection.current_revision_id),
+          connection.currentRevisionId,
         ],
         expectChanges: 1,
       },
@@ -289,6 +293,28 @@ export class SQLiteHyperVUbuntuStore {
         expectChanges: 1,
       },
     ]);
+  }
+
+  /**
+   * Applies a placement CAS and its companion writes.
+   * @param statements - Reservation or attachment writes under one lock.
+   * @returns The placement outcome for the calling workflow.
+   */
+  private async writePlacement(
+    statements: readonly Statement[],
+  ): Promise<HyperVUbuntuWriteOutcome> {
+    try {
+      await this.db.batchTransaction(statements);
+      return "committed";
+    } catch (error) {
+      if (
+        error instanceof StorageError &&
+        (error.code === "STORAGE_CAS_FAILED" ||
+          error.code === "STORAGE_CONSTRAINT")
+      )
+        return "conflict";
+      throw error;
+    }
   }
 
   async requestRelease(id: string, now: number): Promise<void> {
@@ -307,21 +333,36 @@ export class SQLiteHyperVUbuntuStore {
     ]);
   }
 
-  async scheduleDrained(now: number): Promise<void> {
-    const candidates = await this.db.all<{ id: string }>(
-      `SELECT a.id FROM hyperv_ubuntu_bases b JOIN allocations a ON a.id=b.allocation_id
+  async drainCandidates(): Promise<readonly HyperVUbuntuDrainFacts[]> {
+    const rows: Row[] = await this.db.all<Row>(
+      `SELECT a.id,a.generation,a.control_version,a.desired_state,b.release_requested_at_ms,
+              (SELECT count(*) FROM capacity_pools p JOIN capacity_claims c ON c.pool_id=p.id
+                WHERE p.parent_allocation_id=a.id AND c.state<>'released') AS active_child_claims
+         FROM hyperv_ubuntu_bases b JOIN allocations a ON a.id=b.allocation_id
         WHERE b.release_requested_at_ms IS NOT NULL AND a.desired_state='present'
-          AND NOT EXISTS(SELECT 1 FROM capacity_pools p JOIN capacity_claims c ON c.pool_id=p.id WHERE p.parent_allocation_id=a.id AND c.state<>'released')
-        ORDER BY b.release_requested_at_ms,a.id LIMIT 16`,
+        ORDER BY (active_child_claims=0) DESC,b.release_requested_at_ms,a.id LIMIT 16`,
     );
-    for (const { id } of candidates) {
+    return rows.map(decodeDrainCandidate);
+  }
+
+  async beginCleanup(expected: HyperVUbuntuDrainDecision): Promise<boolean> {
+    const { allocationId: id, now }: HyperVUbuntuDrainDecision = expected;
+    try {
       await this.db.batchTransaction([
         {
           kind: "run",
           sql: `UPDATE allocations SET desired_state='absent',cleanup_status='running',control_version=control_version+1,version=version+1,updated_at_ms=?
-                WHERE id=? AND desired_state='present'
+                WHERE id=? AND desired_state='present' AND generation=? AND control_version=?
+                  AND EXISTS(SELECT 1 FROM hyperv_ubuntu_bases b WHERE b.allocation_id=allocations.id AND b.release_requested_at_ms=?)
                   AND NOT EXISTS(SELECT 1 FROM capacity_pools p JOIN capacity_claims c ON c.pool_id=p.id WHERE p.parent_allocation_id=allocations.id AND c.state<>'released')`,
-          params: [now, id],
+          params: [
+            now,
+            id,
+            expected.generation,
+            expected.controlVersion,
+            expected.releaseRequestedAtMs,
+          ],
+          expectChanges: 1,
         },
         {
           kind: "run",
@@ -344,9 +385,253 @@ export class SQLiteHyperVUbuntuStore {
                    FROM allocations a JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' CROSS JOIN installations i
                   WHERE a.id=? AND a.desired_state='absent' AND i.singleton=1
                   ON CONFLICT(dedup_key) DO NOTHING`,
-          params: [randomUUID(), now, now + 300_000, now, now, id],
+          params: [randomUUID(), now, expected.deadlineMs, now, now, id],
+          expectChanges: 1,
         },
       ]);
+    } catch (error) {
+      if (error instanceof StorageError && error.code === "STORAGE_CAS_FAILED")
+        return false;
+      throw error;
     }
+    return true;
+  }
+}
+
+/**
+ * Decodes a Hyper-V placement without interpreting provider or network policy.
+ * @param row - Selected host, artifact and revision fields.
+ * @returns Facts for the environment reservation.
+ */
+function decodeCandidate(row: Row): HyperVUbuntuCandidate {
+  return {
+    machineId: requiredText(row.machine_id),
+    nodeVersion: requiredInteger(row.node_version),
+    runtimeConfig: requiredJson(row.config_json),
+    connectionRevisionId: requiredText(row.current_revision_id),
+    poolId: requiredText(row.pool_id),
+    artifactId: requiredText(row.artifact_id),
+    artifactRef: requiredText(row.artifact_ref),
+    contentDigest: requiredText(row.content_digest),
+    requirements: requiredJson(row.requirements_json),
+    access: requiredJson(row.access_recipe_json),
+    guestOs: requiredText(row.guest_os),
+    architecture: requiredText(row.architecture),
+    environmentKind: requiredText(row.environment_kind),
+    minimum: {
+      cpuMillis: requiredInteger(row.minimum_cpu_millis),
+      memoryMiB: requiredInteger(row.minimum_memory_mib),
+      scratchMiB: requiredInteger(row.minimum_scratch_mib),
+    },
+    imageVersion: requiredInteger(row.image_version),
+    networkRevisionId: requiredText(row.network_id),
+    networkPolicy: requiredJson(row.network_policy),
+    denyRevisionId: requiredText(row.deny_id),
+  };
+}
+
+/**
+ * Decodes the parent control state and observed occupancy of its children.
+ * @param row - Parent and child-claim counts from one snapshot.
+ * @returns Facts used to decide whether cleanup can start.
+ */
+function decodeDrainCandidate(row: Row): HyperVUbuntuDrainFacts {
+  return {
+    allocationId: requiredText(row.id),
+    generation: requiredInteger(row.generation),
+    controlVersion: requiredInteger(row.control_version),
+    desiredState: decodeDesiredState(requiredText(row.desired_state)),
+    releaseRequestedAtMs: nullableInteger(row.release_requested_at_ms),
+    activeChildClaims: requiredInteger(row.active_child_claims),
+  };
+}
+
+/**
+ * Converts one SQLite join row into validated domain facts and view values.
+ * @param row - Base, allocation, operation, claim and optional Docker child row.
+ * @returns A typed record from one query snapshot.
+ */
+function decodeBase(row: Row): HyperVUbuntuBaseRecord {
+  const guestValue: unknown = nullableJson(row.guest);
+  const guest = HyperVUbuntuViewSchema.shape.guest.parse(guestValue);
+  const dockerValue: unknown = nullableJson(row.docker);
+  const docker = HyperVUbuntuViewSchema.shape.docker.parse(dockerValue);
+  const rootClaim = HyperVUbuntuViewSchema.shape.rootClaim.parse(
+    requiredJson(row.root_claim),
+  );
+  const cleanupStatus = decodeCleanupStatus(requiredText(row.cleanup_status));
+  const desiredState = decodeDesiredState(requiredText(row.desired_state));
+  const observedState = decodeObservedState(requiredText(row.observed_state));
+  const provisionState = decodeProvisionState(
+    requiredText(row.provision_state),
+  );
+  const releaseRequestedAtMs: number | null = nullableInteger(
+    row.release_requested_at_ms,
+  );
+  const lifecycleFacts: HyperVUbuntuLifecycleFacts = {
+    cleanupStatus,
+    desiredState,
+    releaseRequestedAtMs,
+    observedState,
+    provisionState,
+    guestEngineId: guest?.engineId ?? null,
+    observedAtMs: requiredInteger(row.observed_at_ms),
+  };
+  return {
+    id: requiredText(row.allocation_id),
+    requestHash: requiredText(row.request_hash),
+    dockerRequestHash:
+      row.docker_request_hash === null
+        ? null
+        : requiredText(row.docker_request_hash),
+    generation: requiredInteger(row.generation),
+    allocationVersion: requiredInteger(row.allocation_version),
+    nodeId: requiredText(row.node_id),
+    machineId: requiredText(row.machine_id),
+    provisionOperationId: requiredText(row.provision_id),
+    provisionDiagnostic:
+      row.diagnostic === null ? null : requiredText(row.diagnostic),
+    lifecycleFacts,
+    rootClaim,
+    rootPoolId: requiredText(row.root_pool_id),
+    guest,
+    docker,
+  };
+}
+
+/**
+ * Reads a required SQLite text value.
+ * @param value - Raw persisted value.
+ * @returns The non-empty text value.
+ */
+function requiredText(value: string | bigint | null | undefined): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new TypeError("Invalid Hyper-V Ubuntu storage text");
+  }
+  return value;
+}
+
+/**
+ * Reads a nonnegative safe SQLite integer.
+ * @param value - Raw persisted value.
+ * @returns The integer represented by the storage adapter.
+ */
+function requiredInteger(value: string | bigint | null | undefined): number {
+  if (value === null || value === undefined) {
+    throw new TypeError("Invalid Hyper-V Ubuntu storage integer");
+  }
+  const parsed: number =
+    typeof value === "bigint" ? Number(value) : Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new TypeError("Invalid Hyper-V Ubuntu storage integer");
+  }
+  return parsed;
+}
+
+/**
+ * Reads an optional SQLite integer without changing null into zero.
+ * @param value - Raw persisted value.
+ * @returns The integer or null when the column is null.
+ */
+function nullableInteger(
+  value: string | bigint | null | undefined,
+): number | null {
+  return value === null ? null : requiredInteger(value);
+}
+
+/**
+ * Parses a required persisted JSON document.
+ * @param value - Raw JSON text from SQLite.
+ * @returns Parsed JSON for validation by its contract schema.
+ */
+function requiredJson(value: string | bigint | null | undefined): unknown {
+  return JSON.parse(requiredText(value)) as unknown;
+}
+
+/**
+ * Parses an optional persisted JSON document.
+ * @param value - Raw JSON text or SQL null.
+ * @returns Parsed JSON or null.
+ */
+function nullableJson(value: string | bigint | null | undefined): unknown {
+  return value === null ? null : requiredJson(value);
+}
+
+/**
+ * Decodes the cleanup state covered by the allocation schema.
+ * @param value - Persisted cleanup state.
+ * @returns A known cleanup state.
+ */
+function decodeCleanupStatus(
+  value: string,
+): HyperVUbuntuLifecycleFacts["cleanupStatus"] {
+  switch (value) {
+    case "pending":
+    case "running":
+    case "blocked":
+    case "complete":
+      return value;
+    default:
+      throw new TypeError("Invalid Hyper-V Ubuntu cleanup status");
+  }
+}
+
+/**
+ * Decodes the control intent covered by the allocation schema.
+ * @param value - Persisted desired state.
+ * @returns A known desired state.
+ */
+function decodeDesiredState(
+  value: string,
+): HyperVUbuntuLifecycleFacts["desiredState"] {
+  switch (value) {
+    case "present":
+    case "stopped":
+    case "absent":
+      return value;
+    default:
+      throw new TypeError("Invalid Hyper-V Ubuntu desired state");
+  }
+}
+
+/**
+ * Decodes the native state covered by the allocation schema.
+ * @param value - Persisted observed state.
+ * @returns A known observed state.
+ */
+function decodeObservedState(
+  value: string,
+): HyperVUbuntuLifecycleFacts["observedState"] {
+  switch (value) {
+    case "unknown":
+    case "absent":
+    case "creating":
+    case "running":
+    case "stopped":
+    case "error":
+      return value;
+    default:
+      throw new TypeError("Invalid Hyper-V Ubuntu observed state");
+  }
+}
+
+/**
+ * Decodes the operation state covered by the operations schema.
+ * @param value - Persisted operation state.
+ * @returns A known provision operation state.
+ */
+function decodeProvisionState(
+  value: string,
+): HyperVUbuntuLifecycleFacts["provisionState"] {
+  switch (value) {
+    case "planned":
+    case "running":
+    case "succeeded":
+    case "failed":
+    case "unknown":
+    case "cancelled":
+      return value;
+    default:
+      throw new TypeError("Invalid Hyper-V Ubuntu provision state");
   }
 }

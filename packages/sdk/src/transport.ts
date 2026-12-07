@@ -5,7 +5,10 @@ import {
   type ResourceEvent,
   type ApiErrorResponse,
 } from "@hitchlet/contracts";
-import type { PreparedTicketCommand } from "@hitchlet/contracts/public";
+import type {
+  PreparedTicketCommand,
+  PreparedTicketDelegation,
+} from "@hitchlet/contracts/public";
 import { parseResponse } from "./response.js";
 import {
   managementRequestContract,
@@ -45,6 +48,8 @@ function freezePrepared<T>(value: T): T {
 
 export interface RecoveryReference {
   readonly command: PreparedTicketCommand | null;
+  /** Original grant, including its key and target, when recovering a delegation. */
+  readonly preparedDelegation?: PreparedTicketDelegation;
   readonly ticketId: string | null;
   readonly renewalId: string | null;
   readonly idempotencyKey: string | null;
@@ -77,6 +82,9 @@ export class ComputeClientError extends Error {
     this.retryable = args.retryable ?? false;
     this.recovery = Object.freeze({
       command: args.recovery?.command ?? null,
+      ...(args.recovery?.preparedDelegation === undefined
+        ? {}
+        : { preparedDelegation: args.recovery.preparedDelegation }),
       ticketId: args.recovery?.ticketId ?? null,
       renewalId: args.recovery?.renewalId ?? null,
       idempotencyKey: args.recovery?.idempotencyKey ?? null,
@@ -90,6 +98,8 @@ export interface RequestContext {
   /** Quoted numeric version required by the controller for immutable-revision activation. */
   readonly expectedVersion?: number;
   readonly command?: PreparedTicketCommand;
+  /** Original grant eligible for keyed recovery and a durable admission rejection. */
+  readonly preparedDelegation?: PreparedTicketDelegation;
   readonly ticketId?: string;
   readonly renewalId?: string;
   readonly key?: string;
@@ -167,6 +177,9 @@ export class HttpTransport {
     const url = new URL(path.replace(/^\//, ""), this.baseUrl);
     const recovery: RecoveryReference = {
       command: context.command ?? null,
+      ...(context.preparedDelegation === undefined
+        ? {}
+        : { preparedDelegation: context.preparedDelegation }),
       ticketId: context.ticketId ?? null,
       renewalId: context.renewalId ?? null,
       idempotencyKey: context.key ?? null,
@@ -222,7 +235,7 @@ export class HttpTransport {
     if (
       (sendsJson || method === "DELETE") &&
       context.authExchangeToken === undefined &&
-      (method === "DELETE" || auth?.kind === "cookie")
+      (context.cookieCsrf || auth?.kind === "cookie")
     ) {
       if (auth?.kind !== "cookie" || auth.csrfToken === undefined) {
         if (context.cookieCsrf || method === "DELETE")
@@ -427,7 +440,8 @@ export class HttpTransport {
           retryable: payload.retryable,
           statusCode: response.status,
           operationOutcome:
-            path === "/v1/tickets" &&
+            (path === "/v1/tickets" ||
+              context.preparedDelegation !== undefined) &&
             method === "POST" &&
             !!context.key &&
             payload.operationOutcome === "rejected"

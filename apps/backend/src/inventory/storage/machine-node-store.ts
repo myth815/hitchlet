@@ -1,10 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { StorageError, type Storage } from "../../persistence/index.js";
 import { ApplicationError } from "../../common/application-error.js";
-import { validAttestedCapability } from "@hitchlet/inventory";
-import { PortainerCapabilityQualification } from "@hitchlet/inventory";
+import {
+  PortainerCapabilityQualification,
+  validAttestedCapability,
+  vmAttestationValidBefore,
+  type NodeRegistrationDecision,
+  type NodeRegistrationOperator,
+  type NodeRegistrationStore,
+  type NodeRegistrationTarget,
+  type RegisterInventoryNode,
+} from "@hitchlet/inventory";
+import { sqliteCurrentTimeMs } from "@hitchlet/sqlite/execution";
+import { registrationHardware } from "../capabilities/node-registration-evidence.js";
 import {
   evaluateMachineAdmission,
+  fitsObservedHostBudget,
   hasValidUnmanagedComputeConsent,
   machinePolicyUpdateReasons,
   isNodeObservationFresh,
@@ -34,7 +45,7 @@ import {
   type Row,
 } from "../../persistence/row-values.js";
 
-export class SQLiteMachineNodeStore {
+export class SQLiteMachineNodeStore implements NodeRegistrationStore {
   private readonly portainerQualification =
     new PortainerCapabilityQualification();
 
@@ -588,159 +599,149 @@ export class SQLiteMachineNodeStore {
       capacity: input.capacity,
     };
   }
-  async registerNode(input: {
-    name: string;
-    machineId: string;
-    connectionId: string;
-    operatorId: string;
-  }) {
-    const connection = await this.db.get<Row>(
-      "SELECT c.backend_kind,c.runtime_identity_id,c.current_revision_id,r.provider_endpoint_id,r.evidence_json,ri.native_id FROM provider_connections c JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.verified_runtime_identity_id=c.runtime_identity_id JOIN runtime_identities ri ON ri.id=c.runtime_identity_id AND ri.backend_kind=c.backend_kind WHERE c.id=? AND c.enabled=1",
-      [input.connectionId],
+  async registrationTarget(
+    request: RegisterInventoryNode,
+  ): Promise<NodeRegistrationTarget | undefined> {
+    const row: Row | undefined = await this.db.get<Row>(
+      `SELECT m.version AS machine_version,m.architecture,m.host_os,
+              p.id AS pool_id,p.version AS pool_version,p.total_cpu_millis,p.total_memory_mib,p.total_scratch_mib,
+              c.backend_kind,c.version AS connection_version,c.runtime_identity_id,c.current_revision_id,
+              r.provider_endpoint_id,r.evidence_json,ri.native_id
+         FROM machines m JOIN capacity_pools p ON p.machine_id=m.id AND p.parent_allocation_id IS NULL
+         JOIN provider_connections c ON c.id=? AND c.enabled=1
+         JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.connection_id=c.id
+           AND r.verified_runtime_identity_id=c.runtime_identity_id
+         JOIN runtime_identities ri ON ri.id=c.runtime_identity_id AND ri.backend_kind=c.backend_kind
+        WHERE m.id=? AND m.admission='disabled'`,
+      [request.connectionId, request.machineId],
     );
-    const machine = await this.db.get<Row>(
-      "SELECT id,architecture,host_os FROM machines WHERE id=? AND admission='disabled'",
-      [input.machineId],
-    );
-    const pool = await this.db.get<Row>(
-      "SELECT id,total_cpu_millis,total_memory_mib,total_scratch_mib FROM capacity_pools WHERE machine_id=? AND parent_allocation_id IS NULL",
-      [input.machineId],
-    );
-    if (!connection || !machine || !pool)
-      throw new RangeError(
-        "Node requires an existing disabled manual machine and verified connection revision",
-      );
-    const id = randomUUID(),
-      time = this.now();
-    const evidence = parseJson(String(connection.evidence_json));
-    if (String(connection.backend_kind) === "tart") {
-      if (
-        machine.host_os !== "macos" ||
-        machine.architecture !== "arm64" ||
-        evidence.nativeRuntimeNamespaceId !== connection.native_id ||
-        evidence.hostOS !== "macos" ||
-        evidence.hostArch !== "arm64" ||
-        typeof evidence.hostCpuCount !== "number" ||
-        !Number.isSafeInteger(evidence.hostCpuCount) ||
-        evidence.hostCpuCount < 1 ||
-        typeof evidence.hostMemoryBytes !== "number" ||
-        !Number.isSafeInteger(evidence.hostMemoryBytes) ||
-        evidence.hostMemoryBytes < 1 ||
-        Number(pool.total_cpu_millis) > evidence.hostCpuCount * 1000 ||
-        Number(pool.total_memory_mib) >
-          Math.floor(evidence.hostMemoryBytes / 1024 ** 2)
-      )
-        throw new RangeError(
-          "Tart machine budget must fit authenticated macOS arm64 host capacity facts; node remains unqualified until manual attestation",
-        );
-    } else if (String(connection.backend_kind) === "hyperv") {
-      if (
-        machine.host_os !== "windows" ||
-        machine.architecture !== "amd64" ||
-        evidence.nativeRuntimeNamespaceId !== connection.native_id ||
-        evidence.available !== true ||
-        evidence.hostOS !== "windows" ||
-        evidence.hostArchitecture !== "AMD64" ||
-        typeof evidence.hostCpuCount !== "number" ||
-        !Number.isSafeInteger(evidence.hostCpuCount) ||
-        evidence.hostCpuCount < 1 ||
-        typeof evidence.hostMemoryBytes !== "number" ||
-        !Number.isSafeInteger(evidence.hostMemoryBytes) ||
-        evidence.hostMemoryBytes < 1 ||
-        Number(pool.total_cpu_millis) > evidence.hostCpuCount * 1000 ||
-        Number(pool.total_memory_mib) >
-          Math.floor(evidence.hostMemoryBytes / 1024 ** 2)
-      )
-        throw RangeError(
-          "Hyper-V machine budget must fit authenticated Windows amd64 host facts",
-        );
-    } else if (
-      evidence.architecture !== machine.architecture ||
-      evidence.os !== "linux" ||
-      Number(pool.total_cpu_millis) > Number(evidence.cpuCount) * 1000 ||
-      Number(pool.total_memory_mib) >
-        Math.floor(Number(evidence.memoryBytes) / 1024 ** 2)
-    )
-      throw new RangeError(
-        "Machine budget or Engine platform exceeds verified Linux runtime hardware evidence",
-      );
-    const operator = await this.db.get<Row>(
-      "SELECT authorization_json,version FROM consumers WHERE id=? AND status='active'",
-      [input.operatorId],
-    );
-    if (!operator)
-      throw new RangeError("Active node registering operator not found");
-    const authorization = parseJson(String(operator.authorization_json));
-    const existingNodeIds = authorization.nodeIds;
+    if (!row) return undefined;
+    const provider: unknown = row.backend_kind;
     if (
-      existingNodeIds !== "all" &&
-      (!Array.isArray(existingNodeIds) ||
-        existingNodeIds.some((value) => typeof value !== "string"))
+      provider !== "portainer" &&
+      provider !== "tart" &&
+      provider !== "hyperv"
     )
-      throw new TypeError("Operator node authorization is invalid");
+      throw new TypeError("Unexpected Provider for Node registration");
+    return {
+      machineVersion: integer(row.machine_version),
+      hostOs: String(row.host_os),
+      architecture: String(row.architecture),
+      poolId: String(row.pool_id),
+      poolVersion: integer(row.pool_version),
+      capacity: {
+        cpuMillis: integer(row.total_cpu_millis),
+        memoryMiB: integer(row.total_memory_mib),
+        scratchMiB: integer(row.total_scratch_mib),
+      },
+      provider,
+      connectionVersion: integer(row.connection_version),
+      connectionRevisionId: String(row.current_revision_id),
+      runtimeIdentityId: String(row.runtime_identity_id),
+      nativeId: String(row.native_id),
+      providerEndpointId: String(row.provider_endpoint_id),
+      hardware: registrationHardware(
+        provider,
+        String(row.native_id),
+        parseJson(String(row.evidence_json)),
+      ),
+    };
+  }
+
+  async registrationOperator(
+    operatorId: string,
+  ): Promise<NodeRegistrationOperator | undefined> {
+    const operator: Row | undefined = await this.db.get<Row>(
+      "SELECT authorization_json,version FROM consumers WHERE id=? AND status='active'",
+      [operatorId],
+    );
+    return operator
+      ? {
+          version: integer(operator.version),
+          authorization: parseJson(String(operator.authorization_json)),
+        }
+      : undefined;
+  }
+
+  async commitRegistration(decision: NodeRegistrationDecision): Promise<void> {
+    const {
+      id,
+      request,
+      target,
+      operatorVersion,
+      nodeAuthorization,
+      holdReason,
+      config,
+      now,
+    }: NodeRegistrationDecision = decision;
     const statements: import("../../persistence/protocol.js").Statement[] = [
       {
         kind: "run",
-        sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,config_json,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,'disabled','unknown','{}',?,?,?)",
+        sql: `INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,config_json,created_at_ms,updated_at_ms)
+              SELECT ?,m.id,?,c.backend_kind,c.id,c.runtime_identity_id,p.id,'disabled','unknown','{}',?,?,?
+               FROM machines m JOIN capacity_pools p ON p.machine_id=m.id AND p.parent_allocation_id IS NULL
+               JOIN provider_connections c ON c.id=? AND c.enabled=1
+               JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.connection_id=c.id
+                 AND r.verified_runtime_identity_id=c.runtime_identity_id
+               JOIN runtime_identities ri ON ri.id=c.runtime_identity_id AND ri.backend_kind=c.backend_kind
+              WHERE m.id=? AND m.admission='disabled' AND m.version=? AND m.host_os=? AND m.architecture=?
+                AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?
+                AND c.version=? AND r.id=? AND c.backend_kind=? AND ri.id=? AND ri.native_id=? AND r.provider_endpoint_id=?
+                AND EXISTS(SELECT 1 FROM consumers o WHERE o.id=? AND o.version=? AND o.status='active')`,
         params: [
           id,
-          input.machineId,
-          input.name,
-          String(connection.backend_kind),
-          input.connectionId,
-          String(connection.runtime_identity_id),
-          String(pool.id),
-          JSON.stringify({
-            providerEndpointId: connection.provider_endpoint_id,
-            ...(["tart", "hyperv"].includes(String(connection.backend_kind))
-              ? { executionMode: String(connection.backend_kind) }
-              : {}),
-          }),
-          time,
-          time,
+          request.name,
+          JSON.stringify(config),
+          now,
+          now,
+          request.connectionId,
+          request.machineId,
+          target.machineVersion,
+          target.hostOs,
+          target.architecture,
+          target.poolId,
+          target.poolVersion,
+          target.capacity.cpuMillis,
+          target.capacity.memoryMiB,
+          target.capacity.scratchMiB,
+          target.connectionVersion,
+          target.connectionRevisionId,
+          target.provider,
+          target.runtimeIdentityId,
+          target.nativeId,
+          target.providerEndpointId,
+          request.operatorId,
+          operatorVersion,
         ],
+        expectChanges: 1,
       },
     ];
-    if (
-      typeof evidence.unmanagedContainerCount === "number" &&
-      evidence.unmanagedContainerCount > 0
-    )
+    if (holdReason !== null)
       statements.push({
         kind: "run",
         sql: "INSERT INTO holds(id,machine_id,kind,reason,created_by_consumer_id,created_at_ms) VALUES(?,?,'unmanaged_work',?,?,?)",
         params: [
           randomUUID(),
-          input.machineId,
-          `${evidence.unmanagedContainerCount} unowned Docker containers observed; manual inventory required`,
-          input.operatorId,
-          time,
+          request.machineId,
+          holdReason,
+          request.operatorId,
+          now,
         ],
+        expectChanges: 1,
       });
-    if (existingNodeIds !== "all")
+    if (nodeAuthorization !== null)
       statements.push({
         kind: "run",
         sql: "UPDATE consumers SET authorization_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND status='active'",
         params: [
-          JSON.stringify({
-            ...authorization,
-            nodeIds: [...new Set([...existingNodeIds, id])],
-          }),
-          time,
-          input.operatorId,
-          Number(operator.version),
+          JSON.stringify(nodeAuthorization),
+          now,
+          request.operatorId,
+          operatorVersion,
         ],
         expectChanges: 1,
       });
     await this.db.batchTransaction(statements);
-    return {
-      id,
-      machineId: input.machineId,
-      connectionId: input.connectionId,
-      admission: "disabled",
-      observedHealth: "unknown",
-      capabilities: { verified: false },
-      offline: false,
-    };
   }
 
   async configureRuntime(input: {
@@ -1075,7 +1076,7 @@ export class SQLiteMachineNodeStore {
             "cleanupRecovery",
           ];
     const node = await this.db.get<Row>(
-      "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.version,n.backend_kind,m.architecture,m.host_os,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id AND pc.enabled=1 JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='tart' JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='tart' AND n.admission='disabled'",
+      "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.version,n.backend_kind,m.version AS machine_version,m.architecture,m.host_os,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id AND pc.enabled=1 JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='tart' JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='tart' AND n.admission='disabled'",
       [input.nodeId],
     );
     const checkedAt = Date.parse(input.checkedAt),
@@ -1095,6 +1096,10 @@ export class SQLiteMachineNodeStore {
       );
     const storedFacts = parseJson(String(node.evidence_json));
     const config = parseJson(String(node.config_json));
+    const reportValidBeforeMs: number | undefined = vmAttestationValidBefore(
+      checkedAt,
+      now,
+    );
     if (
       String(node.native_id) !== input.expectedNamespaceId ||
       String(node.backend_kind) !== "tart" ||
@@ -1116,10 +1121,7 @@ export class SQLiteMachineNodeStore {
       proof.templateRef.guestArch !== "arm64" ||
       proof.templateRef.guestOS !==
         (input.guestOs === "macos" ? "darwin" : "linux") ||
-      input.checkedAt === "" ||
-      !Number.isFinite(checkedAt) ||
-      checkedAt > now + 30_000 ||
-      checkedAt < now - 30 * 60_000 ||
+      reportValidBeforeMs === undefined ||
       !Number.isSafeInteger(validForSeconds) ||
       validForSeconds < 3600 ||
       validForSeconds > 30 * 24 * 3600 ||
@@ -1141,15 +1143,21 @@ export class SQLiteMachineNodeStore {
     if (node.pool_id === undefined || node.pool_id === null)
       throw new Error("Tart Node capacity pool is unavailable");
     const pool = await this.db.get<Row>(
-      "SELECT total_cpu_millis,total_memory_mib,total_scratch_mib FROM capacity_pools WHERE id=?",
+      "SELECT total_cpu_millis,total_memory_mib,total_scratch_mib,version FROM capacity_pools WHERE id=?",
       [node.pool_id],
     );
     if (!pool) throw new Error("Tart Node capacity pool is unavailable");
     if (
-      input.facts.hostCpuCount < 1 ||
-      Number(pool.total_cpu_millis) > input.facts.hostCpuCount * 1000 ||
-      Number(pool.total_memory_mib) >
-        Math.floor(input.facts.hostMemoryBytes / 1024 ** 2)
+      !fitsObservedHostBudget(
+        {
+          cpuMillis: integer(pool.total_cpu_millis),
+          memoryMiB: integer(pool.total_memory_mib),
+        },
+        {
+          cpuCount: input.facts.hostCpuCount,
+          memoryBytes: input.facts.hostMemoryBytes,
+        },
+      )
     )
       throw new RangeError(
         "Tart capability capacity exceeds authenticated raw host capacity facts",
@@ -1208,13 +1216,22 @@ export class SQLiteMachineNodeStore {
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: "UPDATE machines SET admission='enabled',desired_power='on',observed_power='on',power_lifecycle='idle',version=version+1,updated_at_ms=? WHERE id=? AND admission IN('disabled','enabled')",
-        params: [time, String(node.machine_id)],
+        sql: `UPDATE machines SET admission='enabled',desired_power='on',observed_power='on',power_lifecycle='idle',version=version+1,updated_at_ms=?
+          WHERE id=? AND version=? AND admission IN('disabled','enabled')
+            AND max(?,${sqliteCurrentTimeMs})<?
+            AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.machine_id=machines.id AND o.kind='power.execution' AND o.state IN ('planned','running','unknown'))`,
+        params: [
+          time,
+          String(node.machine_id),
+          integer(node.machine_version),
+          time,
+          reportValidBeforeMs,
+        ],
         expectChanges: 1,
       },
       {
         kind: "run",
-        sql: "UPDATE nodes SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='tart' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='tart')",
+        sql: "UPDATE nodes SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='tart' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='tart') AND EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.id=nodes.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=nodes.runtime_identity_id AND pc.current_revision_id=?) AND EXISTS(SELECT 1 FROM capacity_pools p WHERE p.id=nodes.pool_id AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?)",
         params: [
           JSON.stringify(capability),
           checkedAt,
@@ -1222,6 +1239,12 @@ export class SQLiteMachineNodeStore {
           input.nodeId,
           input.expectedVersion,
           input.expectedNamespaceId,
+          String(node.current_revision_id),
+          node.pool_id,
+          integer(pool.version),
+          integer(pool.total_cpu_millis),
+          integer(pool.total_memory_mib),
+          integer(pool.total_scratch_mib),
         ],
         expectChanges: 1,
       },

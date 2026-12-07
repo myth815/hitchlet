@@ -1199,7 +1199,11 @@ describe("D10 Portainer identity and D11a catalog", () => {
       ),
     ).toBe(false);
 
-    cacheClock += 1_001;
+    const originalLock = await db.get<{ locked_until_ms: bigint }>(
+      "SELECT locked_until_ms FROM operations WHERE id=?",
+      [cache.operationId],
+    );
+    cacheClock = Number(originalLock!.locked_until_ms) + 1;
     const expiredLeaseStore = new SQLiteImageCacheStore(
       db,
       () => cacheClock,

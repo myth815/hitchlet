@@ -1,4 +1,7 @@
-import { isLeaseAccessible } from "@hitchlet/access";
+import {
+  effectiveLeaseAccessExpiry,
+  isLeaseAccessible,
+} from "@hitchlet/access";
 import type { VmAllocationIdentity } from "@hitchlet/contracts/internal";
 import type {
   ConsoleLeaseReadPort,
@@ -31,5 +34,5 @@ export async function readConsoleLease(
   if (!identity) throw conflict("access_material_unavailable");
   if (identity.generation !== generation || identity.purpose !== "tenant")
     throw conflict("lease_not_accessible");
-  return { identity, expires: lease.facts.expiresAtMs };
+  return { identity, expires: effectiveLeaseAccessExpiry(lease.facts) };
 }

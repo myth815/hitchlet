@@ -12,7 +12,7 @@ import { openStorage } from "../dist/persistence/index.js";
 import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
 import { createTicketService } from "../src/tickets/lifecycle/tickets.js";
 import { createTicketQueries } from "../src/tickets/read/queries.js";
-import { OperationWorker } from "../src/execution/operations/operation-worker.js";
+import { createOperationWorker } from "../src/execution/operations/compose-operation-worker.js";
 import { createLeaseService } from "../src/tickets/lifecycle/leases.js";
 import { AccessService } from "../src/access/issuance/access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
@@ -766,7 +766,7 @@ async function fixture(
     now: clock,
     enabledExecutionMode: "portainer",
   });
-  const worker = new OperationWorker({
+  const worker = createOperationWorker({
     storage,
     execution,
     installationId: installation.installation_id,

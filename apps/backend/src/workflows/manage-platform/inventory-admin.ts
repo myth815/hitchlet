@@ -1,3 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { fitsObservedHostBudget } from "@hitchlet/capacity";
+import {
+  InventoryNodeRegistration,
+  type RegisterInventoryNode,
+} from "@hitchlet/inventory";
 import {
   PortainerRequestError,
   failureCategory,
@@ -54,6 +60,7 @@ export class AdminService {
   private readonly hyperv: SQLiteHyperVAdminStore;
   private readonly connectionUseCases: PortainerConnectionService;
   private readonly inventory: SQLiteMachineNodeStore;
+  private readonly nodeRegistration: InventoryNodeRegistration;
   private readonly revocations: SQLiteProfileRevocationStore;
   private readonly profiles: SQLiteProfileStore;
   private readonly images: SQLiteImageValidationStore;
@@ -94,6 +101,12 @@ export class AdminService {
       hyperVFactsForRevision,
     );
     this.inventory = new SQLiteMachineNodeStore(db, now);
+    this.nodeRegistration = new InventoryNodeRegistration(
+      this.inventory,
+      fitsObservedHostBudget,
+      now,
+      randomUUID,
+    );
     this.revocations = new SQLiteProfileRevocationStore(
       db,
       now,
@@ -215,8 +228,8 @@ export class AdminService {
   createMachine(input: Parameters<SQLiteMachineNodeStore["createMachine"]>[0]) {
     return this.inventory.createMachine(input);
   }
-  registerNode(input: Parameters<SQLiteMachineNodeStore["registerNode"]>[0]) {
-    return this.inventory.registerNode(input);
+  registerNode(input: RegisterInventoryNode) {
+    return this.nodeRegistration.register(input);
   }
   async configureNodeRuntime(
     input: Parameters<SQLiteMachineNodeStore["configureRuntime"]>[0],
