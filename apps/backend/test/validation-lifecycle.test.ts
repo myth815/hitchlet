@@ -21,7 +21,7 @@ import { loadConfig } from "../src/bootstrap/config.js";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import { TartExecutionProvider } from "@hitchlet/provider-tart/provider";
 import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
-import { ManagementService } from "../src/workflows/manage-platform/management.js";
+import { createManagementService } from "../src/bootstrap/management.js";
 import { NodeCapabilityAttestationSchema } from "@hitchlet/contracts/admin";
 import type {
   TartAllocationIdentity,
@@ -550,7 +550,7 @@ describe("Tart artifact draft persistence", () => {
   tartModes("Tart publication: %s", async (networkMode) => {
     const f = await fixture({ tartMode: networkMode });
     const adminId = f.request.requestedBy;
-    const management = new ManagementService(f.db, f.now);
+    const management = createManagementService(f.db, f.now);
     const lifecyclePolicy = await management.savePolicy(
       "Synthetic catalog lifecycle",
       adminId,
@@ -819,7 +819,9 @@ describe("Tart artifact draft persistence", () => {
           },
         ]),
     );
-    const attestation = await admin.attestTartNodeCapabilities({
+    const qualification: Parameters<
+      AdminService["attestTartNodeCapabilities"]
+    >[0] = {
       networkMode,
       backendKind: "tart",
       nodeId: node.id,
@@ -842,7 +844,33 @@ describe("Tart artifact draft persistence", () => {
       storageProfileRevisionIds: [],
       operatorId: adminId,
       requestId: randomUUID(),
+    };
+    await expect(
+      admin.attestTartNodeCapabilities({
+        ...qualification,
+        templateDigest: `sha256:${"0".repeat(64)}`,
+      }),
+    ).rejects.toThrow("Tart attestation must match");
+    if (networkMode === "isolated") {
+      const { firewallForward: omitted, ...withoutForward } =
+        qualification.report.scopes;
+      expect(omitted?.status).toBe("passed");
+      await expect(
+        admin.attestTartNodeCapabilities({
+          ...qualification,
+          report: { ...qualification.report, scopes: withoutForward },
+        }),
+      ).rejects.toThrow("required qualification scopes");
+    }
+    expect(
+      await f.db.get("SELECT admission,version FROM nodes WHERE id=?", [
+        node.id,
+      ]),
+    ).toMatchObject({
+      admission: "disabled",
+      version: BigInt(configured.version),
     });
+    const attestation = await admin.attestTartNodeCapabilities(qualification);
     expect(attestation).toMatchObject({
       admission: "enabled",
       observedHealth: "healthy",

@@ -3,10 +3,11 @@ import type {
     ToolActivationRequest,
     ToolActivationStore,
     ToolMountOperation,
-    VsCodeRuntimeTarget,
+    ToolPackRuntimeTarget,
 } from "@hitchlet/tooling";
 import { conflict, notFound } from "@hitchlet/contracts/application-errors";
 import type { Storage } from "../index.js";
+import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import { delegatedAuthorityUntilSql, SQLiteIdempotencyStore } from "../tickets/index.js";
 
 /** Owner-scoped lease and provision facts projected by SQLite. */
@@ -26,21 +27,17 @@ interface ToolLeaseRow
     readonly nodeId: string;
     /** Active lease ID selected from the same allocation. */
     readonly leaseId: string;
-    /** Current lease and profile authorization. */
-    readonly accessible: bigint;
 }
 
-const scope: string = "tickets.tools.vscode";
-const databaseClock: string = `CAST(strftime('%s','now') AS INTEGER)*1000 + CAST(substr(strftime('%f','now'),4,3) AS INTEGER)`;
 const activeToolLease: string = `t.phase='ready' AND l.state='active' AND a.desired_state='present' AND a.observed_state='running'
-    AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms > (${databaseClock})
-    AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807) > (${databaseClock})
+    AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms > (${sqliteCurrentTimeMs})
+    AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807) > (${sqliteCurrentTimeMs})
     AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id)
     AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r
         ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)`;
 
 /** Keeps tool mount authority and confirmation in the customer's serving ledger. */
-export class SQLiteVsCodeActivationStore implements ToolActivationStore
+export class SQLiteToolActivationStore implements ToolActivationStore
 {
     /** Shares the original owner-scoped Ticket command journal. */
     private readonly idempotency: SQLiteIdempotencyStore;
@@ -55,11 +52,11 @@ export class SQLiteVsCodeActivationStore implements ToolActivationStore
     }
 
     /**
-     * Verifies ownership and resolves the exact workload from the original ready allocation.
+     * Projects the exact owned workload bound to the Lease.
      * @param request - Owner, original Ticket, lease and environment generation.
      * @returns A native target scoped to the active allocation.
      */
-    public async authorizeTarget(request: ToolActivationRequest): Promise<VsCodeRuntimeTarget>
+    public async readTarget(request: ToolActivationRequest): Promise<ToolPackRuntimeTarget>
     {
         const row: ToolLeaseRow | undefined = await this.storage.get<ToolLeaseRow>(`
             SELECT a.id AS allocationId,a.generation,a.runtime_identity_id AS runtimeIdentityId,a.node_id AS nodeId,l.id AS leaseId,
@@ -71,10 +68,9 @@ export class SQLiteVsCodeActivationStore implements ToolActivationStore
                  WHERE o.allocation_id=a.id AND o.generation=a.generation AND o.kind='allocation.provision' AND o.state='succeeded'
                      AND json_extract(o.intent_json,'$.executionMode')='portainer'
                      AND json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile.toolPacksEnabled')=1
-                 ORDER BY o.created_at_ms DESC LIMIT 1) AS connectionRevisionId,
-                (${activeToolLease}) AS accessible
+                 ORDER BY o.created_at_ms DESC LIMIT 1) AS connectionRevisionId
             FROM tickets t JOIN leases l ON l.ticket_id=t.id JOIN allocations a ON a.id=l.allocation_id
-            WHERE t.id=? AND t.consumer_id=?`, [request.ticketId, request.consumerId]);
+            WHERE t.id=? AND t.consumer_id=? AND a.generation=l.generation`, [request.ticketId, request.consumerId]);
         if (row === undefined)
         {
             throw notFound();
@@ -82,10 +78,6 @@ export class SQLiteVsCodeActivationStore implements ToolActivationStore
         if (row.leaseId !== request.leaseId || Number(row.generation) !== request.generation)
         {
             throw conflict("generation_conflict");
-        }
-        if (row.accessible !== 1n)
-        {
-            throw conflict("lease_not_accessible");
         }
         if (row.containerId === null || !/^[a-f0-9]{64}$/u.test(row.containerId) || row.connectionRevisionId === null)
         {
@@ -108,9 +100,10 @@ export class SQLiteVsCodeActivationStore implements ToolActivationStore
      * @param digest - Package digest to pin if the mount is new.
      * @returns The original durable mount identity and digest.
      */
-    public async prepare(request: ToolActivationRequest, target: VsCodeRuntimeTarget, digest: string): Promise<ToolMountOperation>
+    public async prepare(request: ToolActivationRequest, target: ToolPackRuntimeTarget, digest: string): Promise<ToolMountOperation>
     {
-        const { consumerId, key, ticketId }: ToolActivationRequest = request;
+        const { consumerId, key, ticketId, toolId }: ToolActivationRequest = request;
+        const scope: string = `tickets.tools.${toolId}`;
         const hash: string = requestHash(request);
         const reservation: Awaited<ReturnType<SQLiteIdempotencyStore["reserve"]>> = await this.idempotency.reserve({
             consumerId, scope, key, hash, ticketId, now: Date.now(),
@@ -119,13 +112,13 @@ export class SQLiteVsCodeActivationStore implements ToolActivationStore
         {
             throw conflict("idempotency_key_reused");
         }
-        await this.storage.run(`INSERT INTO ticket_vscode_mounts(allocation_id,generation,operation_id,digest,created_at_ms)
-            VALUES(?,?,?,?,?) ON CONFLICT(allocation_id,generation) DO NOTHING`, [
-            target.allocationId, target.generation, randomUUID(), digest, Date.now(),
+        await this.storage.run(`INSERT INTO ticket_tool_mounts(allocation_id,generation,tool_id,operation_id,digest,created_at_ms)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(allocation_id,generation,tool_id) DO NOTHING`, [
+            target.allocationId, target.generation, toolId, randomUUID(), digest, Date.now(),
         ]);
         const operation: ToolMountOperation | undefined = await this.storage.get<ToolMountOperation>(
-            "SELECT operation_id AS operationId,digest FROM ticket_vscode_mounts WHERE allocation_id=? AND generation=?",
-            [target.allocationId, target.generation],
+            "SELECT operation_id AS operationId,digest FROM ticket_tool_mounts WHERE allocation_id=? AND generation=? AND tool_id=?",
+            [target.allocationId, target.generation, toolId],
         );
         if (operation === undefined)
         {
@@ -141,18 +134,19 @@ export class SQLiteVsCodeActivationStore implements ToolActivationStore
      */
     public async confirm(request: ToolActivationRequest, operation: ToolMountOperation): Promise<void>
     {
-        const { consumerId, key, ticketId }: ToolActivationRequest = request;
+        const { consumerId, key, ticketId, toolId }: ToolActivationRequest = request;
+        const scope: string = `tickets.tools.${toolId}`;
         try
         {
             await this.storage.batchTransaction([
                 {
                     kind: "run",
-                    sql: `UPDATE ticket_vscode_mounts AS tool SET mounted_at_ms=coalesce(mounted_at_ms,${databaseClock})
-                        WHERE tool.operation_id=? AND EXISTS (
+                    sql: `UPDATE ticket_tool_mounts AS tool SET mounted_at_ms=coalesce(mounted_at_ms,${sqliteCurrentTimeMs})
+                        WHERE tool.operation_id=? AND tool.tool_id=? AND tool.digest=? AND EXISTS (
                         SELECT 1 FROM tickets t JOIN leases l ON l.ticket_id=t.id JOIN allocations a ON a.id=l.allocation_id
                         WHERE t.id=? AND t.consumer_id=? AND l.id=? AND a.id=tool.allocation_id
-                            AND a.generation=tool.generation AND ${activeToolLease})`,
-                    params: [operation.operationId, ticketId, consumerId, request.leaseId],
+                            AND a.generation=tool.generation AND l.generation=a.generation AND l.generation=? AND ${activeToolLease})`,
+                    params: [operation.operationId, toolId, operation.digest, ticketId, consumerId, request.leaseId, request.generation],
                     expectChanges: 1,
                 },
                 { ...this.idempotency.completionStatement({consumerId, scope, key, hash: requestHash(request), status: 200, ticketId}), expectChanges: 1 },

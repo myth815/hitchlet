@@ -1,362 +1,195 @@
-import { OperationRecovery } from "@hitchlet/execution-engine";
-import { OperationFailureSchema } from "@hitchlet/contracts/internal";
 import {
   AuthorizedCatalogSchema,
   ManagementOperationSchema,
   ManagementOverviewSchema,
   ManagementTicketPageSchema,
+  type AdminInstallationViewSchema,
+  type AdmissionUpdate,
+  type AuthorizedCatalog,
+  type CatalogNodeFacts,
+  type MachineDependencyView,
+  type ManagementDenyUpdate,
+  type ManagementOperationFacts,
+  type ManagementReadScope,
+  type ManagementReadStore,
   type ManagementTicketQuery,
+  type ManagementWriteStore,
 } from "@hitchlet/contracts/admin";
-import { AcquireRequestSchema, type AcquireRequest } from "@hitchlet/contracts";
-import { SQLiteManagementStore } from "@hitchlet/sqlite/administration";
-import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
-import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
-import { executionCreateJournalPolicy } from "../../bootstrap/providers/execution-registry.js";
-import type { Storage } from "@hitchlet/sqlite";
-import { integer, type Row } from "@hitchlet/sqlite/admin-row-values";
-import {
-  createTicketQueries,
-  type TicketQueries,
-} from "../../bootstrap/tickets/queries.js";
-import {
-  createTicketService,
-  type TicketService,
-} from "../../bootstrap/tickets/tickets.js";
+import type { TicketView } from "@hitchlet/contracts";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import type { OperationRetryStore } from "@hitchlet/execution-contract";
+import type { TicketApplication } from "@hitchlet/contracts/ticket-admission";
+import { OperationRecovery } from "@hitchlet/execution-engine";
 import { roleScopes } from "@hitchlet/access";
 import { isNodeObservationFresh } from "@hitchlet/capacity";
-import type { ExecutionSelection } from "@hitchlet/execution-engine";
+import {
+  managementDenyTightens,
+  validateManagementDenyRules,
+} from "@hitchlet/resources/network";
+import type { z } from "zod";
 
 export type ManagementActor = {
   consumerId: string;
   role: "viewer" | "consumer" | "operator" | "admin";
   scopes: readonly string[];
 };
-const permits = (scope: "all" | readonly string[], id: unknown) =>
-  scope === "all" || (typeof id === "string" && scope.includes(id));
-/** Management reads reuse the same scope rule as revocation; internal allocation/secret documents never escape. */
+
+type InstallationView = z.infer<typeof AdminInstallationViewSchema>;
+
+interface ManagementDependencies {
+  readonly reads: ManagementReadStore;
+  readonly writes: ManagementWriteStore;
+  readonly preview: TicketApplication["preview"];
+  readonly ticket: (id: string) => Promise<TicketView | null>;
+  readonly recovery: OperationRetryStore;
+  readonly machines: () => Promise<readonly MachineDependencyView[]>;
+  readonly installation: () => Promise<InstallationView | undefined>;
+}
+
+/** Builds administrative views from authoritative domain facts. */
 export class ManagementService {
-  private readonly configuration: SQLiteManagementStore;
-  private readonly tickets: TicketQueries;
-  private readonly commands: TicketService;
-  private readonly operationStore: SQLiteOperationStore;
-  private readonly inventory: SQLiteMachineNodeStore;
   constructor(
-    db: Storage,
-    private readonly now = Date.now,
-    enabledExecutionMode?: ExecutionSelection,
-  ) {
-    this.inventory = new SQLiteMachineNodeStore(db, now);
-    this.operationStore = new SQLiteOperationStore(
-      db,
-      executionCreateJournalPolicy,
-    );
-    this.configuration = new SQLiteManagementStore(db, now);
-    this.tickets = createTicketQueries(db, now);
-    this.commands = createTicketService({
-      storage: db,
-      now,
-      ...(enabledExecutionMode ? { enabledExecutionMode } : {}),
-    });
-  }
+    private readonly dependencies: ManagementDependencies,
+    private readonly now: () => number = Date.now,
+  ) {}
+
   async catalog(consumerId: string) {
-    const { authorization: a, quota } =
-      await this.configuration.scope(consumerId);
-    const [versions, networks, storage, nodes] = await Promise.all([
-      this.configuration.versions(),
-      this.configuration.profiles("network"),
-      this.configuration.profiles("storage"),
-      this.configuration.nodes(),
+    const { reads } = this.dependencies;
+    const { authorization, quota } = await reads.scope(consumerId);
+    const [artifacts, networks, storage, nodes] = await Promise.all([
+      reads.versions(),
+      reads.networkProfiles(),
+      reads.storageProfiles(),
+      reads.nodes(),
     ]);
-    const grouped = new Map<
-      string,
-      {
-        id: string;
-        imageId: string;
-        imageName: string;
-        version: string;
-        architectures: string[];
-        platforms: {
-          kind: "container" | "vm";
-          architecture: string;
-          guestOs: string;
-          artifactId: string;
-          digest: string;
-          minimumResources: {
-            cpuMillis: number;
-            memoryMiB: number;
-            scratchMiB: number;
-          };
-        }[];
-      }
-    >();
-    for (const r of versions) {
+    const versions = new Map<string, AuthorizedCatalog["versions"][number]>();
+    for (const fact of artifacts) {
       if (
-        !permits(a.imageIds, r.image_id) ||
-        (r.owner_consumer_id !== null && r.owner_consumer_id !== consumerId)
+        !permits(authorization.imageIds, fact.imageId) ||
+        (fact.ownerConsumerId !== null && fact.ownerConsumerId !== consumerId)
       )
         continue;
-      const amounts = {
-        cpuMillis: integer(r.minimum_cpu_millis),
-        memoryMiB: integer(r.minimum_memory_mib),
-        scratchMiB: integer(r.minimum_scratch_mib),
-      };
-      const existing = grouped.get(String(r.id));
+      const { id, imageId, imageName, version, platform } = fact;
+      const existing = versions.get(id);
       if (existing) {
-        existing.architectures.push(String(r.architecture));
-        existing.platforms.push({
-          kind: String(r.environment_kind) as "container" | "vm",
-          architecture: String(r.architecture),
-          guestOs: String(r.guest_os),
-          artifactId: String(r.artifact_id),
-          digest: String(r.content_digest),
-          minimumResources: amounts,
+        existing.architectures.push(platform.architecture);
+        existing.platforms.push(platform);
+      } else {
+        versions.set(id, {
+          id,
+          imageId,
+          imageName,
+          version,
+          architectures: [platform.architecture],
+          platforms: [platform],
         });
-      } else
-        grouped.set(String(r.id), {
-          id: String(r.id),
-          imageId: String(r.image_id),
-          imageName: String(r.image_name),
-          version: String(r.version),
-          architectures: [String(r.architecture)],
-          platforms: [
-            {
-              kind: String(r.environment_kind) as "container" | "vm",
-              architecture: String(r.architecture),
-              guestOs: String(r.guest_os),
-              artifactId: String(r.artifact_id),
-              digest: String(r.content_digest),
-              minimumResources: amounts,
-            },
-          ],
-        });
+      }
     }
     const observedAtMs = this.now();
     return AuthorizedCatalogSchema.parse({
       observedAtMs,
       quota,
-      versions: [...grouped.values()],
-      networks: networks
-        .filter((r) => permits(a.networkProfileIds, r.id))
-        .map((r) => ({
-          id: r.id,
-          name: r.name,
-          revisionId: r.revision_id,
-          revision: integer(r.revision),
-        })),
-      storage: storage
-        .filter((r) => permits(a.storageProfileIds, r.id))
-        .map((r) => {
-          const config = JSON.parse(String(r.config_json)) as Record<
-            string,
-            unknown
-          >;
-          return {
-            id: r.id,
-            name: r.name,
-            revisionId: r.revision_id,
-            revision: integer(r.revision),
-            allowedSubpaths: config.allowedSubpaths,
-            allowedModes: config.allowedModes,
-          };
-        }),
+      versions: [...versions.values()],
+      networks: networks.filter((profile) =>
+        permits(authorization.networkProfileIds, profile.id),
+      ),
+      storage: storage.filter((profile) =>
+        permits(authorization.storageProfileIds, profile.id),
+      ),
       nodes: nodes
-        .filter((r) => permits(a.nodeIds, r.id))
-        .map((r) => ({
-          id: r.id,
-          name: r.name,
-          machineId: r.machine_id,
-          machineName: r.machine_name,
-          architecture: r.architecture,
-          admission: r.admission,
-          version: integer(r.version),
-          health: isNodeObservationFresh(
-            r.observed_at_ms === null ? null : integer(r.observed_at_ms),
-            observedAtMs,
-          )
-            ? r.observed_health
-            : "unknown",
-        })),
+        .filter((node) => permits(authorization.nodeIds, node.id))
+        .map((node) => {
+          const {
+            observedAtMs: _time,
+            observedHealth: _health,
+            ...visible
+          } = node;
+          return { ...visible, health: nodeHealth(node, observedAtMs) };
+        }),
     });
   }
-  async feasibility(consumerId: string, body: unknown) {
-    return this.commands.preview(consumerId, body);
+
+  feasibility(consumerId: string, body: unknown) {
+    return this.dependencies.preview(consumerId, body);
   }
-  private fullAdmin(actor: ManagementActor) {
+
+  private fullAdmin(actor: ManagementActor): boolean {
     const expected = roleScopes("admin");
     return (
       actor.role === "admin" &&
       actor.scopes.length === expected.length &&
-      expected.every((s) => actor.scopes.includes(s))
+      expected.every((scope) => actor.scopes.includes(scope))
     );
   }
-  private async readScope(actor: ManagementActor) {
+
+  private async readScope(
+    actor: ManagementActor,
+  ): Promise<ManagementReadScope> {
     return this.fullAdmin(actor)
       ? null
-      : (await this.configuration.scope(actor.consumerId)).authorization;
+      : (await this.dependencies.reads.scope(actor.consumerId)).authorization;
   }
-  async authorize(actor: ManagementActor, ticketId: string) {
-    if (
-      !(await this.configuration.visibleTicket(
-        ticketId,
-        await this.readScope(actor),
-      ))
-    )
+
+  async authorize(actor: ManagementActor, ticketId: string): Promise<void> {
+    const scope = await this.readScope(actor);
+    if (!(await this.dependencies.reads.visibleTicket(ticketId, scope)))
       throw new ApplicationError("not_found");
   }
+
   async ticketsPage(
     actor: ManagementActor,
     query: ManagementTicketQuery & { limit: number },
   ) {
-    const items: NonNullable<Awaited<ReturnType<TicketQueries["getAny"]>>>[] =
-      [];
-    let cursor = query.cursor;
-    let exhausted = false;
-    // Scope filtering happens before page membership; scan is bounded to avoid unbounded work for narrow operators.
-    for (let page = 0; page < 10 && items.length < query.limit; page++) {
-      const rows = await this.configuration.ticketIds({
-        ...query,
-        ...(cursor ? { cursor } : {}),
-        limit: query.limit,
-      });
-      for (const row of rows) {
-        cursor = String(row.id);
-        try {
-          await this.authorize(actor, cursor);
-        } catch (error) {
-          if (error instanceof ApplicationError && error.code === "not_found")
-            continue;
-          throw error;
-        }
-        const ticket = await this.tickets.getAny(cursor);
-        if (ticket) items.push(ticket);
-        if (items.length === query.limit) break;
-      }
-      if (rows.length < query.limit) {
-        exhausted = true;
-        break;
-      }
+    const scope = await this.readScope(actor);
+    const ids = await this.dependencies.reads.ticketIds(scope, {
+      ...query,
+      limit: query.limit + 1,
+    });
+    const page = ids.slice(0, query.limit);
+    const items: TicketView[] = [];
+    for (const id of page) {
+      const ticket = await this.dependencies.ticket(id);
+      if (ticket) items.push(ticket);
     }
     return ManagementTicketPageSchema.parse({
       observedAtMs: this.now(),
       items,
-      nextCursor: exhausted ? null : (cursor ?? null),
+      nextCursor: ids.length > query.limit ? (page.at(-1) ?? null) : null,
     });
   }
+
   async ticket(actor: ManagementActor, id: string) {
     await this.authorize(actor, id);
-    const ticket = await this.tickets.getAny(id);
+    const ticket = await this.dependencies.ticket(id);
     if (!ticket) throw new ApplicationError("not_found");
     return ticket;
   }
-  private operation(row: Row) {
-    let firstExecutionFailure;
-    try {
-      const f = JSON.parse(String(row.first_failure));
-      if (f && typeof f === "object") {
-        const safe = OperationFailureSchema.safeParse({
-          provider: f.provider,
-          stage: f.stage,
-          category: f.category,
-          operationId: f.operationId,
-          observedAtMs: f.observedAtMs,
-          attempt: f.attempt,
-          operation: f.operation,
-          ...(f.provider === "portainer" && typeof f.reasonCode === "string"
-            ? { reasonCode: f.reasonCode }
-            : {}),
-          ...(f.provider === "portainer"
-            ? {
-                ...(typeof f.containerState === "string"
-                  ? { containerState: f.containerState }
-                  : {}),
-                ...(typeof f.exitCode === "number"
-                  ? { exitCode: f.exitCode }
-                  : {}),
-                ...(typeof f.oomKilled === "boolean"
-                  ? { oomKilled: f.oomKilled }
-                  : {}),
-              }
-            : {}),
-          ...(typeof f.statusCode === "number"
-            ? { statusCode: f.statusCode }
-            : {}),
-        });
-        if (safe.success && safe.data.operationId === row.id)
-          firstExecutionFailure = safe.data;
-      }
-    } catch {
-      /* Optional diagnostics must not block the existing operation read. */
-    }
-    return ManagementOperationSchema.parse({
-      id: row.id,
-      ticketId: row.ticket_id,
-      nodeId: row.node_id,
-      runtimeIdentityId: row.runtime_identity_id,
-      connectionRevisionId: row.connection_revision_id,
-      kind: row.kind,
-      state: row.state,
-      attemptCount: integer(row.attempt_count),
-      version: integer(row.version),
-      nextCheckAtMs: integer(row.next_check_at_ms),
-      updatedAtMs: integer(row.updated_at_ms),
-      errorCode: typeof row.error_code === "string" ? row.error_code : null,
-      ...(firstExecutionFailure ? { firstExecutionFailure } : {}),
-      retryable: OperationRecovery.canRetry(
-        row.kind,
-        row.state,
-        row.execution_mode,
-      ),
-    });
-  }
+
   async operations(actor: ManagementActor, ticketId?: string, limit = 200) {
     if (ticketId) await this.authorize(actor, ticketId);
-    const rows = await this.configuration.operations(ticketId, limit),
-      allowed = [];
-    for (const row of rows) {
-      try {
-        await this.authorizeOperation(actor, row);
-      } catch (error) {
-        if (error instanceof ApplicationError && error.code === "not_found")
-          continue;
-        throw error;
-      }
-      allowed.push(this.operation(row));
-    }
-    return allowed;
+    const scope = await this.readScope(actor);
+    return (
+      await this.dependencies.reads.operations(scope, ticketId, limit)
+    ).map(operationView);
   }
-  private async authorizeOperation(actor: ManagementActor, row: Row) {
-    if (this.fullAdmin(actor)) return;
-    if (typeof row.ticket_id === "string")
-      await this.authorize(actor, row.ticket_id);
-    else if (
-      String(row.kind).startsWith("image-cache.") &&
-      typeof row.node_id === "string" &&
-      typeof row.image_artifact_id === "string"
-    )
-      await this.authorizeCache(actor, row.node_id, row.image_artifact_id);
-    else throw new ApplicationError("not_found");
-  }
+
   async operationById(actor: ManagementActor, id: string) {
-    const row = await this.configuration.operation(id);
+    const scope = await this.readScope(actor);
+    const row = await this.dependencies.reads.operation(scope, id);
     if (!row) throw new ApplicationError("not_found");
-    await this.authorizeOperation(actor, row);
-    return this.operation(row);
+    return operationView(row);
   }
+
   async timeline(actor: ManagementActor, id: string) {
     await this.authorize(actor, id);
-    return {
-      operations: await this.operations(actor, id),
-      events: (await this.configuration.events(id)).map((r) => ({
-        id: String(r.id),
-        type: String(r.type),
-        occurredAtMs: integer(r.occurredAtMs),
-        version: r.version === null ? null : integer(r.version),
-        actorId: typeof r.actorId === "string" ? r.actorId : null,
-        reason: typeof r.reason === "string" ? r.reason : null,
-      })),
-    };
+    const scope = await this.readScope(actor);
+    const [operations, events] = await Promise.all([
+      this.dependencies.reads.operations(scope, id, 200),
+      this.dependencies.reads.events(id),
+    ]);
+    return { operations: operations.map(operationView), events };
   }
+
   async retry(
     actor: ManagementActor,
     id: string,
@@ -367,7 +200,7 @@ export class ManagementService {
     if (!operation.retryable || operation.version !== input.expectedVersion)
       throw new ApplicationError("conflict");
     const retried: boolean = await OperationRecovery.retry(
-      this.operationStore,
+      this.dependencies.recovery,
       id,
       input.reason,
       this.now(),
@@ -377,46 +210,49 @@ export class ManagementService {
     if (!retried) throw new ApplicationError("conflict");
     return this.operationById(actor, id);
   }
+
   async authorizeAdmission(
     actor: ManagementActor,
     kind: "nodes" | "machines",
     id: string,
   ) {
-    if (!this.fullAdmin(actor)) {
-      const { authorization } = await this.configuration.scope(
-        actor.consumerId,
-      );
-      const ids =
-        kind === "nodes"
-          ? [id]
-          : (await this.configuration.nodes())
-              .filter((n) => n.machine_id === id)
-              .map((n) => String(n.id));
-      if (!ids.length || ids.some((id) => !permits(authorization.nodeIds, id)))
-        throw new ApplicationError("not_found");
-    }
+    const scope = await this.readScope(actor);
+    if (scope === null) return;
+    const ids =
+      kind === "nodes"
+        ? [id]
+        : (await this.dependencies.reads.nodes())
+            .filter((node) => node.machineId === id)
+            .map((node) => node.id);
+    if (!ids.length || ids.some((nodeId) => !permits(scope.nodeIds, nodeId)))
+      throw new ApplicationError("not_found");
   }
+
   async authorizeCache(
     actor: ManagementActor,
     nodeId: string,
     artifactId: string,
   ) {
-    await this.authorizeAdmission(actor, "nodes", nodeId);
-    if (this.fullAdmin(actor)) return;
-    const artifact = await this.configuration.artifactScope(artifactId),
-      { authorization } = await this.configuration.scope(actor.consumerId);
-    if (!artifact || !permits(authorization.imageIds, artifact.image_id))
+    const scope = await this.readScope(actor);
+    if (scope === null) return;
+    const imageId = await this.dependencies.reads.artifactImageId(artifactId);
+    if (
+      !permits(scope.nodeIds, nodeId) ||
+      imageId === undefined ||
+      !permits(scope.imageIds, imageId)
+    )
       throw new ApplicationError("not_found");
   }
+
   async admission(
     actor: ManagementActor,
     kind: "nodes" | "machines",
     id: string,
-    input: { expectedVersion: number; admission: string; reason: string },
+    input: AdmissionUpdate,
     requestId: string,
   ) {
     await this.authorizeAdmission(actor, kind, id);
-    return this.configuration.admission(
+    return this.dependencies.writes.admission(
       kind,
       id,
       input,
@@ -425,100 +261,125 @@ export class ManagementService {
     );
   }
   consumers() {
-    return this.configuration.consumers();
+    return this.dependencies.writes.consumers();
   }
-  saveConsumer(...args: Parameters<SQLiteManagementStore["saveConsumer"]>) {
-    return this.configuration.saveConsumer(...args);
+  saveConsumer(...args: Parameters<ManagementWriteStore["saveConsumer"]>) {
+    return this.dependencies.writes.saveConsumer(...args);
   }
   policies() {
-    return this.configuration.policies();
+    return this.dependencies.writes.policies();
   }
-  savePolicy(...args: Parameters<SQLiteManagementStore["savePolicy"]>) {
-    return this.configuration.savePolicy(...args);
+  savePolicy(...args: Parameters<ManagementWriteStore["savePolicy"]>) {
+    return this.dependencies.writes.savePolicy(...args);
   }
   issueCredential(
-    ...args: Parameters<SQLiteManagementStore["issueCredential"]>
+    ...args: Parameters<ManagementWriteStore["issueCredential"]>
   ) {
-    return this.configuration.issueCredential(...args);
+    return this.dependencies.writes.issueCredential(...args);
   }
-  retire(...args: Parameters<SQLiteManagementStore["retire"]>) {
-    return this.configuration.retire(...args);
+  retire(...args: Parameters<ManagementWriteStore["retire"]>) {
+    return this.dependencies.writes.retire(...args);
   }
   async updateNetworkDeny(
-    ...args: Parameters<SQLiteManagementStore["updateNetworkDeny"]>
+    input: ManagementDenyUpdate,
+    actor: string,
+    requestId: string,
   ) {
-    await this.configuration.updateNetworkDeny(...args);
-    return this.inventory.getInstallation();
+    validateManagementDenyRules(input.rules);
+    const baseline = await this.dependencies.reads.managementDenyBaseline(
+      input.expectedRevisionId,
+    );
+    const tightening = managementDenyTightens(baseline.rules, input.rules);
+    await this.dependencies.writes.commitNetworkDeny({
+      input,
+      previousRevision: baseline.revision,
+      tightening,
+      actor,
+      requestId,
+    });
+    return this.dependencies.installation();
   }
   async overview(actor: ManagementActor) {
-    const scope = await this.readScope(actor),
-      counts = await this.configuration.overviewCounts(scope, actor.consumerId),
-      phases: Record<string, number> = {};
+    const scope = await this.readScope(actor);
+    const { reads } = this.dependencies;
+    const [counts, nodeFacts, machinePower, machineFacts] = await Promise.all([
+      reads.overviewCounts(scope, actor.consumerId),
+      reads.nodes(),
+      reads.machinePower(),
+      this.dependencies.machines(),
+    ]);
+    const phases: Record<string, number> = {};
     let cleanupBlocked = 0;
     for (const row of counts.phases) {
-      phases[String(row.phase)] = integer(row.count);
-      cleanupBlocked += integer(row.cleanup_blocked);
+      phases[row.phase] = row.count;
+      cleanupBlocked += row.cleanupBlocked;
     }
-    const facts = counts.initialization,
-      initialization = {
-        connections: integer(facts.connections),
-        machines: integer(facts.machines),
-        nodes: integer(facts.nodes),
-        publishedVersions: integer(facts.publishedVersions),
-      },
-      nodeScope = scope?.nodeIds ?? "all";
     const observedAtMs = this.now();
+    const nodeScope = scope?.nodeIds ?? "all";
     const observations = new Map(
-      (await this.configuration.nodes()).map((n) => [
-        String(n.id),
-        isNodeObservationFresh(
-          n.observed_at_ms === null ? null : integer(n.observed_at_ms),
-          observedAtMs,
-        )
-          ? String(n.observed_health)
-          : "unknown",
-      ]),
+      nodeFacts.map((node) => [node.id, nodeHealth(node, observedAtMs)]),
     );
     const power = new Map(
-      (await this.configuration.machinePower()).map((m) => [
-        String(m.id),
-        String(m.observed_power),
-      ]),
+      machinePower.map((machine) => [machine.id, machine.observedPower]),
     );
-    const machines = (await this.inventory.listMachineDependencies())
+    const machines = machineFacts
       .filter(
-        (m) =>
-          this.fullAdmin(actor) ||
-          (m.nodes.length > 0 &&
-            m.nodes.every((n) => permits(nodeScope, n.id))),
+        (machine) =>
+          scope === null ||
+          (machine.nodes.length > 0 &&
+            machine.nodes.every((node) => permits(nodeScope, node.id))),
       )
-      .map((m) => ({
-        id: m.machineId,
-        name: m.name,
-        admission: m.admission,
-        observedPower: power.get(m.machineId) ?? "unknown",
-        hostObservation: m.hostObservation.state,
-        humanPresence: m.hostObservation.humanPresence,
-        capacity: m.capacity,
-        claimed: m.physicalUsage,
-        systemReserve: m.systemReserve,
-        nodes: m.nodes.map((n) => ({
-          id: n.id,
-          name: n.name,
-          admission: n.admission,
-          health: observations.get(n.id) ?? "unknown",
-          available: n.available,
-          canAdmit: n.canAdmit,
-          reasons: n.disabledReasons,
+      .map((machine) => ({
+        id: machine.machineId,
+        name: machine.name,
+        admission: machine.admission,
+        observedPower: power.get(machine.machineId) ?? "unknown",
+        hostObservation: machine.hostObservation.state,
+        humanPresence: machine.hostObservation.humanPresence,
+        capacity: machine.capacity,
+        claimed: machine.physicalUsage,
+        systemReserve: machine.systemReserve,
+        nodes: machine.nodes.map((node) => ({
+          id: node.id,
+          name: node.name,
+          admission: node.admission,
+          health: observations.get(node.id) ?? "unknown",
+          available: node.available,
+          canAdmit: node.canAdmit,
+          reasons: node.disabledReasons,
         })),
       }));
     return ManagementOverviewSchema.parse({
-      observedAtMs: this.now(),
+      observedAtMs,
       phases,
       cleanupBlocked,
       unknownOperations: counts.unknownOperations,
       machines,
-      initialization,
+      initialization: counts.initialization,
     });
   }
+}
+
+function permits(scope: "all" | readonly string[], id: string): boolean {
+  return scope === "all" || scope.includes(id);
+}
+
+function nodeHealth(node: CatalogNodeFacts, now: number): string {
+  return isNodeObservationFresh(node.observedAtMs, now)
+    ? node.observedHealth
+    : "unknown";
+}
+
+function operationView({
+  executionMode,
+  ...operation
+}: ManagementOperationFacts) {
+  return ManagementOperationSchema.parse({
+    ...operation,
+    retryable: OperationRecovery.canRetry(
+      operation.kind,
+      operation.state,
+      executionMode,
+    ),
+  });
 }

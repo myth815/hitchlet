@@ -3,7 +3,7 @@ import type { PortainerProbe } from "@hitchlet/provider-portainer";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type { Storage } from "@hitchlet/sqlite";
 import type { TartFactsForRevision } from "../../bootstrap/providers/runtime/runtime-credentials.js";
-import { tartTemplateProofMatches } from "../../bootstrap/providers/tart/tart-facts.js";
+import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 import {
   ImagePublicationService as ImagePublicationUseCase,
   type ImagePublicationProofTarget,

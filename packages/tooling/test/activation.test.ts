@@ -1,17 +1,19 @@
-import type { VsCodeMountReceipt, VsCodeMountRequest } from "@hitchlet/contracts";
+import type { ToolPackMountReceipt, ToolPackMountRequest } from "@hitchlet/contracts";
 import {
     ToolMountUnconfirmed,
-    VsCodeTools,
-    type MountVsCodeAtRuntime,
+    ToolPackActivations,
+    type AttachToolPackAtRuntime,
     type ToolActivationRequest,
     type ToolActivationStore,
     type ToolMountOperation,
-    type VsCodeRuntimeTarget,
+    type ToolPackRuntimeTarget,
 } from "@hitchlet/tooling";
+import type { LeaseAccessContext, LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
+import type { LeaseUsageFacts, LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
 import { expect, it, vi, type Mock } from "vitest";
 
-const lease: VsCodeMountRequest = { leaseId: "lease", generation: 1 };
-const target: VsCodeRuntimeTarget = {
+const lease: ToolPackMountRequest = { leaseId: "lease", generation: 1 };
+const target: ToolPackRuntimeTarget = {
     allocationId: "allocation",
     generation: 1,
     containerId: "fixture-container",
@@ -22,6 +24,7 @@ const target: VsCodeRuntimeTarget = {
 
 it("recovers a lost reply and shares an in-flight replay without choosing a new operation or content", checkReplay);
 it("rechecks authorization after preparation and before attaching", checkRevocationBeforeAttachment);
+it("checks the lease again after Runtime credentials become available", checkRevocationBeforeDispatch);
 it("rejects a mount when the lease is revoked before confirmation", checkRevocationBeforeConfirmation);
 
 /**
@@ -33,23 +36,23 @@ async function checkReplay(): Promise<void>
 {
     const store: TestActivationStore = new TestActivationStore();
     const lost: Error = new Error("native reply lost");
-    const first: VsCodeTools = new VsCodeTools(store, "original-digest", vi.fn().mockRejectedValue(lost));
-    await expect(first.mount("consumer", "ticket", "same-request", lease)).rejects.toBeInstanceOf(ToolMountUnconfirmed);
+    const first: ToolPackActivations = createActivations(store, "original-digest", vi.fn().mockRejectedValue(lost));
+    await expect(first.mount("consumer", "ticket", "git", "same-request", lease)).rejects.toBeInstanceOf(ToolMountUnconfirmed);
     expect(store.confirmations).toBe(0);
 
     const started: PromiseWithResolvers<void> = Promise.withResolvers<void>();
     const finish: PromiseWithResolvers<void> = Promise.withResolvers<void>();
-    const attach: Mock<MountVsCodeAtRuntime> = vi.fn<MountVsCodeAtRuntime>(holdAttachment.bind(undefined, started, finish.promise));
-    const resumed: VsCodeTools = new VsCodeTools(store, "updated-digest", attach);
-    const left: Promise<VsCodeMountReceipt> = resumed.mount("consumer", "ticket", "same-request", lease);
-    const right: Promise<VsCodeMountReceipt> = resumed.mount("consumer", "ticket", "same-request", lease);
+    const attach: Mock<AttachToolPackAtRuntime> = vi.fn<AttachToolPackAtRuntime>(holdAttachment.bind(undefined, started, finish.promise));
+    const resumed: ToolPackActivations = createActivations(store, "updated-digest", attach);
+    const left: Promise<ToolPackMountReceipt> = resumed.mount("consumer", "ticket", "git", "same-request", lease);
+    const right: Promise<ToolPackMountReceipt> = resumed.mount("consumer", "ticket", "git", "same-request", lease);
     await started.promise;
     finish.resolve();
-    const receipts: VsCodeMountReceipt[] = await Promise.all([left, right]);
+    const receipts: ToolPackMountReceipt[] = await Promise.all([left, right]);
     expect(attach).toHaveBeenCalledTimes(1);
-    expect(attach).toHaveBeenCalledWith(target, "original-digest", "mount-operation");
+    expect(attach).toHaveBeenCalledWith(target, "original-digest", "mount-operation", "git", expect.any(Function));
     expect(receipts[0]).toEqual(receipts[1]);
-    expect(receipts[0]).toMatchObject({ ticketId: "ticket", leaseId: "lease", generation: 1, operationId: "mount-operation", status: "mounted" });
+    expect(receipts[0]).toMatchObject({ ticketId: "ticket", leaseId: "lease", generation: 1, operationId: "mount-operation", status: "mounted", mountPath: "/opt/hitchlet-tools/git" });
     expect(store.confirmations).toBe(2);
 }
 
@@ -61,11 +64,40 @@ async function checkReplay(): Promise<void>
 async function checkRevocationBeforeAttachment(): Promise<void>
 {
     const store: TestActivationStore = new TestActivationStore(true);
-    const attach: Mock<MountVsCodeAtRuntime> = vi.fn<MountVsCodeAtRuntime>().mockResolvedValue(undefined);
-    const toolkit: VsCodeTools = new VsCodeTools(store, "digest", attach);
-    await expect(toolkit.mount("consumer", "ticket", "same-request", lease)).rejects.toBe(store.revoked);
+    const attach: Mock<AttachToolPackAtRuntime> = vi.fn<AttachToolPackAtRuntime>().mockResolvedValue(undefined);
+    const toolkit: ToolPackActivations = createActivations(store, "digest", attach);
+    await expect(toolkit.mount("consumer", "ticket", "git", "same-request", lease)).rejects.toMatchObject({ code: "lease_not_accessible" });
     expect(attach).not.toHaveBeenCalled();
     expect(store.confirmations).toBe(0);
+}
+
+/**
+ * Revalidates after a delay inside the transport and before any native effect.
+ */
+async function checkRevocationBeforeDispatch(): Promise<void>
+{
+    const store: TestActivationStore = new TestActivationStore();
+    const dispatched: Mock<() => void> = vi.fn<() => void>();
+    const toolkit: ToolPackActivations = createActivations(store, "digest", attach);
+    await expect(toolkit.mount("consumer", "ticket", "git", "same-request", lease)).rejects.toMatchObject({ code: "lease_not_accessible" });
+    expect(dispatched).not.toHaveBeenCalled();
+    expect(store.confirmations).toBe(0);
+
+    /**
+     * Revokes the lease during asynchronous credential loading.
+     * @param target - Original runtime workload.
+     * @param digest - Content selected for the mount.
+     * @param operationId - Durable operation identity.
+     * @param toolId - Registered pack.
+     * @param revalidate - Lease check supplied to the transport before send.
+     */
+    async function attach(target: ToolPackRuntimeTarget, digest: string, operationId: string, toolId: string, revalidate: () => Promise<void>): Promise<void>
+    {
+        expect({ target, digest, operationId, toolId }).toEqual({ target, digest: "digest", operationId: "mount-operation", toolId: "git" });
+        await store.revoke();
+        await revalidate();
+        dispatched();
+    }
 }
 
 /**
@@ -76,9 +108,9 @@ async function checkRevocationBeforeAttachment(): Promise<void>
 async function checkRevocationBeforeConfirmation(): Promise<void>
 {
     const store: TestActivationStore = new TestActivationStore();
-    const attach: Mock<MountVsCodeAtRuntime> = vi.fn<MountVsCodeAtRuntime>(store.revoke.bind(store));
-    const toolkit: VsCodeTools = new VsCodeTools(store, "digest", attach);
-    await expect(toolkit.mount("consumer", "ticket", "same-request", lease)).rejects.toBe(store.revoked);
+    const attach: Mock<AttachToolPackAtRuntime> = vi.fn<AttachToolPackAtRuntime>(store.revoke.bind(store));
+    const toolkit: ToolPackActivations = createActivations(store, "digest", attach);
+    await expect(toolkit.mount("consumer", "ticket", "git", "same-request", lease)).rejects.toBe(store.revoked);
     expect(attach).toHaveBeenCalledTimes(1);
     expect(store.confirmations).toBe(0);
 }
@@ -94,8 +126,50 @@ function holdAttachment(started: PromiseWithResolvers<void>, finish: Promise<voi
     return finish;
 }
 
+/**
+ * Composes the tool activation service and independent fixture lease policy.
+ * @param store - Fixture ledger and lease reader.
+ * @param digest - Content currently registered for the package.
+ * @param attach - Native attachment substitute.
+ * @returns A fresh activation service.
+ */
+function createActivations(store: TestActivationStore, digest: string, attach: AttachToolPackAtRuntime): ToolPackActivations
+{
+    const usage: LeaseUsagePort = { isUsable };
+    return new ToolPackActivations(store, store, usage, { git: digest }, attach, fixtureClock);
+}
+
+/**
+ * Applies expiry and first-use rules to the fixture lease.
+ * @param facts - Current fixture lease facts.
+ * @param now - Fixture time.
+ * @returns Whether the fixture lease allows use.
+ */
+function isUsable(facts: LeaseUsageFacts, now: number): boolean
+{
+    return facts.state === "active" && facts.claimedAtMs !== null && facts.expiresAtMs !== null && now < facts.expiresAtMs;
+}
+
+/**
+ * Returns the fixed observation time.
+ * @returns Time in Unix milliseconds.
+ */
+function fixtureClock(): number
+{
+    return 1000;
+}
+
+/**
+ * Provides the empty optional access evidence in the fixture.
+ * @returns No access material.
+ */
+function emptyAccess(): null
+{
+    return null;
+}
+
 /** Ledger fixture that preserves the first prepared operation across service instances. */
-class TestActivationStore implements ToolActivationStore
+class TestActivationStore implements ToolActivationStore, LeaseAccessReadPort
 {
     /** Rejects as soon as the fixture lease has been revoked. */
     public readonly revoked: Error = new Error("lease revoked");
@@ -119,14 +193,30 @@ class TestActivationStore implements ToolActivationStore
      * @param request - Command to authorize.
      * @returns The fixture workload identity.
      */
-    public async authorizeTarget(request: ToolActivationRequest): Promise<VsCodeRuntimeTarget>
+    public async readTarget(request: ToolActivationRequest): Promise<ToolPackRuntimeTarget>
     {
         expect(request).toMatchObject({ consumerId: "consumer", ticketId: "ticket", key: "same-request", ...lease });
-        if (!this.active)
-        {
-            throw this.revoked;
-        }
         return target;
+    }
+
+    /**
+     * Reads current scoped lease facts for both authorization checks.
+     * @param ticketId - Original Ticket.
+     * @param consumerId - Caller owning the Ticket.
+     * @returns Current lease context.
+     */
+    public async readLeaseAccessContext(ticketId: string, consumerId: string): Promise<LeaseAccessContext>
+    {
+        expect({ ticketId, consumerId }).toEqual({ ticketId: "ticket", consumerId: "consumer" });
+        return {
+            leaseId: lease.leaseId, leaseVersion: 1, executionMode: "portainer", accessSecretRef: null,
+            readAcceptedRequest: emptyAccess, readDeliveryAccess: emptyAccess,
+            facts: {
+                phase: "ready", leaseState: this.active ? "active" : "revoked", desiredState: "present",
+                observedState: "running", claimedAtMs: 900, generation: lease.generation,
+                expiresAtMs: 10000, storageRevoked: false, networkRevoked: false,
+            },
+        };
     }
 
     /**
@@ -136,7 +226,7 @@ class TestActivationStore implements ToolActivationStore
      * @param digest - Digest proposed by the current tool service instance.
      * @returns The original mount operation.
      */
-    public async prepare(request: ToolActivationRequest, workload: VsCodeRuntimeTarget, digest: string): Promise<ToolMountOperation>
+    public async prepare(request: ToolActivationRequest, workload: ToolPackRuntimeTarget, digest: string): Promise<ToolMountOperation>
     {
         expect(request.key).toBe("same-request");
         expect(workload).toBe(target);

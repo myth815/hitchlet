@@ -3,6 +3,7 @@ import {
   storageRootSchema,
 } from "@hitchlet/contracts/internal";
 import { RuntimeStorageFacts } from "./storage.js";
+import { ToolPackIdSchema } from "@hitchlet/contracts";
 import { RuntimeToolPacks } from "./tool-packs.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
@@ -28,9 +29,26 @@ const configSchema = z
         directory: z
           .string()
           .regex(/^\/(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+$/u),
-        vscodeDigests: z.array(runtimeToolDigestSchema).min(1).max(20),
+        packs: z
+          .record(
+            ToolPackIdSchema,
+            z.array(runtimeToolDigestSchema).min(1).max(20),
+          )
+          .optional(),
+        vscodeDigests: z
+          .array(runtimeToolDigestSchema)
+          .min(1)
+          .max(20)
+          .optional(),
       })
       .strict()
+      .refine(
+        (config) =>
+          Boolean(
+            config.vscodeDigests || Object.keys(config.packs ?? {}).length,
+          ),
+        "A tool registry is required",
+      )
       .optional(),
     journalFile: z.string().min(1),
     tokenFile: z.string().min(1),

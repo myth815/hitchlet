@@ -15,14 +15,13 @@ scripts/vendor/js-yaml-4.3.2/
 scripts/vendor/picomatch-4.0.7/
 
 # Foundation modules use Allman layout. Run pnpm foundation:style:check.
-apps/backend/src/bootstrap/access/vscode-tools.ts
 apps/backend/src/entrypoints/http/foundation-event-stream.ts
 packages/sqlite/src/tickets/foundation-lease-window.ts
 packages/sqlite/src/tickets/foundation-ticket-store.ts
 apps/backend/test/foundation-lease.integration.test.ts
 apps/backend/test/foundation-storage-migration.test.ts
 packages/sqlite/test/foundation-ticket-store.test.ts
-packages/sqlite/src/tooling/foundation-vscode-store.ts
+packages/sqlite/src/tooling/tool-activation-store.ts
 packages/resources/**/*.ts
 packages/scheduling/**/*.ts
 packages/tickets/src/admission/matching.ts

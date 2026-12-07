@@ -28,6 +28,8 @@ import type {
   UtcTimestamp,
 } from "./common.js";
 import type {
+  PreparedConsumerAcquireCommand,
+  PreparedConsumerEndCommand,
   TicketCapabilityClient,
   TicketClient,
   TicketEvidenceClient,
@@ -664,7 +666,7 @@ export interface ComputeClientError extends Error {
   /** 未知结果的安全恢复引用；用同幂等键重试或查询已有记录。 */
   readonly recovery: {
     /** SDK 已准备请求；null 表示不是可恢复写入或尚未生成请求。 */
-    readonly command: PreparedTicketCommand | null;
+    readonly command: RecoverableTicketCommand | null;
     /** 关联租客 Ticket 标识。 */
     readonly ticketId: Id | null;
     /** 可由 owner 查询的持久续租记录标识。 */
@@ -776,6 +778,8 @@ export interface TicketCommandRequests {
   readonly access: {
     /** 关联租客 Ticket 标识。 */
     readonly ticketId: Id;
+    /** SDK 准备请求时观察到的原租约。 */
+    readonly leaseId?: Id | undefined;
     /** 记账预留资源；v1 与 limit 完全相等。 */
     readonly request: {
       /** 分配身份代次，续租和归还不递增。 */
@@ -795,6 +799,12 @@ export type PreparedTicketCommand = {
     readonly idempotencyKey: string;
   } & TicketCommandRequests[Kind];
 }[keyof TicketCommandRequests];
+
+/** SDK 恢复引用包含原 Ticket 命令与消费者申请、提前结束命令。 */
+export type RecoverableTicketCommand =
+  | PreparedTicketCommand
+  | PreparedConsumerAcquireCommand
+  | PreparedConsumerEndCommand;
 
 /** 根据原始准备请求推导 resume 返回类型；续租恢复仍等待同一提案确认。 */
 export type TicketCommandResult<C extends PreparedTicketCommand> = C extends {

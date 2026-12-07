@@ -3,6 +3,7 @@
   "writeSet": {
     "implementation": [
       "src/bootstrap/admin-command-journal.ts",
+      "src/bootstrap/management.ts",
       "src/workflows/manage-platform/*.ts",
       "src/entrypoints/management-http/*.ts"
     ],

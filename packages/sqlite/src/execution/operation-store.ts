@@ -1024,6 +1024,8 @@ export class SQLiteOperationStore
           WHERE id=? AND owner_token=? AND version=? AND state='running'
             AND locked_until_ms>(SELECT now_ms FROM operation_clock)
             AND deadline_ms>(SELECT now_ms FROM operation_clock)
+            AND ?>(SELECT now_ms FROM operation_clock)
+            AND ?>(SELECT now_ms FROM operation_clock)
             AND EXISTS(SELECT 1 FROM tickets t CROSS JOIN operation_clock c
               WHERE t.id=? AND t.phase=? AND t.version=? AND t.provision_deadline_ms>c.now_ms
                 AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>=?
@@ -1037,6 +1039,8 @@ export class SQLiteOperationStore
           operationId,
           token,
           operationVersion,
+          claimBy,
+          expires,
           ticket.ticketId,
           ticket.from,
           ticket.expectedVersion,

@@ -1,4 +1,22 @@
 import { z } from "zod";
+import { ToolPackIdSchema } from "@hitchlet/contracts";
+import { runtimeToolDigestSchema } from "@hitchlet/contracts/internal";
+
+const toolRegistry = z
+  .string()
+  .transform((value, context): unknown => {
+    try {
+      return JSON.parse(value) as unknown;
+    } catch {
+      context.addIssue({
+        code: "custom",
+        message: "expected a JSON object of approved tool digests",
+      });
+      return z.NEVER;
+    }
+  })
+  .pipe(z.record(ToolPackIdSchema, runtimeToolDigestSchema));
+
 const ConfigSchema = z
   .object({
     HOST: z.string().default("0.0.0.0"),
@@ -36,6 +54,7 @@ const ConfigSchema = z
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/u)
       .optional(),
+    HITCHLET_TOOL_PACKS_JSON: toolRegistry.optional(),
     PORTAINER_ALLOW_LOOPBACK_HTTP: z
       .enum(["true", "false"])
       .default("false")
@@ -102,6 +121,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     "SIMULATOR_DATA_DIR",
     "HITCHLET_SECRET_KEY_FILE",
     "HITCHLET_VSCODE_TOOL_PACK_DIGEST",
+    "HITCHLET_TOOL_PACKS_JSON",
     "HITCHLET_POWER_CONFIG",
     "HITCHLET_CONSOLE_PASSWORDS",
     "PORTAINER_ALLOW_LOOPBACK_HTTP",

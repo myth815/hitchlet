@@ -1,7 +1,11 @@
-import type { VsCodeMountReceipt, VsCodeMountRequest } from "@hitchlet/contracts";
+import { ToolPackIdSchema, toolPackMountPath, type ToolPackMountReceipt, type ToolPackMountRequest } from "@hitchlet/contracts";
+import { ApplicationError, conflict, notFound } from "@hitchlet/contracts/application-errors";
+import type { LeaseAccessContext, LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
+import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
+import { isLeaseAccessible } from "@hitchlet/access";
 
 /** Original running workload authorized to accept the tool pack. */
-export interface VsCodeRuntimeTarget
+export interface ToolPackRuntimeTarget
 {
     /** Allocation that owns the native container. */
     readonly allocationId: string;
@@ -22,16 +26,20 @@ export interface VsCodeRuntimeTarget
  * @param target - Authorized running workload.
  * @param digest - Immutable package content identity.
  * @param operationId - Durable identity reused for retries.
+ * @param toolId - Configured package key for the dedicated mount point.
+ * @param revalidate - Checks the same Lease and workload immediately before sending.
  */
-export type MountVsCodeAtRuntime = (target: VsCodeRuntimeTarget, digest: string, operationId: string) => Promise<void>;
+export type AttachToolPackAtRuntime = (target: ToolPackRuntimeTarget, digest: string, operationId: string, toolId: string, revalidate: () => Promise<void>) => Promise<void>;
 
 /** Owner-scoped tool mount request with its original replay key. */
-export interface ToolActivationRequest extends VsCodeMountRequest
+export interface ToolActivationRequest extends ToolPackMountRequest
 {
     /** Authenticated consumer owning the Ticket. */
     readonly consumerId: string;
     /** Ticket containing the asserted active lease. */
     readonly ticketId: string;
+    /** Registered package to attach. */
+    readonly toolId: string;
     /** Original request key within the consumer's tooling scope. */
     readonly key: string;
 }
@@ -49,12 +57,11 @@ export interface ToolMountOperation
 export interface ToolActivationStore
 {
     /**
-     * Resolves the live workload under the caller's current authorization.
+     * Reads the exact owned runtime workload for the approved Lease.
      * @param request - Authenticated owner, Ticket, lease and generation.
      * @returns The exact workload and runtime selected by the current lease.
-     * @remarks Rejects mismatched, revoked, expired, or otherwise ineligible leases.
      */
-    authorizeTarget(request: ToolActivationRequest): Promise<VsCodeRuntimeTarget>;
+    readTarget(request: ToolActivationRequest): Promise<ToolPackRuntimeTarget>;
 
     /**
      * Prepares or reads back the durable mount operation and its pinned package.
@@ -64,7 +71,7 @@ export interface ToolActivationStore
      * @returns The original persisted mount operation, including its original digest.
      * @remarks Reuse of an idempotency key with different inputs must fail before attachment.
      */
-    prepare(request: ToolActivationRequest, target: VsCodeRuntimeTarget, digest: string): Promise<ToolMountOperation>;
+    prepare(request: ToolActivationRequest, target: ToolPackRuntimeTarget, digest: string): Promise<ToolMountOperation>;
 
     /**
      * Commits runtime verification and the request receipt after checking the current lease.
@@ -75,21 +82,32 @@ export interface ToolActivationStore
     confirm(request: ToolActivationRequest, operation: ToolMountOperation): Promise<void>;
 }
 
-const executable: VsCodeMountReceipt["executable"] = "/opt/hitchlet-tools/vscode/bin/code-server";
+/** Approved Controller package keys and immutable digests. */
+export type ToolPackRegistry = Readonly<Record<string, string>>;
 
 /** Coordinates a retryable tool mount using the supplied authority, ledger and runtime. */
-export class VsCodeTools
+export class ToolPackActivations
 {
     /** Callers within this instance share an active attachment for the same durable operation. */
     private readonly inFlight: Map<string, Promise<void>> = new Map<string, Promise<void>>();
 
     /**
      * Configures tooling for the registered immutable package.
-     * @param store - Authority and persistence for mount preparation and confirmation.
-     * @param digest - Package digest to use for new mount operations.
+     * @param store - Persistence for mount preparation and confirmation.
+     * @param leases - Owner-scoped lease facts.
+     * @param usage - Shared Lease policy.
+     * @param registry - Approved names and digests.
      * @param attach - Runtime attachment and observation.
+     * @param now - Controller clock.
      */
-    public constructor(private readonly store: ToolActivationStore, private readonly digest: string, private readonly attach: MountVsCodeAtRuntime)
+    public constructor(
+        private readonly store: ToolActivationStore,
+        private readonly leases: LeaseAccessReadPort,
+        private readonly usage: LeaseUsagePort,
+        private readonly registry: ToolPackRegistry,
+        private readonly attach: AttachToolPackAtRuntime,
+        private readonly now: () => number = Date.now,
+    )
     {
     }
 
@@ -97,26 +115,80 @@ export class VsCodeTools
      * Prepares, attaches and confirms a package on the owner's original leased workload.
      * @param consumerId - Authenticated consumer.
      * @param ticketId - Ticket owning the workload.
+     * @param toolId - Configured package key.
      * @param key - Replay key for the original request.
      * @param request - Lease identity and generation asserted by the caller.
      * @returns The verified and committed mount receipt.
      */
-    public async mount(consumerId: string, ticketId: string, key: string, request: VsCodeMountRequest): Promise<VsCodeMountReceipt>
+    public async mount(consumerId: string, ticketId: string, toolId: string, key: string, request: ToolPackMountRequest): Promise<ToolPackMountReceipt>
     {
-        const command: ToolActivationRequest = { consumerId, ticketId, key, leaseId: request.leaseId, generation: request.generation };
-        const target: VsCodeRuntimeTarget = await this.store.authorizeTarget(command);
-        const operation: ToolMountOperation = await this.store.prepare(command, target, this.digest);
-        await this.mountOnce(await this.store.authorizeTarget(command), operation);
+        const selected: string = ToolPackIdSchema.parse(toolId);
+        const digest: string | undefined = Object.hasOwn(this.registry, selected) ? this.registry[selected] : undefined;
+        if (digest === undefined)
+        {
+            throw conflict("tool_pack_unsupported");
+        }
+        const command: ToolActivationRequest = { consumerId, ticketId, toolId: selected, key, leaseId: request.leaseId, generation: request.generation };
+        await this.assertLeaseAccessible(command);
+        const target: ToolPackRuntimeTarget = await this.store.readTarget(command);
+        const operation: ToolMountOperation = await this.store.prepare(command, target, digest);
+        const revalidate: () => Promise<void> = this.assertCurrentTarget.bind(this, command, target);
+        await revalidate();
+        await this.mountOnce(target, operation, selected, revalidate);
         await this.store.confirm(command, operation);
-        return { ticketId, leaseId: command.leaseId, generation: command.generation, operationId: operation.operationId, status: "mounted", executable };
+        return {
+            ticketId, leaseId: command.leaseId, generation: command.generation,
+            operationId: operation.operationId, status: "mounted", toolId: selected, digest: operation.digest,
+            mountPath: toolPackMountPath(selected),
+        };
+    }
+
+    /**
+     * Applies the current Lease usage policy to the owner-scoped contract.
+     * @param request - Original Ticket, owner and Lease generation.
+     */
+    private async assertLeaseAccessible(request: ToolActivationRequest): Promise<void>
+    {
+        const lease: LeaseAccessContext | undefined = await this.leases.readLeaseAccessContext(request.ticketId, request.consumerId);
+        if (lease === undefined)
+        {
+            throw notFound();
+        }
+        if (lease.leaseId !== request.leaseId || lease.facts.generation !== request.generation)
+        {
+            throw conflict("generation_conflict");
+        }
+        if (!isLeaseAccessible(lease.facts, request.generation, this.now(), this.usage))
+        {
+            throw conflict("lease_not_accessible");
+        }
+    }
+
+    /**
+     * Verifies the original workload and its lease after asynchronous preparation.
+     * @param request - Owner, Lease generation and original Ticket.
+     * @param original - Workload bound before preparation.
+     */
+    private async assertCurrentTarget(request: ToolActivationRequest, original: ToolPackRuntimeTarget): Promise<void>
+    {
+        const current: ToolPackRuntimeTarget = await this.store.readTarget(request);
+        await this.assertLeaseAccessible(request);
+        if (current.allocationId !== original.allocationId || current.containerId !== original.containerId ||
+            current.connectionRevisionId !== original.connectionRevisionId || current.runtimeIdentityId !== original.runtimeIdentityId ||
+            current.nodeId !== original.nodeId || current.generation !== original.generation)
+        {
+            throw conflict("generation_conflict");
+        }
     }
 
     /**
      * Coalesces concurrent attachment attempts using the same durable operation.
      * @param target - Current workload authorized for the attachment.
      * @param operation - Original mount identity and content digest.
+     * @param toolId - Configured package key.
+     * @param revalidate - Checks the same Lease and workload before sending.
      */
-    private async mountOnce(target: VsCodeRuntimeTarget, operation: ToolMountOperation): Promise<void>
+    private async mountOnce(target: ToolPackRuntimeTarget, operation: ToolMountOperation, toolId: string, revalidate: () => Promise<void>): Promise<void>
     {
         const existing: Promise<void> | undefined = this.inFlight.get(operation.operationId);
         if (existing !== undefined)
@@ -124,7 +196,7 @@ export class VsCodeTools
             await existing;
             return;
         }
-        const pending: Promise<void> = this.attachAndReport(target, operation);
+        const pending: Promise<void> = this.attachAndReport(target, operation, toolId, revalidate);
         this.inFlight.set(operation.operationId, pending);
         try
         {
@@ -140,15 +212,21 @@ export class VsCodeTools
      * Keeps native attachment failure distinct from a ledger or authorization failure.
      * @param target - Current authorized workload.
      * @param operation - Original mount operation and pinned digest.
+     * @param toolId - Configured package key.
+     * @param revalidate - Checks the same Lease and workload before sending.
      */
-    private async attachAndReport(target: VsCodeRuntimeTarget, operation: ToolMountOperation): Promise<void>
+    private async attachAndReport(target: ToolPackRuntimeTarget, operation: ToolMountOperation, toolId: string, revalidate: () => Promise<void>): Promise<void>
     {
         try
         {
-            await this.attach(target, operation.digest, operation.operationId);
+            await this.attach(target, operation.digest, operation.operationId, toolId, revalidate);
         }
         catch (error: unknown)
         {
+            if (error instanceof ApplicationError)
+            {
+                throw error;
+            }
             throw new ToolMountUnconfirmed(error);
         }
     }
@@ -163,7 +241,7 @@ export class ToolMountUnconfirmed extends Error
      */
     public constructor(cause: unknown)
     {
-        super("VS Code tool mount has not been verified", { cause });
+        super("Tool pack mount has not been verified", { cause });
         this.name = "ToolMountUnconfirmed";
     }
 }

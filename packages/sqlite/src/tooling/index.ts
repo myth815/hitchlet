@@ -1,1 +1,1 @@
-export * from "./foundation-vscode-store.js";
+export { SQLiteToolActivationStore } from "./tool-activation-store.js";

@@ -241,6 +241,21 @@ it("resumes one owned VM after guest apply failure and readies it with the same 
       plan,
     ),
   ).toThrow("Tart Runtime Agent does not match the frozen plan");
+  expect(() =>
+    assertFactsMatchPlan(
+      { ...facts, templates: [...facts.templates, ...facts.templates] },
+      runtimeBinding,
+      plan,
+    ),
+  ).toThrow("Frozen Tart template proof is unavailable or ambiguous");
+  expect(() =>
+    assertFactsMatchPlan(
+      facts,
+      runtimeBinding,
+      plan,
+      Date.parse(facts.templates[0]!.sealedAt) - 1,
+    ),
+  ).toThrow("Tart sealed template proof does not match the frozen artifact");
   const owner: TartAllocationIdentity = {
     installationId: plan.identity.installationId,
     runtimeIdentityId: plan.identity.runtimeIdentityId,

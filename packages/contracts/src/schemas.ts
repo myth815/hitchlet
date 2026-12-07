@@ -885,6 +885,7 @@ export const PreparedTicketAccessSchema = z
   .object({
     ...preparedCommon,
     kind: z.literal("access"),
+    leaseId: id.optional(),
     request: AccessCommandRequestSchema,
   })
   .strict();

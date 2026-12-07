@@ -6,7 +6,7 @@ import {
   type ApiErrorResponse,
 } from "@hitchlet/contracts";
 import type {
-  PreparedTicketCommand,
+  RecoverableTicketCommand,
   PreparedTicketDelegation,
 } from "@hitchlet/contracts/public";
 import { parseResponse } from "./response.js";
@@ -47,7 +47,7 @@ function freezePrepared<T>(value: T): T {
 }
 
 export interface RecoveryReference {
-  readonly command: PreparedTicketCommand | null;
+  readonly command: RecoverableTicketCommand | null;
   /** Original grant, including its key and target, when recovering a delegation. */
   readonly preparedDelegation?: PreparedTicketDelegation;
   readonly ticketId: string | null;
@@ -97,7 +97,7 @@ export interface RequestContext {
   readonly ticketContract?: "consumer" | "legacy";
   /** Quoted numeric version required by the controller for immutable-revision activation. */
   readonly expectedVersion?: number;
-  readonly command?: PreparedTicketCommand;
+  readonly command?: RecoverableTicketCommand;
   /** Original grant eligible for keyed recovery and a durable admission rejection. */
   readonly preparedDelegation?: PreparedTicketDelegation;
   readonly ticketId?: string;

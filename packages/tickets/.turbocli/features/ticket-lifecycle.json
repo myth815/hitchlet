@@ -7,7 +7,7 @@
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/tickets test"
+      "command": "node scripts/agent-worktree.mjs package-test @hitchlet/tickets"
     }
   ]
 }

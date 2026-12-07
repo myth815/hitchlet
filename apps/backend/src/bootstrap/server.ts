@@ -47,7 +47,7 @@ import { LocalSecretStore } from "./local-secret-store.js";
 import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import { PortainerExecutionProvider } from "@hitchlet/provider-portainer/provider";
 import { attachPortainerToolPack } from "./providers/runtime/runtime-tool-packs.js";
-import type { VsCodeRuntimeTarget } from "./access/vscode-tools.js";
+import type { ToolPackRuntimeTarget } from "@hitchlet/tooling";
 import { createTartExecutionComposition } from "./providers/tart/tart-runtime-composition.js";
 import { ExecutionProviderDispatcher } from "@hitchlet/execution-engine";
 import type { ExecutionMode } from "@hitchlet/execution-engine";
@@ -628,7 +628,7 @@ try {
             tartRuntimeFactsForRevision(input, secrets),
           hyperVFactsForRevision: (input) =>
             hyperVRuntimeFactsForRevision(input, secrets),
-          mountVsCode: mountVsCodeOnPortainer,
+          mountToolPack: mountToolPackOnPortainer,
         }
       : {}),
   });
@@ -746,11 +746,15 @@ async function resolvePortainerRuntime(
  * @param target - Frozen original container subject.
  * @param digest - Registered immutable package.
  * @param operationId - Approved durable mount action identity.
+ * @param toolId - Configured package key.
+ * @param revalidate - Confirms the same Lease and workload after loading Runtime credentials.
  */
-async function mountVsCodeOnPortainer(
-  target: VsCodeRuntimeTarget,
+async function mountToolPackOnPortainer(
+  target: ToolPackRuntimeTarget,
   digest: string,
   operationId: string,
+  toolId: string,
+  revalidate: () => Promise<void>,
 ): Promise<void> {
   const installation = await installations.read();
   if (!secrets || !installation)
@@ -762,6 +766,8 @@ async function mountVsCodeOnPortainer(
     target,
     digest,
     operationId,
+    toolId,
+    revalidate,
   );
 }
 

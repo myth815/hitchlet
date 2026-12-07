@@ -46,7 +46,11 @@ async function persist<Command extends ConsumerWrite>(
       code: "PREPARED_COMMAND_SAVE_FAILED",
       message: "The prepared Ticket request could not be saved.",
       retryable: true,
-      recovery: { ticketId, idempotencyKey: command.idempotencyKey },
+      recovery: {
+        command: immutable,
+        ticketId,
+        idempotencyKey: command.idempotencyKey,
+      },
       cause: error,
     });
   }
@@ -57,9 +61,14 @@ async function persist<Command extends ConsumerWrite>(
  * Validate the returned Ticket and its identity.
  * @param value - The response from Hitchlet.
  * @param ticketId - The Ticket requested by the consumer.
+ * @param command - The original end command when this reads its write response.
  * @returns The validated current Ticket.
  */
-function readTicket(value: unknown, ticketId: Id): ConsumerTicketView {
+function readTicket(
+  value: unknown,
+  ticketId: Id,
+  command?: PreparedConsumerEndCommand,
+): ConsumerTicketView {
   const ticket: ConsumerTicketView = parseResponse(
     ConsumerTicketViewSchema,
     value,
@@ -68,7 +77,12 @@ function readTicket(value: unknown, ticketId: Id): ConsumerTicketView {
     throw new ComputeClientError({
       code: "INVALID_RESPONSE",
       message: "The server returned a different Ticket.",
-      recovery: { ticketId },
+      recovery: {
+        ticketId,
+        ...(command === undefined
+          ? {}
+          : { command, idempotencyKey: command.idempotencyKey }),
+      },
     });
   }
   return ticket;
@@ -108,13 +122,13 @@ export class ConsumerTickets implements TicketClient {
       command.request,
       (value: unknown): ConsumerAcquireReceipt =>
         parseResponse(ConsumerAcquireReceiptSchema, value),
-      { key: command.idempotencyKey, ticketContract: "consumer" },
+      { command, key: command.idempotencyKey, ticketContract: "consumer" },
     );
     if (receipt.idempotencyKey !== command.idempotencyKey) {
       throw new ComputeClientError({
         code: "INVALID_RESPONSE",
         message: "The receipt does not match the original application key.",
-        recovery: { idempotencyKey: command.idempotencyKey },
+        recovery: { command, idempotencyKey: command.idempotencyKey },
       });
     }
     return receipt;
@@ -160,8 +174,14 @@ export class ConsumerTickets implements TicketClient {
       `/v1/tickets/${encodeURIComponent(ticketId)}`,
       "PATCH",
       command.request,
-      (value: unknown): ConsumerTicketView => readTicket(value, ticketId),
-      { ticketId, key: command.idempotencyKey, ticketContract: "consumer" },
+      (value: unknown): ConsumerTicketView =>
+        readTicket(value, ticketId, command),
+      {
+        command,
+        ticketId,
+        key: command.idempotencyKey,
+        ticketContract: "consumer",
+      },
     );
   }
 

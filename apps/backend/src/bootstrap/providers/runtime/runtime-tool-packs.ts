@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import {
   RuntimeToolPackKind,
+  legacyRuntimeToolPackId,
   runtimeToolPackActionSchema,
   runtimeToolPackResultSchema,
   type RuntimeToolPackAction,
@@ -55,6 +56,7 @@ type SecretReader = Readonly<{ get(ref: string): Promise<string> }>;
  * @param secrets - Current versioned Runtime credentials.
  * @param installationId - This Controller's confirmed installation ID.
  * @param target - Original allocation and Docker workload from the lease ledger.
+ * @param revalidate - Optional Lease authorization check after loading credentials.
  * @returns Current Runtime transport with a request bound to the exact Engine.
  */
 async function resolveToolRuntime(
@@ -62,6 +64,7 @@ async function resolveToolRuntime(
   secrets: SecretReader,
   installationId: string,
   target: PortainerToolPackTarget,
+  revalidate?: () => Promise<void>,
 ) {
   const runtime = await new SQLiteRuntimeBindings(storage).toolRuntime(target);
   if (!runtime)
@@ -70,7 +73,7 @@ async function resolveToolRuntime(
     );
   const profile = NodeRuntimeConfigSchema.parse(runtime.runtimeProfile);
   return {
-    transport: runtimeAgentTransport(profile, secrets, 30_000),
+    transport: runtimeAgentTransport(profile, secrets, 30_000, revalidate),
     request: {
       requestId: randomUUID(),
       installationId,
@@ -91,6 +94,8 @@ async function resolveToolRuntime(
  * @param target - Original owned Docker workload from the active lease.
  * @param digest - Pinned content digest registered on the selected Runtime.
  * @param operationId - Durable application operation identity to reuse on retries.
+ * @param toolId - Configured package key.
+ * @param revalidate - Checks original owner, Lease and workload just before the request.
  * @returns Read-only mount evidence from the original container namespace.
  */
 export async function attachPortainerToolPack(
@@ -100,6 +105,8 @@ export async function attachPortainerToolPack(
   target: PortainerToolPackTarget,
   digest: string,
   operationId: string,
+  toolId: string,
+  revalidate: () => Promise<void>,
 ): Promise<
   Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Attach }>
 > {
@@ -108,6 +115,7 @@ export async function attachPortainerToolPack(
     secrets,
     installationId,
     target,
+    revalidate,
   );
   const result: RuntimeToolPackResult = await performRuntimeToolPackAction(
     transport,
@@ -116,6 +124,7 @@ export async function attachPortainerToolPack(
       requestId: operationId,
       kind: RuntimeToolPackKind.Attach,
       digest,
+      ...(toolId === legacyRuntimeToolPackId ? {} : { toolId }),
     },
   );
   if (result.kind !== RuntimeToolPackKind.Attach)
@@ -129,6 +138,7 @@ export async function attachPortainerToolPack(
  * @param secrets - Current versioned Runtime credentials.
  * @param installationId - Confirmed Controller installation ID.
  * @param target - Original owned Docker workload from the active lease.
+ * @param toolId - Configured package key.
  * @returns Confirmation that the original workload no longer sees the binding.
  */
 export async function detachPortainerToolPack(
@@ -136,6 +146,7 @@ export async function detachPortainerToolPack(
   secrets: SecretReader,
   installationId: string,
   target: PortainerToolPackTarget,
+  toolId: string,
 ): Promise<
   Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Detach }>
 > {
@@ -147,7 +158,11 @@ export async function detachPortainerToolPack(
   );
   const result: RuntimeToolPackResult = await performRuntimeToolPackAction(
     transport,
-    { ...request, kind: RuntimeToolPackKind.Detach },
+    {
+      ...request,
+      kind: RuntimeToolPackKind.Detach,
+      ...(toolId === legacyRuntimeToolPackId ? {} : { toolId }),
+    },
   );
   if (result.kind !== RuntimeToolPackKind.Detach)
     throw new Error("Unexpected tool detach response");

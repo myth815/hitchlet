@@ -93,6 +93,41 @@ export type NetworkDenyRule =
         ports: "any" | readonly number[];
     }>;
 
+/**
+ * Validates the fixed CIDRs in a proposed platform deny revision.
+ * @param rules - Structured rules for the next platform revision.
+ * @throws RangeError for an invalid fixed CIDR.
+ */
+export function validateManagementDenyRules(rules: readonly NetworkDenyRule[]): void
+{
+    if (rules.some((rule: NetworkDenyRule): boolean => !isFixedCidr(rule.cidr)))
+    {
+        throw new RangeError("Invalid management CIDR");
+    }
+}
+
+/**
+ * Classifies whether a validated platform deny proposal retains every existing rule.
+ * @param previous - Rules from the current immutable platform revision.
+ * @param proposed - Validated rules for the next platform revision.
+ * @returns Whether the proposed revision preserves every previous denial.
+ */
+export function managementDenyTightens(previous: readonly NetworkDenyRule[], proposed: readonly NetworkDenyRule[]): boolean
+{
+    const additions: ReadonlySet<string> = new Set<string>(proposed.map(denyRuleIdentity));
+    return previous.every((rule: NetworkDenyRule): boolean => additions.has(denyRuleIdentity(rule)));
+}
+
+/**
+ * Identifies a rule by fields and preserves the order of enumerated ports.
+ * @param rule - Structured management deny rule.
+ * @returns Stable identity independent of JSON object key order.
+ */
+function denyRuleIdentity(rule: NetworkDenyRule): string
+{
+    return JSON.stringify([rule.cidr, rule.protocol, rule.ports]);
+}
+
 /** Network binding carried in the environment plan. */
 export interface ProvisionNetwork
 {

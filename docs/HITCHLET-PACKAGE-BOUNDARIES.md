@@ -16,7 +16,7 @@ Hitchlet 后端在一个服务中装配工作区包。包公开的是业务输�
 | `@hitchlet/tickets`                                   | 申请、单票契约、查询、命令与回执、到期、终止和归还对账                             | 消费业务 Contract，沿用 Foundation 契约和事件。SQLite 持有配套写入和原子账本事务。 |
 | `@hitchlet/execution-contract`                        | 计划、Provider 操作口和原生回执                                                    | 调用方实现自己的 Provider。                                                        |
 | `@hitchlet/environments`                              | 环境计划、资源清单及分页查询                                                       | 查询服务注入 `EnvironmentReadStore`。                                              |
-| `@hitchlet/tooling`                                   | 同租约的 VS Code 挂载与原操作重试                                                  | 注入 `ToolActivationStore` 和运行时挂载函数。                                      |
+| `@hitchlet/tooling`                                   | 同租约的通用只读工具包挂载与原操作重试                                             | 注入 Lease 授权、`ToolActivationStore` 和 Runtime 挂载。                           |
 | `@hitchlet/sqlite`                                    | Hitchlet 的 SQLite Worker、初始化与迁移、备份、Foundation 同写锁提交和安装标识存储 | 数据库实现，仅由应用装配和存储适配层引用。                                         |
 
 ### 第二批

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
 import {
   InventoryHyperVQualification,
+  InventoryTartQualification,
   InventoryNodeRegistration,
   type RegisterInventoryNode,
 } from "@hitchlet/inventory";
@@ -42,7 +43,7 @@ import type {
   NodeCapabilityAttestationInput,
   TartNodeRuntimeConfigInput,
 } from "@hitchlet/contracts/admin";
-import { tartTemplateProofMatches } from "../../bootstrap/providers/tart/tart-facts.js";
+import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
 
 export type Probe = PortainerProbe;
@@ -59,6 +60,10 @@ export class AdminService {
   private readonly hyperv: SQLiteHyperVAdminStore;
   private readonly connectionUseCases: PortainerConnectionService;
   private readonly inventory: SQLiteMachineNodeStore;
+  private readonly tartQualification = new InventoryTartQualification(
+    tartTemplateProofMatches,
+    fitsObservedHostBudget,
+  );
   private readonly nodeRegistration: InventoryNodeRegistration;
   private readonly revocations: SQLiteProfileRevocationStore;
   private readonly profiles: SQLiteProfileStore;
@@ -281,46 +286,34 @@ export class AdminService {
     } & Extract<NodeCapabilityAttestationInput, { backendKind: "tart" }>,
   ) {
     const target = await this.inventory.tartAttestationTarget(input.nodeId);
-    if (
-      !target ||
-      Number(target.version) !== input.expectedVersion ||
-      typeof target.runtime_identity_id !== "string" ||
-      typeof target.current_revision_id !== "string" ||
-      typeof target.installation_id !== "string" ||
-      typeof target.config_json !== "string"
-    )
+    if (!target || target.nodeVersion !== input.expectedVersion)
       throw new Error("Tart node registration or connection revision changed");
     if (!this.tartFactsForRevision)
       throw new Error("Authenticated Tart Runtime facts probe is unavailable");
-    const rawConfig: unknown = JSON.parse(target.config_json);
-    if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig))
-      throw new RangeError("Tart node runtime config is invalid");
     const facts = await this.tartFactsForRevision({
-      installationId: target.installation_id,
-      runtimeIdentityId: String(target.runtime_identity_id),
-      connectionRevisionId: String(target.current_revision_id),
+      installationId: target.installationId,
+      runtimeIdentityId: target.runtimeIdentityId,
+      connectionRevisionId: target.connectionRevisionId,
       nodeId: input.nodeId,
-      config: rawConfig as Record<string, unknown>,
+      config: target.config,
     });
+    const current = await this.inventory.readTartQualificationTarget(
+      input.nodeId,
+      input.networkProfileRevisionIds ?? [],
+    );
     if (
-      !tartTemplateProofMatches(facts, {
-        nativeRuntimeNamespaceId: String(target.native_id),
-        artifactRef: input.templateRef,
-        digest: input.templateDigest,
-        architecture: input.architecture,
-        guestOs: input.guestOs,
-      }) ||
-      facts.tartVersion !== input.expectedTartVersion
+      !current ||
+      current.nodeVersion !== target.nodeVersion ||
+      current.connectionRevisionId !== target.connectionRevisionId
     )
-      throw new RangeError(
-        "Fresh Tart Runtime facts do not match the submitted qualification target",
-      );
-    return this.inventory.attestTartCapabilities({
-      ...input,
-      networkProfileRevisionIds: input.networkProfileRevisionIds ?? [],
-      expectedConnectionRevisionId: String(target.current_revision_id),
+      throw new Error("Tart node registration or connection revision changed");
+    const decision = this.tartQualification.qualify(
+      input,
+      current,
       facts,
-    });
+      this.now(),
+    );
+    return this.inventory.commitTartQualification(input, current, decision);
   }
   async refreshPortainerObservations() {
     const checkedAt = this.now();

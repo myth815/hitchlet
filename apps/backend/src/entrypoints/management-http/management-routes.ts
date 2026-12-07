@@ -7,24 +7,22 @@ import {
 import { TicketViewSchema } from "@hitchlet/contracts";
 import type { Principal } from "../http/http-authenticator.js";
 import { AuthFailure } from "../http/http-authenticator.js";
-import { ManagementService } from "../../workflows/manage-platform/management.js";
-import { AdminCommandJournal } from "../../bootstrap/admin-command-journal.js";
-import type { Storage } from "@hitchlet/sqlite";
+import type { ManagementService } from "../../workflows/manage-platform/management.js";
+import type { AdminCommandJournal } from "../../bootstrap/admin-command-journal.js";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { z } from "zod";
 
 /** Narrow HTTP adapters; all projection, scope and persistence work belongs to the management use cases. */
 export function registerManagementRoutes(
   app: FastifyInstance,
-  db: Storage,
+  service: ManagementService,
+  journal: Pick<AdminCommandJournal, "receipts" | "review">,
   identify: (request: FastifyRequest, write?: boolean) => Promise<Principal>,
   requireAdmin: (
     request: FastifyRequest,
     write?: boolean,
   ) => Promise<Principal>,
 ) {
-  const service = new ManagementService(db),
-    journal = new AdminCommandJournal(db);
   const input = <T>(schema: z.ZodType<T>, value: unknown): T => {
     const parsed = schema.safeParse(value);
     if (!parsed.success) throw new ApplicationError("invalid_request");

@@ -36,7 +36,7 @@ const roots = [
   ...alignedPackages,
 ];
 const alignedFiles = new Set([
-  "packages/sqlite/src/tooling/foundation-vscode-store.ts",
+  "packages/sqlite/src/tooling/tool-activation-store.ts",
   "packages/environments/src/environment.ts",
   "packages/environments/src/provision-contract.ts",
   "packages/environments/test/lifecycle.test.ts",

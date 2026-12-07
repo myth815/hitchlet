@@ -16,7 +16,7 @@ import { join, resolve } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { ManagementService } from "../src/workflows/manage-platform/management.js";
+import { createManagementService } from "../src/bootstrap/management.js";
 import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
 import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
 import { AdminCommandJournal } from "../src/bootstrap/admin-command-journal.js";
@@ -65,7 +65,7 @@ async function fixture(withSecrets = false) {
     await writeFile(keyFile, randomBytes(32), { mode: 0o600 });
     secrets = await LocalSecretStore.open(dir, keyFile);
   }
-  const service = new ManagementService(db),
+  const service = createManagementService(db),
     tickets = createTicketService({ storage: db });
   const app = await buildApp(
     loadConfig({
@@ -1259,6 +1259,84 @@ describe("D24 management and safe consumer directory", () => {
     expect(doc.paths["/v1/catalog"]).toBeDefined();
     expect(doc.paths["/v1/admin/consumers/{id}"]).toBeDefined();
   });
+  it("keeps the cursor until the final authorized Ticket on a partial underlying page", async () => {
+    const f = await fixture();
+    const visibleImage = (await f.db.get<{ image_id: string }>(
+      "SELECT image_id FROM image_versions WHERE id=?",
+      [f.versionId],
+    ))!.image_id;
+    const excludedImage = randomUUID(),
+      excludedVersion = randomUUID();
+    await f.db.batchTransaction([
+      {
+        kind: "run",
+        sql: "INSERT INTO images(id,name,created_at_ms) VALUES(?,'Excluded image',?)",
+        params: [excludedImage, Date.now()],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO image_versions(id,image_id,version,status,manifest_json,created_at_ms,published_at_ms) SELECT ?,?,version,status,manifest_json,created_at_ms,published_at_ms FROM image_versions WHERE id=?",
+        params: [excludedVersion, excludedImage, f.versionId],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) SELECT ?,?,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms FROM image_artifacts WHERE image_version_id=? LIMIT 1",
+        params: [randomUUID(), excludedVersion, f.versionId],
+      },
+      {
+        kind: "run",
+        sql: "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxQueuedTickets',20),authorization_json=json_set(authorization_json,'$.imageIds',json_array(?,?)) WHERE id=?",
+        params: [visibleImage, excludedImage, f.consumerId],
+      },
+    ]);
+    const viewer = await f.add("viewer", {
+      ...f.owner.authorization,
+      imageIds: [visibleImage],
+    });
+    const ordered = Array.from({ length: 8 }, () => randomUUID()).sort();
+    const ids = ordered.flatMap((ticketId) => [randomUUID(), ticketId]);
+    let index = 0;
+    const tickets = createTicketService({
+      storage: f.db,
+      id: () => ids[index++]!,
+    });
+    for (let i = 0; i < ordered.length; i++) {
+      const ticket = await tickets.acquire(f.consumerId, `page-${i}`, {
+        image: { versionId: i === 1 ? excludedVersion : f.versionId },
+        networkProfileId: f.networkId,
+        resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 1 },
+      });
+      expect(ticket.ticketId).toBe(ordered[i]);
+    }
+    const excluded = await f.app.inject({
+      url: "/v1/admin/tickets/" + ordered[1],
+      headers: f.headers(viewer.token),
+    });
+    expect(excluded.statusCode).toBe(404);
+    const first = await f.app.inject({
+      url: "/v1/admin/tickets?limit=5",
+      headers: f.headers(viewer.token),
+    });
+    expect(first.statusCode).toBe(200);
+    const firstPage = first.json<{
+      items: { id: string }[];
+      nextCursor: string;
+    }>();
+    const visible = ordered.filter((_, i) => i !== 1);
+    expect(firstPage.items.map((item) => item.id)).toEqual(visible.slice(0, 5));
+    expect(firstPage.nextCursor).toBe(visible[4]);
+    const last = await f.app.inject({
+      url: `/v1/admin/tickets?limit=5&cursor=${firstPage.nextCursor}`,
+      headers: f.headers(viewer.token),
+    });
+    expect(last.statusCode).toBe(200);
+    const lastPage = last.json<{
+      items: { id: string }[];
+      nextCursor: string | null;
+    }>();
+    expect(lastPage.items.map((item) => item.id)).toEqual(visible.slice(5));
+    expect(lastPage.nextCursor).toBeNull();
+  });
   it("retries an old failed operation by ID even after more than 200 newer operations", async () => {
     const f = await fixture(),
       ticket = await f.acquire();
@@ -1302,6 +1380,12 @@ describe("D24 management and safe consumer directory", () => {
         })
       ).some((o) => o.id === original.id),
     ).toBe(false);
+    const list = await f.app.inject({
+      url: "/v1/admin/operations",
+      headers: f.headers(operator.token),
+    });
+    expect(list.statusCode).toBe(200);
+    expect(list.json()).toEqual([expect.objectContaining({ id: original.id })]);
     const retry = (key: string) =>
       f.app.inject({
         method: "POST",
@@ -1390,6 +1474,10 @@ describe("D24 management and safe consumer directory", () => {
         ...f.owner.authorization,
         imageIds: [],
       }),
+      deniedNode = await f.add("viewer", {
+        ...f.owner.authorization,
+        nodeIds: [],
+      }),
       actor = {
         consumerId: viewer.id,
         role: "viewer" as const,
@@ -1410,9 +1498,10 @@ describe("D24 management and safe consumer directory", () => {
       operation.id,
     ]);
     const at = Date.now();
+    const cacheOperationId = randomUUID();
     await f.db.run(
       "INSERT INTO operations(id,node_id,image_artifact_id,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,created_at_ms,updated_at_ms) SELECT ?,?,id,1,'image-cache.prewarm','cache-count','cache-count','unknown',?,'{}',?,?,? FROM image_artifacts WHERE image_version_id=? LIMIT 1",
-      [randomUUID(), node, "a".repeat(64), at, at, at, f.versionId],
+      [cacheOperationId, node, "a".repeat(64), at, at, at, f.versionId],
     );
     await f.db.run(
       "INSERT INTO operations(id,installation_id,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,created_at_ms,updated_at_ms) SELECT ?,installation_id,1,'provider.discover','private-count','private-count','unknown',?,'{}',?,?,? FROM installations",
@@ -1424,6 +1513,23 @@ describe("D24 management and safe consumer directory", () => {
     await expect(
       f.service.ticket(actor, visible.ticketId),
     ).resolves.toBeDefined();
+    await expect(
+      f.service.operationById(actor, cacheOperationId),
+    ).resolves.toMatchObject({ id: cacheOperationId });
+    await expect(f.service.operations(actor)).resolves.toContainEqual(
+      expect.objectContaining({ id: cacheOperationId }),
+    );
+    for (const restricted of [denied, deniedNode]) {
+      const scopedActor = { ...actor, consumerId: restricted.id };
+      await expect(
+        f.service.operationById(scopedActor, cacheOperationId),
+      ).rejects.toMatchObject({ code: "not_found" });
+      await expect(
+        f.service.operations(scopedActor),
+      ).resolves.not.toContainEqual(
+        expect.objectContaining({ id: cacheOperationId }),
+      );
+    }
     const get = vi.spyOn(f.db, "get"),
       all = vi.spyOn(f.db, "all");
     const first = await f.service.overview(actor),
@@ -1505,6 +1611,18 @@ describe("D24 management and safe consumer directory", () => {
         },
       });
     expect(update.statusCode).toBe(200);
+    const stale = await f.app.inject({
+      method: "PUT",
+      url: "/v1/admin/network-deny",
+      headers: f.headers(undefined, "deny-stale-revision"),
+      payload: {
+        expectedRevisionId: baseline,
+        rules,
+        reason: "Prior revision must be rejected",
+      },
+    });
+    expect(stale.statusCode).toBe(412);
+    expect(stale.json().error.code).toBe("version_conflict");
     // Restore the original verified network revision for the M0 fixture before reserving.
     await f.db.run(
       "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.verifiedNetworkProfileRevisionIds',json_array((SELECT current_revision_id FROM network_profiles WHERE id=?)))",

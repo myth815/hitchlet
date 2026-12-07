@@ -638,6 +638,23 @@ const tartQualificationScope = z
     evidenceRef: z.string().min(1).max(500),
   })
   .strict();
+const tartBaseScopeNames = [
+  "resourceLimits",
+  "sshBootstrap",
+  "cleanupRecovery",
+] as const;
+const tartIsolationScopeNames = [
+  "firewallInput",
+  "firewallForward",
+  "ipv6",
+] as const;
+
+/** Evidence scopes required by each Tart network mode. */
+export const tartQualificationScopeNames = Object.freeze({
+  trusted_nat: Object.freeze(tartBaseScopeNames),
+  isolated: Object.freeze([...tartBaseScopeNames, ...tartIsolationScopeNames]),
+});
+
 const tartQualificationScopes = z
   .object({
     resourceLimits: tartQualificationScope,
@@ -675,11 +692,8 @@ export const TartCapabilityAttestationSchema = z
     (value) =>
       value.networkMode === "trusted_nat" ||
       (value.networkProfileRevisionIds.length > 0 &&
-        ["firewallInput", "firewallForward", "ipv6"].every(
-          (key) =>
-            value.report.scopes[
-              key as "firewallInput" | "firewallForward" | "ipv6"
-            ]?.status === "passed",
+        tartIsolationScopeNames.every(
+          (key) => value.report.scopes[key]?.status === "passed",
         )),
     "Isolated Tart requires its three network qualification scopes",
   );
@@ -1333,6 +1347,8 @@ export * from "./power.js";
 
 export * from "./maintenance.js";
 export * from "./management.js";
+export type * from "./management-ports.js";
+
 export type PortainerConnectionInput = z.input<
   typeof PortainerConnectionInputSchema
 >;

@@ -1,10 +1,17 @@
 import { z } from "zod";
+import {
+  ToolPackIdSchema,
+  toolPackMountPath,
+  toolPackMountRoot,
+} from "./tool-pack.js";
 
 /** Dedicated container bind reserved for platform-managed, read-only tools. */
-export const runtimeToolRoot = "/opt/hitchlet-tools";
+export const runtimeToolRoot = toolPackMountRoot;
 
 /** First registered tool pack and its stable directory under the tool root. */
-export const runtimeVsCodeMount = `${runtimeToolRoot}/vscode` as const;
+export const legacyRuntimeToolPackId = "vscode";
+export const runtimeVsCodeMount =
+  `${runtimeToolRoot}/${legacyRuntimeToolPackId}` as const;
 
 /** Fixed actions that can address an allocation, never an arbitrary path. */
 export enum RuntimeToolPackKind {
@@ -32,6 +39,7 @@ const target = z
 
 const container = target.safeExtend({
   containerId: z.string().regex(/^[a-f0-9]{64}$/u),
+  toolId: ToolPackIdSchema.optional(),
 });
 
 /** Authenticated Controller requests, bound to one Engine and allocation generation. */
@@ -46,28 +54,36 @@ export const runtimeToolPackActionSchema = z.discriminatedUnion("kind", [
 ]);
 
 /** The command's identity plus the mount read back in the original container. */
-export const runtimeToolPackResultSchema = z.discriminatedUnion("kind", [
-  target.safeExtend({
-    kind: z.literal(RuntimeToolPackKind.Prepare),
-    rootSource: z.string().regex(/^\//u),
-  }),
-  container.safeExtend({
-    kind: z.literal(RuntimeToolPackKind.Attach),
-    digest: runtimeToolDigestSchema,
-    mount: z
-      .object({
-        id: z.string().regex(/^\d+$/u),
-        device: z.string().regex(/^\d+:\d+$/u),
-        source: z.string().min(1),
-        target: z.literal(runtimeVsCodeMount),
-        filesystem: z.literal("ext4"),
-        readOnly: z.literal(true),
-      })
-      .strict(),
-  }),
-  container.safeExtend({ kind: z.literal(RuntimeToolPackKind.Detach) }),
-  target.safeExtend({ kind: z.literal(RuntimeToolPackKind.Release) }),
-]);
+export const runtimeToolPackResultSchema = z
+  .discriminatedUnion("kind", [
+    target.safeExtend({
+      kind: z.literal(RuntimeToolPackKind.Prepare),
+      rootSource: z.string().regex(/^\//u),
+    }),
+    container.safeExtend({
+      kind: z.literal(RuntimeToolPackKind.Attach),
+      digest: runtimeToolDigestSchema,
+      mount: z
+        .object({
+          id: z.string().regex(/^\d+$/u),
+          device: z.string().regex(/^\d+:\d+$/u),
+          source: z.string().min(1),
+          target: z.string(),
+          filesystem: z.literal("ext4"),
+          readOnly: z.literal(true),
+        })
+        .strict(),
+    }),
+    container.safeExtend({ kind: z.literal(RuntimeToolPackKind.Detach) }),
+    target.safeExtend({ kind: z.literal(RuntimeToolPackKind.Release) }),
+  ])
+  .refine(
+    (result) =>
+      result.kind !== RuntimeToolPackKind.Attach ||
+      result.mount.target ===
+        toolPackMountPath(result.toolId ?? legacyRuntimeToolPackId),
+    { path: ["mount", "target"] },
+  );
 
 /** One Runtime request with an exact allocation generation. */
 export type RuntimeToolPackAction = z.infer<typeof runtimeToolPackActionSchema>;

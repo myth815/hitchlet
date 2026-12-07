@@ -9,6 +9,9 @@ import {
   ReadyInventoryQuerySchema,
   TicketCleanupProofSchema,
   TicketReadyInventorySchema,
+  ToolPackIdSchema,
+  ToolPackMountRequestSchema,
+  ToolPackMountReceiptSchema,
   VsCodeMountReceiptSchema,
   VsCodeMountRequestSchema,
   type ConsoleCommand,
@@ -25,6 +28,8 @@ import type {
   TicketCleanupProof,
   TicketEvidenceClient,
   TicketReadyInventory,
+  ToolPackMountRequest,
+  ToolPackMountReceipt,
   VsCodeMountReceipt,
   VsCodeMountRequest,
 } from "@hitchlet/contracts/public";
@@ -129,9 +134,78 @@ export class TicketCapabilities
       `/v1/tickets/${encodeURIComponent(ticketId)}/cleanup-proof${queryString({ leaseId: input.leaseId, generation: input.generation, ...input.expected })}`,
       "GET",
       undefined,
-      (value) => parseResponse(TicketCleanupProofSchema, value),
+      (value: unknown): TicketCleanupProof => {
+        const result: TicketCleanupProof = parseResponse(
+          TicketCleanupProofSchema,
+          value,
+        );
+        const manifest =
+          result.version === "1.0" ? result.manifest : result.cleanupManifest;
+        const matches = {
+          allocationId: result.allocationId,
+          cleanupOperationId: result.cleanupOperationId,
+          cleanupControlVersion: result.cleanupControlVersion,
+          manifestId: manifest.id,
+          manifestHash: manifest.hash,
+        };
+        if (
+          result.ticketId !== ticketId ||
+          result.leaseId !== input.leaseId ||
+          result.generation !== input.generation ||
+          Object.entries(input.expected ?? {}).some(
+            ([key, expected]) =>
+              matches[key as keyof typeof matches] !== expected,
+          )
+        ) {
+          throw new ComputeClientError({
+            code: "INVALID_RESPONSE",
+            message:
+              "Cleanup proof does not match the requested ticket, lease, generation or expected cleanup.",
+            recovery: { ticketId },
+          });
+        }
+        return result;
+      },
       { ticketId },
     );
+  }
+
+  /**
+   * Mounts the selected registered package within the original Lease.
+   * @param ticketId - Original Ticket identity.
+   * @param toolId - Registered package name.
+   * @param request - Original Lease and generation.
+   * @param options - Durable mount replay key.
+   * @returns Verified read-only attachment for the requested subject.
+   */
+  async mountToolPack(
+    ticketId: Id,
+    toolId: string,
+    request: ToolPackMountRequest,
+    options: { readonly idempotencyKey: string },
+  ): Promise<ToolPackMountReceipt> {
+    const selected = readRequest(ToolPackIdSchema, toolId);
+    const body = readRequest(ToolPackMountRequestSchema, request);
+    const receipt = await this.http.request(
+      `/v1/tickets/${encodeURIComponent(ticketId)}/tool-packs/${encodeURIComponent(selected)}`,
+      "POST",
+      body,
+      (value) => parseResponse(ToolPackMountReceiptSchema, value),
+      { ticketId, key: options.idempotencyKey },
+    );
+    if (
+      receipt.ticketId !== ticketId ||
+      receipt.toolId !== selected ||
+      receipt.leaseId !== body.leaseId ||
+      receipt.generation !== body.generation
+    ) {
+      throw new ComputeClientError({
+        code: "INVALID_RESPONSE",
+        message:
+          "Tool pack receipt does not match the requested Lease and package.",
+      });
+    }
+    return receipt;
   }
 
   /**
@@ -201,6 +275,7 @@ export class TicketCapabilities
       kind: "access",
       idempotencyKey: key,
       ticketId,
+      leaseId: current.lease.id,
       request: { generation: current.lease.generation },
     });
     try {
@@ -233,8 +308,10 @@ export class TicketCapabilities
         existing,
         original.ticketId,
         original.request.generation,
+        original.leaseId,
       );
-      return this.sendAccess(existing);
+      if (existing.leaseId !== undefined || original.leaseId === undefined)
+        return this.sendAccess(existing);
     }
     this.preparedAccess.set(original.idempotencyKey, original);
     return this.sendAccess(original);
@@ -261,15 +338,21 @@ export class TicketCapabilities
    * @param original - Existing assignment of the idempotency key.
    * @param ticketId - Ticket for this invocation.
    * @param generation - Original generation when replaying a fully formed command.
+   * @param leaseId - Original Lease identity when supplied by a saved command.
    */
   private assertMatchingAccess(
     original: PreparedTicketAccess,
     ticketId: Id,
     generation?: number,
+    leaseId?: Id,
   ): void {
     if (
       original.ticketId !== ticketId ||
-      (generation !== undefined && generation !== original.request.generation)
+      (generation !== undefined &&
+        generation !== original.request.generation) ||
+      (leaseId !== undefined &&
+        original.leaseId !== undefined &&
+        leaseId !== original.leaseId)
     )
       throw new ComputeClientError({
         code: "IDEMPOTENCY_KEY_CONFLICT",
@@ -293,7 +376,26 @@ export class TicketCapabilities
       `/v1/tickets/${encodeURIComponent(command.ticketId)}/access`,
       "POST",
       command.request,
-      (value: unknown): AccessGrant => parseResponse(AccessGrantSchema, value),
+      (value: unknown): AccessGrant => {
+        const grant: AccessGrant = parseResponse(AccessGrantSchema, value);
+        if (
+          grant.ticketId !== command.ticketId ||
+          grant.generation !== command.request.generation ||
+          (command.leaseId !== undefined && grant.leaseId !== command.leaseId)
+        ) {
+          throw new ComputeClientError({
+            code: "INVALID_RESPONSE",
+            message:
+              "The access grant does not match the original Ticket and Lease.",
+            recovery: {
+              command,
+              ticketId: command.ticketId,
+              idempotencyKey: command.idempotencyKey,
+            },
+          });
+        }
+        return grant;
+      },
       { command, ticketId: command.ticketId, key: command.idempotencyKey },
     );
   }

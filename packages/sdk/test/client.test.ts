@@ -318,6 +318,183 @@ it("uses the consumer Ticket contract for apply, read, end and list", async () =
     expect(request?.body).toBe(JSON.stringify({ desiredState: "closed" }));
   }
 });
+
+it("returns the prepared consumer command when a write's result stays unknown", async () => {
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockRejectedValue(new TypeError("connection closed"));
+  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+    fetch: fetcher,
+  });
+  const onPrepared = vi.fn(async () => undefined);
+  for (const kind of ["acquire", "end"] as const) {
+    const idempotencyKey = `unknown-${kind}`;
+    const write =
+      kind === "acquire"
+        ? client.tickets.acquire(acquireRequest(), {
+            idempotencyKey,
+            onPrepared,
+          })
+        : client.tickets.end(ids.ticket, { idempotencyKey, onPrepared });
+    await expect(write).rejects.toMatchObject({
+      code: "NETWORK_RESULT_UNKNOWN",
+      recovery: {
+        idempotencyKey,
+        command: { contract: "consumer", kind, idempotencyKey },
+      },
+    });
+    const retries = fetcher.mock.calls.slice(-2);
+    expect(retries).toHaveLength(2);
+    expect(
+      retries.map(([, init]) =>
+        new Headers(init?.headers).get("idempotency-key"),
+      ),
+    ).toEqual([idempotencyKey, idempotencyKey]);
+    expect(retries[0]?.[1]?.body).toBe(retries[1]?.[1]?.body);
+  }
+  expect(onPrepared).toHaveBeenCalledTimes(2);
+});
+
+it("only accepts a cleanup proof bound to the original generation and expected manifest", async () => {
+  const cleanupIdentity = {
+    installationId: ids.consumer,
+    allocationId: ids.machine,
+    generation: 1,
+    operationId: ids.renewal,
+    controlVersion: 2,
+    purpose: "tenant",
+    runtimeIdentityId: ids.node,
+    connectionRevisionId: ids.artifact,
+  };
+  const proof = {
+    version: "1.1",
+    basis: "pre_ready_cleanup",
+    outcome: "not_created",
+    ticketId: ids.ticket,
+    consumerId: ids.consumer,
+    leaseId: ids.lease,
+    generation: 1,
+    allocationId: ids.machine,
+    cleanupOperationId: cleanupIdentity.operationId,
+    cleanupControlVersion: cleanupIdentity.controlVersion,
+    createIdentity: {
+      ...cleanupIdentity,
+      operationId: ids.image,
+      controlVersion: 1,
+    },
+    cleanupIdentity,
+    cleanupManifest: { id: ids.network, hash: "a".repeat(64) },
+    createJournal: { operationId: ids.image, attemptCount: 0, effects: [] },
+    objects: [],
+    receipts: [],
+    after: null,
+    claimState: "released",
+    leaseState: "revoked",
+    providerCleanup: "complete",
+    producer: "controller.allocation.cleanup",
+    readAtMs: Date.parse(at),
+    io: "unknown",
+    wholeScopeWriteExclusion: "unknown",
+  };
+  const fetcher = vi.fn<typeof fetch>();
+  for (const mismatch of [
+    { ticketId: ids.consumer },
+    { leaseId: ids.consumer },
+    { generation: 2 },
+    { allocationId: ids.consumer },
+    { cleanupOperationId: ids.image },
+    { cleanupControlVersion: 3 },
+    { cleanupManifest: { ...proof.cleanupManifest, hash: "b".repeat(64) } },
+  ]) {
+    fetcher.mockResolvedValueOnce(response({ ...proof, ...mismatch }));
+  }
+  fetcher.mockResolvedValueOnce(response(proof));
+  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+    fetch: fetcher,
+  });
+  const query = {
+    leaseId: ids.lease,
+    generation: 1,
+    expected: {
+      allocationId: ids.machine,
+      cleanupOperationId: cleanupIdentity.operationId,
+      cleanupControlVersion: cleanupIdentity.controlVersion,
+      manifestId: proof.cleanupManifest.id,
+      manifestHash: proof.cleanupManifest.hash,
+    },
+  };
+  for (let index = 0; index < 7; ++index) {
+    await expect(
+      client.ticketEvidence.cleanupProof(ids.ticket, query),
+    ).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+      recovery: { ticketId: ids.ticket },
+    });
+  }
+  await expect(
+    client.ticketEvidence.cleanupProof(ids.ticket, query),
+  ).resolves.toEqual(proof);
+});
+
+it("rejects an access grant for a different Ticket, lease or generation", async () => {
+  const grant = {
+    ticketId: ids.ticket,
+    leaseId: ids.lease,
+    generation: 1,
+    leaseVersion: 2,
+    access: {
+      protocol: "ssh",
+      host: "workspace.invalid",
+      port: 22,
+      username: "workspace",
+      hostKeyFingerprint: null,
+      expiresAt: at,
+    },
+    authentication: {
+      kind: "client_public_key",
+      publicKeyFingerprint: "fixture",
+    },
+  };
+  const fetcher = vi.fn<typeof fetch>();
+  fetcher.mockResolvedValueOnce(response(grant));
+  for (const mismatch of [
+    { ticketId: ids.consumer },
+    { leaseId: ids.consumer },
+    { generation: 2 },
+  ]) {
+    fetcher.mockResolvedValueOnce(response({ ...grant, ...mismatch }));
+  }
+  fetcher.mockResolvedValueOnce(response(grant));
+  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+    fetch: fetcher,
+  });
+  const command = {
+    schemaVersion: 1 as const,
+    kind: "access" as const,
+    ticketId: ids.ticket,
+    leaseId: ids.lease,
+    request: { generation: 1 },
+    idempotencyKey: "replay-access",
+  };
+  const { leaseId, ...oldCommand } = command;
+  await expect(
+    client.ticketCapabilities.resumeAccess(oldCommand),
+  ).resolves.toMatchObject({ leaseId });
+  for (let index = 0; index < 3; ++index) {
+    await expect(
+      client.ticketCapabilities.resumeAccess(command),
+    ).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+      recovery: { command },
+    });
+  }
+  await expect(
+    client.ticketCapabilities.resumeAccess(command),
+  ).resolves.toEqual(grant);
+  expect(fetcher.mock.calls.map(([, init]) => init?.body)).toEqual(
+    Array.from({ length: 5 }, () => JSON.stringify(command.request)),
+  );
+});
 function pendingRenewal(state: "pending" | "confirmed" = "pending") {
   const receipt = {
     renewalId: ids.renewal,

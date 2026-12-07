@@ -13,6 +13,42 @@ type IdempotencyReservation = Readonly<{
   requestHash: string;
 }>;
 
+/** Endpoint identity supplied by the verified delivery and returned to the owner. */
+type DeliveredAccessEndpoint = Pick<LeaseAccessGrant["access"], "host" | "port" | "username" | "hostKeyFingerprint">;
+
+/** Safe completion and the facts that must still authorize the original grant. */
+export interface LeaseAccessConfirmation
+{
+  /** Authenticated consumer whose original request is recorded. */
+  readonly consumerId: string;
+  /** Fixed owner-scoped receipt ledger. */
+  readonly scope: "tickets.access";
+  /** Client idempotency key. */
+  readonly key: string;
+  /** Canonical request hash. */
+  readonly hash: string;
+  /** Successful grant response status. */
+  readonly status: 200;
+  /** Original Ticket identity. */
+  readonly ticketId: string;
+  /** Lease identity authorized by the grant. */
+  readonly leaseId: string;
+  /** Same accepted Lease version from which the grant was built. */
+  readonly leaseVersion: number;
+  /** Generation asserted by the customer and bound to the original workload. */
+  readonly generation: number;
+  /** Execution mode observed before issuing access material. */
+  readonly executionMode: string;
+  /** Encrypted reference read before issuance, never the decrypted private key. */
+  readonly accessSecretRef: string | null;
+  /** Exact delivered endpoint, or null for the Simulator. */
+  readonly endpoint: DeliveredAccessEndpoint | null;
+  /** Latest possible validity of the grant, including any ancestor's authority. */
+  readonly authorizedUntilMs: number;
+  /** Time of the application's final decision, a lower bound for the write clock. */
+  readonly confirmedAtMs: number;
+}
+
 /** Semantic idempotency operations needed by lease access issuance. */
 export interface LeaseAccessIdempotency
 {
@@ -37,23 +73,11 @@ export interface LeaseAccessIdempotency
   }>): Promise<IdempotencyReservation>;
 
   /**
-   * Marks the original command complete after the access grant is built.
-   * @param input - Original command identity and safe completion status.
+   * Records success only if the same authorized Lease and delivery still hold when the receipt is written.
+   * @param input - Original command and authorized facts, without key material.
+   * @returns Whether the original command could be completed with the asserted grant.
    */
-  finish(input: Readonly<{
-    /** Authenticated consumer. */
-    consumerId: string;
-    /** Fixed access route scope. */
-    scope: "tickets.access";
-    /** Client idempotency key. */
-    key: string;
-    /** Canonical request hash. */
-    hash: string;
-    /** Successful grant response status. */
-    status: 200;
-    /** Original ticket identity. */
-    ticketId: string;
-  }>): Promise<void>;
+  confirm(input: LeaseAccessConfirmation): Promise<boolean>;
 }
 
 /** Persistence and secret-reading ports for the access-grant use case. */
@@ -153,16 +177,17 @@ export async function issueLeaseAccessGrant(
   {
     throw new LeaseAccessIssueError("not_found");
   }
-  const simulator: boolean = context.executionMode === "simulator";
+  const executionMode: string | null = context.executionMode;
   if (
-    !simulator &&
-    context.executionMode !== "portainer" &&
-    context.executionMode !== "tart" &&
-    context.executionMode !== "hyperv"
+    executionMode !== "simulator" &&
+    executionMode !== "portainer" &&
+    executionMode !== "tart" &&
+    executionMode !== "hyperv"
   )
   {
     throw new LeaseAccessIssueError("execution_mode_unsupported");
   }
+  const simulator: boolean = executionMode === "simulator";
   if (
     context.facts.networkRevoked === true ||
     context.facts.storageRevoked === true
@@ -237,29 +262,32 @@ export async function issueLeaseAccessGrant(
     access,
     authentication,
   });
-  await ports.idempotency.finish({
+  const confirmedAtMs: number = now();
+  if (!isLeaseAccessible(context.facts, generation, confirmedAtMs, ports.usage))
+  {
+    throw new LeaseAccessIssueError("lease_not_accessible");
+  }
+
+  const { host, port, username, hostKeyFingerprint }: DeliveredAccessEndpoint = grant.access;
+  const confirmed: boolean = await ports.idempotency.confirm({
     consumerId,
     scope: "tickets.access",
     key,
     hash,
     status: 200,
     ticketId,
+    leaseId: context.leaseId,
+    leaseVersion: context.leaseVersion,
+    generation,
+    executionMode,
+    accessSecretRef: context.accessSecretRef,
+    endpoint: simulator ? null : { host, port, username, hostKeyFingerprint },
+    authorizedUntilMs: expires,
+    confirmedAtMs,
   });
-  if (context.facts.authorityUntilMs !== undefined)
+  if (!confirmed)
   {
-    const current: LeaseAccessContext | undefined =
-      await ports.readLeaseAccessContext(ticketId, consumerId);
-    if (
-      !current ||
-      current.leaseId !== context.leaseId ||
-      current.leaseVersion !== context.leaseVersion ||
-      current.accessSecretRef !== context.accessSecretRef ||
-      !isLeaseAccessible(current.facts, generation, now(), ports.usage) ||
-      effectiveLeaseAccessExpiry(current.facts) < expires
-    )
-    {
-      throw new LeaseAccessIssueError("lease_not_accessible");
-    }
+    throw new LeaseAccessIssueError("lease_not_accessible");
   }
   return grant;
 }

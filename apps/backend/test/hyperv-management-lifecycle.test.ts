@@ -510,7 +510,27 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
     (await composition.leases.get(adminId, ticket.ticketId, renewal.renewal.id))
       ?.state,
   ).toBe("confirmed");
-  await composition.tickets.cancel(ticket.ticketId, adminId);
+  const returningAccess = new AccessService(
+    db,
+    new SQLiteLeaseAccessReadStore(db),
+    now,
+    {
+      async get(ref) {
+        const key = await secrets.get(ref);
+        await composition.tickets.cancel(ticket.ticketId, adminId);
+        return key;
+      },
+    },
+  );
+  await expect(
+    returningAccess.get(adminId, ticket.ticketId, "access-races-return", 1),
+  ).rejects.toMatchObject({ code: "lease_not_accessible" });
+  expect(
+    await db.get(
+      "SELECT response_status,safe_response_json FROM idempotency_keys WHERE consumer_id=? AND route_scope='tickets.access' AND idempotency_key='access-races-return'",
+      [adminId],
+    ),
+  ).toEqual({ response_status: null, safe_response_json: null });
   const termination = await db.get<{ id: string }>(
     "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",
     [allocation!.allocationId],

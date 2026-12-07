@@ -1,8 +1,20 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { isIP } from "node:net";
-import type { ManagementDenyUpdate } from "@hitchlet/contracts/admin";
 import {
+  AuthorizedCatalogSchema,
   ConsumerViewSchema,
+  ManagementDenyUpdateSchema,
+  ManagementOperationSchema,
+  OperationFailureSchema,
+  type CatalogArtifactFacts,
+  type CatalogNodeFacts,
+  type ManagementDenyBaseline,
+  type ManagementDenyChange,
+  type ManagementOperationFacts,
+  type ManagementOverviewFacts,
+  type ManagementReadScope,
+  type ManagementReadStore,
+  type ManagementTicketQuery,
+  type ManagementWriteStore,
   ConsumerQuotaSchema,
   ConsumerAuthorizationSchema,
   type ConsumerInput,
@@ -10,12 +22,10 @@ import {
 } from "@hitchlet/contracts/admin";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
-import { integer, canonicalJson, type Row } from "../admin-row-values.js";
+import { integer, type Row } from "../admin-row-values.js";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { roleScopes } from "@hitchlet/access";
 
-/** Null is the already-authorized full-admin view. All other reads use the persisted grants. */
-export type ManagementReadScope = ConsumerInput["authorization"] | null;
 const scopeCte = "WITH scope(authorization,full_admin) AS (VALUES(?,?))";
 const imageVisible =
   "(json_extract(s.authorization,'$.imageIds')='all' OR v.image_id IN (SELECT value FROM json_each(s.authorization,'$.imageIds')))";
@@ -28,12 +38,27 @@ const scopeParams = (scope: ManagementReadScope) => [
   scope === null ? null : JSON.stringify(scope),
   scope === null ? 1 : 0,
 ];
+const operationScopeFrom =
+  "FROM operations o LEFT JOIN allocations a ON a.id=o.allocation_id LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN image_versions v ON v.id=t.image_version_id LEFT JOIN image_artifacts artifact ON artifact.id=o.image_artifact_id LEFT JOIN image_versions cache_version ON cache_version.id=artifact.image_version_id CROSS JOIN scope s";
+const cacheOperationVisible =
+  "(substr(o.kind,1,12)='image-cache.' AND COALESCE(o.node_id,a.node_id) IS NOT NULL AND " +
+  nodeVisible("COALESCE(o.node_id,a.node_id)") +
+  " AND artifact.id IS NOT NULL AND (json_extract(s.authorization,'$.imageIds')='all' OR cache_version.image_id IN (SELECT value FROM json_each(s.authorization,'$.imageIds'))))";
+// Point reads, the recent window and the overview apply the same operator scope.
+const operationVisible =
+  "(s.full_admin=1 OR (t.id IS NOT NULL AND " +
+  ticketVisible +
+  ") OR (t.id IS NULL AND " +
+  cacheOperationVisible +
+  "))";
 const operationProjection =
   "o.id,o.image_artifact_id,a.ticket_id,COALESCE(o.node_id,a.node_id) AS node_id,o.runtime_identity_id,o.connection_revision_id,o.kind,o.state,json_extract(o.intent_json,'$.executionMode') AS execution_mode,o.attempt_count,o.version,o.next_check_at_ms,o.updated_at_ms,json_extract(o.result_json,'$.code') AS error_code,json_extract(o.result_json,'$.firstExecutionFailure') AS first_failure";
 const parse = (value: unknown): unknown => JSON.parse(String(value));
 
 /** Administrative configuration and safe directory queries. No provider side effects or Ticket rewriting. */
-export class SQLiteManagementStore {
+export class SQLiteManagementStore
+  implements ManagementReadStore, ManagementWriteStore
+{
   constructor(
     readonly db: Storage,
     readonly now = Date.now,
@@ -292,21 +317,29 @@ export class SQLiteManagementStore {
       quota: ConsumerQuotaSchema.parse(parse(row.quota_json)),
     };
   }
-  visibleTicket(ticketId: string, scope: ManagementReadScope) {
-    return this.db.get<Row>(
-      `${scopeCte} SELECT t.id FROM tickets t JOIN image_versions v ON v.id=t.image_version_id LEFT JOIN allocations a ON a.ticket_id=t.id CROSS JOIN scope s WHERE t.id=? AND ${ticketVisible}`,
-      [...scopeParams(scope), ticketId],
+  async visibleTicket(
+    ticketId: string,
+    scope: ManagementReadScope,
+  ): Promise<boolean> {
+    return (
+      (await this.db.get<Row>(
+        `${scopeCte} SELECT t.id FROM tickets t JOIN image_versions v ON v.id=t.image_version_id LEFT JOIN allocations a ON a.ticket_id=t.id CROSS JOIN scope s WHERE t.id=? AND ${ticketVisible}`,
+        [...scopeParams(scope), ticketId],
+      )) !== undefined
     );
   }
   /** Ledger-size aggregate work stays inside SQLite; no Ticket/Operation documents are loaded into the polling process. */
-  async overviewCounts(scope: ManagementReadScope, consumerId: string) {
+  async overviewCounts(
+    scope: ManagementReadScope,
+    consumerId: string,
+  ): Promise<ManagementOverviewFacts> {
     const parameters = scopeParams(scope);
     const phases = await this.db.all<Row>(
       `${scopeCte} SELECT t.phase,count(*) AS count,sum(CASE WHEN t.cleanup_status='blocked' THEN 1 ELSE 0 END) AS cleanup_blocked FROM tickets t JOIN image_versions v ON v.id=t.image_version_id LEFT JOIN allocations a ON a.ticket_id=t.id CROSS JOIN scope s WHERE ${ticketVisible} GROUP BY t.phase`,
       parameters,
     );
     const unknown = await this.db.get<Row>(
-      `${scopeCte} SELECT count(*) AS count FROM operations o LEFT JOIN allocations a ON a.id=o.allocation_id LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN image_versions v ON v.id=t.image_version_id LEFT JOIN image_artifacts artifact ON artifact.id=o.image_artifact_id LEFT JOIN image_versions cache_version ON cache_version.id=artifact.image_version_id CROSS JOIN scope s WHERE o.state='unknown' AND (s.full_admin=1 OR (t.id IS NOT NULL AND ${ticketVisible}) OR (t.id IS NULL AND o.kind LIKE 'image-cache.%' AND COALESCE(o.node_id,a.node_id) IS NOT NULL AND ${nodeVisible("COALESCE(o.node_id,a.node_id)")} AND (json_extract(s.authorization,'$.imageIds')='all' OR cache_version.image_id IN (SELECT value FROM json_each(s.authorization,'$.imageIds')))))`,
+      `${scopeCte} SELECT count(*) AS count ${operationScopeFrom} WHERE o.state='unknown' AND ${operationVisible}`,
       parameters,
     );
     const initialization =
@@ -317,52 +350,49 @@ export class SQLiteManagementStore {
             [...parameters, consumerId],
           ))!;
     return {
-      phases,
+      phases: phases.map((row) => ({
+        phase: String(row.phase),
+        count: integer(row.count),
+        cleanupBlocked: integer(row.cleanup_blocked),
+      })),
       unknownOperations: integer(unknown!.count),
-      initialization,
+      initialization: {
+        connections: integer(initialization.connections),
+        machines: integer(initialization.machines),
+        nodes: integer(initialization.nodes),
+        publishedVersions: integer(initialization.publishedVersions),
+      },
     };
   }
-  artifactScope(id: string) {
-    return this.db.get<Row>(
+  async artifactImageId(id: string): Promise<string | undefined> {
+    const row = await this.db.get<Row>(
       "SELECT v.image_id FROM image_artifacts a JOIN image_versions v ON v.id=a.image_version_id WHERE a.id=?",
       [id],
     );
+    return row === undefined ? undefined : String(row.image_id);
   }
-  async updateNetworkDeny(
-    input: ManagementDenyUpdate,
-    actor: string,
-    requestId: string,
-  ) {
-    for (const rule of input.rules) {
-      const [address, prefix, ...rest] = rule.cidr.split("/");
-      const bits = isIP(address ?? "");
-      if (
-        !bits ||
-        prefix === undefined ||
-        rest.length ||
-        !/^\d+$/.test(prefix) ||
-        Number(prefix) > (bits === 4 ? 32 : 128)
-      )
-        throw new RangeError("Invalid management CIDR");
-    }
-    const current = await this.db.get<Row>(
+  async managementDenyBaseline(
+    revisionId: string,
+  ): Promise<ManagementDenyBaseline> {
+    const row = await this.db.get<Row>(
       "SELECT r.management_deny_rules_json,r.revision FROM installations i JOIN platform_network_deny_revisions r ON r.id=i.current_network_deny_revision_id WHERE i.singleton=1 AND r.id=?",
-      [input.expectedRevisionId],
+      [revisionId],
     );
-    if (!current)
+    if (row === undefined)
       throw new StorageError(
         "STORAGE_CAS_FAILED",
         "Management deny revision changed",
       );
-    const old = JSON.parse(
-      String(current.management_deny_rules_json),
-    ) as unknown[];
-    const tightening = old.every((rule) =>
-        input.rules.some(
-          (candidate) => canonicalJson(candidate) === canonicalJson(rule),
-        ),
-      ),
-      id = randomUUID(),
+    return {
+      revision: integer(row.revision),
+      rules: ManagementDenyUpdateSchema.shape.rules.element
+        .array()
+        .parse(parse(row.management_deny_rules_json)),
+    };
+  }
+  async commitNetworkDeny(change: ManagementDenyChange): Promise<void> {
+    const { input, previousRevision, tightening, actor, requestId } = change;
+    const id = randomUUID(),
       time = this.now();
     await this.db.batchTransaction([
       {
@@ -370,7 +400,7 @@ export class SQLiteManagementStore {
         sql: "INSERT INTO platform_network_deny_revisions(id,revision,management_deny_rules_json,reason,created_by_consumer_id,created_at_ms) SELECT ?,?,?,?,?,? WHERE ?=1 OR (NOT EXISTS(SELECT 1 FROM capacity_claims WHERE state<>'released') AND NOT EXISTS(SELECT 1 FROM allocations WHERE cleanup_status<>'complete'))",
         params: [
           id,
-          integer(current.revision) + 1,
+          previousRevision + 1,
           JSON.stringify(input.rules),
           input.reason,
           actor,
@@ -404,37 +434,94 @@ export class SQLiteManagementStore {
       "SELECT (SELECT count(*) FROM provider_connections) AS connections,(SELECT count(*) FROM machines) AS machines,(SELECT count(*) FROM nodes) AS nodes,(SELECT count(*) FROM image_versions WHERE status='published') AS publishedVersions",
     );
   }
-  machinePower() {
-    return this.db.all<Row>("SELECT id,observed_power FROM machines");
+  async machinePower() {
+    const rows = await this.db.all<Row>(
+      "SELECT id,observed_power FROM machines",
+    );
+    return rows.map((row) => ({
+      id: String(row.id),
+      observedPower: String(row.observed_power),
+    }));
   }
-  versions() {
-    return this.db.all<Row>(
+  async versions(): Promise<readonly CatalogArtifactFacts[]> {
+    const rows = await this.db.all<Row>(
       "SELECT v.id,v.image_id,v.version,i.name AS image_name,i.owner_consumer_id,a.environment_kind,a.guest_os,a.architecture,a.id AS artifact_id,a.content_digest,a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib FROM image_versions v JOIN images i ON i.id=v.image_id JOIN image_artifacts a ON a.image_version_id=v.id WHERE v.status='published' AND i.status='active' ORDER BY i.name,v.version,a.id",
     );
+    return rows.map((row) => ({
+      id: String(row.id),
+      imageId: String(row.image_id),
+      imageName: String(row.image_name),
+      version: String(row.version),
+      ownerConsumerId:
+        row.owner_consumer_id === null ? null : String(row.owner_consumer_id),
+      platform:
+        AuthorizedCatalogSchema.shape.versions.element.shape.platforms.element.parse(
+          {
+            kind: row.environment_kind,
+            architecture: row.architecture,
+            guestOs: row.guest_os,
+            artifactId: row.artifact_id,
+            digest: row.content_digest,
+            minimumResources: {
+              cpuMillis: integer(row.minimum_cpu_millis),
+              memoryMiB: integer(row.minimum_memory_mib),
+              scratchMiB: integer(row.minimum_scratch_mib),
+            },
+          },
+        ),
+    }));
   }
-  profiles(kind: "network" | "storage") {
-    return this.db.all<Row>(
-      kind === "network"
-        ? "SELECT p.id,p.name,r.id AS revision_id,r.revision,r.policy_json AS config_json FROM network_profiles p JOIN network_profile_revisions r ON r.id=p.current_revision_id WHERE p.status='active' AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations rev WHERE rev.network_profile_revision_id=r.id) ORDER BY p.name"
-        : "SELECT p.id,p.name,r.id AS revision_id,r.revision,r.config_json FROM storage_profiles p JOIN storage_profile_revisions r ON r.id=p.current_revision_id WHERE p.status='active' AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations rev WHERE rev.storage_profile_revision_id=r.id) ORDER BY p.name",
+  async networkProfiles() {
+    const rows = await this.db.all<Row>(
+      "SELECT p.id,p.name,r.id AS revision_id,r.revision FROM network_profiles p JOIN network_profile_revisions r ON r.id=p.current_revision_id WHERE p.status='active' AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations rev WHERE rev.network_profile_revision_id=r.id) ORDER BY p.name",
     );
+    return rows.map(mapProfile);
   }
-  nodes() {
-    return this.db.all<Row>(
-      "SELECT n.id,n.name,n.version,n.provider_connection_id,n.machine_id,m.name AS machine_name,m.architecture,n.admission,n.observed_health,n.observed_at_ms FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' ORDER BY n.name,n.id",
+  async storageProfiles() {
+    const rows = await this.db.all<Row>(
+      "SELECT p.id,p.name,r.id AS revision_id,r.revision,r.config_json FROM storage_profiles p JOIN storage_profile_revisions r ON r.id=p.current_revision_id WHERE p.status='active' AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations rev WHERE rev.storage_profile_revision_id=r.id) ORDER BY p.name",
     );
+    return rows.map((row) => {
+      const policy = JSON.parse(String(row.config_json)) as Record<
+        string,
+        unknown
+      >;
+      return AuthorizedCatalogSchema.shape.storage.element.parse({
+        ...mapProfile(row),
+        allowedSubpaths: policy.allowedSubpaths,
+        allowedModes: policy.allowedModes,
+      });
+    });
   }
-  async ticketIds(query: {
-    consumerId?: string | undefined;
-    nodeId?: string | undefined;
-    imageVersionId?: string | undefined;
-    phase?: string | undefined;
-    cursor?: string | undefined;
-    limit: number;
-  }) {
-    return this.db.all<Row>(
-      "SELECT t.id,t.phase,t.cleanup_status FROM tickets t LEFT JOIN allocations a ON a.ticket_id=t.id WHERE (? IS NULL OR t.consumer_id=?) AND (? IS NULL OR a.node_id=?) AND (? IS NULL OR t.image_version_id=?) AND (? IS NULL OR t.phase=?) AND (? IS NULL OR t.id>?) ORDER BY t.id LIMIT ?",
+  async nodes(): Promise<readonly CatalogNodeFacts[]> {
+    const rows = await this.db.all<Row>(
+      "SELECT n.id,n.name,n.version,n.machine_id,m.name AS machine_name,m.architecture,n.admission,n.observed_health,n.observed_at_ms FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' ORDER BY n.name,n.id",
+    );
+    return rows.map((row) => ({
+      ...AuthorizedCatalogSchema.shape.nodes.element
+        .omit({ health: true })
+        .parse({
+          id: row.id,
+          name: row.name,
+          machineId: row.machine_id,
+          machineName: row.machine_name,
+          architecture: row.architecture,
+          admission: row.admission,
+          version: integer(row.version),
+        }),
+      observedAtMs:
+        row.observed_at_ms === null ? null : integer(row.observed_at_ms),
+      observedHealth: String(row.observed_health),
+    }));
+  }
+  async ticketIds(
+    scope: ManagementReadScope,
+    query: ManagementTicketQuery & { limit: number },
+  ): Promise<readonly string[]> {
+    const rows = await this.db.all<Row>(
+      `${scopeCte} SELECT t.id FROM tickets t JOIN image_versions v ON v.id=t.image_version_id LEFT JOIN allocations a ON a.ticket_id=t.id CROSS JOIN scope s WHERE ${ticketVisible} AND (? IS NULL OR t.consumer_id=?) AND (? IS NULL OR a.node_id=?) AND (? IS NULL OR t.image_version_id=?) AND (? IS NULL OR t.phase=?) AND (? IS NULL OR t.id>?) ORDER BY t.id LIMIT ?`,
       [
+        ...scopeParams(scope),
         query.consumerId ?? null,
         query.consumerId ?? null,
         query.nodeId ?? null,
@@ -448,24 +535,42 @@ export class SQLiteManagementStore {
         query.limit,
       ],
     );
+    return rows.map((row) => String(row.id));
   }
-  operations(ticketId?: string, limit = 200) {
-    return this.db.all<Row>(
-      `SELECT ${operationProjection} FROM operations o LEFT JOIN allocations a ON a.id=o.allocation_id ${ticketId ? "WHERE a.ticket_id=?" : ""} ORDER BY o.updated_at_ms DESC,o.id LIMIT ?`,
-      ticketId ? [ticketId, limit] : [limit],
+  async operations(
+    scope: ManagementReadScope,
+    ticketId: string | undefined,
+    limit: number,
+  ): Promise<readonly ManagementOperationFacts[]> {
+    const rows = await this.db.all<Row>(
+      `${scopeCte} SELECT ${operationProjection} ${operationScopeFrom} WHERE ${operationVisible} AND (? IS NULL OR a.ticket_id=?) ORDER BY o.updated_at_ms DESC,o.id LIMIT ?`,
+      [...scopeParams(scope), ticketId ?? null, ticketId ?? null, limit],
     );
+    return rows.map(mapOperation);
   }
-  operation(id: string) {
-    return this.db.get<Row>(
-      `SELECT ${operationProjection} FROM operations o LEFT JOIN allocations a ON a.id=o.allocation_id WHERE o.id=?`,
-      [id],
+  async operation(
+    scope: ManagementReadScope,
+    id: string,
+  ): Promise<ManagementOperationFacts | undefined> {
+    const row = await this.db.get<Row>(
+      `${scopeCte} SELECT ${operationProjection} ${operationScopeFrom} WHERE o.id=? AND ${operationVisible}`,
+      [...scopeParams(scope), id],
     );
+    return row === undefined ? undefined : mapOperation(row);
   }
-  events(ticketId: string) {
-    return this.db.all<Row>(
-      "SELECT CAST(id AS TEXT) AS id,event_type AS type,occurred_at_ms AS occurredAtMs,aggregate_version AS version,NULL AS actorId,json_extract(payload_json,'$.reason') AS reason FROM events WHERE aggregate_type='ticket' AND aggregate_id=? UNION ALL SELECT 'audit:'||id,action,occurred_at_ms,NULL,actor_id,json_extract(safe_details_json,'$.reason') FROM audit_entries WHERE (target_type='ticket' AND target_id=?) OR (target_type='operation' AND target_id IN(SELECT o.id FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE a.ticket_id=?)) ORDER BY occurredAtMs DESC LIMIT 200",
+  async events(ticketId: string) {
+    const rows = await this.db.all<Row>(
+      "SELECT CAST(id AS TEXT) AS id,event_type AS type,occurred_at_ms AS occurredAtMs,aggregate_version AS version,NULL AS actorId,json_extract(payload_json,'$.reason') AS reason FROM events WHERE aggregate_type='ticket' AND aggregate_id=? UNION ALL SELECT 'audit:'||id,action,occurred_at_ms,NULL,actor_id,json_extract(safe_details_json,'$.reason') AS reason FROM audit_entries WHERE (target_type='ticket' AND target_id=?) OR (target_type='operation' AND target_id IN(SELECT o.id FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE a.ticket_id=?)) ORDER BY occurredAtMs DESC LIMIT 200",
       [ticketId, ticketId, ticketId],
     );
+    return rows.map((row) => ({
+      id: String(row.id),
+      type: String(row.type),
+      occurredAtMs: integer(row.occurredAtMs),
+      version: row.version === null ? null : integer(row.version),
+      actorId: typeof row.actorId === "string" ? row.actorId : null,
+      reason: typeof row.reason === "string" ? row.reason : null,
+    }));
   }
   audit(
     actor: string,
@@ -492,7 +597,7 @@ export class SQLiteManagementStore {
   async admission(
     kind: "nodes" | "machines",
     id: string,
-    input: { expectedVersion: number; admission: string; reason: string },
+    input: Parameters<ManagementWriteStore["admission"]>[2],
     actor: string,
     requestId: string,
   ) {
@@ -546,5 +651,74 @@ export class SQLiteManagementStore {
       }),
     ]);
     return { id, version: expected + 1 };
+  }
+}
+
+function mapProfile(row: Row) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    revisionId: String(row.revision_id),
+    revision: integer(row.revision),
+  };
+}
+
+const operationFacts = ManagementOperationSchema.omit({ retryable: true });
+
+function mapOperation(row: Row): ManagementOperationFacts {
+  const firstExecutionFailure = readExecutionFailure(row);
+  return {
+    ...operationFacts.parse({
+      id: row.id,
+      ticketId: row.ticket_id,
+      nodeId: row.node_id,
+      runtimeIdentityId: row.runtime_identity_id,
+      connectionRevisionId: row.connection_revision_id,
+      kind: row.kind,
+      state: row.state,
+      attemptCount: integer(row.attempt_count),
+      version: integer(row.version),
+      nextCheckAtMs: integer(row.next_check_at_ms),
+      updatedAtMs: integer(row.updated_at_ms),
+      errorCode: typeof row.error_code === "string" ? row.error_code : null,
+      ...(firstExecutionFailure ? { firstExecutionFailure } : {}),
+    }),
+    executionMode: row.execution_mode,
+  };
+}
+
+function readExecutionFailure(row: Row) {
+  try {
+    const raw: unknown = JSON.parse(String(row.first_failure));
+    if (typeof raw !== "object" || raw === null) return undefined;
+    const f = raw as Record<string, unknown>;
+    const result = OperationFailureSchema.safeParse({
+      provider: f.provider,
+      stage: f.stage,
+      category: f.category,
+      operationId: f.operationId,
+      observedAtMs: f.observedAtMs,
+      attempt: f.attempt,
+      operation: f.operation,
+      ...(f.provider === "portainer" && typeof f.reasonCode === "string"
+        ? { reasonCode: f.reasonCode }
+        : {}),
+      ...(f.provider === "portainer" && typeof f.containerState === "string"
+        ? { containerState: f.containerState }
+        : {}),
+      ...(f.provider === "portainer" && typeof f.exitCode === "number"
+        ? { exitCode: f.exitCode }
+        : {}),
+      ...(f.provider === "portainer" && typeof f.oomKilled === "boolean"
+        ? { oomKilled: f.oomKilled }
+        : {}),
+      ...(typeof f.statusCode === "number" ? { statusCode: f.statusCode } : {}),
+    });
+    return result.success && result.data.operationId === row.id
+      ? result.data
+      : undefined;
+  } catch {
+    // Optional diagnostics do not block a normal operation read.
+    return undefined;
   }
 }

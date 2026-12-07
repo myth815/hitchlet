@@ -12,5 +12,5 @@ export {
 } from "./console-credential.js";
 export { rgb565Png } from "./rgb565-png.js";
 export { effectiveLeaseAccessExpiry, isLeaseAccessible, type AccessibleLeaseFacts } from "./lease-access.js";
-export { issueLeaseAccessGrant, LeaseAccessIssueError, type LeaseAccessIssueErrorCode, type LeaseAccessIssuancePorts, type LeaseAccessIssueInput, type LeaseAccessIdempotency, type LeaseAccessGrant } from "./lease-access-issuance.js";
+export { issueLeaseAccessGrant, LeaseAccessIssueError, type LeaseAccessIssueErrorCode, type LeaseAccessIssuancePorts, type LeaseAccessIssueInput, type LeaseAccessIdempotency, type LeaseAccessGrant, type LeaseAccessConfirmation } from "./lease-access-issuance.js";
 export type { LeaseAccessContext, LeaseAccessFacts } from "@hitchlet/contracts/lease-access";

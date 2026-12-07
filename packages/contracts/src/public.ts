@@ -42,6 +42,7 @@ export type {
   AcceptedLeaseRequest,
   TicketCommandRequests,
   PreparedTicketCommand,
+  RecoverableTicketCommand,
   TicketCommandResult,
   ImageSelector,
   StorageRequest,
@@ -101,7 +102,12 @@ export type {
 } from "./consumer-ticket.js";
 
 export * from "./console.js";
-export type { VsCodeMountRequest, VsCodeMountReceipt } from "./tool-pack.js";
+export type {
+  ToolPackMountRequest,
+  ToolPackMountReceipt,
+  VsCodeMountRequest,
+  VsCodeMountReceipt,
+} from "./tool-pack.js";
 export type { EnvironmentListQuery, EnvironmentView } from "./schemas.js";
 
 export type {

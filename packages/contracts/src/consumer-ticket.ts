@@ -18,7 +18,12 @@ import type {
   ReadyInventoryQuery,
   TicketReadyInventory,
 } from "./ready-inventory.js";
-import type { VsCodeMountRequest, VsCodeMountReceipt } from "./tool-pack.js";
+import type {
+  ToolPackMountRequest,
+  ToolPackMountReceipt,
+  VsCodeMountRequest,
+  VsCodeMountReceipt,
+} from "./tool-pack.js";
 
 /** Header used to select the consumer workflow contract during migration. */
 export const consumerTicketContractHeader: string = "hitchlet-ticket-contract";
@@ -206,6 +211,20 @@ export interface TicketCapabilityClient {
    * @returns Verified console command result.
    */
   console(ticketId: Id, command: ConsoleCommand): Promise<ConsoleResult>;
+  /**
+   * Mounts a registered read-only package into the original leased environment.
+   * @param ticketId - The consumer's original Ticket ID.
+   * @param toolId - Package key approved by the Controller.
+   * @param request - Current Lease and environment generation.
+   * @param options - Original mount idempotency key.
+   * @returns The verified mount point and content digest.
+   */
+  mountToolPack?(
+    ticketId: Id,
+    toolId: string,
+    request: ToolPackMountRequest,
+    options: { readonly idempotencyKey: string },
+  ): Promise<ToolPackMountReceipt>;
   /**
    * Mounts the selected VS Code package within the existing environment.
    * @param ticketId - The consumer's original Ticket ID.

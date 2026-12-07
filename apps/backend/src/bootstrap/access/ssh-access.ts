@@ -3,21 +3,21 @@ import type { LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
 import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
 import { LeaseTiming } from "@hitchlet/leases";
 import type { Storage } from "@hitchlet/sqlite";
-import { SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
+import { SQLiteLeaseAccessIssuanceStore } from "@hitchlet/sqlite/access";
 import { conflict, notFound } from "@hitchlet/contracts/application-errors";
 import type { LocalSecretStore } from "../local-secret-store.js";
 
 /** Backend adapter for lease access issuance; domain decisions live in @hitchlet/access. */
 export class AccessService {
-  private readonly idempotency: SQLiteIdempotencyStore;
+  private readonly idempotency: SQLiteLeaseAccessIssuanceStore;
   constructor(
     storage: Storage,
     private readonly leases: LeaseAccessReadPort,
     private readonly now = Date.now,
-    private readonly secrets?: LocalSecretStore,
+    private readonly secrets?: Pick<LocalSecretStore, "get">,
     private readonly usage: LeaseUsagePort = new LeaseTiming(),
   ) {
-    this.idempotency = new SQLiteIdempotencyStore(storage);
+    this.idempotency = new SQLiteLeaseAccessIssuanceStore(storage);
   }
   async get(
     consumerId: string,
@@ -29,20 +29,7 @@ export class AccessService {
       return await issueLeaseAccessGrant(
         {
           usage: this.usage,
-          idempotency: {
-            reserve: async (input) => {
-              const reservation = await this.idempotency.reserve(input);
-              return {
-                requestHash:
-                  typeof reservation.row.request_hash === "string"
-                    ? reservation.row.request_hash
-                    : "",
-              };
-            },
-            finish: async (input) => {
-              await this.idempotency.finish(input);
-            },
-          },
+          idempotency: this.idempotency,
           readLeaseAccessContext: this.leases.readLeaseAccessContext.bind(
             this.leases,
           ),

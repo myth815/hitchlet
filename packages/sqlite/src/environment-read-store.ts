@@ -52,7 +52,7 @@ const environmentProjection = `SELECT a.id,a.purpose,a.ticket_id,t.consumer_id,t
     WHERE candidate.allocation_id=a.id AND candidate.generation=a.generation
       AND candidate.control_version=a.control_version
     ORDER BY candidate.updated_at_ms DESC,candidate.id LIMIT 1)
-  LEFT JOIN ticket_vscode_mounts v ON v.allocation_id=a.id AND v.generation=a.generation
+  LEFT JOIN ticket_tool_mounts v ON v.allocation_id=a.id AND v.generation=a.generation AND v.tool_id='vscode'
   WHERE a.purpose IN ('tenant','infrastructure')
     AND (? IS NULL OR (t.consumer_id=? AND
       (t.phase IN ('releasing','released') OR (t.phase='ready' AND l.claimed_at_ms IS NOT NULL))))`;

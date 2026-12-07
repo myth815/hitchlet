@@ -708,6 +708,9 @@ importers:
 
   packages/tooling:
     dependencies:
+      '@hitchlet/access':
+        specifier: workspace:*
+        version: link:../access
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts

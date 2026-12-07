@@ -55,7 +55,15 @@ function mountLine(
 vi.mock("node:fs/promises", async (original) => ({
   ...(await original<typeof import("node:fs/promises")>()),
   mkdir: vi.fn(),
-  rmdir: vi.fn(),
+  rmdir: vi.fn().mockResolvedValue(undefined),
+  readdir: async (directory: string) => {
+    const prefix: string = `${directory}/`;
+    return [...fixture.binds.keys()]
+      .filter((target: string): boolean => target.startsWith(prefix))
+      .map((target: string): string => target.slice(prefix.length))
+      .filter((name: string): boolean => !name.includes("/"))
+      .map((name: string) => ({ name, isDirectory: (): boolean => true }));
+  },
   realpath: async (path: string): Promise<string> => path,
   readlink: async (): Promise<string> => "mnt:[1]",
   writeFile: async (path: string): Promise<void> => {
@@ -105,10 +113,12 @@ vi.mock("node:fs/promises", async (original) => ({
     }
     const scope: string =
       path === "/proc/30001/mountinfo" ? "first-1" : "second-1";
-    const usesPack: boolean = [...fixture.binds.keys()].some(
-      (target: string): boolean => target.endsWith(`/${scope}/vscode`),
-    );
-    return usesPack
+    const packPaths: readonly string[] = [...fixture.binds.keys()]
+      .filter((target: string): boolean => target.includes(`/${scope}/`))
+      .map((target: string): string =>
+        target.slice(target.lastIndexOf("/") + 1),
+      );
+    return packPaths.length > 0
       ? [
           mountLine(
             "/dev/sda1",
@@ -119,7 +129,15 @@ vi.mock("node:fs/promises", async (original) => ({
             `/${scope}`,
             true,
           ),
-          mountLine("/dev/loop8", runtimeVsCodeMount, "7:8", 51, 15),
+          ...packPaths.map((pack: string, index: number): string =>
+            mountLine(
+              "/dev/loop8",
+              `${runtimeToolRoot}/${pack}`,
+              "7:8",
+              index + 51,
+              15,
+            ),
+          ),
         ].join("\n")
       : "";
   },
@@ -220,6 +238,7 @@ function setupRuntime() {
     return new RuntimeToolPacks(identity, engine, {
       directory,
       vscodeDigests: approved,
+      packs: { git: [digest] },
     });
   }
   const common = {
@@ -358,5 +377,29 @@ it("retries cleanup after proving that the surviving child uses its original man
   await expect(makeWorker().execute(request)).resolves.toMatchObject({
     kind: RuntimeToolPackKind.Release,
   });
+  expect(fixture.binds.size).toBe(0);
+});
+
+it("attaches and returns only the original allocation's registered packs", async () => {
+  const { first, attachFirst, owners, makeWorker } = setupRuntime();
+  const worker: RuntimeToolPacks = makeWorker();
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+  owners.add("first");
+  await worker.execute(attachFirst);
+  const named = { ...attachFirst, toolId: "git" };
+  await expect(worker.execute(named)).resolves.toMatchObject({
+    toolId: "git",
+    mount: { readOnly: true, target: `${runtimeToolRoot}/git` },
+  });
+  await expect(
+    worker.execute({ ...named, toolId: "unregistered" }),
+  ).rejects.toThrow();
+  expect(
+    [...fixture.binds.keys()].filter((path: string): boolean =>
+      path.includes("/cache/"),
+    ),
+  ).toHaveLength(1);
+  owners.delete("first");
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Release });
   expect(fixture.binds.size).toBe(0);
 });

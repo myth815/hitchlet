@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import {
   lstat,
   mkdir,
+  readdir,
   readFile,
   readlink,
   realpath,
@@ -10,12 +11,13 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
+import { ToolPackIdSchema, toolPackMountPath } from "@hitchlet/contracts";
 import {
   RuntimeToolPackKind,
   runtimeToolPackActionSchema,
   runtimeToolPackResultSchema,
   runtimeToolRoot,
-  runtimeVsCodeMount,
+  legacyRuntimeToolPackId,
   type RuntimeToolPackAction,
   type RuntimeToolPackResult,
 } from "@hitchlet/contracts/internal";
@@ -232,7 +234,7 @@ async function verifyImage(file: string, digest: string): Promise<void> {
     throw new Error("Tool package does not match its approved digest");
 }
 
-/** Native Linux host attachment for one approved tool directory on managed Docker. */
+/** Native Linux host attachment of registered packages on managed Docker. */
 export class RuntimeToolPacks {
   private pending: Promise<unknown> = Promise.resolve();
 
@@ -240,14 +242,15 @@ export class RuntimeToolPacks {
    * Binds the mount executor to a single Engine and an administrator-staged image directory.
    * @param identity - Runtime ownership expected on every action.
    * @param engine - Local Docker CLI adapter.
-   * @param config - Pre-created protected root and approved VS Code digests.
+   * @param config - Protected root and deployment-provided package registry.
    */
   public constructor(
     private readonly identity: ToolIdentity,
     private readonly engine: ToolEngine,
     private readonly config: Readonly<{
       directory: string;
-      vscodeDigests: readonly string[];
+      packs?: Readonly<Record<string, readonly string[]>> | undefined;
+      vscodeDigests?: readonly string[] | undefined;
     }>,
   ) {}
 
@@ -313,9 +316,8 @@ export class RuntimeToolPacks {
     const name: string = allocationDirectoryName(action);
     const source: string = join(allocations, name);
     const marker: string = join(retired, name);
-    const target: string = join(source, "vscode");
     if (action.kind === RuntimeToolPackKind.Release) {
-      await this.release(action, marker, source, target);
+      await this.release(action, marker, source);
       return runtimeToolPackResultSchema.parse(action);
     }
     const tombstone = await lstat(marker).catch((error: unknown) => {
@@ -324,12 +326,15 @@ export class RuntimeToolPacks {
     });
     if (tombstone) throw new Error("Tool allocation has been returned");
     if (action.kind === RuntimeToolPackKind.Prepare) {
-      await this.prepare(action, source, target);
+      await this.prepare(action, source);
       return runtimeToolPackResultSchema.parse({
         ...action,
         rootSource: source,
       });
     }
+    const toolId: string = action.toolId ?? legacyRuntimeToolPackId;
+    const target: string = join(source, toolId);
+    const mountPath: string = toolPackMountPath(toolId);
     await this.assertSharedRoot(source);
     const before = await this.owner(action, source);
     if (action.kind === RuntimeToolPackKind.Detach) {
@@ -338,7 +343,7 @@ export class RuntimeToolPacks {
       if (
         before.pid !== after.pid ||
         before.startedAt !== after.startedAt ||
-        exactMount(await this.mounts(after.pid), runtimeVsCodeMount)
+        exactMount(await this.mounts(after.pid), mountPath)
       )
         throw new Error(
           "Tool pack detach is not visible in the original container",
@@ -346,12 +351,15 @@ export class RuntimeToolPacks {
       await this.releaseUnusedPacks();
       return runtimeToolPackResultSchema.parse(action);
     }
-    const cached: Mount = await this.cachePack(action.digest);
+    const cached: Mount = await this.cachePack(toolId, action.digest);
     const current = await this.owner(action, source);
     if (before.pid !== current.pid || before.startedAt !== current.startedAt)
       throw new Error("Tool target changed while preparing the package");
-    if (!allocationToolMount(await this.mounts(), source, target))
+    if (!allocationToolMount(await this.mounts(), source, target)) {
+      await mkdir(target, { mode: 0o755, recursive: true });
+      await assertProtectedDirectory(target);
       await runFixedCommand("mount", ["--bind", cached.point, target]);
+    }
     const after = await this.owner(action, source);
     const host: Mount | undefined = allocationToolMount(
       await this.mounts(),
@@ -359,10 +367,7 @@ export class RuntimeToolPacks {
       target,
     );
     const namespace: readonly Mount[] = await this.mounts(after.pid);
-    const mounted: Mount | undefined = exactMount(
-      namespace,
-      runtimeVsCodeMount,
-    );
+    const mounted: Mount | undefined = exactMount(namespace, mountPath);
     const containerRoot: Mount | undefined = exactMount(
       namespace,
       runtimeToolRoot,
@@ -395,7 +400,7 @@ export class RuntimeToolPacks {
         id: mounted.id,
         device: mounted.device,
         source: mounted.source,
-        target: runtimeVsCodeMount,
+        target: mountPath,
         filesystem: "ext4",
         readOnly: true,
       },
@@ -406,21 +411,17 @@ export class RuntimeToolPacks {
    * Prepares one empty bind source with a single shared propagation root.
    * @param action - Generation being prepared for Docker creation.
    * @param source - Protected allocation directory to bind into the container.
-   * @param target - Fixed child mount point for VS Code.
    */
   private async prepare(
     action: ToolAction<RuntimeToolPackKind.Prepare>,
     source: string,
-    target: string,
   ): Promise<void> {
     await mkdir(source, { mode: 0o755, recursive: true });
     await assertProtectedDirectory(source);
     const rows: readonly Mount[] = await this.mounts();
-    const bound: Mount | undefined = allocationToolMount(rows, source, target);
-    if (!bound) {
-      await mkdir(target, { mode: 0o755, recursive: true });
-      await assertProtectedDirectory(target);
-    }
+    const withinRoot: boolean = rows.some((row) =>
+      row.point.startsWith(`${source}/`),
+    );
     const existing = allocationRootMount(rows, source);
     const group: string | undefined = existing && sharedPeer(existing.root);
     const hasOwnGroup: boolean =
@@ -429,7 +430,7 @@ export class RuntimeToolPacks {
       group !== sharedPeer(existing.parent);
     if (!hasOwnGroup) {
       if (
-        bound ||
+        withinRoot ||
         (
           await this.engine.toolPackAllocationContainers(
             action.allocationId,
@@ -508,11 +509,19 @@ export class RuntimeToolPacks {
 
   /**
    * Reuses one verified read-only loop mount for the approved digest on this Linux host.
-   * @param digest - Administrator-staged VS Code ext4 digest.
+   * @param toolId - Registered package key on this Runtime.
+   * @param digest - Administrator-staged ext4 digest.
    * @returns The actual verified host mount facts.
    */
-  private async cachePack(digest: string): Promise<Mount> {
-    if (!this.config.vscodeDigests.includes(digest))
+  private async cachePack(toolId: string, digest: string): Promise<Mount> {
+    const registry = this.config.packs;
+    const digests =
+      registry && Object.hasOwn(registry, toolId)
+        ? registry[toolId]
+        : toolId === legacyRuntimeToolPackId
+          ? this.config.vscodeDigests
+          : undefined;
+    if (!digests?.includes(digest))
       throw new Error("Tool digest is not registered on this Runtime");
     const images: string = join(this.config.directory, "images");
     await assertProtectedDirectory(images);
@@ -570,13 +579,11 @@ export class RuntimeToolPacks {
    * @param action - Cleanup command targeting the exact returned allocation.
    * @param marker - Durable returned-generation marker.
    * @param source - Prepared per-environment host root.
-   * @param target - Fixed VS Code binding inside that source.
    */
   private async release(
     action: ToolAction<RuntimeToolPackKind.Release>,
     marker: string,
     source: string,
-    target: string,
   ): Promise<void> {
     if (
       (
@@ -590,16 +597,30 @@ export class RuntimeToolPacks {
         "Tool root must remain until its Docker containers are absent",
       );
     await writeFile(marker, "returned\n", { mode: 0o600 });
-    await this.unmountToolBinding(source, target);
+    const children = await readdir(source, { withFileTypes: true }).catch(
+      (error: unknown) => {
+        if (isAbsent(error)) return [];
+        throw error;
+      },
+    );
+    if (children.length > 0) await assertProtectedDirectory(source);
+    for (const child of children) {
+      if (
+        !child.isDirectory() ||
+        !ToolPackIdSchema.safeParse(child.name).success
+      )
+        throw new Error("Unexpected entry under the managed tool root");
+      const target = join(source, child.name);
+      await this.unmountToolBinding(source, target);
+      await rmdir(target).catch((error: unknown) => {
+        if (!isAbsent(error)) throw error;
+      });
+    }
     if (allocationRootMount(await this.mounts(), source))
       await this.unmountTarget(source);
-    for (const directory of [target, source]) {
-      try {
-        await rmdir(directory);
-      } catch (error) {
-        if (!isAbsent(error)) throw error;
-      }
-    }
+    await rmdir(source).catch((error: unknown) => {
+      if (!isAbsent(error)) throw error;
+    });
     await this.releaseUnusedPacks();
   }
 

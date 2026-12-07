@@ -117,7 +117,8 @@ export class HitchletClient implements ComputeClient {
   readonly session: Pick<SessionCommands, "create" | "me" | "logout">;
   readonly tickets: TicketClient;
   /** Operations on an environment already assigned to the consumer. */
-  readonly ticketCapabilities: TicketCapabilityClient;
+  readonly ticketCapabilities: TicketCapabilityClient &
+    Pick<TicketCapabilities, "mountToolPack">;
   /** Delivery and closure evidence for an integration that manages attached resources. */
   readonly ticketEvidence: TicketEvidenceClient;
   /** Child grants issued by a Ticket holder. */
@@ -168,6 +169,7 @@ export class HitchletClient implements ComputeClient {
       getAccess: capabilities.getAccess.bind(capabilities),
       resumeAccess: capabilities.resumeAccess.bind(capabilities),
       console: capabilities.console.bind(capabilities),
+      mountToolPack: capabilities.mountToolPack.bind(capabilities),
       mountVsCode: capabilities.mountVsCode.bind(capabilities),
       prepareConsoleCredentials:
         capabilities.prepareConsoleCredentials.bind(capabilities),

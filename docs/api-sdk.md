@@ -216,3 +216,11 @@ full admin用 `client.admin.profileRevisions(kind, profileId)` 查询历史，�
 这项写入及 `updateHumanUsePolicy` / `updateNodeAdmissionMode` 均可在
 `onManagementPrepared` 保存原命令，通过 `client.admin.resumeManagement(command)`
 原body、CAS和key恢复丢失的回执；当前权限与会话CSRF先于重放检查。
+
+## 同租约只读工具包
+
+管理员在 Controller 的 `HITCHLET_TOOL_PACKS_JSON` 配置工具包 ID 到不可变 SHA-256 摘要的映射，在对应 Runtime 的 `toolPacks.packs` 中配置各 ID 允许的摘要。Runtime 按现有只读 ext4 制品约定加载摘要对应的文件。每个已登记包使用自己的 `/opt/hitchlet-tools/<toolId>` 挂载点。
+
+已接用且有效的容器租约可用 `ticketCapabilities.mountToolPack(ticketId, toolId, { leaseId, generation }, options)` 调用 `POST /v1/tickets/{ticketId}/tool-packs/{toolId}`。响应包含原 Ticket、租约、代次、工具 ID、冻结摘要、操作 ID 和已证实的只读挂载路径。响应丢失时用原幂等键重试，归还时由 Runtime 清理该代次的挂载。
+
+工具内部的可执行文件、进程启动和关闭、IDE 入口由消费端管理。TurboCli 现有 `mountVsCode` SDK、`/tools/vscode` 路由和旧配置字段仍可调用同一挂载流程，兼容路由保留既有的可执行文件响应字段。

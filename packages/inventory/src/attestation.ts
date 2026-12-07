@@ -1,3 +1,5 @@
+import { tartQualificationScopeNames } from "@hitchlet/contracts/admin";
+
 /**
   * Checks a reported fact before inspecting its named fields.
   * @param value - Candidate fact from an attestation.
@@ -180,17 +182,9 @@ export function validTartAttestedCapability(
         typeof value.expiresAt === "string" ? Date.parse(value.expiresAt) : NaN;
     const report: unknown = value.manualReport;
     const scopes: unknown = isRecord(report) ? report.scopes : undefined;
-    const names: readonly string[] =
-        value.networkMode === "trusted_nat"
-            ? ["resourceLimits", "sshBootstrap", "cleanupRecovery"]
-            : [
-                    "resourceLimits",
-                    "firewallInput",
-                    "firewallForward",
-                    "ipv6",
-                    "sshBootstrap",
-                    "cleanupRecovery",
-                ];
+    const names: readonly string[] = value.networkMode === "trusted_nat"
+        ? tartQualificationScopeNames.trusted_nat
+        : tartQualificationScopeNames.isolated;
     return (
         Number.isFinite(expiry) &&
         expiry > now &&

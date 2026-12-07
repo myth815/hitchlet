@@ -1,4 +1,8 @@
 export {
+  requireProvisioningTartTemplate,
+  tartTemplateProofMatches,
+} from "./template-proof.js";
+export {
   TartExecutionProvider,
   tartNetworkPlanFor,
   type TartRuntimePort,

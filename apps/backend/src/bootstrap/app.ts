@@ -3,11 +3,10 @@ import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-u
 import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
 import { AcquireRejectedError } from "@hitchlet/contracts/application-errors";
-import {
-  VsCodeTools,
-  type MountVsCodeAtRuntime,
-} from "./access/vscode-tools.js";
-import { registerVsCodeRoutes } from "../entrypoints/http/vscode-routes.js";
+import type { AttachToolPackAtRuntime } from "@hitchlet/tooling";
+import { legacyRuntimeToolPackId } from "@hitchlet/contracts/internal";
+import { createToolPackActivations } from "./access/tool-packs.js";
+import { registerToolPackRoutes } from "../entrypoints/http/tool-pack-routes.js";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
 import { readFile, stat } from "node:fs/promises";
@@ -115,7 +114,7 @@ import {
 import { AccessService } from "./access/ssh-access.js";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { AdminService } from "../workflows/manage-platform/inventory-admin.js";
-import { ManagementService } from "../workflows/manage-platform/management.js";
+import { createManagementService } from "./management.js";
 import { AdminCommandJournal } from "./admin-command-journal.js";
 import { registerManagementRoutes } from "../entrypoints/management-http/management-routes.js";
 import {
@@ -206,7 +205,7 @@ export interface TicketProtocolFixture {
 
 export interface AppRuntime {
   /** Runtime callback for verified in-place tool attachment. */
-  readonly mountVsCode?: MountVsCodeAtRuntime;
+  readonly mountToolPack?: AttachToolPackAtRuntime;
   readonly console?: ConsoleExecutor;
   readonly consoleCredentials?: ConsoleCredentialService;
   readonly storage?: Storage;
@@ -370,12 +369,19 @@ export async function buildApp(
       Date.now,
       runtime.secrets,
     );
-    const vsCodeTools: VsCodeTools | undefined =
-      config.HITCHLET_VSCODE_TOOL_PACK_DIGEST && runtime.mountVsCode
-        ? new VsCodeTools(
+    const toolRegistry = {
+      ...(config.HITCHLET_VSCODE_TOOL_PACK_DIGEST
+        ? { [legacyRuntimeToolPackId]: config.HITCHLET_VSCODE_TOOL_PACK_DIGEST }
+        : {}),
+      ...config.HITCHLET_TOOL_PACKS_JSON,
+    };
+    const tools =
+      runtime.mountToolPack && Object.keys(toolRegistry).length > 0
+        ? createToolPackActivations(
             runtime.storage,
-            config.HITCHLET_VSCODE_TOOL_PACK_DIGEST,
-            runtime.mountVsCode,
+            leaseAccess,
+            toolRegistry,
+            runtime.mountToolPack,
           )
         : undefined;
     const admin = new AdminService(
@@ -414,11 +420,7 @@ export async function buildApp(
       return actor;
     };
     const managementJournal = new AdminCommandJournal(runtime.storage);
-    const managementAuthorization = new ManagementService(
-      runtime.storage,
-      Date.now,
-      configuredExecutionModes(config.EXECUTION_MODE),
-    );
+    const managementAuthorization = createManagementService(runtime.storage);
     const journalRequests = new Map<
       string,
       { consumerId: string; key: string; path: string }
@@ -531,7 +533,8 @@ export async function buildApp(
     });
     registerManagementRoutes(
       app,
-      runtime.storage,
+      managementAuthorization,
+      managementJournal,
       (r, write) => identify(r, write),
       requireAdmin,
     );
@@ -1673,7 +1676,7 @@ export async function buildApp(
       hasFullAdminAccess,
       managementAuthorization,
     });
-    registerVsCodeRoutes(app, identify, vsCodeTools, runtime.recoveryState);
+    registerToolPackRoutes(app, identify, tools, runtime.recoveryState);
     app.post<{ Params: { ticketId: string } }>(
       "/v1/tickets/:ticketId/access",
       async (request, reply) => {

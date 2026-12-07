@@ -2,6 +2,7 @@ import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { TartNodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
 import type { TartAllocationIdentity } from "@hitchlet/contracts/internal";
+import { requireProvisioningTartTemplate } from "@hitchlet/provider-tart";
 import {
   tartRuntimeFactsForNode,
   createTartRuntimeClient,
@@ -207,15 +208,13 @@ export async function resolveTartRuntimeFromAgent(
     },
     Math.min(TART_FACTS_TIMEOUT_MS, remainingMs),
   );
-  assertFactsMatchPlan(facts, binding, plan, now);
+  const template = assertFactsMatchPlan(facts, binding, plan, now);
 
   return {
     runtimeIdentityId: binding.runtimeIdentityId,
     connectionRevisionId: binding.connectionRevisionId,
     artifactDigest: plan.artifact.digest,
-    template: facts.templates.find(
-      (proof) => proof.templateRef.name === plan.artifact.ref,
-    )!.templateRef,
+    template,
     runtime: createTartRuntimeClient({
       profile,
       secrets: binding.secrets,
@@ -232,34 +231,16 @@ export function assertFactsMatchPlan(
   binding: TartRuntimeBinding,
   plan: ProvisionPlan,
   now = Date.now(),
-): void {
-  if (
-    facts.nativeRuntimeNamespaceId !== binding.nativeRuntimeNamespaceId ||
-    facts.hostOS !== "macos" ||
-    facts.hostArch !== "arm64" ||
-    (plan.artifact.guestOS !== "linux" && plan.artifact.guestOS !== "macos") ||
-    plan.artifact.architecture !== "arm64"
-  )
-    throw new Error("Tart Runtime Agent does not match the frozen plan");
-
-  const matches = facts.templates.filter(
-    (proof) => proof.templateRef.name === plan.artifact.ref,
+): ResolvedTartRuntime["template"] {
+  return requireProvisioningTartTemplate(
+    facts,
+    {
+      nativeRuntimeNamespaceId: binding.nativeRuntimeNamespaceId,
+      artifactRef: plan.artifact.ref,
+      digest: plan.artifact.digest,
+      architecture: plan.artifact.architecture,
+      guestOs: plan.artifact.guestOS,
+    },
+    now,
   );
-  if (matches.length !== 1)
-    throw new Error("Frozen Tart template proof is unavailable or ambiguous");
-  const proof = matches[0]!;
-  const expectedTemplateOS =
-    plan.artifact.guestOS === "macos" ? "darwin" : "linux";
-  if (
-    proof.proofKind !== "sealed_local_bundle_v1" ||
-    proof.artifactDigest !== plan.artifact.digest ||
-    proof.templateRef.source !== "local" ||
-    proof.templateRef.guestOS !== expectedTemplateOS ||
-    proof.templateRef.guestArch !== plan.artifact.architecture ||
-    !Number.isFinite(Date.parse(proof.sealedAt)) ||
-    Date.parse(proof.sealedAt) > now
-  )
-    throw new Error(
-      "Tart sealed template proof does not match the frozen artifact",
-    );
 }

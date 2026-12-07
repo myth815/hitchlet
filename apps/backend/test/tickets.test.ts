@@ -36,7 +36,7 @@ import { createTartExecutionComposition } from "../src/bootstrap/providers/tart/
 import { resolveTartCleanupRuntime } from "../src/bootstrap/providers/tart/tart-runtime-resolver.js";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 import { createTicketService as createSourceTicketService } from "../src/bootstrap/tickets/tickets.js";
-import { ManagementService as SourceManagementService } from "../src/workflows/manage-platform/management.js";
+import { createManagementService } from "../src/bootstrap/management.js";
 
 function tartNetworkObservation(
   identity: TartAllocationIdentity,
@@ -582,7 +582,7 @@ describe("queued ticket fairness", () => {
       request(),
     );
     expect(await closed.reserveNext()).toBeNull();
-    const preview = await new SourceManagementService(
+    const preview = await createManagementService(
       unsupported.storage,
       () => unsupported.now,
       "portainer",
@@ -1859,7 +1859,7 @@ describe("persistent simulator lifecycle", () => {
     raw.exec(
       `DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases;
        DROP TABLE hitchlet_ticket_relations;
-       DROP TABLE ticket_vscode_mounts;
+       DROP TABLE ticket_tool_mounts;
        DROP TABLE foundation_ticket_ledgers;
        DROP TRIGGER cache_maintenance_gate; DROP TRIGGER ticket_maintenance_gate; DROP TRIGGER allocation_maintenance_gate; DROP TRIGGER allocation_runtime_disk_gate; DROP TABLE system_maintenance; DROP INDEX machine_plug_binding_id;
        DROP INDEX machine_plug_device_id;

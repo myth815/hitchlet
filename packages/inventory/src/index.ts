@@ -3,6 +3,12 @@ export {
 } from "./node-admission.js";
 export { InventoryHyperVQualification } from "./hyperv-qualification.js";
 export {
+  InventoryTartQualification,
+  type TartQualificationDecision,
+  type TartQualificationRequest,
+  type TartQualificationTarget,
+} from "./tart-qualification.js";
+export {
   HostAgents,
   HostAgentAuthenticationError,
   type HostAgentRepository,
