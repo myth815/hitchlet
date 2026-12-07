@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   evaluateMachineAdmission,
   isNodeObservationFresh,
+  hasValidUnmanagedComputeConsent,
+  machinePolicyUpdateReasons,
   type MachineAdmissionContext,
 } from "@hitchlet/capacity";
 
@@ -83,6 +85,63 @@ function sharedMachine(): MachineAdmissionContext {
 }
 
 describe("Node and shared Machine admission", () => {
+  it("keeps physical-root and unreleased-claim policy in Capacity", () => {
+    const policy = {
+      blockShutdownForAnyInteractiveSession: true,
+      blockShutdownOnUnknownPresence: true,
+      maximumObservationAgeSeconds: 30,
+      admissionDuringInteraction: "within_reserved_budget" as const,
+      humanReserved: { cpuMillis: 250, memoryMiB: 256, scratchMiB: 0 },
+      systemReserve: reserve,
+      unattendedMaximum: unattended,
+      attendedMaximum: attended,
+      cpuPressureLimitPercent: 80,
+      memoryPressureLimitPercent: 80,
+      unmanagedComputeConsentUntilMs: now + 30_000,
+    };
+    expect(
+      machinePolicyUpdateReasons({
+        pools: [{ id: "root", parentAllocationId: null, capacity, reserve }],
+        claims: [],
+        policy,
+      }),
+    ).toEqual([]);
+    expect(
+      machinePolicyUpdateReasons({
+        pools: [
+          { id: "root", parentAllocationId: null, capacity, reserve },
+          { id: "second-root", parentAllocationId: null, capacity, reserve },
+        ],
+        claims: [],
+        policy,
+      }),
+    ).toContain("One physical root pool and valid policy are required");
+    expect(
+      machinePolicyUpdateReasons({
+        pools: [{ id: "root", parentAllocationId: null, capacity, reserve }],
+        claims: [
+          {
+            poolId: "root",
+            state: "held",
+            resources: { cpuMillis: 3600, memoryMiB: 7000, scratchMiB: 4000 },
+          },
+        ],
+        policy,
+      }),
+    ).toContain("Reserve cpuMillis conflicts with unreleased physical claims");
+  });
+
+  it("accepts unmanaged-compute consent only when absent or within one hour", () => {
+    const policy = sharedMachine().policy!;
+    expect(hasValidUnmanagedComputeConsent(policy, now)).toBe(true);
+    expect(
+      hasValidUnmanagedComputeConsent(
+        { ...policy, unmanagedComputeConsentUntilMs: now + 3_600_001 },
+        now,
+      ),
+    ).toBe(false);
+  });
+
   it("expires the Node observation at exactly two minutes and rejects future or invalid timestamps", () => {
     expect(isNodeObservationFresh(now - 119_999, now)).toBe(true);
     expect(isNodeObservationFresh(now - 120_000, now)).toBe(false);

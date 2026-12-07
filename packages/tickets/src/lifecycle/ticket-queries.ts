@@ -123,6 +123,23 @@ export class TicketQueries implements TicketReadOperations
         return {
             ...detail.ticket,
             health: this.projectHealth(detail.ticket.phase, detail.observation, this.now()),
+            cleanupBlockedResources: detail.cleanupBlockers.map(this.projectCleanupBlocker),
+        };
+    }
+
+    /**
+     * Projects durable cleanup facts into Ticket-owned blocker semantics.
+     * @param blocker - A persisted managed resource that still prevents return completion.
+     * @returns The stable owner-visible blocker summary.
+     */
+    private projectCleanupBlocker(blocker: TicketDetailFacts["cleanupBlockers"][number]): TicketView["cleanupBlockedResources"][number]
+    {
+        return {
+            managedResourceId: blocker.managedResourceId,
+            kind: blocker.kind,
+            reasonCodes: ["cleanup_blocked"],
+            retainUntil: blocker.retainUntilMs === null ? null : new Date(blocker.retainUntilMs).toISOString(),
+            nextCheckAt: null,
         };
     }
 

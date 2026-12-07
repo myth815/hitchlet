@@ -5,6 +5,7 @@ import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
 import { SQLiteMachineNodeStore } from "../src/inventory/storage/machine-node-store.js";
 import { SQLiteProfileStore } from "../src/workflows/manage-platform/storage/profile-store.js";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
+import { executionCreateJournalPolicy } from "../src/execution/dispatch/execution-registry.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1901,7 +1902,10 @@ describe("persistent simulator lifecycle", () => {
         [allocation!.allocationId],
       ),
     ).toEqual(evidence);
-    const store = new SQLiteOperationStore(recovered);
+    const store = new SQLiteOperationStore(
+      recovered,
+      executionCreateJournalPolicy,
+    );
     for (const r of before)
       await store.recordResource({
         id: r.provider_id,

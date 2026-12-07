@@ -3,6 +3,10 @@ import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { afterEach, expect, it } from "vitest";
 import { ConsoleCredentialService } from "../src/access/console/console-credentials.js";
 import { CONSOLE_CREDENTIAL_SCOPE } from "../src/access/storage/console-credential-store.js";
+import {
+  ConsoleCredentialStore,
+  SQLiteConsoleCredentialIdempotencyStore,
+} from "../src/access/storage/console-credential-store.js";
 import type { Storage } from "../src/persistence/index.js";
 import type { HyperVInteractiveRequest } from "@hitchlet/contracts/internal";
 import { loadConfig } from "../src/bootstrap/config.js";
@@ -92,7 +96,8 @@ function fixture(enabled = true) {
   };
   const leases = new SQLiteLeaseAccessReadStore(storage);
   const service = new ConsoleCredentialService(
-    storage,
+    new ConsoleCredentialStore(storage),
+    new SQLiteConsoleCredentialIdempotencyStore(storage),
     leases,
     secrets,
     execute,
@@ -108,7 +113,8 @@ function fixture(enabled = true) {
     service,
     restart: () =>
       new ConsoleCredentialService(
-        storage,
+        new ConsoleCredentialStore(storage),
+        new SQLiteConsoleCredentialIdempotencyStore(storage),
         leases,
         secrets,
         execute,

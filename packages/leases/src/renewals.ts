@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalJson } from "@hitchlet/contracts/internal";
-import { RenewOutcomeSchema, type LeaseRenewalView, type RenewOutcome, type RenewReceipt, type RenewRequest } from "@hitchlet/contracts";
+import { type LeaseRenewalView, type RenewReceipt, type RenewRequest } from "@hitchlet/contracts";
 import { conflict, notFound, preconditionFailed } from "@hitchlet/contracts/application-errors";
-import type { ConfirmLeaseDecision, FirstUseTimeoutPort, LeaseOperations } from "@hitchlet/contracts/lease-environment";
+import type { ConfirmLeaseDecision, FirstUseTimeoutPort, LeaseOperations, LeaseRenewalResult } from "@hitchlet/contracts/lease-environment";
 import type { PendingRenewal, RenewalContext, RenewalReplay, RenewalScope, RenewalStore, RenewalSubmission, RenewalTerms } from "./renewal-store.js";
 
 /** Submits lease proposals and reconciles the original durable decisions. */
@@ -32,7 +32,7 @@ export class LeaseService implements LeaseOperations
      * @param request - Observed version and optional requested duration.
      * @returns Original outcome, including replay of a previous proposal.
      */
-    public renew(consumerId: string, ticketId: string, key: string, request: RenewRequest): Promise<RenewOutcome>
+    public renew(consumerId: string, ticketId: string, key: string, request: RenewRequest): Promise<LeaseRenewalResult>
     {
         return this.submitRenewal(consumerId, ticketId, key, request, "tickets.renew");
     }
@@ -68,7 +68,7 @@ export class LeaseService implements LeaseOperations
         key: string,
         request: RenewRequest,
         scope: RenewalScope,
-    ): Promise<RenewOutcome>
+    ): Promise<LeaseRenewalResult>
     {
         const requestHash: string = createHash("sha256").update(canonicalJson({ ticketId, request })).digest("hex");
         const prior: RenewalReplay | undefined = await this.store.replay(consumerId, key, scope);
@@ -296,7 +296,7 @@ export class LeaseService implements LeaseOperations
      * @param renewalId - Original renewal.
      * @returns Consumer outcome of the proposal.
      */
-    private async outcome(ticketId: string, consumerId: string, renewalId: string): Promise<RenewOutcome>
+    private async outcome(ticketId: string, consumerId: string, renewalId: string): Promise<LeaseRenewalResult>
     {
         const view: LeaseRenewalView | null = await this.get(consumerId, ticketId, renewalId);
         if (!view)
@@ -305,23 +305,22 @@ export class LeaseService implements LeaseOperations
         }
         if (view.state === "confirmed" && view.confirmedReceipt)
         {
-            return RenewOutcomeSchema.parse({ outcome: "confirmed", renewalId, receipt: view.confirmedReceipt });
+            return { outcome: "confirmed", renewalId, receipt: view.confirmedReceipt };
         }
         if (view.state === "pending")
         {
             const lease: RenewalContext | undefined = await this.store.context(ticketId, consumerId);
-            return RenewOutcomeSchema.parse({
+            return {
                 outcome: "pending",
                 renewal: view,
-                location: `/v1/tickets/${ticketId}/renewals/${renewalId}`,
                 lastConfirmedExpiresAt: iso(lease?.expiresAt ?? null),
-            });
+            };
         }
-        return RenewOutcomeSchema.parse({
+        return {
             outcome: "rejected",
             renewal: view,
             reasonCode: view.reasonCode ?? "renewal_rejected",
-        });
+        };
     }
 }
 

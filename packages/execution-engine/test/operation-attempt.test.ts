@@ -12,18 +12,18 @@ const attempt: AllocationAttempt = {
     provision: true,
     desiredPresent: true,
     attemptCount: 5,
+    requiresCreateJournal: true,
+    createAttemptLimit: 5,
 };
 
 /**
  * Supplies one isolated claim and its bound operations.
- * @param mode - Frozen provider mode.
  * @param journal - Whether the claim can be reconciled through the journal.
  * @returns Effects whose calls can be asserted without a database or provider.
  */
-function effectsFor(mode: string, journal: boolean): AllocationAttemptEffects
+function effectsFor(journal: boolean): AllocationAttemptEffects
 {
     return {
-        mode: (): string => mode,
         hasCreateJournal: (): boolean => journal,
         renew: vi.fn<AllocationAttemptEffects["renew"]>(),
         provision: vi.fn<AllocationAttemptEffects["provision"]>(),
@@ -38,9 +38,9 @@ function effectsFor(mode: string, journal: boolean): AllocationAttemptEffects
 it("reconciles a Portainer journal beyond the attempt budget and inspects other exhausted providers", async () =>
 {
     const calls: AllocationCreateCalls = new AllocationCreateCalls();
-    const docker: AllocationAttemptEffects = effectsFor("portainer", true);
-    const hyperv: AllocationAttemptEffects = effectsFor("hyperv", true);
-    await executeAllocationAttempt(calls, attempt, docker);
+    const docker: AllocationAttemptEffects = effectsFor(true);
+    const hyperv: AllocationAttemptEffects = effectsFor(true);
+    await executeAllocationAttempt(calls, { ...attempt, createAttemptLimit: null }, docker);
     await executeAllocationAttempt(calls, attempt, hyperv);
 
     expect(docker.renew).toHaveBeenCalledTimes(1);
@@ -55,14 +55,14 @@ it("reconciles a Portainer journal beyond the attempt budget and inspects other 
 it("defers cleanup during an active create and forbids replay without a create journal", async () =>
 {
     const calls: AllocationCreateCalls = new AllocationCreateCalls();
-    const docker: AllocationAttemptEffects = effectsFor("portainer", false);
+    const docker: AllocationAttemptEffects = effectsFor(false);
     calls.enter(attempt.allocationKey);
     await executeAllocationAttempt(calls, { ...attempt, provision: false }, docker);
     expect(docker.cleanup).not.toHaveBeenCalled();
     expect(docker.defer).toHaveBeenLastCalledWith("create_call_in_flight");
 
     calls.leave(attempt.allocationKey);
-    await executeAllocationAttempt(calls, attempt, docker);
+    await executeAllocationAttempt(calls, { ...attempt, createAttemptLimit: null }, docker);
     expect(docker.defer).toHaveBeenLastCalledWith("untracked_create_outcome_unknown");
     expect(docker.provision).not.toHaveBeenCalled();
     expect(calls.has(attempt.allocationKey)).toBe(false);

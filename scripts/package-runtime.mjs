@@ -34,12 +34,15 @@ async function sourceMap() {
   const paths = [
     ...(await filesUnder(join(REPO, "apps/runtime-agent/src"))),
     ...(await filesUnder(join(REPO, "packages/contracts/src"))),
+    ...(await filesUnder(join(REPO, "packages/runtime-client/src"))),
     ...[
       "apps/runtime-agent/package.json",
       "apps/runtime-agent/tsconfig.json",
       "apps/runtime-agent/scripts/copy-host-assets.mjs",
       "packages/contracts/package.json",
       "packages/contracts/tsconfig.json",
+      "packages/runtime-client/package.json",
+      "packages/runtime-client/tsconfig.json",
       "package.json",
       "pnpm-workspace.yaml",
       "tsconfig.base.json",
@@ -58,15 +61,28 @@ export async function packageRuntime(outputDirectory) {
   await mkdir(dirname(output), { recursive: true });
   await mkdir(output); // Exclusive: never merge into or overwrite an existing destination.
   const runtime = join(REPO, "apps/runtime-agent"),
-    contracts = join(REPO, "packages/contracts");
+    contracts = join(REPO, "packages/contracts"),
+    runtimeClient = join(REPO, "packages/runtime-client");
   const runtimePkg = JSON.parse(
     await readFile(join(runtime, "package.json"), "utf8"),
   );
   const contractsPkg = JSON.parse(
     await readFile(join(contracts, "package.json"), "utf8"),
   );
+  const runtimeClientPkg = JSON.parse(
+    await readFile(join(runtimeClient, "package.json"), "utf8"),
+  );
   validateBuild("@hitchlet/contracts");
   const inputs = await sourceMap();
+  execFileSync(
+    process.execPath,
+    [
+      join(REPO, "node_modules/typescript/bin/tsc"),
+      "-p",
+      join(runtimeClient, "tsconfig.json"),
+    ],
+    { cwd: runtimeClient, stdio: "pipe" },
+  );
   execFileSync(
     process.execPath,
     [
@@ -95,20 +111,29 @@ export async function packageRuntime(outputDirectory) {
     zodPkg.version !== contractsPkg.dependencies.zod
   )
     throw Error("Installed Zod does not match the paired package versions");
-  const contractsTarget = join(output, "node_modules/@hitchlet/contracts");
-  await mkdir(contractsTarget, { recursive: true });
   await cp(join(runtime, "dist"), join(output, "dist"), {
     recursive: true,
     dereference: true,
   });
-  await cp(join(contracts, "dist"), join(contractsTarget, "dist"), {
-    recursive: true,
-    dereference: true,
-  });
-  await writeFile(
-    join(contractsTarget, "package.json"),
-    JSON.stringify(packageMetadata(contractsPkg), null, 2) + "\n",
-  );
+  for (const [source, pkg] of [
+    [contracts, contractsPkg],
+    [runtimeClient, runtimeClientPkg],
+  ]) {
+    const target = join(output, "node_modules", pkg.name);
+    await mkdir(target, { recursive: true });
+    await cp(join(source, "dist"), join(target, "dist"), {
+      recursive: true,
+      dereference: true,
+    });
+    const metadata = packageMetadata(pkg);
+    if (pkg.name === runtimeClientPkg.name) {
+      metadata.dependencies = { [contractsPkg.name]: contractsPkg.version };
+    }
+    await writeFile(
+      join(target, "package.json"),
+      JSON.stringify(metadata, null, 2) + "\n",
+    );
+  }
   await cp(zodRoot, join(output, "node_modules/zod"), {
     recursive: true,
     dereference: true,
@@ -120,9 +145,14 @@ export async function packageRuntime(outputDirectory) {
         ...packageMetadata(runtimePkg),
         dependencies: {
           "@hitchlet/contracts": contractsPkg.version,
+          "@hitchlet/runtime-client": runtimeClientPkg.version,
           zod: zodPkg.version,
         },
-        bundledDependencies: ["@hitchlet/contracts", "zod"],
+        bundledDependencies: [
+          "@hitchlet/contracts",
+          "@hitchlet/runtime-client",
+          "zod",
+        ],
       },
       null,
       2,
@@ -152,6 +182,7 @@ export async function packageRuntime(outputDirectory) {
     packages: {
       [runtimePkg.name]: runtimePkg.version,
       [contractsPkg.name]: contractsPkg.version,
+      [runtimeClientPkg.name]: runtimeClientPkg.version,
       zod: zodPkg.version,
     },
     nodeBinaryIncluded: false,

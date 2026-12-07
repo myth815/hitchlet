@@ -604,17 +604,40 @@ export class ImageValidationService
    */
   public async retryBlocked(): Promise<void>
   {
+    const failures: unknown[] = [];
     for (const validation of await this.store.blockedRuns())
     {
-      const contract: Record<string, unknown> = object(validation.acceptedContract, "validation contract");
-      if (validation.deadlineMs <= this.now())
+      try
       {
-        continue;
+        const contract: Record<string, unknown> = object(validation.acceptedContract, "validation contract");
+        if (validation.deadlineMs <= this.now())
+        {
+          continue;
+        }
+        await this.scheduleInternal(
+          contract.request as ScheduleImageValidation,
+          { id: validation.id, contract, deadlineMs: validation.deadlineMs },
+        );
       }
-      await this.scheduleInternal(
-        contract.request as ScheduleImageValidation,
-        { id: validation.id, contract, deadlineMs: validation.deadlineMs },
-      ).catch((error: unknown): Promise<void> => this.noteRetryFailure(error, validation.id));
+      catch (error)
+      {
+        try
+        {
+          await this.noteRetryFailure(error, validation.id);
+        }
+        catch (failure)
+        {
+          failures.push(failure);
+        }
+      }
+    }
+    if (failures.length === 1)
+    {
+      throw failures[0];
+    }
+    if (failures.length > 1)
+    {
+      throw new AggregateError(failures, "Blocked image validation retries failed");
     }
   }
 

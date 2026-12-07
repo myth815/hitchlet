@@ -14,6 +14,11 @@ import {
   machineAdmissionFence,
 } from "../../capacity/index.js";
 import type { Statement } from "../../persistence/protocol.js";
+import {
+  PowerExecutionLifecycle,
+  type PowerMaintenanceHoldReleaseEffect,
+} from "@hitchlet/maintenance";
+import type { PowerExecutionStore } from "../storage/power-execution-store.js";
 
 type HoldRow = {
   id: string;
@@ -31,8 +36,14 @@ export type HoldActor = {
 
 /** Explicit, owner-bound maintenance usage holds on the existing manual Hold kind. */
 export class MaintenanceHoldService {
+  private readonly lifecycle = new PowerExecutionLifecycle();
+
   constructor(
     private readonly db: Storage,
+    private readonly powerWrites: Pick<
+      PowerExecutionStore,
+      "appendMaintenanceHoldRelease"
+    >,
     private readonly now = Date.now,
   ) {}
 
@@ -238,65 +249,44 @@ export class MaintenanceHoldService {
     if (row.released_at_ms !== null) return this.project(row);
     const now = this.now();
     const snapshot = await loadMachineAdmission(this.db, input.machineId, now);
-    const invalidatedCondition = `maintenance-hold-release:${input.holdId}`;
+    const invalidation: PowerMaintenanceHoldReleaseEffect =
+      this.lifecycle.invalidateIdleForMaintenanceHold({
+        machineId: input.machineId,
+        consumerId: input.actor.consumerId,
+        requestId: input.requestId,
+        conditionKey: `maintenance-hold-release:${input.holdId}`,
+        now,
+      });
+    const statements: Statement[] = [
+      machineAdmissionFence(snapshot),
+      {
+        kind: "run",
+        sql: "UPDATE holds SET released_at_ms=? WHERE id=? AND machine_id=? AND kind='manual' AND created_by_consumer_id=? AND released_at_ms IS NULL AND substr(reason,1,?)=? AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=holds.created_by_consumer_id AND c.status='active')",
+        params: [
+          now,
+          input.holdId,
+          input.machineId,
+          input.actor.consumerId,
+          marker(input.holdId).length,
+          marker(input.holdId),
+        ],
+        expectChanges: 1,
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('consumer',?,'machine.maintenance_hold_released','machine',?,?,?,?)",
+        params: [
+          input.actor.consumerId,
+          input.machineId,
+          input.requestId,
+          now,
+          JSON.stringify({ holdId: input.holdId }),
+        ],
+      },
+    ];
+    this.powerWrites.appendMaintenanceHoldRelease(statements, invalidation);
     try {
-      await this.db.batchTransaction([
-        machineAdmissionFence(snapshot),
-        {
-          kind: "run",
-          sql: "UPDATE holds SET released_at_ms=? WHERE id=? AND machine_id=? AND kind='manual' AND created_by_consumer_id=? AND released_at_ms IS NULL AND substr(reason,1,?)=? AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=holds.created_by_consumer_id AND c.status='active')",
-          params: [
-            now,
-            input.holdId,
-            input.machineId,
-            input.actor.consumerId,
-            marker(input.holdId).length,
-            marker(input.holdId),
-          ],
-          expectChanges: 1,
-        },
-        {
-          kind: "run",
-          sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('consumer',?,'machine.maintenance_hold_released','machine',?,?,?,?)",
-          params: [
-            input.actor.consumerId,
-            input.machineId,
-            input.requestId,
-            now,
-            JSON.stringify({ holdId: input.holdId }),
-          ],
-        },
-        {
-          kind: "run",
-          sql: "UPDATE operations SET result_json=json_set(result_json,'$.idleSinceMs',NULL,'$.conditionKey',?,'$.lastEvaluationAtMs',?,'$.updatedAtMs',?,'$.version',version+1),version=version+1,updated_at_ms=? WHERE machine_id=? AND kind='power.execution' AND state='running' AND json_extract(result_json,'$.phase')='idle'",
-          params: [invalidatedCondition, now, now, now, input.machineId],
-        },
-        {
-          kind: "run",
-          sql: "INSERT INTO events(aggregate_type,aggregate_id,aggregate_version,event_type,consumer_id,occurred_at_ms,payload_json) SELECT 'power_execution',id,version,'power.execution_updated',?, ?,json_object('machineId',?,'phase','idle','qualification',json_extract(result_json,'$.qualification'),'reasons',json(json_extract(result_json,'$.reasons'))) FROM operations WHERE machine_id=? AND kind='power.execution' AND state='running' AND json_extract(result_json,'$.phase')='idle' AND json_extract(result_json,'$.conditionKey')=? AND updated_at_ms=?",
-          params: [
-            input.actor.consumerId,
-            now,
-            input.machineId,
-            input.machineId,
-            invalidatedCondition,
-            now,
-          ],
-        },
-        {
-          kind: "run",
-          sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) SELECT 'consumer',?,'power.execution_updated','machine',?,?,?,json_object('cycleId',id,'phase','idle','qualification',json_extract(result_json,'$.qualification'),'reason','Maintenance hold release restarted idle grace') FROM operations WHERE machine_id=? AND kind='power.execution' AND state='running' AND json_extract(result_json,'$.phase')='idle' AND json_extract(result_json,'$.conditionKey')=? AND updated_at_ms=?",
-          params: [
-            input.actor.consumerId,
-            input.machineId,
-            input.requestId,
-            now,
-            input.machineId,
-            invalidatedCondition,
-            now,
-          ],
-        },
-      ]);
+      await this.db.batchTransaction(statements);
     } catch (error) {
       const raced = await this.row(input.holdId);
       if (

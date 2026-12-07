@@ -1,5 +1,9 @@
 import { SQLiteInstallationStore } from "@hitchlet/sqlite";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
+import {
+  ConsoleCredentialStore,
+  SQLiteConsoleCredentialIdempotencyStore,
+} from "../access/storage/console-credential-store.js";
 import { createHyperVExecutionComposition } from "../execution/adapters/hyperv/hyperv-runtime-composition.js";
 import { hyperVRuntimeFactsForRevision } from "../execution/adapters/runtime/runtime-credentials.js";
 import { configuredExecutionModes } from "../execution/dispatch/execution-registry.js";
@@ -56,6 +60,7 @@ import type {
 import {
   ControllerBackgroundLoops,
   reconcileLeaseAndExpiryIntents,
+  reconcileTicketScheduling,
 } from "../entrypoints/background/controller-lanes.js";
 
 const closeHyperVTransports: Array<() => Promise<void>> = [];
@@ -139,7 +144,8 @@ const secrets = config.HITCHLET_SECRET_KEY_FILE
   : undefined;
 consoleCredentials = secrets
   ? new ConsoleCredentialService(
-      storage,
+      new ConsoleCredentialStore(storage),
+      new SQLiteConsoleCredentialIdempotencyStore(storage),
       new SQLiteLeaseAccessReadStore(storage),
       secrets,
       createHyperVCredentialExecutor(storage, secrets),
@@ -151,6 +157,21 @@ let recoveryState: "ready" | "recovering" | "unavailable" = controlsReady
   : "recovering";
 let backgroundLoops: ControllerBackgroundLoops | undefined;
 let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+
+/**
+ * Reports an image retry failure without changing the health of Ticket scheduling.
+ * @param error - Original error from image admission reconciliation.
+ */
+function reportValidationRetryFailure(error: unknown): void {
+  const fields = backgroundFailureLogFields("image-validation-retry", error);
+  const message = "Image validation retry failed";
+  if (app) app.log.error(fields, message);
+  else
+    logStream.write(
+      `${JSON.stringify({ ...fields, level: 50, msg: message })}\n`,
+    );
+}
+
 try {
   // Every serving process owns a new controller epoch, including observation-only mode.
   // Opening a ledger for CLI/tests does not implicitly acquire control.
@@ -213,7 +234,7 @@ try {
     const leases = createLeaseService(storage);
     const consumerLifecycle = createConsumerTicketLifecycle(storage, leases);
     await tickets.refreshSimulatorFixtureObservation();
-    await worker.reconcileBeforeScheduling();
+    await worker.reconcileBeforeScheduling(reportValidationRetryFailure);
     await leases.reconcilePending();
     let reconciling = false;
     const tick = async () => {
@@ -221,10 +242,11 @@ try {
       reconciling = true;
       try {
         await tickets.refreshSimulatorFixtureObservation();
-        await worker.reconcileScheduledWork();
-        for (let index = 0; index < 32; index++)
-          if (!(await tickets.reserveNext())) break;
-        await worker.reconcile();
+        await reconcileTicketScheduling(
+          worker,
+          tickets,
+          reportValidationRetryFailure,
+        );
       } finally {
         reconciling = false;
       }
@@ -456,12 +478,12 @@ try {
           [JSON.stringify(disks)],
         );
       },
-      reconcile: async () => {
-        await worker.reconcileScheduledWork();
-        for (let index = 0; index < 32; index++)
-          if (!(await tickets.reserveNext())) break;
-        await worker.reconcile();
-      },
+      reconcile: () =>
+        reconcileTicketScheduling(
+          worker,
+          tickets,
+          reportValidationRetryFailure,
+        ),
       reconcileCleanup: () => worker.reconcileCleanupLane(),
       reconcileCache: () => imageCache.reconcile(),
       reconcileLeaseIntents: () =>
@@ -546,7 +568,12 @@ try {
       configuredExecutionModes(config.EXECUTION_MODE),
       (input) => hyperVRuntimeFactsForRevision(input, secrets),
     );
-    const tick = createTartRecoveryTick({ worker, tickets, leases });
+    const tick = createTartRecoveryTick({
+      worker,
+      tickets,
+      leases,
+      onValidationFailure: reportValidationRetryFailure,
+    });
     let mainWorkHealthy = false;
     let cleanupWorkHealthy = false;
     let intentWorkHealthy = false;

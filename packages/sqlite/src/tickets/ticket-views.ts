@@ -2,6 +2,7 @@ import type { CursorPage, TicketSummary } from "@hitchlet/contracts";
 import { TicketDetailFieldsSchema } from "@hitchlet/contracts/schemas";
 import type {
   TicketDetailFacts,
+  TicketCleanupBlockerFact,
   TicketListEntry,
   TicketPageRequest,
   TicketViewReader,
@@ -147,7 +148,7 @@ export class SQLiteTicketViewReader implements TicketViewReader {
         nextCheckAt: null,
       },
       renewalPending: pending,
-      cleanupBlockedResources: cleanupBlockers(row.cleanup_blockers),
+      cleanupBlockedResources: [],
     });
     return {
       ticket,
@@ -156,11 +157,12 @@ export class SQLiteTicketViewReader implements TicketViewReader {
           typeof row.observed_health === "string" ? row.observed_health : null,
         observedAtMs: integer(row.observed_at_ms),
       },
+      cleanupBlockers: cleanupBlockerFacts(row.cleanup_blockers),
     };
   }
 }
 
-function cleanupBlockers(value: unknown) {
+function cleanupBlockerFacts(value: unknown): TicketCleanupBlockerFact[] {
   const rows = json(value);
   if (!Array.isArray(rows)) return [];
   return rows.flatMap((item) =>
@@ -171,9 +173,7 @@ function cleanupBlockers(value: unknown) {
           {
             managedResourceId: item.managedResourceId,
             kind: item.kind,
-            reasonCodes: ["cleanup_blocked"],
-            retainUntil: iso(item.retainUntilMs),
-            nextCheckAt: null,
+            retainUntilMs: integer(item.retainUntilMs),
           },
         ]
       : [],

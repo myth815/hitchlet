@@ -9,6 +9,7 @@ import { loadConfig } from "../src/bootstrap/config.js";
 import { roleScopes } from "../src/access/authorization/role-scopes.js";
 import { SQLiteImagePublicationStore } from "../src/images/storage/image-publication-store.js";
 import { ImagePublishingService } from "../src/images/catalog/image-publishing.js";
+import { ImagePublicationQualification } from "@hitchlet/images";
 const roots: string[] = [];
 const dbs: Awaited<ReturnType<typeof openStorage>>[] = [];
 afterEach(async () => {
@@ -140,16 +141,61 @@ it("does not route a native publication verification into a Docker probe", async
     const docker = vi.fn(async () => {
       throw Error("unexpected");
     });
+    const native = vi.fn(async () => {
+      throw Error("fixture did not present native proof");
+    });
+    vi.spyOn(
+      ImagePublicationQualification.prototype,
+      "isEligible",
+    ).mockReturnValue(true);
     vi.spyOn(
       SQLiteImagePublicationStore.prototype,
-      "publish",
-    ).mockImplementation(async (_id, _version, verify) => {
-      expect(await verify({ backendKind: "hyperv" } as never)).toBe(false);
-      return undefined;
+      "preparePublication",
+    ).mockResolvedValue({
+      token: "publication",
+      groups: [
+        {
+          options: [
+            {
+              token: "candidate",
+              candidate: {} as Parameters<
+                ImagePublicationQualification["isEligible"]
+              >[0],
+              target: {
+                backendKind: "hyperv",
+                endpointUrl: "https://fixture.invalid",
+                environmentId: "fixture",
+                secretVersionRef: "fixture",
+                expected: {},
+                installationId: "installation",
+                nodeId: "node",
+                runtimeIdentityId: "runtime",
+                nativeRuntimeNamespaceId: "namespace",
+                connectionRevisionId: "revision",
+                config: {},
+                artifactRef: "windows",
+                digest: "fixture-digest",
+                architecture: "amd64",
+                guestOs: "windows",
+              },
+            },
+          ],
+        },
+      ],
     });
     await expect(
-      new ImagePublishingService(f.db, docker).publish(randomUUID(), 1),
+      new ImagePublishingService(
+        f.db,
+        docker,
+        Date.now,
+        undefined,
+        undefined,
+        native,
+      ).publish(randomUUID(), 1),
     ).rejects.toThrow();
+    expect(native).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ nodeId: "node", runtimeIdentityId: "runtime" }),
+    );
     expect(docker).not.toHaveBeenCalled();
   } finally {
     await f.app.close();

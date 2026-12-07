@@ -6,10 +6,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   canonicalRuntimeNetworkValue,
   runtimeNetworkCommandSchema,
-  runtimeNetworkRulesMaterial,
   type RuntimeNetworkCommand,
   type RuntimeNetworkPlan,
 } from "@hitchlet/contracts/internal";
+import { runtimeNetworkRulesMaterial } from "@hitchlet/runtime-client/iptables-rules";
 import { FileJournal } from "../src/journal.js";
 import type { LocalEngine } from "../src/engine.js";
 import type { Firewall } from "../src/firewall.js";

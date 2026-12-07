@@ -1,4 +1,5 @@
 import { SQLiteImagePublicationStore } from "../src/images/storage/image-publication-store.js";
+import { ImagePublicationService } from "@hitchlet/images";
 import { validAttestedCapability } from "../src/inventory/capabilities/attested-capability.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { randomUUID, createHash } from "node:crypto";
@@ -1356,11 +1357,11 @@ describe("publication commit fences and grant revocation", () => {
         }
         return true;
       };
-      const publication = store.publish(
-        f.draft.versionId,
-        await f.version(),
+      const publication = new ImagePublicationService(
+        store,
         probe,
-      );
+        f.now,
+      ).publish(f.draft.versionId, await f.version());
       if (scenario === "storage grant is revoked")
         await expect(publication).rejects.toMatchObject({
           code: "STORAGE_CAS_FAILED",
@@ -1380,7 +1381,10 @@ describe("publication commit fences and grant revocation", () => {
       if (scenario === "storage grant is revoked") {
         const retryProbe = vi.fn(async () => true);
         expect(
-          await store.publish(f.draft.versionId, await f.version(), retryProbe),
+          await new ImagePublicationService(store, retryProbe, f.now).publish(
+            f.draft.versionId,
+            await f.version(),
+          ),
         ).toBeUndefined();
         expect(retryProbe).not.toHaveBeenCalled();
       }
@@ -1787,15 +1791,22 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     await f.worker().run(await f.cleanupId());
     const store = new SQLiteImagePublicationStore(f.db, f.now);
     await expect(
-      store.publish(f.draft.versionId, await f.version(), async () => {
-        await f.db.run("UPDATE nodes SET version=version+1 WHERE id=?", [
-          f.node.id,
-        ]);
-        return true;
-      }),
+      new ImagePublicationService(
+        store,
+        async () => {
+          await f.db.run("UPDATE nodes SET version=version+1 WHERE id=?", [
+            f.node.id,
+          ]);
+          return true;
+        },
+        f.now,
+      ).publish(f.draft.versionId, await f.version()),
     ).rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
     await expect(
-      store.publish(f.draft.versionId, await f.version(), async () => true),
+      new ImagePublicationService(store, async () => true, f.now).publish(
+        f.draft.versionId,
+        await f.version(),
+      ),
     ).resolves.toMatchObject({ status: "published" });
   });
   it.each([

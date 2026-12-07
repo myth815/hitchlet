@@ -6,10 +6,10 @@ import {
 import { createHash } from "node:crypto";
 import type { RuntimeNetworkPlan } from "@hitchlet/contracts/internal";
 import {
-  canonicalRuntimeNetworkValue,
   runtimeNetworkRulesMaterial,
   type RuntimeNetworkRuleSet,
-} from "@hitchlet/contracts/internal";
+} from "@hitchlet/runtime-client/iptables-rules";
+import { canonicalRuntimeNetworkValue } from "@hitchlet/contracts/internal";
 
 const digest = (value: unknown): string =>
   `sha256:${createHash("sha256").update(canonicalRuntimeNetworkValue(value)).digest("hex")}`;

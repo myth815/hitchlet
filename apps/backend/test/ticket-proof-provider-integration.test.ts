@@ -21,6 +21,7 @@ import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { HitchletClient } from "../../../packages/sdk/dist/index.js";
 import { SQLiteImagePublicationStore } from "../src/images/storage/image-publication-store.js";
+import { ImagePublicationService } from "@hitchlet/images";
 import {
   TicketReadyInventoryReader,
   TicketCleanupProofReader,
@@ -1440,13 +1441,13 @@ it.each([
       "SELECT entity_version FROM image_versions WHERE id=?",
       [draft.versionId],
     ))!;
-    // The publication store is real; only its authenticated external Engine probe is synthetic.
+    // The publication flow and store are real; the authenticated Engine probe is synthetic.
     expect(
-      await new SQLiteImagePublicationStore(f.storage, f.clock).publish(
-        draft.versionId,
-        Number(entity.entity_version),
+      await new ImagePublicationService(
+        new SQLiteImagePublicationStore(f.storage, f.clock),
         async () => true,
-      ),
+        f.clock,
+      ).publish(draft.versionId, Number(entity.entity_version)),
     ).toMatchObject({ status: "published" });
     expect(f.getOrCreate).not.toHaveBeenCalled();
     expect(probeSsh).not.toHaveBeenCalled();
@@ -2560,11 +2561,11 @@ it.each(["recover", "deadline"] as const)(
           [draft.versionId],
         ))!;
         expect(
-          await new SQLiteImagePublicationStore(f.storage, f.clock).publish(
-            draft.versionId,
-            Number(version.entity_version),
+          await new ImagePublicationService(
+            new SQLiteImagePublicationStore(f.storage, f.clock),
             async () => true,
-          ),
+            f.clock,
+          ).publish(draft.versionId, Number(version.entity_version)),
         ).toMatchObject({ status: "published" });
       }
       expect(f.transport.containers.size).toBe(0);

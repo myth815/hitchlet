@@ -9,14 +9,16 @@ import { StorageError, type Storage } from "../../../persistence/index.js";
 import type { Statement } from "../../../persistence/protocol.js";
 import type { Row } from "../../../persistence/row-values.js";
 import { SQLiteTicketTerminationStore } from "@hitchlet/sqlite/tickets";
-import type { TicketPhase } from "@hitchlet/tickets";
+import { TicketLifecycle, type TicketPhase } from "@hitchlet/tickets";
 import { SQLiteValidationStore } from "../../../images/storage/validation-store.js";
+import { ProfileGrantRevocationPolicy } from "@hitchlet/resources/profile-revocation";
 
 /** The immutable grant is the fence. Existing termination builders retain ownership and capacity until verified cleanup. */
 export class SQLiteProfileRevocationStore {
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
+    private readonly policy: ProfileGrantRevocationPolicy = new ProfileGrantRevocationPolicy(),
   ) {}
 
   async revisions(kind: "network" | "storage", profileId: string) {
@@ -53,7 +55,7 @@ export class SQLiteProfileRevocationStore {
         : "EXISTS(SELECT 1 FROM json_each(c.storage_bindings_json) b WHERE COALESCE(json_extract(b.value,'$.storageProfileRevisionId'),json_extract(b.value,'$.revisionId'))=?)";
     return {
       revision,
-      tickets: `SELECT t.id,t.consumer_id,t.phase,t.version,a.generation,a.control_version FROM tickets t LEFT JOIN allocations a ON a.ticket_id=t.id WHERE t.phase<>'released' AND ${ticketMatch} ORDER BY t.id`,
+      tickets: `SELECT t.id,t.consumer_id,t.phase,t.version,a.generation,a.control_version,(l.claimed_at_ms IS NOT NULL) AS first_use_confirmed FROM tickets t LEFT JOIN allocations a ON a.ticket_id=t.id LEFT JOIN leases l ON l.ticket_id=t.id WHERE t.phase<>'released' AND ${ticketMatch} ORDER BY t.id`,
       validations: `SELECT v.id,v.version,v.state,a.generation,a.control_version FROM image_validations v LEFT JOIN allocations a ON a.image_validation_id=v.id WHERE v.state IN ('queued','running','releasing') AND ${validationMatch} ORDER BY v.id`,
       unsupported: `SELECT t.id FROM tickets t WHERE t.phase<>'released' AND ${ticketMatch} AND json_extract(t.request_json,'$.kind')='vm' UNION ALL SELECT v.id FROM image_validations v WHERE v.state IN ('queued','running','releasing') AND ${validationMatch} AND json_extract(v.accepted_contract_json,'$.environmentKind')<>'container'`,
       infrastructure: `SELECT a.id FROM allocations a LEFT JOIN resolved_provision_contracts c ON c.id=a.resolved_provision_contract_id WHERE a.purpose='infrastructure' AND a.cleanup_status<>'complete' AND (c.id IS NULL OR ${infrastructureMatch}) ORDER BY a.id`,
@@ -82,19 +84,17 @@ export class SQLiteProfileRevocationStore {
       query.revision,
       query.revision,
     ]);
+    const feasibility = this.policy.evaluate({
+      infrastructureAllocationCount: infrastructure.length,
+      unsupportedEnvironmentCount: unsupported.length,
+    });
     const impact: RevocationImpact = {
       affectedTicketIds: tickets.map((r) => String(r.id)),
       affectedValidationIds: validations.map((r) => String(r.id)),
       affectedInfrastructureAllocationIds: infrastructure.map((r) =>
         String(r.id),
       ),
-      canRevoke: infrastructure.length === 0 && unsupported.length === 0,
-      disabledReasons: [
-        ...(infrastructure.length
-          ? ["infrastructure_revocation_unsupported" as const]
-          : []),
-        ...(unsupported.length ? ["vm_revocation_unsupported" as const] : []),
-      ],
+      ...feasibility,
     };
     return { query, profile, tickets, validations, impact };
   }
@@ -186,21 +186,29 @@ export class SQLiteProfileRevocationStore {
     );
     const ticketStore = new SQLiteTicketTerminationStore(this.db);
     for (const t of tickets) {
-      if (t.phase === "releasing") continue;
-      const common = {
+      const lifecycle = new TicketLifecycle({
         ticketId: String(t.id),
-        consumerId: String(t.consumer_id),
+        phase: String(t.phase) as TicketPhase,
         version: Number(t.version),
+        firstUseConfirmed:
+          t.first_use_confirmed === 1 || t.first_use_confirmed === 1n,
+      });
+      if (!lifecycle.canEnd()) continue;
+      const transition = lifecycle.end("admin_revoke");
+      const common = {
+        ticketId: transition.ticketId,
+        consumerId: String(t.consumer_id),
+        version: transition.expectedVersion,
         now,
-        reason: "admin_revoke" as const,
+        reason: transition.reason,
         audit: { actorId, requestId, reason: input.reason },
       };
       statements.push(
-        ...(t.phase === "queued"
+        ...(transition.to === "released"
           ? ticketStore.queuedTerminationStatements(common)
           : ticketStore.allocatedTerminationStatements({
               ...common,
-              phase: String(t.phase) as TicketPhase,
+              phase: transition.from,
               generation: Number(t.generation),
               expectedGeneration: Number(t.generation),
               operationId: randomUUID(),

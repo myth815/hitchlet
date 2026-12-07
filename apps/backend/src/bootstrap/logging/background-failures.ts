@@ -15,7 +15,8 @@ export function backgroundFailureLogFields(
   return {
     kind,
     errorName: errorName(error),
-    ...(kind === "lease" && error instanceof AggregateError
+    ...((kind === "lease" || kind === "image-validation-retry") &&
+    error instanceof AggregateError
       ? { errorNames: leafErrorNames(error) }
       : {}),
   };
@@ -32,7 +33,7 @@ function errorName(error: unknown): string {
 
 /**
  * Collects leaf error names in the order preserved by the lease passes.
- * @param error - Original error or an aggregation from a lease pass.
+ * @param error - Original error or an aggregation from a background pass.
  * @returns Ordered error names without messages, stacks, or thrown values.
  */
 function leafErrorNames(error: unknown): string[] {

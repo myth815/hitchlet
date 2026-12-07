@@ -10,6 +10,7 @@ import { AcquireRequestSchema, type AcquireRequest } from "@hitchlet/contracts";
 import { SQLiteManagementStore } from "./storage/management-store.js";
 import { SQLiteMachineNodeStore } from "../../inventory/storage/machine-node-store.js";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
+import { executionCreateJournalPolicy } from "../../execution/dispatch/execution-registry.js";
 import type { Storage } from "../../persistence/index.js";
 import { integer, type Row } from "../../persistence/row-values.js";
 import {
@@ -43,7 +44,10 @@ export class ManagementService {
     enabledExecutionMode?: ExecutionSelection,
   ) {
     this.inventory = new SQLiteMachineNodeStore(db, now);
-    this.operationStore = new SQLiteOperationStore(db);
+    this.operationStore = new SQLiteOperationStore(
+      db,
+      executionCreateJournalPolicy,
+    );
     this.configuration = new SQLiteManagementStore(db, now);
     this.tickets = createTicketQueries(db, now);
     this.commands = createTicketService({

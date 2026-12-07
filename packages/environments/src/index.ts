@@ -10,5 +10,6 @@ export {
 } from "./environment-queries.js";
 export {
   assembleProvisionPlan,
+  supportsSshVirtualMachineContract,
   withResolvedProvisionMounts,
 } from "./provision-contract.js";

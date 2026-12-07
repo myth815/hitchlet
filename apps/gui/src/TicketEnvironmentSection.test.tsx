@@ -2,7 +2,13 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { HitchletClient, type EnvironmentView } from "@hitchlet/sdk";
+import {
+  EnvironmentAvailability,
+  EnvironmentPhase,
+  EnvironmentReturnProgress,
+  HitchletClient,
+  type EnvironmentView,
+} from "@hitchlet/sdk";
 import { TicketEnvironmentSection } from "./Environments.js";
 
 const reactTestGlobal = globalThis as typeof globalThis & {
@@ -48,6 +54,15 @@ function allocation(
     desiredState: released ? "absent" : "present",
     observedState: released ? "absent" : "running",
     cleanupStatus: released ? "complete" : "pending",
+    lifecycle: {
+      phase: released ? EnvironmentPhase.Released : EnvironmentPhase.Delivered,
+      availability: released
+        ? EnvironmentAvailability.Unavailable
+        : EnvironmentAvailability.Available,
+      returnProgress: released
+        ? EnvironmentReturnProgress.Complete
+        : EnvironmentReturnProgress.NotRequested,
+    },
     drainRequested: false,
     createdAt: date,
     updatedAt: date,

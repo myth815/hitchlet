@@ -1,6 +1,5 @@
 export {
   configuredExecutionModes,
-  environmentContractReason,
   executionDefinitions,
   executionEnabled,
   isExecutionMode,

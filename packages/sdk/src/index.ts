@@ -46,6 +46,11 @@ export {
 } from "@hitchlet/contracts";
 export { AdminCommands } from "./admin.js";
 export { OperationFailureSchema } from "@hitchlet/contracts/admin";
+export {
+  EnvironmentAvailability,
+  EnvironmentPhase,
+  EnvironmentReturnProgress,
+} from "@hitchlet/contracts/environment-lifecycle";
 export { PreparedManagementRevokeSchema } from "@hitchlet/contracts/admin";
 export { PreparedManagementRequestSchema } from "@hitchlet/contracts/admin";
 export type { PreparedManagementRequest } from "@hitchlet/contracts/admin";

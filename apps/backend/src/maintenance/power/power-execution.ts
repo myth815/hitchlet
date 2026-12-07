@@ -13,16 +13,14 @@ import {
 import { PowerExecutionStore } from "../storage/power-execution-store.js";
 import type { Storage } from "../../persistence/index.js";
 import type { PowerSnapshot, PowerActor } from "../storage/power-store.js";
-import type { Statement } from "../../persistence/protocol.js";
+import { PowerExecutionLifecycle } from "@hitchlet/maintenance";
 import {
   bindingHash,
   executionConditionKey,
   realShutdownReasons,
   ownsDrain,
-  powerReadyReasons,
 } from "./power-execution-policy.js";
 import { ApplicationError } from "../../common/application-error.js";
-import { evaluateMachineAdmission } from "../../capacity/index.js";
 const terminal = (p: PowerExecution) =>
   ["ready", "cancelled", "manual"].includes(p.phase);
 const none: HostPowerDirective = {
@@ -84,6 +82,7 @@ export async function sendLocalWol(route: PowerInstallationMachine["route"]) {
 }
 export class PowerExecutionService {
   readonly store: PowerExecutionStore;
+  readonly lifecycle = new PowerExecutionLifecycle();
   constructor(
     db: Storage,
     private readonly installation: PowerInstallation = { machines: [] },
@@ -256,18 +255,6 @@ export class PowerExecutionService {
         : ownsDrain(s.context, p))
     );
   }
-  private machine(
-    p: PowerExecution,
-    sql: string,
-    params: (string | number | null)[] = [],
-  ): Statement {
-    return {
-      kind: "run",
-      sql: `UPDATE machines SET ${sql},updated_at_ms=? WHERE id=? AND machine_epoch=?`,
-      params: [...params, this.now(), p.machineId, p.machineEpoch],
-      expectChanges: 1,
-    };
-  }
   private async cancel(
     s: PowerSnapshot,
     p: PowerExecution,
@@ -275,56 +262,25 @@ export class PowerExecutionService {
     resumeWakeOnDemand = false,
     actor?: PowerActor,
   ) {
-    const n = this.next(p);
-    n.reasons = [reason];
-    n.cancelRequestedAtMs = this.now();
-    n.resumeWakeOnDemand = resumeWakeOnDemand && p.acceptedReceiptId !== null;
-    n.token = null;
-    n.tokenExpiresAtMs = null;
-    n.phase = [
-      "committing",
-      "shutdown_requested",
-      "off_expected",
-      "waking",
-      "cancel_pending",
-    ].includes(p.phase)
-      ? "cancel_pending"
-      : "cancelled";
-    const extra: Statement[] = [];
-    if (n.phase === "cancelled" && ownsDrain(s.context, p))
-      extra.push(
-        this.machine(
-          p,
-          "admission='enabled',desired_power='unchanged',power_lifecycle='idle',machine_epoch=machine_epoch+1,version=version+1",
-        ),
-      );
-    await this.store.write(s, n, p, extra, actor);
+    const transition = this.lifecycle.cancel({
+      execution: p,
+      now: this.now(),
+      reason,
+      resumeWakeOnDemand,
+      restoreMachine: ownsDrain(s.context, p),
+    });
+    const n = transition.execution;
+    await this.store.write(s, n, p, transition.effects, actor);
     return n;
   }
   private async finishCancellation(s: PowerSnapshot, p: PowerExecution) {
-    const n = this.next(p);
-    n.phase = "cancelled";
-    n.token = null;
-    n.tokenExpiresAtMs = null;
-    n.cancelRequestedAtMs ??= this.now();
-    n.resumeWakeOnDemand = false;
-    n.observedPower = "on";
-    if (!n.reasons.length)
-      n.reasons = ["Host confirmed normal shutdown cancellation"];
     // Keep accepted receipt/history. Only our still-owned drain may restore machine admission.
-    await this.store.write(
-      s,
-      n,
+    const transition = this.lifecycle.finishCancellation(
       p,
-      ownsDrain(s.context, p)
-        ? [
-            this.machine(
-              p,
-              "admission='enabled',desired_power='unchanged',observed_power='on',power_lifecycle='idle',machine_epoch=machine_epoch+1,version=version+1",
-            ),
-          ]
-        : [],
+      this.now(),
+      ownsDrain(s.context, p),
     );
+    await this.store.write(s, transition.execution, p, transition.effects);
   }
   async command(
     machineId: string,
@@ -348,15 +304,15 @@ export class PowerExecutionService {
       this.now() - p.acceptedAtMs < 120000
     )
       throw new ApplicationError("conflict");
-    const n = this.next(p);
-    n.phase = "waking";
-    n.deadlineMs = Math.min(
-      p.deadlineMs ?? Infinity,
-      deadline ?? Infinity,
-      this.now() + 300000,
+    const transition = this.lifecycle.requestWake(p, this.now(), deadline);
+    await this.store.write(
+      s,
+      transition.execution,
+      p,
+      transition.effects,
+      actor,
     );
-    await this.store.write(s, n, p, [], actor);
-    return n;
+    return transition.execution;
   }
   /** A durable collaborator Hold invalidates pre-commit power work before the API confirms it. */
   async cancelForMaintenanceHold(machineId: string, actor: PowerActor) {
@@ -402,10 +358,12 @@ export class PowerExecutionService {
     }
     for (const g of this.installation.machines)
       if (
-        g.enabled &&
-        g.automatic &&
-        (await this.verified(g)) &&
-        !(await this.store.list(g.machineId)).some((p) => !terminal(p))
+        this.lifecycle.shouldStartAutomatic({
+          enabled: g.enabled,
+          automatic: g.automatic,
+          verified: await this.verified(g),
+          executions: await this.store.list(g.machineId),
+        })
       ) {
         try {
           await this.start(g.machineId, false);
@@ -426,48 +384,25 @@ export class PowerExecutionService {
         !this.fence(s, p, g) ||
         (p.deadlineMs !== null && now >= p.deadlineMs)
       ) {
-        const n = this.next(p);
-        n.phase = "manual";
-        n.observedPower = "unknown";
-        n.reasons = [
-          "Cancellation could not be confirmed before fence/deadline; manual inspection required",
-        ];
-        await this.store.write(
-          s,
-          n,
+        const transition = this.lifecycle.markManual(
           p,
-          ownsDrain(s.context, p)
-            ? [
-                this.machine(
-                  p,
-                  "power_lifecycle='unknown',observed_power='unknown'",
-                ),
-              ]
-            : [],
+          now,
+          "Cancellation could not be confirmed before fence/deadline; manual inspection required",
+          ownsDrain(s.context, p),
         );
+        await this.store.write(s, transition.execution, p, transition.effects);
         return;
       }
       if (
         p.resumeWakeOnDemand &&
-        p.acceptedReceiptId &&
-        p.acceptedAtMs !== null &&
-        now - p.acceptedAtMs >= 120000 &&
-        host &&
-        now - host.receivedAtMs > 30000 &&
+        this.lifecycle.canExpectOff(p, host?.receivedAtMs, now) &&
         s.data.demands.some((d) => d.deadlineMs > now) &&
         g?.automatic &&
         (await this.verified(g))
       ) {
-        const n = this.next(p);
-        n.phase = "off_expected";
-        n.observedPower = "unknown";
-        n.reasons = [];
-        await this.store.write(s, n, p, [
-          this.machine(
-            p,
-            "power_lifecycle='off_expected',observed_power='unknown'",
-          ),
-        ]);
+        const transition = this.lifecycle.expectOff(p, now);
+        const n = { ...transition.execution, reasons: [] };
+        await this.store.write(s, n, p, transition.effects);
       }
       return;
     }
@@ -479,14 +414,12 @@ export class PowerExecutionService {
         (await this.verified(g)) &&
         this.fence(s, p, g)
       ) {
-        const n = this.next(p);
-        n.phase = "waking";
-        n.deadlineMs = Math.min(
-          p.deadlineMs ?? Infinity,
-          now + 300000,
-          ...demands.map((d) => d.deadlineMs),
+        const transition = this.lifecycle.requestWake(
+          p,
+          now,
+          Math.min(...demands.map((d) => d.deadlineMs)),
         );
-        await this.store.write(s, n, p);
+        await this.store.write(s, transition.execution, p, transition.effects);
         return;
       }
       if (
@@ -518,126 +451,14 @@ export class PowerExecutionService {
     const reasons = this.shutdownReasons(s, now, p),
       key = executionConditionKey(c, p);
     if (["shutdown_requested", "off_expected", "waking"].includes(p.phase)) {
-      // Reuse the Host rule: authenticated, unrevoked, observed <= received <= now, both <=30s.
-      // Partial/unknown presence may still be fresh evidence and must cancel; stale cache is not new.
-      const freshHost =
-        evaluateMachineAdmission(c.admission, now).hostObservation.state ===
-        "fresh";
-      if (
-        p.phase === "waking" &&
-        p.wakeAttempts > 0 &&
-        freshHost &&
-        host?.authenticated &&
-        Date.parse(host.snapshot.observedAt) > (p.acceptedAtMs ?? now) &&
-        host.snapshot.osBootId !== undefined &&
-        host.snapshot.osBootId !== p.bootId &&
-        !powerReadyReasons(c, now).length
-      ) {
-        const n = this.next(p);
-        n.phase = "ready";
-        n.observedPower = "on";
-        n.recoveredBootId = host.snapshot.osBootId;
-        n.reasons = [];
-        await this.store.write(s, n, p, [
-          this.machine(
-            p,
-            "admission='enabled',desired_power='on',observed_power='on',power_lifecycle='idle',machine_epoch=machine_epoch+1,version=version+1",
-          ),
-        ]);
-        return;
-      }
-      if (
-        ["off_expected", "waking"].includes(p.phase) &&
-        host?.authenticated &&
-        host.snapshot.osBootId === p.bootId &&
-        freshHost
-      ) {
-        await this.cancel(
-          s,
-          p,
-          "Fresh same-boot online evidence invalidated expected-off",
-        );
-        return;
-      }
-      if (
-        c.admission.claims.length ||
-        c.admission.holds.length ||
-        c.operations.some(
-          (o) =>
-            o.kind !== "power.execution" &&
-            ["planned", "running", "unknown"].includes(o.state),
-        )
-      ) {
-        await this.cancel(
-          s,
-          p,
-          "New claim, Hold or unresolved operation cancelled power cycle",
-        );
-        return;
-      }
-      if (
-        freshHost &&
-        host?.authenticated &&
-        host.snapshot.osBootId === p.bootId &&
-        host.receivedAtMs > (p.acceptedAtMs ?? now) &&
-        reasons.length &&
-        !reasons.every((r) => r.includes("Node"))
-      ) {
-        await this.cancel(
-          s,
-          p,
-          "New online safety evidence invalidated shutdown",
-        );
-        return;
-      }
-      if (p.deadlineMs !== null && now >= p.deadlineMs) {
-        const n = this.next(p);
-        n.phase = "manual";
-        n.observedPower = "unknown";
-        n.reasons = [
-          "Original cycle deadline exhausted; inspect without another shutdown",
-        ];
-        await this.store.write(s, n, p, [
-          this.machine(p, "observed_power='unknown',power_lifecycle='unknown'"),
-        ]);
-        return;
-      }
-      if (
-        p.phase === "shutdown_requested" &&
-        p.acceptedReceiptId &&
-        p.acceptedAtMs !== null &&
-        now - p.acceptedAtMs >= 120000 &&
-        host &&
-        now - host.receivedAtMs > 30000
-      ) {
-        const n = this.next(p);
-        n.phase = "off_expected";
-        n.observedPower = "unknown";
-        await this.store.write(s, n, p, [
-          this.machine(
-            p,
-            "power_lifecycle='off_expected',observed_power='unknown'",
-          ),
-        ]);
-        return;
-      }
-      if (
-        p.phase === "waking" &&
-        p.wakeAttempts < 3 &&
-        (p.nextWakeAtMs === null || now >= p.nextWakeAtMs)
-      ) {
-        const n = this.next(p);
-        n.wakeAttempts++;
-        n.nextWakeAtMs = now + 30000;
-        // Reserve attempt before UDP; lost send consumes an attempt, recovery cannot double-send it.
-        await this.store.write(s, n, p, [
-          this.machine(
-            p,
-            "power_lifecycle='waking',wake_attempt_count=?,wake_not_before_ms=?",
-            [n.wakeAttempts, n.nextWakeAtMs],
-          ),
-        ]);
-        await this.wol(g!.route);
+      const decision = this.lifecycle.observeAfterShutdown(p, c, reasons, now);
+      if (decision.action === "cancel") {
+        await this.cancel(s, p, decision.reason);
+      } else if (decision.action !== "wait") {
+        const { execution, effects } = decision.transition;
+        await this.store.write(s, execution, p, effects);
+        // Reserving the attempt before UDP prevents recovery from sending the same attempt twice.
+        if (decision.action === "wake") await this.wol(g!.route);
       }
       return;
     }
@@ -666,52 +487,16 @@ export class PowerExecutionService {
       await this.wol(g!.route);
       return;
     }
-    const n = this.next(p);
-    n.reasons = reasons;
-    n.conditionKey = key;
-    n.lastEvaluationAtMs = now;
-    n.idleSinceMs =
-      reasons.length ||
-      (p.qualification &&
-        p.onlineWolAtMs !== null &&
-        (!host || host.receivedAtMs <= p.onlineWolAtMs))
-        ? null
-        : key === p.conditionKey && now - p.lastEvaluationAtMs <= 30000
-          ? (p.idleSinceMs ?? now)
-          : now;
-    const extra: Statement[] = [];
-    if (
-      n.idleSinceMs !== null &&
-      now - n.idleSinceMs >= g!.idleSeconds * 1000
-    ) {
-      n.phase = "draining";
-      n.machineEpoch++;
-      n.machineVersion++;
-      n.deadlineMs = now + 300000;
-      extra.push({
-        kind: "run",
-        sql: "UPDATE machines SET admission='draining',machine_epoch=machine_epoch+1,version=version+1,power_lifecycle='draining',power_cycle_id=?,power_transition_id=?,power_transition_deadline_ms=?,updated_at_ms=? WHERE id=? AND machine_epoch=? AND admission='enabled'",
-        params: [p.id, p.id, n.deadlineMs, now, p.machineId, p.machineEpoch],
-        expectChanges: 1,
-      });
-      extra.push({
-        kind: "run",
-        sql: "INSERT INTO agent_commands(id,agent_id,operation_id,sequence,controller_epoch,machine_epoch,kind,payload_json,request_hash,state,not_after_ms,created_at_ms) VALUES(?,?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM agent_commands WHERE agent_id=?),?,?,'power.shutdown',?,?,'queued',?,?)",
-        params: [
-          p.id,
-          p.agentId,
-          p.id,
-          p.agentId,
-          p.controllerEpoch,
-          n.machineEpoch,
-          JSON.stringify({ cycleId: p.id, guardHash: p.guardHash }),
-          p.bindingHash,
-          n.deadlineMs,
-          now,
-        ],
-      });
-    }
-    await this.store.write(s, n, p, extra);
+    const transition = this.lifecycle.observeIdle({
+      current: p,
+      now,
+      writeAtMs: this.now(),
+      reasons,
+      conditionKey: key,
+      hostReceivedAtMs: host?.receivedAtMs,
+      idleSeconds: g!.idleSeconds,
+    });
+    await this.store.write(s, transition.execution, p, transition.effects);
   }
   /** Caller has authenticated the Host credential/session. No administrative synthetic receipt path. */
   async hostEvent(agentId: string, event: HostPowerEvent) {
@@ -783,17 +568,18 @@ export class PowerExecutionService {
     }
     if (p.phase === "draining") {
       if (event.event === "prepared" && event.token) {
-        const n = this.next(p);
-        n.phase = "committing";
-        n.token = event.token;
-        n.tokenExpiresAtMs = this.now() + 5000;
-        await this.store.write(s, n, p);
+        const transition = this.lifecycle.markCommitting(
+          p,
+          this.now(),
+          event.token,
+        );
+        await this.store.write(s, transition.execution, p, transition.effects);
         return {
           action: "commit",
           cycleId: p.id,
           machineEpoch: p.machineEpoch,
-          token: n.token,
-          expiresAtMs: n.tokenExpiresAtMs,
+          token: transition.execution.token,
+          expiresAtMs: transition.execution.tokenExpiresAtMs,
         };
       }
       return {
@@ -812,34 +598,14 @@ export class PowerExecutionService {
       p.tokenExpiresAtMs !== null &&
       this.now() <= p.tokenExpiresAtMs
     ) {
-      const n = this.next(p);
-      n.phase = "shutdown_requested";
-      n.acceptedAtMs = this.now();
-      n.acceptedReceiptId = randomUUID();
-      n.observedPower = "unknown";
-      n.token = null;
-      n.tokenExpiresAtMs = null;
-      await this.store.write(s, n, p, [
-        {
-          kind: "run",
-          sql: "INSERT INTO agent_receipts(id,command_id,agent_id,agent_boot_id,receipt_sequence,phase,request_hash,result_json,observed_at_ms,received_at_ms) VALUES(?,?,?,?,0,'accepted',?,?,?,?)",
-          params: [
-            n.acceptedReceiptId,
-            p.id,
-            p.agentId,
-            event.bootId,
-            p.bindingHash,
-            JSON.stringify({ accepted: true, force: false, cycleId: p.id }),
-            this.now(),
-            this.now(),
-          ],
-        },
-        this.machine(
-          p,
-          "power_lifecycle='shutdown_requested',desired_power='off',observed_power='unknown',shutdown_operation_id=?,accepted_shutdown_receipt_id=?,shutdown_accepted_at_ms=?,wake_not_before_ms=?",
-          [p.id, n.acceptedReceiptId, n.acceptedAtMs, n.acceptedAtMs + 120000],
-        ),
-      ]);
+      const transition = this.lifecycle.acceptShutdown(p, {
+        now: this.now(),
+        receiptId: randomUUID(),
+        agentBootId: event.bootId,
+        observedAtMs: this.now(),
+        receivedAtMs: this.now(),
+      });
+      await this.store.write(s, transition.execution, p, transition.effects);
       return none;
     }
     return none;

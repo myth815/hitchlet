@@ -2,6 +2,7 @@ import type { OperationWorker } from "../../execution/index.js";
 import type {
   ConsumerTicketLifecycle,
   LeaseService,
+  TicketService,
 } from "../../tickets/index.js";
 
 type BackgroundKind =
@@ -29,6 +30,25 @@ type ControllerBackgroundOptions = Readonly<{
   cacheIntervalMs?: number;
   cleanupIntervalMs?: number;
 }>;
+
+/**
+ * Reconciles existing operations, reserves waiting Tickets and executes their new operations.
+ * @param worker - Existing operation reconciliation and the independent image retry pass.
+ * @param tickets - Ticket placement through its public application port.
+ * @param onValidationFailure - Reports image retry failures without failing Ticket scheduling.
+ * @returns Completion of this scheduling pass.
+ */
+export async function reconcileTicketScheduling(
+  worker: Pick<OperationWorker, "reconcileScheduledWork" | "reconcile">,
+  tickets: Pick<TicketService, "reserveNext">,
+  onValidationFailure?: (error: unknown) => void,
+): Promise<void> {
+  await worker.reconcileScheduledWork(onValidationFailure);
+  for (let index: number = 0; index < 32; index += 1) {
+    if (!(await tickets.reserveNext())) break;
+  }
+  await worker.reconcile();
+}
 
 /**
  * Runs the durable lease passes in order, independently of external operation I/O.

@@ -1,5 +1,6 @@
 import type { OperationWorker } from "../operations/operation-worker.js";
 import type { LeaseService, TicketService } from "../../tickets/index.js";
+import { reconcileTicketScheduling } from "../../entrypoints/background/controller-lanes.js";
 
 /** Keeps startup replay on the main lane and delays new reservations until it settles. */
 export function createTartRecoveryTick(input: {
@@ -9,6 +10,7 @@ export function createTartRecoveryTick(input: {
   >;
   tickets: Pick<TicketService, "reserveNext">;
   leases: Pick<LeaseService, "reconcilePending">;
+  onValidationFailure?: (error: unknown) => void;
 }) {
   let initialRecoveryComplete = false;
   let running = false;
@@ -17,14 +19,15 @@ export function createTartRecoveryTick(input: {
     running = true;
     try {
       if (!initialRecoveryComplete) {
-        await input.worker.reconcileBeforeScheduling();
+        await input.worker.reconcileBeforeScheduling(input.onValidationFailure);
         await input.leases.reconcilePending();
         initialRecoveryComplete = true;
       }
-      await input.worker.reconcileScheduledWork();
-      for (let index = 0; index < 32; index++)
-        if (!(await input.tickets.reserveNext())) break;
-      await input.worker.reconcile();
+      await reconcileTicketScheduling(
+        input.worker,
+        input.tickets,
+        input.onValidationFailure,
+      );
     } finally {
       running = false;
     }

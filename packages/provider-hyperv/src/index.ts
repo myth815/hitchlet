@@ -23,3 +23,5 @@ export {
   type HyperVSshProbeInput,
 } from "./hyperv-ssh-readiness.js";
 export { HyperVSshRelay } from "./hyperv-ssh-relay.js";
+
+export { hypervExecutionPolicy } from "./execution-policy.js";

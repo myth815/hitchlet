@@ -19,3 +19,10 @@ export {
     shutdownReasons,
     type PowerContext,
 } from "./power/power-policy.js";
+export {
+    PowerExecutionLifecycle,
+    type PowerExecutionEffect,
+    type PowerExecutionTransition,
+    type PowerMachinePatch,
+    type PowerMaintenanceHoldReleaseEffect,
+} from "./power/power-execution.js";

@@ -1,17 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { StorageError, type Storage } from "../../persistence/index.js";
 import { ApplicationError } from "../../common/application-error.js";
-import {
-  validAttestedCapability,
-  passedCapabilityScopes,
-  PORTAINER_FILTERED_SCOPES,
-} from "../capabilities/attested-capability.js";
-import { isNodeObservationFresh } from "../../capacity/index.js";
+import { validAttestedCapability } from "@hitchlet/inventory";
+import { PortainerCapabilityQualification } from "@hitchlet/inventory";
 import {
   evaluateMachineAdmission,
+  hasValidUnmanagedComputeConsent,
+  machinePolicyUpdateReasons,
+  isNodeObservationFresh,
   resourceKeys,
   zeroResources,
-} from "../../capacity/index.js";
+} from "@hitchlet/capacity";
 import {
   loadMachineAdmission,
   machineAdmissionFence,
@@ -36,6 +35,9 @@ import {
 } from "../../persistence/row-values.js";
 
 export class SQLiteMachineNodeStore {
+  private readonly portainerQualification =
+    new PortainerCapabilityQualification();
+
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
@@ -248,12 +250,13 @@ export class SQLiteMachineNodeStore {
   }) {
     const policy = HumanUsePolicySchema.parse(input.policy),
       now = this.now();
-    validateComputeConsent(policy, now);
+    if (!hasValidUnmanagedComputeConsent(policy, now))
+      throw new ApplicationError("invalid_request");
     const snapshot = await loadMachineAdmission(this.db, input.machineId, now);
     if (snapshot.data.machine?.version !== input.expectedVersion)
       throw new ApplicationError("conflict");
     const proposed = { ...snapshot, context: policyContext(snapshot, policy) };
-    const updateDisabledReasons = policyUpdateReasons(proposed);
+    const updateDisabledReasons = machinePolicyUpdateReasons(proposed.context);
     return {
       machine: projectMachine(proposed, now),
       canApply: updateDisabledReasons.length === 0,
@@ -269,16 +272,12 @@ export class SQLiteMachineNodeStore {
   }) {
     const policy = HumanUsePolicySchema.parse(input.policy),
       time = this.now();
-    validateComputeConsent(policy, time);
+    if (!hasValidUnmanagedComputeConsent(policy, time))
+      throw new ApplicationError("invalid_request");
     const snapshot = await loadMachineAdmission(this.db, input.machineId, time);
     if (snapshot.data.machine?.version !== input.expectedVersion)
       throw new ApplicationError("conflict");
-    if (
-      policyUpdateReasons({
-        ...snapshot,
-        context: policyContext(snapshot, policy),
-      }).length
-    )
+    if (machinePolicyUpdateReasons(policyContext(snapshot, policy)).length)
       throw new ApplicationError("invalid_request");
     try {
       await this.db.batchTransaction([
@@ -909,8 +908,7 @@ export class SQLiteMachineNodeStore {
       "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.capabilities_json,n.version,m.architecture,m.admission AS machine_admission,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='portainer' AND n.admission='disabled'",
       [input.nodeId],
     );
-    const checkedAt = Date.parse(input.checkedAt),
-      now = this.now(),
+    const now = this.now(),
       validForSeconds = input.validForSeconds ?? 3600;
     if (
       !node ||
@@ -924,65 +922,21 @@ export class SQLiteMachineNodeStore {
       string,
       unknown
     >;
-    if (
-      String(node.native_id) !== input.engineId ||
-      providerEvidence.dockerVersion !== input.dockerVersion ||
-      providerEvidence.portainerVersion !== input.portainerVersion ||
-      String(node.architecture) !== input.architecture ||
-      input.checkedAt === "" ||
-      !Number.isFinite(checkedAt) ||
-      checkedAt > now + 30_000 ||
-      checkedAt < now - 30 * 60_000 ||
-      !Number.isSafeInteger(validForSeconds) ||
-      validForSeconds < 3600 ||
-      validForSeconds > 30 * 24 * 3600 ||
-      !passedCapabilityScopes(input.report.scopes, ["resourceLimits"])
-    )
-      throw new RangeError(
-        "Manual test report must match the current Engine and include passed resource-limit evidence",
-      );
     const revisions = await this.db.all<Row>(
       `SELECT id,policy_json FROM network_profile_revisions WHERE id IN (${input.networkProfileRevisionIds.map(() => "?").join(",")})`,
       [...input.networkProfileRevisionIds],
     );
-    if (revisions.length !== input.networkProfileRevisionIds.length)
-      throw new RangeError(
-        "Capability report references an unknown network revision",
-      );
-    const filteredRevisions = revisions.filter(
-      (revision) =>
-        parseJson(String(revision.policy_json)).dockerMode !== "bridge",
-    );
-    const filteredVerified = passedCapabilityScopes(
-      input.report.scopes,
-      PORTAINER_FILTERED_SCOPES,
-    );
-    if (filteredRevisions.length && !filteredVerified)
-      throw new RangeError(
-        "Filtered Docker revisions require all six passed test scopes",
-      );
     const storageRevisions = input.storageProfileRevisionIds ?? [];
-    if (storageRevisions.length) {
-      if (
-        !input.report.storageScopes ||
-        Object.keys(input.report.storageScopes).length !== 4
-      )
-        throw new RangeError("Storage attestation requires four passed scopes");
-      const found = await this.db.all<Row>(
-        `SELECT id FROM storage_profile_revisions WHERE id IN (${storageRevisions.map(() => "?").join(",")})`,
-        storageRevisions,
-      );
-      if (found.length !== storageRevisions.length)
-        throw new RangeError("Unknown storage revision");
-    }
+    const foundStorageRevisions = storageRevisions.length
+      ? await this.db.all<Row>(
+          `SELECT id FROM storage_profile_revisions WHERE id IN (${storageRevisions.map(() => "?").join(",")})`,
+          storageRevisions,
+        )
+      : [];
     const config = parseJson(String(node.config_json)) as Record<
       string,
       unknown
     >;
-    if (config.executionMode !== "portainer" || !config.runtimeProfile)
-      throw new RangeError(
-        "Runtime Agent and network baseline must be configured before capability attestation",
-      );
     if (node.pool_id === undefined || node.pool_id === null)
       throw new Error("Node capacity pool is unavailable");
     const pool = await this.db.get<Row>(
@@ -990,66 +944,45 @@ export class SQLiteMachineNodeStore {
       [node.pool_id],
     );
     if (!pool) throw new Error("Node capacity pool is unavailable");
-    const capabilityFingerprint = hash(
-      JSON.stringify({
-        engineId: input.engineId,
-        connectionRevisionId: String(node.current_revision_id),
-        dockerVersion: input.dockerVersion,
-        portainerVersion: input.portainerVersion,
-        architecture: input.architecture,
-        checkedAt: input.checkedAt,
-        networkProfileRevisionIds: input.networkProfileRevisionIds,
-        storageProfileRevisionIds: storageRevisions,
-        report: input.report,
-      }),
-    );
     const previousCapabilities = parseJson(String(node.capabilities_json)) as
       | Record<string, unknown>
       | undefined;
-    const admissionMode =
-      previousCapabilities?.admissionMode === "observed_host"
-        ? "observed_host"
-        : "constant_online_manual_inventory";
-    const capability = {
-      cpuHardLimit: "verified",
-      memoryHardLimit: "verified",
-      scratchHardLimit: "unsupported",
-      networkPolicyEnforcement: filteredVerified ? "verified" : "unsupported",
-      storagePolicyEnforcement: storageRevisions.length
-        ? "verified"
-        : "unsupported",
-      supportedAccess: passedCapabilityScopes(input.report.scopes, [
-        "sshBootstrap",
-      ])
-        ? ["ssh"]
-        : [],
-      resourceKinds: ["container"],
-      architectures: [input.architecture],
-      guestOs: ["linux"],
+    const qualification = this.portainerQualification.qualify({
+      engineId: input.engineId,
+      expectedEngineId: String(node.native_id),
+      dockerVersion: input.dockerVersion,
+      expectedDockerVersion: String(providerEvidence.dockerVersion),
+      portainerVersion: input.portainerVersion,
+      expectedPortainerVersion: String(providerEvidence.portainerVersion),
+      architecture: input.architecture,
+      expectedArchitecture: String(node.architecture),
+      checkedAt: input.checkedAt,
+      now,
+      validForSeconds,
+      report: input.report,
+      connectionRevisionId: String(node.current_revision_id),
+      networkProfileRevisionIds: input.networkProfileRevisionIds,
+      networkRevisions: revisions.map((revision) => ({
+        id: String(revision.id),
+        dockerMode: String(parseJson(String(revision.policy_json)).dockerMode),
+      })),
+      storageProfileRevisionIds: storageRevisions,
+      foundStorageRevisionIds: foundStorageRevisions.map((revision) =>
+        String(revision.id),
+      ),
+      runtimeConfigured:
+        config.executionMode === "portainer" && Boolean(config.runtimeProfile),
       capacity: {
         cpuMillis: integer(pool.total_cpu_millis),
         memoryMiB: integer(pool.total_memory_mib),
         scratchMiB: integer(pool.total_scratch_mib),
       },
-      verifiedNetworkProfileRevisionIds: filteredVerified
-        ? filteredRevisions.map((revision) => String(revision.id))
-        : [],
-      verifiedStorageProfileRevisionIds: [...storageRevisions],
-      providerVersion: `Portainer/${input.portainerVersion}; Docker/${input.dockerVersion}`,
-      expiresAt: new Date(checkedAt + validForSeconds * 1000).toISOString(),
-      observedAt: new Date(checkedAt).toISOString(),
-      evidenceValidForSeconds: validForSeconds,
-      capabilityFingerprint,
-      admissionMode,
-      connectionRevisionId: String(node.current_revision_id),
-      engineId: input.engineId,
-      dockerVersion: input.dockerVersion,
-      portainerVersion: input.portainerVersion,
-      architecture: input.architecture,
-      offline: false,
-      powerEnabled: false,
-      manualReport: input.report,
-    };
+      previousAdmissionMode: previousCapabilities?.admissionMode,
+    });
+    const checkedAt = qualification.checkedAtMs;
+    const capabilityFingerprint = qualification.capabilityFingerprint;
+    const capability = qualification.capability;
+    const admissionMode = String(capability.admissionMode);
     const time = this.now();
     await this.db.batchTransaction([
       {
@@ -1322,41 +1255,6 @@ export class SQLiteMachineNodeStore {
   }
 }
 
-/** Policy ceilings can be reduced below existing use: those claims remain charged and new
- * admission stops. A new physical reserve may not confiscate already occupied capacity. */
-function validateComputeConsent(policy: HumanUsePolicy, now: number) {
-  const until = policy.unmanagedComputeConsentUntilMs;
-  if (until !== undefined && (until <= now || until > now + 3_600_000))
-    throw new ApplicationError("invalid_request");
-}
-
-function policyUpdateReasons(snapshot: MachineAdmissionSnapshot): string[] {
-  const roots = snapshot.context.pools.filter(
-    (p) => p.parentAllocationId === null,
-  );
-  const root = roots[0],
-    policy = snapshot.context.policy;
-  if (!root || roots.length !== 1 || !policy)
-    return ["One physical root pool and valid policy are required"];
-  const used = snapshot.context.claims
-    .filter((c) => c.poolId === root.id && c.state !== "released")
-    .reduce(
-      (sum, c) => ({
-        cpuMillis: sum.cpuMillis + c.resources.cpuMillis,
-        memoryMiB: sum.memoryMiB + c.resources.memoryMiB,
-        scratchMiB: sum.scratchMiB + c.resources.scratchMiB,
-      }),
-      zeroResources(),
-    );
-  return resourceKeys.flatMap((k) =>
-    policy.systemReserve[k] + policy.unattendedMaximum[k] > root.capacity[k] ||
-    policy.systemReserve[k] + policy.attendedMaximum[k] > root.capacity[k]
-      ? [`Policy ${k} ceiling plus reserve exceeds root capacity`]
-      : used[k] + policy.systemReserve[k] > root.capacity[k]
-        ? [`Reserve ${k} conflicts with unreleased physical claims`]
-        : [],
-  );
-}
 function projectMachine(snapshot: MachineAdmissionSnapshot, now: number) {
   const { context, data } = snapshot,
     machine = data.machine!;

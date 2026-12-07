@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { HitchletClient, type EnvironmentView } from "@hitchlet/sdk";
+import {
+  EnvironmentAvailability,
+  EnvironmentPhase,
+  EnvironmentReturnProgress,
+  HitchletClient,
+  type EnvironmentView,
+} from "@hitchlet/sdk";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
@@ -98,9 +104,13 @@ it("fits a full Hyper-V to Docker chain into a viewport narrower than the standa
   );
 });
 
-it.each([false, true])(
-  "keeps the node detail and resolves the requested allocation card (archived: %s)",
-  async (archived) => {
+it.each([
+  [false, true],
+  [true, true],
+  [false, false],
+] as const)(
+  "keeps node detail and displays server lifecycle (archived: %s, lifecycle present: %s)",
+  async (archived, lifecyclePresent) => {
     const host = resource("machine", machineId, "Windows", null);
     const pool = resource("pool", childPoolId, "Docker pool", host.key);
     const docker = resource("node", runtimeId, "Docker", pool.key);
@@ -189,6 +199,21 @@ it.each([false, true])(
       desiredState: archived ? "absent" : "present",
       observedState: archived ? "absent" : "running",
       cleanupStatus: archived ? "complete" : "pending",
+      ...(lifecyclePresent
+        ? {
+            lifecycle: {
+              phase: archived
+                ? EnvironmentPhase.Released
+                : EnvironmentPhase.Delivered,
+              availability: archived
+                ? EnvironmentAvailability.Unavailable
+                : EnvironmentAvailability.Available,
+              returnProgress: archived
+                ? EnvironmentReturnProgress.Complete
+                : EnvironmentReturnProgress.NotRequested,
+            },
+          }
+        : {}),
       drainRequested: false,
       createdAt: date,
       updatedAt: date,
@@ -231,7 +256,9 @@ it.each([false, true])(
     expect(view.textContent).not.toContain("依赖树与常开 Hold");
     expect(environmentRead).toHaveBeenCalledExactlyOnceWith(tenantB);
     const allocation = view.querySelector('[aria-label="对应分配"]');
-    expect(allocation?.textContent).toContain(archived ? "已释放" : "运行中");
+    expect(allocation?.textContent).toContain(
+      lifecyclePresent ? (archived ? "已释放" : "运行中") : "状态未提供",
+    );
     expect(
       allocation?.querySelector(
         `a[href="/environments/${tenantB}?scope=managed&show=all"]`,

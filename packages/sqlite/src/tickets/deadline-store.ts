@@ -4,6 +4,7 @@ import type {
   TicketDeadlineStore,
   TicketTermination,
 } from "@hitchlet/tickets";
+import { allocatedTerminationEffects } from "./termination-store.js";
 
 type Row = Record<string, string | number | bigint | null>;
 
@@ -99,17 +100,6 @@ export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
         ],
         expectChanges: 1,
       },
-      {
-        kind: "run",
-        sql: "UPDATE allocations SET desired_state='absent',control_version=control_version+1,version=version+1,updated_at_ms=? WHERE ticket_id=? AND desired_state<>'absent' AND (? IS NULL OR control_version=?)",
-        params: [
-          now,
-          id,
-          input.expectedControlVersion ?? null,
-          input.expectedControlVersion ?? null,
-        ],
-        expectChanges: 1,
-      },
       ...(input.auditOperationId
         ? [
             {
@@ -126,53 +116,17 @@ export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
             },
           ]
         : []),
-      {
-        kind: "run",
-        sql: "UPDATE leases SET state='revoking',version=version+1,updated_at_ms=? WHERE ticket_id=? AND state IN ('pending','active')",
-        params: [now, id],
-      },
-      {
-        kind: "run",
-        sql: "UPDATE lease_renewals SET state='cancelled',rejection_json=json_object('code','termination_requested'),version=version+1,updated_at_ms=? WHERE lease_id IN (SELECT id FROM leases WHERE ticket_id=?) AND state='pending'",
-        params: [now, id],
-      },
-      {
-        kind: "run",
-        sql: "UPDATE operations SET state='cancelled',version=version+1,updated_at_ms=? WHERE id IN (SELECT operation_id FROM lease_renewals WHERE lease_id IN (SELECT id FROM leases WHERE ticket_id=?) AND state='cancelled') AND kind='lease.renew' AND state='planned'",
-        params: [now, id],
-      },
-      {
-        kind: "run",
-        sql: "UPDATE operations SET state='cancelled',version=version+1,owner_token=NULL,locked_until_ms=NULL,updated_at_ms=? WHERE allocation_id=(SELECT id FROM allocations WHERE ticket_id=?) AND kind='allocation.provision' AND state='planned'",
-        params: [now, id],
-      },
-      {
-        kind: "run",
-        sql: "INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms) SELECT ?,o.installation_id,a.id,a.runtime_identity_id,o.connection_revision_id,a.image_artifact_id,a.generation,a.control_version,o.controller_epoch,'allocation.cleanup','cleanup',a.id||':cleanup:'||a.generation||':'||a.control_version,'planned',?,json_object('reason',?,'purpose','tenant','executionMode',json_extract(o.intent_json,'$.executionMode')),?,?,?,? FROM allocations a JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.ticket_id=?",
-        params: [
-          cleanupId,
-          requestHash,
-          reason,
-          now,
-          now + 30_000,
-          now,
-          now,
-          id,
-        ],
-        expectChanges: 1,
-      },
-      {
-        kind: "run",
-        sql: "INSERT INTO events(aggregate_type,aggregate_id,aggregate_version,event_type,occurred_at_ms,payload_json) SELECT 'ticket',id,version,'ticket.terminated',?,? FROM tickets WHERE id=? AND phase='releasing'",
-        params: [
-          now,
-          JSON.stringify({
-            reason,
-            ...(input.detail ? { detail: input.detail } : {}),
-          }),
-          id,
-        ],
-      },
+      ...allocatedTerminationEffects({
+        ticketId: id,
+        cleanupId,
+        requestHash,
+        reason,
+        now,
+        ...(input.expectedControlVersion === undefined
+          ? {}
+          : { expectedControlVersion: input.expectedControlVersion }),
+        ...(input.detail === undefined ? {} : { detail: input.detail }),
+      }),
     ]);
   }
 }

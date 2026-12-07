@@ -1673,6 +1673,7 @@ it("exposes a durable acquire-key rejection through the built SDK and keeps it r
     sdk.tickets.acquire(request, { idempotencyKey: key }),
   ).rejects.toMatchObject({
     operationOutcome: "rejected",
+    statusCode: 422,
     code: "invalid_request",
   });
   expect(
@@ -1682,10 +1683,10 @@ it("exposes a durable acquire-key rejection through the built SDK and keeps it r
   ).toEqual({ n: 0n });
   expect(
     await f.db.get(
-      "SELECT ticket_id FROM idempotency_keys WHERE consumer_id=? AND idempotency_key=?",
+      "SELECT ticket_id,response_status FROM idempotency_keys WHERE consumer_id=? AND idempotency_key=?",
       [f.consumerId, key],
     ),
-  ).toEqual({ ticket_id: null });
+  ).toEqual({ ticket_id: null, response_status: null });
 });
 
 it("returns the existing Ticket rather than rejection when the same acquire key already succeeded", async () => {

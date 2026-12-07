@@ -50,6 +50,10 @@ export interface AllocationAttempt
     readonly desiredPresent: boolean;
     /** Number of attempts counted by the durable claim. */
     readonly attemptCount: number;
+    /** Whether this claim requires a durable create ownership journal. */
+    readonly requiresCreateJournal: boolean;
+    /** Number of attempts after which to inspect, or null for journal-driven recovery. */
+    readonly createAttemptLimit: number | null;
 }
 
 /** Safe reason and timing supplied by the provider failure translator. */
@@ -68,12 +72,6 @@ export interface AllocationAttemptFailure
 /** Effects bound to one claimed operation by the controller. */
 export interface AllocationAttemptEffects
 {
-    /**
-     * Reads the frozen execution mode for the attempt.
-     * @returns The mode when recorded.
-     */
-    mode(): string | undefined;
-
     /**
      * Checks whether this create can be reconciled through its durable journal.
      * @returns Whether the claimed operation includes the supported journal.
@@ -139,8 +137,7 @@ export async function executeAllocationAttempt(
         return;
     }
 
-    const mode: string | undefined = effects.mode();
-    const trackFlight: boolean = attempt.provision && (mode === "portainer" || mode === "tart" || mode === "hyperv");
+    const trackFlight: boolean = attempt.provision && attempt.requiresCreateJournal;
     if (trackFlight)
     {
         calls.enter(attempt.allocationKey);
@@ -168,11 +165,11 @@ export async function executeAllocationAttempt(
 
         if (trackFlight)
         {
-            await withProvisionLease(effects.renew, provisionOrInspect.bind(undefined, effects, mode, attempt.attemptCount));
+            await withProvisionLease(effects.renew, provisionOrInspect.bind(undefined, effects, attempt));
         }
         else
         {
-            await provisionOrInspect(effects, mode, attempt.attemptCount);
+            await provisionOrInspect(effects, attempt);
         }
     }
     catch (error: unknown)
@@ -264,13 +261,11 @@ export async function recoverExhaustedProvision(
 /**
  * Selects another provision attempt or an inspection of the exhausted attempt.
  * @param effects - Current attempt's actual provider work.
- * @param mode - Frozen execution mode.
- * @param count - Attempt count recorded by the durable claim.
- * @remarks Portainer reconciles the actual create journal and Engine inventory.
+ * @param attempt - Frozen capabilities and attempt count recorded by the durable claim.
  */
-async function provisionOrInspect(effects: AllocationAttemptEffects, mode: string | undefined, count: number): Promise<void>
+async function provisionOrInspect(effects: AllocationAttemptEffects, attempt: AllocationAttempt): Promise<void>
 {
-    if (mode !== "portainer" && count >= 5)
+    if (attempt.createAttemptLimit !== null && attempt.attemptCount >= attempt.createAttemptLimit)
     {
         await effects.inspectExhaustedProvision();
     }

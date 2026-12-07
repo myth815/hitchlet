@@ -1,5 +1,3 @@
-import type { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
-
 /** Simulator mode registration with its exact provider and environment types. */
 interface SimulatorExecutionDefinition
 {
@@ -106,58 +104,4 @@ export function executionEnabled(
         return false;
     }
     return selection === mode || (Array.isArray(selection) && selection.includes(mode));
-}
-
-/**
- * Explains whether a consumer contract can use a registered provider family.
- * @param provider - Provider family recorded for the candidate.
- * @param contract - Normalized and authorized consumer request.
- * @param guestOs - Optional requested guest operating system.
- * @returns A stable incompatibility reason, or null when the request is supported.
- */
-export function environmentContractReason(
-    provider: unknown,
-    contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse>,
-    guestOs?: unknown,
-): string | null
-{
-    let definition: (typeof executionDefinitions)[ExecutionMode] | undefined;
-    const registered: readonly (typeof executionDefinitions)[ExecutionMode][] = Object.values(executionDefinitions);
-    for (const item of registered)
-    {
-        if (item.provider === provider)
-        {
-            definition = item;
-            break;
-        }
-    }
-    if (!definition || definition.kind !== contract.kind)
-    {
-        return "environment_kind_unsupported";
-    }
-    if (
-        typeof guestOs === "string" &&
-        (
-            (provider === "tart" && !["macos", "linux"].includes(guestOs)) ||
-            (provider === "portainer" && guestOs !== "linux") ||
-            (provider === "hyperv" && !["windows", "linux"].includes(guestOs))
-        )
-    )
-    {
-        return "guest_os_unsupported";
-    }
-    if (
-        (provider === "tart" || provider === "hyperv") &&
-        (
-            contract.resources.request.cpuMillis % 1000 !== 0 ||
-            contract.resources.isolation !== "virtual_machine" ||
-            contract.resources.scratchEnforcement !== "best_effort" ||
-            contract.access.protocol !== "ssh" ||
-            contract.storage.length > 0
-        )
-    )
-    {
-        return provider === "tart" ? "tart_contract_unsupported" : "hyperv_contract_unsupported";
-    }
-    return null;
 }

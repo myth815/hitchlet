@@ -1,6 +1,9 @@
 import React from "react";
 import {
   ComputeClientError,
+  EnvironmentAvailability,
+  EnvironmentPhase,
+  EnvironmentReturnProgress,
   type AuthenticatedPrincipal,
   type EnvironmentView,
   type HitchletClient,
@@ -22,14 +25,6 @@ import {
 type Machine = Awaited<ReturnType<HitchletClient["admin"]["machines"]>>[number];
 const noMachines: readonly Machine[] = [];
 
-const environmentStates: Readonly<Record<string, string>> = {
-  creating: "准备中",
-  running: "运行中",
-  stopped: "已停止",
-  unknown: "待查实",
-  absent: "已移除",
-  error: "失败",
-};
 function capacity(value: {
   cpuMillis: number;
   memoryMiB: number;
@@ -40,42 +35,44 @@ function capacity(value: {
 
 function environmentStatus(environment: EnvironmentView): string {
   const lifecycle = environment.lifecycle;
-  if (lifecycle) {
-    if (lifecycle.phase === "released") return "已释放";
-    if (lifecycle.returnProgress === "blocked") return "清理受阻";
-    if (lifecycle.phase === "reclaiming") return "回收中";
-    if (lifecycle.phase === "draining") return "排空中";
-    if (lifecycle.availability === "available") return "运行中";
-    if (lifecycle.availability === "unknown") return "待查实";
-    if (lifecycle.availability === "unavailable") return "当前不可用";
-    return "准备中";
-  }
-  if (environment.cleanupStatus === "complete") return "已释放";
-  if (environment.cleanupStatus === "blocked") return "清理受阻";
-  if (
-    environment.desiredState === "absent" ||
-    environment.ticketPhase === "releasing"
-  )
-    return "回收中";
-  if (environment.drainRequested) return "排空中";
-  return (
-    environmentStates[environment.observedState] ?? environment.observedState
-  );
+  if (!lifecycle) return "状态未提供";
+  if (lifecycle.phase === EnvironmentPhase.Released) return "已释放";
+  if (lifecycle.returnProgress === EnvironmentReturnProgress.Blocked)
+    return "清理受阻";
+  if (lifecycle.phase === EnvironmentPhase.Reclaiming) return "回收中";
+  if (lifecycle.phase === EnvironmentPhase.Draining) return "排空中";
+  if (lifecycle.availability === EnvironmentAvailability.Available)
+    return "运行中";
+  if (lifecycle.availability === EnvironmentAvailability.Unknown)
+    return "待查实";
+  if (lifecycle.availability === EnvironmentAvailability.Unavailable)
+    return "当前不可用";
+  return "准备中";
 }
 
 /** Displays return progress independently of the environment's technical state. */
 function environmentReturnLabel(environment: EnvironmentView): string {
   const progress = environment.lifecycle?.returnProgress;
-  if (
-    progress === "not_requested" ||
-    (progress === undefined &&
-      environment.desiredState !== "absent" &&
-      environment.ticketPhase !== "releasing" &&
-      environment.cleanupStatus !== "complete")
-  ) {
+  if (progress === undefined) return "状态未提供";
+  if (progress === EnvironmentReturnProgress.NotRequested)
     return "尚未开始归还";
-  }
-  return cleanupLabel(progress ?? environment.cleanupStatus);
+  return cleanupLabel(progress);
+}
+
+/**
+ * Chooses a presentation tone from the server's lifecycle.
+ * @param environment - Environment returned by the API.
+ * @returns The tone used by a status badge.
+ */
+function environmentStatusTone(
+  environment: EnvironmentView,
+): "success" | "danger" | "neutral" {
+  const lifecycle = environment.lifecycle;
+  if (lifecycle?.returnProgress === EnvironmentReturnProgress.Blocked)
+    return "danger";
+  if (lifecycle?.availability === EnvironmentAvailability.Available)
+    return "success";
+  return "neutral";
 }
 
 /** Reports an expired management session before forwarding a read failure. */
@@ -206,14 +203,7 @@ export function TicketEnvironmentSection({
               <dd>
                 <span
                   className="workbench-badge"
-                  data-tone={
-                    status === "运行中"
-                      ? "success"
-                      : entry.cleanupStatus === "blocked" ||
-                          entry.observedState === "error"
-                        ? "danger"
-                        : "neutral"
-                  }
+                  data-tone={environmentStatusTone(entry)}
                 >
                   {status}
                 </span>
@@ -272,7 +262,7 @@ function EnvironmentToolsAndStorage({
       )}
       {entry.storage.length ? (
         <>
-          {entry.cleanupStatus === "complete" ? (
+          {entry.lifecycle?.phase === EnvironmentPhase.Released ? (
             <p className="muted">归还前的存储配置</p>
           ) : null}
           <ul aria-label="存储配置">
@@ -481,13 +471,7 @@ function EnvironmentDetail({
         <h2>{entry.name}</h2>
         <span
           className="workbench-badge"
-          data-tone={
-            environmentStatus(entry) === "运行中"
-              ? "success"
-              : entry.cleanupStatus === "blocked"
-                ? "danger"
-                : "neutral"
-          }
+          data-tone={environmentStatusTone(entry)}
         >
           {environmentStatus(entry)}
         </span>

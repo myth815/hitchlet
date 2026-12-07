@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import { isIPv4 } from "node:net";
 import {
   canonicalRuntimeNetworkValue,
-  runtimeNetworkRulesMaterial,
   type RuntimeNetworkCommand,
   type RuntimeNetworkResult,
 } from "@hitchlet/contracts/internal";
+import { runtimeNetworkRulesMaterial } from "@hitchlet/runtime-client/iptables-rules";
 import { FileJournal } from "./journal.js";
 import { isFixedCommandTimeout, withCommandDeadline } from "./command-exec.js";
 import { LocalEngine } from "./engine.js";

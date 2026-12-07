@@ -15,6 +15,7 @@ import type {
 } from "@hitchlet/contracts/ticket-lifecycle";
 import type {
   AutomaticLeaseCandidate,
+  AutomaticLeaseCriteria,
   AutomaticLeaseWork,
   PendingRenewal,
   RenewableExecutionMode,
@@ -348,22 +349,33 @@ export class SQLiteRenewalStore
 
   /** Finds first acceptance and due renewals within an expressly approved usage window. */
   async automaticCandidates(
-    now: number,
+    criteria: AutomaticLeaseCriteria,
   ): Promise<readonly AutomaticLeaseCandidate[]> {
     const rows = await this.db.all<Row>(
-      `SELECT t.id AS ticket_id,t.consumer_id,l.generation,l.version AS lease_version
+      `SELECT t.id AS ticket_id,t.consumer_id,l.generation,l.version AS lease_version,
+      l.claimed_at_ms,l.claim_by_ms,l.expires_at_ms,l.renew_until_ms,l.starts_at_ms,
+      json_extract(t.accepted_contract_json,'$.automaticLeaseHorizonSeconds') AS automatic_horizon_seconds,
+      json_extract(t.request_json,'$.lease.requestedSeconds') AS requested_seconds
       FROM tickets t JOIN leases l ON l.ticket_id=t.id
       WHERE t.phase='ready' AND json_extract(t.accepted_contract_json,'$.automaticLease')=1
       AND l.state='active' AND l.expires_at_ms>? AND l.renew_until_ms>?
       AND ((l.claimed_at_ms IS NULL AND l.claim_by_ms>?) OR
         (l.claimed_at_ms IS NOT NULL
-         AND l.expires_at_ms<MIN(l.renew_until_ms,l.starts_at_ms+1000*json_extract(t.accepted_contract_json,'$.automaticLeaseHorizonSeconds'))
-         AND l.expires_at_ms<=?+MAX(2000,MIN(30000,500*json_extract(t.request_json,'$.lease.requestedSeconds')))))
+          AND l.expires_at_ms<MIN(l.renew_until_ms,l.starts_at_ms+1000*json_extract(t.accepted_contract_json,'$.automaticLeaseHorizonSeconds'))
+          AND l.expires_at_ms<=?+MAX(?,MIN(?,?*json_extract(t.request_json,'$.lease.requestedSeconds')))))
       AND NOT EXISTS(SELECT 1 FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending')
       AND NOT EXISTS(SELECT 1 FROM idempotency_keys k WHERE k.consumer_id=t.consumer_id AND k.ticket_id=t.id
         AND k.route_scope='tickets.lease_automatic' AND k.idempotency_key=t.id||':'||l.generation||':'||l.version)
       ORDER BY CASE WHEN l.claimed_at_ms IS NULL THEN MIN(l.expires_at_ms,l.claim_by_ms) ELSE l.expires_at_ms END,t.id LIMIT 100`,
-      [now, now, now, now],
+      [
+        criteria.nowMs,
+        criteria.nowMs,
+        criteria.nowMs,
+        criteria.nowMs,
+        criteria.minimumAdvanceMs,
+        criteria.maximumAdvanceMs,
+        criteria.advancePerRequestedSecondMs,
+      ],
     );
     return rows.map(projectAutomaticCandidate);
   }
@@ -610,6 +622,13 @@ function projectAutomaticCandidate(row: Row): AutomaticLeaseCandidate {
     consumerId: String(row.consumer_id),
     generation: Number(row.generation),
     leaseVersion: Number(row.lease_version),
+    claimedAtMs: milliseconds(row.claimed_at_ms),
+    claimByMs: milliseconds(row.claim_by_ms),
+    expiresAtMs: Number(row.expires_at_ms),
+    renewUntilMs: Number(row.renew_until_ms),
+    startsAtMs: Number(row.starts_at_ms),
+    automaticHorizonSeconds: Number(row.automatic_horizon_seconds),
+    requestedSeconds: Number(row.requested_seconds),
   };
 }
 

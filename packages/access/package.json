@@ -23,6 +23,7 @@
     "vitest": "3.2.4"
   },
   "dependencies": {
-    "@hitchlet/contracts": "workspace:*"
+    "@hitchlet/contracts": "workspace:*",
+    "zod": "4.1.12"
   }
 }

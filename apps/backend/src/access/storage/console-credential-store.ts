@@ -1,30 +1,45 @@
 import { createHash } from "node:crypto";
-import { z } from "zod";
+import {
+  ConsoleCredentialIntentSchema,
+  type ConsoleCredentialCleanupEvidence,
+  type ConsoleCredentialIdempotencyPort,
+  type ConsoleCredentialIntent,
+  type ConsoleCredentialIntentPort,
+} from "@hitchlet/access";
+import { SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
 import type { Storage } from "../../persistence/index.js";
 export const CONSOLE_CREDENTIAL_SCOPE = "tickets.console.credentials.intent";
-const IntentSchema = z
-  .object({
-    version: z.literal(1),
-    allocationId: z.string(),
-    generation: z.number().int().positive(),
-    nonce: z.string().uuid(),
-    secretRef: z
-      .string()
-      .regex(/^secret:[a-f0-9]{32}$/)
-      .nullable(),
-    state: z.enum([
-      "reserved",
-      "prepared",
-      "unknown",
-      "applied",
-      "destroying",
-      "destroyed",
-    ]),
-  })
-  .strict()
-  .refine((v) => (v.state === "destroyed") === (v.secretRef === null));
-export type ConsoleCredentialIntent = z.infer<typeof IntentSchema>;
-export class ConsoleCredentialStore {
+export { type ConsoleCredentialIntent } from "@hitchlet/access";
+
+/** Maps the SQLite idempotency row to the Access domain port. */
+export class SQLiteConsoleCredentialIdempotencyStore
+  implements ConsoleCredentialIdempotencyPort
+{
+  private readonly store: SQLiteIdempotencyStore;
+
+  constructor(db: Storage) {
+    this.store = new SQLiteIdempotencyStore(db);
+  }
+
+  async reserve(input: {
+    consumerId: string;
+    scope: string;
+    key: string;
+    hash: string;
+    ticketId: string;
+    now: number;
+  }): Promise<{ requestHash: string }> {
+    const result = await this.store.reserve(input);
+    return {
+      requestHash:
+        typeof result.row.request_hash === "string"
+          ? result.row.request_hash
+          : "",
+    };
+  }
+}
+
+export class ConsoleCredentialStore implements ConsoleCredentialIntentPort {
   constructor(private readonly db: Storage) {}
   async get(owner: string, ticket: string, generation: number) {
     const row = await this.db.get<{ safe_response_json: string | null }>(
@@ -32,7 +47,7 @@ export class ConsoleCredentialStore {
       [owner, CONSOLE_CREDENTIAL_SCOPE, `${ticket}:${generation}`],
     );
     return row
-      ? IntentSchema.parse(JSON.parse(row.safe_response_json!))
+      ? ConsoleCredentialIntentSchema.parse(JSON.parse(row.safe_response_json!))
       : undefined;
   }
   async reserve(
@@ -60,7 +75,7 @@ export class ConsoleCredentialStore {
           )
           .digest("hex"),
         ticket,
-        JSON.stringify(IntentSchema.parse(value)),
+        JSON.stringify(ConsoleCredentialIntentSchema.parse(value)),
         now,
         now + 180 * 86400000,
         ticket,
@@ -84,7 +99,7 @@ export class ConsoleCredentialStore {
     const result = await this.db.run(
       `UPDATE idempotency_keys SET safe_response_json=? WHERE consumer_id=? AND route_scope=? AND idempotency_key=? AND safe_response_json=?`,
       [
-        JSON.stringify(IntentSchema.parse(after)),
+        JSON.stringify(ConsoleCredentialIntentSchema.parse(after)),
         owner,
         CONSOLE_CREDENTIAL_SCOPE,
         `${ticket}:${before.generation}`,
@@ -95,18 +110,38 @@ export class ConsoleCredentialStore {
       throw Error("Console credential intent changed");
     return after;
   }
-  async cleaned(
+  async cleanupEvidence(
     owner: string,
     ticket: string,
     intent: ConsoleCredentialIntent,
-  ) {
-    return !!(await this.db.get(
-      `SELECT 1 FROM tickets t JOIN allocations a ON a.ticket_id=t.id WHERE t.id=? AND t.consumer_id=? AND a.id=? AND a.generation=?
- AND t.phase='released' AND t.cleanup_status='complete' AND a.cleanup_status='complete' AND a.desired_state='absent' AND a.observed_state='absent'
- AND NOT EXISTS(SELECT 1 FROM managed_resources r WHERE r.allocation_id=a.id AND r.ownership='owned' AND r.observed_state<>'absent')
- AND NOT EXISTS(SELECT 1 FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released')`,
+  ): Promise<ConsoleCredentialCleanupEvidence | undefined> {
+    const row = await this.db.get<{
+      ticket_phase: string;
+      ticket_cleanup_status: string;
+      allocation_cleanup_status: string;
+      desired_state: string;
+      observed_state: string;
+      owned_resource_count: number;
+      unreleased_claim_count: number;
+    }>(
+      `SELECT t.phase AS ticket_phase,t.cleanup_status AS ticket_cleanup_status,
+        a.cleanup_status AS allocation_cleanup_status,a.desired_state,a.observed_state,
+        (SELECT count(*) FROM managed_resources r WHERE r.allocation_id=a.id AND r.ownership='owned' AND r.observed_state<>'absent') AS owned_resource_count,
+        (SELECT count(*) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released') AS unreleased_claim_count
+       FROM tickets t JOIN allocations a ON a.ticket_id=t.id
+       WHERE t.id=? AND t.consumer_id=? AND a.id=? AND a.generation=?`,
       [ticket, owner, intent.allocationId, intent.generation],
-    ));
+    );
+    if (!row) return undefined;
+    return {
+      ticketReleased: row.ticket_phase === "released",
+      ticketCleanupComplete: row.ticket_cleanup_status === "complete",
+      allocationCleanupComplete: row.allocation_cleanup_status === "complete",
+      allocationDesiredAbsent: row.desired_state === "absent",
+      allocationObservedAbsent: row.observed_state === "absent",
+      ownedResourcesAbsent: Number(row.owned_resource_count) === 0,
+      capacityClaimsReleased: Number(row.unreleased_claim_count) === 0,
+    };
   }
   async pendingCleanup() {
     const rows = await this.db.all<{
@@ -118,9 +153,11 @@ export class ConsoleCredentialStore {
       [CONSOLE_CREDENTIAL_SCOPE],
     );
     return rows.map((row) => ({
-      consumer_id: row.consumer_id,
-      ticket_id: row.ticket_id,
-      intent: IntentSchema.parse(JSON.parse(row.safe_response_json)),
+      owner: row.consumer_id,
+      ticket: row.ticket_id,
+      intent: ConsoleCredentialIntentSchema.parse(
+        JSON.parse(row.safe_response_json),
+      ),
     }));
   }
 }

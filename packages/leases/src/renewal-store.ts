@@ -211,6 +211,33 @@ export interface AutomaticLeaseCandidate
     readonly generation: number;
     /** Observed lease revision. */
     readonly leaseVersion: number;
+    /** Confirmed first-use time, or null while the owner may accept the handoff. */
+    readonly claimedAtMs: number | null;
+    /** First-use deadline in Unix milliseconds. */
+    readonly claimByMs: number | null;
+    /** Current expiry in Unix milliseconds. */
+    readonly expiresAtMs: number;
+    /** Maximum renewal deadline in Unix milliseconds. */
+    readonly renewUntilMs: number;
+    /** Lease start in Unix milliseconds. */
+    readonly startsAtMs: number;
+    /** Accepted automatic lease horizon in seconds. */
+    readonly automaticHorizonSeconds: number;
+    /** Original accepted Lease duration in seconds. */
+    readonly requestedSeconds: number;
+}
+
+/** Lease-owned scan window used by persistence to select relevant automatic work. */
+export interface AutomaticLeaseCriteria
+{
+    /** Scan time in Unix milliseconds. */
+    readonly nowMs: number;
+    /** Minimum renewal lead time supplied by Lease policy. */
+    readonly minimumAdvanceMs: number;
+    /** Renewal lead time added per requested Lease second. */
+    readonly advancePerRequestedSecondMs: number;
+    /** Maximum renewal lead time in milliseconds across enrolled leases. */
+    readonly maximumAdvanceMs: number;
 }
 
 /** Find automatic lease work which can be reconstructed from durable facts. */
@@ -218,8 +245,8 @@ export interface AutomaticLeaseWork
 {
     /**
      * Scans enrolled, eligible leases.
-     * @param now - Scan time in Unix milliseconds.
+     * @param criteria - Lease policy and scan time for selective candidate lookup.
      * @returns Candidates in authoritative order.
      */
-    automaticCandidates(now: number): Promise<readonly AutomaticLeaseCandidate[]>;
+    automaticCandidates(criteria: AutomaticLeaseCriteria): Promise<readonly AutomaticLeaseCandidate[]>;
 }

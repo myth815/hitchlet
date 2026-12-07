@@ -1191,9 +1191,17 @@ it("credential reservation uses the real migrated ledger constraints and stable 
     state: "prepared",
   });
   expect(prepared.state).toBe("prepared");
-  expect(await store.cleaned(f.consumer, receipt.ticketId, prepared)).toBe(
-    false,
-  );
+  expect(
+    await store.cleanupEvidence(f.consumer, receipt.ticketId, prepared),
+  ).toEqual({
+    ticketReleased: false,
+    ticketCleanupComplete: false,
+    allocationCleanupComplete: false,
+    allocationDesiredAbsent: false,
+    allocationObservedAbsent: false,
+    ownedResourcesAbsent: false,
+    capacityClaimsReleased: false,
+  });
   const row = (await f.db.get<{ request_hash: string }>(
     "SELECT request_hash FROM idempotency_keys WHERE route_scope='tickets.console.credentials.intent'",
   ))!;

@@ -161,7 +161,7 @@ export class RequestAdmission implements TicketApplication {
       return replay(committed.receipt, requestHash);
     if (committed.kind === "write_failed") {
       if (committed.consumerActive === false) {
-        return this.rejectCode(consumerId, key, requestHash, "not_found", 404);
+        return this.rejectCode(consumerId, key, requestHash, "not_found");
       }
       if (
         committed.queuedCount !== undefined &&
@@ -172,7 +172,6 @@ export class RequestAdmission implements TicketApplication {
           key,
           requestHash,
           "queue_limit_exceeded",
-          429,
         );
       }
       return this.rejectError(consumerId, key, requestHash, committed.error);
@@ -233,14 +232,11 @@ export class RequestAdmission implements TicketApplication {
     if (error instanceof AcquireRejectedError) throw error;
     const code = rejectionCode(error);
     if (!code) throw error;
-    const status =
-      code === "not_found" ? 404 : code === "queue_limit_exceeded" ? 429 : 422;
     return this.rejectCode(
       consumerId,
       key,
       requestHash,
       code,
-      status,
       error instanceof RangeError ? error.message : undefined,
     );
   }
@@ -250,7 +246,6 @@ export class RequestAdmission implements TicketApplication {
     key: string,
     requestHash: string,
     code: (typeof rejectionCodes)[number],
-    status: number,
     message?: string,
   ): Promise<AcquireResult> {
     const receipt = await this.port.reject(
@@ -258,7 +253,6 @@ export class RequestAdmission implements TicketApplication {
       key,
       requestHash,
       code,
-      status,
       this.port.now(),
     );
     return replay(receipt, requestHash, message);

@@ -63,6 +63,15 @@ export class TicketLifecycle
     }
 
     /**
+     * Determines whether this committed Ticket accepts its first terminal action.
+     * @returns Whether the Ticket is still active and may be ended.
+     */
+    public canEnd(): boolean
+    {
+        return this.snapshot.phase !== "released" && this.snapshot.phase !== "releasing";
+    }
+
+    /**
      * Reserves an accepted Ticket that is still waiting for placement.
      * @returns The phase change to commit with capacity and the original provision operation.
      */

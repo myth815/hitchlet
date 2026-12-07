@@ -78,6 +78,11 @@ import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import type { ExecutionSelection } from "../dispatch/execution-dispatcher.js";
 
+import {
+  createAttemptLimit,
+  executionCreateJournalPolicy,
+} from "../dispatch/execution-registry.js";
+
 type Row = Record<string, string | number | bigint | null>;
 export { AllocationCreateCalls } from "@hitchlet/execution-engine";
 
@@ -107,7 +112,10 @@ export class OperationWorker {
       createCalls?: AllocationCreateCalls;
     },
   ) {
-    this.store = new SQLiteOperationStore(options.storage);
+    this.store = new SQLiteOperationStore(
+      options.storage,
+      executionCreateJournalPolicy,
+    );
     this.ubuntu = new SQLiteHyperVUbuntuStore(options.storage);
     this.clock = options.now ?? Date.now;
     this.delivery = new DeliverEnvironment({
@@ -380,10 +388,16 @@ export class OperationWorker {
       },
     });
   }
-  /** Run before scheduling on startup and periodically; deadlines are strict (equality is expired). */
-  async reconcileBeforeScheduling(): Promise<number> {
+  /**
+   * Reconciles strict deadlines and recovers existing operations before scheduling work.
+   * @param onValidationFailure - Reports an image retry failure separately from operation health.
+   * @returns The number of operations processed.
+   */
+  async reconcileBeforeScheduling(
+    onValidationFailure?: (error: unknown) => void,
+  ): Promise<number> {
     await this.reconcileExpiries();
-    return this.reconcileScheduledWork();
+    return this.reconcileScheduledWork(onValidationFailure);
   }
   /**
    * Reconciles validation and Ticket deadlines outside external operation I/O.
@@ -414,14 +428,25 @@ export class OperationWorker {
     }
     return expired;
   }
-  /** Retry blocked validation admission and process operations without scanning deadlines. */
-  async reconcileScheduledWork(): Promise<number> {
-    await new ImageValidationService(
-      this.validations,
-      () => this.now(),
-      undefined,
-      this.options.enabledExecutionMode,
-    ).retryBlocked();
+  /**
+   * Runs image admission retries and the normal operation pass.
+   * @param onValidationFailure - Reports image-local failures independently of operation health.
+   * @returns The number of operations processed.
+   */
+  async reconcileScheduledWork(
+    onValidationFailure?: (error: unknown) => void,
+  ): Promise<number> {
+    try {
+      await new ImageValidationService(
+        this.validations,
+        () => this.now(),
+        undefined,
+        this.options.enabledExecutionMode,
+      ).retryBlocked();
+    } catch (error: unknown) {
+      if (!onValidationFailure) throw error;
+      onValidationFailure(error);
+    }
     return this.reconcile();
   }
   expireDue(): Promise<number> {
@@ -474,9 +499,10 @@ export class OperationWorker {
         provision,
         desiredPresent: environment.desiredState === "present",
         attemptCount: Number(op.attempt_count),
+        requiresCreateJournal: creationJournalRequired(op.result_json),
+        createAttemptLimit: createAttemptLimit(executionMode(op.intent_json)),
       },
       {
-        mode: () => executionMode(op.intent_json),
         hasCreateJournal: () =>
           parseObject(op.result_json).createJournalVersion === 1,
         renew: () =>
@@ -564,8 +590,7 @@ export class OperationWorker {
   ): Promise<void> {
     const now = this.now();
     const subject = operationSubject(op);
-    const intent = parseObject(op.intent_json);
-    const executionMode = intent.executionMode;
+    const mode: string | undefined = executionMode(op.intent_json);
     await executeProvisionLifecycle(
       {
         subject: subject.kind,
@@ -577,10 +602,7 @@ export class OperationWorker {
         containerHealthcheckPending:
           parseObject(op.result_json ?? "{}").awaitedContainerHealthcheck ===
           true,
-        requireOwnershipFence:
-          executionMode === "portainer" ||
-          executionMode === "tart" ||
-          executionMode === "hyperv",
+        requireOwnershipFence: creationJournalRequired(op.result_json),
       },
       {
         begin: async () => {
@@ -653,7 +675,7 @@ export class OperationWorker {
             throw new Error("Tenant subject changed during provision");
           return this.delivery.confirm({
             receipt,
-            executionMode: String(executionMode),
+            executionMode: String(mode),
             provisionDeadline: Number(op.deadline_ms),
             operationId: stringField(val(op, "id")),
             token,
@@ -1051,6 +1073,18 @@ type OperationSubject =
   | { kind: "tenant"; ticketId: string }
   | { kind: "validation"; validationId: string }
   | { kind: "infrastructure" };
+/**
+ * Reads the ownership requirement persisted atomically at the provision claim.
+ * @param result - Durable claim metadata loaded from the original operation.
+ * @returns Whether provisioning requires the create journal.
+ */
+function creationJournalRequired(result: unknown): boolean {
+  const requirement: unknown = parseObject(
+    result ?? "{}",
+  ).requiresCreateJournal;
+  return requirement === 1 || requirement === true;
+}
+
 function executionMode(value: unknown): string | undefined {
   const mode = parseObject(value).executionMode;
   return typeof mode === "string" ? mode : undefined;

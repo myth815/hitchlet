@@ -5,17 +5,18 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-host-assets.mjs",
-    "typecheck": "pnpm --filter @hitchlet/contracts build && tsc --noEmit -p tsconfig.json",
+    "typecheck": "pnpm --filter @hitchlet/runtime-agent^... build && tsc --noEmit -p tsconfig.json",
     "test": "pnpm --filter @hitchlet/runtime-agent... build && vitest run"
   },
   "dependencies": {
     "@hitchlet/contracts": "workspace:*",
+    "@hitchlet/runtime-client": "workspace:*",
     "zod": "4.1.12"
   },
   "devDependencies": {
     "@types/node": "24.10.0",
+    "@hitchlet/inventory": "workspace:*",
     "@hitchlet/provider-hyperv": "workspace:*",
-    "@hitchlet/runtime-client": "workspace:*",
     "typescript": "5.9.3",
     "vitest": "3.2.4"
   },

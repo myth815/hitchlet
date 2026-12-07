@@ -21,3 +21,8 @@ export {
   type CapacityClaimState,
 } from "./claims.js";
 export { isNodeObservationFresh } from "./observation.js";
+export {
+  hasValidUnmanagedComputeConsent,
+  machinePolicyUpdateReasons,
+  type MachinePolicyUpdateContext,
+} from "./policy-update.js";

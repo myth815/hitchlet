@@ -44,6 +44,13 @@ describe("TicketLifecycle", () =>
         expect(claimed.end("admin_revoke")).not.toHaveProperty("expectedFirstUse");
     });
 
+    it("answers whether a first terminal action remains legal", () =>
+    {
+        expect(new TicketLifecycle({ ticketId: "ticket", phase: "queued", version: 1 }).canEnd()).toBe(true);
+        expect(new TicketLifecycle({ ticketId: "ticket", phase: "releasing", version: 2 }).canEnd()).toBe(false);
+        expect(new TicketLifecycle({ ticketId: "ticket", phase: "released", version: 3 }).canEnd()).toBe(false);
+    });
+
     it("projects progress without treating physical delivery or failed cleanup as usable service", () =>
     {
         const ready: TicketLifecycle = new TicketLifecycle({ ticketId: "ticket", phase: "ready", version: 4, firstUseConfirmed: false });

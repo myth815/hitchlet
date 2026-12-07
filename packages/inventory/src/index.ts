@@ -11,3 +11,15 @@ export {
   validHyperVAttestedCapability,
   validTartAttestedCapability,
 } from "./attestation.js";
+export {
+  classifyFreshHumanPresence,
+  classifyHumanPresence,
+  type HumanPresence,
+} from "./host-presence.js";
+export {
+  PortainerCapabilityQualification,
+  type ManualCapabilityReport,
+  type ManualCapabilityScope,
+  type PortainerQualification,
+  type PortainerQualificationInput,
+} from "./portainer-qualification.js";

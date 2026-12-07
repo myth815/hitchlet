@@ -5,6 +5,7 @@ import {
   RuntimeConflictSchema,
   type RuntimeFailure,
 } from "@hitchlet/contracts/internal";
+import { runtimeNetworkRulesMaterial } from "./iptables-rules.js";
 
 export class RuntimeAgentResponseError extends Error {
   constructor(
@@ -28,7 +29,6 @@ import {
   runtimeNetworkCommandSchema,
   runtimeNetworkPlanSchema,
   runtimeNetworkResultSchema,
-  runtimeNetworkRulesMaterial,
   type RuntimeNetworkCommand,
   type RuntimeNetworkPlan,
   type RuntimeNetworkResult,

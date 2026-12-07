@@ -19,6 +19,8 @@ import {
   OperationWorker,
 } from "../src/execution/operations/operation-worker.js";
 import { ImageCacheWorker } from "../src/images/cache/image-cache.js";
+import { ImageValidationService } from "@hitchlet/images";
+import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import type { ImageCacheExecutionPort } from "../src/images/cache/image-cache-port.js";
 import { SQLiteImageValidationStore } from "../src/images/storage/image-validation-store.js";
 import { SQLiteImageCacheStore } from "../src/images/storage/image-cache-store.js";
@@ -26,6 +28,7 @@ import { PersistentSimulator } from "../src/execution/adapters/simulator.js";
 import {
   ControllerBackgroundLoops,
   reconcileLeaseAndExpiryIntents,
+  reconcileTicketScheduling,
 } from "../src/entrypoints/background/controller-lanes.js";
 
 const cleanup: (() => Promise<unknown>)[] = [];
@@ -127,6 +130,78 @@ async function fixture(withRenewal = true) {
 }
 
 describe("lease decision scheduling alongside slow work", () => {
+  it("uses the registered journal capability at claim time and retains it for later recovery", async () => {
+    const f = await fixture(false);
+    const waiting = await f.tickets.acquire(
+      f.consumerId,
+      "fresh-provider-policy",
+      f.request,
+    );
+    await f.tickets.refreshSimulatorFixtureObservation();
+    await f.tickets.reserveNext();
+    const operation = await f.storage.get<{
+      id: string;
+      allocation_id: string;
+      controller_epoch: number;
+      intent_json: string;
+    }>(
+      "SELECT o.id,o.allocation_id,o.controller_epoch,o.intent_json FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE a.ticket_id=? AND o.kind='allocation.provision'",
+      [waiting.ticketId],
+    );
+    if (!operation) throw new Error("Expected a new provisioning operation");
+    const mode = "simulator";
+    const journaled = new SQLiteOperationStore(f.storage, { [mode]: true });
+    const claimed = await journaled.claimOperation({
+      operationId: operation.id,
+      installationId: f.installationId,
+      epoch: Number(operation.controller_epoch),
+      token: "fixture-owner",
+      now: f.now(),
+    });
+    expect(claimed?.intent_json).toBe(operation.intent_json);
+    expect(JSON.parse(String(claimed?.result_json))).toMatchObject({
+      createJournalVersion: 1,
+      requiresCreateJournal: 1,
+    });
+    await f.storage.run(
+      "UPDATE operations SET result_json=json_remove(result_json,'$.createJournalVersion') WHERE id=?",
+      [operation.id],
+    );
+    const currentConfiguration = new SQLiteOperationStore(f.storage, {
+      [mode]: false,
+    });
+    await expect(
+      currentConfiguration.unknownCreateEffects(operation.allocation_id),
+    ).resolves.toBe(true);
+  });
+
+  it("delivers a waiting Ticket when image admission retries fail in the same pass", async () => {
+    const f = await fixture(false);
+    const waiting = await f.tickets.acquire(
+      f.consumerId,
+      "image-retry-isolation",
+      f.request,
+    );
+    const error = new Error(
+      "independent image admission could not be recovered",
+    );
+    const retry = vi
+      .spyOn(ImageValidationService.prototype, "retryBlocked")
+      .mockRejectedValueOnce(error);
+    const onValidationFailure = vi.fn<(error: unknown) => void>();
+    try {
+      await reconcileTicketScheduling(f.worker, f.tickets, onValidationFailure);
+      expect(retry).toHaveBeenCalledOnce();
+      expect(onValidationFailure).toHaveBeenCalledExactlyOnceWith(error);
+      const query = createTicketQueries(f.storage, f.now);
+      expect(await query.get(f.consumerId, waiting.ticketId)).toMatchObject({
+        phase: "ready",
+      });
+    } finally {
+      retry.mockRestore();
+    }
+  });
+
   it("runs expiry reconciliation after a pending renewal fails and rethrows the original error", async () => {
     const calls: string[] = [];
     const failure: Error = new Error("renewal failed");

@@ -4,6 +4,16 @@ import type {
   RenewReceipt,
   RenewRequest,
 } from "./consumer.js";
+
+/** Domain outcome before the HTTP adapter adds a polling path. */
+export type LeaseRenewalResult =
+  | Exclude<RenewOutcome, { readonly outcome: "pending" }>
+  | (Omit<
+      Extract<RenewOutcome, { readonly outcome: "pending" }>,
+      "location"
+    > & {
+      readonly outcome: "pending";
+    });
 import type {
   TicketLifecycleAction,
   TicketPhaseTransition,
@@ -79,7 +89,7 @@ export interface LeaseOperations {
     ticketId: string,
     key: string,
     request: RenewRequest,
-  ): Promise<RenewOutcome>;
+  ): Promise<LeaseRenewalResult>;
 
   /**
    * Proposes first use or a renewal under the owner's previously approved authority.

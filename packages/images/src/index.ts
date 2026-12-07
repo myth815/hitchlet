@@ -24,6 +24,17 @@ export {
 export { supportsNodeSshRecipe, supportsPortainerImageAccess } from "./catalog/docker-recipe.js";
 export { supportsPlacementArtifactAccess } from "./catalog/placement-access.js";
 export { ImageValidationService } from "./qualification.js";
+export {
+  ImagePublicationQualification,
+  type ImagePublicationCandidate,
+  type ImagePublicationBatch,
+  type ImagePublicationGroup,
+  type ImagePublicationOption,
+  type ImagePublicationProofTarget,
+  type ImagePublicationReceipt,
+  type ImagePublicationStore,
+} from "./publication-qualification.js";
+export { ImagePublicationService } from "./publication-service.js";
 export type {
   BlockedImageValidation,
   ImageValidationContext,

@@ -32,8 +32,16 @@ export interface TicketListEntry {
 
 /** Authorized Ticket fields and the raw health observation used to render them. */
 export interface TicketDetailFacts {
-  readonly ticket: Omit<TicketView, "health">;
+  readonly ticket: Omit<TicketView, "health" | "cleanupBlockedResources">;
   readonly observation: TicketHealthObservation;
+  readonly cleanupBlockers: readonly TicketCleanupBlockerFact[];
+}
+
+/** Durable blocker facts interpreted by the Ticket read policy. */
+export interface TicketCleanupBlockerFact {
+  readonly managedResourceId: string;
+  readonly kind: string;
+  readonly retainUntilMs: number | null;
 }
 
 /** Health reported by the environment before applying the Ticket's view policy. */

@@ -162,16 +162,19 @@ importers:
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@hitchlet/runtime-client':
+        specifier: workspace:*
+        version: link:../../packages/runtime-client
       zod:
         specifier: 4.1.12
         version: 4.1.12
     devDependencies:
+      '@hitchlet/inventory':
+        specifier: workspace:*
+        version: link:../../packages/inventory
       '@hitchlet/provider-hyperv':
         specifier: workspace:*
         version: link:../../packages/provider-hyperv
-      '@hitchlet/runtime-client':
-        specifier: workspace:*
-        version: link:../../packages/runtime-client
       '@types/node':
         specifier: 24.10.0
         version: 24.10.0
@@ -187,6 +190,9 @@ importers:
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
+      zod:
+        specifier: 4.1.12
+        version: 4.1.12
     devDependencies:
       '@types/node':
         specifier: 24.10.0
@@ -216,6 +222,9 @@ importers:
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@hitchlet/inventory':
+        specifier: workspace:*
+        version: link:../inventory
     devDependencies:
       typescript:
         specifier: 5.9.3

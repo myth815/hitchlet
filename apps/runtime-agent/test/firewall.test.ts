@@ -5,10 +5,10 @@ import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   canonicalRuntimeNetworkValue,
-  runtimeNetworkRulesMaterial,
   runtimeNetworkCommandSchema,
   type RuntimeNetworkPlan,
 } from "@hitchlet/contracts/internal";
+import { runtimeNetworkRulesMaterial } from "@hitchlet/runtime-client/iptables-rules";
 import {
   compileRules,
   IptablesFirewall,

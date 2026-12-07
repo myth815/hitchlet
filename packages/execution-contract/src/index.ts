@@ -4,7 +4,10 @@ import type {
   ProvisionNetwork,
 } from "@hitchlet/resources/network";
 import type { StorageProtocol } from "@hitchlet/resources/storage";
-import type { ResourceContract } from "@hitchlet/contracts";
+import type {
+  AcceptedAcquireRequest,
+  ResourceContract,
+} from "@hitchlet/contracts";
 import type {
   ResolvedStorageMount,
   EffectiveResources,
@@ -13,6 +16,39 @@ import type {
 } from "@hitchlet/contracts/internal";
 
 export type { EffectiveResources };
+
+/** Placement facts read by each adapter before a runtime is selected. */
+export interface ProviderPlacementRequest {
+  /** Whether the request requires a container or a virtual machine. */
+  readonly kind: AcceptedAcquireRequest["kind"];
+  /** Requested compute envelope and isolation guarantees. */
+  readonly resources: Readonly<
+    Pick<ResourceContract, "request" | "isolation" | "scratchEnforcement">
+  >;
+  /** Protocol the provider must supply to the consumer. */
+  readonly access: Readonly<Pick<AcceptedAcquireRequest["access"], "protocol">>;
+  /** Bindings that the provider would have to resolve. */
+  readonly storage: readonly unknown[];
+}
+
+/** Capabilities registered by a provisioner for placement and recovery. */
+export interface ProviderExecutionPolicy {
+  /** Whether external creation requires a durable ownership journal. */
+  readonly requiresCreateJournal: boolean;
+  /** Count at which recovery switches to inspection, or null for journal-driven retries. */
+  readonly createAttemptLimit: number | null;
+
+  /**
+   * Checks whether this provider can run the frozen consumer request.
+   * @param request - Normalized request submitted for placement.
+   * @param guestOs - Guest operating system recorded by the artifact.
+   * @returns The rejection code if the provider cannot run the request.
+   */
+  environmentReason(
+    request: ProviderPlacementRequest,
+    guestOs?: unknown,
+  ): string | null;
+}
 
 export type { NetworkDestination };
 export type { NetworkDenyRule, StorageProtocol };

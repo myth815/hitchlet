@@ -9,6 +9,7 @@ import { configuredExecutionModes } from "../execution/dispatch/execution-regist
 import { readFile, stat } from "node:fs/promises";
 import { PowerExecutionService } from "../maintenance/power/power-execution.js";
 import { MaintenanceHoldService } from "../maintenance/holds/maintenance-holds.js";
+import { PowerExecutionStore } from "../maintenance/storage/power-execution-store.js";
 import {
   PowerInstallationSchema,
   PowerExecutionStartSchema,
@@ -361,7 +362,10 @@ export async function buildApp(
       configuredExecutionModes(config.EXECUTION_MODE),
       runtime.hyperVFactsForRevision,
     );
-    const maintenanceHolds = new MaintenanceHoldService(runtime.storage);
+    const maintenanceHolds = new MaintenanceHoldService(
+      runtime.storage,
+      new PowerExecutionStore(runtime.storage),
+    );
     const hypervUbuntu = new HyperVUbuntuService(
       runtime.storage,
       configuredExecutionModes(config.EXECUTION_MODE),

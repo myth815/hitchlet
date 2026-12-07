@@ -1,6 +1,7 @@
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type { LeaseOperations } from "@hitchlet/contracts/lease-environment";
-import type { AutomaticLeaseWork } from "./renewal-store.js";
+import type { AutomaticLeaseCandidate, AutomaticLeaseCriteria, AutomaticLeaseWork } from "./renewal-store.js";
+import { LeaseTiming } from "./lease-timing.js";
 
 const expectedClaimConflicts: ReadonlySet<ApplicationError["code"]> = new Set<ApplicationError["code"]>([
   "claim_deadline_expired",
@@ -39,8 +40,14 @@ export class ConsumerTicketLifecycle
   public async reconcile(): Promise<void>
   {
     const failures: unknown[] = [];
-    for (const candidate of await this.work.automaticCandidates(this.now()))
+    const now: number = this.now();
+        const criteria: AutomaticLeaseCriteria = LeaseTiming.automaticRenewalCriteria(now);
+        for (const candidate of await this.work.automaticCandidates(criteria))
     {
+      if (!this.isDue(candidate, now))
+      {
+        continue;
+      }
       try
       {
         await this.leases.maintainAutomatically(
@@ -73,5 +80,29 @@ export class ConsumerTicketLifecycle
     {
       throw new AggregateError(failures, "Automatic lease reconciliation failed for " + failures.length + " Tickets");
     }
+  }
+
+  /**
+   * Applies the accepted Lease first-use and renewal timing policy to a storage candidate.
+   * @param candidate - Durable facts returned by the adapter.
+   * @param now - Current Unix time in milliseconds.
+   * @returns Whether the automatic Lease action is due.
+   */
+  private isDue(candidate: AutomaticLeaseCandidate, now: number): boolean
+  {
+    if (candidate.expiresAtMs <= now || candidate.renewUntilMs <= now)
+    {
+      return false;
+    }
+    if (candidate.claimedAtMs === null)
+    {
+      return candidate.claimByMs !== null && candidate.claimByMs > now;
+    }
+    const automaticHorizonMs: number = Math.min(
+      candidate.renewUntilMs,
+      candidate.startsAtMs + candidate.automaticHorizonSeconds * 1000,
+    );
+        const renewalAdvanceMs: number = LeaseTiming.automaticRenewalAdvanceMs(candidate.requestedSeconds);
+    return candidate.expiresAtMs < automaticHorizonMs && candidate.expiresAtMs <= now + renewalAdvanceMs;
   }
 }

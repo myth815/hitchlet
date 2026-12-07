@@ -2,10 +2,8 @@ import {
   HumanUsePolicySchema,
   type HumanUsePolicy,
 } from "@hitchlet/contracts/admin";
-import {
-  classifyFreshHumanPresence,
-  type HostSnapshot,
-} from "@hitchlet/contracts/internal";
+import type { HostSnapshot } from "@hitchlet/contracts/internal";
+import { classifyFreshHumanPresence } from "@hitchlet/inventory";
 import { isNodeObservationFresh } from "./observation.js";
 
 export type Resources = {

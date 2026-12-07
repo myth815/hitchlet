@@ -10,8 +10,8 @@ import {
   hostHeartbeatSchema,
   hostAgentViewSchema,
   hostSnapshotViewSchema,
-  classifyFreshHumanPresence,
 } from "@hitchlet/contracts/internal";
+import { classifyFreshHumanPresence } from "@hitchlet/inventory";
 import type { Storage } from "../../persistence/index.js";
 import { hash, type Row } from "../../persistence/row-values.js";
 import { AuthFailure } from "../../common/application-error.js";

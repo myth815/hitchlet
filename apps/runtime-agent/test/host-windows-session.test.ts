@@ -1,9 +1,7 @@
 import { expect, it } from "vitest";
 import { parseWindowsSessions } from "../src/host-probes.js";
-import {
-  classifyHumanPresence,
-  hostSnapshotSchema,
-} from "@hitchlet/contracts/internal";
+import { hostSnapshotSchema } from "@hitchlet/contracts/internal";
+import { classifyHumanPresence } from "@hitchlet/inventory";
 import { nativePowerEvidenceIsSafe } from "../src/host-power.js";
 const id = "147eae63-b612-40f5-82b3-3ee921df5e3d";
 function input(

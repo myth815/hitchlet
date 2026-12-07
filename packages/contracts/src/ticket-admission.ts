@@ -110,7 +110,6 @@ export interface RequestAdmissionPort {
    * @param key - Application key to record.
    * @param requestHash - Canonical request fingerprint.
    * @param code - Public rejection code.
-   * @param status - Public response status.
    * @param now - Rejection time.
    * @returns The winner of the idempotency-key write.
    */
@@ -119,7 +118,6 @@ export interface RequestAdmissionPort {
     key: string,
     requestHash: string,
     code: string,
-    status: number,
     now: number,
   ): Promise<AcquireReceipt>;
   /**
@@ -312,7 +310,6 @@ export interface AdmissionPersistence extends AdmissionFactsPort {
    * @param key - Application key to record.
    * @param requestHash - Canonical request fingerprint.
    * @param code - Public rejection code.
-   * @param status - Public response status.
    * @param now - Rejection time.
    * @returns The winner of the idempotency-key write.
    */
@@ -321,7 +318,6 @@ export interface AdmissionPersistence extends AdmissionFactsPort {
     key: string,
     requestHash: string,
     code: string,
-    status: number,
     now: number,
   ): Promise<AcquireReceipt>;
   /**

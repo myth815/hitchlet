@@ -17,3 +17,5 @@ export {
   type RuntimeAgentJsonPath,
 } from "./tart-runtime-client.js";
 export { probeTartSsh, type TartSshProbeInput } from "./tart-ssh-readiness.js";
+
+export { tartExecutionPolicy } from "./execution-policy.js";

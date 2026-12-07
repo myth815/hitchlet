@@ -14,6 +14,7 @@ import { loadMachineAdmission } from "@hitchlet/sqlite/tickets";
 import { evaluateMachineAdmission } from "../src/capacity/host-admission/human-use.js";
 import { SQLitePowerStore } from "../src/maintenance/storage/power-store.js";
 import { shutdownReasons } from "../src/maintenance/power/power-policy.js";
+import { PowerExecutionStore } from "../src/maintenance/storage/power-execution-store.js";
 
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -293,7 +294,11 @@ describe("collaborator maintenance Holds", () => {
   it("refuses acquisition after power commit may have been issued", async () => {
     const f = await fixture(),
       now = Date.now();
-    const service = new MaintenanceHoldService(f.db, () => now);
+    const service = new MaintenanceHoldService(
+      f.db,
+      new PowerExecutionStore(f.db),
+      () => now,
+    );
     await f.db.run("UPDATE machines SET power_lifecycle='unknown' WHERE id=?", [
       f.machineId,
     ]);
@@ -379,7 +384,11 @@ describe("collaborator maintenance Holds", () => {
         "idle",
         now,
       ),
-      service = new MaintenanceHoldService(f.db, () => now),
+      service = new MaintenanceHoldService(
+        f.db,
+        new PowerExecutionStore(f.db),
+        () => now,
+      ),
       actor = { consumerId: f.holderId, scopes: ["tickets:write"] };
     await service.acquire({
       machineId: f.machineId,

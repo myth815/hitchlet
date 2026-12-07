@@ -5,6 +5,7 @@ import {
 import { SQLiteHyperVAdminStore } from "../../inventory/storage/hyperv-admin-store.js";
 import { hyperVTemplateProofMatches } from "../../inventory/capabilities/hyperv-facts.js";
 import { SQLiteProfileRevocationStore } from "./storage/profile-revocation-store.js";
+import { ProfileGrantRevocationPolicy } from "@hitchlet/resources/profile-revocation";
 import { ImagePublishingService } from "../../images/catalog/image-publishing.js";
 import type { Storage } from "../../persistence/index.js";
 import {
@@ -93,7 +94,11 @@ export class AdminService {
       hyperVFactsForRevision,
     );
     this.inventory = new SQLiteMachineNodeStore(db, now);
-    this.revocations = new SQLiteProfileRevocationStore(db, now);
+    this.revocations = new SQLiteProfileRevocationStore(
+      db,
+      now,
+      new ProfileGrantRevocationPolicy(),
+    );
     this.profiles = new SQLiteProfileStore(db, now);
     this.images = new SQLiteImageValidationStore(db, now);
     this.validations = new ImageValidationService(

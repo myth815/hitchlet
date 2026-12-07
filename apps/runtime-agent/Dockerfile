@@ -4,8 +4,7 @@ WORKDIR /workspace
 RUN corepack enable
 COPY . .
 RUN pnpm install --frozen-lockfile --filter @hitchlet/runtime-agent...
-RUN pnpm --filter @hitchlet/contracts build \
-    && pnpm --filter @hitchlet/runtime-agent build \
+RUN pnpm --filter @hitchlet/runtime-agent... build \
     && pnpm --filter @hitchlet/runtime-agent deploy --legacy --prod /runtime-agent-out
 
 FROM node:24.22.0-bookworm-slim AS dockercli

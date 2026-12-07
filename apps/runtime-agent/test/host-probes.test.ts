@@ -10,10 +10,8 @@ import {
   collectHostEvidence,
   type CommandRunner,
 } from "../src/host-probes.js";
-import {
-  classifyHumanPresence,
-  hostSnapshotSchema,
-} from "@hitchlet/contracts/internal";
+import { hostSnapshotSchema } from "@hitchlet/contracts/internal";
+import { classifyHumanPresence } from "@hitchlet/inventory";
 const ids = {
   machineId: "00000000-0000-4000-8000-000000000001",
   agentId: "00000000-0000-4000-8000-000000000002",

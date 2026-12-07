@@ -4,6 +4,11 @@ import {
 } from "@hitchlet/contracts/admin";
 import type { Storage } from "../../persistence/index.js";
 import type { Statement } from "../../persistence/protocol.js";
+import type {
+  PowerExecutionEffect,
+  PowerMachinePatch,
+  PowerMaintenanceHoldReleaseEffect,
+} from "@hitchlet/maintenance";
 import {
   SQLitePowerStore,
   type PowerSnapshot,
@@ -47,7 +52,7 @@ export class PowerExecutionStore {
     s: PowerSnapshot,
     p: PowerExecution,
     previous: PowerExecution | null,
-    extra: Statement[] = [],
+    extra: PowerExecutionEffect[] = [],
     actor: PowerActor = {
       operatorId: "controller",
       requestId: p.id,
@@ -97,7 +102,7 @@ export class PowerExecutionStore {
                 p.updatedAtMs,
               ],
             },
-        ...extra,
+        ...this.effects(extra, p),
         {
           kind: "run",
           sql: "INSERT INTO events(aggregate_type,aggregate_id,aggregate_version,event_type,occurred_at_ms,payload_json) VALUES('power_execution',?,?,'power.execution_updated',?,?)",
@@ -139,5 +144,165 @@ export class PowerExecutionStore {
         throw new ApplicationError("conflict");
       throw e;
     }
+  }
+
+  private effects(
+    effects: PowerExecutionEffect[],
+    execution: PowerExecution,
+  ): Statement[] {
+    return effects.flatMap((effect) => {
+      if (effect.type === "machine.patch")
+        return this.machinePatch(execution, effect.patch);
+      if (effect.type === "maintenance-hold.release-invalidates-idle-power")
+        return this.maintenanceHoldReleaseStatements(effect);
+      if (effect.type === "machine.begin-drain")
+        return {
+          kind: "run",
+          sql: "UPDATE machines SET admission='draining',machine_epoch=machine_epoch+1,version=version+1,power_lifecycle='draining',power_cycle_id=?,power_transition_id=?,power_transition_deadline_ms=?,updated_at_ms=? WHERE id=? AND machine_epoch=? AND admission='enabled'",
+          params: [
+            effect.cycleId,
+            effect.cycleId,
+            effect.deadlineMs,
+            execution.updatedAtMs,
+            execution.machineId,
+            execution.machineEpoch - 1,
+          ],
+          expectChanges: 1,
+        };
+      if (effect.type === "agent-command.enqueue-shutdown")
+        return {
+          kind: "run",
+          sql: "INSERT INTO agent_commands(id,agent_id,operation_id,sequence,controller_epoch,machine_epoch,kind,payload_json,request_hash,state,not_after_ms,created_at_ms) VALUES(?,?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM agent_commands WHERE agent_id=?),?,?,'power.shutdown',?,?,'queued',?,?)",
+          params: [
+            effect.cycleId,
+            effect.agentId,
+            effect.cycleId,
+            effect.agentId,
+            effect.controllerEpoch,
+            effect.machineEpoch,
+            JSON.stringify({
+              cycleId: effect.cycleId,
+              guardHash: effect.guardHash,
+            }),
+            effect.requestHash,
+            effect.deadlineMs,
+            effect.createdAtMs,
+          ],
+        };
+      return {
+        kind: "run",
+        sql: "INSERT INTO agent_receipts(id,command_id,agent_id,agent_boot_id,receipt_sequence,phase,request_hash,result_json,observed_at_ms,received_at_ms) VALUES(?,?,?,?,0,'accepted',?,?,?,?)",
+        params: [
+          effect.receiptId,
+          effect.commandId,
+          effect.agentId,
+          effect.agentBootId,
+          effect.requestHash,
+          JSON.stringify(effect.result),
+          effect.observedAtMs,
+          effect.receivedAtMs,
+        ],
+      };
+    });
+  }
+
+  appendMaintenanceHoldRelease(
+    statements: Statement[],
+    effect: PowerMaintenanceHoldReleaseEffect,
+  ): void {
+    statements.push(...this.maintenanceHoldReleaseStatements(effect));
+  }
+
+  private maintenanceHoldReleaseStatements(
+    effect: PowerMaintenanceHoldReleaseEffect,
+  ): Statement[] {
+    return [
+      {
+        kind: "run",
+        sql: "UPDATE operations SET result_json=json_set(result_json,'$.idleSinceMs',NULL,'$.conditionKey',?,'$.lastEvaluationAtMs',?,'$.updatedAtMs',?,'$.version',version+1),version=version+1,updated_at_ms=? WHERE machine_id=? AND kind='power.execution' AND state='running' AND json_extract(result_json,'$.phase')='idle'",
+        params: [
+          effect.conditionKey,
+          effect.now,
+          effect.now,
+          effect.now,
+          effect.machineId,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO events(aggregate_type,aggregate_id,aggregate_version,event_type,consumer_id,occurred_at_ms,payload_json) SELECT 'power_execution',id,version,'power.execution_updated',?, ?,json_object('machineId',?,'phase','idle','qualification',json_extract(result_json,'$.qualification'),'reasons',json(json_extract(result_json,'$.reasons'))) FROM operations WHERE machine_id=? AND kind='power.execution' AND state='running' AND json_extract(result_json,'$.phase')='idle' AND json_extract(result_json,'$.conditionKey')=? AND updated_at_ms=?",
+        params: [
+          effect.consumerId,
+          effect.now,
+          effect.machineId,
+          effect.machineId,
+          effect.conditionKey,
+          effect.now,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) SELECT 'consumer',?,'power.execution_updated','machine',?,?,?,json_object('cycleId',id,'phase','idle','qualification',json_extract(result_json,'$.qualification'),'reason','Maintenance hold release restarted idle grace') FROM operations WHERE machine_id=? AND kind='power.execution' AND state='running' AND json_extract(result_json,'$.phase')='idle' AND json_extract(result_json,'$.conditionKey')=? AND updated_at_ms=?",
+        params: [
+          effect.consumerId,
+          effect.machineId,
+          effect.requestId,
+          effect.now,
+          effect.machineId,
+          effect.conditionKey,
+          effect.now,
+        ],
+      },
+    ];
+  }
+
+  private machinePatch(
+    execution: PowerExecution,
+    patch: PowerMachinePatch,
+  ): Statement {
+    const columns: Array<[keyof PowerMachinePatch, string]> = [
+      ["admission", "admission"],
+      ["desiredPower", "desired_power"],
+      ["observedPower", "observed_power"],
+      ["lifecycle", "power_lifecycle"],
+      ["powerCycleId", "power_cycle_id"],
+      ["powerTransitionId", "power_transition_id"],
+      ["powerTransitionDeadlineMs", "power_transition_deadline_ms"],
+      ["wakeAttemptCount", "wake_attempt_count"],
+      ["wakeNotBeforeMs", "wake_not_before_ms"],
+      ["shutdownOperationId", "shutdown_operation_id"],
+      ["acceptedShutdownReceiptId", "accepted_shutdown_receipt_id"],
+      ["shutdownAcceptedAtMs", "shutdown_accepted_at_ms"],
+    ];
+    const assignments: string[] = [];
+    const values: Array<string | number | null> = [];
+    for (const [key, column] of columns) {
+      if (patch[key] !== undefined) {
+        const value: PowerMachinePatch[keyof PowerMachinePatch] = patch[key];
+        if (
+          typeof value !== "string" &&
+          typeof value !== "number" &&
+          value !== null
+        )
+          throw new TypeError("Invalid power machine patch value");
+        assignments.push(`${column}=?`);
+        values.push(value);
+      }
+    }
+    if (patch.incrementMachineEpoch)
+      assignments.push("machine_epoch=machine_epoch+1");
+    if (patch.incrementVersion) assignments.push("version=version+1");
+    assignments.push("updated_at_ms=?");
+    values.push(
+      execution.updatedAtMs,
+      execution.machineId,
+      execution.machineEpoch,
+    );
+    return {
+      kind: "run",
+      sql: `UPDATE machines SET ${assignments.join(",")} WHERE id=? AND machine_epoch=?`,
+      params: values,
+      expectChanges: 1,
+    };
   }
 }

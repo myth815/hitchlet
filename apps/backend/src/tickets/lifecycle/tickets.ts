@@ -14,10 +14,10 @@ import {
 } from "@hitchlet/sqlite/tickets";
 import { admissionOpen } from "../../maintenance/data-maintenance/maintenance.js";
 import {
-  environmentContractReason,
   executionEnabled,
   type ExecutionSelection,
 } from "@hitchlet/execution-engine";
+import { environmentContractReason } from "../../execution/dispatch/execution-registry.js";
 import { supportsPlacementArtifactAccess } from "@hitchlet/images";
 import { validAttestedCapability } from "@hitchlet/inventory";
 import {

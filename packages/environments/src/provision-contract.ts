@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ProvisionPlan } from "@hitchlet/execution-contract";
+import type { ProviderPlacementRequest, ProvisionPlan } from "@hitchlet/execution-contract";
 
 /** Resolved component inputs to the environment contract. */
 type ProvisionComponents = Readonly<Pick<ProvisionPlan["resolved"], "selectionHash" | "network" | "mounts"> & {
@@ -76,4 +76,18 @@ function hashProvisionContract(
         mounts,
         ...(plan.containerGroup === undefined ? {} : { containerGroup: plan.containerGroup }),
     })).digest("hex");
+}
+
+/**
+ * Checks the common placement requirements for the SSH virtual machine providers.
+ * @param request - Normalized request submitted for placement.
+ * @returns Whether the request fits the shared VM resource and access contract.
+ */
+export function supportsSshVirtualMachineContract(request: ProviderPlacementRequest): boolean
+{
+    return request.resources.request.cpuMillis % 1000 === 0 &&
+        request.resources.isolation === "virtual_machine" &&
+        request.resources.scratchEnforcement === "best_effort" &&
+        request.access.protocol === "ssh" &&
+        request.storage.length === 0;
 }

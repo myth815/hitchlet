@@ -16,3 +16,5 @@ export {
 } from "./portainer-request-error.js";
 export type { PortainerEvidence, PortainerProbe } from "./types.js";
 export type { PortainerFailure } from "./portainer-request-error.js";
+
+export { portainerExecutionPolicy } from "./execution-policy.js";

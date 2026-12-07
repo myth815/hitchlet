@@ -33,4 +33,18 @@ describe("controller background failure logs", () => {
       backgroundFailureLogFields("cleanup", new AggregateError([failure])),
     ).toEqual({ kind: "cleanup", errorName: "AggregateError" });
   });
+
+  it("preserves the error names from independent image retries without logging provider details", () => {
+    const failure: AggregateError = new AggregateError([
+      new TypeError("private proof"),
+      new RangeError("private input"),
+    ]);
+    expect(
+      backgroundFailureLogFields("image-validation-retry", failure),
+    ).toEqual({
+      kind: "image-validation-retry",
+      errorName: "AggregateError",
+      errorNames: ["TypeError", "RangeError"],
+    });
+  });
 });

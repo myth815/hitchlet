@@ -334,8 +334,16 @@ export function registerTicketRoutes(
       );
       if (result.outcome === "confirmed")
         return reply.code(200).send(RenewReceiptSchema.parse(result.receipt));
-      if (result.outcome === "pending")
-        return reply.code(202).header("location", result.location).send(result);
+      if (result.outcome === "pending") {
+        const location: string = `/v1/tickets/${request.params.ticketId}/renewals/${result.renewal.id}`;
+        return reply
+          .code(202)
+          .header("location", location)
+          .send({
+            ...result,
+            location,
+          });
+      }
       return reply.code(409).send(result);
     },
   );

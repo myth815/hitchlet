@@ -11,6 +11,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./iptables-rules": {
+      "types": "./dist/iptables-rules.d.ts",
+      "import": "./dist/iptables-rules.js"
     }
   },
   "scripts": {

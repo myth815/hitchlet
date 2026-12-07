@@ -18,7 +18,8 @@
     "test": "pnpm --filter @hitchlet/capacity... build && vitest run"
   },
   "dependencies": {
-    "@hitchlet/contracts": "workspace:*"
+    "@hitchlet/contracts": "workspace:*",
+    "@hitchlet/inventory": "workspace:*"
   },
   "devDependencies": {
     "typescript": "5.9.3",

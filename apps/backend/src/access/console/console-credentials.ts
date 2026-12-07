@@ -1,5 +1,12 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
+  canDestroyConsoleCredential,
+  ConsoleCredentialLifecycle,
+  type ConsoleCredentialIdempotencyPort,
+  type ConsoleCredentialIntentPort,
+  type ConsoleCredentialIntent,
+} from "@hitchlet/access";
+import {
   ConsoleCredentialViewSchema,
   type ConsoleCredentialView,
 } from "@hitchlet/contracts";
@@ -13,13 +20,7 @@ import type {
 } from "@hitchlet/contracts/lease-access";
 import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
 import { LeaseTiming } from "@hitchlet/leases";
-import type { Storage } from "../../persistence/index.js";
 import type { LocalSecretStore } from "../../identity/secrets/secret-store.js";
-import {
-  ConsoleCredentialStore,
-  type ConsoleCredentialIntent,
-} from "../storage/console-credential-store.js";
-import { SQLiteIdempotencyStore } from "@hitchlet/sqlite/tickets";
 import { readConsoleLease } from "./console.js";
 import { conflict, notFound } from "../../common/application-error.js";
 export type ConsoleCredentialExecutor = (
@@ -27,11 +28,12 @@ export type ConsoleCredentialExecutor = (
 ) => Promise<unknown>;
 /** One durable intent per lease generation. Reads recover outcomes; they never change a password. */
 export class ConsoleCredentialService {
-  private readonly intents: ConsoleCredentialStore;
-  private readonly keys: SQLiteIdempotencyStore;
+  private readonly intents: ConsoleCredentialIntentPort;
+  private readonly keys: ConsoleCredentialIdempotencyPort;
   private readonly locks = new Map<string, Promise<unknown>>();
   constructor(
-    db: Storage,
+    intents: ConsoleCredentialIntentPort,
+    keys: ConsoleCredentialIdempotencyPort,
     private readonly leases: ConsoleLeaseReadPort,
     private readonly secrets: Pick<
       LocalSecretStore,
@@ -42,8 +44,8 @@ export class ConsoleCredentialService {
     private readonly now = Date.now,
     private readonly usage: LeaseUsagePort = new LeaseTiming(),
   ) {
-    this.intents = new ConsoleCredentialStore(db);
-    this.keys = new SQLiteIdempotencyStore(db);
+    this.intents = intents;
+    this.keys = keys;
   }
   private locked<T>(
     owner: string,
@@ -86,7 +88,7 @@ export class ConsoleCredentialService {
         ticketId: ticket,
         now: this.now(),
       });
-      if (reservation.row.request_hash !== hash)
+      if (reservation.requestHash !== hash)
         throw conflict("idempotency_key_reused");
       let intent =
         (await this.intents.get(owner, ticket, generation)) ??
@@ -111,10 +113,12 @@ export class ConsoleCredentialService {
           intent.secretRef!,
           () => "Aa1!" + randomBytes(32).toString("base64url"),
         );
-        intent = await this.intents.update(owner, ticket, intent, {
-          ...intent,
-          state: "prepared",
-        });
+        intent = await this.intents.update(
+          owner,
+          ticket,
+          intent,
+          new ConsoleCredentialLifecycle(intent).markPrepared(),
+        );
       }
       return this.observe(owner, ticket, intent, "prepare");
     });
@@ -224,10 +228,12 @@ export class ConsoleCredentialService {
     } catch {
       /* Unknown delivery remains recoverable by inspection with the saved nonce. */
     }
-    await this.intents.update(owner, ticket, intent, {
-      ...intent,
-      state: status === "applied" ? "applied" : "unknown",
-    });
+    await this.intents.update(
+      owner,
+      ticket,
+      intent,
+      new ConsoleCredentialLifecycle(intent).recordObservation(status),
+    );
     const after = await readConsoleLease(
       this.leases,
       owner,
@@ -261,41 +267,34 @@ export class ConsoleCredentialService {
   async cleanup() {
     for (const row of await this.intents.pendingCleanup()) {
       const value = row.intent;
-      await this.locked(
-        row.consumer_id,
-        row.ticket_id,
-        value.generation,
-        async () => {
-          let intent = await this.intents.get(
-            row.consumer_id,
-            row.ticket_id,
-            value.generation,
+      await this.locked(row.owner, row.ticket, value.generation, async () => {
+        let intent = await this.intents.get(
+          row.owner,
+          row.ticket,
+          value.generation,
+        );
+        if (!intent || intent.state === "destroyed") return;
+        const evidence = await this.intents.cleanupEvidence(
+          row.owner,
+          row.ticket,
+          intent,
+        );
+        if (!evidence || !canDestroyConsoleCredential(evidence)) return;
+        if (intent.state !== "destroying")
+          intent = await this.intents.update(
+            row.owner,
+            row.ticket,
+            intent,
+            new ConsoleCredentialLifecycle(intent).beginDestruction(),
           );
-          if (
-            !intent ||
-            intent.state === "destroyed" ||
-            !(await this.intents.cleaned(
-              row.consumer_id,
-              row.ticket_id,
-              intent,
-            ))
-          )
-            return;
-          if (intent.state !== "destroying")
-            intent = await this.intents.update(
-              row.consumer_id,
-              row.ticket_id,
-              intent,
-              { ...intent, state: "destroying" },
-            );
-          await this.secrets.remove(intent.secretRef!);
-          await this.intents.update(row.consumer_id, row.ticket_id, intent, {
-            ...intent,
-            secretRef: null,
-            state: "destroyed",
-          });
-        },
-      );
+        await this.secrets.remove(intent.secretRef!);
+        await this.intents.update(
+          row.owner,
+          row.ticket,
+          intent,
+          new ConsoleCredentialLifecycle(intent).completeDestruction(),
+        );
+      });
     }
   }
 }

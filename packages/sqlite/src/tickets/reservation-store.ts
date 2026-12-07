@@ -248,7 +248,7 @@ export class SQLiteTicketStore
     key: string,
   ): Promise<Row | undefined> {
     return this.storage.get<Row>(
-      "SELECT request_hash,ticket_id,response_status,safe_response_json FROM idempotency_keys WHERE consumer_id=? AND route_scope='tickets.acquire' AND idempotency_key=?",
+      "SELECT request_hash,ticket_id,safe_response_json FROM idempotency_keys WHERE consumer_id=? AND route_scope='tickets.acquire' AND idempotency_key=?",
       [consumerId, key],
     );
   }
@@ -257,18 +257,16 @@ export class SQLiteTicketStore
     key: string,
     hash: string,
     code: string,
-    status: number,
     now: number,
   ): Promise<AcquireReceipt> {
     // The same PK is inserted by createQueuedTicket inside its Ticket transaction.
     // A rejection that wins here prevents an in-flight same-key Ticket commit.
     await this.storage.run(
-      "INSERT INTO idempotency_keys(consumer_id,route_scope,idempotency_key,request_hash,response_status,safe_response_json,created_at_ms,retain_until_ms) VALUES(?,'tickets.acquire',?,?,?,?,?,?) ON CONFLICT(consumer_id,route_scope,idempotency_key) DO NOTHING",
+      "INSERT INTO idempotency_keys(consumer_id,route_scope,idempotency_key,request_hash,response_status,safe_response_json,created_at_ms,retain_until_ms) VALUES(?,'tickets.acquire',?,?,NULL,?,?,?) ON CONFLICT(consumer_id,route_scope,idempotency_key) DO NOTHING",
       [
         consumerId,
         key,
         hash,
-        status,
         JSON.stringify({ operationOutcome: "rejected", code }),
         now,
         now + 180 * 86400000,

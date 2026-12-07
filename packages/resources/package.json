@@ -18,6 +18,10 @@
     "./storage": {
       "types": "./dist/storage.d.ts",
       "import": "./dist/storage.js"
+    },
+    "./profile-revocation": {
+      "types": "./dist/profile-revocation.d.ts",
+      "import": "./dist/profile-revocation.js"
     }
   },
   "scripts": {
