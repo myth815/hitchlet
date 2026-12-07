@@ -1,3 +1,4 @@
+# Installed dependencies. First-party workspace sources are tracked under packages/.
 node_modules/
 dist/
 coverage/
