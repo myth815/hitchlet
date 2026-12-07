@@ -87,7 +87,7 @@ async function fixture(input: {
     100,
   );
   db.prepare(
-    "INSERT INTO operations(id,allocation_id,state,owner_token,version,controller_epoch,result_json,updated_at_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO operations(id,allocation_id,state,owner_token,version,controller_epoch,locked_until_ms,result_json,updated_at_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
   ).run(
     "operation-1",
     "allocation-1",
@@ -95,6 +95,7 @@ async function fixture(input: {
     "audit-token",
     9,
     3,
+    Date.now() + 30_000,
     JSON.stringify(receipt),
     100,
   );
@@ -319,8 +320,8 @@ it("journals unknown and recovery transitions once, retaining the unknown cause"
     }),
   ).toBe(true);
   db.prepare(
-    "UPDATE operations SET owner_token='audit-token-2' WHERE id=?",
-  ).run("operation-1");
+    "UPDATE operations SET owner_token='audit-token-2',locked_until_ms=? WHERE id=?",
+  ).run(Date.now() + 30_000, "operation-1");
   expect(
     await store.recordIntegrityAudit({
       operationId: "operation-1",
@@ -336,8 +337,8 @@ it("journals unknown and recovery transitions once, retaining the unknown cause"
     }),
   ).toBe(true);
   db.prepare(
-    "UPDATE operations SET owner_token='audit-token-3' WHERE id=?",
-  ).run("operation-1");
+    "UPDATE operations SET owner_token='audit-token-3',locked_until_ms=? WHERE id=?",
+  ).run(Date.now() + 30_000, "operation-1");
   expect(
     await store.recordIntegrityAudit({
       operationId: "operation-1",

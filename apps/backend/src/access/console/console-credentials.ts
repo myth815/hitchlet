@@ -105,7 +105,7 @@ export class ConsoleCredentialService {
           },
           this.now(),
         ));
-      if (["destroyed", "destroying"].includes(intent.state))
+      if (!intent || ["destroyed", "destroying"].includes(intent.state))
         throw conflict("lease_not_accessible");
       if (intent.state === "reserved") {
         // The reference is in SQLite before encrypted material is created; crashes reuse the same reference.

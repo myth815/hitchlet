@@ -106,9 +106,9 @@ export interface ConsoleCredentialIntentPort
    * @param ticket - Parent Ticket identifier.
    * @param intent - New durable intent.
    * @param now - Current time in milliseconds.
-   * @returns The reserved durable intent.
+   * @returns The durable intent, or undefined if the lease no longer permits reservation.
    */
-  reserve(owner: string, ticket: string, intent: ConsoleCredentialIntent, now: number): Promise<ConsoleCredentialIntent>;
+  reserve(owner: string, ticket: string, intent: ConsoleCredentialIntent, now: number): Promise<ConsoleCredentialIntent | undefined>;
   /**
    * Commits an intent state transition.
    * @param owner - Owning consumer identifier.

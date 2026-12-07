@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { HitchletClient, ComputeClientError } from "@hitchlet/sdk";
+import { HitchletClient, ComputeClientError } from "../../src/index.ts";
 import { TicketCommands } from "./legacy-ticket-commands.ts";
 import { HttpTransport } from "../../src/transport.ts";
 

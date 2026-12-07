@@ -23,6 +23,7 @@ function fixture() {
   const db = new DatabaseSync(":memory:");
   databases.push(db);
   db.exec(`CREATE TABLE tickets(id TEXT,consumer_id TEXT,phase TEXT,request_json TEXT,network_profile_revision_id TEXT);
+ CREATE TABLE hitchlet_ticket_relations(ticket_id TEXT PRIMARY KEY,parent_ticket_id TEXT NOT NULL,authority_until_ms INTEGER NOT NULL);
  CREATE TABLE leases(id TEXT,ticket_id TEXT,allocation_id TEXT,generation INTEGER,version INTEGER,state TEXT,claimed_at_ms INTEGER,expires_at_ms INTEGER);
  CREATE TABLE allocations(id TEXT,generation INTEGER,desired_state TEXT,observed_state TEXT,ownership_json TEXT,actual_resources_json TEXT,access_secret_ref TEXT);
  CREATE TABLE operations(allocation_id TEXT,kind TEXT,intent_json TEXT,created_at_ms INTEGER);

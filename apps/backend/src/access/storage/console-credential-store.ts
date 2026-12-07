@@ -91,10 +91,7 @@ export class ConsoleCredentialStore implements ConsoleCredentialIntentPort {
         value.generation,
       ],
     );
-    const result = await this.get(owner, ticket, value.generation);
-    if (!result)
-      throw Error("Console credential lease changed before reservation");
-    return result;
+    return this.get(owner, ticket, value.generation);
   }
   async update(
     owner: string,

@@ -25,7 +25,11 @@ const identity = {
 function fixture(enabled = true) {
   const db = new DatabaseSync(":memory:");
   databases.push(db);
+  const startedAt = Date.now();
+  const expiresAt = startedAt + 30_000;
+  let beforeIntent: () => void = () => {};
   db.exec(`CREATE TABLE tickets(id TEXT,consumer_id TEXT,phase TEXT,request_json TEXT,network_profile_revision_id TEXT,cleanup_status TEXT);
+ CREATE TABLE hitchlet_ticket_relations(ticket_id TEXT PRIMARY KEY,parent_ticket_id TEXT NOT NULL,authority_until_ms INTEGER NOT NULL);
  CREATE TABLE leases(id TEXT,ticket_id TEXT,allocation_id TEXT,generation INTEGER,version INTEGER,state TEXT,claimed_at_ms INTEGER,expires_at_ms INTEGER);
  CREATE TABLE allocations(id TEXT,ticket_id TEXT,generation INTEGER,desired_state TEXT,observed_state TEXT,ownership_json TEXT,actual_resources_json TEXT,access_secret_ref TEXT,cleanup_status TEXT);
  CREATE TABLE operations(allocation_id TEXT,kind TEXT,intent_json TEXT,created_at_ms INTEGER);
@@ -35,10 +39,12 @@ function fixture(enabled = true) {
  CREATE TABLE capacity_claims(allocation_id TEXT,state TEXT);
  CREATE TABLE idempotency_keys(consumer_id TEXT,route_scope TEXT,idempotency_key TEXT,request_hash TEXT CHECK(length(request_hash)=64),ticket_id TEXT,safe_response_json TEXT,created_at_ms INTEGER,retain_until_ms INTEGER,response_status INTEGER,PRIMARY KEY(consumer_id,route_scope,idempotency_key));
  INSERT INTO tickets VALUES('ticket','owner','ready','{}','network','pending');
- INSERT INTO leases VALUES('lease','ticket','a',1,2,'active',1,9000);
  INSERT INTO allocations VALUES('a','ticket',1,'present','running','{}','{}',NULL,'pending');
  INSERT INTO capacity_claims VALUES('a','active');
  INSERT INTO operations VALUES('a','allocation.provision','{"executionMode":"hyperv"}',1);`);
+  db.prepare(
+    "INSERT INTO leases VALUES('lease','ticket','a',1,2,'active',?,?)",
+  ).run(startedAt, expiresAt);
   db.prepare(
     "INSERT INTO managed_resources VALUES('a',1,'vm','owned','present',?)",
   ).run(JSON.stringify(identity));
@@ -47,8 +53,14 @@ function fixture(enabled = true) {
       db.prepare(sql).get(...params),
     all: async (sql: string, params: any[] = []) =>
       db.prepare(sql).all(...params),
-    run: async (sql: string, params: any[] = []) =>
-      db.prepare(sql).run(...params),
+    run: async (sql: string, params: any[] = []) => {
+      if (
+        sql.startsWith("INSERT INTO idempotency_keys") &&
+        params[1] === CONSOLE_CREDENTIAL_SCOPE
+      )
+        beforeIntent();
+      return db.prepare(sql).run(...params);
+    },
   } as unknown as Storage;
   const material = new Map<string, string>();
   let creates = 0,
@@ -57,7 +69,7 @@ function fixture(enabled = true) {
     lost = false,
     applied = false,
     after = () => {},
-    clock = 5000;
+    clock = startedAt;
   const secrets = {
     get: async (ref: string) => {
       const v = material.get(ref);
@@ -130,7 +142,12 @@ function fixture(enabled = true) {
     lose: () => (lost = true),
     failRemoval: (value: boolean) => (failRemove = value),
     during: (fn: () => void) => (after = fn),
-    expire: () => (clock = 9500),
+    expire: () => (clock = expiresAt),
+    expireBeforeReservation: () => {
+      beforeIntent = () => {
+        db.prepare("UPDATE leases SET expires_at_ms=?").run(startedAt);
+      };
+    },
     release: () =>
       db.exec(
         "UPDATE tickets SET phase='released',cleanup_status='complete';UPDATE leases SET state='expired';UPDATE allocations SET desired_state='absent',observed_state='absent',cleanup_status='complete';UPDATE managed_resources SET observed_state='absent';UPDATE capacity_claims SET state='released';",
@@ -237,6 +254,19 @@ it("reused write key binds its original request", async () => {
   ).rejects.toMatchObject({ code: "idempotency_key_reused" });
   expect(f.creates).toBe(1);
 });
+it("declines a lease expiring during intent reservation before creating material", async () => {
+  const f = fixture();
+  f.expireBeforeReservation();
+  await expect(
+    f.service.prepare("owner", "ticket", 1, "key"),
+  ).rejects.toMatchObject({ code: "lease_not_accessible" });
+  expect(f.creates).toBe(0);
+  expect(f.calls).toHaveLength(0);
+  expect(
+    await new ConsoleCredentialStore(f.storage).get("owner", "ticket", 1),
+  ).toBeUndefined();
+});
+
 it("release or expiry racing native observation suppresses plaintext", async () => {
   const f = fixture();
   f.during(f.expire);

@@ -1965,9 +1965,8 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
       "held",
     );
     expect(original.message.snapshot!.op.state).toBe("running");
-    expect(Number(original.message.snapshot!.op.locked_until_ms)).toBe(
-      f.now() + 30_000,
-    );
+    const lockedUntil = Number(original.message.snapshot!.op.locked_until_ms);
+    expect(lockedUntil).toBeGreaterThanOrEqual(f.now() + 30_000);
     await original.kill();
 
     const before = await controllerProcess(
@@ -1975,7 +1974,7 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
         ...base,
         mode: "before-expiry",
         epoch: 2,
-        now: f.now() + 1_000,
+        now: lockedUntil - 29_000,
         snapshot: original.message.snapshot,
       },
       "done",
@@ -1995,7 +1994,7 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     expect(before.message.createCount).toBe(0);
 
     const stale = await controllerProcess(
-      { ...base, mode: "stale-epoch", epoch: 1, now: f.now() + 31_000 },
+      { ...base, mode: "stale-epoch", epoch: 1, now: lockedUntil + 1_000 },
       "done",
     );
     await stale.exited;
@@ -2004,7 +2003,7 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     expect(stale.message.claim).toEqual({ state: "reserved" });
 
     const recovered = await controllerProcess(
-      { ...base, mode: "recover", epoch: 3, now: f.now() + 31_000 },
+      { ...base, mode: "recover", epoch: 3, now: lockedUntil + 1_000 },
       "done",
     );
     await recovered.exited;

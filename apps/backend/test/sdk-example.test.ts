@@ -2,6 +2,7 @@ import { it, expect } from "vitest";
 import { createServer, request as httpRequest } from "node:http";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { createRequire } from "node:module";
 import {
   mkdtemp,
   readFile,
@@ -32,7 +33,9 @@ it("recovers public SDK CLI processes after accepted writes lose responses, with
   const script = resolve(
     "../../packages/sdk/test/fixtures/resumable-tenant.mjs",
   );
-  const sourceLoader: string = import.meta.resolve("tsx");
+  const sourceLoader: string = pathToFileURL(
+    createRequire(import.meta.url).resolve("tsx"),
+  ).href;
   let closeApp: (() => Promise<unknown>) | undefined;
   let closeDb: (() => Promise<unknown>) | undefined;
   let closeProxy: (() => Promise<unknown>) | undefined;

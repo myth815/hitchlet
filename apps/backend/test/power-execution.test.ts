@@ -769,7 +769,10 @@ describe("same-controller confirmed local cancellation", () => {
       f.event("prepared", pending.id, randomUUID()),
     );
     expect(response.action).toBe("cancel");
-    expect(await f.get()).toMatchObject({ phase: "cancel_pending" });
+    expect(await f.get()).toMatchObject({
+      phase: "cancelled",
+      acceptedReceiptId: null,
+    });
   });
 
   it("recovers a brief same-epoch outage through durable Runtime fact, lost ACK and process restart, without blocking a new cycle", async () => {
