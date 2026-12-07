@@ -2,9 +2,7 @@ import {
   ToolPackIdSchema,
   ToolPackMountReceiptSchema,
   ToolPackMountRequestSchema,
-  VsCodeMountReceiptSchema,
 } from "@hitchlet/contracts";
-import { legacyRuntimeToolPackId } from "@hitchlet/contracts/internal";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { apiError, parseInput } from "./requests.js";
@@ -14,10 +12,10 @@ import {
   type ToolPackActivations,
 } from "@hitchlet/tooling";
 
-type MountRoute = { Params: { ticketId: string; toolId?: string } };
+type MountRoute = { Params: { ticketId: string; toolId: string } };
 
 /**
- * Registers the verified package mount and the existing consumer alias.
+ * Registers the consumer endpoint for verified mounts.
  * @param app - HTTP server with the normal authentication and storage hooks.
  * @param identify - Authentication and write-authorization entry point.
  * @param tools - Registered mount workflow when a Runtime is configured.
@@ -29,11 +27,16 @@ export function registerToolPackRoutes(
   tools: ToolPackActivations | undefined,
   recoveryState: (() => "ready" | "recovering" | "unavailable") | undefined,
 ): void {
+  /**
+   * Authorizes and attaches a registered pack to the asserted Lease.
+   * @param request - Original Ticket, registered pack, Lease and replay key.
+   * @param reply - Serving response.
+   * @returns Verified mount or a recoverable failure for the same operation.
+   */
   async function handle(
-    legacy: boolean,
     request: FastifyRequest<MountRoute>,
     reply: FastifyReply,
-  ) {
+  ): Promise<FastifyReply> {
     const actor = await identify(request, true);
     if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")
       return reply.code(403).send(apiError(request.id, "forbidden", false));
@@ -50,9 +53,7 @@ export function registerToolPackRoutes(
       throw new RangeError("Invalid Idempotency-Key");
     const body = parseInput(ToolPackMountRequestSchema, request.body);
     const ticketId = parseInput(z.string().uuid(), request.params.ticketId);
-    const toolId = legacy
-      ? legacyRuntimeToolPackId
-      : parseInput(ToolPackIdSchema, request.params.toolId);
+    const toolId = parseInput(ToolPackIdSchema, request.params.toolId);
     try {
       const receipt = await tools.mount(
         actor.consumerId,
@@ -61,16 +62,9 @@ export function registerToolPackRoutes(
         key,
         body,
       );
-      const response = legacy
-        ? VsCodeMountReceiptSchema.parse({
-            ticketId,
-            ...body,
-            operationId: receipt.operationId,
-            status: receipt.status,
-            executable: "/opt/hitchlet-tools/vscode/bin/code-server",
-          })
-        : ToolPackMountReceiptSchema.parse(receipt);
-      return reply.header("Cache-Control", "no-store").send(response);
+      return reply
+        .header("Cache-Control", "no-store")
+        .send(ToolPackMountReceiptSchema.parse(receipt));
     } catch (error: unknown) {
       if (!(error instanceof ToolMountUnconfirmed)) throw error;
       request.log.warn(
@@ -86,12 +80,5 @@ export function registerToolPackRoutes(
     }
   }
 
-  app.post<MountRoute>(
-    "/v1/tickets/:ticketId/tool-packs/:toolId",
-    handle.bind(undefined, false),
-  );
-  app.post<MountRoute>(
-    "/v1/tickets/:ticketId/tools/vscode",
-    handle.bind(undefined, true),
-  );
+  app.post<MountRoute>("/v1/tickets/:ticketId/tool-packs/:toolId", handle);
 }

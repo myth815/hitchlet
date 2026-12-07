@@ -50,10 +50,6 @@ const ConfigSchema = z
       .transform((v) => v === "true"),
     HITCHLET_POWER_CONFIG: z.string().min(1).optional(),
     HITCHLET_SECRET_KEY_FILE: z.string().min(1).optional(),
-    HITCHLET_VSCODE_TOOL_PACK_DIGEST: z
-      .string()
-      .regex(/^sha256:[a-f0-9]{64}$/u)
-      .optional(),
     HITCHLET_TOOL_PACKS_JSON: toolRegistry.optional(),
     PORTAINER_ALLOW_LOOPBACK_HTTP: z
       .enum(["true", "false"])
@@ -120,7 +116,6 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     "EXECUTION_MODE",
     "SIMULATOR_DATA_DIR",
     "HITCHLET_SECRET_KEY_FILE",
-    "HITCHLET_VSCODE_TOOL_PACK_DIGEST",
     "HITCHLET_TOOL_PACKS_JSON",
     "HITCHLET_POWER_CONFIG",
     "HITCHLET_CONSOLE_PASSWORDS",

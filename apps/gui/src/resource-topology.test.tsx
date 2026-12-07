@@ -221,7 +221,6 @@ it.each([
       resources: null,
       networkMode: null,
       latestOperation: null,
-      vsCodeMount: null,
       storage: [],
     };
     const environmentRead = vi

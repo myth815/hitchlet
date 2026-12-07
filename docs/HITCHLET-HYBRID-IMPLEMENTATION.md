@@ -6,7 +6,7 @@
 
 消费者申请的是一个可用环境。平台统一申请、接用、访问、续租和归还，具体的承载可以是实体机上的受管工作区、虚拟机或容器。虚拟机可位于本地或公有云，也可继续承载由 Hitchlet 纳管的 Docker。函数服务留在后续规划，待有独立消费者和实证需求再定义调用、限额与回收语义。
 
-**第一条真实联验使用 Windows → Hyper-V Ubuntu → Ubuntu 内的原生 Docker → TurboCli。** 从无 IDE 的基础容器开始，让 TurboCli 使用同一条已经在运行的云线，在界面点击「打开 VS Code」。由 Hitchlet 运行中接入只读工具包、启动 `code-server` 并通过既有 Center 代理打开浏览器 IDE。Docker 容器、Hitchlet Ticket、租约和环境代次均保持原样，容器全程不重启。浏览器编辑、终端和原来正在运行的任务均须实测。
+**第一条真实联验使用 Windows → Hyper-V Ubuntu → Ubuntu 内的原生 Docker → TurboCli。** 从无 IDE 的基础容器开始，让 TurboCli 使用同一条已经在运行的云线，在界面点击「打开 VS Code」。Hitchlet 在原容器运行时接入只读工具包。TurboCli 启动 `code-server` 并通过既有 Center 代理打开浏览器 IDE。Docker 容器、Hitchlet Ticket、租约和环境代次均保持原样，容器全程不重启。浏览器编辑、终端和原来正在运行的任务均须实测。
 
 沿用模块化单体与单 Controller SQLite。新增领域规则和类型使用 Foundation 编码风格、显式类型和 JSDoc。`contracts` 定义跨包协议，SDK 负责传输与可恢复操作，GUI 使用 SDK，Runtime 执行已登记的基础设施动作。通用契约用 Foundation，节点、额度、网络、挂载与后端证据归 Hitchlet。仅在确认是基础库缺陷或有可复用的抽象缺口时修改 Foundation。
 

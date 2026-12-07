@@ -223,4 +223,4 @@ full admin用 `client.admin.profileRevisions(kind, profileId)` 查询历史，�
 
 已接用且有效的容器租约可用 `ticketCapabilities.mountToolPack(ticketId, toolId, { leaseId, generation }, options)` 调用 `POST /v1/tickets/{ticketId}/tool-packs/{toolId}`。响应包含原 Ticket、租约、代次、工具 ID、冻结摘要、操作 ID 和已证实的只读挂载路径。响应丢失时用原幂等键重试，归还时由 Runtime 清理该代次的挂载。
 
-工具内部的可执行文件、进程启动和关闭、IDE 入口由消费端管理。TurboCli 现有 `mountVsCode` SDK、`/tools/vscode` 路由和旧配置字段仍可调用同一挂载流程，兼容路由保留既有的可执行文件响应字段。
+工具内部的可执行文件、进程启动和关闭以及应用入口由消费端管理。已有挂载的操作 ID 和摘要保存在原租约代次，工具包由 Runtime 在归还时统一卸载。

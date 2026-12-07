@@ -34,21 +34,12 @@ const configSchema = z
             ToolPackIdSchema,
             z.array(runtimeToolDigestSchema).min(1).max(20),
           )
-          .optional(),
-        vscodeDigests: z
-          .array(runtimeToolDigestSchema)
-          .min(1)
-          .max(20)
-          .optional(),
+          .refine(
+            (packs) => Object.keys(packs).length > 0,
+            "A tool registry is required",
+          ),
       })
       .strict()
-      .refine(
-        (config) =>
-          Boolean(
-            config.vscodeDigests || Object.keys(config.packs ?? {}).length,
-          ),
-        "A tool registry is required",
-      )
       .optional(),
     journalFile: z.string().min(1),
     tokenFile: z.string().min(1),

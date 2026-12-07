@@ -29,8 +29,6 @@ import {
   TicketDelegationEntrySchema,
   TicketDelegationReceiptSchema,
   TicketDelegationRequestSchema,
-  VsCodeMountRequestSchema,
-  VsCodeMountReceiptSchema,
   ToolPackMountRequestSchema,
   ToolPackMountReceiptSchema,
 } from "@hitchlet/contracts";
@@ -94,8 +92,6 @@ export function openApiDocument() {
   schemas.TicketDelegationRequest = z.toJSONSchema(
     TicketDelegationRequestSchema,
   );
-  schemas.VsCodeMountRequest = z.toJSONSchema(VsCodeMountRequestSchema);
-  schemas.VsCodeMountReceipt = z.toJSONSchema(VsCodeMountReceiptSchema);
   schemas.ToolPackMountRequest = z.toJSONSchema(ToolPackMountRequestSchema);
   schemas.ToolPackMountReceipt = z.toJSONSchema(ToolPackMountReceiptSchema);
   const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
@@ -725,20 +721,6 @@ export function openApiDocument() {
               parameter("Idempotency-Key", "header", { type: "string" }),
             ],
             requestBody: body("ToolPackMountRequest"),
-          },
-        ),
-      },
-      "/v1/tickets/{ticketId}/tools/vscode": {
-        post: operation(
-          "Mount the VS Code tool package in the original lease",
-          "200",
-          "VsCodeMountReceipt",
-          {
-            parameters: [
-              pathId("ticketId"),
-              parameter("Idempotency-Key", "header", { type: "string" }),
-            ],
-            requestBody: body("VsCodeMountRequest"),
           },
         ),
       },

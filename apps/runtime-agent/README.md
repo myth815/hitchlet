@@ -185,10 +185,10 @@ mount facts; host mount administration stays outside Hitchlet.
 
 D22b 的 `dist/host-power-main.js` 是另行安装的 opt-in Windows 电源入口；原 `host-main.js` 仍仅观测。配置、workload guard、自有开机任务、OS boot lock、独立取消 watchdog 和逐机资格见 [原生电源安装说明](../../docs/POWER-NATIVE.md)。不得同时运行两个使用同一 Host 身份的入口，不以 D20 的 partial/null 观测冒充完整关机许可。
 
-## 原生 Linux Docker 的只读 VS Code 工具包
+## 原生 Linux Docker 的只读工具包
 
 在供给 Docker Engine 的 Linux 环境内运行同一个 `dist/main.js`。启用时，Runtime 需要本机 Unix Docker socket 和原生宿主 mount namespace 的 root 权限。租客容器沿用原有权限。新配租客容器会预留自己的 `/opt/hitchlet-tools`，现有工作区和数据挂载继续使用原配置。
 
-在 Runtime 配置中加入 `toolPacks.directory` 和 `toolPacks.vscodeDigests`。指定专属的 root 所有目录，并在其 `images/` 下放置 `${SHA256_HEX}.ext4`，镜像所有者为 root，文件权限 `0444`。镜像根目录提供 `bin/code-server` 及适用当前 worker OS、架构和 ABI 的私有依赖。发布前验证镜像干净可只读使用、工具在正常租客账号下可执行。对于参与这一能力的 Portainer Node，登记 `runtimeProfile.toolPacksEnabled: true`。只有冻结配置含此能力的新租约会预留工具根。
+在 Runtime 配置中加入 `toolPacks.directory` 和 `toolPacks.packs`，按工具包 ID 登记允许的 SHA-256 摘要。指定专属的 root 所有目录，并在其 `images/` 下放置 `${SHA256_HEX}.ext4`，镜像所有者为 root，文件权限 `0444`。消费方负责镜像内的可执行入口及当前 worker OS、架构和 ABI 所需的依赖。发布前验证镜像干净可只读使用、工具在正常租客账号下可执行。对于参与这一能力的 Portainer Node，登记 `runtimeProfile.toolPacksEnabled: true`。只有冻结配置含此能力的新租约会预留工具根。
 
 控制器通过原有 mTLS 和 Bearer 调用固定 `/v1/tool-pack-actions`。Runtime 对照实际 Engine、分配代次和容器身份，从宿主向专属工具根单向传播，只挂载经过摘要核对的 ext4。成功回执包含该容器命名空间内实际的只读挂载 ID 和设备。归还时先查实原生容器已删除，再撤下该分配的绑定。其他活动绑定继续引用同一缓存，最后一份引用释放后可以卸载缓存，已发布镜像文件留在 `images/`。

@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import {
   RuntimeToolPackKind,
-  legacyRuntimeToolPackId,
   runtimeToolPackActionSchema,
   runtimeToolPackResultSchema,
   type RuntimeToolPackAction,
@@ -124,7 +123,7 @@ export async function attachPortainerToolPack(
       requestId: operationId,
       kind: RuntimeToolPackKind.Attach,
       digest,
-      ...(toolId === legacyRuntimeToolPackId ? {} : { toolId }),
+      toolId,
     },
   );
   if (result.kind !== RuntimeToolPackKind.Attach)
@@ -161,7 +160,7 @@ export async function detachPortainerToolPack(
     {
       ...request,
       kind: RuntimeToolPackKind.Detach,
-      ...(toolId === legacyRuntimeToolPackId ? {} : { toolId }),
+      toolId,
     },
   );
   if (result.kind !== RuntimeToolPackKind.Detach)

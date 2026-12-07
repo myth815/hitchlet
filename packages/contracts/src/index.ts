@@ -9,8 +9,6 @@ export {
   ToolPackMountRequestSchema,
   ToolPackMountReceiptSchema,
   toolPackMountPath,
-  VsCodeMountRequestSchema,
-  VsCodeMountReceiptSchema,
 } from "./tool-pack.js";
 export {
   CleanupProofQuerySchema,

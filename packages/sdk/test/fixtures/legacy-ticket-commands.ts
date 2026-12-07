@@ -27,8 +27,6 @@ import {
   TicketListQuerySchema,
   TicketSummaryPageSchema,
   TicketViewSchema,
-  VsCodeMountReceiptSchema,
-  VsCodeMountRequestSchema,
 } from "@hitchlet/contracts";
 import type {
   ReadyInventoryQuery,
@@ -53,8 +51,6 @@ import type {
   TicketSummary,
   TicketView,
   WaitOptions,
-  VsCodeMountReceipt,
-  VsCodeMountRequest,
 } from "@hitchlet/contracts/public";
 import {
   ComputeClientError,
@@ -755,44 +751,6 @@ export class TicketCommands {
       { ticketId, renewalId },
     );
   }
-  /**
-   * Enables the registered VS Code tool mount within the same lease.
-   * @param ticketId - The caller's active Ticket.
-   * @param request - The original confirmed lease identity.
-   * @param options - The caller's stable key for this exact tool action.
-   * @returns The mount receipt verified by the runtime.
-   */
-  async mountVsCode(
-    ticketId: Id,
-    request: VsCodeMountRequest,
-    options: { readonly idempotencyKey: string },
-  ): Promise<VsCodeMountReceipt> {
-    const body: VsCodeMountRequest = readRequest(
-      VsCodeMountRequestSchema,
-      request,
-    );
-    const receipt: VsCodeMountReceipt = await this.http.request(
-      `/v1/tickets/${encodeURIComponent(ticketId)}/tools/vscode`,
-      "POST",
-      body,
-      (value: unknown): VsCodeMountReceipt =>
-        readResponse(VsCodeMountReceiptSchema, value),
-      { key: options.idempotencyKey, ticketId },
-    );
-    if (
-      receipt.ticketId !== ticketId ||
-      receipt.leaseId !== body.leaseId ||
-      receipt.generation !== body.generation
-    ) {
-      throw new ComputeClientError({
-        code: "INVALID_RESPONSE",
-        message: "The tool receipt is for a different lease.",
-        recovery: { ticketId, idempotencyKey: options.idempotencyKey },
-      });
-    }
-    return receipt;
-  }
-
   async getAccess(
     ticketId: Id,
     options: TicketAccessOptions = {},

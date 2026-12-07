@@ -43,20 +43,3 @@ export const ToolPackMountReceiptSchema = ToolPackMountRequestSchema.extend({
 
 /** Public mount receipt. The consumer selects what to execute from the package. */
 export type ToolPackMountReceipt = z.infer<typeof ToolPackMountReceiptSchema>;
-
-/** Request syntax of the existing VS Code convenience endpoint. */
-export const VsCodeMountRequestSchema = ToolPackMountRequestSchema;
-
-/** Request to mount the registered VS Code package in the confirmed Lease. */
-export type VsCodeMountRequest = z.infer<typeof VsCodeMountRequestSchema>;
-
-/** Compatibility receipt returned by the existing VS Code endpoint. */
-export const VsCodeMountReceiptSchema = VsCodeMountRequestSchema.extend({
-  ticketId: z.string().uuid(),
-  operationId: z.string().uuid(),
-  status: z.literal("mounted"),
-  executable: z.literal("/opt/hitchlet-tools/vscode/bin/code-server"),
-}).strict();
-
-/** Verified mount of the VS Code package in the contemporary lease generation. */
-export type VsCodeMountReceipt = z.infer<typeof VsCodeMountReceiptSchema>;

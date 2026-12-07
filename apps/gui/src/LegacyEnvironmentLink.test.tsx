@@ -40,7 +40,6 @@ const environment: EnvironmentView = {
   updatedAt: time,
   networkMode: null,
   latestOperation: null,
-  vsCodeMount: null,
   storage: [],
   lease: null,
   resources: null,

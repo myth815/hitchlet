@@ -523,12 +523,6 @@ function harness(
         resources: null,
         networkMode: null,
         latestOperation: null,
-        vsCodeMount: {
-          operationId: ids.artifact,
-          digest: `sha256:${"a".repeat(64)}`,
-          mountedAt: at,
-          status: currentTicket.phase === "released" ? "released" : "mounted",
-        },
         storage: [{ mountPath: "/workspace", mode: "read_write" }],
       };
       if (url.pathname !== "/v1/environments") {
@@ -767,7 +761,7 @@ describe("consumer console", () => {
     ).toHaveLength(1);
   });
 
-  it("opens the original Ticket and its inline tools from a renter's old environment link", async () => {
+  it("opens the original Ticket and its inline storage from a renter's old environment link", async () => {
     const h = harness({ initialTicket: true });
     const environmentHref = `/environments/${ids.environment}`;
     const ticketHref = `/tickets/${ids.ticket}`;
@@ -776,10 +770,8 @@ describe("consumer console", () => {
     await submit(element, ".login-card form");
     expect(location.pathname).toBe(ticketHref);
     const ticket = element.querySelector(`[data-ticket-id='${ids.ticket}']`)!;
-    const equipment = ticket.querySelector("[aria-label='环境与工具']")!;
+    const equipment = ticket.querySelector("[aria-label='环境与存储']")!;
     expect(equipment.getAttribute("data-environment-id")).toBe(ids.environment);
-    expect(equipment.textContent).toContain("VS Code");
-    expect(equipment.textContent).toContain("已挂载");
     expect(equipment.textContent).toContain("/workspace");
     expect(ticket.querySelector("a[href^='/environments']")).toBeNull();
     expect(element.querySelector("[aria-label='环境视图']")).toBeNull();

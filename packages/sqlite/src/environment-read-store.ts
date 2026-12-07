@@ -36,7 +36,6 @@ const environmentProjection = `SELECT a.id,a.purpose,a.ticket_id,t.consumer_id,t
       WHERE a.purpose='infrastructure' AND provision.allocation_id=a.id AND provision.kind='allocation.provision'
         AND provision.generation=a.generation ORDER BY provision.created_at_ms DESC,provision.id LIMIT 1)) AS network_mode,
   o.id AS operation_id,o.kind AS operation_kind,o.state AS operation_state,o.updated_at_ms AS operation_updated_at_ms,
-  v.operation_id AS vscode_id,v.digest AS vscode_digest,v.mounted_at_ms AS vscode_mounted_at_ms,
   (SELECT json_group_array(json_object('mountPath',g.mount_path,'mode',g.mode) ORDER BY g.mount_path)
      FROM ticket_storage_grants g WHERE g.ticket_id=t.id) AS storage_grants
   FROM allocations a LEFT JOIN tickets t ON t.id=a.ticket_id
@@ -52,7 +51,6 @@ const environmentProjection = `SELECT a.id,a.purpose,a.ticket_id,t.consumer_id,t
     WHERE candidate.allocation_id=a.id AND candidate.generation=a.generation
       AND candidate.control_version=a.control_version
     ORDER BY candidate.updated_at_ms DESC,candidate.id LIMIT 1)
-  LEFT JOIN ticket_tool_mounts v ON v.allocation_id=a.id AND v.generation=a.generation AND v.tool_id='vscode'
   WHERE a.purpose IN ('tenant','infrastructure')
     AND (? IS NULL OR (t.consumer_id=? AND
       (t.phase IN ('releasing','released') OR (t.phase='ready' AND l.claimed_at_ms IS NOT NULL))))`;
@@ -129,7 +127,6 @@ function projectEnvironment(
       : EnvironmentViewSchema.shape.resources.parse(
           isRecord(request) ? (request.resources ?? null) : null,
         );
-  const mountedAt = iso(row.vscode_mounted_at_ms);
   const view: EnvironmentView = EnvironmentViewSchema.parse({
     id: row.id,
     name: row.name,
@@ -164,20 +161,6 @@ function projectEnvironment(
             kind: row.operation_kind,
             state: row.operation_state,
             updatedAt: iso(row.operation_updated_at_ms),
-          },
-    vsCodeMount:
-      row.vscode_id === null
-        ? null
-        : {
-            operationId: row.vscode_id,
-            digest: row.vscode_digest,
-            mountedAt,
-            status:
-              row.cleanup_status === "complete"
-                ? "released"
-                : mountedAt === null
-                  ? "pending"
-                  : "mounted",
           },
     storage: json(row.storage_grants),
   });

@@ -6,7 +6,7 @@
 
 后端按业务功能独立拆分。每个模块有自己的规则、状态、窄入口和测试。申请、租用环境、扩容、增配、归还由用例组合各模块。第一阶段沿用一个后端进程、现有 SQLite Worker、Foundation 的契约和事件、Runtime Agent 协议及各 Provider 的原生执行方式。GUI 和 SDK 继续通过 `packages/contracts` 与后端交互。
 
-正式消费者入口是 `POST /v1/tickets`、`GET /v1/tickets`、`GET /v1/tickets/{ticketId}`、`PATCH /v1/tickets/{ticketId}`，分别对应 SDK 的 `tickets.acquire/list/get/end`。票内环境访问和 VS Code 属于交付后的能力。管理员保留环境工作台、拓扑、票据、原操作和回执。租客从「我的 Ticket」进入自身环境。已有管理、Runtime、诊断和 Hyper-V 控制台能力按各自入口归位。前端取消节点控制页签的决定仍适用于界面。
+正式消费者入口是 `POST /v1/tickets`、`GET /v1/tickets`、`GET /v1/tickets/{ticketId}`、`PATCH /v1/tickets/{ticketId}`，分别对应 SDK 的 `tickets.acquire/list/get/end`。票内环境访问和工具包只读挂载属于交付后的能力。管理员保留环境工作台、拓扑、票据、原操作和回执。租客从「我的 Ticket」进入自身环境。已有管理、Runtime、诊断和 Hyper-V 控制台能力按各自入口归位。前端取消节点控制页签的决定仍适用于界面。
 
 交付以隔离 Windows → Hyper-V Ubuntu → Docker → TurboCli 实机链路为主，并验证其余现有能力的受影响路径。公有云 Provider、函数服务、Windows VHDX 与其他新工具包格式使用本计划的资源和证据语义扩展，分别完成自身接入与验收。
 
@@ -124,7 +124,7 @@ apps/backend/src/
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 租客申请          | `POST /v1/tickets` 接调用者、`Idempotency-Key` 和现有 `AcquireRequest`。硬性拒绝返回原因，受理返回 `202`、原票及状态地址。TurboCli 正常路径使用 `hitchlet-ticket-contract: consumer`，以当前 SDK 发送的契约为准。 |
 | 租客查询与结束    | `GET /v1/tickets` 按当前主体分页，`GET /v1/tickets/{ticketId}` 返回同一张票及授权投影。`PATCH` 接 `desiredState: "closed"` 和幂等键，结果关联原票。消费者以 `pending/ready/closing/closed/failed` 判断进展。      |
-| 管理及专项入口    | 管理环境、节点、票据、原操作及维护从现有管理协议进入。票内访问、控制台和 VS Code 继续使用现有专项路由，按租约与代次核对。                                                                                         |
+| 管理及专项入口    | 管理环境、节点、票据、原操作及维护从现有管理协议进入。票内访问、控制台和通用工具包使用各自的能力路由，按租约与代次核对。                                                                                          |
 | Agent 与 Provider | 输入采用现有 Runtime/Host 协议及固定目标。Provider 适配接 `ProvisionIdentity` 与冻结计划，交回结构化创建、观察、就绪、清理回执，明确已确认、明确失败或未知。                                                      |
 | 调度 → 容量       | 调度传候选 Node/Pool、要求额度和所用观测版本。流程交付稳定的分配/claim 身份，容量返回预留成功、当前不可用或版本冲突。                                                                                             |
 | 环境 → 契约       | 交付或回收证据指向同一分配、代次及相应操作 ID。Ticket 核有效期、授权及所处阶段，返回接受、阶段冲突或原回执。                                                                                                      |
@@ -146,7 +146,7 @@ apps/backend/src/
 | `workflows/qualify-image`         | `startValidation`、`finishValidation`、`publishQualifiedImage`    | 用独立环境执行镜像资格验证，持有验证目标与证据。校验验证环境清理后，再按原规则发布镜像。                                   |
 | `workflows/manage-platform`       | `revokeProfile`、`applyMaintenance`、`reconcileControl`           | 组合网络/存储撤权与受影响租用的收尾、维护排空及控制权恢复。管理目录、可行性与概览通过只读用例组合。                        |
 
-VS Code 的工具绑定和归还归 Hitchlet，IDE 进程与浏览器代理继续由 TurboCli Worker 和 Center 管理。Hitchlet 确认本次只读挂载后交付绑定回执。TurboCli 确认 IDE 运行和 HTTP/WebSocket 入口后才向用户显示已打开。关闭先撤 TurboCli 入口再停止对应 IDE 运行。重开保留原只读绑定与租约，生成新的 IDE 运行记录。归还由 Hitchlet 查实整个环境的清理，TurboCli 依原票对账自身代理和配套资源。其他消费者可用同一工具绑定能力启动各自的进程。
+通用只读工具包挂载和归还归 Hitchlet，IDE 进程与浏览器代理继续由 TurboCli Worker 和 Center 管理。Hitchlet 确认本次只读挂载后交付绑定回执。TurboCli 确认 IDE 运行和 HTTP/WebSocket 入口后才向用户显示已打开。关闭先撤 TurboCli 入口再停止对应 IDE 运行。重开保留原只读绑定与租约，生成新的 IDE 运行记录。归还由 Hitchlet 查实整个环境的清理，TurboCli 依原票对账自身代理和配套资源。其他消费者可用同一工具绑定能力启动各自的进程。
 
 业务完成的判断由对应的命令和事务表达。比如撤销网络 Profile 时，网络域计算受影响的授权和绑定，工作流关联租用并原子登记撤权、阻止新签发和待清理工作，再广播提交事实。监听器也可推动周期性重查，避免有些入口忘了唤醒。
 
@@ -203,7 +203,7 @@ SQLite Worker 继续单写。用例提供类型化输入，各模块在自己的
 | **1 · 先抽业务编排与事务**      | 从 `TicketService.reserveNext`、`ConsumerTicketLifecycle`、`TicketDeadlines`、`OperationWorker` 和 `SQLiteOperationStore.finishCleanup` 抽出申请、交付、接用与归还用例。先接现有模块适配器和原 SQL。把 HTTP 与 Worker 的业务广播搬到提交边界，接线移到装配。 | 新用例用同一原生适配器完成申请到归还。原子点、截止时间、并发、丢通知及恢复的定向测试通过。                                                                                                       |
 | **2 · Windows 与 Ubuntu 父级**  | 归拢 `machine-node-store`、Host Agent、共享使用与能力证明。拆出 Capacity 的根池、派生池、claim 和主机准入。把 `HyperVUbuntuService` 的父 VM、Engine 验证和排空转给管理底座用例。                                                                             | 普通 Windows 使用策略依然有效。通过管理入口创建一台 Ubuntu，读到同一 VM/Engine 和唯一子池。未知父状态暂停新分配，现有额度和旧操作仍可读。                                                        |
 | **3 · Docker 子环境与资源边界** | 从冻结的 `ProvisionPlan`、作业和 Profile 存储拆开计算、网络、存储、环境。为子池添加选择与占位测试，归还统一读各域证据。管理拓扑从这些投影组合，容器创建仍走 Portainer 原生路径。                                                                             | TurboCli 以四动作契约跑完一条无 IDE 云线。子分配只扣 Ubuntu 池，容器拥有实际授权绑定。退出后环境、端点、卷和账户状态可对账。                                                                     |
-| **4 · 工具、重试和父子清退**    | 将 `VsCodeTools` 的授权归到用例，工具目录、按需启用、挂载和 IDE 运行分开管理。接回 TurboCli 现有代理和 Worker。用同一父环境运行两条云线完成实机矩阵。                                                                                                        | 同租约关开 VS Code，原任务和容器连续，B 不受 A 影响。覆盖一次丢响应或通知并恢复。逐级归还后两层额度回基线。                                                                                      |
+| **4 · 工具、重试和父子清退**    | 将工具包的授权归到用例，工具目录、按需启用、挂载和 IDE 运行分开管理。接回 TurboCli 现有代理和 Worker。用同一父环境运行两条云线完成实机矩阵。                                                                                                                 | 同租约关开 VS Code，原任务和容器连续，B 不受 A 影响。覆盖一次丢响应或通知并恢复。逐级归还后两层额度回基线。                                                                                      |
 | **5 · 整后端收口**              | 归拢身份与访问、镜像资格和缓存、维护和电源、备份恢复、审计、HTTP/Agent/CLI 和装配。逐一划归仍由 `app.ts`、旧 `application`、`domain` 或共享存储暴露的行为。清理迁移期间的转发和反向依赖。                                                                    | 同一候选通过全仓测试和受影响入口验证。管理员／租客视图回归，Portainer、Hyper-V、Tart 及 Agent 的受影响用例和相应凭据、回收路径通过。最终候选复验主链或复用同一输入且相关实现未变的有效实测证据。 |
 
 共用装配、依赖方向和原子事务由一个集成写者负责。资源模块可按所属目录并行迁移，各自验证公开入口，集成按上表顺序接入。每个切片记录已迁移的当前文件和仍在转接的入口。最终用源码检查确认模块外部只有公开入口，SQL 与 Provider 客户端停留在适配层。沿用 Foundation 编码风格，修改后的测试随对应职责归位。各切片按真实流程校准，额外能力缺口只有影响当前验收时才并入本轮。

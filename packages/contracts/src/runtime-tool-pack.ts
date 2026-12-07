@@ -8,11 +8,6 @@ import {
 /** Dedicated container bind reserved for platform-managed, read-only tools. */
 export const runtimeToolRoot = toolPackMountRoot;
 
-/** First registered tool pack and its stable directory under the tool root. */
-export const legacyRuntimeToolPackId = "vscode";
-export const runtimeVsCodeMount =
-  `${runtimeToolRoot}/${legacyRuntimeToolPackId}` as const;
-
 /** Fixed actions that can address an allocation, never an arbitrary path. */
 export enum RuntimeToolPackKind {
   Prepare = "tool-root.prepare",
@@ -39,7 +34,7 @@ const target = z
 
 const container = target.safeExtend({
   containerId: z.string().regex(/^[a-f0-9]{64}$/u),
-  toolId: ToolPackIdSchema.optional(),
+  toolId: ToolPackIdSchema,
 });
 
 /** Authenticated Controller requests, bound to one Engine and allocation generation. */
@@ -80,8 +75,7 @@ export const runtimeToolPackResultSchema = z
   .refine(
     (result) =>
       result.kind !== RuntimeToolPackKind.Attach ||
-      result.mount.target ===
-        toolPackMountPath(result.toolId ?? legacyRuntimeToolPackId),
+      result.mount.target === toolPackMountPath(result.toolId),
     { path: ["mount", "target"] },
   );
 

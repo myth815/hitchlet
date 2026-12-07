@@ -3,7 +3,6 @@ import {
   RuntimeToolPackKind,
   runtimeToolPackActionSchema,
   runtimeToolRoot,
-  runtimeVsCodeMount,
 } from "@hitchlet/contracts/internal";
 import { afterEach, expect, it, vi } from "vitest";
 import { RuntimeToolPacks } from "../src/tool-packs.js";
@@ -105,7 +104,7 @@ vi.mock("node:fs/promises", async (original) => ({
             loop ? "/" : source,
           );
           // The live Linux guest exposed a second, identical path from the outer shared peer.
-          return target.endsWith("/first-1/vscode")
+          return target.endsWith("/first-1/shell-tools")
             ? [mountLine(source, target, "7:8", 99), line]
             : [line];
         }),
@@ -237,8 +236,7 @@ function setupRuntime() {
   ): RuntimeToolPacks {
     return new RuntimeToolPacks(identity, engine, {
       directory,
-      vscodeDigests: approved,
-      packs: { git: [digest] },
+      packs: { "shell-tools": approved, git: [digest] },
     });
   }
   const common = {
@@ -249,6 +247,7 @@ function setupRuntime() {
   const first = { ...common, allocationId: "first" };
   const second = { ...common, allocationId: "second" };
   const attachFirst = {
+    toolId: "shell-tools",
     ...first,
     kind: RuntimeToolPackKind.Attach as const,
     containerId: firstId,
@@ -275,13 +274,14 @@ it("qualifies both original mount namespaces, reuses one ext4 and retires only t
   owners.add("first");
   owners.add("second");
   await expect(worker.execute(attachFirst)).resolves.toMatchObject({
-    mount: { readOnly: true, target: runtimeVsCodeMount },
+    mount: { readOnly: true, target: `${runtimeToolRoot}/shell-tools` },
   });
   await expect(worker.execute(attachFirst)).resolves.toMatchObject({
     mount: { id: "51" },
   });
   await worker.execute({
     ...second,
+    toolId: "shell-tools",
     containerId: secondId,
     digest,
     kind: RuntimeToolPackKind.Attach,
@@ -301,7 +301,7 @@ it("qualifies both original mount namespaces, reuses one ext4 and retires only t
   );
   expect(
     [...fixture.binds.keys()].some((path: string): boolean =>
-      path.endsWith("/second-1/vscode"),
+      path.endsWith("/second-1/shell-tools"),
     ),
   ).toBe(true);
   expect(
@@ -319,6 +319,8 @@ it("qualifies both original mount namespaces, reuses one ext4 and retires only t
     runtimeToolPackActionSchema.safeParse({ ...attachFirst, path: "/tmp/any" })
       .success,
   ).toBe(false);
+  const { toolId: _toolId, ...withoutKey } = attachFirst;
+  expect(runtimeToolPackActionSchema.safeParse(withoutKey).success).toBe(false);
 });
 
 it("resumes an interrupted self-bind by moving it out of the host peer group", async () => {
@@ -358,7 +360,7 @@ it("retries cleanup after proving that the surviving child uses its original man
   const worker: RuntimeToolPacks = makeWorker();
   const request = { ...first, kind: RuntimeToolPackKind.Release as const };
   const cache: string = `${directory}/cache/${digest.slice(7)}`;
-  const target: string = `${directory}/allocations/first-1/vscode`;
+  const target: string = `${directory}/allocations/first-1/shell-tools`;
   await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
   owners.add("first");
   await worker.execute(attachFirst);

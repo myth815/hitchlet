@@ -17,7 +17,6 @@ import {
   runtimeToolPackActionSchema,
   runtimeToolPackResultSchema,
   runtimeToolRoot,
-  legacyRuntimeToolPackId,
   type RuntimeToolPackAction,
   type RuntimeToolPackResult,
 } from "@hitchlet/contracts/internal";
@@ -249,8 +248,7 @@ export class RuntimeToolPacks {
     private readonly engine: ToolEngine,
     private readonly config: Readonly<{
       directory: string;
-      packs?: Readonly<Record<string, readonly string[]>> | undefined;
-      vscodeDigests?: readonly string[] | undefined;
+      packs: Readonly<Record<string, readonly string[]>>;
     }>,
   ) {}
 
@@ -332,7 +330,7 @@ export class RuntimeToolPacks {
         rootSource: source,
       });
     }
-    const toolId: string = action.toolId ?? legacyRuntimeToolPackId;
+    const toolId: string = action.toolId;
     const target: string = join(source, toolId);
     const mountPath: string = toolPackMountPath(toolId);
     await this.assertSharedRoot(source);
@@ -515,12 +513,9 @@ export class RuntimeToolPacks {
    */
   private async cachePack(toolId: string, digest: string): Promise<Mount> {
     const registry = this.config.packs;
-    const digests =
-      registry && Object.hasOwn(registry, toolId)
-        ? registry[toolId]
-        : toolId === legacyRuntimeToolPackId
-          ? this.config.vscodeDigests
-          : undefined;
+    const digests = Object.hasOwn(registry, toolId)
+      ? registry[toolId]
+      : undefined;
     if (!digests?.includes(digest))
       throw new Error("Tool digest is not registered on this Runtime");
     const images: string = join(this.config.directory, "images");

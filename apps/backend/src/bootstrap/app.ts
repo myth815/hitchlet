@@ -4,7 +4,6 @@ import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
 import { AcquireRejectedError } from "@hitchlet/contracts/application-errors";
 import type { AttachToolPackAtRuntime } from "@hitchlet/tooling";
-import { legacyRuntimeToolPackId } from "@hitchlet/contracts/internal";
 import { createToolPackActivations } from "./access/tool-packs.js";
 import { registerToolPackRoutes } from "../entrypoints/http/tool-pack-routes.js";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
@@ -369,12 +368,7 @@ export async function buildApp(
       Date.now,
       runtime.secrets,
     );
-    const toolRegistry = {
-      ...(config.HITCHLET_VSCODE_TOOL_PACK_DIGEST
-        ? { [legacyRuntimeToolPackId]: config.HITCHLET_VSCODE_TOOL_PACK_DIGEST }
-        : {}),
-      ...config.HITCHLET_TOOL_PACKS_JSON,
-    };
+    const toolRegistry = config.HITCHLET_TOOL_PACKS_JSON ?? {};
     const tools =
       runtime.mountToolPack && Object.keys(toolRegistry).length > 0
         ? createToolPackActivations(

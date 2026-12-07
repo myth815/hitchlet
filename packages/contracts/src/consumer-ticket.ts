@@ -21,8 +21,6 @@ import type {
 import type {
   ToolPackMountRequest,
   ToolPackMountReceipt,
-  VsCodeMountRequest,
-  VsCodeMountReceipt,
 } from "./tool-pack.js";
 
 /** Header used to select the consumer workflow contract during migration. */
@@ -219,24 +217,12 @@ export interface TicketCapabilityClient {
    * @param options - Original mount idempotency key.
    * @returns The verified mount point and content digest.
    */
-  mountToolPack?(
+  mountToolPack(
     ticketId: Id,
     toolId: string,
     request: ToolPackMountRequest,
     options: { readonly idempotencyKey: string },
   ): Promise<ToolPackMountReceipt>;
-  /**
-   * Mounts the selected VS Code package within the existing environment.
-   * @param ticketId - The consumer's original Ticket ID.
-   * @param request - Current lease and environment generation.
-   * @param options - Original idempotency key.
-   * @returns Verified tool mount receipt.
-   */
-  mountVsCode(
-    ticketId: Id,
-    request: VsCodeMountRequest,
-    options: { readonly idempotencyKey: string },
-  ): Promise<VsCodeMountReceipt>;
   /**
    * Prepare the one-time credential for a console connection.
    * @param ticketId - The consumer's original Ticket ID.

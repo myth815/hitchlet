@@ -73,19 +73,13 @@ function allocation(
       state: "succeeded",
       updatedAt: date,
     },
-    vsCodeMount: {
-      operationId: referenceId,
-      digest: `sha256:${"a".repeat(64)}`,
-      mountedAt: date,
-      status: released ? "released" : "mounted",
-    },
     storage: [{ mountPath: "/project", mode: "read_only" }],
     lease: null,
     resources: null,
   };
 }
 
-it("keeps the tool and environment state bound to the current Ticket and marks historical storage", async () => {
+it("keeps the environment state bound to the current Ticket and marks historical storage", async () => {
   const first = allocation(firstId, firstTicket, "First allocation", false);
   const second = allocation(secondId, secondTicket, "Second allocation", true);
   let replyFirst: ((response: Response) => void) | undefined;
@@ -121,7 +115,6 @@ it("keeps the tool and environment state bound to the current Ticket and marks h
   expect(element.textContent).toContain("正在读取环境");
   await render(secondTicket, secondId);
   expect(element.textContent).toContain("Second allocation");
-  expect(element.textContent).toContain("VS Code 工具包 · 已释放");
   expect(element.textContent).toContain("归还前的存储配置");
   expect(element.textContent).toContain("/project · 只读");
   expect(element.textContent).not.toContain(referenceId);

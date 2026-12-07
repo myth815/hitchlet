@@ -591,15 +591,6 @@ export const EnvironmentViewSchema = z
       })
       .strict()
       .nullable(),
-    vsCodeMount: z
-      .object({
-        operationId: id,
-        digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-        mountedAt: utc.nullable(),
-        status: z.enum(["pending", "mounted", "released"]),
-      })
-      .strict()
-      .nullable(),
     storage: z.array(
       z
         .object({

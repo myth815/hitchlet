@@ -85,15 +85,6 @@ function rethrowUnauthorized(
   throw error;
 }
 
-const vsCodeMountStates = {
-  pending: "等待确认",
-  mounted: "已挂载",
-  released: "已释放",
-} satisfies Record<
-  NonNullable<EnvironmentView["vsCodeMount"]>["status"],
-  string
->;
-
 const operationStates = {
   planned: "等待执行",
   running: "执行中",
@@ -158,11 +149,11 @@ export function TicketEnvironmentSection({
   return (
     <section
       className="workbench-section"
-      aria-label="环境与工具"
+      aria-label="环境与存储"
       data-environment-id={entry?.id}
     >
       <div className="workbench-toolbar">
-        <h3>环境与工具</h3>
+        <h3>环境与存储</h3>
         {environmentId ? (
           <button
             type="button"
@@ -226,7 +217,7 @@ export function TicketEnvironmentSection({
               </div>
             ) : null}
           </dl>
-          <EnvironmentToolsAndStorage entry={entry} />
+          <EnvironmentStorage entry={entry} />
         </>
       ) : null}
     </section>
@@ -234,32 +225,13 @@ export function TicketEnvironmentSection({
 }
 
 /**
- * Presents confirmed tool mounts and the storage paths recorded for an allocation.
- * @param props - The allocation and whether to display its tool digest.
- * @returns Tool status and recorded storage paths.
+ * Presents the storage paths recorded for an allocation.
+ * @param entry - The allocated environment being inspected.
+ * @returns Recorded or historical storage paths.
  */
-function EnvironmentToolsAndStorage({
-  entry,
-  showDigest = false,
-}: {
-  readonly entry: EnvironmentView;
-  readonly showDigest?: boolean;
-}) {
+function EnvironmentStorage({ entry }: { readonly entry: EnvironmentView }) {
   return (
     <>
-      {entry.vsCodeMount ? (
-        <p>
-          VS Code 工具包 · {vsCodeMountStates[entry.vsCodeMount.status]}
-          {showDigest ? (
-            <>
-              {" "}
-              · <code>{entry.vsCodeMount.digest}</code>
-            </>
-          ) : null}
-        </p>
-      ) : (
-        <p className="muted">没有确认的工具挂载。</p>
-      )}
       {entry.storage.length ? (
         <>
           {entry.lifecycle?.phase === EnvironmentPhase.Released ? (
@@ -604,8 +576,8 @@ function EnvironmentDetail({
         />
       ) : null}
       <section className="workbench-section">
-        <h3>工具与存储</h3>
-        <EnvironmentToolsAndStorage entry={entry} showDigest />
+        <h3>存储</h3>
+        <EnvironmentStorage entry={entry} />
       </section>
       {entry.latestOperation ? (
         <section className="workbench-section">
