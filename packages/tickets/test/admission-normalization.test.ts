@@ -19,7 +19,7 @@ const request: AcquireRequest = {
 const context: AcquireNormalizationContext = {
   resolvedImageVersionId: id,
   authorizedArchitectures: ["amd64", "arm64"],
-  authorizedProviders: ["portainer"],
+  authorizedProviders: ["docker"],
   authorizedSiteIds: [id],
   authorizedMachineIds: [id],
   authorizedNodeIds: [id],
@@ -184,7 +184,7 @@ it("treats guest OS independently of architecture and keeps legacy contracts rea
   const oldPlacement = {
     machineId: id,
     nodeId: id,
-    provider: "portainer",
+    provider: "docker",
     architecture: "arm64",
     imageArtifactId: id,
   };

@@ -246,7 +246,7 @@ export async function initializeSimulatorLedger(
     },
     {
       kind: "run",
-      sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES(?,?,'portainer','container','amd64','linux','simulator:sample','sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1,1,0,'{\"accessProtocols\":[\"ssh\"]}',?)",
+      sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES(?,?,'docker','container','amd64','linux','simulator:sample','sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1,1,0,'{\"accessProtocols\":[\"ssh\"]}',?)",
       params: [ids.artifact, ids.version, now],
     },
     {
@@ -281,12 +281,12 @@ export async function initializeSimulatorLedger(
     },
     {
       kind: "run",
-      sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES(?,'portainer','docker_engine','hitchlet-simulator',?)",
+      sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES(?,'docker','docker_engine','hitchlet-simulator',?)",
       params: [ids.runtime, now],
     },
     {
       kind: "run",
-      sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES(?,'portainer',?,?,?)",
+      sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES(?,'docker',?,?,?)",
       params: [ids.connection, ids.runtime, now, now],
     },
     {
@@ -318,7 +318,7 @@ export async function initializeSimulatorLedger(
     },
     {
       kind: "run",
-      sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,config_json,observed_at_ms,created_at_ms,updated_at_ms) VALUES(?,?,'Simulator node','portainer',?,?,?,'enabled','healthy',?,?, ?,?,?)",
+      sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,config_json,observed_at_ms,created_at_ms,updated_at_ms) VALUES(?,?,'Simulator node','docker',?,?,?,'enabled','healthy',?,?, ?,?,?)",
       params: [
         ids.node,
         ids.machine,

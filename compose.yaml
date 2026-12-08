@@ -10,6 +10,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DATA_DIR: /var/lib/hitchlet
       GUI_DIR: /app/gui
+      HITCHLET_OCI_CACHE_ORIGIN:
       EXECUTION_MODE: disabled
       COOKIE_SECURE: "true"
       DISK_LOW_WATER_MIB: ${DISK_LOW_WATER_MIB:-1024}

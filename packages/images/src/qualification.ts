@@ -217,7 +217,7 @@ export class ImageValidationService
     const nodeAccess: string[] = stringArray(caps.supportedAccess);
     const accessProtocols: string[] = stringArray(recipe.accessProtocols);
     const noAccess: boolean =
-      target.backendKind === "portainer" &&
+      target.backendKind === "docker" &&
       supportsContainerEntrypoint(
         object(target.requirements, "artifact requirements"),
         recipe,
@@ -227,7 +227,7 @@ export class ImageValidationService
       .array()
       .parse(networkPolicy.allowedEgress);
     if (
-      target.backendKind !== "portainer" &&
+      target.backendKind !== "docker" &&
       declaredEgress.some(isHostScopedEgress)
     )
 
@@ -333,8 +333,8 @@ export class ImageValidationService
     const dockerBridge: boolean = !isVm && networkPolicy.dockerMode === "bridge";
     const unfiltered: boolean = trustedNat || dockerBridge;
     const realDocker: boolean =
-      target.backendKind === "portainer" &&
-      object(target.runtimeConfiguration, "node config").executionMode === "portainer";
+      target.backendKind === "docker" &&
+      object(target.runtimeConfiguration, "node config").executionMode === "docker";
     let tartProofVerified: boolean = !isTart;
     if (isTart && this.tartFactsForRevision)
     {

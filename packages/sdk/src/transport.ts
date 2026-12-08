@@ -93,6 +93,8 @@ export class ComputeClientError extends Error {
 }
 
 export interface RequestContext {
+  /** Binary source publication with metadata separated from the streamed body. */
+  readonly artifactUpload?: { readonly file: Blob; readonly metadata: string };
   /** Selects the Ticket representation during the consumer contract migration. */
   readonly ticketContract?: "consumer" | "legacy";
   /** Quoted numeric version required by the controller for immutable-revision activation. */
@@ -223,7 +225,12 @@ export class HttpTransport {
       (method === "POST" || method === "PUT" || method === "PATCH") &&
       context.authExchangeToken === undefined;
     if (sendsJson) {
-      headers.set("Content-Type", "application/json");
+      if (context.artifactUpload) {
+        headers.set("Content-Type", "application/octet-stream");
+        headers.set("X-Hitchlet-Artifact", context.artifactUpload.metadata);
+      } else {
+        headers.set("Content-Type", "application/json");
+      }
       if (!context.key)
         throw new ComputeClientError({
           code: "IDEMPOTENCY_KEY_REQUIRED",
@@ -266,7 +273,7 @@ export class HttpTransport {
     const init: RequestInit = {
       method,
       headers,
-      ...(sendsJson ? { body: JSON.stringify(body) } : {}),
+      ...(sendsJson ? { body: context.artifactUpload?.file ?? JSON.stringify(body) } : {}),
       credentials:
         context.authExchangeToken !== undefined || auth?.kind === "cookie"
           ? "include"

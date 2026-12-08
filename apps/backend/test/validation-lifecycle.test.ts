@@ -1,3 +1,4 @@
+import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
 import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
 import { ImagePublicationService } from "@hitchlet/images";
 import { validAttestedCapability } from "@hitchlet/inventory";
@@ -11,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
+import type { TartFactsForRevision } from "../src/bootstrap/providers/runtime/runtime-credentials.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import {
   createOperationWorker,
@@ -213,7 +215,7 @@ async function fixture(
   options: {
     blocked?: boolean;
     capacity?: number;
-    enabledExecutionMode?: "disabled" | "simulator" | "portainer" | "tart";
+    enabledExecutionMode?: "disabled" | "simulator" | "docker" | "tart";
     tartMode?: "isolated" | "trusted_nat";
   } = {},
 ) {
@@ -260,30 +262,25 @@ async function fixture(
     minimumApiVersion: "1.40",
     os: "linux",
     architecture: "amd64",
-    portainerVersion: "2.45.2",
+    transport: "ssh" as const,
     cpuCount: 8,
     memoryBytes: 8 * 1024 ** 3,
     containerCount: 0,
     unmanagedContainerCount: 0,
   };
-  const admin = new AdminService(
-    db,
-    async () => providerEvidence,
-    now,
-    false,
-    async () => "test secret",
-    undefined,
-    options.enabledExecutionMode,
-  );
-  const discovered = await admin.discover({
-    endpointUrl: "https://portainer.test",
-    environmentId: "1",
-    secretVersionRef: `secret:${"a".repeat(32)}`,
-    apiKey: "test",
-  });
-  const connectionId = String(
-    (discovered.result as Record<string, unknown>).connectionId,
-  );
+  const admin = new AdminService(db, now, async () => "test secret", undefined, options.enabledExecutionMode, undefined, async () => providerEvidence);
+  const connectionId = randomUUID();
+  const runtimeId = randomUUID();
+  const revisionId = randomUUID();
+  await db.batchTransaction([
+    { kind: "run", sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES(?,'docker','docker_engine',?,?)",
+      params: [runtimeId, providerEvidence.engineId, time] },
+    { kind: "run", sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES(?,'docker',?,?,?)",
+      params: [connectionId, runtimeId, time, time] },
+    { kind: "run", sql: "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,secret_version_ref,config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES(?,?,1,'ssh://docker.fixture:22','fixture',?,json_object('transport','ssh','attachment',json_object('identity','fixture')),?,?,?,?)",
+      params: [revisionId, connectionId, "secret:" + "a".repeat(32), runtimeId, time, JSON.stringify(providerEvidence), time] },
+    { kind: "run", sql: "UPDATE provider_connections SET current_revision_id=? WHERE id=?", params: [revisionId, connectionId] },
+  ]);
   const machine = await admin.createMachine({
     name: "fixture",
     hostOs: "linux",
@@ -295,6 +292,8 @@ async function fixture(
     },
     operatorId: adminId,
   });
+  await db.run("INSERT INTO host_enrollments(id,operator_id,token_hash,expires_at_ms,host_identity,machine_id) VALUES('fixture',?,'fixture',?,'fixture',?)",
+    [adminId, time + 60_000, machine.id]);
   const node = await admin.registerNode({
     name: "fixture",
     machineId: machine.id,
@@ -353,7 +352,7 @@ async function fixture(
       expectedVersion: configured.version,
       engineId: "validation-engine",
       dockerVersion: "29.5.2",
-      portainerVersion: "2.45.2",
+
       architecture: "amd64",
       checkedAt: new Date(time).toISOString(),
       report: {
@@ -399,7 +398,7 @@ async function fixture(
       ports: [22],
       account: "workspace",
       allowedSourceCidrs: ["10.0.0.0/8"],
-      discovery: "portainer-published-port",
+      discovery: "docker-published-port",
       readiness: "ssh-public-key-authenticated-fingerprint",
     },
     authorizedConsumerIds: [adminId],
@@ -586,6 +585,8 @@ describe("Tart artifact draft persistence", () => {
     );
     const runtimeIdentityId = randomUUID();
     const nativeRuntimeNamespaceId = randomUUID();
+    const siblingIdentityId = randomUUID();
+    const siblingNamespaceId = randomUUID();
     const templateDigest = `sha256:${"c".repeat(64)}`;
     const templateName = "sonoma-arm64";
     const templateRef = {
@@ -597,16 +598,21 @@ describe("Tart artifact draft persistence", () => {
     };
     let freshTemplateDigest = templateDigest;
     let factsNamespaceId = nativeRuntimeNamespaceId;
+    let probeError: Error | undefined;
     let factsReads = 0;
     let factsGate: Promise<void> | undefined;
     let factsStarted: (() => void) | undefined;
     let releaseFactsForObservation: (() => void) | undefined;
-    const facts = async () => {
+    const facts: TartFactsForRevision = async ({
+      runtimeIdentityId: subject,
+    }) => {
       factsReads++;
       factsStarted?.();
       if (factsGate) await factsGate;
+      if (subject === runtimeIdentityId && probeError) throw probeError;
       return {
-        nativeRuntimeNamespaceId: factsNamespaceId,
+        nativeRuntimeNamespaceId:
+          subject === siblingIdentityId ? siblingNamespaceId : factsNamespaceId,
         tartVersion: "2.40.0",
         hostOS: "macos" as const,
         hostArch: "arm64" as const,
@@ -622,14 +628,7 @@ describe("Tart artifact draft persistence", () => {
         ],
       };
     };
-    const admin = new AdminService(
-      f.db,
-      async () => f.providerEvidence,
-      f.now,
-      false,
-      async () => "synthetic-runtime-secret",
-      facts,
-    );
+    const admin = new AdminService(f.db, f.now, async () => "synthetic-runtime-secret", facts, undefined, undefined, async () => f.providerEvidence);
     const platformDeny = await f.db.get<{ id: string }>(
       "SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1",
     );
@@ -903,8 +902,86 @@ describe("Tart artifact draft persistence", () => {
       observed_health: "healthy",
     });
 
-    freshTemplateDigest = `sha256:${"0".repeat(64)}`;
+    const siblingConnection = await admin.discoverTart({
+      runtimeIdentityId: siblingIdentityId,
+      runtimeProfile,
+    });
+    expect(siblingConnection.state).toBe("succeeded");
+    const siblingMachine = await admin.createMachine({
+      name: "Independent synthetic Tart host",
+      hostOs: "macos",
+      architecture: "arm64",
+      capacity: { cpuMillis: 4000, memoryMiB: 8192, scratchMiB: 0 },
+      operatorId: adminId,
+    });
+    const sibling = await admin.registerNode({
+      name: "Independent synthetic Tart node",
+      machineId: siblingMachine.id,
+      connectionId: String(
+        (siblingConnection.result as { connectionId: string }).connectionId,
+      ),
+      operatorId: adminId,
+    });
+    const siblingConfig = await admin.configureTartNodeRuntime({
+      nodeId: sibling.id,
+      expectedVersion: 1,
+      config: runtimeProfile,
+      operatorId: adminId,
+      requestId: randomUUID(),
+    });
+    await admin.attestTartNodeCapabilities({
+      ...qualification,
+      nodeId: sibling.id,
+      expectedVersion: siblingConfig.version,
+      expectedNamespaceId: siblingNamespaceId,
+      checkedAt: new Date(f.now()).toISOString(),
+      requestId: randomUUID(),
+    });
     f.advance(46_000);
+    const writeError = new Error("synthetic Tart observation write failure");
+    const originalRun = f.db.run.bind(f.db);
+    const observationWrites = vi
+      .spyOn(f.db, "run")
+      .mockImplementation((sql, params) =>
+        sql.startsWith("UPDATE nodes SET observed_health=?") &&
+        params?.[0] === "healthy" &&
+        params[4] === node.id
+          ? Promise.reject(writeError)
+          : originalRun(sql, params),
+      );
+    try {
+      await expect(admin.refreshTartObservations()).rejects.toBe(writeError);
+    } finally {
+      observationWrites.mockRestore();
+    }
+    const readObservation = (nodeId: string) =>
+      f.db.get("SELECT observed_health,observed_at_ms FROM nodes WHERE id=?", [
+        nodeId,
+      ]);
+    expect(await readObservation(node.id)).toEqual({
+      observed_health: "healthy",
+      observed_at_ms: afterObservation?.observed_at_ms,
+    });
+    expect(await readObservation(sibling.id)).toEqual({
+      observed_health: "healthy",
+      observed_at_ms: BigInt(f.now()),
+    });
+
+    probeError = new Error("synthetic Tart facts unavailable");
+    expect(await admin.refreshTartObservations()).toMatchObject({
+      checked: 1,
+      unhealthy: 1,
+    });
+    expect(await readObservation(node.id)).toEqual({
+      observed_health: "degraded",
+      observed_at_ms: afterObservation?.observed_at_ms,
+    });
+    probeError = undefined;
+    await f.db.run("UPDATE nodes SET admission='disabled' WHERE id=?", [
+      sibling.id,
+    ]);
+
+    freshTemplateDigest = `sha256:${"0".repeat(64)}`;
     const mismatch = await admin.refreshTartObservations();
     expect(mismatch).toMatchObject({ checked: 1, unhealthy: 1 });
     const afterMismatch = await f.db.get<{
@@ -1345,7 +1422,7 @@ describe("publication commit fences and grant revocation", () => {
           "SELECT json_extract(config_json,'$.executionMode') AS mode FROM nodes WHERE id=?",
           [f.node.id],
         ),
-      ).toEqual({ mode: "portainer" });
+      ).toEqual({ mode: "docker" });
       await f.worker().run(await f.cleanupId());
       const store = new SQLiteImagePublicationStore(f.db, f.now);
       let probes = 0;
@@ -2214,7 +2291,7 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     },
   );
 
-  it.each(["dockerVersion", "portainerVersion"] as const)(
+  it.each(["dockerVersion"] as const)(
     "rechecks live %s before publishing an otherwise current completed report",
     async (field) => {
       const f = await fixture();
@@ -2253,7 +2330,7 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
         ports: [22],
         account: "workspace",
         allowedSourceCidrs: ["10.0.0.0/8"],
-        discovery: "portainer-published-port",
+        discovery: "docker-published-port",
         readiness: "ssh-public-key-authenticated-fingerprint",
       },
     });
@@ -2292,41 +2369,12 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     await writeFile(keyFile, Buffer.alloc(32, 1));
     const secrets = await LocalSecretStore.open(f.dir, keyFile);
     vi.spyOn(secrets, "get").mockResolvedValue("test secret");
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: URL) => {
-        const path = new URL(String(input)).pathname;
-        const e = f.providerEvidence;
-        return new Response(
-          JSON.stringify(
-            path.endsWith("/info")
-              ? {
-                  ID: e.engineId,
-                  ServerVersion: e.dockerVersion,
-                  OSType: e.os,
-                  Architecture: e.architecture,
-                  NCPU: e.cpuCount,
-                  MemTotal: e.memoryBytes,
-                }
-              : path === "/api/system/version"
-                ? { ServerVersion: e.portainerVersion }
-                : path.endsWith("/version")
-                  ? {
-                      Version: e.dockerVersion,
-                      ApiVersion: e.apiVersion,
-                      MinAPIVersion: e.minimumApiVersion,
-                      Arch: e.architecture,
-                    }
-                  : [],
-          ),
-          { status: 200 },
-        );
-      }),
-    );
+    const probe = vi.spyOn(DockerSshConnections.prototype, "probe").mockImplementation(async () => f.providerEvidence);
+    cleanup.push(async () => { probe.mockRestore(); });
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dir,
-        EXECUTION_MODE: "portainer",
+        EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: keyFile,
       }),
       {
@@ -2387,6 +2435,7 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
       payload: { expectedEntityVersion: await f.version() },
     });
     expect(published.statusCode).toBe(200);
+    expect(probe).toHaveBeenCalledOnce();
     const alias = await app.inject({
       method: "PUT",
       url: `/v1/images/${f.draft.imageId}/aliases/stable`,

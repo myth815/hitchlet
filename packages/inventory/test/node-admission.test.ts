@@ -10,14 +10,14 @@ describe("Inventory Node admission", () =>
         const admission: InventoryNodeAdmission = new InventoryNodeAdmission();
         const facts: Parameters<InventoryNodeAdmission["observedHost"]>[0] = {
             admission: "enabled", observedHealth: "healthy", observationFresh: true,
-            backend: "portainer", nodePresent: true,
+            backend: "docker", nodePresent: true,
             connection: { engineId: "engine", revisionId: "revision", architecture: "amd64" },
             capacity: { allowed: true, admissionAssurance: "bounded_partial_host" },
             capability: {
                 admissionMode: "constant_online_manual_inventory", offline: false, powerEnabled: false,
                 engineId: "engine", connectionRevisionId: "revision", architecture: "amd64", architectures: ["amd64"],
                 cpuHardLimit: "verified", memoryHardLimit: "verified", capabilityFingerprint: "f".repeat(64),
-                providerVersion: "Portainer/2.40.0; Docker/29.5.2", guestOs: ["linux"],
+                providerVersion: "Docker/29.5.2", guestOs: ["linux"],
                 manualReport: { sha256: "a".repeat(64), scopes: { resourceLimits: { status: "passed" } } },
             },
         };

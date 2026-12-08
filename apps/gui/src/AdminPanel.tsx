@@ -29,16 +29,16 @@ function observationHint(category: string) {
   if (category === "configuration_mismatch")
     return "核对当前 Engine、连接版本、架构与资源配置；变更后的配置需对应真实资格。";
   if (category === "credential_unavailable")
-    return "检查现有 Portainer 密钥引用是否可读。";
+    return "检查Docker SSH 凭据引用是否可读。";
   if (category === "evidence_missing")
     return "按所选交付能力提交缺少的真实资格；报告日期本身不会阻止探测。";
   if (category === "name_resolution_failed")
-    return "检查 Controller 到 Portainer 的名称解析。";
+    return "检查 Controller 到 Docker 宿主的名称解析。";
   if (category === "connection_refused")
-    return "检查所选 Portainer 服务与端点是否正在监听。";
+    return "检查Docker 宿主的 SSH 端点是否正在监听。";
   if (category === "http_error")
-    return "按 HTTP 状态核对 Portainer 认证、端点授权或服务响应。";
-  return "检查 Controller 到 Portainer 的连接与响应；后台实际探测恢复后自动清除。";
+    return "按 HTTP 状态核对 Docker Socket 授权或 Engine 响应。";
+  return "检查 Controller 到 Docker Engine 的 SSH 连接；后台实际探测恢复后自动清除。";
 }
 
 function activeValidation(run: AdminValidationHistoryItem | undefined) {

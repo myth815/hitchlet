@@ -230,12 +230,12 @@ async function fixture(
     },
     {
       kind: "run",
-      sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES('80000000-0000-4000-8000-000000000001','portainer','docker_engine','engine-1',?)",
+      sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES('80000000-0000-4000-8000-000000000001','docker','docker_engine','engine-1',?)",
       params: [now],
     },
     {
       kind: "run",
-      sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES('80000000-0000-4000-8000-000000000002','portainer','80000000-0000-4000-8000-000000000001',?,?)",
+      sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES('80000000-0000-4000-8000-000000000002','docker','80000000-0000-4000-8000-000000000001',?,?)",
       params: [now, now],
     },
     {
@@ -259,7 +259,7 @@ async function fixture(
     },
     {
       kind: "run",
-      sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,created_at_ms,updated_at_ms) VALUES('40000000-0000-4000-8000-000000000001','50000000-0000-4000-8000-000000000001','node','portainer','80000000-0000-4000-8000-000000000002','80000000-0000-4000-8000-000000000001','90000000-0000-4000-8000-000000000001','enabled','healthy',?, ?,?,?)",
+      sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,created_at_ms,updated_at_ms) VALUES('40000000-0000-4000-8000-000000000001','50000000-0000-4000-8000-000000000001','node','docker','80000000-0000-4000-8000-000000000002','80000000-0000-4000-8000-000000000001','90000000-0000-4000-8000-000000000001','enabled','healthy',?, ?,?,?)",
       params: [
         JSON.stringify({
           observedAt: new Date(now).toISOString(),
@@ -289,7 +289,7 @@ async function fixture(
     },
     {
       kind: "run",
-      sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES('a0000000-0000-4000-8000-000000000001','20000000-0000-4000-8000-000000000002','portainer','container','amd64','linux','alpine@sha256:x','sha256:abc',1,1,0,'{\"accessProtocols\":[\"ssh\",\"rdp\"]}',?)",
+      sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES('a0000000-0000-4000-8000-000000000001','20000000-0000-4000-8000-000000000002','docker','container','amd64','linux','alpine@sha256:x','sha256:abc',1,1,0,'{\"accessProtocols\":[\"ssh\",\"rdp\"]}',?)",
       params: [now],
     },
     {
@@ -378,12 +378,12 @@ async function addChildNode(
   await storage.batchTransaction([
     {
       kind: "run",
-      sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES('80000000-0000-4000-8000-000000000004','portainer','docker_engine','engine-child',?)",
+      sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES('80000000-0000-4000-8000-000000000004','docker','docker_engine','engine-child',?)",
       params: [now],
     },
     {
       kind: "run",
-      sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES('80000000-0000-4000-8000-000000000005','portainer','80000000-0000-4000-8000-000000000004',?,?)",
+      sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES('80000000-0000-4000-8000-000000000005','docker','80000000-0000-4000-8000-000000000004',?,?)",
       params: [now, now],
     },
     {
@@ -417,7 +417,7 @@ async function addChildNode(
     },
     {
       kind: "run",
-      sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,created_at_ms,updated_at_ms) VALUES('40000000-0000-4000-8000-000000000002','50000000-0000-4000-8000-000000000001','child','portainer','80000000-0000-4000-8000-000000000005','80000000-0000-4000-8000-000000000004','90000000-0000-4000-8000-000000000002','enabled','healthy',?,?,?,?)",
+      sql: "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,created_at_ms,updated_at_ms) VALUES('40000000-0000-4000-8000-000000000002','50000000-0000-4000-8000-000000000001','child','docker','80000000-0000-4000-8000-000000000005','80000000-0000-4000-8000-000000000004','90000000-0000-4000-8000-000000000002','enabled','healthy',?,?,?,?)",
       params: [capabilities, now, now, now],
     },
     {
@@ -574,7 +574,7 @@ describe("queued ticket fairness", () => {
     const closed = createSourceTicketService({
       storage: unsupported.storage,
       now: () => unsupported.now,
-      enabledExecutionMode: "portainer",
+      enabledExecutionMode: "docker",
     });
     await closed.acquire(
       "10000000-0000-4000-8000-000000000001",
@@ -585,7 +585,7 @@ describe("queued ticket fairness", () => {
     const preview = await createManagementService(
       unsupported.storage,
       () => unsupported.now,
-      "portainer",
+      "docker",
     ).feasibility("10000000-0000-4000-8000-000000000001", request());
     expect(preview.reasons).toContain("execution_mode_disabled");
     expect(
@@ -1860,6 +1860,16 @@ describe("persistent simulator lifecycle", () => {
       `DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases;
        DROP TABLE hitchlet_ticket_relations;
        DROP TABLE ticket_tool_mounts;
+       DROP TABLE source_artifacts;
+       DROP TABLE artifact_sources;
+       DROP TABLE retired_provider_credentials;
+       DROP TRIGGER connection_revision_no_update;
+       UPDATE provider_connection_revisions SET endpoint_ref='simulator://local' WHERE endpoint_ref='fixture';
+       CREATE TRIGGER connection_revision_no_update BEFORE UPDATE ON provider_connection_revisions
+       BEGIN SELECT RAISE(ABORT, 'connection revision is immutable'); END;
+       DROP TABLE public_cloud_machine_accounts;
+       DROP TABLE public_cloud_accounts;
+       DROP TABLE host_enrollments;
        DROP TABLE foundation_ticket_ledgers;
        DROP TRIGGER cache_maintenance_gate; DROP TRIGGER ticket_maintenance_gate; DROP TRIGGER allocation_maintenance_gate; DROP TRIGGER allocation_runtime_disk_gate; DROP TABLE system_maintenance; DROP INDEX machine_plug_binding_id;
        DROP INDEX machine_plug_device_id;
@@ -2299,7 +2309,7 @@ describe("persistent simulator lifecycle", () => {
   it("review: simulator never executes a node explicitly assigned to a real backend", async () => {
     const { service, storage, dir, now } = await fixture();
     await storage.run(
-      "UPDATE nodes SET config_json=json_object('executionMode','portainer'),version=version+1",
+      "UPDATE nodes SET config_json=json_object('executionMode','docker'),version=version+1",
     );
     await storage.run(
       "UPDATE image_artifacts SET requirements_json=?,access_recipe_json=?",
@@ -2315,7 +2325,7 @@ describe("persistent simulator lifecycle", () => {
           accessProtocols: ["ssh"],
           ports: [22],
           account: "workspace",
-          discovery: "portainer-published-port",
+          discovery: "docker-published-port",
           readiness: "ssh-public-key-authenticated-fingerprint",
         }),
       ],
@@ -3944,7 +3954,7 @@ describe("Tart VM ticket ledger integration", () => {
     expect(containerView).toMatchObject({
       phase: "ready",
       placement: {
-        provider: "portainer",
+        provider: "docker",
         guestOs: "linux",
         architecture: "amd64",
       },

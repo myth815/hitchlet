@@ -230,7 +230,7 @@ function readExecutionMode(value: unknown): PlacementExecutionMode {
     const mode: unknown = config.executionMode;
     if (
       mode === "simulator" ||
-      mode === "portainer" ||
+      mode === "docker" ||
       mode === "tart" ||
       mode === "hyperv"
     )

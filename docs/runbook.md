@@ -1,12 +1,12 @@
 # Local operation and Docker integration runbook
 
-Environment selection now supports independent guest OS and platform-selected placement; see [the environment contract](ENVIRONMENT-SELECTION.md). Existing execution modes remain unchanged. `EXECUTION_MODE=registered` explicitly composes Portainer and Tart with the existing encrypted secret store and per-node runtime configuration. It does not install or qualify either backend. Use the paired current contracts/SDK for this new mode; no running deployment was switched by this source change.
+Environment selection now supports independent guest OS and platform-selected placement; see [the environment contract](ENVIRONMENT-SELECTION.md). Existing execution modes remain unchanged. `EXECUTION_MODE=registered` composes native Docker SSH, Tart and Hyper-V with the existing encrypted secret store and per-node runtime configuration. Use the paired current contracts and SDK.
 
 ## Fresh standalone M0 installation (no OpenClaw required)
 
 Start from a clean Hitchlet checkout with Node24 and pnpm10 on PATH. The
 controller is one process with one local SQLite ledger; no Docker daemon, NAS,
-Host Agent, Portainer or other application is required for M0.
+Host Agent or other application is required for M0.
 
 ```sh
 node --version
@@ -43,112 +43,24 @@ Keep this Simulator lab separate from a real installation; `init:admin` and
 
 Studio ARM 的 Controller/GUI、Runtime Agent、native Host 与 SDK/contracts 发布配对要求，以及未来有界实机验收步骤，见[Studio ARM 发布候选说明](STUDIO-ARM-RELEASE-CANDIDATE.md)。
 
-## Container installation and TLS/cookie boundary
+## Container installation and Docker SSH enrollment
 
-The production Dockerfile builds Node24 artifacts, deploys production controller
-dependencies and runs as container user `node` (UID1000). Base `compose.yaml`
-publishes only `127.0.0.1:${PORT:-3000}`, starts with execution disabled and keeps
-`COOKIE_SECURE=true`. Put an existing HTTPS reverse proxy in front for browser
-sessions; proxy `/v1` and GUI to this same service and disable buffering for
-`/v1/events/stream`. Retain the origin/hostname when forwarding. Do not set
-`COOKIE_SECURE=false` with container `HOST=0.0.0.0`: configuration rejects it.
-For a local plain-HTTP browser use the native loopback M0 launch above. Bearer
-API requests to the loopback published port do not require a browser cookie.
+Build the root Dockerfile and use a dedicated controller data directory. Run
+`pnpm --filter @hitchlet/backend init:admin` to initialize a fresh installation.
+Protect the one-time administrator credential and run the GUI over HTTPS with
+secure cookies. For native providers set `EXECUTION_MODE=registered` and inject
+`HITCHLET_SECRET_KEY_FILE` as a separate read-only 32-byte key. Keep the key
+backup separate from the SQLite backup.
 
-```sh
-cp .env.example .env
-docker compose build
-docker compose run --rm --no-deps hitchlet node dist/cli/init-admin.js
-docker compose up -d
-```
-
-The `hitchlet-data` volume holds SQLite, encrypted secrets, verified backups and
-bounded logs. Do not mount Docker socket/NAS into the controller. Before enabling
-Portainer execution, create an independently protected 32-byte master key file,
-make it readable by UID1000 only, and set its absolute host path as
-`HITCHLET_MASTER_KEY_HOST_FILE` in your protected `.env`. Do not place the key in
-the data volume. On a Linux controller host an administrator can prepare it with:
-
-```sh
-sudo install -d -m 700 -o 1000 -g 1000 /srv/hitchlet-key
-sudo sh -c 'umask 077; openssl rand 32 > /srv/hitchlet-key/master.key'
-sudo chown 1000:1000 /srv/hitchlet-key/master.key
-sudo chmod 600 /srv/hitchlet-key/master.key
-```
-
-Preserve the original master key separately for restore. Never overwrite an
-existing key used to encrypt stored secrets. Supply secrets to the CLI through
-stdin, not argv. For example, with a protected Portainer key file:
-
-```sh
-docker compose -f compose.yaml -f compose.portainer.yaml run --rm --no-deps -T \
-  hitchlet node dist/cli/secret-cli.js add < /safe/portainer-service-key
-```
-
-Record only the printed `secret:...` version ref. Add Runtime bearer/CA/client
-certificate/private-key files the same way, each as a separate fixed version.
-The Docker override mounts the master key read-only at `/run/hitchlet/master.key`.
-The already-running base container does not load a key added by a separate CLI.
-Restart with the override **while execution remains disabled**, so discovery and
-Node configuration can resolve the encrypted refs:
-
-```sh
-docker compose down
-docker compose -f compose.yaml -f compose.portainer.yaml up -d
-```
-
-With the key loaded, complete disabled-mode discovery/configuration and trusted
-Agent/evidence setup below. Then explicitly select Portainer execution:
-
-```sh
-docker compose -f compose.yaml -f compose.portainer.yaml down
-HITCHLET_DOCKER_EXECUTION_MODE=portainer \
-docker compose -f compose.yaml -f compose.portainer.yaml up -d
-```
-
-Stopping the old process is required before opening the same single-controller
-ledger in another container. `compose down` keeps named volumes; do not pass
-`-v`. The override loads the key and defaults to disabled; only its explicit
-`HITCHLET_DOCKER_EXECUTION_MODE=portainer` enables the backend. `.env`
-EXECUTION_MODE does not silently override base Compose. Disk, image-pull budget, backup and bounded-log
-settings are passed through Compose with the documented defaults. HTTP to a
-real Portainer/Runtime remains forbidden; use validated TLS/private CA trust.
-
-## Real installation bootstrap and Portainer credential handling
-
-`pnpm --filter @hitchlet/backend init:admin` bootstraps only the installation identity and one administrator credential in an empty data directory. Capture the one-time `hcl_...` output in a password manager. It creates an explicit empty platform management-deny baseline, but does not seed a Simulator, runtime identity, node, or capability. Read the installation ID, controller epoch and current baseline from the full-admin, no-store `GET /v1/admin/installation` endpoint. The empty baseline is not proof that management destinations have been inventoried. A non-empty database is rejected.
-
-Create a separate 32-byte master-key file on the controller host, protect it from other users, and back it up separately from the SQLite directory. For a native Linux installation first create `/etc/hitchlet` owned by the controller service account, then run as that account:
-
-```sh
-umask 077
-openssl rand 32 > /etc/hitchlet/secret-master.key
-```
-
-Set `HITCHLET_SECRET_KEY_FILE=/etc/hitchlet/secret-master.key` for the controller. Import a Portainer API key without placing its value in command arguments or shell history:
-
-```sh
-read -rs PORTAINER_API_KEY
-printf '%s' "$PORTAINER_API_KEY" | DATA_DIR=/var/lib/hitchlet HITCHLET_SECRET_KEY_FILE=/etc/hitchlet/secret-master.key pnpm --filter @hitchlet/backend secret:add
-unset PORTAINER_API_KEY
-```
-
-The command prints a version reference. Pass only that reference to the management API; the controller resolves the encrypted value locally. The API response and SQLite ledger never contain the key. HTTPS verifies certificates by default. For a private CA, configure the Node runtime's `NODE_EXTRA_CA_CERTS` with the CA file; do not disable certificate verification. Portainer endpoint URLs must be origin-root URLs with no path, query, or fragment because Portainer's environment proxy routes are rooted at `/api`; explicitly configure a reverse proxy at that root if needed. Plain HTTP requires the explicit `PORTAINER_ALLOW_LOOPBACK_HTTP=true` development setting and a loopback URL. The master key is not recoverable from the SQLite backup.
-
-## Portainer registration workflow
-
-Use a separate empty installation for real registration. Start the built controller with its `DATA_DIR`, `HITCHLET_SECRET_KEY_FILE`, and `EXECUTION_MODE=disabled`. Authenticate management requests with the full administrator bearer, or an administrator session with CSRF on writes. Restricted administrator credentials cannot manage resources. `GET /v1/openapi.json` describes the request and response schemas.
-
-1. `POST /v1/provider-connections` with `endpointUrl`, decimal-string `environmentId`, and `secretVersionRef`. It persists a read-only discovery operation before probing. The 202 receipt includes `operationId`, `state`, and a safe `result`; check for `succeeded` rather than treating 202 as verified. A failed probe remains `unknown` and does not register an identity or node. Read `GET /v1/provider-discovery/{operationId}` and retry with `POST /v1/provider-discovery/{operationId}/retry`; retries retain the saved target and secret version.
-2. To change an address or credential, `POST /v1/provider-connections/{connectionId}/revisions`. Read/retry its operation at `/v1/provider-connection-proposals/{operationId}` and the corresponding `/retry`. It must authenticate as the original Engine. Activate the verified revision explicitly at `/v1/provider-connections/{connectionId}/activate-revision` with `revisionId` and the current connection `If-Match` version. Existing operations retain their original revision.
-3. Register a conservative machine budget at `POST /v1/machines`, then its Portainer node at `POST /v1/nodes`. Both remain disabled/unknown. An infrastructure Hold protects an external Docker base; observed foreign containers add an unmanaged-work Hold. Registration does not verify hard limits, network rules, storage, human absence, or power control and does not enable ordinary renting.
-4. Create authorized network/storage profiles at `/v1/network-profiles` and `/v1/storage-profiles`; create immutable subsequent revisions at `/{profileId}/revisions` with `If-Match`. New current revisions do not rewrite existing frozen contracts. Storage profiles declare a fixed `sourceRef`, `allowedSubpaths`, `allowedModes`, protocol, and optional secret version; consumers cannot submit arbitrary host mount options.
-   In the GUI use **网络与存储 → 平台管理保护基线** to replace the initial empty deny baseline with inventoried protected CIDRs/ports. `PUT /v1/admin/network-deny` takes `expectedRevisionId`, structured `rules`, and `reason`; the server appends an immutable revision and CASes the current pointer. Live Claims or unresolved allocations permit only retained/additional denies. To loosen an accidental rule, pause/drain, finish all cleanup, update the baseline and reconfigure disabled Nodes to the intended protection. Accepted Tickets retain their original constraints; never remove protection to rescue a pending create. Revalidate fingerprints before new publication.
-5. `POST /v1/images` creates a logical image and its first draft. Add subsequent versions at `/v1/images/{imageId}/versions` and artifacts at `/v1/image-versions/{versionId}/artifacts`. Read drafts through `/v1/admin/image-versions/{versionId}`. Consumer image/version routes keep their existing published-only DTOs. A pinned digest/platform declaration is not manifest verification or publication.
-6. `POST /v1/image-versions/{versionId}/validate` accepts the explicit image artifact, node, network profile, storage requests, resource contract, and bounded deadline. It freezes the selection and uses the shared capacity ledger, without a consumer Ticket, Lease, or access endpoint. Missing verified capabilities return a persisted blocked run, not running/success. Read `/v1/image-validations/{validationId}`.
-7. Node `/image-cache/prewarm` and `/image-cache/gc` routes persist exact-artifact operations. Repeating the same action reuses its active operation; an opposite active action returns409. Read the safe receipt at `/v1/nodes/{nodeId}/image-cache/operations/{operationId}`. In Portainer execution mode, an already-present image can be adopted only after registry manifest, platform and local digest verification. GC rechecks pins, allocations and validation references before exact-image deletion; it never runs Docker prune. New pulls require fresh authenticated Runtime Agent facts for the actual DockerRootDir filesystem. Missing/unknown facts, local maintenance or low storage block pulls; safe exact-image GC remains available. Unknown image size uses the configured conservative IMAGE_PULL_BUDGET_MIB estimate, not a claim of exact registry disk usage. `queued`, `unknown` or `evicting` never means ready or deleted.
-
-Do not enable a node by editing SQLite or reuse the Simulator as proof of Docker isolation. M1 experimental Docker and D23 maintenance/storage/recovery have passed independent review in the recorded Linux arm64 test environment; D24 and D25 delivery acceptance have passed for the deployment combination recorded in [Docker acceptance](DOCKER-ACCEPTANCE.md); every new Node still needs its own Host and isolation evidence. Hyper-V, Tart, WOL, and smart-plug actions remain outside these steps.
+Enroll the physical machine using the administrator enrollment flow. On the
+node, deploy the native Docker Engine and verify the recorded host identity,
+SSH host key, daemon identity and architecture. For a managed Hyper-V Ubuntu
+guest, attach its Docker Engine from the guest environment. Hitchlet probes
+Docker over the guest's verified SSH identity and commits the connection,
+child node and capacity reservation together. The provider selection is
+`docker`. For Docker image SSH access, use `docker-published-port` with the
+fixed SSH recipe. See the Docker trial checklist below for qualification and
+delivery.
 
 ## Experimental Docker validation and renting
 
@@ -172,14 +84,14 @@ Before admitting the Node, collect actual evidence for the selected delivery. Al
 
 For formal shared-host admission, keep the Node online and wait for fresh authenticated Runtime and native Host observations after the report. Node runtime observations are fresh for less than 120 seconds; a missing, future-dated or exactly 120-second-old Node observation is unknown. Host observations use a separate protocol capped at 30 seconds. Confirm the HumanUsePolicy, physical root reserve, attended/unattended maxima, dependency backing and all Holds in **机器与系统 → Machine dry-run**. A full complete Host can use policy-approved ceilings. A partial Host is eligible only with explicit `within_reserved_budget`, known present or completely enumerated absent people, known CPU/memory below thresholds, and the attended ceiling; `unmanagedActivityHold=null` remains unknown and is shown as a limitation. The memory guard uses an **available-derived estimate**: `memoryPressurePercent = 100 - native available-memory percent`. Linux uses `/proc/meminfo` `MemAvailable/MemTotal`; macOS uses the free percentage reported by `memory_pressure -Q`; Windows uses `GlobalMemoryStatusEx` physical available/total bytes. This is not Linux PSI or macOS Activity Monitor's combined pressure signal, and Node's raw `totalmem - freemem` value is retained only as a diagnostic. Missing, malformed, or out-of-range native values stay unknown and block `observed_host` admission. The administrator DTO's legacy `memoryPercent` continues to report raw used ratio for compatibility/diagnostics; admission, power, and GUI use the separate estimate and source. Upgrade the controller before deploying a Host Agent that sends these optional fields; older strict controllers reject the added fields. With the current Node ETag, call `PUT /v1/nodes/{nodeId}/admission-mode` with `{expectedVersion, mode:"observed_host", reason}`. The controller rechecks the current configuration-bound capability proof, report scopes, Engine native ID, current connection revision, architecture, fresh Node health, authenticated Host boot/session/controller epochs, policy, Claims, reserves and dependencies inside a SQLite-fenced CAS. A 409 means refresh evidence and inspect the dry-run; it is not a request to edit the database. If any prerequisite is unknown or stale, keep a new Node in trial mode or disable it. A formal Node retains observed_host on re-attestation; its normal Host guard blocks new work until fresh Host evidence returns.
 
-Restart with `EXECUTION_MODE=portainer` and the same control directory/master key. Schedule the draft validation from the minimal administrator GUI or the validation API. Inspect both test outcome and cleanup status. Only a successful run with completed cleanup and its immutable report can support publication; a passing test whose resources are still being reclaimed is insufficient. Cancel through `/v1/image-validations/{validationId}/cancel` and allow the same worker to finish reclamation. An unknown result retains its capacity Claim until the owned native resources and remote effects are resolved.
+Restart with `EXECUTION_MODE=registered` and the same control directory/master key. Schedule the draft validation from the minimal administrator GUI or the validation API. Inspect both test outcome and cleanup status. Only a successful run with completed cleanup and its immutable report can support publication; a passing test whose resources are still being reclaimed is insufficient. Cancel through `/v1/image-validations/{validationId}/cancel` and allow the same worker to finish reclamation. An unknown result retains its capacity Claim until the owned native resources and remote effects are resolved.
 
 Publish with `POST /v1/image-versions/{versionId}/publish` using `expectedEntityVersion`, then move the desired image alias using its own expected version. The server rechecks every required artifact, report, cleanup result, frozen contract and live runtime fingerprint. Consumers can then use the normal Ticket API/SDK: acquire, wait ready, claim, request access, renew and release. SSH material is per allocation and returned only through the authorized access endpoint. Release acceptance is not proof of cleanup: wait until released before considering capacity reusable.
 
 The management workbench now covers actor-scoped overview/Tickets/operations, backend revisions, Machine/Node registration, fixed Runtime secret refs, network/storage revision forms, Consumer grants/quotas, draft versions/artifacts, cache intents, validation mounts/reports, publication/aliases/retirement and the existing machine/power-preview/system maintenance. Capability certification remains the trusted external evidence/API workflow: GUI fields cannot manufacture verified isolation or identity. D24 browser/clean-install and real Docker integration have **passed independent main-reviewer acceptance**; see [implementation evidence](IMPLEMENTATION.md). D25 formal Host and per-node acceptance are recorded in [Docker acceptance](DOCKER-ACCEPTANCE.md); untested Nodes do not inherit that certification.
 
 This runbook starts the controller against an explicitly initialized local
-Simulator. It does not configure Docker, Portainer, VM isolation, host power,
+Simulator. It does not configure Docker, VM isolation, host power,
 or real SSH access. The GUI acceptance status is recorded in
 `docs/IMPLEMENTATION.md`; running this fixture does not establish real-node readiness.
 
@@ -394,6 +306,7 @@ Offline restore sequence (run from `apps/backend`, Node24, compiled dist):
 2. `BACKUP_FILE=/safe/snapshot.sqlite RESTORE_DATA_DIR=/new/isolated-data OLD_CONTROLLER_STOPPED=true RESTORE_SECRETS_DIR=/safe/encrypted-secrets HITCHLET_SECRET_KEY_FILE=/separate/master-key node dist/cli/recovery-cli.js restore`.
    Secret directory may be omitted only when no encrypted backend secrets are
    needed. The fresh admin token is emitted once to the controlled terminal.
+   Backups made before the old HTTP provider credentials were retired are rejected.
    Migration/integrity/FK failure leaves the isolated destination closed and the
    original fault directory untouched. Do not remove failure markers to force start.
 3. Start the restored controller against this isolated DATA_DIR and separate key.
@@ -404,11 +317,10 @@ Offline restore sequence (run from `apps/backend`, Node24, compiled dist):
    sessions held by the old controller account, including keys created after the
    backup (the restored ledger cannot enumerate facts it never recorded). Stop/
    disable old deployments and remove their access to replacement secrets. The
-   takeover verifier additionally requires rejection of **every historical**
-   Portainer key represented by the restored ledger,
-   including inactive revisions. Create, probe and activate new revisions for
-   each logical connection using the normal API, proving the same immutable
-   Engine. Recreate/rotate the Runtime Agent bearer; retain trusted TLS material
+   takeover verifier requires revocation of the recorded SSH credentials and
+   verifies their replacements against the same Docker Engine. For a managed
+   guest, the original VM and SSH host identity must also match. Recreate or
+   rotate the Runtime Agent bearer, retaining trusted TLS material
    long enough to prove old bearer HTTP401/403 (network/TLS timeout is not proof).
    Preserve the Agent journal; its authenticated epoch is a fence, not identity.
    New secrets are added with `secret-cli.js` and their refs used in APIs/plan.
@@ -458,16 +370,13 @@ lease enforcement remains unsupported; VM and actual power actions remain deferr
 
 ## Docker onboarding and trial checklist
 
-Use a dedicated Linux Engine/Portainer environment and a new real installation,
-not the M0 seed. Each operation below has a normal GUI/API entry; do not create
-Machine/Node, grant, capability or publication rows with SQLite tools.
+Use a dedicated Linux Docker Engine and a real test installation. Register
+machines and resources through the normal GUI or API.
 
-1. Initialize `init:admin`, configure TLS and encrypted secret refs, then start
-   in disabled execution mode. Open **后端与节点**, enter the Portainer endpoint,
-   decimal environment number and fixed secret ref. Check the original discovery
-   receipt and actual Engine/OS/architecture; 202/unknown is not registration
-   success. A same-Engine credential/address change uses a proposed revision,
-   its original proposal receipt, then explicit CAS activation.
+1. Initialize `init:admin`, configure TLS and the encrypted secret key, then
+   enroll the host and deploy Docker through the machine panel. Check the
+   Engine identity, OS and architecture. For Hyper-V Ubuntu, attach Docker
+   directly below the managed guest using its verified SSH identity.
 2. Register the actual physical Machine OS/architecture and a conservative total
    budget within observed Engine CPU/memory. Register a disabled Node against
    that Machine and verified logical connection. The external always-on Docker
@@ -506,7 +415,7 @@ Machine/Node, grant, capability or publication rows with SQLite tools.
    resource minimums and consumer grants. Add versions/artifacts using the
    directory selectors. A tag, multi-architecture declaration or digest string
    is not a successful pull or platform test.
-7. Restart execution in Portainer mode. In **验证、机器与系统维护** select the
+7. Start execution in registered mode. In **验证、机器与系统维护** select the
    existing draft/artifact/Node/network and optional authorized validation mounts,
    then schedule once. Follow that original run through tests and cleanup; inspect
    the report, deadline and configuration match (Docker reports have no time-only expiry). Only passed tests plus complete
@@ -553,7 +462,7 @@ architectures as deployed and supported based on TypeScript or Simulator tests.
 | Lost credential issuance/rotation response                | Inspect full-admin credential metadata. Issuance keys have atomic safe metadata, never a recoverable token. Revoke/rotate that credential explicitly and store the new one-time output.                                                                                                                                                    | Do not retry issuance automatically; old sessions must fail.                                                                                                 |
 | 409/412 when saving                                       | Refresh current scope/configuration, discard or compare the stale form, then explicitly save a new intention with its current version/new key. Same key with changed body/If-Match is rejected.                                                                                                                                            | Accepted Tickets retain their original image/profile/resource/lease contract.                                                                                |
 | Ticket queued                                             | Read scheduling reasons, quota/limits, immutable image architecture, exact verified network/storage revisions, admission and Node/Host facts. Fix/authorize/attest the intended profile/Node through normal management, then allow the scheduler to retry.                                                                                 | A preview or displayed free budget does not reserve capacity. Unknown capacity/observations are not zero or healthy.                                         |
-| Node/Engine identity changed or Portainer key expired     | Disable/drain new admission. Probe new credentials/address as a revision of the same logical connection and verify the same immutable Engine. Activate explicitly. A different Engine is another Node/runtime.                                                                                                                             | 404 on a wrong Engine never proves old resources absent; original Claim remains occupied.                                                                    |
+| Node/Engine identity changed or Docker SSH key expired     | Disable/drain new admission. Rotate credentials through native recovery, verifying the original SSH host and Docker Engine. A different Engine is another Node/runtime.                                                                                                                             | 404 on a wrong Engine never proves old resources absent; original Claim remains occupied.                                                                    |
 | Host/Runtime facts stale or incomplete                    | Inspect machine dependencies, native observer/Runtime service and trusted TLS/bearer configuration. Fix/re-enroll or rotate as documented, retain journals, then await authenticated fresh facts. Unchanged Docker report dates need no re-attestation; changed facts require matching evidence. Existing observed-host mode is preserved. | Do not turn a GUI field into a verified capability or silently substitute a Simulator.                                                                       |
 | Cleanup blocked/failed                                    | Open Ticket timeline/original operation, fix the actual reachability/identity/storage failure. An authorized operator supplies reason/current operation version and retries the **failed original** cleanup; unknown/running operations are inspected.                                                                                     | No manual resource/Claim row deletion and no capacity release until owned objects/remote effects are actually absent.                                        |
 | Validation passed but publish rejected                    | Check cleanup complete, original test result and current configuration match (Docker report dates do not expire), all architecture reports, current Node/connection/profile/deny revisions and image entityVersion. Revalidate the intended immutable artifact if fingerprint changed.                                                     | Do not reuse an old report or publish solely because testOutcome is passed.                                                                                  |

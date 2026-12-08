@@ -13,6 +13,20 @@ export type AcceptedTicketApplication = ReturnType<
   typeof AcceptedAcquireRequestSchema.parse
 >;
 
+/** Accepted platform application with a fixed placement and reserved Ticket revision. */
+export interface PlacedPlatformTicket {
+  /** Legal reservation from the newly issued Ticket. */
+  readonly reservation: TicketPhaseTransition<TicketLifecycleAction.Reserve, "queued", "reserved">;
+  /** Normalized application retained on the original Ticket. */
+  readonly application: AcceptedTicketApplication;
+  /** Identity of the Consumer entitled to the placed Ticket. */
+  readonly consumerId: string;
+  /** Absolute end of the queue window. */
+  readonly queueDeadlineMs: number;
+  /** Absolute end of the provision window. */
+  readonly provisionDeadlineMs: number;
+}
+
 /** Request-specific controls for the selected consumer contract. */
 export interface AcquireOptions {
   /** Whether Hitchlet should automatically accept and renew eligible leases. */
@@ -411,7 +425,7 @@ export interface PlacementPowerFacts {
 /** Runtime implementations permitted by the installed providers. */
 export type PlacementExecutionMode =
   | "simulator"
-  | "portainer"
+  | "docker"
   | "tart"
   | "hyperv"
   | "unconfigured";

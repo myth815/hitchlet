@@ -1,0 +1,54 @@
+{
+  "name": "@hitchlet/provider-docker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native Docker Engine execution and image-cache adapters, with native SSH transport",
+  "type": "module",
+  "files": [
+    "dist/**"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./provider": {
+      "types": "./dist/docker-provider.d.ts",
+      "import": "./dist/docker-provider.js"
+    },
+    "./cache": {
+      "types": "./dist/docker-image-cache.d.ts",
+      "import": "./dist/docker-image-cache.js"
+    },
+    "./probe": {
+      "types": "./dist/docker-probe.d.ts",
+      "import": "./dist/docker-probe.js"
+    },
+    "./errors": {
+      "types": "./dist/docker-request-error.d.ts",
+      "import": "./dist/docker-request-error.js"
+    },
+    "./container-group": {
+      "types": "./dist/container-group.d.ts",
+      "import": "./dist/container-group.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "pnpm build && vitest run"
+  },
+  "dependencies": {
+    "@hitchlet/contracts": "workspace:*",
+    "@hitchlet/environments": "workspace:*",
+    "@hitchlet/execution-contract": "workspace:*",
+    "@hitchlet/images": "workspace:*",
+    "@hitchlet/provider-ssh": "workspace:*",
+    "@hitchlet/runtime-client": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  }
+}

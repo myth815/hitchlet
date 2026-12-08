@@ -13,7 +13,7 @@ import {
 const versionId: string = "image-version";
 const artifact: Readonly<Record<string, unknown>> = {
   id: "artifact",
-  backendKind: "portainer",
+  backendKind: "docker",
   environmentKind: "docker",
   variant: "runtime",
   contentDigest: "sha256:digest",
@@ -34,7 +34,7 @@ const capabilities: Readonly<Record<string, unknown>> = {
   cpuHardLimit: "verified",
   memoryHardLimit: "verified",
   capabilityFingerprint: "a".repeat(64),
-  providerVersion: "Portainer/2.39.0; Docker/29.1.3",
+  providerVersion: "Docker/29.1.3",
   architecture: "amd64",
   architectures: ["amd64"],
   guestOs: ["linux"],
@@ -45,11 +45,11 @@ const capabilities: Readonly<Record<string, unknown>> = {
   },
   capacity: { cpuMillis: 4000, memoryMiB: 8192, scratchMiB: 4096 },
 };
-const config: Readonly<Record<string, unknown>> = { executionMode: "portainer", runtimeProfile: { mode: "agent" } };
+const config: Readonly<Record<string, unknown>> = { executionMode: "docker", runtimeProfile: { mode: "agent" } };
 const providerEvidence: Readonly<Record<string, unknown>> = { engineId: "engine", dockerVersion: "29.1.3" };
 const snapshot: Readonly<Record<string, unknown>> = { capabilities, config, providerEvidence };
 const proofTarget: ImagePublicationProofTarget = {
-  backendKind: "portainer",
+  backendKind: "docker",
   endpointUrl: "https://provider.invalid",
   environmentId: "environment",
   secretVersionRef: "secret-version",
@@ -77,7 +77,7 @@ function eligibleCandidate(): ImagePublicationCandidate
     cleanupStatus: "complete",
     reportId: "report",
     evidenceExpiresAtMs: Date.now() + 60_000,
-    executionMode: "portainer",
+    executionMode: "docker",
     providerEnabled: true,
     networkStatus: "active",
     nodeAdmission: "enabled",

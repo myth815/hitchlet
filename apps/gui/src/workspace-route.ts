@@ -13,11 +13,14 @@ const phases: readonly TicketState[] = [
 export type Navigate = (href: string) => void;
 
 export interface WorkspaceRoute {
-  readonly page: "environments" | "tickets";
+  readonly page: "environments" | "tickets" | "sources";
   readonly isHome: boolean;
   readonly id: string | null;
   readonly view: string | null;
+  readonly resourceKey: string | null;
+  readonly addMachine: boolean;
   readonly nodeId: string | null;
+  readonly requestedKind: "container" | "vm" | null;
   readonly allocationId: string | null;
   readonly consumerId: string | null;
   readonly imageVersionId: string | null;
@@ -32,6 +35,7 @@ export function workspaceRoute(location: Location): WorkspaceRoute {
   const [, base, rawId] = location.pathname.split("/");
   const params = new URLSearchParams(location.search);
   const show = params.get("show");
+  const kind = params.get("kind");
   const phase = phases.find((value) => value === params.get("phase")) ?? "";
   let id: string | null = null;
   try {
@@ -41,11 +45,14 @@ export function workspaceRoute(location: Location): WorkspaceRoute {
     // Leave the list usable for malformed encodings.
   }
   return {
-    page: base === "tickets" ? "tickets" : "environments",
+    page: base === "tickets" ? "tickets" : base === "sources" ? "sources" : "environments",
     isHome: location.pathname === "/",
     id,
     view: params.get("view"),
+    resourceKey: params.get("resource"),
+    addMachine: params.get("action") === "add-machine",
     nodeId: params.get("nodeId"),
+    requestedKind: kind === "container" || kind === "vm" ? kind : null,
     allocationId: params.get("allocationId"),
     consumerId: params.get("consumerId"),
     imageVersionId: params.get("imageVersionId"),

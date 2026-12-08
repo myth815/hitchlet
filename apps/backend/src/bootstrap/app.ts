@@ -1,3 +1,15 @@
+import { ArtifactSources, NativeOciRegistry } from "@hitchlet/images";
+import { SQLiteArtifactSourceStore } from "@hitchlet/sqlite/images";
+import { registerArtifactSourceRoutes } from "../entrypoints/http/artifact-source-routes.js";
+import { backgroundFailureLogFields } from "./logging/background-failures.js";
+import { DockerSshConnections } from "./providers/runtime/docker-connections.js";
+import { EngineDeployment, HostEnrollment, PublicCloudAccounts } from "@hitchlet/inventory";
+import { SQLiteEngineDeploymentStore, SQLiteHostEnrollmentStore, SQLitePublicCloudAccountStore } from "@hitchlet/sqlite/inventory";
+import { UbuntuDockerEngine } from "@hitchlet/provider-docker";
+import { registerEngineDeploymentRoutes } from "../entrypoints/http/engine-deployment-routes.js";
+import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
+import { registerPublicCloudRoutes } from "../entrypoints/http/public-cloud-routes.js";
+import { registerHostEnrollmentRoutes } from "../entrypoints/http/host-enrollment-routes.js";
 import { TicketWriteConflict } from "@hitchlet/tickets/termination";
 import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-ubuntu.js";
 import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
@@ -128,8 +140,6 @@ import {
   ImageAliasRequestSchema,
   ImageAliasReceiptSchema,
   ProviderConnectionInputSchema,
-  ConnectionActivationSchema,
-  ConnectionActivationReceiptSchema,
   MachineInputSchema,
   NodeInputSchema,
   NodeAdmissionModeSchema,
@@ -175,7 +185,6 @@ import {
   MaintenanceHoldReceiptSchema,
 } from "@hitchlet/contracts/admin";
 import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
-import { probePortainer } from "@hitchlet/provider-portainer/probe";
 import type { TartFactsForRevision } from "./providers/runtime/runtime-credentials.js";
 import { LocalSecretStore } from "./local-secret-store.js";
 import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
@@ -212,6 +221,8 @@ export interface AppRuntime {
   readonly logStream?: NodeJS.WritableStream;
   readonly recoveryState?: () => "ready" | "recovering" | "unavailable";
   readonly secrets?: LocalSecretStore;
+  /** Native engine deployment supplied at the Controller composition boundary. */
+  readonly dockerEngineDeployment?: import("@hitchlet/contracts/admin").IDockerEngineDeploymentProvider;
   /** Shares durable lifecycle wake signals with the controller workers. */
   readonly ticketEvents?: TicketLifecycleEvents;
   /** Explicit transport fixture supplied by an in-process regression test. */
@@ -378,24 +389,23 @@ export async function buildApp(
             runtime.mountToolPack,
           )
         : undefined;
+    const enrollmentSsh = new HostEnrollmentSshConnection();
+    const directDocker = runtime.secrets
+      ? new DockerSshConnections(runtime.storage, runtime.secrets, enrollmentSsh)
+      : undefined;
     const admin = new AdminService(
       runtime.storage,
-      probePortainer,
       Date.now,
-      config.PORTAINER_ALLOW_LOOPBACK_HTTP,
       runtime.secrets
         ? (versionRef) => runtime.secrets!.get(versionRef)
         : undefined,
       runtime.tartFactsForRevision,
       configuredExecutionModes(config.EXECUTION_MODE),
       runtime.hyperVFactsForRevision,
+      directDocker ? (revisionId) => directDocker.probe(revisionId) : undefined,
     );
     const maintenanceHolds = new MaintenanceHoldService(
       new SQLiteMaintenanceHoldStore(runtime.storage),
-    );
-    const hypervUbuntu = new HyperVUbuntuService(
-      new SQLiteHyperVUbuntuStore(runtime.storage),
-      configuredExecutionModes(config.EXECUTION_MODE),
     );
     const fullAdminScopes = roleScopes("admin");
     const hasFullAdminAccess = (
@@ -413,6 +423,83 @@ export async function buildApp(
       if (!hasFullAdminAccess(actor)) throw new AuthFailure("forbidden");
       return actor;
     };
+    registerArtifactSourceRoutes(
+      app,
+      new ArtifactSources(
+        new SQLiteArtifactSourceStore(runtime.storage),
+        new NativeOciRegistry(),
+        runtime.secrets,
+        config.HITCHLET_OCI_CACHE_ORIGIN ?? null,
+      ),
+      requireAdmin,
+    );
+    registerPublicCloudRoutes(
+      app,
+      new PublicCloudAccounts(
+        new SQLitePublicCloudAccountStore(runtime.storage),
+        runtime.secrets,
+        {},
+      ),
+      requireAdmin,
+    );
+    const enrollment = runtime.secrets && config.HITCHLET_ENROLLMENT_ORIGIN
+      ? new HostEnrollment(
+          new SQLiteHostEnrollmentStore(runtime.storage),
+          runtime.secrets,
+          enrollmentSsh,
+          config.HITCHLET_ENROLLMENT_ORIGIN,
+        )
+      : undefined;
+    if (enrollment && config.HITCHLET_ENROLLMENT_ORIGIN && config.HITCHLET_ENROLLMENT_SSH_SOURCE) {
+      registerHostEnrollmentRoutes(app, {
+        service: enrollment,
+        requireAdmin,
+        origin: config.HITCHLET_ENROLLMENT_ORIGIN,
+        sshSource: config.HITCHLET_ENROLLMENT_SSH_SOURCE,
+      });
+    }
+    const discoverEngine = directDocker && enrollment
+      ? (nativeId: string, target: import("@hitchlet/contracts/admin").EngineDeploymentTarget) =>
+          directDocker.discover(target, nativeId)
+      : undefined;
+    const engineDeployments = new EngineDeployment(
+      new SQLiteEngineDeploymentStore(runtime.storage),
+      runtime.dockerEngineDeployment ??
+        (enrollment
+          ? new UbuntuDockerEngine(async (target, program) =>
+              enrollmentSsh.managedLinuxCommand(
+                target.attachment, await enrollment.managementKey(target.enrollmentId), program,
+              ),
+            )
+          : undefined),
+      (input) => admin.registerNode(input),
+      randomUUID,
+      Date.now,
+      discoverEngine,
+    );
+    registerEngineDeploymentRoutes(app, engineDeployments, requireAdmin);
+    let engineRecovery: Promise<void> | undefined;
+    const reconcileEngineDeployments = (): void => {
+      engineRecovery ??= engineDeployments.reconcile()
+        .catch((error: unknown) => {
+          app.log.warn(
+            backgroundFailureLogFields("engine-deployment-recovery", error),
+            "Could not reconcile interrupted Engine deployments",
+          );
+        })
+        .finally(() => {
+          engineRecovery = undefined;
+        });
+    };
+    const engineRecoveryTimer = setInterval(reconcileEngineDeployments, 5_000);
+    engineRecoveryTimer.unref();
+    app.addHook("onReady", async () => {
+      reconcileEngineDeployments();
+    });
+    app.addHook("onClose", async () => {
+      clearInterval(engineRecoveryTimer);
+      await engineRecovery;
+    });
     const managementJournal = new AdminCommandJournal(runtime.storage);
     const managementAuthorization = createManagementService(runtime.storage);
     const journalRequests = new Map<
@@ -1031,12 +1118,9 @@ export async function buildApp(
     app.post("/v1/provider-connections", async (request, reply) => {
       await requireAdmin(request, true);
       const body = parseInput(ProviderConnectionInputSchema, request.body);
-      const result =
-        "runtimeProfile" in body
-          ? "backendKind" in body && body.backendKind === "hyperv"
-            ? await admin.discoverHyperV(body)
-            : await admin.discoverTart(body)
-          : await admin.discover(body);
+      const result = "backendKind" in body
+        ? await admin.discoverHyperV(body)
+        : await admin.discoverTart(body);
       reply.header("Cache-Control", "no-store");
       return reply.code(202).send(ProviderOperationReceiptSchema.parse(result));
     });
@@ -1066,70 +1150,6 @@ export async function buildApp(
         return ProviderOperationReceiptSchema.parse(receipt);
       },
     );
-    app.post<{ Params: { connectionId: string } }>(
-      "/v1/provider-connections/:connectionId/revisions",
-      async (request, reply) => {
-        await requireAdmin(request, true);
-        const body = parseInput(ProviderConnectionInputSchema, request.body);
-        if ("runtimeProfile" in body)
-          throw new RangeError(
-            "Tart connection revisions are managed through Tart discovery",
-          );
-        const result = await admin.proposeConnectionRevision({
-          connectionId: request.params.connectionId,
-          ...body,
-        });
-        reply.header("Cache-Control", "no-store");
-        return reply
-          .code(202)
-          .send(ProviderOperationReceiptSchema.parse(result));
-      },
-    );
-    app.post<{ Params: { operationId: string } }>(
-      "/v1/provider-connection-proposals/:operationId/retry",
-      async (request, reply) => {
-        await requireAdmin(request, true);
-        const result = await admin.retryConnectionRevision(
-          request.params.operationId,
-        );
-        if (!result)
-          return reply.code(404).send(apiError(request.id, "not_found", false));
-        reply.header("Cache-Control", "no-store");
-        return reply
-          .code(200)
-          .send(ProviderOperationReceiptSchema.parse(result));
-      },
-    );
-    app.get<{ Params: { operationId: string } }>(
-      "/v1/provider-connection-proposals/:operationId",
-      async (request, reply) => {
-        await requireAdmin(request);
-        const receipt = await admin.connectionRevisionReceipt(
-          request.params.operationId,
-        );
-        if (!receipt)
-          return reply.code(404).send(apiError(request.id, "not_found", false));
-        reply.header("Cache-Control", "no-store");
-        return ProviderOperationReceiptSchema.parse(receipt);
-      },
-    );
-    app.post<{ Params: { connectionId: string } }>(
-      "/v1/provider-connections/:connectionId/activate-revision",
-      async (request, reply) => {
-        await requireAdmin(request, true);
-        const expected = ifMatchVersion(request.headers["if-match"]);
-        const body = parseInput(ConnectionActivationSchema, request.body);
-        return reply.send(
-          ConnectionActivationReceiptSchema.parse(
-            await admin.activateConnectionRevision(
-              request.params.connectionId,
-              body.revisionId,
-              expected,
-            ),
-          ),
-        );
-      },
-    );
     app.post("/v1/machines", async (request, reply) => {
       const actor = await requireAdmin(request, true);
       const body = parseInput(MachineInputSchema, request.body);
@@ -1142,7 +1162,6 @@ export async function buildApp(
         ),
       );
     });
-    registerHyperVUbuntuRoutes(app, hypervUbuntu, requireAdmin);
     app.post("/v1/nodes", async (request, reply) => {
       const actor = await requireAdmin(request, true);
       const body = parseInput(NodeInputSchema, request.body);
@@ -1227,7 +1246,6 @@ export async function buildApp(
                 ...body,
                 engineId: body.expectedEngineId,
                 dockerVersion: body.expectedDockerVersion,
-                portainerVersion: body.expectedPortainerVersion,
                 operatorId: actor.consumerId,
                 requestId: request.id,
               }),
@@ -1565,6 +1583,14 @@ export async function buildApp(
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       ...(runtime.ticketEvents ? { events: runtime.ticketEvents } : {}),
     });
+    const hypervUbuntu = new HyperVUbuntuService(
+      new SQLiteHyperVUbuntuStore(runtime.storage),
+      configuredExecutionModes(config.EXECUTION_MODE),
+      ticketOperations,
+      Date.now,
+      directDocker ? (allocationId) => directDocker.discoverHyperVGuest(allocationId) : undefined,
+    );
+    registerHyperVUbuntuRoutes(app, hypervUbuntu, requireAdmin);
     const ticketProofStore = new SQLiteTicketProofStore(runtime.storage);
     registerTicketRoutes(app, {
       applications: ticketOperations,
@@ -1679,7 +1705,7 @@ export async function buildApp(
           return reply.code(403).send(apiError(request.id, "forbidden", false));
         if (
           config.EXECUTION_MODE !== "simulator" &&
-          config.EXECUTION_MODE !== "portainer" &&
+          config.EXECUTION_MODE !== "docker" &&
           config.EXECUTION_MODE !== "tart" &&
           config.EXECUTION_MODE !== "hyperv" &&
           config.EXECUTION_MODE !== "registered"

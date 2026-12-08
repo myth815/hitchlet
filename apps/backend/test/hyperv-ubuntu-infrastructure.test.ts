@@ -1,16 +1,25 @@
+import Database from "better-sqlite3";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  HITCHLET_PLATFORM_CONSUMER_ID,
   HYPERV_UBUNTU_PLATFORM_BOOTSTRAP,
   type HyperVUbuntuRequest,
 } from "@hitchlet/contracts/admin";
 import { HitchletClient } from "@hitchlet/sdk";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
-import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
-import { expect, it } from "vitest";
+import { prepareMachineAdmission, SQLiteHitchletTicketLedger } from "@hitchlet/sqlite/tickets";
+import { openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
+import { SQLiteHyperVUbuntuStore, SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
+import { expect, it, vi } from "vitest";
 import { buildApp } from "../dist/bootstrap/app.js";
+import { DockerSshConnections } from "../dist/bootstrap/providers/runtime/docker-connections.js";
+import { LocalSecretStore } from "../dist/bootstrap/local-secret-store.js";
+import { createLeaseService } from "../dist/bootstrap/tickets/leases.js";
+import { createConsumerTicketLifecycle } from "../dist/bootstrap/tickets/consumer-ticket-lifecycle.js";
 import { createOperationWorker } from "../dist/bootstrap/providers/operation-worker.js";
 import { loadConfig } from "../dist/bootstrap/config.js";
 import { resourceManifest } from "@hitchlet/environments";
@@ -22,6 +31,8 @@ import type {
   ProvisionPlan,
 } from "@hitchlet/execution-contract";
 import { openStorage, type Storage } from "@hitchlet/sqlite";
+import { restoreLedger } from "@hitchlet/sqlite/maintenance";
+import { acceptRecoveryControls } from "../dist/workflows/maintain-controller/controller-recovery.js";
 
 /** Hashes the same JSON material passed across the execution provider boundary. */
 function hash(value: unknown): string {
@@ -35,6 +46,7 @@ function syntheticHyperV(engineId: string) {
   let present: boolean = false;
   let observed: "running" | "stopped" | "absent" | "unknown" = "running";
   let observedEngineId: string = engineId;
+  let observedGuestHost: string | undefined;
   let pendingObservation: (() => Promise<void>) | undefined;
   const actions: string[] = [];
 
@@ -59,7 +71,8 @@ function syntheticHyperV(engineId: string) {
 
   const provider: ExecutionPort = {
     async create(plan, journal) {
-      expect(plan.identity.purpose).toBe("infrastructure");
+      expect(plan.identity.purpose).toBe("tenant");
+      expect(plan.runtimeConfig?.managedHyperVUbuntu).toBe(true);
       await journal.beforeCreate?.({
         kind: "vm",
         name: "synthetic-ubuntu",
@@ -98,7 +111,10 @@ function syntheticHyperV(engineId: string) {
           presence: "present",
           evidence: { ...evidence, objects: [owned(plan)] },
           integrity,
-          infrastructure: { vmId, guestSystemUuid, engineId: observedEngineId },
+          infrastructure: {
+            vmId, guestSystemUuid, engineId: observedEngineId,
+            ...(observedGuestHost ? { guestHost: observedGuestHost } : {}),
+          },
         };
       }
       return present
@@ -129,6 +145,7 @@ function syntheticHyperV(engineId: string) {
         bootstrapComplete: true,
         offlineLeaseEnforcement: "unsupported",
         infrastructure: { vmId, guestSystemUuid, engineId },
+        guestOsRelease: "Ubuntu 24.04 LTS",
       };
     },
     async revokeStop() {
@@ -149,6 +166,9 @@ function syntheticHyperV(engineId: string) {
       observed = state;
       observedEngineId = reportedEngineId;
     },
+    guestAddress(host: string): void {
+      observedGuestHost = host;
+    },
     holdObservation(pending: () => Promise<void>): void {
       pendingObservation = pending;
     },
@@ -163,10 +183,47 @@ async function makeAuditDue(db: Storage, operationId: string): Promise<void> {
   );
 }
 
+/** Provides verified native Docker facts while leaving guest resolution to the real binding. */
+function mockVerifiedGuestDocker(db: Storage, engineId: string) {
+  const bindings = new SQLiteRuntimeBindings(db);
+  return vi.spyOn(DockerSshConnections.prototype, "discoverHyperVGuest").mockImplementation(async (id) => {
+    const guest = await bindings.hyperVGuestDockerTarget(id);
+    if (!guest) return undefined;
+    return {
+      generation: guest.identity.generation, operationId: guest.identity.operationId,
+      vmId: guest.vmId, guestHost: guest.guestHost, secretVersionRef: guest.ssh.privateKeySecretRef,
+      evidence: {
+        engineId, dockerVersion: "29.1.3", apiVersion: "1.52", minimumApiVersion: "1.44",
+        transport: "ssh", os: "linux", architecture: "amd64", cpuCount: 4,
+        memoryBytes: 6 * 1024 ** 3, containerCount: 0, unmanagedContainerCount: 0,
+      },
+    };
+  });
+}
+
+/** Provides a persisted Hyper-V guest profile and fixture-local encrypted secret store. */
+async function seedGuestDockerCredentials(db: Storage, directory: string, nodeId: string, secretRef: string) {
+  const masterKeyFile = join(directory, "fixture.key");
+  await writeFile(masterKeyFile, Buffer.alloc(32), { mode: 0o600 });
+  const secrets = await LocalSecretStore.open(directory, masterKeyFile);
+  const runtimeProfile = {
+    switchName: "Default Switch",
+    managementDenyRevisionId: randomUUID(), managementDenyRules: [],
+    runtimeAgent: { id: randomUUID(), baseUrl: "https://runtime.example.test",
+      tokenSecretRef: secretRef, caSecretRef: secretRef, clientCertSecretRef: secretRef, clientKeySecretRef: secretRef },
+    infrastructureGuest: { artifactRef: "fixture-ubuntu", username: "platform",
+      hostPublicKey: "ssh-ed25519 AAAA", privateKeySecretRef: secretRef },
+  };
+  await db.run("UPDATE nodes SET config_json=json_set(config_json,'$.runtimeProfile',json(?)) WHERE id=?", [
+    JSON.stringify(runtimeProfile), nodeId,
+  ]);
+  return { masterKeyFile, secrets };
+}
+
 /** Seeds one already discovered runtime and its verified, active connection. */
 async function seedConnection(
   db: Storage,
-  kind: "hyperv" | "portainer",
+  kind: "hyperv" | "docker",
   nativeId: string,
   now: number,
 ) {
@@ -192,10 +249,11 @@ async function seedConnection(
     },
     {
       kind: "run",
-      sql: "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES(?,?,1,'fixture','1',?,?,?,?)",
+      sql: "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES(?,?,1,?,'1',?,?,?,?)",
       params: [
         revisionId,
         connectionId,
+        kind === "docker" ? "https://portainer.example.test" : "fixture",
         runtimeId,
         now,
         JSON.stringify({
@@ -203,6 +261,7 @@ async function seedConnection(
           architecture: "amd64",
           cpuCount: 4,
           memoryBytes: 6 * 1024 ** 3,
+          ...(kind === "docker" ? { dockerVersion: "29.1.3" } : {}),
         }),
         now,
       ],
@@ -356,7 +415,7 @@ async function seedInventory(db: Storage) {
     },
     {
       kind: "run",
-      sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES(?,?,'portainer','container','amd64','linux','fixture-worker',?,1000,1024,256,'{}',?)",
+      sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES(?,?,'docker','container','amd64','linux','fixture-worker',?,1000,1024,256,'{}',?)",
       params: [
         childArtifactId,
         imageVersionId,
@@ -412,28 +471,31 @@ it("excludes Hyper-V candidates at the exact Capacity observation deadline and b
 
 it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim only to the child pool", async () => {
   const dir: string = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-ubuntu-"));
-  const db: Storage = await openStorage(dir);
+  const db: Storage = await openStorageForWriteLockTest(dir);
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+  const fixture = await seedInventory(db);
+  const engineId: string = "guest-fixture-engine";
+  const native = syntheticHyperV(engineId);
+  native.guestAddress("192.0.2.10");
+  const probe = mockVerifiedGuestDocker(db, engineId);
   try {
+    const { masterKeyFile, secrets } = await seedGuestDockerCredentials(db, dir, fixture.nodeId, "secret:" + "a".repeat(32));
     app = await buildApp(
       loadConfig({
         DATA_DIR: dir,
-        LOG_LEVEL: "silent",
+        LOG_LEVEL: "error",
         HOST: "127.0.0.1",
         COOKIE_SECURE: "false",
         EXECUTION_MODE: "registered",
-        HITCHLET_SECRET_KEY_FILE: join(dir, "fixture-key-reference"),
+        HITCHLET_SECRET_KEY_FILE: masterKeyFile,
       }),
-      { storage: db },
+      { storage: db, secrets },
     );
-    const fixture = await seedInventory(db);
-    const engineId: string = "guest-fixture-engine";
-    const native = syntheticHyperV(engineId);
     const worker = createOperationWorker({
       storage: db,
       execution: native.provider,
       installationId: fixture.installationId,
-      enabledExecutionMode: ["hyperv", "portainer"],
+      enabledExecutionMode: ["hyperv", "docker"],
     });
     const url: string = await app.listen({ host: "127.0.0.1", port: 0 });
     const sdk: HitchletClient = new HitchletClient(url, {
@@ -466,6 +528,26 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
       sdk.admin.prepareHyperVUbuntu(allocationId, request),
     ]);
     expect(first).toEqual(replay);
+    if (!first.ticketId || !first.leaseId)
+      throw new Error("Expected Hitchlet to own a Ticket and Lease");
+    const contracts = new SQLiteHitchletTicketLedger(db);
+    expect(await contracts.read(first.ticketId)).toMatchObject({
+      status: "offered",
+    });
+    expect(
+      await db.get("SELECT consumer_id,phase,version FROM tickets WHERE id=?", [
+        first.ticketId,
+      ]),
+    ).toEqual({
+      consumer_id: HITCHLET_PLATFORM_CONSUMER_ID,
+      phase: "reserved",
+      version: 2n,
+    });
+    expect(
+      await db.get("SELECT ticket_id,state FROM leases WHERE id=?", [
+        first.leaseId,
+      ]),
+    ).toEqual({ ticket_id: first.ticketId, state: "pending" });
     expect(first).toMatchObject({
       allocationId,
       phase: "preparing",
@@ -484,7 +566,8 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
       {
         id: allocationId,
         kind: "infrastructure",
-        ticketId: null,
+        ticketId: first.ticketId,
+        ticketConsumerId: HITCHLET_PLATFORM_CONSUMER_ID,
         poolId: fixture.rootPoolId,
         resources: { request: request.capacity },
         observedState: "unknown",
@@ -514,18 +597,10 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     expect(await db.all(claimsSql, [allocationId])).toEqual([
       {
         pool_id: fixture.rootPoolId,
-        component: "runtime",
+        component: "combined",
         state: "reserved",
         cpu_millis: 6_000n,
         memory_mib: 8_192n,
-        scratch_mib: 0n,
-      },
-      {
-        pool_id: fixture.rootPoolId,
-        component: "storage",
-        state: "reserved",
-        cpu_millis: 0n,
-        memory_mib: 0n,
         scratch_mib: 32_768n,
       },
     ]);
@@ -548,44 +623,50 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
       docker: null,
     });
     expect(native.actions).toEqual(["create"]);
+    expect(await contracts.read(first.ticketId)).toMatchObject({
+      status: "offered",
+    });
+    expect(
+      await db.get("SELECT state,claimed_at_ms FROM leases WHERE id=?", [
+        first.leaseId,
+      ]),
+    ).toEqual({ state: "active", claimed_at_ms: null });
+    const leases = createLeaseService(db);
+    await createConsumerTicketLifecycle(db, leases).reconcile();
+    expect(await leases.reconcilePending()).toBe(1);
+    expect(
+      await db.get(
+        "SELECT state,is_initial_claim FROM lease_renewals WHERE lease_id=?",
+        [first.leaseId],
+      ),
+    ).toEqual({ state: "confirmed", is_initial_claim: 1n });
     expect(
       await db.all(
         "SELECT state FROM capacity_claims WHERE allocation_id=? ORDER BY component",
         [allocationId],
       ),
-    ).toEqual([{ state: "committed" }, { state: "committed" }]);
-    expect(
-      await db.get("SELECT count(*) AS n FROM leases WHERE allocation_id=?", [
-        allocationId,
-      ]),
-    ).toEqual({ n: 0n });
+    ).toEqual([{ state: "committed" }]);
+    expect(await contracts.read(first.ticketId)).toMatchObject({
+      status: "active",
+    });
+    const platformLease = await db.get(
+      "SELECT id,state,claimed_at_ms FROM leases WHERE allocation_id=?",
+      [allocationId],
+    );
+    expect(platformLease).toMatchObject({
+      id: first.leaseId,
+      state: "active",
+      claimed_at_ms: expect.any(BigInt),
+    });
+    await expect(sdk.tickets.get(first.ticketId)).rejects.toMatchObject({
+      statusCode: 404,
+    });
 
     const reserve = { cpuMillis: 500, memoryMiB: 512, scratchMiB: 1_024 };
-    const wrong = await seedConnection(
-      db,
-      "portainer",
-      "different-engine",
-      Date.now(),
-    );
-    await expect(
-      sdk.admin.attachHyperVUbuntuDocker(allocationId, {
-        connectionId: wrong.connectionId,
-        name: "guest Docker",
-        reserve,
-      }),
-    ).rejects.toMatchObject({ statusCode: 409 });
-    expect(
-      await db.get(
-        "SELECT count(*) AS n FROM capacity_pools WHERE parent_allocation_id=?",
-        [allocationId],
-      ),
-    ).toEqual({ n: 0n });
-    const docker = await seedConnection(db, "portainer", engineId, Date.now());
-    const attach = {
-      connectionId: docker.connectionId,
-      name: "guest Docker",
-      reserve,
-    };
+    const attach = { name: "guest Docker", reserve };
+    expect(() => sdk.admin.attachHyperVUbuntuDocker(allocationId, {
+      ...attach, connectionId: randomUUID(),
+    } as typeof attach)).toThrow(/connectionId/);
     for (const [state, reason, reportedEngineId] of [
       ["stopped", "native_vm_not_running"],
       ["absent", "native_vm_missing"],
@@ -625,12 +706,56 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     });
     const child = attached.docker;
     if (!child) throw new Error("Expected the child capacity pool");
+    const docker = await db.get<{ runtimeId: string }>(
+      "SELECT runtime_identity_id AS runtimeId FROM nodes WHERE id=?", [child.nodeId],
+    );
+    if (!docker) throw new Error("Expected the child Engine identity");
     expect(
       await db.get(
         "SELECT count(*) AS n FROM capacity_pools WHERE parent_allocation_id=?",
         [allocationId],
       ),
     ).toEqual({ n: 1n });
+
+    // Both image validation and Ticket placement use this fact-and-time fence.
+    // Keep the Node admissible so the only changed fact is the parent's Lease cutoff.
+    const leaseBefore = await db.get<{ expires_at_ms: bigint }>(
+      "SELECT expires_at_ms FROM leases WHERE id=?", [first.leaseId],
+    );
+    if (!leaseBefore) throw new Error("Expected platform Lease");
+    const cutoff: number = Date.now() + 700;
+    await db.batchTransaction([
+      {
+        kind: "run",
+        sql: "UPDATE nodes SET admission='enabled',observed_health='healthy',observed_at_ms=?,capabilities_json=? WHERE id=?",
+        params: [
+          Date.now(),
+          JSON.stringify({ admissionMode: "constant_online_manual_inventory", expiresAt: new Date(Date.now() + 60_000).toISOString() }),
+          child.nodeId,
+        ],
+      },
+      { kind: "run", sql: "UPDATE leases SET expires_at_ms=? WHERE id=?", params: [cutoff, first.leaseId] },
+    ]);
+    const admission = await prepareMachineAdmission(db, fixture.machineId, child.nodeId, reserve, Date.now());
+    const blocker = new Database(join(dir, "hitchlet.sqlite"), { fileMustExist: true });
+    try {
+      blocker.exec("BEGIN IMMEDIATE");
+      const attempted = Promise.allSettled([db.batchTransaction([
+        admission,
+        { kind: "run", sql: "UPDATE nodes SET name='should-roll-back' WHERE id=?", params: [child.nodeId] },
+      ])]);
+      await delay(Math.max(0, cutoff - Date.now()) + 20);
+      blocker.exec("ROLLBACK");
+      expect(await attempted).toMatchObject([{ status: "rejected", reason: { code: "STORAGE_CAS_FAILED" } }]);
+      await expect(prepareMachineAdmission(db, fixture.machineId, child.nodeId, reserve, Date.now()))
+        .rejects.toMatchObject({ code: "STORAGE_CAS_FAILED", message: expect.stringContaining("Backing Lease") });
+      expect(await db.get("SELECT name,admission FROM nodes WHERE id=?", [child.nodeId]))
+        .toEqual({ name: attach.name, admission: "enabled" });
+    } finally {
+      if (blocker.inTransaction) blocker.exec("ROLLBACK");
+      blocker.close();
+      await db.run("UPDATE leases SET expires_at_ms=? WHERE id=?", [leaseBefore.expires_at_ms, first.leaseId]);
+    }
 
     // Represent one already admitted tenant in SQLite. Its native Docker work is outside this control-plane fixture.
     const childTicket: string = randomUUID();
@@ -677,6 +802,44 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
         params: [claimId, childAllocation, child.poolId, now, now],
       },
     ]);
+    const machines = await sdk.admin.machines();
+    const topology = machines.find(
+      (machine) => machine.machineId === fixture.machineId,
+    )?.dependencyTree;
+    expect(topology).toBeDefined();
+    expect(
+      topology?.find((row) => row.id === fixture.machineId)?.runtime,
+    ).toEqual({
+      kind: "os",
+      os: "windows",
+      architecture: "amd64",
+    });
+    expect(topology?.find((row) => row.id === fixture.nodeId)?.runtime).toEqual(
+      {
+        kind: "virtual-machine-engine",
+        provider: "hyperv",
+        connection: "verified",
+      },
+    );
+    expect(topology?.find((row) => row.id === allocationId)?.runtime).toEqual({
+      kind: "os",
+      os: "linux",
+      architecture: "amd64",
+      release: "Ubuntu 24.04 LTS",
+    });
+    expect(topology?.find((row) => row.id === child.nodeId)?.runtime).toEqual({
+      kind: "docker-engine",
+      provider: "docker",
+      connection: "verified",
+      version: "29.1.3",
+    });
+    expect(topology?.find((row) => row.id === childAllocation)).toMatchObject({
+      kind: "allocation",
+      parentKey: `node:${child.nodeId}`,
+    });
+    expect(
+      topology?.find((row) => row.id === childAllocation)?.runtime,
+    ).toBeUndefined();
     const reservedEnvironment = await sdk.environments.get(childAllocation);
     expect(reservedEnvironment).toMatchObject({
       id: childAllocation,
@@ -862,7 +1025,7 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
         "SELECT count(*) AS n FROM capacity_claims WHERE pool_id=?",
         [fixture.rootPoolId],
       ),
-    ).toEqual({ n: 2n });
+    ).toEqual({ n: 1n });
     await makeAuditDue(db, first.provisionOperationId);
     const inspecting = Promise.withResolvers<void>();
     const finishInspection = Promise.withResolvers<void>();
@@ -874,10 +1037,16 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     const pendingAudit: Promise<number> = worker.reconcile();
     try {
       await inspecting.promise;
-      expect(await sdk.admin.releaseHyperVUbuntu(allocationId)).toMatchObject({
-        phase: "draining",
-        rootClaim: request.capacity,
-      });
+      const attempts = await Promise.all([
+        sdk.admin.releaseHyperVUbuntu(allocationId),
+        sdk.admin.releaseHyperVUbuntu(allocationId),
+      ]);
+      for (const attempt of attempts) {
+        expect(attempt).toMatchObject({
+          phase: "draining",
+          rootClaim: request.capacity,
+        });
+      }
       expect(await sdk.environments.get(allocationId)).toMatchObject({
         drainRequested: true,
       });
@@ -926,8 +1095,21 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
         "SELECT count(*) AS n FROM capacity_claims WHERE allocation_id=? AND state='released'",
         [allocationId],
       ),
-    ).toEqual({ n: 2n });
+    ).toEqual({ n: 1n });
     expect(native.actions).toEqual(["create", "stop", "destroy"]);
+    await worker.reconcileExpiries();
+    expect(await contracts.read(first.ticketId)).toMatchObject({
+      status: "settled",
+      settlement: { kind: "recalled" },
+    });
+    expect(
+      await db.get("SELECT phase,terminal_reason FROM tickets WHERE id=?", [
+        first.ticketId,
+      ]),
+    ).toEqual({ phase: "released", terminal_reason: "consumer_release" });
+    expect(
+      await db.get("SELECT state FROM leases WHERE id=?", [first.leaseId]),
+    ).toEqual({ state: "revoked" });
     expect(await sdk.admin.releaseHyperVUbuntu(allocationId)).toMatchObject({
       phase: "released",
     });
@@ -948,8 +1130,212 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
       nextCursor: null,
     });
   } finally {
+    probe.mockRestore();
     await app?.close();
     await db.close();
     await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it("ends the original Hitchlet Ticket at lease expiry and closes its native VM", async () => {
+  const directory: string = await mkdtemp(
+    join(tmpdir(), "hitchlet-platform-expiry-"),
+  );
+  const db: Storage = await openStorage(directory);
+  let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+  try {
+    app = await buildApp(
+      loadConfig({
+        DATA_DIR: directory,
+        LOG_LEVEL: "silent",
+        HOST: "127.0.0.1",
+        COOKIE_SECURE: "false",
+        EXECUTION_MODE: "registered",
+        HITCHLET_SECRET_KEY_FILE: join(directory, "fixture-key-reference"),
+      }),
+      { storage: db },
+    );
+    const fixture = await seedInventory(db);
+    const engineId: string = "guest-expiry-engine";
+    const native = syntheticHyperV(engineId);
+    let at: number | undefined;
+    const worker = createOperationWorker({
+      storage: db,
+      execution: native.provider,
+      installationId: fixture.installationId,
+      enabledExecutionMode: "hyperv",
+      now: (): number => at ?? Date.now(),
+    });
+    const sdk: HitchletClient = new HitchletClient(
+      await app.listen({ host: "127.0.0.1", port: 0 }),
+      { auth: { kind: "bearer", token: fixture.token } },
+    );
+    const allocationId: string = randomUUID();
+    const base = await sdk.admin.prepareHyperVUbuntu(allocationId, {
+      nodeId: fixture.nodeId,
+      imageVersionId: fixture.imageVersionId,
+      networkProfileId: fixture.networkProfileId,
+      capacity: { cpuMillis: 6_000, memoryMiB: 8_192, scratchMiB: 32_768 },
+      leaseSeconds: 60,
+    });
+    if (!base.ticketId || !base.leaseId)
+      throw new Error("Expected a platform Ticket and Lease");
+    expect(await worker.run(base.provisionOperationId)).toBe(true);
+    const leases = createLeaseService(db);
+    await createConsumerTicketLifecycle(db, leases).reconcile();
+    expect(await leases.reconcilePending()).toBe(1);
+    const lease = await db.get<{ expires_at_ms: bigint; starts_at_ms: bigint }>(
+      "SELECT starts_at_ms,expires_at_ms FROM leases WHERE id=? AND state='active'",
+      [base.leaseId],
+    );
+    if (!lease) throw new Error("Expected a confirmed platform Lease");
+    expect(lease.expires_at_ms - lease.starts_at_ms).toBe(60_000n);
+    at = Number(lease.expires_at_ms) - 1;
+    await worker.reconcileExpiries();
+    expect((await sdk.admin.hyperVUbuntu(allocationId)).phase).toBe("running");
+    at += 1;
+    await worker.reconcileExpiries();
+    expect(await sdk.admin.hyperVUbuntu(allocationId)).toMatchObject({
+      phase: "draining",
+    });
+    await worker.reconcile();
+    await worker.reconcileExpiries();
+    expect(await sdk.admin.hyperVUbuntu(allocationId)).toMatchObject({
+      phase: "released",
+      rootClaim: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
+    });
+    expect(
+      await db.get("SELECT phase,terminal_reason FROM tickets WHERE id=?", [
+        base.ticketId,
+      ]),
+    ).toEqual({ phase: "released", terminal_reason: "lease_expired" });
+    expect(native.actions).toEqual(["create", "stop", "destroy"]);
+  } finally {
+    await app?.close();
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("uses verified native Docker SSH through the admin SDK", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "hitchlet-guest-ssh-"));
+  const db = await openStorage(directory);
+  let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+  const bindings = new SQLiteRuntimeBindings(db);
+  const engineId = "guest-ssh-fixture";
+  const native = syntheticHyperV(engineId);
+  const secretRef = "secret:" + "a".repeat(32);
+  const probe = mockVerifiedGuestDocker(db, engineId);
+  try {
+    const fixture = await seedInventory(db);
+    const { masterKeyFile, secrets } = await seedGuestDockerCredentials(db, directory, fixture.nodeId, secretRef);
+    app = await buildApp(loadConfig({
+      DATA_DIR: directory, LOG_LEVEL: "error", EXECUTION_MODE: "registered",
+      HITCHLET_SECRET_KEY_FILE: masterKeyFile,
+    }), { storage: db, secrets });
+    const url = await app.listen({ host: "127.0.0.1", port: 0 });
+    const sdk = new HitchletClient(url, { auth: { kind: "bearer", token: fixture.token } });
+    const worker = createOperationWorker({
+      storage: db, execution: native.provider, installationId: fixture.installationId,
+      enabledExecutionMode: ["hyperv", "docker"],
+    });
+    const id = randomUUID();
+    const parent = await sdk.admin.prepareHyperVUbuntu(id, {
+      nodeId: fixture.nodeId, imageVersionId: fixture.imageVersionId, networkProfileId: fixture.networkProfileId,
+      capacity: { cpuMillis: 6_000, memoryMiB: 8_192, scratchMiB: 32_768 },
+    });
+    await worker.reconcile();
+    const leases = createLeaseService(db);
+    await createConsumerTicketLifecycle(db, leases).reconcile();
+    await leases.reconcilePending();
+    expect(await bindings.hyperVGuestDockerTarget(id)).toBeUndefined();
+
+    native.guestAddress("192.0.2.10");
+    await makeAuditDue(db, parent.provisionOperationId);
+    await worker.reconcile();
+    expect(await bindings.hyperVGuestDockerTarget(id)).toMatchObject({ guestHost: "192.0.2.10" });
+    native.observe("running", "unrelated-engine");
+    native.guestAddress("192.0.2.99");
+    await makeAuditDue(db, parent.provisionOperationId);
+    await worker.reconcile();
+    expect(await bindings.hyperVGuestDockerTarget(id)).toMatchObject({ guestHost: "192.0.2.10" });
+    native.observe("running");
+    native.guestAddress("192.0.2.11");
+    await makeAuditDue(db, parent.provisionOperationId);
+    await worker.reconcile();
+    expect(await bindings.hyperVGuestDockerTarget(id)).toMatchObject({ guestHost: "192.0.2.11" });
+
+    const reserve = { cpuMillis: 500, memoryMiB: 512, scratchMiB: 1_024 };
+    const input = { name: "verified guest Docker", reserve };
+    const connections = async () => db.all<{ id: string; current_revision_id: string }>(
+      "SELECT c.id,c.current_revision_id FROM provider_connections c JOIN runtime_identities i ON i.id=c.runtime_identity_id WHERE i.native_id=?",
+      [engineId],
+    );
+    await expect(sdk.admin.attachHyperVUbuntuDocker(id, {
+      ...input, reserve: { ...reserve, cpuMillis: 8_000 },
+    })).rejects.toMatchObject({ statusCode: 409 });
+    expect(await connections()).toEqual([]);
+
+    // A changed address makes a proof stale after the provider returns, before the write lock commits.
+    const discover = probe.getMockImplementation()!;
+    const leaseBefore = await db.get<{ expires_at_ms: bigint }>("SELECT expires_at_ms FROM leases WHERE id=?", [parent.leaseId]);
+    if (!leaseBefore) throw Error("Missing parent Lease");
+    probe.mockImplementationOnce(async function (this: DockerSshConnections, allocationId) {
+      const proof = await discover.call(this, allocationId);
+      await db.run("UPDATE leases SET expires_at_ms=? WHERE id=?", [Date.now() - 1, parent.leaseId]);
+      return proof;
+    });
+    await expect(sdk.admin.attachHyperVUbuntuDocker(id, input)).rejects.toMatchObject({ statusCode: 409 });
+    expect(await connections()).toEqual([]);
+    await db.run("UPDATE leases SET expires_at_ms=? WHERE id=?", [leaseBefore.expires_at_ms, parent.leaseId]);
+    probe.mockImplementationOnce(async function (this: DockerSshConnections, allocationId) {
+      const proof = await discover.call(this, allocationId);
+      if (!proof) throw Error("Missing synthetic guest proof");
+      native.guestAddress("192.0.2.12");
+      await makeAuditDue(db, parent.provisionOperationId);
+      await worker.reconcile();
+      return proof;
+    });
+    await expect(sdk.admin.attachHyperVUbuntuDocker(id, input)).rejects.toMatchObject({ statusCode: 409 });
+    expect(await connections()).toEqual([]);
+    expect(await db.get("SELECT id FROM capacity_pools WHERE parent_allocation_id=?", [id])).toBeUndefined();
+    const [first, replay] = await Promise.all([
+      sdk.admin.attachHyperVUbuntuDocker(id, input), sdk.admin.attachHyperVUbuntuDocker(id, input),
+    ]);
+    expect(first.docker).toEqual(replay.docker);
+    expect((await connections()).length).toBe(1);
+    const active = (await connections())[0]!;
+    expect(await bindings.dockerSshRevision(active.current_revision_id)).toMatchObject({
+      guest: { vmId: native.vmId, engineId, guestHost: "192.0.2.12" },
+    });
+
+    await sdk.admin.releaseHyperVUbuntu(id);
+    await worker.reconcile();
+    expect((await sdk.admin.hyperVUbuntu(id)).phase).toBe("released");
+    const backup = join(directory, "drained.sqlite");
+    const destination = join(directory, "restored");
+    await db.backup(backup);
+    await restoreLedger({ backupFile: backup, destination, oldControllerStopped: true }, LocalSecretStore.open);
+    const restored = await openStorage(destination);
+    try {
+      const activeProvider = vi.fn(async () => undefined);
+      const runtime = vi.fn(async () => ({ controllerEpoch: 1, unknownResources: 0 }));
+      await acceptRecoveryControls(restored, { oldControllerStopped: true, connections: [], runtimes: [] }, {
+        provider: activeProvider, runtime,
+      });
+      expect(activeProvider).not.toHaveBeenCalled();
+      expect(runtime).not.toHaveBeenCalled();
+      expect(await restored.get(
+        "SELECT count(*) AS n FROM provider_connection_revisions WHERE id=?",
+        [active.current_revision_id],
+      )).toEqual({ n: 1n });
+    } finally {
+      await restored.close();
+    }
+  } finally {
+    probe.mockRestore();
+    await app?.close();
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
   }
 }, 15_000);

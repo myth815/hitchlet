@@ -50,6 +50,8 @@ function machine(): Machine {
       cpuPressureLimitPercent: 80,
       memoryPressureLimitPercent: 80,
     },
+    source: "local",
+    cloudAccountId: null,
     policySource: "configured",
     physicalUsage: amounts(0),
     workloadUsage: amounts(0),

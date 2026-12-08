@@ -7,7 +7,7 @@ import {
   type ExecutionMode,
 } from "@hitchlet/execution-engine";
 import { hypervExecutionPolicy } from "@hitchlet/provider-hyperv";
-import { portainerExecutionPolicy } from "@hitchlet/provider-portainer";
+import { dockerExecutionPolicy } from "@hitchlet/provider-docker";
 import { tartExecutionPolicy } from "@hitchlet/provider-tart";
 
 export {
@@ -22,13 +22,13 @@ export {
 const executionPolicies: Readonly<
   Record<ExecutionMode, ProviderExecutionPolicy>
 > = {
-  portainer: portainerExecutionPolicy,
+  docker: dockerExecutionPolicy,
   tart: tartExecutionPolicy,
   hyperv: hypervExecutionPolicy,
   simulator: {
     requiresCreateJournal: false,
     createAttemptLimit: 5,
-    environmentReason: portainerExecutionPolicy.environmentReason,
+    environmentReason: dockerExecutionPolicy.environmentReason,
   },
 };
 

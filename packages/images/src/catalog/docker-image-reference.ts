@@ -1,5 +1,5 @@
 /**
- * Encodes a pinned image reference for Portainer's Docker proxy.
+ * Encodes a pinned image reference for Docker's native API.
  * @param ref - OCI repository reference pinned by a SHA-256 digest.
  * @returns The reference with repository separators preserved.
  */

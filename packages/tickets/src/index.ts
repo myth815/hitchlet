@@ -35,3 +35,4 @@ export {
   type TicketLifecycleEventSource,
 } from "./lifecycle/events.js";
 export { TicketDelegations } from "./lifecycle/delegations.js";
+export { PlatformTicketAdmission } from "./admission/placed-platform-ticket.js";

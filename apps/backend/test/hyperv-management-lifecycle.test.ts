@@ -95,16 +95,7 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
   const probe = vi.fn(async () => {
     throw Error("Hyper-V must never use Docker probe");
   });
-  const admin = new AdminService(
-    db,
-    probe,
-    now,
-    false,
-    (ref) => secrets.get(ref),
-    undefined,
-    "hyperv",
-    async () => structuredClone(facts),
-  );
+  const admin = new AdminService(db, now, (ref) => secrets.get(ref), undefined, "hyperv", async () => structuredClone(facts), probe);
   const profile = {
     switchName: "Default Switch",
     runtimeAgent: {
@@ -226,6 +217,23 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
   expect(await admin.refreshHyperVObservations()).toMatchObject({
     checked: 1,
     refreshed: 1,
+  });
+  clock += 46_000;
+  const writeError = new Error("synthetic Hyper-V observation write failure");
+  const failedWrite = vi.spyOn(db, "run").mockRejectedValueOnce(writeError);
+  try {
+    await expect(admin.refreshHyperVObservations()).rejects.toBe(writeError);
+  } finally {
+    failedWrite.mockRestore();
+  }
+  expect(
+    await db.get(
+      "SELECT observed_health,observed_at_ms FROM nodes WHERE id=?",
+      [node.id],
+    ),
+  ).toEqual({
+    observed_health: "healthy",
+    observed_at_ms: BigInt(clock - 46_000),
   });
   const proof = facts.templates[0]!;
   facts.templates = [];

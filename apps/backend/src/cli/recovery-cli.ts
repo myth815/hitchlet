@@ -6,6 +6,7 @@ import {
 } from "../workflows/maintain-controller/controller-recovery.js";
 import { LocalSecretStore } from "../bootstrap/local-secret-store.js";
 import { openStorage } from "@hitchlet/sqlite";
+import { DockerSshConnections } from "../bootstrap/providers/runtime/docker-connections.js";
 import { recoveryControlVerifier } from "../bootstrap/providers/runtime/recovery-control.js";
 
 // Offline operational commands deliberately have no HTTP database-replacement equivalent.
@@ -33,6 +34,20 @@ if (mode === "restore") {
       : {}),
   });
   process.stdout.write(JSON.stringify(result) + "\n");
+} else if (mode === "stage-docker-ssh") {
+  const dataDir = process.env.DATA_DIR;
+  const keyFile = process.env.HITCHLET_SECRET_KEY_FILE;
+  const [, , , revisionId, newSecretRef] = process.argv;
+  if (!dataDir || !keyFile || !revisionId || !newSecretRef || process.env.OLD_CONTROLLER_STOPPED !== "true")
+    throw new Error("Stop the restored Controller, set DATA_DIR, HITCHLET_SECRET_KEY_FILE and OLD_CONTROLLER_STOPPED=true, and supply the old revision and new secret reference");
+  const db = await openStorage(dataDir);
+  try {
+    const secrets = await LocalSecretStore.open(dataDir, keyFile);
+    const revised = await new DockerSshConnections(db, secrets).stageRecoveryCredential(revisionId, newSecretRef);
+    process.stdout.write(JSON.stringify(revised) + "\n");
+  } finally {
+    await db.close();
+  }
 } else if (mode === "takeover") {
   const dataDir = process.env.DATA_DIR,
     keyFile = process.env.HITCHLET_SECRET_KEY_FILE,
@@ -58,4 +73,4 @@ if (mode === "restore") {
   } finally {
     await db.close();
   }
-} else throw new Error("Use recovery-cli.js restore|takeover");
+} else throw new Error("Use recovery-cli.js restore|stage-docker-ssh|takeover");

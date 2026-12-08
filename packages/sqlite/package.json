@@ -92,7 +92,7 @@
     "@hitchlet/inventory": "workspace:*",
     "@hitchlet/leases": "workspace:*",
     "@hitchlet/maintenance": "workspace:*",
-    "@hitchlet/provider-portainer": "workspace:*",
+    "@hitchlet/provider-docker": "workspace:*",
     "@hitchlet/resources": "workspace:*",
     "@hitchlet/tickets": "workspace:*",
     "@hitchlet/tooling": "workspace:*",

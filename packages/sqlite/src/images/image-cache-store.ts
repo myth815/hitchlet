@@ -148,10 +148,10 @@ export class SQLiteImageCacheStore {
                 COALESCE(json_extract(o.result_json,'$.deleteConfirmed'),0) AS delete_confirmed,
                 json_extract(o.result_json,'$.deleteImageId') AS delete_image_id
          FROM operations o
-         JOIN runtime_identities ri ON ri.id=o.runtime_identity_id AND ri.backend_kind='portainer'
+         JOIN runtime_identities ri ON ri.id=o.runtime_identity_id AND ri.backend_kind='docker'
          JOIN provider_connection_revisions r ON r.id=o.connection_revision_id
            AND r.verified_runtime_identity_id=o.runtime_identity_id
-         JOIN image_artifacts a ON a.id=o.image_artifact_id AND a.backend_kind='portainer'
+         JOIN image_artifacts a ON a.id=o.image_artifact_id AND a.backend_kind='docker'
          LEFT JOIN image_caches c ON c.node_id=o.node_id AND c.image_artifact_id=o.image_artifact_id
          WHERE o.id=? AND o.state='running' AND o.owner_token=? AND o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
         [String(candidate.id), ownerToken],

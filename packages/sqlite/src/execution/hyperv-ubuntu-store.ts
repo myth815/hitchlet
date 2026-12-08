@@ -1,13 +1,15 @@
+import type { PlacedPlatformTicket } from "@hitchlet/contracts/ticket-admission";
 import { randomUUID } from "node:crypto";
 import {
   HyperVUbuntuViewSchema,
   type HyperVUbuntuRequest,
+  type HitchletPlatformConsumer,
 } from "@hitchlet/contracts/admin";
 import type {
   BindHyperVUbuntuDocker,
+  HyperVGuestDockerProof,
   HyperVUbuntuBaseRecord,
   HyperVUbuntuCandidate,
-  HyperVUbuntuDockerConnection,
   HyperVUbuntuDrainDecision,
   HyperVUbuntuDrainFacts,
   HyperVUbuntuLifecycleFacts,
@@ -15,6 +17,8 @@ import type {
   HyperVUbuntuWriteOutcome,
   ReserveHyperVUbuntu,
 } from "@hitchlet/environments";
+import { leaseContractScopeFor } from "@hitchlet/tickets/contract";
+import { SQLiteHitchletTicketLedger } from "../tickets/hitchlet-ticket-ledger.js";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import { prepareMachineAdmission } from "../tickets/machine-admission.js";
 import { StorageError, type Storage } from "../index.js";
@@ -25,15 +29,23 @@ type Row = Record<string, string | bigint | null | undefined>;
 
 /** Persists the platform-owned VM and its child pool in the existing resource ledger. */
 export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
-  constructor(private readonly db: Storage) {}
+  private readonly contracts: SQLiteHitchletTicketLedger;
+
+  constructor(private readonly db: Storage) {
+    this.contracts = new SQLiteHitchletTicketLedger(db);
+  }
 
   async base(id: string): Promise<HyperVUbuntuBaseRecord | undefined> {
     const row: Row | undefined = await this.db.get<Row>(
       `SELECT b.*,a.generation,a.version AS allocation_version,a.updated_at_ms AS observed_at_ms,
-              a.node_id,a.machine_id,a.desired_state,a.observed_state,a.cleanup_status,
+              a.node_id,a.machine_id,a.desired_state,a.observed_state,a.cleanup_status,a.ticket_id,l.id AS lease_id,
               p.id AS root_pool_id,pr.id AS provision_id,pr.state AS provision_state,
               COALESCE(json_extract(pr.result_json,'$.integrity.reason'),json_extract(pr.result_json,'$.diagnostic')) AS diagnostic,
-              json_extract(pr.result_json,'$.infrastructure') AS guest,
+              CASE WHEN json_extract(pr.result_json,'$.infrastructure.vmId') IS NOT NULL THEN
+                json_object('vmId',json_extract(pr.result_json,'$.infrastructure.vmId'),
+                  'guestSystemUuid',json_extract(pr.result_json,'$.infrastructure.guestSystemUuid'),
+                  'engineId',json_extract(pr.result_json,'$.infrastructure.engineId'))
+              END AS guest,
               (SELECT json_object('cpuMillis',coalesce(sum(c.cpu_millis),0),'memoryMiB',coalesce(sum(c.memory_mib),0),'scratchMiB',coalesce(sum(c.scratch_mib),0))
                  FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released') AS root_claim,
               CASE WHEN child.id IS NULL THEN NULL ELSE json_object(
@@ -45,6 +57,7 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
          FROM hyperv_ubuntu_bases b JOIN allocations a ON a.id=b.allocation_id
          JOIN nodes n ON n.id=a.node_id JOIN capacity_pools p ON p.id=n.pool_id
          JOIN operations pr ON pr.allocation_id=a.id AND pr.kind='allocation.provision'
+         LEFT JOIN leases l ON l.allocation_id=a.id AND l.generation=a.generation
          LEFT JOIN nodes child ON child.id=b.docker_node_id LEFT JOIN capacity_pools cp ON cp.id=child.pool_id
         WHERE b.allocation_id=?`,
       [id],
@@ -82,8 +95,21 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
   }
 
   async reserve(input: ReserveHyperVUbuntu): Promise<HyperVUbuntuWriteOutcome> {
-    const { id, nodeId, target, hash, accepted, resources, actorId, now } =
-      input;
+    const {
+      id,
+      nodeId,
+      target,
+      hash,
+      accepted,
+      resources,
+      actorId,
+      ticket,
+      consumer,
+      now,
+    } = input;
+    const { application, reservation, consumerId, queueDeadlineMs, provisionDeadlineMs }: PlacedPlatformTicket = ticket;
+    const ticketId: string = reservation.ticketId;
+    const deadline: number = provisionDeadlineMs;
     const capacity = resources.request;
     const { machineId, poolId }: HyperVUbuntuCandidate = target;
     let admission: Statement;
@@ -100,12 +126,43 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
         return "conflict";
       throw error;
     }
-    return this.writePlacement([
-      admission,
-      {
-        kind: "run",
-        sql: `INSERT INTO allocations(id,purpose,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,resource_contract_json,ownership_json,created_at_ms,updated_at_ms)
-              SELECT ?,'infrastructure',n.machine_id,n.id,n.runtime_identity_id,av.id,1,'present',?,'{}',?,?
+    return this.writePlacement(
+      [
+        admission,
+        ...this.platformConsumerWrites(consumer, now),
+        {
+          kind: "run",
+          sql: `INSERT INTO tickets(id,consumer_id,image_version_id,network_profile_revision_id,phase,request_json,request_hash,
+                    accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,created_at_ms,
+                    updated_at_ms,queue_deadline_ms,provision_deadline_ms,version)
+              SELECT ?,c.id,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                FROM consumers c WHERE c.id=? AND c.status='active' AND max(?,${sqliteCurrentTimeMs})<?`,
+          params: [
+            ticketId,
+            application.image.versionId,
+            target.networkRevisionId,
+            reservation.to,
+            JSON.stringify(application),
+            hash,
+            JSON.stringify(accepted),
+            capacity.cpuMillis,
+            capacity.memoryMiB,
+            capacity.scratchMiB,
+            now,
+            now,
+            queueDeadlineMs,
+            deadline,
+            reservation.expectedVersion + 1,
+            consumerId,
+            now,
+            deadline,
+          ],
+          expectChanges: 1,
+        },
+        {
+          kind: "run",
+          sql: `INSERT INTO allocations(id,purpose,ticket_id,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,resource_contract_json,ownership_json,created_at_ms,updated_at_ms)
+              SELECT ?,'tenant',?,n.machine_id,n.id,n.runtime_identity_id,av.id,1,'present',?,'{}',?,?
                 FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1
                 JOIN image_artifacts av ON av.id=? JOIN image_versions v ON v.id=av.image_version_id
                 JOIN network_profiles np ON np.current_revision_id=? AND np.status='active'
@@ -114,94 +171,88 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
                  AND ?=(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1)
                  AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations rev WHERE rev.network_profile_revision_id=np.current_revision_id)
                  AND EXISTS(SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL)`,
-        params: [
-          id,
-          JSON.stringify(resources),
-          now,
-          now,
-          target.artifactId,
-          target.networkRevisionId,
-          nodeId,
-          target.nodeVersion,
-          poolId,
-          target.connectionRevisionId,
-          target.imageVersion,
-          target.denyRevisionId,
-        ],
-        expectChanges: 1,
-      },
-      {
-        kind: "run",
-        sql: `INSERT INTO capacity_claims(id,allocation_id,pool_id,component,state,cpu_millis,memory_mib,scratch_mib,created_at_ms,updated_at_ms)
-              VALUES(?,?,?,'runtime','reserved',?,?,0,?,?), (?,?,?,'storage','reserved',0,0,?,?,?)`,
-        params: [
-          randomUUID(),
-          id,
-          poolId,
-          capacity.cpuMillis,
-          capacity.memoryMiB,
-          now,
-          now,
-          randomUUID(),
-          id,
-          poolId,
-          capacity.scratchMiB,
-          now,
-          now,
-        ],
-        expectChanges: 2,
-      },
-      {
-        kind: "run",
-        sql: "INSERT INTO hyperv_ubuntu_bases(allocation_id,request_hash,requested_by) VALUES(?,?,?)",
-        params: [id, hash, actorId],
-        expectChanges: 1,
-      },
-      {
-        kind: "run",
-        sql: `INSERT INTO operations(id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
+          params: [
+            id,
+            ticketId,
+            JSON.stringify(resources),
+            now,
+            now,
+            target.artifactId,
+            target.networkRevisionId,
+            nodeId,
+            target.nodeVersion,
+            poolId,
+            target.connectionRevisionId,
+            target.imageVersion,
+            target.denyRevisionId,
+          ],
+          expectChanges: 1,
+        },
+        {
+          kind: "run",
+          sql: `INSERT INTO capacity_claims(id,allocation_id,pool_id,state,cpu_millis,memory_mib,scratch_mib,created_at_ms,updated_at_ms)
+              VALUES(?,?,?,'reserved',?,?,?,?,?)`,
+          params: [
+            randomUUID(),
+            id,
+            poolId,
+            capacity.cpuMillis,
+            capacity.memoryMiB,
+            capacity.scratchMiB,
+            now,
+            now,
+          ],
+          expectChanges: 1,
+        },
+        {
+          kind: "run",
+          sql: "INSERT INTO leases(id,ticket_id,allocation_id,generation,state,created_at_ms,updated_at_ms,claim_by_ms) VALUES(?,?,?,1,'pending',?,?,?)",
+          params: [randomUUID(), ticketId, id, now, now, deadline],
+          expectChanges: 1,
+        },
+        {
+          kind: "run",
+          sql: "INSERT INTO hyperv_ubuntu_bases(allocation_id,request_hash,requested_by) VALUES(?,?,?)",
+          params: [id, hash, actorId],
+          expectChanges: 1,
+        },
+        {
+          kind: "run",
+          sql: `INSERT INTO operations(id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
               SELECT ?,a.id,a.runtime_identity_id,?,a.image_artifact_id,a.generation,a.control_version,i.controller_epoch,
                      'allocation.provision','provision',a.id||':provision:1','planned',?,?, ?,?,?,?
                 FROM allocations a CROSS JOIN installations i WHERE a.id=? AND i.singleton=1`,
-        params: [
-          randomUUID(),
-          target.connectionRevisionId,
-          hash,
-          JSON.stringify({
-            executionMode: "hyperv",
-            runtimeConfig: target.runtimeConfig,
-            purpose: "infrastructure",
-            infrastructure: accepted,
-          }),
-          now,
-          now + 900_000,
-          now,
-          now,
-          id,
-        ],
-        expectChanges: 1,
+          params: [
+            randomUUID(),
+            target.connectionRevisionId,
+            hash,
+            JSON.stringify({
+              executionMode: "hyperv",
+              runtimeConfig: target.runtimeConfig,
+              purpose: "tenant",
+              managedHyperVUbuntu: true,
+            }),
+            now,
+            deadline,
+            now,
+            now,
+            id,
+          ],
+          expectChanges: 1,
+        },
+      ],
+      async (statements: readonly Statement[]): Promise<void> => {
+        await this.contracts.issue(
+          leaseContractScopeFor(
+            ticketId,
+            application,
+            target.networkRevisionId,
+          ),
+          consumerId,
+          statements,
+        );
       },
-    ]);
-  }
-
-  async dockerConnection(
-    id: string,
-  ): Promise<HyperVUbuntuDockerConnection | undefined> {
-    const row: Row | undefined = await this.db.get<Row>(
-      `SELECT pc.runtime_identity_id,pc.current_revision_id,ri.native_id,r.provider_endpoint_id,r.evidence_json
-         FROM provider_connections pc JOIN runtime_identities ri ON ri.id=pc.runtime_identity_id
-         JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=ri.id
-        WHERE pc.id=? AND pc.enabled=1 AND pc.backend_kind='portainer' AND ri.native_kind='docker_engine'`,
-      [id],
     );
-    if (!row) return undefined;
-    return {
-      runtimeIdentityId: requiredText(row.runtime_identity_id),
-      currentRevisionId: requiredText(row.current_revision_id),
-      nativeId: requiredText(row.native_id),
-      providerEndpointId: requiredText(row.provider_endpoint_id),
-      evidence: JSON.parse(requiredText(row.evidence_json)) as unknown,
-    };
   }
 
   async bindDocker(
@@ -211,8 +262,7 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
       id,
       hash,
       name,
-      connectionId,
-      connection,
+      proof,
       machineId,
       allocationVersion,
       guestEngineId,
@@ -224,6 +274,10 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
     } = input;
     const pool = randomUUID();
     const node = randomUUID();
+    const prior = await this.unattachedGuestConnection(id, proof);
+    const connectionId = prior?.connectionId ?? randomUUID();
+    const revisionId = randomUUID();
+    const registration = this.registerGuestDocker(connectionId, revisionId, id, proof, now, prior?.revisionId);
     return this.writePlacement([
       {
         kind: "run",
@@ -233,6 +287,14 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
             JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' AND o.state='succeeded'
             WHERE a.id=? AND a.machine_id=? AND a.version=? AND a.desired_state='present' AND a.observed_state='running'
               AND b.release_requested_at_ms IS NULL AND b.docker_node_id IS NULL
+              AND (a.ticket_id IS NULL OR EXISTS (
+                SELECT 1 FROM leases l JOIN tickets t ON t.id=l.ticket_id
+                 WHERE l.allocation_id=a.id AND l.generation=a.generation
+                   AND t.phase='ready' AND l.state='active' AND l.claimed_at_ms IS NOT NULL
+                   AND l.expires_at_ms>max(?,${sqliteCurrentTimeMs})
+              ))
+              AND NOT EXISTS(SELECT 1 FROM nodes registered JOIN runtime_identities r ON r.id=registered.runtime_identity_id
+                             WHERE r.native_kind='docker_engine' AND r.native_id=?)
               AND json_extract(o.result_json,'$.infrastructure.engineId')=?
               AND max(?,${sqliteCurrentTimeMs})<?
               AND ?>0 AND ?<=(SELECT coalesce(sum(cpu_millis),0) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state='committed')
@@ -251,6 +313,8 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
           id,
           machineId,
           allocationVersion,
+          now,
+          guestEngineId,
           guestEngineId,
           now,
           validBeforeMs,
@@ -261,24 +325,29 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
         ],
         expectChanges: 1,
       },
+      ...registration,
       {
         kind: "run",
         sql: `INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,config_json,created_at_ms,updated_at_ms)
-              SELECT ?,?,?,'portainer',pc.id,pc.runtime_identity_id,?,?,?,?
+              SELECT ?,?,?,'docker',pc.id,pc.runtime_identity_id,?,?,?,?
                 FROM provider_connections pc JOIN runtime_identities ri ON ri.id=pc.runtime_identity_id
-               WHERE pc.id=? AND pc.enabled=1 AND pc.backend_kind='portainer' AND ri.native_kind='docker_engine'
-                 AND ri.native_id=? AND pc.current_revision_id=?`,
+                JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.connection_id=pc.id
+               WHERE pc.id=? AND pc.enabled=1 AND pc.backend_kind='docker' AND ri.native_kind='docker_engine'
+                 AND ri.native_id=? AND pc.current_revision_id=?
+                 AND (COALESCE(json_extract(r.config_json,'$.scope'),'')<>'hyperv-guest'
+                      OR r.provider_endpoint_id=?)`,
         params: [
           node,
           machineId,
           name,
           pool,
-          JSON.stringify({ providerEndpointId: connection.providerEndpointId }),
+          JSON.stringify({ providerEndpointId: id }),
           now,
           now,
           connectionId,
           guestEngineId,
-          connection.currentRevisionId,
+          revisionId,
+          id,
         ],
         expectChanges: 1,
       },
@@ -297,15 +366,158 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
   }
 
   /**
+   * Finds an exact guest connection saved by a probe before the child was attached.
+   * @param allocationId - Parent VM that owns the SSH scope.
+   * @param proof - Same VM, generation and daemon from the current probe.
+   * @returns The candidate connection and revision to verify inside the transaction.
+   */
+  private async unattachedGuestConnection(
+    allocationId: string, proof: HyperVGuestDockerProof,
+  ): Promise<{ connectionId: string; revisionId: string } | undefined> {
+    return this.db.get<{ connectionId: string; revisionId: string }>(
+      `SELECT pc.id AS connectionId,r.id AS revisionId
+       FROM provider_connections pc JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.connection_id=pc.id
+       JOIN runtime_identities i ON i.id=pc.runtime_identity_id AND i.id=r.verified_runtime_identity_id
+       WHERE pc.enabled=1 AND i.native_kind='docker_engine' AND i.native_id=? AND r.provider_endpoint_id=?
+         AND json_extract(r.config_json,'$.scope')='hyperv-guest'
+         AND json_extract(r.config_json,'$.guestGeneration')=? AND json_extract(r.config_json,'$.guestVmId')=?
+         AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.runtime_identity_id=i.id)`,
+      [proof.evidence.engineId, allocationId, proof.generation, proof.vmId],
+    );
+  }
+
+  /**
+   * Prepares a native Engine registration for the same transaction as its child pool.
+   * @param connectionId - New logical connection.
+   * @param revisionId - First verified transport revision.
+   * @param allocationId - Parent Ubuntu allocation.
+   * @param proof - Authenticated guest delivery and daemon.
+   * @param now - Controller write time.
+   * @param previous - Active revision of a previously discovered but unattached Engine.
+   * @returns Statements committed with the child or rolled back together.
+   */
+  private registerGuestDocker(
+    connectionId: string, revisionId: string, allocationId: string, proof: HyperVGuestDockerProof, now: number,
+    previous?: string,
+  ): Statement[] {
+    const revision = this.guestDockerRevision(connectionId, revisionId, allocationId, proof, now);
+    const activate = this.activateGuestRevision(connectionId, revisionId, previous ?? null, now);
+    if (previous) return [revision, activate];
+    return [
+      {
+        kind: "run",
+        sql: `INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms)
+              VALUES(?,'docker','docker_engine',?,?) ON CONFLICT(backend_kind,native_kind,native_id) DO NOTHING`,
+        params: [randomUUID(), proof.evidence.engineId, now],
+      },
+      {
+        kind: "run",
+        sql: `INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms)
+              SELECT ?,'docker',i.id,?,? FROM runtime_identities i
+              WHERE i.backend_kind='docker' AND i.native_kind='docker_engine' AND i.native_id=?
+                AND NOT EXISTS (SELECT 1 FROM provider_connections existing WHERE existing.runtime_identity_id=i.id)`,
+        params: [connectionId, now, now, proof.evidence.engineId],
+        expectChanges: 1,
+      },
+      revision,
+      activate,
+    ];
+  }
+
+  /**
+   * Builds a transport revision conditioned on the exact successful guest observation.
+   * @param connectionId - Logical Docker Engine connection.
+   * @param revisionId - New transport revision.
+   * @param allocationId - Parent Ubuntu allocation.
+   * @param proof - Fresh direct probe scoped to the parent.
+   * @param now - Controller write time.
+   * @returns Fenced insert for use in an attachment or switch transaction.
+   */
+  private guestDockerRevision(
+    connectionId: string, revisionId: string, allocationId: string, proof: HyperVGuestDockerProof, now: number,
+  ): Statement {
+    return {
+      kind: "run",
+      sql: `INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,
+              secret_version_ref,config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms)
+            SELECT ?,pc.id,(SELECT coalesce(max(revision),0)+1 FROM provider_connection_revisions r WHERE r.connection_id=pc.id),
+              ?,?,?,?,i.id,?,?,?
+            FROM provider_connections pc JOIN runtime_identities i ON i.id=pc.runtime_identity_id
+            WHERE pc.id=? AND pc.enabled=1 AND i.native_kind='docker_engine' AND i.native_id=?
+              AND EXISTS(SELECT 1 FROM allocations a JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
+                JOIN operations o ON o.allocation_id=a.id AND o.generation=a.generation
+                WHERE a.id=? AND a.generation=? AND a.desired_state='present' AND a.observed_state='running'
+                  AND b.release_requested_at_ms IS NULL AND o.id=? AND o.kind='allocation.provision' AND o.state='succeeded'
+                  AND json_extract(o.result_json,'$.infrastructure.vmId')=?
+                  AND json_extract(o.result_json,'$.infrastructure.engineId')=?
+                  AND json_extract(o.result_json,'$.infrastructure.guestHost')=?
+                  AND json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile.infrastructureGuest.privateKeySecretRef')=?)`,
+      params: [
+        revisionId, `ssh://${proof.guestHost}:22`, allocationId, proof.secretVersionRef,
+        JSON.stringify({ transport: "ssh", scope: "hyperv-guest", guestGeneration: proof.generation, guestVmId: proof.vmId }),
+        now, JSON.stringify(proof.evidence), now, connectionId, proof.evidence.engineId,
+        allocationId, proof.generation, proof.operationId, proof.vmId, proof.evidence.engineId, proof.guestHost, proof.secretVersionRef,
+      ],
+      expectChanges: 1,
+    };
+  }
+
+  /**
+   * Changes the active transport under the previously read connection revision.
+   * @param connectionId - Logical connection being updated.
+   * @param revisionId - New verified transport.
+   * @param previous - Expected active transport, or null for a new connection.
+   * @param now - Controller write time.
+   * @returns Conditional update to activate the transport.
+   */
+  private activateGuestRevision(connectionId: string, revisionId: string, previous: string | null, now: number): Statement {
+    return {
+      kind: "run",
+      sql: "UPDATE provider_connections SET current_revision_id=?,version=version+1,updated_at_ms=? WHERE id=? AND current_revision_id IS ?",
+      params: [revisionId, now, connectionId, previous],
+      expectChanges: 1,
+    };
+  }
+
+  /**
+   * Persists the supplied Consumer profile with its first Ticket.
+   * @param consumer - Initial Identity policy for the service Consumer.
+   * @param now - Time of the platform application.
+   * @returns Companion identity and policy writes.
+   */
+  private platformConsumerWrites(consumer: HitchletPlatformConsumer, now: number): Statement[] {
+    const { id, profile, expiryPolicyName } = consumer;
+    const { name, kind, role, authorization, quota } = profile;
+    return [
+      {
+        kind: "run",
+        sql: "INSERT INTO policies(id,name,kind,config_json,created_at_ms,updated_at_ms) VALUES(?,?,'lifecycle','{}',?,?) ON CONFLICT(id) DO NOTHING",
+        params: [quota.defaultExpiryPolicyId, expiryPolicyName, now, now],
+      },
+      {
+        kind: "run",
+        sql: `INSERT INTO consumers(id,name,kind,role,policy_id,authorization_json,quota_json,created_at_ms,updated_at_ms)
+          VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+        params: [id, name, kind, role, quota.defaultExpiryPolicyId, JSON.stringify(authorization), JSON.stringify(quota), now, now],
+      },
+    ];
+  }
+
+  /**
    * Applies a placement CAS and its companion writes.
    * @param statements - Reservation or attachment writes under one lock.
    * @returns The placement outcome for the calling workflow.
    */
   private async writePlacement(
     statements: readonly Statement[],
+    atomicWrite?: (statements: readonly Statement[]) => Promise<void>,
   ): Promise<HyperVUbuntuWriteOutcome> {
     try {
-      await this.db.batchTransaction(statements);
+      if (atomicWrite) {
+        await atomicWrite(statements);
+      } else {
+        await this.db.batchTransaction(statements);
+      }
       return "committed";
     } catch (error) {
       if (
@@ -382,7 +594,7 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
           sql: `INSERT INTO operations(id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
                  SELECT ?,a.id,a.runtime_identity_id,o.connection_revision_id,a.image_artifact_id,a.generation,a.control_version,i.controller_epoch,
                         'allocation.cleanup','cleanup',a.id||':cleanup:'||a.generation||':'||a.control_version,'planned',
-                        o.request_hash,json_object('executionMode','hyperv','purpose','infrastructure'),?,?,?,?
+                        o.request_hash,json_object('executionMode','hyperv','purpose',a.purpose),?,?,?,?
                    FROM allocations a JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' CROSS JOIN installations i
                   WHERE a.id=? AND a.desired_state='absent' AND i.singleton=1
                   ON CONFLICT(dedup_key) DO NOTHING`,
@@ -480,6 +692,8 @@ function decodeBase(row: Row): HyperVUbuntuBaseRecord {
   };
   return {
     id: requiredText(row.allocation_id),
+    ticketId: row.ticket_id === null ? null : requiredText(row.ticket_id),
+    leaseId: row.lease_id === null ? null : requiredText(row.lease_id),
     requestHash: requiredText(row.request_hash),
     dockerRequestHash:
       row.docker_request_hash === null

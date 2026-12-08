@@ -20,7 +20,9 @@ export function AuthorizedAcquire({
   busy,
   blocked,
   onAcquire,
+  target,
 }: {
+  target?: { readonly nodeId: string; readonly kind: "container" | "vm" };
   client: HitchletClient;
   canOperate: boolean;
   busy: boolean;
@@ -30,7 +32,9 @@ export function AuthorizedAcquire({
   const load = React.useCallback(() => client.catalog(), [client]),
     catalog = useManagementRead(load);
   const [versionId, setVersion] = React.useState(""),
-    [kind, setKind] = React.useState<"container" | "vm">("container"),
+    [kind, setKind] = React.useState<"container" | "vm">(
+      target?.kind ?? "container",
+    ),
     [network, setNetwork] = React.useState(""),
     [guestOs, setGuestOs] = React.useState<"" | "linux" | "windows" | "macos">(
       "",
@@ -41,7 +45,7 @@ export function AuthorizedAcquire({
       scratchMiB: 2048,
     }),
     [ttl, setTtl] = React.useState(900),
-    [node, setNode] = React.useState(""),
+    [node, setNode] = React.useState(target?.nodeId ?? ""),
     [architecture, setArchitecture] = React.useState<"" | "amd64" | "arm64">(
       "",
     ),
@@ -57,7 +61,12 @@ export function AuthorizedAcquire({
     > | null>(null),
     [error, setError] = React.useState(""),
     [previewing, setPreviewing] = React.useState(false);
-  const selected = catalog.data?.versions.find((v) => v.id === versionId);
+  const versions = catalog.data?.versions.filter(
+    (version) =>
+      !target ||
+      version.platforms.some((platform) => platform.kind === target.kind),
+  );
+  const selected = versions?.find((v) => v.id === versionId);
   const availableArchitectures =
     selected?.platforms
       .filter(
@@ -81,21 +90,26 @@ export function AuthorizedAcquire({
   }, [architecture, availableArchitectures.join("|")]);
   React.useEffect(() => {
     if (catalog.data) {
-      if (!versionId && catalog.data.versions[0]) {
-        const v = catalog.data.versions[0];
-        setVersion(v.id);
-        setKind(v.platforms[0]?.kind ?? "container");
-        setResources({
-          cpuMillis: Math.max(v.platforms[0]!.minimumResources.cpuMillis, 1),
-          memoryMiB: Math.max(v.platforms[0]!.minimumResources.memoryMiB, 1),
-          scratchMiB: v.platforms[0]!.minimumResources.scratchMiB,
-        });
+      const first = versions?.[0];
+      if (!versionId && first) {
+        const platform = target
+          ? first.platforms.find((entry) => entry.kind === target.kind)
+          : first.platforms[0];
+        if (platform) {
+          setVersion(first.id);
+          setKind(platform.kind);
+          setResources({
+            cpuMillis: Math.max(platform.minimumResources.cpuMillis, 1),
+            memoryMiB: Math.max(platform.minimumResources.memoryMiB, 1),
+            scratchMiB: platform.minimumResources.scratchMiB,
+          });
+        }
       }
       if (!network && catalog.data.networks[0])
         setNetwork(catalog.data.networks[0].id);
       setTtl((t) => Math.min(t, catalog.data!.quota.maxLeaseTtlSeconds));
     }
-  }, [catalog.data, versionId, network]);
+  }, [catalog.data, target, versionId, network]);
   const request: AcquireRequest = {
     image: { versionId },
     kind,
@@ -121,8 +135,18 @@ export function AuthorizedAcquire({
   const currentFingerprint = React.useRef(fingerprint);
   currentFingerprint.current = fingerprint;
   React.useEffect(() => setPreview(null), [fingerprint]);
+  const targetMissing = Boolean(
+    target &&
+      catalog.data &&
+      !catalog.data.nodes.some((entry) => entry.id === target.nodeId),
+  );
   const unavailable =
-    !canOperate || busy || blocked || !!catalog.error || !catalog.data;
+    !canOperate ||
+    busy ||
+    blocked ||
+    !!catalog.error ||
+    !catalog.data ||
+    targetMissing;
   const preflight = async () => {
     setPreviewing(true);
     setError("");
@@ -140,6 +164,11 @@ export function AuthorizedAcquire({
     <section className="acquire-section">
       <h2>申请计算环境</h2>
       <Observation at={catalog.at} error={catalog.error} />
+      {targetMissing ? (
+        <p role="status">
+          当前授权目录没有这个运行节点。请核对节点资格和授权。
+        </p>
+      ) : null}
       <button onClick={() => void catalog.refresh()}>刷新授权目录</button>
       <p className="muted">
         按授权镜像选择资源和租期；预检可选且不占用资源，提交时由服务端裁决并生成票据。
@@ -170,18 +199,23 @@ export function AuthorizedAcquire({
                   const version = catalog.data?.versions.find(
                     (v) => v.id === e.target.value,
                   );
-                  if (version) {
-                    const nextKind = version.platforms[0]?.kind ?? "container";
+                  const platform = target
+                    ? version?.platforms.find(
+                        (entry) => entry.kind === target.kind,
+                      )
+                    : version?.platforms[0];
+                  if (platform) {
+                    const nextKind = platform.kind;
                     setKind(nextKind);
                     setResources({
-                      ...version.platforms[0]!.minimumResources,
+                      ...platform.minimumResources,
                       cpuMillis: Math.max(
                         1,
-                        version.platforms[0]!.minimumResources.cpuMillis,
+                        platform.minimumResources.cpuMillis,
                       ),
                       memoryMiB: Math.max(
                         1,
-                        version.platforms[0]!.minimumResources.memoryMiB,
+                        platform.minimumResources.memoryMiB,
                       ),
                     });
                     if (nextKind === "vm") {
@@ -192,7 +226,7 @@ export function AuthorizedAcquire({
                 }}
               >
                 <option value="">选择已发布版本</option>
-                {catalog.data?.versions.map((v) => (
+                {versions?.map((v) => (
                   <option key={v.id} value={v.id}>
                     {v.imageName} / {v.version} ·{" "}
                     {v.platforms
@@ -206,6 +240,7 @@ export function AuthorizedAcquire({
               运行环境
               <select
                 value={kind}
+                disabled={target !== undefined}
                 onChange={(e) => {
                   const next = e.target.value as "container" | "vm";
                   setKind(next);
@@ -365,7 +400,11 @@ export function AuthorizedAcquire({
             </label>
             <label>
               Node / Machine
-              <select value={node} onChange={(e) => setNode(e.target.value)}>
+              <select
+                value={node}
+                disabled={target !== undefined}
+                onChange={(e) => setNode(e.target.value)}
+              >
                 <option value="">所有授权本地节点</option>
                 {catalog.data?.nodes.map((n) => (
                   <option key={n.id} value={n.id}>

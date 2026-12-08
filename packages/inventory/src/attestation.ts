@@ -10,8 +10,8 @@ function isRecord(value: unknown): value is Record<string, unknown>
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Verification scopes required for a Portainer filtered-network capability. */
-export const PORTAINER_FILTERED_SCOPES: readonly [
+/** Verification scopes required for a Docker filtered-network capability. */
+export const DOCKER_FILTERED_SCOPES: readonly [
     "resourceLimits", "firewallInput", "firewallForward", "ipv6", "sshBootstrap",
     "cleanupRecovery",
 ] = [
@@ -60,7 +60,7 @@ export function vmAttestationValidBefore(checkedAtMs: number, now: number): numb
 
 /**
   * Checks base Docker health and any attested network and SSH capabilities.
-  * @param value - Reported Portainer capability.
+  * @param value - Reported Docker capability.
   * @returns Whether all advertised capabilities have verification evidence.
   * @remarks Changed facts invalidate a durable Docker qualification.
   */
@@ -100,15 +100,25 @@ export function validAttestedCapability(
     return (
         passedCapabilityScopes(report.scopes, ["resourceLimits"]) &&
         (value.networkPolicyEnforcement !== "verified" ||
-            passedCapabilityScopes(report.scopes, PORTAINER_FILTERED_SCOPES)) &&
+            passedCapabilityScopes(report.scopes, DOCKER_FILTERED_SCOPES)) &&
         (!Array.isArray(value.supportedAccess) ||
             !value.supportedAccess.includes("ssh") ||
             passedCapabilityScopes(report.scopes, ["sshBootstrap"]))
     );
 }
 
-/** Expected installation and resource envelope for a Portainer capability. */
-interface PortainerCapabilityBinding
+/**
+ * Names the versions covered by a report for an authenticated Docker daemon.
+ * @param dockerVersion - Observed version of the Docker server.
+ * @returns Stable provider version label for the existing qualification record.
+ */
+export function dockerCapabilityVersion(dockerVersion: string): string
+{
+    return `Docker/${dockerVersion}`;
+}
+
+/** Expected installation and resource envelope for a Docker capability. */
+interface DockerCapabilityBinding
 {
     /** Revision of the live provider connection. */
     readonly connectionRevisionId: unknown;
@@ -124,13 +134,13 @@ interface PortainerCapabilityBinding
 
 /**
   * Verifies the attested capability against the exact provider and budget binding.
-  * @param value - Reported Portainer capability.
+  * @param value - Reported Docker capability.
   * @param binding - Expected installation and resource facts.
   * @returns Whether the capability is valid for the current Engine and resource envelope.
   */
-export function portainerCapabilityMatches(
+export function dockerCapabilityMatches(
     value: unknown,
-    binding: PortainerCapabilityBinding,
+    binding: DockerCapabilityBinding,
 ): boolean
 {
     if (
@@ -152,8 +162,9 @@ export function portainerCapabilityMatches(
         value.architecture === binding.architecture &&
         Array.isArray(value.architectures) &&
         value.architectures.includes(binding.architecture) &&
-        value.providerVersion ===
-            `Portainer/${binding.providerEvidence.portainerVersion}; Docker/${binding.providerEvidence.dockerVersion}` &&
+        typeof binding.providerEvidence.dockerVersion === "string" &&
+        binding.providerEvidence.transport === "ssh" &&
+        value.providerVersion === dockerCapabilityVersion(binding.providerEvidence.dockerVersion) &&
         ["cpuMillis", "memoryMiB", "scratchMiB"].every(
             (key: string): boolean =>
                 typeof expectedCapacity[key] === "number" &&

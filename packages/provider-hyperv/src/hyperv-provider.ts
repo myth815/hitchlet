@@ -13,10 +13,9 @@ import {
   type VmAllocationIdentity,
 } from "@hitchlet/contracts/internal";
 
-import { resourceManifest } from "@hitchlet/environments";
+import { VirtualMachine, resourceManifest } from "@hitchlet/environments";
 import { probeHyperVInfrastructure } from "./hyperv-ssh-readiness.js";
 import type {
-  ExecutionPort,
   ProvisionPlan,
   ResourceJournal,
   OwnedResource,
@@ -24,6 +23,7 @@ import type {
   ReadyReceipt,
   CleanupReceipt,
   Inspection,
+  IVirtualMachineProvider,
 } from "@hitchlet/execution-contract";
 
 export type HyperVRuntimePort = Readonly<{
@@ -77,6 +77,7 @@ export type HyperVSshEvidence = Readonly<{
   guestOs: "windows" | "linux";
   architecture: "amd64";
   scratchWritable: true;
+  guestOsRelease?: string;
 }>;
 export type HyperVExecutionProviderOptions = Readonly<{
   resolveRuntime(plan: ProvisionPlan): Promise<ResolvedHyperVRuntime>;
@@ -109,6 +110,7 @@ export type HyperVExecutionProviderOptions = Readonly<{
         clientPublicKeyFingerprint: string;
         guestOs: "windows" | "linux";
         architecture: "amd64";
+        includeOsRelease?: boolean;
         deadlineMs: number;
       }>,
     ): Promise<HyperVSshEvidence>;
@@ -118,7 +120,10 @@ export type HyperVExecutionProviderOptions = Readonly<{
   now?: () => number;
 }>;
 /** Existing ExecutionPort adapter; native execution and guest initialization remain explicit ports. */
-export class HyperVExecutionProvider implements ExecutionPort {
+export class HyperVExecutionProvider implements IVirtualMachineProvider {
+  /** Native virtual machine engine used for this provider. */
+  public readonly engineKind: "hyperv" = "hyperv";
+
   private readonly now: () => number;
   constructor(private readonly options: HyperVExecutionProviderOptions) {
     this.now = options.now ?? Date.now;
@@ -213,7 +218,7 @@ export class HyperVExecutionProvider implements ExecutionPort {
       }
       if (
         plan.executionPhase === "observe" &&
-        plan.identity.purpose === "infrastructure" &&
+        plan.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP &&
         provisionRuntime
       ) {
         assertVm(got, plan);
@@ -370,15 +375,12 @@ export class HyperVExecutionProvider implements ExecutionPort {
       throw Error("Hyper-V ready inventory changed");
     assertIdentity(objects[0]!.identity, plan.identity);
     if (plan.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP) {
-      const { evidence, observation } = await this.infrastructureEvidence(
-        plan,
-        resolved,
-        got,
-        true,
-      );
+      const { evidence, observation, guestOsRelease } =
+        await this.infrastructureEvidence(plan, resolved, got, true);
       return {
         ...this.readyReceipt(plan, observation),
         infrastructure: evidence,
+        ...(guestOsRelease ? { guestOsRelease } : {}),
       };
     }
     const access = await this.options.accessMaterials.getOrCreate(
@@ -437,6 +439,7 @@ export class HyperVExecutionProvider implements ExecutionPort {
       clientPublicKeyFingerprint: access.fingerprint,
       guestOs: request.guestOs,
       architecture: "amd64",
+      includeOsRelease: true,
       deadlineMs: plan.deadlineMs,
     });
     if (
@@ -460,6 +463,7 @@ export class HyperVExecutionProvider implements ExecutionPort {
       throw Error("Hyper-V endpoint changed during readiness");
     return {
       ...this.readyReceipt(plan, final),
+      ...(ssh.guestOsRelease ? { guestOsRelease: ssh.guestOsRelease } : {}),
       access: {
         ...endpoint,
         username: plan.access.account,
@@ -479,6 +483,7 @@ export class HyperVExecutionProvider implements ExecutionPort {
     Readonly<{
       evidence: NonNullable<ReadyReceipt["infrastructure"]>;
       observation: RunningHyperVInspection;
+      guestOsRelease?: string;
     }>
   > {
     const guest = resolved.infrastructureGuest;
@@ -508,6 +513,7 @@ export class HyperVExecutionProvider implements ExecutionPort {
               ...guest,
               hostKeyFingerprint,
               clientPublicKeyFingerprint,
+              includeOsRelease: waitForBoot,
               deadlineMs: plan.deadlineMs,
             },
             this.now,
@@ -538,10 +544,14 @@ export class HyperVExecutionProvider implements ExecutionPort {
             );
           return {
             observation,
+            ...(actual.guestOsRelease
+              ? { guestOsRelease: actual.guestOsRelease }
+              : {}),
             evidence: {
               vmId: id,
               guestSystemUuid: biosUuid,
               engineId: actual.engineId,
+              guestHost: host,
             },
           };
         }
@@ -608,19 +618,16 @@ export class HyperVExecutionProvider implements ExecutionPort {
     plan: ProvisionPlan,
     resource: OwnedResource,
   ): Promise<CleanupReceipt> {
+    const vm: VirtualMachine = new VirtualMachine(resource, plan);
     if (
-      resource.kind !== "vm" ||
-      resource.ownership !== "owned" ||
-      !sameOwner(resource.identity, plan.identity) ||
-      resource.contractHash !== plan.resolved.contractHash ||
-      resource.identity.operationId !==
+      vm.identity.operationId !==
         plan.cleanupAuthorization?.createOperationId ||
-      resource.identity.controlVersion > plan.identity.controlVersion
+      vm.identity.controlVersion > plan.identity.controlVersion
     )
       throw Error("Hyper-V cleanup resource owner mismatch");
     const resolved = await this.cleanupRuntime(plan);
     const before = await inspect(resolved.runtime, plan);
-    if (before.presence === "present" && before.vm?.id !== resource.id)
+    if (before.presence === "present" && before.vm?.id !== vm.nativeId)
       throw Error("Hyper-V cleanup native identity unknown");
     await this.options.endpoints?.close(plan.identity);
     const got = hyperVInspectionSchema.parse(
@@ -739,7 +746,8 @@ function assertPlan(p: ProvisionPlan) {
     p.resolved.network.verificationRequired ||
     p.resolved.network.ipv6 !== "not_enforced" ||
     (infrastructure
-      ? p.identity.purpose === "tenant" ||
+      ? (p.identity.purpose === "tenant" &&
+          p.runtimeConfig?.managedHyperVUbuntu !== true) ||
         p.artifact.guestOS !== "linux" ||
         p.accessProtocol !== "none" ||
         p.bootstrap.contractVersion !== "1"

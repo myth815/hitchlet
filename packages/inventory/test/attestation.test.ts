@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { portainerCapabilityMatches, validAttestedCapability } from "@hitchlet/inventory";
+import { dockerCapabilityMatches, validAttestedCapability } from "@hitchlet/inventory";
 
 describe("provider attestation", () =>
 {
@@ -17,7 +17,7 @@ describe("provider attestation", () =>
             cpuHardLimit: "verified",
             memoryHardLimit: "verified",
             capabilityFingerprint: "b".repeat(64),
-            providerVersion: "Portainer/2.39.0; Docker/29.1.3",
+            providerVersion: "Docker/29.1.3",
             architecture: "amd64",
             architectures: ["amd64"],
             guestOs: ["linux"],
@@ -28,21 +28,21 @@ describe("provider attestation", () =>
             },
             capacity,
         };
-        const binding: Parameters<typeof portainerCapabilityMatches>[1] = {
+        const binding: Parameters<typeof dockerCapabilityMatches>[1] = {
             connectionRevisionId,
             engineId,
             architecture: "amd64",
-            providerEvidence: { portainerVersion: "2.39.0", dockerVersion: "29.1.3" },
+            providerEvidence: { dockerVersion: "29.1.3", transport: "ssh" },
             capacity,
         };
 
         expect(validAttestedCapability(value)).toBe(true);
-        expect(portainerCapabilityMatches(value, binding)).toBe(true);
+        expect(dockerCapabilityMatches(value, binding)).toBe(true);
         expect(
-            portainerCapabilityMatches(value, { ...binding, engineId: "new" }),
+            dockerCapabilityMatches(value, { ...binding, engineId: "new" }),
         ).toBe(false);
         expect(
-            portainerCapabilityMatches(value, {
+            dockerCapabilityMatches(value, {
                 ...binding,
                 capacity: { ...capacity, scratchMiB: 3001 },
             }),

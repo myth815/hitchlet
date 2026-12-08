@@ -168,7 +168,7 @@ export class ImagePublicationQualification
       candidate.testOutcome === "passed" &&
       candidate.cleanupStatus === "complete" &&
       candidate.reportId !== null &&
-      (config.executionMode === "portainer" ||
+      (config.executionMode === "docker" ||
         candidate.evidenceExpiresAtMs === null ||
         candidate.evidenceExpiresAtMs > nowMs) &&
       candidate.providerEnabled &&
@@ -198,7 +198,7 @@ export class ImagePublicationQualification
       contract.connectionRevisionId === candidate.currentConnectionRevisionId &&
       contract.networkRevisionId === candidate.currentNetworkRevisionId &&
       contract.platformDenyRevisionId === candidate.currentPlatformDenyRevisionId &&
-      (config.executionMode === "portainer"
+      (config.executionMode === "docker"
         ? validAttestedCapability(caps)
         : typeof caps.expiresAt === "string" &&
           Date.parse(caps.expiresAt) > nowMs)

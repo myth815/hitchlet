@@ -227,7 +227,7 @@ cleanup is still pending, keep the saved prepared command and explicitly run
   experiment. Linux/Windows native availability handling has only
   synthetic-input validation; this sample does not claim a real Windows
   integration test.
-- The current Portainer Runtime has no strict offline lease guard: a controller
+- The Docker runtime has no strict offline lease guard: a controller
   outage does not guarantee that a running container stops. After connectivity
   returns, the coordinator checks cleanup; a Claim remains held until cleanup is
   confirmed. Consumers must stop use no later than the **last confirmed** lease

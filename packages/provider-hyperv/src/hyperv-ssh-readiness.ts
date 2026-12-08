@@ -3,6 +3,8 @@ import type {
   HyperVSshEvidence,
 } from "./hyperv-provider.js";
 import {
+  guestOsRelease,
+  linuxGuestReleaseCommand,
   runSshReadinessCommand,
   type SshReadinessInput,
 } from "@hitchlet/provider-ssh";
@@ -17,25 +19,29 @@ const INFRASTRUCTURE_CHECK = [
   "sudo -n docker --host unix:///var/run/docker.sock info --format '{{.ID}}'",
   "cat /sys/class/net/*/address",
 ].join(" && ");
+const INFRASTRUCTURE_RELEASE = `(release=$(${linuxGuestReleaseCommand}); printf 'os-release=%s\\n' "$release")`;
 
 /** Read the Ubuntu identity and local Docker Engine over the pinned guest SSH channel. */
 export async function probeHyperVInfrastructure(
-  input: SshReadinessInput,
+  input: SshReadinessInput & { readonly includeOsRelease?: boolean },
   now = Date.now,
 ): Promise<
   Readonly<{
     guestSystemUuid: string;
     engineId: string;
     ethernetMacs: readonly string[];
+    guestOsRelease?: string;
   }>
 > {
   const output = await runSshReadinessCommand(
     input,
-    INFRASTRUCTURE_CHECK,
+    input.includeOsRelease
+      ? `${INFRASTRUCTURE_CHECK} && ${INFRASTRUCTURE_RELEASE}`
+      : INFRASTRUCTURE_CHECK,
     "Hyper-V",
     now,
   );
-  const [architecture, virtualization, os, rawUuid, engineId, ...macs] =
+  const [architecture, virtualization, os, rawUuid, engineId, ...details] =
     output.stdout.trimEnd().split("\n");
   const guestSystemUuid = rawUuid?.trim().toLowerCase();
   if (
@@ -51,12 +57,20 @@ export async function probeHyperVInfrastructure(
     throw Error(
       "Hyper-V Ubuntu guest or native Docker Engine was not verified",
     );
+  const release = !input.includeOsRelease
+    ? undefined
+    : guestOsRelease(
+        details
+          .find((line) => line.startsWith("os-release="))
+          ?.slice("os-release=".length),
+      );
   return {
     guestSystemUuid,
     engineId,
-    ethernetMacs: macs.map((mac) =>
-      mac.replaceAll(":", "").trim().toLowerCase(),
-    ),
+    ethernetMacs: details
+      .filter((line) => !line.startsWith("os-release="))
+      .map((mac) => mac.replaceAll(":", "").trim().toLowerCase()),
+    ...(release ? { guestOsRelease: release } : {}),
   };
 }
 // Fixed public source, never interpolates a path, credential or command from a tenant.
@@ -77,11 +91,23 @@ try {
   [Console]::Out.WriteLine('Windows')
   [Console]::Out.WriteLine('amd64')
   [Console]::Out.WriteLine('hitchlet-scratch-writable')
+  # OPTIONAL_OS_RELEASE
 } finally { if ($path -and [IO.File]::Exists($path)) { [IO.File]::Delete($path) } }
 `;
-const WINDOWS_CHECK =
-  "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
-  Buffer.from(WINDOWS_SCRIPT, "utf16le").toString("base64");
+function windowsCheck(includeOsRelease: boolean): string {
+  const script = WINDOWS_SCRIPT.replace(
+    "# OPTIONAL_OS_RELEASE",
+    includeOsRelease
+      ? "try { [Console]::Out.WriteLine((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).Caption) } catch {}"
+      : "",
+  );
+  return (
+    "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+    Buffer.from(script, "utf16le").toString("base64")
+  );
+}
+const WINDOWS_CHECK = windowsCheck(false);
+const WINDOWS_CHECK_WITH_RELEASE = windowsCheck(true);
 export type HyperVSshProbeInput = Parameters<
   HyperVExecutionProviderOptions["ssh"]["verify"]
 >[0];
@@ -95,12 +121,14 @@ export async function probeHyperVSsh(
     !["windows", "linux"].includes(input.guestOs)
   )
     throw Error("Hyper-V SSH guest environment is unsupported");
-  const output = await runSshReadinessCommand(
-    input,
-    input.guestOs === "windows" ? WINDOWS_CHECK : LINUX_CHECK,
-    "Hyper-V",
-    now,
-  );
+  let command = input.guestOs === "windows" ? WINDOWS_CHECK : LINUX_CHECK;
+  if (input.includeOsRelease) {
+    command =
+      input.guestOs === "windows"
+        ? WINDOWS_CHECK_WITH_RELEASE
+        : `${LINUX_CHECK} && (${linuxGuestReleaseCommand})`;
+  }
+  const output = await runSshReadinessCommand(input, command, "Hyper-V", now);
   const lines = output.stdout.replace(/\r/g, "").trimEnd().split("\n");
   const os =
     lines[1] === "Windows"
@@ -116,13 +144,14 @@ export async function probeHyperVSsh(
       : lines[0] === input.username;
   if (
     output.exitCode !== 0 ||
-    lines.length !== 4 ||
+    (lines.length !== 4 && !(input.includeOsRelease && lines.length === 5)) ||
     !accountMatches ||
     os !== input.guestOs ||
     arch !== input.architecture ||
     lines[3] !== "hitchlet-scratch-writable"
   )
     throw Error("Hyper-V SSH guest facts or scratch check did not match");
+  const release = guestOsRelease(lines[4]);
   return {
     authenticated: true,
     username: input.username,
@@ -131,6 +160,7 @@ export async function probeHyperVSsh(
     guestOs: os,
     architecture: arch,
     scratchWritable: true,
+    ...(release ? { guestOsRelease: release } : {}),
   };
 }
 export function createHyperVReadinessPorts(): Pick<

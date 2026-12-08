@@ -66,7 +66,7 @@ export class SQLiteToolActivationStore implements ToolActivationStore
                  ORDER BY m.id LIMIT 1) AS containerId,
                 (SELECT o.connection_revision_id FROM operations o
                  WHERE o.allocation_id=a.id AND o.generation=a.generation AND o.kind='allocation.provision' AND o.state='succeeded'
-                     AND json_extract(o.intent_json,'$.executionMode')='portainer'
+                     AND json_extract(o.intent_json,'$.executionMode')='docker'
                      AND json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile.toolPacksEnabled')=1
                  ORDER BY o.created_at_ms DESC LIMIT 1) AS connectionRevisionId
             FROM tickets t JOIN leases l ON l.ticket_id=t.id JOIN allocations a ON a.id=l.allocation_id

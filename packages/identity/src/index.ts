@@ -471,3 +471,5 @@ function principal(
         ...(csrfHash ? { csrfHash } : {}),
     };
 }
+
+export { hitchletPlatformConsumer } from "./hitchlet-consumer.js";

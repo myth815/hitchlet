@@ -1,3 +1,4 @@
+import { DockerSshConnections } from "./providers/runtime/docker-connections.js";
 import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import {
   recoveryControlsReady,
@@ -45,18 +46,17 @@ import { createTartRecoveryTick } from "../workflows/recover-execution/tart-reco
 import { PersistentSimulator } from "./providers/simulator.js";
 import { LocalSecretStore } from "./local-secret-store.js";
 import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
-import { PortainerExecutionProvider } from "@hitchlet/provider-portainer/provider";
-import { attachPortainerToolPack } from "./providers/runtime/runtime-tool-packs.js";
+import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
+import { attachDockerToolPack } from "./providers/runtime/runtime-tool-packs.js";
 import type { ToolPackRuntimeTarget } from "@hitchlet/tooling";
 import { createTartExecutionComposition } from "./providers/tart/tart-runtime-composition.js";
 import { ExecutionProviderDispatcher } from "@hitchlet/execution-engine";
 import type { ExecutionMode } from "@hitchlet/execution-engine";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import { AdminService } from "../workflows/manage-platform/inventory-admin.js";
-import { probePortainer } from "@hitchlet/provider-portainer/probe";
 import { ImageCacheWorker } from "@hitchlet/images";
 import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
-import { PortainerImageCacheProvider } from "@hitchlet/provider-portainer/cache";
+import { DockerImageCacheProvider } from "@hitchlet/provider-docker/cache";
 import type {
   ExecutionPort,
   ProvisionPlan,
@@ -65,6 +65,7 @@ import {
   ControllerBackgroundLoops,
   reconcileLeaseAndExpiryIntents,
   reconcileTicketScheduling,
+  refreshProviderObservations,
 } from "../entrypoints/background/controller-lanes.js";
 
 const closeHyperVTransports: Array<() => Promise<void>> = [];
@@ -143,6 +144,7 @@ const secrets = config.HITCHLET_SECRET_KEY_FILE
       config.HITCHLET_SECRET_KEY_FILE,
     )
   : undefined;
+const directDocker = secrets ? new DockerSshConnections(storage, secrets) : undefined;
 consoleCredentials = secrets
   ? new ConsoleCredentialService(
       new ConsoleCredentialStore(storage),
@@ -190,9 +192,9 @@ try {
         simulator: new PersistentSimulator(config.SIMULATOR_DATA_DIR!),
       };
     if (secrets) {
-      configuredExecutions.portainer = new PortainerExecutionProvider(
+      configuredExecutions.docker = new DockerEngineProvider(
         (plan) =>
-          resolvePortainerRuntime(
+          resolveDockerRuntime(
             storage,
             secrets,
             plan,
@@ -285,37 +287,36 @@ try {
       },
     });
   } else if (
-    (config.EXECUTION_MODE === "portainer" ||
+    (config.EXECUTION_MODE === "docker" ||
       config.EXECUTION_MODE === "registered") &&
     controlsReady
   ) {
     recoveryState = "recovering";
     if (!secrets)
-      throw new Error("Portainer mode requires the encrypted secret store");
+      throw new Error("Docker mode requires the encrypted secret store");
     const installation = await installations.read();
     if (!installation)
       throw new Error(
-        "Installation is not initialized. Initialize the control ledger before starting Portainer mode.",
+        "Installation is not initialized. Initialize the control ledger before starting Docker mode.",
       );
     const epoch = Number(installation.controllerEpoch);
     const admin = new AdminService(
       storage,
-      probePortainer,
       Date.now,
-      config.PORTAINER_ALLOW_LOOPBACK_HTTP,
       (versionRef) => secrets.get(versionRef),
       (input) => tartRuntimeFactsForRevision(input, secrets),
       configuredExecutionModes(config.EXECUTION_MODE),
       (input) => hyperVRuntimeFactsForRevision(input, secrets),
+      directDocker ? (revisionId) => directDocker.probe(revisionId) : undefined,
     );
     const accessMaterials = new SQLiteAccessMaterialStore(storage, secrets);
-    const execution = new PortainerExecutionProvider(
-      (plan) => resolvePortainerRuntime(storage, secrets, plan, epoch),
+    const execution = new DockerEngineProvider(
+      (plan) => resolveDockerRuntime(storage, secrets, plan, epoch),
       accessMaterials,
     );
     const configuredExecutions: Partial<Record<ExecutionMode, ExecutionPort>> =
       {
-        portainer: execution,
+        docker: execution,
         tart: createTartExecutionComposition({
           storage,
           secrets,
@@ -341,16 +342,9 @@ try {
     );
     const imageCache = new ImageCacheWorker(
       imageCacheStore,
-      new PortainerImageCacheProvider(async (operation) => {
-        if (!operation.secretVersionRef)
-          throw new Error("Frozen cache connection credential is unavailable");
-        return {
-          endpointUrl: operation.endpointRef,
-          environmentId: operation.providerEndpointId,
-          apiKey: await secrets.get(operation.secretVersionRef),
-          engineId: operation.nativeEngineId,
-        };
-      }),
+      new DockerImageCacheProvider((operation) =>
+        requireDockerSsh().forImageCacheOperation(operation),
+      ),
       async (operation) => {
         if (!(await admissionOpen(storage))) return undefined;
         const node = await runtimeBindings.nodeRuntimeProfile(
@@ -397,72 +391,71 @@ try {
     let mainWorkHealthy = false;
     let cleanupWorkHealthy = false;
     let intentWorkHealthy = false;
-    const refreshPortainerRecovery = () => {
+    const refreshDockerRecovery = () => {
       recoveryState =
         mainWorkHealthy && cleanupWorkHealthy && intentWorkHealthy
           ? "ready"
           : "unavailable";
     };
-    backgroundLoops = new ControllerBackgroundLoops({
-      refreshObservations: async () => {
-        await admin.refreshPortainerObservations();
-        if (config.EXECUTION_MODE === "registered") {
-          await admin.refreshTartObservations();
-          await admin.refreshHyperVObservations();
-        }
-        const nodes = await runtimeBindings.portainerNodes();
-        const disks: Record<string, unknown> = {};
-        for (const node of nodes) {
-          const observedAtMs = Date.now();
-          try {
-            const profile = NodeRuntimeConfigSchema.parse(
-              node.runtimeProfile(),
+    const observeDisks = async (): Promise<void> => {
+      const nodes = await runtimeBindings.dockerNodes();
+      const disks: Record<string, unknown> = {};
+      for (const node of nodes) {
+        const observedAtMs = Date.now();
+        try {
+          const profile = NodeRuntimeConfigSchema.parse(node.runtimeProfile());
+          const facts = await runtimeClient(profile, secrets).storageFacts({
+            requestId: randomUUID(),
+            installationId: installation!.installationId,
+            runtimeIdentityId: node.runtimeIdentityId,
+            nativeEngineId: node.nativeEngineId,
+            mounts: [],
+          });
+          const availableMiB = facts.imageStore.availableMiB;
+          const state =
+            availableMiB <= config.DISK_RESERVE_MIB
+              ? "full"
+              : availableMiB <= config.DISK_LOW_WATER_MIB
+                ? "low"
+                : "healthy";
+          disks[node.id] = {
+            nodeId: node.id,
+            state,
+            availableMiB,
+            observedAtMs: facts.receivedAtMs,
+            sampledAtMs: facts.observedAtMs,
+            reserveMiB: config.DISK_RESERVE_MIB,
+          };
+          if (state !== "healthy") {
+            const candidates = await imageCacheStore.evictionCandidates(
+              node.id,
+              Date.now(),
             );
-            const facts = await runtimeClient(profile, secrets).storageFacts({
-              requestId: randomUUID(),
-              installationId: installation!.installationId,
-              runtimeIdentityId: node.runtimeIdentityId,
-              nativeEngineId: node.nativeEngineId,
-              mounts: [],
-            });
-            const availableMiB = facts.imageStore.availableMiB;
-            const state =
-              availableMiB <= config.DISK_RESERVE_MIB
-                ? "full"
-                : availableMiB <= config.DISK_LOW_WATER_MIB
-                  ? "low"
-                  : "healthy";
-            disks[node.id] = {
-              nodeId: node.id,
-              state,
-              availableMiB,
-              observedAtMs: facts.receivedAtMs,
-              sampledAtMs: facts.observedAtMs,
-              reserveMiB: config.DISK_RESERVE_MIB,
-            };
-            if (state !== "healthy") {
-              const candidates = await imageCacheStore.evictionCandidates(
-                node.id,
-                Date.now(),
-              );
-              for (const candidate of candidates)
-                await admin.planCacheEviction({
-                  nodeId: node.id,
-                  artifactId: candidate,
-                });
-            }
-          } catch {
-            disks[node.id] = {
-              nodeId: node.id,
-              state: "unknown",
-              availableMiB: null,
-              observedAtMs,
-              reserveMiB: config.DISK_RESERVE_MIB,
-            };
+            for (const candidate of candidates)
+              await admin.planCacheEviction({
+                nodeId: node.id,
+                artifactId: candidate,
+              });
           }
+        } catch {
+          disks[node.id] = {
+            nodeId: node.id,
+            state: "unknown",
+            availableMiB: null,
+            observedAtMs,
+            reserveMiB: config.DISK_RESERVE_MIB,
+          };
         }
-        await replaceRuntimeDiskObservations(storage, disks);
-      },
+      }
+      await replaceRuntimeDiskObservations(storage, disks);
+    };
+    backgroundLoops = new ControllerBackgroundLoops({
+      refreshObservations: () =>
+        refreshProviderObservations(
+          admin,
+          observeDisks,
+          config.EXECUTION_MODE === "registered",
+        ),
       reconcile: () =>
         reconcileTicketScheduling(
           worker,
@@ -475,32 +468,32 @@ try {
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
       onReconcileSuccess: () => {
         mainWorkHealthy = true;
-        refreshPortainerRecovery();
+        refreshDockerRecovery();
       },
       onLeaseSuccess: () => {
         intentWorkHealthy = true;
-        refreshPortainerRecovery();
+        refreshDockerRecovery();
       },
       onCleanupSuccess: () => {
         cleanupWorkHealthy = true;
-        refreshPortainerRecovery();
+        refreshDockerRecovery();
       },
       onFailure: (kind, error) => {
         if (kind === "reconcile") mainWorkHealthy = false;
         if (kind === "cleanup") cleanupWorkHealthy = false;
         if (kind === "lease") intentWorkHealthy = false;
-        refreshPortainerRecovery();
+        refreshDockerRecovery();
         app?.log.error(
           backgroundFailureLogFields(kind, error),
           kind === "observation"
-            ? "Portainer observation refresh failed"
+            ? "Provider observation refresh failed"
             : kind === "cache"
-              ? "Portainer image-cache reconciliation failed"
+              ? "Docker image-cache reconciliation failed"
               : kind === "lease"
-                ? "Portainer lease and expiry reconciliation failed"
+                ? "Docker lease and expiry reconciliation failed"
                 : kind === "cleanup"
-                  ? "Portainer allocation cleanup reconciliation failed"
-                  : "Portainer reconciliation failed",
+                  ? "Docker allocation cleanup reconciliation failed"
+                  : "Docker reconciliation failed",
         );
       },
     });
@@ -530,8 +523,8 @@ try {
       controllerEpoch: epoch,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       otherExecutionProviders: {
-        portainer: new PortainerExecutionProvider(
-          (plan) => resolvePortainerRuntime(storage, secrets, plan, epoch),
+        docker: new DockerEngineProvider(
+          (plan) => resolveDockerRuntime(storage, secrets, plan, epoch),
           new SQLiteAccessMaterialStore(storage, secrets),
         ),
         ...(config.SIMULATOR_DATA_DIR
@@ -545,13 +538,12 @@ try {
     const consumerLifecycle = createConsumerTicketLifecycle(storage, leases);
     const admin = new AdminService(
       storage,
-      probePortainer,
       Date.now,
-      false,
       (versionRef) => secrets.get(versionRef),
       (input) => tartRuntimeFactsForRevision(input, secrets),
       configuredExecutionModes(config.EXECUTION_MODE),
       (input) => hyperVRuntimeFactsForRevision(input, secrets),
+      directDocker ? (revisionId) => directDocker.probe(revisionId) : undefined,
     );
     const tick = createTartRecoveryTick({
       worker,
@@ -628,7 +620,7 @@ try {
             tartRuntimeFactsForRevision(input, secrets),
           hyperVFactsForRevision: (input) =>
             hyperVRuntimeFactsForRevision(input, secrets),
-          mountToolPack: mountToolPackOnPortainer,
+          mountToolPack: mountToolPackOnDocker,
         }
       : {}),
   });
@@ -666,7 +658,16 @@ function wakeTicketCleanup(): void {
   backgroundLoops?.wakeCleanup();
 }
 
-async function resolvePortainerRuntime(
+/**
+ * Returns the Controller's configured access to enrolled Docker Engines.
+ * @returns Direct Docker binding backed by the enabled encrypted store.
+ */
+function requireDockerSsh(): DockerSshConnections {
+  if (!directDocker) throw new Error("Docker SSH credential store is unavailable");
+  return directDocker;
+}
+
+async function resolveDockerRuntime(
   storage: Awaited<ReturnType<typeof openStorage>>,
   secrets: LocalSecretStore,
   plan: ProvisionPlan,
@@ -676,15 +677,15 @@ async function resolvePortainerRuntime(
   // follow the current activated connection and Agent credentials on the exact
   // Node, so revoking an old key does not strand an accepted cleanup obligation.
   const binding = new SQLiteRuntimeBindings(storage);
-  const row = await binding.portainerAllocation(plan.identity);
+  const row = await binding.dockerAllocation(plan.identity);
   if (!row)
     throw new Error(
-      "The operation's frozen Portainer connection revision or exact Node is unavailable",
+      "The operation's frozen Docker connection revision or exact Node is unavailable",
     );
   const nodeConfig = plan.runtimeConfig;
   if (!nodeConfig)
     throw new Error(
-      "The Portainer operation has no frozen Runtime Agent configuration",
+      "The Docker operation has no frozen Runtime Agent configuration",
     );
   const runtimeProfile = NodeRuntimeConfigSchema.parse({
     ...NodeRuntimeConfigSchema.parse(nodeConfig.runtimeProfile),
@@ -701,7 +702,9 @@ async function resolvePortainerRuntime(
   if (plan.executionPhase !== "cleanup")
     for (const mount of plan.resolved.mounts)
       if (mount.secretVersionRef) await secrets.get(mount.secretVersionRef);
-  const apiKey = await secrets.get(row.secretVersionRef);
+  if (new URL(row.endpointRef).protocol !== "ssh:")
+    throw new Error("Docker execution requires an active native SSH connection");
+  const connection = { transport: await requireDockerSsh().forRevision(row.revisionId) };
   const agent = runtimeProfile.runtimeAgent;
   const network = runtimeClient(runtimeProfile, secrets);
   await binding.recordTransportRevision(
@@ -709,9 +712,7 @@ async function resolvePortainerRuntime(
     row.revisionId,
   );
   return {
-    endpointUrl: row.endpointRef,
-    environmentId: row.providerEndpointId,
-    apiKey,
+    ...connection,
     engineId: row.nativeEngineId,
     providerEvidence: row.providerEvidence,
     agentId: agent.id,
@@ -749,7 +750,7 @@ async function resolvePortainerRuntime(
  * @param toolId - Configured package key.
  * @param revalidate - Confirms the same Lease and workload after loading Runtime credentials.
  */
-async function mountToolPackOnPortainer(
+async function mountToolPackOnDocker(
   target: ToolPackRuntimeTarget,
   digest: string,
   operationId: string,
@@ -759,7 +760,7 @@ async function mountToolPackOnPortainer(
   const installation = await installations.read();
   if (!secrets || !installation)
     throw new Error("Controller tool Runtime is unavailable");
-  await attachPortainerToolPack(
+  await attachDockerToolPack(
     storage,
     secrets,
     installation.installationId,

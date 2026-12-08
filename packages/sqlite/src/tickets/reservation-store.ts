@@ -450,7 +450,7 @@ export class SQLiteTicketStore
         JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id
         JOIN provider_connection_revisions pcr ON pcr.id=pc.current_revision_id AND pcr.verified_runtime_identity_id=n.runtime_identity_id
         JOIN runtime_identities ri ON ri.id=n.runtime_identity_id
-        WHERE m.source='local' AND n.backend_kind='portainer' AND n.observed_health='healthy'
+        WHERE m.source='local' AND n.backend_kind='docker' AND n.observed_health='healthy'
           AND json_extract(n.config_json,'$.executionMode')='simulator'
           AND json_extract(n.config_json,'$.simulatorFixtureInstallationId')=?
           AND json_extract(n.capabilities_json,'$.providerVersion')='simulator'
@@ -807,7 +807,7 @@ export class SQLiteTicketStore
              WHERE t.id=? AND t.phase=? AND t.version=? AND t.queue_deadline_ms>c.now_ms
              AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>c.now_ms AND json_extract(t.request_json,'$.locality')='local_only' AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=t.consumer_id AND c.version=? AND c.quota_json=?) AND ` +
           frozenProfilesAvailable +
-          ") AND EXISTS(SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN capacity_pools p ON p.id=n.pool_id WHERE n.id=? AND n.version=? AND m.id=? AND m.version=? AND m.source='local' AND m.admission='enabled' AND n.admission='enabled' AND p.version=? AND p.id=? AND (p.parent_allocation_id IS NULL OR EXISTS(SELECT 1 FROM allocations pa JOIN image_artifacts pai ON pai.id=pa.image_artifact_id WHERE pa.id=p.parent_allocation_id AND pa.machine_id=m.id AND pa.purpose='infrastructure' AND pai.environment_kind='vm' AND pa.desired_state='present' AND pa.observed_state='running' AND pa.cleanup_status IN ('pending','running') AND p.total_cpu_millis<=(SELECT coalesce(sum(c.cpu_millis),0) FROM capacity_claims c WHERE c.allocation_id=pa.id AND c.state='committed') AND p.total_memory_mib<=(SELECT coalesce(sum(c.memory_mib),0) FROM capacity_claims c WHERE c.allocation_id=pa.id AND c.state='committed') AND p.total_scratch_mib<=(SELECT coalesce(sum(c.scratch_mib),0) FROM capacity_claims c WHERE c.allocation_id=pa.id AND c.state='committed'))) AND " +
+          ") AND EXISTS(SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN capacity_pools p ON p.id=n.pool_id WHERE n.id=? AND n.version=? AND m.id=? AND m.version=? AND m.source='local' AND m.admission='enabled' AND n.admission='enabled' AND p.version=? AND p.id=? AND " +
           capCheck +
           `) AND ${activeCount} < ? AND ${consumerUsage("cpu_millis")} + ? <= ? AND ${consumerUsage("memory_mib")} + ? <= ? AND ${consumerUsage("scratch_mib")} + ? <= ? AND ${imageCacheAvailable}`,
         params: [

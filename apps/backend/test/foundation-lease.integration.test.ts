@@ -1880,7 +1880,7 @@ it("replays generic mounts across reopen and storage migration and leaves the pr
                 image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,
                 next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
             SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,
-                controller_epoch,kind,step_key,?,'succeeded',request_hash,json_set(intent_json,'$.executionMode','portainer',
+                controller_epoch,kind,step_key,?,'succeeded',request_hash,json_set(intent_json,'$.executionMode','docker',
                     '$.runtimeConfig',json('{"runtimeProfile":{"toolPacksEnabled":true}}')),
                 next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms
             FROM operations WHERE kind='allocation.provision' AND allocation_id=(SELECT id FROM allocations WHERE ticket_id=?)`,
@@ -1914,7 +1914,10 @@ it("replays generic mounts across reopen and storage migration and leaves the pr
                     SELECT allocation_id,generation,operation_id,digest,created_at_ms,mounted_at_ms
                     FROM ticket_tool_mounts WHERE tool_id='vscode';
                 DROP TABLE ticket_tool_mounts;
-                DELETE FROM schema_migrations WHERE version=13;
+                DROP TABLE source_artifacts; DROP TABLE artifact_sources; DROP TABLE retired_provider_credentials; DROP TABLE public_cloud_machine_accounts;
+                DROP TABLE public_cloud_accounts;
+                DROP TABLE host_enrollments;
+                DELETE FROM schema_migrations WHERE version>=13;
                 PRAGMA user_version=12;`);
         }
         finally

@@ -62,7 +62,7 @@ function ticket(
       networkProfileId: ids.network,
       kind: "container",
       allowedArchitectures: ["amd64"],
-      allowedProviders: ["portainer"],
+      allowedProviders: ["docker"],
       locality: "local_only",
       siteIds: ["lab"],
       requiredLabels: {},
@@ -91,7 +91,7 @@ function ticket(
         ? {
             machineId: ids.machine,
             nodeId: ids.node,
-            provider: "portainer",
+            provider: "docker",
             architecture: "amd64",
             imageArtifactId: ids.artifact,
           }
@@ -1075,7 +1075,7 @@ describe("HitchletClient consumer surface", () => {
             artifacts: [
               {
                 id: ids.artifact,
-                provider: "portainer",
+                provider: "docker",
                 kind: "container",
                 architecture: "amd64",
                 guestOs: "linux",

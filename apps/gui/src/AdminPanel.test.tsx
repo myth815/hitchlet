@@ -80,7 +80,7 @@ function successfulFixture() {
     artifacts: [
       {
         id: artifactId,
-        provider: "portainer",
+        provider: "docker",
         kind: "container",
         architecture: "amd64",
         guestOs: "linux",
@@ -215,7 +215,7 @@ describe("administrator validation workflow", () => {
       artifacts: [
         {
           id: artifactId,
-          provider: "portainer",
+          provider: "docker",
           kind: "container",
           architecture: "amd64",
           guestOs: "linux",
@@ -404,7 +404,7 @@ describe("administrator validation workflow", () => {
         id: nodeId,
         machineId: "00000000-0000-4000-8000-000000000008",
         name: "node-a",
-        backendKind: "portainer",
+        backendKind: "docker",
         providerConnectionId: "00000000-0000-4000-8000-000000000009",
         runtimeIdentityId: "00000000-0000-4000-8000-000000000010",
         poolId: "00000000-0000-4000-8000-000000000011",
@@ -577,7 +577,7 @@ describe("administrator validation workflow", () => {
         id: nodeId,
         machineId: "00000000-0000-4000-8000-000000000008",
         name: "node-a",
-        backendKind: "portainer",
+        backendKind: "docker",
         providerConnectionId: "00000000-0000-4000-8000-000000000009",
         runtimeIdentityId: "00000000-0000-4000-8000-000000000010",
         poolId: "00000000-0000-4000-8000-000000000011",
@@ -680,6 +680,8 @@ function maintenanceMachine(): Awaited<
       cpuPressureLimitPercent: 80,
       memoryPressureLimitPercent: 80,
     },
+    source: "local",
+    cloudAccountId: null,
     policySource: "configured",
     physicalUsage: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
     workloadUsage: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
@@ -940,7 +942,7 @@ function cacheFixture() {
     id,
     machineId: "00000000-0000-4000-8000-000000000006",
     name,
-    backendKind: "portainer" as const,
+    backendKind: "docker" as const,
     providerConnectionId: "00000000-0000-4000-8000-000000000009",
     runtimeIdentityId: "00000000-0000-4000-8000-000000000010",
     poolId: "00000000-0000-4000-8000-000000000011",

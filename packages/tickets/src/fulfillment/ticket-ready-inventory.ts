@@ -248,7 +248,7 @@ export class TicketReadyInventoryReader implements TicketReadyInventoryPort
           facts.observedState === "running" &&
           facts.allocationCleanup === "running" &&
           num(facts.manifestComplete) === 1 &&
-          facts.executionMode === "portainer" &&
+          facts.executionMode === "docker" &&
           num(facts.readyAtMs) > 0 &&
           num(facts.readyAtMs) <= readAtMs &&
           num(facts.claimCount) > 0 &&

@@ -1,3 +1,4 @@
+import { PublicCloudPanel } from "./PublicCloudPanel.js";
 import React from "react";
 import {
   ComputeClientError,
@@ -6,15 +7,39 @@ import {
   EnvironmentReturnProgress,
   type AuthenticatedPrincipal,
   type EnvironmentView,
+  type PublicCloudAccount,
   type HitchletClient,
 } from "@hitchlet/sdk";
-import { cleanupLabel, dateLabel, phaseLabel } from "./format.js";
-import { MachinePanel } from "./MachinePanel.js";
+import {
+  capacity,
+  cleanupLabel,
+  dateLabel,
+  environmentStatus,
+  operationNames,
+  operationStates,
+  phaseLabel,
+} from "./format.js";
 import {
   ResourceTopologyCanvas,
-  type TreeEntry,
+  type HitchletConnection,
 } from "./ResourceTopologyCanvas.js";
-import { Observation, useManagementRead } from "./ManagementUI.js";
+import {
+  hitchletRootKey,
+  installationRoot,
+  privateCloudKey,
+  resourceTopology,
+  type TopologyEntry,
+} from "./resource-topology-model.js";
+import { InspectorSections, ResourceInspector } from "./ResourceInspector.js";
+import {
+  PlatformCapacity,
+  TopologyResourceInspector,
+} from "./TopologyResourceInspector.js";
+import {
+  Observation,
+  rethrowUnauthorized,
+  useManagementRead,
+} from "./ManagementUI.js";
 import {
   followWorkspaceLink,
   workspaceHref,
@@ -24,31 +49,7 @@ import {
 
 type Machine = Awaited<ReturnType<HitchletClient["admin"]["machines"]>>[number];
 const noMachines: readonly Machine[] = [];
-
-function capacity(value: {
-  cpuMillis: number;
-  memoryMiB: number;
-  scratchMiB: number;
-}): string {
-  return `${value.cpuMillis / 1000} vCPU · ${value.memoryMiB} MiB 内存 · ${value.scratchMiB} MiB 临时盘`;
-}
-
-function environmentStatus(environment: EnvironmentView): string {
-  const lifecycle = environment.lifecycle;
-  if (!lifecycle) return "状态未提供";
-  if (lifecycle.phase === EnvironmentPhase.Released) return "已释放";
-  if (lifecycle.returnProgress === EnvironmentReturnProgress.Blocked)
-    return "清理受阻";
-  if (lifecycle.phase === EnvironmentPhase.Reclaiming) return "回收中";
-  if (lifecycle.phase === EnvironmentPhase.Draining) return "排空中";
-  if (lifecycle.availability === EnvironmentAvailability.Available)
-    return "运行中";
-  if (lifecycle.availability === EnvironmentAvailability.Unknown)
-    return "待查实";
-  if (lifecycle.availability === EnvironmentAvailability.Unavailable)
-    return "当前不可用";
-  return "准备中";
-}
+const noCloudAccounts: readonly PublicCloudAccount[] = [];
 
 /** Displays return progress independently of the environment's technical state. */
 function environmentReturnLabel(environment: EnvironmentView): string {
@@ -74,33 +75,6 @@ function environmentStatusTone(
     return "success";
   return "neutral";
 }
-
-/** Reports an expired management session before forwarding a read failure. */
-function rethrowUnauthorized(
-  error: unknown,
-  onUnauthorized: (error: ComputeClientError) => void,
-): never {
-  if (error instanceof ComputeClientError && error.statusCode === 401)
-    onUnauthorized(error);
-  throw error;
-}
-
-const operationStates = {
-  planned: "等待执行",
-  running: "执行中",
-  succeeded: "已完成",
-  failed: "失败",
-  unknown: "待查实",
-  cancelled: "已取消",
-} satisfies Record<
-  NonNullable<EnvironmentView["latestOperation"]>["state"],
-  string
->;
-
-const operationNames: Readonly<Record<string, string>> = {
-  "allocation.provision": "准备环境",
-  "allocation.cleanup": "回收环境",
-};
 
 interface TicketEnvironmentSectionProps {
   readonly client: HitchletClient;
@@ -433,6 +407,9 @@ function EnvironmentDetail({
     nodeId: entry.nodeId,
     allocationId: entry.id,
   });
+  const returned = entry.lifecycle
+    ? entry.lifecycle.phase === EnvironmentPhase.Released
+    : entry.ticketPhase === "released";
   return (
     <article
       className="workbench-detail"
@@ -458,7 +435,7 @@ function EnvironmentDetail({
             查看 Ticket
           </a>
         ) : null}
-        {allowTopology && entry.nodeId ? (
+        {allowTopology && entry.nodeId && !returned ? (
           <a
             className="workbench-link"
             href={topologyHref}
@@ -478,7 +455,11 @@ function EnvironmentDetail({
         <div>
           <dt>归属</dt>
           <dd>
-            {entry.kind === "infrastructure" ? "平台自持" : "Ticket 租用"}
+            {entry.kind === "infrastructure" && entry.ticketId
+              ? "Hitchlet 租用"
+              : entry.kind === "infrastructure"
+                ? "平台环境"
+                : "Ticket 租用"}
           </dd>
         </div>
         <div>
@@ -593,159 +574,46 @@ function EnvironmentDetail({
   );
 }
 
-function PlatformCapacity({
-  client,
-  allocationId,
-  onUnauthorized,
-}: {
-  client: HitchletClient;
-  allocationId: string;
-  onUnauthorized: (error: ComputeClientError) => void;
-}) {
-  const load = React.useCallback(
-    () =>
-      client.admin
-        .hyperVUbuntu(allocationId)
-        .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
-    [client, allocationId, onUnauthorized],
-  );
-  const snapshot = useManagementRead(load);
-  const view =
-    snapshot.data?.allocationId === allocationId ? snapshot.data : null;
-  return (
-    <section className="workbench-section">
-      <h3>父子池容量</h3>
-      {snapshot.error ? (
-        <Observation at={snapshot.at} error={snapshot.error} />
-      ) : null}
-      {view ? (
-        <dl className="workbench-facts">
-          <div>
-            <dt>Windows 根池占用</dt>
-            <dd>{capacity(view.rootClaim)}</dd>
-          </div>
-          {view.docker ? (
-            <>
-              <div>
-                <dt>Docker 子池额度</dt>
-                <dd>{capacity(view.docker.total)}</dd>
-              </div>
-              <div>
-                <dt>来宾保留</dt>
-                <dd>{capacity(view.docker.reserve)}</dd>
-              </div>
-              <div>
-                <dt>子池使用</dt>
-                <dd>{capacity(view.docker.inUse)}</dd>
-              </div>
-            </>
-          ) : (
-            <div>
-              <dt>Docker 子池</dt>
-              <dd>尚未接入</dd>
-            </div>
-          )}
-        </dl>
-      ) : null}
-    </section>
-  );
+/** Keeps graph selection and creation actions available on refresh and through browser history. */
+function resourceHref(key: string | null, addMachine = false): string {
+  return workspaceHref("environments", null, {
+    view: "topology",
+    resource: key,
+    action: addMachine ? "add-machine" : null,
+  });
 }
 
-/** Resolve a graph resource to the existing environment view or topology selection. */
-function topologyHref(item: TreeEntry): string | null {
-  if (
-    item.kind === "allocation" &&
-    (item.purpose === "tenant" || item.purpose === "infrastructure")
-  )
-    return workspaceHref("environments", item.id, {
-      scope: "managed",
-      show: "all",
-    });
-  if (item.kind === "node" || item.kind === "machine")
-    return workspaceHref("environments", null, {
-      view: "topology",
-      nodeId: item.id,
-    });
-  return null;
+/** Finds the parent path of an entry, including the installation root. */
+function resourceAncestors(
+  key: string | null,
+  items: ReadonlyMap<string, TopologyEntry>,
+): ReadonlySet<string> {
+  const ancestors = new Set<string>();
+  let parent = key ? items.get(key)?.parentKey : null;
+  while (parent && !ancestors.has(parent)) {
+    ancestors.add(parent);
+    parent = items.get(parent)?.parentKey;
+  }
+  return ancestors;
 }
 
-/**
- * Locates the exact allocation represented by the topology link, including after release.
- * @param props - The selected allocation and node, navigation and read callbacks.
- * @returns The allocation's authorized environment and Ticket links.
- */
-function TopologyAllocationDetail({
-  client,
-  allocationId,
-  nodeId,
-  navigate,
-  refreshRevision,
-  onUnauthorized,
-}: {
-  readonly client: HitchletClient;
-  readonly allocationId: string;
-  readonly nodeId: string;
-  readonly navigate: Navigate;
-  readonly refreshRevision: number;
-  readonly onUnauthorized: (error: ComputeClientError) => void;
-}) {
-  const load = React.useCallback(
-    () =>
-      client.environments
-        .get(allocationId)
-        .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
-    [client, allocationId, onUnauthorized],
-  );
-  const snapshot = useManagementRead(load);
-  React.useEffect(() => {
-    if (refreshRevision > 0) void snapshot.refresh();
-  }, [refreshRevision, snapshot.refresh]);
-  const entry =
-    snapshot.data?.id === allocationId && snapshot.data.nodeId === nodeId
-      ? snapshot.data
-      : null;
-  return (
-    <section className="workbench-section" aria-label="对应分配">
-      <h3>对应分配</h3>
-      {snapshot.error ? (
-        <Observation at={snapshot.at} error={snapshot.error} />
-      ) : null}
-      {entry ? (
-        <>
-          <p>
-            {entry.name} · {environmentStatus(entry)}
-          </p>
-          <div className="workbench-actions">
-            <a
-              className="workbench-link"
-              href={workspaceHref("environments", entry.id, {
-                scope: "managed",
-                show: "all",
-              })}
-              onClick={(event) => followWorkspaceLink(event, navigate)}
-            >
-              查看对应环境
-            </a>
-            {entry.ticketId ? (
-              <a
-                className="workbench-link"
-                href={workspaceHref("tickets", entry.ticketId, {
-                  scope: "managed",
-                })}
-                onClick={(event) => followWorkspaceLink(event, navigate)}
-              >
-                查看对应 Ticket
-              </a>
-            ) : null}
-          </div>
-        </>
-      ) : snapshot.error ? null : snapshot.data ? (
-        <p role="status">无法确认所选节点与该分配的关联。</p>
-      ) : (
-        <p role="status">正在读取对应分配…</p>
-      )}
-    </section>
-  );
+/** Returns the visible branches as a tree, walking only the paths that are open. */
+function visibleResources(
+  children: ReadonlyMap<string, readonly TopologyEntry[]>,
+  expanded: ReadonlySet<string>,
+): readonly TopologyEntry[] {
+  const visited = new Set<string>();
+  const visible: TopologyEntry[] = [];
+  function visit(item: TopologyEntry): void {
+    if (visited.has(item.key)) return;
+    visited.add(item.key);
+    visible.push(item);
+    if (expanded.has(item.key)) {
+      for (const child of children.get(item.key) ?? []) visit(child);
+    }
+  }
+  visit(installationRoot);
+  return visible;
 }
 
 /** Display authoritative host and child claims and keep maintenance in the environment page. */
@@ -753,19 +621,24 @@ export function TopologyWorkspace({
   client,
   route,
   navigate,
-  connected,
+  connection,
   canWrite,
   refreshRevision,
   nodeActions,
+  rootActions,
   onUnauthorized,
 }: {
   client: HitchletClient;
   route: WorkspaceRoute;
   navigate: Navigate;
-  connected: boolean;
+  connection: HitchletConnection;
   canWrite: boolean;
   refreshRevision: number;
   onUnauthorized: (error: ComputeClientError) => void;
+  rootActions?: (
+    onMachineCreated: ((id: string) => void) | undefined,
+    connected: boolean,
+  ) => React.ReactNode;
   nodeActions?: (
     nodeId: string,
     onTopologyRefresh: () => Promise<void>,
@@ -779,171 +652,370 @@ export function TopologyWorkspace({
         .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
     [client, onUnauthorized],
   );
+  const loadCloud = React.useCallback(
+    () =>
+      client.admin.inventory
+        .cloudAccounts()
+        .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
+    [client, onUnauthorized],
+  );
   const snapshot = useManagementRead(load);
+  const cloud = useManagementRead(loadCloud);
   React.useEffect(() => {
     if (refreshRevision > 0) void snapshot.refresh();
   }, [refreshRevision, snapshot.refresh]);
   const machines = snapshot.data ?? noMachines;
-  const items = React.useMemo(
-    () => machines.flatMap((item) => item.dependencyTree),
-    [machines],
+  const accounts = cloud.data?.accounts ?? noCloudAccounts;
+  const { entries: items, returnedKeys } = React.useMemo(
+    () => resourceTopology(machines, cloud.data),
+    [machines, cloud.data],
   );
-  const machine = route.nodeId
-    ? machines.find(
-        (item) =>
-          item.machineId === route.nodeId ||
-          item.nodes.some((node) => node.id === route.nodeId),
-      )
-    : machines[0];
-  const node = machine?.nodes.find((item) => item.id === route.nodeId);
-  const allocationKey = route.allocationId
-    ? `allocation:${route.allocationId}`
-    : null;
-  const selected =
-    allocationKey &&
-    node &&
-    machine?.dependencyTree.some(
-      (item) =>
-        item.key === allocationKey && item.parentKey === `node:${node.id}`,
-    )
-      ? allocationKey
-      : node
-        ? `node:${node.id}`
-        : machine
-          ? `machine:${machine.machineId}`
-          : null;
+  const itemsByKey = React.useMemo(
+    () => new Map(items.map((item) => [item.key, item])),
+    [items],
+  );
+  const children = React.useMemo(() => {
+    const grouped = new Map<string, TopologyEntry[]>();
+    for (const item of items) {
+      if (!item.parentKey) continue;
+      const siblings = grouped.get(item.parentKey) ?? [];
+      siblings.push(item);
+      grouped.set(item.parentKey, siblings);
+    }
+    return grouped;
+  }, [items]);
+  const branches = React.useMemo(() => new Set(children.keys()), [children]);
+
+  const oldNode = route.nodeId
+    ? (itemsByKey.get(`node:${route.nodeId}`) ??
+      itemsByKey.get(`machine:${route.nodeId}`))
+    : undefined;
+  const oldAllocation = route.allocationId
+    ? itemsByKey.get(`allocation:${route.allocationId}`)
+    : undefined;
+  const oldSelection =
+    oldAllocation?.parentKey === oldNode?.key
+      ? (oldAllocation ?? oldNode)
+      : oldNode;
+  const resourceKey = route.resourceKey;
+  const requestedKey = resourceKey?.startsWith("pool:")
+    ? machines
+        .flatMap((entry) => entry.dependencyTree)
+        .find((item) => item.key === resourceKey && item.kind === "pool")
+        ?.parentKey
+    : resourceKey;
+  const selectedKey =
+    requestedKey ??
+    oldSelection?.key ??
+    (route.view === "maintenance" ? hitchletRootKey : null);
+  const selection = selectedKey ? itemsByKey.get(selectedKey) : undefined;
+  const returnedRequest = returnedKeys.has(
+    resourceKey ??
+      (route.allocationId
+        ? `allocation:${route.allocationId}`
+        : route.nodeId
+          ? `node:${route.nodeId}`
+          : ""),
+  );
+  const account =
+    selection?.kind === "cloud-account"
+      ? accounts.find((entry) => entry.id === selection.id)
+      : undefined;
+  const machine =
+    selection && "claimed" in selection
+      ? machines.find((entry) =>
+          entry.dependencyTree.some((item) => item.key === selection?.key),
+        )
+      : undefined;
+  const addMachine = selection?.kind === "installation" && route.addMachine;
+  const connected = connection === "connected";
+  const connectionReady = connected && !snapshot.error;
+  const [expanded, setExpanded] = React.useState<ReadonlySet<string>>(
+    () => new Set([hitchletRootKey]),
+  );
+  const ancestors = React.useMemo(
+    () => resourceAncestors(selectedKey, itemsByKey),
+    [selectedKey, itemsByKey],
+  );
+  React.useEffect(() => {
+    setExpanded((current) =>
+      [...ancestors].every((key) => current.has(key))
+        ? current
+        : new Set([...current, ...ancestors]),
+    );
+  }, [ancestors]);
+  const visible = React.useMemo(
+    () => visibleResources(children, expanded),
+    [children, expanded],
+  );
+  const creationActive = React.useRef(false);
+  React.useLayoutEffect(() => {
+    creationActive.current = addMachine;
+    return () => {
+      creationActive.current = false;
+    };
+  }, [addMachine]);
+
+  function toggle(key: string): void {
+    if (expanded.has(key) && ancestors.has(key)) navigate(resourceHref(key));
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function created(id: string): void {
+    void snapshot.refresh();
+    if (!creationActive.current) return;
+    setExpanded(
+      (current) => new Set([...current, hitchletRootKey, privateCloudKey]),
+    );
+    navigate(resourceHref(`machine:${id}`));
+  }
+
   return (
-    <div className="workbench-grid">
-      <section className="workbench-list" aria-label="资源拓扑">
-        <div className="workbench-toolbar">
-          <h2>资源拓扑</h2>
-          <button
-            className="quiet-button"
-            onClick={() => void snapshot.refresh()}
-          >
-            刷新拓扑
-          </button>
-        </div>
-        <Observation at={snapshot.at} error={snapshot.error} />
-        {!snapshot.data && !snapshot.error ? (
-          <p role="status">正在读取资源拓扑…</p>
-        ) : null}
-        {snapshot.data && !machines.length ? (
-          <p className="workbench-empty">没有已登记的机器。</p>
-        ) : null}
-        {machines.length ? (
-          <ResourceTopologyCanvas
-            items={items}
-            selected={selected}
-            hrefFor={topologyHref}
-            navigate={navigate}
-          />
-        ) : null}
-      </section>
-      {machine ? (
-        <article className="workbench-detail" aria-label="节点与容量">
-          <h2>{node?.name ?? machine.name}</h2>
-          <dl className="workbench-facts">
-            <div>
-              <dt>机器</dt>
-              <dd>
-                {machine.name} ·{" "}
-                {machine.usageMode === "shared" ? "人机共用" : "专用"}
-              </dd>
+    <div className="resource-workspace" data-inspector-open={!!selection}>
+      <section className="resource-canvas" aria-label="资源拓扑">
+        <ResourceTopologyCanvas
+          items={visible}
+          connection={snapshot.error ? "unavailable" : connection}
+          selected={selection?.key ?? null}
+          hrefFor={(item) => resourceHref(item.key)}
+          navigate={navigate}
+          branches={branches}
+          expanded={expanded}
+          onToggle={toggle}
+          {...(rootActions && canWrite
+            ? {
+                onAddMachine: () =>
+                  navigate(resourceHref(hitchletRootKey, true)),
+              }
+            : {})}
+        />
+        <div className="resource-canvas-toolbar">
+          <details className="resource-canvas-menu">
+            <summary>
+              <span aria-hidden="true">◇</span>
+              <h1>资源环境</h1>
+            </summary>
+            <div className="resource-canvas-menu-items">
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.currentTarget
+                    .closest("details")
+                    ?.removeAttribute("open");
+                  void snapshot.refresh();
+                  void cloud.refresh();
+                }}
+              >
+                刷新拓扑
+              </button>
+              <a
+                href="/environments?view=list&scope=managed"
+                onClick={(event) => followWorkspaceLink(event, navigate)}
+              >
+                环境列表
+              </a>
+              <a
+                href="/environments"
+                onClick={(event) => followWorkspaceLink(event, navigate)}
+              >
+                我的环境
+              </a>
+              <a
+                href="/environments?view=acquire"
+                onClick={(event) => followWorkspaceLink(event, navigate)}
+              >
+                申请环境
+              </a>
             </div>
-            <div>
-              <dt>人员</dt>
-              <dd>
-                {
-                  { present: "有人使用", absent: "无人", unknown: "未知" }[
-                    machine.hostObservation.humanPresence
-                  ]
-                }{" "}
-                · {machine.hostObservation.state} ·{" "}
-                {machine.hostObservation.receivedAtMs === null
-                  ? "未观测"
-                  : new Date(
-                      machine.hostObservation.receivedAtMs,
-                    ).toLocaleString("zh-CN")}
-              </dd>
-            </div>
-            <div>
-              <dt>物理根池占用</dt>
-              <dd>{capacity(machine.physicalUsage)}</dd>
-            </div>
-            <div>
-              <dt>工作负载占用</dt>
-              <dd>{capacity(machine.workloadUsage)}</dd>
-            </div>
-            {node ? (
-              <>
-                <div>
-                  <dt>节点状态</dt>
-                  <dd>
-                    {node.observedHealth} ·{" "}
-                    {node.canAdmit ? "可接单" : "暂停接单"}
-                  </dd>
-                </div>
-                <div>
-                  <dt>可用额度</dt>
-                  <dd>{capacity(node.available)}</dd>
-                </div>
-              </>
-            ) : null}
-          </dl>
-          {node && route.allocationId ? (
-            <TopologyAllocationDetail
-              client={client}
-              allocationId={route.allocationId}
-              nodeId={node.id}
-              navigate={navigate}
-              refreshRevision={refreshRevision}
-              onUnauthorized={onUnauthorized}
-            />
+          </details>
+          {snapshot.error ? (
+            <Observation at={snapshot.at} error={snapshot.error} />
           ) : null}
-          {node?.parentAllocationId ? (
-            <>
+          {!snapshot.data && !snapshot.error ? (
+            <span role="status">正在读取…</span>
+          ) : null}
+          {cloud.error ? (
+            <span role="status">暂时无法读取公有云账号。</span>
+          ) : null}
+          {returnedRequest ? (
+            <span role="status">
+              该资源已归还。{" "}
               <a
                 className="workbench-link"
-                href={workspaceHref("environments", node.parentAllocationId, {
+                href={workspaceHref("tickets", null, {
                   scope: "managed",
+                  phase: "released",
+                  nodeId: oldNode?.kind === "node" ? oldNode.id : null,
                 })}
                 onClick={(event) => followWorkspaceLink(event, navigate)}
               >
-                查看父环境
+                查看已归还的 Ticket
               </a>
-              <PlatformCapacity
-                client={client}
-                allocationId={node.parentAllocationId}
-                onUnauthorized={onUnauthorized}
-              />
-            </>
+            </span>
+          ) : snapshot.data &&
+            cloud.data &&
+            (route.resourceKey || route.nodeId) &&
+            !selection ? (
+            <span role="status">该资源暂不可读。</span>
           ) : null}
-          {node
-            ? nodeActions?.(
-                node.id,
-                snapshot.refresh,
-                connected && !snapshot.error,
-              )
-            : null}
-          <details className="workbench-section">
-            <summary>机器策略、维护与电源</summary>
-            <MachinePanel
-              key={machine.machineId}
-              client={client}
-              machines={[machine]}
-              onRefresh={snapshot.refresh}
-              canWrite={canWrite}
-              connected={connected && !snapshot.error}
-              showDependencyTree={false}
-            />
-          </details>
-        </article>
-      ) : (
-        <div className="workbench-detail workbench-empty">
-          {route.nodeId ? "该节点暂不可读。" : "选择资源拓扑中的机器或节点。"}
         </div>
-      )}
+      </section>
+      {selection?.kind === "installation" ? (
+        <ResourceInspector
+          title={addMachine ? "添加设备" : "Hitchlet"}
+          onClose={() => navigate(resourceHref(null))}
+        >
+          <InspectorSections
+            key={
+              addMachine
+                ? "add-machine"
+                : route.view === "maintenance"
+                  ? "maintenance"
+                  : "installation"
+            }
+            initial={
+              addMachine || route.view === "maintenance" ? "config" : "info"
+            }
+            sections={[
+              {
+                id: "info",
+                content: (
+                  <dl className="workbench-facts">
+                    <div>
+                      <dt>连接</dt>
+                      <dd>
+                        {
+                          {
+                            connecting: "连接中",
+                            connected: "已连接",
+                            unavailable: "暂不可达",
+                          }[connection]
+                        }
+                      </dd>
+                    </div>
+                    {snapshot.data ? (
+                      <div>
+                        <dt>已登记设备</dt>
+                        <dd>{machines.length} 台</dd>
+                      </div>
+                    ) : null}
+                  </dl>
+                ),
+              },
+              {
+                id: "config",
+                content: rootActions?.(
+                  addMachine ? created : undefined,
+                  connected,
+                ),
+              },
+            ]}
+          />
+        </ResourceInspector>
+      ) : selection?.kind === "public-cloud" || account ? (
+        <ResourceInspector
+          title={selection?.name ?? "公有云"}
+          onClose={() => navigate(resourceHref(null))}
+        >
+          <InspectorSections
+            key={selection?.key}
+            sections={[
+              {
+                id: "info",
+                content: (
+                  <>
+                    {account ? (
+                      <dl className="workbench-facts">
+                        <div>
+                          <dt>云供应商</dt>
+                          <dd>{account.provider}</dd>
+                        </div>
+                      </dl>
+                    ) : cloud.data ? (
+                      <p>已配置 {accounts.length} 个云账号。</p>
+                    ) : (
+                      <Observation at={cloud.at} error={cloud.error} />
+                    )}
+                    {account &&
+                    cloud.data?.providers.some(
+                      (provider) =>
+                        provider.id === account.provider &&
+                        provider.resourceKind === "compute",
+                    ) &&
+                    snapshot.data &&
+                    !snapshot.error &&
+                    !children.has(`cloud-account:${account.id}`) ? (
+                      <p className="muted">暂无关联虚拟机。</p>
+                    ) : null}
+                  </>
+                ),
+              },
+              {
+                id: "config",
+                content: (
+                  <PublicCloudPanel
+                    key={selection?.key}
+                    client={client}
+                    disabled={!canWrite}
+                    onUnauthorized={onUnauthorized}
+                    onAccountsChanged={() => void cloud.refresh()}
+                    {...(account ? { initialAccount: account } : {})}
+                  />
+                ),
+              },
+            ]}
+          />
+        </ResourceInspector>
+      ) : selection?.kind === "private-cloud" ? (
+        <ResourceInspector
+          title={selection.name}
+          onClose={() => navigate(resourceHref(null))}
+        >
+          <InspectorSections
+            sections={[
+              {
+                id: "info",
+                content: snapshot.data ? (
+                  <p>
+                    已登记设备{" "}
+                    {
+                      machines.filter((entry) => entry.source === "local")
+                        .length
+                    }{" "}
+                    台。
+                  </p>
+                ) : (
+                  <Observation at={snapshot.at} error={snapshot.error} />
+                ),
+              },
+            ]}
+          />
+        </ResourceInspector>
+      ) : machine && selection && "claimed" in selection ? (
+        <TopologyResourceInspector
+          key={selection.key}
+          client={client}
+          machine={machine}
+          selection={selection}
+          navigate={navigate}
+          canWrite={canWrite}
+          connected={connectionReady}
+          refreshRevision={refreshRevision}
+          refreshTopology={snapshot.refresh}
+          onUnauthorized={onUnauthorized}
+          onClose={() => navigate(resourceHref(null))}
+          onEngineRegistered={() => {
+            setExpanded((current) => new Set([...current, selection.key]));
+            void snapshot.refresh();
+          }}
+          nodeActions={nodeActions}
+        />
+      ) : null}
     </div>
   );
 }

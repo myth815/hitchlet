@@ -22,7 +22,7 @@ import {
   type ReadRow,
 } from "./read-projection.js";
 
-const environmentProjection = `SELECT a.id,a.purpose,a.ticket_id,t.consumer_id,t.phase,
+const environmentProjection = `SELECT a.id,CASE WHEN base.allocation_id IS NOT NULL THEN 'infrastructure' ELSE a.purpose END AS purpose,a.ticket_id,t.consumer_id,t.phase,
   a.generation,a.control_version,a.desired_state,a.observed_state,a.cleanup_status,a.manifest_complete,
   ${cleanupRunningSql} AS cleanup_running,a.created_at_ms,a.updated_at_ms,
   a.machine_id,a.node_id,a.runtime_identity_id,a.resource_contract_json,t.request_json,
@@ -44,7 +44,7 @@ const environmentProjection = `SELECT a.id,a.purpose,a.ticket_id,t.consumer_id,t
   JOIN image_artifacts ia ON ia.id=a.image_artifact_id
   JOIN image_versions iv ON iv.id=ia.image_version_id JOIN images i ON i.id=iv.image_id
   LEFT JOIN capacity_pools p ON p.id=(SELECT c.pool_id FROM capacity_claims c WHERE c.allocation_id=a.id ORDER BY c.created_at_ms,c.id LIMIT 1)
-  LEFT JOIN allocations parent ON parent.id=p.parent_allocation_id AND parent.purpose='infrastructure'
+  LEFT JOIN allocations parent ON parent.id=p.parent_allocation_id
   LEFT JOIN hyperv_ubuntu_bases base ON base.allocation_id=a.id
   LEFT JOIN resolved_provision_contracts resolved ON resolved.id=a.resolved_provision_contract_id
   LEFT JOIN operations o ON o.id=(SELECT candidate.id FROM operations candidate
@@ -105,7 +105,9 @@ export class SQLiteEnvironmentReadStore implements EnvironmentReadStore {
 
   public async environmentTicket(id: string): Promise<string | null> {
     const row = await this.storage.get<{ readonly ticket_id: unknown }>(
-      "SELECT ticket_id FROM allocations WHERE id=? AND purpose='tenant'",
+      `SELECT a.ticket_id FROM allocations a
+       WHERE a.id=? AND a.purpose='tenant'
+         AND NOT EXISTS(SELECT 1 FROM hyperv_ubuntu_bases b WHERE b.allocation_id=a.id)`,
       [id],
     );
     return typeof row?.ticket_id === "string" ? row.ticket_id : null;

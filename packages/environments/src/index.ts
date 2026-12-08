@@ -1,6 +1,10 @@
 export { resourceManifest } from "./resource-manifest.js";
 export { Environment } from "./environment.js";
 export {
+  VirtualMachineResourceNode,
+  ContainerResourceNode,
+} from "./resource-node-status.js";
+export {
   HyperVUbuntuEnvironment,
   HyperVUbuntuReclamation,
   type HyperVUbuntuDrainDecision,
@@ -22,11 +26,13 @@ export {
 } from "./provision-contract.js";
 export type {
   BindHyperVUbuntuDocker,
+  HyperVGuestDockerProof,
   HyperVUbuntuBaseRecord,
   HyperVUbuntuCandidate,
-  HyperVUbuntuDockerConnection,
   HyperVUbuntuReclamationStore,
   HyperVUbuntuStore,
   HyperVUbuntuWriteOutcome,
   ReserveHyperVUbuntu,
 } from "./hyperv-ubuntu-store.js";
+
+export { VirtualMachine } from "./virtual-machine.js";

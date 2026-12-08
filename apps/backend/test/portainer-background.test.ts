@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ControllerBackgroundLoops } from "../src/entrypoints/background/controller-lanes.js";
+import {
+  ControllerBackgroundLoops,
+  refreshProviderObservations,
+} from "../src/entrypoints/background/controller-lanes.js";
+import { backgroundFailureLogFields } from "../src/bootstrap/logging/background-failures.js";
 
 function deferred() {
   let resolve!: () => void;
@@ -10,6 +14,82 @@ function deferred() {
 afterEach(() => vi.useRealTimers());
 
 describe("Portainer background loops", () => {
+  it("finishes other providers and disk observations before reporting the original Tart failure", async () => {
+    const calls: string[] = [];
+    const result = { checked: 0, refreshed: 0, unhealthy: 0, expired: 0 };
+    const tartFailure = new Error("synthetic Tart write failure");
+    const admin = {
+      async refreshDockerObservations() {
+        calls.push("docker");
+        return result;
+      },
+      async refreshTartObservations() {
+        calls.push("tart");
+        throw tartFailure;
+      },
+      async refreshHyperVObservations() {
+        calls.push("hyperv");
+        return result;
+      },
+    };
+    const failed = deferred();
+    const onFailure = vi.fn(() => failed.resolve());
+    const loops = new ControllerBackgroundLoops({
+      refreshObservations: () =>
+        refreshProviderObservations(
+          admin,
+          async () => {
+            calls.push("disks");
+          },
+          true,
+        ),
+      reconcile: async () => undefined,
+      reconcileLeaseIntents: async () => undefined,
+      onReconcileSuccess: () => undefined,
+      onLeaseSuccess: () => undefined,
+      onFailure,
+    });
+
+    loops.start();
+    try {
+      await failed.promise;
+      expect(calls).toEqual(["docker", "tart", "hyperv", "disks"]);
+      expect(onFailure).toHaveBeenCalledExactlyOnceWith(
+        "observation",
+        tartFailure,
+      );
+    } finally {
+      await loops.close();
+    }
+  });
+
+  it("keeps native passes disabled in Portainer mode and preserves multiple errors", async () => {
+    const providerError = new RangeError("synthetic provider failure");
+    const diskError = new TypeError("synthetic disk failure");
+    const admin = {
+      refreshDockerObservations: vi.fn().mockRejectedValue(providerError),
+      refreshTartObservations: vi.fn(),
+      refreshHyperVObservations: vi.fn(),
+    };
+    const observeDisks = vi.fn().mockRejectedValue(diskError);
+    const outcome = refreshProviderObservations(admin, observeDisks, false);
+
+    await expect(outcome).rejects.toMatchObject({
+      errors: [providerError, diskError],
+    });
+    expect(admin.refreshTartObservations).not.toHaveBeenCalled();
+    expect(admin.refreshHyperVObservations).not.toHaveBeenCalled();
+    expect(observeDisks).toHaveBeenCalledOnce();
+    const fields = await outcome.catch((error: unknown) =>
+      backgroundFailureLogFields("observation", error),
+    );
+    expect(fields).toEqual({
+      kind: "observation",
+      errorName: "AggregateError",
+      errorNames: ["RangeError", "TypeError"],
+    });
+  });
+
   it("keeps refreshing observations while startup reconciliation is slow", async () => {
     vi.useFakeTimers();
     const reconcileGate = deferred();

@@ -109,7 +109,7 @@ async function addPortainerAuditIntent(f: Awaited<ReturnType<typeof fixture>>) {
   const id = randomUUID();
   await f.storage.run(
     `INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
-     SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,'allocation.provision','integrity-audit-fixture',?,'succeeded',request_hash,json_set(intent_json,'$.executionMode','portainer','$.runtimeConfig.executionMode','portainer'),result_json,?,?,?,? FROM operations WHERE id=?`,
+     SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,'allocation.provision','integrity-audit-fixture',?,'succeeded',request_hash,json_set(intent_json,'$.executionMode','docker','$.runtimeConfig.executionMode','docker'),result_json,?,?,?,? FROM operations WHERE id=?`,
     [
       id,
       `${allocation.allocation_id}:integrity-audit-fixture`,
@@ -427,7 +427,7 @@ describe("independent D05 protocol and lease review", () => {
     if (!allocation) throw new Error("Ready fixture has no allocation");
     await f.storage.run(
       `INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
-       SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,'allocation.provision','access-fixture',?,'succeeded',request_hash,json_set(intent_json,'$.executionMode','portainer'),?,?,?,?
+       SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,'allocation.provision','access-fixture',?,'succeeded',request_hash,json_set(intent_json,'$.executionMode','docker'),?,?,?,?
        FROM operations WHERE allocation_id=? AND kind='allocation.provision' ORDER BY created_at_ms DESC LIMIT 1`,
       [
         randomUUID(),
@@ -449,7 +449,7 @@ describe("independent D05 protocol and lease review", () => {
         DATA_DIR: f.dataDir,
         GUI_DIR: join(f.dir, "no-gui"),
         LOG_LEVEL: "silent",
-        EXECUTION_MODE: "portainer",
+        EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: keyFile,
       }),
       { storage: f.storage, secrets },
@@ -505,7 +505,7 @@ describe("independent D05 protocol and lease review", () => {
         DATA_DIR: f.dataDir,
         GUI_DIR: join(f.dir, "no-gui"),
         LOG_LEVEL: "silent",
-        EXECUTION_MODE: "portainer",
+        EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: keyFile,
       }),
       { storage, secrets },
@@ -1673,7 +1673,7 @@ describe("independent D05 protocol and lease review", () => {
     );
     if (!node) throw new Error("Missing fixture node");
     await f.storage.run(
-      "UPDATE nodes SET config_json=json_object('executionMode','portainer'),observed_at_ms=0,capabilities_json=json_set(capabilities_json,'$.expiresAt','2000-01-01T00:00:00.000Z') WHERE id=?",
+      "UPDATE nodes SET config_json=json_object('executionMode','docker'),observed_at_ms=0,capabilities_json=json_set(capabilities_json,'$.expiresAt','2000-01-01T00:00:00.000Z') WHERE id=?",
       [node.id],
     );
     f.setTime(f.now() + 3_700_000);

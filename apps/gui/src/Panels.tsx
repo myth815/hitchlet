@@ -14,75 +14,6 @@ import {
 } from "./format.js";
 import { decodePrepared, preparedHint, type SavedCommand } from "./prepared.js";
 
-export function HealthPanel({
-  health,
-  error,
-  onRetry,
-}: {
-  health: Awaited<ReturnType<HitchletClient["health"]>> | null;
-  error: string;
-  onRetry?: () => void;
-}) {
-  const ready = !error && health?.recoveryState === "ready";
-  return (
-    <section className="health-panel" aria-label="控制面状态">
-      <div className="health-head">
-        <h2>控制面</h2>
-        <span className={`status-pill ${ready ? "good" : "warn"}`}>
-          {error
-            ? "连接不可用"
-            : ready
-              ? "运行正常"
-              : health?.recoveryState === "recovering"
-                ? "恢复中"
-                : health?.recoveryState === "unavailable"
-                  ? "不可用"
-                  : "读取中"}
-        </span>
-        <span className="connection-mode">
-          {error
-            ? "观测未知"
-            : !health
-              ? "正在连接控制器…"
-              : health.executionMode === "simulator"
-                ? "Simulator · 本机模拟"
-                : health.executionMode === "disabled"
-                  ? "执行器未启用"
-                  : health.executionMode === "tart"
-                    ? "Tart · 本机虚拟机"
-                    : "Portainer Docker"}
-        </span>
-        {error && onRetry ? (
-          <button className="secondary-button" onClick={onRetry}>
-            重试连接
-          </button>
-        ) : null}
-      </div>
-      {error ? (
-        <div className="connection-error">
-          <p>暂时无法读取控制器，当前状态未知。恢复连接前不能提交环境操作。</p>
-          <details>
-            <summary>错误详情</summary>
-            <p>{error}</p>
-          </details>
-        </div>
-      ) : health?.executionMode === "simulator" ? (
-        <p className="simulator-banner">
-          模拟环境，未连接真实 Docker/SSH；离线租约强制执行不受支持。
-        </p>
-      ) : health?.executionMode === "disabled" ? (
-        <p className="muted-banner">Ticket 可查询，但环境执行不可用。</p>
-      ) : health?.executionMode === "portainer" ||
-        health?.executionMode === "tart" ? (
-        <details className="mode-details">
-          <summary>执行范围与限制</summary>
-          <p>节点状态单独显示，离线租约强制执行不受支持。</p>
-        </details>
-      ) : null}
-    </section>
-  );
-}
-
 export function LoginPanel({
   token,
   onToken,
@@ -247,6 +178,7 @@ export function TicketListPanel({
 }
 
 export function AcquirePanel(props: {
+  target?: { readonly nodeId: string; readonly kind: "container" | "vm" };
   images: readonly ImageSummary[];
   canOperate: boolean;
   busy: boolean;

@@ -36,8 +36,8 @@ export type Architecture = "amd64" | "arm64";
 /** 操作系统族；分别用于物理宿主与镜像客体时，以字段上下文为准。 */
 export type HostOs = "linux" | "windows" | "macos";
 
-/** 调度后端标识。portainer 为当前交付；hyperv/tart 为后置扩展。 */
-export type ProviderKind = "portainer" | "hyperv" | "tart";
+/** 调度后端标识。Docker 通过原生 SSH 交付容器，Hyper-V 和 Tart 交付虚拟机。 */
+export type ProviderKind = "docker" | "hyperv" | "tart";
 
 /** 通过物理宿主 Agent 执行的 VM 后端；不包含 Docker 管理入口。 */
 export type NativeProviderKind = "hyperv" | "tart";

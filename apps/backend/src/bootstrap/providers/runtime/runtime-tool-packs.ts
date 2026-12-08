@@ -13,7 +13,7 @@ import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 import { runtimeAgentTransport } from "./runtime-credentials.js";
 
 /** Immutable Controller binding of a current owned Docker workload. */
-export type PortainerToolPackTarget = Readonly<{
+export type DockerToolPackTarget = Readonly<{
   allocationId: string;
   generation: number;
   containerId: string;
@@ -62,7 +62,7 @@ async function resolveToolRuntime(
   storage: Storage,
   secrets: SecretReader,
   installationId: string,
-  target: PortainerToolPackTarget,
+  target: DockerToolPackTarget,
   revalidate?: () => Promise<void>,
 ) {
   const runtime = await new SQLiteRuntimeBindings(storage).toolRuntime(target);
@@ -97,11 +97,11 @@ async function resolveToolRuntime(
  * @param revalidate - Checks original owner, Lease and workload just before the request.
  * @returns Read-only mount evidence from the original container namespace.
  */
-export async function attachPortainerToolPack(
+export async function attachDockerToolPack(
   storage: Storage,
   secrets: SecretReader,
   installationId: string,
-  target: PortainerToolPackTarget,
+  target: DockerToolPackTarget,
   digest: string,
   operationId: string,
   toolId: string,
@@ -140,11 +140,11 @@ export async function attachPortainerToolPack(
  * @param toolId - Configured package key.
  * @returns Confirmation that the original workload no longer sees the binding.
  */
-export async function detachPortainerToolPack(
+export async function detachDockerToolPack(
   storage: Storage,
   secrets: SecretReader,
   installationId: string,
-  target: PortainerToolPackTarget,
+  target: DockerToolPackTarget,
   toolId: string,
 ): Promise<
   Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Detach }>

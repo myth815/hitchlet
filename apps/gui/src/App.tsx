@@ -24,7 +24,6 @@ import {
 } from "./prepared.js";
 import {
   AcquirePanel,
-  HealthPanel,
   LoginPanel,
   RecoveryPanel,
   TicketListPanel,
@@ -32,6 +31,7 @@ import {
 import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
 import { ConsoleShell } from "./ConsoleShell.js";
+import { ArtifactSourcesWorkspace } from "./ArtifactSourcesWorkspace.js";
 import { LegacyEnvironmentLink } from "./LegacyEnvironmentLink.js";
 import {
   EnvironmentWorkspace,
@@ -214,7 +214,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const environmentHome = workspaceHref("environments", null, {
     scope: fullAdmin ? "managed" : null,
   });
-  const activePage = tenantOnly ? "tickets" : route.page;
+  const activePage = tenantOnly ? "tickets" : route.page === "sources" && !fullAdmin ? "environments" : route.page;
   const legacyEnvironmentId =
     tenantOnly && route.page === "environments" && route.view !== "acquire"
       ? route.id
@@ -222,14 +222,22 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const view =
     (principal && route.isHome) || legacyEnvironmentId
       ? "landing"
-      : route.view === "acquire" &&
+      : activePage === "sources"
+        ? "sources"
+        : route.view === "acquire" &&
           (tenantOnly || route.page === "environments")
         ? "acquire"
         : activePage === "tickets"
           ? managedTickets
             ? "managed-tickets"
             : "tickets"
-          : route.view === "topology" && fullAdmin
+          : fullAdmin &&
+              (route.view === "topology" ||
+                route.view === "maintenance" ||
+                (route.managed &&
+                  !route.view &&
+                  !route.id &&
+                  route.environmentFilter === "active"))
             ? "topology"
             : route.view === "maintenance" && canManage
               ? "management"
@@ -250,7 +258,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       view: "acquire",
     },
   );
-  const [healthRefresh, setHealthRefresh] = React.useState(0);
   const [loginBusy, setLoginBusy] = React.useState(false);
   const logoutOwner = React.useRef(readLogoutPending());
   const [logoutStatus, setLogoutStatus] = React.useState<
@@ -489,7 +496,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [client, healthRefresh]);
+  }, [client]);
 
   const refreshList = React.useCallback(async () => {
     if (!principal || !listScope || activeListScope.current !== listScope)
@@ -932,13 +939,15 @@ export function App({ client: injected }: { client?: HitchletClient }) {
 
   const viewTitle = !principal
     ? "连接计算资源控制台"
-    : view === "acquire"
-      ? "申请环境"
-      : tenantOnly
-        ? "我的 Ticket"
-        : activePage === "tickets"
-          ? "Ticket"
-          : "环境工作台";
+    : view === "sources"
+      ? "源管理"
+      : view === "acquire"
+        ? "申请环境"
+        : tenantOnly
+          ? "我的 Ticket"
+          : activePage === "tickets"
+            ? "Ticket"
+            : "环境工作台";
   const nextStep = !ticket
     ? ""
     : {
@@ -958,6 +967,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   return (
     <ConsoleShell
       active={activePage}
+      showSources={fullAdmin}
       {...(!tenantOnly ? { environmentHref: environmentHome } : {})}
       onNavigate={navigate}
       showNavigation={!!principal}
@@ -968,93 +978,106 @@ export function App({ client: injected }: { client?: HitchletClient }) {
           }
         : {})}
     >
-      <main className="workbench">
-        <header className="workbench-header">
-          <h1 className="workbench-title">{viewTitle}</h1>
-          {principal && activePage === "environments" ? (
-            <nav className="workbench-subnav" aria-label="环境视图">
-              <a
-                href="/environments"
-                aria-current={
-                  view === "environments" && !route.managed ? "page" : undefined
-                }
-                onClick={(event) => followWorkspaceLink(event, navigate)}
-              >
-                我的环境
-              </a>
-              {fullAdmin ? (
-                <>
-                  <a
-                    href="/environments?scope=managed"
-                    aria-current={
-                      view === "environments" && route.managed
-                        ? "page"
-                        : undefined
-                    }
-                    onClick={(event) => followWorkspaceLink(event, navigate)}
-                  >
-                    纳管环境
-                  </a>
-                  <a
-                    href="/environments?view=topology"
-                    aria-current={view === "topology" ? "page" : undefined}
-                    onClick={(event) => followWorkspaceLink(event, navigate)}
-                  >
-                    资源拓扑
-                  </a>
-                </>
-              ) : null}
-              {canManage ? (
+      <main
+        className={
+          view === "topology"
+            ? "workbench workbench-resource-page"
+            : "workbench"
+        }
+      >
+        {view !== "topology" ? (
+          <header className="workbench-header">
+            <h1 className="workbench-title">{viewTitle}</h1>
+            {principal && activePage === "environments" ? (
+              <nav className="workbench-subnav" aria-label="环境视图">
                 <a
-                  href="/environments?view=maintenance"
-                  aria-current={view === "management" ? "page" : undefined}
+                  href="/environments"
+                  aria-current={
+                    view === "environments" && !route.managed
+                      ? "page"
+                      : undefined
+                  }
                   onClick={(event) => followWorkspaceLink(event, navigate)}
                 >
-                  管理工作台
+                  我的环境
                 </a>
-              ) : null}
+                {fullAdmin ? (
+                  <>
+                    <a
+                      href="/environments?scope=managed"
+                      aria-current={
+                        view === "environments" && route.managed
+                          ? "page"
+                          : undefined
+                      }
+                      onClick={(event) => followWorkspaceLink(event, navigate)}
+                    >
+                      纳管环境
+                    </a>
+                    <a
+                      href="/environments?view=topology"
+                      onClick={(event) => followWorkspaceLink(event, navigate)}
+                    >
+                      资源拓扑
+                    </a>
+                  </>
+                ) : null}
+                {canManage ? (
+                  <a
+                    href="/environments?view=maintenance"
+                    aria-current={view === "management" ? "page" : undefined}
+                    onClick={(event) => followWorkspaceLink(event, navigate)}
+                  >
+                    管理工作台
+                  </a>
+                ) : null}
+                <a
+                  href={acquireHref}
+                  aria-current={view === "acquire" ? "page" : undefined}
+                  onClick={(event) => followWorkspaceLink(event, navigate)}
+                >
+                  申请环境
+                </a>
+              </nav>
+            ) : null}
+            {principal && activePage === "tickets" && canReadManagedTickets ? (
+              <nav className="workbench-subnav" aria-label="Ticket 范围">
+                <a
+                  href="/tickets"
+                  aria-current={!managedTickets ? "page" : undefined}
+                  onClick={(event) => followWorkspaceLink(event, navigate)}
+                >
+                  我的 Ticket
+                </a>
+                <a
+                  href="/tickets?scope=managed"
+                  aria-current={managedTickets ? "page" : undefined}
+                  onClick={(event) => followWorkspaceLink(event, navigate)}
+                >
+                  授权范围
+                </a>
+              </nav>
+            ) : null}
+            {principal &&
+            activePage === "tickets" &&
+            view !== "acquire" &&
+            view !== "landing" ? (
               <a
+                className="workbench-link"
                 href={acquireHref}
-                aria-current={view === "acquire" ? "page" : undefined}
                 onClick={(event) => followWorkspaceLink(event, navigate)}
               >
                 申请环境
               </a>
-            </nav>
-          ) : null}
-          {principal && activePage === "tickets" && canReadManagedTickets ? (
-            <nav className="workbench-subnav" aria-label="Ticket 范围">
-              <a
-                href="/tickets"
-                aria-current={!managedTickets ? "page" : undefined}
-                onClick={(event) => followWorkspaceLink(event, navigate)}
-              >
-                我的 Ticket
-              </a>
-              <a
-                href="/tickets?scope=managed"
-                aria-current={managedTickets ? "page" : undefined}
-                onClick={(event) => followWorkspaceLink(event, navigate)}
-              >
-                授权范围
-              </a>
-            </nav>
-          ) : null}
-          {principal &&
-          activePage === "tickets" &&
-          view !== "acquire" &&
-          view !== "landing" ? (
-            <a
-              className="workbench-link"
-              href={acquireHref}
-              onClick={(event) => followWorkspaceLink(event, navigate)}
-            >
-              申请环境
-            </a>
-          ) : null}
-        </header>
+            ) : null}
+          </header>
+        ) : null}
         {fullAdmin && issuedCredential ? (
-          <section className="panel">
+          <section
+            className={
+              view === "topology" ? "panel resource-credential" : "panel"
+            }
+          >
             <h2>新控制 token（立即安全保存）</h2>
             <textarea
               aria-label="新控制 token"
@@ -1070,21 +1093,20 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             </button>
           </section>
         ) : null}
-        <HealthPanel
-          health={health}
-          error={healthError}
-          onRetry={() => setHealthRefresh((n) => n + 1)}
-        />
         {principal?.scopes.includes("events:read") ? (
-          <EventUpdates
-            key={`events:${principal.consumerId}`}
-            client={client}
-            onRefresh={() => {
-              setRefreshRevision((value) => value + 1);
-              if (view === "tickets") void refreshList();
-              if (selectedId) void refreshDetail(selectedId);
-            }}
-          />
+          <div
+            className={view === "topology" ? "resource-live-events" : undefined}
+          >
+            <EventUpdates
+              key={`events:${principal.consumerId}`}
+              client={client}
+              onRefresh={() => {
+                setRefreshRevision((value) => value + 1);
+                if (view === "tickets") void refreshList();
+                if (selectedId) void refreshDetail(selectedId);
+              }}
+            />
+          </div>
         ) : null}
         {principal && (view === "management" || view === "managed-tickets") ? (
           <ManagementConsole
@@ -1165,6 +1187,9 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                 onUnauthorized={safeError}
               />
             ) : null}
+            {view === "sources" ? (
+              <ArtifactSourcesWorkspace client={client.artifactSources} onUnauthorized={safeError} />
+            ) : null}
             {view === "environments" ? (
               <EnvironmentWorkspace
                 key={`${principal.consumerId}:${route.managed}`}
@@ -1179,13 +1204,34 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             ) : null}
             {view === "topology" ? (
               <TopologyWorkspace
+                key={principal.consumerId}
                 client={client}
                 route={route}
                 navigate={navigate}
-                connected={!!health && !healthError}
+                connection={
+                  healthError
+                    ? "unavailable"
+                    : health
+                      ? "connected"
+                      : "connecting"
+                }
                 canWrite={fullAdmin && !!health && !healthError}
                 refreshRevision={refreshRevision}
                 onUnauthorized={safeError}
+                rootActions={(onMachineCreated, topologyConnected) => (
+                  <ManagementConsole
+                    key={onMachineCreated ? "add-machine" : "installation"}
+                    resourceInspector
+                    client={client}
+                    principal={principal}
+                    connected={topologyConnected}
+                    onCredentialIssued={onCredentialIssued}
+                    onUnauthorized={safeError}
+                    {...(onMachineCreated
+                      ? { machineCreation: onMachineCreated }
+                      : {})}
+                  />
+                )}
                 nodeActions={(nodeId, onTopologyRefresh, topologyConnected) => (
                   <ManagementConsole
                     key={nodeId}
@@ -1680,6 +1726,19 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             ) : null}
             <div hidden={view !== "acquire"}>
               <AcquirePanel
+                key={
+                  view === "acquire" && route.requestedKind && route.nodeId
+                    ? `${route.nodeId}:${route.requestedKind}`
+                    : null
+                }
+                {...(view === "acquire" && route.nodeId && route.requestedKind
+                  ? {
+                      target: {
+                        nodeId: route.nodeId,
+                        kind: route.requestedKind,
+                      },
+                    }
+                  : {})}
                 images={images}
                 canOperate={canOperate}
                 busy={!!busy}

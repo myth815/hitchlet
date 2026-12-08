@@ -20,7 +20,7 @@ export function registrationHardware(
     typeof evidence.unmanagedContainerCount === "number"
       ? evidence.unmanagedContainerCount
       : 0;
-  if (provider === "portainer")
+  if (provider === "docker")
   {
     if (
       typeof evidence.os !== "string" ||

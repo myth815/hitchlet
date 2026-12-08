@@ -1,7 +1,12 @@
 import type { TartSshProbeEvidence } from "./tart-provider.js";
-import { runSshReadinessCommand } from "@hitchlet/provider-ssh";
+import {
+  guestOsRelease,
+  linuxGuestReleaseCommand,
+  runSshReadinessCommand,
+} from "@hitchlet/provider-ssh";
 const REMOTE_CHECK =
   "id -un && uname -s && uname -m && test -w /tmp && printf 'hitchlet-scratch-writable\\n'";
+const MACOS_RELEASE = "sw_vers -productVersion 2>/dev/null | sed 's/^/macOS /'";
 export type TartSshProbeInput = Readonly<{
   host: string;
   port: number;
@@ -12,6 +17,7 @@ export type TartSshProbeInput = Readonly<{
   clientPublicKeyFingerprint: string;
   guestOS: "linux" | "macos";
   architecture: "arm64";
+  includeOsRelease?: boolean;
   deadlineMs: number;
 }>;
 
@@ -20,7 +26,12 @@ export async function probeTartSsh(
   input: TartSshProbeInput,
   now = Date.now,
 ): Promise<TartSshProbeEvidence> {
-  const output = await runSshReadinessCommand(input, REMOTE_CHECK, "Tart", now);
+  const releaseCheck =
+    input.guestOS === "macos" ? MACOS_RELEASE : linuxGuestReleaseCommand;
+  const command = input.includeOsRelease
+    ? `${REMOTE_CHECK} && (${releaseCheck})`
+    : REMOTE_CHECK;
+  const output = await runSshReadinessCommand(input, command, "Tart", now);
   const lines = output.stdout.replace(/\r/g, "").trimEnd().split("\n");
   const observedOS =
     lines[1] === "Darwin"
@@ -32,7 +43,7 @@ export async function probeTartSsh(
     lines[2] === "arm64" || lines[2] === "aarch64" ? "arm64" : undefined;
   if (
     output.exitCode !== 0 ||
-    lines.length !== 4 ||
+    (lines.length !== 4 && !(input.includeOsRelease && lines.length === 5)) ||
     lines[0] !== input.username ||
     observedOS !== input.guestOS ||
     observedArch !== input.architecture ||
@@ -40,6 +51,7 @@ export async function probeTartSsh(
   ) {
     throw new Error("Tart SSH guest facts or scratch check did not match");
   }
+  const release = guestOsRelease(lines[4]);
   return {
     authenticated: true,
     username: input.username,
@@ -48,5 +60,6 @@ export async function probeTartSsh(
     guestOS: observedOS,
     architecture: observedArch,
     scratchWritable: true,
+    ...(release ? { guestOsRelease: release } : {}),
   };
 }

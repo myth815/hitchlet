@@ -1,7 +1,24 @@
+import {
+  EngineDeploymentReceiptSchema,
+  EngineDeploymentViewSchema,
+  type EngineDeploymentReceipt,
+  type EngineDeploymentView,
+  PublicCloudAccountSchema,
+  PublicCloudAccountsViewSchema,
+  SavePublicCloudAccountSchema,
+  type PublicCloudAccount,
+  type PublicCloudAccountsView,
+  type SavePublicCloudAccount,
+  HostEnrollmentInvitationSchema,
+  HostEnrollmentSshSchema,
+  HostEnrollmentStartSchema,
+  HostEnrollmentStatusSchema,
+  type HostEnrollmentSsh,
+  type HostEnrollmentStart,
+} from "@hitchlet/contracts/admin";
 import { parseResponse } from "./response.js";
 import {
   AdminSchemas as S,
-  type PortainerConnectionInput,
   type TartConnectionInput,
   type MachineInput,
   type NodeInput,
@@ -23,6 +40,48 @@ const path = encodeURIComponent;
 /** Registration/configuration uses fixed references, one-shot writes and the shared contracts. Keep each key until its journal receipt is known. */
 export class InventoryCommands {
   constructor(private readonly http: HttpTransport) {}
+  /** Reads the engine deployment attached to the selected machine. */
+  engineDeployment(machineId: string): Promise<EngineDeploymentView> {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/engine-deployment`,
+      "GET",
+      undefined,
+      (value) => parseResponse(EngineDeploymentViewSchema, value),
+    );
+  }
+
+  /** Starts or resumes the durable deployment on the selected machine. */
+  deployEngine(machineId: string): Promise<EngineDeploymentReceipt> {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/engine-deployment`,
+      "POST",
+      {},
+      (value) => parseResponse(EngineDeploymentReceiptSchema, value),
+      { key: `engine-deployment:${machineId}`, retry: false },
+    );
+  }
+
+  /** Reads cloud configuration and available provider adapters. */
+  cloudAccounts(): Promise<PublicCloudAccountsView> {
+    return this.http.request("/v1/cloud-accounts", "GET", undefined, (value) =>
+      parseResponse(PublicCloudAccountsViewSchema, value),
+    );
+  }
+
+  /** Saves a cloud account without placing its credentials in prepared request storage. */
+  saveCloudAccount(
+    id: string,
+    body: SavePublicCloudAccount,
+  ): Promise<PublicCloudAccount> {
+    return this.http.request(
+      "/v1/cloud-accounts/" + path(id),
+      "PUT",
+      SavePublicCloudAccountSchema.parse(body),
+      (value) => parseResponse(PublicCloudAccountSchema, value),
+      { key: `public-cloud:${id}:${body.version}`, retry: false },
+    );
+  }
+
   updateNetworkDeny(body: ManagementDenyUpdate, key: string) {
     return this.http.request(
       "/v1/admin/network-deny",
@@ -43,15 +102,6 @@ export class InventoryCommands {
       "GET",
       undefined,
       (v) => parseResponse(S.ProviderConnectionViewSchema.array(), v),
-    );
-  }
-  discover(body: PortainerConnectionInput, key: string) {
-    return this.http.request(
-      "/v1/provider-connections",
-      "POST",
-      S.PortainerConnectionInputSchema.parse(body),
-      (v) => parseResponse(S.ProviderOperationReceiptSchema, v),
-      { key, retry: false },
     );
   }
   discoverTart(body: TartConnectionInput, key: string) {
@@ -106,44 +156,43 @@ export class InventoryCommands {
       { key, retry: false },
     );
   }
-  proposeRevision(id: string, body: PortainerConnectionInput, key: string) {
+  /** Starts one enrollment identified by the caller-provided operation UUID. */
+  startHostEnrollment(body: HostEnrollmentStart) {
     return this.http.request(
-      `/v1/provider-connections/${path(id)}/revisions`,
+      "/v1/host-enrollments",
       "POST",
-      S.PortainerConnectionInputSchema.parse(body),
-      (v) => parseResponse(S.ProviderOperationReceiptSchema, v),
-      { key, retry: false },
+      HostEnrollmentStartSchema.parse(body),
+      (value) => parseResponse(HostEnrollmentInvitationSchema, value),
+      { key: body.id, retry: false },
     );
   }
-  proposal(id: string) {
+  /** Reads progress without retrieving SSH credentials or the invitation. */
+  hostEnrollment(id: string) {
     return this.http.request(
-      `/v1/provider-connection-proposals/${path(id)}`,
+      "/v1/host-enrollments/" + path(id),
       "GET",
       undefined,
-      (v) => parseResponse(S.ProviderOperationReceiptSchema, v),
+      (value) => parseResponse(HostEnrollmentStatusSchema, value),
     );
   }
-  retryProposal(id: string, key: string) {
+  /** Supplies a first-connection SSH credential for this attempt only. */
+  runHostEnrollment(id: string, input: HostEnrollmentSsh) {
     return this.http.request(
-      `/v1/provider-connection-proposals/${path(id)}/retry`,
+      "/v1/host-enrollments/" + path(id) + "/run",
+      "POST",
+      HostEnrollmentSshSchema.parse(input),
+      (value) => parseResponse(HostEnrollmentStatusSchema, value),
+      { key: "host-enrollment:" + id + ":run", retry: false },
+    );
+  }
+  /** Rechecks the dedicated SSH connection and updates the hardware inventory. */
+  verifyHostEnrollment(id: string) {
+    return this.http.request(
+      "/v1/host-enrollments/" + path(id) + "/verify",
       "POST",
       {},
-      (v) => parseResponse(S.ProviderOperationReceiptSchema, v),
-      { key, retry: false },
-    );
-  }
-  activateRevision(
-    id: string,
-    revisionId: string,
-    expectedVersion: number,
-    key: string,
-  ) {
-    return this.http.request(
-      `/v1/provider-connections/${path(id)}/activate-revision`,
-      "POST",
-      S.ConnectionActivationSchema.parse({ revisionId }),
-      (v) => parseResponse(S.ConnectionActivationReceiptSchema, v),
-      { key, expectedVersion, retry: false },
+      (value) => parseResponse(HostEnrollmentStatusSchema, value),
+      { key: "host-enrollment:" + id + ":verify", retry: false },
     );
   }
   createMachine(body: MachineInput, key: string) {

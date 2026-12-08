@@ -1,5 +1,8 @@
+import type { HitchletPlatformConsumer } from "@hitchlet/contracts/admin";
 import type { ResourceAmounts, ResourceContract } from "@hitchlet/contracts";
+import type { PlacedPlatformTicket } from "@hitchlet/contracts/ticket-admission";
 import type {
+  DirectDockerEvidence,
   HyperVUbuntuRequest,
   HyperVUbuntuView,
 } from "@hitchlet/contracts/admin";
@@ -13,6 +16,10 @@ import type {
 export interface HyperVUbuntuBaseRecord {
   /** Stable parent allocation identity. */
   readonly id: string;
+  /** Hitchlet’s Ticket that owns the environment. */
+  readonly ticketId: string | null;
+  /** The platform Consumer’s lease over the VM. */
+  readonly leaseId: string | null;
   /** Hash of the original reservation request for replay. */
   readonly requestHash: string;
   /** Hash of the original Docker attachment request, if applied. */
@@ -81,7 +88,7 @@ export interface HyperVUbuntuCandidate {
   readonly denyRevisionId: string;
 }
 
-/** Verified Portainer connection facts used when attaching a child Engine. */
+/** Verified Docker connection facts used when attaching a child Engine. */
 export interface HyperVUbuntuDockerConnection {
   /** Runtime identity related to the connection. */
   readonly runtimeIdentityId: string;
@@ -91,7 +98,7 @@ export interface HyperVUbuntuDockerConnection {
   readonly nativeId: string;
   /** Provider endpoint published on the child node. */
   readonly providerEndpointId: string;
-  /** Native evidence interpreted by the Portainer provider. */
+  /** Native evidence interpreted by the Docker provider. */
   readonly evidence: unknown;
 }
 
@@ -101,6 +108,10 @@ export interface ReserveHyperVUbuntu {
   readonly id: string;
   /** Target Hyper-V node identity. */
   readonly nodeId: string;
+  /** Issued Ticket and legal reservation prepared by Ticket admission. */
+  readonly ticket: PlacedPlatformTicket;
+  /** Initial identity for this placement, when no service Consumer exists yet. */
+  readonly consumer: HitchletPlatformConsumer;
   /** Placement and immutable catalog revisions required by the reservation. */
   readonly target: HyperVUbuntuCandidate;
   /** Stable hash for replaying the original request. */
@@ -115,6 +126,22 @@ export interface ReserveHyperVUbuntu {
   readonly now: number;
 }
 
+/** Authenticated daemon and the exact parent delivery that identified it. */
+export interface HyperVGuestDockerProof {
+  /** Generation of the parent allocation. */
+  readonly generation: number;
+  /** Successful Hyper-V provision command. */
+  readonly operationId: string;
+  /** Native VM identifier. */
+  readonly vmId: string;
+  /** Current authenticated guest address. */
+  readonly guestHost: string;
+  /** Encrypted credential reference for the verified guest account. */
+  readonly secretVersionRef: string;
+  /** Native daemon evidence recorded by the Docker provider. */
+  readonly evidence: DirectDockerEvidence;
+}
+
 /** One proved child Engine attachment and delegated capacity. */
 export interface BindHyperVUbuntuDocker {
   /** Parent allocation identity. */
@@ -123,10 +150,8 @@ export interface BindHyperVUbuntuDocker {
   readonly hash: string;
   /** Display name of the registered child. */
   readonly name: string;
-  /** Connection verified to point at the same Engine as the guest proof. */
-  readonly connectionId: string;
-  /** Observed connection and its revision. */
-  readonly connection: HyperVUbuntuDockerConnection;
+  /** Guest SSH evidence committed with the child pool. */
+  readonly proof: HyperVGuestDockerProof;
   /** Physical machine associated with the parent allocation. */
   readonly machineId: string;
   /** Parent allocation revision read with the running-state evidence. */
@@ -172,14 +197,6 @@ export interface HyperVUbuntuStore extends HyperVUbuntuReclamationStore {
    * @returns Whether the previously observed facts still allowed the reservation.
    */
   reserve(input: ReserveHyperVUbuntu): Promise<HyperVUbuntuWriteOutcome>;
-  /**
-   * Resolves a verified connection for the prospective child node.
-   * @param id - Portainer connection identity.
-   * @returns Verified facts when a usable connection exists.
-   */
-  dockerConnection(
-    id: string,
-  ): Promise<HyperVUbuntuDockerConnection | undefined>;
   /**
    * Writes the child relationship and its delegated pool atomically.
    * @param input - Attachment decision and proof bound to the parent.

@@ -103,13 +103,7 @@ try {
   let lateReadyCode = null;
   let claimed = null;
   if (input.mode === "before-expiry" || input.mode === "unknown-empty") {
-    const admin = new AdminService(
-      db,
-      async () => {
-        throw new Error("No Provider probe expected");
-      },
-      now,
-    );
+    const admin = new AdminService(db, now);
     await admin.cancelValidation(input.validationId);
     if (input.snapshot)
       try {

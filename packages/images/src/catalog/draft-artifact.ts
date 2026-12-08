@@ -11,8 +11,8 @@ import type { ImageMinimumResources } from "../qualification/types.js";
 /** Requested platform and resource envelope of a draft artifact. */
 export interface DraftArtifactPlatformInput
 {
-    /** Provider selected for the draft, defaulting to Portainer. */
-    readonly backendKind?: "portainer" | "tart" | "hyperv";
+    /** Provider selected for the draft, defaulting to Docker. */
+    readonly backendKind?: "docker" | "tart" | "hyperv";
     /** Allocatable environment kind, defaulting to a container. */
     readonly kind?: "container" | "vm";
     /** Processor architecture supplied by the image. */
@@ -168,7 +168,7 @@ export function assertDraftGatewayProvenance(
         source.versionId !== gateway.imageVersionId ||
         source.artifactRef !== gateway.artifactRef ||
         source.digest !== gateway.digest ||
-        source.provider !== "portainer" ||
+        source.provider !== "docker" ||
         source.kind !== "container" ||
         source.architecture !== architecture ||
         source.guestOs !== "linux"
@@ -185,16 +185,16 @@ export function assertDraftGatewayProvenance(
  */
 function validateDraftPlatform(input: DraftArtifactSpecification): DraftManifestPlatform
 {
-    const provider: DraftManifestPlatform["provider"] = input.backendKind ?? "portainer";
+    const provider: DraftManifestPlatform["provider"] = input.backendKind ?? "docker";
     const kind: DraftManifestPlatform["kind"] = input.kind ?? "container";
     const guestOs: DraftManifestPlatform["guestOs"] = input.guestOs ?? "linux";
     const architecture: DraftManifestPlatform["architecture"] = input.architecture;
-    if (provider === "portainer")
+    if (provider === "docker")
     {
         validateRegistryArtifact(input.artifactRef, input.digest);
         if (kind !== "container" || guestOs !== "linux")
         {
-            throw new RangeError("Portainer artifacts must be Linux containers");
+            throw new RangeError("Docker artifacts must be Linux containers");
         }
         return { provider, kind, architecture, guestOs };
     }

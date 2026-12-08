@@ -85,6 +85,98 @@ function sharedMachine(): MachineAdmissionContext {
 }
 
 describe("Node and shared Machine admission", () => {
+  it("charges a leased backing VM to the root and the container to its child pool", () => {
+    const machine: MachineAdmissionContext = sharedMachine();
+    const backing = { cpuMillis: 2_000, memoryMiB: 4_096, scratchMiB: 2_048 };
+    const workload = { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 };
+    const parent = {
+      id: "leased-platform-vm",
+      nodeId: "n",
+      purpose: "tenant",
+      backsChildPools: true,
+      childAdmissionUntilMs: now + 5000,
+      environmentKind: "vm",
+      desiredState: "present",
+      observedState: "running",
+      cleanupStatus: "running",
+    };
+    const childPool = {
+      id: "child",
+      parentAllocationId: parent.id,
+      capacity: backing,
+      reserve,
+    };
+    const child = {
+      ...machine.nodes[0]!,
+      id: "docker",
+      poolId: childPool.id,
+    };
+    const state: MachineAdmissionContext = {
+      ...machine,
+      pools: [...machine.pools, childPool],
+      nodes: [...machine.nodes, child],
+      allocations: [
+        parent,
+        {
+          ...parent,
+          id: "container",
+          nodeId: child.id,
+          backsChildPools: false,
+        },
+      ],
+      claims: [
+        {
+          id: "vm",
+          allocationId: parent.id,
+          poolId: "root",
+          resources: backing,
+          state: "committed",
+        },
+        {
+          id: "work",
+          allocationId: "container",
+          poolId: childPool.id,
+          resources: workload,
+          state: "committed",
+        },
+      ],
+    };
+    expect(
+      evaluateMachineAdmission(state, now, child.id, workload),
+    ).toMatchObject({
+      allowed: true,
+      physicalUsage: backing,
+      workloadUsage: workload,
+    });
+    expect(evaluateMachineAdmission(state, now, child.id, workload).validBeforeMs).toBe(now + 5000);
+    expect(evaluateMachineAdmission(state, now + 5000, child.id, workload).reasonCodes)
+      .toContain("infrastructure_lease_unavailable");
+    const returned: MachineAdmissionContext = {
+      ...state,
+      allocations: [
+        { ...parent, childAdmissionUntilMs: null },
+        state.allocations[1]!,
+      ],
+    };
+    expect(evaluateMachineAdmission(returned, now, child.id, workload).reasonCodes)
+      .toContain("infrastructure_lease_unavailable");
+    expect(evaluateMachineAdmission(returned, now, parent.nodeId).allowed).toBe(true);
+    expect(
+      evaluateMachineAdmission(
+        {
+          ...state,
+          allocations: [
+            { ...parent, backsChildPools: false },
+            state.allocations[1]!,
+          ],
+        },
+        now,
+        child.id,
+        workload,
+      ).reasonCodes,
+    ).toContain("infrastructure_unavailable");
+  });
+
   it("keeps physical-root and unreleased-claim policy in Capacity", () => {
     const policy = {
       blockShutdownForAnyInteractiveSession: true,

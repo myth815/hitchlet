@@ -186,11 +186,10 @@ it("does not route a native publication verification into a Docker probe", async
     await expect(
       new ImagePublishingService(
         f.db,
-        docker,
         Date.now,
         undefined,
-        undefined,
         native,
+        docker,
       ).publish(randomUUID(), 1),
     ).rejects.toThrow();
     expect(native).toHaveBeenCalledExactlyOnceWith(

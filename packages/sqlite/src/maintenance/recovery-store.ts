@@ -94,20 +94,50 @@ export async function restoreLedger(
     await db.check();
     const time = now(),
       id = randomUUID();
+    const unsupported = await db.get(
+      `SELECT r.id FROM provider_connections c
+       JOIN provider_connection_revisions r ON r.connection_id=c.id
+       WHERE c.backend_kind='docker'
+         AND (r.endpoint_ref LIKE 'http://%' OR r.endpoint_ref LIKE 'https://%')
+         AND NOT EXISTS(SELECT 1 FROM retired_provider_credentials retired WHERE retired.revision_id=r.id)
+       LIMIT 1`,
+    );
+    if (unsupported)
+      throw new Error("Backup contains unretired Portainer credentials. Restore a backup taken after native Docker retirement.");
+    const retiredGuestConnections = `SELECT pc.id
+      FROM provider_connections pc
+      JOIN provider_connection_revisions current ON current.id=pc.current_revision_id AND current.connection_id=pc.id
+      JOIN hyperv_ubuntu_bases b ON b.allocation_id=current.provider_endpoint_id
+      JOIN allocations parent ON parent.id=b.allocation_id
+      WHERE json_extract(current.config_json,'$.scope')='hyperv-guest'
+        AND json_extract(current.config_json,'$.guestGeneration')=parent.generation
+        AND current.verified_runtime_identity_id=pc.runtime_identity_id
+        AND parent.observed_state='absent' AND parent.cleanup_status='complete'
+        AND NOT EXISTS(SELECT 1 FROM allocations child WHERE child.node_id=b.docker_node_id
+          AND (child.observed_state<>'absent' OR child.cleanup_status<>'complete'))
+        AND NOT EXISTS(SELECT 1 FROM capacity_claims claim
+          JOIN capacity_pools pool ON pool.id=claim.pool_id
+          WHERE pool.parent_allocation_id=parent.id AND claim.state<>'released')`;
     const oldConnections = await db.all<{
       connectionId: string;
       runtimeIdentityId: string;
       revisionId: string;
       secretVersionRef: string | null;
     }>(
-      "SELECT c.id connectionId,c.runtime_identity_id runtimeIdentityId,r.id revisionId,r.secret_version_ref secretVersionRef FROM provider_connections c JOIN provider_connection_revisions r ON r.connection_id=c.id WHERE c.backend_kind='portainer' AND (r.endpoint_ref LIKE 'https://%' OR r.endpoint_ref LIKE 'http://%')",
+      `SELECT c.id connectionId,c.runtime_identity_id runtimeIdentityId,r.id revisionId,r.secret_version_ref secretVersionRef
+       FROM provider_connections c JOIN provider_connection_revisions r ON r.connection_id=c.id
+       WHERE c.backend_kind='docker' AND r.endpoint_ref LIKE 'ssh://%'
+         AND json_extract(r.config_json,'$.transport')='ssh'
+         AND (c.id NOT IN (${retiredGuestConnections}) OR COALESCE(json_extract(r.config_json,'$.scope'),'')<>'hyperv-guest')`,
     );
     const nodes = await db.all<{
       id: string;
       runtime_identity_id: string;
       config_json: string;
     }>(
-      "SELECT id,runtime_identity_id,config_json FROM nodes WHERE backend_kind='portainer' AND json_extract(config_json,'$.executionMode')='portainer'",
+      `SELECT id,runtime_identity_id,config_json FROM nodes
+       WHERE backend_kind='docker' AND json_extract(config_json,'$.executionMode')='docker'
+         AND provider_connection_id NOT IN (${retiredGuestConnections})`,
     );
     const state = RecoveryStateSchema.parse({
       id,

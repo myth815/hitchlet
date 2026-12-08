@@ -208,9 +208,9 @@ export class ReturnEnvironment implements TicketEndOperations
      * Ends the owner's original Ticket and preserves any earlier terminal decision.
      * @param ticketId - Original Ticket identifier.
      * @param consumerId - Authenticated Ticket owner.
-     * @param completion - Durable request receipt to commit alongside a new termination.
+     * @param completion - Optional durable receipt for an external end command.
      */
-    public async endConsumerTicket(ticketId: string, consumerId: string, completion: IdempotencyCompletionRef): Promise<void>
+    public async endConsumerTicket(ticketId: string, consumerId: string, completion?: IdempotencyCompletionRef): Promise<void>
     {
         let ticket: TicketEndTarget | undefined = await this.store.cancelTarget(ticketId, consumerId);
         if (!ticket)
@@ -227,7 +227,7 @@ export class ReturnEnvironment implements TicketEndOperations
 
             try
             {
-                await this.terminateTicket(ticketId, consumerId, ticket, null, { completion });
+                await this.terminateTicket(ticketId, consumerId, ticket, null, completion ? { completion } : {});
                 return;
             }
             catch (error: unknown)

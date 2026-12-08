@@ -36,11 +36,15 @@ const roots = [
   ...alignedPackages,
 ];
 const alignedFiles = new Set([
+  "apps/backend/src/entrypoints/http/public-cloud-routes.ts",
+  "packages/sqlite/src/inventory/public-cloud-account-store.ts",
   "packages/sqlite/src/tooling/tool-activation-store.ts",
   "packages/environments/src/environment.ts",
+  "packages/environments/src/virtual-machine.ts",
   "packages/environments/src/provision-contract.ts",
   "packages/environments/test/lifecycle.test.ts",
   "packages/tickets/src/admission/matching.ts",
+  "packages/tickets/src/admission/placed-platform-ticket.ts",
   "packages/tickets/src/admission/scheduler.ts",
 ]);
 // These existing power implementations keep their Prettier formatting after their move.

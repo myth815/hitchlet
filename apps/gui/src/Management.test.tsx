@@ -190,7 +190,8 @@ describe("D24 structured GUI and recovery", () => {
       />,
     );
     expect(reads).toContain("/v1/provider-connections");
-    expect(element.textContent).toContain("不列为真实 Portainer");
+    expect(element.textContent).toContain("Docker 连接与节点");
+    expect(element.textContent).not.toContain("Portainer HTTPS endpoint");
     expect(element.textContent).not.toContain("历史观测");
     const form = [...element.querySelectorAll("form")].find((f) =>
       f.textContent?.includes("登记物理 Machine"),
@@ -1012,7 +1013,7 @@ it("allows unrelated retries despite overview failure and eight unknown commands
     errorCode: "operation_pending",
     retryable: true,
     firstExecutionFailure: {
-      provider: "portainer",
+      provider: "docker",
       ...(opId === network
         ? {
             stage: "readiness",
@@ -1192,7 +1193,7 @@ it.each(["network mismatch", "process exit", "no failure"])(
           checks: hasFailure
             ? {
                 firstExecutionFailure: {
-                  provider: "portainer",
+                  provider: "docker",
                   stage: processExit ? "readiness" : "container_create",
                   category: processExit
                     ? "process_exited"

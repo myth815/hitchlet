@@ -71,6 +71,16 @@ export const managementError = (e: unknown, readOnly = false) => {
   return `${e.code} · ${e.message}${action}${e.requestId ? `；请求编号 ${e.requestId}` : ""}`;
 };
 
+/** Reports an expired management session before forwarding a read failure. */
+export function rethrowUnauthorized(
+  error: unknown,
+  onUnauthorized: (error: ComputeClientError) => void,
+): never {
+  if (error instanceof ComputeClientError && error.statusCode === 401)
+    onUnauthorized(error);
+  throw error;
+}
+
 /**
  * Reads one management scope and retains its last observation on transient failures.
  * @param load - Stable loader for the current principal, selection and filters.

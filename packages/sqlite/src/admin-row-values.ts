@@ -40,6 +40,7 @@ export function nullableString(value: unknown) {
 }
 export function projectEvidence(value: string) {
   const e = parseJson(value);
+  if (e.transport !== "ssh") throw new TypeError("Docker evidence requires native SSH");
   return {
     engineId: str(e.engineId),
     dockerVersion: str(e.dockerVersion),
@@ -47,7 +48,8 @@ export function projectEvidence(value: string) {
     minimumApiVersion: str(e.minimumApiVersion),
     os: str(e.os),
     architecture: str(e.architecture),
-    portainerVersion: str(e.portainerVersion),
+    transport: "ssh" as const,
+    ...(e.distribution === "Colima" || e.distribution === "Docker Desktop" ? { distribution: e.distribution } : {}),
     cpuCount: integer(e.cpuCount),
     memoryBytes: integer(e.memoryBytes),
     containerCount: integer(e.containerCount),
@@ -70,7 +72,7 @@ export function projectCapabilities(value: string, now = Date.now()) {
   return {
     verified:
       typeof c.providerVersion === "string" &&
-      c.providerVersion.startsWith("Portainer/")
+      c.providerVersion.startsWith("Docker/")
         ? validAttestedCapability(c)
         : evidenceState === "valid" &&
           c.cpuHardLimit === "verified" &&
@@ -80,7 +82,7 @@ export function projectCapabilities(value: string, now = Date.now()) {
             validAttestedCapability(c)),
     expiresAt:
       typeof c.providerVersion === "string" &&
-      c.providerVersion.startsWith("Portainer/")
+      c.providerVersion.startsWith("Docker/")
         ? null
         : expiresAt,
     architectures: Array.isArray(c.architectures)

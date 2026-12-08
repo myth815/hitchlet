@@ -4,6 +4,9 @@ import ssh2 from "ssh2";
 const { Client, utils } = ssh2;
 const MAX_PROBE_MS = 10_000;
 const MAX_OUTPUT_BYTES = 4096;
+/** Fixed optional release probe for a Linux guest during delivery. */
+export const linuxGuestReleaseCommand =
+  "sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | head -n 1";
 export type SshReadinessInput = Readonly<{
   host: string;
   port: number;
@@ -132,4 +135,15 @@ function privateKeyBlob(value: string, label: string): Buffer {
 
 function fingerprint(publicKeyBlob: Buffer): string {
   return `SHA256:${createHash("sha256").update(publicKeyBlob).digest("base64").replace(/=+$/, "")}`;
+}
+/**
+ * Normalizes an optional OS release reported by an authenticated guest.
+ * @param line - Plain text or the quoted value of PRETTY_NAME.
+ * @returns The display label when it is safe to carry with readiness evidence.
+ */
+export function guestOsRelease(line: string | undefined): string | undefined {
+  const value = line?.trim().replace(/^"(.*)"$|^'(.*)'$/, "$1$2").trim();
+  return value && value.length <= 160 && !/[\u0000-\u001f\u007f]/.test(value)
+    ? value
+    : undefined;
 }

@@ -1,5 +1,7 @@
 # Studio 独立真实容器验收（2026-11-02）
 
+> 历史记录。此处的旧启动命令已退役，现行步骤见[运行手册](runbook.md)。
+
 本阶段完成独立 Colima → Portainer → Runtime Agent → 控制器正常注册、真实资格检查、正式镜像验证与发布，以及一张通用 SSH 租客 Ticket 的完整生命周期。使用生产控制器后台循环、真实 Docker 和 SSH；数据只有合成烟测输入及其输出。前一阶段 Simulator 记录见 [接续说明](STUDIO-HANDOFF-2026-11-02.md)，两阶段证据不混用。
 
 本文件保存首轮验收时点的记录。后续 [运行可靠性阶段](STUDIO-RELIABILITY-2026-11-02.md) 修正内存判据，将测试 Machine 的显式阈值改回 90%，并新增一张有限故障测试票；当前累计票据和清理状态以该后续记录为准。
@@ -117,7 +119,7 @@ export HITCHLET_STUDIO_STATE_DIR=/absolute/path/to/retained/private-state
 node scripts/studio-acceptance-resume.mjs
 ```
 
-[恢复入口](../scripts/studio-acceptance-resume.mjs) 只恢复已保留安装；profile 缺失时直接拒绝，启动后再核 Engine ID。读取已存在的保护配置/CA/key，不创建凭据、不重建 VM、不自动申请 Ticket。需要已有构建产物及 PATH 中的 colima/docker。Ctrl-C 停止它自己启动的原生进程；确认租约和回收完成后，可用显式 context 停止三个管理容器，再执行 `colima -p hitchlet-studio-acceptance stop`。恢复服务不会延长既有资格有效期。
+当时的恢复入口 只恢复已保留安装；profile 缺失时直接拒绝，启动后再核 Engine ID。读取已存在的保护配置/CA/key，不创建凭据、不重建 VM、不自动申请 Ticket。需要已有构建产物及 PATH 中的 colima/docker。Ctrl-C 停止它自己启动的原生进程；确认租约和回收完成后，可用显式 context 停止三个管理容器，再执行 `colima -p hitchlet-studio-acceptance stop`。恢复服务不会延长既有资格有效期。
 
 保护状态目录的报告索引：`qualification.json`、`probe-reconciliation.json`、`cache-operation.json`、`image-validation.json`、`published-image.json`、`tenant-lifecycle.json`、`tenant-timeline.json`、`host-policy-dry-run.json`、`management-overview.json`、`ledger-final.json`、`failed-build-cleanup.json` 和 `stack-retention.json`。分享版仅包含白名单结果与报告 SHA，不含原始配置和秘密。
 

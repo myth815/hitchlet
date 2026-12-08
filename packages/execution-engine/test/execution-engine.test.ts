@@ -120,7 +120,7 @@ describe("execution engine", () =>
         expect(isExecutionMode("hyperv")).toBe(true);
         expect(isExecutionMode("unknown")).toBe(false);
         expect(configuredExecutionModes("registered")).toEqual([
-            "portainer",
+            "docker",
             "tart",
             "hyperv",
         ]);
@@ -131,8 +131,8 @@ describe("execution engine", () =>
         const docker: ProviderFixture = provider();
         const tart: ProviderFixture = provider();
         const dispatcher: ExecutionProviderDispatcher = new ExecutionProviderDispatcher(
-            { portainer: docker.execution, tart: tart.execution },
-            "portainer",
+            { docker: docker.execution, tart: tart.execution },
+            "docker",
         );
         const journal: ResourceJournal = { recordCreated: vi.fn() };
 
@@ -140,7 +140,7 @@ describe("execution engine", () =>
         expect(() => dispatcher.create(plan("tart", "provision"), journal)).toThrow(
             "New tart execution is disabled",
         );
-        await dispatcher.create(plan("portainer", "provision"), journal);
+        await dispatcher.create(plan("docker", "provision"), journal);
 
         expect(tart.inspect).toHaveBeenCalledOnce();
         expect(tart.create).not.toHaveBeenCalled();
@@ -151,7 +151,7 @@ describe("execution engine", () =>
     {
         const docker: ProviderFixture = provider();
         const dispatcher: ExecutionProviderDispatcher = new ExecutionProviderDispatcher(
-            { portainer: docker.execution },
+            { docker: docker.execution },
         );
         expect(() => dispatcher.inspect(plan("hyperv", "cleanup"))).toThrow(
             "Frozen hyperv execution provider is unavailable",

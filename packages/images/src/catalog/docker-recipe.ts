@@ -20,7 +20,7 @@ export function supportsNodeSshRecipe(
         bootstrap.identityReset === true &&
         hasFixedSshEndpoint(recipe.accessProtocols, recipe.ports) &&
         recipe.account === "workspace" &&
-        recipe.discovery === "portainer-published-port" &&
+        recipe.discovery === "docker-published-port" &&
         recipe.readiness === "ssh-public-key-authenticated-fingerprint"
     );
 }
@@ -37,13 +37,13 @@ function record(value: unknown): Record<string, unknown>
         : {};
 }
 /**
- * Checks the access recipe for Portainer-backed delivery.
+ * Checks the access recipe for Docker delivery.
  * @param protocol - Requested interactive SSH or no published access.
  * @param requirements - Declared bootstrap and group requirements.
  * @param access - Declared access recipe.
- * @returns Whether Portainer supports the requested access.
+ * @returns Whether Docker supports the requested access.
  */
-export function supportsPortainerImageAccess(protocol: string, requirements: unknown, access: unknown): boolean
+export function supportsDockerImageAccess(protocol: string, requirements: unknown, access: unknown): boolean
 {
     if (protocol === "none")
     {

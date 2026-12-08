@@ -28,7 +28,7 @@ const environment: EnvironmentView = {
   nodeId: consumerId,
   poolId: null,
   runtimeId: null,
-  provider: "portainer",
+  provider: "docker",
   architecture: "amd64",
   guestOs: "linux",
   generation: 1,

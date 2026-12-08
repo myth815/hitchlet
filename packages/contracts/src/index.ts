@@ -4,6 +4,7 @@ export {
   TicketReadyInventorySchema,
 } from "./ready-inventory.js";
 export { HealthResponseSchema } from "./health.js";
+export * from "./resource-node-status.js";
 export {
   ToolPackIdSchema,
   ToolPackMountRequestSchema,
@@ -102,3 +103,4 @@ export {
   type TicketDelegationIntent,
 } from "./ticket-delegation.js";
 export type { TicketDelegationDirectory } from "./ticket-delegation.js";
+export * from "./artifact-sources.js";

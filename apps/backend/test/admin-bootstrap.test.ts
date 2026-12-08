@@ -1,3 +1,4 @@
+import { seedDockerConnection, seedDockerHost } from "./fixtures/native-docker.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -138,28 +139,13 @@ describe("real empty-install administrator bootstrap", () => {
     });
     expect(viewerResponse.statusCode).toBe(403);
 
-    const service = new AdminService(db, async () => ({
-      engineId: "test-engine-bootstrap",
-      dockerVersion: "29.5.2",
-      apiVersion: "1.54",
-      minimumApiVersion: "1.40",
-      os: "linux",
-      architecture: "amd64",
-      portainerVersion: "2.45.2",
-      cpuCount: 8,
-      memoryBytes: 16 * 1024 ** 3,
-      containerCount: 1,
-      unmanagedContainerCount: 0,
-    }));
-    const connection = await service.discover({
-      endpointUrl: "https://portainer.test",
-      environmentId: "1",
-      secretVersionRef: `secret:${"a".repeat(32)}`,
-      apiKey: "probe-only",
-    });
-    const connectionId = String(
-      (connection.result as { connectionId: string }).connectionId,
-    );
+    const service = new AdminService(db);
+    const connection = await seedDockerConnection(db, {
+      transport: "ssh", engineId: "test-engine-bootstrap", dockerVersion: "29.5.2",
+      apiVersion: "1.54", minimumApiVersion: "1.40", os: "linux", architecture: "amd64",
+      cpuCount: 8, memoryBytes: 16 * 1024 ** 3, containerCount: 1, unmanagedContainerCount: 0,
+    }, `secret:${"a".repeat(32)}`);
+    const connectionId = connection.connectionId;
     const machine = await service.createMachine({
       name: "Bootstrap lab",
       hostOs: "linux",
@@ -167,6 +153,7 @@ describe("real empty-install administrator bootstrap", () => {
       capacity: { cpuMillis: 2000, memoryMiB: 2048, scratchMiB: 0 },
       operatorId: adminId,
     });
+    await seedDockerHost(db, connection.identity, machine.id, adminId);
     const nodeResponse = await app.inject({
       method: "POST",
       url: "/v1/nodes",

@@ -32,7 +32,7 @@ export {
   type InitialDraftRequirementsInput,
   type PreparedDraftManifest,
 } from "./catalog/draft-artifact.js";
-export { supportsNodeSshRecipe, supportsPortainerImageAccess } from "./catalog/docker-recipe.js";
+export { supportsNodeSshRecipe, supportsDockerImageAccess } from "./catalog/docker-recipe.js";
 export { supportsPlacementArtifactAccess } from "./catalog/placement-access.js";
 export { ImageValidationService } from "./qualification.js";
 export {
@@ -82,3 +82,5 @@ export type {
   ValidationStorageGrant,
   ValidationEgressDestination,
 } from "./qualification/types.js";
+export * from "./source-catalog/artifact-sources.js";
+export { NativeOciRegistry, ArtifactRegistryError } from "./source-catalog/oci-registry.js";

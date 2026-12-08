@@ -33,11 +33,15 @@ const ConfigSchema = z
     LOG_FILES: z.coerce.number().int().min(1).max(20).default(5),
     DATA_DIR: z.string().min(1),
     GUI_DIR: z.string().default("/app/gui"),
+    HITCHLET_OCI_CACHE_ORIGIN: z.url().refine((value): boolean => {
+      const parsed: URL = new URL(value);
+      return ["http:", "https:"].includes(parsed.protocol) && parsed.origin === value.replace(/\/$/u, "");
+    }).transform((value): string => new URL(value).origin).optional(),
     EXECUTION_MODE: z
       .enum([
         "disabled",
         "simulator",
-        "portainer",
+        "docker",
         "tart",
         "hyperv",
         "registered",
@@ -50,17 +54,43 @@ const ConfigSchema = z
       .transform((v) => v === "true"),
     HITCHLET_POWER_CONFIG: z.string().min(1).optional(),
     HITCHLET_SECRET_KEY_FILE: z.string().min(1).optional(),
+    HITCHLET_ENROLLMENT_ORIGIN: z
+      .url()
+      .transform((value) => new URL(value))
+      .refine(
+        (url) =>
+          url.protocol === "https:" &&
+          !url.username &&
+          !url.password &&
+          url.pathname === "/" &&
+          !url.search &&
+          !url.hash,
+      )
+      .transform((url) => url.origin)
+      .optional(),
+    HITCHLET_ENROLLMENT_SSH_SOURCE: z.ipv4().optional(),
     HITCHLET_TOOL_PACKS_JSON: toolRegistry.optional(),
-    PORTAINER_ALLOW_LOOPBACK_HTTP: z
-      .enum(["true", "false"])
-      .default("false")
-      .transform((value) => value === "true"),
     COOKIE_SECURE: z
       .enum(["true", "false"])
       .default("true")
       .transform((value) => value === "true"),
   })
   .superRefine((config, context) => {
+    if (
+      (config.HITCHLET_ENROLLMENT_ORIGIN ||
+        config.HITCHLET_ENROLLMENT_SSH_SOURCE) &&
+      !(
+        config.HITCHLET_ENROLLMENT_ORIGIN &&
+        config.HITCHLET_ENROLLMENT_SSH_SOURCE &&
+        config.HITCHLET_SECRET_KEY_FILE
+      )
+    )
+      context.addIssue({
+        code: "custom",
+        path: ["HITCHLET_ENROLLMENT_ORIGIN"],
+        message: "requires the HTTPS origin, SSH source and secret key file",
+      });
+
     if (config.DISK_RESERVE_MIB >= config.DISK_LOW_WATER_MIB)
       context.addIssue({
         code: "custom",
@@ -74,7 +104,7 @@ const ConfigSchema = z
         message: "required when EXECUTION_MODE=simulator",
       });
     if (
-      (config.EXECUTION_MODE === "portainer" ||
+      (config.EXECUTION_MODE === "docker" ||
         config.EXECUTION_MODE === "tart" ||
         config.EXECUTION_MODE === "hyperv" ||
         config.EXECUTION_MODE === "registered") &&
@@ -84,7 +114,7 @@ const ConfigSchema = z
         code: "custom",
         path: ["HITCHLET_SECRET_KEY_FILE"],
         message:
-          "required when EXECUTION_MODE=portainer, tart, hyperv or registered",
+          "required when EXECUTION_MODE=docker, tart, hyperv or registered",
       });
     if (
       !config.COOKIE_SECURE &&
@@ -113,13 +143,15 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     "LOG_FILES",
     "DATA_DIR",
     "GUI_DIR",
+    "HITCHLET_OCI_CACHE_ORIGIN",
     "EXECUTION_MODE",
     "SIMULATOR_DATA_DIR",
     "HITCHLET_SECRET_KEY_FILE",
+    "HITCHLET_ENROLLMENT_ORIGIN",
+    "HITCHLET_ENROLLMENT_SSH_SOURCE",
     "HITCHLET_TOOL_PACKS_JSON",
     "HITCHLET_POWER_CONFIG",
     "HITCHLET_CONSOLE_PASSWORDS",
-    "PORTAINER_ALLOW_LOOPBACK_HTTP",
     "COOKIE_SECURE",
   ] as const;
   const selected = Object.fromEntries(

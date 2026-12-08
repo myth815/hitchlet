@@ -7,9 +7,9 @@ import {
   type RegisterInventoryNode,
 } from "@hitchlet/inventory";
 import {
-  PortainerRequestError,
+  DockerRequestError,
   failureCategory,
-} from "@hitchlet/provider-portainer/errors";
+} from "@hitchlet/provider-docker/errors";
 import { SQLiteHyperVAdminStore } from "@hitchlet/sqlite/inventory";
 import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
 import { SQLiteProfileRevocationStore } from "@hitchlet/sqlite/administration";
@@ -20,11 +20,7 @@ import { SQLiteImageValidationStore } from "@hitchlet/sqlite/images";
 import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
 import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
 import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
-import type {
-  PortainerEvidence,
-  PortainerProbe,
-} from "@hitchlet/provider-portainer";
-import { PortainerConnectionService } from "./provider-connections.js";
+import { NativeConnectionService } from "./provider-connections.js";
 import { ImageValidationService } from "@hitchlet/images";
 import type { ImageValidationReceipt } from "@hitchlet/images";
 import { SQLiteValidationStore } from "@hitchlet/sqlite/images";
@@ -33,8 +29,7 @@ import { SQLiteAdminReadStore } from "@hitchlet/sqlite/images";
 import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
 import {
   validAttestedCapability,
-  portainerCapabilityMatches,
-  validTartAttestedCapability,
+  dockerCapabilityMatches,
   validHyperVAttestedCapability,
 } from "@hitchlet/inventory";
 import type { TartFactsForRevision } from "../../bootstrap/providers/runtime/runtime-credentials.js";
@@ -44,21 +39,16 @@ import type {
   TartNodeRuntimeConfigInput,
 } from "@hitchlet/contracts/admin";
 import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
-import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
 
-export type Probe = PortainerProbe;
 type ObservationSnapshot = Awaited<
-  ReturnType<SQLiteMachineNodeStore["duePortainerObservations"]>
->[number];
-type TartObservationSnapshot = Awaited<
-  ReturnType<SQLiteMachineNodeStore["dueTartObservations"]>
+  ReturnType<SQLiteMachineNodeStore["dueDockerObservations"]>
 >[number];
 
 /** Admin use-case facade: transport handlers call these cohesive persistence workflows. */
 export class AdminService {
   private readonly connections: SQLiteProviderConnectionStore;
   private readonly hyperv: SQLiteHyperVAdminStore;
-  private readonly connectionUseCases: PortainerConnectionService;
+  private readonly connectionUseCases: NativeConnectionService;
   private readonly inventory: SQLiteMachineNodeStore;
   private readonly tartQualification = new InventoryTartQualification(
     tartTemplateProofMatches,
@@ -75,13 +65,12 @@ export class AdminService {
 
   constructor(
     db: Storage,
-    private readonly probe: Probe,
     private readonly now = Date.now,
-    allowLoopbackHttp = false,
     private readonly readSecret?: (versionRef: string) => Promise<string>,
     private readonly tartFactsForRevision?: TartFactsForRevision,
     enabledExecutionMode?: ExecutionSelection,
     private readonly hyperVFactsForRevision?: import("../../bootstrap/providers/runtime/runtime-credentials.js").HyperVFactsForRevision,
+    private readonly dockerFactsForRevision?: (revisionId: string) => Promise<import("@hitchlet/contracts/admin").DirectDockerEvidence>,
   ) {
     this.hyperv = new SQLiteHyperVAdminStore(
       db,
@@ -92,19 +81,14 @@ export class AdminService {
     this.cacheReads = new SQLiteImageCacheStore(db, now);
     this.publishing = new ImagePublishingService(
       db,
-      probe,
       now,
-      readSecret,
       tartFactsForRevision,
       hyperVFactsForRevision,
+      dockerFactsForRevision,
     );
     this.connections = new SQLiteProviderConnectionStore(db, now);
-    this.connectionUseCases = new PortainerConnectionService(
+    this.connectionUseCases = new NativeConnectionService(
       this.connections,
-      probe,
-      now,
-      allowLoopbackHttp,
-      readSecret,
       tartFactsForRevision,
       hyperVFactsForRevision,
     );
@@ -131,16 +115,13 @@ export class AdminService {
       { tart: tartTemplateProofMatches, hyperV: hyperVTemplateProofMatches },
     );
   }
-  discover(input: Parameters<PortainerConnectionService["discover"]>[0]) {
-    return this.connectionUseCases.discover(input);
-  }
   discoverTart(
-    input: Parameters<PortainerConnectionService["discoverTart"]>[0],
+    input: Parameters<NativeConnectionService["discoverTart"]>[0],
   ) {
     return this.connectionUseCases.discoverTart(input);
   }
   discoverHyperV(
-    input: Parameters<PortainerConnectionService["discoverHyperV"]>[0],
+    input: Parameters<NativeConnectionService["discoverHyperV"]>[0],
   ) {
     return this.connectionUseCases.discoverHyperV(input);
   }
@@ -197,28 +178,8 @@ export class AdminService {
   retryDiscovery(operationId: string) {
     return this.connectionUseCases.retryDiscovery(operationId);
   }
-  retryConnectionRevision(operationId: string) {
-    return this.connectionUseCases.retryConnectionRevision(operationId);
-  }
   discoveryReceipt(operationId: string) {
     return this.connectionUseCases.discoveryReceipt(operationId);
-  }
-  connectionRevisionReceipt(operationId: string) {
-    return this.connectionUseCases.connectionRevisionReceipt(operationId);
-  }
-  proposeConnectionRevision(
-    input: Parameters<
-      PortainerConnectionService["proposeConnectionRevision"]
-    >[0],
-  ) {
-    return this.connectionUseCases.proposeConnectionRevision(input);
-  }
-  activateConnectionRevision(
-    ...args: Parameters<
-      SQLiteProviderConnectionStore["activateConnectionRevision"]
-    >
-  ) {
-    return this.connectionUseCases.activateConnectionRevision(...args);
   }
   createMachine(input: Parameters<SQLiteMachineNodeStore["createMachine"]>[0]) {
     return this.inventory.createMachine(input);
@@ -315,13 +276,13 @@ export class AdminService {
     );
     return this.inventory.commitTartQualification(input, current, decision);
   }
-  async refreshPortainerObservations() {
+  async refreshDockerObservations() {
     const checkedAt = this.now();
     // Each refresh batch is capped in the store and probes those nodes in
-    // parallel. The Portainer probe has a 10-second network bound, so an
+    // parallel. The Docker probe has a 10-second network bound, so an
     // independent scheduler can refresh a bounded set without being held
     // behind a long-running allocation operation.
-    const snapshots = await this.inventory.duePortainerObservations(
+    const snapshots = await this.inventory.dueDockerObservations(
       checkedAt,
       45_000,
       16,
@@ -337,12 +298,12 @@ export class AdminService {
         }
         if (!capabilities || !validAttestedCapability(capabilities)) {
           if (
-            await this.inventory.recordPortainerObservation(
+            await this.inventory.recordDockerObservation(
               snapshot,
               "degraded",
               undefined,
               {
-                provider: "portainer",
+                provider: "docker",
                 stage: "node_probe",
                 category: "evidence_missing",
               },
@@ -353,35 +314,22 @@ export class AdminService {
         }
         let phase: "credential" | "probe" | "match" = "credential";
         try {
-          if (!this.readSecret || !snapshot.apiKeyRef)
-            throw new Error("Portainer connection secret is unavailable");
-          const apiKey = await this.readSecret(snapshot.apiKeyRef);
+          if (new URL(snapshot.endpointUrl).protocol !== "ssh:" || !this.dockerFactsForRevision)
+            throw new Error("Docker SSH resolver is unavailable");
           phase = "probe";
-          const evidence = await this.probe({
-            endpointUrl: snapshot.endpointUrl,
-            environmentId: snapshot.environmentId,
-            apiKey,
-          });
+          const evidence = await this.dockerFactsForRevision(snapshot.revisionId);
           phase = "match";
           assertObservationMatches(snapshot, capabilities, evidence);
-          if (
-            await this.inventory.recordPortainerObservation(
-              snapshot,
-              "healthy",
-              checkedAt,
-            )
-          )
-            return "refreshed" as const;
         } catch (error) {
           if (
-            await this.inventory.recordPortainerObservation(
+            await this.inventory.recordDockerObservation(
               snapshot,
               "degraded",
               undefined,
-              error instanceof PortainerRequestError
+              error instanceof DockerRequestError
                 ? error.diagnostic
                 : {
-                    provider: "portainer",
+                    provider: "docker",
                     stage: "node_probe",
                     category:
                       phase === "credential"
@@ -393,8 +341,15 @@ export class AdminService {
             )
           )
             return "unhealthy" as const;
+          return "unchanged" as const;
         }
-        return "unchanged" as const;
+        return (await this.inventory.recordDockerObservation(
+          snapshot,
+          "healthy",
+          checkedAt,
+        ))
+          ? ("refreshed" as const)
+          : ("unchanged" as const);
       }),
     );
     const failure = settled.find(
@@ -403,7 +358,7 @@ export class AdminService {
     if (failure) throw failure.reason;
     const outcomes = settled.map((item) => {
       if (item.status !== "fulfilled")
-        throw new Error("Portainer observation result did not settle");
+        throw new Error("Docker observation result did not settle");
       return item.value;
     });
     return {
@@ -422,28 +377,18 @@ export class AdminService {
     );
     const settled = await Promise.allSettled(
       snapshots.map(async (snapshot) => {
-        let capabilities: Record<string, unknown> | undefined;
-        try {
-          const parsed: unknown = JSON.parse(snapshot.capabilitiesJson);
-          if (isRecord(parsed)) capabilities = parsed;
-        } catch {
-          // Invalid stored qualification is not refreshed by live observation.
-        }
-        if (
-          !capabilities ||
-          !validTartAttestedCapability(capabilities, checkedAt)
-        ) {
-          const expired =
-            !capabilities || capabilityExpired(capabilities, checkedAt);
-          if (
-            await this.inventory.recordTartObservation(
-              snapshot,
-              expired ? "unknown" : "degraded",
-            )
-          )
-            return expired ? ("expired" as const) : ("unhealthy" as const);
+        const eligibility = this.tartQualification.observeEligibility(
+          snapshot.capability,
+          checkedAt,
+        );
+        if (eligibility.outcome !== "eligible") {
+          const health =
+            eligibility.outcome === "expired" ? "unknown" : "degraded";
+          if (await this.inventory.recordTartObservation(snapshot, health))
+            return eligibility.outcome;
           return "unchanged" as const;
         }
+        let healthy: boolean;
         try {
           if (!this.tartFactsForRevision)
             throw new Error(
@@ -459,20 +404,30 @@ export class AdminService {
             nodeId: snapshot.nodeId,
             config: parsedConfig,
           });
-          assertTartObservationMatches(snapshot, capabilities, facts);
-          if (
-            await this.inventory.recordTartObservation(
-              snapshot,
-              "healthy",
-              checkedAt,
-            )
-          )
-            return "refreshed" as const;
+          healthy = this.tartQualification.acceptsObservation(
+            {
+              connectionRevisionId: snapshot.revisionId,
+              namespaceId: snapshot.nativeNamespaceId,
+              hostOs: snapshot.hostOs,
+              architecture: snapshot.architecture,
+              capacity: {
+                cpuMillis: snapshot.cpuMillis,
+                memoryMiB: snapshot.memoryMiB,
+              },
+            },
+            eligibility.capability,
+            facts,
+          );
         } catch {
-          if (await this.inventory.recordTartObservation(snapshot, "degraded"))
-            return "unhealthy" as const;
+          healthy = false;
         }
-        return "unchanged" as const;
+        const recorded: boolean = await this.inventory.recordTartObservation(
+          snapshot,
+          healthy ? "healthy" : "degraded",
+          healthy ? checkedAt : undefined,
+        );
+        if (!recorded) return "unchanged" as const;
+        return healthy ? ("refreshed" as const) : ("unhealthy" as const);
       }),
     );
     const failure = settled.find(
@@ -534,15 +489,18 @@ export class AdminService {
             config: parsedConfig,
           });
           assertHyperVObservationMatches(snapshot, capabilities, facts);
-          if (
-            await this.hyperv.recordObservation(snapshot, "healthy", checkedAt)
-          )
-            return "refreshed" as const;
         } catch {
           if (await this.hyperv.recordObservation(snapshot, "degraded"))
             return "unhealthy" as const;
+          return "unchanged" as const;
         }
-        return "unchanged" as const;
+        return (await this.hyperv.recordObservation(
+          snapshot,
+          "healthy",
+          checkedAt,
+        ))
+          ? ("refreshed" as const)
+          : ("unchanged" as const);
       }),
     );
     const failure = settled.find(
@@ -674,44 +632,6 @@ export class AdminService {
   }
 }
 
-function assertTartObservationMatches(
-  snapshot: TartObservationSnapshot,
-  capability: Record<string, unknown>,
-  facts: TartRuntimeFacts,
-) {
-  const guestOs = Array.isArray(capability.guestOs)
-    ? capability.guestOs[0]
-    : undefined;
-  const capacity = capability.capacity;
-  if (
-    facts.nativeRuntimeNamespaceId !== snapshot.nativeNamespaceId ||
-    facts.nativeRuntimeNamespaceId !== capability.nativeNamespaceId ||
-    facts.hostOS !== "macos" ||
-    snapshot.hostOs !== "macos" ||
-    facts.hostArch !== "arm64" ||
-    snapshot.architecture !== "arm64" ||
-    facts.tartVersion !== capability.tartVersion ||
-    capability.providerVersion !== `Tart/${facts.tartVersion}` ||
-    capability.connectionRevisionId !== snapshot.revisionId ||
-    !isRecord(capacity) ||
-    capacity.cpuMillis !== snapshot.cpuMillis ||
-    capacity.memoryMiB !== snapshot.memoryMiB ||
-    snapshot.cpuMillis > facts.hostCpuCount * 1000 ||
-    snapshot.memoryMiB > Math.floor(facts.hostMemoryBytes / 1024 ** 2) ||
-    (guestOs !== "linux" && guestOs !== "macos") ||
-    !tartTemplateProofMatches(facts, {
-      nativeRuntimeNamespaceId: snapshot.nativeNamespaceId,
-      artifactRef: String(capability.templateRef),
-      digest: String(capability.templateDigest),
-      architecture: String(capability.architecture),
-      guestOs,
-    })
-  )
-    throw new Error(
-      "Live Hyper-V observation does not match the attested Node",
-    );
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -725,10 +645,10 @@ function capabilityExpired(capability: Record<string, unknown>, now: number) {
 function assertObservationMatches(
   snapshot: ObservationSnapshot,
   capability: Record<string, unknown>,
-  evidence: PortainerEvidence,
+  evidence: import("@hitchlet/contracts/admin").DirectDockerEvidence,
 ) {
   if (
-    !portainerCapabilityMatches(capability, {
+    !dockerCapabilityMatches(capability, {
       connectionRevisionId: snapshot.revisionId,
       engineId: snapshot.engineId,
       architecture: snapshot.architecture,
@@ -745,7 +665,7 @@ function assertObservationMatches(
     snapshot.cpuMillis > evidence.cpuCount * 1000 ||
     snapshot.memoryMiB > Math.floor(evidence.memoryBytes / 1024 ** 2)
   )
-    throw new Error("Live Portainer observation does not match attested Node");
+    throw new Error("Live Docker observation does not match attested Node");
 }
 
 function assertHyperVObservationMatches(

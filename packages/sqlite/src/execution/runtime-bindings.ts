@@ -1,4 +1,9 @@
+import { isIPv4 } from "node:net";
+import { HostEnrollmentAttachmentSchema, HyperVNodeRuntimeConfigSchema, type HostEnrollmentAttachment } from "@hitchlet/contracts/admin";
+import { vmAllocationIdentitySchema, type VmAllocationIdentity } from "@hitchlet/contracts/internal";
+import type { z } from "zod";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
+import type { ClaimedImageCacheOperation } from "@hitchlet/images";
 import type { Storage } from "../index.js";
 import { parseJson } from "../admin-row-values.js";
 
@@ -28,6 +33,21 @@ export type WorkloadRuntimeTarget = Readonly<{
   runtimeIdentityId: string;
   nodeId: string;
 }>;
+
+/** SSH and socket identity from a committed Hyper-V guest delivery. */
+export interface HyperVGuestDockerTarget {
+  readonly identity: VmAllocationIdentity;
+  readonly vmId: string;
+  readonly guestHost: string;
+  readonly engineId: string;
+  readonly ssh: NonNullable<z.infer<typeof HyperVNodeRuntimeConfigSchema>["infrastructureGuest"]>;
+  readonly relay: z.infer<typeof HyperVNodeRuntimeConfigSchema>["sshRelay"];
+}
+
+/** The authenticated source of one durable SSH connection revision. */
+export type DockerSshRevision =
+  | { readonly attachment: HostEnrollmentAttachment; readonly secretVersionRef: string }
+  | { readonly guest: HyperVGuestDockerTarget; readonly secretVersionRef: string };
 
 /** Reads and records Runtime bindings for the original allocation and operation. */
 export class SQLiteRuntimeBindings {
@@ -69,10 +89,10 @@ export class SQLiteRuntimeBindings {
   }
 
   /**
-   * Lists current Portainer Nodes for independent Runtime observations.
+   * Lists current SSH Docker Nodes for independent Runtime observations.
    * @returns Node identities and their configured Runtime associations.
    */
-  async portainerNodes(): Promise<
+  async dockerNodes(): Promise<
     ReadonlyArray<{
       id: string;
       runtimeIdentityId: string;
@@ -86,7 +106,7 @@ export class SQLiteRuntimeBindings {
       native_id: string;
       config_json: string;
     }>(
-      "SELECT n.id,n.runtime_identity_id,r.native_id,n.config_json FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.backend_kind='portainer'",
+      "SELECT n.id,n.runtime_identity_id,r.native_id,n.config_json FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.backend_kind='docker'",
     );
     return nodes.map((node) => ({
       id: node.id,
@@ -97,11 +117,156 @@ export class SQLiteRuntimeBindings {
   }
 
   /**
-   * Resolves the currently activated transport linked to the original Portainer allocation.
+   * Reads the pinned SSH attachment from a direct Docker connection revision.
+   * @param revisionId - Authorized immutable connection revision.
+   * @returns Bound attachment if this revision uses SSH and the enrollment still matches.
+   */
+  public async dockerSshRevision(revisionId: string): Promise<DockerSshRevision | undefined> {
+    const scope = await this.db.get<{
+      allocation: string;
+      generation: number | bigint;
+      vmId: string;
+      engineId: string;
+      secretVersionRef: string;
+    }>(`SELECT r.provider_endpoint_id AS allocation, json_extract(r.config_json,'$.guestGeneration') AS generation,
+           json_extract(r.config_json,'$.guestVmId') AS vmId, i.native_id AS engineId, r.secret_version_ref AS secretVersionRef
+      FROM provider_connection_revisions r
+      JOIN runtime_identities i ON i.id=r.verified_runtime_identity_id AND i.native_kind='docker_engine'
+      WHERE r.id=? AND r.endpoint_ref LIKE 'ssh://%' AND r.secret_version_ref IS NOT NULL
+        AND json_extract(r.config_json,'$.transport')='ssh'
+        AND json_extract(r.config_json,'$.scope')='hyperv-guest'`, [revisionId]);
+    if (scope) {
+      const guest = await this.hyperVGuestDockerTarget(scope.allocation);
+      return guest && guest.identity.generation === Number(scope.generation) &&
+        guest.vmId === scope.vmId && guest.engineId === scope.engineId
+        ? { guest, secretVersionRef: scope.secretVersionRef }
+        : undefined;
+    }
+    const row = await this.db.get<{ attachment: string; secretVersionRef: string }>(
+      `SELECT json_extract(r.config_json,'$.attachment') AS attachment, r.secret_version_ref AS secretVersionRef
+         FROM provider_connection_revisions r
+         JOIN runtime_identities i ON i.id=r.verified_runtime_identity_id AND i.native_kind='docker_engine'
+         JOIN host_enrollments e ON e.id=r.provider_endpoint_id AND e.machine_id IS NOT NULL
+        WHERE r.id=? AND r.endpoint_ref LIKE 'ssh://%' AND r.secret_version_ref IS NOT NULL
+          AND json_extract(r.config_json,'$.transport')='ssh'
+          AND e.host_identity=json_extract(r.config_json,'$.attachment.identity')
+          AND json_extract(e.attachment_json,'$.host')
+              =json_extract(r.config_json,'$.attachment.host')
+          AND json_extract(e.attachment_json,'$.port')
+              =json_extract(r.config_json,'$.attachment.port')
+          AND json_extract(e.attachment_json,'$.hostKey')
+              =json_extract(r.config_json,'$.attachment.hostKey')`,
+      [revisionId],
+    );
+    if (!row) return undefined;
+    const attachment = HostEnrollmentAttachmentSchema.safeParse(JSON.parse(row.attachment));
+    return attachment.success
+      ? { attachment: attachment.data, secretVersionRef: row.secretVersionRef }
+      : undefined;
+  }
+
+  /**
+   * Resolves the current SSH transport for an image-cache operation's original Engine.
+   * @param operation - Frozen Node, Engine, endpoint, and revision from the cache claim.
+   * @returns The active revision from the same connection and endpoint, when usable.
+   */
+  public async dockerImageCacheRevision(
+    operation: Pick<ClaimedImageCacheOperation, "nodeId" | "runtimeIdentityId" | "nativeEngineId" | "connectionRevisionId" | "providerEndpointId">,
+  ): Promise<string | undefined> {
+    const row = await this.db.get<{ revisionId: string }>(
+      `SELECT active.id AS revisionId
+         FROM nodes n
+         JOIN runtime_identities i ON i.id=n.runtime_identity_id
+           AND i.backend_kind='docker' AND i.native_kind='docker_engine'
+         JOIN provider_connections c ON c.id=n.provider_connection_id
+           AND c.runtime_identity_id=i.id AND c.backend_kind='docker'
+         JOIN provider_connection_revisions frozen ON frozen.id=? AND frozen.connection_id=c.id
+           AND frozen.verified_runtime_identity_id=i.id
+         JOIN provider_connection_revisions active ON active.id=c.current_revision_id
+           AND active.connection_id=c.id AND active.verified_runtime_identity_id=i.id
+           AND active.provider_endpoint_id=frozen.provider_endpoint_id
+        WHERE n.id=? AND n.backend_kind='docker' AND i.id=? AND i.native_id=?
+          AND frozen.provider_endpoint_id=?
+          AND frozen.endpoint_ref LIKE 'ssh://%' AND json_extract(frozen.config_json,'$.transport')='ssh'
+          AND active.endpoint_ref LIKE 'ssh://%' AND json_extract(active.config_json,'$.transport')='ssh'
+          AND active.secret_version_ref IS NOT NULL`,
+      [
+        operation.connectionRevisionId,
+        operation.nodeId,
+        operation.runtimeIdentityId,
+        operation.nativeEngineId,
+        operation.providerEndpointId,
+      ],
+    );
+    return row?.revisionId;
+  }
+
+  /**
+   * Resolves a VM's previously authenticated guest address and frozen SSH profile.
+   * @param allocationId - Platform-owned Ubuntu allocation as recorded by delivery.
+   * @returns The exact running guest and its verified daemon, when present.
+   */
+  public async hyperVGuestDockerTarget(allocationId: string): Promise<HyperVGuestDockerTarget | undefined> {
+    const row = await this.db.get<{
+      identity: string;
+      profile: string;
+      vmId: string;
+      guestHost: string;
+      engineId: string;
+      artifact: string;
+    }>(`SELECT json_extract(o.result_json,'$.identity') AS identity,
+           json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile') AS profile,
+           json_extract(o.result_json,'$.infrastructure.vmId') AS vmId,
+           json_extract(o.result_json,'$.infrastructure.guestHost') AS guestHost,
+           json_extract(o.result_json,'$.infrastructure.engineId') AS engineId,
+           i.artifact_ref AS artifact
+      FROM hyperv_ubuntu_bases b JOIN allocations a ON a.id=b.allocation_id
+      JOIN image_artifacts i ON i.id=a.image_artifact_id AND i.backend_kind='hyperv'
+      JOIN operations o ON o.allocation_id=a.id AND o.generation=a.generation
+        AND o.kind='allocation.provision' AND o.state='succeeded'
+      WHERE a.id=? AND a.observed_state<>'absent' AND a.cleanup_status<>'complete'
+        AND json_extract(o.result_json,'$.identity.allocationId')=a.id
+        AND json_extract(o.result_json,'$.identity.runtimeIdentityId')=a.runtime_identity_id
+        AND json_extract(o.result_json,'$.identity.operationId')=o.id
+        AND json_extract(o.result_json,'$.infrastructure.guestHost') IS NOT NULL
+      ORDER BY o.updated_at_ms DESC,o.id LIMIT 1`,[allocationId]);
+    if (!row || !row.identity || !row.profile || !row.vmId || !row.engineId || !isIPv4(row.guestHost)) return undefined;
+    const identity = vmAllocationIdentitySchema.safeParse(parseJson(row.identity));
+    const profile = HyperVNodeRuntimeConfigSchema.safeParse(parseJson(row.profile));
+    if (!identity.success || !profile.success ||
+        !profile.data.infrastructureGuest || profile.data.infrastructureGuest.artifactRef !== row.artifact) {
+      return undefined;
+    }
+    return {
+      identity: identity.data, vmId: row.vmId, guestHost: row.guestHost, engineId: row.engineId,
+      ssh: profile.data.infrastructureGuest, relay: profile.data.sshRelay,
+    };
+  }
+
+  /**
+   * Reads the current guest key activated for the same VM during SSH takeover.
+   * @param allocationId - Original Ubuntu allocation.
+   * @param generation - Its frozen provisioning generation.
+   * @returns The active direct-child SSH credential reference, if the Engine is attached.
+   */
+  public async hyperVGuestDockerCredential(allocationId: string, generation: number): Promise<string | undefined> {
+    const row = await this.db.get<{ secretRef: string }>(`SELECT r.secret_version_ref AS secretRef
+      FROM hyperv_ubuntu_bases b JOIN nodes n ON n.id=b.docker_node_id
+      JOIN provider_connections c ON c.id=n.provider_connection_id AND c.runtime_identity_id=n.runtime_identity_id
+      JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.connection_id=c.id
+        AND r.verified_runtime_identity_id=n.runtime_identity_id
+      WHERE b.allocation_id=? AND r.provider_endpoint_id=b.allocation_id AND c.enabled=1
+        AND json_extract(r.config_json,'$.scope')='hyperv-guest'
+        AND json_extract(r.config_json,'$.guestGeneration')=?`,[allocationId,generation]);
+    return row?.secretRef;
+  }
+
+  /**
+   * Resolves the currently activated transport linked to the original Docker allocation.
    * @param identity - Frozen allocation and runtime identities selected for the operation.
    * @returns Configuration, endpoint and credential reference for the original runtime.
    */
-  async portainerAllocation(identity: ProvisionPlan["identity"]): Promise<
+  async dockerAllocation(identity: ProvisionPlan["identity"]): Promise<
     | {
         revisionId: string;
         endpointRef: string;
@@ -109,7 +274,7 @@ export class SQLiteRuntimeBindings {
         secretVersionRef: string;
         nativeEngineId: string;
         runtimeProfile: unknown;
-        providerEvidence: { dockerVersion: string; portainerVersion: string };
+        providerEvidence: { dockerVersion: string };
         protection: { revisionId: string; rules: unknown } | undefined;
       }
     | undefined
@@ -117,12 +282,23 @@ export class SQLiteRuntimeBindings {
     const row = await this.db.get<
       Record<string, string | number | bigint | null>
     >(
-      "SELECT r.id actual_revision_id,r.endpoint_ref,r.provider_endpoint_id,r.secret_version_ref,r.evidence_json,ri.native_id,n.config_json,(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1) AS effective_deny_id,(SELECT management_deny_rules_json FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1) AS effective_deny_rules FROM provider_connection_revisions r JOIN runtime_identities ri ON ri.id=r.verified_runtime_identity_id JOIN allocations a ON a.id=? AND a.runtime_identity_id=ri.id JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=ri.id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=ri.id WHERE r.id=pc.current_revision_id AND r.verified_runtime_identity_id=? AND ri.id=? AND n.backend_kind='portainer'",
-      [
-        identity.allocationId,
-        identity.runtimeIdentityId,
-        identity.runtimeIdentityId,
-      ],
+      `SELECT r.id actual_revision_id,r.endpoint_ref,r.provider_endpoint_id,r.secret_version_ref,
+              r.evidence_json,ri.native_id,n.config_json,
+              (SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1) AS effective_deny_id,
+              (SELECT management_deny_rules_json FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1) AS effective_deny_rules
+         FROM allocations a
+         JOIN runtime_identities ri ON ri.id=a.runtime_identity_id
+         JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=ri.id
+         JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=ri.id
+         JOIN provider_connection_revisions frozen ON frozen.id=? AND frozen.connection_id=pc.id
+           AND frozen.verified_runtime_identity_id=ri.id
+         JOIN provider_connection_revisions current ON current.id=pc.current_revision_id AND current.connection_id=pc.id
+           AND current.verified_runtime_identity_id=ri.id
+         JOIN provider_connection_revisions r ON r.id=current.id
+           AND json_extract(current.config_json,'$.transport')='ssh'
+           AND json_extract(frozen.config_json,'$.transport')='ssh'
+        WHERE a.id=? AND ri.id=? AND n.backend_kind='docker'`,
+      [identity.connectionRevisionId, identity.allocationId, identity.runtimeIdentityId],
     );
     if (
       !row ||
@@ -139,9 +315,9 @@ export class SQLiteRuntimeBindings {
     );
     if (
       typeof evidence.dockerVersion !== "string" ||
-      typeof evidence.portainerVersion !== "string"
+      evidence.transport !== "ssh"
     )
-      throw new Error("Current Portainer transport evidence is invalid");
+      throw new Error("Current Docker SSH evidence is invalid");
     return {
       revisionId: row.actual_revision_id,
       endpointRef: row.endpoint_ref,
@@ -151,7 +327,6 @@ export class SQLiteRuntimeBindings {
       runtimeProfile: parseJson(row.config_json).runtimeProfile,
       providerEvidence: {
         dockerVersion: evidence.dockerVersion,
-        portainerVersion: evidence.portainerVersion,
       },
       protection:
         typeof row.effective_deny_id === "string" &&
@@ -198,7 +373,7 @@ export class SQLiteRuntimeBindings {
        JOIN managed_resources m ON m.allocation_id=a.id AND m.generation=a.generation
        JOIN operations o ON o.allocation_id=a.id AND o.generation=a.generation
        WHERE a.id=? AND a.generation=? AND a.node_id=? AND ri.id=? AND a.purpose='tenant'
-         AND a.desired_state='present' AND a.observed_state='running' AND n.backend_kind='portainer'
+         AND a.desired_state='present' AND a.observed_state='running' AND n.backend_kind='docker'
          AND m.kind='container' AND m.ownership='owned' AND m.observed_state='present' AND m.provider_id=?
          AND COALESCE(json_extract(m.details_json,'$.memberName'),'workload')='workload'
          AND o.kind='allocation.provision' AND o.state='succeeded' AND o.connection_revision_id=?
@@ -235,6 +410,7 @@ export class SQLiteRuntimeBindings {
         providerEndpointId: string;
         secretVersionRef: string;
         nativeEngineId: string;
+        transport: "ssh";
       }
     | undefined
   > {
@@ -243,8 +419,9 @@ export class SQLiteRuntimeBindings {
       provider_endpoint_id: string;
       secret_version_ref: string;
       native_id: string;
+      transport: string | null;
     }>(
-      "SELECT r.endpoint_ref,r.provider_endpoint_id,r.secret_version_ref,i.native_id FROM provider_connection_revisions r JOIN runtime_identities i ON i.id=r.verified_runtime_identity_id WHERE r.id=?",
+      "SELECT r.endpoint_ref,r.provider_endpoint_id,r.secret_version_ref,i.native_id,json_extract(r.config_json,'$.transport') AS transport FROM provider_connection_revisions r JOIN runtime_identities i ON i.id=r.verified_runtime_identity_id WHERE r.id=? AND json_extract(r.config_json,'$.transport')='ssh' AND r.endpoint_ref LIKE 'ssh://%'",
       [revisionId],
     );
     return (
@@ -253,6 +430,7 @@ export class SQLiteRuntimeBindings {
         providerEndpointId: row.provider_endpoint_id,
         secretVersionRef: row.secret_version_ref,
         nativeEngineId: row.native_id,
+        transport: "ssh",
       }
     );
   }

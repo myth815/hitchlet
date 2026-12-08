@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
-import { PortainerCapabilityAttestationSchema } from "@hitchlet/contracts/admin";
+import { DockerCapabilityAttestationSchema } from "@hitchlet/contracts/admin";
 import {
-  PORTAINER_FILTERED_SCOPES,
+  DOCKER_FILTERED_SCOPES,
   validAttestedCapability,
 } from "@hitchlet/inventory";
 
@@ -15,7 +15,7 @@ const scope = {
 const input = {
   expectedEngineId: "fixture-engine",
   expectedDockerVersion: "29.0.0",
-  expectedPortainerVersion: "2.45.2",
+
   architecture: "amd64",
   checkedAt: new Date(now).toISOString(),
   report: {
@@ -36,14 +36,14 @@ const capability = {
   networkPolicyEnforcement: "unsupported",
   supportedAccess: [],
   capabilityFingerprint: "b".repeat(64),
-  providerVersion: "Portainer/2.45.2; Docker/29.0.0",
+  providerVersion: "Docker/29.0.0",
   architectures: ["amd64"],
   guestOs: ["linux"],
   manualReport: input.report,
 };
 
 it("accepts resource-only evidence without fabricating optional scopes or filtered/SSH qualification", () => {
-  expect(PortainerCapabilityAttestationSchema.parse(input).report).toEqual(
+  expect(DockerCapabilityAttestationSchema.parse(input).report).toEqual(
     input.report,
   );
   expect(validAttestedCapability(capability)).toBe(true);
@@ -59,7 +59,7 @@ it("accepts resource-only evidence without fabricating optional scopes or filter
   const report = {
     ...input.report,
     scopes: Object.fromEntries(
-      PORTAINER_FILTERED_SCOPES.map((name) => [name, scope]),
+      DOCKER_FILTERED_SCOPES.map((name) => [name, scope]),
     ),
   };
   expect(
@@ -80,7 +80,7 @@ it.each([
   { resourceLimits: scope, imaginaryProbe: scope },
 ])("rejects missing, failed or invented resource evidence %j", (scopes) => {
   expect(
-    PortainerCapabilityAttestationSchema.safeParse({
+    DockerCapabilityAttestationSchema.safeParse({
       ...input,
       report: { ...input.report, scopes },
     }).success,

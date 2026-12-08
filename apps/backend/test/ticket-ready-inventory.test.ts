@@ -83,7 +83,7 @@ function seed(referenceCount = 0) {
     objects,
   );
   const ready = {
-    executionMode: "portainer",
+    executionMode: "docker",
     receipt: {
       identity: create,
       contractHash: "a".repeat(64),

@@ -42,6 +42,12 @@ export type DependencyAllocation = {
   id: string;
   nodeId: string;
   purpose: string;
+  /** This allocation supplies capacity to child pools under a platform Ticket. */
+  backsChildPools?: boolean;
+  /** Exclusive Lease deadline for new work; null means the parent grants no new use. */
+  childAdmissionUntilMs?: number | null;
+  /** Kind of the parent artifact that physically owns its child pool. */
+  environmentKind?: string | null;
   desiredState: string;
   observedState: string;
   cleanupStatus: string;
@@ -418,7 +424,7 @@ export function evaluateMachineAdmission(
       continue;
     }
     usage.set(pool.id, addResources(usage.get(pool.id)!, claim.resources));
-    if (allocation.purpose !== "infrastructure")
+    if (allocation.purpose !== "infrastructure" && !allocation.backsChildPools)
       workloadUsage = addResources(workloadUsage, claim.resources);
     // Every allocation is charged to its Node pool; cross-pool claims cannot evade the root envelope.
     if (
@@ -431,6 +437,15 @@ export function evaluateMachineAdmission(
   }
   // Only a requested/occupied subtree needs a running base. An unused, stopped base
   // may retain its child-pool definition and disk without disabling unrelated Nodes.
+  const targetPools = new Set<string>();
+  let destination: PoolBudget | undefined = context.pools.find((pool) => pool.id === node?.poolId);
+  while (destination && !targetPools.has(destination.id)) {
+    targetPools.add(destination.id);
+    const parent = context.allocations.find((allocation) => allocation.id === destination?.parentAllocationId);
+    const owner = context.nodes.find((candidate) => candidate.id === parent?.nodeId);
+    destination = context.pools.find((pool) => pool.id === owner?.poolId);
+  }
+  const childAdmissionDeadlines: number[] = [];
   const requiredPools = new Set(active.map((c) => c.poolId));
   if (node) requiredPools.add(node.poolId);
   for (let pass = 0; pass < context.pools.length; pass++)
@@ -464,7 +479,7 @@ export function evaluateMachineAdmission(
       if (
         requiredPools.has(pool.id) &&
         (!parent ||
-          parent.purpose !== "infrastructure" ||
+          (parent.purpose !== "infrastructure" && !parent.backsChildPools) ||
           parent.desiredState !== "present" ||
           parent.observedState !== "running" ||
           parent.cleanupStatus === "complete")
@@ -482,6 +497,22 @@ export function evaluateMachineAdmission(
           "infrastructure_capacity_unavailable",
           `Child pool ${pool.id} exceeds committed infrastructure backing`,
         );
+      if (parent && targetPools.has(pool.id)) {
+        if (
+          parent.environmentKind !== "vm" ||
+          !["pending", "running"].includes(parent.cleanupStatus)
+        ) {
+          block("infrastructure_unavailable", `Infrastructure dependency ${parent.id} cannot accept new work`);
+        }
+        if (parent.backsChildPools) {
+          const until = parent.childAdmissionUntilMs;
+          if (until == null || !Number.isSafeInteger(until) || now >= until) {
+            block("infrastructure_lease_unavailable", `Backing Lease for ${parent.id} cannot accept new work`);
+          } else {
+            childAdmissionDeadlines.push(until);
+          }
+        }
+      }
       const siblings = context.pools
         .filter((p) => p.parentAllocationId === pool.parentAllocationId)
         .reduce((sum, p) => addResources(sum, p.capacity), zeroResources());
@@ -570,7 +601,7 @@ export function evaluateMachineAdmission(
     shutdownReasons.push("Unmanaged activity is unknown or held");
   shutdownReasons.push(...context.holds.map((h) => `Hold: ${h.reason}`));
   if (active.length) shutdownReasons.push("Unreleased capacity claims remain");
-  const validityBoundaries: number[] = [];
+  const validityBoundaries: number[] = childAdmissionDeadlines;
   const nodeValidBeforeMs: number | null = nodeObservationValidBefore(
     node?.observedAtMs ?? null,
   );

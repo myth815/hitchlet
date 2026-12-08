@@ -1,0 +1,151 @@
+import { createHash } from "node:crypto";
+import { createWriteStream, openAsBlob } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import {
+    ArtifactSourceIdSchema, PublishArtifactSchema, RegisterArtifactSchema, SaveArtifactSourceSchema,
+    type PublishArtifact, type SourceArtifact,
+} from "@hitchlet/contracts";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import { ArtifactRegistryError, type ArtifactSources } from "@hitchlet/images";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
+import { apiError, parseInput } from "./requests.js";
+
+const sourceParams = z.object({ sourceId: ArtifactSourceIdSchema });
+const root = "/v1/admin/artifact-sources";
+const uploadHeader = z.string().regex(/^[A-Za-z0-9_-]+$/u).max(7000);
+
+/**
+ * Exposes catalogue reads, source changes and verification through existing administrator authorization.
+ * @param app - Controller HTTP entry point.
+ * @param sources - Source catalogue.
+ * @param requireAdmin - Existing administrator and CSRF authentication.
+ */
+export function registerArtifactSourceRoutes(
+    app: FastifyInstance,
+    sources: ArtifactSources,
+    requireAdmin: (request: FastifyRequest, write?: boolean) => Promise<unknown>,
+): void
+{
+    app.addContentTypeParser("application/octet-stream", (_request, body, done): void => done(null, body));
+    app.get(root, async (request: FastifyRequest, reply: FastifyReply) => {
+        await requireAdmin(request);
+        return reply.send(await sources.catalogue());
+    });
+    app.put(root + "/:sourceId", async (request: FastifyRequest, reply: FastifyReply) => {
+        await requireAdmin(request, true);
+        const { sourceId } = parseInput(sourceParams, request.params);
+        return reply.send(await sources.save(sourceId, parseInput(SaveArtifactSourceSchema, request.body)));
+    });
+    app.get(root + "/:sourceId/check", async (request: FastifyRequest, reply: FastifyReply) => {
+        await requireAdmin(request);
+        const { sourceId } = parseInput(sourceParams, request.params);
+        return reply.send(await sources.check(sourceId));
+    });
+    app.post(root + "/:sourceId/artifacts", async (request: FastifyRequest, reply: FastifyReply) => {
+        await requireAdmin(request, true);
+        const { sourceId } = parseInput(sourceParams, request.params);
+        const input = parseInput(RegisterArtifactSchema, request.body);
+        return artifactReply(request, reply, sources.register(sourceId, input));
+    });
+    app.post(root + "/:sourceId/publications", async (request: FastifyRequest, reply: FastifyReply) => {
+        await requireAdmin(request, true);
+        const { sourceId } = parseInput(sourceParams, request.params);
+        const encoded: string = parseInput(uploadHeader, request.headers["x-hitchlet-artifact"]);
+        const input: PublishArtifact = parseInput(PublishArtifactSchema, decodeDeclaration(encoded));
+        if (!(request.body instanceof Readable))
+            throw new ApplicationError("invalid_request");
+        return artifactReply(request, reply, publishUpload(sources, sourceId, input, request.body));
+    });
+}
+
+/**
+ * Spools and hashes a raw upload before invoking the source catalogue.
+ * @param sources - Source catalogue.
+ * @param sourceId - Selected origin.
+ * @param input - Validated declaration and file name.
+ * @param upload - Stream from the authorized HTTP request.
+ * @returns The published manifest evidence.
+ */
+async function publishUpload(
+    sources: ArtifactSources, sourceId: string, input: PublishArtifact, upload: Readable,
+): Promise<SourceArtifact>
+{
+    const maxLayerBytes: number | undefined = await sources.publicationLimit(sourceId);
+    const directory: string = await mkdtemp(join(tmpdir(), "hitchlet-oci-"));
+    const path: string = join(directory, "blob");
+    const hash = createHash("sha256");
+    let length: number = 0;
+    const digestStream: Transform = new Transform({
+        transform(chunk: Buffer, _encoding: BufferEncoding, callback): void
+        {
+            length += chunk.length;
+            if (maxLayerBytes !== undefined && length > maxLayerBytes)
+            {
+                callback(new ArtifactUploadTooLarge());
+                return;
+            }
+            hash.update(chunk);
+            callback(null, chunk);
+        },
+    });
+    try
+    {
+        await pipeline(upload, digestStream, createWriteStream(path, { mode: 0o600, flags: "wx" }));
+        if (length === 0)
+            throw new ApplicationError("invalid_request");
+        return await sources.publish(sourceId, input, {
+            bytes: await openAsBlob(path), digest: "sha256:" + hash.digest("hex"),
+        });
+    }
+    finally
+    {
+        await rm(directory, { recursive: true, force: true });
+    }
+}
+
+/** Signals that a single-layer upload exceeded the supported publisher limit. */
+class ArtifactUploadTooLarge extends Error {}
+
+/**
+ * Maps upstream outcomes into the existing API error envelope.
+ * @param request - Current request.
+ * @param reply - Controller response.
+ * @param pending - Ongoing registry and catalogue operation.
+ * @returns Created artifact evidence or a bounded error response.
+ */
+async function artifactReply(
+    request: FastifyRequest, reply: FastifyReply, pending: Promise<SourceArtifact>,
+): Promise<FastifyReply>
+{
+    try
+    {
+        return reply.code(201).send(await pending);
+    }
+    catch (error)
+    {
+        if (error instanceof ArtifactUploadTooLarge)
+            return reply.code(413).send(apiError(request.id, "artifact_layer_too_large", false));
+        if (!(error instanceof ArtifactRegistryError))
+            throw error;
+        const status: number = error.reason === "artifact_tag_conflict" ? 409
+            : error.reason === "artifact_missing" ? 404
+                : error.reason === "artifact_invalid" ? 422 : 502;
+        return reply.code(status).send(apiError(request.id, error.reason, error.reason === "registry_unavailable"));
+    }
+}
+
+/**
+ * Parses upload metadata separately from the streamed payload.
+ * @param encoded - UTF-8 JSON encoded as base64url.
+ * @returns Input for schema validation.
+ */
+function decodeDeclaration(encoded: string): unknown
+{
+    try { return JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as unknown; }
+    catch { throw new ApplicationError("invalid_request"); }
+}

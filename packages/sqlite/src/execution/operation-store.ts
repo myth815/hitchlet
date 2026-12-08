@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
@@ -14,6 +15,8 @@ import type {
   TicketPhaseTransition,
 } from "@hitchlet/contracts/ticket-lifecycle";
 import { TicketSummarySchema } from "@hitchlet/contracts";
+import { LeaseContractEvidenceKind } from "@hitchlet/contracts/ticket-return";
+import { SQLiteHitchletTicketLedger } from "../tickets/hitchlet-ticket-ledger.js";
 import { createHash } from "node:crypto";
 import type { Statement } from "../protocol.js";
 import { StorageError, type Storage } from "../index.js";
@@ -62,6 +65,7 @@ const operationWriteClock = `WITH operation_clock(now_ms) AS MATERIALIZED (
 const provisionAdmissionFence = `EXISTS (
      SELECT 1 FROM allocations a
       WHERE a.id=operations.allocation_id AND a.desired_state='present' AND a.control_version=operations.control_version
+        AND NOT EXISTS(SELECT 1 FROM hyperv_ubuntu_bases b WHERE b.allocation_id=a.id AND b.release_requested_at_ms IS NOT NULL)
         AND COALESCE(${delegatedAuthorityUntilSql("a.ticket_id")},9223372036854775807)>(SELECT now_ms FROM operation_clock)
         AND EXISTS (
           SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id
@@ -75,7 +79,7 @@ const provisionAdmissionFence = `EXISTS (
    AND EXISTS (SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL)
    AND NOT EXISTS (
      SELECT 1 FROM allocations a JOIN nodes n ON n.id=a.node_id
-      WHERE a.id=operations.allocation_id AND json_extract(n.config_json,'$.executionMode')='portainer'
+      WHERE a.id=operations.allocation_id AND json_extract(n.config_json,'$.executionMode')='docker'
         AND NOT EXISTS (
           SELECT 1 FROM system_maintenance s,json_each(s.runtime_disks_json) d
            WHERE d.key=n.id AND json_extract(d.value,'$.state')='healthy'
@@ -105,12 +109,14 @@ export class SQLiteOperationStore
   implements EnvironmentReadyTransaction<ReadyReceipt, OwnedResource>
 {
   private readonly executionPolicyJson: string;
+  private readonly contracts: SQLiteHitchletTicketLedger;
 
   constructor(
     private readonly db: Storage,
     executionPolicy: Readonly<Record<string, boolean>>,
   ) {
     this.executionPolicyJson = JSON.stringify(executionPolicy);
+    this.contracts = new SQLiteHitchletTicketLedger(db);
   }
 
   async dueOperations(
@@ -254,6 +260,7 @@ export class SQLiteOperationStore
     now: number;
     observed: "running" | "stopped" | "absent" | "unknown";
     diagnostic: string | null;
+    guestHost?: string;
   }): Promise<void> {
     const {
       operationId,
@@ -265,12 +272,18 @@ export class SQLiteOperationStore
       now,
       observed,
       diagnostic,
+      guestHost,
     } = input;
+    if (guestHost !== undefined && (observed !== "running" || !isIPv4(guestHost)))
+      throw new TypeError("Invalid verified Hyper-V guest address");
+    const result = guestHost === undefined
+      ? "json_set(result_json,'$.integrity',json(?))"
+      : "json_set(result_json,'$.integrity',json(?),'$.infrastructure.guestHost',?)";
     try {
       await this.db.batchTransaction([
         {
           kind: "run",
-          sql: `UPDATE operations SET result_json=json_set(result_json,'$.integrity',json(?)),
+          sql: `UPDATE operations SET result_json=${result},
                   owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
                 WHERE id=? AND allocation_id=? AND state='succeeded' AND owner_token=? AND version=?
                   AND controller_epoch=? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
@@ -288,6 +301,7 @@ export class SQLiteOperationStore
               observedAtMs: now,
               nextCheckAtMs: now + 30_000,
             }),
+            ...(guestHost === undefined ? [] : [guestHost]),
             now,
             operationId,
             allocationId,
@@ -301,7 +315,7 @@ export class SQLiteOperationStore
         {
           kind: "run",
           sql: `UPDATE allocations SET observed_state=?,version=version+1,updated_at_ms=?
-                WHERE id=? AND purpose='infrastructure' AND desired_state='present' AND control_version=?
+                WHERE id=? AND desired_state='present' AND control_version=?
                   AND EXISTS(SELECT 1 FROM hyperv_ubuntu_bases b
                               WHERE b.allocation_id=allocations.id AND b.release_requested_at_ms IS NULL)`,
           params: [observed, now, allocationId, controlVersion],
@@ -557,7 +571,21 @@ export class SQLiteOperationStore
     >,
     now: number,
   ): Promise<void> {
-    await this.db.batchTransaction([
+    const managed = await this.db.get<{
+      allocation_id: string;
+      lease_id: string;
+      operation_id: string;
+      generation: bigint;
+      control_version: bigint;
+    }>(
+      `SELECT a.id AS allocation_id,l.id AS lease_id,o.id AS operation_id,a.generation,a.control_version
+         FROM allocations a JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
+         JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision'
+         JOIN leases l ON l.allocation_id=a.id AND l.generation=a.generation
+        WHERE a.ticket_id=?`,
+      [move.ticketId],
+    );
+    const statements: Statement[] = [
       {
         kind: "run",
         sql: `${operationWriteClock}
@@ -567,7 +595,24 @@ export class SQLiteOperationStore
         params: [now, move.to, move.ticketId, move.from, move.expectedVersion],
         expectChanges: 1,
       },
-    ]);
+    ];
+    if (!managed) {
+      await this.db.batchTransaction(statements);
+      return;
+    }
+    await this.contracts.begin(
+      {
+        kind: LeaseContractEvidenceKind.Provision,
+        ticketId: move.ticketId,
+        allocationId: managed.allocation_id,
+        leaseId: managed.lease_id,
+        operationId: managed.operation_id,
+        generation: Number(managed.generation),
+        controlVersion: Number(managed.control_version),
+      },
+      move.expectedVersion,
+      statements,
+    );
   }
 
   public async readTicketLifecycle(

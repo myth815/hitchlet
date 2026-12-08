@@ -8,11 +8,17 @@ Hitchlet 将闲置计算资源变成可申请、可归还的临时环境。Agent
 
 它是业务无关的资源管理系统，不负责执行或理解租客的具体任务。持久数据保存在授权 NAS 或外部存储，临时环境用完即回收。
 
+## OCI 制品源
+
+管理员在左栏的「源管理」配置 OCI 源、登记已有制品或上传发布工具包与 VM 模板。默认源是 GHCR。需要发布私有制品时，在相应源里保存仓库凭据。控制器使用既有加密凭据存储，源查询只显示配置状态。
+
+可通过 `HITCHLET_OCI_CACHE_ORIGIN` 为默认 GHCR 源指定私有云的 NORA 缓存。源目录保存经源站读回的 manifest digest。普通 Docker 镜像按已有仓库引用登记，便携磁盘发布使用 OCI manifest 与文件摘要。
+
 ## 当前状态
 
-**M2 Docker 正式交付已通过独立验收，承诺限于已验证的部署组合。** 已实现 Portainer 接入、镜像验证后发布、独立容器与 SSH 凭据、Ticket 全生命周期、恢复回收、授权持久存储、备份恢复、完整管理 API、TypeScript SDK 与中文 GUI。实现测试已通过；干净安装、正式 Dockerfile、实际浏览器及真实 Docker/NFS 闭环均已验证。实际 Mac Host 已通过可信观测进入正式准入，部分观测仅在显式批准的有人预算内接单，未知、压力和过期证据会阻止新增。逐节点证据与限制见[交付验收](docs/DOCKER-ACCEPTANCE.md)和[实施记录](docs/IMPLEMENTATION.md)。
+**M2 Docker 正式交付已通过独立验收，承诺限于已验证的部署组合。** 当前采用原生 Docker SSH 接入、镜像验证后发布、独立容器与 SSH 凭据、Ticket 全生命周期、恢复回收、授权持久存储、备份恢复、完整管理 API、TypeScript SDK 与中文 GUI。实现测试已通过；干净安装、正式 Dockerfile、实际浏览器及真实 Docker/NFS 闭环均已验证。实际 Mac Host 已通过可信观测进入正式准入，部分观测仅在显式批准的有人预算内接单，未知、压力和过期证据会阻止新增。逐节点证据与限制见[交付验收](docs/DOCKER-ACCEPTANCE.md)和[实施记录](docs/IMPLEMENTATION.md)。
 
-Docker / Portainer、Tart macOS / Ubuntu ARM、Hyper-V Windows x64 已分别有真实租用与回收证据；Ubuntu Docker 模板还完成了 Vesta / Prism 服务生命周期验收。Windows 默认开发模板已重建为 guest 管理员。各临时验收栈已关闭，这些事实不代表已经提供常驻统一服务。当前正式上线冲刺重点是新 Mac / Windows 的全自动接入、默认模板准备和跨机分配，现存缺口及验收边界见 [正式交付核查](docs/RELEASE-READINESS-2026-11-05.md)。家庭受信任 VM 默认 NAT，Softnet 为可选能力；Docker 既有隔离行为不变。
+Docker、Tart macOS / Ubuntu ARM、Hyper-V Windows x64 已分别有真实租用与回收证据；Ubuntu Docker 模板还完成了 Vesta / Prism 服务生命周期验收。Windows 默认开发模板已重建为 guest 管理员。各临时验收栈已关闭，这些事实不代表已经提供常驻统一服务。当前正式上线冲刺重点是新 Mac / Windows 的全自动接入、默认模板准备和跨机分配，现存缺口及验收边界见 [正式交付核查](docs/RELEASE-READINESS-2026-11-05.md)。家庭受信任 VM 默认 NAT，Softnet 为可选能力；Docker 既有隔离行为不变。
 
 D22b Windows 原生正常关机与 WOL 已通过软件主审，失联、执行者崩溃及登录撤销已实测；完整逐机关机/唤醒资格尚未通过。默认关闭自动电源；安装、守卫与启用条件见[原生电源说明](docs/POWER-NATIVE.md)。
 
@@ -33,7 +39,7 @@ StudioARM / Colima Docker 与 Runtime 镜像的发布候选准备和后续验收
 | 自研服务、代理与 SDK | TypeScript / Node.js |
 | 控制数据库 | 本地 SQLite，单控制实例 |
 | GUI | React / Vite，与 API 同源发布 |
-| 首个后端 | Portainer → Docker Engine |
+| 首个后端 | 原生 Docker Engine（SSH） |
 | VM 后端 | Windows x64 Hyper-V、Apple Silicon 上的 Tart |
 
 ## 当前架构与权威索引
@@ -90,6 +96,7 @@ Hitchlet 的典型分工是 Ticket 决定契约状态，Lease 决定首用、使
 - [工作区包与数据库边界](docs/HITCHLET-PACKAGE-BOUNDARIES.md)
 - [混合云与环境交付开工计划](docs/HITCHLET-HYBRID-IMPLEMENTATION.md)
 - [Hitchlet 前端重写施工计划](docs/HITCHLET-FRONTEND-REWRITE.md)
+- [资源工作台与私有云引擎部署计划](docs/RESOURCE-WORKSPACE-PLAN.md#私有云从-os-节点部署引擎与创建环境)
 - [完整设计与分阶段开发计划](docs/design/README.md)
 - [从空目录安装、Docker 接入与运维手册](docs/runbook.md)
 - [实际管理 API、SDK 与错误恢复](docs/api-sdk.md)
@@ -110,7 +117,7 @@ node docs/design/verify-schema.cjs
 
 ## 本地运行
 
-需要 Node.js 24 LTS 与 pnpm 10；不依赖 OpenClaw 或其他宿主项目。按 [运行手册](docs/runbook.md)从空目录安装依赖、显式初始化 Simulator 并领取测试凭据，再启动 API 与 GUI。开发 GUI 使用 `http://localhost:5173`；构建后可由控制器同源发布。Compose 默认禁用执行器并要求 HTTPS 代理以使用安全会话；真实 Docker 使用已配置密钥的 `compose.portainer.yaml` 覆盖，详细顺序见手册。管理工作台提供总览、授权 Ticket/操作、后端/Node、profiles、消费者/配额、镜像登记/缓存和既有维护入口。每台新机器仍需按 D25 逐节点取证；本轮未给人的电脑安装开机服务或开启实际电源自动化。
+需要 Node.js 24 LTS 与 pnpm 10；不依赖 OpenClaw 或其他宿主项目。按 [运行手册](docs/runbook.md)从空目录安装依赖、显式初始化 Simulator 并领取测试凭据，再启动 API 与 GUI。开发 GUI 使用 `http://localhost:5173`；构建后可由控制器同源发布。Compose 默认禁用执行器并要求 HTTPS 代理以使用安全会话；真实 Docker 使用已配置密钥的 `compose.docker.yaml` 覆盖，详细顺序见手册。管理工作台提供总览、授权 Ticket/操作、后端/Node、profiles、消费者/配额、镜像登记/缓存和既有维护入口。每台新机器仍需按 D25 逐节点取证；本轮未给人的电脑安装开机服务或开启实际电源自动化。
 
 ## 参与开发
 

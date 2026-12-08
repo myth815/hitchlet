@@ -2,6 +2,7 @@ import type { BackendOperationWorker } from "../../workflows/provision-environme
 import type { ConsumerTicketLifecycle } from "../../bootstrap/tickets/consumer-ticket-lifecycle.js";
 import type { LeaseService } from "../../bootstrap/tickets/leases.js";
 import type { TicketService } from "../../bootstrap/tickets/tickets.js";
+import type { AdminService } from "../../workflows/manage-platform/inventory-admin.js";
 
 type BackgroundKind =
   | "observation"
@@ -16,7 +17,7 @@ type ControllerBackgroundOptions = Readonly<{
   /** One independent durable allocation-cleanup operation at a time. */
   reconcileCleanup?(): Promise<unknown>;
   reconcileLeaseIntents(): Promise<unknown>;
-  /** Portainer-only independent lane. Simulator controllers omit it. */
+  /** Docker independent lane. Simulator controllers omit it. */
   reconcileCache?(): Promise<unknown>;
   onLeaseSuccess(): void;
   onReconcileSuccess(): void;
@@ -61,11 +62,58 @@ export async function reconcileLeaseAndExpiryIntents(
   worker: Pick<BackendOperationWorker, "reconcileExpiries">,
   automatic?: Pick<ConsumerTicketLifecycle, "reconcile">,
 ): Promise<void> {
-  const passes: readonly (() => Promise<number | void> | undefined)[] = [
-    () => automatic?.reconcile(),
-    () => leases.reconcilePending(),
-    () => worker.reconcileExpiries(),
+  await runOrderedPasses(
+    [
+      () => automatic?.reconcile(),
+      () => leases.reconcilePending(),
+      () => worker.reconcileExpiries(),
+    ],
+    "Lease and expiry reconciliation failed",
+  );
+}
+
+/**
+ * Refreshes configured providers and runtime disk facts in the existing order.
+ * @param admin - Inventory refresh entry points.
+ * @param observeDisks - Docker runtime disk observation pass.
+ * @param includeNative - Whether to refresh Tart and Hyper-V as well.
+ * @returns Completion after every configured observation pass.
+ * @throws The original failure or an aggregate if multiple passes fail.
+ */
+export async function refreshProviderObservations(
+  admin: Pick<
+    AdminService,
+    | "refreshDockerObservations"
+    | "refreshTartObservations"
+    | "refreshHyperVObservations"
+  >,
+  observeDisks: () => Promise<unknown>,
+  includeNative: boolean,
+): Promise<void> {
+  const passes: (() => Promise<unknown>)[] = [
+    () => admin.refreshDockerObservations(),
   ];
+  if (includeNative) {
+    passes.push(
+      () => admin.refreshTartObservations(),
+      () => admin.refreshHyperVObservations(),
+    );
+  }
+  passes.push(observeDisks);
+  await runOrderedPasses(passes, "Provider observation refresh failed");
+}
+
+/**
+ * Runs independent work in order and reports failures once all passes complete.
+ * @param passes - Configured actions in their execution order.
+ * @param failureMessage - Description used when multiple passes fail.
+ * @returns Completion after all passes settle.
+ * @throws The original failure or an aggregate of failures in execution order.
+ */
+async function runOrderedPasses(
+  passes: readonly (() => Promise<unknown> | undefined)[],
+  failureMessage: string,
+): Promise<void> {
   const failures: unknown[] = [];
   for (const pass of passes) {
     try {
@@ -78,10 +126,7 @@ export async function reconcileLeaseAndExpiryIntents(
     throw failures[0];
   }
   if (failures.length > 1) {
-    throw new AggregateError(
-      failures,
-      "Lease and expiry reconciliation failed",
-    );
+    throw new AggregateError(failures, failureMessage);
   }
 }
 

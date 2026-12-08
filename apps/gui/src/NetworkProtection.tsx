@@ -33,7 +33,7 @@ export function NetworkProtection({ client, disabled, action }: ManagementUI) {
       <p>
         当前 revision {baseline?.revision ?? "缺失"} ·{" "}
         {baseline?.revisionId ?? "未初始化"}
-        。首次初始化的空基线不证明隔离。列出控制器、Portainer、Agent、NAS
+        。首次初始化的空基线不证明隔离。列出控制器、Agent、NAS
         管理口和其他受保护地址；NAS 数据端口可单独允许。
       </p>
       <fieldset disabled={disabled || !!snapshot.error || !baseline}>

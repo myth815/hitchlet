@@ -50,7 +50,7 @@ interface CreateJournal
     /** Last write to the create journal, in epoch milliseconds. */
     readonly updatedAt: number;
     /** Provider whose operations are eligible for this proof. */
-    readonly executionMode: "portainer";
+    readonly executionMode: "docker";
     /** Durable create journal version, when available. */
     readonly journalVersion: 1 | null;
     /** Effects observed before the original create stopped. */
@@ -95,7 +95,7 @@ const Create: z.ZodType<CreateJournal> = z.object({
     attemptCount: z.number().int().nonnegative(),
     createdAt: positive,
     updatedAt: positive,
-    executionMode: z.literal("portainer"),
+    executionMode: z.literal("docker"),
     journalVersion: z.literal(1).nullable(),
     effects: z.array(Effect),
 });

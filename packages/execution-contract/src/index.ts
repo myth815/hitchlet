@@ -191,10 +191,14 @@ export type ReadyReceipt = Readonly<{
   accessProtocol: "ssh" | "rdp" | "none";
   bootstrapComplete: true;
   offlineLeaseEnforcement: "unsupported";
+  /** Guest OS release read over its authenticated readiness channel, when available. */
+  guestOsRelease?: string;
   infrastructure?: Readonly<{
     vmId: string;
     guestSystemUuid: string;
     engineId: string;
+    /** Native guest address verified by SSH for this VM and Engine. */
+    guestHost?: string;
   }>;
   access?: Readonly<{
     host: string;
@@ -224,7 +228,7 @@ export type CreateEffect = Readonly<{
 }>;
 
 export interface ResourceJournal {
-  /** Durable unknown intent precedes a Portainer create; an existing intent must never resend. */
+  /** Durable unknown intent precedes a Docker create; an existing intent must never resend. */
   beforeCreate?(effect: CreateEffect): Promise<void>;
   /** Check the durable operation fence immediately before each new side effect. */
   assertActive?(): Promise<void>;
@@ -270,3 +274,5 @@ export type {
   ResourceJournalEntry,
   ValidationCompletionClaim,
 } from "./operation-facts.js";
+
+export type { IVirtualMachine, IVirtualMachineProvider } from "./virtual-machine.js";

@@ -352,7 +352,7 @@ export class TicketCleanupProofReader implements TicketCleanupProofPort
                     facts.observedState === "absent" &&
                     facts.allocationCleanup === "complete" &&
                     proofInteger(facts.manifestComplete) === 1 &&
-                    facts.executionMode === "portainer" &&
+                    facts.executionMode === "docker" &&
                     proofInteger(facts.revokedAtMs) > 0 &&
                     proofInteger(facts.claimCount) > 0 &&
                     proofInteger(facts.unreleasedClaims) === 0 &&

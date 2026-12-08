@@ -119,7 +119,7 @@ describe("D24 configuration contract", () => {
 it("keeps safe created/running bridge reasons bounded without requiring a fabricated HTTP status", async () => {
   const { OperationFailureSchema } = await import("../src/admin.js");
   const v = {
-    provider: "portainer",
+    provider: "docker",
     stage: "container_create",
     category: "configuration_mismatch",
     reasonCode: "container_network_id_mismatch",
@@ -140,7 +140,7 @@ it("keeps safe created/running bridge reasons bounded without requiring a fabric
 it("keeps observed exit diagnostics through the formal operation schema without accepting process text", async () => {
   const { OperationFailureSchema } = await import("../src/admin.js");
   const failure = {
-    provider: "portainer",
+    provider: "docker",
     stage: "readiness",
     category: "process_exited",
     reasonCode: "container_process_exited",

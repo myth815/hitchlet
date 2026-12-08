@@ -429,6 +429,7 @@ export class OperationWorker
     await executeProvisionLifecycle(
       {
         subject: subject.kind,
+        managedHyperVUbuntu: op.intent.managedHyperVUbuntu === true,
         desiredPresent: op.desiredState === "present",
         controlCurrent: op.controlVersion === op.allocationControlVersion,
         beforeDeadline: op.deadlineMs > now,

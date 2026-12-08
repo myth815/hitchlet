@@ -1,4 +1,14 @@
 import {
+  EngineDeploymentReceiptSchema,
+  EngineDeploymentViewSchema,
+} from "@hitchlet/contracts/admin";
+import {
+  HostEnrollmentStartSchema,
+  HostEnrollmentInvitationSchema,
+  HostEnrollmentStatusSchema,
+  HostEnrollmentSshSchema,
+} from "@hitchlet/contracts/admin";
+import {
   PowerExecutionStartSchema,
   PowerExecutionCommandSchema,
   PowerExecutionSchema,
@@ -299,6 +309,105 @@ export function openApiDocument() {
           PowerSchemas.PowerPreviewAdvanceSchema,
           PowerSchemas.PowerPreviewStateSchema,
           [pathId("machineId"), pathId("previewId")],
+        ),
+      },
+      "/v1/admin/artifact-sources": {
+        get: {
+          summary: "List configured OCI sources and immutable artifact registrations",
+          responses: { "200": response("Artifact source catalogue"), ...errors },
+        },
+      },
+      "/v1/admin/artifact-sources/{sourceId}": {
+        put: {
+          summary: "Save versioned OCI source configuration and a write-only credential",
+          parameters: [parameter("sourceId", "path", { type: "string" })],
+          responses: { "200": response("Saved OCI source"), ...errors },
+        },
+      },
+      "/v1/admin/artifact-sources/{sourceId}/check": {
+        get: {
+          summary: "Check source and private cache connectivity",
+          parameters: [parameter("sourceId", "path", { type: "string" })],
+          responses: { "200": response("Source and cache connectivity"), ...errors },
+        },
+      },
+      "/v1/admin/artifact-sources/{sourceId}/artifacts": {
+        post: {
+          summary: "Register an existing OCI reference after verifying its manifest digest",
+          parameters: [parameter("sourceId", "path", { type: "string" })],
+          responses: { "201": response("Immutable artifact registration"), ...errors },
+        },
+      },
+      "/v1/admin/artifact-sources/{sourceId}/publications": {
+        post: {
+          summary: "Publish an uploaded disk as an OCI artifact and verify the digest",
+          parameters: [
+            parameter("sourceId", "path", { type: "string" }),
+            parameter("X-Hitchlet-Artifact", "header", { type: "string" }),
+          ],
+          requestBody: {
+            required: true,
+            content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } },
+          },
+          responses: { "201": response("Verified artifact publication"), ...errors },
+        },
+      },
+      "/v1/cloud-accounts": {
+        get: {
+          summary:
+            "List public cloud account configuration and installed adapters",
+          responses: {
+            "200": response("Cloud accounts without credentials"),
+            ...errors,
+          },
+        },
+      },
+      "/v1/cloud-accounts/{accountId}": {
+        put: {
+          summary:
+            "Save versioned public cloud configuration and write-only credentials",
+          parameters: [
+            parameter("accountId", "path", { type: "string", format: "uuid" }),
+          ],
+          responses: {
+            "200": response("Saved cloud account without credentials"),
+            ...errors,
+          },
+        },
+      },
+      "/v1/host-enrollments": {
+        post: adminOperation(
+          "Start or resume dedicated SSH management enrollment when configured",
+          "200",
+          HostEnrollmentStartSchema,
+          HostEnrollmentInvitationSchema,
+        ),
+      },
+      "/v1/host-enrollments/{id}": {
+        get: adminOperation(
+          "Read durable SSH enrollment and inventory status",
+          "200",
+          undefined,
+          HostEnrollmentStatusSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/host-enrollments/{id}/run": {
+        post: adminOperation(
+          "Run the join command over an existing pinned SSH administrator connection",
+          "200",
+          HostEnrollmentSshSchema,
+          HostEnrollmentStatusSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/host-enrollments/{id}/verify": {
+        post: adminOperation(
+          "Verify dedicated SSH management and refresh hardware inventory",
+          "200",
+          z.object({}).strict(),
+          HostEnrollmentStatusSchema,
+          [pathId("id")],
         ),
       },
       "/v1/agents/pairings": {
@@ -889,13 +998,13 @@ export function openApiDocument() {
       },
       "/v1/provider-connections": {
         get: adminOperation(
-          "List verified Portainer and Tart connection revisions",
+          "List verified Docker SSH and native VM runtime connections",
           "200",
           undefined,
           z.array(AdminSchemas.ProviderConnectionViewSchema),
         ),
         post: adminOperation(
-          "Persist and run a read-only Portainer or authenticated Tart facts discovery",
+          "Discover an authenticated Hyper-V or Tart runtime",
           "202",
           AdminSchemas.ProviderConnectionInputSchema,
           AdminSchemas.ProviderOperationReceiptSchema,
@@ -903,7 +1012,7 @@ export function openApiDocument() {
       },
       "/v1/provider-discovery/{operationId}/retry": {
         post: adminOperation(
-          "Retry a persisted Portainer discovery",
+          "Retry an authenticated VM runtime discovery",
           "200",
           undefined,
           AdminSchemas.ProviderOperationReceiptSchema,
@@ -912,47 +1021,11 @@ export function openApiDocument() {
       },
       "/v1/provider-discovery/{operationId}": {
         get: adminOperation(
-          "Read a safe Portainer discovery operation receipt",
+          "Read a runtime discovery receipt",
           "200",
           undefined,
           AdminSchemas.ProviderOperationReceiptSchema,
           [pathId("operationId")],
-        ),
-      },
-      "/v1/provider-connections/{connectionId}/revisions": {
-        post: adminOperation(
-          "Probe and persist a same-Engine connection revision",
-          "202",
-          AdminSchemas.PortainerConnectionInputSchema,
-          AdminSchemas.ProviderOperationReceiptSchema,
-          [pathId("connectionId")],
-        ),
-      },
-      "/v1/provider-connection-proposals/{operationId}/retry": {
-        post: adminOperation(
-          "Retry a persisted same-Engine connection revision proposal",
-          "200",
-          undefined,
-          AdminSchemas.ProviderOperationReceiptSchema,
-          [pathId("operationId")],
-        ),
-      },
-      "/v1/provider-connection-proposals/{operationId}": {
-        get: adminOperation(
-          "Read a safe connection revision operation receipt",
-          "200",
-          undefined,
-          AdminSchemas.ProviderOperationReceiptSchema,
-          [pathId("operationId")],
-        ),
-      },
-      "/v1/provider-connections/{connectionId}/activate-revision": {
-        post: adminOperation(
-          "CAS-activate a verified connection revision",
-          "200",
-          AdminSchemas.ConnectionActivationSchema,
-          AdminSchemas.ConnectionActivationReceiptSchema,
-          [pathId("connectionId"), ifMatch()],
         ),
       },
       "/v1/machines": {
@@ -1062,9 +1135,25 @@ export function openApiDocument() {
           [pathId("nodeId")],
         ),
       },
+      "/v1/machines/{machineId}/engine-deployment": {
+        get: adminOperation(
+          "Read the selected host's engine deployment",
+          "200",
+          undefined,
+          EngineDeploymentViewSchema,
+          [pathId("machineId")],
+        ),
+        post: adminOperation(
+          "Deploy or adopt the selected host's Docker Engine and resume the same operation",
+          "202",
+          undefined,
+          EngineDeploymentReceiptSchema,
+          [pathId("machineId")],
+        ),
+      },
       "/v1/infrastructure/hyperv-ubuntu/{allocationId}": {
         put: adminOperation(
-          "Reserve and provision a Hyper-V Ubuntu base",
+          "Request and provision Hyper-V Ubuntu under Hitchlet’s own Ticket and Lease",
           "202",
           HyperVUbuntuRequestSchema,
           HyperVUbuntuViewSchema,
@@ -1089,7 +1178,7 @@ export function openApiDocument() {
       },
       "/v1/infrastructure/hyperv-ubuntu/{allocationId}/docker-runtime": {
         put: adminOperation(
-          "Bind the verified guest Engine and create a backed child pool",
+          "Attach the verified guest Engine over native SSH",
           "200",
           HyperVUbuntuDockerRequestSchema,
           HyperVUbuntuViewSchema,
@@ -1104,7 +1193,7 @@ export function openApiDocument() {
           z.array(AdminSchemas.NodeViewSchema),
         ),
         post: adminOperation(
-          "Register a Portainer node with admission disabled",
+          "Register a Docker node with admission disabled",
           "201",
           AdminSchemas.NodeInputSchema,
           AdminSchemas.NodeReceiptSchema,

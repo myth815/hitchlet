@@ -569,7 +569,7 @@ describe("D23 operational lifecycle", () => {
     const f = await fixture(),
       node = (await f.db.get<{ id: string }>("SELECT id FROM nodes"))!;
     await f.db.run(
-      "UPDATE nodes SET config_json=json_set(config_json,'$.executionMode','portainer')",
+      "UPDATE nodes SET config_json=json_set(config_json,'$.executionMode','docker')",
     );
     const time = Date.now(),
       allocation = randomUUID();
@@ -934,7 +934,7 @@ describe("D23 operational lifecycle", () => {
       }>("SELECT id,runtime_identity_id,provider_connection_id FROM nodes"))!;
     await expect(
       f.db.run(
-        "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,created_at_ms,updated_at_ms) SELECT ?,machine_id,'duplicate','portainer',provider_connection_id,runtime_identity_id,pool_id,created_at_ms,updated_at_ms FROM nodes WHERE id=?",
+        "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,created_at_ms,updated_at_ms) SELECT ?,machine_id,'duplicate','docker',provider_connection_id,runtime_identity_id,pool_id,created_at_ms,updated_at_ms FROM nodes WHERE id=?",
         [randomUUID(), node.id],
       ),
     ).rejects.toMatchObject({ code: "STORAGE_CONSTRAINT" });
@@ -976,7 +976,7 @@ describe("D23 operational lifecycle", () => {
     ] as const) {
       if (start === 1)
         await f.db.run(
-          "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES(?,'portainer',?,?,?)",
+          "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES(?,'docker',?,?,?)",
           [connectionId, node.runtime_identity_id, Date.now(), Date.now()],
         );
       for (let revision = start; revision <= start + 1; revision++) {

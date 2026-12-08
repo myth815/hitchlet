@@ -5,7 +5,7 @@ import type { ConfirmLeaseDecision, FirstUseLeaseTransaction } from "@hitchlet/c
 export type RenewalScope = "tickets.renew" | "tickets.lease_automatic";
 
 /** Runtime modes with an existing online lease decision path. */
-export type RenewableExecutionMode = "simulator" | "portainer" | "tart" | "hyperv";
+export type RenewableExecutionMode = "simulator" | "docker" | "tart" | "hyperv";
 
 /** Frozen timeout preferences of the accepted acquisition. */
 export interface RenewalTerms

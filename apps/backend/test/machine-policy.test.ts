@@ -189,7 +189,7 @@ async function fixture() {
     memoryHardLimit: "verified",
     networkPolicyEnforcement: "verified",
     capabilityFingerprint: "a".repeat(64),
-    providerVersion: "Portainer/fixture; Docker/fixture",
+    providerVersion: "Docker/fixture",
     offline: false,
     powerEnabled: false,
     manualReport: { sha256: "b".repeat(64), scopes },

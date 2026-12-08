@@ -63,10 +63,16 @@ export function allocatedTerminationEffects(
           sql: "INSERT INTO events(aggregate_type,aggregate_id,aggregate_version,event_type,consumer_id,occurred_at_ms,payload_json) SELECT 'ticket',id,version,'ticket.terminated',consumer_id,?,json_object('reason',terminal_reason) FROM tickets WHERE id=?",
           params: [input.now, input.ticketId],
         };
+  const managedDrain =
+    "EXISTS(SELECT 1 FROM hyperv_ubuntu_bases b WHERE b.allocation_id=allocations.id)";
   return [
     {
       kind: "run",
-      sql: "UPDATE allocations SET desired_state='absent',control_version=control_version+1,version=version+1,updated_at_ms=? WHERE ticket_id=? AND desired_state<>'absent' AND (? IS NULL OR generation=?) AND (?=0 OR generation=?) AND (? IS NULL OR control_version=?)",
+      sql: `UPDATE allocations SET desired_state=CASE WHEN ${managedDrain} THEN desired_state ELSE 'absent' END,
+            control_version=control_version+CASE WHEN ${managedDrain} THEN 0 ELSE 1 END,
+            version=version+1,updated_at_ms=? WHERE ticket_id=? AND desired_state<>'absent' AND (? IS NULL OR generation=?)
+            AND (?=0 OR generation=?) AND (? IS NULL OR control_version=?)
+            AND EXISTS(SELECT 1 FROM operations o WHERE o.allocation_id=allocations.id AND o.kind='allocation.provision')`,
       params: [
         input.now,
         input.ticketId,
@@ -78,6 +84,18 @@ export function allocatedTerminationEffects(
         input.expectedControlVersion ?? null,
       ],
       expectChanges: 1,
+    },
+    {
+      kind: "run",
+      sql: `UPDATE hyperv_ubuntu_bases SET release_requested_at_ms=?
+            WHERE allocation_id=(SELECT id FROM allocations WHERE ticket_id=?) AND release_requested_at_ms IS NULL`,
+      params: [input.now, input.ticketId],
+    },
+    {
+      kind: "run",
+      sql: `UPDATE nodes SET admission='draining',version=version+1,updated_at_ms=? WHERE admission='enabled' AND id=(
+            SELECT b.docker_node_id FROM hyperv_ubuntu_bases b JOIN allocations a ON a.id=b.allocation_id WHERE a.ticket_id=?)`,
+      params: [input.now, input.ticketId],
     },
     {
       kind: "run",
@@ -101,7 +119,7 @@ export function allocatedTerminationEffects(
     },
     {
       kind: "run",
-      sql: "INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms) SELECT ?,o.installation_id,a.id,a.runtime_identity_id,o.connection_revision_id,a.image_artifact_id,a.generation,a.control_version,o.controller_epoch,'allocation.cleanup','cleanup',a.id||':cleanup:'||a.generation||':'||a.control_version,'planned',?,json_object('reason',t.terminal_reason,'purpose','tenant','executionMode',json_extract(o.intent_json,'$.executionMode')),?,?,?,? FROM allocations a JOIN tickets t ON t.id=a.ticket_id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.ticket_id=?",
+      sql: "INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms) SELECT ?,o.installation_id,a.id,a.runtime_identity_id,o.connection_revision_id,a.image_artifact_id,a.generation,a.control_version,o.controller_epoch,'allocation.cleanup','cleanup',a.id||':cleanup:'||a.generation||':'||a.control_version,'planned',?,json_object('reason',t.terminal_reason,'purpose','tenant','executionMode',json_extract(o.intent_json,'$.executionMode')),?,?,?,? FROM allocations a JOIN tickets t ON t.id=a.ticket_id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.ticket_id=? AND a.desired_state='absent'",
       params: [
         input.cleanupId,
         input.requestHash,
@@ -111,7 +129,6 @@ export function allocatedTerminationEffects(
         input.now,
         input.ticketId,
       ],
-      expectChanges: 1,
     },
     eventStatement,
   ];

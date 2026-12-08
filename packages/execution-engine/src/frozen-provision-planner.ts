@@ -88,7 +88,7 @@ export class FrozenProvisionPlanner
       throw new Error("Persisted provision execution mode is unavailable");
     }
     const entrypointOnly: boolean =
-      executionMode === "portainer" &&
+      executionMode === "docker" &&
       supportsContainerEntrypoint(inputs.requirements, inputs.access);
     const platformUbuntu: boolean =
       executionMode === "hyperv" &&
@@ -151,7 +151,11 @@ export class FrozenProvisionPlanner
       },
       plan: {
         deadlineMs: op.deadlineMs,
-        runtimeConfig: { ...frozenConfig, executionMode },
+        runtimeConfig: {
+          ...frozenConfig,
+          executionMode,
+          ...(platformUbuntu ? { managedHyperVUbuntu: op.intent.managedHyperVUbuntu === true } : {}),
+        },
         identity: {
           installationId: this.installationId,
           allocationId: op.allocationId,
@@ -203,7 +207,7 @@ export class FrozenProvisionPlanner
     if (
       boundId === null &&
       mounts.length &&
-      (executionMode === "portainer" ||
+      (executionMode === "docker" ||
         executionMode === "tart" ||
         executionMode === "hyperv")
     )

@@ -22,9 +22,9 @@ import {
 } from "@hitchlet/execution-engine";
 import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
 import {
-  PortainerRequestError,
-  PortainerValidationHealthError,
-} from "@hitchlet/provider-portainer/errors";
+  DockerRequestError,
+  DockerValidationHealthError,
+} from "@hitchlet/provider-docker/errors";
 import type { TicketLifecycleEvents } from "@hitchlet/tickets";
 import {
   BackendOperationWorker,
@@ -121,10 +121,10 @@ export function createOperationWorker(
  * @returns Sanitary diagnostic evidence when the provider supplies it.
  */
 function providerFailure(error: unknown): ProviderFailureEvidence | undefined {
-  if (error instanceof PortainerValidationHealthError) {
+  if (error instanceof DockerValidationHealthError) {
     return { detail: error.diagnostic, validationHealthPending: error.pending };
   }
-  if (error instanceof PortainerRequestError)
+  if (error instanceof DockerRequestError)
     return { detail: error.diagnostic };
   if (error instanceof RuntimeAgentResponseError && error.diagnostic) {
     return { detail: { ...error.diagnostic, statusCode: error.statusCode } };

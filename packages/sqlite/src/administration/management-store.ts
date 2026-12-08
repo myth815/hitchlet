@@ -700,16 +700,16 @@ function readExecutionFailure(row: Row) {
       observedAtMs: f.observedAtMs,
       attempt: f.attempt,
       operation: f.operation,
-      ...(f.provider === "portainer" && typeof f.reasonCode === "string"
+      ...(f.provider === "docker" && typeof f.reasonCode === "string"
         ? { reasonCode: f.reasonCode }
         : {}),
-      ...(f.provider === "portainer" && typeof f.containerState === "string"
+      ...(f.provider === "docker" && typeof f.containerState === "string"
         ? { containerState: f.containerState }
         : {}),
-      ...(f.provider === "portainer" && typeof f.exitCode === "number"
+      ...(f.provider === "docker" && typeof f.exitCode === "number"
         ? { exitCode: f.exitCode }
         : {}),
-      ...(f.provider === "portainer" && typeof f.oomKilled === "boolean"
+      ...(f.provider === "docker" && typeof f.oomKilled === "boolean"
         ? { oomKilled: f.oomKilled }
         : {}),
       ...(typeof f.statusCode === "number" ? { statusCode: f.statusCode } : {}),

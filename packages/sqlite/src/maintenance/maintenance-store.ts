@@ -45,7 +45,7 @@ export async function admissionOpen(
       ? JSON.parse(facts.runtime_disks_json)[nodeId]
       : undefined;
     if (
-      (JSON.parse(node.config_json).executionMode === "portainer" && !disk) ||
+      (JSON.parse(node.config_json).executionMode === "docker" && !disk) ||
       (disk &&
         (disk.state !== "healthy" ||
           disk.observedAtMs > now ||

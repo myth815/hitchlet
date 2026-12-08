@@ -23,18 +23,18 @@ import {
   type TartNetworkPlan,
   type TartReconcileRequest,
 } from "@hitchlet/contracts/internal";
-import { resourceManifest } from "@hitchlet/environments";
+import { VirtualMachine, resourceManifest } from "@hitchlet/environments";
 
 import type {
   CleanupReceipt,
   CreateEffect,
-  ExecutionPort,
   Inspection,
   InventoryEvidence,
   OwnedResource,
   ProvisionPlan,
   ReadyReceipt,
   ResourceJournal,
+  IVirtualMachineProvider,
 } from "@hitchlet/execution-contract";
 
 const { utils: sshUtils } = ssh2;
@@ -98,6 +98,7 @@ export type TartSshProbeEvidence = Readonly<{
   guestOS: "linux" | "macos";
   architecture: "arm64";
   scratchWritable: true;
+  guestOsRelease?: string;
   /** Optional authenticated guest observation; scratch remains best-effort. */
   observedScratchMiB?: number;
 }>;
@@ -133,6 +134,7 @@ export type TartExecutionProviderOptions = Readonly<{
         clientPublicKeyFingerprint: string;
         guestOS: "linux" | "macos";
         architecture: "arm64";
+        includeOsRelease?: boolean;
         deadlineMs: number;
       }>,
     ): Promise<TartSshProbeEvidence>;
@@ -141,7 +143,10 @@ export type TartExecutionProviderOptions = Readonly<{
 }>;
 
 /** Controller-side Tart adapter. It makes no platform calls except through injected ports. */
-export class TartExecutionProvider implements ExecutionPort {
+export class TartExecutionProvider implements IVirtualMachineProvider {
+  /** Native virtual machine engine used for this provider. */
+  public readonly engineKind: "tart" = "tart";
+
   private readonly now: () => number;
 
   constructor(private readonly options: TartExecutionProviderOptions) {
@@ -366,6 +371,7 @@ export class TartExecutionProvider implements ExecutionPort {
       clientPublicKeyFingerprint: materials.fingerprint,
       guestOS: tartGuestOS(plan),
       architecture: "arm64",
+      includeOsRelease: true,
       deadlineMs: plan.deadlineMs,
     });
     if (
@@ -430,6 +436,7 @@ export class TartExecutionProvider implements ExecutionPort {
       accessProtocol: "ssh",
       bootstrapComplete: true,
       offlineLeaseEnforcement: "unsupported",
+      ...(ssh.guestOsRelease ? { guestOsRelease: ssh.guestOsRelease } : {}),
       access: {
         host: finalInspection.ipAddress!,
         port: 22,
@@ -485,13 +492,11 @@ export class TartExecutionProvider implements ExecutionPort {
     resource: OwnedResource,
   ): Promise<CleanupReceipt> {
     const resolved = await this.cleanupRuntime(plan);
-    if (resource.kind !== "vm" || resource.ownership !== "owned")
-      throw new Error("Tart destroy requires an owned VM resource");
+    const vm: VirtualMachine = new VirtualMachine(resource, plan);
     const identity = tartIdentity(plan);
     if (
-      resource.id !== tartVmName(identity) ||
-      !sameProvisionIdentity(resource.identity, plan.identity) ||
-      resource.contractHash !== plan.resolved.contractHash
+      vm.nativeId !== tartVmName(identity) ||
+      !sameProvisionIdentity(vm.identity, plan.identity)
     )
       throw new Error("Tart destroy resource ownership does not match plan");
     const result = tartInspectionSchema.parse(

@@ -35,7 +35,8 @@ describe("SQLite storage worker", () => {
     const tables = await storage.all<{ name: string }>(
       "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
-    expect(tables).toHaveLength(47);
+    expect(tables).toHaveLength(53);
+    expect(tables).toContainEqual({ name: "public_cloud_accounts" });
     expect(
       await storage.get(
         "SELECT version FROM schema_migrations WHERE version = 2",
@@ -50,7 +51,7 @@ describe("SQLite storage worker", () => {
     opened.push(restarted);
     expect(
       await restarted.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 12n });
+    ).toMatchObject({ count: 19n });
   });
 
   it("enforces foreign keys, immutable rows, and active grant cleanup guards", async () => {
@@ -253,10 +254,10 @@ describe("SQLite storage worker", () => {
     opened.push(storage);
     expect(
       await storage.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 12n });
+    ).toMatchObject({ count: 19n });
     expect(
       await storage.get<{ user_version: bigint }>("PRAGMA user_version"),
-    ).toMatchObject({ user_version: 13n });
+    ).toMatchObject({ user_version: 20n });
     expect(
       await storage.get(
         "SELECT name FROM pragma_table_info('gui_sessions') WHERE name='source_credential_id'",
@@ -324,7 +325,7 @@ describe("SQLite storage worker", () => {
       ),
     ).toEqual({ n: 1n });
     expect(await upgraded.get("PRAGMA user_version")).toEqual({
-      user_version: 13n,
+      user_version: 20n,
     });
     expect(
       (

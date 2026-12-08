@@ -259,6 +259,7 @@ describe("one Machine human-use and physical-budget admission rule", () => {
       id: "base",
       nodeId: "n",
       purpose: "infrastructure",
+      environmentKind: "vm",
       desiredState: "present",
       observedState: "running",
       cleanupStatus: "pending",

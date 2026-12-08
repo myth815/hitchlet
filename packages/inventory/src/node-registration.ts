@@ -9,6 +9,10 @@ export interface RegisterInventoryNode
     readonly machineId: string;
     /** Current verified Provider connection. */
     readonly connectionId: string;
+    /** When deploying from an enrolled OS, native identity observed on that exact target. */
+    readonly expectedNativeId?: string;
+    /** Stable management identity for an engine deployment on an enrolled host. */
+    readonly expectedHostIdentity?: string;
     /** Operator who will receive access to the registered Node. */
     readonly operatorId: string;
 }
@@ -44,7 +48,7 @@ export interface NodeRegistrationTarget
     /** Configured physical host capacity. */
     readonly capacity: ResourceAmounts;
     /** Provider family selected by the operator. */
-    readonly provider: "portainer" | "tart" | "hyperv";
+    readonly provider: "docker" | "tart" | "hyperv";
     /** Observed connection version. */
     readonly connectionVersion: number;
     /** Verified immutable connection revision. */
@@ -165,6 +169,10 @@ export class InventoryNodeRegistration
         {
             throw new RangeError("Node requires an existing disabled manual machine and verified connection revision");
         }
+        if (request.expectedNativeId !== undefined && request.expectedNativeId !== target.nativeId)
+        {
+            throw new RangeError("Verified connection does not belong to the Engine on the selected host");
+        }
         const hardware: RegistrationHardware | null = target.hardware;
         if (!hardware || !this.supportsTarget(target, hardware) || !this.fitsBudget(target.capacity, hardware))
         {
@@ -187,7 +195,7 @@ export class InventoryNodeRegistration
                 : null,
             config: {
                 providerEndpointId: target.providerEndpointId,
-                ...(target.provider === "portainer" ? {} : { executionMode: target.provider }),
+                ...(target.provider === "docker" ? {} : { executionMode: target.provider }),
             },
             now: this.now(),
         });
@@ -259,7 +267,7 @@ export class InventoryNodeRegistration
                 return "Tart machine budget must fit authenticated macOS arm64 host capacity facts; node remains unqualified until manual attestation";
             case "hyperv":
                 return "Hyper-V machine budget must fit authenticated Windows amd64 host facts";
-            case "portainer":
+            case "docker":
                 return "Machine budget or Engine platform exceeds verified Linux runtime hardware evidence";
         }
     }

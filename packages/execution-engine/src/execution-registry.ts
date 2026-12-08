@@ -2,16 +2,16 @@
 interface SimulatorExecutionDefinition
 {
     /** Provider family used by simulator execution. */
-    readonly provider: "portainer";
+    readonly provider: "docker";
     /** Environment kind accepted by simulator execution. */
     readonly kind: "container";
 }
 
-/** Portainer mode registration with its exact provider and environment types. */
-interface PortainerExecutionDefinition
+/** Docker mode registration with its exact provider and environment types. */
+interface DockerExecutionDefinition
 {
     /** Provider family used by container execution. */
-    readonly provider: "portainer";
+    readonly provider: "docker";
     /** Environment kind accepted by container execution. */
     readonly kind: "container";
 }
@@ -39,8 +39,8 @@ interface ExecutionDefinitions
 {
     /** Deterministic local provider used by isolated tests. */
     readonly simulator: SimulatorExecutionDefinition;
-    /** Portainer backed container execution. */
-    readonly portainer: PortainerExecutionDefinition;
+    /** Docker container execution. */
+    readonly docker: DockerExecutionDefinition;
     /** Tart backed virtual machine execution. */
     readonly tart: TartExecutionDefinition;
     /** Hyper-V backed virtual machine execution. */
@@ -49,8 +49,8 @@ interface ExecutionDefinitions
 
 /** Registered execution paths and their accepted environment kinds. */
 export const executionDefinitions: ExecutionDefinitions = {
-    simulator: { provider: "portainer", kind: "container" },
-    portainer: { provider: "portainer", kind: "container" },
+    simulator: { provider: "docker", kind: "container" },
+    docker: { provider: "docker", kind: "container" },
     tart: { provider: "tart", kind: "vm" },
     hyperv: { provider: "hyperv", kind: "vm" },
 } as const;
@@ -70,7 +70,7 @@ export function configuredExecutionModes(
     mode: ExecutionMode | "disabled" | "registered",
 ): ExecutionSelection
 {
-    return mode === "registered" ? ["portainer", "tart", "hyperv"] : mode;
+    return mode === "registered" ? ["docker", "tart", "hyperv"] : mode;
 }
 
 /**

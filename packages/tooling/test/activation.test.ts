@@ -209,7 +209,7 @@ class TestActivationStore implements ToolActivationStore, LeaseAccessReadPort
     {
         expect({ ticketId, consumerId }).toEqual({ ticketId: "ticket", consumerId: "consumer" });
         return {
-            leaseId: lease.leaseId, leaseVersion: 1, executionMode: "portainer", accessSecretRef: null,
+            leaseId: lease.leaseId, leaseVersion: 1, executionMode: "docker", accessSecretRef: null,
             readAcceptedRequest: emptyAccess, readDeliveryAccess: emptyAccess,
             facts: {
                 phase: "ready", leaseState: this.active ? "active" : "revoked", desiredState: "present",

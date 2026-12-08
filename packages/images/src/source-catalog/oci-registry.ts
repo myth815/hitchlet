@@ -1,0 +1,506 @@
+import { createHash } from "node:crypto";
+import { OciDigestSchema, type ArtifactRegistryCredential, type PublishArtifact } from "@hitchlet/contracts";
+import { z } from "zod";
+import type { ArtifactManifest, ArtifactRegistry, ArtifactUpload } from "./artifact-sources.js";
+
+const ociManifest: "application/vnd.oci.image.manifest.v1+json" = "application/vnd.oci.image.manifest.v1+json";
+const ociIndex: "application/vnd.oci.image.index.v1+json" = "application/vnd.oci.image.index.v1+json";
+const dockerManifest: "application/vnd.docker.distribution.manifest.v2+json" = "application/vnd.docker.distribution.manifest.v2+json";
+const dockerIndex: "application/vnd.docker.distribution.manifest.list.v2+json" = "application/vnd.docker.distribution.manifest.list.v2+json";
+const emptyConfig: string = "application/vnd.oci.empty.v1+json";
+const toolPack: string = "application/vnd.hitchlet.toolpack.v1";
+const vmTemplate: string = "application/vnd.hitchlet.vm-template.v1";
+const manifestLimitBytes: number = 16 * 1024 * 1024;
+const manifestTypes: string = [ociManifest, ociIndex, dockerManifest, dockerIndex].join(", ");
+/** Registry descriptor limited to identity, type and size. */
+interface RegistryDescriptor
+{
+    /** Blob media type. */
+    readonly mediaType: string;
+    /** Digest of the referenced content. */
+    readonly digest: string;
+    /** Advertised payload size. */
+    readonly size: number;
+}
+
+/** Parsed portion of a registry manifest or index. */
+interface RegistryManifestDocument
+{
+    /** Accepted format version. */
+    readonly schemaVersion: 2;
+    /** Type declared by the manifest. */
+    readonly mediaType?: string | undefined;
+    /** Custom artifact category, when present. */
+    readonly artifactType?: string | undefined;
+    /** Descriptor of the configuration record. */
+    readonly config?: RegistryDescriptor | undefined;
+    /** Descriptors for blob payloads. */
+    readonly layers?: readonly RegistryDescriptor[] | undefined;
+    /** Descriptors of platform-specific manifests. */
+    readonly manifests?: readonly RegistryDescriptor[] | undefined;
+}
+
+/** Token issuer response. */
+interface RegistryTokenReply
+{
+    /** Distribution token. */
+    readonly token?: string | undefined;
+    /** Alternative token spelling. */
+    readonly access_token?: string | undefined;
+}
+
+const descriptor: z.ZodType<RegistryDescriptor> = z.object({
+    mediaType: z.string().min(1),
+    digest: OciDigestSchema,
+    size: z.number().int().nonnegative(),
+});
+const manifestDocument: z.ZodType<RegistryManifestDocument> = z.object({
+    schemaVersion: z.literal(2),
+    mediaType: z.enum([ociManifest, ociIndex, dockerManifest, dockerIndex]).optional(),
+    artifactType: z.string().optional(),
+    config: descriptor.optional(),
+    layers: z.array(descriptor).optional(),
+    manifests: z.array(descriptor).optional(),
+});
+const bearerReply: z.ZodType<RegistryTokenReply> = z.object({ token: z.string().optional(), access_token: z.string().optional() });
+
+/** Stable registry failure reason that can be returned without upstream credential details. */
+export class ArtifactRegistryError extends Error
+{
+    /**
+     * Describes a registry failure without embedding upstream response content.
+     * @param reason - Stable identifier for the failure.
+     */
+    public constructor(public readonly reason: "registry_auth_required" | "registry_unavailable" | "artifact_missing" | "artifact_invalid" | "artifact_tag_conflict")
+    {
+        super(reason);
+        this.name = "ArtifactRegistryError";
+    }
+}
+
+/** Registry Distribution adapter for immutable manifest reads and OCI artifact publishing. */
+export class NativeOciRegistry implements ArtifactRegistry
+{
+    /**
+     * Supplies the normal fetch implementation or a test transport.
+     * @param fetcher - HTTP transport.
+     */
+    public constructor(private readonly fetcher: typeof fetch = fetch)
+    {
+    }
+
+    /**
+     * Checks the OCI version endpoint, treating a challenge as service availability.
+     * @param origin - Target registry origin.
+     * @param credential - Credential scoped to the origin.
+     * @returns Whether the registry answered as an OCI endpoint.
+     */
+    public async reachable(origin: string, credential?: ArtifactRegistryCredential): Promise<boolean>
+    {
+        try
+        {
+            const session: RegistrySession = new RegistrySession(origin, "", credential, this.fetcher);
+            const response: Response = await session.request("/v2/");
+            const available: boolean = response.ok || (response.status === 401 && response.headers.has("www-authenticate"));
+            await response.body?.cancel();
+            return available;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Reads an OCI manifest and verifies its digest against the returned bytes.
+     * @param origin - Source origin.
+     * @param repository - OCI repository path.
+     * @param reference - Version tag or immutable digest.
+     * @param credential - Credential scoped to the origin.
+     * @returns Verified registry metadata.
+     */
+    public async inspect(origin: string, repository: string, reference: string, credential?: ArtifactRegistryCredential): Promise<ArtifactManifest>
+    {
+        return new RegistrySession(origin, repository, credential, this.fetcher).manifest(reference);
+    }
+
+    /**
+     * Publishes an immutable artifact with a declaration layer and a disk layer.
+     * @param origin - Write destination.
+     * @param input - User declaration and target repository/tag.
+     * @param upload - File and already computed SHA-256.
+     * @param credential - Write credential scoped to the origin when required.
+     * @returns The manifest re-read from the remote tag.
+     */
+    public async publish(origin: string, input: PublishArtifact, upload: ArtifactUpload, credential?: ArtifactRegistryCredential): Promise<ArtifactManifest>
+    {
+        const session: RegistrySession = new RegistrySession(origin, input.repository, credential, this.fetcher, true);
+        const config: Blob = new Blob(["{}"]);
+        const declaration: Blob = new Blob([JSON.stringify(input.declaration)]);
+        const configDigest: string = sha(Buffer.from("{}"));
+        const declarationDigest: string = sha(Buffer.from(await declaration.arrayBuffer()));
+        const bytes: string = JSON.stringify({
+            schemaVersion: 2,
+            mediaType: ociManifest,
+            artifactType: input.kind === "tool-pack" ? toolPack : vmTemplate,
+            config: { mediaType: emptyConfig, digest: configDigest, size: config.size },
+            layers: [
+                { mediaType: "application/json", digest: declarationDigest, size: declaration.size,
+                    annotations: { "org.opencontainers.image.title": "manifest.json" } },
+                { mediaType: payloadType(input.fileName), digest: upload.digest, size: upload.bytes.size,
+                    annotations: { "org.opencontainers.image.title": input.fileName } },
+            ],
+        });
+        const digest: string = sha(Buffer.from(bytes));
+        let previous: ArtifactManifest | undefined;
+        try
+        {
+            previous = await session.manifest(input.tag);
+        }
+        catch (error)
+        {
+            if (!(error instanceof ArtifactRegistryError) || error.reason !== "artifact_missing")
+            {
+                throw error;
+            }
+        }
+        if (previous)
+        {
+            if (previous.digest !== digest)
+            {
+                throw new ArtifactRegistryError("artifact_tag_conflict");
+            }
+            return previous;
+        }
+        await session.upload(config, configDigest);
+        await session.upload(declaration, declarationDigest);
+        await session.upload(upload.bytes, upload.digest);
+        const response: Response = await session.request(session.path("/manifests/" + input.tag), {
+            method: "PUT", body: bytes, headers: { "Content-Type": ociManifest },
+        });
+        await expect(response, 201);
+        const readback: ArtifactManifest = await session.manifest(input.tag);
+        if (readback.digest !== digest)
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        return readback;
+    }
+}
+
+/** A bounded OCI request session scoped to one repository and operation. */
+class RegistrySession
+{
+    /** Bearer or Basic authorization scoped to the requested repository. */
+    private authorization: string | undefined;
+
+    /**
+     * Establishes a request session scoped to one registry and repository.
+     * @param origin - Registry origin.
+     * @param repository - Target repository.
+     * @param credential - Optional origin-bound credential.
+     * @param fetcher - HTTP transport.
+     * @param write - Whether to ask the token issuer for push access.
+     */
+    public constructor(
+        private readonly origin: string,
+        private readonly repository: string,
+        private readonly credential: ArtifactRegistryCredential | undefined,
+        private readonly fetcher: typeof fetch,
+        private readonly write: boolean = false,
+    )
+    {
+    }
+
+    /**
+     * Builds a path for the current Distribution repository.
+     * @param suffix - Registry operation path.
+     * @returns A repository-relative Distribution API path.
+     */
+    public path(suffix: string): string
+    {
+        return `/v2/${this.repository}${suffix}`;
+    }
+
+    /**
+     * Handles one registry challenge and retries with a scoped credential.
+     * @param location - Relative path or a verified same-origin upload URL.
+     * @param init - Request method, headers and optional replayable body.
+     * @returns The registry response.
+     */
+    public async request(location: string | URL, init: RequestInit = {}): Promise<Response>
+    {
+        const url: URL = new URL(location, this.origin);
+        if (url.origin !== this.origin)
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        const headers: Headers = new Headers(init.headers);
+        if (this.authorization)
+        {
+            headers.set("Authorization", this.authorization);
+        }
+        const timeout: number = init.body instanceof Blob ? 600_000 : 20_000;
+        const redirect: RequestRedirect = init.method === "PUT" || init.method === "POST" ? "error" : "follow";
+        let response: Response = await this.send(url, { ...init, headers, redirect, signal: AbortSignal.timeout(timeout) });
+        const challenge: string | null = response.headers.get("www-authenticate");
+        if (response.status !== 401 || !challenge || !this.repository)
+        {
+            return response;
+        }
+        await response.body?.cancel();
+        this.authorization = await this.authorize(challenge);
+        headers.set("Authorization", this.authorization);
+        response = await this.send(url, { ...init, headers, redirect, signal: AbortSignal.timeout(timeout) });
+        return response;
+    }
+
+    /**
+     * Loads and hashes a manifest before extracting its verified type and size.
+     * @param reference - Tag or digest.
+     * @returns Manifest information.
+     */
+    public async manifest(reference: string): Promise<ArtifactManifest>
+    {
+        const response: Response = await this.request(this.path("/manifests/" + reference), { headers: { Accept: manifestTypes } });
+        if (!response.ok)
+        {
+            await expect(response, 200);
+        }
+        const bytes: Buffer = await readManifest(response);
+        const digest: string = sha(bytes);
+        const advertised: string | null = response.headers.get("docker-content-digest");
+        if ((advertised && digest !== advertised) || (reference.startsWith("sha256:") && reference !== digest))
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        const parsed: z.ZodSafeParseResult<RegistryManifestDocument> = manifestDocument.safeParse(parseJson(bytes.toString("utf8")));
+        if (!parsed.success)
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        const value: RegistryManifestDocument = parsed.data;
+        const mediaType: string = value.mediaType ?? response.headers.get("content-type")?.split(";")[0] ?? "";
+        const kind: ArtifactManifest["kind"] | undefined = value.artifactType === toolPack ? "tool-pack"
+            : value.artifactType === vmTemplate ? "vm-template"
+            : !value.artifactType && (mediaType === dockerIndex || mediaType === ociIndex ||
+                 value.config?.mediaType === "application/vnd.oci.image.config.v1+json" ||
+                 value.config?.mediaType === "application/vnd.docker.container.image.v1+json")
+                ? "docker-image" : undefined;
+        if (!kind || (!value.layers && !value.manifests))
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        const sizeBytes: number = (value.layers ?? value.manifests ?? [])
+            .reduce((size: number, item: RegistryDescriptor): number => size + item.size, 0);
+        if (!Number.isSafeInteger(sizeBytes))
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        return { digest, kind, mediaType, sizeBytes };
+    }
+
+    /**
+     * Uploads a blob only if the destination does not already have it.
+     * @param bytes - Blob contents.
+     * @param digest - SHA-256 of the contents.
+     */
+    public async upload(bytes: Blob, digest: string): Promise<void>
+    {
+        const existing: Response = await this.request(this.path("/blobs/" + digest), { method: "HEAD" });
+        if (existing.ok)
+        {
+            return;
+        }
+        await expect(existing, 404);
+        const start: Response = await this.request(this.path("/blobs/uploads/"), { method: "POST" });
+        await expect(start, 202);
+        const location: string | null = start.headers.get("location");
+        if (!location)
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        const put: URL = new URL(location, this.origin);
+        if (put.origin !== this.origin || !put.pathname.startsWith(this.path("/blobs/uploads/")))
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        put.searchParams.set("digest", digest);
+        const stored: Response = await this.request(put, {
+            method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: bytes,
+        });
+        await expect(stored, 201);
+    }
+
+    /**
+     * Exchanges credentials with the registry token issuer.
+     * @param challenge - Standard Distribution Bearer or Basic challenge.
+     * @returns Authorization for subsequent requests to the origin.
+     */
+    private async authorize(challenge: string): Promise<string>
+    {
+        const basic: string | undefined = this.credential
+            ? "Basic " + Buffer.from(`${this.credential.username}:${this.credential.password}`).toString("base64")
+            : undefined;
+        if (/^Basic\s/iu.test(challenge) && basic)
+        {
+            return basic;
+        }
+        if (!/^Bearer\s/iu.test(challenge))
+        {
+            throw new ArtifactRegistryError("registry_auth_required");
+        }
+        const fields: Record<string, string> = Object.fromEntries(
+            [...challenge.matchAll(/([a-z]+)="([^"]+)"/gu)].map((item: RegExpMatchArray): string[] => [item[1] ?? "", item[2] ?? ""]),
+        );
+        if (!fields.realm)
+        {
+            throw new ArtifactRegistryError("registry_auth_required");
+        }
+        const realm: URL = new URL(fields.realm);
+        const dockerHubIssuer: boolean = this.origin === "https://registry-1.docker.io" && realm.origin === "https://auth.docker.io";
+        if (realm.username || realm.password || (realm.origin !== this.origin &&
+            (realm.protocol !== "https:" || (basic && !dockerHubIssuer))))
+        {
+            throw new ArtifactRegistryError("registry_auth_required");
+        }
+        if (fields.service)
+        {
+            realm.searchParams.set("service", fields.service);
+        }
+        realm.searchParams.set("scope", `repository:${this.repository}:${this.write ? "pull,push" : "pull"}`);
+        const response: Response = await this.send(realm, {
+            ...(basic ? { headers: { Authorization: basic } } : {}),
+            redirect: "error",
+            signal: AbortSignal.timeout(20_000),
+        });
+        if (!response.ok)
+        {
+            await response.body?.cancel();
+            throw new ArtifactRegistryError("registry_auth_required");
+        }
+        const parsed: z.ZodSafeParseResult<RegistryTokenReply> = bearerReply.safeParse(await response.json());
+        const token: string | undefined = parsed.success ? parsed.data.token ?? parsed.data.access_token : undefined;
+        if (!token)
+        {
+            throw new ArtifactRegistryError("registry_auth_required");
+        }
+        return "Bearer " + token;
+    }
+
+    /**
+     * Sends a request without exposing network exceptions to API callers.
+     * @param url - Registry or token URL.
+     * @param init - HTTP request configuration.
+     * @returns HTTP response.
+     */
+    private async send(url: URL, init: RequestInit): Promise<Response>
+    {
+        try
+        {
+            return await this.fetcher(url, init);
+        }
+        catch
+        {
+            throw new ArtifactRegistryError("registry_unavailable");
+        }
+    }
+}
+
+/**
+ * Reads a manifest with bounded allocation independently from binary blob uploads.
+ * @param response - Successful remote manifest response.
+ * @returns Exact manifest bytes for descriptor digest validation.
+ */
+async function readManifest(response: Response): Promise<Buffer>
+{
+    if (!response.body)
+    {
+        throw new ArtifactRegistryError("artifact_invalid");
+    }
+    const reader: ReadableStreamDefaultReader<Uint8Array> = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let length: number = 0;
+    try
+    {
+        while (true)
+        {
+            const next: ReadableStreamReadResult<Uint8Array> = await reader.read();
+            if (next.done)
+            {
+                return Buffer.concat(chunks, length);
+            }
+            length += next.value.byteLength;
+            if (length > manifestLimitBytes)
+            {
+                await reader.cancel();
+                throw new ArtifactRegistryError("artifact_invalid");
+            }
+            chunks.push(next.value);
+        }
+    }
+    finally
+    {
+        reader.releaseLock();
+    }
+}
+
+/**
+ * Hashes OCI content.
+ * @param bytes - Raw manifest or blob contents.
+ * @returns The SHA-256 digest used by an OCI descriptor.
+ */
+function sha(bytes: Buffer): string
+{
+    return "sha256:" + createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * Parses an upstream response for schema validation.
+ * @param json - Registry response body.
+ * @returns Parsed registry input, or undefined for malformed JSON.
+ */
+function parseJson(json: string): unknown
+{
+    try
+    {
+        return JSON.parse(json) as unknown;
+    }
+    catch
+    {
+        return undefined;
+    }
+}
+
+/**
+ * Describes a disk using its file extension.
+ * @param fileName - Validated name of the uploaded file.
+ * @returns The OCI payload media type.
+ */
+function payloadType(fileName: string): string
+{
+    const extension: string | undefined = fileName.toLowerCase().split(".").at(-1);
+    return extension ? `application/vnd.hitchlet.disk.${extension}` : "application/octet-stream";
+}
+
+/**
+ * Checks the HTTP result of a Distribution operation.
+ * @param response - Registry response.
+ * @param wanted - Required HTTP status code.
+ */
+async function expect(response: Response, wanted: number): Promise<void>
+{
+    if (response.status === wanted)
+    {
+        if (wanted !== 200)
+        {
+            await response.body?.cancel();
+        }
+        return;
+    }
+    await response.body?.cancel();
+    throw new ArtifactRegistryError(
+        response.status === 401 || response.status === 403 ? "registry_auth_required"
+            : response.status === 404 ? "artifact_missing" : "registry_unavailable",
+    );
+}

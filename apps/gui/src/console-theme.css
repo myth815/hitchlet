@@ -489,13 +489,11 @@
   white-space: nowrap;
 }
 
-.hitchlet-console .status-pill.good,
 .workbench-badge[data-tone="success"] {
   background: var(--success-fill);
   color: var(--success);
 }
 
-.hitchlet-console .status-pill.warn,
 .workbench-badge[data-tone="warning"] {
   background: var(--warning-fill);
   color: var(--warning);
@@ -521,7 +519,6 @@
 .hitchlet-console
   :is(
     .login-card,
-    .health-panel,
     .ticket-section,
     .detail-section,
     .acquire-section,
@@ -602,7 +599,7 @@
   color: var(--success);
 }
 
-.hitchlet-console :is(.release-confirm, .simulator-banner) {
+.hitchlet-console .release-confirm {
   border-color: var(--layer-stroke);
   background: var(--warning-fill);
   color: var(--warning);
@@ -705,3 +702,21 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.sources-workspace { display: grid; gap: 1rem; max-width: 72rem; }
+.sources-heading, .source-actions, .source-entry-button { display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap; }
+.sources-heading { justify-content: space-between; }
+.sources-heading h2, .source-artifacts h3 { margin: 0; }
+.source-entry { border: 1px solid var(--line, #516160); border-radius: 0.75rem; overflow: hidden; overflow-wrap: anywhere; }
+.source-entry-button { justify-content: space-between; text-align: left; width: 100%; border: 0; border-radius: 0; padding: 0.85rem 1rem; }
+.source-entry-button small { display: block; margin-top: 0.2rem; }
+.source-details { display: grid; gap: 1rem; padding: 1rem; }
+.source-facts, .source-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 0.75rem; margin: 0; }
+.source-facts dd { margin: 0.25rem 0 0; }
+.source-form { padding: 0.85rem; border: 1px solid var(--line, #516160); border-radius: 0.55rem; align-items: end; }
+.source-form label { display: grid; gap: 0.3rem; min-width: 0; }
+.source-form input, .source-form select { min-width: 0; }
+.source-form button { justify-self: start; }
+.source-artifacts ul { padding: 0; margin-bottom: 0; list-style: none; }
+.source-artifacts li { padding: 0.6rem 0; border-top: 1px solid var(--line, #516160); }
+.source-artifacts li code { display: block; margin-top: 0.25rem; }

@@ -94,7 +94,7 @@ export class AllocationIntegrityAuditPass
       ticketVersion,
       receiptSnapshot,
     }: ClaimedIntegrityAudit = stored;
-    const infrastructure: boolean = operation.purpose === "infrastructure";
+    const infrastructure: boolean = operation.purpose === "infrastructure" || operation.intent.managedHyperVUbuntu === true;
     const receipt: Readonly<Record<string, unknown>> = operation.result;
     const expectedInfrastructure: Record<string, unknown> = infrastructure
       ? objectValue(receipt.infrastructure)
@@ -235,6 +235,7 @@ export class AllocationIntegrityAuditPass
         now: this.now(),
         observed: result.observed,
         diagnostic: result.diagnostic,
+        ...(result.guestHost === undefined ? {} : { guestHost: result.guestHost }),
       });
     } finally
     {

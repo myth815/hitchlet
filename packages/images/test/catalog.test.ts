@@ -52,7 +52,7 @@ describe("Docker catalog rules", () =>
             accessProtocols: ["ssh"],
             ports: [22],
             account: "workspace",
-            discovery: "portainer-published-port",
+            discovery: "docker-published-port",
             readiness: "ssh-public-key-authenticated-fingerprint",
         };
         expect(supportsNodeSshRecipe(requirements, recipe)).toBe(true);
@@ -70,8 +70,8 @@ it("evaluates Tart, Portainer and simulator access using their installed image r
 function testPlacementAccess(): void
 {
     const tart: Parameters<typeof supportsPlacementArtifactAccess>[0] = { provider: "tart", executionMode: "tart" };
-    const portainer: Parameters<typeof supportsPlacementArtifactAccess>[0] = { provider: "portainer", executionMode: "portainer" };
-    const simulator: Parameters<typeof supportsPlacementArtifactAccess>[0] = { provider: "portainer", executionMode: "simulator" };
+    const docker: Parameters<typeof supportsPlacementArtifactAccess>[0] = { provider: "docker", executionMode: "docker" };
+    const simulator: Parameters<typeof supportsPlacementArtifactAccess>[0] = { provider: "docker", executionMode: "simulator" };
     const vm: Parameters<typeof supportsPlacementArtifactAccess>[1] = { kind: "vm", access: { protocol: "ssh" } };
     const interactive: Parameters<typeof supportsPlacementArtifactAccess>[1] = { kind: "container", access: { protocol: "ssh" } };
     const noAccess: Parameters<typeof supportsPlacementArtifactAccess>[1] = { kind: "container", access: { protocol: "none" } };
@@ -89,7 +89,7 @@ function testPlacementAccess(): void
         accessRecipe: { ...recordedSsh.accessRecipe, account: "Invalid!" },
     })).toBe(false);
     expect(supportsPlacementArtifactAccess(simulator, interactive, recordedSsh)).toBe(true);
-    expect(supportsPlacementArtifactAccess(portainer, interactive, recordedSsh)).toBe(false);
+    expect(supportsPlacementArtifactAccess(docker, interactive, recordedSsh)).toBe(false);
 
     const entrypoint: Parameters<typeof supportsPlacementArtifactAccess>[2] = {
         requirements: {
@@ -108,7 +108,7 @@ function testPlacementAccess(): void
             readiness: "container-running",
         },
     };
-    expect(supportsPlacementArtifactAccess(portainer, noAccess, entrypoint)).toBe(true);
-    expect(supportsPlacementArtifactAccess(portainer, interactive, entrypoint)).toBe(false);
+    expect(supportsPlacementArtifactAccess(docker, noAccess, entrypoint)).toBe(true);
+    expect(supportsPlacementArtifactAccess(docker, interactive, entrypoint)).toBe(false);
     expect(supportsPlacementArtifactAccess(simulator, noAccess, entrypoint)).toBe(false);
 }

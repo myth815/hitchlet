@@ -1,3 +1,9 @@
+import {
+    HITCHLET_PLATFORM_EXPIRY_POLICY_ID,
+    HITCHLET_PLATFORM_LEASE_SECONDS,
+    HITCHLET_PLATFORM_MAX_LEASE_SECONDS,
+} from "@hitchlet/contracts/admin";
+import type { AcceptedTicketApplication } from "@hitchlet/contracts/ticket-admission";
 import type {
     InitialLeaseWindow,
     InitialLeaseWindowPort,
@@ -62,12 +68,49 @@ export class LeaseTiming implements InitialLeaseWindowPort, LeaseUsagePort
      */
     public isUsable(facts: LeaseUsageFacts, now: number): boolean
     {
-        return Number.isSafeInteger(facts.claimedAtMs)
-            && facts.state === "active"
-            && facts.expiresAtMs !== null
-            && Number.isSafeInteger(facts.expiresAtMs)
-            && (facts.authorityUntilMs === undefined || Number.isSafeInteger(facts.authorityUntilMs))
-            && Math.min(facts.expiresAtMs, facts.authorityUntilMs ?? facts.expiresAtMs) > now;
+        const until: number | null = this.usableUntil(facts);
+        return until !== null && until > now;
+    }
+
+    /**
+     * Returns the exclusive use deadline for an accepted active Lease.
+     * @param facts - Committed Lease state, first use and authority.
+     * @returns The deadline, or null when the Lease grants no use.
+     */
+    public usableUntil(facts: LeaseUsageFacts): number | null
+    {
+        if (!Number.isSafeInteger(facts.claimedAtMs)
+            || facts.state !== "active"
+            || facts.expiresAtMs === null
+            || !Number.isSafeInteger(facts.expiresAtMs)
+            || (facts.authorityUntilMs !== undefined && !Number.isSafeInteger(facts.authorityUntilMs)))
+        {
+            return null;
+        }
+        return Math.min(facts.expiresAtMs, facts.authorityUntilMs ?? facts.expiresAtMs);
+    }
+
+    /**
+     * Sets fixed-term Lease conditions for a platform-owned environment.
+     * @param provisioningSeconds - Delivery window of the selected environment.
+     * @param requestedSeconds - Optional duration selected by the administrator.
+     * @returns Frozen terms used by the ordinary first-use and expiry workflow.
+     */
+    public platformTerms(provisioningSeconds: number, requestedSeconds: number = HITCHLET_PLATFORM_LEASE_SECONDS): AcceptedTicketApplication["lease"]
+    {
+        if (!Number.isSafeInteger(requestedSeconds) || requestedSeconds < 1
+            || requestedSeconds > HITCHLET_PLATFORM_MAX_LEASE_SECONDS)
+        {
+            throw new RangeError("Invalid platform Lease duration");
+        }
+        return {
+            requestedSeconds,
+            maximumLifetimeSeconds: requestedSeconds,
+            maximumTtlSeconds: requestedSeconds,
+            queueTimeoutSeconds: provisioningSeconds,
+            provisioningTimeoutSeconds: provisioningSeconds,
+            expiryPolicyId: HITCHLET_PLATFORM_EXPIRY_POLICY_ID,
+        };
     }
 
     /**

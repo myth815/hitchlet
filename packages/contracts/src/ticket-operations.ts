@@ -164,7 +164,7 @@ export interface TicketEndOperations {
   endConsumerTicket(
     ticketId: string,
     consumerId: string,
-    completion: IdempotencyCompletionRef,
+    completion?: IdempotencyCompletionRef,
   ): Promise<void>;
   revoke(ticketId: string, input: RevokeEnvironmentInput): Promise<void>;
   authorizeRevoke(

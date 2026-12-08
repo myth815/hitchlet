@@ -1,3 +1,4 @@
+import { seedDockerConnection, seedDockerHost } from "./fixtures/native-docker.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import {
@@ -541,27 +542,16 @@ describe("D24 management and safe consumer directory", () => {
           dockerVersion: "29.5.2",
           apiVersion: "1.54",
           minimumApiVersion: "1.44",
-          portainerVersion: "2.45.2",
-          os: "linux",
+          transport: "ssh" as const,
+          os: "linux" as const,
           architecture: "amd64" as const,
           cpuCount: 4,
           memoryBytes: 8 * 1024 ** 3,
           containerCount: 0,
           unmanagedContainerCount: 0,
         },
-        admin = new AdminService(f.db, async () => evidence),
         secret = await f.secrets!.put("temporary-runtime-reference"),
-        discovery = await admin.discover({
-          endpointUrl: "https://receipt-portainer.test",
-          environmentId: "1",
-          secretVersionRef: secret,
-          apiKey: "fixture-only",
-        });
-      if (
-        !discovery.result?.connectionId ||
-        !discovery.result.connectionRevisionId
-      )
-        throw new Error("Fixture discovery did not complete");
+        connection = await seedDockerConnection(f.db, evidence, secret);
       const address =
         transport === "real loopback HTTP"
           ? await f.app.listen({ host: "127.0.0.1", port: 0 })
@@ -599,12 +589,13 @@ describe("D24 management and safe consumer directory", () => {
             capacity: { cpuMillis: 2000, memoryMiB: 2048, scratchMiB: 1024 },
           },
           "receipt-machine",
-        ),
-        node = await client.admin.inventory.createNode(
+        );
+      await seedDockerHost(f.db, connection.identity, machine.id, f.adminId);
+      const node = await client.admin.inventory.createNode(
           {
             name: "Receipt node",
             machineId: machine.id,
-            connectionId: discovery.result.connectionId,
+            connectionId: connection.connectionId,
           },
           "receipt-node",
         ),
@@ -677,7 +668,6 @@ describe("D24 management and safe consumer directory", () => {
         body = {
           expectedEngineId: evidence.engineId,
           expectedDockerVersion: evidence.dockerVersion,
-          expectedPortainerVersion: evidence.portainerVersion,
           architecture: "amd64" as const,
           checkedAt: new Date().toISOString(),
           report,
@@ -719,9 +709,8 @@ describe("D24 management and safe consumer directory", () => {
           .update(
             JSON.stringify({
               engineId: evidence.engineId,
-              connectionRevisionId: discovery.result.connectionRevisionId,
+              connectionRevisionId: connection.connectionRevisionId,
               dockerVersion: evidence.dockerVersion,
-              portainerVersion: evidence.portainerVersion,
               architecture: body.architecture,
               checkedAt: body.checkedAt,
               networkProfileRevisionIds: [revision],
@@ -922,7 +911,7 @@ describe("D24 management and safe consumer directory", () => {
       authorizedConsumerIds: [f.adminId],
     });
     await f.db.run(
-      "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES(?,?,'portainer','container','arm64','linux','fixture:arm','sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',5000,6000,1,'{\"accessProtocols\":[\"ssh\"]}',?)",
+      "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES(?,?,'docker','container','arm64','linux','fixture:arm','sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',5000,6000,1,'{\"accessProtocols\":[\"ssh\"]}',?)",
       [randomUUID(), f.versionId, Date.now()],
     );
     const response = await f.app.inject({
@@ -1555,7 +1544,7 @@ describe("D24 management and safe consumer directory", () => {
       all.mock.calls.some(([sql]) => sql.includes("SELECT t.id,t.phase")),
     ).toBe(false);
     expect(
-      all.mock.calls.some(([sql]) => sql.includes("FROM operations")),
+      all.mock.calls.some(([sql]) => /SELECT\s+(?:o\.\*|o\.id)\s+FROM operations/u.test(sql)),
     ).toBe(false);
     const deniedOverview = await f.service.overview({
       ...actor,

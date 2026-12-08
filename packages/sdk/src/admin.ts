@@ -44,7 +44,7 @@ export class AdminCommands {
     this.inventory = new InventoryCommands(http);
     this.management = new ManagementCommands(http);
   }
-  /** Reserve a platform-owned VM. Retry the original input with the same allocation ID. */
+  /** Request an Ubuntu VM as the Hitchlet Consumer with a stable allocation ID. */
   prepareHyperVUbuntu(allocationId: string, input: HyperVUbuntuRequest) {
     return this.http.request(
       hypervUbuntuPath(allocationId),
@@ -63,7 +63,12 @@ export class AdminCommands {
       (value) => parseResponse(HyperVUbuntuViewSchema, value),
     );
   }
-  /** Connect a previously discovered Portainer Engine attested inside this VM. */
+  /**
+   * Attaches the verified guest Engine over native SSH.
+   * @param allocationId - Platform Ubuntu environment that owns the daemon.
+   * @param input - Child name and system reserve.
+   * @returns The parent environment and its delegated Docker capacity.
+   */
   attachHyperVUbuntuDocker(
     allocationId: string,
     input: HyperVUbuntuDockerRequest,

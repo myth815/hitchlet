@@ -8,7 +8,7 @@ export const HealthResponseSchema = z
     executionMode: z.enum([
       "disabled",
       "simulator",
-      "portainer",
+      "docker",
       "tart",
       "hyperv",
       "registered",

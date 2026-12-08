@@ -1,5 +1,4 @@
 import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
-import type { PortainerProbe } from "@hitchlet/provider-portainer";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type { Storage } from "@hitchlet/sqlite";
 import type { TartFactsForRevision } from "../../bootstrap/providers/runtime/runtime-credentials.js";
@@ -15,11 +14,10 @@ export class ImagePublishingService {
   private readonly publication: ImagePublicationUseCase<unknown>;
   constructor(
     db: Storage,
-    private readonly probe: PortainerProbe,
     now = Date.now,
-    private readonly readSecret?: (versionRef: string) => Promise<string>,
     private readonly tartFactsForRevision?: TartFactsForRevision,
     private readonly hyperVFactsForRevision?: import("../../bootstrap/providers/runtime/runtime-credentials.js").HyperVFactsForRevision,
+    private readonly dockerFactsForRevision?: (revisionId: string) => Promise<import("@hitchlet/contracts/admin").DirectDockerEvidence>,
   ) {
     this.store = new SQLiteImagePublicationStore(db, now);
     this.publication = new ImagePublicationUseCase(
@@ -84,24 +82,21 @@ export class ImagePublishingService {
     }
     // Other native backends require their own live template/runtime proof.
     // In particular, a Hyper-V draft is not a Docker Engine to probe.
-    if (target.backendKind !== "portainer" || !this.readSecret) return false;
+    if (target.backendKind !== "docker") return false;
     try {
-      const live = await this.probe({
-        endpointUrl: target.endpointUrl,
-        environmentId: target.environmentId,
-        apiKey: await this.readSecret(target.secretVersionRef),
-      });
+      if (target.expected.transport !== "ssh") return false;
+      const live = await this.dockerFactsForRevision?.(target.connectionRevisionId);
+      if (!live) return false;
       return (
         [
           "engineId",
           "dockerVersion",
-          "portainerVersion",
           "os",
           "architecture",
           "apiVersion",
           "minimumApiVersion",
         ] as const
-      ).every((key) => live[key] === target.expected[key]);
+      ).every((key) => (key in live ? Reflect.get(live, key) : undefined) === target.expected[key]);
     } catch {
       return false;
     }

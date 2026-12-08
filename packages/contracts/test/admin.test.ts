@@ -49,7 +49,7 @@ describe("shared administrator contracts", () => {
       AdminSchemas.NodeCapabilityAttestationSchema.safeParse({
         expectedEngineId: "engine-a",
         expectedDockerVersion: "29.5.2",
-        expectedPortainerVersion: "2.45.2",
+
         architecture: "amd64",
         checkedAt: "2026-10-20T00:00:00Z",
         report: {
@@ -80,7 +80,7 @@ describe("shared administrator contracts", () => {
       AdminSchemas.NodeCapabilityAttestationSchema.safeParse({
         expectedEngineId: "engine-a",
         expectedDockerVersion: "29.5.2",
-        expectedPortainerVersion: "2.45.2",
+
         architecture: "amd64",
         checkedAt: "2026-10-20T00:00:00Z",
         report: {
@@ -211,7 +211,7 @@ it("keeps native template OS/architecture independent in draft administration", 
   expect(
     AdminSchemas.DraftArtifactSchema.safeParse({
       ...base,
-      backendKind: "portainer",
+      backendKind: "docker",
       kind: "container",
     }).success,
   ).toBe(false);

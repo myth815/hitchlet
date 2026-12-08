@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import {
   TartCapabilityAttestationSchema,
-  PortainerCapabilityAttestationSchema,
+  DockerCapabilityAttestationSchema,
 } from "@hitchlet/contracts/admin";
 import {
   validTartAttestedCapability,
@@ -44,7 +44,7 @@ it("qualifies NAT with resource/SSH/cleanup evidence without firewall or IPv6 cl
       networkMode: "isolated",
     }).success,
   ).toBe(false);
-  expect(PortainerCapabilityAttestationSchema.safeParse(input).success).toBe(
+  expect(DockerCapabilityAttestationSchema.safeParse(input).success).toBe(
     false,
   );
   const capability = {

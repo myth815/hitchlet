@@ -78,6 +78,8 @@ export interface InfrastructureAuditWrite
     readonly observed: "running" | "stopped" | "absent" | "unknown";
     /** Durable diagnostic for a non-running result. */
     readonly diagnostic: string | null;
+    /** Guest address verified against the committed VM and daemon identities. */
+    readonly guestHost?: string;
 }
 
 /** Provider and persistence operations bound to the existing audit claim. */
@@ -280,6 +282,11 @@ async function reconcileInfrastructure(
                 expectedManifestHash: claim.expectedInfrastructureManifestHash,
                 observedManifestHash,
             });
+            const guestHost: string | undefined = inspection.infrastructure.guestHost;
+            if (result.observed === "running" && guestHost !== undefined)
+            {
+                result = { ...result, guestHost };
+            }
         }
         else
         {

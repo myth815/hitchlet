@@ -108,7 +108,6 @@ button:disabled {
   font-size: 14px;
   line-height: 1.65;
 }
-.health-panel,
 .login-card,
 .ticket-section,
 .detail-section,
@@ -122,17 +121,12 @@ button:disabled {
   margin: 18px 0;
   box-shadow: 0 5px 22px #27311f05;
 }
-.health-panel {
-  padding: 20px 26px;
-}
-.health-head,
 .section-title-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
-.health-head h2,
 .section-title-row h2,
 .login-card h2,
 .acquire-section h2,
@@ -144,24 +138,10 @@ button:disabled {
   letter-spacing: -0.035em;
   margin: 5px 0 0;
 }
-.status-pill {
-  font-size: 11px;
-  padding: 7px 10px;
-  border-radius: 99px;
-}
-.status-pill.good {
-  color: #426242;
-  background: #eff4eb;
-}
-.status-pill.warn {
-  color: #8b643a;
-  background: #fbf1e7;
-}
 .detail-grid small {
   font-size: 11px;
   color: #8b9087;
 }
-.simulator-banner,
 .muted-banner {
   margin: 17px 0 0;
   padding: 10px 12px;
@@ -651,7 +631,6 @@ footer {
   .app-shell main {
     padding: 27px 16px 60px;
   }
-  .health-panel,
   .login-card,
   .ticket-section,
   .detail-section,
@@ -661,8 +640,7 @@ footer {
     padding: 19px 17px;
     margin: 13px 0;
   }
-  .section-title-row h2,
-  .health-head h2 {
+  .section-title-row h2 {
     font-size: 18px;
   }
   .detail-grid {
@@ -965,56 +943,9 @@ a:focus-visible {
   max-width: 1440px;
   padding: 20px 28px 36px;
 }
-.health-panel {
-  margin: 0 0 18px;
-  padding: 13px 16px;
-  border-radius: 7px;
-  box-shadow: none;
-}
-.health-head {
-  justify-content: flex-start;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.health-head h2 {
-  font-size: 12px;
-  margin: 0;
-  letter-spacing: 0;
-}
-.status-pill {
-  padding: 4px 8px;
-  font-size: 11px;
-}
-.connection-mode {
-  font-size: 12px;
-  color: var(--muted);
-}
-.health-head .secondary-button {
-  margin-left: auto;
-  padding: 6px 10px;
-}
-.connection-error p {
-  font-size: 12px;
-  line-height: 1.6;
-  margin: 10px 0;
-}
-.connection-error details {
-  font-size: 12px;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-.simulator-banner,
 .muted-banner {
   margin-top: 10px;
   padding: 8px 10px;
-}
-.mode-details {
-  margin-top: 9px;
-  font-size: 11px;
-  color: var(--muted);
-}
-.mode-details p {
-  margin-bottom: 0;
 }
 summary {
   cursor: pointer;

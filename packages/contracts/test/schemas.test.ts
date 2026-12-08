@@ -36,7 +36,7 @@ const acceptedRequest = {
   networkProfileId: id,
   kind: "container",
   allowedArchitectures: ["amd64"],
-  allowedProviders: ["portainer"],
+  allowedProviders: ["docker"],
   locality: "local_only",
   siteIds: [],
   requiredLabels: {},
@@ -102,7 +102,7 @@ const readyTicket = {
   placement: {
     machineId: id,
     nodeId: id,
-    provider: "portainer",
+    provider: "docker",
     architecture: "amd64",
     imageArtifactId: id,
   },

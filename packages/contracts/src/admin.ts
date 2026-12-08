@@ -5,7 +5,8 @@ import {
   MachinePowerExecutionStatusSchema,
 } from "./power-execution.js";
 import { z } from "zod";
-import { PortainerFailureSchema } from "./execution-diagnostic.js";
+import { ResourceNodeStatusSchema } from "./resource-node-status.js";
+import { DockerFailureSchema } from "./execution-diagnostic.js";
 import { supportsContainerEntrypoint } from "./container-entrypoint.js";
 import { networkDestinationSchema } from "./network-destination.js";
 import {
@@ -96,7 +97,7 @@ const storageConfig = z
 const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 function validateDraftPlatform(
   value: {
-    backendKind: "portainer" | "tart" | "hyperv";
+    backendKind: "docker" | "tart" | "hyperv";
     kind: "container" | "vm";
     architecture: "amd64" | "arm64";
     guestOs: "linux" | "macos" | "windows";
@@ -131,7 +132,7 @@ function validateDraftPlatform(
     const group = containerGroupFromRequirements(requirements);
     if (
       group &&
-      (value.backendKind !== "portainer" ||
+      (value.backendKind !== "docker" ||
         value.kind !== "container" ||
         !supportsContainerEntrypoint(requirements, value.access))
     )
@@ -147,7 +148,7 @@ function validateDraftPlatform(
   if (
     (!value.access.accessProtocols.length || !value.access.ports.length) &&
     !(
-      value.backendKind === "portainer" &&
+      value.backendKind === "docker" &&
       value.kind === "container" &&
       supportsContainerEntrypoint(requirements, value.access)
     )
@@ -157,7 +158,7 @@ function validateDraftPlatform(
       path: ["access"],
       message: "Empty access requires the fixed container entrypoint recipe",
     });
-  if (value.backendKind === "portainer") {
+  if (value.backendKind === "docker") {
     if (
       value.kind !== "container" ||
       value.guestOs !== "linux" ||
@@ -166,7 +167,7 @@ function validateDraftPlatform(
       context.addIssue({
         code: "custom",
         message:
-          "Portainer artifacts must be Linux containers pinned by OCI digest",
+          "Docker artifacts must be Linux containers pinned by OCI digest",
         path: ["artifactRef"],
       });
     return;
@@ -210,13 +211,6 @@ export type AdminValidationHistoryItem = z.infer<
 >;
 export type AdminImageAliasView = z.infer<typeof AdminImageAliasViewSchema>;
 export type AdminDraftVersionView = z.infer<typeof DraftVersionViewSchema>;
-export const PortainerConnectionInputSchema = z
-  .object({
-    endpointUrl: z.string().url(),
-    environmentId: z.string().regex(/^\d+$/),
-    secretVersionRef: z.string().regex(/^secret:[a-f0-9]{32}$/),
-  })
-  .strict();
 export const ProviderOperationReceiptSchema = z
   .object({
     operationId: id,
@@ -235,14 +229,6 @@ export const ProviderOperationReceiptSchema = z
       })
       .strict()
       .nullable(),
-  })
-  .strict();
-export const ConnectionActivationSchema = z.object({ revisionId: id }).strict();
-export const ConnectionActivationReceiptSchema = z
-  .object({
-    connectionId: id,
-    currentRevisionId: id,
-    version: z.number().int().positive(),
   })
   .strict();
 export const MachineInputSchema = z
@@ -306,10 +292,53 @@ export const HumanUsePolicySchema = z
         });
     }
   });
+/** An engine's verified connection is independent of placement eligibility. */
+const engineConnection = z.enum(["unverified", "verified"]);
+const runtimeReleaseLabel = z.string().trim().min(1).max(160);
+const dockerDistribution = z.enum(["Colima", "Docker Desktop"]);
+
+/** The management binding of each engine domain attached to an OS. */
+export const HostEngineBindingSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("docker-engine"),
+      provider: z.enum(["docker"]),
+      connection: engineConnection,
+      distribution: dockerDistribution.optional(),
+      version: runtimeReleaseLabel.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("virtual-machine-engine"),
+      provider: z.enum(["hyperv", "tart"]),
+      connection: engineConnection,
+    })
+    .strict(),
+]);
+
+/** Engine facts from proved or pending Inventory bindings. */
+export type HostEngineBinding = z.infer<typeof HostEngineBindingSchema>;
+
+/** Platform facts used by the inventory topology. */
+const topologyRuntime = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("os"),
+      os: z.enum(["linux", "windows", "macos"]),
+      architecture: z.enum(["amd64", "arm64"]),
+      release: runtimeReleaseLabel.optional(),
+    })
+    .strict(),
+  ...HostEngineBindingSchema.options,
+]);
+
 export const MachineDependencyViewSchema = z
   .object({
     machineId: id,
     name: z.string(),
+    source: z.enum(["local", "cloud"]),
+    cloudAccountId: id.nullable(),
     usageMode: z.enum(["shared", "dedicated"]),
     admission: admissionState,
     hostObservation: z
@@ -362,6 +391,8 @@ export const MachineDependencyViewSchema = z
           name: z.string(),
           purpose: z.string().nullable(),
           claimed: MachineResourcesSchema,
+          runtime: topologyRuntime.optional(),
+          status: ResourceNodeStatusSchema.optional(),
         })
         .strict(),
     ),
@@ -572,11 +603,10 @@ export const HyperVConnectionInputSchema = z
   })
   .strict();
 export const ProviderConnectionInputSchema = z.union([
-  PortainerConnectionInputSchema,
   TartConnectionInputSchema,
   HyperVConnectionInputSchema,
 ]);
-const portainerQualificationScope = z
+const dockerQualificationScope = z
   .object({
     status: z.literal("passed"),
     summary: z.string().min(1).max(1000),
@@ -600,12 +630,12 @@ const capabilityReport = z
           .optional(),
         scopes: z
           .object({
-            resourceLimits: portainerQualificationScope,
-            firewallInput: portainerQualificationScope.optional(),
-            firewallForward: portainerQualificationScope.optional(),
-            ipv6: portainerQualificationScope.optional(),
-            sshBootstrap: portainerQualificationScope.optional(),
-            cleanupRecovery: portainerQualificationScope.optional(),
+            resourceLimits: dockerQualificationScope,
+            firewallInput: dockerQualificationScope.optional(),
+            firewallForward: dockerQualificationScope.optional(),
+            ipv6: dockerQualificationScope.optional(),
+            sshBootstrap: dockerQualificationScope.optional(),
+            cleanupRecovery: dockerQualificationScope.optional(),
           })
           .strict(),
       })
@@ -618,11 +648,10 @@ const attestationLifetime = z
   .min(3600)
   .max(30 * 24 * 3600)
   .default(3600);
-export const PortainerCapabilityAttestationSchema = z
+export const DockerCapabilityAttestationSchema = z
   .object({
     expectedEngineId: z.string().min(1).max(200),
     expectedDockerVersion: z.string().min(1).max(100),
-    expectedPortainerVersion: z.string().min(1).max(100),
     architecture: z.enum(["amd64", "arm64"]),
     checkedAt: z.string().datetime({ offset: true }),
     validForSeconds: attestationLifetime,
@@ -727,7 +756,7 @@ export const HyperVCapabilityAttestationSchema = z
   .strict();
 export const NodeCapabilityAttestationSchema = z
   .union([
-    PortainerCapabilityAttestationSchema,
+    DockerCapabilityAttestationSchema,
     TartCapabilityAttestationSchema,
     HyperVCapabilityAttestationSchema,
   ])
@@ -800,11 +829,11 @@ export const ImageDraftSchema = z
     name: z.string().min(1).max(120),
     description: z.string().max(2000).optional(),
     version: z.string().min(1).max(120),
-    backendKind: z.enum(["portainer", "tart", "hyperv"]).default("portainer"),
+    backendKind: z.enum(["docker", "tart", "hyperv"]).default("docker"),
     kind: z.enum(["container", "vm"]).default("container"),
     architecture: z.enum(["amd64", "arm64"]),
     guestOs: z.enum(["linux", "macos", "windows"]).default("linux"),
-    /** OCI digest ref for Portainer; local native template name for VM backends. */
+    /** OCI digest ref for Docker; local native template name for VM backends. */
     artifactRef: z.string().min(1).max(240),
     digest: sha,
     minimumResources,
@@ -817,11 +846,11 @@ export const ImageDraftSchema = z
   .superRefine(validateDraftPlatform);
 export const DraftArtifactSchema = z
   .object({
-    backendKind: z.enum(["portainer", "tart", "hyperv"]).default("portainer"),
+    backendKind: z.enum(["docker", "tart", "hyperv"]).default("docker"),
     kind: z.enum(["container", "vm"]).default("container"),
     architecture: z.enum(["amd64", "arm64"]),
     guestOs: z.enum(["linux", "macos", "windows"]).default("linux"),
-    /** OCI digest ref for Portainer; local native template name for VM backends. */
+    /** OCI digest ref for Docker; local native template name for VM backends. */
     artifactRef: z.string().min(1).max(240),
     digest: sha,
     minimumResources,
@@ -833,7 +862,7 @@ export const DraftArtifactSchema = z
 export const ImageVersionDraftSchema = z
   .object({
     version: z.string().min(1).max(120),
-    backendKind: z.enum(["portainer", "tart", "hyperv"]).default("portainer"),
+    backendKind: z.enum(["docker", "tart", "hyperv"]).default("docker"),
     kind: z.enum(["container", "vm"]).default("container"),
     architecture: z.enum(["amd64", "arm64"]),
     guestOs: z.enum(["linux", "macos", "windows"]).default("linux"),
@@ -972,7 +1001,7 @@ export const DraftVersionViewSchema = z
       z
         .object({
           id,
-          provider: z.enum(["portainer", "tart", "hyperv"]),
+          provider: z.enum(["docker", "tart", "hyperv"]),
           kind: z.enum(["container", "vm"]),
           architecture: z.enum(["amd64", "arm64"]),
           guestOs: z.enum(["linux", "macos", "windows"]),
@@ -988,25 +1017,32 @@ export const DraftVersionViewSchema = z
   .strict();
 export const AdminIdSchema = z.object({ id });
 export const AdminJsonObjectSchema = z.record(z.string(), z.unknown());
-export const PortainerEvidenceSchema = z
+/** Identity, platform and capacity observed at the native Docker API. */
+export const DockerEngineEvidenceSchema = z
   .object({
     engineId: z.string().min(1),
     dockerVersion: z.string().min(1),
+    distribution: dockerDistribution.optional(),
     apiVersion: z.string().min(1),
     minimumApiVersion: z.string().min(1),
     os: z.string().min(1),
     architecture: z.enum(["amd64", "arm64"]),
-    portainerVersion: z.string().min(1),
     cpuCount: z.number().int().positive(),
     memoryBytes: z.number().int().positive(),
     containerCount: z.number().int().nonnegative(),
     unmanagedContainerCount: z.number().int().nonnegative(),
   })
   .strict();
+/** Native Docker evidence obtained through the SSH enrollment. */
+export const DirectDockerEvidenceSchema = DockerEngineEvidenceSchema.extend({
+  transport: z.literal("ssh"),
+});
+/** Evidence for an SSH-managed Docker Engine. */
+export type DirectDockerEvidence = z.infer<typeof DirectDockerEvidenceSchema>;
 export const ProviderConnectionViewSchema = z
   .object({
     id,
-    backendKind: z.enum(["portainer", "tart", "hyperv"]),
+    backendKind: z.enum(["docker", "tart", "hyperv"]),
     runtimeIdentityId: id,
     currentRevisionId: id.nullable(),
     enabled: z.boolean(),
@@ -1017,7 +1053,7 @@ export const ProviderConnectionViewSchema = z
     verifiedAtMs: z.number().int().nonnegative().nullable(),
     evidence: z
       .union([
-        PortainerEvidenceSchema,
+        DirectDockerEvidenceSchema,
         tartRuntimeFactsSchema,
         hyperVRuntimeFactsSchema,
       ])
@@ -1029,13 +1065,13 @@ export const NodeViewSchema = z
     id,
     machineId: id,
     name: z.string(),
-    backendKind: z.enum(["portainer", "hyperv", "tart"]),
+    backendKind: z.enum(["docker", "hyperv", "tart"]),
     providerConnectionId: id,
     runtimeIdentityId: id,
     poolId: id,
     admission: admissionState,
     observedHealth: nodeHealth,
-    observationFailure: PortainerFailureSchema.extend({
+    observationFailure: DockerFailureSchema.extend({
       observedAtMs: z.number().int().nonnegative(),
     })
       .nullable()
@@ -1291,13 +1327,10 @@ export const AdminSchemas = {
   ImagePublishReceiptSchema,
   ImageAliasRequestSchema,
   ImageAliasReceiptSchema,
-  PortainerConnectionInputSchema,
   TartConnectionInputSchema,
   ProviderConnectionInputSchema,
   ProviderOperationReceiptSchema,
   ImageVersionDraftSchema,
-  ConnectionActivationSchema,
-  ConnectionActivationReceiptSchema,
   MachineInputSchema,
   HumanUsePolicySchema,
   MachineDependencyViewSchema,
@@ -1349,9 +1382,6 @@ export * from "./maintenance.js";
 export * from "./management.js";
 export type * from "./management-ports.js";
 
-export type PortainerConnectionInput = z.input<
-  typeof PortainerConnectionInputSchema
->;
 export type TartConnectionInput = z.input<typeof TartConnectionInputSchema>;
 export type ProviderConnectionInput = z.input<
   typeof ProviderConnectionInputSchema
@@ -1447,26 +1477,11 @@ export function managementRequestContract(
         response: ProviderOperationReceiptSchema,
         cas: false,
       };
-    if (route("/v1/provider-connections/:id/revisions"))
-      return {
-        request: PortainerConnectionInputSchema,
-        response: ProviderOperationReceiptSchema,
-        cas: false,
-      };
-    if (
-      route("/v1/provider-discovery/:id/retry") ||
-      route("/v1/provider-connection-proposals/:id/retry")
-    )
+    if (route("/v1/provider-discovery/:id/retry"))
       return {
         request: z.object({}).strict(),
         response: ProviderOperationReceiptSchema,
         cas: false,
-      };
-    if (route("/v1/provider-connections/:id/activate-revision"))
-      return {
-        request: ConnectionActivationSchema,
-        response: ConnectionActivationReceiptSchema,
-        cas: true,
       };
     if (path === "/v1/machines")
       return {
@@ -1655,3 +1670,18 @@ export type HyperVNodeRuntimeConfigInput = z.input<
   typeof HyperVNodeRuntimeConfigSchema
 >;
 export * from "./infrastructure.js";
+
+export * from "./host-enrollment.js";
+
+export * from "./public-cloud.js";
+
+export {
+  EngineDeploymentReceiptSchema,
+  EngineDeploymentViewSchema,
+  type EngineDeploymentReceipt,
+  type EngineDeploymentView,
+  type EngineDeploymentTarget,
+  type IDockerEngineDeploymentProvider,
+  type InstalledDockerEngine,
+  UnsupportedEnginePlatform,
+} from "./engine-deployment.js";

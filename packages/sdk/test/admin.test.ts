@@ -4,7 +4,7 @@ import { ComputeClientError, HitchletClient } from "../src/index.js";
 const id = "00000000-0000-4000-8000-000000000001";
 
 describe("admin SDK commands", () => {
-  it("reads a legacy Machine response as unknown pressure instead of raw usage", async () => {
+  it("reads missing Machine pressure as unknown instead of using raw usage", async () => {
     const client = new HitchletClient("https://controller.test", {
       auth: { kind: "bearer", token: "test" },
       fetch: async () =>
@@ -13,6 +13,8 @@ describe("admin SDK commands", () => {
             {
               machineId: id,
               name: "machine",
+              source: "local",
+              cloudAccountId: null,
               usageMode: "shared",
               admission: "enabled",
               hostObservation: {
@@ -50,6 +52,58 @@ describe("admin SDK commands", () => {
       memoryPressurePercent: null,
       memoryPressureSource: null,
     });
+  });
+  it("uses the native host enrollment routes for invitation, progress and verification", async () => {
+    const calls: string[] = [];
+    const status = {
+      id,
+      stage: "waiting",
+      expiresAt: "2026-12-09T12:00:00.000Z",
+      bootstrapRunning: false,
+      error: null,
+      machineId: null,
+      snapshot: null,
+    };
+    const base = "/v1/host-enrollments";
+    const client = new HitchletClient("https://controller.test", {
+      auth: { kind: "bearer", token: "test" },
+      fetch: async (input, init): Promise<Response> => {
+        const url = new URL(String(input));
+        calls.push(`${init?.method ?? "GET"} ${url.pathname}`);
+        return Response.json(
+          url.pathname === base
+            ? {
+                ...status,
+                scripts: {
+                  sh: `${url.origin}/enroll/register.sh`,
+                  cmd: `${url.origin}/enroll/register.cmd`,
+                },
+              }
+            : status,
+        );
+      },
+    });
+    const enrollment = client.admin.inventory;
+    expect(await enrollment.startHostEnrollment({ id })).toMatchObject({
+      id,
+      scripts: { sh: "https://controller.test/enroll/register.sh" },
+    });
+    await expect(enrollment.hostEnrollment(id)).resolves.toEqual(status);
+    await expect(
+      enrollment.runHostEnrollment(id, {
+        host: "192.0.2.10",
+        username: "fixture",
+        fingerprint: `SHA256:${"a".repeat(43)}`,
+        authentication: { kind: "password", password: "fixture" },
+      }),
+    ).resolves.toEqual(status);
+    await expect(enrollment.verifyHostEnrollment(id)).resolves.toEqual(status);
+    expect(calls).toEqual([
+      `POST ${base}`,
+      `GET ${base}/${id}`,
+      `POST ${base}/${id}/run`,
+      `POST ${base}/${id}/verify`,
+    ]);
   });
   it("uses the admin version, validation, alias, and cache receipt routes with shared response schemas", async () => {
     const calls: Array<{ url: string; method: string }> = [];

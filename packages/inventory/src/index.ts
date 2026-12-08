@@ -4,6 +4,8 @@ export {
 export { InventoryHyperVQualification } from "./hyperv-qualification.js";
 export {
   InventoryTartQualification,
+  type TartObservationEligibility,
+  type TartObservationTarget,
   type TartQualificationDecision,
   type TartQualificationRequest,
   type TartQualificationTarget,
@@ -14,9 +16,9 @@ export {
   type HostAgentRepository,
 } from "./host-agents.js";
 export {
-  PORTAINER_FILTERED_SCOPES,
+  DOCKER_FILTERED_SCOPES,
   passedCapabilityScopes,
-  portainerCapabilityMatches,
+  dockerCapabilityMatches,
   validAttestedCapability,
   validHyperVAttestedCapability,
   validTartAttestedCapability,
@@ -28,12 +30,12 @@ export {
   type HumanPresence,
 } from "./host-presence.js";
 export {
-  PortainerCapabilityQualification,
+  DockerCapabilityQualification,
   type ManualCapabilityReport,
   type ManualCapabilityScope,
-  type PortainerQualification,
-  type PortainerQualificationInput,
-} from "./portainer-qualification.js";
+  type DockerQualification,
+  type DockerQualificationInput,
+} from "./docker-qualification.js";
 export {
   InventoryNodeRegistration,
   type NodeRegistrationDecision,
@@ -46,3 +48,16 @@ export {
 } from "./node-registration.js";
 
 export { registrationHardware } from "./node-registration-hardware.js";
+export * from "./host-enrollment.js";
+
+export * from "./public-cloud-accounts.js";
+
+export { HostEngine, type EngineConnectionFacts } from "./host-engine.js";
+export { HostResourceNode, VirtualMachineEngineResourceNode, DockerEngineResourceNode } from "./resource-node-status.js";
+
+export {
+  EngineDeployment,
+  type EngineConnectionOwner,
+  type EngineDeploymentStore,
+  type InterruptedEngineDeployment,
+} from "./engine-deployment.js";

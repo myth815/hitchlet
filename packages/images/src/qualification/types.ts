@@ -326,7 +326,7 @@ export interface ImageValidationStore
 }
 
 /** Execution backends available to validation scheduling. */
-export type ImageValidationExecutionMode = "simulator" | "portainer" | "tart" | "hyperv";
+export type ImageValidationExecutionMode = "simulator" | "docker" | "tart" | "hyperv";
 
 /** Process selection controlling which backends may accept new validation work. */
 export type ImageValidationExecutionSelection = ImageValidationExecutionMode | "disabled" | readonly ImageValidationExecutionMode[];

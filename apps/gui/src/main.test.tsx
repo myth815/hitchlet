@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { App } from "./App.js";
-import { HealthPanel, LoginPanel } from "./Panels.js";
+import { LoginPanel } from "./Panels.js";
 import { HitchletClient } from "@hitchlet/sdk";
 import type {
   AuthenticatedPrincipal,
@@ -70,7 +70,7 @@ function ticket(
       networkProfileId: ids.network,
       kind: "container",
       allowedArchitectures: ["amd64"],
-      allowedProviders: ["portainer"],
+      allowedProviders: ["docker"],
       locality: "local_only",
       siteIds: ["lab"],
       requiredLabels: {},
@@ -113,7 +113,7 @@ function ticket(
         : {
             machineId: ids.machine,
             nodeId: ids.node,
-            provider: "portainer",
+            provider: "docker",
             architecture: "amd64",
             imageArtifactId: ids.artifact,
           },
@@ -160,6 +160,7 @@ function harness(
     initialTicket?: boolean;
     initialPhase?: "ready" | "queued";
     initiallyAuthenticated?: boolean;
+    catalogTarget?: boolean;
     beforeEnvironment?: () => Promise<void>;
     beforeLogout?: () => Promise<void>;
     beforeMe?: () => Promise<void>;
@@ -433,7 +434,20 @@ function harness(
             revision: 1,
           },
         ],
-        nodes: [],
+        nodes: options.catalogTarget
+          ? [
+              {
+                id: ids.node,
+                name: "Docker Engine",
+                machineId: ids.machine,
+                machineName: "Ubuntu",
+                architecture: "amd64",
+                admission: "enabled",
+                health: "healthy",
+                version: 1,
+              },
+            ]
+          : [],
         storage: [],
       });
     if (url.pathname === "/v1/catalog/preview")
@@ -460,7 +474,7 @@ function harness(
         artifacts: [
           {
             id: ids.artifact,
-            provider: "portainer",
+            provider: "docker",
             kind: "container",
             architecture: "amd64",
             guestOs: "linux",
@@ -507,7 +521,7 @@ function harness(
         nodeId: ids.node,
         poolId: null,
         runtimeId: null,
-        provider: "portainer",
+        provider: "docker",
         architecture: "amd64",
         guestOs: "linux",
         generation: 1,
@@ -704,19 +718,15 @@ afterEach(async () => {
 });
 
 describe("consumer console", () => {
-  it("distinguishes initial connection and session loading from empty data and errors", async () => {
+  it("distinguishes session loading from empty data and errors", async () => {
     const element = document.createElement("div");
     const root = createRoot(element);
     roots.push(root);
     await act(async () => {
       root.render(
-        <>
-          <HealthPanel health={null} error="" />
-          <LoginPanel token="" onToken={() => {}} onSubmit={() => {}} loading />
-        </>,
+        <LoginPanel token="" onToken={() => {}} onSubmit={() => {}} loading />,
       );
     });
-    expect(element.textContent).toContain("正在连接控制器");
     expect(element.textContent).toContain("正在恢复会话");
     expect(element.textContent).not.toContain("连接不可用");
     expect(element.textContent).not.toContain("还没有环境");
@@ -826,7 +836,7 @@ describe("consumer console", () => {
     ).toBeNull();
   });
 
-  it("opens managed environments for a restored administrator and retains environment and Ticket links", async () => {
+  it("opens the resource canvas for a restored administrator and retains environment and Ticket links", async () => {
     const h = harness({
       initiallyAuthenticated: true,
       initialTicket: true,
@@ -849,10 +859,9 @@ describe("consumer console", () => {
     const nav = element.querySelector("nav[aria-label='主导航']")!;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["环境", "Ticket"]);
-    expect(
-      element.querySelector("a[href='/environments?view=topology']"),
-    ).not.toBeNull();
+    ).toEqual(["环境", "Ticket", "源管理"]);
+    expect(element.querySelector('[aria-label="资源拓扑画布"]')).not.toBeNull();
+    await click(element, "环境列表");
     expect(
       h.calls.some((call) => {
         const url = new URL(call.url, "http://localhost");
@@ -1046,7 +1055,7 @@ describe("consumer console", () => {
     expect(location.pathname + location.search).toBe(
       "/environments?scope=managed",
     );
-    expect(element.textContent).toContain("纳管环境");
+    expect(element.querySelector('[aria-label="资源拓扑画布"]')).not.toBeNull();
     const switchStart = h.calls.length;
     blockMe = true;
     h.nextPrincipal(principal);
@@ -1056,7 +1065,7 @@ describe("consumer console", () => {
     });
 
     expect(finishMe).toBeTypeOf("function");
-    expect(element.textContent).not.toContain("纳管环境");
+    expect(element.querySelector('[aria-label="资源拓扑画布"]')).toBeNull();
     expect(element.querySelector(".login-card input")).toBeNull();
     await act(async () => finishMe?.());
 
@@ -1154,77 +1163,51 @@ describe("consumer console", () => {
       ),
     ).toHaveLength(1);
   });
-  it("labels Portainer mode and keeps the offline-lease limitation visible", async () => {
-    const element = document.createElement("div");
-    const root = createRoot(element);
-    roots.push(root);
-    await act(async () => {
-      root.render(
-        <HealthPanel
-          health={{
-            status: "ok",
-            stage: "D05",
-            executionMode: "portainer",
-            recoveryState: "ready",
-          }}
-          error=""
-        />,
-      );
+  it("keeps a topology-targeted environment request on its chosen Engine", async () => {
+    const h = harness({ initiallyAuthenticated: true, catalogTarget: true });
+    const element = await mount(
+      h.client,
+      `/tickets?view=acquire&nodeId=${ids.node}&kind=container`,
+    );
+    const node = Array.from(element.querySelectorAll("label"))
+      .find((label) => label.textContent?.startsWith("Node / Machine"))
+      ?.querySelector("select");
+    expect(node?.disabled).toBe(true);
+    expect(node?.value).toBe(ids.node);
+    await click(element, "可行性预检");
+    const request = h.calls.find(
+      (call) => call.url === "/v1/catalog/preview",
+    )?.body;
+    expect(JSON.parse(request ?? "null")).toMatchObject({
+      kind: "container",
+      allowedNodeIds: [ids.node],
     });
-    expect(element.textContent).toContain("Portainer");
-    expect(element.textContent).toContain("离线租约强制执行不受支持");
   });
+  it("gates environment requests during a failed health refresh without rendering a status panel", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const h = harness({ initiallyAuthenticated: true });
+    const readHealth = vi.spyOn(h.client, "health");
+    const element = await mount(h.client);
+    await click(element, "申请环境");
+    await click(element, "可行性预检");
+    const acquire = element.querySelector<HTMLButtonElement>(
+      ".acquire-form .primary-button",
+    )!;
+    expect(acquire.disabled).toBe(false);
+    expect(element.querySelector('[aria-label="控制面状态"]')).toBeNull();
 
-  it("labels Tart mode and keeps the offline-lease limitation visible", async () => {
-    const element = document.createElement("div");
-    const root = createRoot(element);
-    roots.push(root);
+    readHealth.mockRejectedValueOnce(new Error("请求超时"));
     await act(async () => {
-      root.render(
-        <HealthPanel
-          health={{
-            status: "ok",
-            stage: "D05",
-            executionMode: "tart",
-            recoveryState: "ready",
-          }}
-          error=""
-        />,
-      );
+      await vi.advanceTimersByTimeAsync(15_000);
     });
-    expect(element.textContent).toContain("Tart");
-    expect(element.textContent).not.toContain("Portainer Docker");
-    expect(element.textContent).toContain("离线租约强制执行不受支持");
-  });
-
-  it("prioritizes a failed health refresh over stale ready data and recovers on reconnect", async () => {
-    const element = document.createElement("div");
-    const root = createRoot(element);
-    roots.push(root);
-    const healthy = {
-      status: "ok" as const,
-      stage: "D05" as const,
-      executionMode: "portainer" as const,
-      recoveryState: "ready" as const,
-    };
-    await act(async () => {
-      root.render(<HealthPanel health={healthy} error="" />);
-    });
-    expect(element.textContent).toContain("运行正常");
+    expect(acquire.disabled).toBe(true);
+    expect(element.querySelector('[aria-label="控制面状态"]')).toBeNull();
+    expect(element.textContent).not.toContain("观测未知");
 
     await act(async () => {
-      root.render(<HealthPanel health={healthy} error="请求超时" />);
+      await vi.advanceTimersByTimeAsync(15_000);
     });
-    expect(element.textContent).toContain("连接不可用");
-    expect(element.textContent).toContain("观测未知");
-    expect(element.textContent).not.toContain("运行正常");
-    expect(element.textContent).not.toContain("Portainer Docker");
-
-    await act(async () => {
-      root.render(<HealthPanel health={healthy} error="" />);
-    });
-    expect(element.textContent).toContain("运行正常");
-    expect(element.textContent).toContain("Portainer");
+    expect(acquire.disabled).toBe(false);
   });
 
   it("allows ticket writers across admin/consumer roles and blocks viewers", async () => {
@@ -1753,11 +1736,12 @@ it.each([false, true])(
     const element = await mount(h.client, "/environments");
     await enter(element, "粘贴一次性显示的 token", "token");
     await submit(element, ".login-card form");
-    await click(element, "管理");
+    await click(element, "管理工作台");
     await click(element, "验证、机器与系统维护");
     const section = [...element.querySelectorAll(".admin-card")].find((n) =>
       n.textContent?.includes("验证用授权挂载（可选）"),
     )!;
     expect(section.querySelector("fieldset")!.disabled).toBe(failed);
+    expect(element.querySelector('[aria-label="控制面状态"]')).toBeNull();
   },
 );

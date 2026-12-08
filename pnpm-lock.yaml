@@ -68,9 +68,12 @@ importers:
       '@hitchlet/provider-hyperv':
         specifier: workspace:*
         version: link:../../packages/provider-hyperv
-      '@hitchlet/provider-portainer':
+      '@hitchlet/provider-docker':
         specifier: workspace:*
-        version: link:../../packages/provider-portainer
+        version: link:../../packages/provider-docker
+      '@hitchlet/provider-ssh':
+        specifier: workspace:*
+        version: link:../../packages/provider-ssh
       '@hitchlet/provider-tart':
         specifier: workspace:*
         version: link:../../packages/provider-tart
@@ -339,6 +342,9 @@ importers:
       '@hitchlet/access':
         specifier: workspace:*
         version: link:../access
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
     devDependencies:
       '@types/node':
         specifier: 24.10.0
@@ -460,7 +466,7 @@ importers:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
-  packages/provider-portainer:
+  packages/provider-docker:
     dependencies:
       '@hitchlet/contracts':
         specifier: workspace:*
@@ -640,9 +646,9 @@ importers:
       '@hitchlet/maintenance':
         specifier: workspace:*
         version: link:../maintenance
-      '@hitchlet/provider-portainer':
+      '@hitchlet/provider-docker':
         specifier: workspace:*
-        version: link:../provider-portainer
+        version: link:../provider-docker
       '@hitchlet/resources':
         specifier: workspace:*
         version: link:../resources

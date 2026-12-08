@@ -205,6 +205,20 @@ Ticket 依据上级的冻结条款、已确认的剩余租期和同级在途额�
 
 普通续租超时只结束提案及其处理记录，并保存原幂等回执。现行 Lease 保留原到期时间及使用权，真正到期由既有到期扫描发起归还。首次接用超时由 Lease 提出决定、Ticket 裁决是否结束，SQLite 在原事务里核对仍未接用的租约世代和版本，并一起写入驳回回执与清理意图。归还提交取得写锁后核对清理操作的认领期限和原分配身份；失去认领的执行者无法释放容量。物理拓扑的父子容量关系仍由 Environment 和 Capacity 表达，Foundation 授予根票策略沿用现状。
 
+### 平台票与子池准入
+
+Hitchlet 的服务消费者身份和初始配额由 Identity 提供。管理员选择宿主、镜像和网络后，Lease 给出固定期限，Ticket 依次决定签发和预留，再把合法阶段、版本和绝对截止交给持久化端口。指定放置在同一 SQLite 事务写入 Foundation 签发、Ticket、待接用 Lease、容量 Claim 和执行操作。首用和归还沿用共用的 Lease 与 Ticket 入口。
+
+新任务占用子池时，Capacity 沿父池链验证 backing VM 和已记账的容量。Lease 提供已确认使用权的独占截止。普通 Ticket 与镜像验证使用同一准入快照，SQLite 在写锁内复核事实及所有截止。父环境进入归还或租约到期即停止新占用，已有子 Claim 仍按原归还流程结算。
+
+### Docker 引擎操作与恢复
+
+Inventory 持有引擎部署的阶段、原操作和执行者。后台恢复只认领同一持久运行记录，并重新核验所登记的主机与引擎身份。Controller 装配执行器和周期入口，SQLite 负责原操作的所有权和条件写入。
+
+控制器通过正式备份恢复时，恢复清单包含原 Docker SSH 直连版本。保持恢复后的控制器停止，在原已登记主机上安装新公钥，并以离线 secret CLI 将包含 `privateKey` 字段的 JSON 导入恢复目录。执行 `recovery-cli.js stage-docker-ssh <旧版本 ID> <新 secret 引用>`，沿用 `DATA_DIR`、`HITCHLET_SECRET_KEY_FILE` 和 `OLD_CONTROLLER_STOPPED=true`。该命令核对固定 SSH 主机和原 Docker 引擎后登记并激活新版本，输出接管计划需要的连接和版本 ID。
+
+撤销旧公钥后，使用返回的两个 ID 和既有 Runtime 接管条目提交 `recovery-cli.js takeover`。旧凭据须被原 SSH 主机明确拒绝，新连接须证明是原 Docker 引擎。网络超时或主机密钥不匹配会保留原恢复状态。取回控制权后沿用现有隔离对账和审批流程。主机巡检与 Docker 调用均使用同一已激活的直连凭据。
+
 ## 此前拆包候选的本机证据
 
 - Node.js 24.22.1。冻结离线安装、后端依赖构建、Foundation 风格与 Prettier 检查通过。工作区生产依赖无环。

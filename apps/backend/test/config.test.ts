@@ -19,7 +19,7 @@ describe("configuration", () => {
   });
   it("requires the encrypted secret store for Portainer and Tart execution", () => {
     expect(() =>
-      loadConfig({ DATA_DIR: "/tmp/hitchlet", EXECUTION_MODE: "portainer" }),
+      loadConfig({ DATA_DIR: "/tmp/hitchlet", EXECUTION_MODE: "docker" }),
     ).toThrow(/HITCHLET_SECRET_KEY_FILE/);
     expect(() =>
       loadConfig({ DATA_DIR: "/tmp/hitchlet", EXECUTION_MODE: "tart" }),

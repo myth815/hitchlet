@@ -123,7 +123,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
                 architectures: stringList(caps.architectures),
                 guestOperatingSystems: stringList(caps.guestOs),
                 qualification:
-                    mode === "portainer"
+                    mode === "docker"
                         ? {
                                 kind: "attestation",
                                 valid: this.installed.validAttestedCapability(caps),

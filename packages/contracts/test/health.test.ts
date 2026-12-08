@@ -22,10 +22,10 @@ describe("health response contract", () => {
       HealthResponseSchema.parse({
         status: "ok",
         stage: "D05",
-        executionMode: "portainer",
+        executionMode: "docker",
         recoveryState: "ready",
       }).executionMode,
-    ).toBe("portainer");
+    ).toBe("docker");
   });
   it("accepts Tart execution mode in the shared health response", () => {
     expect(

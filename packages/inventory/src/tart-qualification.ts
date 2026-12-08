@@ -3,7 +3,7 @@ import type { ResourceAmounts } from "@hitchlet/contracts";
 import { tartQualificationScopeNames } from "@hitchlet/contracts/admin";
 import type { NodeCapabilityAttestationInput } from "@hitchlet/contracts/admin";
 import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
-import { passedCapabilityScopes, vmAttestationValidBefore } from "./attestation.js";
+import { passedCapabilityScopes, validTartAttestedCapability, vmAttestationValidBefore } from "./attestation.js";
 
 /** Discriminant for a Tart qualification. */
 interface TartBackendQualification
@@ -38,6 +38,34 @@ interface TartHostCapacity
     /** Host physical memory in bytes. */
     readonly memoryBytes: number;
 }
+
+/** Registered Tart subject selected for one periodic observation. */
+export interface TartObservationTarget
+{
+    /** Verified runtime connection revision. */
+    readonly connectionRevisionId: string;
+    /** Registered native namespace. */
+    readonly namespaceId: string;
+    /** Recorded host platform. */
+    readonly hostOs: string;
+    /** Recorded host architecture. */
+    readonly architecture: string;
+    /** Configured CPU and memory budget. */
+    readonly capacity: Readonly<Pick<ResourceAmounts, "cpuMillis" | "memoryMiB">>;
+}
+
+/** Whether a saved attestation still authorizes observing the original runtime. */
+export type TartObservationEligibility =
+    | Readonly<{
+        /** A still-valid attestation can be compared with live Provider facts. */
+        outcome: "eligible";
+        /** Original attestation from the durable Node snapshot. */
+        capability: Readonly<Record<string, unknown>>;
+    }>
+    | Readonly<{
+        /** Expired or invalid evidence cannot be refreshed. */
+        outcome: "expired" | "unhealthy";
+    }>;
 
 /** Current Node and placement facts to compare again when committing. */
 export interface TartQualificationTarget
@@ -104,7 +132,7 @@ export class InventoryTartQualification
      */
     public constructor(
         private readonly templateMatches: (facts: TartRuntimeFacts, expected: TartTemplateBinding) => boolean,
-        private readonly fitsHost: (capacity: ResourceAmounts, host: TartHostCapacity) => boolean,
+        private readonly fitsHost: (capacity: TartObservationTarget["capacity"], host: TartHostCapacity) => boolean,
     )
     {}
 
@@ -128,10 +156,10 @@ export class InventoryTartQualification
         if (target.namespaceId !== request.expectedNamespaceId || target.backend !== "tart" || target.architecture !== "arm64"
             || target.hostOs !== "macos" || target.executionMode !== "tart" || !target.runtimeProfileConfigured
             || target.verifiedNamespaceId !== request.expectedNamespaceId || target.verifiedTartVersion !== request.expectedTartVersion
-            || facts.tartVersion !== request.expectedTartVersion || reportValidBeforeMs === undefined
+            || reportValidBeforeMs === undefined
             || !Number.isSafeInteger(validForSeconds) || validForSeconds < 3600 || validForSeconds > 30 * 24 * 3600
             || !passedCapabilityScopes(request.report.scopes, requiredScopes)
-            || !this.templateMatches(facts, {
+            || !this.matchesRuntime(facts, request.expectedTartVersion, {
                 nativeRuntimeNamespaceId: request.expectedNamespaceId, artifactRef: request.templateRef,
                 digest: request.templateDigest, architecture: request.architecture, guestOs: request.guestOs,
             }))
@@ -142,7 +170,7 @@ export class InventoryTartQualification
         {
             throw new RangeError("Tart capability report references an unknown network revision");
         }
-        if (!this.fitsHost(target.capacity, { cpuCount: facts.hostCpuCount, memoryBytes: facts.hostMemoryBytes }))
+        if (!this.fitsRuntimeBudget(target.capacity, facts))
         {
             throw new RangeError("Tart capability capacity exceeds authenticated raw host capacity facts");
         }
@@ -170,4 +198,82 @@ export class InventoryTartQualification
             },
         };
     }
+
+    /**
+     * Interprets the saved validity and completeness before asking the Provider for fresh facts.
+     * @param value - Decoded capability stored with the Node.
+     * @param now - Time of the attempted observation.
+     * @returns Whether to probe, mark unknown after expiry, or mark unhealthy for invalid evidence.
+     */
+    public observeEligibility(value: unknown, now: number): TartObservationEligibility
+    {
+        if (validTartAttestedCapability(value, now))
+        {
+            return { outcome: "eligible", capability: value };
+        }
+        const expiresAt: unknown = isRecord(value) ? value.expiresAt : undefined;
+        const expiry: number = typeof expiresAt === "string" ? Date.parse(expiresAt) : NaN;
+        return { outcome: Number.isFinite(expiry) && expiry > now ? "unhealthy" : "expired" };
+    }
+
+    /**
+     * Verifies that the current Tart host still satisfies the saved Node attestation.
+     * @param target - Registered namespace, connection and budget from the serving snapshot.
+     * @param capability - Attestation accepted by observeEligibility for that snapshot.
+     * @param facts - Fresh authenticated Provider facts.
+     * @returns Whether Inventory can record a healthy observation for that snapshot.
+     */
+    public acceptsObservation(target: TartObservationTarget, capability: Readonly<Record<string, unknown>>, facts: TartRuntimeFacts): boolean
+    {
+        const guestOs: unknown = Array.isArray(capability.guestOs) ? capability.guestOs[0] : undefined;
+        const attestedBudget: unknown = capability.capacity;
+        return (
+            target.hostOs === "macos" &&
+            target.architecture === "arm64" &&
+            capability.nativeNamespaceId === target.namespaceId &&
+            capability.connectionRevisionId === target.connectionRevisionId &&
+            isRecord(attestedBudget) &&
+            attestedBudget.cpuMillis === target.capacity.cpuMillis &&
+            attestedBudget.memoryMiB === target.capacity.memoryMiB &&
+            (guestOs === "linux" || guestOs === "macos") &&
+            this.matchesRuntime(facts, capability.tartVersion, {
+                nativeRuntimeNamespaceId: target.namespaceId, artifactRef: String(capability.templateRef),
+                digest: String(capability.templateDigest), architecture: String(capability.architecture), guestOs,
+            }) &&
+            this.fitsRuntimeBudget(target.capacity, facts)
+        );
+    }
+
+    /**
+     * Combines the Tart version binding with the Provider's native template proof.
+     * @param facts - Authenticated Runtime observation.
+     * @param expectedVersion - Tart version bound to the attestation.
+     * @param expectedTemplate - Native template identity bound to the attestation.
+     * @returns Whether the observation proves the frozen Runtime and template.
+     */
+    private matchesRuntime(facts: TartRuntimeFacts, expectedVersion: unknown, expectedTemplate: TartTemplateBinding): boolean
+    {
+        return facts.tartVersion === expectedVersion && this.templateMatches(facts, expectedTemplate);
+    }
+
+    /**
+     * Checks the configured host budget using the authenticated Provider observation.
+     * @param capacity - Registered CPU and memory budget.
+     * @param facts - Current authenticated host facts.
+     * @returns Whether the budget fits observed hardware.
+     */
+    private fitsRuntimeBudget(capacity: TartObservationTarget["capacity"], facts: TartRuntimeFacts): boolean
+    {
+        return this.fitsHost(capacity, { cpuCount: facts.hostCpuCount, memoryBytes: facts.hostMemoryBytes });
+    }
+}
+
+/**
+ * Identifies decoded object facts before reading their named fields.
+ * @param value - Decoded capability or capacity facts.
+ * @returns Whether the value has object fields.
+ */
+function isRecord(value: unknown): value is Record<string, unknown>
+{
+    return typeof value === "object" && value !== null && !Array.isArray(value);
 }

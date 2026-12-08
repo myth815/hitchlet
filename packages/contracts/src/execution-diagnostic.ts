@@ -1,9 +1,9 @@
 import { z } from "zod";
 
 /** Bounded diagnostic vocabulary, never request/response text or credentials. */
-export const PortainerFailureSchema = z
+export const DockerFailureSchema = z
   .object({
-    provider: z.literal("portainer"),
+    provider: z.literal("docker"),
     stage: z.enum([
       "manifest",
       "image_inspect",
@@ -58,7 +58,7 @@ export const PortainerFailureSchema = z
     statusCode: z.number().int().min(100).max(599).optional(),
   })
   .strict();
-export type PortainerFailure = z.infer<typeof PortainerFailureSchema>;
+export type DockerFailure = z.infer<typeof DockerFailureSchema>;
 export const RuntimeFailureSchema = z
   .object({
     provider: z.literal("runtime"),
@@ -91,7 +91,7 @@ export const RuntimeFailureSchema = z
   .strict();
 export type RuntimeFailure = z.infer<typeof RuntimeFailureSchema>;
 export type ExecutionFailure =
-  | PortainerFailure
+  | DockerFailure
   | (RuntimeFailure & { statusCode: number })
   | {
       provider: "execution";
@@ -110,7 +110,7 @@ const operationFailureFields = {
   operation: z.enum(["provision", "cleanup"]),
 };
 export const OperationFailureSchema = z.union([
-  PortainerFailureSchema.extend(operationFailureFields),
+  DockerFailureSchema.extend(operationFailureFields),
   RuntimeFailureSchema.omit({ message: true, requestId: true }).extend({
     ...operationFailureFields,
     statusCode: z.number().int().min(100).max(599),

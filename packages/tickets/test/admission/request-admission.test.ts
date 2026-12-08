@@ -29,7 +29,7 @@ const prepared: PreparedAdmission = {
         },
         kind: "container",
         allowedArchitectures: ["arm64"],
-        allowedProviders: ["portainer"],
+        allowedProviders: ["docker"],
         locality: "local_only",
         siteIds: [],
         requiredLabels: {},

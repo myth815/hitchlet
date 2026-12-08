@@ -552,7 +552,7 @@ export const EnvironmentViewSchema = z
     nodeId: id,
     poolId: id.nullable(),
     runtimeId: id.nullable(),
-    provider: z.enum(["portainer", "hyperv", "tart"]),
+    provider: z.enum(["docker", "hyperv", "tart"]),
     architecture: z.enum(["amd64", "arm64"]),
     guestOs: z.enum(["linux", "windows", "macos"]),
     generation: positiveInt,

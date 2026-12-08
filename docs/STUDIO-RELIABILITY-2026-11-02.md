@@ -1,5 +1,7 @@
 # Studio 内存判据与中断恢复（2026-11-02）
 
+> 历史记录。此处的旧启动命令已退役，现行步骤见[运行手册](runbook.md)。
+
 本轮在 `d4d30ad` 的真实单票验收后，复用同一 Studio 专属 Colima/Engine、保护身份、镜像和网络/存储。只新增一张 60 秒合成租客票，一次一票；没有新建栈、凭据、系统服务或扩大宿主权限。以下时间均为 UTC。
 
 ## 既有修复与边界
@@ -60,7 +62,7 @@ macOS 采集、心跳、SDK/dry-run 到真实准入已实测。Linux/Windows 本
 
 最终 API：released=2、cleanupBlocked=0、unknownOperations=0、资源占用全 0。controller 正常关闭后再只读核账：两张租客票、两个 tenant Allocation，加上前轮一个 validation Allocation，全部回收；三份 claim 均 released，活动 claim=0。Docker 清单只剩三个管理容器、两个管理数据卷及默认网络，无租客/探针对象。
 
-专属原生进程、三个管理容器及 `hitchlet-studio-acceptance` profile 已停止；既有 default profile 保持 Running。保留专属 VM、镜像、保护配置/账本、原 Prepared/journal 和合成输出。[恢复入口](../scripts/studio-acceptance-resume.mjs) 读取现有保护状态，不自动创建 VM、凭据或票。新算法不延长原资格有效期（至 `2026-11-03T08:30:24.563Z`）。
+专属原生进程、三个管理容器及 `hitchlet-studio-acceptance` profile 已停止；既有 default profile 保持 Running。保留专属 VM、镜像、保护配置/账本、原 Prepared/journal 和合成输出。当时的恢复入口 读取现有保护状态，不自动创建 VM、凭据或票。新算法不延长原资格有效期（至 `2026-11-03T08:30:24.563Z`）。
 
 保护报告为 native-memory-pressure、reliability-lifecycle、reliability-offline-ledger、reliability-management-overview、reliability-timeline、reliability-final-ledger、reliability-retention 的 JSON 文件；分享版只含结果白名单和 SHA，不含秘密、数据库或原始配置。
 

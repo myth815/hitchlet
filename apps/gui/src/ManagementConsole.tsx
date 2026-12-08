@@ -1,3 +1,4 @@
+import { HostEnrollmentPanel } from "./HostEnrollmentPanel.js";
 import React from "react";
 import {
   ComputeClientError,
@@ -79,6 +80,8 @@ export function ManagementConsole({
   connected = true,
   ticketWorkspace,
   nodeOperationsFor,
+  resourceInspector,
+  machineCreation,
   onNodeAdmissionChanged,
   onUnauthorized,
 }: {
@@ -88,11 +91,13 @@ export function ManagementConsole({
   connected?: boolean;
   ticketWorkspace?: ManagedTicketWorkspace;
   nodeOperationsFor?: string;
+  resourceInspector?: boolean;
+  machineCreation?: (id: string) => void;
   onNodeAdmissionChanged?: () => Promise<void>;
   onUnauthorized?: (error: ComputeClientError) => void;
 }) {
   const [tab, setTab] = React.useState(
-      ticketWorkspace ? "tickets" : "overview",
+      machineCreation ? "inventory" : ticketWorkspace ? "tickets" : "overview",
     ),
     [busy, setBusy] = React.useState(false),
     [message, setMessage] = React.useState("");
@@ -315,9 +320,11 @@ export function ManagementConsole({
   return (
     <section
       className={
-        ticketWorkspace || nodeOperationsFor
-          ? "workbench-section"
-          : "admin-section"
+        resourceInspector
+          ? "admin-section resource-settings"
+          : ticketWorkspace || nodeOperationsFor
+            ? "workbench-section"
+            : "admin-section"
       }
       aria-label={
         ticketWorkspace
@@ -327,14 +334,19 @@ export function ManagementConsole({
             : "完整管理工作台"
       }
     >
-      {!ticketWorkspace && !nodeOperationsFor ? (
+      {!ticketWorkspace && !nodeOperationsFor && !machineCreation ? (
         <>
-          <h2>管理工作台 · {principal.role}</h2>
-          <p>
-            Docker 底座由人工常开维护 · shared_kernel · scratch best_effort ·
-            offline unsupported · 原生电源默认关闭，逐机资格见机器面板。可信
-            Agent 部署和能力取证先按接入手册完成。
-          </p>
+          {!resourceInspector ? (
+            <>
+              <h2>管理工作台 · {principal.role}</h2>
+              <p>
+                Docker 底座由人工常开维护 · shared_kernel · scratch best_effort
+                · offline unsupported ·
+                原生电源默认关闭，逐机资格见机器面板。可信 Agent
+                部署和能力取证先按接入手册完成。
+              </p>
+            </>
+          ) : null}
           <Observation at={overview.at} error={overview.error} />
           <nav className="management-tabs" aria-label="管理页面">
             {[
@@ -360,6 +372,24 @@ export function ManagementConsole({
             ))}
           </nav>
         </>
+      ) : null}
+      {machineCreation && principal.role === "admin" ? (
+        <nav className="management-tabs" aria-label="设备接入方式">
+          <button
+            type="button"
+            aria-pressed={tab === "inventory"}
+            onClick={() => setTab("inventory")}
+          >
+            添加主机
+          </button>
+          <button
+            type="button"
+            aria-pressed={tab === "cloud"}
+            onClick={() => setTab("cloud")}
+          >
+            公有云
+          </button>
+        </nav>
       ) : null}
       {message ? <p role="status">{message}</p> : null}
       {pending.map((record) => (
@@ -437,7 +467,40 @@ export function ManagementConsole({
           onAdmissionChanged={onNodeAdmissionChanged}
         />
       ) : null}
-      {!ticketWorkspace &&
+      {resourceInspector && tab === "overview" && overview.data ? (
+        <section className="admin-card resource-settings-summary">
+          <div className="workbench-toolbar">
+            <h3>资源概况</h3>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void overview.refresh()}
+            >
+              刷新状态
+            </button>
+          </div>
+          <dl className="workbench-facts">
+            <div>
+              <dt>实体主机</dt>
+              <dd>{overview.data.initialization.machines}</dd>
+            </div>
+            <div>
+              <dt>运行节点</dt>
+              <dd>{overview.data.initialization.nodes}</dd>
+            </div>
+            <div>
+              <dt>后端连接</dt>
+              <dd>{overview.data.initialization.connections}</dd>
+            </div>
+            <div>
+              <dt>已发布镜像版本</dt>
+              <dd>{overview.data.initialization.publishedVersions}</dd>
+            </div>
+          </dl>
+        </section>
+      ) : null}
+      {!resourceInspector &&
+      !ticketWorkspace &&
       !nodeOperationsFor &&
       tab === "overview" &&
       overview.data ? (
@@ -484,7 +547,7 @@ export function ManagementConsole({
           <h3>初始化与接入清单</h3>
           <ol>
             <li>
-              登记并探测 Portainer：{overview.data.initialization.connections}
+              已登记的引擎连接：{overview.data.initialization.connections}
             </li>
             <li>
               登记保守预算 Machine / Node：
@@ -512,7 +575,13 @@ export function ManagementConsole({
       ) : !nodeOperationsFor && tab === "tickets" ? (
         <ManagementTickets {...ui} onUnauthorized={onUnauthorized} />
       ) : null}
-      {tab === "inventory" ? <InventorySetup {...ui} /> : null}
+      {tab === "inventory" ? (
+        machineCreation ? (
+          <HostEnrollmentPanel {...ui} onCreated={machineCreation} />
+        ) : (
+          <InventorySetup {...ui} />
+        )
+      ) : null}
       {tab === "profiles" ? <ProfileSetup {...ui} /> : null}
       {tab === "consumers" ? (
         <ConsumerSetup {...ui} onCredentialIssued={onCredentialIssued} />

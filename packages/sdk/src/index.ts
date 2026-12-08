@@ -1,3 +1,5 @@
+import { ArtifactSourceCommands } from "./artifact-sources.js";
+export type { ArtifactSource, ArtifactSourceCatalogue, PublishArtifact, RegisterArtifact, SaveArtifactSource, SourceArtifact } from "@hitchlet/contracts";
 import { parseResponse } from "./response.js";
 import {
   HealthResponseSchema,
@@ -49,6 +51,12 @@ export {
 } from "@hitchlet/contracts";
 export { AdminCommands } from "./admin.js";
 export { OperationFailureSchema } from "@hitchlet/contracts/admin";
+export { SavePublicCloudAccountSchema } from "@hitchlet/contracts/admin";
+export type {
+  PublicCloudAccount,
+  PublicCloudCredentialKind,
+  PublicCloudProviderId,
+} from "@hitchlet/contracts/admin";
 export {
   EnvironmentAvailability,
   EnvironmentPhase,
@@ -71,7 +79,6 @@ export type {
   MachineInput,
   NodeRuntimeConfigInput,
   TartNodeRuntimeConfigInput,
-  PortainerConnectionInput,
   TartConnectionInput,
   ImageDraftInput,
   DraftArtifactInput,
@@ -114,6 +121,7 @@ function validateRequest<T>(
 /** Consumer SDK entry point. Authentication is injected and never persisted by the SDK. */
 export class HitchletClient implements ComputeClient {
   readonly admin: AdminCommands;
+  readonly artifactSources: ArtifactSourceCommands;
   readonly session: Pick<SessionCommands, "create" | "me" | "logout">;
   readonly tickets: TicketClient;
   /** Operations on an environment already assigned to the consumer. */
@@ -152,6 +160,7 @@ export class HitchletClient implements ComputeClient {
     this.options = options;
     this.http = new HttpTransport(baseUrl, options);
     this.admin = new AdminCommands(this.http);
+    this.artifactSources = new ArtifactSourceCommands(this.http);
     this.session = new SessionCommands(this.http);
     const consumer: ConsumerTickets = new ConsumerTickets(this.http);
     const capabilities: TicketCapabilities = new TicketCapabilities(
@@ -268,3 +277,5 @@ export class HitchletClient implements ComputeClient {
     return this.http.watchEvents(after, signal, onEvent, onConnected);
   }
 }
+export { ResourceNodeState } from "@hitchlet/contracts";
+export type { ResourceNodeStatus } from "@hitchlet/contracts";

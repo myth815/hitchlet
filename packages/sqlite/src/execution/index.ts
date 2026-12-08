@@ -4,5 +4,7 @@ export { sqliteCurrentTimeMs } from "../transaction-clock.js";
 export * from "./provider-connection-store.js";
 export {
   SQLiteRuntimeBindings,
+  type DockerSshRevision,
+  type HyperVGuestDockerTarget,
   type VmRuntimeFacts,
 } from "./runtime-bindings.js";

@@ -18,7 +18,7 @@ describe("controller app", () => {
     const app = await buildApp(
       loadConfig({
         DATA_DIR: temporaryDirectory,
-        EXECUTION_MODE: "portainer",
+        EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: path.join(temporaryDirectory, "master.key"),
       }),
     );
@@ -28,7 +28,7 @@ describe("controller app", () => {
       expect(response.json()).toEqual({
         status: "ok",
         stage: "D05",
-        executionMode: "portainer",
+        executionMode: "docker",
         recoveryState: "ready",
       });
     } finally {

@@ -4,7 +4,7 @@ import type {
     PlacementArtifactFacts,
     PlacementCandidateFacts,
 } from "@hitchlet/contracts/ticket-admission";
-import { supportsPortainerImageAccess } from "./docker-recipe.js";
+import { supportsDockerImageAccess } from "./docker-recipe.js";
 
 /**
  * Checks a published image's access recipe against the installed runtime.
@@ -36,9 +36,9 @@ export function supportsPlacementArtifactAccess(
         }
     }
     const protocol: AcceptedTicketApplication["access"]["protocol"] = contract.access.protocol;
-    if (candidate.executionMode === "portainer")
+    if (candidate.executionMode === "docker")
     {
-        return supportsPortainerImageAccess(protocol, requirements, accessRecipe);
+        return supportsDockerImageAccess(protocol, requirements, accessRecipe);
     }
     return protocol !== "none" && protocols.includes(protocol);
 }

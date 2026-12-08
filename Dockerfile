@@ -18,7 +18,7 @@ COPY packages/inventory/package.json packages/inventory/package.json
 COPY packages/leases/package.json packages/leases/package.json
 COPY packages/maintenance/package.json packages/maintenance/package.json
 COPY packages/provider-hyperv/package.json packages/provider-hyperv/package.json
-COPY packages/provider-portainer/package.json packages/provider-portainer/package.json
+COPY packages/provider-docker/package.json packages/provider-docker/package.json
 COPY packages/provider-ssh/package.json packages/provider-ssh/package.json
 COPY packages/provider-tart/package.json packages/provider-tart/package.json
 COPY packages/resources/package.json packages/resources/package.json

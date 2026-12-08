@@ -12,7 +12,7 @@ import type {
 import { ExecutionProviderDispatcher } from "@hitchlet/execution-engine";
 
 function plan(
-  mode: "simulator" | "portainer" | "tart" | "hyperv",
+  mode: "simulator" | "docker" | "tart" | "hyperv",
   phase?: "provision" | "cleanup",
 ) {
   return {
@@ -49,13 +49,13 @@ describe("ExecutionProviderDispatcher", () => {
       },
     };
     const dispatcher = new ExecutionProviderDispatcher({
-      portainer: docker.execution,
+      docker: docker.execution,
       tart: tartProvider,
     });
 
     await dispatcher.resolveMounts(plan("tart", "cleanup"));
     await dispatcher.inspect(plan("tart", "cleanup"));
-    await dispatcher.inspect(plan("portainer", "cleanup"));
+    await dispatcher.inspect(plan("docker", "cleanup"));
 
     expect(tart.calls.inspect).toHaveBeenCalledOnce();
     expect(docker.calls.inspect).toHaveBeenCalledOnce();
@@ -66,8 +66,8 @@ describe("ExecutionProviderDispatcher", () => {
     const docker = provider();
     const tart = provider();
     const dispatcher = new ExecutionProviderDispatcher(
-      { portainer: docker.execution, tart: tart.execution },
-      "portainer",
+      { docker: docker.execution, tart: tart.execution },
+      "docker",
     );
 
     await dispatcher.inspect(plan("tart", "provision"));
@@ -91,11 +91,11 @@ describe("ExecutionProviderDispatcher", () => {
   it("keeps the explicitly enabled Docker backend on its existing path", async () => {
     const docker = provider();
     const dispatcher = new ExecutionProviderDispatcher(
-      { portainer: docker.execution },
-      "portainer",
+      { docker: docker.execution },
+      "docker",
     );
 
-    await dispatcher.create(plan("portainer", "provision"), {});
+    await dispatcher.create(plan("docker", "provision"), {});
 
     expect(docker.calls.create).toHaveBeenCalledOnce();
   });
@@ -103,8 +103,8 @@ describe("ExecutionProviderDispatcher", () => {
   it("fails closed when the frozen backend adapter is unavailable", async () => {
     const docker = provider();
     const dispatcher = new ExecutionProviderDispatcher(
-      { portainer: docker.execution },
-      "portainer",
+      { docker: docker.execution },
+      "docker",
     );
 
     expect(() => dispatcher.inspect(plan("tart", "cleanup"))).toThrow(
@@ -118,10 +118,10 @@ it("permits new work through both explicitly registered adapters without changin
   const docker = provider();
   const tart = provider();
   const dispatcher = new ExecutionProviderDispatcher(
-    { portainer: docker.execution, tart: tart.execution },
+    { docker: docker.execution, tart: tart.execution },
     configuredExecutionModes("registered"),
   );
-  await dispatcher.create(plan("portainer", "provision"), {});
+  await dispatcher.create(plan("docker", "provision"), {});
   await dispatcher.create(plan("tart", "provision"), {});
   await dispatcher.destroy(plan("tart", "cleanup"), {} as never);
   expect(docker.calls.create).toHaveBeenCalledOnce();
@@ -185,7 +185,7 @@ it("registers macOS/Linux Tart bootstrap without claiming Windows support", () =
 
 it("includes the registered Hyper-V adapter without changing explicit single-backend selection", async () => {
   expect(configuredExecutionModes("registered")).toEqual([
-    "portainer",
+    "docker",
     "tart",
     "hyperv",
   ]);

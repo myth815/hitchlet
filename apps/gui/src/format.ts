@@ -1,4 +1,10 @@
-import type { ConsumerTicketStatus } from "@hitchlet/sdk";
+import {
+  EnvironmentAvailability,
+  EnvironmentPhase,
+  EnvironmentReturnProgress,
+  type EnvironmentView,
+  type ConsumerTicketStatus,
+} from "@hitchlet/sdk";
 
 /**
  * Labels the consumer-visible Ticket result or preparation step.
@@ -98,3 +104,45 @@ export function terminalLabel(reason: string | null) {
 export function dateLabel(value: string | null) {
   return value ? new Date(value).toLocaleString("zh-CN") : "—";
 }
+
+export function capacity(value: {
+  cpuMillis: number;
+  memoryMiB: number;
+  scratchMiB: number;
+}): string {
+  return `${value.cpuMillis / 1000} vCPU · ${value.memoryMiB} MiB 内存 · ${value.scratchMiB} MiB 临时盘`;
+}
+
+export function environmentStatus(environment: EnvironmentView): string {
+  const lifecycle = environment.lifecycle;
+  if (!lifecycle) return "状态未提供";
+  if (lifecycle.phase === EnvironmentPhase.Released) return "已释放";
+  if (lifecycle.returnProgress === EnvironmentReturnProgress.Blocked)
+    return "清理受阻";
+  if (lifecycle.phase === EnvironmentPhase.Reclaiming) return "回收中";
+  if (lifecycle.phase === EnvironmentPhase.Draining) return "排空中";
+  if (lifecycle.availability === EnvironmentAvailability.Available)
+    return "运行中";
+  if (lifecycle.availability === EnvironmentAvailability.Unknown)
+    return "待查实";
+  if (lifecycle.availability === EnvironmentAvailability.Unavailable)
+    return "当前不可用";
+  return "准备中";
+}
+
+export const operationStates = {
+  planned: "等待执行",
+  running: "执行中",
+  succeeded: "已完成",
+  failed: "失败",
+  unknown: "待查实",
+  cancelled: "已取消",
+} satisfies Record<
+  NonNullable<EnvironmentView["latestOperation"]>["state"],
+  string
+>;
+
+export const operationNames: Readonly<Record<string, string>> = {
+  "allocation.provision": "准备环境",
+  "allocation.cleanup": "回收环境",
+};

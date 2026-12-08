@@ -28,7 +28,7 @@ import {
 } from "@hitchlet/tickets/fulfillment";
 import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
 import { resourceManifest } from "@hitchlet/environments";
-import { PortainerExecutionProvider } from "@hitchlet/provider-portainer/provider";
+import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
 import { hashRuntimeNetworkRules } from "@hitchlet/runtime-client";
 import type {
   RuntimeNetworkCommand,
@@ -513,7 +513,7 @@ async function fixture(
   const digest = "sha256:" + "a".repeat(64),
     artifactRef = "docker.io/example/node@" + digest;
   await storage.run(
-    "UPDATE nodes SET config_json=json_object('executionMode','portainer'),capabilities_json=json_set(capabilities_json,'$.verifiedStorageProfileRevisionIds',json(?))",
+    "UPDATE nodes SET config_json=json_object('executionMode','docker'),capabilities_json=json_set(capabilities_json,'$.verifiedStorageProfileRevisionIds',json(?))",
     [JSON.stringify([profile.revisionId])],
   );
   // Synthetic node qualification for this newly created fixture revision only.
@@ -525,9 +525,10 @@ async function fixture(
       "SELECT id FROM consumers WHERE role='admin'",
     ))!.id;
     const evidence = {
+      transport: "ssh" as const,
       engineId: "hitchlet-simulator",
       dockerVersion: "29.0.0",
-      portainerVersion: "2.45.2",
+
       architecture: "amd64",
       os: "linux",
       cpuCount: 8,
@@ -538,7 +539,7 @@ async function fixture(
       minimumApiVersion: "1.44",
     };
     await storage.run(
-      "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,secret_version_ref,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) SELECT ?,connection_id,revision+1,'https://portainer.test','1',?,verified_runtime_identity_id,?, ?,? FROM provider_connection_revisions",
+      "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,secret_version_ref,config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) SELECT ?,connection_id,revision+1,'ssh://docker.fixture:22','1',?,json_object('transport','ssh'),verified_runtime_identity_id,?, ?,? FROM provider_connection_revisions",
       [
         randomUUID(),
         "secret:" + "a".repeat(32),
@@ -553,19 +554,12 @@ async function fixture(
     await storage.run(
       "UPDATE nodes SET admission='disabled',config_json=json_set(config_json,'$.runtimeProfile',json('{}'))",
     );
-    const admin = new AdminService(
-      storage,
-      async () => evidence,
-      clock,
-      false,
-      async () => "synthetic-only",
-    );
+    const admin = new AdminService(storage, clock, async () => "synthetic-only", undefined, undefined, undefined, async () => evidence);
     await admin.attestNodeCapabilities({
       nodeId: node.id,
       expectedVersion: Number(node.version),
       engineId: evidence.engineId,
       dockerVersion: evidence.dockerVersion,
-      portainerVersion: evidence.portainerVersion,
       architecture: "amd64",
       checkedAt: new Date(now).toISOString(),
       networkProfileRevisionIds: [
@@ -610,7 +604,7 @@ async function fixture(
       },
     });
     await storage.run("UPDATE nodes SET observed_at_ms=?", [now - 46000]);
-    expect(await admin.refreshPortainerObservations()).toMatchObject({
+    expect(await admin.refreshDockerObservations()).toMatchObject({
       checked: 1,
       refreshed: 1,
       unhealthy: 0,
@@ -667,7 +661,7 @@ async function fixture(
         ports: accessMode === "none" ? [] : [22],
         account: "workspace",
         allowedSourceCidrs: [],
-        discovery: accessMode === "none" ? "none" : "portainer-published-port",
+        discovery: accessMode === "none" ? "none" : "docker-published-port",
         readiness:
           accessMode === "none"
             ? "container-running"
@@ -719,13 +713,12 @@ async function fixture(
     fingerprint: "synthetic-fingerprint",
     secretRef: "synthetic-secret",
   }));
-  const execution = new PortainerExecutionProvider(
+  const execution = new DockerEngineProvider(
     async () => ({
-      endpointUrl: "https://portainer.test",
-      environmentId: "1",
-      apiKey: "synthetic-only",
+      transport: { send: ({ path, method, headers, body }) => fetch("http://docker.fixture/docker/" + path,
+        { method, ...(headers ? { headers } : {}), ...(body === undefined ? {} : { body: body as BodyInit }) }) },
       engineId: "hitchlet-simulator",
-      providerEvidence: { dockerVersion: "29.0.0", portainerVersion: "2.45.2" },
+      providerEvidence: { dockerVersion: "29.0.0" },
       agentId: "synthetic-agent",
       controllerEpoch: 1,
       networkCidrBase: "172.30.0.0/16",
@@ -764,14 +757,14 @@ async function fixture(
     storage,
     installationId: installation.installation_id,
     now: clock,
-    enabledExecutionMode: "portainer",
+    enabledExecutionMode: "docker",
   });
   const worker = createOperationWorker({
     storage,
     execution,
     installationId: installation.installation_id,
     now: clock,
-    enabledExecutionMode: "portainer",
+    enabledExecutionMode: "docker",
   });
   const receipt = await tickets.acquire(consumerId, "synthetic-acquire", {
     image: { versionId },
@@ -1275,13 +1268,9 @@ it.each([
       "SELECT id FROM nodes",
     ))!.id;
 
-    const admin = new AdminService(
-      f.storage,
-      async () => {
+    const admin = new AdminService(f.storage, f.clock, undefined, undefined, undefined, undefined, async () => {
         throw new Error("Unexpected external discovery");
-      },
-      f.clock,
-    );
+      });
     if (group) {
       const companion = await admin.createDraft({
         name: "synthetic gateway source",
@@ -1780,7 +1769,7 @@ it.each([
       loadConfig({
         DATA_DIR: f.dir,
         LOG_LEVEL: "silent",
-        EXECUTION_MODE: "portainer",
+        EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
       }),
       { storage: f.storage },
@@ -2265,13 +2254,9 @@ it.each(["healthy", "unhealthy", "exited", "deadline", "disabled"] as const)(
     const nodeId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM nodes",
     ))!.id;
-    const admin = new AdminService(
-      f.storage,
-      async () => {
+    const admin = new AdminService(f.storage, f.clock, undefined, undefined, undefined, undefined, async () => {
         throw new Error("Unexpected discovery");
-      },
-      f.clock,
-    );
+      });
     const draft = await admin.createDraft({
       name: "synthetic native healthcheck",
       version: "1",
@@ -2411,13 +2396,9 @@ it.each(["recover", "deadline"] as const)(
     const nodeId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM nodes",
     ))!.id;
-    const admin = new AdminService(
-      f.storage,
-      async () => {
+    const admin = new AdminService(f.storage, f.clock, undefined, undefined, undefined, undefined, async () => {
         throw new Error("Unexpected discovery");
-      },
-      f.clock,
-    );
+      });
     const draft = await admin.createDraft({
       name: "synthetic manifest retry",
       version: "1",
@@ -2474,7 +2455,7 @@ it.each(["recover", "deadline"] as const)(
       [run.validationId],
     ))!;
     const failure = {
-      provider: "portainer",
+      provider: "docker",
       operationId: original.id,
       stage: "manifest",
       category: "connection_refused",
@@ -2497,7 +2478,7 @@ it.each(["recover", "deadline"] as const)(
       loadConfig({
         DATA_DIR: f.dir,
         LOG_LEVEL: "silent",
-        EXECUTION_MODE: "portainer",
+        EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
       }),
       { storage: f.storage },
@@ -2609,13 +2590,9 @@ it.each([
     const nodeId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM nodes",
     ))!.id;
-    const admin = new AdminService(
-      f.storage,
-      async () => {
+    const admin = new AdminService(f.storage, f.clock, undefined, undefined, undefined, undefined, async () => {
         throw new Error("Unexpected discovery");
-      },
-      f.clock,
-    );
+      });
     const draft = await admin.createDraft({
       name: "synthetic process exit",
       version: "1",
@@ -2670,7 +2647,7 @@ it.each([
       [run.validationId],
     ))!;
     const failure = {
-      provider: "portainer",
+      provider: "docker",
       stage: phase === "start" ? "container_start" : "readiness",
       category: "process_exited",
       reasonCode: "container_process_exited",
@@ -2704,7 +2681,7 @@ it.each([
       loadConfig({
         DATA_DIR: f.dir,
         LOG_LEVEL: "silent",
-        EXECUTION_MODE: "portainer",
+        EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
       }),
       { storage: f.storage },
@@ -2793,7 +2770,7 @@ it.each(["create", "start"] as const)(
       loadConfig({
         DATA_DIR: f.dir,
         LOG_LEVEL: "silent",
-        EXECUTION_MODE: "portainer",
+        EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
       }),
       { storage: f.storage },
@@ -2934,7 +2911,7 @@ it("retains an opaque execution failure only as its known phase and operation re
     skipProvision: true,
   });
   const ready = vi
-    .spyOn(PortainerExecutionProvider.prototype, "ready")
+    .spyOn(DockerEngineProvider.prototype, "ready")
     .mockRejectedValueOnce(new Error("PRIVATE_REQUEST PRIVATE_CREDENTIAL"));
   try {
     await f.worker.reconcile();
@@ -3077,7 +3054,7 @@ it.each([
       "SELECT id,result_json FROM operations WHERE kind='allocation.provision'",
     ))!;
     expect(JSON.parse(op.result_json).firstExecutionFailure).toMatchObject({
-      provider: "portainer",
+      provider: "docker",
       stage: starts ? "container_start" : "container_create",
       category: "configuration_mismatch",
       reasonCode: reason,
@@ -3091,7 +3068,7 @@ it.each([
       loadConfig({
         DATA_DIR: f.dir,
         LOG_LEVEL: "silent",
-        EXECUTION_MODE: "portainer",
+        EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
       }),
       { storage: f.storage },

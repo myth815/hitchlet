@@ -67,7 +67,7 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
         .split(/[\n,]/)
         .map((s) => s.trim())
         .filter(Boolean),
-      discovery: "portainer-published-port",
+      discovery: "docker-published-port",
       readiness: "ssh-public-key-authenticated-fingerprint",
     };
   const digest = artifactRef.slice(artifactRef.lastIndexOf("@") + 1);

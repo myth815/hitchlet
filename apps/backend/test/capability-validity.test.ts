@@ -1,11 +1,11 @@
 import { expect, it } from "vitest";
-import { portainerCapabilityMatches } from "@hitchlet/inventory";
+import { dockerCapabilityMatches } from "@hitchlet/inventory";
 
 const binding = {
   engineId: "synthetic-engine",
   connectionRevisionId: "synthetic-revision",
   architecture: "arm64",
-  providerEvidence: { dockerVersion: "29.0", portainerVersion: "2.45" },
+  providerEvidence: { dockerVersion: "29.0", transport: "ssh" },
   capacity: { cpuMillis: 2000, memoryMiB: 2048, scratchMiB: 4096 },
 };
 function evidence() {
@@ -17,7 +17,7 @@ function evidence() {
     cpuHardLimit: "verified",
     memoryHardLimit: "verified",
     capabilityFingerprint: "a".repeat(64),
-    providerVersion: "Portainer/2.45; Docker/29.0",
+    providerVersion: "Docker/29.0",
     architectures: ["arm64"],
     guestOs: ["linux"],
     expiresAt: "2000-01-01T00:00:00.000Z",
@@ -31,7 +31,7 @@ function evidence() {
 it("uses unchanged Docker proof after its historical date without extending it", () => {
   const proof = evidence();
   const original = JSON.stringify(proof);
-  expect(portainerCapabilityMatches(proof, binding)).toBe(true);
+  expect(dockerCapabilityMatches(proof, binding)).toBe(true);
   expect(JSON.stringify(proof)).toBe(original);
 });
 
@@ -45,21 +45,13 @@ it.each([
       providerEvidence: { ...binding.providerEvidence, dockerVersion: "30.0" },
     },
   ],
-  [
-    "Portainer version",
-    {
-      providerEvidence: {
-        ...binding.providerEvidence,
-        portainerVersion: "3.0",
-      },
-    },
-  ],
+  ["transport", { providerEvidence: { ...binding.providerEvidence, transport: "http" } }],
   ["capacity", { capacity: { ...binding.capacity, memoryMiB: 4096 } }],
 ] as const)(
   "rejects changed %s even though old evidence passed",
   (_name, changed) => {
     expect(
-      portainerCapabilityMatches(evidence(), { ...binding, ...changed }),
+      dockerCapabilityMatches(evidence(), { ...binding, ...changed }),
     ).toBe(false);
   },
 );
@@ -69,19 +61,19 @@ it.each(["cpuHardLimit", "memoryHardLimit", "manualReport", "capacity"])(
   (field) => {
     const proof: Record<string, unknown> = evidence();
     delete proof[field];
-    expect(portainerCapabilityMatches(proof, binding)).toBe(false);
+    expect(dockerCapabilityMatches(proof, binding)).toBe(false);
   },
 );
 
 it("does not let a resource-only proof claim filtered or SSH capability", () => {
   expect(
-    portainerCapabilityMatches(
+    dockerCapabilityMatches(
       { ...evidence(), networkPolicyEnforcement: "verified" },
       binding,
     ),
   ).toBe(false);
   expect(
-    portainerCapabilityMatches(
+    dockerCapabilityMatches(
       { ...evidence(), supportedAccess: ["ssh"] },
       binding,
     ),

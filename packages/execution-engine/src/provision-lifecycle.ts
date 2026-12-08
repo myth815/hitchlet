@@ -8,6 +8,8 @@ export interface ProvisionLifecycleFacts
 {
     /** Category of allocation operation. */
     readonly subject: ProvisionSubject;
+    /** Requires proof of the guest and its native Engine for a platform Ticket. */
+    readonly managedHyperVUbuntu?: boolean;
     /** Whether the accepted allocation still desires present resources. */
     readonly desiredPresent: boolean;
     /** Whether allocation control still matches the accepted operation. */
@@ -167,7 +169,7 @@ export async function executeProvisionLifecycle(
         return;
     }
 
-    if (facts.subject === "infrastructure")
+    if (facts.subject === "infrastructure" || facts.managedHyperVUbuntu === true)
     {
         if (
             !receipt.infrastructure ||
@@ -182,8 +184,11 @@ export async function executeProvisionLifecycle(
             await effects.defer("ubuntu_vm_identity_mismatch");
             return;
         }
-        await effects.completeInfrastructure(receipt, resources);
-        return;
+        if (facts.subject === "infrastructure")
+        {
+            await effects.completeInfrastructure(receipt, resources);
+            return;
+        }
     }
     if (facts.subject === "validation")
     {

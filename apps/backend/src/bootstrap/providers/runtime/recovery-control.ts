@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type { Storage } from "@hitchlet/sqlite";
-import { probePortainer } from "@hitchlet/provider-portainer/probe";
+import { DockerSshConnections } from "./docker-connections.js";
 import { runtimeClient } from "./runtime-credentials.js";
 
 /** Read-only proof of credential revocation and immutable runtime ownership. */
@@ -16,6 +16,7 @@ export function recoveryControlVerifier(
   ) => Pick<ReturnType<typeof runtimeClient>, "storageFacts"> = runtimeClient,
 ) {
   const bindings = new SQLiteRuntimeBindings(db);
+  const dockerSsh = new DockerSshConnections(db, secrets);
   const revision = async (id: string) => {
     const r = await bindings.recoveryRevision(id);
     if (!r) throw new Error("Recovery connection missing");
@@ -25,18 +26,10 @@ export function recoveryControlVerifier(
     async provider(oldId: string, newId: string) {
       const old = await revision(oldId),
         next = await revision(newId);
-      const response = await fetch(new URL("/api/endpoints", old.endpointRef), {
-        headers: { "X-API-Key": await secrets.get(old.secretVersionRef) },
-        signal: AbortSignal.timeout(10000),
-        redirect: "error",
-      });
-      if (![401, 403].includes(response.status))
-        throw new Error("Old Portainer credential is not proven revoked");
-      const evidence = await probePortainer({
-        endpointUrl: next.endpointRef,
-        environmentId: next.providerEndpointId,
-        apiKey: await secrets.get(next.secretVersionRef),
-      });
+      if (old.transport !== "ssh" || next.transport !== "ssh")
+        throw new Error("Docker recovery requires native SSH revisions");
+      await dockerSsh.assertCredentialRevoked(oldId);
+      const evidence = await dockerSsh.probe(newId);
       if (
         evidence.engineId !== old.nativeEngineId ||
         evidence.engineId !== next.nativeEngineId

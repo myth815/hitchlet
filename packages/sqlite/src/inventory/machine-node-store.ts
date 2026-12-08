@@ -1,9 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { StorageError, type Storage } from "../index.js";
+import {
+  resourceNodeStatus,
+  type ResourceNodeStatus,
+} from "@hitchlet/contracts";
+import {
+  ContainerResourceNode,
+  VirtualMachineResourceNode,
+} from "@hitchlet/environments";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
+  DockerEngineResourceNode,
+  HostEngine,
+  HostResourceNode,
   InventoryNodeAdmission,
-  PortainerCapabilityQualification,
+  DockerCapabilityQualification,
+  VirtualMachineEngineResourceNode,
   validAttestedCapability,
   type TartQualificationDecision,
   type TartQualificationRequest,
@@ -32,10 +44,12 @@ import {
   type MachineAdmissionSnapshot,
 } from "../tickets/machine-admission.js";
 import {
+  type EngineDeploymentReceipt,
   HumanUsePolicySchema,
   type HumanUsePolicy,
+  type MachineDependencyView,
 } from "@hitchlet/contracts/admin";
-import type { PortainerFailure } from "@hitchlet/contracts/internal";
+import type { DockerFailure } from "@hitchlet/contracts/internal";
 import {
   canonicalJson,
   integer,
@@ -43,11 +57,72 @@ import {
   projectCapabilities,
   type Row,
 } from "../admin-row-values.js";
+import {
+  cleanupRunningSql,
+  decodeEnvironmentLifecycle,
+} from "../environment-lifecycle-facts.js";
+import { SQLiteEngineDeploymentStore } from "./engine-deployment-store.js";
+
+const nativeDockerRegistration = `(c.backend_kind<>'docker' OR (r.endpoint_ref LIKE 'ssh://%'
+  AND json_extract(r.config_json,'$.transport')='ssh' AND EXISTS(
+    SELECT 1 FROM host_enrollments e WHERE e.id=r.provider_endpoint_id AND e.machine_id=m.id
+      AND e.host_identity=json_extract(r.config_json,'$.attachment.identity')
+  )))`;
+
+type DependencyEntry = MachineDependencyView["dependencyTree"][number];
+type OsRuntime = Extract<DependencyEntry["runtime"], { kind: "os" }>;
+
+interface MachineInventoryPlatform {
+  readonly id: string;
+  readonly cloud_account_id: string | null;
+  readonly host_os: OsRuntime["os"];
+  readonly host_os_release: string | null;
+  readonly architecture: OsRuntime["architecture"];
+  readonly power_lifecycle: string;
+  readonly observed_power: string;
+}
+
+const selectInventoryPlatform = `SELECT m.id,m.host_os,m.architecture,m.power_lifecycle,m.observed_power,c.cloud_account_id,
+  CASE WHEN json_extract(e.snapshot_json,'$.os')=m.host_os THEN json_extract(e.snapshot_json,'$.version') END AS host_os_release
+  FROM machines m LEFT JOIN public_cloud_machine_accounts c ON c.machine_id=m.id
+  LEFT JOIN host_enrollments e ON e.machine_id=m.id`;
+
+interface AllocationInventoryRow extends Row {
+  readonly id: string;
+  readonly node_id: string;
+  readonly name: string;
+  readonly environment_kind: "vm" | "container";
+  readonly guest_os: OsRuntime["os"];
+  readonly guest_os_release: string | null;
+  readonly platform_ubuntu: number | bigint;
+  readonly architecture: OsRuntime["architecture"];
+}
+
+interface AllocationNodeProjection {
+  readonly name: string;
+  readonly runtime?: OsRuntime;
+  readonly status: ResourceNodeStatus;
+}
+
+const selectAllocationInventory = `SELECT a.id,a.node_id,a.generation,a.control_version,
+  a.desired_state,a.observed_state,a.cleanup_status,a.manifest_complete,
+  ${cleanupRunningSql} AS cleanup_running,b.release_requested_at_ms,
+  ia.environment_kind,ia.guest_os,ia.architecture,i.name,b.allocation_id IS NOT NULL AS platform_ubuntu,
+  (SELECT json_extract(o.result_json,'$.guestOsRelease') FROM operations o
+     WHERE o.allocation_id=a.id AND o.kind='allocation.provision' AND o.generation=a.generation
+       AND o.state='succeeded' ORDER BY o.updated_at_ms DESC,o.id LIMIT 1) AS guest_os_release,
+  (SELECT o.state FROM operations o WHERE o.allocation_id=a.id
+     AND o.kind='allocation.provision' AND o.generation=a.generation
+     AND o.control_version=a.control_version ORDER BY o.updated_at_ms DESC,o.id LIMIT 1) AS provision_state
+  FROM allocations a JOIN image_artifacts ia ON ia.id=a.image_artifact_id
+  JOIN image_versions iv ON iv.id=ia.image_version_id JOIN images i ON i.id=iv.image_id
+  LEFT JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
+  WHERE a.machine_id=? AND a.id IN (SELECT value FROM json_each(?))`;
 
 export class SQLiteMachineNodeStore implements NodeRegistrationStore {
   private readonly nodeAdmission = new InventoryNodeAdmission();
-  private readonly portainerQualification =
-    new PortainerCapabilityQualification();
+  private readonly dockerQualification =
+    new DockerCapabilityQualification();
 
   constructor(
     private readonly db: Storage,
@@ -77,7 +152,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
   }
   async listNodes() {
     const rows = await this.db.all<Row>(
-      "SELECT id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,version,(SELECT json_set(safe_details_json,'$.observedAtMs',occurred_at_ms) FROM audit_entries WHERE action='node.portainer_observation' AND target_id=nodes.id ORDER BY id DESC LIMIT 1) AS observation_failure FROM nodes ORDER BY created_at_ms",
+      "SELECT id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,version,(SELECT json_set(safe_details_json,'$.observedAtMs',occurred_at_ms) FROM audit_entries WHERE action='node.docker_observation' AND target_id=nodes.id ORDER BY id DESC LIMIT 1) AS observation_failure FROM nodes ORDER BY created_at_ms",
     );
     const now = this.now();
     return rows.map((r) => ({
@@ -229,26 +304,61 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     };
   }
   async listMachineDependencies() {
-    const rows = await this.db.all<Row>(
-      "SELECT id FROM machines ORDER BY created_at_ms,id",
+    const rows = await this.db.all<MachineInventoryPlatform>(
+      `${selectInventoryPlatform} ORDER BY m.created_at_ms,m.id`,
     );
     const now = this.now();
     return Promise.all(
       rows.map(async (row) =>
-        projectMachine(
-          await loadMachineAdmission(this.db, String(row.id), now),
+        this.projectInventory(
+          await loadMachineAdmission(this.db, row.id, now),
           now,
+          row,
         ),
       ),
     );
   }
+
   async machineDryRun(machineId: string) {
     const now = this.now();
-    return projectMachine(
+    return this.projectInventory(
       await loadMachineAdmission(this.db, machineId, now),
       now,
     );
   }
+
+  /**
+   * Adds read-only platform facts without expanding the admission write fence.
+   * @param snapshot - Admission and dependency facts for one registered machine.
+   * @param now - Observation time for the dependency view.
+   * @param inventory - Registered host platform when already loaded by the list.
+   * @returns The inventory view with OS and Docker facts.
+   */
+  private async projectInventory(
+    snapshot: MachineAdmissionSnapshot,
+    now: number,
+    inventory?: MachineInventoryPlatform,
+  ) {
+    const platform =
+      inventory ??
+      (await this.db.get<MachineInventoryPlatform>(
+        `${selectInventoryPlatform} WHERE m.id=?`,
+        [snapshot.context.machineId],
+      ));
+    if (!platform) throw new ApplicationError("not_found");
+    const ids = snapshot.context.allocations.map((allocation) => allocation.id);
+    const [rows, deployment] = await Promise.all([
+      ids.length
+        ? this.db.all<AllocationInventoryRow>(selectAllocationInventory, [
+            platform.id,
+            JSON.stringify(ids),
+          ])
+        : [],
+      new SQLiteEngineDeploymentStore(this.db).status(platform.id),
+    ]);
+    return projectMachine(snapshot, now, platform, rows, deployment);
+  }
+
   async machinePolicyDryRun(input: {
     machineId: string;
     expectedVersion: number;
@@ -264,7 +374,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     const proposed = { ...snapshot, context: policyContext(snapshot, policy) };
     const updateDisabledReasons = machinePolicyUpdateReasons(proposed.context);
     return {
-      machine: projectMachine(proposed, now),
+      machine: await this.projectInventory(proposed, now),
       canApply: updateDisabledReasons.length === 0,
       updateDisabledReasons,
     };
@@ -337,7 +447,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       policy,
     };
   }
-  async duePortainerObservations(
+  async dueDockerObservations(
     now: number,
     minimumAgeMs = 45_000,
     limit = 16,
@@ -348,14 +458,14 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
         p.total_cpu_millis,p.total_memory_mib,p.total_scratch_mib,c.version AS connection_version,c.current_revision_id,
         r.id AS revision_id,r.endpoint_ref,r.provider_endpoint_id,r.secret_version_ref,r.verified_runtime_identity_id
        FROM nodes n
-       JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='portainer'
+       JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='docker'
        JOIN machines m ON m.id=n.machine_id
        JOIN capacity_pools p ON p.id=n.pool_id
        JOIN provider_connections c ON c.id=n.provider_connection_id AND c.enabled=1
        JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.connection_id=c.id
          AND r.verified_runtime_identity_id=n.runtime_identity_id
-       WHERE n.backend_kind='portainer' AND n.admission='enabled'
-         AND json_extract(n.config_json,'$.executionMode')='portainer'
+       WHERE n.backend_kind='docker' AND n.admission='enabled'
+         AND json_extract(n.config_json,'$.executionMode')='docker'
          AND (n.observed_at_ms IS NULL OR n.observed_at_ms<=?)
        ORDER BY n.updated_at_ms,n.observed_at_ms,n.id LIMIT ?`,
       [now - minimumAgeMs, limit],
@@ -405,26 +515,36 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
        ORDER BY n.updated_at_ms,n.observed_at_ms,n.id LIMIT ?`,
       [now - minimumAgeMs, limit],
     );
-    return rows.map((row) => ({
-      nodeId: String(row.node_id),
-      nodeVersion: integer(row.node_version),
-      configJson: String(row.config_json),
-      capabilitiesJson: String(row.capabilities_json),
-      observedAtMs:
-        row.observed_at_ms === null ? null : integer(row.observed_at_ms),
-      connectionId: String(row.provider_connection_id),
-      connectionVersion: integer(row.connection_version),
-      currentRevisionId: String(row.current_revision_id),
-      revisionId: String(row.revision_id),
-      verifiedRuntimeIdentityId: String(row.verified_runtime_identity_id),
-      runtimeIdentityId: String(row.runtime_identity_id),
-      nativeNamespaceId: String(row.native_namespace_id),
-      installationId: String(row.installation_id),
-      architecture: String(row.architecture),
-      hostOs: String(row.host_os),
-      cpuMillis: integer(row.total_cpu_millis),
-      memoryMiB: integer(row.total_memory_mib),
-    }));
+    return rows.map((row) => {
+      const capabilitiesJson = String(row.capabilities_json);
+      let capability: unknown;
+      try {
+        capability = parseJson(capabilitiesJson);
+      } catch {
+        // Keep the original bytes for the write fence. Inventory treats missing facts as expired.
+      }
+      return {
+        nodeId: String(row.node_id),
+        nodeVersion: integer(row.node_version),
+        configJson: String(row.config_json),
+        capabilitiesJson,
+        capability,
+        observedAtMs:
+          row.observed_at_ms === null ? null : integer(row.observed_at_ms),
+        connectionId: String(row.provider_connection_id),
+        connectionVersion: integer(row.connection_version),
+        currentRevisionId: String(row.current_revision_id),
+        revisionId: String(row.revision_id),
+        verifiedRuntimeIdentityId: String(row.verified_runtime_identity_id),
+        runtimeIdentityId: String(row.runtime_identity_id),
+        nativeNamespaceId: String(row.native_namespace_id),
+        installationId: String(row.installation_id),
+        architecture: String(row.architecture),
+        hostOs: String(row.host_os),
+        cpuMillis: integer(row.total_cpu_millis),
+        memoryMiB: integer(row.total_memory_mib),
+      };
+    });
   }
   async recordTartObservation(
     snapshot: Awaited<
@@ -475,13 +595,13 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     );
     return changes.changes === 1n;
   }
-  async recordPortainerObservation(
+  async recordDockerObservation(
     snapshot: Awaited<
-      ReturnType<SQLiteMachineNodeStore["duePortainerObservations"]>
+      ReturnType<SQLiteMachineNodeStore["dueDockerObservations"]>
     >[number],
     result: "healthy" | "degraded" | "unknown",
     observedAtMs?: number,
-    failure?: PortainerFailure,
+    failure?: DockerFailure,
   ) {
     const time = this.now();
     const changes = await this.db.run(
@@ -522,7 +642,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     if (failure) {
       const details = JSON.stringify(failure);
       await this.db.run(
-        "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) SELECT 'controller','controller','node.portainer_observation','node',?,?,?,? WHERE COALESCE((SELECT safe_details_json FROM audit_entries WHERE action='node.portainer_observation' AND target_id=? ORDER BY id DESC LIMIT 1),'null')<>?",
+        "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) SELECT 'controller','controller','node.docker_observation','node',?,?,?,? WHERE COALESCE((SELECT safe_details_json FROM audit_entries WHERE action='node.docker_observation' AND target_id=? ORDER BY id DESC LIMIT 1),'null')<>?",
         [
           snapshot.nodeId,
           randomUUID(),
@@ -607,13 +727,28 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
          JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.connection_id=c.id
            AND r.verified_runtime_identity_id=c.runtime_identity_id
          JOIN runtime_identities ri ON ri.id=c.runtime_identity_id AND ri.backend_kind=c.backend_kind
-        WHERE m.id=? AND m.admission='disabled'`,
-      [request.connectionId, request.machineId],
+        WHERE m.id=? AND (m.admission='disabled' AND ? IS NULL OR EXISTS(
+          SELECT 1 FROM host_enrollments e WHERE e.machine_id=m.id AND e.host_identity=? AND e.snapshot_json IS NOT NULL
+        ))
+          AND NOT EXISTS (
+            SELECT 1 FROM hyperv_ubuntu_bases b
+            JOIN allocations parent ON parent.id=b.allocation_id AND parent.cleanup_status<>'complete'
+            JOIN operations provision ON provision.allocation_id=b.allocation_id
+              AND provision.kind='allocation.provision' AND provision.state='succeeded'
+            WHERE ri.native_kind='docker_engine' AND ri.native_id=json_extract(provision.result_json,'$.infrastructure.engineId')
+          )
+          AND ${nativeDockerRegistration}`,
+      [
+        request.connectionId,
+        request.machineId,
+        request.expectedHostIdentity ?? null,
+        request.expectedHostIdentity ?? null,
+      ],
     );
     if (!row) return undefined;
     const provider: unknown = row.backend_kind;
     if (
-      provider !== "portainer" &&
+      provider !== "docker" &&
       provider !== "tart" &&
       provider !== "hyperv"
     )
@@ -679,7 +814,10 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
                JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.connection_id=c.id
                  AND r.verified_runtime_identity_id=c.runtime_identity_id
                JOIN runtime_identities ri ON ri.id=c.runtime_identity_id AND ri.backend_kind=c.backend_kind
-              WHERE m.id=? AND m.admission='disabled' AND m.version=? AND m.host_os=? AND m.architecture=?
+              WHERE m.id=? AND (m.admission='disabled' AND ? IS NULL OR EXISTS(
+          SELECT 1 FROM host_enrollments e WHERE e.machine_id=m.id AND e.host_identity=? AND e.snapshot_json IS NOT NULL
+        ))
+          AND ${nativeDockerRegistration} AND m.version=? AND m.host_os=? AND m.architecture=?
                 AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?
                 AND c.version=? AND r.id=? AND c.backend_kind=? AND ri.id=? AND ri.native_id=? AND r.provider_endpoint_id=?
                 AND EXISTS(SELECT 1 FROM consumers o WHERE o.id=? AND o.version=? AND o.status='active')`,
@@ -691,6 +829,8 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
           now,
           request.connectionId,
           request.machineId,
+          request.expectedHostIdentity ?? null,
+          request.expectedHostIdentity ?? null,
           target.machineVersion,
           target.hostOs,
           target.architecture,
@@ -747,7 +887,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     requestId: string;
   }) {
     const node = await this.db.get<Row>(
-      "SELECT n.machine_id,n.runtime_identity_id,n.backend_kind,n.config_json,n.version,r.native_id FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='portainer' AND n.admission='disabled'",
+      "SELECT n.machine_id,n.runtime_identity_id,n.backend_kind,n.config_json,n.version,r.native_id FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='docker' AND n.admission='disabled'",
       [input.nodeId],
     );
     if (!node) throw new ApplicationError("not_found");
@@ -763,7 +903,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     const time = this.now();
     const config = {
       ...oldConfig,
-      executionMode: "portainer",
+      executionMode: "docker",
       runtimeProfile: input.config,
       admissionMode: "constant_online_manual_inventory",
     };
@@ -895,7 +1035,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     expectedVersion: number;
     engineId: string;
     dockerVersion: string;
-    portainerVersion: string;
     architecture: "amd64" | "arm64";
     checkedAt: string;
     validForSeconds?: number;
@@ -917,7 +1056,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     requestId: string;
   }) {
     const node = await this.db.get<Row>(
-      "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.capabilities_json,n.version,m.architecture,m.admission AS machine_admission,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='portainer' AND n.admission='disabled'",
+      "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.capabilities_json,n.version,m.architecture,m.admission AS machine_admission,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='docker' AND n.admission='disabled'",
       [input.nodeId],
     );
     const now = this.now(),
@@ -959,13 +1098,13 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     const previousCapabilities = parseJson(String(node.capabilities_json)) as
       | Record<string, unknown>
       | undefined;
-    const qualification = this.portainerQualification.qualify({
+    if (providerEvidence.transport !== "ssh")
+      throw new RangeError("Docker capability attestation requires a native SSH connection");
+    const qualification = this.dockerQualification.qualify({
       engineId: input.engineId,
       expectedEngineId: String(node.native_id),
       dockerVersion: input.dockerVersion,
       expectedDockerVersion: String(providerEvidence.dockerVersion),
-      portainerVersion: input.portainerVersion,
-      expectedPortainerVersion: String(providerEvidence.portainerVersion),
       architecture: input.architecture,
       expectedArchitecture: String(node.architecture),
       checkedAt: input.checkedAt,
@@ -983,7 +1122,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
         String(revision.id),
       ),
       runtimeConfigured:
-        config.executionMode === "portainer" && Boolean(config.runtimeProfile),
+        config.executionMode === "docker" && Boolean(config.runtimeProfile),
       capacity: {
         cpuMillis: integer(pool.total_cpu_millis),
         memoryMiB: integer(pool.total_memory_mib),
@@ -1176,7 +1315,23 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
   }
 }
 
-function projectMachine(snapshot: MachineAdmissionSnapshot, now: number) {
+/**
+ * Reads a display label from the recorded host or guest evidence.
+ * @param value - The corresponding version field from storage.
+ * @returns The short version label when the evidence contains one.
+ */
+function topologyRelease(value: unknown): string | undefined {
+  const release = typeof value === "string" ? value.trim() : undefined;
+  return release && release.length <= 160 ? release : undefined;
+}
+
+function projectMachine(
+  snapshot: MachineAdmissionSnapshot,
+  now: number,
+  platform: MachineInventoryPlatform,
+  rows: readonly AllocationInventoryRow[],
+  deployment: EngineDeploymentReceipt | null,
+) {
   const { context, data } = snapshot,
     machine = data.machine!;
   const nodes = context.nodes.map((n) => {
@@ -1206,15 +1361,59 @@ function projectMachine(snapshot: MachineAdmissionSnapshot, now: number) {
   const first = nodes.find((n) => n.canAdmit) ?? nodes[0];
   const result = evaluateMachineAdmission(context, now, first?.id);
   const root = context.pools.find((p) => p.parentAllocationId === null);
-  const tree: {
-    key: string;
-    parentKey: string | null;
-    kind: "machine" | "pool" | "node" | "allocation";
-    id: string;
-    name: string;
-    purpose: string | null;
-    claimed: ReturnType<typeof zeroResources>;
-  }[] = [
+  const currentNodes = new Map(nodes.map((node) => [node.id, node]));
+  const localHyperVOnline =
+    machine.source === "local" &&
+    platform.host_os === "windows" &&
+    data.nodes.some((node) => {
+      const observed = currentNodes.get(node.id);
+      return (
+        node.backendKind === "hyperv" &&
+        Boolean(node.connectionRevisionId && node.engineId) &&
+        observed?.parentAllocationId === null &&
+        observed.observedHealth === "healthy"
+      );
+    });
+  const hostStatus = new HostResourceNode({
+    powerLifecycle: platform.power_lifecycle,
+    observedPower: platform.observed_power,
+    observationFresh: result.hostObservation.state === "fresh",
+    localHyperVOnline,
+  }).status();
+  const allocations = new Map<string, AllocationNodeProjection>();
+  for (const row of rows) {
+    const health = currentNodes.get(row.node_id)?.observedHealth;
+    const facts = {
+      lifecycle: decodeEnvironmentLifecycle(row),
+      runtimeObserved: health === "healthy",
+      runtimeLost: health === "lost" || health === "degraded",
+      provisioningFailed: row.provision_state === "failed",
+    };
+    if (row.environment_kind === "vm") {
+      const release =
+        topologyRelease(row.guest_os_release) ??
+        (row.platform_ubuntu && row.guest_os === "linux"
+          ? "Ubuntu"
+          : undefined);
+      allocations.set(row.id, {
+        name: row.name,
+        runtime: {
+          kind: "os",
+          os: row.guest_os,
+          architecture: row.architecture,
+          ...(release ? { release } : {}),
+        },
+        status: new VirtualMachineResourceNode(facts).status(),
+      });
+    } else {
+      allocations.set(row.id, {
+        name: row.name,
+        status: new ContainerResourceNode(facts).status(),
+      });
+    }
+  }
+  const hostRelease = topologyRelease(platform.host_os_release);
+  const tree: DependencyEntry[] = [
     {
       key: `machine:${machine.id}`,
       parentKey: null,
@@ -1223,6 +1422,13 @@ function projectMachine(snapshot: MachineAdmissionSnapshot, now: number) {
       name: machine.name,
       purpose: null,
       claimed: result.physicalUsage,
+      status: hostStatus,
+      runtime: {
+        kind: "os",
+        os: platform.host_os,
+        architecture: platform.architecture,
+        ...(hostRelease ? { release: hostRelease } : {}),
+      },
     },
     ...context.pools.map((p) => ({
       key: `pool:${p.id}`,
@@ -1239,37 +1445,98 @@ function projectMachine(snapshot: MachineAdmissionSnapshot, now: number) {
       purpose: null,
       claimed: result.usage.get(p.id) ?? zeroResources(),
     })),
-    ...context.nodes.map((n) => ({
-      key: `node:${n.id}`,
-      parentKey: `pool:${n.poolId}`,
-      kind: "node" as const,
-      id: n.id,
-      name: n.name,
+    ...data.nodes.map((node): DependencyEntry => {
+      const runtime = HostEngine.fromBinding(node)?.describe();
+      const view = currentNodes.get(node.id);
+      const parentAllocationId = view?.parentAllocationId;
+      const facts = {
+        connectionVerified: runtime?.connection === "verified",
+        health: view?.observedHealth ?? "unknown",
+        owner: parentAllocationId
+          ? allocations.get(parentAllocationId)?.status
+          : hostStatus,
+      };
+      const status =
+        runtime?.kind === "docker-engine"
+          ? new DockerEngineResourceNode(
+              facts,
+              deployment?.nodeId === node.id ? deployment.phase : undefined,
+            ).status()
+          : new VirtualMachineEngineResourceNode(facts).status();
+      return {
+        key: `node:${node.id}`,
+        parentKey: `pool:${node.poolId}`,
+        kind: "node",
+        id: node.id,
+        name: node.name,
+        purpose: null,
+        claimed: zeroResources(),
+        runtime,
+        status,
+      };
+    }),
+    ...context.allocations.map(
+      (a): DependencyEntry => ({
+        key: `allocation:${a.id}`,
+        parentKey: `node:${a.nodeId}`,
+        kind: "allocation" as const,
+        id: a.id,
+        name:
+          allocations.get(a.id)?.name ??
+          (a.environmentKind === "vm" ? "Virtual Machine" : "Container"),
+        purpose: a.purpose,
+        runtime: allocations.get(a.id)?.runtime,
+        status:
+          allocations.get(a.id)?.status ??
+          resourceNodeStatus(
+            a.environmentKind === "vm" ? "virtual_machine" : "container",
+            "awaiting_confirmation",
+          ),
+        claimed: context.claims
+          .filter((c) => c.allocationId === a.id && c.state !== "released")
+          .reduce(
+            (sum, c) => ({
+              cpuMillis: sum.cpuMillis + c.resources.cpuMillis,
+              memoryMiB: sum.memoryMiB + c.resources.memoryMiB,
+              scratchMiB: sum.scratchMiB + c.resources.scratchMiB,
+            }),
+            zeroResources(),
+          ),
+      }),
+    ),
+  ];
+  if (deployment && deployment.nodeId === null) {
+    const version = topologyRelease(deployment.engineVersion);
+    tree.push({
+      key: `node:${deployment.id}`,
+      parentKey: root ? `pool:${root.id}` : `machine:${machine.id}`,
+      kind: "node",
+      id: deployment.id,
+      name: "Docker Engine",
       purpose: null,
       claimed: zeroResources(),
-    })),
-    ...context.allocations.map((a) => ({
-      key: `allocation:${a.id}`,
-      parentKey: `node:${a.nodeId}`,
-      kind: "allocation" as const,
-      id: a.id,
-      name: `${a.purpose} · ${a.observedState} / ${a.cleanupStatus}`,
-      purpose: a.purpose,
-      claimed: context.claims
-        .filter((c) => c.allocationId === a.id && c.state !== "released")
-        .reduce(
-          (sum, c) => ({
-            cpuMillis: sum.cpuMillis + c.resources.cpuMillis,
-            memoryMiB: sum.memoryMiB + c.resources.memoryMiB,
-            scratchMiB: sum.scratchMiB + c.resources.scratchMiB,
-          }),
-          zeroResources(),
-        ),
-    })),
-  ];
+      runtime: {
+        kind: "docker-engine",
+        provider: deployment.provider,
+        connection: "unverified",
+        ...(version ? { version } : {}),
+      },
+      status: new DockerEngineResourceNode(
+        {
+          connectionVerified: false,
+          health: "unknown",
+          owner: hostStatus,
+        },
+        deployment.phase,
+      ).status(),
+    });
+  }
   return {
     machineId: machine.id,
     name: machine.name,
+    source: machine.source,
+    cloudAccountId:
+      machine.source === "cloud" ? platform.cloud_account_id : null,
     usageMode: machine.usageMode,
     admission: machine.admission,
     version: machine.version,

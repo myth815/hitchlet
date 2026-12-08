@@ -180,7 +180,7 @@ export async function issueLeaseAccessGrant(
   const executionMode: string | null = context.executionMode;
   if (
     executionMode !== "simulator" &&
-    executionMode !== "portainer" &&
+    executionMode !== "docker" &&
     executionMode !== "tart" &&
     executionMode !== "hyperv"
   )

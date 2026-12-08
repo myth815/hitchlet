@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const fixture = vi.hoisted(() => ({ client: undefined as unknown }));
 vi.mock("ssh2", () => ({ Client: vi.fn(() => fixture.client) }));
-import { probeSsh } from "../src/portainer-readiness.js";
+import { probeSsh } from "../src/ssh-readiness.js";
 
 class TestClient extends EventEmitter {
   end = vi.fn();

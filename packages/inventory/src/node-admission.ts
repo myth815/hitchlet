@@ -49,7 +49,7 @@ export class InventoryNodeAdmission
     {
         const { capability, connection, capacity }: ObservedHostPromotion = facts;
         if (facts.admission !== "enabled" || facts.observedHealth !== "healthy" || !facts.observationFresh
-            || facts.backend !== "portainer" || !facts.nodePresent || !connection || !validAttestedCapability(capability)
+            || facts.backend !== "docker" || !facts.nodePresent || !connection || !validAttestedCapability(capability)
             || capability.engineId !== connection.engineId || capability.connectionRevisionId !== connection.revisionId
             || capability.architecture !== connection.architecture || !Array.isArray(capability.architectures)
             || !capability.architectures.includes(connection.architecture) || !capacity.allowed
