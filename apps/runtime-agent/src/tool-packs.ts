@@ -50,6 +50,11 @@ import {
   withCommandDeadline,
 } from "./command-exec.js";
 import type { LocalEngine } from "./engine.js";
+import type {
+  RuntimeLeaseProfile,
+  RuntimeLeaseProfileReceipt,
+} from "@hitchlet/contracts/lease-monitoring";
+import { RuntimeProfiles } from "./runtime-profiles.js";
 import { parseMountInfo } from "./storage.js";
 import {
   clearStagedToolEntries,
@@ -78,7 +83,9 @@ type ToolEngine = Pick<
   LocalEngine,
   "assertEngine" | "inspectToolPackContainer" | "toolPackAllocationContainers"
 > &
-  Partial<Pick<LocalEngine, "probeTool">>;
+  Partial<
+    Pick<LocalEngine, "probeTool" | "startLeaseProfile" | "leaseProfileOom">
+  >;
 type ManagedFile = Readonly<{ path: string; digest: string }>;
 type SessionPrepare = ToolAction<RuntimeToolPackKind.Prepare> & {
   session: NonNullable<ToolAction<RuntimeToolPackKind.Prepare>["session"]>;
@@ -357,6 +364,7 @@ export async function verifyImage(
 
 /** Native Linux host attachment of registered packages on managed Docker. */
 export class RuntimeToolPacks {
+  private readonly profiles = new RuntimeProfiles();
   private pending: Promise<unknown> = Promise.resolve();
   private directoryLock?: FileHandle;
   private readonly downloadPins = new Map<string, number>();
@@ -511,6 +519,77 @@ export class RuntimeToolPacks {
     )
       return this.sessionAction(action);
     return this.enqueue(action);
+  }
+
+  /** Reconciles the collector through the existing owned workload and tool mount. */
+  public async profile(
+    input: RuntimeLeaseProfile,
+  ): Promise<RuntimeLeaseProfileReceipt> {
+    const {
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      allocationId,
+      generation,
+      containerId,
+    } = input;
+    const target = {
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      allocationId,
+      generation,
+      containerId,
+    };
+    await this.assertIdentity(target);
+    const source = join(
+      this.config.directory,
+      "allocations",
+      allocationDirectoryName({
+        ...target,
+        kind: RuntimeToolPackKind.Ready,
+        requestId: input.sessionId,
+      }),
+    );
+    if (!this.engine.startLeaseProfile || !this.engine.leaseProfileOom)
+      throw new Error("Workload profiling is unavailable");
+    const startProfile = this.engine.startLeaseProfile.bind(this.engine);
+    const readOom = this.engine.leaseProfileOom.bind(this.engine);
+    return this.profiles.reconcile(input, {
+      start: async (streamId) => {
+        await this.owner(target, source);
+        const tool = { ...target, toolId: "profile", requestId: randomUUID() };
+        const release = await this.sessionAction({
+          ...tool,
+          kind: RuntimeToolPackKind.Resolve,
+        });
+        if (release.kind !== RuntimeToolPackKind.Resolve || !release.release)
+          throw new Error("The Lease has no published profile tool");
+        await this.sessionAction({
+          ...tool,
+          kind: RuntimeToolPackKind.Attach,
+          digest: release.release.digest,
+        });
+        await startProfile(containerId, streamId);
+      },
+      stop: async () => {
+        const remaining = await this.engine.toolPackAllocationContainers(
+          allocationId,
+          generation,
+        );
+        if (!remaining.includes(containerId)) return;
+        const status = await this.engine.inspectToolPackContainer(containerId);
+        if (!containerFacts.safeParse(status).success) return;
+        await this.sessionAction({
+          ...target,
+          requestId: randomUUID(),
+          toolId: "profile",
+          kind: RuntimeToolPackKind.Detach,
+        });
+      },
+      readOom: (fromMs) =>
+        readOom(containerId, Math.max(input.openedAtMs, fromMs), Date.now()),
+    });
   }
 
   private enqueue(
@@ -940,6 +1019,8 @@ export class RuntimeToolPacks {
         containerId: (await active()).id,
       }),
       inspect: active,
+      reportProfile: (raw) =>
+        this.profiles.report(action.allocationId, action.generation, raw),
       packages: frozen.packages,
       root: source,
       probe,
@@ -1557,6 +1638,7 @@ export class RuntimeToolPacks {
         "Tool root must remain until its Docker containers are absent",
       );
     await writeFile(marker, "returned\n", { mode: 0o600 });
+    this.profiles.close(action.allocationId, action.generation);
     const children = await readdir(source, { withFileTypes: true }).catch(
       (error: unknown) => {
         if (isAbsent(error)) return [];

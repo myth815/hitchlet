@@ -68,6 +68,8 @@ export interface OperationWorkerOptions
   readonly id?: () => string;
   /** Shared in-process guard, where workers use the same installation. */
   readonly createCalls?: AllocationCreateCalls;
+  /** Optional execution slots for independent native audit reads. */
+  readonly observations?: import("@hitchlet/contracts/observation-execution").ObservationExecution;
 }
 
 /** Cross-domain effects composed by the application with its atomic transactions. */
@@ -226,6 +228,7 @@ export class OperationWorker
       this.clock,
       this.inspect.bind(this),
       this.dependencies.lifecycle.reportResourceLost.bind(this.dependencies.lifecycle),
+      this.options.observations,
     );
     return pass.reconcile();
   }

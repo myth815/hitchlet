@@ -428,7 +428,10 @@ export class SQLiteRuntimeBindings {
    * @param target - Workload and operation binding previously granted by the Controller.
    * @returns The Engine identity and Runtime profile, or undefined after the binding expires.
    */
-  async toolRuntime(target: WorkloadRuntimeTarget): Promise<
+  async toolRuntime(
+    target: WorkloadRuntimeTarget,
+    includeReturned = false,
+  ): Promise<
     | {
         nativeEngineId: string;
         runtimeProfile: unknown;
@@ -449,8 +452,8 @@ export class SQLiteRuntimeBindings {
        JOIN managed_resources m ON m.allocation_id=a.id AND m.generation=a.generation
        JOIN operations o ON o.allocation_id=a.id AND o.generation=a.generation
        WHERE a.id=? AND a.generation=? AND a.node_id=? AND ri.id=? AND a.purpose='tenant'
-         AND a.desired_state='present' AND a.observed_state='running' AND n.backend_kind='docker'
-         AND m.kind='container' AND m.ownership='owned' AND m.observed_state='present' AND m.provider_id=?
+         AND (?=1 OR (a.desired_state='present' AND a.observed_state='running')) AND n.backend_kind='docker'
+         AND m.kind='container' AND m.ownership='owned' AND (?=1 OR m.observed_state='present') AND m.provider_id=?
          AND COALESCE(json_extract(m.details_json,'$.memberName'),'workload')='workload'
          AND o.kind='allocation.provision' AND o.state='succeeded' AND o.connection_revision_id=?
          AND (json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile.toolPacksEnabled')=1
@@ -460,6 +463,8 @@ export class SQLiteRuntimeBindings {
         target.generation,
         target.nodeId,
         target.runtimeIdentityId,
+        includeReturned ? 1 : 0,
+        includeReturned ? 1 : 0,
         target.containerId,
         target.connectionRevisionId,
       ],

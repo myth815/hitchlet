@@ -17,6 +17,39 @@ const ids = {
   renewal: "00000000-0000-4000-8000-000000000008",
   artifact: "00000000-0000-4000-8000-000000000009",
 };
+it("uses the normal write credential and command key when an owner configures monitoring", async () => {
+  const settings = { enabled: true, intervalSeconds: 2, retentionDays: 7 };
+  const confirmation = {
+    ...settings,
+    available: true,
+    state: "starting",
+    latestAtMs: null,
+    cpuLimitMillis: 500,
+  };
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(
+      new Response(JSON.stringify(confirmation), { status: 200 }),
+    );
+  const tenant = new PublicHitchletClient("https://hitchlet.example", {
+    auth: { kind: "cookie", csrfToken: () => "tenant-csrf" },
+    fetch: fetcher,
+  });
+  await expect(
+    tenant.leaseMonitoring.configure(ids.ticket, settings),
+  ).resolves.toEqual(confirmation);
+  const [address, request] = fetcher.mock.calls[0]!;
+  expect(String(address)).toBe(
+    `https://hitchlet.example/v1/tickets/${ids.ticket}/monitoring`,
+  );
+  expect(request?.method).toBe("PUT");
+  expect(request?.credentials).toBe("include");
+  expect(request?.body).toBe(JSON.stringify(settings));
+  const headers = new Headers(request?.headers);
+  expect(headers.get("idempotency-key")).toBeTruthy();
+  expect(headers.get("x-csrf-token")).toBe("tenant-csrf");
+});
+
 const at = "2026-10-19T00:00:00.000Z";
 const amounts = { cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 0 };
 

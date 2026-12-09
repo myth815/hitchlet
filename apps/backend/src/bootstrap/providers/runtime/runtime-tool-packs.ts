@@ -12,6 +12,12 @@ import type { Storage } from "@hitchlet/sqlite";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 import { runtimeAgentTransport } from "./runtime-credentials.js";
 import type { ResolveToolPackAtRuntime } from "@hitchlet/tooling";
+import {
+  RuntimeLeaseProfileReceiptSchema,
+  RuntimeLeaseProfileSchema,
+  type RuntimeLeaseProfileReceipt,
+} from "@hitchlet/contracts/lease-monitoring";
+import type { LeaseProfileRow } from "@hitchlet/sqlite/lease-monitoring";
 
 /** Immutable Controller binding of a current owned Docker workload. */
 export type DockerToolPackTarget = Readonly<{
@@ -50,6 +56,48 @@ export async function performRuntimeToolPackAction(
 }
 
 type SecretReader = Readonly<{ get(ref: string): Promise<string> }>;
+
+/** Exchanges one profile batch using the existing Runtime transport and allocation target. */
+export async function exchangeLeaseProfile(
+  storage: Storage,
+  secrets: SecretReader,
+  row: LeaseProfileRow,
+  enabled: boolean,
+): Promise<RuntimeLeaseProfileReceipt> {
+  const installation = await storage.get<{ id: string }>(
+    "SELECT installation_id AS id FROM installations WHERE singleton=1",
+  );
+  const runtime = await new SQLiteRuntimeBindings(storage).toolRuntime(
+    row,
+    !enabled,
+  );
+  if (!installation || !runtime?.managedToolSession) {
+    if (!enabled) return { state: "off", samples: [] };
+    throw new Error(
+      "The current allocation has no managed profile tool session",
+    );
+  }
+  const profile = NodeRuntimeConfigSchema.parse(runtime.runtimeProfile);
+  const transport = runtimeAgentTransport(profile, secrets, 30_000);
+  const request = RuntimeLeaseProfileSchema.parse({
+    installationId: installation.id,
+    runtimeIdentityId: row.runtimeIdentityId,
+    nativeEngineId: runtime.nativeEngineId,
+    allocationId: row.allocationId,
+    containerId: row.containerId,
+    generation: row.generation,
+    sessionId: row.sessionId,
+    openedAtMs: row.openedAtMs,
+    enabled,
+    intervalSeconds: row.intervalSeconds,
+    ...(row.cursorStream !== null && row.cursorSequence !== null
+      ? { cursor: { streamId: row.cursorStream, sequence: row.cursorSequence } }
+      : {}),
+  });
+  return RuntimeLeaseProfileReceiptSchema.parse(
+    await transport.exchangeJson("/v1/lease-profile", request),
+  );
+}
 
 /**
  * Resolves the frozen tenant workload through the currently approved Runtime credentials.

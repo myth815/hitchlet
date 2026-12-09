@@ -29,7 +29,7 @@ interface ToolLeaseRow
     readonly leaseId: string;
 }
 
-const activeToolLease: string = `t.phase='ready' AND l.state='active' AND a.desired_state='present' AND a.observed_state='running'
+export const activeToolLease: string = `t.phase='ready' AND l.state='active' AND a.desired_state='present' AND a.observed_state='running'
     AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms > (${sqliteCurrentTimeMs})
     AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807) > (${sqliteCurrentTimeMs})
     AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id)
@@ -56,7 +56,7 @@ export class SQLiteToolActivationStore implements ToolActivationStore
      * @param request - Owner, original Ticket, lease and environment generation.
      * @returns A native target scoped to the active allocation.
      */
-    public async readTarget(request: ToolActivationRequest): Promise<ToolPackRuntimeTarget>
+    public async readTarget(request: Pick<ToolActivationRequest, "consumerId" | "ticketId" | "leaseId" | "generation">): Promise<ToolPackRuntimeTarget>
     {
         const row: ToolLeaseRow | undefined = await this.storage.get<ToolLeaseRow>(`
             SELECT a.id AS allocationId,a.generation,a.runtime_identity_id AS runtimeIdentityId,a.node_id AS nodeId,l.id AS leaseId,

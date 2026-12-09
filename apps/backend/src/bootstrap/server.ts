@@ -24,6 +24,7 @@ import {
 } from "./providers/runtime/runtime-credentials.js";
 import { performRuntimeToolPackAction } from "./providers/runtime/runtime-tool-packs.js";
 import { backgroundFailureLogFields } from "./logging/background-failures.js";
+import { ObservationWorkers } from "../entrypoints/background/observation-workers.js";
 import { RotatingLog } from "./logging/rotating-log.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -72,6 +73,7 @@ import {
 } from "../entrypoints/background/controller-lanes.js";
 
 const closeHyperVTransports: Array<() => Promise<void>> = [];
+const closeNativeObservations: Array<() => Promise<void>> = [];
 function composeHyperV(
   options: Parameters<typeof createHyperVExecutionComposition>[0],
 ) {
@@ -345,6 +347,12 @@ try {
       configuredExecutions,
       configuredExecutionModes(config.EXECUTION_MODE),
     );
+    const imageObservations = new ObservationWorkers(4);
+    const integrityObservations = new ObservationWorkers(4);
+    closeNativeObservations.push(
+      () => imageObservations.close(),
+      () => integrityObservations.close(),
+    );
     const imageCache = new ImageCacheWorker(
       imageCacheStore,
       new DockerImageCacheProvider((operation) =>
@@ -375,12 +383,15 @@ try {
           lowWaterMiB: config.DISK_LOW_WATER_MIB,
         };
       },
+      Date.now,
+      imageObservations,
     );
     const worker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
       events: ticketEvents,
       storage,
       execution: dispatchedExecution,
+      observations: integrityObservations,
       installationId: installation.installationId,
       controllerEpoch: epoch,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
@@ -634,6 +645,7 @@ try {
     clearInterval(maintenanceTimer);
     await maintenanceRunning;
     await backgroundLoops?.close();
+    await Promise.all(closeNativeObservations.map((close) => close()));
     ticketEvents.dispose();
     await Promise.all(closeHyperVTransports.map((close) => close()));
     logStream.end();
@@ -643,6 +655,7 @@ try {
   maintenanceTick();
 } catch (error) {
   await backgroundLoops?.close();
+  await Promise.all(closeNativeObservations.map((close) => close()));
   ticketEvents.dispose();
   await Promise.all(closeHyperVTransports.map((close) => close()));
   await storage.close().catch(() => undefined);
@@ -812,6 +825,7 @@ try {
   await app!.listen({ host: config.HOST, port: config.PORT });
 } catch (error) {
   await backgroundLoops?.close();
+  await Promise.all(closeNativeObservations.map((close) => close()));
   await Promise.all(closeHyperVTransports.map((close) => close()));
   await storage.close().catch(() => undefined);
   throw error;

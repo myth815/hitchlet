@@ -63,10 +63,10 @@ export async function withToolRequestDeadline<T>(
   response.once("close", cancel);
   if (response.destroyed) cancel();
   try {
-    return await withCommandDeadline(
-      Date.now() + 25_000,
-      work,
-      controller.signal,
+    // The listener can be opened during an earlier mount request. Its new clients
+    // each have their own response lifetime.
+    return await commandScope.exit(() =>
+      withCommandDeadline(Date.now() + 25_000, work, controller.signal),
     );
   } finally {
     response.off("close", cancel);

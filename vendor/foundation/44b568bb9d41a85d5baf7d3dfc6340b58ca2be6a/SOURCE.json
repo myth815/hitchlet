@@ -1,7 +1,7 @@
 {
   "repository": "DifferentiableAI/Foundation",
-  "revision": "55b20271143b9990610f405005affb4fc1b3fc4a",
+  "revision": "44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a",
   "package": "@differentiableai/foundation",
   "tarball": "differentiableai-foundation-0.1.0.tgz",
-  "sha256": "a92f428d5acdae26d540018ff857baf649d9fff5d68759f97258f2d0e4ab4ee3"
+  "sha256": "34e36d09d3aef21af38dec9ede354529c9f8e765d9170dd903631fadb6adbd72"
 }

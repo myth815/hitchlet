@@ -33,6 +33,7 @@ export class AllocationIntegrityAuditPass
    * @param now - Controller clock used by the audit fence.
    * @param inspect - Provider observation already checked against the original plan.
    * @param reportLoss - Ticket return operation for verified loss evidence.
+   * @param observations - Optional native read executor.
    */
   public constructor(
     private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest">,
@@ -42,6 +43,7 @@ export class AllocationIntegrityAuditPass
     private readonly now: () => number,
     private readonly inspect: (plan: ProvisionPlan) => Promise<Inspection>,
     private readonly reportLoss: (input: LostAllocation) => Promise<void>,
+    private readonly observations?: import("@hitchlet/contracts/observation-execution").ObservationExecution,
   )
   {
   }
@@ -57,7 +59,9 @@ export class AllocationIntegrityAuditPass
       dueCandidates: (): Promise<readonly IntegrityAuditCandidate[]> => this.store.dueIntegrityAudits(this.now()),
       claim: this.claim.bind(this),
       plan: this.plan.bind(this),
-      inspect: this.inspect,
+      inspect: (plan: ProvisionPlan) => this.observations
+        ? this.observations.run(this.inspect.bind(undefined, plan))
+        : this.inspect(plan),
       integrityManifest: (claim: IntegrityAuditClaim) =>
         this.store.integrityManifest(claim.allocationId, claim.generation),
       manifestHash: (plan: ProvisionPlan, resources: readonly OwnedResource[]) =>
@@ -65,7 +69,7 @@ export class AllocationIntegrityAuditPass
       recordTicketAudit: this.recordTicketAudit.bind(this),
       reportResourceLost: this.reportResourceLost.bind(this),
       recordInfrastructureAudit: this.recordInfrastructureAudit.bind(this),
-    });
+    }, this.observations);
   }
 
   /**

@@ -14,7 +14,7 @@
     "start": "node dist/server.js"
   },
   "dependencies": {
-    "@differentiableai/foundation": "file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz",
+    "@differentiableai/foundation": "file:../../vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz",
     "@fastify/static": "10.1.2",
     "@hitchlet/access": "workspace:*",
     "@hitchlet/audit": "workspace:*",

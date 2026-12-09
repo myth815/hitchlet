@@ -1,4 +1,5 @@
 import { PublicCloudPanel } from "./PublicCloudPanel.js";
+import { LeasePerformance } from "./LeasePerformance.js";
 import { ArtifactSourceSettings } from "./ArtifactSourcesWorkspace.js";
 import React from "react";
 import {
@@ -194,6 +195,9 @@ export function TicketEnvironmentSection({
           </dl>
           <EnvironmentStorage entry={entry} />
         </>
+      ) : null}
+      {environmentId ? (
+        <LeasePerformance key={ticketId} client={client} ticketId={ticketId} />
       ) : null}
     </section>
   );
@@ -561,6 +565,14 @@ function EnvironmentDetail({
         <h3>存储</h3>
         <EnvironmentStorage entry={entry} />
       </section>
+      {allowTopology && entry.ticketId ? (
+        <LeasePerformance
+          key={entry.ticketId}
+          client={client}
+          ticketId={entry.ticketId}
+          readOnly
+        />
+      ) : null}
       {entry.latestOperation ? (
         <section className="workbench-section">
           <h3>最近操作</h3>

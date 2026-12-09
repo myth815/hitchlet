@@ -241,6 +241,9 @@ export function createLocalToolServer(
     readonly bin: string;
     readonly guestBin?: string;
     readonly guestCli?: string;
+    readonly reportProfile?: (
+      raw: unknown,
+    ) => { stop: true } | { intervalSeconds: number };
     readonly root?: string;
     readonly probe?: (
       containerId: string,
@@ -832,7 +835,9 @@ export function createLocalToolServer(
       });
       response.end(JSON.stringify(value));
     };
-    if (request.method !== "POST" || request.url !== "/tool") {
+    const profile =
+      request.url === "/profile" ? config.reportProfile : undefined;
+    if (request.method !== "POST" || (request.url !== "/tool" && !profile)) {
       send(404, { error: "unknown_tool_route" });
       return;
     }
@@ -843,7 +848,13 @@ export function createLocalToolServer(
         body += String(bytes);
         if (body.length > 8192) throw new Error("Request too large");
       }
-      input = invocation.parse(JSON.parse(body));
+      const parsed: unknown = JSON.parse(body);
+      if (profile) {
+        const reply = profile(parsed);
+        send(200, reply);
+        return;
+      }
+      input = invocation.parse(parsed);
     } catch {
       send(400, { error: "invalid_tool_request" });
       return;

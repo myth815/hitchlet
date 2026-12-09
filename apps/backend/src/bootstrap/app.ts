@@ -29,6 +29,11 @@ import type {
 } from "@hitchlet/tooling";
 import { createToolPackActivations } from "./access/tool-packs.js";
 import { registerToolPackRoutes } from "../entrypoints/http/tool-pack-routes.js";
+import { registerLeaseMonitoringRoutes } from "../entrypoints/http/lease-monitoring-routes.js";
+import { LeaseMonitoringService } from "../workflows/manage-environment/lease-monitoring.js";
+import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
+import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
+import { exchangeLeaseProfile } from "./providers/runtime/runtime-tool-packs.js";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
 import { readFile, stat } from "node:fs/promises";
@@ -1729,6 +1734,27 @@ export async function buildApp(
       managementAuthorization,
     });
     registerToolPackRoutes(app, identify, tools, runtime.recoveryState);
+    const { storage, secrets } = runtime;
+    if (tools && secrets) {
+      const monitoring = new LeaseMonitoringService(
+        new SQLiteLeaseMonitoring(storage),
+        new SQLiteToolActivationStore(storage),
+        leaseAccess,
+        (row, enabled) => exchangeLeaseProfile(storage, secrets, row, enabled),
+        (error) =>
+          app.log.warn(
+            { errorName: error instanceof Error ? error.name : "Error" },
+            "Lease monitoring reconciliation failed",
+          ),
+      );
+      registerLeaseMonitoringRoutes(
+        app,
+        monitoring,
+        identify,
+        hasFullAdminAccess,
+      );
+      app.addHook("onClose", () => monitoring.close());
+    }
     app.post<{ Params: { ticketId: string } }>(
       "/v1/tickets/:ticketId/access",
       async (request, reply) => {

@@ -8,6 +8,7 @@ import {
     type ClaimedImageCacheOperation,
     type ImageCacheDiagnostic,
 } from "./types.js";
+import type { ObservationExecution } from "@hitchlet/contracts/observation-execution";
 
 /** Verified local capacity required before a new image pull. */
 export type CacheCapacityEvidence = Readonly<{
@@ -44,9 +45,10 @@ export interface ImageCacheOperationStore
 {
     /**
      * Claims due operations for the current worker.
+     * @param limit - Maximum number of claims available execution slots can advance.
      * @returns Immutable claims ready for reconciliation.
      */
-    claimDue(): Promise<readonly ClaimedImageCacheOperation[]>;
+    claimDue(limit?: number): Promise<readonly ClaimedImageCacheOperation[]>;
 
     /**
      * Confirms that the claim still represents the current operation state.
@@ -170,12 +172,14 @@ export class ImageCacheWorker
      * @param provider - Fixed-action image runtime adapter.
      * @param capacity - Host-backed capacity evidence provider.
      * @param now - Clock used for evidence freshness checks.
+     * @param observations - Optional execution slots for independent native reads.
      */
     public constructor(
         store: ImageCacheOperationStore,
         provider: ImageCacheExecutionPort,
         capacity: ImageCacheCapacityGuard,
         now: () => number = Date.now,
+        private readonly observations?: ObservationExecution,
     )
     {
         this.store = store;
@@ -190,7 +194,37 @@ export class ImageCacheWorker
      */
     public async reconcile(): Promise<ImageCacheReconcileResult>
     {
-        const operations: readonly ClaimedImageCacheOperation[] = await this.store.claimDue();
+        const operations: readonly ClaimedImageCacheOperation[] = this.observations
+            ? await this.store.claimDue(this.observations.capacity)
+            : await this.store.claimDue();
+        if (this.observations)
+        {
+            const engines: Map<string, ClaimedImageCacheOperation[]> = new Map<string, ClaimedImageCacheOperation[]>();
+            for (const operation of operations)
+            {
+                const group: ClaimedImageCacheOperation[] = engines.get(operation.nativeEngineId) ?? [];
+                group.push(operation);
+                engines.set(operation.nativeEngineId, group);
+            }
+            const batches: ImageCacheReconcileResult[] = await Promise.all([...engines.values()].map(
+                (group: ClaimedImageCacheOperation[]): Promise<ImageCacheReconcileResult> => this.reconcileEngine(group),
+            ));
+            return batches.reduce((total: ImageCacheReconcileResult, batch: ImageCacheReconcileResult): ImageCacheReconcileResult => ({
+                claimed: total.claimed + batch.claimed,
+                succeeded: total.succeeded + batch.succeeded,
+                deferred: total.deferred + batch.deferred,
+            }), { claimed: 0, succeeded: 0, deferred: 0 });
+        }
+        return this.reconcileEngine(operations);
+    }
+
+    /**
+     * Processes cache mutations for one Docker Engine in their original order.
+     * @param operations - Ordered claims scoped to the native Engine.
+     * @returns Counts of claimed, successful and deferred operations.
+     */
+    private async reconcileEngine(operations: readonly ClaimedImageCacheOperation[]): Promise<ImageCacheReconcileResult>
+    {
         let succeeded: number = 0;
         let deferred: number = 0;
         for (const operation of operations)
@@ -206,6 +240,18 @@ export class ImageCacheWorker
             }
         }
         return { claimed: operations.length, succeeded, deferred };
+    }
+
+    /**
+     * Reads a pinned local image through the optional bounded Provider executor.
+     * @param operation - Original image and current cache claim.
+     * @returns The native image observation.
+     */
+    private inspectLocal(operation: ClaimedImageCacheOperation): Promise<LocalImageInspection>
+    {
+        return this.observations
+            ? this.observations.run(this.provider.inspectLocal.bind(this.provider, operation))
+            : this.provider.inspectLocal(operation);
     }
 
     /**
@@ -259,7 +305,7 @@ export class ImageCacheWorker
             return "deferred";
         }
 
-        let local: LocalImageInspection = await this.provider.inspectLocal(operation);
+        let local: LocalImageInspection = await this.inspectLocal(operation);
         if (local.presence === "present")
         {
             if (!matchesClaim(local, operation))
@@ -326,7 +372,7 @@ export class ImageCacheWorker
         {
             return "deferred";
         }
-        local = await this.provider.inspectLocal(operation);
+        local = await this.inspectLocal(operation);
         if (!matchesClaim(local, operation))
         {
             await this.store.finish(
@@ -354,7 +400,7 @@ export class ImageCacheWorker
         operation: ClaimedImageCacheOperation,
     ): Promise<"succeeded" | "deferred">
     {
-        const local: LocalImageInspection = await this.provider.inspectLocal(operation);
+        const local: LocalImageInspection = await this.inspectLocal(operation);
         if (local.presence === "absent" && !operation.deleteAttempted)
         {
             const recorded: boolean = await this.store.recordAbsent(operation);
@@ -450,7 +496,7 @@ export class ImageCacheWorker
             );
             return "deferred";
         }
-        const after: LocalImageInspection = await this.provider.inspectLocal(operation);
+        const after: LocalImageInspection = await this.inspectLocal(operation);
         if (after.presence !== "absent")
         {
             await this.store.finish(

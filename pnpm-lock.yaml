@@ -21,8 +21,8 @@ importers:
   apps/backend:
     dependencies:
       '@differentiableai/foundation':
-        specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
-        version: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+        specifier: file:../../vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
+        version: file:vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
       '@fastify/static':
         specifier: 10.1.2
         version: 10.1.2
@@ -65,12 +65,12 @@ importers:
       '@hitchlet/maintenance':
         specifier: workspace:*
         version: link:../../packages/maintenance
-      '@hitchlet/provider-hyperv':
-        specifier: workspace:*
-        version: link:../../packages/provider-hyperv
       '@hitchlet/provider-docker':
         specifier: workspace:*
         version: link:../../packages/provider-docker
+      '@hitchlet/provider-hyperv':
+        specifier: workspace:*
+        version: link:../../packages/provider-hyperv
       '@hitchlet/provider-ssh':
         specifier: workspace:*
         version: link:../../packages/provider-ssh
@@ -435,37 +435,6 @@ importers:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
-  packages/provider-hyperv:
-    dependencies:
-      '@hitchlet/contracts':
-        specifier: workspace:*
-        version: link:../contracts
-      '@hitchlet/environments':
-        specifier: workspace:*
-        version: link:../environments
-      '@hitchlet/execution-contract':
-        specifier: workspace:*
-        version: link:../execution-contract
-      '@hitchlet/provider-ssh':
-        specifier: workspace:*
-        version: link:../provider-ssh
-      ssh2:
-        specifier: 1.17.0
-        version: 1.17.0
-    devDependencies:
-      '@types/node':
-        specifier: 24.10.0
-        version: 24.10.0
-      '@types/ssh2':
-        specifier: 1.15.6
-        version: 1.15.6
-      typescript:
-        specifier: 5.9.3
-        version: 5.9.3
-      vitest:
-        specifier: 3.2.4
-        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
-
   packages/provider-docker:
     dependencies:
       '@hitchlet/contracts':
@@ -490,6 +459,37 @@ importers:
       '@types/node':
         specifier: 24.10.0
         version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/provider-hyperv:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/environments':
+        specifier: workspace:*
+        version: link:../environments
+      '@hitchlet/execution-contract':
+        specifier: workspace:*
+        version: link:../execution-contract
+      '@hitchlet/provider-ssh':
+        specifier: workspace:*
+        version: link:../provider-ssh
+      ssh2:
+        specifier: 1.17.0
+        version: 1.17.0
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      '@types/ssh2':
+        specifier: 1.15.6
+        version: 1.15.6
       typescript:
         specifier: 5.9.3
         version: 5.9.3
@@ -608,8 +608,8 @@ importers:
   packages/sqlite:
     dependencies:
       '@differentiableai/foundation':
-        specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
-        version: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+        specifier: file:../../vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
+        version: file:vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
       '@hitchlet/access':
         specifier: workspace:*
         version: link:../access
@@ -687,8 +687,8 @@ importers:
   packages/tickets:
     dependencies:
       '@differentiableai/foundation':
-        specifier: file:../../vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
-        version: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz
+        specifier: file:../../vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
+        version: file:vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
@@ -844,8 +844,8 @@ packages:
     resolution: {integrity: sha512-Vd/9EVDiu6PPJt9yAh6roZP6El1xHrdvIVGjyBsHR0RYwNHgL7FJPyIIW4fANJNG6FtyZfvlRPpFI4ZM/lubvw==}
     engines: {node: '>=18'}
 
-  '@differentiableai/foundation@file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz':
-    resolution: {integrity: sha512-dnn6tHR/aN6yCKWw1HpyeWUg/0cC2ZgdK9bu/ISVUDVfYmrAV9ntjvTOC5yJkbdr7QDOP05+bFXGJNJTWU/E7w==, tarball: file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz}
+  '@differentiableai/foundation@file:vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz':
+    resolution: {integrity: sha512-374/YYdNfa2w/1hqtMsFPsqokp0pXzwVbXdCKSOcwI0ma/d5FCzaDb6jnh4QMNfoA28xkC88LmhoZLRm8FA7iA==, tarball: file:vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz}
     version: 0.1.0
     engines: {node: '>=22'}
 
@@ -2278,7 +2278,7 @@ snapshots:
 
   '@csstools/css-tokenizer@3.0.4': {}
 
-  '@differentiableai/foundation@file:vendor/foundation/55b20271143b9990610f405005affb4fc1b3fc4a/differentiableai-foundation-0.1.0.tgz': {}
+  '@differentiableai/foundation@file:vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz': {}
 
   '@esbuild/aix-ppc64@0.25.12':
     optional: true

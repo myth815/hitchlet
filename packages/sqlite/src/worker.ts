@@ -23,7 +23,7 @@ import {
   migrateDockerExecution,
 } from "./docker-execution-migration.js";
 
-const storageSchemaVersion: number = 22;
+const storageSchemaVersion: number = 23;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -475,6 +475,22 @@ async function open(): Promise<void> {
         join(
           dirname(fileURLToPath(import.meta.url)),
           "migrations/022-registry-owned-artifact-catalogue.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 22n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/023-lease-monitoring.sql",
         ),
         "utf8",
       ),

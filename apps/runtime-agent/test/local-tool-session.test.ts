@@ -41,6 +41,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
+import { withCommandDeadline } from "../src/command-exec.js";
+
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true });
@@ -251,6 +253,37 @@ it("revokes optional aliases from the previous workload before admitting its res
     });
     await session.mount();
     expect(session.probe).toHaveBeenCalledTimes(4);
+  } finally {
+    session.server.closeAllConnections();
+    await new Promise<void>((resolve) => session.server.close(() => resolve()));
+  }
+});
+
+it("serves workload requests after the operation that opened its listener has ended", async () => {
+  const session = await fixture(false, true);
+  await session.mount();
+  const opener = new AbortController();
+  await withCommandDeadline(
+    Date.now() + 25_000,
+    async () => {
+      session.server.listen(0, "127.0.0.1");
+      await once(session.server, "listening");
+    },
+    opener.signal,
+  );
+  opener.abort();
+  try {
+    const address = session.server.address();
+    if (!address || typeof address === "string")
+      throw new Error("Fixture listener unavailable");
+    const response = await fetch(`http://127.0.0.1:${address.port}/tool`, {
+      method: "POST",
+      body: JSON.stringify({ action: "run", tool: "sample" }),
+    });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      command: "/run/hitchlet-tools/bin/sample@1.0.0",
+    });
   } finally {
     session.server.closeAllConnections();
     await new Promise<void>((resolve) => session.server.close(() => resolve()));

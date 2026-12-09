@@ -3,6 +3,11 @@ import {
   EngineDeploymentViewSchema,
 } from "@hitchlet/contracts/admin";
 import {
+  LeaseMonitoringHistorySchema,
+  LeaseMonitoringSchema,
+  LeaseMonitoringSettingsSchema,
+} from "@hitchlet/contracts/lease-monitoring";
+import {
   HostEnrollmentStartSchema,
   HostEnrollmentInvitationSchema,
   HostEnrollmentStatusSchema,
@@ -103,6 +108,11 @@ export function openApiDocument() {
     TicketDelegationRequestSchema,
   );
   schemas.ToolPackMountRequest = z.toJSONSchema(ToolPackMountRequestSchema);
+  schemas.LeaseMonitoring = z.toJSONSchema(LeaseMonitoringSchema);
+  schemas.LeaseMonitoringSettings = z.toJSONSchema(
+    LeaseMonitoringSettingsSchema,
+  );
+  schemas.LeaseMonitoringHistory = z.toJSONSchema(LeaseMonitoringHistorySchema);
   schemas.ToolPackMountReceipt = z.toJSONSchema(ToolPackMountReceiptSchema);
   const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
   const json = (schema: unknown) => ({ "application/json": { schema } });
@@ -852,6 +862,49 @@ export function openApiDocument() {
               parameter("Idempotency-Key", "header", { type: "string" }),
             ],
             requestBody: body("ToolPackMountRequest"),
+          },
+        ),
+      },
+      "/v1/tickets/{ticketId}/monitoring": {
+        get: operation(
+          "Read Lease performance settings and current collection state",
+          "200",
+          "LeaseMonitoring",
+          {
+            parameters: [pathId("ticketId")],
+          },
+        ),
+        put: operation(
+          "Set the owner's Lease monitoring preference",
+          "200",
+          "LeaseMonitoring",
+          {
+            parameters: [pathId("ticketId")],
+            requestBody: body("LeaseMonitoringSettings"),
+          },
+        ),
+      },
+      "/v1/tickets/{ticketId}/monitoring/samples": {
+        get: operation(
+          "Read the Lease performance history and OOM evidence",
+          "200",
+          "LeaseMonitoringHistory",
+          {
+            parameters: [
+              pathId("ticketId"),
+              parameter(
+                "since",
+                "query",
+                { type: "integer", minimum: 0 },
+                false,
+              ),
+              parameter(
+                "until",
+                "query",
+                { type: "integer", minimum: 0 },
+                false,
+              ),
+            ],
           },
         ),
       },

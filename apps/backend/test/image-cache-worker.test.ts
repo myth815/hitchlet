@@ -18,6 +18,7 @@ import {
 import type { ImageCacheExecutionPort } from "@hitchlet/images";
 import { DockerImageCacheProvider } from "@hitchlet/provider-docker/cache";
 import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
+import { ObservationWorkers } from "../src/entrypoints/background/observation-workers.js";
 
 const operation: ClaimedImageCacheOperation = {
   operationId: "op-cache",
@@ -89,6 +90,64 @@ function provider(overrides: Partial<ImageCacheExecutionPort> = {}) {
 }
 
 describe("image cache operation worker", () => {
+  it("overlaps independent image reads and keeps the same Engine's operations in order", async () => {
+    const first = { ...operation };
+    const sameEngine = { ...operation, operationId: "same-engine" };
+    const independent = {
+      ...operation,
+      operationId: "independent",
+      nativeEngineId: "second-engine",
+    };
+    const claims = [first, sameEngine, independent];
+    const blocked = Promise.withResolvers<void>();
+    const independentCommitted = Promise.withResolvers<void>();
+    const reads: string[] = [];
+    const db = store({
+      claimDue: vi.fn(async () => claims),
+      recordReady: vi.fn(async (claim) => {
+        if (claim === independent) independentCommitted.resolve();
+        return true;
+      }),
+    });
+    const runtime = provider({
+      inspectLocal: async (claim) => {
+        reads.push(claim.operationId);
+        if (claim === first) await blocked.promise;
+        return {
+          presence: "present",
+          localRef: claim.digest,
+          imageId: "sha256:image-id",
+          sizeMiB: 17,
+          architecture: "amd64",
+          os: "linux",
+        };
+      },
+    });
+    const slots = new ObservationWorkers(3);
+    const worker = new ImageCacheWorker(
+      db,
+      runtime,
+      async () => undefined,
+      Date.now,
+      slots,
+    );
+    try {
+      const scan = worker.reconcile();
+      await independentCommitted.promise;
+      expect(reads).toEqual([first.operationId, independent.operationId]);
+      expect(db.claimDue).toHaveBeenCalledWith(3);
+      blocked.resolve();
+      await expect(scan).resolves.toEqual({
+        claimed: 3,
+        succeeded: 3,
+        deferred: 0,
+      });
+      expect(reads.at(-1)).toEqual(sameEngine.operationId);
+    } finally {
+      blocked.resolve();
+      await slots.close();
+    }
+  });
   it("reconciles the original pending eviction after recovery activates a replacement SSH key", async () => {
     const directory = await mkdtemp(join(tmpdir(), "hitchlet-cache-recovery-"));
     const db = await openStorage(directory);

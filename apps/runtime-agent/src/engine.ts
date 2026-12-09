@@ -2,6 +2,7 @@ import { isFixedCommandTimeout, runFixedCommand } from "./command-exec.js";
 import { isIPv4 } from "node:net";
 import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { runtimeToolCli } from "@hitchlet/contracts/internal";
 import {
   runtimeContainerWorkloadSchema,
   type RuntimeContainerWorkload,
@@ -180,6 +181,69 @@ export class LocalEngine {
       throw new Error("Invalid tool execution probe");
     await this.assertEngineIdentity();
     await this.docker(["container", "exec", containerId, program, ...args]);
+  }
+
+  /** Starts the published profile command as the original workload user. */
+  async startLeaseProfile(
+    containerId: string,
+    streamId: string,
+  ): Promise<void> {
+    await this.assertEngineIdentity();
+    await this.docker([
+      "container",
+      "exec",
+      "--detach",
+      "--env",
+      "HITCHLET_PROFILE_SESSION=" + streamId,
+      containerId,
+      runtimeToolCli,
+      "profile",
+    ]);
+  }
+
+  /** Reads Docker's exact-container OOM event even after ordinary cleanup removed it. */
+  async leaseProfileOom(containerId: string, fromMs: number, now: number) {
+    const raw = await this.docker([
+      "events",
+      "--since",
+      new Date(fromMs).toISOString(),
+      "--until",
+      new Date(now).toISOString(),
+      "--filter",
+      "container=" + containerId,
+      "--filter",
+      "event=oom",
+      "--filter",
+      "event=die",
+      "--format",
+      "{{json .}}",
+    ]);
+    const events = raw
+      .split("\n")
+      .filter(Boolean)
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            Action?: string;
+            time?: number;
+            Actor?: { ID?: string; Attributes?: { exitCode?: string } };
+          },
+      )
+      .filter(
+        (event) =>
+          event.Actor?.ID === containerId && Number.isSafeInteger(event.time),
+      );
+    const oomIndex = events.findLastIndex((event) => event.Action === "oom");
+    const oom = events[oomIndex];
+    if (!oom) return undefined;
+    const die = events
+      .slice(oomIndex + 1)
+      .find((event) => event.Action === "die");
+    const exitCode = Number(die?.Actor?.Attributes?.exitCode ?? NaN);
+    return {
+      observedAtMs: Number(oom.time) * 1_000,
+      ...(Number.isSafeInteger(exitCode) ? { exitCode } : {}),
+    };
   }
 
   /**

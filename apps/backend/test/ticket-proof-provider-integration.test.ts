@@ -9,6 +9,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
+import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
+import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
 import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
 import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
 import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
@@ -929,6 +931,135 @@ async function fixture(
     toolPackAction,
   };
 }
+
+it("fences profile rows by the live Lease and keeps its last committed samples for history", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const lease = f.ready.lease!;
+  await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+    f.clock(),
+    lease.id,
+  ]);
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  const target = await new SQLiteToolActivationStore(f.storage).readTarget({
+    ticketId: f.ready.id,
+    consumerId: f.consumerId,
+    leaseId: lease.id,
+    generation: lease.generation,
+  });
+  const settings = { enabled: true, intervalSeconds: 2, retentionDays: 7 };
+  await expect(
+    monitoring.view(f.ready.id, f.consumerId),
+  ).resolves.toMatchObject({
+    available: true,
+    enabled: false,
+    intervalSeconds: 5,
+  });
+  await expect(monitoring.view(f.ready.id, randomUUID())).rejects.toMatchObject(
+    { code: "not_found" },
+  );
+  await monitoring.configure(
+    f.ready.id,
+    f.consumerId,
+    lease.id,
+    target,
+    settings,
+    f.clock(),
+  );
+  const first = (await monitoring.dueProfiles())[0]!;
+  const streamId = randomUUID();
+  const one = {
+    streamId,
+    sequence: 0,
+    sample: { observedAtMs: f.clock(), memoryBytes: 650_000_000 },
+  };
+  const batch = {
+    state: "running" as const,
+    samples: [one],
+    cursor: { streamId, sequence: 0 },
+  };
+  await monitoring.recordResult(first, batch, f.clock());
+  await monitoring.recordResult(first, batch, f.clock());
+  await monitoring.configure(
+    f.ready.id,
+    f.consumerId,
+    lease.id,
+    target,
+    { ...settings, enabled: false },
+    f.clock(),
+  );
+  await monitoring.recordResult(
+    first,
+    { ...batch, samples: [{ ...one, sequence: 1 }] },
+    f.clock(),
+  );
+  await expect(monitoring.view(f.ready.id, undefined)).resolves.toMatchObject({
+    enabled: false,
+    state: "stopping",
+  });
+  await monitoring.configure(
+    f.ready.id,
+    f.consumerId,
+    lease.id,
+    target,
+    settings,
+    f.clock(),
+  );
+  const reopened = (await monitoring.dueProfiles())[0]!;
+  expect(reopened.sessionId).not.toBe(first.sessionId);
+  await monitoring.recordResult(
+    first,
+    { state: "off", samples: [] },
+    f.clock(),
+  );
+  await expect(
+    monitoring.view(f.ready.id, f.consumerId),
+  ).resolves.toMatchObject({ enabled: true });
+  await expect(
+    monitoring.history(
+      f.ready.id,
+      f.consumerId,
+      f.clock() - 1000,
+      f.clock() + 1000,
+    ),
+  ).resolves.toEqual({ samples: [one], events: [] });
+  const oldSample = {
+    ...one,
+    sequence: 4,
+    sample: { ...one.sample, observedAtMs: f.clock() - 6 * 86_400_000 },
+  };
+  await f.storage.run(
+    `INSERT INTO lease_profile_samples(lease_id,stream_id,sequence,observed_at_ms,sample_json)
+     VALUES (?,?,?,?,?)`,
+    [
+      lease.id,
+      oldSample.streamId,
+      oldSample.sequence,
+      oldSample.sample.observedAtMs,
+      JSON.stringify(oldSample.sample),
+    ],
+  );
+  await expect(
+    monitoring.history(
+      f.ready.id,
+      f.consumerId,
+      f.clock() - 7 * 86_400_000,
+      f.clock() + 1000,
+    ),
+  ).resolves.toEqual({ samples: [oldSample, one], events: [] });
+  await monitoring.prune(f.clock() + 8 * 86_400_000);
+  await expect(
+    monitoring.history(
+      f.ready.id,
+      f.consumerId,
+      f.clock() - 1000,
+      f.clock() + 1000,
+    ),
+  ).resolves.toMatchObject({ samples: [] });
+});
 
 it.each([
   [0, "ssh", false],

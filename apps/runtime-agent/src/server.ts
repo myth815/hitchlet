@@ -1,6 +1,7 @@
 import type { RuntimeStorageFacts } from "./storage.js";
 import type { RuntimeWorkloadFacts } from "./workloads.js";
 import type { RuntimeToolPacks } from "./tool-packs.js";
+import { RuntimeLeaseProfileSchema } from "@hitchlet/contracts/lease-monitoring";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -50,7 +51,8 @@ export async function createRuntimeServer(
           (request.url !== "/v1/network-actions" &&
             request.url !== "/v1/storage-facts" &&
             request.url !== "/v1/workload-facts" &&
-            request.url !== "/v1/tool-pack-actions")
+            request.url !== "/v1/tool-pack-actions" &&
+            request.url !== "/v1/lease-profile")
         ) {
           response.writeHead(404).end();
           return;
@@ -76,6 +78,28 @@ export async function createRuntimeServer(
           json = JSON.parse(raw);
         } catch {
           response.writeHead(400).end();
+          return;
+        }
+        if (request.url === "/v1/lease-profile") {
+          const input = RuntimeLeaseProfileSchema.safeParse(json);
+          if (!input.success || !toolPacks) {
+            response.writeHead(400).end();
+            return;
+          }
+          try {
+            const result = await withToolRequestDeadline(response, () =>
+              toolPacks.profile(input.data),
+            );
+            if (!response.destroyed)
+              response
+                .writeHead(200, {
+                  "content-type": "application/json",
+                  "cache-control": "no-store",
+                })
+                .end(JSON.stringify(result));
+          } catch {
+            if (!response.destroyed) response.writeHead(503).end();
+          }
           return;
         }
         if (request.url === "/v1/tool-pack-actions") {

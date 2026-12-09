@@ -87,7 +87,7 @@ export interface ToolActivationStore
      * @param request - Authenticated owner, Ticket, lease and generation.
      * @returns The exact workload and runtime selected by the current lease.
      */
-    readTarget(request: ToolActivationRequest): Promise<ToolPackRuntimeTarget>;
+    readTarget(request: Pick<ToolActivationRequest, "consumerId" | "ticketId" | "leaseId" | "generation">): Promise<ToolPackRuntimeTarget>;
 
     /**
      * Prepares or reads back the durable mount operation and its pinned package.

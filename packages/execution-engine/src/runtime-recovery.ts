@@ -1,4 +1,5 @@
 import type { Inspection, OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
+import type { ObservationExecution } from "@hitchlet/contracts/observation-execution";
 import {
     classifyInfrastructureAudit,
     classifyIntegrityAudit,
@@ -149,32 +150,62 @@ export interface RuntimeRecoveryEffects
 /**
  * Scans and reconciles due integrity audits one claimed operation at a time.
  * @param effects - Due-scan, claim, provider-inspection, and persistence ports.
+ * @param observations - Optional executor that bounds simultaneous native reads.
  * @returns Number of audit claims acquired during this pass.
  */
 export async function reconcileRuntimeIntegrity(
     effects: RuntimeRecoveryEffects,
+    observations?: ObservationExecution,
 ): Promise<number>
 {
     const candidates: readonly IntegrityAuditCandidate[] = await effects.dueCandidates();
     let worked: number = 0;
-    for (const candidate of candidates)
+    const batchSize: number = observations?.capacity ?? 1;
+    for (let start: number = 0; start < candidates.length; start += batchSize)
     {
-        const claim: IntegrityAuditClaim | undefined = await effects.claim(candidate);
-        if (!claim)
+        const batch: PromiseSettledResult<number>[] = await Promise.allSettled(candidates.slice(start, start + batchSize).map(
+            (candidate: IntegrityAuditCandidate): Promise<number> => reconcileIntegrityCandidate(candidate, effects),
+        ));
+        for (const result of batch)
         {
-            continue;
+            if (result.status === "fulfilled")
+            {
+                worked += result.value;
+            }
         }
-        worked += 1;
-        if (claim.kind === "infrastructure")
+        const failure: PromiseSettledResult<number> | undefined = batch.find(
+            (result: PromiseSettledResult<number>): boolean => result.status === "rejected",
+        );
+        if (failure?.status === "rejected")
         {
-            await reconcileInfrastructure(claim, effects);
-        }
-        else
-        {
-            await reconcileAllocation(claim, effects);
+            throw failure.reason;
         }
     }
     return worked;
+}
+
+/**
+ * Claims an individual audit after its batch has capacity to advance it.
+ * @param candidate - Due audit from persistent storage.
+ * @param effects - Ports for current claim and native evidence.
+ * @returns One when this pass acquired the audit.
+ */
+async function reconcileIntegrityCandidate(candidate: IntegrityAuditCandidate, effects: RuntimeRecoveryEffects): Promise<number>
+{
+    const claim: IntegrityAuditClaim | undefined = await effects.claim(candidate);
+    if (!claim)
+    {
+        return 0;
+    }
+    if (claim.kind === "infrastructure")
+    {
+        await reconcileInfrastructure(claim, effects);
+    }
+    else
+    {
+        await reconcileAllocation(claim, effects);
+    }
+    return 1;
 }
 
 /**

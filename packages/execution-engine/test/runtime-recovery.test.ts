@@ -103,6 +103,44 @@ it("claims due audits serially and reports only successfully claimed work", asyn
     expect(f.effects.recordTicketAudit).toHaveBeenCalledOnce();
 });
 
+it("does not hold back another audit while a native observation is unresolved", async () =>
+{
+    const second: IntegrityAuditCandidate = { operationId: "operation-2", operationVersion: 8 };
+    const other: IntegrityAuditClaim = { ...claim, operationId: second.operationId, allocationId: "allocation-2", token: "audit-other", generation: 2, integritySnapshot: "other-receipt" };
+    const slow: PromiseWithResolvers<Inspection> = Promise.withResolvers<Inspection>();
+    const fast: PromiseWithResolvers<void> = Promise.withResolvers<void>();
+    const pending: Inspection = { presence: "unknown", reason: "runtime_unavailable" };
+    const f: RecoveryFixture = fixture({
+        dueCandidates: async () => [candidate, second],
+        claim: async (item: IntegrityAuditCandidate) => item === candidate ? claim : other,
+        inspect: async (observationPlan: ProvisionPlan) => observationPlan.integritySnapshot === claim.integritySnapshot
+            ? slow.promise : pending,
+        recordTicketAudit: vi.fn(async (audit: IntegrityAuditClaim) =>
+        {
+            if (audit === other)
+            {
+                fast.resolve();
+            }
+        }),
+    });
+    const run: Promise<number> = reconcileRuntimeIntegrity(f.effects, {
+        capacity: 2,
+        run: <T>(observe: () => Promise<T>): Promise<T> => observe(),
+    });
+    try
+    {
+        await fast.promise;
+        expect(f.effects.recordTicketAudit).toHaveBeenCalledTimes(1);
+        expect(f.effects.reportResourceLost).not.toHaveBeenCalled();
+        slow.resolve(pending);
+        await expect(run).resolves.toBe(2);
+    }
+    finally
+    {
+        slow.resolve(pending);
+    }
+});
+
 it("uses a bounded observation plan and records provider uncertainty", async () =>
 {
     const unknown: Inspection = { presence: "unknown", reason: "runtime_identity_mismatch" };

@@ -44,6 +44,13 @@ import {
 } from "./transport.js";
 import { TicketCapabilities } from "./tickets.js";
 import { ConsumerTickets } from "./consumer-tickets.js";
+import { LeaseMonitoringClient } from "./lease-monitoring.js";
+export type {
+  LeaseMonitoring,
+  LeaseMonitoringHistory,
+  LeaseMonitoringSettings,
+  ProfileFrame,
+} from "@hitchlet/contracts/lease-monitoring";
 import { TicketDelegations } from "./ticket-delegations.js";
 import { SessionCommands } from "./session.js";
 import { AdminCommands } from "./admin.js";
@@ -131,6 +138,7 @@ function validateRequest<T>(
 
 /** Consumer SDK entry point. Authentication is injected and never persisted by the SDK. */
 export class HitchletClient implements ComputeClient {
+  readonly leaseMonitoring: LeaseMonitoringClient;
   readonly admin: AdminCommands;
   readonly artifactSources: ArtifactSourceCommands;
   readonly session: Pick<SessionCommands, "create" | "me" | "logout">;
@@ -170,6 +178,7 @@ export class HitchletClient implements ComputeClient {
         : optionsOrFetch;
     this.options = options;
     this.http = new HttpTransport(baseUrl, options);
+    this.leaseMonitoring = new LeaseMonitoringClient(this.http);
     this.admin = new AdminCommands(this.http);
     this.artifactSources = new ArtifactSourceCommands(this.http);
     this.session = new SessionCommands(this.http);
