@@ -1,4 +1,5 @@
 import { PublicCloudPanel } from "./PublicCloudPanel.js";
+import { ArtifactSourceSettings } from "./ArtifactSourcesWorkspace.js";
 import React from "react";
 import {
   ComputeClientError,
@@ -909,9 +910,17 @@ export function TopologyWorkspace({
               },
               {
                 id: "config",
-                content: rootActions?.(
-                  addMachine ? created : undefined,
-                  connected,
+                content: (
+                  <>
+                    {!addMachine ? (
+                      <ArtifactSourceSettings
+                        client={client.artifactSources}
+                        disabled={!canWrite}
+                        onUnauthorized={onUnauthorized}
+                      />
+                    ) : null}
+                    {rootActions?.(addMachine ? created : undefined, connected)}
+                  </>
                 ),
               },
             ]}

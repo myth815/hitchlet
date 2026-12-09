@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import { ghcrOrigin, OciDigestSchema, type ArtifactRegistryCredential, type PublishArtifact } from "@hitchlet/contracts";
+import {
+    ghcrOrigin, OciDigestSchema, ToolPackDeclarationSchema,
+    type ArtifactDisplayMetadata, type ArtifactRegistryCredential, type PublishArtifact,
+} from "@hitchlet/contracts";
 import { z } from "zod";
 import type { ArtifactManifest, ArtifactRegistry, ArtifactUpload } from "./artifact-sources.js";
 
@@ -11,7 +14,35 @@ const emptyConfig: string = "application/vnd.oci.empty.v1+json";
 const toolPack: string = "application/vnd.hitchlet.toolpack.v1";
 const vmTemplate: string = "application/vnd.hitchlet.vm-template.v1";
 const manifestLimitBytes: number = 16 * 1024 * 1024;
+const metadataLimitBytes: number = 256 * 1024;
 const manifestTypes: string = [ociManifest, ociIndex, dockerManifest, dockerIndex].join(", ");
+const annotationsSchema: z.ZodType<Record<string, string>> = z.record(z.string(), z.string());
+const platformSchema: z.ZodType<RegistryPlatform> = z.object({ architecture: z.string().optional(), os: z.string().optional() });
+const imageConfigSchema: z.ZodType<RegistryImageConfig> = z.object({
+    architecture: z.string().optional(),
+    config: z.object({ Labels: annotationsSchema.nullish() }).nullish(),
+});
+
+/** Platform metadata from a Docker or OCI image index. */
+interface RegistryPlatform
+{
+    /** CPU architecture named by the index. */
+    readonly architecture?: string | undefined;
+    /** Operating system named by the index. */
+    readonly os?: string | undefined;
+}
+
+/** Display metadata from a Docker or OCI image configuration. */
+interface RegistryImageConfig
+{
+    /** CPU architecture of a single-platform image. */
+    readonly architecture?: string | undefined;
+    /** Image runtime configuration. */
+    readonly config?: {
+        /** OCI metadata stored as Docker image labels. */
+        readonly Labels?: Record<string, string> | null | undefined;
+    } | null | undefined;
+}
 /** Registry descriptor limited to identity, type and size. */
 interface RegistryDescriptor
 {
@@ -21,6 +52,10 @@ interface RegistryDescriptor
     readonly digest: string;
     /** Advertised payload size. */
     readonly size: number;
+    /** Optional OCI descriptor annotations. */
+    readonly annotations?: z.infer<typeof annotationsSchema> | undefined;
+    /** Platform advertised by an image index descriptor. */
+    readonly platform?: z.infer<typeof platformSchema> | undefined;
 }
 
 /** Parsed portion of a registry manifest or index. */
@@ -32,6 +67,8 @@ interface RegistryManifestDocument
     readonly mediaType?: string | undefined;
     /** Custom artifact category, when present. */
     readonly artifactType?: string | undefined;
+    /** Annotations attached to the manifest itself. */
+    readonly annotations?: z.infer<typeof annotationsSchema> | undefined;
     /** Descriptor of the configuration record. */
     readonly config?: RegistryDescriptor | undefined;
     /** Descriptors for blob payloads. */
@@ -53,11 +90,14 @@ const descriptor: z.ZodType<RegistryDescriptor> = z.object({
     mediaType: z.string().min(1),
     digest: OciDigestSchema,
     size: z.number().int().nonnegative(),
+    annotations: annotationsSchema.optional().catch(undefined),
+    platform: platformSchema.optional().catch(undefined),
 });
 const manifestDocument: z.ZodType<RegistryManifestDocument> = z.object({
     schemaVersion: z.literal(2),
     mediaType: z.enum([ociManifest, ociIndex, dockerManifest, dockerIndex]).optional(),
     artifactType: z.string().optional(),
+    annotations: annotationsSchema.optional().catch(undefined),
     config: descriptor.optional(),
     layers: z.array(descriptor).optional(),
     manifests: z.array(descriptor).optional(),
@@ -121,7 +161,7 @@ export class NativeOciRegistry implements ArtifactRegistry
      */
     public async inspect(origin: string, repository: string, reference: string, credential?: ArtifactRegistryCredential): Promise<ArtifactManifest>
     {
-        return new RegistrySession(origin, repository, credential, this.fetcher).manifest(reference);
+        return new RegistrySession(origin, repository, credential, this.fetcher).manifest(reference, true);
     }
 
     /**
@@ -258,9 +298,10 @@ class RegistrySession
     /**
      * Loads and hashes a manifest before extracting its verified type and size.
      * @param reference - Tag or digest.
+     * @param includeMetadata - Whether to inspect small metadata blobs for catalogue display.
      * @returns Manifest information.
      */
-    public async manifest(reference: string): Promise<ArtifactManifest>
+    public async manifest(reference: string, includeMetadata: boolean = false): Promise<ArtifactManifest>
     {
         const response: Response = await this.request(this.path("/manifests/" + reference), { headers: { Accept: manifestTypes } });
         if (!response.ok)
@@ -297,7 +338,75 @@ class RegistrySession
         {
             throw new ArtifactRegistryError("artifact_invalid");
         }
-        return { digest, kind, mediaType, sizeBytes };
+        const metadata: ArtifactDisplayMetadata | undefined = includeMetadata ? await this.metadata(value, kind) : undefined;
+        return { digest, kind, mediaType, sizeBytes, ...(metadata ? { metadata } : {}) };
+    }
+
+    /**
+     * Reads declared display details without fetching disk layers or image layers.
+     * @param value - Verified manifest document.
+     * @param kind - Artifact type identified from the manifest.
+     * @returns The available display details.
+     */
+    private async metadata(value: RegistryManifestDocument, kind: ArtifactManifest["kind"]): Promise<ArtifactDisplayMetadata>
+    {
+        if (kind !== "docker-image")
+        {
+            const declaration: RegistryDescriptor | undefined = value.layers?.find((layer: RegistryDescriptor): boolean =>
+                layer.mediaType === "application/json" && layer.annotations?.["org.opencontainers.image.title"] === "manifest.json",
+            );
+            const parsed: z.ZodSafeParseResult<PublishArtifact["declaration"]> = ToolPackDeclarationSchema.safeParse(await this.metadataBlob(declaration));
+            if (parsed.success)
+            {
+                const description: string | undefined = parsed.data.description?.trim();
+                return {
+                    name: parsed.data.name, version: parsed.data.version, architectures: [parsed.data.architecture],
+                    ...(description ? { description } : {}),
+                };
+            }
+            return displayAnnotations(value.annotations);
+        }
+
+        const config: z.ZodSafeParseResult<RegistryImageConfig> = imageConfigSchema.safeParse(await this.metadataBlob(value.config));
+        const architectures: string[] = [...new Set<string>([
+            ...(value.manifests ?? []).filter((item: RegistryDescriptor): boolean => item.platform?.os !== "unknown")
+                .map((item: RegistryDescriptor): string | undefined => item.platform?.architecture),
+            config.data?.architecture,
+        ].filter((architecture: string | undefined): architecture is string =>
+            !!architecture && architecture !== "unknown" && /^[a-z0-9][a-z0-9_.-]{0,31}$/u.test(architecture),
+        ))].slice(0, 32);
+        return {
+            ...displayAnnotations({ ...config.data?.config?.Labels, ...value.annotations }),
+            ...(architectures.length > 0 ? { architectures } : {}),
+        };
+    }
+
+    /**
+     * Reads a bounded metadata blob and accepts it only if it matches the manifest descriptor.
+     * @param item - Descriptor of a declaration or image configuration.
+     * @returns Parsed metadata if available.
+     */
+    private async metadataBlob(item: RegistryDescriptor | undefined): Promise<unknown>
+    {
+        if (!item || item.size > metadataLimitBytes)
+        {
+            return undefined;
+        }
+        try
+        {
+            const response: Response = await this.request(this.path("/blobs/" + item.digest));
+            if (!response.ok)
+            {
+                await response.body?.cancel();
+                return undefined;
+            }
+            const bytes: Buffer = await readManifest(response, metadataLimitBytes);
+            return bytes.length === item.size && sha(bytes) === item.digest ? parseJson(bytes.toString("utf8")) : undefined;
+        }
+        catch
+        {
+            return undefined;
+        }
     }
 
     /**
@@ -412,9 +521,10 @@ class RegistrySession
 /**
  * Reads a manifest with bounded allocation independently from binary blob uploads.
  * @param response - Successful remote manifest response.
+ * @param limit - Maximum bytes to buffer.
  * @returns Exact manifest bytes for descriptor digest validation.
  */
-async function readManifest(response: Response): Promise<Buffer>
+async function readManifest(response: Response, limit: number = manifestLimitBytes): Promise<Buffer>
 {
     if (!response.body)
     {
@@ -433,7 +543,7 @@ async function readManifest(response: Response): Promise<Buffer>
                 return Buffer.concat(chunks, length);
             }
             length += next.value.byteLength;
-            if (length > manifestLimitBytes)
+            if (length > limit)
             {
                 await reader.cancel();
                 throw new ArtifactRegistryError("artifact_invalid");
@@ -472,6 +582,23 @@ function parseJson(json: string): unknown
     {
         return undefined;
     }
+}
+
+/**
+ * Converts standard OCI annotations to bounded display fields.
+ * @param annotations - Metadata declared on an artifact or in its configuration.
+ * @returns Display details with blank and oversized values omitted.
+ */
+function displayAnnotations(annotations?: Record<string, string>): ArtifactDisplayMetadata
+{
+    const name: string | undefined = annotations?.["org.opencontainers.image.title"]?.trim();
+    const version: string | undefined = annotations?.["org.opencontainers.image.version"]?.trim();
+    const description: string | undefined = annotations?.["org.opencontainers.image.description"]?.trim();
+    return {
+        ...(name && name.length <= 255 ? { name } : {}),
+        ...(version && version.length <= 128 ? { version } : {}),
+        ...(description && description.length <= 1600 ? { description } : {}),
+    };
 }
 
 /**

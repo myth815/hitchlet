@@ -16,6 +16,7 @@ import { z } from "zod";
 import { apiError, parseInput } from "./requests.js";
 
 const sourceParams = z.object({ sourceId: ArtifactSourceIdSchema });
+const catalogueQuery = z.object({ display: z.literal("1").optional() });
 const root = "/v1/admin/artifact-sources";
 const uploadHeader = z.string().regex(/^[A-Za-z0-9_-]+$/u).max(7000);
 
@@ -34,7 +35,8 @@ export function registerArtifactSourceRoutes(
     app.addContentTypeParser("application/octet-stream", (_request, body, done): void => done(null, body));
     app.get(root, async (request: FastifyRequest, reply: FastifyReply) => {
         await requireAdmin(request);
-        return reply.send(await sources.catalogue());
+        const { display } = parseInput(catalogueQuery, request.query);
+        return reply.send(await sources.catalogue(display === "1"));
     });
     app.put(root + "/:sourceId", async (request: FastifyRequest, reply: FastifyReply) => {
         await requireAdmin(request, true);

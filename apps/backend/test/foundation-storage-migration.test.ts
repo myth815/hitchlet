@@ -44,7 +44,7 @@ async function checkHostSetupUpgrade(): Promise<void>
         markVersionEight(directory, "Durable physical host installation and removal progress", true);
 
         storage = await openStorageForRestore(directory);
-        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 20n });
+        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 21n });
         expect(await storage.get("SELECT id FROM host_setups")).toEqual({ id: "host-fixture" });
         expect(await storage.all("SELECT id FROM foundation_ticket_ledgers")).toEqual([]);
         const backups: string[] = await readdir(join(directory, "backups"));
@@ -80,7 +80,7 @@ async function checkLedgerUpgrade(): Promise<void>
         markVersionEight(directory, "Foundation resource contract ledgers", false);
 
         storage = await openStorage(directory);
-        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 20n });
+        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 21n });
         expect(await new SQLiteHitchletTicketLedger(storage).read("fixture")).toEqual(before);
         expect(await storage.get("SELECT snapshot_json FROM foundation_ticket_ledgers WHERE id = ?", ["fixture"])).toEqual(snapshot);
     }

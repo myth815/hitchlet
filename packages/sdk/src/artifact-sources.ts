@@ -1,7 +1,7 @@
 import {
-    ArtifactSourceCatalogueSchema, ArtifactSourceCheckSchema, ArtifactSourceIdSchema, ArtifactSourceSchema,
+    ArtifactSourceCatalogueSchema, ArtifactSourceDisplayCatalogueSchema, ArtifactSourceCheckSchema, ArtifactSourceIdSchema, ArtifactSourceSchema,
     PublishArtifactSchema, RegisterArtifactSchema, SaveArtifactSourceSchema, SourceArtifactSchema,
-    type ArtifactSource, type ArtifactSourceCatalogue, type PublishArtifact, type RegisterArtifact,
+    type ArtifactSource, type ArtifactSourceCatalogue, type ArtifactSourceDisplayCatalogue, type PublishArtifact, type RegisterArtifact,
     type SaveArtifactSource, type SourceArtifact,
 } from "@hitchlet/contracts";
 import type { HttpTransport } from "./transport.js";
@@ -20,6 +20,13 @@ export class ArtifactSourceCommands
     public async list(): Promise<ArtifactSourceCatalogue>
     {
         return this.transport.request(root, "GET", undefined, (value: unknown) => ArtifactSourceCatalogueSchema.parse(value));
+    }
+
+    /** @returns Registered artifact versions with the available display details. */
+    public async listForDisplay(): Promise<ArtifactSourceDisplayCatalogue>
+    {
+        return this.transport.request(root + "?display=1", "GET", undefined,
+            (value: unknown) => ArtifactSourceDisplayCatalogueSchema.parse(value));
     }
 
     /**

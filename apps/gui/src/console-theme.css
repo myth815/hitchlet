@@ -703,20 +703,177 @@
   }
 }
 
-.sources-workspace { display: grid; gap: 1rem; max-width: 72rem; }
-.sources-heading, .source-actions, .source-entry-button { display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap; }
-.sources-heading { justify-content: space-between; }
-.sources-heading h2, .source-artifacts h3 { margin: 0; }
-.source-entry { border: 1px solid var(--line, #516160); border-radius: 0.75rem; overflow: hidden; overflow-wrap: anywhere; }
-.source-entry-button { justify-content: space-between; text-align: left; width: 100%; border: 0; border-radius: 0; padding: 0.85rem 1rem; }
-.source-entry-button small { display: block; margin-top: 0.2rem; }
-.source-details { display: grid; gap: 1rem; padding: 1rem; }
-.source-facts, .source-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 0.75rem; margin: 0; }
-.source-facts dd { margin: 0.25rem 0 0; }
-.source-form { padding: 0.85rem; border: 1px solid var(--line, #516160); border-radius: 0.55rem; align-items: end; }
-.source-form label { display: grid; gap: 0.3rem; min-width: 0; }
-.source-form input, .source-form select { min-width: 0; }
-.source-form button { justify-self: start; }
-.source-artifacts ul { padding: 0; margin-bottom: 0; list-style: none; }
-.source-artifacts li { padding: 0.6rem 0; border-top: 1px solid var(--line, #516160); }
-.source-artifacts li code { display: block; margin-top: 0.25rem; }
+.sources-workspace {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.artifact-toolbar,
+.artifact-filters,
+.source-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.artifact-toolbar {
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.artifact-filters input {
+  width: min(260px, 100%);
+  min-width: 0;
+}
+
+.artifact-toolbar .artifact-publish {
+  border-color: var(--accent);
+  background: var(--accent-fill);
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.artifact-table-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.artifact-table {
+  width: 100%;
+  min-width: 660px;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+}
+
+.artifact-table thead {
+  background: var(--surface-inset);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.artifact-table th,
+.artifact-table td {
+  padding: 11px 14px;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.artifact-table thead th {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.artifact-table thead th:first-child {
+  width: 27%;
+}
+
+.artifact-table thead th:nth-child(2) {
+  width: 105px;
+}
+
+.artifact-table thead th:nth-child(3),
+.artifact-table thead th:nth-child(4) {
+  width: 15%;
+}
+
+.artifact-table tbody tr {
+  border-top: 1px solid var(--line);
+}
+
+.artifact-table tbody tr:hover {
+  background: var(--raised);
+}
+
+.artifact-table tbody th {
+  font-weight: 650;
+}
+
+.artifact-table td:last-child {
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+
+.artifact-table .artifact-empty {
+  padding: 28px 14px;
+  text-align: center;
+}
+
+.artifact-source-settings {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.artifact-source-settings h3 {
+  margin: 0;
+}
+
+.artifact-source-facts dd {
+  overflow-wrap: anywhere;
+}
+
+.artifact-source-facts small {
+  display: block;
+  color: var(--muted);
+}
+
+.source-form {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--surface-inset);
+}
+
+.source-form fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  align-items: end;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.artifact-source-settings fieldset {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.source-form label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.source-form label.source-check {
+  display: flex;
+  align-items: center;
+}
+
+.source-form input,
+.source-form select {
+  min-width: 0;
+}
+
+.source-form button {
+  justify-self: start;
+}
+
+@media (max-width: 640px) {
+  .artifact-filters {
+    flex: 1 1 100%;
+  }
+
+  .artifact-filters input {
+    width: 100%;
+  }
+
+  .artifact-filters select {
+    flex: 1;
+  }
+}

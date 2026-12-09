@@ -20,7 +20,7 @@ let db: Database.Database | undefined;
 let migrating = false;
 import { assertRetiredDockerWorkDrained, migrateDockerExecution } from "./docker-execution-migration.js";
 
-const storageSchemaVersion: number = 20;
+const storageSchemaVersion: number = 21;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -393,6 +393,13 @@ async function open(): Promise<void> {
   if (applied?.version === 19n) {
     db.exec(await readFile(
       join(dirname(fileURLToPath(import.meta.url)), "migrations/020-artifact-sources.sql"),
+      "utf8",
+    ));
+    applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };
+  }
+  if (applied?.version === 20n) {
+    db.exec(await readFile(
+      join(dirname(fileURLToPath(import.meta.url)), "migrations/021-artifact-display-metadata.sql"),
       "utf8",
     ));
     applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };

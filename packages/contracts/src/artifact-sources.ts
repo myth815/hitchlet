@@ -97,12 +97,27 @@ export const SourceArtifactSchema = z.object({
 }).strict();
 export type SourceArtifact = z.infer<typeof SourceArtifactSchema>;
 
+/** Human-readable details captured while verifying a registry artifact. */
+export const ArtifactDisplayMetadataSchema = z.object({
+    name: z.string().trim().min(1).max(255).optional(),
+    version: z.string().trim().min(1).max(128).optional(),
+    architectures: z.array(z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,31}$/u)).max(32).optional(),
+    description: z.string().trim().min(1).max(1600).optional(),
+}).strict();
+export type ArtifactDisplayMetadata = z.infer<typeof ArtifactDisplayMetadataSchema>;
+
+/** Catalogue projection with optional details for older registrations. */
+export const ListedSourceArtifactSchema = SourceArtifactSchema.extend({ metadata: ArtifactDisplayMetadataSchema.optional() });
+export type ListedSourceArtifact = z.infer<typeof ListedSourceArtifactSchema>;
+
 /** Source list and its immutable registrations. */
 export const ArtifactSourceCatalogueSchema = z.object({
     sources: z.array(ArtifactSourceSchema),
     artifacts: z.array(SourceArtifactSchema),
 }).strict();
 export type ArtifactSourceCatalogue = z.infer<typeof ArtifactSourceCatalogueSchema>;
+export const ArtifactSourceDisplayCatalogueSchema = ArtifactSourceCatalogueSchema.extend({ artifacts: z.array(ListedSourceArtifactSchema) });
+export type ArtifactSourceDisplayCatalogue = z.infer<typeof ArtifactSourceDisplayCatalogueSchema>;
 
 /** Registry API availability results for the original source and private cache. */
 export const ArtifactSourceCheckSchema = z.object({

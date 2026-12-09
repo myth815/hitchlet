@@ -327,7 +327,7 @@ describe("persistent isolated power previews", () => {
     );
     expect(
       await f.db.get("SELECT max(version) AS version FROM schema_migrations"),
-    ).toEqual({ version: 20n });
+    ).toEqual({ version: 21n });
     expect(await f.db.get("PRAGMA integrity_check")).toEqual({
       integrity_check: "ok",
     });

@@ -314,6 +314,7 @@ export function openApiDocument() {
       "/v1/admin/artifact-sources": {
         get: {
           summary: "List configured OCI sources and immutable artifact registrations",
+          parameters: [parameter("display", "query", { type: "string", enum: ["1"] })],
           responses: { "200": response("Artifact source catalogue"), ...errors },
         },
       },

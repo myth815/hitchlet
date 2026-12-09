@@ -41,10 +41,15 @@ async function checkRegistrationFence(): Promise<void>
         expect(await store.register({ ...artifact, digest: "sha256:" + "b".repeat(64) }, 0)).toBeUndefined();
         expect(await store.register(artifact, 1)).toEqual(artifact);
         expect(await store.listArtifacts()).toEqual([artifact]);
+        const metadata = { name: "Probe", version: "1.0.0", architectures: ["arm64"], description: "Cache verification" };
+        expect(await store.register(artifact, 1, metadata)).toEqual(artifact);
+        const pinned: SourceArtifact = { ...artifact, reference: artifact.digest };
+        expect(await store.register(pinned, 1)).toEqual(pinned);
         await db.close();
         db = await openStorage(temporary);
         const reopened: SQLiteArtifactSourceStore = new SQLiteArtifactSourceStore(db);
-        expect(await reopened.listArtifacts()).toEqual([artifact]);
+        expect(await reopened.listArtifacts()).toEqual([pinned]);
+        expect(await reopened.listArtifacts(true)).toEqual([{ ...pinned, metadata }]);
         expect(await reopened.find("ghcr")).toEqual(record);
     }
     finally

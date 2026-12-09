@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi, type Mock } from "vitest";
 import { ghcrOrigin, type PublishArtifact, type SourceArtifact } from "@hitchlet/contracts";
 import {
@@ -45,6 +46,7 @@ describe("OCI artifact source review", () =>
     it("rejects a manifest body larger than the bounded parser can accept", checkLargeManifest);
     it("disallows automatic redirect of replayable publication bodies", checkUploadRedirect);
     it("finishes a GHCR blob at its same-repository singular upload path", checkGhcrUploadLocation);
+    it("reads and verifies the tool declaration by digest without fetching its disk", checkToolDeclaration);
 });
 
 /**
@@ -141,4 +143,29 @@ async function checkGhcrUploadLocation(): Promise<void>
     const put: URL = new URL(location, ghcrOrigin);
     put.searchParams.set("digest", "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
     expect(fetcher).toHaveBeenNthCalledWith(4, put, expect.objectContaining({ method: "PUT", redirect: "error" }));
+}
+
+/**
+ * Exercises a declaration read from a previously published tool pack.
+ */
+async function checkToolDeclaration(): Promise<void>
+{
+    const description: string = "Private cache probe";
+    const declaration: string = JSON.stringify({ ...input.declaration, description });
+    const digest: string = `sha256:${createHash("sha256").update(declaration).digest("hex")}`;
+    const body: string = JSON.stringify({
+        schemaVersion: 2, mediaType: manifest.mediaType, artifactType: "application/vnd.hitchlet.toolpack.v1",
+        layers: [
+            { digest, size: Buffer.byteLength(declaration), mediaType: "application/json", annotations: { "org.opencontainers.image.title": "manifest.json" } },
+            { digest: sha, size: 4194304, mediaType: "application/vnd.hitchlet.disk.ext4" },
+        ],
+    });
+    const fetcher: Mock<typeof fetch> = vi.fn<typeof fetch>()
+        .mockImplementationOnce(async (): Promise<Response> => new Response(body))
+        .mockImplementationOnce(async (): Promise<Response> => new Response(declaration));
+    await expect(new NativeOciRegistry(fetcher).inspect(ghcrOrigin, input.repository, input.tag)).resolves.toMatchObject({
+        metadata: { name: "Probe", version: "1.0.0", architectures: ["arm64"], description },
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenNthCalledWith(2, new URL(`/v2/${input.repository}/blobs/${digest}`, ghcrOrigin), expect.anything());
 }

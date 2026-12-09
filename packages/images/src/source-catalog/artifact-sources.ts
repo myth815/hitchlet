@@ -2,11 +2,13 @@ import {
     ArtifactRegistryCredentialSchema,
     defaultArtifactSourceId,
     ghcrOrigin,
+    type ArtifactDisplayMetadata,
     type ArtifactRegistryCredential,
     type ArtifactSource,
     type ArtifactSourceCatalogue,
     type PublishArtifact,
     type RegisterArtifact,
+    type ListedSourceArtifact,
     type SaveArtifactSource,
     type SourceArtifact,
 } from "@hitchlet/contracts";
@@ -55,14 +57,16 @@ export interface ArtifactSourceStore
      * Pins a verified artifact against its observed source version.
      * @param artifact - Verified immutable reference.
      * @param sourceVersion - Version observed before the registry operation.
+     * @param metadata - Display details confirmed by the registry or the publisher.
      * @returns Persisted entry when the source version matches.
      */
-    register(artifact: SourceArtifact, sourceVersion: number): Promise<SourceArtifact | undefined>;
+    register(artifact: SourceArtifact, sourceVersion: number, metadata?: ArtifactDisplayMetadata): Promise<SourceArtifact | undefined>;
     /**
      * Lists immutable registrations.
+     * @param includeDisplay - Whether to include display metadata in the result.
      * @returns Catalogue entries.
      */
-    listArtifacts(): Promise<readonly SourceArtifact[]>;
+    listArtifacts(includeDisplay?: boolean): Promise<readonly ListedSourceArtifact[]>;
 }
 
 /** A seekable upload spooled by the transport adapter. */
@@ -85,6 +89,8 @@ export interface ArtifactManifest
     readonly sizeBytes: number;
     /** Verified category. */
     readonly kind: SourceArtifact["kind"];
+    /** Details declared by the verified OCI manifest or one of its small metadata blobs. */
+    readonly metadata?: ArtifactDisplayMetadata;
 }
 
 /** Registry calls used by the catalogue, isolated from the storage port. */
@@ -162,11 +168,14 @@ export class ArtifactSources
 
     /**
      * Reads configured sources and verified immutable entries.
+     * @param includeDisplay - Whether to include human-readable artifact details.
      * @returns Catalogue including the built-in GHCR identity.
      */
-    public async catalogue(): Promise<ArtifactSourceCatalogue>
+    public async catalogue(includeDisplay: boolean = false): Promise<ArtifactSourceCatalogue>
     {
-        const [records, artifacts]: [readonly ArtifactSourceRecord[], readonly SourceArtifact[]] = await Promise.all([this.store.list(), this.store.listArtifacts()]);
+        const [records, artifacts]: [readonly ArtifactSourceRecord[], readonly ListedSourceArtifact[]] = await Promise.all([
+            this.store.list(), this.store.listArtifacts(includeDisplay),
+        ]);
         const sources: ArtifactSource[] = records.map((record: ArtifactSourceRecord): ArtifactSource => record.source);
         if (!sources.some((source: ArtifactSource): boolean => source.id === defaultArtifactSourceId))
         {
@@ -287,7 +296,12 @@ export class ArtifactSources
         {
             const credential: ArtifactRegistryCredential | undefined = await this.credential(record);
             const manifest: ArtifactManifest = await this.registry.publish(record.source.origin, input, upload, credential);
-            return await this.record(record, { kind: input.kind, repository: input.repository, reference: input.tag }, manifest);
+            const declaration: PublishArtifact["declaration"] = input.declaration;
+            const description: string | undefined = declaration.description?.trim();
+            return await this.record(record, { kind: input.kind, repository: input.repository, reference: input.tag }, manifest, {
+                name: declaration.name, version: declaration.version, architectures: [declaration.architecture],
+                ...(description ? { description } : {}),
+            });
         }
         finally
         {
@@ -300,9 +314,10 @@ export class ArtifactSources
      * @param record - Source captured before talking to the registry.
      * @param input - User-selected repository, kind and reference.
      * @param manifest - Verified remote manifest facts.
+     * @param details - Optional declaration supplied with a publication.
      * @returns Durable catalogue entry.
      */
-    private async record(record: ArtifactSourceRecord, input: RegisterArtifact, manifest: ArtifactManifest): Promise<SourceArtifact>
+    private async record(record: ArtifactSourceRecord, input: RegisterArtifact, manifest: ArtifactManifest, details?: ArtifactDisplayMetadata): Promise<SourceArtifact>
     {
         if (manifest.kind !== input.kind)
         {
@@ -312,7 +327,12 @@ export class ArtifactSources
             ...input, sourceId: record.source.id, digest: manifest.digest,
             mediaType: manifest.mediaType, sizeBytes: manifest.sizeBytes,
         };
-        const saved: SourceArtifact | undefined = await this.store.register(artifact, record.source.version);
+        const metadata: ArtifactDisplayMetadata = {
+            ...(input.reference.startsWith("sha256:") ? {} : { version: input.reference }),
+            ...manifest.metadata,
+            ...details,
+        };
+        const saved: SourceArtifact | undefined = await this.store.register(artifact, record.source.version, metadata);
         if (!saved)
         {
             throw new ApplicationError("conflict");

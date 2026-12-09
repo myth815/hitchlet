@@ -67,6 +67,82 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+it("edits and validates GHCR from the Hitchlet root configuration", async () => {
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  vi.spyOn(client.admin, "machines").mockResolvedValue([]);
+  vi.spyOn(client.admin.inventory, "cloudAccounts").mockResolvedValue({
+    credentialsAvailable: true,
+    accounts: [],
+    providers: [],
+  });
+  const source = {
+    id: "ghcr",
+    name: "GitHub Container Registry",
+    origin: "https://ghcr.io",
+    cacheOrigin: null,
+    version: 1,
+    hasCredential: true,
+  };
+  const cacheOrigin = "https://nora.example.com";
+  vi.spyOn(client.artifactSources, "list").mockResolvedValue({
+    sources: [source],
+    artifacts: [],
+  });
+  const save = vi
+    .spyOn(client.artifactSources, "save")
+    .mockResolvedValue({ ...source, version: 2, cacheOrigin });
+  const check = vi
+    .spyOn(client.artifactSources, "check")
+    .mockResolvedValue({ origin: true, cache: true });
+  window.history.replaceState(
+    null,
+    "",
+    "/environments?view=topology&resource=hitchlet",
+  );
+  const host = await mount(
+    <TopologyWorkspace
+      client={client}
+      route={workspaceRoute(window.location)}
+      navigate={vi.fn()}
+      connection="connected"
+      canWrite
+      refreshRevision={0}
+      onUnauthorized={vi.fn()}
+    />,
+  );
+  await act(async () =>
+    host
+      .querySelector<HTMLButtonElement>('button[role="tab"]:last-child')!
+      .click(),
+  );
+  const panel = host.querySelector('[aria-label="制品源设置"]')!;
+  const click = (label: string) =>
+    act(async () => {
+      const button = Array.from(panel.querySelectorAll("button")).find(
+        (item) => item.textContent === label,
+      );
+      expect(button).toBeDefined();
+      button!.click();
+    });
+  await click("编辑源");
+  panel.querySelector<HTMLInputElement>('input[name="cacheOrigin"]')!.value =
+    cacheOrigin;
+  await click("保存源");
+  expect(save).toHaveBeenCalledWith("ghcr", {
+    name: source.name,
+    origin: source.origin,
+    version: 1,
+    cacheOrigin,
+  });
+  await click("验证连接");
+  expect(check).toHaveBeenCalledWith("ghcr");
+  expect(panel.querySelector('[role="status"]')?.textContent).toContain(
+    "NORA 可达",
+  );
+});
+
 it("manages public cloud accounts through the public cloud node", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },
