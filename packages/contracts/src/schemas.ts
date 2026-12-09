@@ -4,6 +4,7 @@ import {
   TicketReadyInventorySchema,
 } from "./ready-inventory.js";
 import { z } from "zod";
+import { StartupToolsSchema } from "./tool-pack.js";
 import { EnvironmentLifecycleSchema } from "./environment-lifecycle.js";
 import {
   CleanupProofQuerySchema,
@@ -210,6 +211,7 @@ export const AcquireRequestSchema = z
       )
       .optional(),
     storage: z.array(StorageRequestSchema).optional(),
+    startupTools: StartupToolsSchema.optional(),
     access: AccessRequestSchema.optional(),
     lease: LeaseRequestSchema.optional(),
     labels: z.record(z.string(), z.string().max(1024)).optional(),
@@ -437,6 +439,7 @@ export const AcceptedAcquireRequestSchema = z
       ]),
     ),
     storage: z.array(StorageRequestSchema),
+    startupTools: StartupToolsSchema.optional(),
     access: AccessRequestSchema,
     lease: acceptedLeaseSchema,
     labels: z.record(z.string(), z.string()),

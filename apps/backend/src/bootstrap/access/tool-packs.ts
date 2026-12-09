@@ -2,6 +2,7 @@ import { LeaseTiming } from "@hitchlet/leases";
 import {
   ToolPackActivations,
   type AttachToolPackAtRuntime,
+  type DetachToolPackAtRuntime,
   type ResolveToolPackAtRuntime,
   type ToolPackRegistry,
 } from "@hitchlet/tooling";
@@ -24,6 +25,7 @@ export function createToolPackActivations(
   registry: ToolPackRegistry,
   attach: AttachToolPackAtRuntime,
   resolve?: ResolveToolPackAtRuntime,
+  detach?: DetachToolPackAtRuntime,
 ): ToolPackActivations {
   return new ToolPackActivations(
     new SQLiteToolActivationStore(storage),
@@ -33,5 +35,6 @@ export function createToolPackActivations(
     attach,
     undefined,
     resolve,
+    detach,
   );
 }

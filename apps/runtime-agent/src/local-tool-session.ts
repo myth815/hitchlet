@@ -19,6 +19,7 @@ import {
   ToolPackOciSourceSchema,
   toolPackMountPath,
   type ToolPackActivation,
+  type StartupToolReceipt,
 } from "@hitchlet/contracts";
 import {
   RuntimeToolPackKind,
@@ -266,7 +267,7 @@ export function createLocalToolServer(
   mountForLease(tool: string, request: ExternalTool): Promise<AttachResult>;
   unmountForLease(tool: string, request: ExternalTool): Promise<void>;
   recoverEntries(): Promise<void>;
-  startupReady(containerId: string): Promise<boolean>;
+  startupReady(containerId: string): Promise<StartupToolReceipt[] | null>;
   resolveRelease(tool: string): { version: string; digest: string } | null;
 } {
   const packs = validateLocalToolLaunchPlan(config.packages);
@@ -529,9 +530,10 @@ export function createLocalToolServer(
   async function verifyStartup(
     containerId: string,
     expected?: string,
-  ): Promise<boolean> {
-    if (!config.startup) return false;
-    if (!config.startup.required.length) return true;
+  ): Promise<StartupToolReceipt[] | null> {
+    if (!config.startup) return null;
+    if (!config.startup.required.length) return [];
+    const verified = new Map<string, StartupToolReceipt>();
     expected ??= recordFor(containerId, await config.inspect());
     for (const tool of config.startup.required) {
       const release = locate(tool);
@@ -543,7 +545,7 @@ export function createLocalToolServer(
       if (
         !(await entriesActive(activationPaths(release, activation), expected))
       )
-        return false;
+        return null;
       if (
         !(await config.startup.verify(
           containerId,
@@ -552,9 +554,17 @@ export function createLocalToolServer(
           pack.digest,
         ))
       )
-        return false;
+        return null;
+      verified.set(toolId + "@" + pack.version, {
+        toolId,
+        version: pack.version,
+        digest: pack.digest,
+        ...("source" in pack
+          ? { manifestDigest: pack.source.manifestDigest }
+          : {}),
+      });
     }
-    return true;
+    return [...verified.values()];
   }
 
   async function apply(
@@ -571,7 +581,7 @@ export function createLocalToolServer(
         throw new ToolRequestError("unknown_tool_route", 404);
       const expected = recordFor(lease.containerId, await config.inspect());
       await recoverEntries(expected);
-      if (!(await verifyStartup(lease.containerId, expected)))
+      if ((await verifyStartup(lease.containerId, expected)) === null)
         throw new ToolRequestError("tool_not_active", 409);
       assertCommandActive();
       await config.startup.confirm(lease.containerId);

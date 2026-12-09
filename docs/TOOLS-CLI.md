@@ -43,7 +43,7 @@ Docker 中 `hitchlet init` 执行时容器已经是 `running`。它通过启动�
 
 初始化期间 Runtime socket 尚未恢复、响应中断或暂时无法确认结果时，CLI 在 30 秒内重试同一个挂载或就绪请求。Controller 在原预配期限内重新观察同一容器，期间可以处理其他租约。工具绑定和分配根目录读回已清除后即可确认回收。共享循环设备缓存单独清理，Agent 重启时会回收已无分配引用的缓存。
 
-Docker 节点在已冻结的 `runtimeProfile.toolSession` 中设置 `required`，例如 `["node@24.22.3", "pnpm@11.25.0"]`。发布验证和正式租约都把镜像原有的入口和参数交给 `hitchlet init`。可按节点在 `startupDigests` 中为所需工具引用指定磁盘摘要，验证和交付都会核对该摘要。交付检查会核对原容器、代次和完整启动配置，并重新读回启动工具的挂载及所有已声明的命令入口。镜像声明了 Docker `HEALTHCHECK` 时，还要等到应用健康状态为 `healthy`。旧的 `toolPacksEnabled` 继续提供原有的只读工具根目录。
+Docker 节点在已冻结的 `runtimeProfile.toolSession` 中设置 `required`，例如 `["node@24.22.3", "pnpm@11.25.0"]`。申请租约或验证待发布镜像时可传入 `startupTools: [{ toolId: "node", version: "24.22.3" }, { toolId: "pnpm", version: "11.25.0" }]`。指定版本按列表顺序叠加到节点的必需工具，省略字段会沿用节点配置。受理请求保留原清单。交付后 `ticketEvidence.readyInventory` 在原租约证据中返回 `startupTools`，分别记录已验证的版本、磁盘摘要 `digest` 和 OCI 制品的 `manifestDigest`。发布验证和正式租约都把镜像原有的入口和参数交给 `hitchlet init`。可按节点在 `startupDigests` 中为所需工具引用指定磁盘摘要，验证和交付都会核对该摘要。交付检查会核对原容器、代次和完整启动配置，并重新读回启动工具的挂载及所有已声明的命令入口。镜像声明了 Docker `HEALTHCHECK` 时，还要等到应用健康状态为 `healthy`。旧的 `toolPacksEnabled` 继续提供原有的只读工具根目录。
 
 Runtime Agent 的 `toolPacks.session.cli` 支持 `{ "diskDigest": "sha256:…", "digest": "sha256:…" }`。`diskDigest` 必须在 `toolPacks.packs.hitchlet` 的批准列表中，`digest` 用于独立校验磁盘内的 `bin/hitchlet`。预置 CLI 使用 `{ "path": "/absolute/path/to/hitchlet", "digest": "sha256:…" }`。
 
@@ -79,7 +79,7 @@ Python 的 `3.14.11-r1` 是 OCI 打包修订，租约内的工具版本仍是 `3
 
 使用现有 Alpine 工具包的 Ubuntu 节点可以在 `toolSession` 设置 `musl: true`。Runtime Agent 用 `toolPacks.session.muslLoader` 核对宿主机上对应架构的加载器路径和 SHA-256，Provider 再把加载器只读绑定到工作负载的标准路径。Runtime 实际执行包内的每个已声明程序，可用一组共用的探测参数，也可按程序指定。全部通过后才发布命令入口。探测失败返回 `tool_execution_unconfirmed`，启动工具探测失败时无法获得交付回执。
 
-命令目录和挂载回执里的 `bin/` 入口持有同一个版本的共享文件锁。启动器在工具运行期间持有锁，子进程也可以继承。在卸载前，Runtime 先撤下入口，再确认锁和 Linux 进程引用均已释放。脚本工具通过单独挂载的解释器执行时仍保有原工具的锁。对于受管会话，Controller 的 `mountToolPack` 从租约所属 Runtime 的冻结会话解析默认版本和平台摘要，再持久化挂载请求。TurboCLI 可以沿用 `/opt/hitchlet-tools/vscode/bin/code-server`。
+命令目录和挂载回执里的 `bin/` 入口持有同一个版本的共享文件锁。启动器在工具运行期间持有锁，子进程也可以继承。在卸载前，Runtime 先撤下入口，再确认锁和 Linux 进程引用均已释放。脚本工具通过单独挂载的解释器执行时仍保有原工具的锁。对于受管会话，Controller 的 `mountToolPack` 从租约所属 Runtime 的冻结会话解析默认版本和平台摘要，再持久化挂载请求。TurboCLI 可以沿用 `/opt/hitchlet-tools/vscode/bin/code-server`。关闭 IDE 并等待进程退出后，调用 `ticketCapabilities.unmountToolPack(ticketId, "vscode", { leaseId, generation, mountOperationId }, { idempotencyKey })`。使用原挂载回执的 `operationId` 作为 `mountOperationId`。忙碌时返回 `tool_busy`，结果未知时返回 `tool_pack_unmount_unconfirmed`，两者均可用原键重试。再次打开使用新的挂载键，旧的挂载或卸载重放仍指向原操作。
 
 Linux Docker 的验收使用真实引擎、实际只读 ext4、TurboCLI Worker 与代码服务。覆盖启动等待、IDE 挂载启动、停用后占用时卸载失败、停止后重试成功，并核对原 Worker 还在同一容器内工作。
 

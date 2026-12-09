@@ -2,6 +2,8 @@ import {
   ToolPackIdSchema,
   ToolPackMountReceiptSchema,
   ToolPackMountRequestSchema,
+  ToolPackUnmountRequestSchema,
+  ToolPackUnmountReceiptSchema,
 } from "@hitchlet/contracts";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -9,6 +11,7 @@ import { apiError, parseInput } from "./requests.js";
 import type { IdentifyRequest } from "./http-authenticator.js";
 import {
   ToolMountUnconfirmed,
+  ToolUnmountUnconfirmed,
   type ToolPackActivations,
 } from "@hitchlet/tooling";
 
@@ -51,10 +54,23 @@ export function registerToolPackRoutes(
     const key = request.headers["idempotency-key"];
     if (typeof key !== "string" || !key || key.length > 200)
       throw new RangeError("Invalid Idempotency-Key");
-    const body = parseInput(ToolPackMountRequestSchema, request.body);
+
     const ticketId = parseInput(z.string().uuid(), request.params.ticketId);
     const toolId = parseInput(ToolPackIdSchema, request.params.toolId);
     try {
+      if (request.method === "DELETE") {
+        const receipt = await tools.unmount(
+          actor.consumerId,
+          ticketId,
+          toolId,
+          key,
+          parseInput(ToolPackUnmountRequestSchema, request.body),
+        );
+        return reply
+          .header("Cache-Control", "no-store")
+          .send(ToolPackUnmountReceiptSchema.parse(receipt));
+      }
+      const body = parseInput(ToolPackMountRequestSchema, request.body);
       const receipt = await tools.mount(
         actor.consumerId,
         ticketId,
@@ -66,19 +82,34 @@ export function registerToolPackRoutes(
         .header("Cache-Control", "no-store")
         .send(ToolPackMountReceiptSchema.parse(receipt));
     } catch (error: unknown) {
-      if (!(error instanceof ToolMountUnconfirmed)) throw error;
+      if (
+        !(
+          error instanceof ToolMountUnconfirmed ||
+          error instanceof ToolUnmountUnconfirmed
+        )
+      )
+        throw error;
       request.log.warn(
         {
           causeName:
             error.cause instanceof Error ? error.cause.name : "unknown",
         },
-        "runtime tool mount unconfirmed",
+        error.message,
       );
       return reply
         .code(503)
-        .send(apiError(request.id, "tool_pack_mount_unconfirmed", true));
+        .send(
+          apiError(
+            request.id,
+            error instanceof ToolUnmountUnconfirmed
+              ? "tool_pack_unmount_unconfirmed"
+              : "tool_pack_mount_unconfirmed",
+            true,
+          ),
+        );
     }
   }
 
   app.post<MountRoute>("/v1/tickets/:ticketId/tool-packs/:toolId", handle);
+  app.delete<MountRoute>("/v1/tickets/:ticketId/tool-packs/:toolId", handle);
 }

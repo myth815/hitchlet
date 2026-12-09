@@ -137,6 +137,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         allowedNodeIds: nonEmpty(nodes),
         requiredLabels: { ...(request.requiredLabels ?? {}) },
         requiredCapabilities: [...(request.requiredCapabilities ?? [])],
+        ...(request.startupTools === undefined ? {} : { startupTools: [...request.startupTools] }),
         storage: (request.storage ?? []).map(copyStorageRequest),
         access: request.access === undefined ? { protocol: "ssh" } : { ...request.access },
         lease: acceptedLease,

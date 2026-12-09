@@ -34,6 +34,7 @@ import type {
   TicketClient,
   TicketEvidenceClient,
 } from "./consumer-ticket.js";
+import type { StartupTool } from "./tool-pack.js";
 import type { TicketDelegationClient } from "./ticket-delegation.js";
 
 /** 对外资源事件信封；payload经过授权和脱敏，禁止放入秘密或原始Provider输出。 */
@@ -105,6 +106,7 @@ export interface ImageValidationRequest {
   /** 资源数量或已经归一化的合同，依所属类型区分。 */
   readonly resources: ResourceContract;
   /** 验证运行总时限，单位秒，受管理策略上限限制。 */
+  readonly startupTools?: readonly StartupTool[];
   readonly deadlineSeconds: number; // 受管理员验证策略上限约束，不得无限运行。
 }
 
@@ -173,6 +175,8 @@ export interface AcquireRequest {
   readonly requiredLabels?: Readonly<Record<string, string>>;
   /** 必须满足的已验证能力；省略或空数组无附加要求。 */
   readonly requiredCapabilities?: readonly RequiredCapability[];
+  /** Exact versions required before delivery, in default-selection order. */
+  readonly startupTools?: readonly StartupTool[];
   /** 省略或空数组表示不挂持久存储。 */
   readonly storage?: readonly StorageRequest[];
   /** 省略默认为 ssh；其他协议须镜像和节点均支持。 */
@@ -410,6 +414,8 @@ export interface AcceptedAcquireRequest {
   readonly requiredLabels: Readonly<Record<string, string>>;
   /** 必须满足的已验证能力；省略或空数组无附加要求。 */
   readonly requiredCapabilities: readonly RequiredCapability[];
+  /** Exact versions frozen with the application. */
+  readonly startupTools?: readonly StartupTool[];
   /** 挂载授权请求或冻结授权集合；不含任意 mount 参数。 */
   readonly storage: readonly StorageRequest[];
   /** 敏感入口领取命令或连接参数，依所属结构区分。 */

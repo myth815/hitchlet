@@ -23,6 +23,9 @@ export type ApplicationErrorCode =
   | "access_material_unavailable"
   | "access_not_applicable"
   | "tool_pack_unsupported"
+  | "tool_busy"
+  | "tool_pack_mount_conflict"
+  | "tool_pack_transition_pending"
   | "console_credentials_disabled";
 export class ApplicationError extends Error {
   constructor(readonly code: ApplicationErrorCode) {

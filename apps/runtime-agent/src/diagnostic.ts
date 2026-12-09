@@ -14,7 +14,8 @@ export function runtimeFailure(
       ? error.code
       : undefined;
   let category: RuntimeFailure["category"] = "operation_failed";
-  if (isFixedCommandTimeout(error)) category = "command_timeout";
+  if (stage === "tool_pack" && code === "tool_busy") category = "tool_busy";
+  else if (isFixedCommandTimeout(error)) category = "command_timeout";
   else if (code === "EACCES" || code === "EPERM")
     category = "permission_denied";
   else if (

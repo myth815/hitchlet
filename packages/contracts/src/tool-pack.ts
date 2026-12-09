@@ -6,6 +6,31 @@ export const ToolPackVersionSchema = z
   .string()
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u);
 
+/** Exact tool required before a workload can be delivered. */
+export const StartupToolSchema = z
+  .object({ toolId: ToolPackIdSchema, version: ToolPackVersionSchema })
+  .strict();
+export type StartupTool = Readonly<z.infer<typeof StartupToolSchema>>;
+export const StartupToolsSchema = z
+  .array(StartupToolSchema)
+  .max(20)
+  .refine(
+    (items) =>
+      new Set(items.map(({ toolId, version }) => `${toolId}@${version}`))
+        .size === items.length,
+    "Startup tools must be unique",
+  );
+export const StartupToolReceiptSchema = StartupToolSchema.extend({
+  digest: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+  manifestDigest: z
+    .string()
+    .regex(/^sha256:[a-f0-9]{64}$/u)
+    .optional(),
+}).strict();
+export type StartupToolReceipt = Readonly<
+  z.infer<typeof StartupToolReceiptSchema>
+>;
+
 /** Managed directory reserved for verified read-only packages. */
 export const toolPackMountRoot = "/opt/hitchlet-tools";
 
@@ -47,3 +72,22 @@ export const ToolPackMountReceiptSchema = ToolPackMountRequestSchema.extend({
 
 /** Public mount receipt. The consumer selects what to execute from the package. */
 export type ToolPackMountReceipt = z.infer<typeof ToolPackMountReceiptSchema>;
+
+export const ToolPackUnmountRequestSchema = ToolPackMountRequestSchema.extend({
+  mountOperationId: z.string().uuid(),
+}).strict();
+export type ToolPackUnmountRequest = z.infer<
+  typeof ToolPackUnmountRequestSchema
+>;
+
+export const ToolPackUnmountReceiptSchema = ToolPackUnmountRequestSchema.extend(
+  {
+    ticketId: z.string().uuid(),
+    toolId: ToolPackIdSchema,
+    operationId: z.string().uuid(),
+    status: z.literal("unmounted"),
+  },
+).strict();
+export type ToolPackUnmountReceipt = z.infer<
+  typeof ToolPackUnmountReceiptSchema
+>;

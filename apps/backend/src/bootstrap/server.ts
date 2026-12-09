@@ -49,6 +49,7 @@ import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
 import {
   attachDockerToolPack,
+  detachDockerToolPack,
   resolveDockerToolPack,
 } from "./providers/runtime/runtime-tool-packs.js";
 import type { ToolPackRuntimeTarget } from "@hitchlet/tooling";
@@ -626,6 +627,7 @@ try {
           hyperVFactsForRevision: (input) =>
             hyperVRuntimeFactsForRevision(input, secrets),
           mountToolPack: mountToolPackOnDocker,
+          unmountToolPack: unmountToolPackOnDocker,
           resolveToolPack: resolveToolPackOnDocker,
         }
       : {}),
@@ -779,6 +781,26 @@ async function mountToolPackOnDocker(
     digest,
     operationId,
     toolId,
+    revalidate,
+  );
+}
+
+async function unmountToolPackOnDocker(
+  target: ToolPackRuntimeTarget,
+  operationId: string,
+  toolId: string,
+  revalidate: () => Promise<void>,
+): Promise<void> {
+  const installation = await installations.read();
+  if (!secrets || !installation)
+    throw new Error("Controller tool Runtime is unavailable");
+  await detachDockerToolPack(
+    storage,
+    secrets,
+    installation.installationId,
+    target,
+    toolId,
+    operationId,
     revalidate,
   );
 }

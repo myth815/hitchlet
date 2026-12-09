@@ -1,4 +1,4 @@
-import { ToolPackIdSchema, toolPackMountPath, type ToolPackMountReceipt, type ToolPackMountRequest } from "@hitchlet/contracts";
+import { ToolPackIdSchema, toolPackMountPath, type ToolPackMountReceipt, type ToolPackMountRequest, type ToolPackUnmountRequest, type ToolPackUnmountReceipt } from "@hitchlet/contracts";
 import { ApplicationError, conflict, notFound } from "@hitchlet/contracts/application-errors";
 import type { LeaseAccessContext, LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
 import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
@@ -30,6 +30,31 @@ export interface ToolPackRuntimeTarget
  * @param revalidate - Checks the same Lease and workload immediately before sending.
  */
 export type AttachToolPackAtRuntime = (target: ToolPackRuntimeTarget, digest: string, operationId: string, toolId: string, revalidate: () => Promise<void>) => Promise<void>;
+
+/**
+ * Detaches the tool from the exact active workload.
+ * @param target - Original leased workload.
+ * @param operationId - Stable detach operation.
+ * @param toolId - Approved package key.
+ * @param revalidate - Rechecks the same lease before dispatch.
+ */
+export type DetachToolPackAtRuntime = (
+    target: ToolPackRuntimeTarget,
+    operationId: string,
+    toolId: string,
+    revalidate: () => Promise<void>,
+) => Promise<void>;
+
+/** Owner-scoped unmount request linked to its original activation. */
+export type ToolDeactivationRequest = ToolActivationRequest & ToolPackUnmountRequest;
+/** Durable detach identity and completion state. */
+export interface ToolUnmountOperation
+{
+    /** Identity reused for every native retry. */
+    readonly operationId: string;
+    /** Whether the original detach was already confirmed. */
+    readonly confirmed: boolean;
+}
 
 /** The release selection offered by the frozen workload. */
 export type ToolPackReleaseResolution =
@@ -77,6 +102,8 @@ export interface ToolMountOperation
     readonly operationId: string;
     /** Package content frozen when the mount was first prepared. */
     readonly digest: string;
+    /** Whether the original mount was already confirmed. */
+    readonly confirmed?: boolean;
 }
 
 /** Persistence and lease authority required by the tool mount workflow. */
@@ -106,6 +133,19 @@ export interface ToolActivationStore
      * @remarks The adapter revalidates authorization and lease validity in the same transaction as confirmation.
      */
     confirm(request: ToolActivationRequest, operation: ToolMountOperation): Promise<void>;
+    /**
+     * Records an unmount against the original mount.
+     * @param request - Owner, lease, and mount operation.
+     * @param target - Current authorized workload.
+     * @returns Original detach identity, including on replay.
+     */
+    prepareUnmount?(request: ToolDeactivationRequest, target: ToolPackRuntimeTarget): Promise<ToolUnmountOperation>;
+    /**
+     * Retires only the mount addressed by the original command.
+     * @param request - Owner-scoped unmount request.
+     * @param operation - Observed detach identity.
+     */
+    confirmUnmount?(request: ToolDeactivationRequest, operation: ToolUnmountOperation): Promise<void>;
 }
 
 /** Approved Controller package keys and immutable digests. */
@@ -114,8 +154,8 @@ export type ToolPackRegistry = Readonly<Record<string, string>>;
 /** Coordinates a retryable tool mount using the supplied authority, ledger and runtime. */
 export class ToolPackActivations
 {
-    /** Callers within this instance share an active attachment for the same durable operation. */
-    private readonly inFlight: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+    /** Orders mount and unmount within the same lease and package. */
+    private readonly pending: Map<string, Promise<unknown>> = new Map<string, Promise<unknown>>();
 
     /**
      * Configures tooling for the registered immutable package.
@@ -126,6 +166,7 @@ export class ToolPackActivations
      * @param attach - Runtime attachment and observation.
      * @param now - Controller clock.
      * @param resolve - Reads platform-specific tool selection from the frozen runtime session.
+     * @param detach - Verifies absence in the original workload.
      */
     public constructor(
         private readonly store: ToolActivationStore,
@@ -135,6 +176,7 @@ export class ToolPackActivations
         private readonly attach: AttachToolPackAtRuntime,
         private readonly now: () => number = Date.now,
         private readonly resolve?: ResolveToolPackAtRuntime,
+        private readonly detach?: DetachToolPackAtRuntime,
     )
     {
     }
@@ -152,6 +194,17 @@ export class ToolPackActivations
     {
         const selected: string = ToolPackIdSchema.parse(toolId);
         const command: ToolActivationRequest = { consumerId, ticketId, toolId: selected, key, leaseId: request.leaseId, generation: request.generation };
+        return this.serialize(command, () => this.mountOriginal(command));
+    }
+
+    /**
+     * Executes or reads back a mount receipt.
+     * @param command - Owner-scoped mount request.
+     * @returns The committed mount receipt.
+     */
+    private async mountOriginal(command: ToolActivationRequest): Promise<ToolPackMountReceipt>
+    {
+        const { ticketId, toolId: selected }: ToolActivationRequest = command;
         await this.assertLeaseAccessible(command);
         const target: ToolPackRuntimeTarget = await this.store.readTarget(command);
         const revalidate: () => Promise<void> = this.assertCurrentTarget.bind(this, command, target);
@@ -164,14 +217,93 @@ export class ToolPackActivations
         }
         await revalidate();
         const operation: ToolMountOperation = await this.store.prepare(command, target, digest);
-        await revalidate();
-        await this.mountOnce(target, operation, selected, revalidate);
+        if (!operation.confirmed)
+        {
+            await revalidate();
+            await this.attachAndReport(target, operation, selected, revalidate);
+        }
         await this.store.confirm(command, operation);
         return {
             ticketId, leaseId: command.leaseId, generation: command.generation,
             operationId: operation.operationId, status: "mounted", toolId: selected, digest: operation.digest,
             mountPath: toolPackMountPath(selected),
         };
+    }
+
+    /**
+     * Unmounts the original activation within the same lease.
+     * @param consumerId - Authenticated consumer.
+     * @param ticketId - Original Ticket.
+     * @param toolId - Approved package.
+     * @param key - Original unmount replay key.
+     * @param request - Lease, generation, and mount operation.
+     * @returns The verified detach receipt.
+     */
+    public unmount(consumerId: string, ticketId: string, toolId: string, key: string, request: ToolPackUnmountRequest): Promise<ToolPackUnmountReceipt>
+    {
+        const command: ToolDeactivationRequest = { ...request, consumerId, ticketId, toolId: ToolPackIdSchema.parse(toolId), key };
+        return this.serialize(command, () => this.unmountOriginal(command));
+    }
+
+    /**
+     * Applies a new detach or returns its recorded result.
+     * @param command - Owner-scoped unmount request.
+     * @returns The detach receipt for that activation.
+     */
+    private async unmountOriginal(command: ToolDeactivationRequest): Promise<ToolPackUnmountReceipt>
+    {
+        if (!this.detach || !this.store.prepareUnmount || !this.store.confirmUnmount)
+        {
+            throw conflict("tool_pack_unsupported");
+        }
+        await this.assertLeaseAccessible(command);
+        const target: ToolPackRuntimeTarget = await this.store.readTarget(command);
+        const revalidate: () => Promise<void> = this.assertCurrentTarget.bind(this, command, target);
+        const operation: ToolUnmountOperation = await this.store.prepareUnmount(command, target);
+        if (!operation.confirmed)
+        {
+            await revalidate();
+            try
+            {
+                await this.detach(target, operation.operationId, command.toolId, revalidate);
+            }
+            catch (error: unknown)
+            {
+                if (error instanceof ApplicationError)
+                {
+                    throw error;
+                }
+                throw new ToolUnmountUnconfirmed(error);
+            }
+            await this.store.confirmUnmount(command, operation);
+        }
+        const { ticketId, leaseId, generation, toolId, mountOperationId }: ToolDeactivationRequest = command;
+        return { ticketId, leaseId, generation, toolId, mountOperationId, operationId: operation.operationId, status: "unmounted" };
+    }
+
+    /**
+     * Keeps actions for one activation slot in explicit order.
+     * @param request - Lease and package addressed by the action.
+     * @param work - Authorized activation action.
+     * @returns The action result.
+     */
+    private async serialize<T>(request: ToolActivationRequest, work: () => Promise<T>): Promise<T>
+    {
+        const key: string = JSON.stringify([request.ticketId, request.generation, request.toolId]);
+        const previous: Promise<unknown> = this.pending.get(key) ?? Promise.resolve();
+        const run: Promise<T> = previous.then(work, work);
+        this.pending.set(key, run);
+        try
+        {
+            return await run;
+        }
+        finally
+        {
+            if (this.pending.get(key) === run)
+            {
+                this.pending.delete(key);
+            }
+        }
     }
 
     /**
@@ -236,33 +368,6 @@ export class ToolPackActivations
     }
 
     /**
-     * Coalesces concurrent attachment attempts using the same durable operation.
-     * @param target - Current workload authorized for the attachment.
-     * @param operation - Original mount identity and content digest.
-     * @param toolId - Configured package key.
-     * @param revalidate - Checks the same Lease and workload before sending.
-     */
-    private async mountOnce(target: ToolPackRuntimeTarget, operation: ToolMountOperation, toolId: string, revalidate: () => Promise<void>): Promise<void>
-    {
-        const existing: Promise<void> | undefined = this.inFlight.get(operation.operationId);
-        if (existing !== undefined)
-        {
-            await existing;
-            return;
-        }
-        const pending: Promise<void> = this.attachAndReport(target, operation, toolId, revalidate);
-        this.inFlight.set(operation.operationId, pending);
-        try
-        {
-            await pending;
-        }
-        finally
-        {
-            this.inFlight.delete(operation.operationId);
-        }
-    }
-
-    /**
      * Keeps native attachment failure distinct from a ledger or authorization failure.
      * @param target - Current authorized workload.
      * @param operation - Original mount operation and pinned digest.
@@ -297,5 +402,19 @@ export class ToolMountUnconfirmed extends Error
     {
         super("Tool pack mount has not been verified", { cause });
         this.name = "ToolMountUnconfirmed";
+    }
+}
+
+/** Detachment has not yet been established in the original workload. */
+export class ToolUnmountUnconfirmed extends Error
+{
+    /**
+     * Preserves the original runtime failure for diagnostics.
+     * @param cause - Unknown or incomplete native response.
+     */
+    public constructor(cause: unknown)
+    {
+        super("Tool pack unmount has not been verified", { cause });
+        this.name = "ToolUnmountUnconfirmed";
     }
 }

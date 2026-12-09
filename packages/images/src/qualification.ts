@@ -335,6 +335,14 @@ export class ImageValidationService
     const realDocker: boolean =
       target.backendKind === "docker" &&
       object(target.runtimeConfiguration, "node config").executionMode === "docker";
+    if (input.startupTools?.length)
+    {
+      const profile: unknown = object(target.runtimeConfiguration, "node config").runtimeProfile;
+      if (!realDocker || target.guestOs !== "linux" || !profile || typeof profile !== "object" || !("toolSession" in profile) || !profile.toolSession)
+      {
+        throw new RangeError("The validation node does not provide a managed startup tool session");
+      }
+    }
     let tartProofVerified: boolean = !isTart;
     if (isTart && this.tartFactsForRevision)
     {

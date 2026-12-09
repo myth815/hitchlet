@@ -8,11 +8,13 @@ export const TICKET_READY_INVENTORY_SQL = `SELECT
  a.manifest_complete AS manifestComplete,a.manifest_id AS manifestId,r.contract_hash AS contractHash,
  ia.requirements_json AS requirementsJson,ia.content_digest AS primaryDigest,
  json_extract(a.actual_resources_json,'$.executionMode') AS executionMode,
- json_object('identity',json_extract(a.actual_resources_json,'$.receipt.identity'),
+ json_patch(json_object('identity',json_extract(a.actual_resources_json,'$.receipt.identity'),
  'contractHash',json_extract(a.actual_resources_json,'$.receipt.contractHash'),
  'manifestId',json_extract(a.actual_resources_json,'$.receipt.manifestId'),
  'manifestHash',json_extract(a.actual_resources_json,'$.receipt.manifestHash'),
- 'objectIds',json_extract(a.actual_resources_json,'$.receipt.objectIds')) AS readyJson,
+ 'objectIds',json_extract(a.actual_resources_json,'$.receipt.objectIds')),
+ json_object('startupTools',CASE WHEN json_type(t.request_json,'$.startupTools') IS NOT NULL
+  THEN json_extract(a.actual_resources_json,'$.receipt.startupTools') END)) AS readyJson,
  (SELECT json_group_array(json_object('id',json_extract(j.value,'$.id'),'kind',json_extract(j.value,'$.kind'),
  'ownership',json_extract(j.value,'$.ownership'),'identity',json_extract(j.value,'$.identity'),
  'details',CASE WHEN json_extract(j.value,'$.details.memberName') IS NOT NULL THEN
@@ -39,6 +41,11 @@ export const TICKET_READY_INVENTORY_SQL = `SELECT
  JOIN operations p ON p.id=json_extract(a.actual_resources_json,'$.receipt.identity.operationId') AND p.allocation_id=a.id
  WHERE t.id=? AND t.consumer_id=? AND l.id=? AND l.generation=? AND a.generation=l.generation
  AND a.runtime_identity_id=json_extract(a.actual_resources_json,'$.receipt.identity.runtimeIdentityId')
+ AND json_extract(a.actual_resources_json,'$.receipt.startupTools') IS json_extract(p.result_json,'$.startupTools')
+ AND NOT EXISTS(SELECT 1 FROM json_each(t.request_json,'$.startupTools') requested
+  WHERE NOT EXISTS(SELECT 1 FROM json_each(a.actual_resources_json,'$.receipt.startupTools') tools
+   WHERE json_extract(tools.value,'$.toolId')=json_extract(requested.value,'$.toolId')
+     AND json_extract(tools.value,'$.version')=json_extract(requested.value,'$.version')))
  AND json_extract(a.actual_resources_json,'$.receipt.identity.installationId')=(SELECT installation_id FROM installations WHERE singleton=1)`;
 
 export const TICKET_CLEANUP_PROOF_SQL = `SELECT

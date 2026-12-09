@@ -395,6 +395,7 @@ export interface PlacementCandidateFacts {
   readonly executionMode: PlacementExecutionMode;
   /** Opaque persisted observation echoed back for the atomic write. */
   readonly executionConfigurationFence: string;
+  readonly startupToolSession?: boolean;
   readonly artifact: PlacementArtifactFacts | null;
   readonly power: PlacementPowerFacts;
 }

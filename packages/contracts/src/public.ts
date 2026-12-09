@@ -105,6 +105,10 @@ export * from "./console.js";
 export type {
   ToolPackMountRequest,
   ToolPackMountReceipt,
+  ToolPackUnmountRequest,
+  ToolPackUnmountReceipt,
+  StartupTool,
+  StartupToolReceipt,
 } from "./tool-pack.js";
 export type { EnvironmentListQuery, EnvironmentView } from "./schemas.js";
 

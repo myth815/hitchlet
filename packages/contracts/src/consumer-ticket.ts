@@ -21,6 +21,8 @@ import type {
 import type {
   ToolPackMountRequest,
   ToolPackMountReceipt,
+  ToolPackUnmountRequest,
+  ToolPackUnmountReceipt,
 } from "./tool-pack.js";
 
 /** Header used to select the consumer workflow contract during migration. */
@@ -223,6 +225,13 @@ export interface TicketCapabilityClient {
     request: ToolPackMountRequest,
     options: { readonly idempotencyKey: string },
   ): Promise<ToolPackMountReceipt>;
+  /** Idempotently removes the original activation from the same lease generation. */
+  unmountToolPack(
+    ticketId: Id,
+    toolId: string,
+    request: ToolPackUnmountRequest,
+    options: { readonly idempotencyKey: string },
+  ): Promise<ToolPackUnmountReceipt>;
   /**
    * Prepare the one-time credential for a console connection.
    * @param ticketId - The consumer's original Ticket ID.

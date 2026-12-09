@@ -25,6 +25,7 @@ import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/h
 import { AcquireRejectedError } from "@hitchlet/contracts/application-errors";
 import type {
   AttachToolPackAtRuntime,
+  DetachToolPackAtRuntime,
   ResolveToolPackAtRuntime,
 } from "@hitchlet/tooling";
 import { createToolPackActivations } from "./access/tool-packs.js";
@@ -225,6 +226,7 @@ export interface TicketProtocolFixture {
 export interface AppRuntime {
   /** Runtime callback for verified in-place tool attachment. */
   readonly mountToolPack?: AttachToolPackAtRuntime;
+  readonly unmountToolPack?: DetachToolPackAtRuntime;
   readonly resolveToolPack?: ResolveToolPackAtRuntime;
   readonly console?: ConsoleExecutor;
   readonly consoleCredentials?: ConsoleCredentialService;
@@ -401,6 +403,7 @@ export async function buildApp(
             toolRegistry,
             runtime.mountToolPack,
             runtime.resolveToolPack,
+            runtime.unmountToolPack,
           )
         : undefined;
     const enrollmentSsh = new HostEnrollmentSshConnection();

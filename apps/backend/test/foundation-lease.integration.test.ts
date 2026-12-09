@@ -21,7 +21,8 @@ import { createConsumerTicketLifecycle, type ConsumerTicketLifecycle } from "../
 import { TicketLifecycleEvent, TicketLifecycleEvents } from "@hitchlet/tickets";
 import { LeaseContractEvidenceKind } from "@hitchlet/contracts/ticket-return";
 import type { HitchletLeaseContract } from "@hitchlet/tickets/contract";
-import type { AttachToolPackAtRuntime, ToolPackRuntimeTarget } from "@hitchlet/tooling";
+import { conflict } from "@hitchlet/contracts/application-errors";
+import type { AttachToolPackAtRuntime, DetachToolPackAtRuntime, ToolPackRuntimeTarget } from "@hitchlet/tooling";
 import { createLeaseService, type LeaseService } from "../src/bootstrap/tickets/leases.js";
 import { TicketDeadlines } from "../src/bootstrap/tickets/ticket-deadlines.js";
 import { createManagementService } from "../src/bootstrap/management.js";
@@ -175,6 +176,7 @@ function seedField(output: string, field: RegExp): string
  * @param attachToolPack - Optional controlled runtime call for the web integration fixture.
  * @param consumerTicketsByDefault - Whether to use only the production Ticket contract.
  * @param ticketEvents - Optional process-local lifecycle source supplied to the routes.
+ * @param detachToolPack - Optional scoped Runtime detach callback.
  * @returns Controller components and their disposer.
  */
 async function openController(
@@ -184,6 +186,7 @@ async function openController(
     attachToolPack?: AttachToolPackAtRuntime,
     consumerTicketsByDefault: boolean = false,
     ticketEvents?: TicketLifecycleEvents,
+    detachToolPack?: DetachToolPackAtRuntime,
 ): Promise<LeaseController>
 {
     const storage: Storage = await (fixture.openStorage ?? openStorage)(fixture.dataDir);
@@ -207,7 +210,7 @@ async function openController(
             ...(attachToolPack ? {
                 HITCHLET_TOOL_PACKS_JSON: JSON.stringify({ vscode: `sha256:${"a".repeat(64)}`, git: `sha256:${"b".repeat(64)}` }),
             } : {}),
-        }), { storage, ...(!consumerTicketsByDefault ? { ticketProtocolFixture: createLegacyTicketProtocolFixture(storage) } : {}), ...(attachToolPack ? { mountToolPack: attachToolPack } : {}), ...(ticketEvents ? { ticketEvents } : {}) });
+        }), { storage, ...(!consumerTicketsByDefault ? { ticketProtocolFixture: createLegacyTicketProtocolFixture(storage) } : {}), ...(attachToolPack ? { mountToolPack: attachToolPack } : {}), ...(ticketEvents ? { ticketEvents } : {}), ...(detachToolPack ? { unmountToolPack: detachToolPack } : {}) });
         application = app;
         const origin: string = await app.listen({ host: "127.0.0.1", port: 0 });
         return {
@@ -1854,11 +1857,12 @@ it.each([
     const fixture: LeaseFixture = await seedFixture();
     const operationIds: string[] = [];
     const genericOperationIds: string[] = [];
+    const detachOperationIds: string[] = [];
     const containerId: string = "b".repeat(64);
     let controller: LeaseController | undefined;
     try
     {
-        controller = await openController(fixture, "none", Date.now, mountRuntime);
+        controller = await openController(fixture, "none", Date.now, mountRuntime, false, undefined, detachRuntime);
         const sdk: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
         const acquired: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, {idempotencyKey: "tool-test-acquire"});
         const ticketId: string = acquired.ticket.id;
@@ -1927,7 +1931,7 @@ it.each([
         {
             historical.close();
         }
-        controller = await openController(fixture, "none", Date.now, mountRuntime);
+        controller = await openController(fixture, "none", Date.now, mountRuntime, false, undefined, detachRuntime);
         const resumed: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
         const publicClient: PublicHitchletClient = new PublicHitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
         const [left, right]: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["mountToolPack"]>>[] = await Promise.all([
@@ -1952,6 +1956,29 @@ it.each([
         expect(genericOperationIds).toEqual([mounted.operationId]);
         expect(await controller.storage.get("SELECT count(*) AS mounts FROM ticket_tool_mounts WHERE mounted_at_ms IS NOT NULL")).toEqual({mounts: 2n});
         expect(await resumed.legacyTickets.get(ticketId)).toEqual(ownLease);
+        const removal: Parameters<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>[2] = { ...body, mountOperationId: mounted.operationId };
+        const unloadKey: Readonly<Record<"idempotencyKey", string>> = { idempotencyKey: "git-unload" };
+        const reopenedKey: Readonly<Record<"idempotencyKey", string>> = { idempotencyKey: "git-reopen" };
+        await expect(publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removal, unloadKey))
+            .rejects.toMatchObject({ statusCode: 409, code: "tool_busy" });
+        const lostDetach: Response = await fetch(new URL(`/v1/tickets/${ticketId}/tool-packs/git`, controller.origin), {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${fixture.token}`, "Content-Type": "application/json", "Idempotency-Key": unloadKey.idempotencyKey },
+            body: JSON.stringify(removal),
+        });
+        expect(lostDetach.status).toBe(503);
+        expect(await lostDetach.json()).toMatchObject({ error: { code: "tool_pack_unmount_unconfirmed", retryable: true } });
+        await expect(publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, reopenedKey))
+            .rejects.toMatchObject({ statusCode: 409, code: "tool_pack_transition_pending" });
+        const unmounted: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>> = await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removal, unloadKey);
+        expect(unmounted).toMatchObject({ ...removal, ticketId, toolId: "git", status: "unmounted", operationId: detachOperationIds[0] });
+        expect(new Set<string>(detachOperationIds).size).toBe(1);
+        const reopened: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["mountToolPack"]>> = await publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, reopenedKey);
+        expect(reopened.operationId).not.toBe(mounted.operationId);
+        expect(await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removal, unloadKey)).toEqual(unmounted);
+        expect(await publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, key)).toEqual(mounted);
+        expect(detachOperationIds).toHaveLength(3);
+        expect(genericOperationIds).toEqual([mounted.operationId, reopened.operationId]);
         const storage: Storage = controller.storage;
         const originalTransaction: Storage["batchTransaction"] = storage.batchTransaction;
         storage.batchTransaction = returnBeforeConfirmation;
@@ -1994,6 +2021,27 @@ it.each([
     {
         await controller?.close();
         await rm(fixture.root, { recursive: true, force: true });
+    }
+
+    /**
+     * Simulates busy, lost reply, and confirmed removal for the same native operation.
+     * @param target - Original workload receiving the command.
+     * @param operationId - Durable detach identity.
+     * @param toolId - Package selected by this scenario.
+     */
+    async function detachRuntime(target: ToolPackRuntimeTarget, operationId: string, toolId: string): Promise<void>
+    {
+        expect(target.containerId).toBe(containerId);
+        expect(toolId).toBe("git");
+        detachOperationIds.push(operationId);
+        if (detachOperationIds.length === 1)
+        {
+            throw conflict("tool_busy");
+        }
+        if (detachOperationIds.length === 2)
+        {
+            throw new Error("Detach response lost");
+        }
     }
 
     /**

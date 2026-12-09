@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { StartupToolReceiptSchema } from "./tool-pack.js";
 import { CleanupProofIdentitySchema } from "./cleanup-proof.js";
 import {
   validDockerOwnedKinds,
@@ -45,6 +46,7 @@ export const TicketReadyInventorySchema = z
     manifest: z.object({ id: Id, hash: Hash }).strict(),
     createIdentity: CleanupProofIdentitySchema,
     containerGroup: containerGroupInventorySchema.optional(),
+    startupTools: z.array(StartupToolReceiptSchema).max(20).optional(),
     objects: z
       .array(
         z

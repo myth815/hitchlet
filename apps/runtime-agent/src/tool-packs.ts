@@ -588,17 +588,21 @@ export class RuntimeToolPacks {
         if (isAbsent(error)) return "";
         throw error;
       });
-      const ready =
-        started === JSON.stringify([owner.id, owner.pid, owner.startedAt]) &&
-        (await server.startupReady(owner.id)) &&
-        (await workloadHasStarted(owner.pid));
+      const startupTools =
+        started === JSON.stringify([owner.id, owner.pid, owner.startedAt])
+          ? await server.startupReady(owner.id)
+          : null;
+      const startedWorkload =
+        startupTools !== null && (await workloadHasStarted(owner.pid));
       const current = await this.owner(action, source, purpose);
+      const ready =
+        startedWorkload &&
+        current.pid === owner.pid &&
+        current.startedAt === owner.startedAt;
       return runtimeToolPackResultSchema.parse({
         ...action,
-        ready:
-          ready &&
-          current.pid === owner.pid &&
-          current.startedAt === owner.startedAt,
+        ready,
+        ...(ready && startupTools !== null ? { startupTools } : {}),
       });
     }
     if (action.kind === RuntimeToolPackKind.Attach)

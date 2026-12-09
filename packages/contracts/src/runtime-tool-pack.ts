@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  StartupToolReceiptSchema,
   ToolPackIdSchema,
   ToolPackVersionSchema,
   toolPackMountPath,
@@ -127,6 +128,7 @@ export const runtimeToolPackResultSchema = z
       kind: z.literal(RuntimeToolPackKind.Ready),
       containerId: container.shape.containerId,
       ready: z.boolean(),
+      startupTools: z.array(StartupToolReceiptSchema).max(20).optional(),
     }),
     target.safeExtend({ kind: z.literal(RuntimeToolPackKind.Release) }),
   ])

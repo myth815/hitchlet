@@ -222,7 +222,10 @@ export class HttpTransport {
         recovery,
       );
     const sendsJson =
-      (method === "POST" || method === "PUT" || method === "PATCH") &&
+      (method === "POST" ||
+        method === "PUT" ||
+        method === "PATCH" ||
+        (method === "DELETE" && body !== undefined)) &&
       context.authExchangeToken === undefined;
     if (sendsJson) {
       if (context.artifactUpload) {

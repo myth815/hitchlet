@@ -1,3 +1,4 @@
+import type { StartupTool } from "@hitchlet/contracts";
 import type {
     ClaimedOperation,
     ExecutionPort,
@@ -150,4 +151,35 @@ it("refuses two different frozen execution modes before requesting a native effe
     expect(resolvedContract).not.toHaveBeenCalled();
     expect(bindResolvedContract).not.toHaveBeenCalled();
     expect(resolveMounts).not.toHaveBeenCalled();
+});
+
+it.each(["tenant", "validation"] as const)("freezes explicit startup tools with node requirements for %s", async purpose =>
+{
+    const id: string = "00000000-0000-4000-8000-000000000001";
+    const startupTools: StartupTool[] = [{ toolId: "node", version: "24.22.3" }, { toolId: "pnpm", version: "11.25.0" }];
+    const validation: Readonly<Record<string, unknown>> = { ...inputs.acceptance, storage: [], request: { startupTools } };
+    const frozen: FrozenProvisionInputs = {
+        ...inputs, acceptance: validation,
+        runtimeConfig: { executionMode: "docker", runtimeProfile: { toolSession: { required: ["python@3.14.11"] } } },
+        request: {
+            image: { versionId: id }, resources: inputs.acceptance.resources, networkProfileId: id, kind: "container",
+            allowedArchitectures: ["amd64"], allowedProviders: ["docker"], locality: "local_only", siteIds: ["local"],
+            requiredLabels: {}, requiredCapabilities: [], storage: [], access: { protocol: "none" },
+            lease: { requestedSeconds: 60, maximumLifetimeSeconds: 120, queueTimeoutSeconds: 60, provisioningTimeoutSeconds: 60, expiryPolicyId: id, maximumTtlSeconds: 120 },
+            labels: {}, startupTools,
+        },
+    };
+    const planner: FrozenProvisionPlanner = new FrozenProvisionPlanner({
+        provisionInputs: async () => frozen,
+        resolvedContract: vi.fn(), bindResolvedContract: vi.fn(),
+    }, "original-installation", () => 100, undefined);
+    const operation: ClaimedOperation = {
+        ...claim, purpose, ...(purpose === "tenant" ? { ticketId: id, validationId: null } : {}),
+        intent: { executionMode: "docker" },
+    };
+    const result: ProvisionPlan = await planner.resolve(operation, operation.id);
+    expect(result.runtimeConfig).toMatchObject({
+        requestedStartupTools: startupTools,
+        runtimeProfile: { toolSession: { required: ["node@24.22.3", "pnpm@11.25.0", "python@3.14.11"] } },
+    });
 });

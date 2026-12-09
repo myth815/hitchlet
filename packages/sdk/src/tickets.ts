@@ -12,6 +12,8 @@ import {
   ToolPackIdSchema,
   ToolPackMountRequestSchema,
   ToolPackMountReceiptSchema,
+  ToolPackUnmountReceiptSchema,
+  ToolPackUnmountRequestSchema,
   type ConsoleCommand,
 } from "@hitchlet/contracts";
 import type {
@@ -28,6 +30,8 @@ import type {
   TicketReadyInventory,
   ToolPackMountRequest,
   ToolPackMountReceipt,
+  ToolPackUnmountReceipt,
+  ToolPackUnmountRequest,
 } from "@hitchlet/contracts/public";
 import { freezeDeep, randomKey, readRequest } from "./request.js";
 import { parseResponse } from "./response.js";
@@ -199,6 +203,36 @@ export class TicketCapabilities
         code: "INVALID_RESPONSE",
         message:
           "Tool pack receipt does not match the requested Lease and package.",
+      });
+    }
+    return receipt;
+  }
+
+  async unmountToolPack(
+    ticketId: Id,
+    toolId: string,
+    request: ToolPackUnmountRequest,
+    options: { readonly idempotencyKey: string },
+  ): Promise<ToolPackUnmountReceipt> {
+    const selected = readRequest(ToolPackIdSchema, toolId);
+    const body = readRequest(ToolPackUnmountRequestSchema, request);
+    const receipt = await this.http.request(
+      `/v1/tickets/${encodeURIComponent(ticketId)}/tool-packs/${encodeURIComponent(selected)}`,
+      "DELETE",
+      body,
+      (value) => parseResponse(ToolPackUnmountReceiptSchema, value),
+      { ticketId, key: options.idempotencyKey },
+    );
+    if (
+      receipt.ticketId !== ticketId ||
+      receipt.toolId !== selected ||
+      receipt.leaseId !== body.leaseId ||
+      receipt.generation !== body.generation ||
+      receipt.mountOperationId !== body.mountOperationId
+    ) {
+      throw new ComputeClientError({
+        code: "INVALID_RESPONSE",
+        message: "Tool unmount receipt does not match the original mount.",
       });
     }
     return receipt;

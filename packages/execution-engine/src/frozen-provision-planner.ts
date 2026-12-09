@@ -1,10 +1,12 @@
 import {
   AcceptedAcquireRequestSchema,
+  StartupToolsSchema,
   type AcceptedAcquireRequest,
   type ResourceContract,
+  type StartupTool,
 } from "@hitchlet/contracts";
 import { ResourceContractSchema } from "@hitchlet/contracts/schemas";
-import { supportsContainerEntrypoint } from "@hitchlet/contracts/internal";
+import { dockerToolSessionSchema, supportsContainerEntrypoint } from "@hitchlet/contracts/internal";
 import type {
   BoundProvisionContract,
   ClaimedOperation,
@@ -94,7 +96,7 @@ export class FrozenProvisionPlanner
       executionMode === "hyperv" &&
       objectValue(inputs.requirements.bootstrap ?? {}).mechanism ===
         "hyperv-platform-ubuntu-v1";
-    const accepted: Pick<AcceptedAcquireRequest, "resources" | "access"> =
+    const accepted: Pick<AcceptedAcquireRequest, "resources" | "access" | "startupTools"> =
       subject.kind === "tenant"
         ? (AcceptedAcquireRequestSchema.parse(
             inputs.request,
@@ -110,6 +112,22 @@ export class FrozenProvisionPlanner
                   : ("ssh" as const),
             },
           };
+    let runtimeProfile: unknown = frozenConfig.runtimeProfile;
+    const startupTools: readonly StartupTool[] | undefined = subject.kind === "validation"
+      ? StartupToolsSchema.optional().parse(objectValue(frozen.request ?? {}).startupTools)
+      : accepted.startupTools;
+    if (startupTools?.length)
+    {
+      if (executionMode !== "docker" || inputs.guestOs !== "linux")
+      {
+        throw new Error("The selected provider cannot supply startup tools");
+      }
+      const profile: Record<string, unknown> = objectValue(runtimeProfile);
+      const session: ReturnType<typeof dockerToolSessionSchema.parse> = dockerToolSessionSchema.parse(profile.toolSession);
+      const requested: string[] = startupTools.map(({ toolId, version }: StartupTool): string => toolId + "@" + version);
+      const required: string[] = [...new Set<string>([...requested, ...session.required])];
+      runtimeProfile = { ...profile, toolSession: dockerToolSessionSchema.parse({ ...session, required }) };
+    }
     const network: Record<string, unknown> = objectValue(frozen.network);
     const storage: Record<string, unknown>[] = Array.isArray(frozen.storage)
       ? frozen.storage.map(objectValue)
@@ -153,6 +171,7 @@ export class FrozenProvisionPlanner
         deadlineMs: op.deadlineMs,
         runtimeConfig: {
           ...frozenConfig,
+          ...(startupTools?.length ? { runtimeProfile, requestedStartupTools: startupTools } : {}),
           executionMode,
           ...(platformUbuntu ? { managedHyperVUbuntu: op.intent.managedHyperVUbuntu === true } : {}),
         },

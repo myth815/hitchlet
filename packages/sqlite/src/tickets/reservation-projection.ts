@@ -142,6 +142,15 @@ export function projectCandidate(row: Row): PlacementCandidateFacts {
     get executionMode(): PlacementExecutionMode {
       return readExecutionMode(row.config_json);
     },
+    get startupToolSession(): boolean {
+      const config = readObject(
+        parseJson(row.config_json, "execution configuration"),
+      );
+      return (
+        isRecord(config.runtimeProfile) &&
+        isRecord(config.runtimeProfile.toolSession)
+      );
+    },
     executionConfigurationFence: String(row.config_json),
     artifact:
       row.artifact_id === null

@@ -76,6 +76,7 @@ export const RuntimeFailureSchema = z
       "mount_changed",
       "permission_denied",
       "required_capability_unavailable",
+      "tool_busy",
       "command_timeout",
       "operation_failed",
     ]),

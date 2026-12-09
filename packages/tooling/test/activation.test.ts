@@ -279,6 +279,7 @@ class TestActivationStore implements ToolActivationStore, LeaseAccessReadPort
             throw this.revoked;
         }
         this.confirmations++;
+        this.operation = { ...operation, confirmed: true };
     }
 
     /**

@@ -82,7 +82,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
                 candidate.provider,
                 contract,
                 candidate.artifact?.guestOs ?? null,
-            );
+            ) ?? (contract.startupTools?.length && (mode !== "docker" || candidate.artifact?.guestOs !== "linux" || !candidate.startupToolSession) ? "startup_tools_unsupported" : null);
         const labels: Record<string, unknown> = candidate.labels;
         const network: Record<string, unknown> = object(frozen.network);
         const supportsAccess: boolean =

@@ -2,6 +2,8 @@ import { isDeepStrictEqual as equal } from "node:util";
 import { z } from "zod";
 import {
   ReadyInventoryQuerySchema,
+  StartupToolReceiptSchema,
+  type StartupToolReceipt,
   TicketReadyInventorySchema,
   CleanupProofIdentitySchema,
   type ReadyInventoryQuery,
@@ -54,6 +56,8 @@ interface ReadyReceipt
   readonly manifestHash: string;
   /** All objects certified in the receipt. */
   readonly objectIds: readonly string[];
+  /** Original startup tools verified before the allocation was delivered. */
+  readonly startupTools?: StartupToolReceipt[] | undefined;
 }
 
 /** A present managed object matched against the receipt. */
@@ -98,6 +102,7 @@ const Ready: z.ZodType<ReadyReceipt> = z.object({
   manifestId: Id,
   manifestHash: Hash,
   objectIds: z.array(Id).min(3),
+  startupTools: z.array(StartupToolReceiptSchema).max(20).optional(),
 });
 // The consumer proof exposes only the canonical identity fields.
 const managedShape: Pick<typeof publicObjectShape, "id" | "kind" | "ownership"> & {
@@ -314,6 +319,7 @@ export class TicketReadyInventoryReader implements TicketReadyInventoryPort
         manifest: { id: ready.manifestId, hash: ready.manifestHash },
         createIdentity: identity,
         objects: objects.map(publicObject),
+        ...(ready.startupTools === undefined ? {} : { startupTools: ready.startupTools }),
         ...(group === undefined
           ? {}
           : {

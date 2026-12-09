@@ -9,8 +9,12 @@ import {
   type RuntimeToolPackResult,
 } from "@hitchlet/contracts/internal";
 import type { Storage } from "@hitchlet/sqlite";
-import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
+import {
+  RuntimeAgentResponseError,
+  type RuntimeAgentJsonTransport,
+} from "@hitchlet/runtime-client";
 import { runtimeAgentTransport } from "./runtime-credentials.js";
+import { conflict } from "@hitchlet/contracts/application-errors";
 import type { ResolveToolPackAtRuntime } from "@hitchlet/tooling";
 
 /** Immutable Controller binding of a current owned Docker workload. */
@@ -174,6 +178,8 @@ export async function detachDockerToolPack(
   installationId: string,
   target: DockerToolPackTarget,
   toolId: string,
+  operationId: string,
+  revalidate: () => Promise<void>,
 ): Promise<
   Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Detach }>
 > {
@@ -182,15 +188,21 @@ export async function detachDockerToolPack(
     secrets,
     installationId,
     target,
+    revalidate,
   );
-  const result: RuntimeToolPackResult = await performRuntimeToolPackAction(
-    transport,
-    {
-      ...request,
-      kind: RuntimeToolPackKind.Detach,
-      toolId,
-    },
-  );
+  const result = await performRuntimeToolPackAction(transport, {
+    ...request,
+    requestId: operationId,
+    kind: RuntimeToolPackKind.Detach,
+    toolId,
+  }).catch((error: unknown) => {
+    if (
+      error instanceof RuntimeAgentResponseError &&
+      error.diagnostic?.category === "tool_busy"
+    )
+      throw conflict("tool_busy");
+    throw error;
+  });
   if (result.kind !== RuntimeToolPackKind.Detach)
     throw new Error("Unexpected tool detach response");
   return result;

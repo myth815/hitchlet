@@ -10,6 +10,10 @@ export {
   ToolPackVersionSchema,
   ToolPackMountRequestSchema,
   ToolPackMountReceiptSchema,
+  ToolPackUnmountRequestSchema,
+  ToolPackUnmountReceiptSchema,
+  StartupToolsSchema,
+  StartupToolReceiptSchema,
   toolPackMountPath,
 } from "./tool-pack.js";
 export {

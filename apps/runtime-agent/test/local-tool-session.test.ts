@@ -155,7 +155,7 @@ async function fixture(
     probe,
     server,
     workload,
-    ready: () => server.startupReady(scope.containerId),
+    ready: async () => (await server.startupReady(scope.containerId)) !== null,
     verify,
   };
 }
@@ -183,6 +183,19 @@ it("pins the disk across OCI lookup, attachment, and failure cleanup", async () 
     RuntimeToolPackKind.Detach,
   ]);
   expect(unpin).toHaveBeenCalledOnce();
+});
+
+it("returns the immutable startup release after verifying its declared commands", async () => {
+  const session = await fixture(true, true);
+  await session.mount();
+  expect(await session.server.startupReady("a".repeat(64))).toEqual([
+    {
+      toolId: "sample",
+      version: "1.0.0",
+      digest: "sha256:" + "b".repeat(64),
+      manifestDigest: "sha256:" + "a".repeat(64),
+    },
+  ]);
 });
 
 it.each([

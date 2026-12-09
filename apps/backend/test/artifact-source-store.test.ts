@@ -30,7 +30,7 @@ test("upgrades an existing catalogue to Registry settings only and fences connec
       "example/probe",
       "{}",
     ]);
-    await db.run("DELETE FROM schema_migrations WHERE version = 22");
+    await db.run("DELETE FROM schema_migrations WHERE version >= 22");
     await db.close();
 
     db = await openStorage(temporary);

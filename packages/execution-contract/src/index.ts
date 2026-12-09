@@ -7,6 +7,7 @@ import type { StorageProtocol } from "@hitchlet/resources/storage";
 import type {
   AcceptedAcquireRequest,
   ResourceContract,
+  StartupToolReceipt,
 } from "@hitchlet/contracts";
 import type {
   ResolvedStorageMount,
@@ -193,6 +194,8 @@ export type ReadyReceipt = Readonly<{
   offlineLeaseEnforcement: "unsupported";
   /** Guest OS release read over its authenticated readiness channel, when available. */
   guestOsRelease?: string;
+  /** Exact tools verified in the original workload before delivery. */
+  startupTools?: readonly StartupToolReceipt[];
   infrastructure?: Readonly<{
     vmId: string;
     guestSystemUuid: string;

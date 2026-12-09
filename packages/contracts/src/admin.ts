@@ -22,6 +22,7 @@ import {
 import { ManagementSchemas as M } from "./management.js";
 import { tartRuntimeFactsSchema } from "./tart-transport.js";
 import { hyperVRuntimeFactsSchema } from "./hyperv-runtime.js";
+import { StartupToolsSchema } from "./tool-pack.js";
 import { dockerToolSessionSchema } from "./runtime-tool-pack.js";
 
 const id = z.string().uuid();
@@ -883,6 +884,7 @@ export const ImageValidationRequestSchema = z
     networkProfileId: id,
     storage: z.array(StorageRequestSchema),
     resources: ResourceContractSchema,
+    startupTools: StartupToolsSchema.optional(),
     deadlineSeconds: z.number().int().positive().max(1800).default(1800),
   })
   .strict();

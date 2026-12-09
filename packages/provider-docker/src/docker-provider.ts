@@ -1,3 +1,4 @@
+import type { StartupToolReceipt } from "@hitchlet/contracts";
 import type { DockerEngineTransport } from "./docker-transport.js";
 import {
   buildRuntimeNetworkCommand,
@@ -289,7 +290,7 @@ export class DockerEngineProvider implements ExecutionPort {
     plan: ProvisionPlan,
     runtime: RuntimeAccess,
     containerId: string,
-  ): Promise<void> {
+  ): Promise<readonly StartupToolReceipt[] | undefined> {
     if (!runtime.toolPackAction)
       throw new Error("Runtime tool pack capability is unavailable");
     const result = await runtime
@@ -311,6 +312,28 @@ export class DockerEngineProvider implements ExecutionPort {
     if (result.kind !== RuntimeToolPackKind.Ready)
       throw new Error("Invalid workload tool receipt");
     if (!result.ready) throw new DockerStartupToolsPendingError();
+    const session = dockerToolSession(plan);
+    const evidence = result.startupTools;
+    if (
+      (evidence !== undefined ||
+        plan.runtimeConfig?.requestedStartupTools !== undefined) &&
+      session?.required.some((ref) => {
+        const [toolId, version] = ref.split("@");
+        return !evidence?.some(
+          (tool) =>
+            tool.toolId === toolId &&
+            (version === undefined || version === tool.version) &&
+            (session.startupDigests?.[ref] === undefined ||
+              session.startupDigests[ref] === tool.digest) &&
+            (session.startupManifestDigests?.[ref] === undefined ||
+              session.startupManifestDigests[ref] === tool.manifestDigest),
+        );
+      })
+    )
+      throw new Error(
+        "Runtime startup evidence does not match the frozen tools",
+      );
+    return evidence;
   }
 
   async create(
@@ -1055,6 +1078,7 @@ export class DockerEngineProvider implements ExecutionPort {
       (await this.request(runtime, "GET", "info")).Architecture,
     );
     const observedMembers: Json[] = [];
+    let startupTools: readonly StartupToolReceipt[] | undefined;
     for (const member of members) {
       const owned = objects.find(
         (o) => o.kind === "container" && o.details?.memberName === member.name,
@@ -1064,11 +1088,12 @@ export class DockerEngineProvider implements ExecutionPort {
       );
       if (!owned || !memberVolume)
         throw new Error("Group member or state volume is missing");
-      const detail = await this.readReadyContainer(
+      const { detail, tools } = await this.readReadyContainer(
         member.plan,
         runtime,
         owned.id,
       );
+      if (member.name === "workload") startupTools = tools;
       observedMembers.push(detail);
       const image = await this.inspectImage(
         runtime,
@@ -1150,6 +1175,7 @@ export class DockerEngineProvider implements ExecutionPort {
       networkContractHash: sha256(plan.resolved.network),
       mountContractHash: sha256(plan.resolved.mounts),
       accessProtocol: "none",
+      ...(startupTools === undefined ? {} : { startupTools }),
       bootstrapComplete: true,
       offlineLeaseEnforcement: "unsupported",
     };
@@ -1685,18 +1711,19 @@ export class DockerEngineProvider implements ExecutionPort {
     plan: ProvisionPlan,
     runtime: RuntimeAccess,
     id: string,
-  ): Promise<Json> {
+  ): Promise<{ detail: Json; tools?: readonly StartupToolReceipt[] }> {
     const inspect = () =>
       this.request(runtime, "GET", `containers/${encodeURIComponent(id)}/json`);
     let detail = await inspect();
+    let tools: readonly StartupToolReceipt[] | undefined;
     if (plan.executionPhase === "observe") {
       // The audit verifies owned infrastructure after delivery.
       assertContainerRunning(detail, id, "readiness");
-      return detail;
+      return { detail };
     }
     if (dockerToolSession(plan) && record(detail.State).Running === true) {
       try {
-        await this.assertToolSessionReady(plan, runtime, id);
+        tools = await this.assertToolSessionReady(plan, runtime, id);
       } catch (error) {
         // A container can exit between the initial inspect and the Runtime receipt.
         const current = await inspect().catch(() => undefined);
@@ -1707,7 +1734,7 @@ export class DockerEngineProvider implements ExecutionPort {
       detail = await inspect();
     }
     this.assertNativeContainerReady(plan, detail, id, "readiness");
-    return detail;
+    return { detail, ...(tools === undefined ? {} : { tools }) };
   }
 
   async ready(
@@ -1734,7 +1761,7 @@ export class DockerEngineProvider implements ExecutionPort {
     );
     if (!containerResource || !networkResource)
       throw new Error("Container or private network is missing");
-    const detail = await this.readReadyContainer(
+    const { detail, tools: startupTools } = await this.readReadyContainer(
       plan,
       runtime,
       containerResource.id,
@@ -1835,6 +1862,7 @@ export class DockerEngineProvider implements ExecutionPort {
       networkContractHash: sha256(plan.resolved.network),
       mountContractHash: sha256(plan.resolved.mounts),
       accessProtocol: plan.accessProtocol,
+      ...(startupTools === undefined ? {} : { startupTools }),
       bootstrapComplete: true,
       offlineLeaseEnforcement: "unsupported",
     };
