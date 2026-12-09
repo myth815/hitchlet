@@ -95,7 +95,15 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
   const probe = vi.fn(async () => {
     throw Error("Hyper-V must never use Docker probe");
   });
-  const admin = new AdminService(db, now, (ref) => secrets.get(ref), undefined, "hyperv", async () => structuredClone(facts), probe);
+  const admin = new AdminService(
+    db,
+    now,
+    (ref) => secrets.get(ref),
+    undefined,
+    "hyperv",
+    async () => structuredClone(facts),
+    probe,
+  );
   const profile = {
     switchName: "Default Switch",
     runtimeAgent: {

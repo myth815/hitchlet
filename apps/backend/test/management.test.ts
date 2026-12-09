@@ -1,4 +1,7 @@
-import { seedDockerConnection, seedDockerHost } from "./fixtures/native-docker.js";
+import {
+  seedDockerConnection,
+  seedDockerHost,
+} from "./fixtures/native-docker.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import {
@@ -582,14 +585,14 @@ describe("D24 management and safe consumer directory", () => {
           : {}),
       });
       const machine = await client.admin.inventory.createMachine(
-          {
-            name: "Receipt fixture",
-            hostOs: "linux",
-            architecture: "amd64",
-            capacity: { cpuMillis: 2000, memoryMiB: 2048, scratchMiB: 1024 },
-          },
-          "receipt-machine",
-        );
+        {
+          name: "Receipt fixture",
+          hostOs: "linux",
+          architecture: "amd64",
+          capacity: { cpuMillis: 2000, memoryMiB: 2048, scratchMiB: 1024 },
+        },
+        "receipt-machine",
+      );
       await seedDockerHost(f.db, connection.identity, machine.id, f.adminId);
       const node = await client.admin.inventory.createNode(
           {
@@ -1544,7 +1547,9 @@ describe("D24 management and safe consumer directory", () => {
       all.mock.calls.some(([sql]) => sql.includes("SELECT t.id,t.phase")),
     ).toBe(false);
     expect(
-      all.mock.calls.some(([sql]) => /SELECT\s+(?:o\.\*|o\.id)\s+FROM operations/u.test(sql)),
+      all.mock.calls.some(([sql]) =>
+        /SELECT\s+(?:o\.\*|o\.id)\s+FROM operations/u.test(sql),
+      ),
     ).toBe(false);
     const deniedOverview = await f.service.overview({
       ...actor,

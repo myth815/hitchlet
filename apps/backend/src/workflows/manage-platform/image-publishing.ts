@@ -17,7 +17,9 @@ export class ImagePublishingService {
     now = Date.now,
     private readonly tartFactsForRevision?: TartFactsForRevision,
     private readonly hyperVFactsForRevision?: import("../../bootstrap/providers/runtime/runtime-credentials.js").HyperVFactsForRevision,
-    private readonly dockerFactsForRevision?: (revisionId: string) => Promise<import("@hitchlet/contracts/admin").DirectDockerEvidence>,
+    private readonly dockerFactsForRevision?: (
+      revisionId: string,
+    ) => Promise<import("@hitchlet/contracts/admin").DirectDockerEvidence>,
   ) {
     this.store = new SQLiteImagePublicationStore(db, now);
     this.publication = new ImagePublicationUseCase(
@@ -85,7 +87,9 @@ export class ImagePublishingService {
     if (target.backendKind !== "docker") return false;
     try {
       if (target.expected.transport !== "ssh") return false;
-      const live = await this.dockerFactsForRevision?.(target.connectionRevisionId);
+      const live = await this.dockerFactsForRevision?.(
+        target.connectionRevisionId,
+      );
       if (!live) return false;
       return (
         [
@@ -96,7 +100,11 @@ export class ImagePublishingService {
           "apiVersion",
           "minimumApiVersion",
         ] as const
-      ).every((key) => (key in live ? Reflect.get(live, key) : undefined) === target.expected[key]);
+      ).every(
+        (key) =>
+          (key in live ? Reflect.get(live, key) : undefined) ===
+          target.expected[key],
+      );
     } catch {
       return false;
     }

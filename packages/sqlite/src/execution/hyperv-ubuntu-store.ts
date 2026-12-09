@@ -107,7 +107,13 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
       consumer,
       now,
     } = input;
-    const { application, reservation, consumerId, queueDeadlineMs, provisionDeadlineMs }: PlacedPlatformTicket = ticket;
+    const {
+      application,
+      reservation,
+      consumerId,
+      queueDeadlineMs,
+      provisionDeadlineMs,
+    }: PlacedPlatformTicket = ticket;
     const ticketId: string = reservation.ticketId;
     const deadline: number = provisionDeadlineMs;
     const capacity = resources.request;
@@ -277,7 +283,14 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
     const prior = await this.unattachedGuestConnection(id, proof);
     const connectionId = prior?.connectionId ?? randomUUID();
     const revisionId = randomUUID();
-    const registration = this.registerGuestDocker(connectionId, revisionId, id, proof, now, prior?.revisionId);
+    const registration = this.registerGuestDocker(
+      connectionId,
+      revisionId,
+      id,
+      proof,
+      now,
+      prior?.revisionId,
+    );
     return this.writePlacement([
       {
         kind: "run",
@@ -372,7 +385,8 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
    * @returns The candidate connection and revision to verify inside the transaction.
    */
   private async unattachedGuestConnection(
-    allocationId: string, proof: HyperVGuestDockerProof,
+    allocationId: string,
+    proof: HyperVGuestDockerProof,
   ): Promise<{ connectionId: string; revisionId: string } | undefined> {
     return this.db.get<{ connectionId: string; revisionId: string }>(
       `SELECT pc.id AS connectionId,r.id AS revisionId
@@ -397,11 +411,26 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
    * @returns Statements committed with the child or rolled back together.
    */
   private registerGuestDocker(
-    connectionId: string, revisionId: string, allocationId: string, proof: HyperVGuestDockerProof, now: number,
+    connectionId: string,
+    revisionId: string,
+    allocationId: string,
+    proof: HyperVGuestDockerProof,
+    now: number,
     previous?: string,
   ): Statement[] {
-    const revision = this.guestDockerRevision(connectionId, revisionId, allocationId, proof, now);
-    const activate = this.activateGuestRevision(connectionId, revisionId, previous ?? null, now);
+    const revision = this.guestDockerRevision(
+      connectionId,
+      revisionId,
+      allocationId,
+      proof,
+      now,
+    );
+    const activate = this.activateGuestRevision(
+      connectionId,
+      revisionId,
+      previous ?? null,
+      now,
+    );
     if (previous) return [revision, activate];
     return [
       {
@@ -434,7 +463,11 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
    * @returns Fenced insert for use in an attachment or switch transaction.
    */
   private guestDockerRevision(
-    connectionId: string, revisionId: string, allocationId: string, proof: HyperVGuestDockerProof, now: number,
+    connectionId: string,
+    revisionId: string,
+    allocationId: string,
+    proof: HyperVGuestDockerProof,
+    now: number,
   ): Statement {
     return {
       kind: "run",
@@ -453,10 +486,28 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
                   AND json_extract(o.result_json,'$.infrastructure.guestHost')=?
                   AND json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile.infrastructureGuest.privateKeySecretRef')=?)`,
       params: [
-        revisionId, `ssh://${proof.guestHost}:22`, allocationId, proof.secretVersionRef,
-        JSON.stringify({ transport: "ssh", scope: "hyperv-guest", guestGeneration: proof.generation, guestVmId: proof.vmId }),
-        now, JSON.stringify(proof.evidence), now, connectionId, proof.evidence.engineId,
-        allocationId, proof.generation, proof.operationId, proof.vmId, proof.evidence.engineId, proof.guestHost, proof.secretVersionRef,
+        revisionId,
+        `ssh://${proof.guestHost}:22`,
+        allocationId,
+        proof.secretVersionRef,
+        JSON.stringify({
+          transport: "ssh",
+          scope: "hyperv-guest",
+          guestGeneration: proof.generation,
+          guestVmId: proof.vmId,
+        }),
+        now,
+        JSON.stringify(proof.evidence),
+        now,
+        connectionId,
+        proof.evidence.engineId,
+        allocationId,
+        proof.generation,
+        proof.operationId,
+        proof.vmId,
+        proof.evidence.engineId,
+        proof.guestHost,
+        proof.secretVersionRef,
       ],
       expectChanges: 1,
     };
@@ -470,7 +521,12 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
    * @param now - Controller write time.
    * @returns Conditional update to activate the transport.
    */
-  private activateGuestRevision(connectionId: string, revisionId: string, previous: string | null, now: number): Statement {
+  private activateGuestRevision(
+    connectionId: string,
+    revisionId: string,
+    previous: string | null,
+    now: number,
+  ): Statement {
     return {
       kind: "run",
       sql: "UPDATE provider_connections SET current_revision_id=?,version=version+1,updated_at_ms=? WHERE id=? AND current_revision_id IS ?",
@@ -485,7 +541,10 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
    * @param now - Time of the platform application.
    * @returns Companion identity and policy writes.
    */
-  private platformConsumerWrites(consumer: HitchletPlatformConsumer, now: number): Statement[] {
+  private platformConsumerWrites(
+    consumer: HitchletPlatformConsumer,
+    now: number,
+  ): Statement[] {
     const { id, profile, expiryPolicyName } = consumer;
     const { name, kind, role, authorization, quota } = profile;
     return [
@@ -498,7 +557,17 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
         kind: "run",
         sql: `INSERT INTO consumers(id,name,kind,role,policy_id,authorization_json,quota_json,created_at_ms,updated_at_ms)
           VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
-        params: [id, name, kind, role, quota.defaultExpiryPolicyId, JSON.stringify(authorization), JSON.stringify(quota), now, now],
+        params: [
+          id,
+          name,
+          kind,
+          role,
+          quota.defaultExpiryPolicyId,
+          JSON.stringify(authorization),
+          JSON.stringify(quota),
+          now,
+          now,
+        ],
       },
     ];
   }

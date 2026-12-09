@@ -11,7 +11,11 @@ import {
 } from "@hitchlet/images";
 
 /** Exact Engine and authenticated transport selected for an image cache operation. */
-export type DockerCacheRuntime = Readonly<{ engineId: string; transport: DockerEngineTransport; environmentId: string }>;
+export type DockerCacheRuntime = Readonly<{
+  engineId: string;
+  transport: DockerEngineTransport;
+  environmentId: string;
+}>;
 
 export type {
   ImageCacheExecutionPort,

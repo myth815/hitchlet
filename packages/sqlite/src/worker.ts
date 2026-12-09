@@ -18,7 +18,10 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let migrating = false;
-import { assertRetiredDockerWorkDrained, migrateDockerExecution } from "./docker-execution-migration.js";
+import {
+  assertRetiredDockerWorkDrained,
+  migrateDockerExecution,
+} from "./docker-execution-migration.js";
 
 const storageSchemaVersion: number = 21;
 
@@ -346,63 +349,125 @@ async function open(): Promise<void> {
       .get() as { version: bigint };
   }
   if (applied?.version === 13n) {
-    db.exec(await readFile(join(dirname(fileURLToPath(import.meta.url)), "migrations/014-host-enrollment.sql"), "utf8"));
-    applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };
-  }
-  if (applied?.version === 14n) {
     db.exec(
       await readFile(
-        join(dirname(fileURLToPath(import.meta.url)), "migrations/015-public-cloud-accounts.sql"),
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/014-host-enrollment.sql",
+        ),
         "utf8",
       ),
     );
     applied = db
-      .prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 14n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/015-public-cloud-accounts.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
       .get() as { version: bigint };
   }
   if (applied?.version === 15n) {
     db.exec(
       await readFile(
-        join(dirname(fileURLToPath(import.meta.url)), "migrations/016-public-cloud-machine-accounts.sql"),
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/016-public-cloud-machine-accounts.sql",
+        ),
         "utf8",
       ),
     );
     applied = db
-      .prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
       .get() as { version: bigint };
   }
   if (applied?.version === 16n) {
-    db.exec(await readFile(
-      join(dirname(fileURLToPath(import.meta.url)), "migrations/017-hitchlet-platform-consumer.sql"),
-      "utf8",
-    ));
-    applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/017-hitchlet-platform-consumer.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
   }
   if (applied?.version === 17n) {
     migrateDockerExecution(db);
-    applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
   }
   if (applied?.version === 18n) {
     assertRetiredDockerWorkDrained(db);
-    db.exec(await readFile(
-      join(dirname(fileURLToPath(import.meta.url)), "migrations/019-native-docker-access-recipe.sql"),
-      "utf8",
-    ));
-    applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/019-native-docker-access-recipe.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
   }
   if (applied?.version === 19n) {
-    db.exec(await readFile(
-      join(dirname(fileURLToPath(import.meta.url)), "migrations/020-artifact-sources.sql"),
-      "utf8",
-    ));
-    applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/020-artifact-sources.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
   }
   if (applied?.version === 20n) {
-    db.exec(await readFile(
-      join(dirname(fileURLToPath(import.meta.url)), "migrations/021-artifact-display-metadata.sql"),
-      "utf8",
-    ));
-    applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/021-artifact-display-metadata.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
   }
   if (applied?.version !== BigInt(storageSchemaVersion))
     throw new Error(

@@ -38,12 +38,23 @@ if (mode === "restore") {
   const dataDir = process.env.DATA_DIR;
   const keyFile = process.env.HITCHLET_SECRET_KEY_FILE;
   const [, , , revisionId, newSecretRef] = process.argv;
-  if (!dataDir || !keyFile || !revisionId || !newSecretRef || process.env.OLD_CONTROLLER_STOPPED !== "true")
-    throw new Error("Stop the restored Controller, set DATA_DIR, HITCHLET_SECRET_KEY_FILE and OLD_CONTROLLER_STOPPED=true, and supply the old revision and new secret reference");
+  if (
+    !dataDir ||
+    !keyFile ||
+    !revisionId ||
+    !newSecretRef ||
+    process.env.OLD_CONTROLLER_STOPPED !== "true"
+  )
+    throw new Error(
+      "Stop the restored Controller, set DATA_DIR, HITCHLET_SECRET_KEY_FILE and OLD_CONTROLLER_STOPPED=true, and supply the old revision and new secret reference",
+    );
   const db = await openStorage(dataDir);
   try {
     const secrets = await LocalSecretStore.open(dataDir, keyFile);
-    const revised = await new DockerSshConnections(db, secrets).stageRecoveryCredential(revisionId, newSecretRef);
+    const revised = await new DockerSshConnections(
+      db,
+      secrets,
+    ).stageRecoveryCredential(revisionId, newSecretRef);
     process.stdout.write(JSON.stringify(revised) + "\n");
   } finally {
     await db.close();

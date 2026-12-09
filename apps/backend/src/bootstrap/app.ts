@@ -3,8 +3,16 @@ import { SQLiteArtifactSourceStore } from "@hitchlet/sqlite/images";
 import { registerArtifactSourceRoutes } from "../entrypoints/http/artifact-source-routes.js";
 import { backgroundFailureLogFields } from "./logging/background-failures.js";
 import { DockerSshConnections } from "./providers/runtime/docker-connections.js";
-import { EngineDeployment, HostEnrollment, PublicCloudAccounts } from "@hitchlet/inventory";
-import { SQLiteEngineDeploymentStore, SQLiteHostEnrollmentStore, SQLitePublicCloudAccountStore } from "@hitchlet/sqlite/inventory";
+import {
+  EngineDeployment,
+  HostEnrollment,
+  PublicCloudAccounts,
+} from "@hitchlet/inventory";
+import {
+  SQLiteEngineDeploymentStore,
+  SQLiteHostEnrollmentStore,
+  SQLitePublicCloudAccountStore,
+} from "@hitchlet/sqlite/inventory";
 import { UbuntuDockerEngine } from "@hitchlet/provider-docker";
 import { registerEngineDeploymentRoutes } from "../entrypoints/http/engine-deployment-routes.js";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
@@ -391,7 +399,11 @@ export async function buildApp(
         : undefined;
     const enrollmentSsh = new HostEnrollmentSshConnection();
     const directDocker = runtime.secrets
-      ? new DockerSshConnections(runtime.storage, runtime.secrets, enrollmentSsh)
+      ? new DockerSshConnections(
+          runtime.storage,
+          runtime.secrets,
+          enrollmentSsh,
+        )
       : undefined;
     const admin = new AdminService(
       runtime.storage,
@@ -442,15 +454,20 @@ export async function buildApp(
       ),
       requireAdmin,
     );
-    const enrollment = runtime.secrets && config.HITCHLET_ENROLLMENT_ORIGIN
-      ? new HostEnrollment(
-          new SQLiteHostEnrollmentStore(runtime.storage),
-          runtime.secrets,
-          enrollmentSsh,
-          config.HITCHLET_ENROLLMENT_ORIGIN,
-        )
-      : undefined;
-    if (enrollment && config.HITCHLET_ENROLLMENT_ORIGIN && config.HITCHLET_ENROLLMENT_SSH_SOURCE) {
+    const enrollment =
+      runtime.secrets && config.HITCHLET_ENROLLMENT_ORIGIN
+        ? new HostEnrollment(
+            new SQLiteHostEnrollmentStore(runtime.storage),
+            runtime.secrets,
+            enrollmentSsh,
+            config.HITCHLET_ENROLLMENT_ORIGIN,
+          )
+        : undefined;
+    if (
+      enrollment &&
+      config.HITCHLET_ENROLLMENT_ORIGIN &&
+      config.HITCHLET_ENROLLMENT_SSH_SOURCE
+    ) {
       registerHostEnrollmentRoutes(app, {
         service: enrollment,
         requireAdmin,
@@ -458,17 +475,22 @@ export async function buildApp(
         sshSource: config.HITCHLET_ENROLLMENT_SSH_SOURCE,
       });
     }
-    const discoverEngine = directDocker && enrollment
-      ? (nativeId: string, target: import("@hitchlet/contracts/admin").EngineDeploymentTarget) =>
-          directDocker.discover(target, nativeId)
-      : undefined;
+    const discoverEngine =
+      directDocker && enrollment
+        ? (
+            nativeId: string,
+            target: import("@hitchlet/contracts/admin").EngineDeploymentTarget,
+          ) => directDocker.discover(target, nativeId)
+        : undefined;
     const engineDeployments = new EngineDeployment(
       new SQLiteEngineDeploymentStore(runtime.storage),
       runtime.dockerEngineDeployment ??
         (enrollment
           ? new UbuntuDockerEngine(async (target, program) =>
               enrollmentSsh.managedLinuxCommand(
-                target.attachment, await enrollment.managementKey(target.enrollmentId), program,
+                target.attachment,
+                await enrollment.managementKey(target.enrollmentId),
+                program,
               ),
             )
           : undefined),
@@ -480,7 +502,8 @@ export async function buildApp(
     registerEngineDeploymentRoutes(app, engineDeployments, requireAdmin);
     let engineRecovery: Promise<void> | undefined;
     const reconcileEngineDeployments = (): void => {
-      engineRecovery ??= engineDeployments.reconcile()
+      engineRecovery ??= engineDeployments
+        .reconcile()
         .catch((error: unknown) => {
           app.log.warn(
             backgroundFailureLogFields("engine-deployment-recovery", error),
@@ -1118,9 +1141,10 @@ export async function buildApp(
     app.post("/v1/provider-connections", async (request, reply) => {
       await requireAdmin(request, true);
       const body = parseInput(ProviderConnectionInputSchema, request.body);
-      const result = "backendKind" in body
-        ? await admin.discoverHyperV(body)
-        : await admin.discoverTart(body);
+      const result =
+        "backendKind" in body
+          ? await admin.discoverHyperV(body)
+          : await admin.discoverTart(body);
       reply.header("Cache-Control", "no-store");
       return reply.code(202).send(ProviderOperationReceiptSchema.parse(result));
     });
@@ -1588,7 +1612,9 @@ export async function buildApp(
       configuredExecutionModes(config.EXECUTION_MODE),
       ticketOperations,
       Date.now,
-      directDocker ? (allocationId) => directDocker.discoverHyperVGuest(allocationId) : undefined,
+      directDocker
+        ? (allocationId) => directDocker.discoverHyperVGuest(allocationId)
+        : undefined,
     );
     registerHyperVUbuntuRoutes(app, hypervUbuntu, requireAdmin);
     const ticketProofStore = new SQLiteTicketProofStore(runtime.storage);

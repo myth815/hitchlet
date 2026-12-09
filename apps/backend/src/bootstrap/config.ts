@@ -33,19 +33,19 @@ const ConfigSchema = z
     LOG_FILES: z.coerce.number().int().min(1).max(20).default(5),
     DATA_DIR: z.string().min(1),
     GUI_DIR: z.string().default("/app/gui"),
-    HITCHLET_OCI_CACHE_ORIGIN: z.url().refine((value): boolean => {
-      const parsed: URL = new URL(value);
-      return ["http:", "https:"].includes(parsed.protocol) && parsed.origin === value.replace(/\/$/u, "");
-    }).transform((value): string => new URL(value).origin).optional(),
+    HITCHLET_OCI_CACHE_ORIGIN: z
+      .url()
+      .refine((value): boolean => {
+        const parsed: URL = new URL(value);
+        return (
+          ["http:", "https:"].includes(parsed.protocol) &&
+          parsed.origin === value.replace(/\/$/u, "")
+        );
+      })
+      .transform((value): string => new URL(value).origin)
+      .optional(),
     EXECUTION_MODE: z
-      .enum([
-        "disabled",
-        "simulator",
-        "docker",
-        "tart",
-        "hyperv",
-        "registered",
-      ])
+      .enum(["disabled", "simulator", "docker", "tart", "hyperv", "registered"])
       .default("disabled"),
     SIMULATOR_DATA_DIR: z.string().min(1).optional(),
     HITCHLET_CONSOLE_PASSWORDS: z

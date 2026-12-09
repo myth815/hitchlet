@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { openStorage, SQLiteInstallationStore } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
-import { SQLiteProviderConnectionStore, SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
+import {
+  SQLiteProviderConnectionStore,
+  SQLiteRuntimeBindings,
+} from "@hitchlet/sqlite/execution";
 import { SQLiteEngineDeploymentStore } from "@hitchlet/sqlite/inventory";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
@@ -212,13 +215,22 @@ it("deploys to the selected host once and resumes management binding against the
   const url = `/v1/machines/${selected}/engine-deployment`;
   const inventory = await app.inject({ url: "/v1/machines", headers });
   expect(inventory.statusCode).toBe(200);
-  expect(inventory.json()).toContainEqual(expect.objectContaining({
-    machineId: selected,
-    dependencyTree: expect.arrayContaining([expect.objectContaining({
-      key: `machine:${selected}`,
-      runtime: { kind: "os", os: "linux", architecture: "arm64", release: "Ubuntu 26.04 LTS" },
-    })]),
-  }));
+  expect(inventory.json()).toContainEqual(
+    expect.objectContaining({
+      machineId: selected,
+      dependencyTree: expect.arrayContaining([
+        expect.objectContaining({
+          key: `machine:${selected}`,
+          runtime: {
+            kind: "os",
+            os: "linux",
+            architecture: "arm64",
+            release: "Ubuntu 26.04 LTS",
+          },
+        }),
+      ]),
+    }),
+  );
   expect((await app.inject({ url, headers: tenant })).statusCode).toBe(403);
   expect(
     (await app.inject({ method: "POST", url, headers: tenant, payload: {} }))
@@ -262,22 +274,34 @@ it("deploys to the selected host once and resumes management binding against the
     connections.connectDockerOverSsh(target!, reference, evidence),
   ]);
   const [current] = await connections.listConnections();
-  expect(current).toMatchObject({ evidence, endpointUrl: "ssh://192.0.2.23:22" });
+  expect(current).toMatchObject({
+    evidence,
+    endpointUrl: "ssh://192.0.2.23:22",
+  });
   const connection = current!.id;
   const runtime = current!.runtimeIdentityId;
   const revision = current!.currentRevisionId!;
   const retired = await app.inject({
-    method: "POST", url: "/v1/provider-connections",
+    method: "POST",
+    url: "/v1/provider-connections",
     headers: { ...headers, "idempotency-key": randomUUID() },
-    payload: { endpointUrl: "https://retired.fixture", environmentId: "1", secretVersionRef: reference },
+    payload: {
+      endpointUrl: "https://retired.fixture",
+      environmentId: "1",
+      secretVersionRef: reference,
+    },
   });
   expect(retired.statusCode).toBe(422);
   expect(await connections.listConnections()).toHaveLength(1);
-  expect(await new SQLiteRuntimeBindings(storage).dockerSshRevision(revision)).toEqual({
-    attachment: target!.attachment, secretVersionRef: reference,
+  expect(
+    await new SQLiteRuntimeBindings(storage).dockerSshRevision(revision),
+  ).toEqual({
+    attachment: target!.attachment,
+    secretVersionRef: reference,
   });
   const wrongHost = await app.inject({
-    method: "POST", url: "/v1/nodes",
+    method: "POST",
+    url: "/v1/nodes",
     headers: { ...headers, "idempotency-key": randomUUID() },
     payload: { name: "Wrong host", machineId: other, connectionId: connection },
   });
@@ -333,21 +357,32 @@ it("deploys to the selected host once and resumes management binding against the
       VALUES(?,?,2,'https://retired.fixture','1',?,'{}',?,?,'{}',?)`,
     [retiredRevision, connection, reference, runtime, now, now],
   );
-  await storage.run("UPDATE provider_connections SET current_revision_id=? WHERE id=?", [retiredRevision, connection]);
+  await storage.run(
+    "UPDATE provider_connections SET current_revision_id=? WHERE id=?",
+    [retiredRevision, connection],
+  );
   expect(await deployments.connection(nativeId)).toBeUndefined();
   expect((await app.inject({ url, headers })).json().operation).toMatchObject({
-    id: operation, phase: "awaiting_connection", nodeId: null,
+    id: operation,
+    phase: "awaiting_connection",
+    nodeId: null,
   });
   expect((await send()).json()).toMatchObject({
-    id: operation, phase: "awaiting_connection", nodeId: null,
+    id: operation,
+    phase: "awaiting_connection",
+    nodeId: null,
   });
 
-  await storage.run("UPDATE provider_connections SET current_revision_id=? WHERE id=?", [revision, connection]);
+  await storage.run(
+    "UPDATE provider_connections SET current_revision_id=? WHERE id=?",
+    [revision, connection],
+  );
   expect((await app.inject({ url, headers })).json().operation).toEqual(result);
 });
 
 it("reclaims the original Engine operation on startup without a second submission", async () => {
-  const { app, storage, users, directory, master, origin } = await enrollmentFixture();
+  const { app, storage, users, directory, master, origin } =
+    await enrollmentFixture();
   const machine = randomUUID();
   const identity = randomUUID();
   const now = Date.now();
@@ -357,45 +392,85 @@ it("reclaims the original Engine operation on startup without a second submissio
   );
   await storage.run(
     "INSERT INTO host_enrollments(id,operator_id,token_hash,expires_at_ms,host_identity,attachment_json,machine_id,snapshot_json) VALUES(?,?,?,?,?,?,?,?)",
-    [machine, users.adminId, randomUUID(), now, identity,
-      JSON.stringify({ identity, name: "Interrupted Engine", host: "192.0.2.41", port: 22, hostKey: "ssh-ed25519 AAAAAAAA" }),
-      machine, JSON.stringify({ version: "Ubuntu 26.04 LTS" })],
+    [
+      machine,
+      users.adminId,
+      randomUUID(),
+      now,
+      identity,
+      JSON.stringify({
+        identity,
+        name: "Interrupted Engine",
+        host: "192.0.2.41",
+        port: 22,
+        hostKey: "ssh-ed25519 AAAAAAAA",
+      }),
+      machine,
+      JSON.stringify({ version: "Ubuntu 26.04 LTS" }),
+    ],
   );
   const store = new SQLiteEngineDeploymentStore(storage);
   const target = await store.target(machine);
   if (!target) throw new Error("Expected an enrolled target");
   const operation = randomUUID();
   const owner = randomUUID();
-  expect(await store.claim(target, operation, owner, now, now + 300_000, users.adminId)).toMatchObject({
-    id: operation, phase: "running",
+  expect(
+    await store.claim(
+      target,
+      operation,
+      owner,
+      now,
+      now + 300_000,
+      users.adminId,
+    ),
+  ).toMatchObject({
+    id: operation,
+    phase: "running",
   });
   expect(await store.recoverable(now)).toEqual([]);
   await app.close();
   await new SQLiteInstallationStore(storage).advanceControllerEpoch();
-  expect(await store.recoverable(now)).toEqual([{ operationId: operation, machineId: machine, operatorId: users.adminId }]);
+  expect(await store.recoverable(now)).toEqual([
+    { operationId: operation, machineId: machine, operatorId: users.adminId },
+  ]);
   const attempts: string[] = [];
-  const recovered = await buildApp(loadConfig({
-    DATA_DIR: directory, HITCHLET_SECRET_KEY_FILE: master,
-    HITCHLET_ENROLLMENT_ORIGIN: origin, HITCHLET_ENROLLMENT_SSH_SOURCE: "192.168.50.1", LOG_LEVEL: "silent",
-  }), {
-    storage,
-    secrets: await LocalSecretStore.open(directory, master),
-    dockerEngineDeployment: {
-      supports: () => true,
-      async ensure(target) {
-        attempts.push(target.machineId);
-        return { nativeId: "isolated-engine", version: "29.1.3" };
+  const recovered = await buildApp(
+    loadConfig({
+      DATA_DIR: directory,
+      HITCHLET_SECRET_KEY_FILE: master,
+      HITCHLET_ENROLLMENT_ORIGIN: origin,
+      HITCHLET_ENROLLMENT_SSH_SOURCE: "192.168.50.1",
+      LOG_LEVEL: "silent",
+    }),
+    {
+      storage,
+      secrets: await LocalSecretStore.open(directory, master),
+      dockerEngineDeployment: {
+        supports: () => true,
+        async ensure(target) {
+          attempts.push(target.machineId);
+          return { nativeId: "isolated-engine", version: "29.1.3" };
+        },
       },
     },
-  });
+  );
   cleanup.push(() => recovered.close());
   const url = `/v1/machines/${machine}/engine-deployment`;
   const headers = { authorization: "Bearer " + users.adminToken };
-  await expect.poll(async () => (await recovered.inject({ url, headers })).json().operation).toMatchObject({
-    id: operation, phase: "awaiting_connection", engineVersion: "29.1.3",
-  });
+  await expect
+    .poll(
+      async () => (await recovered.inject({ url, headers })).json().operation,
+    )
+    .toMatchObject({
+      id: operation,
+      phase: "awaiting_connection",
+      engineVersion: "29.1.3",
+    });
   expect(attempts).toEqual([machine]);
-  expect(await storage.get(
-    "SELECT state,attempt_count,owner_token FROM operations WHERE id=?", [operation],
-  )).toEqual({ state: "unknown", attempt_count: 2n, owner_token: null });
+  expect(
+    await storage.get(
+      "SELECT state,attempt_count,owner_token FROM operations WHERE id=?",
+      [operation],
+    ),
+  ).toEqual({ state: "unknown", attempt_count: 2n, owner_token: null });
 });

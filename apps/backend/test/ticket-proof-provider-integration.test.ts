@@ -554,7 +554,15 @@ async function fixture(
     await storage.run(
       "UPDATE nodes SET admission='disabled',config_json=json_set(config_json,'$.runtimeProfile',json('{}'))",
     );
-    const admin = new AdminService(storage, clock, async () => "synthetic-only", undefined, undefined, undefined, async () => evidence);
+    const admin = new AdminService(
+      storage,
+      clock,
+      async () => "synthetic-only",
+      undefined,
+      undefined,
+      undefined,
+      async () => evidence,
+    );
     await admin.attestNodeCapabilities({
       nodeId: node.id,
       expectedVersion: Number(node.version),
@@ -715,8 +723,14 @@ async function fixture(
   }));
   const execution = new DockerEngineProvider(
     async () => ({
-      transport: { send: ({ path, method, headers, body }) => fetch("http://docker.fixture/docker/" + path,
-        { method, ...(headers ? { headers } : {}), ...(body === undefined ? {} : { body: body as BodyInit }) }) },
+      transport: {
+        send: ({ path, method, headers, body }) =>
+          fetch("http://docker.fixture/docker/" + path, {
+            method,
+            ...(headers ? { headers } : {}),
+            ...(body === undefined ? {} : { body: body as BodyInit }),
+          }),
+      },
       engineId: "hitchlet-simulator",
       providerEvidence: { dockerVersion: "29.0.0" },
       agentId: "synthetic-agent",
@@ -1268,9 +1282,17 @@ it.each([
       "SELECT id FROM nodes",
     ))!.id;
 
-    const admin = new AdminService(f.storage, f.clock, undefined, undefined, undefined, undefined, async () => {
+    const admin = new AdminService(
+      f.storage,
+      f.clock,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () => {
         throw new Error("Unexpected external discovery");
-      });
+      },
+    );
     if (group) {
       const companion = await admin.createDraft({
         name: "synthetic gateway source",
@@ -2254,9 +2276,17 @@ it.each(["healthy", "unhealthy", "exited", "deadline", "disabled"] as const)(
     const nodeId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM nodes",
     ))!.id;
-    const admin = new AdminService(f.storage, f.clock, undefined, undefined, undefined, undefined, async () => {
+    const admin = new AdminService(
+      f.storage,
+      f.clock,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () => {
         throw new Error("Unexpected discovery");
-      });
+      },
+    );
     const draft = await admin.createDraft({
       name: "synthetic native healthcheck",
       version: "1",
@@ -2396,9 +2426,17 @@ it.each(["recover", "deadline"] as const)(
     const nodeId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM nodes",
     ))!.id;
-    const admin = new AdminService(f.storage, f.clock, undefined, undefined, undefined, undefined, async () => {
+    const admin = new AdminService(
+      f.storage,
+      f.clock,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () => {
         throw new Error("Unexpected discovery");
-      });
+      },
+    );
     const draft = await admin.createDraft({
       name: "synthetic manifest retry",
       version: "1",
@@ -2590,9 +2628,17 @@ it.each([
     const nodeId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM nodes",
     ))!.id;
-    const admin = new AdminService(f.storage, f.clock, undefined, undefined, undefined, undefined, async () => {
+    const admin = new AdminService(
+      f.storage,
+      f.clock,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () => {
         throw new Error("Unexpected discovery");
-      });
+      },
+    );
     const draft = await admin.createDraft({
       name: "synthetic process exit",
       version: "1",

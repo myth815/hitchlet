@@ -57,7 +57,14 @@ describe("Docker image-cache adapter", () => {
       );
       const provider = new DockerImageCacheProvider(async () => ({
         environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+        transport: {
+          send: ({ path, method, body, headers }) =>
+            fetch("http://docker.fixture/docker/" + path, {
+              method,
+              ...(body === undefined ? {} : { body: body as BodyInit }),
+              headers,
+            }),
+        },
         engineId: "expected-engine",
       }));
       await expect(
@@ -109,7 +116,14 @@ describe("Docker image-cache adapter", () => {
       );
       const provider = new DockerImageCacheProvider(async () => ({
         environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+        transport: {
+          send: ({ path, method, body, headers }) =>
+            fetch("http://docker.fixture/docker/" + path, {
+              method,
+              ...(body === undefined ? {} : { body: body as BodyInit }),
+              headers,
+            }),
+        },
         engineId: "expected-engine",
       }));
       await expect(
@@ -138,7 +152,14 @@ describe("Docker image-cache adapter", () => {
     );
     const provider = new DockerImageCacheProvider(async () => ({
       environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+      transport: {
+        send: ({ path, method, body, headers }) =>
+          fetch("http://docker.fixture/docker/" + path, {
+            method,
+            ...(body === undefined ? {} : { body: body as BodyInit }),
+            headers,
+          }),
+      },
       engineId: "expected-engine",
     }));
     await expect(provider.inspectLocal(operation)).resolves.toEqual({
@@ -170,7 +191,14 @@ describe("Docker image-cache adapter", () => {
     );
     const provider = new DockerImageCacheProvider(async () => ({
       environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+      transport: {
+        send: ({ path, method, body, headers }) =>
+          fetch("http://docker.fixture/docker/" + path, {
+            method,
+            ...(body === undefined ? {} : { body: body as BodyInit }),
+            headers,
+          }),
+      },
       engineId: "expected-engine",
     }));
     await provider.removePinned(operation);
@@ -203,7 +231,14 @@ describe("Docker image-cache adapter", () => {
     );
     const provider = new DockerImageCacheProvider(async () => ({
       environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+      transport: {
+        send: ({ path, method, body, headers }) =>
+          fetch("http://docker.fixture/docker/" + path, {
+            method,
+            ...(body === undefined ? {} : { body: body as BodyInit }),
+            headers,
+          }),
+      },
       engineId: "expected-engine",
     }));
     await expect(
@@ -224,7 +259,14 @@ describe("Docker image-cache adapter", () => {
     );
     const provider = new DockerImageCacheProvider(async () => ({
       environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+      transport: {
+        send: ({ path, method, body, headers }) =>
+          fetch("http://docker.fixture/docker/" + path, {
+            method,
+            ...(body === undefined ? {} : { body: body as BodyInit }),
+            headers,
+          }),
+      },
       engineId: "expected-engine",
     }));
     await expect(
@@ -248,7 +290,14 @@ describe("Docker image-cache adapter", () => {
       );
       const provider = new DockerImageCacheProvider(async () => ({
         environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+        transport: {
+          send: ({ path, method, body, headers }) =>
+            fetch("http://docker.fixture/docker/" + path, {
+              method,
+              ...(body === undefined ? {} : { body: body as BodyInit }),
+              headers,
+            }),
+        },
         engineId: "expected-engine",
       }));
       await expect(
@@ -275,7 +324,14 @@ describe("Docker image-cache adapter", () => {
     );
     const provider = new DockerImageCacheProvider(async () => ({
       environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+      transport: {
+        send: ({ path, method, body, headers }) =>
+          fetch("http://docker.fixture/docker/" + path, {
+            method,
+            ...(body === undefined ? {} : { body: body as BodyInit }),
+            headers,
+          }),
+      },
       engineId: "expected-engine",
     }));
     await expect(provider.removePinned(operation)).resolves.toBeUndefined();
@@ -294,7 +350,14 @@ describe("Docker image-cache adapter", () => {
     );
     const provider = new DockerImageCacheProvider(async () => ({
       environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+      transport: {
+        send: ({ path, method, body, headers }) =>
+          fetch("http://docker.fixture/docker/" + path, {
+            method,
+            ...(body === undefined ? {} : { body: body as BodyInit }),
+            headers,
+          }),
+      },
       engineId: "expected-engine",
     }));
     await expect(provider.inspectLocal(operation)).rejects.toMatchObject({
@@ -313,7 +376,14 @@ describe("Docker image-cache adapter", () => {
     );
     const provider = new DockerImageCacheProvider(async () => ({
       environmentId: "8",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+      transport: {
+        send: ({ path, method, body, headers }) =>
+          fetch("http://docker.fixture/docker/" + path, {
+            method,
+            ...(body === undefined ? {} : { body: body as BodyInit }),
+            headers,
+          }),
+      },
       engineId: "expected-engine",
     }));
     await expect(provider.inspectLocal(operation)).rejects.toMatchObject({

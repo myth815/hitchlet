@@ -49,7 +49,9 @@ export class HyperVUbuntuService {
     private readonly modes: ExecutionSelection,
     private readonly tickets: Pick<TicketEndOperations, "endConsumerTicket">,
     private readonly now = Date.now,
-    private readonly discoverGuestDocker?: (allocationId: string) => Promise<HyperVGuestDockerProof | undefined>,
+    private readonly discoverGuestDocker?: (
+      allocationId: string,
+    ) => Promise<HyperVGuestDockerProof | undefined>,
   ) {
     this.reclamation = new HyperVUbuntuReclamation(store);
   }
@@ -171,7 +173,12 @@ export class HyperVUbuntuService {
     const consumer = hitchletPlatformConsumer();
     const outcome = await this.store.reserve({
       consumer,
-      ticket: this.admission.prepare(randomUUID(), consumer.id, application, now),
+      ticket: this.admission.prepare(
+        randomUUID(),
+        consumer.id,
+        application,
+        now,
+      ),
       id,
       nodeId: input.nodeId,
       hash,
@@ -204,27 +211,44 @@ export class HyperVUbuntuService {
     const row: HyperVUbuntuBaseRecord | undefined = await this.store.base(id);
     if (!row) throw new ApplicationError("not_found");
     if (row.docker) {
-      if (row.dockerRequestHash !== hash) throw new ApplicationError("conflict");
+      if (row.dockerRequestHash !== hash)
+        throw new ApplicationError("conflict");
       return this.view(row);
     }
     const guestEngineId = row.guest?.engineId;
     if (!guestEngineId) throw new ApplicationError("conflict");
     const environment = new HyperVUbuntuEnvironment(row.lifecycleFacts);
-    if (environment.dockerAttachmentValidBefore(guestEngineId, this.now()) === undefined)
+    if (
+      environment.dockerAttachmentValidBefore(guestEngineId, this.now()) ===
+      undefined
+    )
       throw new ApplicationError("conflict");
     const proof = await this.discoverGuestDocker?.(id);
     if (!proof) throw new ApplicationError("conflict");
     const now = this.now();
-    const validBeforeMs = environment.dockerAttachmentValidBefore(proof.evidence.engineId, now);
+    const validBeforeMs = environment.dockerAttachmentValidBefore(
+      proof.evidence.engineId,
+      now,
+    );
     if (validBeforeMs === undefined) throw new ApplicationError("conflict");
     const engine = hyperVUbuntuDockerCapacity(proof.evidence);
     if (!engine) throw new ApplicationError("conflict");
     const total = delegatedPoolCapacity(row.rootClaim, engine);
-    if (!allowsDelegatedPool(total, input.reserve)) throw new ApplicationError("conflict");
+    if (!allowsDelegatedPool(total, input.reserve))
+      throw new ApplicationError("conflict");
     const outcome = await this.store.bindDocker({
-      id, hash, name: input.name, proof, machineId: row.machineId,
-      allocationVersion: row.allocationVersion, guestEngineId, total, reserve: input.reserve,
-      actorId, validBeforeMs, now,
+      id,
+      hash,
+      name: input.name,
+      proof,
+      machineId: row.machineId,
+      allocationVersion: row.allocationVersion,
+      guestEngineId,
+      total,
+      reserve: input.reserve,
+      actorId,
+      validBeforeMs,
+      now,
     });
     if (outcome === "conflict") {
       const winner: HyperVUbuntuBaseRecord | undefined =

@@ -1,4 +1,8 @@
-import type { ExecutionPort, ProvisionIdentity, ProvisionPlan } from "./index.js";
+import type {
+  ExecutionPort,
+  ProvisionIdentity,
+  ProvisionPlan,
+} from "./index.js";
 
 /** One allocated guest and its original native ownership facts. */
 export interface IVirtualMachine {

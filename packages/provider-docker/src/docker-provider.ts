@@ -1183,9 +1183,7 @@ export class DockerEngineProvider implements ExecutionPort {
     key?: CreateEffect["key"],
   ): Promise<Json> {
     if (!journal.beforeCreate)
-      throw new Error(
-        "Docker create requires a durable before-create journal",
-      );
+      throw new Error("Docker create requires a durable before-create journal");
     await journal.beforeCreate({
       kind,
       name,
@@ -2125,10 +2123,17 @@ export class DockerEngineProvider implements ExecutionPort {
     const runtime = await this.resolveRuntime(plan);
     const evidence = await this.request(runtime, "GET", "info");
     if (requiredString(evidence.ID, "Docker Engine ID") !== runtime.engineId)
-      throw new Error("The connection authenticates as a different Docker Engine");
+      throw new Error(
+        "The connection authenticates as a different Docker Engine",
+      );
     if (verifyVersions) {
-      if (requiredString(evidence.ServerVersion, "Docker ServerVersion") !== runtime.providerEvidence.dockerVersion)
-        throw new Error("Docker Engine version differs from the verified connection revision");
+      if (
+        requiredString(evidence.ServerVersion, "Docker ServerVersion") !==
+        runtime.providerEvidence.dockerVersion
+      )
+        throw new Error(
+          "Docker Engine version differs from the verified connection revision",
+        );
     }
     return runtime;
   }
@@ -2142,22 +2147,24 @@ export class DockerEngineProvider implements ExecutionPort {
   ): Promise<Json> {
     if (method !== "GET") await this.assertEngineIdentity(runtime);
     const stage = requestStage(path, method);
-    const response = await runtime.transport.send({
-      method,
-      path,
-      headers: {
-        Accept: "application/json",
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      timeoutMs: 15_000,
-    }).catch((error: unknown) => {
-      throw new DockerRequestError({
-        provider: "docker",
-        stage,
-        category: failureCategory(error, "transport_error"),
+    const response = await runtime.transport
+      .send({
+        method,
+        path,
+        headers: {
+          Accept: "application/json",
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        timeoutMs: 15_000,
+      })
+      .catch((error: unknown) => {
+        throw new DockerRequestError({
+          provider: "docker",
+          stage,
+          category: failureCategory(error, "transport_error"),
+        });
       });
-    });
     if (!response.ok && !allowed.includes(response.status)) {
       // Only a fixed short class is retained; the upstream body is never logged or saved.
       const remote = await response.text().catch(() => "");
@@ -2208,9 +2215,7 @@ export class DockerEngineProvider implements ExecutionPort {
       timeoutMs: 15_000,
     });
     if (!response.ok)
-      throw new Error(
-        `Docker list request failed (${response.status})`,
-      );
+      throw new Error(`Docker list request failed (${response.status})`);
     let value: unknown;
     try {
       value = await response.json();
@@ -2237,9 +2242,7 @@ export class DockerEngineProvider implements ExecutionPort {
     try {
       value = await response.json();
     } catch {
-      throw new Error(
-        "Docker Engine identity preflight returned invalid JSON",
-      );
+      throw new Error("Docker Engine identity preflight returned invalid JSON");
     }
     if (
       requiredString(record(value).ID, "Docker Engine ID") !== runtime.engineId

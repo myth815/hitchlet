@@ -112,7 +112,14 @@ function provider(options?: {
   return new DockerEngineProvider(
     async () => ({
       environmentId: "1",
-        transport: { send: ({ path, method, body, headers }) => fetch("http://docker.fixture/docker/" + path, { method, ...(body === undefined ? {} : { body: body as BodyInit }), headers }) },
+      transport: {
+        send: ({ path, method, body, headers }) =>
+          fetch("http://docker.fixture/docker/" + path, {
+            method,
+            ...(body === undefined ? {} : { body: body as BodyInit }),
+            headers,
+          }),
+      },
       engineId: "test-engine",
       providerEvidence: { dockerVersion: "29.0.0" },
       agentId: "test-agent",

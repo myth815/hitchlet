@@ -268,18 +268,47 @@ async function fixture(
     containerCount: 0,
     unmanagedContainerCount: 0,
   };
-  const admin = new AdminService(db, now, async () => "test secret", undefined, options.enabledExecutionMode, undefined, async () => providerEvidence);
+  const admin = new AdminService(
+    db,
+    now,
+    async () => "test secret",
+    undefined,
+    options.enabledExecutionMode,
+    undefined,
+    async () => providerEvidence,
+  );
   const connectionId = randomUUID();
   const runtimeId = randomUUID();
   const revisionId = randomUUID();
   await db.batchTransaction([
-    { kind: "run", sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES(?,'docker','docker_engine',?,?)",
-      params: [runtimeId, providerEvidence.engineId, time] },
-    { kind: "run", sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES(?,'docker',?,?,?)",
-      params: [connectionId, runtimeId, time, time] },
-    { kind: "run", sql: "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,secret_version_ref,config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES(?,?,1,'ssh://docker.fixture:22','fixture',?,json_object('transport','ssh','attachment',json_object('identity','fixture')),?,?,?,?)",
-      params: [revisionId, connectionId, "secret:" + "a".repeat(32), runtimeId, time, JSON.stringify(providerEvidence), time] },
-    { kind: "run", sql: "UPDATE provider_connections SET current_revision_id=? WHERE id=?", params: [revisionId, connectionId] },
+    {
+      kind: "run",
+      sql: "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES(?,'docker','docker_engine',?,?)",
+      params: [runtimeId, providerEvidence.engineId, time],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES(?,'docker',?,?,?)",
+      params: [connectionId, runtimeId, time, time],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,secret_version_ref,config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES(?,?,1,'ssh://docker.fixture:22','fixture',?,json_object('transport','ssh','attachment',json_object('identity','fixture')),?,?,?,?)",
+      params: [
+        revisionId,
+        connectionId,
+        "secret:" + "a".repeat(32),
+        runtimeId,
+        time,
+        JSON.stringify(providerEvidence),
+        time,
+      ],
+    },
+    {
+      kind: "run",
+      sql: "UPDATE provider_connections SET current_revision_id=? WHERE id=?",
+      params: [revisionId, connectionId],
+    },
   ]);
   const machine = await admin.createMachine({
     name: "fixture",
@@ -292,8 +321,10 @@ async function fixture(
     },
     operatorId: adminId,
   });
-  await db.run("INSERT INTO host_enrollments(id,operator_id,token_hash,expires_at_ms,host_identity,machine_id) VALUES('fixture',?,'fixture',?,'fixture',?)",
-    [adminId, time + 60_000, machine.id]);
+  await db.run(
+    "INSERT INTO host_enrollments(id,operator_id,token_hash,expires_at_ms,host_identity,machine_id) VALUES('fixture',?,'fixture',?,'fixture',?)",
+    [adminId, time + 60_000, machine.id],
+  );
   const node = await admin.registerNode({
     name: "fixture",
     machineId: machine.id,
@@ -628,7 +659,15 @@ describe("Tart artifact draft persistence", () => {
         ],
       };
     };
-    const admin = new AdminService(f.db, f.now, async () => "synthetic-runtime-secret", facts, undefined, undefined, async () => f.providerEvidence);
+    const admin = new AdminService(
+      f.db,
+      f.now,
+      async () => "synthetic-runtime-secret",
+      facts,
+      undefined,
+      undefined,
+      async () => f.providerEvidence,
+    );
     const platformDeny = await f.db.get<{ id: string }>(
       "SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1",
     );
@@ -2369,8 +2408,12 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     await writeFile(keyFile, Buffer.alloc(32, 1));
     const secrets = await LocalSecretStore.open(f.dir, keyFile);
     vi.spyOn(secrets, "get").mockResolvedValue("test secret");
-    const probe = vi.spyOn(DockerSshConnections.prototype, "probe").mockImplementation(async () => f.providerEvidence);
-    cleanup.push(async () => { probe.mockRestore(); });
+    const probe = vi
+      .spyOn(DockerSshConnections.prototype, "probe")
+      .mockImplementation(async () => f.providerEvidence);
+    cleanup.push(async () => {
+      probe.mockRestore();
+    });
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dir,

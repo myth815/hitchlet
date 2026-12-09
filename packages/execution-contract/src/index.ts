@@ -275,4 +275,7 @@ export type {
   ValidationCompletionClaim,
 } from "./operation-facts.js";
 
-export type { IVirtualMachine, IVirtualMachineProvider } from "./virtual-machine.js";
+export type {
+  IVirtualMachine,
+  IVirtualMachineProvider,
+} from "./virtual-machine.js";

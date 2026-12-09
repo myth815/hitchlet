@@ -1,15 +1,34 @@
-import type { DirectDockerEvidence, EngineDeploymentTarget } from "@hitchlet/contracts/admin";
-import { enrollmentManagementKey, hostEnrollmentSecretRef } from "@hitchlet/inventory";
-import { probeDirectDocker, SshDockerTransport, type DockerEngineTransport } from "@hitchlet/provider-docker";
+import type {
+  DirectDockerEvidence,
+  EngineDeploymentTarget,
+} from "@hitchlet/contracts/admin";
+import {
+  enrollmentManagementKey,
+  hostEnrollmentSecretRef,
+} from "@hitchlet/inventory";
+import {
+  probeDirectDocker,
+  SshDockerTransport,
+  type DockerEngineTransport,
+} from "@hitchlet/provider-docker";
 import type { HyperVGuestDockerProof } from "@hitchlet/environments";
 import type { ClaimedImageCacheOperation } from "@hitchlet/images";
 import type { DockerCacheRuntime } from "@hitchlet/provider-docker/cache";
 import { HyperVSshRelay } from "@hitchlet/provider-hyperv/ssh-relay";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import type { Storage } from "@hitchlet/sqlite";
-import { SQLiteProviderConnectionStore, SQLiteRuntimeBindings, type DockerSshRevision } from "@hitchlet/sqlite/execution";
+import {
+  SQLiteProviderConnectionStore,
+  SQLiteRuntimeBindings,
+  type DockerSshRevision,
+} from "@hitchlet/sqlite/execution";
 
-type PinnedGuestSocket = { readonly host: string; readonly port: number; readonly hostKey: string; readonly username?: string };
+type PinnedGuestSocket = {
+  readonly host: string;
+  readonly port: number;
+  readonly hostKey: string;
+  readonly username?: string;
+};
 
 /** Assembles the direct Docker socket and existing enrollment credentials. */
 export class DockerSshConnections {
@@ -36,10 +55,19 @@ export class DockerSshConnections {
    * @param target - Published and authenticated host enrollment.
    * @param expectedEngineId - Native identity observed by the installer.
    */
-  public async discover(target: EngineDeploymentTarget, expectedEngineId: string): Promise<void> {
+  public async discover(
+    target: EngineDeploymentTarget,
+    expectedEngineId: string,
+  ): Promise<void> {
     const reference: string = hostEnrollmentSecretRef(target.enrollmentId);
-    const transport: DockerEngineTransport = this.transport({ attachment: target.attachment, secretVersionRef: reference });
-    const evidence: DirectDockerEvidence = await probeDirectDocker(transport, expectedEngineId);
+    const transport: DockerEngineTransport = this.transport({
+      attachment: target.attachment,
+      secretVersionRef: reference,
+    });
+    const evidence: DirectDockerEvidence = await probeDirectDocker(
+      transport,
+      expectedEngineId,
+    );
     await this.connections.connectDockerOverSsh(target, reference, evidence);
   }
 
@@ -48,10 +76,15 @@ export class DockerSshConnections {
    * @param allocationId - Live platform Ubuntu allocation, never a supplied endpoint.
    * @returns Proof for the attachment transaction when the delivery contains SSH facts.
    */
-  public async discoverHyperVGuest(allocationId: string): Promise<HyperVGuestDockerProof | undefined> {
+  public async discoverHyperVGuest(
+    allocationId: string,
+  ): Promise<HyperVGuestDockerProof | undefined> {
     const guest = await this.bindings.hyperVGuestDockerTarget(allocationId);
     if (!guest) return undefined;
-    const transport = this.transport({ guest, secretVersionRef: guest.ssh.privateKeySecretRef });
+    const transport = this.transport({
+      guest,
+      secretVersionRef: guest.ssh.privateKeySecretRef,
+    });
     const evidence = await probeDirectDocker(transport, guest.engineId);
     return {
       generation: guest.identity.generation,
@@ -70,7 +103,8 @@ export class DockerSshConnections {
    */
   public async forRevision(revisionId: string): Promise<DockerEngineTransport> {
     const binding = await this.bindings.dockerSshRevision(revisionId);
-    if (!binding) throw new Error("Frozen Docker SSH connection is unavailable");
+    if (!binding)
+      throw new Error("Frozen Docker SSH connection is unavailable");
     return this.transport(binding);
   }
 
@@ -79,9 +113,12 @@ export class DockerSshConnections {
    * @param operation - Claimed operation with its frozen Engine and endpoint.
    * @returns Transport and identity for the provider's own live Engine check.
    */
-  public async forImageCacheOperation(operation: ClaimedImageCacheOperation): Promise<DockerCacheRuntime> {
+  public async forImageCacheOperation(
+    operation: ClaimedImageCacheOperation,
+  ): Promise<DockerCacheRuntime> {
     const revisionId = await this.bindings.dockerImageCacheRevision(operation);
-    if (!revisionId) throw new Error("Docker cache target has no current SSH revision");
+    if (!revisionId)
+      throw new Error("Docker cache target has no current SSH revision");
     return {
       transport: await this.forRevision(revisionId),
       environmentId: operation.providerEndpointId,
@@ -104,8 +141,13 @@ export class DockerSshConnections {
    */
   public async assertCredentialRevoked(revisionId: string): Promise<void> {
     const binding = await this.bindings.dockerSshRevision(revisionId);
-    if (!binding) throw new Error("Historical Docker SSH binding is unavailable");
-    if (await this.withTarget(binding, (endpoint, key) => this.ssh.acceptsManagementKey(endpoint, key))) {
+    if (!binding)
+      throw new Error("Historical Docker SSH binding is unavailable");
+    if (
+      await this.withTarget(binding, (endpoint, key) =>
+        this.ssh.acceptsManagementKey(endpoint, key),
+      )
+    ) {
       throw new Error("Old Docker SSH credential is not proven revoked");
     }
   }
@@ -120,9 +162,18 @@ export class DockerSshConnections {
     const binding = await this.bindings.dockerSshRevision(revisionId);
     const current = await this.bindings.recoveryRevision(revisionId);
     if (!binding || !current || binding.secretVersionRef === secretRef)
-      throw new Error("Recovery requires a replacement key for the original Docker SSH binding");
-    const evidence = await probeDirectDocker(this.transport({ ...binding, secretVersionRef: secretRef }), current.nativeEngineId);
-    return this.connections.activateDockerSshRevision(revisionId, secretRef, evidence);
+      throw new Error(
+        "Recovery requires a replacement key for the original Docker SSH binding",
+      );
+    const evidence = await probeDirectDocker(
+      this.transport({ ...binding, secretVersionRef: secretRef }),
+      current.nativeEngineId,
+    );
+    return this.connections.activateDockerSshRevision(
+      revisionId,
+      secretRef,
+      evidence,
+    );
   }
 
   /**
@@ -131,15 +182,22 @@ export class DockerSshConnections {
    * @returns Native Docker HTTP transport.
    */
   private transport(binding: DockerSshRevision): DockerEngineTransport {
-    return new SshDockerTransport(async (use, signal: AbortSignal): Promise<void> => {
-      await this.withTarget(binding, (endpoint, key) => this.ssh.managedLinuxStream(
-        endpoint,
-        key,
-        "sudo -n docker -H unix:///var/run/docker.sock system dial-stdio",
-        use,
-        signal,
-      ), signal);
-    });
+    return new SshDockerTransport(
+      async (use, signal: AbortSignal): Promise<void> => {
+        await this.withTarget(
+          binding,
+          (endpoint, key) =>
+            this.ssh.managedLinuxStream(
+              endpoint,
+              key,
+              "sudo -n docker -H unix:///var/run/docker.sock system dial-stdio",
+              use,
+              signal,
+            ),
+          signal,
+        );
+      },
+    );
   }
 
   /**
@@ -156,18 +214,30 @@ export class DockerSshConnections {
   ): Promise<T> {
     signal?.throwIfAborted();
     const secret = await this.secrets.get(binding.secretVersionRef);
-    if ("attachment" in binding) return use(binding.attachment, enrollmentManagementKey(secret));
+    if ("attachment" in binding)
+      return use(binding.attachment, enrollmentManagementKey(secret));
     const guest = binding.guest;
     const relay = guest.relay ? new HyperVSshRelay(this.secrets) : null;
     try {
-      const destination = relay && guest.relay
-        ? await relay.ensure({
-          identity: guest.identity, vmId: guest.vmId, guestHost: guest.guestHost,
-          profile: guest.relay, deadlineMs: Date.now() + 10_000,
-        })
-        : { host: guest.guestHost, port: 22 };
+      const destination =
+        relay && guest.relay
+          ? await relay.ensure({
+              identity: guest.identity,
+              vmId: guest.vmId,
+              guestHost: guest.guestHost,
+              profile: guest.relay,
+              deadlineMs: Date.now() + 10_000,
+            })
+          : { host: guest.guestHost, port: 22 };
       signal?.throwIfAborted();
-      return await use({ ...destination, hostKey: guest.ssh.hostPublicKey, username: guest.ssh.username }, secret);
+      return await use(
+        {
+          ...destination,
+          hostKey: guest.ssh.hostPublicKey,
+          username: guest.ssh.username,
+        },
+        secret,
+      );
     } finally {
       await relay?.closeAll();
     }

@@ -59,8 +59,8 @@ export function EngineDeploymentPanel({
       ) : null}
       {operation?.phase === "registered" ? (
         <p role="status">
-          Docker Engine {operation.engineVersion}{" "}
-          已登记（SSH 直连）。接单资格可在引擎节点查看。
+          Docker Engine {operation.engineVersion} 已登记（SSH
+          直连）。接单资格可在引擎节点查看。
         </p>
       ) : null}
       {operation?.issue ? <p role="alert">{issues[operation.issue]}</p> : null}

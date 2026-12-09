@@ -103,7 +103,9 @@ export async function restoreLedger(
        LIMIT 1`,
     );
     if (unsupported)
-      throw new Error("Backup contains unretired Portainer credentials. Restore a backup taken after native Docker retirement.");
+      throw new Error(
+        "Backup contains unretired Portainer credentials. Restore a backup taken after native Docker retirement.",
+      );
     const retiredGuestConnections = `SELECT pc.id
       FROM provider_connections pc
       JOIN provider_connection_revisions current ON current.id=pc.current_revision_id AND current.connection_id=pc.id

@@ -142,7 +142,10 @@ function fingerprint(publicKeyBlob: Buffer): string {
  * @returns The display label when it is safe to carry with readiness evidence.
  */
 export function guestOsRelease(line: string | undefined): string | undefined {
-  const value = line?.trim().replace(/^"(.*)"$|^'(.*)'$/, "$1$2").trim();
+  const value = line
+    ?.trim()
+    .replace(/^"(.*)"$|^'(.*)'$/, "$1$2")
+    .trim();
   return value && value.length <= 160 && !/[\u0000-\u001f\u007f]/.test(value)
     ? value
     : undefined;

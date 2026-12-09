@@ -1,6 +1,16 @@
 import { ArtifactSourceCommands } from "./artifact-sources.js";
-export type { ArtifactSource, ArtifactSourceCatalogue, PublishArtifact, RegisterArtifact, SaveArtifactSource, SourceArtifact } from "@hitchlet/contracts";
-export type { ArtifactSourceDisplayCatalogue, ListedSourceArtifact } from "@hitchlet/contracts";
+export type {
+  ArtifactSource,
+  ArtifactSourceCatalogue,
+  PublishArtifact,
+  RegisterArtifact,
+  SaveArtifactSource,
+  SourceArtifact,
+} from "@hitchlet/contracts";
+export type {
+  ArtifactSourceDisplayCatalogue,
+  ListedSourceArtifact,
+} from "@hitchlet/contracts";
 export { defaultArtifactSourceId } from "@hitchlet/contracts";
 import { parseResponse } from "./response.js";
 import {

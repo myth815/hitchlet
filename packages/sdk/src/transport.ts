@@ -273,7 +273,9 @@ export class HttpTransport {
     const init: RequestInit = {
       method,
       headers,
-      ...(sendsJson ? { body: context.artifactUpload?.file ?? JSON.stringify(body) } : {}),
+      ...(sendsJson
+        ? { body: context.artifactUpload?.file ?? JSON.stringify(body) }
+        : {}),
       credentials:
         context.authExchangeToken !== undefined || auth?.kind === "cookie"
           ? "include"

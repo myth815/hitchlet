@@ -40,7 +40,8 @@ export function nullableString(value: unknown) {
 }
 export function projectEvidence(value: string) {
   const e = parseJson(value);
-  if (e.transport !== "ssh") throw new TypeError("Docker evidence requires native SSH");
+  if (e.transport !== "ssh")
+    throw new TypeError("Docker evidence requires native SSH");
   return {
     engineId: str(e.engineId),
     dockerVersion: str(e.dockerVersion),
@@ -49,7 +50,9 @@ export function projectEvidence(value: string) {
     os: str(e.os),
     architecture: str(e.architecture),
     transport: "ssh" as const,
-    ...(e.distribution === "Colima" || e.distribution === "Docker Desktop" ? { distribution: e.distribution } : {}),
+    ...(e.distribution === "Colima" || e.distribution === "Docker Desktop"
+      ? { distribution: e.distribution }
+      : {}),
     cpuCount: integer(e.cpuCount),
     memoryBytes: integer(e.memoryBytes),
     containerCount: integer(e.containerCount),

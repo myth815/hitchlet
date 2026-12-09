@@ -49,10 +49,7 @@ export async function resolveHyperVExecutionRuntime(
   now = Date.now(),
 ): Promise<ResolvedHyperVRuntime> {
   const bindings = new SQLiteRuntimeBindings(storage);
-  const row = await bindings.vmProvision(
-    "hyperv",
-    plan.identity,
-  );
+  const row = await bindings.vmProvision("hyperv", plan.identity);
   if (!row)
     throw new Error(
       "Frozen HyperV operation, revision, or exact Node is unavailable",
@@ -61,10 +58,16 @@ export async function resolveHyperVExecutionRuntime(
   const nodeConfig = row.config;
   if (nodeConfig.executionMode !== "hyperv")
     throw new Error("Exact HyperV Node is not configured for HyperV execution");
-  const profile = HyperVNodeRuntimeConfigSchema.parse(nodeConfig.runtimeProfile);
-  const activatedGuestKey = profile.infrastructureGuest && plan.executionPhase === "observe"
-    ? await bindings.hyperVGuestDockerCredential(plan.identity.allocationId, plan.identity.generation)
-    : undefined;
+  const profile = HyperVNodeRuntimeConfigSchema.parse(
+    nodeConfig.runtimeProfile,
+  );
+  const activatedGuestKey =
+    profile.infrastructureGuest && plan.executionPhase === "observe"
+      ? await bindings.hyperVGuestDockerCredential(
+          plan.identity.allocationId,
+          plan.identity.generation,
+        )
+      : undefined;
   if (profile.infrastructureGuest && activatedGuestKey) {
     profile.infrastructureGuest.privateKeySecretRef = activatedGuestKey;
   }

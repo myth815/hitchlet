@@ -45,7 +45,10 @@ it.each([
       providerEvidence: { ...binding.providerEvidence, dockerVersion: "30.0" },
     },
   ],
-  ["transport", { providerEvidence: { ...binding.providerEvidence, transport: "http" } }],
+  [
+    "transport",
+    { providerEvidence: { ...binding.providerEvidence, transport: "http" } },
+  ],
   ["capacity", { capacity: { ...binding.capacity, memoryMiB: 4096 } }],
 ] as const)(
   "rejects changed %s even though old evidence passed",

@@ -5,7 +5,7 @@ describe("native Docker evidence probe", () => {
   it("uses native Engine endpoints and normalizes identity and capacity", async () => {
     const urls: string[] = [];
     const payloads: Record<string, unknown> = {
-      "info": {
+      info: {
         ID: "engine-id",
         OSType: "linux",
         OperatingSystem: "Docker Desktop",
@@ -13,7 +13,7 @@ describe("native Docker evidence probe", () => {
         NCPU: 2,
         MemTotal: 2_053_578_752,
       },
-      "version": {
+      version: {
         Version: "29.5.2",
         ApiVersion: "1.54",
         MinAPIVersion: "1.40",
@@ -27,15 +27,13 @@ describe("native Docker evidence probe", () => {
       ],
     };
     const send = vi.fn(async ({ path: url }: { path: string }) => {
-        urls.push(url);
-        const key = Object.keys(payloads).find((suffix) =>
-          url.endsWith(suffix),
-        );
-        if (!key) throw new Error("Unexpected probe URL");
-        return new Response(JSON.stringify(payloads[key]), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+      urls.push(url);
+      const key = Object.keys(payloads).find((suffix) => url.endsWith(suffix));
+      if (!key) throw new Error("Unexpected probe URL");
+      return new Response(JSON.stringify(payloads[key]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
     });
     const evidence = await probeDirectDocker({ send }, "engine-id");
     expect(evidence).toMatchObject({
@@ -50,7 +48,9 @@ describe("native Docker evidence probe", () => {
       unmanagedContainerCount: 1,
     });
     expect(urls).toEqual(["info", "version", "containers/json?all=true"]);
-    await expect(probeDirectDocker({ send }, "wrong-engine")).rejects.toThrow(/different Engine/);
+    await expect(probeDirectDocker({ send }, "wrong-engine")).rejects.toThrow(
+      /different Engine/,
+    );
   });
   it("rejects mismatched architecture evidence", async () => {
     const payloads = [
@@ -69,8 +69,10 @@ describe("native Docker evidence probe", () => {
       },
       [],
     ];
-    await expect(probeDirectDocker({
-      send: async () => Response.json(payloads.shift()),
-    })).rejects.toThrow(/incomplete/);
+    await expect(
+      probeDirectDocker({
+        send: async () => Response.json(payloads.shift()),
+      }),
+    ).rejects.toThrow(/incomplete/);
   });
 });

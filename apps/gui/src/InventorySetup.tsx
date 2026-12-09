@@ -10,13 +10,12 @@ import {
 /** Backend identity registration and fixed transport configuration; capability certification stays in the trusted evidence workflow. */
 export function InventorySetup({ client, disabled, action }: ManagementUI) {
   const load = React.useCallback(async () => {
-      const [connections, machines, nodes, installation] =
-        await Promise.all([
-          client.admin.inventory.connections(),
-          client.admin.machines(),
-          client.admin.nodes(),
-          client.admin.inventory.installation(),
-        ]);
+      const [connections, machines, nodes, installation] = await Promise.all([
+        client.admin.inventory.connections(),
+        client.admin.machines(),
+        client.admin.nodes(),
+        client.admin.inventory.installation(),
+      ]);
       return { connections, machines, nodes, installation };
     }, [client]),
     snapshot = useManagementRead(load);
@@ -24,7 +23,9 @@ export function InventorySetup({ client, disabled, action }: ManagementUI) {
   const [nodeName, setNodeName] = React.useState(""),
     [machineId, setMachineId] = React.useState(""),
     [runtimeNode, setRuntimeNode] = React.useState("");
-  const [runtimeVersion, setRuntimeVersion] = React.useState<number | null>(null);
+  const [runtimeVersion, setRuntimeVersion] = React.useState<number | null>(
+    null,
+  );
   const [runtime, setRuntime] = React.useState({
     accessHost: "",
     networkCidrBase: "172.28.0.0/16",
@@ -48,11 +49,16 @@ export function InventorySetup({ client, disabled, action }: ManagementUI) {
       <button onClick={() => void snapshot.refresh()}>刷新身份与版本</button>
       <label>
         已登记连接
-        <select value={connectionId} onChange={(event) => setConnectionId(event.target.value)}>
+        <select
+          value={connectionId}
+          onChange={(event) => setConnectionId(event.target.value)}
+        >
           <option value="">选择连接</option>
           {snapshot.data?.connections.map((connection) => (
             <option value={connection.id} key={connection.id}>
-              {connection.evidence && "engineId" in connection.evidence ? connection.evidence.engineId : connection.runtimeIdentityId}
+              {connection.evidence && "engineId" in connection.evidence
+                ? connection.evidence.engineId
+                : connection.runtimeIdentityId}
             </option>
           ))}
         </select>
@@ -98,7 +104,9 @@ export function InventorySetup({ client, disabled, action }: ManagementUI) {
                 "dockerVersion" in selectedConnection.evidence
                   ? selectedConnection.evidence.dockerVersion
                   : "unknown"}{" "}
-                {selectedConnection.endpointUrl?.startsWith("ssh:") ? "· SSH 直连 " : ""}
+                {selectedConnection.endpointUrl?.startsWith("ssh:")
+                  ? "· SSH 直连 "
+                  : ""}
                 ·{" "}
                 {selectedConnection.evidence &&
                 "os" in selectedConnection.evidence

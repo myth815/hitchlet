@@ -11,7 +11,10 @@ import {
 import { openStorage } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
-import { SQLiteImageCacheStore, type ClaimedImageCacheOperation } from "@hitchlet/sqlite/images";
+import {
+  SQLiteImageCacheStore,
+  type ClaimedImageCacheOperation,
+} from "@hitchlet/sqlite/images";
 import type { ImageCacheExecutionPort } from "@hitchlet/images";
 import { DockerImageCacheProvider } from "@hitchlet/provider-docker/cache";
 import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
@@ -112,9 +115,17 @@ describe("image cache operation worker", () => {
       const operationId = randomUUID();
       const before = Date.now();
       const facts: DirectDockerEvidence = {
-        transport: "ssh", engineId: target.nativeId, dockerVersion: "29.1.3", apiVersion: "1.52",
-        minimumApiVersion: "1.44", os: "linux", architecture: "amd64", cpuCount: 4,
-        memoryBytes: 4 * 1024 ** 3, containerCount: 0, unmanagedContainerCount: 0,
+        transport: "ssh",
+        engineId: target.nativeId,
+        dockerVersion: "29.1.3",
+        apiVersion: "1.52",
+        minimumApiVersion: "1.44",
+        os: "linux",
+        architecture: "amd64",
+        cpuCount: 4,
+        memoryBytes: 4 * 1024 ** 3,
+        containerCount: 0,
+        unmanagedContainerCount: 0,
       };
       await db.batchTransaction([
         {
@@ -128,7 +139,14 @@ describe("image cache operation worker", () => {
                   id,connection_id,revision,endpoint_ref,provider_endpoint_id,secret_version_ref,
                   config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms)
                 VALUES(?,?,2,'ssh://docker.fixture','enrollment','secret:original','{"transport":"ssh"}',?,?,?,?)`,
-          params: [original, target.connectionId, target.runtimeId, before, JSON.stringify(facts), before],
+          params: [
+            original,
+            target.connectionId,
+            target.runtimeId,
+            before,
+            JSON.stringify(facts),
+            before,
+          ],
         },
         {
           kind: "run",
@@ -141,8 +159,18 @@ describe("image cache operation worker", () => {
                   image_artifact_id,kind,step_key,dedup_key,state,request_hash,intent_json,created_at_ms,updated_at_ms,next_check_at_ms)
                 SELECT ?,?,?,?,controller_epoch,?,'image-cache.evict','fixture',?,'unknown',?,'{}',?,?,?
                   FROM installations WHERE singleton=1`,
-          params: [operationId, target.nodeId, target.runtimeId, original, target.artifactId,
-            operationId, "a".repeat(64), before, before, before],
+          params: [
+            operationId,
+            target.nodeId,
+            target.runtimeId,
+            original,
+            target.artifactId,
+            operationId,
+            "a".repeat(64),
+            before,
+            before,
+            before,
+          ],
         },
         {
           kind: "run",
@@ -155,37 +183,64 @@ describe("image cache operation worker", () => {
           sql: `UPDATE system_maintenance SET recovery_json=json_object('stage','controls_required') WHERE singleton=1`,
         },
       ]);
-      const replacement = await new SQLiteProviderConnectionStore(db)
-        .activateDockerSshRevision(original, "secret:replacement", facts);
+      const replacement = await new SQLiteProviderConnectionStore(
+        db,
+      ).activateDockerSshRevision(original, "secret:replacement", facts);
       const ssh = new DockerSshConnections(db, {
-        get: async (): Promise<string> => { throw new Error("Unexpected credential read"); },
+        get: async (): Promise<string> => {
+          throw new Error("Unexpected credential read");
+        },
       });
-      const open = vi.spyOn(ssh, "forRevision").mockImplementation(async (revisionId) => {
-        if (revisionId !== replacement.revisionId) throw new Error("Original key revoked");
-        return {
-          send: async ({ path }): Promise<Response> => path === "info"
-            ? Response.json({ ID: target.nativeId })
-            : Response.json({ message: "No such image" }, { status: 404 }),
-        };
-      });
+      const open = vi
+        .spyOn(ssh, "forRevision")
+        .mockImplementation(async (revisionId) => {
+          if (revisionId !== replacement.revisionId)
+            throw new Error("Original key revoked");
+          return {
+            send: async ({ path }): Promise<Response> =>
+              path === "info"
+                ? Response.json({ ID: target.nativeId })
+                : Response.json({ message: "No such image" }, { status: 404 }),
+          };
+        });
       const cacheStore = new SQLiteImageCacheStore(db);
       const worker = new ImageCacheWorker(
         cacheStore,
-        new DockerImageCacheProvider((claim) => ssh.forImageCacheOperation(claim)),
+        new DockerImageCacheProvider((claim) =>
+          ssh.forImageCacheOperation(claim),
+        ),
         async () => undefined,
       );
-      await expect(worker.reconcile()).resolves.toEqual({ claimed: 1, succeeded: 1, deferred: 0 });
-      expect(open).toHaveBeenCalledExactlyOnceWith(replacement.revisionId);
-      expect(await cacheStore.operationReceipt(target.nodeId, operationId)).toMatchObject({
-        state: "succeeded", cache: { observedState: "missing" },
+      await expect(worker.reconcile()).resolves.toEqual({
+        claimed: 1,
+        succeeded: 1,
+        deferred: 0,
       });
-      expect(await db.get("SELECT connection_revision_id FROM operations WHERE id=?", [operationId]))
-        .toEqual({ connection_revision_id: original });
-      await expect(ssh.forImageCacheOperation({
-        ...operation, nodeId: target.nodeId, nativeEngineId: target.nativeId,
-        runtimeIdentityId: target.runtimeId, connectionRevisionId: original,
-        providerEndpointId: "other-enrollment", artifactRef, digest: target.digest,
-      })).rejects.toThrow("no current SSH revision");
+      expect(open).toHaveBeenCalledExactlyOnceWith(replacement.revisionId);
+      expect(
+        await cacheStore.operationReceipt(target.nodeId, operationId),
+      ).toMatchObject({
+        state: "succeeded",
+        cache: { observedState: "missing" },
+      });
+      expect(
+        await db.get(
+          "SELECT connection_revision_id FROM operations WHERE id=?",
+          [operationId],
+        ),
+      ).toEqual({ connection_revision_id: original });
+      await expect(
+        ssh.forImageCacheOperation({
+          ...operation,
+          nodeId: target.nodeId,
+          nativeEngineId: target.nativeId,
+          runtimeIdentityId: target.runtimeId,
+          connectionRevisionId: original,
+          providerEndpointId: "other-enrollment",
+          artifactRef,
+          digest: target.digest,
+        }),
+      ).rejects.toThrow("no current SSH revision");
     } finally {
       await db.close();
       await rm(directory, { recursive: true, force: true });
@@ -387,7 +442,10 @@ describe("image cache operation worker", () => {
     const sql = store();
     const port = new DockerImageCacheProvider(async () => ({
       environmentId: operation.providerEndpointId,
-      transport: { send: ({ path, method }) => fetch("http://docker.fixture/docker/" + path, { method }) },
+      transport: {
+        send: ({ path, method }) =>
+          fetch("http://docker.fixture/docker/" + path, { method }),
+      },
       engineId: operation.nativeEngineId,
     }));
     const worker = new ImageCacheWorker(sql, port, async () => undefined);
@@ -443,7 +501,10 @@ describe("image cache operation worker", () => {
     const sql = store({ claimDue: vi.fn(async () => [evict]) });
     const port = new DockerImageCacheProvider(async () => ({
       environmentId: evict.providerEndpointId,
-      transport: { send: ({ path, method }) => fetch("http://docker.fixture/docker/" + path, { method }) },
+      transport: {
+        send: ({ path, method }) =>
+          fetch("http://docker.fixture/docker/" + path, { method }),
+      },
       engineId: evict.nativeEngineId,
     }));
     const worker = new ImageCacheWorker(sql, port, async () => undefined);

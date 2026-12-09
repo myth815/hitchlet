@@ -144,7 +144,9 @@ const secrets = config.HITCHLET_SECRET_KEY_FILE
       config.HITCHLET_SECRET_KEY_FILE,
     )
   : undefined;
-const directDocker = secrets ? new DockerSshConnections(storage, secrets) : undefined;
+const directDocker = secrets
+  ? new DockerSshConnections(storage, secrets)
+  : undefined;
 consoleCredentials = secrets
   ? new ConsoleCredentialService(
       new ConsoleCredentialStore(storage),
@@ -663,7 +665,8 @@ function wakeTicketCleanup(): void {
  * @returns Direct Docker binding backed by the enabled encrypted store.
  */
 function requireDockerSsh(): DockerSshConnections {
-  if (!directDocker) throw new Error("Docker SSH credential store is unavailable");
+  if (!directDocker)
+    throw new Error("Docker SSH credential store is unavailable");
   return directDocker;
 }
 
@@ -703,8 +706,12 @@ async function resolveDockerRuntime(
     for (const mount of plan.resolved.mounts)
       if (mount.secretVersionRef) await secrets.get(mount.secretVersionRef);
   if (new URL(row.endpointRef).protocol !== "ssh:")
-    throw new Error("Docker execution requires an active native SSH connection");
-  const connection = { transport: await requireDockerSsh().forRevision(row.revisionId) };
+    throw new Error(
+      "Docker execution requires an active native SSH connection",
+    );
+  const connection = {
+    transport: await requireDockerSsh().forRevision(row.revisionId),
+  };
   const agent = runtimeProfile.runtimeAgent;
   const network = runtimeClient(runtimeProfile, secrets);
   await binding.recordTransportRevision(

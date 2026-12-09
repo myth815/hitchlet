@@ -45,7 +45,12 @@ export function workspaceRoute(location: Location): WorkspaceRoute {
     // Leave the list usable for malformed encodings.
   }
   return {
-    page: base === "tickets" ? "tickets" : base === "sources" ? "sources" : "environments",
+    page:
+      base === "tickets"
+        ? "tickets"
+        : base === "sources"
+          ? "sources"
+          : "environments",
     isHome: location.pathname === "/",
     id,
     view: params.get("view"),

@@ -148,9 +148,13 @@ describe("Node and shared Machine admission", () => {
       physicalUsage: backing,
       workloadUsage: workload,
     });
-    expect(evaluateMachineAdmission(state, now, child.id, workload).validBeforeMs).toBe(now + 5000);
-    expect(evaluateMachineAdmission(state, now + 5000, child.id, workload).reasonCodes)
-      .toContain("infrastructure_lease_unavailable");
+    expect(
+      evaluateMachineAdmission(state, now, child.id, workload).validBeforeMs,
+    ).toBe(now + 5000);
+    expect(
+      evaluateMachineAdmission(state, now + 5000, child.id, workload)
+        .reasonCodes,
+    ).toContain("infrastructure_lease_unavailable");
     const returned: MachineAdmissionContext = {
       ...state,
       allocations: [
@@ -158,9 +162,12 @@ describe("Node and shared Machine admission", () => {
         state.allocations[1]!,
       ],
     };
-    expect(evaluateMachineAdmission(returned, now, child.id, workload).reasonCodes)
-      .toContain("infrastructure_lease_unavailable");
-    expect(evaluateMachineAdmission(returned, now, parent.nodeId).allowed).toBe(true);
+    expect(
+      evaluateMachineAdmission(returned, now, child.id, workload).reasonCodes,
+    ).toContain("infrastructure_lease_unavailable");
+    expect(evaluateMachineAdmission(returned, now, parent.nodeId).allowed).toBe(
+      true,
+    );
     expect(
       evaluateMachineAdmission(
         {

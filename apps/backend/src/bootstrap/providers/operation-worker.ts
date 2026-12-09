@@ -124,8 +124,7 @@ function providerFailure(error: unknown): ProviderFailureEvidence | undefined {
   if (error instanceof DockerValidationHealthError) {
     return { detail: error.diagnostic, validationHealthPending: error.pending };
   }
-  if (error instanceof DockerRequestError)
-    return { detail: error.diagnostic };
+  if (error instanceof DockerRequestError) return { detail: error.diagnostic };
   if (error instanceof RuntimeAgentResponseError && error.diagnostic) {
     return { detail: { ...error.diagnostic, statusCode: error.statusCode } };
   }

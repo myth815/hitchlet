@@ -162,7 +162,6 @@ export class NativeConnectionService {
       result: safeDiscoveryResult(operation.result_json),
     };
   }
-
 }
 function safeDiscoveryResult(value: unknown) {
   if (typeof value !== "string") return null;

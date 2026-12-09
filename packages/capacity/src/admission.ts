@@ -438,11 +438,17 @@ export function evaluateMachineAdmission(
   // Only a requested/occupied subtree needs a running base. An unused, stopped base
   // may retain its child-pool definition and disk without disabling unrelated Nodes.
   const targetPools = new Set<string>();
-  let destination: PoolBudget | undefined = context.pools.find((pool) => pool.id === node?.poolId);
+  let destination: PoolBudget | undefined = context.pools.find(
+    (pool) => pool.id === node?.poolId,
+  );
   while (destination && !targetPools.has(destination.id)) {
     targetPools.add(destination.id);
-    const parent = context.allocations.find((allocation) => allocation.id === destination?.parentAllocationId);
-    const owner = context.nodes.find((candidate) => candidate.id === parent?.nodeId);
+    const parent = context.allocations.find(
+      (allocation) => allocation.id === destination?.parentAllocationId,
+    );
+    const owner = context.nodes.find(
+      (candidate) => candidate.id === parent?.nodeId,
+    );
     destination = context.pools.find((pool) => pool.id === owner?.poolId);
   }
   const childAdmissionDeadlines: number[] = [];
@@ -502,12 +508,18 @@ export function evaluateMachineAdmission(
           parent.environmentKind !== "vm" ||
           !["pending", "running"].includes(parent.cleanupStatus)
         ) {
-          block("infrastructure_unavailable", `Infrastructure dependency ${parent.id} cannot accept new work`);
+          block(
+            "infrastructure_unavailable",
+            `Infrastructure dependency ${parent.id} cannot accept new work`,
+          );
         }
         if (parent.backsChildPools) {
           const until = parent.childAdmissionUntilMs;
           if (until == null || !Number.isSafeInteger(until) || now >= until) {
-            block("infrastructure_lease_unavailable", `Backing Lease for ${parent.id} cannot accept new work`);
+            block(
+              "infrastructure_lease_unavailable",
+              `Backing Lease for ${parent.id} cannot accept new work`,
+            );
           } else {
             childAdmissionDeadlines.push(until);
           }

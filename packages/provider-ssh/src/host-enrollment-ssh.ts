@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import ssh2, { type Client, type ClientChannel, type ConnectConfig } from "ssh2";
+import ssh2, {
+  type Client,
+  type ClientChannel,
+  type ConnectConfig,
+} from "ssh2";
 const { Client: SshClient, utils } = ssh2;
 
 interface SshTarget {
@@ -137,21 +141,32 @@ export class HostEnrollmentSshConnection {
     consume: (channel: ClientChannel) => Promise<T>,
     signal: AbortSignal,
   ): Promise<T> {
-    return this.withManagedLinux(input, privateKey, async (client: Client) => {
-      const channel: ClientChannel = await new Promise<ClientChannel>((resolve, reject) => {
-        client.once("close", () => reject(new Error("SSH connection closed before opening its channel")));
-        client.exec(program, { pty: false }, (error, stream) => {
-          if (error) reject(error);
-          else resolve(stream);
-        });
-      });
-      channel.stderr.resume();
-      try {
-        return await consume(channel);
-      } finally {
-        channel.destroy();
-      }
-    }, signal);
+    return this.withManagedLinux(
+      input,
+      privateKey,
+      async (client: Client) => {
+        const channel: ClientChannel = await new Promise<ClientChannel>(
+          (resolve, reject) => {
+            client.once("close", () =>
+              reject(
+                new Error("SSH connection closed before opening its channel"),
+              ),
+            );
+            client.exec(program, { pty: false }, (error, stream) => {
+              if (error) reject(error);
+              else resolve(stream);
+            });
+          },
+        );
+        channel.stderr.resume();
+        try {
+          return await consume(channel);
+        } finally {
+          channel.destroy();
+        }
+      },
+      signal,
+    );
   }
 
   /**
@@ -166,11 +181,18 @@ export class HostEnrollmentSshConnection {
     privateKey: string,
   ): Promise<boolean> {
     try {
-      return await this.withManagedLinux(input, privateKey, async (): Promise<boolean> => true);
+      return await this.withManagedLinux(
+        input,
+        privateKey,
+        async (): Promise<boolean> => true,
+      );
     } catch (error: unknown) {
-      if (error instanceof Error && "level" in error &&
-          error.level === "client-authentication" &&
-          error.message === "All configured authentication methods failed") {
+      if (
+        error instanceof Error &&
+        "level" in error &&
+        error.level === "client-authentication" &&
+        error.message === "All configured authentication methods failed"
+      ) {
         return false;
       }
       throw error;
@@ -192,7 +214,11 @@ export class HostEnrollmentSshConnection {
     signal?: AbortSignal,
   ): Promise<T> {
     const parsed = utils.parseKey(input.hostKey);
-    if (parsed instanceof Error || parsed.isPrivateKey() || parsed.type !== "ssh-ed25519") {
+    if (
+      parsed instanceof Error ||
+      parsed.isPrivateKey() ||
+      parsed.type !== "ssh-ed25519"
+    ) {
       throw new Error("Invalid SSH host identity");
     }
     return this.connect(
@@ -299,7 +325,9 @@ export class HostEnrollmentSshConnection {
   ): Promise<T> {
     signal?.throwIfAborted();
     const client: Client = new SshClient();
-    const abort = (): void => { client.destroy(); };
+    const abort = (): void => {
+      client.destroy();
+    };
     signal?.addEventListener("abort", abort, { once: true });
     try {
       await new Promise<void>((resolve, reject) => {

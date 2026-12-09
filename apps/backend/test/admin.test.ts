@@ -1,4 +1,7 @@
-import { seedDockerConnection, seedDockerHost } from "./fixtures/native-docker.js";
+import {
+  seedDockerConnection,
+  seedDockerHost,
+} from "./fixtures/native-docker.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -84,12 +87,24 @@ const secret = `secret:${"a".repeat(32)}`;
 describe("Native Docker administration and image validation", () => {
   it("keeps validation unavailable without verified capabilities and prevents concurrent over-reservation", async () => {
     const { dir, db, adminId } = await fixture();
-    const service = new AdminService(db, undefined, undefined, undefined, undefined, undefined, async () => ({
-      ...evidence("engine-validation"),
-      containerCount: 0,
-      unmanagedContainerCount: 0,
-    }));
-    const connection = await seedDockerConnection(db, evidence("engine-validation"), secret);
+    const service = new AdminService(
+      db,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () => ({
+        ...evidence("engine-validation"),
+        containerCount: 0,
+        unmanagedContainerCount: 0,
+      }),
+    );
+    const connection = await seedDockerConnection(
+      db,
+      evidence("engine-validation"),
+      secret,
+    );
     const machine = await service.createMachine({
       name: "Lab",
       hostOs: "linux",
@@ -577,11 +592,19 @@ describe("Native Docker administration and image validation", () => {
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    const racingAdmin = new AdminService(raceDb, undefined, undefined, undefined, undefined, undefined, async () => ({
-      ...evidence("engine-validation"),
-      containerCount: 0,
-      unmanagedContainerCount: 0,
-    }));
+    const racingAdmin = new AdminService(
+      raceDb,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () => ({
+        ...evidence("engine-validation"),
+        containerCount: 0,
+        unmanagedContainerCount: 0,
+      }),
+    );
     const racingEviction = await racingAdmin.planCacheEviction({
       nodeId: node.id,
       artifactId: raceVersion.artifactId,

@@ -70,7 +70,9 @@ export class AdminService {
     private readonly tartFactsForRevision?: TartFactsForRevision,
     enabledExecutionMode?: ExecutionSelection,
     private readonly hyperVFactsForRevision?: import("../../bootstrap/providers/runtime/runtime-credentials.js").HyperVFactsForRevision,
-    private readonly dockerFactsForRevision?: (revisionId: string) => Promise<import("@hitchlet/contracts/admin").DirectDockerEvidence>,
+    private readonly dockerFactsForRevision?: (
+      revisionId: string,
+    ) => Promise<import("@hitchlet/contracts/admin").DirectDockerEvidence>,
   ) {
     this.hyperv = new SQLiteHyperVAdminStore(
       db,
@@ -115,9 +117,7 @@ export class AdminService {
       { tart: tartTemplateProofMatches, hyperV: hyperVTemplateProofMatches },
     );
   }
-  discoverTart(
-    input: Parameters<NativeConnectionService["discoverTart"]>[0],
-  ) {
+  discoverTart(input: Parameters<NativeConnectionService["discoverTart"]>[0]) {
     return this.connectionUseCases.discoverTart(input);
   }
   discoverHyperV(
@@ -314,10 +314,15 @@ export class AdminService {
         }
         let phase: "credential" | "probe" | "match" = "credential";
         try {
-          if (new URL(snapshot.endpointUrl).protocol !== "ssh:" || !this.dockerFactsForRevision)
+          if (
+            new URL(snapshot.endpointUrl).protocol !== "ssh:" ||
+            !this.dockerFactsForRevision
+          )
             throw new Error("Docker SSH resolver is unavailable");
           phase = "probe";
-          const evidence = await this.dockerFactsForRevision(snapshot.revisionId);
+          const evidence = await this.dockerFactsForRevision(
+            snapshot.revisionId,
+          );
           phase = "match";
           assertObservationMatches(snapshot, capabilities, evidence);
         } catch (error) {

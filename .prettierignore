@@ -16,8 +16,10 @@ scripts/vendor/picomatch-4.0.7/
 
 # Foundation modules use Allman layout. Run pnpm foundation:style:check.
 apps/backend/src/entrypoints/http/foundation-event-stream.ts
+apps/backend/src/entrypoints/http/public-cloud-routes.ts
 packages/sqlite/src/tickets/foundation-lease-window.ts
 packages/sqlite/src/tickets/foundation-ticket-store.ts
+packages/sqlite/src/inventory/public-cloud-account-store.ts
 apps/backend/test/foundation-lease.integration.test.ts
 apps/backend/test/foundation-storage-migration.test.ts
 packages/sqlite/test/foundation-ticket-store.test.ts
@@ -25,6 +27,7 @@ packages/sqlite/src/tooling/tool-activation-store.ts
 packages/resources/**/*.ts
 packages/scheduling/**/*.ts
 packages/tickets/src/admission/matching.ts
+packages/tickets/src/admission/placed-platform-ticket.ts
 packages/tickets/src/admission/scheduler.ts
 packages/tickets/src/fulfillment/**/*.ts
 packages/tickets/src/contract/**/*.ts
@@ -33,6 +36,7 @@ packages/tickets/test/policy/**/*.ts
 packages/tickets/test/admission/**/*.ts
 packages/tooling/**/*.ts
 packages/environments/src/environment.ts
+packages/environments/src/virtual-machine.ts
 packages/environments/test/lifecycle.test.ts
 packages/environments/src/provision-contract.ts
 packages/sqlite/src/foundation-ticket-commit.ts

@@ -69,9 +69,17 @@ afterEach(async () => {
 describe("administrator read projections", () => {
   it("lists every version status, validation history, and alias CAS state under full admin auth", async () => {
     const { dir, db, adminId, token } = await setup();
-    const admin = new AdminService(db, undefined, undefined, undefined, undefined, undefined, async () => {
-      throw new Error("unused");
-    });
+    const admin = new AdminService(
+      db,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () => {
+        throw new Error("unused");
+      },
+    );
     const draft = await admin.createDraft({
       name: "Admin image",
       description: "read projection fixture",

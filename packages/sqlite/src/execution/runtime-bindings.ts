@@ -1,6 +1,13 @@
 import { isIPv4 } from "node:net";
-import { HostEnrollmentAttachmentSchema, HyperVNodeRuntimeConfigSchema, type HostEnrollmentAttachment } from "@hitchlet/contracts/admin";
-import { vmAllocationIdentitySchema, type VmAllocationIdentity } from "@hitchlet/contracts/internal";
+import {
+  HostEnrollmentAttachmentSchema,
+  HyperVNodeRuntimeConfigSchema,
+  type HostEnrollmentAttachment,
+} from "@hitchlet/contracts/admin";
+import {
+  vmAllocationIdentitySchema,
+  type VmAllocationIdentity,
+} from "@hitchlet/contracts/internal";
 import type { z } from "zod";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import type { ClaimedImageCacheOperation } from "@hitchlet/images";
@@ -40,14 +47,22 @@ export interface HyperVGuestDockerTarget {
   readonly vmId: string;
   readonly guestHost: string;
   readonly engineId: string;
-  readonly ssh: NonNullable<z.infer<typeof HyperVNodeRuntimeConfigSchema>["infrastructureGuest"]>;
+  readonly ssh: NonNullable<
+    z.infer<typeof HyperVNodeRuntimeConfigSchema>["infrastructureGuest"]
+  >;
   readonly relay: z.infer<typeof HyperVNodeRuntimeConfigSchema>["sshRelay"];
 }
 
 /** The authenticated source of one durable SSH connection revision. */
 export type DockerSshRevision =
-  | { readonly attachment: HostEnrollmentAttachment; readonly secretVersionRef: string }
-  | { readonly guest: HyperVGuestDockerTarget; readonly secretVersionRef: string };
+  | {
+      readonly attachment: HostEnrollmentAttachment;
+      readonly secretVersionRef: string;
+    }
+  | {
+      readonly guest: HyperVGuestDockerTarget;
+      readonly secretVersionRef: string;
+    };
 
 /** Reads and records Runtime bindings for the original allocation and operation. */
 export class SQLiteRuntimeBindings {
@@ -121,28 +136,38 @@ export class SQLiteRuntimeBindings {
    * @param revisionId - Authorized immutable connection revision.
    * @returns Bound attachment if this revision uses SSH and the enrollment still matches.
    */
-  public async dockerSshRevision(revisionId: string): Promise<DockerSshRevision | undefined> {
+  public async dockerSshRevision(
+    revisionId: string,
+  ): Promise<DockerSshRevision | undefined> {
     const scope = await this.db.get<{
       allocation: string;
       generation: number | bigint;
       vmId: string;
       engineId: string;
       secretVersionRef: string;
-    }>(`SELECT r.provider_endpoint_id AS allocation, json_extract(r.config_json,'$.guestGeneration') AS generation,
+    }>(
+      `SELECT r.provider_endpoint_id AS allocation, json_extract(r.config_json,'$.guestGeneration') AS generation,
            json_extract(r.config_json,'$.guestVmId') AS vmId, i.native_id AS engineId, r.secret_version_ref AS secretVersionRef
       FROM provider_connection_revisions r
       JOIN runtime_identities i ON i.id=r.verified_runtime_identity_id AND i.native_kind='docker_engine'
       WHERE r.id=? AND r.endpoint_ref LIKE 'ssh://%' AND r.secret_version_ref IS NOT NULL
         AND json_extract(r.config_json,'$.transport')='ssh'
-        AND json_extract(r.config_json,'$.scope')='hyperv-guest'`, [revisionId]);
+        AND json_extract(r.config_json,'$.scope')='hyperv-guest'`,
+      [revisionId],
+    );
     if (scope) {
       const guest = await this.hyperVGuestDockerTarget(scope.allocation);
-      return guest && guest.identity.generation === Number(scope.generation) &&
-        guest.vmId === scope.vmId && guest.engineId === scope.engineId
+      return guest &&
+        guest.identity.generation === Number(scope.generation) &&
+        guest.vmId === scope.vmId &&
+        guest.engineId === scope.engineId
         ? { guest, secretVersionRef: scope.secretVersionRef }
         : undefined;
     }
-    const row = await this.db.get<{ attachment: string; secretVersionRef: string }>(
+    const row = await this.db.get<{
+      attachment: string;
+      secretVersionRef: string;
+    }>(
       `SELECT json_extract(r.config_json,'$.attachment') AS attachment, r.secret_version_ref AS secretVersionRef
          FROM provider_connection_revisions r
          JOIN runtime_identities i ON i.id=r.verified_runtime_identity_id AND i.native_kind='docker_engine'
@@ -159,7 +184,9 @@ export class SQLiteRuntimeBindings {
       [revisionId],
     );
     if (!row) return undefined;
-    const attachment = HostEnrollmentAttachmentSchema.safeParse(JSON.parse(row.attachment));
+    const attachment = HostEnrollmentAttachmentSchema.safeParse(
+      JSON.parse(row.attachment),
+    );
     return attachment.success
       ? { attachment: attachment.data, secretVersionRef: row.secretVersionRef }
       : undefined;
@@ -171,7 +198,14 @@ export class SQLiteRuntimeBindings {
    * @returns The active revision from the same connection and endpoint, when usable.
    */
   public async dockerImageCacheRevision(
-    operation: Pick<ClaimedImageCacheOperation, "nodeId" | "runtimeIdentityId" | "nativeEngineId" | "connectionRevisionId" | "providerEndpointId">,
+    operation: Pick<
+      ClaimedImageCacheOperation,
+      | "nodeId"
+      | "runtimeIdentityId"
+      | "nativeEngineId"
+      | "connectionRevisionId"
+      | "providerEndpointId"
+    >,
   ): Promise<string | undefined> {
     const row = await this.db.get<{ revisionId: string }>(
       `SELECT active.id AS revisionId
@@ -206,7 +240,9 @@ export class SQLiteRuntimeBindings {
    * @param allocationId - Platform-owned Ubuntu allocation as recorded by delivery.
    * @returns The exact running guest and its verified daemon, when present.
    */
-  public async hyperVGuestDockerTarget(allocationId: string): Promise<HyperVGuestDockerTarget | undefined> {
+  public async hyperVGuestDockerTarget(
+    allocationId: string,
+  ): Promise<HyperVGuestDockerTarget | undefined> {
     const row = await this.db.get<{
       identity: string;
       profile: string;
@@ -214,7 +250,8 @@ export class SQLiteRuntimeBindings {
       guestHost: string;
       engineId: string;
       artifact: string;
-    }>(`SELECT json_extract(o.result_json,'$.identity') AS identity,
+    }>(
+      `SELECT json_extract(o.result_json,'$.identity') AS identity,
            json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile') AS profile,
            json_extract(o.result_json,'$.infrastructure.vmId') AS vmId,
            json_extract(o.result_json,'$.infrastructure.guestHost') AS guestHost,
@@ -229,17 +266,39 @@ export class SQLiteRuntimeBindings {
         AND json_extract(o.result_json,'$.identity.runtimeIdentityId')=a.runtime_identity_id
         AND json_extract(o.result_json,'$.identity.operationId')=o.id
         AND json_extract(o.result_json,'$.infrastructure.guestHost') IS NOT NULL
-      ORDER BY o.updated_at_ms DESC,o.id LIMIT 1`,[allocationId]);
-    if (!row || !row.identity || !row.profile || !row.vmId || !row.engineId || !isIPv4(row.guestHost)) return undefined;
-    const identity = vmAllocationIdentitySchema.safeParse(parseJson(row.identity));
-    const profile = HyperVNodeRuntimeConfigSchema.safeParse(parseJson(row.profile));
-    if (!identity.success || !profile.success ||
-        !profile.data.infrastructureGuest || profile.data.infrastructureGuest.artifactRef !== row.artifact) {
+      ORDER BY o.updated_at_ms DESC,o.id LIMIT 1`,
+      [allocationId],
+    );
+    if (
+      !row ||
+      !row.identity ||
+      !row.profile ||
+      !row.vmId ||
+      !row.engineId ||
+      !isIPv4(row.guestHost)
+    )
+      return undefined;
+    const identity = vmAllocationIdentitySchema.safeParse(
+      parseJson(row.identity),
+    );
+    const profile = HyperVNodeRuntimeConfigSchema.safeParse(
+      parseJson(row.profile),
+    );
+    if (
+      !identity.success ||
+      !profile.success ||
+      !profile.data.infrastructureGuest ||
+      profile.data.infrastructureGuest.artifactRef !== row.artifact
+    ) {
       return undefined;
     }
     return {
-      identity: identity.data, vmId: row.vmId, guestHost: row.guestHost, engineId: row.engineId,
-      ssh: profile.data.infrastructureGuest, relay: profile.data.sshRelay,
+      identity: identity.data,
+      vmId: row.vmId,
+      guestHost: row.guestHost,
+      engineId: row.engineId,
+      ssh: profile.data.infrastructureGuest,
+      relay: profile.data.sshRelay,
     };
   }
 
@@ -249,15 +308,21 @@ export class SQLiteRuntimeBindings {
    * @param generation - Its frozen provisioning generation.
    * @returns The active direct-child SSH credential reference, if the Engine is attached.
    */
-  public async hyperVGuestDockerCredential(allocationId: string, generation: number): Promise<string | undefined> {
-    const row = await this.db.get<{ secretRef: string }>(`SELECT r.secret_version_ref AS secretRef
+  public async hyperVGuestDockerCredential(
+    allocationId: string,
+    generation: number,
+  ): Promise<string | undefined> {
+    const row = await this.db.get<{ secretRef: string }>(
+      `SELECT r.secret_version_ref AS secretRef
       FROM hyperv_ubuntu_bases b JOIN nodes n ON n.id=b.docker_node_id
       JOIN provider_connections c ON c.id=n.provider_connection_id AND c.runtime_identity_id=n.runtime_identity_id
       JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.connection_id=c.id
         AND r.verified_runtime_identity_id=n.runtime_identity_id
       WHERE b.allocation_id=? AND r.provider_endpoint_id=b.allocation_id AND c.enabled=1
         AND json_extract(r.config_json,'$.scope')='hyperv-guest'
-        AND json_extract(r.config_json,'$.guestGeneration')=?`,[allocationId,generation]);
+        AND json_extract(r.config_json,'$.guestGeneration')=?`,
+      [allocationId, generation],
+    );
     return row?.secretRef;
   }
 
@@ -298,7 +363,11 @@ export class SQLiteRuntimeBindings {
            AND json_extract(current.config_json,'$.transport')='ssh'
            AND json_extract(frozen.config_json,'$.transport')='ssh'
         WHERE a.id=? AND ri.id=? AND n.backend_kind='docker'`,
-      [identity.connectionRevisionId, identity.allocationId, identity.runtimeIdentityId],
+      [
+        identity.connectionRevisionId,
+        identity.allocationId,
+        identity.runtimeIdentityId,
+      ],
     );
     if (
       !row ||

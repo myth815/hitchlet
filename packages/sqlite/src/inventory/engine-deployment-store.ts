@@ -50,7 +50,10 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
   public async status(
     machineId: string,
   ): Promise<EngineDeploymentReceipt | null> {
-    const row = await this.db.get<{ result_json: string; native_id: string | null }>(
+    const row = await this.db.get<{
+      result_json: string;
+      native_id: string | null;
+    }>(
       `SELECT o.result_json,i.native_id FROM operations o
        LEFT JOIN nodes n ON n.id=json_extract(o.result_json,'$.nodeId') AND n.machine_id=o.machine_id
        LEFT JOIN runtime_identities i ON i.id=n.runtime_identity_id
@@ -58,15 +61,22 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
       ["docker-engine:" + machineId],
     );
     if (!row) return null;
-    const receipt = EngineDeploymentReceiptSchema.parse(JSON.parse(row.result_json));
+    const receipt = EngineDeploymentReceiptSchema.parse(
+      JSON.parse(row.result_json),
+    );
     if (receipt.phase !== "registered") return receipt;
-    const connection = row.native_id === null ? undefined : await this.connection(row.native_id);
-    return connection && connection.nodeId === receipt.nodeId && connection.machineId === machineId
+    const connection =
+      row.native_id === null ? undefined : await this.connection(row.native_id);
+    return connection &&
+      connection.nodeId === receipt.nodeId &&
+      connection.machineId === machineId
       ? receipt
       : { ...receipt, phase: "awaiting_connection", nodeId: null, issue: null };
   }
 
-  public async recoverable(now: number): Promise<readonly InterruptedEngineDeployment[]> {
+  public async recoverable(
+    now: number,
+  ): Promise<readonly InterruptedEngineDeployment[]> {
     return this.db.all<InterruptedEngineDeployment>(
       `SELECT o.id AS operationId,o.machine_id AS machineId,json_extract(o.intent_json,'$.operatorId') AS operatorId
        FROM operations o JOIN installations i ON i.singleton=1
@@ -169,7 +179,8 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
         ORDER BY (n.id IS NOT NULL) DESC,c.id LIMIT 1`,
       [nativeId],
     );
-    if (!row || !(await this.bindings.dockerSshRevision(row.revision_id))) return undefined;
+    if (!row || !(await this.bindings.dockerSshRevision(row.revision_id)))
+      return undefined;
     return {
       connectionId: row.id,
       provider: "docker",

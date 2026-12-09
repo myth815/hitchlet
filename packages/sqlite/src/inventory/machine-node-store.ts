@@ -121,8 +121,7 @@ const selectAllocationInventory = `SELECT a.id,a.node_id,a.generation,a.control_
 
 export class SQLiteMachineNodeStore implements NodeRegistrationStore {
   private readonly nodeAdmission = new InventoryNodeAdmission();
-  private readonly dockerQualification =
-    new DockerCapabilityQualification();
+  private readonly dockerQualification = new DockerCapabilityQualification();
 
   constructor(
     private readonly db: Storage,
@@ -447,11 +446,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       policy,
     };
   }
-  async dueDockerObservations(
-    now: number,
-    minimumAgeMs = 45_000,
-    limit = 16,
-  ) {
+  async dueDockerObservations(now: number, minimumAgeMs = 45_000, limit = 16) {
     const rows = await this.db.all<Row>(
       `SELECT n.id AS node_id,n.version AS node_version,n.admission,n.config_json,n.capabilities_json,n.observed_at_ms,
         n.provider_connection_id,n.runtime_identity_id,ri.native_id AS engine_id,m.architecture,
@@ -747,11 +742,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     );
     if (!row) return undefined;
     const provider: unknown = row.backend_kind;
-    if (
-      provider !== "docker" &&
-      provider !== "tart" &&
-      provider !== "hyperv"
-    )
+    if (provider !== "docker" && provider !== "tart" && provider !== "hyperv")
       throw new TypeError("Unexpected Provider for Node registration");
     return {
       machineVersion: integer(row.machine_version),
@@ -1099,7 +1090,9 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       | Record<string, unknown>
       | undefined;
     if (providerEvidence.transport !== "ssh")
-      throw new RangeError("Docker capability attestation requires a native SSH connection");
+      throw new RangeError(
+        "Docker capability attestation requires a native SSH connection",
+      );
     const qualification = this.dockerQualification.qualify({
       engineId: input.engineId,
       expectedEngineId: String(node.native_id),

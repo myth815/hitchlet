@@ -1,4 +1,7 @@
-import type { DirectDockerEvidence, EngineDeploymentTarget } from "@hitchlet/contracts/admin";
+import type {
+  DirectDockerEvidence,
+  EngineDeploymentTarget,
+} from "@hitchlet/contracts/admin";
 import { SQLiteInstallationStore } from "../index.js";
 import { randomUUID } from "node:crypto";
 import type { Storage } from "../index.js";
@@ -242,7 +245,8 @@ export class SQLiteProviderConnectionStore {
     const host: string = target.attachment.host.includes(":")
       ? "[" + target.attachment.host + "]"
       : target.attachment.host;
-    const endpoint: string = new URL(`ssh://${host}:${target.attachment.port}`).href;
+    const endpoint: string = new URL(`ssh://${host}:${target.attachment.port}`)
+      .href;
     await this.db.batchTransaction([
       {
         kind: "run",
@@ -253,8 +257,15 @@ export class SQLiteProviderConnectionStore {
             AND json_extract(e.attachment_json,'$.hostKey')=?
           ON CONFLICT(backend_kind,native_kind,native_id) DO NOTHING`,
         params: [
-          runtimeId, evidence.engineId, time, target.enrollmentId, target.machineId,
-          target.attachment.identity, target.attachment.host, target.attachment.port, target.attachment.hostKey,
+          runtimeId,
+          evidence.engineId,
+          time,
+          target.enrollmentId,
+          target.machineId,
+          target.attachment.identity,
+          target.attachment.host,
+          target.attachment.port,
+          target.attachment.hostKey,
         ],
       },
       {
@@ -267,8 +278,16 @@ export class SQLiteProviderConnectionStore {
             AND json_extract(e.attachment_json,'$.hostKey')=?
             AND NOT EXISTS (SELECT 1 FROM provider_connections c WHERE c.runtime_identity_id=r.id)`,
         params: [
-          connectionId, time, time, evidence.engineId, target.enrollmentId, target.machineId,
-          target.attachment.identity, target.attachment.host, target.attachment.port, target.attachment.hostKey,
+          connectionId,
+          time,
+          time,
+          evidence.engineId,
+          target.enrollmentId,
+          target.machineId,
+          target.attachment.identity,
+          target.attachment.host,
+          target.attachment.port,
+          target.attachment.hostKey,
         ],
       },
       {
@@ -277,9 +296,15 @@ export class SQLiteProviderConnectionStore {
             config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms)
           SELECT ?,c.id,1,?,?,?,?,c.runtime_identity_id,?,?,? FROM provider_connections c WHERE c.id=?`,
         params: [
-          revisionId, endpoint, target.enrollmentId, secretRef,
+          revisionId,
+          endpoint,
+          target.enrollmentId,
+          secretRef,
           JSON.stringify({ transport: "ssh", attachment: target.attachment }),
-          time, JSON.stringify(evidence), time, connectionId,
+          time,
+          JSON.stringify(evidence),
+          time,
+          connectionId,
         ],
       },
       {
@@ -298,7 +323,9 @@ export class SQLiteProviderConnectionStore {
    * @returns Activated references suitable for the offline recovery plan.
    */
   public async activateDockerSshRevision(
-    previousRevisionId: string, secretRef: string, evidence: DirectDockerEvidence,
+    previousRevisionId: string,
+    secretRef: string,
+    evidence: DirectDockerEvidence,
   ): Promise<{ connectionId: string; revisionId: string }> {
     const revisionId = randomUUID();
     const time = this.now();
@@ -320,7 +347,16 @@ export class SQLiteProviderConnectionStore {
              AND json_extract(r.config_json,'$.transport')='ssh' AND i.native_id=? AND r.secret_version_ref<>?
              AND EXISTS(SELECT 1 FROM system_maintenance
                         WHERE singleton=1 AND json_extract(recovery_json,'$.stage')='controls_required')`,
-        params: [revisionId, secretRef, time, JSON.stringify(evidence), time, previousRevisionId, evidence.engineId, secretRef],
+        params: [
+          revisionId,
+          secretRef,
+          time,
+          JSON.stringify(evidence),
+          time,
+          previousRevisionId,
+          evidence.engineId,
+          secretRef,
+        ],
         expectChanges: 1,
       },
       {

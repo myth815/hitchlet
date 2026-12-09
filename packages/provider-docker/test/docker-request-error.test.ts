@@ -66,21 +66,21 @@ it.each(["http", "transport", "json"] as const)(
       });
     };
     const error = await probeDirectDocker({ send }).catch((e) => e);
-      expect(error).toBeInstanceOf(DockerRequestError);
-      expect(error.diagnostic).toMatchObject({
-        stage: "node_probe",
-        category:
-          kind === "http"
-            ? "http_error"
-            : kind === "transport"
-              ? "connection_refused"
-              : "invalid_response",
-        ...(kind === "transport"
-          ? {}
-          : { statusCode: kind === "http" ? 503 : 200 }),
-      });
-      expect(JSON.stringify(error)).not.toContain("PRIVATE");
-      expect(error.message).not.toContain("private.invalid");
+    expect(error).toBeInstanceOf(DockerRequestError);
+    expect(error.diagnostic).toMatchObject({
+      stage: "node_probe",
+      category:
+        kind === "http"
+          ? "http_error"
+          : kind === "transport"
+            ? "connection_refused"
+            : "invalid_response",
+      ...(kind === "transport"
+        ? {}
+        : { statusCode: kind === "http" ? 503 : 200 }),
+    });
+    expect(JSON.stringify(error)).not.toContain("PRIVATE");
+    expect(error.message).not.toContain("private.invalid");
   },
 );
 

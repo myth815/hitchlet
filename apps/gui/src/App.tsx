@@ -214,7 +214,11 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const environmentHome = workspaceHref("environments", null, {
     scope: fullAdmin ? "managed" : null,
   });
-  const activePage = tenantOnly ? "tickets" : route.page === "sources" && !fullAdmin ? "environments" : route.page;
+  const activePage = tenantOnly
+    ? "tickets"
+    : route.page === "sources" && !fullAdmin
+      ? "environments"
+      : route.page;
   const legacyEnvironmentId =
     tenantOnly && route.page === "environments" && route.view !== "acquire"
       ? route.id
@@ -225,23 +229,23 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       : activePage === "sources"
         ? "sources"
         : route.view === "acquire" &&
-          (tenantOnly || route.page === "environments")
-        ? "acquire"
-        : activePage === "tickets"
-          ? managedTickets
-            ? "managed-tickets"
-            : "tickets"
-          : fullAdmin &&
-              (route.view === "topology" ||
-                route.view === "maintenance" ||
-                (route.managed &&
-                  !route.view &&
-                  !route.id &&
-                  route.environmentFilter === "active"))
-            ? "topology"
-            : route.view === "maintenance" && canManage
-              ? "management"
-              : "environments";
+            (tenantOnly || route.page === "environments")
+          ? "acquire"
+          : activePage === "tickets"
+            ? managedTickets
+              ? "managed-tickets"
+              : "tickets"
+            : fullAdmin &&
+                (route.view === "topology" ||
+                  route.view === "maintenance" ||
+                  (route.managed &&
+                    !route.view &&
+                    !route.id &&
+                    route.environmentFilter === "active"))
+              ? "topology"
+              : route.view === "maintenance" && canManage
+                ? "management"
+                : "environments";
   const selectedId =
     view === "tickets" && route.page === "tickets" ? route.id : null;
   const ticketSelection = React.useRef({ id: selectedId });
@@ -1188,7 +1192,10 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               />
             ) : null}
             {view === "sources" ? (
-              <ArtifactSourcesWorkspace client={client.artifactSources} onUnauthorized={safeError} />
+              <ArtifactSourcesWorkspace
+                client={client.artifactSources}
+                onUnauthorized={safeError}
+              />
             ) : null}
             {view === "environments" ? (
               <EnvironmentWorkspace

@@ -1,4 +1,7 @@
-import { seedDockerConnection, seedDockerHost } from "./fixtures/native-docker.js";
+import {
+  seedDockerConnection,
+  seedDockerHost,
+} from "./fixtures/native-docker.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -140,11 +143,23 @@ describe("real empty-install administrator bootstrap", () => {
     expect(viewerResponse.statusCode).toBe(403);
 
     const service = new AdminService(db);
-    const connection = await seedDockerConnection(db, {
-      transport: "ssh", engineId: "test-engine-bootstrap", dockerVersion: "29.5.2",
-      apiVersion: "1.54", minimumApiVersion: "1.40", os: "linux", architecture: "amd64",
-      cpuCount: 8, memoryBytes: 16 * 1024 ** 3, containerCount: 1, unmanagedContainerCount: 0,
-    }, `secret:${"a".repeat(32)}`);
+    const connection = await seedDockerConnection(
+      db,
+      {
+        transport: "ssh",
+        engineId: "test-engine-bootstrap",
+        dockerVersion: "29.5.2",
+        apiVersion: "1.54",
+        minimumApiVersion: "1.40",
+        os: "linux",
+        architecture: "amd64",
+        cpuCount: 8,
+        memoryBytes: 16 * 1024 ** 3,
+        containerCount: 1,
+        unmanagedContainerCount: 0,
+      },
+      `secret:${"a".repeat(32)}`,
+    );
     const connectionId = connection.connectionId;
     const machine = await service.createMachine({
       name: "Bootstrap lab",

@@ -337,7 +337,9 @@ it("qualifies and provisions platform Ubuntu only after native VM and Docker ide
     engineId: evidence.engineId,
     guestHost: "192.0.2.10",
   });
-  expect(verify.mock.calls[0]?.[0]?.host).toBe(receipt.infrastructure?.guestHost);
+  expect(verify.mock.calls[0]?.[0]?.host).toBe(
+    receipt.infrastructure?.guestHost,
+  );
   expect(receipt.access).toBeUndefined();
   expect(f.runtime.bootstrapApply).not.toHaveBeenCalled();
   expect(f.options.accessMaterials.getOrCreate).not.toHaveBeenCalled();

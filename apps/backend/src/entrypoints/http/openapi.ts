@@ -313,14 +313,21 @@ export function openApiDocument() {
       },
       "/v1/admin/artifact-sources": {
         get: {
-          summary: "List configured OCI sources and immutable artifact registrations",
-          parameters: [parameter("display", "query", { type: "string", enum: ["1"] })],
-          responses: { "200": response("Artifact source catalogue"), ...errors },
+          summary:
+            "List configured OCI sources and immutable artifact registrations",
+          parameters: [
+            parameter("display", "query", { type: "string", enum: ["1"] }),
+          ],
+          responses: {
+            "200": response("Artifact source catalogue"),
+            ...errors,
+          },
         },
       },
       "/v1/admin/artifact-sources/{sourceId}": {
         put: {
-          summary: "Save versioned OCI source configuration and a write-only credential",
+          summary:
+            "Save versioned OCI source configuration and a write-only credential",
           parameters: [parameter("sourceId", "path", { type: "string" })],
           responses: { "200": response("Saved OCI source"), ...errors },
         },
@@ -329,28 +336,43 @@ export function openApiDocument() {
         get: {
           summary: "Check source and private cache connectivity",
           parameters: [parameter("sourceId", "path", { type: "string" })],
-          responses: { "200": response("Source and cache connectivity"), ...errors },
+          responses: {
+            "200": response("Source and cache connectivity"),
+            ...errors,
+          },
         },
       },
       "/v1/admin/artifact-sources/{sourceId}/artifacts": {
         post: {
-          summary: "Register an existing OCI reference after verifying its manifest digest",
+          summary:
+            "Register an existing OCI reference after verifying its manifest digest",
           parameters: [parameter("sourceId", "path", { type: "string" })],
-          responses: { "201": response("Immutable artifact registration"), ...errors },
+          responses: {
+            "201": response("Immutable artifact registration"),
+            ...errors,
+          },
         },
       },
       "/v1/admin/artifact-sources/{sourceId}/publications": {
         post: {
-          summary: "Publish an uploaded disk as an OCI artifact and verify the digest",
+          summary:
+            "Publish an uploaded disk as an OCI artifact and verify the digest",
           parameters: [
             parameter("sourceId", "path", { type: "string" }),
             parameter("X-Hitchlet-Artifact", "header", { type: "string" }),
           ],
           requestBody: {
             required: true,
-            content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } },
+            content: {
+              "application/octet-stream": {
+                schema: { type: "string", format: "binary" },
+              },
+            },
           },
-          responses: { "201": response("Verified artifact publication"), ...errors },
+          responses: {
+            "201": response("Verified artifact publication"),
+            ...errors,
+          },
         },
       },
       "/v1/cloud-accounts": {

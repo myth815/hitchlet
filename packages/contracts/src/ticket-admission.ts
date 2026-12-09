@@ -16,7 +16,11 @@ export type AcceptedTicketApplication = ReturnType<
 /** Accepted platform application with a fixed placement and reserved Ticket revision. */
 export interface PlacedPlatformTicket {
   /** Legal reservation from the newly issued Ticket. */
-  readonly reservation: TicketPhaseTransition<TicketLifecycleAction.Reserve, "queued", "reserved">;
+  readonly reservation: TicketPhaseTransition<
+    TicketLifecycleAction.Reserve,
+    "queued",
+    "reserved"
+  >;
   /** Normalized application retained on the original Ticket. */
   readonly application: AcceptedTicketApplication;
   /** Identity of the Consumer entitled to the placed Ticket. */

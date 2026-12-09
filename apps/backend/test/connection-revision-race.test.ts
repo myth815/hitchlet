@@ -25,8 +25,13 @@ it("keeps a single activated SSH revision when two successful probes race recove
       async batchTransaction(statements: Statement[]): Promise<void> {
         db.transaction((): void => {
           for (const statement of statements) {
-            const result: Database.RunResult = db.prepare(statement.sql).run(...(statement.params ?? []));
-            if (statement.expectChanges !== undefined && result.changes !== statement.expectChanges) {
+            const result: Database.RunResult = db
+              .prepare(statement.sql)
+              .run(...(statement.params ?? []));
+            if (
+              statement.expectChanges !== undefined &&
+              result.changes !== statement.expectChanges
+            ) {
               throw new Error("Revision compare-and-swap failed");
             }
           }
@@ -35,9 +40,17 @@ it("keeps a single activated SSH revision when two successful probes race recove
     } as unknown as Storage;
     const store = new SQLiteProviderConnectionStore(storage);
     const evidence: DirectDockerEvidence = {
-      transport: "ssh", engineId: "engine", dockerVersion: "29.1.3", apiVersion: "1.52",
-      minimumApiVersion: "1.44", os: "linux", architecture: "amd64", cpuCount: 4,
-      memoryBytes: 4 * 1024 ** 3, containerCount: 0, unmanagedContainerCount: 0,
+      transport: "ssh",
+      engineId: "engine",
+      dockerVersion: "29.1.3",
+      apiVersion: "1.52",
+      minimumApiVersion: "1.44",
+      os: "linux",
+      architecture: "amd64",
+      cpuCount: 4,
+      memoryBytes: 4 * 1024 ** 3,
+      containerCount: 0,
+      unmanagedContainerCount: 0,
     };
     const [first, late] = await Promise.allSettled([
       store.activateDockerSshRevision("original", "secret:first", evidence),
@@ -45,9 +58,19 @@ it("keeps a single activated SSH revision when two successful probes race recove
     ]);
     expect(first.status).toBe("fulfilled");
     expect(late.status).toBe("rejected");
-    expect(db.prepare("SELECT count(*) AS n FROM provider_connection_revisions").get()).toMatchObject({ n: 2 });
-    expect(db.prepare(`SELECT r.secret_version_ref FROM provider_connections c
-      JOIN provider_connection_revisions r ON r.id=c.current_revision_id`).get()).toMatchObject({ secret_version_ref: "secret:first" });
+    expect(
+      db
+        .prepare("SELECT count(*) AS n FROM provider_connection_revisions")
+        .get(),
+    ).toMatchObject({ n: 2 });
+    expect(
+      db
+        .prepare(
+          `SELECT r.secret_version_ref FROM provider_connections c
+      JOIN provider_connection_revisions r ON r.id=c.current_revision_id`,
+        )
+        .get(),
+    ).toMatchObject({ secret_version_ref: "secret:first" });
   } finally {
     db.close();
   }

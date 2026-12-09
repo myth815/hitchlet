@@ -72,7 +72,9 @@ type Material = {
     providerEvidence: unknown;
   })[];
   allocations: (MachineAdmissionContext["allocations"][number] & {
-    backingLease: (LeaseUsageFacts & { releaseRequestedAtMs: number | null }) | null;
+    backingLease:
+      | (LeaseUsageFacts & { releaseRequestedAtMs: number | null })
+      | null;
   })[];
   claims: MachineAdmissionContext["claims"];
   holds: (MachineAdmissionContext["holds"][number] & {
@@ -155,8 +157,7 @@ export async function loadMachineAdmission(
         ...n,
         manualInventory:
           n.capabilities?.admissionMode === "constant_online_manual_inventory",
-        ...(n.backendKind === "docker" &&
-        n.config.executionMode === "docker"
+        ...(n.backendKind === "docker" && n.config.executionMode === "docker"
           ? {
               capabilityProofValid: dockerCapabilityMatches(n.capabilities, {
                 connectionRevisionId: n.connectionRevisionId,
@@ -174,9 +175,10 @@ export async function loadMachineAdmission(
       })),
       allocations: data.allocations.map(({ backingLease, ...allocation }) => ({
         ...allocation,
-        childAdmissionUntilMs: backingLease?.releaseRequestedAtMs === null
-          ? leaseTiming.usableUntil(backingLease)
-          : null,
+        childAdmissionUntilMs:
+          backingLease?.releaseRequestedAtMs === null
+            ? leaseTiming.usableUntil(backingLease)
+            : null,
       })),
       claims: data.claims,
       holds: data.holds

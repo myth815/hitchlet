@@ -186,7 +186,9 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
     if (!row) return undefined;
     return {
       id: row.id,
-      ...(row.management_secret_ref ? { managementSecretRef: row.management_secret_ref } : {}),
+      ...(row.management_secret_ref
+        ? { managementSecretRef: row.management_secret_ref }
+        : {}),
       operatorId: row.operator_id,
       name: row.display_name,
       tokenHash: row.token_hash,

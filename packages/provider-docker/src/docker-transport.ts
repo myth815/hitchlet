@@ -32,8 +32,7 @@ export type DockerSshChannel = (
 ) => Promise<void>;
 
 /** Reuses Node's HTTP parser for the Docker socket, including chunked and binary responses. */
-export class SshDockerTransport implements DockerEngineTransport
-{
+export class SshDockerTransport implements DockerEngineTransport {
   /**
    * Binds the socket channel factory for a single host enrollment.
    * @param open - Factory that waits for the returned callback before closing SSH.
@@ -41,15 +40,14 @@ export class SshDockerTransport implements DockerEngineTransport
   public constructor(private readonly open: DockerSshChannel) {}
 
   /** @inheritdoc */
-  public send(input: DockerEngineRequest): Promise<Response>
-  {
-    return new Promise<Response>((resolve, reject): void =>
-    {
+  public send(input: DockerEngineRequest): Promise<Response> {
+    return new Promise<Response>((resolve, reject): void => {
       const signal: AbortSignal = AbortSignal.timeout(input.timeoutMs);
       const abort = (): void => reject(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       void this.open(
-        (stream: Duplex): Promise<void> => this.exchange(stream, input, signal, resolve),
+        (stream: Duplex): Promise<void> =>
+          this.exchange(stream, input, signal, resolve),
         signal,
       )
         .catch(reject)
@@ -70,16 +68,16 @@ export class SshDockerTransport implements DockerEngineTransport
     input: DockerEngineRequest,
     signal: AbortSignal,
     receive: (response: Response) => void,
-  ): Promise<void>
-  {
+  ): Promise<void> {
     signal.throwIfAborted();
-    const headers: Record<string, string> = { ...input.headers, connection: "close" };
-    if (input.body !== undefined)
-    {
+    const headers: Record<string, string> = {
+      ...input.headers,
+      connection: "close",
+    };
+    if (input.body !== undefined) {
       headers["content-length"] = String(Buffer.byteLength(input.body));
     }
-    await new Promise<void>((finish, fail): void =>
-    {
+    await new Promise<void>((finish, fail): void => {
       const httpRequest: ClientRequest = request({
         hostname: "localhost",
         method: input.method,
@@ -88,17 +86,13 @@ export class SshDockerTransport implements DockerEngineTransport
         signal,
         createConnection: (): Duplex => stream,
       });
-      httpRequest.once("response", (incoming: IncomingMessage): void =>
-      {
-        try
-        {
+      httpRequest.once("response", (incoming: IncomingMessage): void => {
+        try {
           incoming.once("end", finish);
           incoming.once("close", finish);
           incoming.once("error", fail);
           receive(this.response(input.method, incoming));
-        }
-        catch (error)
-        {
+        } catch (error) {
           incoming.destroy();
           fail(error);
         }
@@ -114,21 +108,19 @@ export class SshDockerTransport implements DockerEngineTransport
    * @param incoming - Docker daemon's parsed HTTP response.
    * @returns Response consumable by the common provider.
    */
-  private response(method: string, incoming: IncomingMessage): Response
-  {
+  private response(method: string, incoming: IncomingMessage): Response {
     const status: number = incoming.statusCode ?? 502;
     const headers: Headers = new Headers();
-    for (const [name, value] of Object.entries(incoming.headers))
-    {
+    for (const [name, value] of Object.entries(incoming.headers)) {
       if (value !== undefined) headers.set(name, String(value));
     }
-    if (method === "HEAD" || [204, 205, 304].includes(status))
-    {
+    if (method === "HEAD" || [204, 205, 304].includes(status)) {
       incoming.resume();
       return new Response(null, { status, headers });
     }
-    const body: ReadableStream<Uint8Array> =
-      Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+    const body: ReadableStream<Uint8Array> = Readable.toWeb(
+      incoming,
+    ) as ReadableStream<Uint8Array>;
     return new Response(body, { status, headers });
   }
 }

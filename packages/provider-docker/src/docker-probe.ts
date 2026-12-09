@@ -12,32 +12,53 @@ export async function probeDirectDocker(
   expectedEngineId?: string,
 ): Promise<DirectDockerEvidence> {
   const [info, version, containers] = await Promise.all(
-    ["info", "version", "containers/json?all=true"].map(async (path: string): Promise<unknown> => {
-      let response: Response;
-      try {
-        response = await transport.send({ method: "GET", path, timeoutMs: 10_000 });
-      } catch (error) {
-        throw new DockerRequestError({
-          provider: "docker", stage: "node_probe", category: failureCategory(error, "transport_error"),
-        });
-      }
-      if (!response.ok) {
-        await response.body?.cancel().catch((): void => undefined);
-        throw new DockerRequestError({
-          provider: "docker", stage: "node_probe", category: "http_error", statusCode: response.status,
-        });
-      }
-      try {
-        return await response.json();
-      } catch {
-        throw new DockerRequestError({
-          provider: "docker", stage: "node_probe", category: "invalid_response", statusCode: response.status,
-        });
-      }
-    }),
+    ["info", "version", "containers/json?all=true"].map(
+      async (path: string): Promise<unknown> => {
+        let response: Response;
+        try {
+          response = await transport.send({
+            method: "GET",
+            path,
+            timeoutMs: 10_000,
+          });
+        } catch (error) {
+          throw new DockerRequestError({
+            provider: "docker",
+            stage: "node_probe",
+            category: failureCategory(error, "transport_error"),
+          });
+        }
+        if (!response.ok) {
+          await response.body?.cancel().catch((): void => undefined);
+          throw new DockerRequestError({
+            provider: "docker",
+            stage: "node_probe",
+            category: "http_error",
+            statusCode: response.status,
+          });
+        }
+        try {
+          return await response.json();
+        } catch {
+          throw new DockerRequestError({
+            provider: "docker",
+            stage: "node_probe",
+            category: "invalid_response",
+            statusCode: response.status,
+          });
+        }
+      },
+    ),
   );
-  const evidence: Omit<DirectDockerEvidence, "transport"> = dockerEvidence(info, version, containers);
-  if (expectedEngineId !== undefined && evidence.engineId !== expectedEngineId) {
+  const evidence: Omit<DirectDockerEvidence, "transport"> = dockerEvidence(
+    info,
+    version,
+    containers,
+  );
+  if (
+    expectedEngineId !== undefined &&
+    evidence.engineId !== expectedEngineId
+  ) {
     throw new Error("Direct Docker connection reached a different Engine");
   }
   return { ...evidence, transport: "ssh" };

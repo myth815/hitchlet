@@ -274,11 +274,15 @@ export class SQLiteOperationStore
       diagnostic,
       guestHost,
     } = input;
-    if (guestHost !== undefined && (observed !== "running" || !isIPv4(guestHost)))
+    if (
+      guestHost !== undefined &&
+      (observed !== "running" || !isIPv4(guestHost))
+    )
       throw new TypeError("Invalid verified Hyper-V guest address");
-    const result = guestHost === undefined
-      ? "json_set(result_json,'$.integrity',json(?))"
-      : "json_set(result_json,'$.integrity',json(?),'$.infrastructure.guestHost',?)";
+    const result =
+      guestHost === undefined
+        ? "json_set(result_json,'$.integrity',json(?))"
+        : "json_set(result_json,'$.integrity',json(?),'$.infrastructure.guestHost',?)";
     try {
       await this.db.batchTransaction([
         {
