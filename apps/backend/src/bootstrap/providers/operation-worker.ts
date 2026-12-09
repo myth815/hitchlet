@@ -23,6 +23,7 @@ import {
 import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
 import {
   DockerRequestError,
+  DockerStartupToolsPendingError,
   DockerValidationHealthError,
 } from "@hitchlet/provider-docker/errors";
 import type { TicketLifecycleEvents } from "@hitchlet/tickets";
@@ -121,6 +122,14 @@ export function createOperationWorker(
  * @returns Sanitary diagnostic evidence when the provider supplies it.
  */
 function providerFailure(error: unknown): ProviderFailureEvidence | undefined {
+  if (error instanceof DockerStartupToolsPendingError) {
+    return {
+      detail: error.diagnostic,
+      startupToolsPending: error.runtimeUnavailable
+        ? "runtime_unavailable"
+        : "activating",
+    };
+  }
   if (error instanceof DockerValidationHealthError) {
     return { detail: error.diagnostic, validationHealthPending: error.pending };
   }

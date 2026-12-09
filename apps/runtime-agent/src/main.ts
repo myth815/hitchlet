@@ -5,6 +5,7 @@ import {
 import { RuntimeStorageFacts } from "./storage.js";
 import { ToolPackIdSchema } from "@hitchlet/contracts";
 import { RuntimeToolPacks } from "./tool-packs.js";
+import { localToolLaunchPlanSchema } from "./local-tool-session.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { FileJournal } from "./journal.js";
@@ -38,6 +39,25 @@ const configSchema = z
             (packs) => Object.keys(packs).length > 0,
             "A tool registry is required",
           ),
+        session: z
+          .object({
+            cli: z
+              .object({
+                path: z.string().startsWith("/"),
+                digest: runtimeToolDigestSchema,
+              })
+              .strict(),
+            muslLoader: z
+              .object({
+                path: z.string().startsWith("/"),
+                digest: runtimeToolDigestSchema,
+              })
+              .strict()
+              .optional(),
+            packages: localToolLaunchPlanSchema,
+          })
+          .strict()
+          .optional(),
       })
       .strict()
       .optional(),
@@ -84,6 +104,9 @@ async function start(): Promise<void> {
     runtimeIdentityId: parsed.runtimeIdentityId,
     nativeEngineId: parsed.nativeEngineId,
   };
+  const toolPacks = parsed.toolPacks
+    ? new RuntimeToolPacks(identity, engine, parsed.toolPacks)
+    : undefined;
   const server = await createRuntimeServer(
     parsed,
     worker,
@@ -98,11 +121,10 @@ async function start(): Promise<void> {
       process.env.TURBOCLI_WORKSPACE_MOUNT_FACTS_DIRECTORY,
     ),
     undefined,
-    parsed.toolPacks
-      ? new RuntimeToolPacks(identity, engine, parsed.toolPacks)
-      : undefined,
+    toolPacks,
   );
   const address = await listenRuntimeServer(server, parsed.host, parsed.port);
+  await toolPacks?.restoreSessions();
   process.stdout.write(
     `Hitchlet Runtime Agent listening on ${address.address}:${address.port}\n`,
   );

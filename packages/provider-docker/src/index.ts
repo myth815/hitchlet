@@ -9,6 +9,7 @@ export {
 export { probeDirectDocker } from "./docker-probe.js";
 export {
   DockerRequestError,
+  DockerStartupToolsPendingError,
   DockerValidationHealthError,
   requestStage,
   failureCategory,

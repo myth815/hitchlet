@@ -6,7 +6,10 @@ import type {
   OwnedResource,
   ProvisionPlan,
 } from "@hitchlet/execution-contract";
-import { containerToolRootMount } from "./runtime-support.js";
+import {
+  containerToolMounts,
+  type PreparedToolRoot,
+} from "./runtime-support.js";
 
 export function containerMembers(plan: ProvisionPlan) {
   if (!plan.containerGroup) return [{ name: "workload" as const, plan }];
@@ -193,7 +196,8 @@ export function groupContainerBody(
   ipv4: string,
   labels: Record<string, string>,
   environment?: Readonly<Record<string, string>>,
-  toolRoot?: string,
+  toolRoot?: PreparedToolRoot,
+  toolStartup?: Record<string, unknown>,
 ) {
   const gateway = name === "gateway";
   return {
@@ -203,6 +207,7 @@ export function groupContainerBody(
     ...(environment === undefined
       ? {}
       : { Env: Object.entries(environment).map(([k, v]) => `${k}=${v}`) }),
+    ...toolStartup,
     Labels: labels,
     Hostname: `h-${plan.identity.allocationId.slice(0, 12)}-${name}`,
     ExposedPorts: {},
@@ -259,7 +264,7 @@ export function groupContainerBody(
           ReadOnly: m.mode === "read_only",
           BindOptions: { Propagation: "rprivate", NonRecursive: true },
         })),
-        ...(toolRoot === undefined ? [] : [containerToolRootMount(toolRoot)]),
+        ...containerToolMounts(toolRoot),
         {
           Type: "volume",
           Source: volume,

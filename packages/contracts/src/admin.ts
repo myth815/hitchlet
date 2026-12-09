@@ -22,6 +22,7 @@ import {
 import { ManagementSchemas as M } from "./management.js";
 import { tartRuntimeFactsSchema } from "./tart-transport.js";
 import { hyperVRuntimeFactsSchema } from "./hyperv-runtime.js";
+import { dockerToolSessionSchema } from "./runtime-tool-pack.js";
 
 const id = z.string().uuid();
 const admissionState = z.enum(["enabled", "draining", "disabled"]);
@@ -523,6 +524,7 @@ export const NodeRuntimeConfigSchema = z
     networkCidrBase: z.string().regex(/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/),
     userlandProxy: z.boolean(),
     toolPacksEnabled: z.boolean().optional(),
+    toolSession: dockerToolSessionSchema.optional(),
     runtimeAgent: z
       .object({
         id,

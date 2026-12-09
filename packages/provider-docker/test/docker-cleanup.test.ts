@@ -5,7 +5,9 @@ import type {
   RuntimeNetworkResult,
   RuntimeStorageRequest,
   RuntimeStorageResult,
+  RuntimeToolPackAction,
 } from "@hitchlet/contracts/internal";
+import { RuntimeToolPackKind } from "@hitchlet/contracts/internal";
 import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
 import { hashRuntimeNetworkRules } from "@hitchlet/runtime-client";
 import type {
@@ -150,6 +152,60 @@ function provider(options?: {
     { getOrCreate: options?.getOrCreate ?? unused },
   );
 }
+
+it("keeps native exit evidence if the container exits while waiting for tools", async () => {
+  const execution = provider();
+  const workloadId = "fixture-workload";
+  const detail = {
+    Id: workloadId,
+    Config: { Healthcheck: { Test: ["CMD", "/probe"] } },
+  };
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({ ...detail, State: { Running: true, Status: "running" } }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        ...detail,
+        State: { Running: false, Status: "exited", ExitCode: 23 },
+      }),
+    );
+  const toolPackAction = vi.fn(async (action: RuntimeToolPackAction) => {
+    if (action.kind === RuntimeToolPackKind.Prepare)
+      return {
+        ...action,
+        rootSource: "/runtime/allocations/test-allocation-1",
+      };
+    throw new Error("The tool session ended before returning its receipt");
+  });
+  const runtime = {
+    engineId: "test-engine",
+    transport: { send },
+    toolPackAction,
+  } as Parameters<DockerEngineProvider["readReadyContainer"]>[1];
+  await expect(
+    execution["readReadyContainer"](
+      {
+        ...plan,
+        executionPhase: "provision",
+        runtimeConfig: { runtimeProfile: { toolSession: { required: [] } } },
+      },
+      runtime,
+      workloadId,
+    ),
+  ).rejects.toMatchObject({
+    pending: false,
+    diagnostic: {
+      stage: "readiness",
+      category: "process_exited",
+      exitCode: 23,
+    },
+  });
+  expect(toolPackAction).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
 describe("Docker partial cleanup recovery", () => {
   it("never sends persistent references to any delete transport", async () => {
     const fetch = vi.fn();

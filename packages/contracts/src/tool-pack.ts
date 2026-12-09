@@ -2,6 +2,9 @@ import { z } from "zod";
 
 /** Package key in a Controller or Runtime deployment registry. */
 export const ToolPackIdSchema = z.string().regex(/^[a-z][a-z0-9-]{0,62}$/u);
+export const ToolPackVersionSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u);
 
 /** Managed directory reserved for verified read-only packages. */
 export const toolPackMountRoot = "/opt/hitchlet-tools";
@@ -11,8 +14,9 @@ export const toolPackMountRoot = "/opt/hitchlet-tools";
  * @param toolId - Registered package key.
  * @returns The validated path below the platform tool root.
  */
-export function toolPackMountPath(toolId: string): string {
-  return `${toolPackMountRoot}/${ToolPackIdSchema.parse(toolId)}`;
+export function toolPackMountPath(toolId: string, version?: string): string {
+  const id = ToolPackIdSchema.parse(toolId);
+  return `${toolPackMountRoot}/${version === undefined ? id : `${id}@${ToolPackVersionSchema.parse(version)}`}`;
 }
 
 /** Confirmed Lease identity for attaching a tool to the original environment. */

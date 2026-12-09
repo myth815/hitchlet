@@ -1391,8 +1391,8 @@ export class SQLiteOperationStore
           JSON.stringify({
             code: "operation_pending",
             diagnostic: decision.diagnostic,
-            ...(decision.healthcheckPending
-              ? { awaitedContainerHealthcheck: true }
+            ...(decision.readinessPending
+              ? { awaitedDockerReadiness: true }
               : {}),
             ...(input.firstExecutionFailure
               ? { firstExecutionFailure: input.firstExecutionFailure }

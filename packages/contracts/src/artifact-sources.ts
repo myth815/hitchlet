@@ -134,6 +134,14 @@ export const PublishArtifactSchema = z
       value.declaration.os === undefined ||
       value.declaration.os === "linux",
     { path: ["declaration", "os"] },
+  )
+  .refine(
+    (value) =>
+      /\.ext4$/iu.test(value.fileName) || value.declaration.os !== undefined,
+    {
+      path: ["declaration", "os"],
+      message: "Select the target operating system",
+    },
   );
 export type PublishArtifact = z.infer<typeof PublishArtifactSchema>;
 

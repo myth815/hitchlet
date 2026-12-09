@@ -20,6 +20,22 @@ export class RuntimeAgentResponseError extends Error {
     this.name = "RuntimeAgentResponseError";
   }
 }
+
+/** An authenticated exchange ended before receiving a complete response. */
+export class RuntimeAgentTransportError extends Error {
+  constructor(readonly retryable: boolean) {
+    super("Runtime Agent request failed");
+    this.name = "RuntimeAgentTransportError";
+  }
+}
+
+const transientTransportCodes = new Set([
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+]);
 import {
   runtimeStorageRequestSchema,
   runtimeStorageResultSchema,
@@ -205,6 +221,14 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
     const target = new URL(path, this.baseUrl);
     const response = await new Promise<{ status: number; body: Buffer }>(
       (resolve, reject) => {
+        const fail = (error: NodeJS.ErrnoException) =>
+          reject(
+            error instanceof RuntimeAgentTransportError
+              ? error
+              : new RuntimeAgentTransportError(
+                  transientTransportCodes.has(error.code ?? ""),
+                ),
+          );
         const request = https.request(
           target,
           {
@@ -227,9 +251,15 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
               if (
                 size >
                 (path === "/v1/hyperv/actions" ? 3 * 1024 * 1024 : 256 * 1024)
-              )
-                request.destroy(new Error("Runtime Agent response too large"));
-              else chunks.push(chunk);
+              ) {
+                const error = new Error("Runtime Agent response too large");
+                fail(error);
+                request.destroy(error);
+              } else chunks.push(chunk);
+            });
+            res.on("error", fail);
+            res.on("close", () => {
+              if (!res.complete) fail(new RuntimeAgentTransportError(true));
             });
             res.on("end", () =>
               resolve({
@@ -239,17 +269,12 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
             );
           },
         );
-        const deadline = setTimeout(
-          () => request.destroy(new Error("Runtime Agent request timed out")),
-          remainingMs,
-        );
+        const onTimeout = () =>
+          request.destroy(new RuntimeAgentTransportError(true));
+        const deadline = setTimeout(onTimeout, remainingMs);
         request.once("close", () => clearTimeout(deadline));
-        request.on("timeout", () =>
-          request.destroy(new Error("Runtime Agent request timed out")),
-        );
-        request.on("error", () =>
-          reject(new Error("Runtime Agent request failed")),
-        );
+        request.on("timeout", onTimeout);
+        request.on("error", fail);
         request.end(body);
       },
     );

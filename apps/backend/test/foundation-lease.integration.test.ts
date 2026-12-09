@@ -1846,7 +1846,10 @@ it("reconciles later expired Foundation contracts when an earlier ledger cannot 
     }
 }, 15_000);
 
-it("replays generic mounts across reopen and storage migration and leaves the product route retired", async function testSameLeaseToolMount(): Promise<void>
+it.each([
+    { mode: "the legacy tool root", profile: { toolPacksEnabled: true } },
+    { mode: "a versioned tool session", profile: { toolSession: { required: [] } } },
+])("replays generic mounts for $mode across reopen and storage migration", async function testSameLeaseToolMount({ profile }): Promise<void>
 {
     const fixture: LeaseFixture = await seedFixture();
     const operationIds: string[] = [];
@@ -1881,10 +1884,10 @@ it("replays generic mounts across reopen and storage migration and leaves the pr
                 next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
             SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,
                 controller_epoch,kind,step_key,?,'succeeded',request_hash,json_set(intent_json,'$.executionMode','docker',
-                    '$.runtimeConfig',json('{"runtimeProfile":{"toolPacksEnabled":true}}')),
+                    '$.runtimeConfig',json(?)),
                 next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms
             FROM operations WHERE kind='allocation.provision' AND allocation_id=(SELECT id FROM allocations WHERE ticket_id=?)`,
-            [randomUUID(), "controlled-tool-test-native-observation", ticketId]);
+            [randomUUID(), "controlled-tool-test-native-observation", JSON.stringify({ runtimeProfile: profile }), ticketId]);
         await controller.storage.run(`UPDATE managed_resources SET provider_id=? WHERE kind='container'
             AND allocation_id=(SELECT id FROM allocations WHERE ticket_id=?)`, [containerId, ticketId]);
         const initialClient: PublicHitchletClient = new PublicHitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});

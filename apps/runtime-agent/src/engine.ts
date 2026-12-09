@@ -163,6 +163,22 @@ export class LocalEngine {
     );
   }
 
+  async probeTool(
+    containerId: string,
+    program: string,
+    args: readonly string[],
+  ): Promise<void> {
+    if (
+      !/^[a-f0-9]{64}$/u.test(containerId) ||
+      !/^\/opt\/hitchlet-tools\/[a-z][a-z0-9-]*(?:@[A-Za-z0-9._-]+)?\/bin\/[a-zA-Z0-9][a-zA-Z0-9._+-]*$/u.test(
+        program,
+      )
+    )
+      throw new Error("Invalid tool execution probe");
+    await this.assertEngineIdentity();
+    await this.docker(["container", "exec", containerId, program, ...args]);
+  }
+
   /**
    * Resolves all Engine containers for one allocation generation before host unmount.
    * @param allocationId - Original Hitchlet allocation.

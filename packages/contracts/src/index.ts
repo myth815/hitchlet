@@ -7,6 +7,7 @@ export { HealthResponseSchema } from "./health.js";
 export * from "./resource-node-status.js";
 export {
   ToolPackIdSchema,
+  ToolPackVersionSchema,
   ToolPackMountRequestSchema,
   ToolPackMountReceiptSchema,
   toolPackMountPath,

@@ -3,6 +3,7 @@ import {
     ToolMountUnconfirmed,
     ToolPackActivations,
     type AttachToolPackAtRuntime,
+    type ResolveToolPackAtRuntime,
     type ToolActivationRequest,
     type ToolActivationStore,
     type ToolMountOperation,
@@ -26,6 +27,30 @@ it("recovers a lost reply and shares an in-flight replay without choosing a new 
 it("rechecks authorization after preparation and before attaching", checkRevocationBeforeAttachment);
 it("checks the lease again after Runtime credentials become available", checkRevocationBeforeDispatch);
 it("rejects a mount when the lease is revoked before confirmation", checkRevocationBeforeConfirmation);
+
+it.each(["arm64", "amd64"])("uses the frozen %s release for the workload instead of the legacy digest", async architecture =>
+{
+    const workload: ToolPackRuntimeTarget = { ...target, nodeId: architecture };
+    const store: TestActivationStore = new TestActivationStore(false, workload);
+    const attach: Mock<AttachToolPackAtRuntime> = vi.fn<AttachToolPackAtRuntime>().mockResolvedValue(undefined);
+    const digest: string = architecture === "arm64" ? "arm-release" : "x86-release";
+    const resolve: Mock<ResolveToolPackAtRuntime> = vi.fn<ResolveToolPackAtRuntime>().mockResolvedValue({ managed: true, digest });
+    const toolkit: ToolPackActivations = createActivations(store, "legacy-release", attach, resolve);
+    const result: ToolPackMountReceipt = await toolkit.mount("consumer", "ticket", "git", "same-request", lease);
+    expect(resolve).toHaveBeenCalledWith(workload, "git", expect.any(Function));
+    expect(attach).toHaveBeenCalledWith(workload, digest, "mount-operation", "git", expect.any(Function));
+    expect(result.digest).toBe(digest);
+});
+
+it("rejects a missing managed release even when a legacy digest exists", async () =>
+{
+    const store: TestActivationStore = new TestActivationStore();
+    const attach: Mock<AttachToolPackAtRuntime> = vi.fn<AttachToolPackAtRuntime>();
+    const resolve: ResolveToolPackAtRuntime = async () => ({ managed: true, digest: null });
+    const toolkit: ToolPackActivations = createActivations(store, "legacy-release", attach, resolve);
+    await expect(toolkit.mount("consumer", "ticket", "git", "same-request", lease)).rejects.toMatchObject({ code: "tool_pack_unsupported" });
+    expect(attach).not.toHaveBeenCalled();
+});
 
 /**
 
@@ -131,12 +156,13 @@ function holdAttachment(started: PromiseWithResolvers<void>, finish: Promise<voi
  * @param store - Fixture ledger and lease reader.
  * @param digest - Content currently registered for the package.
  * @param attach - Native attachment substitute.
+ * @param resolve - Optional managed Runtime release lookup.
  * @returns A fresh activation service.
  */
-function createActivations(store: TestActivationStore, digest: string, attach: AttachToolPackAtRuntime): ToolPackActivations
+function createActivations(store: TestActivationStore, digest: string, attach: AttachToolPackAtRuntime, resolve?: ResolveToolPackAtRuntime): ToolPackActivations
 {
     const usage: LeaseUsagePort = { isUsable };
-    return new ToolPackActivations(store, store, usage, { git: digest }, attach, fixtureClock);
+    return new ToolPackActivations(store, store, usage, { git: digest }, attach, fixtureClock, resolve);
 }
 
 /**
@@ -183,8 +209,9 @@ class TestActivationStore implements ToolActivationStore, LeaseAccessReadPort
     /**
      * Sets up the fixture with optional revocation during preparation.
      * @param revokeOnPrepare - Whether to invalidate the lease after creating its intent.
+     * @param workload - Expected platform-specific allocation.
      */
-    public constructor(private readonly revokeOnPrepare: boolean = false)
+    public constructor(private readonly revokeOnPrepare: boolean = false, private readonly workload: ToolPackRuntimeTarget = target)
     {
     }
 
@@ -196,7 +223,7 @@ class TestActivationStore implements ToolActivationStore, LeaseAccessReadPort
     public async readTarget(request: ToolActivationRequest): Promise<ToolPackRuntimeTarget>
     {
         expect(request).toMatchObject({ consumerId: "consumer", ticketId: "ticket", key: "same-request", ...lease });
-        return target;
+        return this.workload;
     }
 
     /**
@@ -229,7 +256,7 @@ class TestActivationStore implements ToolActivationStore, LeaseAccessReadPort
     public async prepare(request: ToolActivationRequest, workload: ToolPackRuntimeTarget, digest: string): Promise<ToolMountOperation>
     {
         expect(request.key).toBe("same-request");
-        expect(workload).toBe(target);
+        expect(workload).toBe(this.workload);
         this.operation ??= { operationId: "mount-operation", digest };
         if (this.revokeOnPrepare)
         {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import {
@@ -47,10 +47,12 @@ const {
 const { WebSocketServer } = createRequire(communication)("ws");
 const { LocalEngine } = await import(join(runtimePath, "engine.js"));
 const { RuntimeToolPacks } = await import(join(runtimePath, "tool-packs.js"));
-const { createLocalToolServer } = await import(
-  join(runtimePath, "local-tool-session.js")
-);
-const { RuntimeToolPackKind } = await import(
+const {
+  RuntimeToolPackKind,
+  runtimeToolBin,
+  runtimeToolCli,
+  runtimeToolSocket,
+} = await import(
   join(stage, "node_modules/@hitchlet/contracts/dist/internal.js")
 );
 
@@ -77,13 +79,9 @@ async function until(fn, label) {
 }
 const root = await mkdtemp("/var/lib/hitchlet-tools-test-");
 const images = join(root, "images");
-const channel = join(root, "socket");
-const commands = join(root, "commands");
 const home = join(root, "home");
 const workspace = join(root, "work");
-await Promise.all(
-  [images, channel, commands, home, workspace].map((path) => mkdir(path)),
-);
+await Promise.all([images, home, workspace].map((path) => mkdir(path)));
 const selected = [
   ["node", "node", "24.22.3", { node: "node" }],
   ["pnpm", "pnpm", "11.25.0", { pnpm: "pnpm" }],
@@ -99,13 +97,19 @@ for (const [id, packageName, version, exports] of selected) {
   );
   const disk = receipt.files.find((file) => file.path === "toolpack.ext4");
   const target = join(images, disk.digest.slice(7) + ".ext4");
-  packages[id] = { version, digest: disk.digest, commands: exports };
+  packages[id] = {
+    version,
+    digest: disk.digest,
+    commands: exports,
+    probe: ["--version"],
+  };
   disks.set(id, { source: join(directory, disk.path), target });
   if (id !== "vscode") await stageDisk(id);
 }
 async function stageDisk(id) {
   const { source, target } = disks.get(id);
   await copyFile(source, target);
+  await chown(target, 0, 0);
   await chmod(target, 0o444);
 }
 const nativeEngineId = await docker("info", "--format", "{{.ID}}");
@@ -121,11 +125,21 @@ const engine = new LocalEngine({
   nativeEngineId,
   ipv6SysctlRoot: "/proc/sys/net/ipv6/conf",
 });
+const stagedCli = join(root, "hitchlet");
+await copyFile(cli, stagedCli);
+await chown(stagedCli, 0, 0);
+await chmod(stagedCli, 0o555);
+const cliDigest =
+  "sha256:" +
+  createHash("sha256")
+    .update(await readFile(stagedCli))
+    .digest("hex");
 const runtime = new RuntimeToolPacks(scope, engine, {
   directory: root,
   packs: Object.fromEntries(
     Object.entries(packages).map(([id, pack]) => [id, [pack.digest]]),
   ),
+  session: { cli: { path: stagedCli, digest: cliDigest }, packages },
 });
 const action = (kind) => ({ ...scope, kind, requestId: randomUUID() });
 const labels = {
@@ -135,7 +149,7 @@ const labels = {
   "io.hitchlet.generation": "1",
   "io.hitchlet.purpose": "tenant",
 };
-let id, tools, peer;
+let id, peer;
 let workerReport;
 const slice = { sliceId: "tool-cli-acceptance" };
 const lineId = randomUUID(),
@@ -216,7 +230,11 @@ try {
   if (!ide.address()) await once(ide, "listening");
   await listen(center, 0, "127.0.0.1");
 
-  const prep = await runtime.execute(action(RuntimeToolPackKind.Prepare));
+  const required = ["node@24.22.3", "pnpm@11.25.0"];
+  const prep = await runtime.execute({
+    ...action(RuntimeToolPackKind.Prepare),
+    session: { required },
+  });
   assert.equal(prep.kind, RuntimeToolPackKind.Prepare);
   await mkdir(join(home, ".ssh"));
   await writeFile(
@@ -297,9 +315,15 @@ try {
     "--env",
     "HOME=/persist/home",
     "--env",
-    "PATH=/run/hitchlet-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    `PATH=${runtimeToolBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
     "--env",
-    "HITCHLET_NODE_EXECUTABLE=/run/hitchlet-tools/bin/node",
+    `HITCHLET_NODE_EXECUTABLE=${runtimeToolBin}/node@24.22.3`,
+    "--env",
+    `HITCHLET_TOOL_BIN=${runtimeToolBin}`,
+    "--env",
+    `HITCHLET_TOOL_SOCKET=${runtimeToolSocket}`,
+    "--env",
+    "HITCHLET_STARTUP_RECEIPT=1",
     "--env",
     "TURBOCLI_WORKER_READY_FILE=/persist/home/worker-ready",
     ...Object.entries(labels).flatMap(([key, value]) => [
@@ -309,12 +333,6 @@ try {
     "--mount",
     `type=bind,src=${prep.rootSource},dst=/opt/hitchlet-tools,readonly,bind-propagation=rslave`,
     "--mount",
-    `type=bind,src=${channel},dst=/run/hitchlet,readonly`,
-    "--mount",
-    `type=bind,src=${commands},dst=/run/hitchlet-tools/bin,readonly`,
-    "--mount",
-    `type=bind,src=${cli},dst=/usr/local/bin/hitchlet,readonly`,
-    "--mount",
     `type=bind,src=${workerPath},dst=/opt/worker,readonly`,
     "--mount",
     `type=bind,src=${join(stage, "ide-worker.mjs")},dst=/opt/turbocli/ide-worker.mjs,readonly`,
@@ -323,28 +341,15 @@ try {
     "--mount",
     `type=bind,src=${workspace},dst=/work`,
     "--entrypoint",
-    "/usr/local/bin/hitchlet",
+    runtimeToolCli,
     image,
     "init",
-    "--tool",
-    "node@24.22.3",
-    "--tool",
-    "pnpm@11.25.0",
+    ...required.flatMap((tool) => ["--tool", tool]),
     "--",
     "node",
     "/opt/worker/tools/center/cloud-line/worker-main.ts",
     "/persist/home/worker.json",
   );
-  tools = createLocalToolServer(runtime, {
-    scope: { ...scope, containerId: id },
-    packages,
-    images,
-    bin: commands,
-    inspect: () => engine.inspectToolPackContainer(id),
-  });
-  const socket = join(channel, "control.sock");
-  await listen(tools, socket);
-  await chmod(socket, 0o666);
   await docker("start", id);
   const guest = (...args) => docker("exec", id, ...args);
   await until(
@@ -352,14 +357,8 @@ try {
     "TurboCLI worker readiness",
   );
   assert.equal(workerReport.platform, "linux");
-  assert.equal(
-    await guest("/run/hitchlet-tools/bin/node", "--version"),
-    "v24.22.3",
-  );
-  assert.equal(
-    await guest("/run/hitchlet-tools/bin/pnpm", "--version"),
-    "11.25.0",
-  );
+  assert.equal(await guest("node", "--version"), "v24.22.3");
+  assert.equal(await guest("pnpm", "--version"), "11.25.0");
   const original = await docker(
     "inspect",
     "--format",
@@ -367,11 +366,80 @@ try {
     id,
   );
   const mounts = () => guest("cat", "/proc/1/mountinfo");
-  assert.match(await mounts(), /\/opt\/hitchlet-tools\/node ro[, ]/u);
-  assert.match(await mounts(), /\/opt\/hitchlet-tools\/pnpm ro[, ]/u);
+  const toolsReady = async () =>
+    (
+      await runtime.execute({
+        ...action(RuntimeToolPackKind.Ready),
+        containerId: id,
+      })
+    ).ready;
+  assert.equal(await toolsReady(), true);
+  assert.match(await mounts(), /\/opt\/hitchlet-tools\/node@24\.22\.3 ro[, ]/u);
+  assert.match(await mounts(), /\/opt\/hitchlet-tools\/pnpm@11\.25\.0 ro[, ]/u);
   console.log(
     "TurboCLI actual worker registered after pre-start Node/pnpm mounts",
   );
+
+  const busyFixture = join(workspace, ".tool-busy-test");
+  await mkdir(busyFixture);
+  await writeFile(
+    join(busyFixture, "package.json"),
+    JSON.stringify({
+      name: "tool-busy-test",
+      scripts: { hold: "node hold.cjs" },
+    }),
+  );
+  await writeFile(
+    join(busyFixture, "hold.cjs"),
+    `
+    const fs = require("node:fs");
+    fs.writeFileSync("started", "");
+    const timer = setInterval(() => {
+      if (fs.existsSync("release")) clearInterval(timer);
+    }, 50);
+  `,
+  );
+  await chown(busyFixture, 1000, 1000);
+  const pnpmRoot = await guest("hitchlet", "tool", "mount", "pnpm@11.25.0");
+  await docker(
+    "exec",
+    "--detach",
+    "--workdir",
+    "/work/.tool-busy-test",
+    id,
+    `${pnpmRoot}/bin/pnpm`,
+    "run",
+    "hold",
+  );
+  await until(
+    () => readFile(join(busyFixture, "started")).catch(() => undefined),
+    "pnpm script running",
+  );
+  try {
+    await assert.rejects(
+      guest("hitchlet", "tool", "unmount", "pnpm@11.25.0"),
+      /tool_busy/u,
+    );
+    assert.match(
+      await mounts(),
+      /\/opt\/hitchlet-tools\/pnpm@11\.25\.0 ro[, ]/u,
+    );
+  } finally {
+    await writeFile(join(busyFixture, "release"), "");
+  }
+  await until(async () => {
+    try {
+      await guest("hitchlet", "tool", "unmount", "pnpm@11.25.0");
+      return true;
+    } catch (error) {
+      if (!String(error).includes("tool_busy")) throw error;
+      return false;
+    }
+  }, "pnpm detach after the script exits");
+  assert.equal(await toolsReady(), false);
+  await guest("hitchlet", "tool", "mount", "pnpm@11.25.0");
+  assert.equal(await toolsReady(), true);
+  console.log("Running pnpm rejected detach and detached after exit");
 
   await assert.rejects(
     guest("hitchlet", "tool", "mount", "python@3.13"),
@@ -395,21 +463,23 @@ try {
     "42",
   );
   await guest("hitchlet", "tool", "unmount", "python@3.14.11");
-  assert.doesNotMatch(await mounts(), /\/opt\/hitchlet-tools\/python /u);
+  assert.doesNotMatch(await mounts(), /\/opt\/hitchlet-tools\/python@/u);
   await guest("sh", "-ec", "! command -v python");
   console.log("Python version selection, execution and verified detach passed");
 
-  await assert.rejects(
-    guest("hitchlet", "tool", "mount", "vscode"),
-    /tool_mount_unconfirmed/u,
-  );
-  assert.doesNotMatch(await mounts(), /\/opt\/hitchlet-tools\/vscode /u);
+  // Same unversioned attach and pinned digest used by the Controller's public mount API.
+  const installIde = {
+    ...action(RuntimeToolPackKind.Attach),
+    containerId: id,
+    toolId: "vscode",
+    digest: packages.vscode.digest,
+  };
+  await assert.rejects(runtime.execute(installIde), /tool_mount_unconfirmed/u);
+  assert.doesNotMatch(await mounts(), /\/opt\/hitchlet-tools\/vscode@/u);
   await stageDisk("vscode");
   await guest("hitchlet", "tool", "prepare", "vscode");
-  assert.equal(
-    await guest("hitchlet", "tool", "mount", "vscode"),
-    "/opt/hitchlet-tools/vscode",
-  );
+  const ideMount = await runtime.execute(installIde);
+  assert.equal(ideMount.mount.target, "/opt/hitchlet-tools/vscode@4.104.2");
   await call("cloudLine.lease", { lineId, lease });
   const ideRequest = {
     lineId,
@@ -439,11 +509,14 @@ try {
     guest("hitchlet", "tool", "unmount", "vscode"),
     /tool_busy/u,
   );
-  assert.match(await mounts(), /\/opt\/hitchlet-tools\/vscode ro[, ]/u);
+  assert.match(
+    await mounts(),
+    /\/opt\/hitchlet-tools\/vscode@4\.104\.2 ro[, ]/u,
+  );
   await call("cloudLine.ide.deactivate", ideRequest);
   await guest("hitchlet", "tool", "unmount", "vscode");
   await guest("hitchlet", "tool", "unmount", "vscode");
-  assert.doesNotMatch(await mounts(), /\/opt\/hitchlet-tools\/vscode /u);
+  assert.doesNotMatch(await mounts(), /\/opt\/hitchlet-tools\/vscode@/u);
   assert.equal(
     await docker(
       "inspect",
@@ -473,7 +546,6 @@ try {
     );
     await docker("rm", id);
   }
-  tools?.close();
   for (const client of ide.clients) client.terminate();
   ide.close();
   await peer?.close();

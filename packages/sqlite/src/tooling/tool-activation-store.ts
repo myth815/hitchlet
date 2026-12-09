@@ -67,7 +67,8 @@ export class SQLiteToolActivationStore implements ToolActivationStore
                 (SELECT o.connection_revision_id FROM operations o
                  WHERE o.allocation_id=a.id AND o.generation=a.generation AND o.kind='allocation.provision' AND o.state='succeeded'
                      AND json_extract(o.intent_json,'$.executionMode')='docker'
-                     AND json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile.toolPacksEnabled')=1
+                     AND (json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile.toolPacksEnabled')=1
+                          OR json_type(o.intent_json,'$.runtimeConfig.runtimeProfile.toolSession')='object')
                  ORDER BY o.created_at_ms DESC LIMIT 1) AS connectionRevisionId
             FROM tickets t JOIN leases l ON l.ticket_id=t.id JOIN allocations a ON a.id=l.allocation_id
             WHERE t.id=? AND t.consumer_id=? AND a.generation=l.generation`, [request.ticketId, request.consumerId]);

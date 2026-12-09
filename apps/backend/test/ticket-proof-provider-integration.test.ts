@@ -29,13 +29,31 @@ import {
 import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
 import { resourceManifest } from "@hitchlet/environments";
 import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
-import { hashRuntimeNetworkRules } from "@hitchlet/runtime-client";
+import {
+  hashRuntimeNetworkRules,
+  RuntimeAgentTransportError,
+} from "@hitchlet/runtime-client";
+import {
+  RuntimeToolPackKind,
+  runtimeToolCli,
+  runtimeToolPackActionSchema,
+  runtimeToolPackResultSchema,
+  runtimeToolRoot,
+} from "@hitchlet/contracts/internal";
 import type {
   RuntimeNetworkCommand,
   RuntimeNetworkResult,
   NetworkDestination,
   ContainerGroup,
+  RuntimeToolPackAction,
 } from "@hitchlet/contracts/internal";
+
+type ToolSession = NonNullable<
+  Extract<
+    RuntimeToolPackAction,
+    { kind: RuntimeToolPackKind.Prepare }
+  >["session"]
+>;
 
 /**
  * Builds the same ready proof composition used by the Controller.
@@ -117,6 +135,7 @@ function dockerTransport(
     processExit?: "start" | "readiness";
     processExitMember?: "workload" | "gateway";
     entrypointHealth?: { test: string[]; status: string };
+    toolSession?: ToolSession;
     gatewayMissingTun?: boolean;
     gatewayForwardingDisabled?: boolean;
   } = { loseGatewayCreateResponse: false },
@@ -213,7 +232,9 @@ function dockerTransport(
             ? "synthetic-gateway-image"
             : "synthetic-image";
         const c = {
-          Id: "synthetic-container-" + ++containerSequence,
+          Id: faults.toolSession
+            ? String(++containerSequence).padStart(64, "0")
+            : "synthetic-container-" + ++containerSequence,
           Name: "/" + url.searchParams.get("name"),
           Image: image,
           Config: {
@@ -255,7 +276,7 @@ function dockerTransport(
             Name: m.Type === "volume" ? m.Source : undefined,
             Destination: m.Target,
             RW: !m.ReadOnly,
-            Propagation: "rprivate",
+            Propagation: m.BindOptions?.Propagation ?? "rprivate",
           })),
         };
         const ownedNetwork = [...networks.values()].find(
@@ -422,6 +443,9 @@ function dockerTransport(
           RepoDigests: [wanted.artifactRef],
           Architecture: "amd64",
           Os: "linux",
+          ...(faults.toolSession
+            ? { Config: { Entrypoint: ["node"], Cmd: ["/app/worker.mjs"] } }
+            : {}),
         });
       throw new Error(`Unexpected synthetic Docker request ${method} ${path}`);
     },
@@ -458,6 +482,9 @@ async function fixture(
     processExit?: "start" | "readiness";
     processExitMember?: "workload" | "gateway";
     entrypointHealth?: { test: string[]; status: string };
+    toolSession?: ToolSession;
+    toolStartupReady?: (allocationId: string) => boolean;
+    toolStorageInterrupted?: () => boolean;
     gatewayMissingTun?: boolean;
     gatewayForwardingDisabled?: boolean;
   } = { loseGatewayCreateResponse: false },
@@ -552,7 +579,12 @@ async function fixture(
       "UPDATE provider_connections SET current_revision_id=(SELECT id FROM provider_connection_revisions ORDER BY revision DESC LIMIT 1)",
     );
     await storage.run(
-      "UPDATE nodes SET admission='disabled',config_json=json_set(config_json,'$.runtimeProfile',json('{}'))",
+      "UPDATE nodes SET admission='disabled',config_json=json_set(config_json,'$.runtimeProfile',json(?))",
+      [
+        JSON.stringify(
+          faults.toolSession ? { toolSession: faults.toolSession } : {},
+        ),
+      ],
     );
     const admin = new AdminService(
       storage,
@@ -721,6 +753,38 @@ async function fixture(
     fingerprint: "synthetic-fingerprint",
     secretRef: "synthetic-secret",
   }));
+  const toolPackAction = vi.fn(async (input: RuntimeToolPackAction) => {
+    const action = runtimeToolPackActionSchema.parse(input);
+    if (action.kind === RuntimeToolPackKind.Prepare)
+      return runtimeToolPackResultSchema.parse({
+        ...action,
+        rootSource: `/var/lib/tools/allocations/${action.allocationId}-${action.generation}`,
+      });
+    if (action.kind === RuntimeToolPackKind.Ready) {
+      const workload = transport.containers.get(action.containerId);
+      expect(workload?.Config.Entrypoint).toEqual([runtimeToolCli]);
+      expect(workload?.Mounts).toContainEqual(
+        expect.objectContaining({ Destination: runtimeToolRoot, RW: false }),
+      );
+      return runtimeToolPackResultSchema.parse({
+        ...action,
+        ready:
+          workload?.State.Running === true &&
+          (faults.toolStartupReady?.(action.allocationId) ?? true),
+      });
+    }
+    if (action.kind === RuntimeToolPackKind.Release) {
+      expect(
+        [...transport.containers.values()].some(
+          (container) =>
+            container.Config.Labels["io.hitchlet.allocation"] ===
+            action.allocationId,
+        ),
+      ).toBe(false);
+      return runtimeToolPackResultSchema.parse(action);
+    }
+    throw new Error("Unexpected Runtime tool action");
+  });
   const execution = new DockerEngineProvider(
     async () => ({
       transport: {
@@ -733,6 +797,7 @@ async function fixture(
       },
       engineId: "hitchlet-simulator",
       providerEvidence: { dockerVersion: "29.0.0" },
+      toolPackAction,
       agentId: "synthetic-agent",
       controllerEpoch: 1,
       networkCidrBase: "172.30.0.0/16",
@@ -747,21 +812,28 @@ async function fixture(
         revoke: networkResult,
         remove: networkResult,
       },
-      storageFacts: async (request) => ({
-        requestId: request.requestId,
-        installationId: request.installationId,
-        runtimeIdentityId: request.runtimeIdentityId,
-        nativeEngineId: request.nativeEngineId,
-        observedAtMs: now,
-        controllerEpoch: 1,
-        inventory: null,
-        imageStore: { root: "/var/lib/docker", availableMiB: 100000 },
-        mounts: request.mounts.map((m) => ({
-          grantId: m.grantId,
-          resolvedSourceRef: resolve(m.approvedSourceRef, m.authorizedSubpath),
-          sourceValidationEvidenceId: "synthetic:" + m.grantId,
-        })),
-      }),
+      storageFacts: async (request) => {
+        if (request.mounts.length && faults.toolStorageInterrupted?.())
+          throw new RuntimeAgentTransportError(true);
+        return {
+          requestId: request.requestId,
+          installationId: request.installationId,
+          runtimeIdentityId: request.runtimeIdentityId,
+          nativeEngineId: request.nativeEngineId,
+          observedAtMs: now,
+          controllerEpoch: 1,
+          inventory: null,
+          imageStore: { root: "/var/lib/docker", availableMiB: 100000 },
+          mounts: request.mounts.map((m) => ({
+            grantId: m.grantId,
+            resolvedSourceRef: resolve(
+              m.approvedSourceRef,
+              m.authorizedSubpath,
+            ),
+            sourceValidationEvidenceId: "synthetic:" + m.grantId,
+          })),
+        };
+      },
     }),
     { getOrCreate },
     clock,
@@ -854,6 +926,7 @@ async function fixture(
     networkResult,
     networkId,
     networkProfile,
+    toolPackAction,
   };
 }
 
@@ -1248,17 +1321,25 @@ it("freezes explicit host scope through Provider and cleanup despite a newer emp
 });
 
 it.each([
-  [false, false],
-  [true, false],
-  [false, true],
-  [true, true],
+  [false, false, false],
+  [true, false, false],
+  [false, true, false],
+  [true, true, false],
+  [false, true, true],
+  [true, true, true],
 ])(
-  "registers, validates and publishes an entrypoint artifact through the ordinary image path (group=%s, bridge=%s)",
-  async (group, dockerBridge) => {
+  "registers, validates and publishes an entrypoint artifact through the ordinary image path (group=%s, bridge=%s, tools=%s)",
+  async (group, dockerBridge, tools) => {
     const validationGroup = {
       ...groupRecipe,
       gateway: { ...groupRecipe.gateway, mountPaths: [] },
     };
+    const toolSession = tools
+      ? {
+          required: ["node@24.22.3"],
+          startupDigests: { "node@24.22.3": "sha256:" + "b".repeat(64) },
+        }
+      : undefined;
     const f = await fixture(
       0,
       "none",
@@ -1269,6 +1350,7 @@ it.each([
         loseGatewayCreateResponse: false,
         dockerBridge,
         createdEmptyNetworkId: true,
+        ...(toolSession ? { toolSession } : {}),
       },
     );
     await f.tickets.cancel(f.ready.id, f.consumerId, "consumer_release", {
@@ -1463,6 +1545,71 @@ it.each([
     expect(f.getOrCreate).not.toHaveBeenCalled();
     expect(probeSsh).not.toHaveBeenCalled();
     if (dockerBridge) expect(f.networkResult).not.toHaveBeenCalled();
+    if (toolSession) {
+      const validated = await f.storage.get<{ id: string }>(
+        "SELECT id FROM allocations WHERE image_validation_id=?",
+        [run.validationId],
+      );
+      expect(f.toolPackAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: RuntimeToolPackKind.Prepare,
+          allocationId: validated!.id,
+          purpose: "validation",
+          session: toolSession,
+        }),
+      );
+      expect(f.toolPackAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: RuntimeToolPackKind.Release,
+          allocationId: validated!.id,
+        }),
+      );
+      const lease = await f.tickets.acquire(
+        f.consumerId,
+        "validated-tool-image",
+        {
+          image: { versionId: draft.versionId },
+          networkProfileId: f.networkId,
+          access: { protocol: "none" },
+          resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+        },
+      );
+      await f.tickets.reserveNext();
+      await f.worker.reconcile();
+      const delivered = (await f.queries.get(f.consumerId, lease.ticketId))!;
+      expect(delivered.phase).toBe("ready");
+      expect(f.toolPackAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: RuntimeToolPackKind.Prepare,
+          allocationId: delivered.environmentId,
+          session: toolSession,
+        }),
+      );
+      expect(f.toolPackAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: RuntimeToolPackKind.Ready,
+          allocationId: delivered.environmentId,
+        }),
+      );
+      expect(
+        [...f.transport.containers.values()].filter((container) =>
+          container.Mounts.some(
+            (mount: { Destination: string }) =>
+              mount.Destination === runtimeToolRoot,
+          ),
+        ),
+      ).toHaveLength(1);
+      await f.tickets.cancel(lease.ticketId, f.consumerId, "consumer_release", {
+        expectedGeneration: delivered.lease!.generation,
+      });
+      await f.worker.reconcileCleanupLane();
+      expect(f.toolPackAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: RuntimeToolPackKind.Release,
+          allocationId: delivered.environmentId,
+        }),
+      );
+    }
   },
 );
 
@@ -2252,23 +2399,183 @@ it("accepts explicit public preparation deadlines beyond omitted service default
   await f.tickets.cancel(request.ticketId, f.consumerId);
 });
 
+it("defers a pending startup without delaying another lease or recreating the original container", async () => {
+  const blocked = new Set<string>();
+  let interruptAgent = false;
+  let interruptStorage = false;
+  const f = await fixture(1, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    skipProvision: true,
+    toolSession: { required: ["node@24.22.3"] },
+    toolStartupReady: (allocationId) => {
+      if (!blocked.has(allocationId)) return true;
+      if (interruptAgent) {
+        interruptAgent = false;
+        throw new RuntimeAgentTransportError(true);
+      }
+      return false;
+    },
+    toolStorageInterrupted: () => {
+      const interrupted = interruptStorage;
+      interruptStorage = false;
+      return interrupted;
+    },
+  });
+  const firstAllocation = f.ready.environmentId!;
+  blocked.add(firstAllocation);
+  const provision = () =>
+    f.storage.get<{ state: string; result_json: string }>(
+      "SELECT state,result_json FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
+      [firstAllocation],
+    );
+  const firstReads = () =>
+    f.toolPackAction.mock.calls.filter(
+      ([action]) =>
+        action.kind === RuntimeToolPackKind.Ready &&
+        action.allocationId === firstAllocation,
+    );
+  await f.worker.reconcile();
+  const original = [...f.transport.containers.values()][0]!;
+  expect(firstReads()).toHaveLength(1);
+  expect(JSON.parse((await provision())!.result_json)).toMatchObject({
+    diagnostic: "container_startup_tools_pending",
+    awaitedDockerReadiness: true,
+  });
+
+  const second = await f.tickets.acquire(f.consumerId, "independent-startup", {
+    image: { versionId: f.ready.pinnedImageVersionId },
+    resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+    access: { protocol: "none" },
+    networkProfileId: f.networkId,
+  });
+  await f.tickets.reserveNext();
+  f.advance(2_000);
+  await f.worker.reconcile();
+  expect((await f.queries.get(f.consumerId, second.ticketId))?.phase).toBe(
+    "ready",
+  );
+  expect(firstReads()).toHaveLength(2);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    if (attempt === 3) interruptAgent = true;
+    if (attempt === 4) interruptStorage = true;
+    f.advance(2_000);
+    await f.worker.reconcile();
+    expect((await provision())?.state).toBe("unknown");
+    if (attempt === 3 || attempt === 4)
+      expect(JSON.parse((await provision())!.result_json)).toMatchObject({
+        diagnostic: "container_runtime_readiness_unconfirmed",
+      });
+  }
+  expect(firstReads()).toHaveLength(7);
+  expect(startCalls(f)).toHaveLength(2);
+  expect(f.transport.containers.get(original.Id)).toBe(original);
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe(
+    "provisioning",
+  );
+
+  blocked.clear();
+  f.advance(2_000);
+  await f.worker.reconcile();
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe("ready");
+  expect(startCalls(f)).toHaveLength(2);
+  expect(f.transport.containers.get(original.Id)).toBe(original);
+});
+
+it("returns a lease whose startup tools remain pending at the provisioning deadline", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    skipProvision: true,
+    toolSession: { required: ["node@24.22.3"] },
+    toolStartupReady: () => false,
+  });
+  await f.worker.reconcile();
+  expect(startCalls(f)).toHaveLength(1);
+  const waiting = (await f.queries.get(f.consumerId, f.ready.id))!;
+  expect(waiting.phase).toBe("provisioning");
+  f.advance(Date.parse(waiting.provisioningDeadline!) - f.clock() + 1);
+  await f.worker.reconcileBeforeScheduling();
+  await f.worker.reconcileCleanupLane();
+  const expired = await f.queries.get(f.consumerId, waiting.id);
+  expect(expired?.readyAt).toBeNull();
+  expect(expired?.cleanupStatus).toBe("complete");
+  expect(f.transport.containers.size).toBe(0);
+  expect(startCalls(f)).toHaveLength(1);
+  expect(f.toolPackAction).toHaveBeenCalledWith(
+    expect.objectContaining({
+      kind: RuntimeToolPackKind.Release,
+      allocationId: waiting.environmentId,
+    }),
+  );
+});
+
+it("keeps the delivered Docker group's ownership audit available during an application health failure", async () => {
+  const faults = {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    entrypointHealth: { test: ["CMD", "/fixture-probe"], status: "healthy" },
+  };
+  const f = await fixture(3, "none", true, [], groupRecipe, faults);
+  faults.entrypointHealth.status = "unhealthy";
+  f.advance(31_000);
+  await f.worker.reconcile();
+  const provision = await f.storage.get<{
+    state: string;
+    reason: string | null;
+  }>(
+    `SELECT json_extract(result_json,'$.integrity.state') AS state,
+       json_extract(result_json,'$.integrity.reason') AS reason
+     FROM operations WHERE kind='allocation.provision'`,
+  );
+  expect(provision).toMatchObject({ state: "healthy", reason: null });
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe("ready");
+});
+
+it("waits for tenant Docker health and delivers the original container after recovery", async () => {
+  const faults = {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    skipProvision: true,
+    entrypointHealth: { test: ["CMD", "/fixture-probe"], status: "starting" },
+  };
+  const f = await fixture(0, "none", true, [], undefined, faults);
+  await f.worker.reconcile();
+  const original = [...f.transport.containers.values()][0]!;
+  expect(original.State.Running).toBe(true);
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe(
+    "provisioning",
+  );
+  faults.entrypointHealth.status = "unhealthy";
+  f.advance(2_000);
+  await f.worker.reconcile();
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe(
+    "provisioning",
+  );
+  faults.entrypointHealth.status = "healthy";
+  f.advance(2_000);
+  await f.worker.reconcile();
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe("ready");
+  expect([...f.transport.containers.values()]).toEqual([original]);
+});
+
 it.each(["healthy", "unhealthy", "exited", "deadline", "disabled"] as const)(
-  "handles Docker HEALTHCHECK %s in native image validation without affecting tenant readiness",
+  "handles Docker HEALTHCHECK %s in native image validation",
   async (outcome) => {
     const faults: Parameters<typeof fixture>[5] = {
       loseGatewayCreateResponse: false,
       dockerBridge: true,
       entrypointHealth: {
         test: outcome === "disabled" ? ["NONE"] : ["CMD", "/fixture-probe"],
-        status: "starting",
+        status: "healthy",
       },
     };
     const f = await fixture(0, "none", true, [], undefined, faults);
-    // The fixture has already claimed its tenant with Docker health still starting.
     await f.tickets.cancel(f.ready.id, f.consumerId, "consumer_release", {
       expectedGeneration: f.ready.lease!.generation,
     });
     await f.worker.reconcileCleanupLane();
+    faults.entrypointHealth!.status = "starting";
 
     const adminId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM consumers WHERE role='admin'",
@@ -2350,7 +2657,7 @@ it.each(["healthy", "unhealthy", "exited", "deadline", "disabled"] as const)(
       expect((await readProvision()).state).toBe("unknown");
       expect(JSON.parse((await readProvision()).result_json)).toMatchObject({
         diagnostic: "container_healthcheck_pending",
-        awaitedContainerHealthcheck: true,
+        awaitedDockerReadiness: true,
       });
       expect(await admin.getValidation(run.validationId)).toMatchObject({
         state: "running",

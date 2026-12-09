@@ -2,13 +2,15 @@ import type { ExecutionFailure } from "@hitchlet/contracts/internal";
 import type { ClaimedOperation } from "@hitchlet/execution-contract";
 import type { AllocationAttemptFailure } from "./operation-attempt.js";
 
-/** Portable provider diagnostic and, when available, native validation readiness. */
+/** Portable provider diagnostic and, when available, native health evidence. */
 export interface ProviderFailureEvidence
 {
     /** Sanitized native diagnostic. */
     readonly detail: ExecutionFailure;
-    /** Only supplied for a native validation readiness report. */
+    /** Pending Docker workload health, or a terminal native health result. */
     readonly validationHealthPending?: boolean;
+    /** The existing Docker workload has not finished its startup tool session. */
+    readonly startupToolsPending?: "activating" | "runtime_unavailable";
 }
 
 /**
@@ -22,10 +24,18 @@ export function classifyAttemptFailure(
     evidence: ProviderFailureEvidence | undefined,
 ): AllocationAttemptFailure
 {
+    if (operation.kind === "allocation.provision" && evidence?.startupToolsPending)
+    {
+        return {
+            diagnostic: evidence.startupToolsPending === "activating"
+                ? "container_startup_tools_pending"
+                : "container_runtime_readiness_unconfirmed",
+            waitUntil: operation.deadlineMs,
+        };
+    }
     if (
         evidence?.validationHealthPending !== undefined &&
-        operation.kind === "allocation.provision" &&
-        typeof operation.validationId === "string"
+        operation.kind === "allocation.provision"
     )
     {
         if (evidence.validationHealthPending)
@@ -35,13 +45,16 @@ export function classifyAttemptFailure(
                 waitUntil: operation.deadlineMs,
             };
         }
-        return {
-            diagnostic: evidence.detail.category === "process_exited"
-                ? "container_process_exited"
-                : "container_healthcheck_unhealthy",
-            detail: evidence.detail,
-            terminateValidation: true,
-        };
+        if (typeof operation.validationId === "string")
+        {
+            return {
+                diagnostic: evidence.detail.category === "process_exited"
+                    ? "container_process_exited"
+                    : "container_healthcheck_unhealthy",
+                detail: evidence.detail,
+                terminateValidation: true,
+            };
+        }
     }
     return {
         diagnostic: "execution_error",

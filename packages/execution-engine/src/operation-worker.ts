@@ -434,8 +434,8 @@ export class OperationWorker
         controlCurrent: op.controlVersion === op.allocationControlVersion,
         beforeDeadline: op.deadlineMs > now,
         allowCreate,
-        containerHealthcheckPending:
-          op.result.awaitedContainerHealthcheck === true,
+        containerReadinessPending:
+          op.result.awaitedDockerReadiness === true || op.result.awaitedContainerHealthcheck === true,
         requireOwnershipFence: creationJournalRequired(op.result),
       },
       {
@@ -705,14 +705,14 @@ export class OperationWorker
    * @param token - Current owner token.
    * @param diagnostic - Stable reason to defer.
    * @param failure - Optional classified provider failure.
-   * @param healthDeadline - Deadline already assigned to a pending readiness observation.
+   * @param readinessDeadline - Deadline already assigned to a pending readiness observation.
    */
   private async defer(
     op: ClaimedOperation,
     token: string,
     diagnostic: string = "operation_not_ready",
     failure?: ExecutionFailure,
-    healthDeadline?: number,
+    readinessDeadline?: number,
   ): Promise<void>
   {
     const now: number = this.now();
@@ -732,7 +732,7 @@ export class OperationWorker
         attempt,
         now,
         diagnostic,
-        healthDeadline,
+        readinessDeadline,
       ),
       ...(failure && op.result.firstExecutionFailure === undefined
         ? {

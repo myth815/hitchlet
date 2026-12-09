@@ -11,6 +11,7 @@ import {
 import type { Storage } from "@hitchlet/sqlite";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 import { runtimeAgentTransport } from "./runtime-credentials.js";
+import type { ResolveToolPackAtRuntime } from "@hitchlet/tooling";
 
 /** Immutable Controller binding of a current owned Docker workload. */
 export type DockerToolPackTarget = Readonly<{
@@ -40,7 +41,8 @@ export async function performRuntimeToolPackAction(
   const returned: Record<string, unknown> = result;
   if (
     Object.entries(request).some(
-      ([key, value]): boolean => returned[key] !== value,
+      ([key, value]): boolean =>
+        JSON.stringify(returned[key]) !== JSON.stringify(value),
     )
   )
     throw new Error("Runtime tool response identity mismatch");
@@ -73,6 +75,7 @@ async function resolveToolRuntime(
   const profile = NodeRuntimeConfigSchema.parse(runtime.runtimeProfile);
   return {
     transport: runtimeAgentTransport(profile, secrets, 30_000, revalidate),
+    managedToolSession: runtime.managedToolSession,
     request: {
       requestId: randomUUID(),
       installationId,
@@ -83,6 +86,31 @@ async function resolveToolRuntime(
       containerId: target.containerId,
     },
   };
+}
+
+/** Reads the default release from the original workload before the Controller pins it. */
+export async function resolveDockerToolPack(
+  storage: Storage,
+  secrets: SecretReader,
+  installationId: string,
+  ...[target, toolId, revalidate]: Parameters<ResolveToolPackAtRuntime>
+): ReturnType<ResolveToolPackAtRuntime> {
+  const { managedToolSession, transport, request } = await resolveToolRuntime(
+    storage,
+    secrets,
+    installationId,
+    target,
+    revalidate,
+  );
+  if (!managedToolSession) return { managed: false };
+  const result = await performRuntimeToolPackAction(transport, {
+    ...request,
+    kind: RuntimeToolPackKind.Resolve,
+    toolId,
+  });
+  if (result.kind !== RuntimeToolPackKind.Resolve || !result.managed)
+    throw new Error("The allocation's frozen tool session was not verified");
+  return { managed: true, digest: result.release?.digest ?? null };
 }
 
 /**

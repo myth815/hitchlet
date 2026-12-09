@@ -54,7 +54,7 @@ const facts: ProvisionLifecycleFacts = {
     controlCurrent: true,
     beforeDeadline: true,
     allowCreate: true,
-    containerHealthcheckPending: false,
+    containerReadinessPending: false,
     requireOwnershipFence: true,
 };
 

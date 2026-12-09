@@ -432,11 +432,18 @@ export class SQLiteRuntimeBindings {
     | {
         nativeEngineId: string;
         runtimeProfile: unknown;
+        managedToolSession: boolean;
       }
     | undefined
   > {
-    const row = await this.db.get<{ native_id: string; config_json: string }>(
-      `SELECT ri.native_id,n.config_json FROM allocations a
+    const row = await this.db.get<{
+      native_id: string;
+      config_json: string;
+      managed_session: number | bigint | null;
+    }>(
+      `SELECT ri.native_id,n.config_json,
+         json_type(o.intent_json,'$.runtimeConfig.runtimeProfile.toolSession')='object' AS managed_session
+       FROM allocations a
        JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id
        JOIN runtime_identities ri ON ri.id=n.runtime_identity_id
        JOIN managed_resources m ON m.allocation_id=a.id AND m.generation=a.generation
@@ -446,7 +453,8 @@ export class SQLiteRuntimeBindings {
          AND m.kind='container' AND m.ownership='owned' AND m.observed_state='present' AND m.provider_id=?
          AND COALESCE(json_extract(m.details_json,'$.memberName'),'workload')='workload'
          AND o.kind='allocation.provision' AND o.state='succeeded' AND o.connection_revision_id=?
-         AND json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile.toolPacksEnabled')=1`,
+         AND (json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile.toolPacksEnabled')=1
+              OR json_type(o.intent_json,'$.runtimeConfig.runtimeProfile.toolSession')='object')`,
       [
         target.allocationId,
         target.generation,
@@ -465,6 +473,7 @@ export class SQLiteRuntimeBindings {
     return {
       nativeEngineId: row.native_id,
       runtimeProfile: parseJson(row.config_json).runtimeProfile,
+      managedToolSession: Number(row.managed_session) === 1,
     };
   }
 

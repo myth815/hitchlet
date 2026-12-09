@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import https from "node:https";
-import { RuntimeNetworkHttpClient } from "@hitchlet/runtime-client";
+import {
+  RuntimeAgentTransportError,
+  RuntimeNetworkHttpClient,
+} from "@hitchlet/runtime-client";
 import {
   runtimeStorageRequestSchema,
   type RuntimeStorageRequest,
@@ -23,7 +26,8 @@ let sampleTime = 1,
         "requestId" | "installationId" | "runtimeIdentityId" | "nativeEngineId"
       >
     | undefined,
-  drip = false;
+  drip = false,
+  interrupt = false;
 const timers = new Set<ReturnType<typeof setInterval>>();
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), "hitchlet-storage-client-tls-"));
@@ -62,6 +66,11 @@ beforeAll(async () => {
       const chunks: Buffer[] = [];
       request.on("data", (chunk) => chunks.push(chunk));
       request.on("end", () => {
+        if (interrupt) {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.write('{"pending":"', () => response.destroy());
+          return;
+        }
         if (drip) {
           response.writeHead(200, { "content-type": "application/json" });
           response.write('{"pending":"');
@@ -161,6 +170,21 @@ describe("authenticated storage receipt clock over real HTTPS", () => {
     await expect(
       client(1000, "revoked-token").storageFacts(request()),
     ).rejects.toThrow("HTTP 401");
+  });
+  it("reports an interrupted authenticated response as retryable", async () => {
+    interrupt = true;
+    try {
+      const failure = await client()
+        .storageFacts(request())
+        .catch((error) => error);
+      expect(failure).toBeInstanceOf(RuntimeAgentTransportError);
+      expect(failure).toMatchObject({ retryable: true });
+    } finally {
+      interrupt = false;
+    }
+    await expect(client().storageFacts(request())).resolves.toHaveProperty(
+      "imageStore",
+    );
   });
   it("enforces the complete request deadline even while authenticated response bytes keep arriving", async () => {
     mismatch = undefined;

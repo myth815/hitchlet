@@ -9,13 +9,25 @@ export class DockerRequestError extends Error {
   }
 }
 
-/** Native validation can wait for Docker or terminate with its verified failure. */
+/** Native Docker health evidence for a provision attempt. */
 export class DockerValidationHealthError extends DockerRequestError {
   constructor(
     diagnostic: DockerFailure,
     readonly pending: boolean,
   ) {
     super(diagnostic);
+  }
+}
+
+/** The existing workload is still completing startup tool activation. */
+export class DockerStartupToolsPendingError extends DockerRequestError {
+  constructor(readonly runtimeUnavailable = false) {
+    super({
+      provider: "docker",
+      stage: "readiness",
+      category: runtimeUnavailable ? "transport_error" : "evidence_missing",
+      containerState: "running",
+    });
   }
 }
 

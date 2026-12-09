@@ -31,6 +31,32 @@ export interface ToolPackRuntimeTarget
  */
 export type AttachToolPackAtRuntime = (target: ToolPackRuntimeTarget, digest: string, operationId: string, toolId: string, revalidate: () => Promise<void>) => Promise<void>;
 
+/** The release selection offered by the frozen workload. */
+export type ToolPackReleaseResolution =
+    | {
+        /** Legacy tool mounts consult the Controller's configured digest. */
+        readonly managed: false;
+    }
+    | {
+        /** The session owns release selection for the original workload. */
+        readonly managed: true;
+        /** The default release digest, or null if the session lacks the tool. */
+        readonly digest: string | null;
+    };
+
+/**
+ * Resolves the default release pinned by the original workload.
+ * @param target - Authorized running workload.
+ * @param toolId - Tool allowed by the frozen session.
+ * @param revalidate - Checks the same Lease and workload before sending.
+ * @returns The session's selection or its legacy capability.
+ */
+export type ResolveToolPackAtRuntime = (
+    target: ToolPackRuntimeTarget,
+    toolId: string,
+    revalidate: () => Promise<void>,
+) => Promise<ToolPackReleaseResolution>;
+
 /** Owner-scoped tool mount request with its original replay key. */
 export interface ToolActivationRequest extends ToolPackMountRequest
 {
@@ -99,6 +125,7 @@ export class ToolPackActivations
      * @param registry - Approved names and digests.
      * @param attach - Runtime attachment and observation.
      * @param now - Controller clock.
+     * @param resolve - Reads platform-specific tool selection from the frozen runtime session.
      */
     public constructor(
         private readonly store: ToolActivationStore,
@@ -107,6 +134,7 @@ export class ToolPackActivations
         private readonly registry: ToolPackRegistry,
         private readonly attach: AttachToolPackAtRuntime,
         private readonly now: () => number = Date.now,
+        private readonly resolve?: ResolveToolPackAtRuntime,
     )
     {
     }
@@ -123,16 +151,19 @@ export class ToolPackActivations
     public async mount(consumerId: string, ticketId: string, toolId: string, key: string, request: ToolPackMountRequest): Promise<ToolPackMountReceipt>
     {
         const selected: string = ToolPackIdSchema.parse(toolId);
-        const digest: string | undefined = Object.hasOwn(this.registry, selected) ? this.registry[selected] : undefined;
-        if (digest === undefined)
-        {
-            throw conflict("tool_pack_unsupported");
-        }
         const command: ToolActivationRequest = { consumerId, ticketId, toolId: selected, key, leaseId: request.leaseId, generation: request.generation };
         await this.assertLeaseAccessible(command);
         const target: ToolPackRuntimeTarget = await this.store.readTarget(command);
-        const operation: ToolMountOperation = await this.store.prepare(command, target, digest);
         const revalidate: () => Promise<void> = this.assertCurrentTarget.bind(this, command, target);
+        const resolved: ToolPackReleaseResolution | undefined = await this.resolveRelease(target, selected, revalidate);
+        const digest: string | null | undefined = resolved?.managed ? resolved.digest
+            : Object.hasOwn(this.registry, selected) ? this.registry[selected] : undefined;
+        if (!digest)
+        {
+            throw conflict("tool_pack_unsupported");
+        }
+        await revalidate();
+        const operation: ToolMountOperation = await this.store.prepare(command, target, digest);
         await revalidate();
         await this.mountOnce(target, operation, selected, revalidate);
         await this.store.confirm(command, operation);
@@ -141,6 +172,29 @@ export class ToolPackActivations
             operationId: operation.operationId, status: "mounted", toolId: selected, digest: operation.digest,
             mountPath: toolPackMountPath(selected),
         };
+    }
+
+    /**
+     * Applies the runtime error boundary before pinning a release.
+     * @param target - Original leased workload.
+     * @param toolId - Requested package identifier.
+     * @param revalidate - Checks that the original workload still owns the lease.
+     * @returns The platform selection if resolution was configured.
+     */
+    private async resolveRelease(target: ToolPackRuntimeTarget, toolId: string, revalidate: () => Promise<void>): Promise<ToolPackReleaseResolution | undefined>
+    {
+        try
+        {
+            return await this.resolve?.(target, toolId, revalidate);
+        }
+        catch (error: unknown)
+        {
+            if (error instanceof ApplicationError)
+            {
+                throw error;
+            }
+            throw new ToolMountUnconfirmed(error);
+        }
     }
 
     /**

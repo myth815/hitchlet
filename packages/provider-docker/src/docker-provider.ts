@@ -3,10 +3,12 @@ import {
   buildRuntimeNetworkCommand,
   buildRuntimeNetworkPlan,
   hashRuntimeNetworkRules,
+  RuntimeAgentTransportError,
   type RuntimeNetworkPort,
 } from "@hitchlet/runtime-client";
 import {
   DockerRequestError,
+  DockerStartupToolsPendingError,
   DockerValidationHealthError,
   requestStage,
   failureCategory,
@@ -56,9 +58,13 @@ import {
   supportsDockerImageAccess,
 } from "@hitchlet/images";
 import {
-  containerToolRootMount,
+  containerToolMounts,
+  dockerToolSession,
+  dockerToolStartup,
   hasDockerToolRoot,
+  matchesDockerToolStartup,
   matchesToolRootSource,
+  type PreparedToolRoot,
 } from "./runtime-support.js";
 
 export type DockerAccessMaterialStore = Readonly<{
@@ -167,6 +173,19 @@ export class DockerEngineProvider implements ExecutionPort {
     if (JSON.stringify(fresh) !== JSON.stringify(plan.resolved.mounts))
       throw new Error("Frozen storage source changed");
   }
+
+  private async assertReadyMounts(plan: ProvisionPlan): Promise<void> {
+    await this.assertMounts(plan).catch((error: unknown) => {
+      if (
+        plan.executionPhase !== "observe" &&
+        dockerToolSession(plan) &&
+        error instanceof RuntimeAgentTransportError &&
+        error.retryable
+      )
+        throw new DockerStartupToolsPendingError(true);
+      throw error;
+    });
+  }
   private storageReferences(plan: ProvisionPlan): OwnedResource[] {
     return plan.resolved.mounts.map((m) => ({
       ...this.owned(plan, `storage:${m.grantId}`, "storage_reference", {
@@ -182,24 +201,31 @@ export class DockerEngineProvider implements ExecutionPort {
 
   /**
    * Prepares the one-way mount root before creating a tool-capable workload.
-   * @param plan - Frozen tenant container provision plan.
+   * @param plan - Frozen container provision plan.
    * @param runtime - Selected original Docker runtime.
    * @returns The exact host source when the Node enabled this capability.
    */
   private async prepareToolRoot(
     plan: ProvisionPlan,
     runtime: RuntimeAccess,
-  ): Promise<string | undefined> {
+  ): Promise<PreparedToolRoot | undefined> {
     if (!hasDockerToolRoot(plan)) return undefined;
+    const session = dockerToolSession(plan);
+    const reserved = [
+      runtimeToolRoot,
+      ...(session?.musl ? ["/lib", "/usr/lib"] : []),
+    ];
     if (
       [
         plan.ownedVolumeTarget ?? "/workspace",
         ...plan.resolved.mounts.map(({ target }) => target),
-      ].some(
-        (target: string): boolean =>
-          target === runtimeToolRoot ||
-          target.startsWith(`${runtimeToolRoot}/`) ||
-          runtimeToolRoot.startsWith(`${target}/`),
+      ].some((target: string): boolean =>
+        reserved.some(
+          (path) =>
+            target === path ||
+            target.startsWith(`${path}/`) ||
+            path.startsWith(`${target}/`),
+        ),
       )
     )
       throw new Error("The managed tool root overlaps a configured data mount");
@@ -210,12 +236,16 @@ export class DockerEngineProvider implements ExecutionPort {
     );
     if (
       result.kind !== RuntimeToolPackKind.Prepare ||
-      !matchesToolRootSource(result.rootSource, plan)
+      !matchesToolRootSource(result.rootSource, plan) ||
+      Boolean(result.loader) !== (session?.musl === true)
     )
       throw new Error(
         "The prepared tool root does not belong to the frozen allocation",
       );
-    return result.rootSource;
+    return {
+      rootSource: result.rootSource,
+      ...(result.loader ? { loader: result.loader } : {}),
+    };
   }
 
   /**
@@ -232,6 +262,10 @@ export class DockerEngineProvider implements ExecutionPort {
   ): Promise<RuntimeToolPackResult> {
     if (!runtime.toolPackAction)
       throw new Error("Runtime tool pack capability is unavailable");
+    const session =
+      kind === RuntimeToolPackKind.Prepare
+        ? dockerToolSession(plan)
+        : undefined;
     return runtime.toolPackAction({
       kind,
       requestId: randomUUID(),
@@ -240,7 +274,43 @@ export class DockerEngineProvider implements ExecutionPort {
       nativeEngineId: runtime.engineId,
       allocationId: plan.identity.allocationId,
       generation: plan.identity.generation,
+      ...(session
+        ? {
+            session,
+            ...(plan.identity.purpose === "validation"
+              ? { purpose: "validation" }
+              : {}),
+          }
+        : {}),
     });
+  }
+
+  private async assertToolSessionReady(
+    plan: ProvisionPlan,
+    runtime: RuntimeAccess,
+    containerId: string,
+  ): Promise<void> {
+    if (!runtime.toolPackAction)
+      throw new Error("Runtime tool pack capability is unavailable");
+    const result = await runtime
+      .toolPackAction({
+        kind: RuntimeToolPackKind.Ready,
+        requestId: randomUUID(),
+        installationId: plan.identity.installationId,
+        runtimeIdentityId: plan.identity.runtimeIdentityId,
+        nativeEngineId: runtime.engineId,
+        allocationId: plan.identity.allocationId,
+        generation: plan.identity.generation,
+        containerId,
+      })
+      .catch((error: unknown) => {
+        if (error instanceof RuntimeAgentTransportError && error.retryable)
+          throw new DockerStartupToolsPendingError(true);
+        throw error;
+      });
+    if (result.kind !== RuntimeToolPackKind.Ready)
+      throw new Error("Invalid workload tool receipt");
+    if (!result.ready) throw new DockerStartupToolsPendingError();
   }
 
   async create(
@@ -384,9 +454,10 @@ export class DockerEngineProvider implements ExecutionPort {
       Object.keys(portBindings).map((port) => [port, {}]),
     );
     await journal.assertActive?.();
-    const toolRoot: string | undefined = priorContainer
-      ? undefined
-      : await this.prepareToolRoot(plan, runtime);
+    const toolRoot =
+      priorContainer && !dockerToolSession(plan)
+        ? undefined
+        : await this.prepareToolRoot(plan, runtime);
     await journal.assertActive?.();
     const container = priorContainer
       ? { Id: priorContainer.id }
@@ -399,6 +470,7 @@ export class DockerEngineProvider implements ExecutionPort {
           {
             Image: plan.artifact.ref,
             Cmd: [],
+            ...dockerToolStartup(plan, image),
             ...(plan.accessProtocol === "none" ? { User: "1000:1000" } : {}),
             Hostname: `h-${plan.identity.allocationId.slice(0, 12)}`,
             Labels: labels,
@@ -440,9 +512,7 @@ export class DockerEngineProvider implements ExecutionPort {
                   ReadOnly: m.mode === "read_only",
                   BindOptions: { Propagation: "rprivate", NonRecursive: true },
                 })),
-                ...(toolRoot === undefined
-                  ? []
-                  : [containerToolRootMount(toolRoot)]),
+                ...containerToolMounts(toolRoot),
                 {
                   Type: "volume",
                   Source: volumeName,
@@ -492,7 +562,7 @@ export class DockerEngineProvider implements ExecutionPort {
       !containerMatchesFrozen(
         existingDetail,
         plan,
-        image.Id,
+        image,
         volumeName,
         name,
         undefined,
@@ -777,9 +847,10 @@ export class DockerEngineProvider implements ExecutionPort {
       );
       const labelsForMember = { ...labels, "io.hitchlet.member": member.name };
       await journal.assertActive?.();
-      const toolRoot: string | undefined = priorContainer
-        ? undefined
-        : await this.prepareToolRoot(member.plan, runtime);
+      const toolRoot =
+        priorContainer && !dockerToolSession(member.plan)
+          ? undefined
+          : await this.prepareToolRoot(member.plan, runtime);
       await journal.assertActive?.();
       const container = priorContainer
         ? { Id: priorContainer.id }
@@ -800,6 +871,13 @@ export class DockerEngineProvider implements ExecutionPort {
                 ? plan.containerGroup!.gateway.environment
                 : undefined,
               toolRoot,
+              dockerToolStartup(
+                member.plan,
+                image,
+                member.name === "gateway"
+                  ? plan.containerGroup!.gateway.environment
+                  : undefined,
+              ),
             ),
             member.name === "gateway" ? "container_gateway" : undefined,
           );
@@ -819,7 +897,7 @@ export class DockerEngineProvider implements ExecutionPort {
         !containerMatchesFrozen(
           detail,
           member.plan,
-          image.Id,
+          image,
           memberVolumeName,
           name,
           member.name === "gateway"
@@ -951,7 +1029,7 @@ export class DockerEngineProvider implements ExecutionPort {
     plan: ProvisionPlan,
     _inventory: InventoryEvidence,
   ): Promise<ReadyReceipt> {
-    await this.assertMounts(plan);
+    await this.assertReadyMounts(plan);
     if (plan.resources.scratchEnforcement === "required")
       throw new Error("Group scratch hard limits are unsupported");
     const runtime = await this.runtime(plan, true);
@@ -986,16 +1064,10 @@ export class DockerEngineProvider implements ExecutionPort {
       );
       if (!owned || !memberVolume)
         throw new Error("Group member or state volume is missing");
-      const detail = await this.request(
-        runtime,
-        "GET",
-        `containers/${encodeURIComponent(owned.id)}/json`,
-      );
-      this.assertNativeContainerReady(
+      const detail = await this.readReadyContainer(
         member.plan,
-        detail,
+        runtime,
         owned.id,
-        "readiness",
       );
       observedMembers.push(detail);
       const image = await this.inspectImage(
@@ -1009,7 +1081,7 @@ export class DockerEngineProvider implements ExecutionPort {
         !containerMatchesFrozen(
           detail,
           member.plan,
-          image.Id,
+          image,
           memberVolume.id,
           resourceName(plan),
           member.name === "gateway"
@@ -1462,10 +1534,7 @@ export class DockerEngineProvider implements ExecutionPort {
             evidence,
             integrity: { state: "lost", reason: "RESOURCE_OBJECT_MISSING" },
           };
-        await this.readyGroup(
-          { ...plan, executionPhase: "provision" },
-          evidence,
-        );
+        await this.readyGroup(plan, evidence);
         return {
           presence: "present",
           evidence,
@@ -1498,7 +1567,7 @@ export class DockerEngineProvider implements ExecutionPort {
         !containerMatchesFrozen(
           containerDetail,
           plan,
-          image.Id,
+          image,
           workspace.id,
           String(networkResource.details?.networkName),
           undefined,
@@ -1582,8 +1651,8 @@ export class DockerEngineProvider implements ExecutionPort {
   ): void {
     const test = record(record(detail.Config).Healthcheck).Test;
     const waitsForHealth =
-      plan.identity.purpose === "validation" &&
-      plan.accessProtocol === "none" &&
+      (plan.identity.purpose === "validation" ||
+        plan.identity.purpose === "tenant") &&
       Array.isArray(test) &&
       (test[0] === "CMD" || test[0] === "CMD-SHELL");
     try {
@@ -1608,8 +1677,37 @@ export class DockerEngineProvider implements ExecutionPort {
         category: "evidence_missing",
         containerState: "running",
       },
-      status !== "unhealthy",
+      status !== "unhealthy" || plan.identity.purpose === "tenant",
     );
+  }
+
+  private async readReadyContainer(
+    plan: ProvisionPlan,
+    runtime: RuntimeAccess,
+    id: string,
+  ): Promise<Json> {
+    const inspect = () =>
+      this.request(runtime, "GET", `containers/${encodeURIComponent(id)}/json`);
+    let detail = await inspect();
+    if (plan.executionPhase === "observe") {
+      // The audit verifies owned infrastructure after delivery.
+      assertContainerRunning(detail, id, "readiness");
+      return detail;
+    }
+    if (dockerToolSession(plan) && record(detail.State).Running === true) {
+      try {
+        await this.assertToolSessionReady(plan, runtime, id);
+      } catch (error) {
+        // A container can exit between the initial inspect and the Runtime receipt.
+        const current = await inspect().catch(() => undefined);
+        if (current && record(current.State).Running !== true)
+          this.assertNativeContainerReady(plan, current, id, "readiness");
+        throw error;
+      }
+      detail = await inspect();
+    }
+    this.assertNativeContainerReady(plan, detail, id, "readiness");
+    return detail;
   }
 
   async ready(
@@ -1619,7 +1717,7 @@ export class DockerEngineProvider implements ExecutionPort {
     const plan = _plan;
     assertDockerRecipe(plan);
     if (plan.containerGroup) return this.readyGroup(plan, _inventory);
-    await this.assertMounts(plan);
+    await this.assertReadyMounts(plan);
     if (plan.resources.scratchEnforcement === "required")
       throw new Error(
         "Docker overlay scratch hard limits are unsupported by this Provider",
@@ -1636,16 +1734,10 @@ export class DockerEngineProvider implements ExecutionPort {
     );
     if (!containerResource || !networkResource)
       throw new Error("Container or private network is missing");
-    const detail = await this.request(
-      runtime,
-      "GET",
-      `containers/${encodeURIComponent(containerResource.id)}/json`,
-    );
-    this.assertNativeContainerReady(
+    const detail = await this.readReadyContainer(
       plan,
-      detail,
+      runtime,
       containerResource.id,
-      "readiness",
     );
     const image = await this.inspectImage(
       runtime,
@@ -1664,7 +1756,7 @@ export class DockerEngineProvider implements ExecutionPort {
       !containerMatchesFrozen(
         detail,
         plan,
-        image.Id,
+        image,
         workspace.id,
         resourceName(plan),
         undefined,
@@ -2726,7 +2818,7 @@ function bindingsFor(
 function containerMatchesFrozen(
   container: Json,
   plan: ProvisionPlan,
-  imageId: unknown,
+  image: Json,
   volumeName: string,
   networkName: string,
   environment?: Readonly<Record<string, string>>,
@@ -2748,13 +2840,22 @@ function containerMatchesFrozen(
   const toolRoot = mounts.find(
     (mount) => mount.Destination === runtimeToolRoot,
   );
+  const session = dockerToolSession(plan);
+  const loader = session?.musl
+    ? mounts.find(
+        (mount) =>
+          typeof mount.Destination === "string" &&
+          /^\/lib\/ld-musl-(?:x86_64|aarch64)\.so\.1$/u.test(mount.Destination),
+      )
+    : undefined;
+  const configuration = record(container.Config);
   const capAdd = Array.isArray(host.CapAdd) ? host.CapAdd : [];
   const expectedPorts = bindingsFor(plan);
   const actualPorts = record(host.PortBindings);
   const configuredEnv = record(container.Config).Env;
   const actualEnv = Array.isArray(configuredEnv) ? configuredEnv : [];
   return (
-    container.Image === imageId &&
+    container.Image === image.Id &&
     Object.entries(environment ?? {}).every(([key, value]) =>
       actualEnv.includes(`${key}=${value}`),
     ) &&
@@ -2774,13 +2875,28 @@ function containerMatchesFrozen(
         (plan.gatewayIpv4Forwarding ? "1" : undefined)) &&
     Array.isArray(host.Binds) &&
     host.Binds.length === 0 &&
-    mounts.length === 1 + plan.resolved.mounts.length + Number(toolRequired) &&
+    mounts.length ===
+      1 +
+        plan.resolved.mounts.length +
+        Number(toolRequired) +
+        Number(session?.musl === true) &&
     (!toolRequired ||
       (toolRoot?.Type === "bind" &&
         typeof toolRoot.Source === "string" &&
         matchesToolRootSource(toolRoot.Source, plan) &&
         toolRoot.RW === false &&
         toolRoot.Propagation === "rslave")) &&
+    matchesDockerToolStartup(plan, image, configuration, environment) &&
+    (!session?.musl ||
+      (loader?.Type === "bind" &&
+        typeof loader.Destination === "string" &&
+        typeof toolRoot?.Source === "string" &&
+        loader.Source ===
+          toolRoot.Source +
+            "/.hitchlet/" +
+            loader.Destination.slice("/lib/".length) &&
+        loader.RW === false &&
+        loader.Propagation === "rprivate")) &&
     plan.resolved.mounts.every((expected) =>
       mounts.some(
         (actual) =>

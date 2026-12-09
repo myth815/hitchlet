@@ -18,8 +18,8 @@ export interface ProvisionLifecycleFacts
     readonly beforeDeadline: boolean;
     /** Whether the current attempt may create native resources. */
     readonly allowCreate: boolean;
-    /** Whether container health checks remain pending. */
-    readonly containerHealthcheckPending: boolean;
+    /** Whether the existing container is awaiting readiness. */
+    readonly containerReadinessPending: boolean;
     /** Whether the operation requires ownership checks around readiness. */
     readonly requireOwnershipFence: boolean;
 }
@@ -134,7 +134,7 @@ export async function executeProvisionLifecycle(
     }
     if (
         facts.allowCreate &&
-        !facts.containerHealthcheckPending &&
+        !facts.containerReadinessPending &&
         (await effects.admissionOpen()) &&
         (inspection.presence === "absent" || inspection.presence === "present")
     )

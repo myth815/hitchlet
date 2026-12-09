@@ -23,7 +23,10 @@ import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-u
 import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
 import { AcquireRejectedError } from "@hitchlet/contracts/application-errors";
-import type { AttachToolPackAtRuntime } from "@hitchlet/tooling";
+import type {
+  AttachToolPackAtRuntime,
+  ResolveToolPackAtRuntime,
+} from "@hitchlet/tooling";
 import { createToolPackActivations } from "./access/tool-packs.js";
 import { registerToolPackRoutes } from "../entrypoints/http/tool-pack-routes.js";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
@@ -222,6 +225,7 @@ export interface TicketProtocolFixture {
 export interface AppRuntime {
   /** Runtime callback for verified in-place tool attachment. */
   readonly mountToolPack?: AttachToolPackAtRuntime;
+  readonly resolveToolPack?: ResolveToolPackAtRuntime;
   readonly console?: ConsoleExecutor;
   readonly consoleCredentials?: ConsoleCredentialService;
   readonly storage?: Storage;
@@ -389,12 +393,14 @@ export async function buildApp(
     );
     const toolRegistry = config.HITCHLET_TOOL_PACKS_JSON ?? {};
     const tools =
-      runtime.mountToolPack && Object.keys(toolRegistry).length > 0
+      runtime.mountToolPack &&
+      (runtime.resolveToolPack || Object.keys(toolRegistry).length > 0)
         ? createToolPackActivations(
             runtime.storage,
             leaseAccess,
             toolRegistry,
             runtime.mountToolPack,
+            runtime.resolveToolPack,
           )
         : undefined;
     const enrollmentSsh = new HostEnrollmentSshConnection();

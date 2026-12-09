@@ -2,10 +2,11 @@ import { createHash } from "node:crypto";
 import {
   RuntimeToolPackKind,
   runtimeToolPackActionSchema,
+  runtimeToolCli,
   runtimeToolRoot,
 } from "@hitchlet/contracts/internal";
 import { afterEach, expect, it, vi } from "vitest";
-import { RuntimeToolPacks } from "../src/tool-packs.js";
+import { RuntimeToolPacks, workloadHasStarted } from "../src/tool-packs.js";
 
 const fixture = vi.hoisted(() => ({
   binds: new Map<string, string>(),
@@ -15,6 +16,7 @@ const fixture = vi.hoisted(() => ({
   image: "",
   loseFirstPrivateCommand: false,
   operations: [] as string[][],
+  processes: new Map<string, string>(),
 }));
 
 vi.mock("node:fs", async (original) => ({
@@ -43,7 +45,7 @@ function mountLine(
   id: number,
   parentId: number = 1,
   root: string = "/",
-  readOnly: boolean = source === "/dev/loop8",
+  readOnly: boolean = source.startsWith("/dev/loop"),
 ): string {
   const group: number | undefined = fixture.shared.get(target);
   const optional: string = group ? ` shared:${group}` : "";
@@ -61,7 +63,11 @@ vi.mock("node:fs/promises", async (original) => ({
       .filter((target: string): boolean => target.startsWith(prefix))
       .map((target: string): string => target.slice(prefix.length))
       .filter((name: string): boolean => !name.includes("/"))
-      .map((name: string) => ({ name, isDirectory: (): boolean => true }));
+      .map((name: string) => ({
+        name,
+        isDirectory: (): boolean => true,
+        isSymbolicLink: (): boolean => false,
+      }));
   },
   realpath: async (path: string): Promise<string> => path,
   readlink: async (): Promise<string> => "mnt:[1]",
@@ -83,6 +89,13 @@ vi.mock("node:fs/promises", async (original) => ({
     };
   },
   readFile: async (path: string): Promise<string> => {
+    if (path.endsWith("/cmdline") || path.endsWith("/children")) {
+      const value = fixture.processes.get(path);
+      if (value !== undefined) return value;
+      throw Object.assign(new Error("Not found"), { code: "ENOENT" });
+    }
+    if (path.endsWith("/.hitchlet/session.json"))
+      throw Object.assign(new Error("Not found"), { code: "ENOENT" });
     if (path.endsWith("backing_file")) return fixture.image;
     if (path.endsWith("/ro")) return "1";
     if (path === "/proc/self/mountinfo") {
@@ -90,7 +103,7 @@ vi.mock("node:fs/promises", async (original) => ({
       return [
         mountLine("/dev/sda1", "/", "8:1", 1),
         ...entries.flatMap(([target, source], index) => {
-          const loop: boolean = source === "/dev/loop8";
+          const loop = /^\/dev\/loop(\d+)$/u.exec(source)?.[1];
           const root: string = target.slice(0, target.lastIndexOf("/"));
           const parentIndex: number = entries.findIndex(
             ([point]): boolean => point === root,
@@ -98,7 +111,7 @@ vi.mock("node:fs/promises", async (original) => ({
           const line: string = mountLine(
             source,
             target,
-            loop ? "7:8" : "8:1",
+            loop ? `7:${loop}` : "8:1",
             index + 8,
             parentIndex === -1 ? 1 : parentIndex + 8,
             loop ? "/" : source,
@@ -171,6 +184,7 @@ vi.mock("../src/command-exec.js", async (original) => ({
 }));
 
 afterEach(() => {
+  fixture.processes.clear();
   vi.unstubAllGlobals();
   fixture.binds.clear();
   fixture.shared.clear();
@@ -196,6 +210,7 @@ function setupRuntime() {
   const owners: Set<string> = new Set<string>();
   const engine = {
     assertEngine: async (): Promise<string> => identity.nativeEngineId,
+    probeTool: async (): Promise<void> => {},
     toolPackAllocationContainers: async (
       allocationId: string,
     ): Promise<readonly string[]> =>
@@ -229,14 +244,17 @@ function setupRuntime() {
   /**
    * Starts a Runtime worker over the same host filesystem state.
    * @param approved - Current list of digests eligible for attachment.
+   * @param session - Optional configuration for a managed tool session.
    * @returns A worker targeting the fixture Engine.
    */
   function makeWorker(
     approved: readonly string[] = [digest],
+    session?: ConstructorParameters<typeof RuntimeToolPacks>[2]["session"],
   ): RuntimeToolPacks {
     return new RuntimeToolPacks(identity, engine, {
       directory,
       packs: { "shell-tools": approved, git: [digest] },
+      session,
     });
   }
   const common = {
@@ -264,6 +282,48 @@ function setupRuntime() {
     makeWorker,
   };
 }
+
+it("rejects ambiguous startup aliases before writing a session record", async () => {
+  const { makeWorker, digest, directory, first } = setupRuntime();
+  const release = {
+    version: "1.0.0",
+    digest,
+    commands: { sh: "sh" },
+    probe: ["--version"],
+  };
+  const runtime = makeWorker([digest], {
+    cli: { path: directory + "/hitchlet", digest },
+    packages: { "shell-tools": release, git: release },
+  });
+  await expect(
+    runtime.execute({
+      ...first,
+      kind: RuntimeToolPackKind.Prepare,
+      session: { required: [] },
+    }),
+  ).rejects.toThrow("Multiple tool packs claim the same command");
+  expect(fixture.retired.size).toBe(0);
+});
+
+it("waits for the image command to take over the Docker workload process", async () => {
+  const bootstrap = [runtimeToolCli, "init", "--", "/bin/sleep", "60"];
+  const cmdline = (pid: number, args: readonly string[]) =>
+    fixture.processes.set(`/proc/${pid}/cmdline`, args.join("\0") + "\0");
+  await expect(workloadHasStarted(30001)).resolves.toBe(false);
+  cmdline(30001, bootstrap);
+  await expect(workloadHasStarted(30001)).resolves.toBe(false);
+  cmdline(30001, ["/bin/sleep", "60"]);
+  await expect(workloadHasStarted(30001)).resolves.toBe(true);
+
+  cmdline(30001, ["/sbin/docker-init", "--", ...bootstrap]);
+  fixture.processes.set("/proc/30001/task/30001/children", "30002 ");
+  cmdline(30002, bootstrap);
+  await expect(workloadHasStarted(30001)).resolves.toBe(false);
+  cmdline(30002, ["/bin/sleep", "60"]);
+  await expect(workloadHasStarted(30001)).resolves.toBe(true);
+  fixture.processes.delete("/proc/30002/cmdline");
+  await expect(workloadHasStarted(30001)).resolves.toBe(false);
+});
 
 it("qualifies both original mount namespaces, reuses one ext4 and retires only the returned generation", async () => {
   const { first, second, attachFirst, owners, secondId, digest, makeWorker } =
@@ -380,6 +440,38 @@ it("retries cleanup after proving that the surviving child uses its original man
     kind: RuntimeToolPackKind.Release,
   });
   expect(fixture.binds.size).toBe(0);
+});
+
+it("returns the lease with an unlinked staged image and leaves unrelated cache mounts alone", async () => {
+  const { directory, first, attachFirst, owners, digest, makeWorker } =
+    setupRuntime();
+  const worker = makeWorker();
+  const unrelated = `${directory}/cache/${"b".repeat(64)}`;
+  fixture.binds.set(unrelated, "/dev/loop9");
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+  owners.add("first");
+  await worker.execute(attachFirst);
+  fixture.image += " (deleted)";
+  await expect(worker.execute(attachFirst)).rejects.toThrow(
+    "immutable backing image",
+  );
+  owners.delete("first");
+  await expect(
+    worker.execute({ ...first, kind: RuntimeToolPackKind.Release }),
+  ).resolves.toMatchObject({ kind: RuntimeToolPackKind.Release });
+  expect(fixture.binds.has(`${directory}/cache/${digest.slice(7)}`)).toBe(
+    false,
+  );
+  expect([...fixture.binds.keys()]).toEqual([unrelated]);
+});
+
+it("collects an orphaned loop mount during Agent restart", async () => {
+  const { directory, digest, makeWorker } = setupRuntime();
+  const cache = `${directory}/cache/${digest.slice(7)}`;
+  fixture.image = `${directory}/images/${digest.slice(7)}.ext4 (deleted)`;
+  fixture.binds.set(cache, "/dev/loop8");
+  await makeWorker().restoreSessions();
+  expect(fixture.binds.has(cache)).toBe(false);
 });
 
 it("attaches and returns only the original allocation's registered packs", async () => {

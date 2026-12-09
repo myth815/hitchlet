@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi, type Mock } from "vitest";
-import { defaultArtifactSourceId, ghcrOrigin, type PublishArtifact, type SourceArtifact } from "@hitchlet/contracts";
+import { defaultArtifactSourceId, ghcrOrigin, PublishArtifactSchema, type PublishArtifact, type SourceArtifact } from "@hitchlet/contracts";
 import {
     ArtifactSources, NativeOciRegistry, type ArtifactSourceStore, type ArtifactManifest,
     type ArtifactRegistry, type ArtifactCredentialStore, type ArtifactUpload, type ArtifactSourceRecord,
@@ -45,6 +45,21 @@ describe("OCI artifact source review", () =>
     it("clears the previous credential when the Registry URL changes", checkOriginCredential);
     it("reads and verifies the tool declaration by digest without fetching its disk", checkToolDeclaration);
     it("keeps the OS and architecture paired in a tool-pack OCI index", checkToolIndexPlatforms);
+    it.each([
+        ["tool-pack", "tool.dmg", "darwin"],
+        ["tool-pack", "tool.vhdx", "windows"],
+        ["vm-template", "vm.vhdx", "linux"],
+        ["vm-template", "vm.vhd", "linux"],
+        ["vm-template", "vm.qcow2", "linux"],
+        ["vm-template", "vm.raw", "linux"],
+        ["vm-template", "vm.img", "linux"],
+    ] as const)("requires a declared target OS when publishing %s %s", (kind, fileName, os) =>
+    {
+        expect(PublishArtifactSchema.safeParse({ ...input, kind, fileName }).success).toBe(false);
+        expect(PublishArtifactSchema.safeParse({
+            ...input, kind, fileName, declaration: { ...input.declaration, os },
+        }).success).toBe(true);
+    });
 });
 
 /**

@@ -691,6 +691,8 @@ function PublishForm({
   readonly busy: boolean;
   readonly onSubmit: (input: PublishArtifact, file: File) => void;
 }) {
+  const [fileName, setFileName] = React.useState("");
+  const explicitOs = fileName.length > 0 && !/\.ext4$/iu.test(fileName);
   return (
     <form
       className="source-form"
@@ -747,8 +749,10 @@ function PublishForm({
         </label>
         <label>
           操作系统
-          <select name="os">
-            <option value="">按制品格式识别</option>
+          <select name="os" required={explicitOs}>
+            <option value="">
+              {explicitOs ? "请选择目标操作系统" : "按制品格式识别"}
+            </option>
             <option value="linux">Linux</option>
             <option value="darwin">macOS</option>
             <option value="windows">Windows</option>
@@ -771,6 +775,9 @@ function PublishForm({
             name="file"
             type="file"
             accept=".ext4,.vhdx,.vhd,.qcow2,.raw,.img,.dmg"
+            onChange={(event) =>
+              setFileName(event.currentTarget.files?.[0]?.name ?? "")
+            }
             required
           />
         </label>

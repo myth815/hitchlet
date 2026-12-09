@@ -47,7 +47,10 @@ import { PersistentSimulator } from "./providers/simulator.js";
 import { LocalSecretStore } from "./local-secret-store.js";
 import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
-import { attachDockerToolPack } from "./providers/runtime/runtime-tool-packs.js";
+import {
+  attachDockerToolPack,
+  resolveDockerToolPack,
+} from "./providers/runtime/runtime-tool-packs.js";
 import type { ToolPackRuntimeTarget } from "@hitchlet/tooling";
 import { createTartExecutionComposition } from "./providers/tart/tart-runtime-composition.js";
 import { ExecutionProviderDispatcher } from "@hitchlet/execution-engine";
@@ -623,6 +626,7 @@ try {
           hyperVFactsForRevision: (input) =>
             hyperVRuntimeFactsForRevision(input, secrets),
           mountToolPack: mountToolPackOnDocker,
+          resolveToolPack: resolveToolPackOnDocker,
         }
       : {}),
   });
@@ -774,6 +778,24 @@ async function mountToolPackOnDocker(
     target,
     digest,
     operationId,
+    toolId,
+    revalidate,
+  );
+}
+
+async function resolveToolPackOnDocker(
+  target: ToolPackRuntimeTarget,
+  toolId: string,
+  revalidate: () => Promise<void>,
+) {
+  const installation = await installations.read();
+  if (!secrets || !installation)
+    throw new Error("Controller tool Runtime is unavailable");
+  return resolveDockerToolPack(
+    storage,
+    secrets,
+    installation.installationId,
+    target,
     toolId,
     revalidate,
   );

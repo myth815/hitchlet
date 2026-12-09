@@ -253,6 +253,6 @@ export interface OperationDeferral {
   readonly nextCheckAtMs: number;
   /** Bounded diagnostic written on the operation. */
   readonly diagnostic: string;
-  /** Whether native health observation is still pending. */
-  readonly healthcheckPending: boolean;
+  /** Whether native readiness observation is still pending. */
+  readonly readinessPending: boolean;
 }

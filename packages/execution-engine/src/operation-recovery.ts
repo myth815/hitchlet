@@ -26,19 +26,19 @@ export class OperationRecovery
      * @param attempt - Recorded attempt number.
      * @param now - Current epoch time in milliseconds.
      * @param diagnostic - Explanation attached to this attempt.
-     * @param healthDeadline - End of the native readiness wait, if active.
+     * @param readinessDeadline - End of the native readiness wait, if active.
      * @returns The decision to commit under the existing operation fence.
      */
-    public static defer(attempt: number, now: number, diagnostic: string, healthDeadline?: number): OperationDeferral
+    public static defer(attempt: number, now: number, diagnostic: string, readinessDeadline?: number): OperationDeferral
     {
         const delay: number = attempt >= 5
             ? 300_000
             : Math.min(300_000, 2_000 * 2 ** Math.min(attempt - 1, 8));
         return {
-            state: healthDeadline === undefined && attempt >= 5 ? "failed" : "unknown",
-            nextCheckAtMs: healthDeadline === undefined ? now + delay : Math.min(healthDeadline, now + 2_000),
+            state: readinessDeadline === undefined && attempt >= 5 ? "failed" : "unknown",
+            nextCheckAtMs: readinessDeadline === undefined ? now + delay : Math.min(readinessDeadline, now + 2_000),
             diagnostic: diagnostic.slice(0, 160),
-            healthcheckPending: healthDeadline !== undefined,
+            readinessPending: readinessDeadline !== undefined,
         };
     }
 
