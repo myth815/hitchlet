@@ -149,7 +149,12 @@ it("shows one row per release with all architectures and filters the grouped row
     digest: `sha256:${"b".repeat(64)}`,
     mediaType: "application/vnd.oci.image.manifest.v1+json",
     sizeBytes: 128,
-    metadata: { name: "bash", version: "5.3.9", architectures: ["arm64"] },
+    metadata: {
+      name: "bash",
+      version: "5.3.9",
+      architectures: ["arm64"],
+      platforms: [{ os: "darwin", architecture: "arm64" }],
+    },
   };
   const release = pack.metadata!;
   vi.spyOn(client, "listForDisplay").mockResolvedValue({
@@ -162,6 +167,7 @@ it("shows one row per release with all architectures and filters the grouped row
         metadata: {
           ...release,
           architectures: ["amd64"],
+          platforms: [{ os: "linux", architecture: "amd64" }],
           description: "交互式 Shell",
         },
       },
@@ -187,6 +193,24 @@ it("shows one row per release with all architectures and filters the grouped row
     const rows = table.querySelectorAll("tbody tr");
     expect(rows).toHaveLength(3);
     expect(rows[0]?.textContent).toContain("交互式 Shell");
+    expect(
+      [...(rows[0]?.querySelectorAll(".architecture-badge") ?? [])].map(
+        (pair) => [
+          pair.querySelector("svg")?.getAttribute("data-platform-icon"),
+          pair.textContent,
+        ],
+      ),
+    ).toEqual([
+      ["macos", "ARM64"],
+      ["linux", "x86-64"],
+    ]);
+    expect(
+      rows[0]
+        ?.querySelector("[data-platform-icon=macos]")
+        ?.closest(".architecture-badge")
+        ?.getAttribute("aria-label"),
+    ).toBe("macOS / ARM64");
+    expect(rows[0]?.textContent).not.toContain("macOS");
     expect(rows[1]?.textContent).toContain("5.2.0");
     expect(rows[2]?.textContent).toContain("5.3.9");
 
@@ -203,6 +227,19 @@ it("shows one row per release with all architectures and filters the grouped row
         (badge) => badge.textContent,
       ),
     ).toEqual(["ARM64", "x86-64"]);
+
+    const os = host.querySelector<HTMLSelectElement>(
+      'select[aria-label="筛选操作系统"]',
+    )!;
+    await act(async () => {
+      os.value = "darwin";
+      os.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(architecture.value).toBe("");
+    expect([...architecture.options].map((option) => option.value)).toEqual([
+      "",
+      "arm64",
+    ]);
   } finally {
     await act(async () => root.unmount());
     host.remove();

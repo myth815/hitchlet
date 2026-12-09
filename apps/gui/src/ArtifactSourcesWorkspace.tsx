@@ -9,6 +9,7 @@ import {
   type PublishArtifact,
 } from "@hitchlet/sdk";
 import { ArchitectureBadge, architectureLabel } from "./ArchitectureBadge.js";
+import { ResourcePlatformIcon } from "./ResourcePlatformIcon.js";
 import { ResourceInspector, WorkbenchSections } from "./ResourceInspector.js";
 
 type ArtifactClient = HitchletClient["artifactSources"];
@@ -261,12 +262,21 @@ export function ArtifactSourceSettings({
   );
 }
 
+interface ArtifactPlatform {
+  readonly os: string;
+  readonly architecture: string;
+}
+
+function platformLabel(os: string): string {
+  return { linux: "Linux", windows: "Windows", darwin: "macOS" }[os] ?? os;
+}
+
 interface ArtifactRow {
   readonly key: string;
   readonly name: string;
   readonly kind: ArtifactKind;
   readonly version: string;
-  readonly architectures: Set<string>;
+  readonly platforms: Map<string, ArtifactPlatform>;
   readonly descriptions: Set<string>;
 }
 
@@ -295,13 +305,27 @@ function displayArtifacts(
         name,
         kind: item.kind,
         version,
-        architectures: new Set(),
+        platforms: new Map(),
         descriptions: new Set(),
       };
       rows.set(key, row);
     }
+    for (const platform of item.metadata?.platforms ?? []) {
+      row.platforms.set(
+        JSON.stringify([platform.os, platform.architecture]),
+        platform,
+      );
+    }
     for (const architecture of item.metadata?.architectures ?? []) {
-      row.architectures.add(architecture);
+      if (
+        !item.metadata?.platforms?.some(
+          (platform) => platform.architecture === architecture,
+        )
+      )
+        row.platforms.set(JSON.stringify(["", architecture]), {
+          os: "",
+          architecture,
+        });
     }
     if (item.metadata?.description)
       row.descriptions.add(item.metadata.description);
@@ -320,6 +344,7 @@ export function ArtifactSourcesWorkspace({
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState("");
   const [query, setQuery] = React.useState("");
+  const [os, setOs] = React.useState("");
   const [architecture, setArchitecture] = React.useState("");
   const publishButton = React.useRef<HTMLButtonElement>(null);
   const { error, setError, report } = useSourceNotice(onUnauthorized);
@@ -339,8 +364,16 @@ export function ArtifactSourcesWorkspace({
   }, [client, report]);
 
   const artifacts = displayArtifacts(catalogue?.artifacts ?? []);
+  const platforms = artifacts.flatMap((item) => [...item.platforms.values()]);
+  const systems = [
+    ...new Set(platforms.map((platform) => platform.os).filter(Boolean)),
+  ].sort();
   const architectures = [
-    ...new Set(artifacts.flatMap((item) => [...item.architectures])),
+    ...new Set(
+      platforms
+        .filter((platform) => !os || platform.os === os)
+        .map((platform) => platform.architecture),
+    ),
   ].sort();
   const terms = query
     .normalize("NFKC")
@@ -349,14 +382,27 @@ export function ArtifactSourcesWorkspace({
     .split(/\s+/u)
     .filter(Boolean);
   const matches = artifacts.filter((item) => {
-    if (architecture && !item.architectures.has(architecture)) return false;
+    const variants = [...item.platforms.values()];
+    if (
+      (os || architecture) &&
+      !variants.some(
+        (platform) =>
+          (!os || platform.os === os) &&
+          (!architecture || platform.architecture === architecture),
+      )
+    )
+      return false;
     const text = [
       item.name,
       artifactKinds[item.kind],
       item.version,
       ...item.descriptions,
-      ...item.architectures,
-      ...Array.from(item.architectures, architectureLabel),
+      ...variants.flatMap((platform) => [
+        platform.os,
+        platformLabel(platform.os),
+        platform.architecture,
+        architectureLabel(platform.architecture),
+      ]),
     ]
       .join(" ")
       .normalize("NFKC")
@@ -443,6 +489,30 @@ export function ArtifactSourcesWorkspace({
                   role="search"
                   aria-label="筛选制品"
                 >
+                  <select
+                    aria-label="筛选操作系统"
+                    value={os}
+                    onChange={(event) => {
+                      const selected = event.currentTarget.value;
+                      setOs(selected);
+                      if (
+                        selected &&
+                        !platforms.some(
+                          (platform) =>
+                            platform.os === selected &&
+                            platform.architecture === architecture,
+                        )
+                      )
+                        setArchitecture("");
+                    }}
+                  >
+                    <option value="">全部系统</option>
+                    {systems.map((id) => (
+                      <option key={id} value={id}>
+                        {platformLabel(id)}
+                      </option>
+                    ))}
+                  </select>
                   <select
                     aria-label="筛选架构"
                     value={architecture}
@@ -560,7 +630,7 @@ function ArtifactTable({
             <th scope="col">名称</th>
             <th scope="col">制品类型</th>
             <th scope="col">版本</th>
-            <th scope="col">架构</th>
+            <th scope="col">系统 / 架构</th>
             <th scope="col">说明</th>
           </tr>
         </thead>
@@ -571,14 +641,28 @@ function ArtifactTable({
               <td>{artifactKinds[item.kind]}</td>
               <td>{item.version || "—"}</td>
               <td>
-                {item.architectures.size ? (
+                {item.platforms.size ? (
                   <div className="artifact-architectures">
-                    {Array.from(item.architectures, (architecture) => (
-                      <ArchitectureBadge
-                        key={architecture}
-                        architecture={architecture}
-                      />
-                    ))}
+                    {Array.from(item.platforms, ([key, platform]) => {
+                      const family =
+                        platform.os === "darwin" ? "macos" : platform.os;
+                      return (
+                        <ArchitectureBadge
+                          key={key}
+                          architecture={platform.architecture}
+                          {...(platform.os
+                            ? { platformLabel: platformLabel(platform.os) }
+                            : {})}
+                          icon={
+                            family === "linux" ||
+                            family === "macos" ||
+                            family === "windows" ? (
+                              <ResourcePlatformIcon platform={family} />
+                            ) : undefined
+                          }
+                        />
+                      );
+                    })}
                   </div>
                 ) : (
                   "—"
@@ -618,6 +702,7 @@ function PublishForm({
         if (!(file instanceof File) || file.size === 0) return;
         const tag = String(form.get("tag")).trim();
         const description = String(form.get("description") ?? "").trim();
+        const os = form.get("os");
         onSubmit(
           {
             kind:
@@ -630,6 +715,9 @@ function PublishForm({
               version: tag,
               architecture:
                 form.get("architecture") === "arm64" ? "arm64" : "amd64",
+              ...(os === "linux" || os === "darwin" || os === "windows"
+                ? { os }
+                : {}),
               ...(description ? { description } : {}),
             },
           },
@@ -658,6 +746,15 @@ function PublishForm({
           <input name="name" maxLength={100} required />
         </label>
         <label>
+          操作系统
+          <select name="os">
+            <option value="">按制品格式识别</option>
+            <option value="linux">Linux</option>
+            <option value="darwin">macOS</option>
+            <option value="windows">Windows</option>
+          </select>
+        </label>
+        <label>
           架构
           <select name="architecture">
             <option value="amd64">x86-64</option>
@@ -673,7 +770,7 @@ function PublishForm({
           <input
             name="file"
             type="file"
-            accept=".ext4,.vhdx,.vhd,.qcow2,.raw,.img"
+            accept=".ext4,.vhdx,.vhd,.qcow2,.raw,.img,.dmg"
             required
           />
         </label>

@@ -53,3 +53,18 @@
   font-size: 9px;
   line-height: 1;
 }
+
+.architecture-badge > .architecture-badge-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.architecture-badge-with-icon .resource-platform-icon {
+  --platform-icon-size: 13px;
+  --platform-icon-background: var(--architecture-background);
+  position: static;
+  padding: 0;
+  flex: none;
+  color: currentColor;
+}

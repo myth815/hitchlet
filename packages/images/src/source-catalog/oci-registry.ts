@@ -23,6 +23,7 @@ const annotationsSchema: z.ZodType<Record<string, string>> = z.record(z.string()
 const platformSchema: z.ZodType<RegistryPlatform> = z.object({ architecture: z.string().optional(), os: z.string().optional() });
 const imageConfigSchema: z.ZodType<RegistryImageConfig> = z.object({
     architecture: z.string().optional(),
+    os: z.string().optional(),
     config: z.object({ Labels: annotationsSchema.nullish() }).nullish(),
 });
 
@@ -69,11 +70,16 @@ interface RegistryPlatform
     readonly os?: string | undefined;
 }
 
+/** Verified OS and architecture pair for the catalogue. */
+type CataloguedPlatform = NonNullable<ArtifactDisplayMetadata["platforms"]>[number];
+
 /** Display metadata from a Docker or OCI image configuration. */
 interface RegistryImageConfig
 {
     /** CPU architecture of a single-platform image. */
     readonly architecture?: string | undefined;
+    /** Operating system of a single-platform image. */
+    readonly os?: string | undefined;
     /** Image runtime configuration. */
     readonly config?: {
         /** OCI metadata stored as Docker image labels. */
@@ -551,6 +557,7 @@ class RegistrySession
      */
     private async metadata(value: RegistryManifestDocument, kind: ArtifactManifest["kind"]): Promise<ArtifactDisplayMetadata>
     {
+        const indexed: (RegistryPlatform | undefined)[] = (value.manifests ?? []).map((item: RegistryDescriptor) => item.platform);
         if (kind !== "docker-image")
         {
             const declaration: RegistryDescriptor | undefined = value.layers?.find((layer: RegistryDescriptor): boolean =>
@@ -560,15 +567,19 @@ class RegistrySession
             if (parsed.success)
             {
                 const description: string | undefined = parsed.data.description?.trim();
+                const os: string | undefined = parsed.data.os ?? await this.legacyArtifactOs(value, kind);
                 return {
                     name: parsed.data.name, version: parsed.data.version, architectures: [parsed.data.architecture],
+                    ...(os ? { platforms: [{ os, architecture: parsed.data.architecture }] } : {}),
                     ...(description ? { description } : {}),
                 };
             }
-            return displayAnnotations(value.annotations);
+            const platforms: CataloguedPlatform[] = cataloguedPlatforms(indexed);
+            return { ...displayAnnotations(value.annotations), ...(platforms.length > 0 ? { platforms } : {}) };
         }
 
         const config: z.ZodSafeParseResult<RegistryImageConfig> = imageConfigSchema.safeParse(await this.metadataBlob(value.config));
+        const platforms: CataloguedPlatform[] = cataloguedPlatforms([...indexed, config.data]);
         const architectures: string[] = [...new Set<string>([
             ...(value.manifests ?? []).filter((item: RegistryDescriptor): boolean => item.platform?.os !== "unknown")
                 .map((item: RegistryDescriptor): string | undefined => item.platform?.architecture),
@@ -579,7 +590,37 @@ class RegistrySession
         return {
             ...displayAnnotations({ ...config.data?.config?.Labels, ...value.annotations }),
             ...(architectures.length > 0 ? { architectures } : {}),
+            ...(platforms.length > 0 ? { platforms } : {}),
         };
+    }
+
+    /**
+     * Recognizes the platform of existing Hitchlet disk artifacts from their supported format or guest declaration.
+     * @param value - Verified OCI manifest.
+     * @param kind - Hitchlet artifact kind.
+     * @returns A recognized OCI OS identifier when available.
+     */
+    private async legacyArtifactOs(value: RegistryManifestDocument, kind: ArtifactManifest["kind"]): Promise<string | undefined>
+    {
+        if (kind === "tool-pack")
+        {
+            return value.layers?.some((layer: RegistryDescriptor): boolean => layer.mediaType === "application/vnd.hitchlet.disk.ext4") ? "linux" : undefined;
+        }
+        const template: RegistryDescriptor | undefined = value.layers?.find((layer: RegistryDescriptor) =>
+            layer.mediaType === "application/json" && layer.annotations?.["org.opencontainers.image.title"] === "template.json",
+        );
+        const metadata: z.ZodSafeParseResult<Record<"guest", string>> = z.object({ guest: z.string() }).safeParse(await this.metadataBlob(template));
+        switch (metadata.data?.guest)
+        {
+            case "linux":
+            case "ubuntu":
+            case "debian":
+            case "alpine": return "linux";
+            case "macos":
+            case "darwin": return "darwin";
+            case "windows": return "windows";
+            default: return undefined;
+        }
     }
 
     /**
@@ -717,6 +758,26 @@ class RegistrySession
             throw new ArtifactRegistryError("registry_unavailable");
         }
     }
+}
+
+/**
+ * Keeps verified OCI platform pairs and skips unknown attestation platforms.
+ * @param values - Platforms in manifest descriptors or image configuration.
+ * @returns Distinct pairs for the release catalogue.
+ */
+function cataloguedPlatforms(values: readonly (RegistryPlatform | undefined)[]): CataloguedPlatform[]
+{
+    const platforms: Map<string, CataloguedPlatform> = new Map<string, CataloguedPlatform>();
+    for (const item of values)
+    {
+        if (item?.os && item.architecture && item.os !== "unknown" && item.architecture !== "unknown"
+            && /^[a-z0-9][a-z0-9_.-]{0,31}$/u.test(item.os) && /^[a-z0-9][a-z0-9_.-]{0,31}$/u.test(item.architecture))
+        {
+            const os: string = item.os === "macos" ? "darwin" : item.os;
+            platforms.set(os + "/" + item.architecture, { os, architecture: item.architecture });
+        }
+    }
+    return [...platforms.values()].slice(0, 32);
 }
 
 /**

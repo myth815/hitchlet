@@ -44,7 +44,29 @@ describe("OCI artifact source review", () =>
     it("rejects a cross-origin catalogue pagination link", checkInvalidCatalogueLink);
     it("clears the previous credential when the Registry URL changes", checkOriginCredential);
     it("reads and verifies the tool declaration by digest without fetching its disk", checkToolDeclaration);
+    it("keeps the OS and architecture paired in a tool-pack OCI index", checkToolIndexPlatforms);
 });
+
+/**
+ * Verifies that an OCI tool index preserves its advertised platform combinations.
+ */
+async function checkToolIndexPlatforms(): Promise<void>
+{
+    const fetcher: Mock<typeof fetch> = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+        schemaVersion: 2,
+        mediaType: "application/vnd.oci.image.index.v1+json",
+        artifactType: "application/vnd.hitchlet.toolpack.v1",
+        manifests: [
+            { digest: sha, size: 10, mediaType: manifest.mediaType, platform: { os: "darwin", architecture: "arm64" } },
+            { digest: sha, size: 10, mediaType: manifest.mediaType, platform: { os: "linux", architecture: "amd64" } },
+        ],
+    }));
+    const result: ArtifactManifest = await new NativeOciRegistry(fetcher).inspect(ghcrOrigin, input.repository, input.tag);
+    expect(result.metadata?.platforms).toEqual([
+        { os: "darwin", architecture: "arm64" },
+        { os: "linux", architecture: "amd64" },
+    ]);
+}
 
 /**
  * Verifies that two publishers cannot both replace a previously empty tag.
@@ -185,7 +207,7 @@ async function checkToolDeclaration(): Promise<void>
         .mockImplementationOnce(async (): Promise<Response> => new Response(body))
         .mockImplementationOnce(async (): Promise<Response> => new Response(declaration));
     await expect(new NativeOciRegistry(fetcher).inspect(ghcrOrigin, input.repository, input.tag)).resolves.toMatchObject({
-        metadata: { name: "Probe", version: "1.0.0", architectures: ["arm64"], description },
+        metadata: { name: "Probe", version: "1.0.0", architectures: ["arm64"], platforms: [{ os: "linux", architecture: "arm64" }], description },
     });
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher).toHaveBeenNthCalledWith(2, new URL(`/v2/${input.repository}/blobs/${digest}`, ghcrOrigin), expect.anything());

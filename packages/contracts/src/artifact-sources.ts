@@ -101,6 +101,7 @@ export const ToolPackDeclarationSchema = z
     name: z.string().trim().min(1).max(100),
     version: z.string().trim().min(1).max(100),
     architecture: z.enum(["amd64", "arm64"]),
+    os: z.enum(["linux", "darwin", "windows"]).optional(),
     description: z.string().max(1600).optional(),
     writable: z.boolean().optional(),
   })
@@ -122,9 +123,17 @@ export const PublishArtifactSchema = z
   .refine(
     (value): boolean =>
       value.kind === "tool-pack"
-        ? /\.(ext4|vhdx)$/iu.test(value.fileName)
+        ? /\.(ext4|vhdx|dmg)$/iu.test(value.fileName)
         : /\.(vhdx|vhd|qcow2|raw|img)$/iu.test(value.fileName),
     { path: ["fileName"] },
+  )
+  .refine(
+    (value) =>
+      value.kind !== "tool-pack" ||
+      !/\.ext4$/iu.test(value.fileName) ||
+      value.declaration.os === undefined ||
+      value.declaration.os === "linux",
+    { path: ["declaration", "os"] },
   );
 export type PublishArtifact = z.infer<typeof PublishArtifactSchema>;
 
@@ -149,6 +158,17 @@ export const ArtifactDisplayMetadataSchema = z
     version: z.string().trim().min(1).max(128).optional(),
     architectures: z
       .array(z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,31}$/u))
+      .max(32)
+      .optional(),
+    platforms: z
+      .array(
+        z
+          .object({
+            os: z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,31}$/u),
+            architecture: z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,31}$/u),
+          })
+          .strict(),
+      )
       .max(32)
       .optional(),
     description: z.string().trim().min(1).max(1600).optional(),

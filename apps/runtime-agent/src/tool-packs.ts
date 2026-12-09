@@ -206,7 +206,7 @@ function allocationToolMount(
  * @param file - Exact file under the protected Runtime image directory.
  * @param digest - Approved content digest with its algorithm prefix.
  */
-async function verifyImage(file: string, digest: string): Promise<void> {
+export async function verifyImage(file: string, digest: string): Promise<void> {
   const before = await lstat(file, { bigint: true });
   if (
     !before.isFile() ||
