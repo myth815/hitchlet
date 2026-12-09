@@ -5,9 +5,11 @@ import type { HitchletClient } from "@hitchlet/sdk";
 export function EventUpdates({
   client,
   onRefresh,
+  showStatus = true,
 }: {
   client: HitchletClient;
   onRefresh: () => void;
+  showStatus?: boolean;
 }) {
   const [connected, setConnected] = React.useState(false),
     [at, setAt] = React.useState<number | null>(null);
@@ -68,6 +70,7 @@ export function EventUpdates({
       window.clearTimeout(refreshTimer);
     };
   }, [client]);
+  if (!showStatus) return null;
   return (
     <p role="status" className={connected ? "muted" : "muted-banner"}>
       {connected

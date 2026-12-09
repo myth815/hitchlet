@@ -10,10 +10,8 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
-import type {
-  NativeArchitecture,
-  TopologyEntry,
-} from "./resource-topology-model.js";
+import { ArchitectureBadge } from "./ArchitectureBadge.js";
+import type { TopologyEntry } from "./resource-topology-model.js";
 import { followWorkspaceLink, type Navigate } from "./workspace-route.js";
 import {
   osFamilyLabels,
@@ -49,11 +47,6 @@ const labels: Readonly<Record<TopologyEntry["kind"], string>> = {
   pool: "容量池",
   node: "运行节点",
   allocation: "环境分配",
-};
-
-const architectureLabels: Readonly<Record<NativeArchitecture, string>> = {
-  amd64: "x86-64",
-  arm64: "ARM64",
 };
 
 /**
@@ -604,12 +597,10 @@ export function ResourceTopologyCanvas({
                       </small>
                     )}
                     {nativeArchitecture ? (
-                      <span
-                        className="resource-architecture-corner"
-                        data-architecture={nativeArchitecture}
-                      >
-                        <span>{architectureLabels[nativeArchitecture]}</span>
-                      </span>
+                      <ArchitectureBadge
+                        architecture={nativeArchitecture}
+                        corner
+                      />
                     ) : null}
                   </>
                 );

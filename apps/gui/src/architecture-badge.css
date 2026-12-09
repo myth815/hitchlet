@@ -1,0 +1,55 @@
+.architecture-badge {
+  --architecture-background: var(--surface-inset);
+  --architecture-ink: var(--muted);
+  display: inline-flex;
+  max-inline-size: 100%;
+}
+
+.architecture-badge[data-architecture="amd64"] {
+  --architecture-background: light-dark(#455397, #bcc6ff);
+  --architecture-ink: light-dark(#fff, #1b2236);
+}
+
+.architecture-badge[data-architecture="arm64"] {
+  --architecture-background: light-dark(#126b74, #91dfdb);
+  --architecture-ink: light-dark(#fff, #142827);
+}
+
+.architecture-badge > span {
+  overflow: hidden;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: var(--architecture-background);
+  color: var(--architecture-ink);
+  font-size: 11px;
+  font-weight: 750;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.architecture-badge.resource-architecture-corner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 46px;
+  height: 46px;
+  overflow: hidden;
+  border-top-left-radius: 8px;
+  pointer-events: none;
+}
+
+.resource-architecture-corner > span {
+  position: absolute;
+  top: 10px;
+  left: -20px;
+  display: grid;
+  width: 74px;
+  height: 14px;
+  place-items: center;
+  padding: 0;
+  border-radius: 0;
+  transform: rotate(-45deg);
+  font-size: 9px;
+  line-height: 1;
+}

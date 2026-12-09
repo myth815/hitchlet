@@ -1079,6 +1079,31 @@ describe("consumer console", () => {
     ).toBe(false);
   });
 
+  it("leaves the event subscription active in source management without showing connection status", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      authPrincipal: {
+        ...principal,
+        role: "admin",
+        scopes: [
+          "tickets:read",
+          "tickets:write",
+          "tickets:revoke",
+          "images:read",
+          "events:read",
+        ],
+      },
+    });
+    vi.spyOn(h.client.artifactSources, "listForDisplay").mockResolvedValue({
+      sources: [],
+      artifacts: [],
+    });
+    const element = await mount(h.client, "/sources");
+    expect(element.querySelector("h1")?.textContent).toBe("源管理");
+    expect(element.textContent).not.toContain("最后事件/连接");
+    expect(h.streams.filter((stream) => !stream.closed)).toHaveLength(1);
+  });
+
   it("keeps one App event subscription through admin polling, events and tab changes, then aborts it before a consumer session", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const h = harness({

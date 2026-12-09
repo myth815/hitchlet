@@ -7,7 +7,6 @@ import {
     type ArtifactSource,
     type ArtifactSourceCatalogue,
     type PublishArtifact,
-    type RegisterArtifact,
     type ListedSourceArtifact,
     type SaveArtifactSource,
     type SourceArtifact,
@@ -32,41 +31,22 @@ export interface ArtifactSourceRecord
     readonly credentialRef: string | null;
 }
 
-/** Durable catalogue operations implemented by the storage adapter. */
+/** Persists the configured origin and its protected credential reference. */
 export interface ArtifactSourceStore
 {
     /**
-     * Lists stored configuration.
-     * @returns Sources with protected references.
-     */
-    list(): Promise<readonly ArtifactSourceRecord[]>;
-    /**
-     * Finds one configuration.
-     * @param id - Stable source identifier.
-     * @returns Configuration if present.
+     * Reads connection settings and their encrypted secret reference.
+     * @param id - Registry source identifier.
+     * @returns The saved connection if it has been configured.
      */
     find(id: string): Promise<ArtifactSourceRecord | undefined>;
     /**
-     * Saves a versioned source record.
-     * @param record - Configuration and credential reference.
-     * @param expectedVersion - Existing version, or zero for creation.
+     * Saves connection settings against the version the editor originally read.
+     * @param record - Connection settings and secret reference.
+     * @param expectedVersion - Version read by the editor.
      * @returns Whether the write won.
      */
     save(record: ArtifactSourceRecord, expectedVersion: number): Promise<boolean>;
-    /**
-     * Pins a verified artifact against its observed source version.
-     * @param artifact - Verified immutable reference.
-     * @param sourceVersion - Version observed before the registry operation.
-     * @param metadata - Display details confirmed by the registry or the publisher.
-     * @returns Persisted entry when the source version matches.
-     */
-    register(artifact: SourceArtifact, sourceVersion: number, metadata?: ArtifactDisplayMetadata): Promise<SourceArtifact | undefined>;
-    /**
-     * Lists immutable registrations.
-     * @param includeDisplay - Whether to include display metadata in the result.
-     * @returns Catalogue entries.
-     */
-    listArtifacts(includeDisplay?: boolean): Promise<readonly ListedSourceArtifact[]>;
 }
 
 /** A seekable upload spooled by the transport adapter. */
@@ -76,6 +56,15 @@ export interface ArtifactUpload
     readonly bytes: Blob;
     /** SHA-256 of the corresponding raw bytes. */
     readonly digest: string;
+}
+
+/** Publication settings captured before reading the incoming file. */
+interface ArtifactPublicationTarget
+{
+    /** Settings version at the start of the upload. */
+    readonly version: number;
+    /** Known maximum size for a blob at the configured origin. */
+    readonly maxLayerBytes?: number;
 }
 
 /** Manifest facts verified against the bytes returned by the registry. */
@@ -93,32 +82,48 @@ export interface ArtifactManifest
     readonly metadata?: ArtifactDisplayMetadata;
 }
 
-/** Registry calls used by the catalogue, isolated from the storage port. */
+/** A tag advertised by the registry and the manifest it currently resolves to. */
+export interface RegistryArtifact
+{
+    /** Repository advertised by the Registry. */
+    readonly repository: string;
+    /** Tag advertised by the repository. */
+    readonly reference: string;
+    /** Verified manifest currently targeted by the tag. */
+    readonly manifest: ArtifactManifest;
+}
+
+/** Registry transport used by source management. */
 export interface ArtifactRegistry
 {
     /**
-     * Probes registry availability.
-     * @param origin - Registry URL.
-     * @param credential - Optional credential scoped to the origin.
-     * @returns Registry reachability.
+     * Probes the optional private cache for a Distribution response.
+     * @param origin - Cache endpoint.
+     * @returns Whether the endpoint responded as a registry.
      */
-    reachable(origin: string, credential?: ArtifactRegistryCredential): Promise<boolean>;
+    reachable(origin: string): Promise<boolean>;
     /**
-     * Reads and verifies a remote manifest.
+     * Checks authenticated access to the origin catalogue.
      * @param origin - Registry URL.
-     * @param repository - Repository path.
-     * @param reference - Tag or digest.
-     * @param credential - Optional credential scoped to the origin.
-     * @returns Verified manifest facts.
+     * @param credential - Optional Registry credential.
+     * @returns Whether the catalogue can be read.
      */
-    inspect(origin: string, repository: string, reference: string, credential?: ArtifactRegistryCredential): Promise<ArtifactManifest>;
+    catalogueAvailable(origin: string, credential?: ArtifactRegistryCredential): Promise<boolean>;
     /**
-     * Publishes and reads back the remote manifest.
+     * Reads tagged artifacts directly from the origin.
      * @param origin - Registry URL.
-     * @param input - Target and author declaration.
-     * @param upload - Bytes and SHA-256.
-     * @param credential - Optional credential scoped to the origin.
-     * @returns Verified manifest facts.
+     * @param includeDisplay - Whether to read additional display metadata.
+     * @param credential - Optional Registry credential.
+     * @returns The advertised artifacts with verified manifests.
+     */
+    catalogue(origin: string, includeDisplay: boolean, credential?: ArtifactRegistryCredential): Promise<readonly RegistryArtifact[]>;
+    /**
+     * Publishes a release to the Registry.
+     * @param origin - Registry URL.
+     * @param input - Publication metadata and target repository.
+     * @param upload - File and digest.
+     * @param credential - Optional Registry credential.
+     * @returns The verified remote manifest.
      */
     publish(origin: string, input: PublishArtifact, upload: ArtifactUpload, credential?: ArtifactRegistryCredential): Promise<ArtifactManifest>;
 }
@@ -145,14 +150,14 @@ export interface ArtifactCredentialStore
     remove(ref: string): Promise<void>;
 }
 
-/** Owns source configuration, publication and immutable catalogue registration. */
+/** Owns the release registry connection and forwards catalogue reads and publications. */
 export class ArtifactSources
 {
     /** Serializes publication of the same tag across source aliases in this controller. */
     private readonly publishing: Set<string> = new Set<string>();
     /**
      * Creates the catalogue using explicit storage, registry and credential ports.
-     * @param store - Durable source catalogue.
+     * @param store - Persisted connection settings.
      * @param registry - OCI endpoint adapter.
      * @param secrets - Controller credential store, when available.
      * @param defaultCache - Optional Studio or site-local cache address.
@@ -167,21 +172,39 @@ export class ArtifactSources
     }
 
     /**
-     * Reads configured sources and verified immutable entries.
-     * @param includeDisplay - Whether to include human-readable artifact details.
-     * @returns Catalogue including the built-in GHCR identity.
+     * Reads settings independently of remote registry availability.
+     * @param id - Registry source identifier.
+     * @returns Connection settings if configured.
+     */
+    public async settings(id: string): Promise<ArtifactSource | null>
+    {
+        if (id !== defaultArtifactSourceId)
+        {
+            throw new ApplicationError("not_found");
+        }
+        return (await this.store.find(id))?.source ?? null;
+    }
+
+    /**
+     * Lists current tagged versions from the configured Registry.
+     * @param includeDisplay - Whether to include human-readable display details.
+     * @returns Connection settings and the remote releases.
      */
     public async catalogue(includeDisplay: boolean = false): Promise<ArtifactSourceCatalogue>
     {
-        const [records, artifacts]: [readonly ArtifactSourceRecord[], readonly ListedSourceArtifact[]] = await Promise.all([
-            this.store.list(), this.store.listArtifacts(includeDisplay),
-        ]);
-        const sources: ArtifactSource[] = records.map((record: ArtifactSourceRecord): ArtifactSource => record.source);
-        if (!sources.some((source: ArtifactSource): boolean => source.id === defaultArtifactSourceId))
+        const record: ArtifactSourceRecord | undefined = await this.store.find(defaultArtifactSourceId);
+        if (!record)
         {
-            sources.unshift(this.defaultSource().source);
+            return { sources: [], artifacts: [] };
         }
-        return { sources, artifacts: [...artifacts] };
+        const remote: readonly RegistryArtifact[] = await this.registry.catalogue(
+            record.source.origin, includeDisplay, await this.credential(record),
+        );
+        const artifacts: ListedSourceArtifact[] = remote.map(({ repository, reference, manifest }: RegistryArtifact): ListedSourceArtifact => ({
+            ...sourceArtifact(record.source.id, repository, reference, manifest),
+            ...(includeDisplay && manifest.metadata ? { metadata: manifest.metadata } : {}),
+        }));
+        return { sources: [record.source], artifacts };
     }
 
     /**
@@ -192,18 +215,16 @@ export class ArtifactSources
      */
     public async save(id: string, input: SaveArtifactSource): Promise<ArtifactSource>
     {
+        if (id !== defaultArtifactSourceId)
+        {
+            throw new ApplicationError("not_found");
+        }
         const previous: ArtifactSourceRecord | undefined = await this.store.find(id);
         if ((previous?.source.version ?? 0) !== input.version)
         {
             throw new ApplicationError("conflict");
         }
-        if ((previous || id === defaultArtifactSourceId) &&
-            (previous?.source.origin ?? ghcrOrigin) !== input.origin)
-        {
-            throw new ApplicationError("invalid_request");
-        }
-
-        let credentialRef: string | null = previous?.credentialRef ?? null;
+        let credentialRef: string | null = previous?.source.origin === input.origin ? previous.credentialRef : null;
         let newCredential: string | undefined;
         if (input.credential === null)
         {
@@ -220,7 +241,8 @@ export class ArtifactSources
         }
 
         const source: ArtifactSource = {
-            id, name: input.name, origin: input.origin, cacheOrigin: input.cacheOrigin,
+            id, name: "Registry", origin: input.origin,
+            cacheOrigin: previous ? previous.source.cacheOrigin : this.defaultCache,
             version: input.version + 1,
             hasCredential: credentialRef !== null,
         };
@@ -244,48 +266,38 @@ export class ArtifactSources
     {
         const record: ArtifactSourceRecord = await this.requireSource(id);
         const [origin, cache]: [boolean, boolean | null] = await Promise.all([
-            this.registry.reachable(record.source.origin, await this.credential(record)),
+            this.registry.catalogueAvailable(record.source.origin, await this.credential(record)),
             record.source.cacheOrigin ? this.registry.reachable(record.source.cacheOrigin) : null,
         ]);
         return { origin, cache };
     }
 
     /**
-     * Verifies an existing registry artifact and pins it in the source catalogue.
-     * @param id - Source identifier.
-     * @param input - Registry repository, reference and requested category.
-     * @returns The version bound to the verified digest.
+     * Pins the publication destination before spooling the incoming upload.
+     * @param id - Registry source identifier.
+     * @param expectedVersion - Settings version selected by the publisher.
+     * @returns The settings version and remote upload limit if known.
      */
-    public async register(id: string, input: RegisterArtifact): Promise<SourceArtifact>
+    public async publicationTarget(id: string, expectedVersion: number): Promise<ArtifactPublicationTarget>
     {
-        const record: ArtifactSourceRecord = await this.requireSource(id);
-        const manifest: ArtifactManifest = await this.registry.inspect(
-            record.source.origin, input.repository, input.reference, await this.credential(record),
-        );
-        return this.record(record, input, manifest);
+        const { source }: ArtifactSourceRecord = await this.requireSource(id, expectedVersion);
+        return {
+            version: source.version,
+            ...(source.origin === ghcrOrigin ? { maxLayerBytes: 10_000_000_000 } : {}),
+        };
     }
 
     /**
-     * Reads the known single-blob service limit for a publication.
-     * @param id - Publishing source identifier.
-     * @returns Maximum byte count when the registered service publishes a limit.
+     * Publishes bytes to the pinned origin.
+     * @param id - Registry source identifier.
+     * @param expectedVersion - Settings version recorded before spooling.
+     * @param input - Publication metadata and repository.
+     * @param upload - File and computed digest.
+     * @returns Artifact information from the verified remote manifest.
      */
-    public async publicationLimit(id: string): Promise<number | undefined>
+    public async publish(id: string, expectedVersion: number, input: PublishArtifact, upload: ArtifactUpload): Promise<SourceArtifact>
     {
-        const record: ArtifactSourceRecord = await this.requireSource(id);
-        return record.source.origin === ghcrOrigin ? 10_000_000_000 : undefined;
-    }
-
-    /**
-     * Publishes bytes to the origin, then records the verified returned manifest.
-     * @param id - Source identifier.
-     * @param input - Publication metadata.
-     * @param upload - File and computed digest from the HTTP upload.
-     * @returns The immutable verified entry.
-     */
-    public async publish(id: string, input: PublishArtifact, upload: ArtifactUpload): Promise<SourceArtifact>
-    {
-        const record: ArtifactSourceRecord = await this.requireSource(id);
+        const record: ArtifactSourceRecord = await this.requireSource(id, expectedVersion);
         const key: string = `${record.source.origin}/${input.repository}:${input.tag}`;
         if (this.publishing.has(key))
         {
@@ -296,12 +308,7 @@ export class ArtifactSources
         {
             const credential: ArtifactRegistryCredential | undefined = await this.credential(record);
             const manifest: ArtifactManifest = await this.registry.publish(record.source.origin, input, upload, credential);
-            const declaration: PublishArtifact["declaration"] = input.declaration;
-            const description: string | undefined = declaration.description?.trim();
-            return await this.record(record, { kind: input.kind, repository: input.repository, reference: input.tag }, manifest, {
-                name: declaration.name, version: declaration.version, architectures: [declaration.architecture],
-                ...(description ? { description } : {}),
-            });
+            return sourceArtifact(id, input.repository, input.tag, manifest);
         }
         finally
         {
@@ -310,68 +317,23 @@ export class ArtifactSources
     }
 
     /**
-     * Pins the remote readback if the edited source still matches its version.
-     * @param record - Source captured before talking to the registry.
-     * @param input - User-selected repository, kind and reference.
-     * @param manifest - Verified remote manifest facts.
-     * @param details - Optional declaration supplied with a publication.
-     * @returns Durable catalogue entry.
+     * Loads the configured Registry for a remote action.
+     * @param id - Registry source identifier.
+     * @param expectedVersion - Required settings version for an intended write, if any.
+     * @returns The configured connection.
      */
-    private async record(record: ArtifactSourceRecord, input: RegisterArtifact, manifest: ArtifactManifest, details?: ArtifactDisplayMetadata): Promise<SourceArtifact>
+    private async requireSource(id: string, expectedVersion?: number): Promise<ArtifactSourceRecord>
     {
-        if (manifest.kind !== input.kind)
+        const record: ArtifactSourceRecord | undefined = id === defaultArtifactSourceId ? await this.store.find(id) : undefined;
+        if (!record)
         {
-            throw new ApplicationError("invalid_request");
+            throw new ApplicationError("not_found");
         }
-        const artifact: SourceArtifact = {
-            ...input, sourceId: record.source.id, digest: manifest.digest,
-            mediaType: manifest.mediaType, sizeBytes: manifest.sizeBytes,
-        };
-        const metadata: ArtifactDisplayMetadata = {
-            ...(input.reference.startsWith("sha256:") ? {} : { version: input.reference }),
-            ...manifest.metadata,
-            ...details,
-        };
-        const saved: SourceArtifact | undefined = await this.store.register(artifact, record.source.version, metadata);
-        if (!saved)
+        if (expectedVersion !== undefined && record.source.version !== expectedVersion)
         {
             throw new ApplicationError("conflict");
         }
-        return saved;
-    }
-
-    /**
-     * Loads source configuration or supplies the implicit GHCR default.
-     * @param id - Requested source identifier.
-     * @returns Its current configuration.
-     */
-    private async requireSource(id: string): Promise<ArtifactSourceRecord>
-    {
-        const existing: ArtifactSourceRecord | undefined = await this.store.find(id);
-        if (existing)
-        {
-            return existing;
-        }
-        if (id === defaultArtifactSourceId)
-        {
-            return this.defaultSource();
-        }
-        throw new ApplicationError("not_found");
-    }
-
-    /**
-     * Supplies the default source when it has no saved version.
-     * @returns The built-in source with the configured private-cloud cache.
-     */
-    private defaultSource(): ArtifactSourceRecord
-    {
-        return {
-            source: {
-                id: defaultArtifactSourceId, name: "GitHub Container Registry", origin: ghcrOrigin,
-                cacheOrigin: this.defaultCache, version: 0, hasCredential: false,
-            },
-            credentialRef: null,
-        };
+        return record;
     }
 
     /**
@@ -398,4 +360,20 @@ export class ArtifactSources
             throw new ApplicationError("access_material_unavailable");
         }
     }
+}
+
+/**
+ * Projects a verified OCI manifest into the artifact response.
+ * @param sourceId - Registry source identifier.
+ * @param repository - Repository path.
+ * @param reference - Registry tag.
+ * @param manifest - Verified remote manifest.
+ * @returns The artifact identity.
+ */
+function sourceArtifact(sourceId: string, repository: string, reference: string, manifest: ArtifactManifest): SourceArtifact
+{
+    return {
+        sourceId, repository, reference, kind: manifest.kind,
+        digest: manifest.digest, mediaType: manifest.mediaType, sizeBytes: manifest.sizeBytes,
+    };
 }

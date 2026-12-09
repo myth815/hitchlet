@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import {
-    ghcrOrigin, OciDigestSchema, ToolPackDeclarationSchema,
+    ArtifactRepositorySchema, ArtifactTagSchema, ghcrOrigin, OciDigestSchema, ToolPackDeclarationSchema,
     type ArtifactDisplayMetadata, type ArtifactRegistryCredential, type PublishArtifact,
 } from "@hitchlet/contracts";
 import { z } from "zod";
-import type { ArtifactManifest, ArtifactRegistry, ArtifactUpload } from "./artifact-sources.js";
+import type { ArtifactManifest, ArtifactRegistry, ArtifactUpload, RegistryArtifact } from "./artifact-sources.js";
 
 const ociManifest: "application/vnd.oci.image.manifest.v1+json" = "application/vnd.oci.image.manifest.v1+json";
 const ociIndex: "application/vnd.oci.image.index.v1+json" = "application/vnd.oci.image.index.v1+json";
@@ -15,6 +15,9 @@ const toolPack: string = "application/vnd.hitchlet.toolpack.v1";
 const vmTemplate: string = "application/vnd.hitchlet.vm-template.v1";
 const manifestLimitBytes: number = 16 * 1024 * 1024;
 const metadataLimitBytes: number = 256 * 1024;
+const cataloguePath: string = "/v2/_catalog";
+const repositoryPage: z.ZodType<RepositoryPage> = z.object({ repositories: z.array(ArtifactRepositorySchema) });
+const tagPage: z.ZodType<TagPage> = z.object({ tags: z.array(ArtifactTagSchema).nullable() });
 const manifestTypes: string = [ociManifest, ociIndex, dockerManifest, dockerIndex].join(", ");
 const annotationsSchema: z.ZodType<Record<string, string>> = z.record(z.string(), z.string());
 const platformSchema: z.ZodType<RegistryPlatform> = z.object({ architecture: z.string().optional(), os: z.string().optional() });
@@ -22,6 +25,40 @@ const imageConfigSchema: z.ZodType<RegistryImageConfig> = z.object({
     architecture: z.string().optional(),
     config: z.object({ Labels: annotationsSchema.nullish() }).nullish(),
 });
+
+/** OCI repository catalogue response. */
+interface RepositoryPage
+{
+    /** Repository names on this page. */
+    readonly repositories: string[];
+}
+
+/** OCI tag listing response. */
+interface TagPage
+{
+    /** Tags on this page, or null for an empty repository. */
+    readonly tags: string[] | null;
+}
+
+/** Decoded page with its optional continuation header. */
+interface RegistryPage<T>
+{
+    /** Validated response document. */
+    readonly page: T;
+    /** Pagination link returned by the Registry. */
+    readonly link: string | null;
+}
+
+/** Repository tag and its reusable authenticated session. */
+interface RegistryTag
+{
+    /** Repository containing the tag. */
+    readonly repository: string;
+    /** Advertised version tag. */
+    readonly reference: string;
+    /** Client session scoped to the repository. */
+    readonly session: RegistrySession;
+}
 
 /** Platform metadata from a Docker or OCI image index. */
 interface RegistryPlatform
@@ -111,7 +148,7 @@ export class ArtifactRegistryError extends Error
      * Describes a registry failure without embedding upstream response content.
      * @param reason - Stable identifier for the failure.
      */
-    public constructor(public readonly reason: "registry_auth_required" | "registry_unavailable" | "artifact_missing" | "artifact_invalid" | "artifact_tag_conflict")
+    public constructor(public readonly reason: "registry_auth_required" | "registry_unavailable" | "artifact_missing" | "artifact_invalid" | "artifact_unsupported" | "artifact_tag_conflict")
     {
         super(reason);
         this.name = "ArtifactRegistryError";
@@ -149,6 +186,88 @@ export class NativeOciRegistry implements ArtifactRegistry
         {
             return false;
         }
+    }
+
+    /**
+     * Checks the same authenticated endpoint used to discover published versions.
+     * @param origin - Registry URL.
+     * @param credential - Optional Registry credential.
+     * @returns Whether authenticated catalogue discovery is available.
+     */
+    public async catalogueAvailable(origin: string, credential?: ArtifactRegistryCredential): Promise<boolean>
+    {
+        const session: RegistrySession = new RegistrySession(origin, "", credential, this.fetcher);
+        try
+        {
+            await session.listingPage(cataloguePath + "?n=1", repositoryPage);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Lists tagged releases and reads each verified manifest.
+     * @param origin - Registry URL.
+     * @param includeDisplay - Whether to inspect auxiliary display metadata.
+     * @param credential - Optional Registry credential.
+     * @returns Currently advertised releases.
+     */
+    public async catalogue(origin: string, includeDisplay: boolean, credential?: ArtifactRegistryCredential): Promise<readonly RegistryArtifact[]>
+    {
+        const catalogue: RegistrySession = new RegistrySession(origin, "", credential, this.fetcher);
+        const fetcher: typeof fetch = this.fetcher;
+        const repositories: string[] = await catalogue.listing(cataloguePath, repositoryPage, (page: RepositoryPage): string[] => page.repositories);
+
+        /**
+         * Lists available tags for a repository.
+         * @param repository - Repository name.
+         * @returns The advertised tags and associated client session.
+         */
+        async function readTags(repository: string): Promise<RegistryTag[]>
+        {
+            const session: RegistrySession = new RegistrySession(origin, repository, credential, fetcher);
+            try
+            {
+                const tags: string[] = await session.listing(session.path("/tags/list"), tagPage, (page: TagPage): string[] => page.tags ?? []);
+                return tags.map((reference: string): RegistryTag => ({ repository, reference, session }));
+            }
+            catch (error)
+            {
+                if (error instanceof ArtifactRegistryError && error.reason === "artifact_missing")
+                {
+                    return [];
+                }
+                throw error;
+            }
+        }
+
+        /**
+         * Reads a manifest if the tag still resolves to a supported release.
+         * @param tag - Advertised version tag.
+         * @returns The verified manifest and its tag, when available.
+         */
+        async function readArtifact({ repository, reference, session }: RegistryTag): Promise<RegistryArtifact | undefined>
+        {
+            try
+            {
+                return { repository, reference, manifest: await session.manifest(reference, includeDisplay) };
+            }
+            catch (error)
+            {
+                if (error instanceof ArtifactRegistryError && (error.reason === "artifact_missing" || error.reason === "artifact_unsupported"))
+                {
+                    return undefined;
+                }
+                throw error;
+            }
+        }
+
+        const versions: RegistryTag[] = (await registryBatches(repositories, readTags)).flat();
+        const artifacts: (RegistryArtifact | undefined)[] = await registryBatches(versions, readArtifact);
+        return artifacts.filter((artifact: RegistryArtifact | undefined): artifact is RegistryArtifact => artifact !== undefined);
     }
 
     /**
@@ -192,29 +311,19 @@ export class NativeOciRegistry implements ArtifactRegistry
             ],
         });
         const digest: string = sha(Buffer.from(bytes));
-        let previous: ArtifactManifest | undefined;
-        try
-        {
-            previous = await session.manifest(input.tag);
-        }
-        catch (error)
-        {
-            if (!(error instanceof ArtifactRegistryError) || error.reason !== "artifact_missing")
-            {
-                throw error;
-            }
-        }
+        const previous: ArtifactManifest | undefined = await session.matchPublication(input.tag, digest);
         if (previous)
         {
-            if (previous.digest !== digest)
-            {
-                throw new ArtifactRegistryError("artifact_tag_conflict");
-            }
             return previous;
         }
         await session.upload(config, configDigest);
         await session.upload(declaration, declarationDigest);
         await session.upload(upload.bytes, upload.digest);
+        const concurrent: ArtifactManifest | undefined = await session.matchPublication(input.tag, digest);
+        if (concurrent)
+        {
+            return concurrent;
+        }
         const response: Response = await session.request(session.path("/manifests/" + input.tag), {
             method: "PUT", body: bytes, headers: { "Content-Type": ociManifest },
         });
@@ -263,6 +372,37 @@ class RegistrySession
     }
 
     /**
+     * Checks whether the desired manifest already owns a release tag or the tag is free.
+     * @param reference - Publication tag.
+     * @param digest - Digest of the manifest to publish.
+     * @returns Verified evidence if the same manifest has already been published.
+     */
+    public async matchPublication(reference: string, digest: string): Promise<ArtifactManifest | undefined>
+    {
+        try
+        {
+            const current: ArtifactManifest = await this.manifest(reference);
+            if (current.digest !== digest)
+            {
+                throw new ArtifactRegistryError("artifact_tag_conflict");
+            }
+            return current;
+        }
+        catch (error)
+        {
+            if (error instanceof ArtifactRegistryError && error.reason === "artifact_missing")
+            {
+                return undefined;
+            }
+            if (error instanceof ArtifactRegistryError && error.reason === "artifact_unsupported")
+            {
+                throw new ArtifactRegistryError("artifact_tag_conflict");
+            }
+            throw error;
+        }
+    }
+
+    /**
      * Handles one registry challenge and retries with a scoped credential.
      * @param location - Relative path or a verified same-origin upload URL.
      * @param init - Request method, headers and optional replayable body.
@@ -281,10 +421,10 @@ class RegistrySession
             headers.set("Authorization", this.authorization);
         }
         const timeout: number = init.body instanceof Blob ? 600_000 : 20_000;
-        const redirect: RequestRedirect = init.method === "PUT" || init.method === "POST" ? "error" : "follow";
+        const redirect: RequestRedirect = init.redirect ?? (init.method === "PUT" || init.method === "POST" ? "error" : "follow");
         let response: Response = await this.send(url, { ...init, headers, redirect, signal: AbortSignal.timeout(timeout) });
         const challenge: string | null = response.headers.get("www-authenticate");
-        if (response.status !== 401 || !challenge || !this.repository)
+        if (response.status !== 401 || !challenge || url.pathname === "/v2/")
         {
             return response;
         }
@@ -293,6 +433,63 @@ class RegistrySession
         headers.set("Authorization", this.authorization);
         response = await this.send(url, { ...init, headers, redirect, signal: AbortSignal.timeout(timeout) });
         return response;
+    }
+
+    /**
+     * Reads one page without forwarding credentials to a redirect.
+     * @param location - Registry listing URL.
+     * @param schema - Expected response document.
+     * @returns Validated page and optional pagination link.
+     */
+    public async listingPage<T>(location: string | URL, schema: z.ZodType<T>): Promise<RegistryPage<T>>
+    {
+        const response: Response = await this.request(location, { redirect: "error" });
+        if (response.status === 404 && new URL(location, this.origin).pathname === cataloguePath)
+        {
+            await response.body?.cancel();
+            throw new ArtifactRegistryError("registry_unavailable");
+        }
+        await expect(response, 200);
+        const page: z.ZodSafeParseResult<T> = schema.safeParse(parseJson((await readManifest(response)).toString("utf8")));
+        if (!page.success)
+        {
+            throw new ArtifactRegistryError("registry_unavailable");
+        }
+        return { page: page.data, link: response.headers.get("link") };
+    }
+
+    /**
+     * Follows pagination links on the same Registry endpoint.
+     * @param path - Registry listing path.
+     * @param schema - Expected response document.
+     * @param entries - Reads the list from a page.
+     * @returns Deduplicated entries from every page.
+     */
+    public async listing<T>(path: string, schema: z.ZodType<T>, entries: (page: T) => readonly string[]): Promise<string[]>
+    {
+        const found: Set<string> = new Set<string>();
+        const visited: Set<string> = new Set<string>();
+        let next: URL | null = new URL(path + "?n=100", this.origin);
+        while (next)
+        {
+            if (next.origin !== this.origin || next.pathname !== path || next.username || next.password || next.hash || visited.has(next.href))
+            {
+                throw new ArtifactRegistryError("registry_unavailable");
+            }
+            visited.add(next.href);
+            const { page, link }: RegistryPage<T> = await this.listingPage(next, schema);
+            for (const entry of entries(page))
+            {
+                found.add(entry);
+            }
+            const target: string | undefined = link?.match(/<([^>]+)>\s*;\s*rel\s*=\s*"?next"?\s*(?:,|$)/iu)?.[1];
+            next = target ? URL.parse(target, next) : null;
+            if (target && !next)
+            {
+                throw new ArtifactRegistryError("registry_unavailable");
+            }
+        }
+        return [...found];
     }
 
     /**
@@ -328,7 +525,11 @@ class RegistrySession
                  value.config?.mediaType === "application/vnd.oci.image.config.v1+json" ||
                  value.config?.mediaType === "application/vnd.docker.container.image.v1+json")
                 ? "docker-image" : undefined;
-        if (!kind || (!value.layers && !value.manifests))
+        if (!kind)
+        {
+            throw new ArtifactRegistryError("artifact_unsupported");
+        }
+        if (!value.layers && !value.manifests)
         {
             throw new ArtifactRegistryError("artifact_invalid");
         }
@@ -479,7 +680,7 @@ class RegistrySession
         {
             realm.searchParams.set("service", fields.service);
         }
-        realm.searchParams.set("scope", `repository:${this.repository}:${this.write ? "pull,push" : "pull"}`);
+        realm.searchParams.set("scope", this.repository ? `repository:${this.repository}:${this.write ? "pull,push" : "pull"}` : "registry:catalog:*");
         const response: Response = await this.send(realm, {
             ...(basic ? { headers: { Authorization: basic } } : {}),
             redirect: "error",
@@ -519,6 +720,22 @@ class RegistrySession
 }
 
 /**
+ * Limits parallel remote requests while preserving the Registry order.
+ * @param items - Items to look up.
+ * @param read - Request for one item.
+ * @returns Results in input order.
+ */
+async function registryBatches<T, R>(items: readonly T[], read: (item: T) => Promise<R>): Promise<R[]>
+{
+    const results: R[] = [];
+    for (let start: number = 0; start < items.length; start += 8)
+    {
+        results.push(...await Promise.all(items.slice(start, start + 8).map(read)));
+    }
+    return results;
+}
+
+/**
  * Reads a manifest with bounded allocation independently from binary blob uploads.
  * @param response - Successful remote manifest response.
  * @param limit - Maximum bytes to buffer.
@@ -550,6 +767,14 @@ async function readManifest(response: Response, limit: number = manifestLimitByt
             }
             chunks.push(next.value);
         }
+    }
+    catch (error)
+    {
+        if (error instanceof ArtifactRegistryError)
+        {
+            throw error;
+        }
+        throw new ArtifactRegistryError("registry_unavailable");
     }
     finally
     {

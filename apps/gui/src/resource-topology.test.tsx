@@ -67,7 +67,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it("edits and validates GHCR from the Hitchlet root configuration", async () => {
+it("edits and validates the Registry from the Hitchlet root configuration", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },
   });
@@ -78,21 +78,18 @@ it("edits and validates GHCR from the Hitchlet root configuration", async () => 
     providers: [],
   });
   const source = {
-    id: "ghcr",
-    name: "GitHub Container Registry",
-    origin: "https://ghcr.io",
+    id: "registry",
+    name: "Registry",
+    origin: "https://old.example.com",
     cacheOrigin: null,
     version: 1,
     hasCredential: true,
   };
-  const cacheOrigin = "https://nora.example.com";
-  vi.spyOn(client.artifactSources, "list").mockResolvedValue({
-    sources: [source],
-    artifacts: [],
-  });
+  const origin = "http://127.0.0.1:15000";
+  vi.spyOn(client.artifactSources, "settings").mockResolvedValue(source);
   const save = vi
     .spyOn(client.artifactSources, "save")
-    .mockResolvedValue({ ...source, version: 2, cacheOrigin });
+    .mockResolvedValue({ ...source, version: 2, origin });
   const check = vi
     .spyOn(client.artifactSources, "check")
     .mockResolvedValue({ origin: true, cache: true });
@@ -127,19 +124,21 @@ it("edits and validates GHCR from the Hitchlet root configuration", async () => 
       button!.click();
     });
   await click("编辑源");
-  panel.querySelector<HTMLInputElement>('input[name="cacheOrigin"]')!.value =
-    cacheOrigin;
+  panel.querySelector<HTMLInputElement>('input[name="origin"]')!.value = origin;
+  panel.querySelector<HTMLInputElement>('input[name="username"]')!.value =
+    "hitchlet";
+  panel.querySelector<HTMLInputElement>('input[name="password"]')!.value =
+    "test-only";
   await click("保存源");
-  expect(save).toHaveBeenCalledWith("ghcr", {
-    name: source.name,
-    origin: source.origin,
+  expect(save).toHaveBeenCalledWith("registry", {
+    origin,
     version: 1,
-    cacheOrigin,
+    credential: { username: "hitchlet", password: "test-only" },
   });
   await click("验证连接");
-  expect(check).toHaveBeenCalledWith("ghcr");
+  expect(check).toHaveBeenCalledWith("registry");
   expect(panel.querySelector('[role="status"]')?.textContent).toContain(
-    "NORA 可达",
+    "Registry 目录可读取",
   );
 });
 

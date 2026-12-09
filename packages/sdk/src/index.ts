@@ -3,7 +3,6 @@ export type {
   ArtifactSource,
   ArtifactSourceCatalogue,
   PublishArtifact,
-  RegisterArtifact,
   SaveArtifactSource,
   SourceArtifact,
 } from "@hitchlet/contracts";

@@ -943,15 +943,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
 
   const viewTitle = !principal
     ? "连接计算资源控制台"
-    : view === "sources"
-      ? "源管理"
-      : view === "acquire"
-        ? "申请环境"
-        : tenantOnly
-          ? "我的 Ticket"
-          : activePage === "tickets"
-            ? "Ticket"
-            : "环境工作台";
+    : view === "acquire"
+      ? "申请环境"
+      : tenantOnly
+        ? "我的 Ticket"
+        : activePage === "tickets"
+          ? "Ticket"
+          : "环境工作台";
   const nextStep = !ticket
     ? ""
     : {
@@ -986,10 +984,12 @@ export function App({ client: injected }: { client?: HitchletClient }) {
         className={
           view === "topology"
             ? "workbench workbench-resource-page"
-            : "workbench"
+            : view === "sources"
+              ? "workbench workbench-artifact-page"
+              : "workbench"
         }
       >
-        {view !== "topology" ? (
+        {view !== "topology" && view !== "sources" ? (
           <header className="workbench-header">
             <h1 className="workbench-title">{viewTitle}</h1>
             {principal && activePage === "environments" ? (
@@ -1100,10 +1100,12 @@ export function App({ client: injected }: { client?: HitchletClient }) {
         {principal?.scopes.includes("events:read") ? (
           <div
             className={view === "topology" ? "resource-live-events" : undefined}
+            hidden={view === "sources"}
           >
             <EventUpdates
               key={`events:${principal.consumerId}`}
               client={client}
+              showStatus={view !== "sources"}
               onRefresh={() => {
                 setRefreshRevision((value) => value + 1);
                 if (view === "tickets") void refreshList();

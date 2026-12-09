@@ -1914,7 +1914,7 @@ it("replays generic mounts across reopen and storage migration and leaves the pr
                     SELECT allocation_id,generation,operation_id,digest,created_at_ms,mounted_at_ms
                     FROM ticket_tool_mounts WHERE tool_id='vscode';
                 DROP TABLE ticket_tool_mounts;
-                DROP TABLE source_artifacts; DROP TABLE artifact_sources; DROP TABLE retired_provider_credentials; DROP TABLE public_cloud_machine_accounts;
+                DROP TABLE artifact_sources; DROP TABLE retired_provider_credentials; DROP TABLE public_cloud_machine_accounts;
                 DROP TABLE public_cloud_accounts;
                 DROP TABLE host_enrollments;
                 DELETE FROM schema_migrations WHERE version>=13;

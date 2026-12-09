@@ -1860,7 +1860,6 @@ describe("persistent simulator lifecycle", () => {
       `DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases;
        DROP TABLE hitchlet_ticket_relations;
        DROP TABLE ticket_tool_mounts;
-       DROP TABLE source_artifacts;
        DROP TABLE artifact_sources;
        DROP TABLE retired_provider_credentials;
        DROP TRIGGER connection_revision_no_update;

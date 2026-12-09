@@ -6,6 +6,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import "./resource-topology.css";
 
 const preferenceKey = "hitchlet.resourceInspector.width";
 const minimumWidth = 300;
@@ -34,52 +35,90 @@ export function InspectorSections({
   readonly sections: readonly InspectorSection[];
   readonly initial?: InspectorSection["id"];
 }) {
+  return (
+    <WorkbenchSections
+      label="资源详情"
+      initial={initial}
+      sections={sections.map((section) => ({
+        ...section,
+        label: sectionLabels[section.id],
+      }))}
+    />
+  );
+}
+
+/** Renders the workbench tabs with keyboard navigation and optional sibling controls. */
+export function WorkbenchSections({
+  sections,
+  initial,
+  label,
+  controls,
+}: {
+  readonly sections: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly content: ReactNode;
+  }[];
+  readonly initial?: string;
+  readonly label: string;
+  readonly controls?: ReactNode;
+}) {
   const scope = useId();
   const [requested, setRequested] = useState(initial);
   const list = useRef<HTMLDivElement>(null);
   const active =
     sections.find((section) => section.id === requested) ?? sections[0];
   if (!active) return null;
+  const tabs = (
+    <div
+      ref={list}
+      className="resource-inspector-tabs"
+      role="tablist"
+      aria-label={label}
+      onKeyDown={(event) => {
+        const current = sections.indexOf(active);
+        const size = sections.length;
+        const destinations: Readonly<Record<string, number | undefined>> = {
+          ArrowLeft: (current - 1 + size) % size,
+          ArrowRight: (current + 1) % size,
+          Home: 0,
+          End: size - 1,
+        };
+        const next = destinations[event.key];
+        if (next === undefined) return;
+        const section = sections[next];
+        if (!section) return;
+        event.preventDefault();
+        setRequested(section.id);
+        list.current?.querySelectorAll("button")[next]?.focus();
+      }}
+    >
+      {sections.map(({ id, label: sectionLabel }) => (
+        <button
+          type="button"
+          role="tab"
+          key={id}
+          id={`${scope}-tab-${id}`}
+          aria-controls={`${scope}-panel-${id}`}
+          aria-selected={active.id === id}
+          tabIndex={active.id === id ? 0 : -1}
+          onClick={() => setRequested(id)}
+        >
+          {sectionLabel}
+        </button>
+      ))}
+    </div>
+  );
   return (
     <>
-      <div
-        ref={list}
-        className="resource-inspector-tabs"
-        role="tablist"
-        aria-label="资源详情"
-        onKeyDown={(event) => {
-          const current = sections.indexOf(active);
-          const size = sections.length;
-          const destinations: Readonly<Record<string, number | undefined>> = {
-            ArrowLeft: (current - 1 + size) % size,
-            ArrowRight: (current + 1) % size,
-            Home: 0,
-            End: size - 1,
-          };
-          const next = destinations[event.key];
-          if (next === undefined) return;
-          const section = sections[next];
-          if (!section) return;
-          event.preventDefault();
-          setRequested(section.id);
-          list.current?.querySelectorAll("button")[next]?.focus();
-        }}
-      >
-        {sections.map(({ id }) => (
-          <button
-            type="button"
-            role="tab"
-            key={id}
-            id={`${scope}-tab-${id}`}
-            aria-controls={`${scope}-panel-${id}`}
-            aria-selected={active.id === id}
-            tabIndex={active.id === id ? 0 : -1}
-            onClick={() => setRequested(id)}
-          >
-            {sectionLabels[id]}
-          </button>
-        ))}
-      </div>
+      {controls ? (
+        <div className="workbench-tab-toolbar">
+          {tabs}
+          {controls}
+        </div>
+      ) : (
+        tabs
+      )}
       {sections.map(({ id, content }) => (
         <div
           key={id}

@@ -302,41 +302,6 @@
   inset-block-start: max(23px, calc(50% - var(--platform-icon-size) / 2));
 }
 
-.resource-architecture-corner {
-  --architecture-background: light-dark(#455397, #bcc6ff);
-  --architecture-ink: light-dark(#fff, #1b2236);
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 46px;
-  height: 46px;
-  overflow: hidden;
-  border-top-left-radius: 8px;
-  pointer-events: none;
-}
-
-.resource-architecture-corner[data-architecture="arm64"] {
-  --architecture-background: light-dark(#126b74, #91dfdb);
-  --architecture-ink: light-dark(#fff, #142827);
-}
-
-.resource-architecture-corner > span {
-  position: absolute;
-  top: 10px;
-  left: -20px;
-  display: grid;
-  width: 74px;
-  height: 14px;
-  place-items: center;
-  transform: rotate(-45deg);
-  background: var(--architecture-background);
-  color: var(--architecture-ink);
-  font-size: 9px;
-  font-weight: 750;
-  line-height: 1;
-  white-space: nowrap;
-}
-
 .resource-runtime-badge {
   align-self: flex-start;
   max-inline-size: 100%;

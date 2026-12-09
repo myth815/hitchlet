@@ -5,14 +5,12 @@ import {
   ArtifactSourceIdSchema,
   ArtifactSourceSchema,
   PublishArtifactSchema,
-  RegisterArtifactSchema,
   SaveArtifactSourceSchema,
   SourceArtifactSchema,
   type ArtifactSource,
   type ArtifactSourceCatalogue,
   type ArtifactSourceDisplayCatalogue,
   type PublishArtifact,
-  type RegisterArtifact,
   type SaveArtifactSource,
   type SourceArtifact,
 } from "@hitchlet/contracts";
@@ -20,25 +18,35 @@ import type { HttpTransport } from "./transport.js";
 
 const root = "/v1/admin/artifact-sources";
 
-/** Administrator API for OCI sources, publishing and verified registration. */
+/** Administrator API for the release registry and its live catalogue. */
 export class ArtifactSourceCommands {
   /** @param transport - Existing authenticated SDK transport. */
   public constructor(private readonly transport: HttpTransport) {}
 
-  /** @returns Source configuration and registered artifact versions. */
+  /** @returns Source configuration and currently advertised artifact versions. */
   public async list(): Promise<ArtifactSourceCatalogue> {
     return this.transport.request(root, "GET", undefined, (value: unknown) =>
       ArtifactSourceCatalogueSchema.parse(value),
     );
   }
 
-  /** @returns Registered artifact versions with the available display details. */
+  /** @returns Live artifact versions with the available display details. */
   public async listForDisplay(): Promise<ArtifactSourceDisplayCatalogue> {
     return this.transport.request(
       root + "?display=1",
       "GET",
       undefined,
       (value: unknown) => ArtifactSourceDisplayCatalogueSchema.parse(value),
+    );
+  }
+
+  /** Reads saved settings even when the registry cannot be reached. */
+  public async settings(id: string): Promise<ArtifactSource | null> {
+    return this.transport.request(
+      sourcePath(id),
+      "GET",
+      undefined,
+      (value: unknown) => ArtifactSourceSchema.nullable().parse(value),
     );
   }
 
@@ -78,35 +86,18 @@ export class ArtifactSourceCommands {
   }
 
   /**
-   * Registers a remote artifact after inspecting the manifest.
-   * @param id - Registry source identifier.
-   * @param input - Existing artifact reference.
-   * @returns The pinned artifact.
-   */
-  public async register(
-    id: string,
-    input: RegisterArtifact,
-  ): Promise<SourceArtifact> {
-    return this.transport.request(
-      sourcePath(id) + "/artifacts",
-      "POST",
-      RegisterArtifactSchema.parse(input),
-      (value: unknown) => SourceArtifactSchema.parse(value),
-      { key: crypto.randomUUID() },
-    );
-  }
-
-  /**
    * Streams a package file to the Controller for native OCI publishing.
    * @param id - Registry source identifier.
    * @param input - Publication metadata including the original file name.
    * @param file - Raw payload.
+   * @param expectedVersion - Registry configuration version selected for the upload.
    * @returns The digest verified and read back after upload.
    */
   public async publish(
     id: string,
     input: PublishArtifact,
     file: Blob,
+    expectedVersion: number,
   ): Promise<SourceArtifact> {
     const metadata: string = JSON.stringify(PublishArtifactSchema.parse(input));
     const bytes: Uint8Array = new TextEncoder().encode(metadata);
@@ -125,6 +116,7 @@ export class ArtifactSourceCommands {
       (value: unknown) => SourceArtifactSchema.parse(value),
       {
         key: crypto.randomUUID(),
+        expectedVersion,
         retry: false,
         timeoutMilliseconds: 900_000,
         artifactUpload: { file, metadata: encoded },

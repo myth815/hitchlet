@@ -9,13 +9,22 @@ import { ArtifactSourcesWorkspace } from "./ArtifactSourcesWorkspace.js";
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+const source = {
+  id: "registry",
+  name: "Registry",
+  origin: "http://127.0.0.1:15000",
+  cacheOrigin: null,
+  version: 1,
+  hasCredential: true,
+};
+
 it("filters readable artifact details and suppresses registry identifiers", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },
   }).artifactSources;
   const digest = `sha256:${"a".repeat(64)}`;
   const tool: ListedSourceArtifact = {
-    sourceId: "ghcr",
+    sourceId: "registry",
     repository: "myth815/probe",
     kind: "tool-pack",
     reference: digest,
@@ -30,7 +39,7 @@ it("filters readable artifact details and suppresses registry identifiers", asyn
     },
   };
   vi.spyOn(client, "listForDisplay").mockResolvedValue({
-    sources: [],
+    sources: [source],
     artifacts: [
       tool,
       {
@@ -38,7 +47,9 @@ it("filters readable artifact details and suppresses registry identifiers", asyn
         repository: "example/image",
         kind: "docker-image",
         reference: "2.0.0",
-        metadata: { architectures: ["amd64"] },
+        metadata: {
+          architectures: ["amd64", "arm64", "arm", "s390x", "ppc64le"],
+        },
       },
     ],
   });
@@ -58,6 +69,36 @@ it("filters readable artifact details and suppresses registry identifiers", asyn
     expect(table.textContent).not.toContain("sha256:");
     expect(table.textContent).not.toContain("myth815/probe");
     expect(host.textContent).not.toContain("编辑源");
+    expect(
+      Array.from(table.querySelectorAll("tbody tr"), (row) =>
+        Array.from(row.querySelectorAll(".architecture-badge"), (badge) => [
+          badge.getAttribute("data-architecture"),
+          badge.textContent,
+        ]),
+      ),
+    ).toEqual([
+      [["arm64", "ARM64"]],
+      [
+        ["amd64", "x86-64"],
+        ["arm64", "ARM64"],
+        ["arm", "ARM"],
+        ["s390x", "S390X"],
+        ["ppc64le", "PPC64LE"],
+      ],
+    ]);
+
+    const architecture = host.querySelector<HTMLSelectElement>(
+      'select[aria-label="筛选架构"]',
+    )!;
+    await act(async () => {
+      architecture.value = "s390x";
+      architecture.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(table.querySelector("tbody th")?.textContent).toBe("image");
+    await act(async () => {
+      architecture.value = "";
+      architecture.dispatchEvent(new Event("change", { bubbles: true }));
+    });
 
     const search = host.querySelector<HTMLInputElement>(
       'input[type="search"]',
@@ -70,14 +111,117 @@ it("filters readable artifact details and suppresses registry identifiers", asyn
       search.dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(table.querySelectorAll("tbody th")).toHaveLength(1);
-    const type = host.querySelector<HTMLSelectElement>(
-      'select[aria-label="筛选制品类型"]',
+    const types = host.querySelector(
+      '[role="tablist"][aria-label="制品类型"]',
     )!;
+    expect(
+      [...types.querySelectorAll("button")].map((tab) => tab.textContent),
+    ).toEqual(["全部类型", "Docker 镜像", "工具包", "VM 模板"]);
+    const docker = types.querySelectorAll("button")[1]!;
     await act(async () => {
-      type.value = "docker-image";
-      type.dispatchEvent(new Event("change", { bubbles: true }));
+      docker.click();
     });
-    expect(table.textContent).toContain("没有匹配的制品");
+    expect(docker.getAttribute("aria-selected")).toBe("true");
+    expect(host.querySelector("table")?.textContent).toContain(
+      "没有匹配的制品",
+    );
+    await act(async () => {
+      docker.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+      );
+    });
+    expect(host.querySelector("table tbody th")?.textContent).toBe("验收工具");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+it("publishes the selected file and refreshes the remote catalogue", async () => {
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  }).artifactSources;
+  const artifact: ListedSourceArtifact = {
+    sourceId: "registry",
+    repository: "example/tool",
+    kind: "tool-pack",
+    reference: "1.0.0",
+    digest: `sha256:${"b".repeat(64)}`,
+    mediaType: "application/vnd.oci.image.manifest.v1+json",
+    sizeBytes: 32,
+  };
+  vi.spyOn(client, "listForDisplay")
+    .mockResolvedValueOnce({ sources: [source], artifacts: [] })
+    .mockResolvedValueOnce({
+      sources: [{ ...source, version: 2, origin: "https://new.example" }],
+      artifacts: [],
+    })
+    .mockResolvedValue({ sources: [source], artifacts: [artifact] });
+  const publishArtifact = vi
+    .spyOn(client, "publish")
+    .mockResolvedValue(artifact);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <ArtifactSourcesWorkspace client={client} onUnauthorized={vi.fn()} />,
+      ),
+    );
+    const publish = host.querySelector<HTMLButtonElement>(
+      ".artifact-actions button",
+    )!;
+    expect(publish.textContent).toBe("发布制品");
+    expect(host.querySelector("form")).toBeNull();
+    await act(async () => publish.click());
+    const panel = host.querySelector(".resource-inspector")!;
+    expect(publish.getAttribute("aria-expanded")).toBe("true");
+    expect(panel.textContent).not.toContain("登记已有制品");
+    const refresh = host.querySelector<HTMLButtonElement>(
+      ".artifact-actions .secondary-button",
+    )!;
+    await act(async () => refresh.click());
+    expect(panel.textContent).toContain(source.origin);
+    const form = panel.querySelector<HTMLFormElement>(
+      'form[aria-label="上传发布制品"]',
+    )!;
+    form.querySelector<HTMLInputElement>("input[name=repository]")!.value =
+      "example/tool";
+    form.querySelector<HTMLInputElement>("input[name=tag]")!.value = "1.0.0";
+    form.querySelector<HTMLInputElement>("input[name=name]")!.value = "Probe";
+    const file = new File(["disk"], "probe.ext4");
+    const NativeFormData = window.FormData;
+    const formData = vi
+      .spyOn(window, "FormData")
+      .mockImplementationOnce(function (element) {
+        const fields = new NativeFormData(element);
+        fields.set("file", file);
+        return fields;
+      });
+    try {
+      await act(async () =>
+        form.dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        ),
+      );
+    } finally {
+      formData.mockRestore();
+    }
+    expect(publishArtifact).toHaveBeenCalledWith(
+      "registry",
+      {
+        kind: "tool-pack",
+        repository: "example/tool",
+        tag: "1.0.0",
+        fileName: "probe.ext4",
+        declaration: { name: "Probe", version: "1.0.0", architecture: "amd64" },
+      },
+      file,
+      source.version,
+    );
+    expect(host.querySelector(".resource-inspector")).toBeNull();
+    expect(host.querySelector("tbody th")?.textContent).toBe("tool");
   } finally {
     await act(async () => root.unmount());
     host.remove();

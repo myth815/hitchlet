@@ -8,7 +8,6 @@ import { pipeline } from "node:stream/promises";
 import {
   ArtifactSourceIdSchema,
   PublishArtifactSchema,
-  RegisterArtifactSchema,
   SaveArtifactSourceSchema,
   type PublishArtifact,
   type SourceArtifact,
@@ -26,6 +25,11 @@ const uploadHeader = z
   .string()
   .regex(/^[A-Za-z0-9_-]+$/u)
   .max(7000);
+const publicationVersion = z
+  .string()
+  .regex(/^(?:"[1-9][0-9]*"|[1-9][0-9]*)$/u)
+  .transform((value) => Number(value.replaceAll('"', "")))
+  .pipe(z.number().int().positive());
 
 /**
  * Exposes catalogue reads, source changes and verification through existing administrator authorization.
@@ -45,7 +49,18 @@ export function registerArtifactSourceRoutes(
   app.get(root, async (request: FastifyRequest, reply: FastifyReply) => {
     await requireAdmin(request);
     const { display } = parseInput(catalogueQuery, request.query);
-    return reply.send(await sources.catalogue(display === "1"));
+    try {
+      return reply
+        .header("Cache-Control", "no-store")
+        .send(await sources.catalogue(display === "1"));
+    } catch (error) {
+      return registryErrorReply(request, reply, error);
+    }
+  });
+  app.get(root + "/:sourceId", async (request, reply) => {
+    await requireAdmin(request);
+    const { sourceId } = parseInput(sourceParams, request.params);
+    return reply.send(await sources.settings(sourceId));
   });
   app.put(
     root + "/:sourceId",
@@ -69,19 +84,14 @@ export function registerArtifactSourceRoutes(
     },
   );
   app.post(
-    root + "/:sourceId/artifacts",
-    async (request: FastifyRequest, reply: FastifyReply) => {
-      await requireAdmin(request, true);
-      const { sourceId } = parseInput(sourceParams, request.params);
-      const input = parseInput(RegisterArtifactSchema, request.body);
-      return artifactReply(request, reply, sources.register(sourceId, input));
-    },
-  );
-  app.post(
     root + "/:sourceId/publications",
     async (request: FastifyRequest, reply: FastifyReply) => {
       await requireAdmin(request, true);
       const { sourceId } = parseInput(sourceParams, request.params);
+      const expectedVersion = parseInput(
+        publicationVersion,
+        request.headers["if-match"],
+      );
       const encoded: string = parseInput(
         uploadHeader,
         request.headers["x-hitchlet-artifact"],
@@ -95,7 +105,7 @@ export function registerArtifactSourceRoutes(
       return artifactReply(
         request,
         reply,
-        publishUpload(sources, sourceId, input, request.body),
+        publishUpload(sources, sourceId, expectedVersion, input, request.body),
       );
     },
   );
@@ -105,6 +115,7 @@ export function registerArtifactSourceRoutes(
  * Spools and hashes a raw upload before invoking the source catalogue.
  * @param sources - Source catalogue.
  * @param sourceId - Selected origin.
+ * @param expectedVersion - Version of the selected Registry configuration.
  * @param input - Validated declaration and file name.
  * @param upload - Stream from the authorized HTTP request.
  * @returns The published manifest evidence.
@@ -112,11 +123,14 @@ export function registerArtifactSourceRoutes(
 async function publishUpload(
   sources: ArtifactSources,
   sourceId: string,
+  expectedVersion: number,
   input: PublishArtifact,
   upload: Readable,
 ): Promise<SourceArtifact> {
-  const maxLayerBytes: number | undefined =
-    await sources.publicationLimit(sourceId);
+  const { version, maxLayerBytes } = await sources.publicationTarget(
+    sourceId,
+    expectedVersion,
+  );
   const directory: string = await mkdtemp(join(tmpdir(), "hitchlet-oci-"));
   const path: string = join(directory, "blob");
   const hash = createHash("sha256");
@@ -139,7 +153,7 @@ async function publishUpload(
       createWriteStream(path, { mode: 0o600, flags: "wx" }),
     );
     if (length === 0) throw new ApplicationError("invalid_request");
-    return await sources.publish(sourceId, input, {
+    return await sources.publish(sourceId, version, input, {
       bytes: await openAsBlob(path),
       digest: "sha256:" + hash.digest("hex"),
     });
@@ -170,25 +184,34 @@ async function artifactReply(
       return reply
         .code(413)
         .send(apiError(request.id, "artifact_layer_too_large", false));
-    if (!(error instanceof ArtifactRegistryError)) throw error;
-    const status: number =
-      error.reason === "artifact_tag_conflict"
-        ? 409
-        : error.reason === "artifact_missing"
-          ? 404
-          : error.reason === "artifact_invalid"
-            ? 422
-            : 502;
-    return reply
-      .code(status)
-      .send(
-        apiError(
-          request.id,
-          error.reason,
-          error.reason === "registry_unavailable",
-        ),
-      );
+    return registryErrorReply(request, reply, error);
   }
+}
+
+function registryErrorReply(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  error: unknown,
+): FastifyReply {
+  if (!(error instanceof ArtifactRegistryError)) throw error;
+  const status: number =
+    error.reason === "artifact_tag_conflict"
+      ? 409
+      : error.reason === "artifact_missing"
+        ? 404
+        : error.reason === "artifact_invalid" ||
+            error.reason === "artifact_unsupported"
+          ? 422
+          : 502;
+  return reply
+    .code(status)
+    .send(
+      apiError(
+        request.id,
+        error.reason,
+        error.reason === "registry_unavailable",
+      ),
+    );
 }
 
 /**

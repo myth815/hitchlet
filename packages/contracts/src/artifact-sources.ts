@@ -1,7 +1,7 @@
 import { z } from "zod";
 
-/** Default source identifier and the original public registry address. */
-export const defaultArtifactSourceId = "ghcr";
+/** Identifier of the controller's single configurable release registry. */
+export const defaultArtifactSourceId = "registry";
 export const ghcrOrigin = "https://ghcr.io";
 
 /** Supported OCI publishing and registration categories. */
@@ -66,9 +66,9 @@ export type ArtifactRegistryCredential = z.infer<
 >;
 
 /** Versioned source update and optional credential replacement or clearing. */
-export const SaveArtifactSourceSchema = ArtifactSourceSchema.omit({
-  id: true,
-  hasCredential: true,
+export const SaveArtifactSourceSchema = ArtifactSourceSchema.pick({
+  origin: true,
+  version: true,
 })
   .extend({
     origin: RegistryOriginSchema.refine((origin: string): boolean => {
@@ -84,24 +84,16 @@ export const SaveArtifactSourceSchema = ArtifactSourceSchema.omit({
 export type SaveArtifactSource = z.infer<typeof SaveArtifactSourceSchema>;
 
 /** A repository path within a configured origin. */
-const RepositorySchema = z
+export const ArtifactRepositorySchema = z
   .string()
   .max(255)
   .regex(
-    /^[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+$/u,
+    /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*$/u,
   );
 /** A human release tag accepted by OCI Distribution. */
-const TagSchema = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u);
-
-/** Registers an existing OCI manifest by its tag or digest. */
-export const RegisterArtifactSchema = z
-  .object({
-    kind: ArtifactKindSchema,
-    repository: RepositorySchema,
-    reference: z.union([OciDigestSchema, TagSchema]),
-  })
-  .strict();
-export type RegisterArtifact = z.infer<typeof RegisterArtifactSchema>;
+export const ArtifactTagSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u);
 
 /** User-authored tool declaration. All transport metadata is generated. */
 export const ToolPackDeclarationSchema = z
@@ -118,8 +110,8 @@ export const ToolPackDeclarationSchema = z
 export const PublishArtifactSchema = z
   .object({
     kind: z.enum(["tool-pack", "vm-template"]),
-    repository: RepositorySchema,
-    tag: TagSchema,
+    repository: ArtifactRepositorySchema,
+    tag: ArtifactTagSchema,
     fileName: z
       .string()
       .max(180)
@@ -140,9 +132,9 @@ export type PublishArtifact = z.infer<typeof PublishArtifactSchema>;
 export const SourceArtifactSchema = z
   .object({
     sourceId: ArtifactSourceIdSchema,
-    repository: RepositorySchema,
+    repository: ArtifactRepositorySchema,
     kind: ArtifactKindSchema,
-    reference: RegisterArtifactSchema.shape.reference,
+    reference: z.union([OciDigestSchema, ArtifactTagSchema]),
     digest: OciDigestSchema,
     mediaType: z.string().min(1),
     sizeBytes: z.number().int().nonnegative(),
@@ -166,13 +158,13 @@ export type ArtifactDisplayMetadata = z.infer<
   typeof ArtifactDisplayMetadataSchema
 >;
 
-/** Catalogue projection with optional details for older registrations. */
+/** Catalogue projection with display details from the remote manifest. */
 export const ListedSourceArtifactSchema = SourceArtifactSchema.extend({
   metadata: ArtifactDisplayMetadataSchema.optional(),
 });
 export type ListedSourceArtifact = z.infer<typeof ListedSourceArtifactSchema>;
 
-/** Source list and its immutable registrations. */
+/** Configured release registry and its currently advertised versions. */
 export const ArtifactSourceCatalogueSchema = z
   .object({
     sources: z.array(ArtifactSourceSchema),

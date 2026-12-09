@@ -314,17 +314,26 @@ export function openApiDocument() {
       "/v1/admin/artifact-sources": {
         get: {
           summary:
-            "List configured OCI sources and immutable artifact registrations",
+            "Read tagged artifacts directly from the configured OCI registry",
           parameters: [
             parameter("display", "query", { type: "string", enum: ["1"] }),
           ],
           responses: {
             "200": response("Artifact source catalogue"),
+            "502": response("Registry catalogue unavailable"),
             ...errors,
           },
         },
       },
       "/v1/admin/artifact-sources/{sourceId}": {
+        get: {
+          summary: "Read the saved OCI registry connection settings",
+          parameters: [parameter("sourceId", "path", { type: "string" })],
+          responses: {
+            "200": response("OCI registry settings or null"),
+            ...errors,
+          },
+        },
         put: {
           summary:
             "Save versioned OCI source configuration and a write-only credential",
@@ -334,21 +343,10 @@ export function openApiDocument() {
       },
       "/v1/admin/artifact-sources/{sourceId}/check": {
         get: {
-          summary: "Check source and private cache connectivity",
+          summary: "Verify authenticated access to the registry catalogue",
           parameters: [parameter("sourceId", "path", { type: "string" })],
           responses: {
             "200": response("Source and cache connectivity"),
-            ...errors,
-          },
-        },
-      },
-      "/v1/admin/artifact-sources/{sourceId}/artifacts": {
-        post: {
-          summary:
-            "Register an existing OCI reference after verifying its manifest digest",
-          parameters: [parameter("sourceId", "path", { type: "string" })],
-          responses: {
-            "201": response("Immutable artifact registration"),
             ...errors,
           },
         },
@@ -359,6 +357,7 @@ export function openApiDocument() {
             "Publish an uploaded disk as an OCI artifact and verify the digest",
           parameters: [
             parameter("sourceId", "path", { type: "string" }),
+            ifMatch(),
             parameter("X-Hitchlet-Artifact", "header", { type: "string" }),
           ],
           requestBody: {

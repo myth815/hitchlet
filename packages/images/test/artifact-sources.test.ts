@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi, type Mock } from "vitest";
-import { ghcrOrigin, type PublishArtifact, type SourceArtifact } from "@hitchlet/contracts";
+import { defaultArtifactSourceId, ghcrOrigin, type PublishArtifact, type SourceArtifact } from "@hitchlet/contracts";
 import {
     ArtifactSources, NativeOciRegistry, type ArtifactSourceStore, type ArtifactManifest,
-    type ArtifactRegistry, type ArtifactCredentialStore, type ArtifactUpload,
+    type ArtifactRegistry, type ArtifactCredentialStore, type ArtifactUpload, type ArtifactSourceRecord,
 } from "../src/index.js";
 
 const input: PublishArtifact = {
@@ -16,27 +16,20 @@ const manifest: ArtifactManifest = {
     digest: sha, kind: "tool-pack", sizeBytes: 4, mediaType: "application/vnd.oci.image.manifest.v1+json",
 };
 
-/**
- * Creates a persistence fixture for the publication service.
- * @returns Replaceable store methods.
- */
-function store(): ArtifactSourceStore
-{
-    return {
-        list: vi.fn().mockResolvedValue([]), find: vi.fn().mockResolvedValue(undefined),
-        save: vi.fn().mockResolvedValue(true), listArtifacts: vi.fn().mockResolvedValue([]),
-        register: vi.fn(recordRegistration),
-    };
-}
+const configured: ArtifactSourceRecord = {
+    source: { id: defaultArtifactSourceId, name: "Registry", origin: "https://registry.example",
+        cacheOrigin: null, version: 1, hasCredential: false },
+    credentialRef: null,
+};
 
 /**
- * Mirrors the persisted immutable result.
- * @param artifact - Verified artifact passed to the store.
- * @returns The saved value as persisted by a successful version check.
+ * Creates a fixture for persisted connection settings.
+ * @param existing - The optional saved registry connection.
+ * @returns Replaceable store methods.
  */
-async function recordRegistration(artifact: SourceArtifact): Promise<SourceArtifact>
+function store(existing?: ArtifactSourceRecord): ArtifactSourceStore
 {
-    return artifact;
+    return { find: vi.fn().mockResolvedValue(existing), save: vi.fn().mockResolvedValue(true) };
 }
 
 describe("OCI artifact source review", () =>
@@ -46,6 +39,10 @@ describe("OCI artifact source review", () =>
     it("rejects a manifest body larger than the bounded parser can accept", checkLargeManifest);
     it("disallows automatic redirect of replayable publication bodies", checkUploadRedirect);
     it("finishes a GHCR blob at its same-repository singular upload path", checkGhcrUploadLocation);
+    it("rejects a tag claimed by another publisher while layers are being uploaded", checkConcurrentRegistryTag);
+    it("discovers external publications using authenticated, paginated Registry reads", checkCatalogue);
+    it("rejects a cross-origin catalogue pagination link", checkInvalidCatalogueLink);
+    it("clears the previous credential when the Registry URL changes", checkOriginCredential);
     it("reads and verifies the tool declaration by digest without fetching its disk", checkToolDeclaration);
 });
 
@@ -57,15 +54,15 @@ async function checkConcurrentPublish(): Promise<void>
     const publish: Mock<ArtifactRegistry["publish"]> = vi.fn<ArtifactRegistry["publish"]>();
     const pending: PromiseWithResolvers<ArtifactManifest> = Promise.withResolvers<ArtifactManifest>();
     publish.mockReturnValueOnce(pending.promise).mockResolvedValue(manifest);
-    const sources: ArtifactSources = new ArtifactSources(store(), {
-        publish, inspect: vi.fn(), reachable: vi.fn(),
+    const sources: ArtifactSources = new ArtifactSources(store(configured), {
+        publish, catalogue: vi.fn(), catalogueAvailable: vi.fn(), reachable: vi.fn(),
     });
-    const first: Promise<SourceArtifact> = sources.publish("ghcr", input, upload);
+    const first: Promise<SourceArtifact> = sources.publish(defaultArtifactSourceId, 1, input, upload);
     await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
-    await expect(sources.publish("ghcr", input, upload)).rejects.toMatchObject({ reason: "artifact_tag_conflict" });
+    await expect(sources.publish(defaultArtifactSourceId, 1, input, upload)).rejects.toMatchObject({ reason: "artifact_tag_conflict" });
     pending.resolve(manifest);
     await expect(first).resolves.toMatchObject({ digest: sha });
-    await expect(sources.publish("ghcr", input, upload)).resolves.toMatchObject({ digest: sha });
+    await expect(sources.publish(defaultArtifactSourceId, 1, input, upload)).resolves.toMatchObject({ digest: sha });
 }
 
 /**
@@ -80,10 +77,10 @@ async function checkLostCredentialEdit(): Promise<void>
         get: vi.fn(), remove: vi.fn().mockResolvedValue(undefined),
     };
     const sources: ArtifactSources = new ArtifactSources(records, {
-        publish: vi.fn(), inspect: vi.fn(), reachable: vi.fn(),
+        publish: vi.fn(), catalogue: vi.fn(), catalogueAvailable: vi.fn(), reachable: vi.fn(),
     }, secrets);
-    await expect(sources.save("ghcr", {
-        name: "GHCR", origin: "https://ghcr.io", cacheOrigin: null, version: 0,
+    await expect(sources.save(defaultArtifactSourceId, {
+        origin: configured.source.origin, version: 0,
         credential: { username: "test", password: "test-only" },
     })).rejects.toMatchObject({ code: "conflict" });
     expect(secrets.remove).toHaveBeenCalledExactlyOnceWith("fixture:secret");
@@ -111,10 +108,11 @@ async function checkUploadRedirect(): Promise<void>
         .mockResolvedValueOnce(new Response(null, { status: 200 }))
         .mockResolvedValueOnce(new Response(null, { status: 200 }))
         .mockResolvedValueOnce(new Response(null, { status: 200 }))
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
         .mockResolvedValueOnce(new Response(null, { status: 307, headers: { location: "https://different.example/file" } }));
     await expect(new NativeOciRegistry(fetcher).publish("https://registry.example", input, upload))
         .rejects.toMatchObject({ reason: "registry_unavailable" });
-    expect(fetcher).toHaveBeenCalledTimes(5);
+    expect(fetcher).toHaveBeenCalledTimes(6);
     expect(fetcher.mock.calls.at(-1)?.[1]).toMatchObject({ method: "PUT", redirect: "error" });
 }
 
@@ -132,6 +130,7 @@ async function checkGhcrUploadLocation(): Promise<void>
         .mockResolvedValueOnce(new Response(null, { status: 201 }))
         .mockResolvedValueOnce(new Response(null, { status: 200 }))
         .mockResolvedValueOnce(new Response(null, { status: 200 }))
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
         .mockImplementationOnce(async (_url, init): Promise<Response> =>
         {
             published = String(init?.body);
@@ -143,6 +142,28 @@ async function checkGhcrUploadLocation(): Promise<void>
     const put: URL = new URL(location, ghcrOrigin);
     put.searchParams.set("digest", "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
     expect(fetcher).toHaveBeenNthCalledWith(4, put, expect.objectContaining({ method: "PUT", redirect: "error" }));
+}
+
+/**
+ * Rejects a release tag that an independent publisher occupied during the blob upload.
+ */
+async function checkConcurrentRegistryTag(): Promise<void>
+{
+    const fetcher: Mock<typeof fetch> = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockResolvedValueOnce(new Response(null, { status: 202, headers: { location: `/v2/${input.repository}/blobs/uploads/session` } }))
+        .mockResolvedValueOnce(new Response(null, { status: 201 }))
+        .mockResolvedValueOnce(new Response(null, { status: 200 }))
+        .mockResolvedValueOnce(new Response(null, { status: 200 }))
+        .mockResolvedValueOnce(Response.json({
+            schemaVersion: 2, mediaType: manifest.mediaType,
+            artifactType: "application/vnd.hitchlet.toolpack.v1", layers: [],
+        }));
+    await expect(new NativeOciRegistry(fetcher).publish(configured.source.origin, input, upload))
+        .rejects.toMatchObject({ reason: "artifact_tag_conflict" });
+    expect(fetcher).toHaveBeenCalledTimes(7);
+    expect(fetcher.mock.calls.at(-1)?.[1]?.method).toBeUndefined();
 }
 
 /**
@@ -168,4 +189,68 @@ async function checkToolDeclaration(): Promise<void>
     });
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher).toHaveBeenNthCalledWith(2, new URL(`/v2/${input.repository}/blobs/${digest}`, ghcrOrigin), expect.anything());
+}
+
+/**
+ * Exercises Basic auth and both pagination levels against an OCI transport fixture.
+ */
+async function checkCatalogue(): Promise<void>
+{
+    const artifact: object = {
+        schemaVersion: 2, mediaType: manifest.mediaType, artifactType: "application/vnd.hitchlet.toolpack.v1", layers: [],
+    };
+    const fetcher: Mock<typeof fetch> = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(null, { status: 401, headers: { "WWW-Authenticate": 'Basic realm="Registry"' } }))
+        .mockResolvedValueOnce(Response.json({ repositories: [input.repository] }, {
+            headers: { Link: '</v2/_catalog?last=hitchlet%2Fprobe&n=100>; rel="next"' },
+        }))
+        .mockResolvedValueOnce(Response.json({ repositories: [] }))
+        .mockResolvedValueOnce(Response.json({ tags: ["1.0.0"] }, {
+            headers: { Link: '</v2/hitchlet/probe/tags/list?last=1.0.0>; rel="next"' },
+        }))
+        .mockResolvedValueOnce(Response.json({ tags: ["1.1.0"] }))
+        .mockResolvedValueOnce(Response.json(artifact))
+        .mockResolvedValueOnce(Response.json(artifact));
+    const registry: NativeOciRegistry = new NativeOciRegistry(fetcher);
+    await expect(registry.catalogue(configured.source.origin, false, { username: "tester", password: "fixture" })).resolves.toMatchObject([
+        { repository: input.repository, reference: "1.0.0", manifest: { kind: "tool-pack" } },
+        { repository: input.repository, reference: "1.1.0", manifest: { kind: "tool-pack" } },
+    ]);
+    expect(fetcher.mock.calls[1]?.[1]?.headers).toEqual(new Headers({ Authorization: "Basic " + btoa("tester:fixture") }));
+    expect(fetcher).toHaveBeenNthCalledWith(3, new URL("/v2/_catalog?last=hitchlet%2Fprobe&n=100", configured.source.origin), expect.anything());
+    expect(fetcher).toHaveBeenNthCalledWith(5, new URL("/v2/hitchlet/probe/tags/list?last=1.0.0", configured.source.origin), expect.anything());
+}
+
+/**
+ * Prevents the Registry from steering catalogue discovery to another origin.
+ */
+async function checkInvalidCatalogueLink(): Promise<void>
+{
+    const fetcher: Mock<typeof fetch> = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ repositories: [] }, {
+        headers: { Link: '<https://other.example/v2/_catalog?last=probe>; rel="next"' },
+    }));
+    await expect(new NativeOciRegistry(fetcher).catalogue(configured.source.origin, false))
+        .rejects.toMatchObject({ reason: "registry_unavailable" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+}
+
+/**
+ * Prevents an old Registry password from following a changed origin.
+ */
+async function checkOriginCredential(): Promise<void>
+{
+    const records: ArtifactSourceStore = store({
+        source: { ...configured.source, hasCredential: true },
+        credentialRef: "fixture:old",
+    });
+    const sources: ArtifactSources = new ArtifactSources(records, {
+        publish: vi.fn(), catalogue: vi.fn(), catalogueAvailable: vi.fn(), reachable: vi.fn(),
+    });
+    const origin: string = "https://new.example";
+    await expect(sources.save(defaultArtifactSourceId, { origin, version: 1 })).resolves.toMatchObject({
+        origin, version: 2, hasCredential: false,
+    });
+    expect(records.save).toHaveBeenCalledWith(expect.objectContaining({ credentialRef: null }), 1);
+    await expect(sources.publicationTarget(defaultArtifactSourceId, 0)).rejects.toMatchObject({ code: "conflict" });
+    await expect(sources.publish(defaultArtifactSourceId, 0, input, upload)).rejects.toMatchObject({ code: "conflict" });
 }
