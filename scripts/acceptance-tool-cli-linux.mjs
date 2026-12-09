@@ -18,7 +18,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
-const [stageArg, artifactsArg] = process.argv.slice(2);
+const [stageArg, artifactsArg, cliArg] = process.argv.slice(2);
 if (
   process.platform !== "linux" ||
   process.getuid() !== 0 ||
@@ -32,6 +32,7 @@ if (
 
 const stage = resolve(stageArg);
 const artifacts = resolve(artifactsArg);
+const cli = cliArg ? resolve(cliArg) : join(stage, "bin/hitchlet");
 const runtimePath = join(stage, "runtime/dist");
 const workerPath = join(stage, "worker");
 const communication = join(
@@ -312,7 +313,7 @@ try {
     "--mount",
     `type=bind,src=${commands},dst=/run/hitchlet-tools/bin,readonly`,
     "--mount",
-    `type=bind,src=${join(stage, "bin/hitchlet")},dst=/usr/local/bin/hitchlet,readonly`,
+    `type=bind,src=${cli},dst=/usr/local/bin/hitchlet,readonly`,
     "--mount",
     `type=bind,src=${workerPath},dst=/opt/worker,readonly`,
     "--mount",

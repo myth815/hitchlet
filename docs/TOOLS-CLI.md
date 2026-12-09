@@ -2,7 +2,7 @@
 
 ## 启动程序
 
-`hitchlet` 是随 Runtime 发布的 Go 可执行文件。Linux Docker 在启动容器前只读注入 CLI。macOS 和 Windows 受管模板通过各自的初始化入口交付对应的原生程序。CLI 在工作负载用户权限下运行，通过分配专用的本地端点请求 Runtime 执行操作。端点在服务侧绑定分配、代次和实际工作负载，调用方只传工具名和动作。
+`hitchlet` 是随 Runtime 交付的 Go 可执行文件，源码和制品配方位于 [hitchlet-toolpacks](https://github.com/myth815/hitchlet-toolpacks/tree/main/tools/hitchlet)。Linux Docker 在启动容器前从受信任制品只读注入 CLI。macOS 和 Windows 受管模板通过各自的初始化入口交付对应的原生程序。CLI 在工作负载用户权限下运行，通过分配专用的本地端点请求 Runtime 执行操作。端点在服务侧绑定分配、代次和实际工作负载，调用方只传工具名和动作。
 
 运行环境按工具实际执行的 OS、架构和 ABI 解析制品。Linux 复用只读 ext4，macOS 的只读 DMG 和 Windows 的只读 VHDX 使用各自的 Runtime 适配。制品解析使用配置的 Registry，分别冻结 OCI 清单摘要和磁盘层摘要。首轮 Linux Docker 验收可使用管理员预置且按磁盘摘要校验的制品。
 
@@ -46,4 +46,8 @@ Linux Docker 的验收使用真实引擎、实际只读 ext4、TurboCLI Worker �
 
 隔离的 ARM64 Docker 环境中，使用真实 TurboCLI Worker、代码服务和 Runtime 挂载实现。Center 会话和租约由独立的验收驱动提供。无 Node 与 pnpm 的 Alpine 容器通过 `hitchlet init` 获得两项只读工具包，随后完成 Worker 注册。VS Code 的磁盘未预置时，挂载请求返回 `tool_mount_unconfirmed`，容器没有该绑定。预置并验证后可挂载并启动 IDE。停用撤下入口，活动 IDE 使卸载返回 `tool_busy`。TurboCLI 正常关闭 IDE 后卸载成功，再次调用也成功。验收前后的容器 ID、启动时间和重启次数一致。
 
-可复跑的 Linux 验收入口是 [acceptance-tool-cli-linux.mjs](../scripts/acceptance-tool-cli-linux.mjs)。驱动需要隔离的 Linux Docker 主机、构建好的 Runtime Agent 和契约依赖、Go CLI、TurboCLI 打包目录、IDE 桥接脚本及已验收的 ARM64 工具包。正式 Controller 的启动工具门槛、Registry 冷下载、原生 VM 适配和强制退出仍需接线和验收。
+可复跑的 Linux 验收入口是 [acceptance-tool-cli-linux.mjs](../scripts/acceptance-tool-cli-linux.mjs)。驱动需要隔离的 Linux Docker 主机、构建好的 Runtime Agent 和契约依赖、TurboCLI 打包目录、IDE 桥接脚本及已验收的 ARM64 工具包。第三个参数可指定从已验证工具盘挂载出的 `bin/hitchlet`。正式 Controller 的启动工具门槛、Registry 冷下载、原生 VM 适配和强制退出仍需接线和验收。
+
+```sh
+HITCHLET_ISOLATED_DOCKER=1 node scripts/acceptance-tool-cli-linux.mjs "$STAGE" "$TOOLPACK_DIST" "$MOUNT/bin/hitchlet"
+```
