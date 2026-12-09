@@ -154,6 +154,35 @@ it("rejects a different release version even after activation was cached", async
   expect(f.fetcher).toHaveBeenCalledTimes(2);
 });
 
+it("restores a verified OCI declaration offline and fetches the disk only once", async () => {
+  const f = await fixture();
+  const source = { repository: "tools/node", manifestDigest: f.manifestDigest };
+  await f.registry.declaration(f.digest, source, f.directory);
+  f.fetcher.mockResolvedValueOnce(new Response(f.image));
+  await f.registry.download(f.digest, f.destination, source, f.directory);
+  expect(f.fetcher).toHaveBeenCalledTimes(3);
+
+  const offline = vi.fn<typeof fetch>().mockRejectedValue(new Error("offline"));
+  const restarted = new ToolRegistry(
+    toolRegistrySchema.parse({ origin: "http://127.0.0.1:5000", releases: {} }),
+    offline,
+  );
+  await expect(
+    restarted.declaration(f.digest, source, f.directory),
+  ).resolves.toMatchObject({ version: "24.22.3" });
+  expect(offline).not.toHaveBeenCalled();
+  await expect(
+    restarted.declaration(sha("different disk"), source, f.directory),
+  ).rejects.toThrow(/could not be reached/);
+  await expect(
+    restarted.declaration(
+      f.digest,
+      { ...source, repository: "other/repository" },
+      f.directory,
+    ),
+  ).rejects.toThrow(/could not be reached/);
+});
+
 it("keeps a partial or different disk out of the cache", async () => {
   const f = await fixture();
   f.fetcher.mockResolvedValueOnce(new Response("different disk fixture"));

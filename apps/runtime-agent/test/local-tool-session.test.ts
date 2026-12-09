@@ -46,7 +46,15 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true });
 });
 
-async function fixture(created: boolean, oci = false, required = true) {
+async function fixture(
+  created: boolean,
+  oci = false,
+  required = true,
+  cache?: Pick<
+    Parameters<typeof createLocalToolServer>[1],
+    "pinImage" | "loadActivation"
+  >,
+) {
   const root = await mkdtemp(
     join(await realpath(tmpdir()), "hitchlet-tool-session-"),
   );
@@ -123,6 +131,7 @@ async function fixture(created: boolean, oci = false, required = true) {
       },
       prepareImage: vi.fn(),
       loadActivation: async () => activation,
+      ...cache,
       bin,
       root,
       inspect: async () => ({ ...workload }),
@@ -150,6 +159,31 @@ async function fixture(created: boolean, oci = false, required = true) {
     verify,
   };
 }
+
+it("pins the disk across OCI lookup, attachment, and failure cleanup", async () => {
+  const unpin = vi.fn();
+  const pinImage = vi.fn(async () => unpin);
+  const loadActivation = vi.fn(async () => {
+    expect(pinImage).toHaveBeenCalledOnce();
+    expect(unpin).not.toHaveBeenCalled();
+    return {
+      schemaVersion: 1 as const,
+      defaultCommand: "sample",
+      commands: { sample: { path: "bin/primary", probe: ["--version"] } },
+    };
+  });
+  const session = await fixture(true, true, true, { pinImage, loadActivation });
+  session.probe.mockImplementationOnce(async () => {
+    expect(unpin).not.toHaveBeenCalled();
+    throw new Error("Probe failed");
+  });
+  await expect(session.mount()).rejects.toThrow("tool_execution_unconfirmed");
+  expect(session.execute.mock.calls.map(([action]) => action.kind)).toEqual([
+    RuntimeToolPackKind.Attach,
+    RuntimeToolPackKind.Detach,
+  ]);
+  expect(unpin).toHaveBeenCalledOnce();
+});
 
 it.each([
   "secondary",

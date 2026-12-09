@@ -6,6 +6,7 @@ import { RuntimeStorageFacts } from "./storage.js";
 import { ToolPackIdSchema } from "@hitchlet/contracts";
 import { managedCliSchema, RuntimeToolPacks } from "./tool-packs.js";
 import { toolRegistrySchema, ToolRegistry } from "./tool-registry.js";
+import { toolCachePolicySchema } from "./tool-cache.js";
 import { localToolLaunchPlanSchema } from "./local-tool-session.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
@@ -41,6 +42,7 @@ const configSchema = z
             "A tool registry is required",
           ),
         registry: toolRegistrySchema.optional(),
+        cache: toolCachePolicySchema.prefault({}),
         session: z
           .object({
             cli: managedCliSchema,
@@ -109,6 +111,10 @@ async function start(): Promise<void> {
           : undefined,
       })
     : undefined;
+  await toolPacks?.claimDirectory().catch((error: unknown) => {
+    process.stderr.write("Runtime Agent could not claim its tool directory\n");
+    throw error;
+  });
   const server = await createRuntimeServer(
     parsed,
     worker,
@@ -127,10 +133,12 @@ async function start(): Promise<void> {
   );
   const address = await listenRuntimeServer(server, parsed.host, parsed.port);
   await toolPacks?.restoreSessions();
+  const stopToolCache = toolPacks?.startCacheMaintenance();
   process.stdout.write(
     `Hitchlet Runtime Agent listening on ${address.address}:${address.port}\n`,
   );
   const close = (): void => {
+    stopToolCache?.();
     server.close(() => process.exit(0));
   };
   process.once("SIGTERM", close);

@@ -233,6 +233,7 @@ export function createLocalToolServer(
       digest: string,
       source?: RegistryToolRelease["source"],
     ) => Promise<void>;
+    readonly pinImage?: (digest: string) => Promise<() => void>;
     readonly loadActivation?: (
       release: RegistryToolRelease,
       fetch: boolean,
@@ -577,19 +578,35 @@ export function createLocalToolServer(
       return {};
     }
     const release = locate(input.tool);
-    const { toolId, pack } = release;
+    const { pack } = release;
     if (external?.digest !== undefined && external.digest !== pack.digest)
       throw new ToolRequestError("tool_not_granted", 404);
+    const prepare = input.action === "prepare" || input.action === "mount";
+    const unpin = prepare ? await config.pinImage?.(pack.digest) : undefined;
+    try {
+      return await applyRelease(input.action, release, lease, external);
+    } finally {
+      unpin?.();
+    }
+  }
+
+  async function applyRelease(
+    action: z.infer<typeof invocation>["action"],
+    release: ReturnType<typeof locate>,
+    lease: Scope,
+    external?: ExternalTool,
+  ): Promise<ToolReply> {
+    const { toolId, pack } = release;
     let activation: ToolPackActivation | undefined;
     if ("source" in pack) {
-      const prepare = input.action === "prepare" || input.action === "mount";
+      const prepare = action === "prepare" || action === "mount";
       try {
         activation = await config.loadActivation?.(pack, prepare);
         if (prepare && !activation) throw new Error("Missing tool activation");
       } catch {
-        if (input.action === "prepare")
+        if (action === "prepare")
           throw new ToolRequestError("tool_prepare_failed", 503);
-        if (input.action === "mount")
+        if (action === "mount")
           throw new ToolRequestError("tool_mount_unconfirmed", 503);
         throw new ToolRequestError("tool_operation_unconfirmed", 503);
       }
@@ -614,7 +631,7 @@ export function createLocalToolServer(
       ...(releaseVersion === undefined ? {} : { version: releaseVersion }),
     };
 
-    if (input.action === "prepare") {
+    if (action === "prepare") {
       try {
         await config.prepareImage(
           pack.digest,
@@ -625,7 +642,7 @@ export function createLocalToolServer(
       }
       return {};
     }
-    if (input.action === "run" || input.action === "env") {
+    if (action === "run" || action === "env") {
       if (
         !defaultEntry ||
         !(await entriesActive(
@@ -634,11 +651,11 @@ export function createLocalToolServer(
         ))
       )
         throw new ToolRequestError("tool_not_active", 409);
-      return input.action === "env"
+      return action === "env"
         ? { environment }
         : { command: defaultEntry.entry };
     }
-    if (input.action === "mount") {
+    if (action === "mount") {
       let attachment: AttachResult;
       try {
         const result = await runtime.execute({
@@ -771,7 +788,7 @@ export function createLocalToolServer(
     }
     await withdrawEntries(plan);
     await clearStagedToolEntries(config.bin);
-    if (input.action === "deactivate") return {};
+    if (action === "deactivate") return {};
     try {
       const before = await config.inspect();
       if ((await optional(readFile(lockPath))) !== undefined) {

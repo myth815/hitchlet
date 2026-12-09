@@ -1,6 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { chmod, link, lstat, readFile, realpath, rm } from "node:fs/promises";
+import {
+  chmod,
+  link,
+  lstat,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import {
   ArtifactRegistryCredentialSchema,
@@ -12,6 +22,7 @@ import {
 } from "@hitchlet/contracts";
 import { z } from "zod";
 import { boundedCommandSignal } from "./command-exec.js";
+import { isMissingToolCachePath } from "./tool-cache.js";
 
 export const toolRegistrySchema = z
   .object({
@@ -38,6 +49,8 @@ const toolManifestSchema = z.object({
   artifactType: z.literal("application/vnd.hitchlet.toolpack.v1"),
   layers: z.array(descriptorSchema).max(16),
 });
+const metadataLimit = 256 * 1024;
+const cachedReleaseSchema = z.tuple([z.base64(), z.base64()]);
 
 async function readSmall(response: Response): Promise<Buffer> {
   const chunks: Uint8Array[] = [];
@@ -45,7 +58,7 @@ async function readSmall(response: Response): Promise<Buffer> {
   if (!response.body) throw new Error("Registry returned no content");
   for await (const block of response.body) {
     size += block.byteLength;
-    if (size > 256 * 1024)
+    if (size > metadataLimit)
       throw new Error("Registry metadata exceeds its limit");
     chunks.push(block);
   }
@@ -70,6 +83,7 @@ export class ToolRegistry {
     digest: string,
     destination: string,
     source?: ToolPackOciSource,
+    directory?: string,
   ): Promise<void> {
     const key = JSON.stringify([
       destination,
@@ -78,19 +92,25 @@ export class ToolRegistry {
     ]);
     const active = this.pending.get(key);
     if (active) return active;
-    const download = this.pull(digest, destination, source).finally(() => {
-      this.pending.delete(key);
-    });
+    const download = this.pull(digest, destination, source, directory).finally(
+      () => {
+        this.pending.delete(key);
+      },
+    );
     this.pending.set(key, download);
     return download;
   }
 
-  async declaration(digest: string, source: ToolPackOciSource) {
-    const request = await this.releaseRequests(source);
+  async declaration(
+    digest: string,
+    source: ToolPackOciSource,
+    directory?: string,
+  ) {
     const release = await this.readRelease(
       digest,
-      source.manifestDigest,
-      request.fetchBlob,
+      source,
+      directory,
+      async () => (await this.releaseRequests(source)).fetchBlob,
     );
     return release.declaration;
   }
@@ -127,8 +147,86 @@ export class ToolRegistry {
 
   private async readRelease(
     digest: string,
+    source: ToolPackOciSource,
+    directory: string | undefined,
+    request: () => Promise<
+      (name: string, accept?: string) => Promise<Response>
+    >,
+  ) {
+    const key = createHash("sha256")
+      .update(
+        JSON.stringify([
+          this.config.origin,
+          source.repository,
+          source.manifestDigest,
+        ]),
+      )
+      .digest("hex");
+    const cache = directory && join(directory, key + ".json");
+    if (cache) {
+      const file = await lstat(cache).catch((error: unknown) => {
+        if (!isMissingToolCachePath(error)) throw error;
+        return undefined;
+      });
+      if (file?.isFile() && file.size <= 3 * metadataLimit) {
+        const contents = await readFile(cache, "utf8");
+        try {
+          const [manifest, declaration] = cachedReleaseSchema.parse(
+            JSON.parse(contents),
+          );
+          return await this.validateRelease(
+            digest,
+            source.manifestDigest,
+            Buffer.from(manifest, "base64"),
+            async () => Buffer.from(declaration, "base64"),
+          );
+        } catch {
+          // A corrupted entry is replaced only by a fresh, validated Registry response.
+        }
+      }
+    }
+
+    const fetchBlob = await request();
+    const manifest = await readSmall(
+      await fetchBlob(
+        "manifests/" + source.manifestDigest,
+        "application/vnd.oci.image.manifest.v1+json",
+      ),
+    );
+    let document: Buffer | undefined;
+    const release = await this.validateRelease(
+      digest,
+      source.manifestDigest,
+      manifest,
+      async (hash) => {
+        document = await readSmall(await fetchBlob("blobs/" + hash));
+        return document;
+      },
+    );
+    if (cache && document) {
+      const temporary = cache + "." + randomUUID();
+      try {
+        await writeFile(
+          temporary,
+          JSON.stringify([
+            manifest.toString("base64"),
+            document.toString("base64"),
+          ]),
+          { flag: "wx", mode: 0o600 },
+        );
+        await rename(temporary, cache);
+      } finally {
+        await rm(temporary, { force: true });
+      }
+    }
+    return release;
+  }
+
+  private async validateRelease(
+    digest: string,
     manifestDigest: string,
-    fetchBlob: (name: string, accept?: string) => Promise<Response>,
+    manifest: Buffer,
+    readDocument: (digest: string) => Promise<Buffer>,
   ) {
     const architecture =
       process.arch === "arm64"
@@ -137,12 +235,8 @@ export class ToolRegistry {
           ? "amd64"
           : undefined;
     if (!architecture) throw new Error("Unsupported Linux tool architecture");
-    const manifest = await readSmall(
-      await fetchBlob(
-        "manifests/" + manifestDigest,
-        "application/vnd.oci.image.manifest.v1+json",
-      ),
-    );
+    if (manifest.length > metadataLimit)
+      throw new Error("Registry metadata exceeds its limit");
     verifyBytes(manifest, manifestDigest);
     const { layers } = toolManifestSchema.parse(
       JSON.parse(manifest.toString("utf8")),
@@ -163,9 +257,9 @@ export class ToolRegistry {
       throw new Error(
         "Registry tool release is missing its declared ext4 disk",
       );
-    const document = await readSmall(
-      await fetchBlob("blobs/" + metadata.digest),
-    );
+    const document = await readDocument(metadata.digest);
+    if (document.length > metadataLimit)
+      throw new Error("Registry metadata exceeds its limit");
     verifyBytes(document, metadata.digest);
     if (document.byteLength !== metadata.size)
       throw new Error("Registry tool declaration has an unexpected size");
@@ -186,6 +280,7 @@ export class ToolRegistry {
     digest: string,
     destination: string,
     pinned?: ToolPackOciSource,
+    directory?: string,
   ): Promise<void> {
     const source =
       pinned ??
@@ -197,8 +292,9 @@ export class ToolRegistry {
     const { fetchBlob, signal } = await this.releaseRequests(source);
     const { diskSize } = await this.readRelease(
       digest,
-      source.manifestDigest,
-      fetchBlob,
+      source,
+      directory,
+      async () => fetchBlob,
     );
     const temporary = destination + "." + randomUUID();
     try {

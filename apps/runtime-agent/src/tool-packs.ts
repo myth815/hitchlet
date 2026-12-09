@@ -13,7 +13,9 @@ import {
   rm,
   rmdir,
   symlink,
+  utimes,
   writeFile,
+  type FileHandle,
 } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -57,6 +59,12 @@ import {
   type RegistryToolRelease,
 } from "./local-tool-session.js";
 import type { ToolRegistry } from "./tool-registry.js";
+import {
+  attachedToolDiskPaths,
+  lockToolDirectory,
+  pruneToolDownloads,
+  type ToolCachePolicy,
+} from "./tool-cache.js";
 
 type ToolAction<K extends RuntimeToolPackKind> = Extract<
   RuntimeToolPackAction,
@@ -350,6 +358,8 @@ export async function verifyImage(
 /** Native Linux host attachment of registered packages on managed Docker. */
 export class RuntimeToolPacks {
   private pending: Promise<unknown> = Promise.resolve();
+  private directoryLock?: FileHandle;
+  private readonly downloadPins = new Map<string, number>();
   private readonly sessions = new Map<
     string,
     ReturnType<typeof createLocalToolServer>
@@ -368,6 +378,7 @@ export class RuntimeToolPacks {
       directory: string;
       packs: Readonly<Record<string, readonly string[]>>;
       registry?: ToolRegistry | undefined;
+      cache?: ToolCachePolicy | undefined;
       session?:
         | Readonly<{
             cli: z.infer<typeof managedCliSchema>;
@@ -377,6 +388,67 @@ export class RuntimeToolPacks {
         | undefined;
     }>,
   ) {}
+
+  public async claimDirectory(): Promise<void> {
+    if (this.directoryLock) return;
+    await assertProtectedDirectory(this.config.directory);
+    this.directoryLock = await lockToolDirectory(this.config.directory);
+  }
+
+  /** Runs usage-based maintenance on the same queue as pull, mount and release. */
+  public startCacheMaintenance(): (() => void) | undefined {
+    const policy = this.config.cache;
+    if (!policy) return undefined;
+    let pending = false;
+    const schedule = () => {
+      if (pending) return;
+      pending = true;
+      void this.serialize(async () => {
+        try {
+          await this.pruneDownloads(policy);
+        } catch {
+          process.stderr.write(
+            "Docker tool download cache could not be pruned\n",
+          );
+        } finally {
+          pending = false;
+        }
+      });
+    };
+    schedule();
+    const timer = setInterval(schedule, policy.sweepIntervalSeconds * 1000);
+    timer.unref();
+    return () => clearInterval(timer);
+  }
+
+  private async pruneDownloads(policy: ToolCachePolicy): Promise<void> {
+    const root = join(this.config.directory, "downloads");
+    if (
+      !(await lstat(root).catch((error: unknown) => {
+        if (!isAbsent(error)) throw error;
+        return undefined;
+      }))
+    )
+      return;
+    await this.assertIdentity(this.identity);
+    await assertProtectedDirectory(root);
+    const inUse = new Set(await attachedToolDiskPaths());
+    for (const digest of this.downloadPins.keys())
+      inUse.add(join(this.downloadDirectory(digest.slice(7)), "disk.ext4"));
+    await pruneToolDownloads(root, policy, inUse, Date.now());
+  }
+
+  private pinDownload(digest: string): Promise<() => void> {
+    return this.serialize(async () => {
+      assertCommandActive();
+      this.downloadPins.set(digest, (this.downloadPins.get(digest) ?? 0) + 1);
+      return () => {
+        const count = this.downloadPins.get(digest) ?? 0;
+        if (count <= 1) this.downloadPins.delete(digest);
+        else this.downloadPins.set(digest, count - 1);
+      };
+    });
+  }
 
   /** Reopens the Unix endpoints of prepared allocations after an Agent restart. */
   public async restoreSessions(): Promise<void> {
@@ -871,7 +943,12 @@ export class RuntimeToolPacks {
       packages: frozen.packages,
       root: source,
       probe,
-      prepareImage: (digest, sourceRef) => this.ensureImage(digest, sourceRef),
+      prepareImage: (digest, sourceRef) =>
+        this.serialize(async () => {
+          assertCommandActive();
+          await this.ensureImage(digest, sourceRef);
+        }),
+      pinImage: (digest) => this.pinDownload(digest),
       loadActivation: (release, fetch) =>
         this.loadActivation(state, release, fetch),
       bin: join(state, "bin"),
@@ -1066,10 +1143,7 @@ export class RuntimeToolPacks {
       )
     )
       return false;
-    await this.assertLoopMount(
-      cache,
-      join(this.config.directory, "images", digest.slice(7) + ".ext4"),
-    );
+    await this.assertLoopMount(cache);
     const current = await this.owner(action, source, purpose);
     return current.pid === before.pid && current.startedAt === before.startedAt;
   }
@@ -1156,7 +1230,15 @@ export class RuntimeToolPacks {
       if (!isAbsent(error)) throw error;
     }
     if (!fetch) return undefined;
-    const declaration = await this.config.registry?.declaration(digest, source);
+    const declaration = await this.serialize(async () => {
+      assertCommandActive();
+      const registry = this.config.registry;
+      if (!registry) return undefined;
+      const directory = this.config.cache
+        ? await this.prepareDownloadDirectory(digest)
+        : undefined;
+      return registry.declaration(digest, source, directory);
+    });
     if (!declaration?.activation || declaration.version !== version)
       throw new Error("The pinned tool release has no matching activation");
     const temporary = cached + "." + randomUUID();
@@ -1179,18 +1261,44 @@ export class RuntimeToolPacks {
   private async ensureImage(
     digest: string,
     source?: ToolPackOciSource,
-  ): Promise<void> {
+  ): Promise<string> {
     const images = join(this.config.directory, "images");
     await mkdir(images, { mode: 0o700, recursive: true });
     await assertProtectedDirectory(images);
     const path = join(images, digest.slice(7) + ".ext4");
     try {
       await verifyImage(path, digest);
+      return path;
+    } catch (error) {
+      if (!isAbsent(error)) throw error;
+    }
+    const directory = this.downloadDirectory(digest.slice(7));
+    const download = join(directory, "disk.ext4");
+    try {
+      await assertProtectedDirectory(directory);
+      await verifyImage(download, digest);
     } catch (error) {
       if (!isAbsent(error) || !this.config.registry) throw error;
-      await this.config.registry.download(digest, path, source);
-      await verifyImage(path, digest);
+      await this.prepareDownloadDirectory(digest);
+      await this.config.registry.download(digest, download, source, directory);
+      await verifyImage(download, digest);
     }
+    const now = new Date();
+    await utimes(directory, now, now);
+    return download;
+  }
+
+  private async prepareDownloadDirectory(digest: string): Promise<string> {
+    const directory = this.downloadDirectory(digest.slice(7));
+    await mkdir(directory, { mode: 0o700, recursive: true });
+    await assertProtectedDirectory(directory);
+    const now = new Date();
+    await utimes(directory, now, now);
+    return directory;
+  }
+
+  private downloadDirectory(hex: string): string {
+    return join(this.config.directory, "downloads", hex);
   }
 
   /**
@@ -1313,13 +1421,22 @@ export class RuntimeToolPacks {
       : undefined;
     if (!pinned && !digests?.includes(digest))
       throw new Error("Tool digest is not registered on this Runtime");
-    const images: string = join(this.config.directory, "images");
-    const image: string = join(images, `${digest.slice(7)}.ext4`);
-    await this.ensureImage(digest, source);
     const point: string = join(this.config.directory, "cache", digest.slice(7));
     let loopAttempted = false;
     try {
-      if (!exactMount(await this.mounts(), point)) {
+      const existing = exactMount(await this.mounts(), point);
+      const image = existing
+        ? await this.assertLoopMount(existing)
+        : await this.ensureImage(digest, source);
+      if (existing) {
+        await verifyImage(image, digest);
+        if (
+          image === join(this.downloadDirectory(digest.slice(7)), "disk.ext4")
+        ) {
+          const now = new Date();
+          await utimes(dirname(image), now, now);
+        }
+      } else {
         await mkdir(point, { mode: 0o755, recursive: true });
         await assertProtectedDirectory(point);
         loopAttempted = true;
@@ -1379,9 +1496,9 @@ export class RuntimeToolPacks {
    */
   private async assertLoopMount(
     mount: Mount,
-    backing: string,
+    backing?: string,
     retiring = false,
-  ): Promise<void> {
+  ): Promise<string> {
     if (
       mount.fs !== "ext4" ||
       mount.root !== "/" ||
@@ -1396,14 +1513,25 @@ export class RuntimeToolPacks {
     const backingFile = (
       await readFile(join(device, "loop/backing_file"), "utf8")
     ).trim();
+    const actual = retiring
+      ? backingFile.replace(/ \(deleted\)$/u, "")
+      : backingFile;
+    const hex = basename(mount.point);
+    const expected =
+      backing === undefined
+        ? [
+            join(this.config.directory, "images", hex + ".ext4"),
+            join(this.downloadDirectory(hex), "disk.ext4"),
+          ]
+        : [backing];
     if (
       (await readFile(join(device, "ro"), "utf8")).trim() !== "1" ||
-      (backingFile !== backing &&
-        !(retiring && backingFile === backing + " (deleted)"))
+      !expected.includes(actual)
     )
       throw new Error(
         "Tool cache loop device does not match the immutable backing image",
       );
+    return actual;
   }
 
   /**
@@ -1566,7 +1694,7 @@ export class RuntimeToolPacks {
     );
     if (!cache || exactMount(rows, cache.point) !== cache)
       throw new Error("Tool binding does not use the host's managed cache");
-    await this.assertLoopMount(cache, this.cacheImage(cache), true);
+    await this.assertLoopMount(cache, undefined, true);
     let verified = false;
     try {
       await runFixedCommand("umount", ["--", target]);
@@ -1609,8 +1737,16 @@ export class RuntimeToolPacks {
           .length === 1
       ) {
         try {
-          await this.assertLoopMount(cache, this.cacheImage(cache), true);
+          await this.assertLoopMount(cache, undefined, true);
           await this.unmountTarget(cache.point);
+          const now = new Date();
+          await utimes(
+            this.downloadDirectory(basename(cache.point)),
+            now,
+            now,
+          ).catch((error: unknown) => {
+            if (!isAbsent(error)) throw error;
+          });
         } catch {
           process.stderr.write(
             "An unused Docker tool cache could not be reclaimed\n",
@@ -1631,19 +1767,6 @@ export class RuntimeToolPacks {
       (row: Mount): boolean =>
         dirname(row.point) === directory &&
         /^[a-f0-9]{64}$/u.test(basename(row.point)),
-    );
-  }
-
-  /**
-   * Maps a digest-based cache mount path back to its staged image path.
-   * @param cache - Mount confined to the configured digest cache directory.
-   * @returns The corresponding immutable backing image path.
-   */
-  private cacheImage(cache: Mount): string {
-    return join(
-      this.config.directory,
-      "images",
-      `${basename(cache.point)}.ext4`,
     );
   }
 

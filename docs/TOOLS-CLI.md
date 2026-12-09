@@ -57,7 +57,25 @@ Python 的 `3.14.11-r1` 是 OCI 打包修订，租约内的工具版本仍是 `3
 
 工具版本的入口共用一个激活记录。探测通过且入口全部写入后，该版本才可执行。Agent 恢复时撤回未完成发布或停用的入口。重试只复用同一个容器进程已通过的探测。容器重启时，必需工具重新探测，上一进程的按需入口在工作负载启动前撤回。卸载回执丢失后，Runtime 仍会在原命名空间确认绑定消失，再回收已无引用的循环设备。租约归还也会处理已脱离但尚未回收的工具盘。
 
-冷拉取使用 `toolPacks.registry`。把 `origin` 设为节点可达的 Registry 地址，支持 HTTPS 和回环上的 HTTP。Basic Auth 通过 `credentialsFile` 指向只允许 root 访问的 JSON 文件，字段为 `username` 和 `password`。预置 CLI 和沿用本地命令配置的工具可在 Registry 的 `releases` 声明磁盘摘要对应的 `repository` 和 `manifestDigest`。节点校验 OCI 清单、工具声明、Linux 平台和 ext4 摘要后，再把完整磁盘写入可复用缓存。租约回收时释放挂载和循环设备，已校验的磁盘文件可供后续租约使用。
+## 节点工具缓存
+
+冷拉取使用 `toolPacks.registry`。把 `origin` 设为节点可达的 Registry 地址，支持 HTTPS 和回环上的 HTTP。Basic Auth 通过 `credentialsFile` 指向只允许 root 访问的 JSON 文件，字段为 `username` 和 `password`。预置 CLI 和沿用本地命令配置的工具可在 Registry 的 `releases` 声明磁盘摘要对应的 `repository` 和 `manifestDigest`。
+
+`toolPacks.directory` 是执行节点上由 Runtime Agent 独占管理的持久目录。Agent 在提供工具服务前取得目录锁，进程退出后由内核释放。Linux Docker 节点将 Registry 下载写入 `downloads/<磁盘 SHA-256 十六进制>/disk.ext4`，将同一磁盘的 OCI 清单和工具声明按 Registry、仓库及清单摘要缓存。读取仍校验清单和声明摘要、Linux 平台与磁盘摘要。只要已有完整缓存，新租约就可以在 Registry 暂时不可用时使用冻结版本。管理员预置盘与早期版本存入 `images/` 的盘仍可使用，由管理员管理。
+
+同一节点可以将一份 ext4 只读挂载在 `cache/<磁盘 SHA-256 十六进制>`，再绑定到各租约代次各自的 `/opt/hitchlet-tools`。最后一个引用释放后可回收绑定和循环设备，磁盘文件继续留在下载缓存。下载、挂载和淘汰共用 Runtime 的执行队列。每个进行中的 `prepare` 或 `mount` 从读取 OCI 声明到操作完成都持有临时引用。淘汰时读取 Linux 内核的循环设备后端文件，以覆盖宿主端绑定已经撤销、来宾命名空间仍保留引用的情况。完成后没有活动挂载的 `prepare` 会留下一份可复用缓存，后续 `mount` 在需要时重新准备。
+
+`toolPacks.cache` 可配置下列字段。省略字段时使用默认值。
+
+| 配置                   |              默认值 | 行为                                                                                       |
+| ---------------------- | ------------------: | ------------------------------------------------------------------------------------------ |
+| `idleTtlSeconds`       |      604800（7 天） | 无活动引用且自上次准备、复用或最终释放后超过此时间的下载可以淘汰。                         |
+| `maxBytes`             | 8589934592（8 GiB） | 下载缓存的软上限。超过后按最后使用时间从旧到新淘汰无引用条目，活跃工具可以暂时超过该容量。 |
+| `sweepIntervalSeconds` |                  60 | Agent 恢复后和每个周期检查缓存。临时下载文件在写入中断后由下一次检查清理。                 |
+
+这套淘汰只管理执行节点的 `downloads/`。Controller 在 `/var/lib/hitchlet` 的数据卷与 Registry 存储都有各自的生命周期。VM 可以沿用按摘要缓存及按租约保留引用的契约，各 Provider 仍需实现来宾磁盘交付和卸载确认。
+
+## Linux 运行与验收
 
 使用现有 Alpine 工具包的 Ubuntu 节点可以在 `toolSession` 设置 `musl: true`。Runtime Agent 用 `toolPacks.session.muslLoader` 核对宿主机上对应架构的加载器路径和 SHA-256，Provider 再把加载器只读绑定到工作负载的标准路径。Runtime 实际执行包内的每个已声明程序，可用一组共用的探测参数，也可按程序指定。全部通过后才发布命令入口。探测失败返回 `tool_execution_unconfirmed`，启动工具探测失败时无法获得交付回执。
 
