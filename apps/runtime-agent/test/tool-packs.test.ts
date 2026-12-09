@@ -7,6 +7,7 @@ import {
 } from "@hitchlet/contracts/internal";
 import { afterEach, expect, it, vi } from "vitest";
 import { RuntimeToolPacks, workloadHasStarted } from "../src/tool-packs.js";
+import { withCommandDeadline } from "../src/command-exec.js";
 
 const fixture = vi.hoisted(() => ({
   binds: new Map<string, string>(),
@@ -15,6 +16,10 @@ const fixture = vi.hoisted(() => ({
   bytes: Buffer.from("scoped tool fixture"),
   image: "",
   loseFirstPrivateCommand: false,
+  mountObserved: undefined as ((stage: "loop" | "bind") => void) | undefined,
+  unmountObserved: undefined as ((target: string) => void) | undefined,
+  guestOnlyMounts: new Set<string>(),
+  detachedDirectories: new Set<string>(),
   operations: [] as string[][],
   processes: new Map<string, string>(),
 }));
@@ -59,7 +64,9 @@ vi.mock("node:fs/promises", async (original) => ({
   rmdir: vi.fn().mockResolvedValue(undefined),
   readdir: async (directory: string) => {
     const prefix: string = `${directory}/`;
-    return [...fixture.binds.keys()]
+    return [
+      ...new Set([...fixture.binds.keys(), ...fixture.detachedDirectories]),
+    ]
       .filter((target: string): boolean => target.startsWith(prefix))
       .map((target: string): string => target.slice(prefix.length))
       .filter((name: string): boolean => !name.includes("/"))
@@ -125,7 +132,10 @@ vi.mock("node:fs/promises", async (original) => ({
     }
     const scope: string =
       path === "/proc/30001/mountinfo" ? "first-1" : "second-1";
-    const packPaths: readonly string[] = [...fixture.binds.keys()]
+    const packPaths: readonly string[] = [
+      ...fixture.binds.keys(),
+      ...fixture.guestOnlyMounts,
+    ]
       .filter((target: string): boolean => target.includes(`/${scope}/`))
       .map((target: string): string =>
         target.slice(target.lastIndexOf("/") + 1),
@@ -163,8 +173,10 @@ vi.mock("../src/command-exec.js", async (original) => ({
   ): Promise<void> => {
     fixture.operations.push([name, ...args]);
     const target: string = args.at(-1)!;
-    if (name === "umount") fixture.binds.delete(target);
-    else if (args[0] === "--make-private") {
+    if (name === "umount") {
+      fixture.binds.delete(target);
+      fixture.unmountObserved?.(target);
+    } else if (args[0] === "--make-private") {
       if (fixture.loseFirstPrivateCommand) {
         fixture.loseFirstPrivateCommand = false;
         throw new Error("Interrupted before isolating the new self-bind");
@@ -175,10 +187,12 @@ vi.mock("../src/command-exec.js", async (original) => ({
     else if (args[0] === "-t") {
       fixture.image = args.at(-2)!;
       fixture.binds.set(target, "/dev/loop8");
+      fixture.mountObserved?.("loop");
     } else if (args[0] === "--bind") {
       fixture.binds.set(target, fixture.binds.get(args[1]!) ?? args[1]!);
       if (args[1] === target)
         fixture.shared.set(target, fixture.shared.get("/")!);
+      else fixture.mountObserved?.("bind");
     }
   },
 }));
@@ -191,6 +205,10 @@ afterEach(() => {
   fixture.retired.clear();
   fixture.image = "";
   fixture.loseFirstPrivateCommand = false;
+  fixture.mountObserved = undefined;
+  fixture.unmountObserved = undefined;
+  fixture.guestOnlyMounts.clear();
+  fixture.detachedDirectories.clear();
   fixture.operations.length = 0;
 });
 
@@ -471,6 +489,122 @@ it("collects an orphaned loop mount during Agent restart", async () => {
   fixture.image = `${directory}/images/${digest.slice(7)}.ext4 (deleted)`;
   fixture.binds.set(cache, "/dev/loop8");
   await makeWorker().restoreSessions();
+  expect(fixture.binds.has(cache)).toBe(false);
+});
+
+it.each(["loop", "bind"] as const)(
+  "reclaims a new %s mount when cancellation wins before readback",
+  async (interrupted) => {
+    const { directory, first, attachFirst, owners, makeWorker } =
+      setupRuntime();
+    const worker = makeWorker();
+    const controller = new AbortController();
+    await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+    owners.add("first");
+    fixture.mountObserved = (stage) => {
+      if (stage === interrupted) controller.abort();
+    };
+    await expect(
+      withCommandDeadline(
+        Date.now() + 25_000,
+        () => worker.execute(attachFirst),
+        controller.signal,
+      ),
+    ).rejects.toThrow("Fixed command timed out");
+    expect([...fixture.binds.keys()]).toEqual([
+      `${directory}/allocations/first-1`,
+    ]);
+  },
+);
+
+it.each([RuntimeToolPackKind.Detach, RuntimeToolPackKind.Release] as const)(
+  "reclaims the idle loop after an interrupted %s whose bind already disappeared",
+  async (kind) => {
+    const { directory, first, attachFirst, owners, makeWorker } =
+      setupRuntime();
+    const worker = makeWorker();
+    const target = `${directory}/allocations/first-1/shell-tools`;
+    const request =
+      kind === RuntimeToolPackKind.Detach
+        ? {
+            ...first,
+            kind,
+            toolId: attachFirst.toolId,
+            containerId: attachFirst.containerId,
+          }
+        : { ...first, kind };
+    await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+    owners.add("first");
+    await worker.execute(attachFirst);
+    if (kind === RuntimeToolPackKind.Release) owners.delete("first");
+    fixture.unmountObserved = (removed) => {
+      if (removed === target)
+        throw new Error("Native unmount response was lost");
+    };
+    await expect(worker.execute(request)).rejects.toThrow(/response was lost/u);
+    expect(fixture.binds.has(target)).toBe(false);
+    fixture.unmountObserved = undefined;
+    await expect(worker.execute(request)).resolves.toMatchObject({ kind });
+    expect(
+      [...fixture.binds.keys()].filter((path) => path.includes("/cache/")),
+    ).toEqual([]);
+  },
+);
+
+it("retains the loop until the original container confirms unmount", async () => {
+  const { directory, digest, first, attachFirst, owners, makeWorker } =
+    setupRuntime();
+  const worker = makeWorker();
+  const target = `${directory}/allocations/first-1/shell-tools`;
+  const request = {
+    ...first,
+    kind: RuntimeToolPackKind.Detach as const,
+    toolId: attachFirst.toolId,
+    containerId: attachFirst.containerId,
+  };
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+  owners.add("first");
+  await worker.execute(attachFirst);
+  fixture.unmountObserved = (removed) => {
+    if (removed === target) fixture.guestOnlyMounts.add(target);
+  };
+  await expect(worker.execute(request)).rejects.toThrow(
+    /not visible in the original container/u,
+  );
+  const cache = `${directory}/cache/${digest.slice(7)}`;
+  expect(fixture.binds.has(cache)).toBe(true);
+  fixture.guestOnlyMounts.delete(target);
+  await expect(worker.execute(request)).resolves.toMatchObject({
+    kind: RuntimeToolPackKind.Detach,
+  });
+  expect(fixture.binds.has(cache)).toBe(false);
+});
+
+it("reclaims a retired workload's pending loop from an already detached tool directory", async () => {
+  const { directory, digest, first, attachFirst, owners, makeWorker } =
+    setupRuntime();
+  const worker = makeWorker();
+  const target = `${directory}/allocations/first-1/shell-tools`;
+  const cache = `${directory}/cache/${digest.slice(7)}`;
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+  owners.add("first");
+  await worker.execute(attachFirst);
+  fixture.unmountObserved = (path) => {
+    if (path === target) fixture.guestOnlyMounts.add(path);
+  };
+  await expect(
+    worker.execute({
+      ...first,
+      kind: RuntimeToolPackKind.Detach,
+      toolId: attachFirst.toolId,
+      containerId: attachFirst.containerId,
+    }),
+  ).rejects.toThrow(/not visible in the original container/u);
+  expect(fixture.binds.has(cache)).toBe(true);
+  fixture.detachedDirectories.add(target);
+  fixture.guestOnlyMounts.delete(target);
+  owners.delete("first");
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Release });
   expect(fixture.binds.has(cache)).toBe(false);
 });
 

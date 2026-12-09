@@ -6,6 +6,7 @@ import {
   readFile,
   readdir,
   readlink,
+  realpath,
   rename,
   unlink,
   writeFile,
@@ -15,7 +16,9 @@ import { basename, dirname, join } from "node:path";
 import {
   ToolPackIdSchema,
   ToolPackVersionSchema,
+  ToolPackOciSourceSchema,
   toolPackMountPath,
+  type ToolPackActivation,
 } from "@hitchlet/contracts";
 import {
   RuntimeToolPackKind,
@@ -25,8 +28,14 @@ import {
   type RuntimeToolPackResult,
 } from "@hitchlet/contracts/internal";
 import { z } from "zod";
-import { RuntimeToolPacks, verifyImage } from "./tool-packs.js";
-import { FixedCommandFailureError, runFixedCommand } from "./command-exec.js";
+import type { RuntimeToolPacks } from "./tool-packs.js";
+import {
+  assertCommandActive,
+  finishCommandCleanup,
+  FixedCommandFailureError,
+  runFixedCommand,
+  withToolRequestDeadline,
+} from "./command-exec.js";
 
 const invocation = z
   .object({
@@ -34,6 +43,7 @@ const invocation = z
       "prepare",
       "mount",
       "run",
+      "env",
       "deactivate",
       "unmount",
       "ready",
@@ -43,7 +53,7 @@ const invocation = z
   .strict();
 const commandName = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,63}$/u);
 const probeArguments = z.array(z.string().max(256)).max(16);
-const toolRelease = z
+const localToolRelease = z
   .object({
     version: ToolPackVersionSchema,
     digest: runtimeToolDigestSchema,
@@ -68,6 +78,15 @@ const toolRelease = z
     },
     { path: ["probe"], message: "Declare a probe for every executable" },
   );
+const registryToolRelease = z
+  .object({
+    version: ToolPackVersionSchema,
+    digest: runtimeToolDigestSchema,
+    source: ToolPackOciSourceSchema,
+  })
+  .strict();
+const toolRelease = z.union([localToolRelease, registryToolRelease]);
+export type RegistryToolRelease = z.infer<typeof registryToolRelease>;
 export const localToolLaunchPlanSchema = z.record(
   ToolPackIdSchema,
   z.union([
@@ -89,6 +108,7 @@ type ExternalTool = { containerId: string; requestId: string; digest?: string };
 type ToolReply = {
   mountPath?: string;
   command?: string;
+  environment?: Record<string, string>;
   attachment?: AttachResult;
 };
 type Scope = Pick<
@@ -119,6 +139,19 @@ async function optional<T>(work: Promise<T>): Promise<T | undefined> {
     return await work;
   } catch (error) {
     if (!missing(error)) throw error;
+  }
+}
+
+/** Removes temporary publication files left in this allocation by an interrupted Agent. */
+export async function clearStagedToolEntries(bin: string): Promise<void> {
+  for (const entry of (await optional(readdir(bin, { withFileTypes: true }))) ??
+    []) {
+    if (
+      /^\.(?:(?:probe|entry)-)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(
+        entry.name,
+      )
+    )
+      await optional(unlink(join(bin, entry.name)));
   }
 }
 
@@ -178,6 +211,7 @@ export function validateLocalToolLaunchPlan(
     if (versions.size !== releases.length || !versions.has(defaultVersion))
       throw new Error("Invalid release list or default for " + id);
     for (const release of releases) {
+      if (!("commands" in release)) continue;
       for (const alias of Object.keys(release.commands)) {
         if (release.version !== defaultVersion) continue;
         if (claims.has(alias))
@@ -195,7 +229,14 @@ export function createLocalToolServer(
   config: {
     readonly scope: Scope | (() => Promise<Scope>);
     readonly packages: z.input<typeof localToolLaunchPlanSchema>;
-    readonly images: string;
+    readonly prepareImage: (
+      digest: string,
+      source?: RegistryToolRelease["source"],
+    ) => Promise<void>;
+    readonly loadActivation?: (
+      release: RegistryToolRelease,
+      fetch: boolean,
+    ) => Promise<ToolPackActivation | undefined>;
     readonly bin: string;
     readonly guestBin?: string;
     readonly guestCli?: string;
@@ -223,6 +264,7 @@ export function createLocalToolServer(
 ): Server & {
   mountForLease(tool: string, request: ExternalTool): Promise<AttachResult>;
   unmountForLease(tool: string, request: ExternalTool): Promise<void>;
+  recoverEntries(): Promise<void>;
   startupReady(containerId: string): Promise<boolean>;
   resolveRelease(tool: string): { version: string; digest: string } | null;
 } {
@@ -263,12 +305,10 @@ export function createLocalToolServer(
     };
   }
 
-  function activationPaths({
-    toolId,
-    pack,
-    versioned,
-    isDefault,
-  }: ReturnType<typeof locate>) {
+  function activationPaths(
+    { toolId, pack, versioned, isDefault }: ReturnType<typeof locate>,
+    activation?: ToolPackActivation,
+  ) {
     const releaseVersion = versioned ? pack.version : undefined;
     const mountPath = toolPackMountPath(toolId, releaseVersion);
     const view =
@@ -276,45 +316,103 @@ export function createLocalToolServer(
         ? join(guestBin, "..", "views", `${toolId}@${pack.version}`)
         : undefined;
     const publicRoot = view && isDefault ? toolPackMountPath(toolId) : view;
-    const lockName =
-      "." + createHash("sha256").update(mountPath).digest("hex") + ".lock";
+    const stateName =
+      "." + createHash("sha256").update(mountPath).digest("hex");
+    const lockName = stateName + ".lock";
     const lockPath = join(config.bin, lockName);
-    const entries = Object.entries(pack.commands).flatMap(
-      ([alias, command]) => {
-        const names = versioned
-          ? [`${alias}@${pack.version}`, ...(isDefault ? [alias] : [])]
-          : [alias];
-        const destinations = names.map((name) => ({
-          path: join(config.bin, name),
-          entry: `${guestBin}/${name}`,
-        }));
-        if (view && config.root)
-          destinations.push({
-            path: join(
-              config.bin,
-              "..",
-              "views",
-              `${toolId}@${pack.version}`,
-              "bin",
-              command,
-            ),
-            entry: `${view}/bin/${command}`,
-          });
-        const program = `${mountPath}/bin/${command}`;
-        return destinations.map(({ path, entry }) => ({
-          entry,
-          path,
-          command: program,
-          script: `#!/bin/sh\nexec "${guestCli}" tool launch "${guestBin}/${lockName}" "${entry}" "${program}" -- "$@"\n`,
-        }));
-      },
+    const gate = {
+      path: join(config.bin, stateName + ".active"),
+      entry: guestBin + "/" + stateName + ".active",
+    };
+    const withdrawal = join(config.bin, stateName + ".withdrawing");
+    const environment = Object.fromEntries(
+      Object.entries(activation?.environment ?? {}).map(([name, path]) => [
+        name,
+        path === "." ? mountPath : mountPath + "/" + path,
+      ]),
     );
-    return { releaseVersion, mountPath, publicRoot, lockPath, entries };
+    const preamble = Object.entries(environment)
+      .map(([name, value]) => `export ${name}='${value}'\n`)
+      .join("");
+    const scriptFor = (entry: string, program: string) =>
+      `#!/bin/sh\n${preamble}exec "${guestCli}" tool launch "${guestBin}/${lockName}" "${entry}" "${program}" -- "$@"\n`;
+    const commands =
+      "commands" in pack
+        ? Object.entries(pack.commands).map(([alias, name]) => ({
+            alias,
+            name,
+            probe:
+              pack.probe &&
+              (Array.isArray(pack.probe) ? pack.probe : pack.probe[name]),
+          }))
+        : Object.entries(activation?.commands ?? {}).map(
+            ([alias, command]) => ({
+              alias,
+              name: basename(command.path),
+              probe: command.probe,
+            }),
+          );
+    const entries = commands.flatMap(({ alias, name: command, probe }) => {
+      const names = versioned
+        ? [`${alias}@${pack.version}`, ...(isDefault ? [alias] : [])]
+        : [alias];
+      const destinations = names.map((name) => ({
+        path: join(config.bin, name),
+        entry: `${guestBin}/${name}`,
+      }));
+      if (view && config.root)
+        destinations.push({
+          path: join(
+            config.bin,
+            "..",
+            "views",
+            `${toolId}@${pack.version}`,
+            "bin",
+            command,
+          ),
+          entry: `${view}/bin/${command}`,
+        });
+      const program = `${mountPath}/bin/${command}`;
+      return destinations.map(({ path, entry }) => ({
+        alias,
+        entry,
+        path,
+        probe,
+        command: program,
+        script: scriptFor(gate.entry, program),
+        previousScript: scriptFor(entry, program),
+      }));
+    });
+    const defaultEntry = activation
+      ? entries.find(({ alias }) => alias === activation.defaultCommand)
+      : entries[0];
+    return {
+      releaseVersion,
+      mountPath,
+      publicRoot,
+      lockPath,
+      gate,
+      withdrawal,
+      entries,
+      defaultEntry,
+      environment,
+      scriptFor,
+    };
   }
 
-  async function entryAvailable(entry: { path: string; script: string }) {
+  async function entryAvailable(
+    entry: {
+      path: string;
+      script: string;
+      previousScript?: string | undefined;
+    },
+    previousOnly: boolean,
+  ) {
+    const script = await optional(readFile(entry.path, "utf8"));
     return (
-      (await optional(readFile(entry.path, "utf8"))) === entry.script &&
+      script !== undefined &&
+      (script === entry.previousScript ||
+        (!previousOnly && script === entry.script)) &&
       (await access(entry.path, constants.X_OK).then(
         () => true,
         () => false,
@@ -322,16 +420,129 @@ export function createLocalToolServer(
     );
   }
 
-  async function verifyStartup(containerId: string): Promise<boolean> {
+  type EntryPlan = ReturnType<typeof activationPaths>;
+  const publicationRecord = z.tuple([
+    z.string().regex(/^[a-f0-9]{64}$/u),
+    z.number().int().positive(),
+    z.string().min(1),
+  ]);
+
+  function recordFor(
+    containerId: string,
+    owner: { pid: number; startedAt: string },
+  ): string {
+    return JSON.stringify([containerId, owner.pid, owner.startedAt]);
+  }
+
+  async function entriesActive(
+    plan: EntryPlan,
+    expected?: string,
+  ): Promise<boolean> {
+    if (!plan.entries.length) return false;
+    if ((await optional(readFile(plan.withdrawal, "utf8"))) !== undefined)
+      return false;
+    const record = await optional(readFile(plan.gate.path, "utf8"));
+    if (record && record !== expected) {
+      if (expected !== undefined) return false;
+      try {
+        publicationRecord.parse(JSON.parse(record));
+      } catch {
+        return false;
+      }
+    }
+    for (const entry of plan.entries)
+      if (!(await entryAvailable(entry, record === undefined))) return false;
+    return true;
+  }
+
+  async function removePublishedEntries(plan: EntryPlan): Promise<void> {
+    for (const { path, script, previousScript } of plan.entries) {
+      const existing = await optional(readFile(path, "utf8"));
+      if (existing === script || existing === previousScript)
+        await optional(unlink(path));
+    }
+  }
+
+  async function withdrawEntries(plan: EntryPlan): Promise<void> {
+    await mkdir(config.bin, { recursive: true, mode: 0o755 });
+    try {
+      await rename(plan.gate.path, plan.withdrawal);
+    } catch (error) {
+      if (!missing(error)) throw error;
+      try {
+        await writeFile(plan.withdrawal, "", { flag: "wx", mode: 0o444 });
+      } catch (writeError) {
+        if ((writeError as NodeJS.ErrnoException).code !== "EEXIST")
+          throw writeError;
+      }
+    }
+    await removePublishedEntries(plan);
+    await optional(unlink(plan.withdrawal));
+  }
+
+  async function publishEntry(
+    path: string,
+    script: string,
+    mode: number,
+  ): Promise<void> {
+    const temporary = join(config.bin, ".entry-" + randomUUID());
+    try {
+      await writeFile(temporary, script, { flag: "wx", mode });
+      assertCommandActive();
+      await rename(temporary, path);
+    } finally {
+      await optional(unlink(temporary));
+    }
+  }
+
+  async function recoverEntries(expected?: string): Promise<void> {
+    for (const [id, family] of Object.entries(packs)) {
+      for (const pack of "releases" in family ? family.releases : [family]) {
+        let activation: ToolPackActivation | undefined;
+        if ("source" in pack) {
+          try {
+            activation = await config.loadActivation?.(pack, false);
+          } catch {
+            process.stderr.write(
+              "A Docker tool activation record could not be recovered\n",
+            );
+          }
+        }
+        const plan = activationPaths(
+          locate(id + "@" + pack.version),
+          activation,
+        );
+        if (
+          (expected !== undefined &&
+            (await optional(readFile(plan.gate.path, "utf8"))) !== expected) ||
+          !(await entriesActive(plan, expected))
+        ) {
+          await optional(unlink(plan.gate.path));
+          await removePublishedEntries(plan);
+          await optional(unlink(plan.withdrawal));
+        }
+      }
+    }
+  }
+
+  async function verifyStartup(
+    containerId: string,
+    expected?: string,
+  ): Promise<boolean> {
     if (!config.startup) return false;
+    if (!config.startup.required.length) return true;
+    expected ??= recordFor(containerId, await config.inspect());
     for (const tool of config.startup.required) {
       const release = locate(tool);
       const { toolId, pack } = release;
-      const { entries } = activationPaths(release);
-      if (entries.length === 0) return false;
-      for (const entry of entries) {
-        if (!(await entryAvailable(entry))) return false;
-      }
+      const activation =
+        "source" in pack
+          ? await config.loadActivation?.(pack, false)
+          : undefined;
+      if (
+        !(await entriesActive(activationPaths(release, activation), expected))
+      )
+        return false;
       if (
         !(await config.startup.verify(
           containerId,
@@ -349,6 +560,7 @@ export function createLocalToolServer(
     input: z.infer<typeof invocation>,
     external?: ExternalTool,
   ): Promise<ToolReply> {
+    assertCommandActive();
     const lease =
       typeof config.scope === "function" ? await config.scope() : config.scope;
     if (external && external.containerId !== lease.containerId)
@@ -356,16 +568,45 @@ export function createLocalToolServer(
     if (input.action === "ready") {
       if (!config.startup || input.tool !== "hitchlet")
         throw new ToolRequestError("unknown_tool_route", 404);
-      if (!(await verifyStartup(lease.containerId)))
+      const expected = recordFor(lease.containerId, await config.inspect());
+      await recoverEntries(expected);
+      if (!(await verifyStartup(lease.containerId, expected)))
         throw new ToolRequestError("tool_not_active", 409);
+      assertCommandActive();
       await config.startup.confirm(lease.containerId);
       return {};
     }
-    const { toolId, pack, versioned, isDefault } = locate(input.tool);
+    const release = locate(input.tool);
+    const { toolId, pack } = release;
     if (external?.digest !== undefined && external.digest !== pack.digest)
       throw new ToolRequestError("tool_not_granted", 404);
-    const { releaseVersion, mountPath, publicRoot, lockPath, entries } =
-      activationPaths({ toolId, pack, versioned, isDefault });
+    let activation: ToolPackActivation | undefined;
+    if ("source" in pack) {
+      const prepare = input.action === "prepare" || input.action === "mount";
+      try {
+        activation = await config.loadActivation?.(pack, prepare);
+        if (prepare && !activation) throw new Error("Missing tool activation");
+      } catch {
+        if (input.action === "prepare")
+          throw new ToolRequestError("tool_prepare_failed", 503);
+        if (input.action === "mount")
+          throw new ToolRequestError("tool_mount_unconfirmed", 503);
+        throw new ToolRequestError("tool_operation_unconfirmed", 503);
+      }
+    }
+    const plan = activationPaths(release, activation);
+    const {
+      releaseVersion,
+      mountPath,
+      publicRoot,
+      lockPath,
+      gate,
+      entries,
+      defaultEntry,
+      environment,
+      scriptFor,
+    } = plan;
+    assertCommandActive();
     const scope = {
       ...lease,
       requestId: external?.requestId ?? randomUUID(),
@@ -375,20 +616,27 @@ export function createLocalToolServer(
 
     if (input.action === "prepare") {
       try {
-        await verifyImage(
-          join(config.images, pack.digest.slice(7) + ".ext4"),
+        await config.prepareImage(
           pack.digest,
+          "source" in pack ? pack.source : undefined,
         );
       } catch {
         throw new ToolRequestError("tool_prepare_failed", 503);
       }
       return {};
     }
-    if (input.action === "run") {
-      const entry = entries[0];
-      if (!entry || !(await entryAvailable(entry)))
+    if (input.action === "run" || input.action === "env") {
+      if (
+        !defaultEntry ||
+        !(await entriesActive(
+          plan,
+          recordFor(lease.containerId, await config.inspect()),
+        ))
+      )
         throw new ToolRequestError("tool_not_active", 409);
-      return { command: entry.entry };
+      return input.action === "env"
+        ? { environment }
+        : { command: defaultEntry.entry };
     }
     if (input.action === "mount") {
       let attachment: AttachResult;
@@ -405,8 +653,19 @@ export function createLocalToolServer(
         throw new ToolRequestError("tool_mount_unconfirmed", 503);
       }
       const created: string[] = [];
+      let gateCreated = false;
       try {
         const owner = await config.inspect();
+        const record = recordFor(lease.containerId, owner);
+        if (
+          !attachment.created &&
+          (await optional(readFile(gate.path, "utf8"))) === record &&
+          (await entriesActive(plan, record))
+        ) {
+          assertCommandActive();
+          return { mountPath: publicRoot ?? mountPath, attachment };
+        }
+        await withdrawEntries(plan);
         // Tool shims only become visible after the declared programs exist in the workload.
         for (const entry of entries) {
           await access(
@@ -414,64 +673,93 @@ export function createLocalToolServer(
             constants.X_OK,
           );
         }
-        if (pack.probe !== undefined) {
-          const programs = new Set(entries.map(({ command }) => command));
-          if (programs.size === 0 || !config.probe)
-            throw new Error("Missing tool execution probe");
-          try {
-            for (const program of programs) {
-              const args = Array.isArray(pack.probe)
-                ? pack.probe
-                : pack.probe[basename(program)];
-              if (!args) throw new Error("Missing executable probe");
-              await config.probe(lease.containerId, program, args);
-            }
-          } catch {
-            throw new ToolRequestError("tool_execution_unconfirmed", 409);
+        if (activation && config.root) {
+          const root = join(config.root, basename(mountPath));
+          for (const target of [
+            ...Object.values(activation.commands).map(({ path }) => path),
+            ...Object.values(activation.environment ?? {}),
+          ]) {
+            const resolved = await realpath(join(root, target));
+            if (resolved !== root && !resolved.startsWith(root + "/"))
+              throw new Error("Activation target escapes the mounted tool");
           }
         }
-        const current = await config.inspect();
-        if (owner.pid !== current.pid || owner.startedAt !== current.startedAt)
-          throw new Error("Original container changed during tool activation");
         await mkdir(config.bin, { recursive: true, mode: 0o755 });
         try {
           await writeFile(lockPath, "", { flag: "wx", mode: 0o444 });
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
         }
+        if (activation || ("probe" in pack && pack.probe !== undefined)) {
+          if (!config.probe) throw new Error("Missing tool execution probe");
+          try {
+            const probes = new Map(
+              entries.map(({ command, probe }) => [
+                JSON.stringify([command, probe]),
+                { command, probe },
+              ]),
+            );
+            for (const { command, probe: args } of probes.values()) {
+              if (!args) throw new Error("Missing executable probe");
+              if (!activation) {
+                await config.probe(lease.containerId, command, args);
+                continue;
+              }
+              const name = ".probe-" + randomUUID();
+              const stagedPath = join(config.bin, name);
+              const stagedEntry = guestBin + "/" + name;
+              try {
+                await writeFile(stagedPath, scriptFor(stagedEntry, command), {
+                  flag: "wx",
+                  mode: 0o755,
+                });
+                await config.probe(lease.containerId, stagedEntry, args);
+              } finally {
+                await optional(unlink(stagedPath));
+              }
+            }
+          } catch {
+            throw new ToolRequestError("tool_execution_unconfirmed", 409);
+          }
+        }
         for (const entry of new Map(
           entries.map((entry) => [entry.path, entry]),
         ).values()) {
+          assertCommandActive();
           const existing = await optional(readFile(entry.path, "utf8"));
-          if (existing === entry.script) continue;
+          if (
+            existing !== undefined &&
+            (existing === entry.script || existing === entry.previousScript)
+          )
+            continue;
           if (existing !== undefined)
             throw new ToolRequestError("tool_command_conflict", 409);
           const directory = dirname(entry.path);
           await mkdir(directory, { recursive: true, mode: 0o755 });
-          const temporary = join(directory, "." + randomUUID());
-          try {
-            await writeFile(temporary, entry.script, {
-              flag: "wx",
-              mode: 0o755,
-            });
-            await rename(temporary, entry.path);
-            created.push(entry.path);
-          } finally {
-            await optional(unlink(temporary));
-          }
+          await publishEntry(entry.path, entry.script, 0o755);
+          created.push(entry.path);
         }
+        const current = await config.inspect();
+        if (record !== recordFor(lease.containerId, current))
+          throw new Error("Original container changed during tool activation");
+        await publishEntry(gate.path, record, 0o444);
+        gateCreated = true;
+        assertCommandActive();
       } catch (error) {
+        if (gateCreated) await optional(unlink(gate.path));
         for (const path of created) await optional(unlink(path));
         if (attachment.created) {
           try {
-            const owner = await config.inspect();
-            if (!(await toolInUse(owner.pid, mountPath))) {
-              await runtime.execute({
-                ...scope,
-                requestId: randomUUID(),
-                kind: RuntimeToolPackKind.Detach,
-              });
-            }
+            await finishCommandCleanup(async () => {
+              const owner = await config.inspect();
+              if (!(await toolInUse(owner.pid, mountPath))) {
+                await runtime.execute({
+                  ...scope,
+                  requestId: randomUUID(),
+                  kind: RuntimeToolPackKind.Detach,
+                });
+              }
+            });
           } catch {
             // A live or unconfirmed binding remains available for normal unmount.
           }
@@ -481,10 +769,8 @@ export function createLocalToolServer(
       }
       return { mountPath: publicRoot ?? mountPath, attachment };
     }
-    for (const entry of entries) {
-      const existing = await optional(readFile(entry.path, "utf8"));
-      if (existing === entry.script) await optional(unlink(entry.path));
-    }
+    await withdrawEntries(plan);
+    await clearStagedToolEntries(config.bin);
     if (input.action === "deactivate") return {};
     try {
       const before = await config.inspect();
@@ -522,6 +808,7 @@ export function createLocalToolServer(
 
   const server = createServer(async (request, response) => {
     const send = (status: number, value: object): void => {
+      if (response.destroyed) return;
       response.writeHead(status, {
         "content-type": "application/json",
         "cache-control": "no-store",
@@ -545,9 +832,10 @@ export function createLocalToolServer(
       return;
     }
     try {
-      const { attachment: _attachment, ...reply } = await serialized(() =>
-        apply(input),
-      );
+      const { attachment: _attachment, ...reply } =
+        await withToolRequestDeadline(response, () =>
+          serialized(() => apply(input)),
+        );
       send(200, reply);
     } catch (error) {
       if (error instanceof ToolRequestError)
@@ -556,6 +844,7 @@ export function createLocalToolServer(
     }
   });
   return Object.assign(server, {
+    recoverEntries,
     mountForLease: (tool: string, request: ExternalTool) =>
       serialized(async () => {
         const { attachment, mountPath } = await apply(

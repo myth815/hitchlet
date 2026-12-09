@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import {
   chmod,
-  copyFile,
   lstat,
   mkdir,
   open,
@@ -17,10 +16,13 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
+import { pipeline } from "node:stream/promises";
 import {
+  ToolPackActivationSchema,
   ToolPackIdSchema,
   ToolPackVersionSchema,
   toolPackMountPath,
+  type ToolPackOciSource,
 } from "@hitchlet/contracts";
 import {
   RuntimeToolPackKind,
@@ -39,17 +41,22 @@ import {
 } from "@hitchlet/contracts/internal";
 import { z } from "zod";
 import {
-  currentCommandDeadlineMs,
+  assertCommandActive,
+  boundedCommandSignal,
+  finishCommandCleanup,
   runFixedCommand,
   withCommandDeadline,
 } from "./command-exec.js";
 import type { LocalEngine } from "./engine.js";
 import { parseMountInfo } from "./storage.js";
 import {
+  clearStagedToolEntries,
   createLocalToolServer,
   localToolLaunchPlanSchema,
   validateLocalToolLaunchPlan,
+  type RegistryToolRelease,
 } from "./local-tool-session.js";
+import type { ToolRegistry } from "./tool-registry.js";
 
 type ToolAction<K extends RuntimeToolPackKind> = Extract<
   RuntimeToolPackAction,
@@ -78,16 +85,37 @@ type ToolPurpose = z.infer<typeof runtimeToolPurposeSchema>;
 const managedFileSchema = z
   .object({ path: z.string().startsWith("/"), digest: runtimeToolDigestSchema })
   .strict();
+export const managedCliSchema = z.union([
+  managedFileSchema,
+  z
+    .object({
+      diskDigest: runtimeToolDigestSchema,
+      digest: runtimeToolDigestSchema,
+    })
+    .strict(),
+]);
 const frozenSessionSchema = dockerToolSessionSchema.extend({
   purpose: runtimeToolPurposeSchema.optional(),
   packages: localToolLaunchPlanSchema,
-  cli: managedFileSchema,
+  cli: managedCliSchema,
   muslLoader: managedFileSchema.optional(),
 });
 const storedSessionSchema = z.union([
   frozenSessionSchema,
   dockerToolSessionSchema,
 ]);
+const cachedActivationSchema = z
+  .object({
+    version: ToolPackVersionSchema,
+    activation: ToolPackActivationSchema,
+  })
+  .strict();
+type StoredSession = z.infer<typeof storedSessionSchema>;
+
+function sessionRequest(spec: StoredSession) {
+  const { required, musl, startupDigests, startupManifestDigests } = spec;
+  return { required, musl, startupDigests, startupManifestDigests };
+}
 type Mount = ReturnType<typeof parseMountInfo>[number];
 const containerFacts = z.object({
   id: z.string(),
@@ -289,22 +317,24 @@ function allocationToolMount(
  * Verifies the registered immutable Linux disk image has the advertised digest.
  * @param file - Exact file under the protected Runtime image directory.
  * @param digest - Approved content digest with its algorithm prefix.
+ * @param fromReadOnlyMount - Source resides on an already verified immutable mount.
  */
-export async function verifyImage(file: string, digest: string): Promise<void> {
+export async function verifyImage(
+  file: string,
+  digest: string,
+  fromReadOnlyMount = false,
+): Promise<void> {
   const before = await lstat(file, { bigint: true });
   if (
     !before.isFile() ||
-    before.uid !== 0n ||
-    (before.mode & 0o222n) !== 0n ||
+    (!fromReadOnlyMount &&
+      (before.uid !== 0n || (before.mode & 0o222n) !== 0n)) ||
     (await realpath(file)) !== file
   )
     throw new Error("Tool package must be an immutable root-owned image");
-  const remaining: number =
-    (currentCommandDeadlineMs() ?? Date.now() + 20_000) - Date.now();
-  if (remaining <= 0) throw new Error("Tool verification deadline expired");
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(file, {
-    signal: AbortSignal.timeout(remaining),
+    signal: boundedCommandSignal(20_000),
   }))
     hash.update(chunk);
   const after = await lstat(file, { bigint: true });
@@ -337,9 +367,10 @@ export class RuntimeToolPacks {
     private readonly config: Readonly<{
       directory: string;
       packs: Readonly<Record<string, readonly string[]>>;
+      registry?: ToolRegistry | undefined;
       session?:
         | Readonly<{
-            cli: ManagedFile;
+            cli: z.infer<typeof managedCliSchema>;
             muslLoader?: ManagedFile | undefined;
             packages: z.input<typeof localToolLaunchPlanSchema>;
           }>
@@ -372,13 +403,7 @@ export class RuntimeToolPacks {
           ...("purpose" in spec && spec.purpose === "validation"
             ? { purpose: "validation" }
             : {}),
-          session: {
-            required: spec.required,
-            ...(spec.musl === undefined ? {} : { musl: spec.musl }),
-            ...(spec.startupDigests
-              ? { startupDigests: spec.startupDigests }
-              : {}),
-          },
+          session: sessionRequest(spec),
         });
       } catch {
         process.stderr.write(
@@ -472,13 +497,7 @@ export class RuntimeToolPacks {
         allocationId: action.allocationId,
         generation: action.generation,
         ...(purpose === "validation" ? { purpose } : {}),
-        session: {
-          required: spec.required,
-          ...(spec.musl === undefined ? {} : { musl: spec.musl }),
-          ...(spec.startupDigests
-            ? { startupDigests: spec.startupDigests }
-            : {}),
-        },
+        session: sessionRequest(spec),
       });
     }
     const server = this.sessions.get(source);
@@ -609,8 +628,12 @@ export class RuntimeToolPacks {
         ? "validation"
         : "tenant";
     const before = await this.owner(action, source, purpose);
-    if (action.kind === RuntimeToolPackKind.Detach) {
-      const cache = await this.unmountToolBinding(source, target);
+    const manifest = frozenSessionSchema.safeParse(spec);
+    const frozen =
+      manifest.success && Object.hasOwn(manifest.data.packages, toolId)
+        ? manifest.data.packages[toolId]
+        : undefined;
+    const verifyGuestUnmount = async () => {
       const after = await this.owner(action, source, purpose);
       if (
         before.pid !== after.pid ||
@@ -620,79 +643,100 @@ export class RuntimeToolPacks {
         throw new Error(
           "Tool pack detach is not visible in the original container",
         );
-      if (cache) await this.releaseUnusedPacks(new Set([cache.point]));
+    };
+    if (action.kind === RuntimeToolPackKind.Detach) {
+      if (!(await this.unmountToolBinding(source, target, verifyGuestUnmount)))
+        await this.reclaimApprovedCaches(
+          toolId,
+          action.version,
+          manifest.success ? manifest.data.packages : undefined,
+        );
       return runtimeToolPackResultSchema.parse(action);
     }
-    const manifest = frozenSessionSchema.safeParse(spec);
-    const frozen =
-      manifest.success && Object.hasOwn(manifest.data.packages, toolId)
-        ? manifest.data.packages[toolId]
-        : undefined;
-    const approved =
+    const release =
       frozen && "releases" in frozen
-        ? frozen.releases.some(
+        ? frozen.releases.find(
             ({ version, digest }) =>
               version === action.version && digest === action.digest,
           )
-        : false;
-    if (spec && !approved)
+        : undefined;
+    if (spec && !release)
       throw new Error("Tool digest is outside the frozen allocation");
-    const cached: Mount = await this.cachePack(toolId, action.digest, approved);
-    const current = await this.owner(action, source, purpose);
-    if (before.pid !== current.pid || before.startedAt !== current.startedAt)
-      throw new Error("Tool target changed while preparing the package");
-    const created = !allocationToolMount(await this.mounts(), source, target);
-    if (created) {
-      await mkdir(target, { mode: 0o755, recursive: true });
-      await assertProtectedDirectory(target);
-      await runFixedCommand("mount", ["--bind", cached.point, target]);
-    }
-    const after = await this.owner(action, source, purpose);
-    const host: Mount | undefined = allocationToolMount(
-      await this.mounts(),
-      source,
-      target,
+    const sourceRef =
+      release && "source" in release ? release.source : undefined;
+    const cached = await this.cachePack(
+      toolId,
+      action.digest,
+      release !== undefined,
+      sourceRef,
     );
-    const namespace: readonly Mount[] = await this.mounts(after.pid);
-    const mounted: Mount | undefined = exactMount(namespace, mountPath);
-    const containerRoot: Mount | undefined = exactMount(
-      namespace,
-      runtimeToolRoot,
-    );
-    if (
-      before.pid !== after.pid ||
-      before.startedAt !== after.startedAt ||
-      !host ||
-      !mounted ||
-      !containerRoot ||
-      mounted.parentId !== containerRoot.id ||
-      !containerRoot.options.includes("ro") ||
-      host.device !== cached.device ||
-      mounted.device !== cached.device ||
-      host.root !== cached.root ||
-      mounted.root !== cached.root ||
-      host.source !== cached.source ||
-      mounted.source !== cached.source ||
-      host.fs !== "ext4" ||
-      mounted.fs !== "ext4" ||
-      !host.options.includes("ro") ||
-      !mounted.options.includes("ro")
-    )
-      throw new Error(
-        "Tool pack is not mounted read-only in the original container",
+    let bindAttempted = false;
+    try {
+      assertCommandActive();
+      const current = await this.owner(action, source, purpose);
+      if (before.pid !== current.pid || before.startedAt !== current.startedAt)
+        throw new Error("Tool target changed while preparing the package");
+      const created = !allocationToolMount(await this.mounts(), source, target);
+      if (created) {
+        await mkdir(target, { mode: 0o755, recursive: true });
+        await assertProtectedDirectory(target);
+        bindAttempted = true;
+        await runFixedCommand("mount", ["--bind", cached.point, target]);
+      }
+      const after = await this.owner(action, source, purpose);
+      const host: Mount | undefined = allocationToolMount(
+        await this.mounts(),
+        source,
+        target,
       );
-    return runtimeToolPackResultSchema.parse({
-      ...action,
-      ...(action.version === undefined ? {} : { created }),
-      mount: {
-        id: mounted.id,
-        device: mounted.device,
-        source: mounted.source,
-        target: mountPath,
-        filesystem: "ext4",
-        readOnly: true,
-      },
-    });
+      const namespace: readonly Mount[] = await this.mounts(after.pid);
+      const mounted: Mount | undefined = exactMount(namespace, mountPath);
+      const containerRoot: Mount | undefined = exactMount(
+        namespace,
+        runtimeToolRoot,
+      );
+      if (
+        before.pid !== after.pid ||
+        before.startedAt !== after.startedAt ||
+        !host ||
+        !mounted ||
+        !containerRoot ||
+        mounted.parentId !== containerRoot.id ||
+        !containerRoot.options.includes("ro") ||
+        host.device !== cached.device ||
+        mounted.device !== cached.device ||
+        host.root !== cached.root ||
+        mounted.root !== cached.root ||
+        host.source !== cached.source ||
+        mounted.source !== cached.source ||
+        host.fs !== "ext4" ||
+        mounted.fs !== "ext4" ||
+        !host.options.includes("ro") ||
+        !mounted.options.includes("ro")
+      )
+        throw new Error(
+          "Tool pack is not mounted read-only in the original container",
+        );
+      assertCommandActive();
+      return runtimeToolPackResultSchema.parse({
+        ...action,
+        ...(action.version === undefined ? {} : { created }),
+        mount: {
+          id: mounted.id,
+          device: mounted.device,
+          source: mounted.source,
+          target: mountPath,
+          filesystem: "ext4",
+          readOnly: true,
+        },
+      });
+    } catch (error) {
+      await this.reclaimFailedAttachment(
+        cached.point,
+        bindAttempted ? { source, target, verifyGuestUnmount } : undefined,
+      );
+      throw error;
+    }
   }
 
   private async openSession(
@@ -714,19 +758,17 @@ export class RuntimeToolPacks {
       ...action.session,
       musl: action.session.musl === true,
     };
-    const previousDigests = Object.entries(
-      previousSpec?.startupDigests ?? {},
-    ).sort();
-    const requestedDigests = Object.entries(
-      requested.startupDigests ?? {},
-    ).sort();
+    const samePins = (field: "startupDigests" | "startupManifestDigests") =>
+      JSON.stringify(Object.entries(previousSpec?.[field] ?? {}).sort()) ===
+      JSON.stringify(Object.entries(requested[field] ?? {}).sort());
     if (
       previousSpec &&
       (previousPurpose !== purpose ||
         (previousSpec.musl === true) !== requested.musl ||
         JSON.stringify(previousSpec.required) !==
           JSON.stringify(requested.required) ||
-        JSON.stringify(previousDigests) !== JSON.stringify(requestedDigests))
+        !samePins("startupDigests") ||
+        !samePins("startupManifestDigests"))
     )
       throw new Error("Tool session differs from its frozen allocation");
     const frozen =
@@ -748,7 +790,7 @@ export class RuntimeToolPacks {
     const frozenBefore = previousSpec && "packages" in previousSpec;
     if (!frozenBefore && loader && frozen.muslLoader)
       await verifyImage(frozen.muslLoader.path, frozen.muslLoader.digest);
-    await this.installSessionFile(
+    await this.installCli(
       frozen.cli,
       join(state, "bin", basename(runtimeToolCli)),
       previousSpec === undefined,
@@ -772,6 +814,7 @@ export class RuntimeToolPacks {
       }
     }
     if (this.sessions.has(source)) return loader;
+    await clearStagedToolEntries(join(state, "bin"));
     for (const [name, family] of Object.entries(frozen.packages)) {
       if (!("releases" in family))
         throw new Error("Expected versioned release mapping");
@@ -828,7 +871,9 @@ export class RuntimeToolPacks {
       packages: frozen.packages,
       root: source,
       probe,
-      images: join(this.config.directory, "images"),
+      prepareImage: (digest, sourceRef) => this.ensureImage(digest, sourceRef),
+      loadActivation: (release, fetch) =>
+        this.loadActivation(state, release, fetch),
       bin: join(state, "bin"),
       guestBin: runtimeToolBin,
       guestCli: runtimeToolCli,
@@ -856,6 +901,7 @@ export class RuntimeToolPacks {
         },
       },
     });
+    await server.recoverEntries();
     const socketDirectory = await open(state, "r");
     try {
       await new Promise<void>((resolve, reject) => {
@@ -891,12 +937,19 @@ export class RuntimeToolPacks {
   ): z.infer<typeof frozenSessionSchema> {
     const config = this.config.session;
     if (!config) throw new Error("Managed tool CLI is unavailable");
+    if (
+      "diskDigest" in config.cli &&
+      !this.config.packs.hitchlet?.includes(config.cli.diskDigest)
+    )
+      throw new Error("Managed CLI disk is outside the approved tool registry");
     const packages = Object.fromEntries(
       Object.entries(config.packages).map(([name, pack]) => {
         const releases = "releases" in pack ? pack.releases : [pack];
         for (const release of releases) {
           if (
-            release.probe === undefined ||
+            ("source" in release
+              ? !this.config.registry
+              : release.probe === undefined) ||
             !this.config.packs[name]?.includes(release.digest)
           )
             throw new Error(
@@ -944,6 +997,25 @@ export class RuntimeToolPacks {
       if (!session.required.includes(reference) || release?.digest !== digest)
         throw new Error(
           "A required startup tool differs from its frozen digest",
+        );
+    }
+    for (const [reference, manifestDigest] of Object.entries(
+      session.startupManifestDigests ?? {},
+    )) {
+      const [name, version] = reference.split("@");
+      const family =
+        name && Object.hasOwn(packages, name) ? packages[name] : undefined;
+      const release = family?.releases.find(
+        (pack) => pack.version === (version ?? family.defaultVersion),
+      );
+      if (
+        !session.required.includes(reference) ||
+        !release ||
+        !("source" in release) ||
+        release.source.manifestDigest !== manifestDigest
+      )
+        throw new Error(
+          "A required startup tool differs from its frozen OCI manifest",
         );
     }
     return frozenSessionSchema.parse({
@@ -1006,6 +1078,7 @@ export class RuntimeToolPacks {
     file: ManagedFile,
     target: string,
     replaceUncommitted: boolean,
+    fromReadOnlyMount = false,
   ): Promise<void> {
     if (
       !replaceUncommitted &&
@@ -1016,15 +1089,107 @@ export class RuntimeToolPacks {
       await verifyImage(target, file.digest);
       return;
     }
-    await verifyImage(file.path, file.digest);
+    await verifyImage(file.path, file.digest, fromReadOnlyMount);
     const temporary = target + "." + randomUUID();
     try {
-      await copyFile(file.path, temporary);
+      await pipeline(
+        createReadStream(file.path),
+        createWriteStream(temporary, { flags: "wx", mode: 0o500 }),
+        { signal: boundedCommandSignal(20_000) },
+      );
       await chmod(temporary, 0o555);
       await verifyImage(temporary, file.digest);
       await rename(temporary, target);
     } finally {
       await rm(temporary, { force: true });
+    }
+  }
+
+  private async installCli(
+    cli: z.infer<typeof managedCliSchema>,
+    target: string,
+    replaceUncommitted: boolean,
+  ): Promise<void> {
+    if ("path" in cli)
+      return this.installSessionFile(cli, target, replaceUncommitted);
+    if (!replaceUncommitted) {
+      try {
+        await verifyImage(target, cli.digest);
+        return;
+      } catch (error) {
+        if (!isAbsent(error)) throw error;
+      }
+    }
+    const cache = await this.cachePack("hitchlet", cli.diskDigest, true);
+    try {
+      await this.installSessionFile(
+        { path: join(cache.point, "bin", "hitchlet"), digest: cli.digest },
+        target,
+        replaceUncommitted,
+        true,
+      );
+    } finally {
+      await this.releaseUnusedPacks(new Set([cache.point]));
+    }
+  }
+
+  private async loadActivation(
+    state: string,
+    release: RegistryToolRelease,
+    fetch: boolean,
+  ) {
+    const { digest, source, version } = release;
+    const cached = join(
+      state,
+      `activation.${digest.slice(7)}.${source.manifestDigest.slice(7)}.json`,
+    );
+    try {
+      const saved = cachedActivationSchema.parse(
+        JSON.parse(await readFile(cached, "utf8")),
+      );
+      if (saved.version !== version)
+        throw new Error(
+          "The cached activation belongs to another tool version",
+        );
+      return saved.activation;
+    } catch (error) {
+      if (!isAbsent(error)) throw error;
+    }
+    if (!fetch) return undefined;
+    const declaration = await this.config.registry?.declaration(digest, source);
+    if (!declaration?.activation || declaration.version !== version)
+      throw new Error("The pinned tool release has no matching activation");
+    const temporary = cached + "." + randomUUID();
+    try {
+      await writeFile(
+        temporary,
+        JSON.stringify({ version, activation: declaration.activation }),
+        {
+          flag: "wx",
+          mode: 0o600,
+        },
+      );
+      await rename(temporary, cached);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+    return declaration.activation;
+  }
+
+  private async ensureImage(
+    digest: string,
+    source?: ToolPackOciSource,
+  ): Promise<void> {
+    const images = join(this.config.directory, "images");
+    await mkdir(images, { mode: 0o700, recursive: true });
+    await assertProtectedDirectory(images);
+    const path = join(images, digest.slice(7) + ".ext4");
+    try {
+      await verifyImage(path, digest);
+    } catch (error) {
+      if (!isAbsent(error) || !this.config.registry) throw error;
+      await this.config.registry.download(digest, path, source);
+      await verifyImage(path, digest);
     }
   }
 
@@ -1140,6 +1305,7 @@ export class RuntimeToolPacks {
     toolId: string,
     digest: string,
     pinned = false,
+    source?: ToolPackOciSource,
   ): Promise<Mount> {
     const registry = this.config.packs;
     const digests = Object.hasOwn(registry, toolId)
@@ -1148,27 +1314,61 @@ export class RuntimeToolPacks {
     if (!pinned && !digests?.includes(digest))
       throw new Error("Tool digest is not registered on this Runtime");
     const images: string = join(this.config.directory, "images");
-    await assertProtectedDirectory(images);
     const image: string = join(images, `${digest.slice(7)}.ext4`);
-    await verifyImage(image, digest);
+    await this.ensureImage(digest, source);
     const point: string = join(this.config.directory, "cache", digest.slice(7));
-    if (!exactMount(await this.mounts(), point)) {
-      await mkdir(point, { mode: 0o755, recursive: true });
-      await assertProtectedDirectory(point);
-      await runFixedCommand("mount", [
-        "-t",
-        "ext4",
-        "-o",
-        "loop,ro,noload,nosuid,nodev",
-        image,
-        point,
-      ]);
+    let loopAttempted = false;
+    try {
+      if (!exactMount(await this.mounts(), point)) {
+        await mkdir(point, { mode: 0o755, recursive: true });
+        await assertProtectedDirectory(point);
+        loopAttempted = true;
+        await runFixedCommand("mount", [
+          "-t",
+          "ext4",
+          "-o",
+          "loop,ro,noload,nosuid,nodev",
+          image,
+          point,
+        ]);
+      }
+      const cache: Mount | undefined = exactMount(await this.mounts(), point);
+      if (!cache)
+        throw new Error(
+          "Verified tool cache mount was not visible to the host",
+        );
+      await this.assertLoopMount(cache, image);
+      assertCommandActive();
+      return cache;
+    } catch (error) {
+      if (loopAttempted) await this.reclaimFailedAttachment(point);
+      throw error;
     }
-    const cache: Mount | undefined = exactMount(await this.mounts(), point);
-    if (!cache)
-      throw new Error("Verified tool cache mount was not visible to the host");
-    await this.assertLoopMount(cache, image);
-    return cache;
+  }
+
+  private async reclaimFailedAttachment(
+    cache: string,
+    binding?: {
+      source: string;
+      target: string;
+      verifyGuestUnmount: () => Promise<void>;
+    },
+  ): Promise<void> {
+    await finishCommandCleanup(() =>
+      withCommandDeadline(Date.now() + 5_000, async () => {
+        if (binding)
+          await this.unmountToolBinding(
+            binding.source,
+            binding.target,
+            binding.verifyGuestUnmount,
+          );
+        await this.releaseUnusedPacks(new Set([cache]));
+      }),
+    ).catch(() => {
+      process.stderr.write(
+        "Docker tool attachment rollback could not be confirmed\n",
+      );
+    });
   }
 
   /**
@@ -1236,7 +1436,21 @@ export class RuntimeToolPacks {
       },
     );
     if (children.length > 0) await assertProtectedDirectory(source);
-    const caches = new Set<string>();
+    const sessionDirectory = children.find(
+      (child) =>
+        child.isDirectory() && child.name === basename(runtimeToolSessionRoot),
+    );
+    const manifest = sessionDirectory
+      ? frozenSessionSchema.safeParse(
+          await this.storedSession(source).catch(() => undefined),
+        )
+      : undefined;
+    if (sessionDirectory) {
+      const session = this.sessions.get(source);
+      session?.close();
+      session?.closeAllConnections();
+      this.sessions.delete(source);
+    }
     for (const child of children) {
       if (
         child.isSymbolicLink() &&
@@ -1253,17 +1467,7 @@ export class RuntimeToolPacks {
         await rm(alias);
         continue;
       }
-      if (
-        child.isDirectory() &&
-        child.name === basename(runtimeToolSessionRoot)
-      ) {
-        const session = this.sessions.get(source);
-        session?.close();
-        session?.closeAllConnections();
-        this.sessions.delete(source);
-        await rm(join(source, child.name), { recursive: true, force: true });
-        continue;
-      }
+      if (child === sessionDirectory) continue;
       const [tool, version, extra] = child.name.split("@");
       if (
         !child.isDirectory() ||
@@ -1274,18 +1478,53 @@ export class RuntimeToolPacks {
       )
         throw new Error("Unexpected entry under the managed tool root");
       const target = join(source, child.name);
-      const cache = await this.unmountToolBinding(source, target);
-      if (cache) caches.add(cache.point);
+      if (!(await this.unmountToolBinding(source, target)))
+        await this.reclaimApprovedCaches(
+          ToolPackIdSchema.parse(tool),
+          version,
+          manifest?.success ? manifest.data.packages : undefined,
+        );
       await rmdir(target).catch((error: unknown) => {
         if (!isAbsent(error)) throw error;
       });
     }
+    if (sessionDirectory)
+      await rm(join(source, sessionDirectory.name), {
+        recursive: true,
+        force: true,
+      });
     if (allocationRootMount(await this.mounts(), source))
       await this.unmountTarget(source);
     await rmdir(source).catch((error: unknown) => {
       if (!isAbsent(error)) throw error;
     });
-    if (caches.size > 0) await this.releaseUnusedPacks(caches);
+  }
+
+  private async reclaimApprovedCaches(
+    toolId: string,
+    version: string | undefined,
+    packages: z.infer<typeof localToolLaunchPlanSchema> | undefined,
+  ): Promise<void> {
+    const family =
+      packages && Object.hasOwn(packages, toolId)
+        ? packages[toolId]
+        : undefined;
+    const approved =
+      family && "releases" in family
+        ? family.releases
+            .filter((release) => release.version === version)
+            .map(({ digest }) => digest)
+        : Object.hasOwn(this.config.packs, toolId)
+          ? (this.config.packs[toolId] ?? [])
+          : [];
+    if (approved.length)
+      await this.releaseUnusedPacks(
+        new Set(
+          approved.map((digest) =>
+            join(this.config.directory, "cache", digest.slice(7)),
+          ),
+        ),
+      );
   }
 
   /**
@@ -1303,19 +1542,22 @@ export class RuntimeToolPacks {
    * Unmounts the scoped child and verifies that any aliases also disappeared.
    * @param source - Verified allocation mount root.
    * @param target - Exact derived path to the tool binding.
-   * @returns The verified shared cache used by the removed binding.
    */
   private async unmountToolBinding(
     source: string,
     target: string,
-  ): Promise<Mount | undefined> {
+    verifyGuestUnmount?: () => Promise<void>,
+  ): Promise<boolean> {
     const rows: readonly Mount[] = await this.mounts();
     const binding: Mount | undefined = allocationToolMount(
       rows,
       source,
       target,
     );
-    if (!binding) return;
+    if (!binding) {
+      await verifyGuestUnmount?.();
+      return false;
+    }
     const cache: Mount | undefined = this.cacheMounts(rows).find(
       (row: Mount): boolean =>
         row.device === binding.device &&
@@ -1325,12 +1567,31 @@ export class RuntimeToolPacks {
     if (!cache || exactMount(rows, cache.point) !== cache)
       throw new Error("Tool binding does not use the host's managed cache");
     await this.assertLoopMount(cache, this.cacheImage(cache), true);
-    await runFixedCommand("umount", ["--", target]);
-    if (
-      (await this.mounts()).some((row: Mount): boolean => row.point === target)
-    )
-      throw new Error("Tool mount remained after unmount");
-    return cache;
+    let verified = false;
+    try {
+      await runFixedCommand("umount", ["--", target]);
+      if (
+        (await this.mounts()).some(
+          (row: Mount): boolean => row.point === target,
+        )
+      )
+        throw new Error("Tool mount remained after unmount");
+      await verifyGuestUnmount?.();
+      verified = true;
+    } finally {
+      // The kernel may have removed the binding even when its reply was lost.
+      await finishCommandCleanup(() =>
+        withCommandDeadline(Date.now() + 5_000, async () => {
+          if (!verified) await verifyGuestUnmount?.();
+          await this.releaseUnusedPacks(new Set([cache.point]));
+        }),
+      ).catch(() => {
+        process.stderr.write(
+          "Docker tool cache could not be reclaimed after detachment\n",
+        );
+      });
+    }
+    return true;
   }
 
   /** Reclaims unused loop mounts independently of the verified allocation result. */

@@ -1,4 +1,10 @@
 import { z } from "zod";
+import { ToolPackActivationSchema } from "./tool-pack-activation.js";
+
+export {
+  ToolPackActivationSchema,
+  type ToolPackActivation,
+} from "./tool-pack-activation.js";
 
 /** Identifier of the controller's single configurable release registry. */
 export const defaultArtifactSourceId = "registry";
@@ -95,6 +101,14 @@ export const ArtifactTagSchema = z
   .string()
   .regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u);
 
+export const ToolPackOciSourceSchema = z
+  .object({
+    repository: ArtifactRepositorySchema,
+    manifestDigest: OciDigestSchema,
+  })
+  .strict();
+export type ToolPackOciSource = z.infer<typeof ToolPackOciSourceSchema>;
+
 /** User-authored tool declaration. All transport metadata is generated. */
 export const ToolPackDeclarationSchema = z
   .object({
@@ -104,6 +118,8 @@ export const ToolPackDeclarationSchema = z
     os: z.enum(["linux", "darwin", "windows"]).optional(),
     description: z.string().max(1600).optional(),
     writable: z.boolean().optional(),
+    activation: ToolPackActivationSchema.optional(),
+    revision: z.number().int().min(1).max(999999).optional(),
   })
   .strict();
 

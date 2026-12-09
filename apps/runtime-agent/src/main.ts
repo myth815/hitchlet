@@ -4,7 +4,8 @@ import {
 } from "@hitchlet/contracts/internal";
 import { RuntimeStorageFacts } from "./storage.js";
 import { ToolPackIdSchema } from "@hitchlet/contracts";
-import { RuntimeToolPacks } from "./tool-packs.js";
+import { managedCliSchema, RuntimeToolPacks } from "./tool-packs.js";
+import { toolRegistrySchema, ToolRegistry } from "./tool-registry.js";
 import { localToolLaunchPlanSchema } from "./local-tool-session.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
@@ -39,14 +40,10 @@ const configSchema = z
             (packs) => Object.keys(packs).length > 0,
             "A tool registry is required",
           ),
+        registry: toolRegistrySchema.optional(),
         session: z
           .object({
-            cli: z
-              .object({
-                path: z.string().startsWith("/"),
-                digest: runtimeToolDigestSchema,
-              })
-              .strict(),
+            cli: managedCliSchema,
             muslLoader: z
               .object({
                 path: z.string().startsWith("/"),
@@ -105,7 +102,12 @@ async function start(): Promise<void> {
     nativeEngineId: parsed.nativeEngineId,
   };
   const toolPacks = parsed.toolPacks
-    ? new RuntimeToolPacks(identity, engine, parsed.toolPacks)
+    ? new RuntimeToolPacks(identity, engine, {
+        ...parsed.toolPacks,
+        registry: parsed.toolPacks.registry
+          ? new ToolRegistry(parsed.toolPacks.registry)
+          : undefined,
+      })
     : undefined;
   const server = await createRuntimeServer(
     parsed,

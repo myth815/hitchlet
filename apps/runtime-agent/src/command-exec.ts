@@ -1,9 +1,13 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ServerResponse } from "node:http";
 
 const execute = promisify(execFile);
-const commandDeadline = new AsyncLocalStorage<number>();
+const commandScope = new AsyncLocalStorage<{
+  deadlineMs: number;
+  signal?: AbortSignal | undefined;
+}>();
 const COMMAND_TIMEOUT_MS = 5_000;
 
 export class FixedCommandFailureError extends Error {
@@ -35,12 +39,63 @@ export function isFixedCommandTimeout(
 export function withCommandDeadline<T>(
   deadlineMs: number,
   work: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
-  return commandDeadline.run(deadlineMs, work);
+  const parent = commandScope.getStore();
+  return commandScope.run(
+    {
+      deadlineMs: Math.min(deadlineMs, parent?.deadlineMs ?? deadlineMs),
+      signal:
+        parent?.signal && signal
+          ? AbortSignal.any([parent.signal, signal])
+          : (parent?.signal ?? signal),
+    },
+    work,
+  );
+}
+
+export async function withToolRequestDeadline<T>(
+  response: ServerResponse,
+  work: () => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  response.once("close", cancel);
+  if (response.destroyed) cancel();
+  try {
+    return await withCommandDeadline(
+      Date.now() + 25_000,
+      work,
+      controller.signal,
+    );
+  } finally {
+    response.off("close", cancel);
+  }
+}
+
+/** An interrupted operation's rollback receives its own bounded native calls. */
+export function finishCommandCleanup<T>(work: () => Promise<T>): Promise<T> {
+  return commandScope.exit(work);
 }
 
 export function currentCommandDeadlineMs(): number | undefined {
-  return commandDeadline.getStore();
+  return commandScope.getStore()?.deadlineMs;
+}
+
+export function assertCommandActive(): void {
+  const scope = commandScope.getStore();
+  if (scope && (scope.signal?.aborted || scope.deadlineMs <= Date.now()))
+    throw new FixedCommandTimeoutError();
+}
+
+export function boundedCommandSignal(fallbackMs: number): AbortSignal {
+  assertCommandActive();
+  const scope = commandScope.getStore();
+  const remaining = scope ? scope.deadlineMs - Date.now() : fallbackMs;
+  const timeout = AbortSignal.timeout(
+    Math.max(0, Math.min(fallbackMs, remaining)),
+  );
+  return scope?.signal ? AbortSignal.any([scope.signal, timeout]) : timeout;
 }
 
 /** Runs a fixed argv command with a hard kill and no command details in errors. */
@@ -52,7 +107,8 @@ export async function runFixedCommand(
     maxBuffer?: number;
   }> = {},
 ): Promise<{ stdout: string; stderr: string }> {
-  const remaining = commandDeadline.getStore();
+  assertCommandActive();
+  const remaining = currentCommandDeadlineMs();
   const timeout = Math.floor(
     Math.min(
       COMMAND_TIMEOUT_MS,
@@ -67,6 +123,7 @@ export async function runFixedCommand(
       maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
       timeout,
       killSignal: "SIGKILL",
+      signal: commandScope.getStore()?.signal,
     });
   } catch (error) {
     const commandError = error as {

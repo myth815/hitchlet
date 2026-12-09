@@ -1,12 +1,27 @@
-import { mkdtemp, rm, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ToolPackActivation } from "@hitchlet/contracts";
 import {
   RuntimeToolPackKind,
   type RuntimeToolPackAction,
 } from "@hitchlet/contracts/internal";
 import { afterEach, expect, it, vi } from "vitest";
-import { createLocalToolServer } from "../src/local-tool-session.js";
+import {
+  clearStagedToolEntries,
+  createLocalToolServer,
+} from "../src/local-tool-session.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
@@ -15,7 +30,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     access: async (path: string, mode?: number) => {
       if (!path.startsWith("/proc/")) await fs.access(path, mode);
     },
-    readdir: async (path: string) => (path === "/proc" ? [] : fs.readdir(path)),
+    readdir: async (path: string, options?: { withFileTypes: true }) =>
+      path === "/proc"
+        ? []
+        : options
+          ? fs.readdir(path, options)
+          : fs.readdir(path),
     readlink: async (path: string) =>
       path === "/proc/123/ns/pid" ? "pid:[123]" : fs.readlink(path),
   };
@@ -26,10 +46,26 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true });
 });
 
-async function fixture(created: boolean) {
-  const root = await mkdtemp(join(tmpdir(), "hitchlet-tool-session-"));
+async function fixture(created: boolean, oci = false, required = true) {
+  const root = await mkdtemp(
+    join(await realpath(tmpdir()), "hitchlet-tool-session-"),
+  );
   roots.push(root);
   const bin = join(root, ".hitchlet", "bin");
+  const activation: ToolPackActivation = {
+    schemaVersion: 1,
+    defaultCommand: "sample",
+    commands: {
+      sample: { path: "bin/primary", probe: ["--version"] },
+      secondary: { path: "bin/secondary", probe: ["check"] },
+    },
+  };
+  if (oci) {
+    const staged = join(root, "sample@1.0.0", "bin");
+    await mkdir(staged, { recursive: true });
+    for (const name of ["primary", "secondary"])
+      await writeFile(join(staged, name), "", { mode: 0o755 });
+  }
   const digest = "sha256:" + "b".repeat(64);
   const scope = {
     installationId: "fixture",
@@ -57,6 +93,7 @@ async function fixture(created: boolean) {
     };
   });
   const probe = vi.fn(async (_container: string, _program: string) => {});
+  const workload = { pid: 123, startedAt: "start" };
   const verify = vi.fn().mockResolvedValue(true);
   const server = createLocalToolServer(
     { execute },
@@ -69,19 +106,29 @@ async function fixture(created: boolean) {
             {
               version: "1.0.0",
               digest,
-              commands: { sample: "primary", secondary: "secondary" },
-              probe: { primary: ["--version"], secondary: ["check"] },
+              ...(oci
+                ? {
+                    source: {
+                      repository: "fixture/sample",
+                      manifestDigest: "sha256:" + "a".repeat(64),
+                    },
+                  }
+                : {
+                    commands: { sample: "primary", secondary: "secondary" },
+                    probe: { primary: ["--version"], secondary: ["check"] },
+                  }),
             },
           ],
         },
       },
-      images: root,
+      prepareImage: vi.fn(),
+      loadActivation: async () => activation,
       bin,
       root,
-      inspect: async () => ({ pid: 123, startedAt: "start" }),
+      inspect: async () => ({ ...workload }),
       probe,
       startup: {
-        required: ["sample@1.0.0"],
+        required: required ? ["sample@1.0.0"] : [],
         confirm: vi.fn(),
         verify,
       },
@@ -97,6 +144,8 @@ async function fixture(created: boolean) {
         requestId: "3d897482-f84a-4af4-8b11-c696cb904383",
       }),
     probe,
+    server,
+    workload,
     ready: () => server.startupReady(scope.containerId),
     verify,
   };
@@ -118,6 +167,179 @@ it.each([
     expect(session.verify).not.toHaveBeenCalled();
   },
 );
+
+it("replays a verified mount without rerunning its probes", async () => {
+  const session = await fixture(false, true);
+  await session.mount();
+  expect(session.probe).toHaveBeenCalledTimes(2);
+  session.probe.mockRejectedValue(new Error("probe has changed"));
+  await expect(session.mount()).resolves.toMatchObject({
+    mount: { readOnly: true },
+  });
+  expect(session.probe).toHaveBeenCalledTimes(2);
+  expect(await session.ready()).toBe(true);
+});
+
+it("rechecks probes when the same container starts a different workload", async () => {
+  const session = await fixture(false, true);
+  await session.mount();
+  session.workload.pid = 456;
+  session.workload.startedAt = "restarted";
+  session.probe.mockRejectedValueOnce(
+    new Error("new workload cannot run the tool"),
+  );
+  await expect(session.mount()).rejects.toMatchObject({
+    code: "tool_execution_unconfirmed",
+  });
+  expect(await session.ready()).toBe(false);
+  await session.mount();
+  expect(await session.ready()).toBe(true);
+});
+
+it("revokes optional aliases from the previous workload before admitting its restart", async () => {
+  const session = await fixture(false, true, false);
+  await session.mount();
+  session.workload.pid = 456;
+  session.workload.startedAt = "restarted";
+  session.server.listen(0, "127.0.0.1");
+  await once(session.server, "listening");
+  const address = session.server.address();
+  if (!address || typeof address === "string")
+    throw new Error("Fixture listener unavailable");
+  try {
+    const response = await fetch(`http://127.0.0.1:${address.port}/tool`, {
+      method: "POST",
+      body: JSON.stringify({ action: "ready", tool: "hitchlet" }),
+    });
+    expect(response.status).toBe(200);
+    await expect(readFile(join(session.bin, "sample"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await session.mount();
+    expect(session.probe).toHaveBeenCalledTimes(4);
+  } finally {
+    session.server.closeAllConnections();
+    await new Promise<void>((resolve) => session.server.close(() => resolve()));
+  }
+});
+
+it("recovers an interrupted withdrawal of pre-existing local shims", async () => {
+  const session = await fixture(false);
+  await session.mount();
+  const names = await readdir(session.bin);
+  const lock = names.find((name) => name.endsWith(".lock"));
+  if (!lock) throw new Error("No lock for the existing tool");
+  const gate = lock.replace(/\.lock$/u, ".active");
+  for (const name of [
+    "sample",
+    "sample@1.0.0",
+    "secondary",
+    "secondary@1.0.0",
+  ]) {
+    const path = join(session.bin, name);
+    const previous = (await readFile(path, "utf8")).replace(
+      "/" + gate + '"',
+      "/" + name + '"',
+    );
+    await writeFile(path, previous);
+  }
+  await unlink(join(session.bin, gate)).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    },
+  );
+  await writeFile(
+    join(session.bin, lock.replace(/\.lock$/u, ".withdrawing")),
+    "",
+  );
+  await unlink(join(session.bin, "sample@1.0.0"));
+  await session.server.recoverEntries();
+  await expect(readFile(join(session.bin, "sample"))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  await expect(readFile(join(session.bin, "secondary"))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+});
+
+it("keeps an incomplete OCI activation gated and removes it when reopening the session", async () => {
+  const session = await fixture(false, true);
+  await session.mount();
+  const activation = (await readdir(session.bin)).find((name) =>
+    name.endsWith(".active"),
+  );
+  if (!activation) throw new Error("No committed activation");
+  const entry = join(session.bin, "sample");
+  expect(await readFile(entry, "utf8")).toContain("/" + activation + '"');
+  await unlink(join(session.bin, activation));
+  expect(await session.ready()).toBe(false);
+  await session.server.recoverEntries();
+  await expect(readFile(entry)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await session.ready()).toBe(false);
+  await session.mount();
+  expect(await session.ready()).toBe(true);
+  await unlink(join(session.bin, "secondary"));
+  await session.server.recoverEntries();
+  await expect(readFile(join(session.bin, activation))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  await expect(readFile(entry)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("rolls back a new attachment when the caller disconnects during its probe", async () => {
+  const session = await fixture(true);
+  const { promise: probing, resolve: started } = Promise.withResolvers<void>();
+  const { promise: disconnected, resolve: closed } =
+    Promise.withResolvers<void>();
+  const { promise: probeFinished, resolve: finish } =
+    Promise.withResolvers<void>();
+  session.probe.mockImplementationOnce(async () => {
+    started();
+    await probeFinished;
+  });
+  session.server.on("request", (_request, response) =>
+    response.once("close", closed),
+  );
+  session.server.listen(0, "127.0.0.1");
+  await once(session.server, "listening");
+  const address = session.server.address();
+  if (!address || typeof address === "string")
+    throw new Error("Fixture listener unavailable");
+  const controller = new AbortController();
+  const request = fetch(`http://127.0.0.1:${address.port}/tool`, {
+    method: "POST",
+    body: JSON.stringify({ action: "mount", tool: "sample" }),
+    signal: controller.signal,
+  }).catch((error: unknown) => error);
+  try {
+    await probing;
+    controller.abort();
+    await disconnected;
+    finish();
+    await vi.waitFor(() => {
+      expect(session.execute.mock.calls.at(-1)?.[0].kind).toBe(
+        RuntimeToolPackKind.Detach,
+      );
+    });
+    expect(await readdir(session.bin)).not.toContain("sample");
+    expect(await readdir(session.bin)).not.toContain("sample@1.0.0");
+    expect(await request).toMatchObject({ name: "AbortError" });
+  } finally {
+    finish();
+    session.server.closeAllConnections();
+    await new Promise<void>((resolve) => session.server.close(() => resolve()));
+  }
+});
+
+it("clears only staged probe entries", async () => {
+  const bin = await mkdtemp(join(tmpdir(), "hitchlet-tool-probes-"));
+  roots.push(bin);
+  await writeFile(join(bin, ".probe-" + randomUUID()), "interrupted probe");
+  await writeFile(join(bin, "python"), "published command");
+  await writeFile(join(bin, ".probe-description"), "separate file");
+  await clearStagedToolEntries(bin);
+  expect((await readdir(bin)).sort()).toEqual([".probe-description", "python"]);
+});
 
 it.each([true, false])(
   "releases only a newly mounted disk on probe failure (created=%s)",

@@ -14,6 +14,7 @@ import {
 import { equalSecret } from "./canonical.js";
 import type { NetworkWorker } from "./worker.js";
 import { runtimeFailure } from "./diagnostic.js";
+import { withToolRequestDeadline } from "./command-exec.js";
 
 export type ServerConfig = Readonly<{
   host: string;
@@ -88,7 +89,10 @@ export async function createRuntimeServer(
             return;
           }
           try {
-            const result = await toolPacks.execute(action.data);
+            const result = await withToolRequestDeadline(response, () =>
+              toolPacks.execute(action.data),
+            );
+            if (response.destroyed) return;
             response
               .writeHead(200, {
                 "content-type": "application/json",
@@ -96,6 +100,7 @@ export async function createRuntimeServer(
               })
               .end(JSON.stringify(result));
           } catch (error) {
+            if (response.destroyed) return;
             response
               .writeHead(409, {
                 "content-type": "application/json",

@@ -168,11 +168,14 @@ export class LocalEngine {
     program: string,
     args: readonly string[],
   ): Promise<void> {
+    const stagedProbe =
+      /^\/opt\/hitchlet-tools\/\.hitchlet\/bin\/\.probe-[a-f0-9-]{36}$/u;
     if (
       !/^[a-f0-9]{64}$/u.test(containerId) ||
-      !/^\/opt\/hitchlet-tools\/[a-z][a-z0-9-]*(?:@[A-Za-z0-9._-]+)?\/bin\/[a-zA-Z0-9][a-zA-Z0-9._+-]*$/u.test(
-        program,
-      )
+      (!stagedProbe.test(program) &&
+        !/^\/opt\/hitchlet-tools\/[a-z][a-z0-9-]*(?:@[A-Za-z0-9._-]+)?\/bin\/[a-zA-Z0-9][a-zA-Z0-9._+-]*$/u.test(
+          program,
+        ))
     )
       throw new Error("Invalid tool execution probe");
     await this.assertEngineIdentity();

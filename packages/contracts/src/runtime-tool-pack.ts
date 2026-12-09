@@ -27,6 +27,9 @@ export const dockerToolSessionSchema = z
     startupDigests: z
       .record(toolReferenceSchema, runtimeToolDigestSchema)
       .optional(),
+    startupManifestDigests: z
+      .record(toolReferenceSchema, runtimeToolDigestSchema)
+      .optional(),
   })
   .strict();
 export const runtimeToolPurposeSchema = z.enum(["tenant", "validation"]);

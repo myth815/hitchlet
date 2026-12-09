@@ -4,7 +4,7 @@
 
 `hitchlet` 是随 Runtime 交付的 Go 可执行文件，源码和制品配方位于 [hitchlet-toolpacks](https://github.com/myth815/hitchlet-toolpacks/tree/main/tools/hitchlet)。Linux Docker 在启动容器前从受信任制品只读注入 CLI。macOS 和 Windows 受管模板通过各自的初始化入口交付对应的原生程序。CLI 在工作负载用户权限下运行，通过分配专用的本地端点请求 Runtime 执行操作。端点在服务侧绑定分配、代次和实际工作负载，调用方只传工具名和动作。
 
-运行环境按工具实际执行的 OS、架构和 ABI 解析制品。Linux 复用只读 ext4，macOS 的只读 DMG 和 Windows 的只读 VHDX 使用各自的 Runtime 适配。制品解析使用配置的 Registry，分别冻结 OCI 清单摘要和磁盘层摘要。首轮 Linux Docker 验收可使用管理员预置且按磁盘摘要校验的制品。
+运行环境按工具实际执行的 OS、架构和 ABI 解析制品。Linux 使用只读 ext4，macOS 的只读 DMG 和 Windows 的只读 VHDX 使用各自的 Runtime 适配。Linux Docker Runtime 可以读取管理员预置的磁盘，也可以从配置的 Registry 按冻结清单和磁盘摘要下载。
 
 OCI Image Index 的 `manifests[].platform.os` 与 `platform.architecture` 描述实际组合。标准镜像配置也提供 `os` 与 `architecture`。单独发布的 Hitchlet 工具包在自己的声明中沿用这两个字段。直接上传时，ext4 工具包可按格式识别为 Linux，其余格式需要指定目标系统。Docker 与 VM 由部署选择挂载适配器。目录按发布版本聚合，并展示每个实际平台组合。 [OCI Image Index](https://github.com/opencontainers/image-spec/blob/main/image-index.md)
 
@@ -45,7 +45,19 @@ Docker 中 `hitchlet init` 执行时容器已经是 `running`。它通过启动�
 
 Docker 节点在已冻结的 `runtimeProfile.toolSession` 中设置 `required`，例如 `["node@24.22.3", "pnpm@11.25.0"]`。发布验证和正式租约都把镜像原有的入口和参数交给 `hitchlet init`。可按节点在 `startupDigests` 中为所需工具引用指定磁盘摘要，验证和交付都会核对该摘要。交付检查会核对原容器、代次和完整启动配置，并重新读回启动工具的挂载及所有已声明的命令入口。镜像声明了 Docker `HEALTHCHECK` 时，还要等到应用健康状态为 `healthy`。旧的 `toolPacksEnabled` 继续提供原有的只读工具根目录。
 
-Runtime Agent 的 `toolPacks.session.cli` 配置固定 CLI 的宿主机路径和 SHA-256，使用从已验证工具盘提取、由 root 持有的只读可执行文件。 `toolPacks.session.packages` 声明租约可见的工具，每项包含 `defaultVersion` 和 `releases`。每个发布声明包括 `version`、磁盘 `digest`、`commands` 和实际执行的 `probe` 参数。磁盘摘要也须在 Runtime 的 `toolPacks.packs` 批准列表中。每个工具的首个显式启动版本成为该租约的默认版本，其余版本仍有带 `@版本` 的入口。版本、摘要和默认别名写入分配记录，Runtime 重启时沿用记录。
+Runtime Agent 的 `toolPacks.session.cli` 支持 `{ "diskDigest": "sha256:…", "digest": "sha256:…" }`。`diskDigest` 必须在 `toolPacks.packs.hitchlet` 的批准列表中，`digest` 用于独立校验磁盘内的 `bin/hitchlet`。预置 CLI 使用 `{ "path": "/absolute/path/to/hitchlet", "digest": "sha256:…" }`。
+
+`toolPacks.session.packages` 声明租约可见的工具，每项包含 `defaultVersion` 和 `releases`。使用本地命令配置的发布项包含 `version`、磁盘 `digest`、`commands` 和实际执行的 `probe` 参数。磁盘摘要须在 Runtime 的 `toolPacks.packs` 批准列表中。每个工具的首个显式启动版本成为该租约的默认版本，其余版本仍有带 `@版本` 的入口。版本、摘要和默认别名写入分配记录，Runtime 重启时沿用记录。
+
+采用 OCI 声明的发布项使用 `{ version, digest, source: { repository, manifestDigest } }`。分配准备时冻结发布项，启动工具也可以在 `startupManifestDigests` 中显式指定对应清单摘要。运行时第一次准备或挂载工具时，Agent 从冻结的清单读取 `manifest.json` 中的 `activation`，按该版本保存激活声明。之后的运行、就绪检查和卸载使用租约中保存的声明。
+
+`activation` 声明公开命令的包内路径、各命令的探测参数、`defaultCommand` 和可选的路径环境变量。OCI 工具通过实际启动器探测成功后才发布可见命令。Python 可以用 `python`、`python@3.14.11` 或 `hitchlet tool run python@3.14.11 -- --version`。 `hitchlet tool env python@3.14.11 --json` 返回活动版本声明的环境变量，由调用方传给需要这些变量的进程。
+
+Python 的 `3.14.11-r1` 是 OCI 打包修订，租约内的工具版本仍是 `3.14.11`。使用 Hitchlet CLI `0.2.1` 查询工具环境变量。一次挂载的 Registry 读取、校验、绑定和探测共用 25 秒的 Runtime 预算。CLI 断开或请求超过期限时，Runtime 撤回本次新建的入口，并尝试回收本次创建的绑定。
+
+工具版本的入口共用一个激活记录。探测通过且入口全部写入后，该版本才可执行。Agent 恢复时撤回未完成发布或停用的入口。重试只复用同一个容器进程已通过的探测。容器重启时，必需工具重新探测，上一进程的按需入口在工作负载启动前撤回。卸载回执丢失后，Runtime 仍会在原命名空间确认绑定消失，再回收已无引用的循环设备。租约归还也会处理已脱离但尚未回收的工具盘。
+
+冷拉取使用 `toolPacks.registry`。把 `origin` 设为节点可达的 Registry 地址，支持 HTTPS 和回环上的 HTTP。Basic Auth 通过 `credentialsFile` 指向只允许 root 访问的 JSON 文件，字段为 `username` 和 `password`。预置 CLI 和沿用本地命令配置的工具可在 Registry 的 `releases` 声明磁盘摘要对应的 `repository` 和 `manifestDigest`。节点校验 OCI 清单、工具声明、Linux 平台和 ext4 摘要后，再把完整磁盘写入可复用缓存。租约回收时释放挂载和循环设备，已校验的磁盘文件可供后续租约使用。
 
 使用现有 Alpine 工具包的 Ubuntu 节点可以在 `toolSession` 设置 `musl: true`。Runtime Agent 用 `toolPacks.session.muslLoader` 核对宿主机上对应架构的加载器路径和 SHA-256，Provider 再把加载器只读绑定到工作负载的标准路径。Runtime 实际执行包内的每个已声明程序，可用一组共用的探测参数，也可按程序指定。全部通过后才发布命令入口。探测失败返回 `tool_execution_unconfirmed`，启动工具探测失败时无法获得交付回执。
 
@@ -55,9 +67,11 @@ Linux Docker 的验收使用真实引擎、实际只读 ext4、TurboCLI Worker �
 
 ### Linux 验收记录
 
+私仓冷拉取使用独立的 Ubuntu ARM64 Docker 节点和空工具目录。TurboCLI 使用配对 SDK 申请租约，真实 Worker 通过隔离的 Center 会话上报就绪。启动使用从私仓冷拉取的 Hitchlet CLI 0.2.0、Node 24.22.3 和 pnpm 11.25.0。交付后经同一租约按需冷拉取 VS Code 4.104.2，并执行 `code-server --version`。归还租约后读回原容器、网络、卷和工具绑定均已消失，容量占用已释放。
+
 隔离的 ARM64 Docker 环境中，使用真实 TurboCLI Worker、代码服务和 Runtime 挂载实现。Center 会话和租约由独立的验收驱动提供。无 Node 与 pnpm 的 Alpine 容器通过 `hitchlet init` 获得两项只读工具包，随后完成 Worker 注册。VS Code 的磁盘未预置时，挂载请求返回 `tool_mount_unconfirmed`，容器没有该绑定。预置并验证后可挂载并启动 IDE。停用撤下入口，活动 IDE 使卸载返回 `tool_busy`。TurboCLI 正常关闭 IDE 后卸载成功，再次调用也成功。验收前后的容器 ID、启动时间和重启次数一致。
 
-可复跑的 Linux 验收入口是 [acceptance-tool-cli-linux.mjs](../scripts/acceptance-tool-cli-linux.mjs)。驱动需要隔离的 Linux Docker 主机、构建好的 Runtime Agent 和契约依赖、TurboCLI 打包目录、IDE 桥接脚本及已验收的 ARM64 工具包。第三个参数可指定从已验证工具盘挂载出的 `bin/hitchlet`，当前入口需要 0.2.0。Registry 冷下载、原生 VM 适配和强制退出仍需接线和验收。
+预置工具包的 Linux 验收入口是 [acceptance-tool-cli-linux.mjs](../scripts/acceptance-tool-cli-linux.mjs)。驱动需要隔离的 Linux Docker 主机、构建好的 Runtime Agent 和契约依赖、TurboCLI 打包目录、IDE 桥接脚本及已验收的 ARM64 工具包。第三个参数可指定从已验证工具盘挂载出的 `bin/hitchlet`。原生 VM 适配和强制退出仍需独立验收。
 
 ```sh
 HITCHLET_ISOLATED_DOCKER=1 node scripts/acceptance-tool-cli-linux.mjs "$STAGE" "$TOOLPACK_DIST" "$MOUNT/bin/hitchlet"
