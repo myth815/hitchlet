@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { OciDigestSchema, type ArtifactRegistryCredential, type PublishArtifact } from "@hitchlet/contracts";
+import { ghcrOrigin, OciDigestSchema, type ArtifactRegistryCredential, type PublishArtifact } from "@hitchlet/contracts";
 import { z } from "zod";
 import type { ArtifactManifest, ArtifactRegistry, ArtifactUpload } from "./artifact-sources.js";
 
@@ -321,7 +321,9 @@ class RegistrySession
             throw new ArtifactRegistryError("artifact_invalid");
         }
         const put: URL = new URL(location, this.origin);
-        if (put.origin !== this.origin || !put.pathname.startsWith(this.path("/blobs/uploads/")))
+        const standardUpload: boolean = put.pathname.startsWith(this.path("/blobs/uploads/"));
+        const ghcrUpload: boolean = this.origin === ghcrOrigin && put.pathname.startsWith(this.path("/blobs/upload/"));
+        if (put.origin !== this.origin || (!standardUpload && !ghcrUpload))
         {
             throw new ArtifactRegistryError("artifact_invalid");
         }

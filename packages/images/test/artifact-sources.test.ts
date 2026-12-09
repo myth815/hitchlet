@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
-import type { PublishArtifact, SourceArtifact } from "@hitchlet/contracts";
+import { ghcrOrigin, type PublishArtifact, type SourceArtifact } from "@hitchlet/contracts";
 import {
     ArtifactSources, NativeOciRegistry, type ArtifactSourceStore, type ArtifactManifest,
     type ArtifactRegistry, type ArtifactCredentialStore, type ArtifactUpload,
@@ -44,6 +44,7 @@ describe("OCI artifact source review", () =>
     it("removes an encrypted secret that lost the configuration write race", checkLostCredentialEdit);
     it("rejects a manifest body larger than the bounded parser can accept", checkLargeManifest);
     it("disallows automatic redirect of replayable publication bodies", checkUploadRedirect);
+    it("finishes a GHCR blob at its same-repository singular upload path", checkGhcrUploadLocation);
 });
 
 /**
@@ -113,4 +114,31 @@ async function checkUploadRedirect(): Promise<void>
         .rejects.toMatchObject({ reason: "registry_unavailable" });
     expect(fetcher).toHaveBeenCalledTimes(5);
     expect(fetcher.mock.calls.at(-1)?.[1]).toMatchObject({ method: "PUT", redirect: "error" });
+}
+
+/**
+ * Exercises the upload session URI returned by GHCR and reads back the published manifest.
+ */
+async function checkGhcrUploadLocation(): Promise<void>
+{
+    const location: string = `/v2/${input.repository}/blobs/upload/session?state=keep`;
+    let published: string = "";
+    const fetcher: Mock<typeof fetch> = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockResolvedValueOnce(new Response(null, { status: 202, headers: { location } }))
+        .mockResolvedValueOnce(new Response(null, { status: 201 }))
+        .mockResolvedValueOnce(new Response(null, { status: 200 }))
+        .mockResolvedValueOnce(new Response(null, { status: 200 }))
+        .mockImplementationOnce(async (_url, init): Promise<Response> =>
+        {
+            published = String(init?.body);
+            return new Response(null, { status: 201 });
+        })
+        .mockImplementationOnce(async (): Promise<Response> => new Response(published));
+    await expect(new NativeOciRegistry(fetcher).publish(ghcrOrigin, input, upload))
+        .resolves.toMatchObject({ kind: "tool-pack", digest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u) });
+    const put: URL = new URL(location, ghcrOrigin);
+    put.searchParams.set("digest", "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
+    expect(fetcher).toHaveBeenNthCalledWith(4, put, expect.objectContaining({ method: "PUT", redirect: "error" }));
 }
