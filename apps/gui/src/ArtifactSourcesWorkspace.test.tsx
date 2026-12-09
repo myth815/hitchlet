@@ -137,6 +137,78 @@ it("filters readable artifact details and suppresses registry identifiers", asyn
   }
 });
 
+it("shows one row per release with all architectures and filters the grouped rows", async () => {
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  }).artifactSources;
+  const pack: ListedSourceArtifact = {
+    sourceId: "registry",
+    repository: "example/bash",
+    kind: "tool-pack",
+    reference: "5.3.9-linux-arm64",
+    digest: `sha256:${"b".repeat(64)}`,
+    mediaType: "application/vnd.oci.image.manifest.v1+json",
+    sizeBytes: 128,
+    metadata: { name: "bash", version: "5.3.9", architectures: ["arm64"] },
+  };
+  const release = pack.metadata!;
+  vi.spyOn(client, "listForDisplay").mockResolvedValue({
+    sources: [source],
+    artifacts: [
+      pack,
+      {
+        ...pack,
+        reference: "5.3.9-linux-amd64",
+        metadata: {
+          ...release,
+          architectures: ["amd64"],
+          description: "交互式 Shell",
+        },
+      },
+      { ...pack, reference: "stable-arm64" },
+      {
+        ...pack,
+        reference: "5.2.0-linux-arm64",
+        metadata: { ...release, version: "5.2.0" },
+      },
+      { ...pack, repository: "another/bash" },
+    ],
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <ArtifactSourcesWorkspace client={client} onUnauthorized={vi.fn()} />,
+      ),
+    );
+    const table = host.querySelector("table")!;
+    const rows = table.querySelectorAll("tbody tr");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]?.textContent).toContain("交互式 Shell");
+    expect(rows[1]?.textContent).toContain("5.2.0");
+    expect(rows[2]?.textContent).toContain("5.3.9");
+
+    const architecture = host.querySelector<HTMLSelectElement>(
+      'select[aria-label="筛选架构"]',
+    )!;
+    await act(async () => {
+      architecture.value = "amd64";
+      architecture.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(table.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(
+      [...table.querySelectorAll("tbody .architecture-badge")].map(
+        (badge) => badge.textContent,
+      ),
+    ).toEqual(["ARM64", "x86-64"]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
 it("publishes the selected file and refreshes the remote catalogue", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },

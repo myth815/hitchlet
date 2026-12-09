@@ -261,18 +261,52 @@ export function ArtifactSourceSettings({
   );
 }
 
-function displayArtifact(item: ListedSourceArtifact) {
-  const version = item.metadata?.version ?? item.reference;
-  return {
-    ...item,
-    name:
+interface ArtifactRow {
+  readonly key: string;
+  readonly name: string;
+  readonly kind: ArtifactKind;
+  readonly version: string;
+  readonly architectures: Set<string>;
+  readonly descriptions: Set<string>;
+}
+
+function displayArtifacts(
+  items: readonly ListedSourceArtifact[],
+): ArtifactRow[] {
+  const rows = new Map<string, ArtifactRow>();
+  for (const item of items) {
+    if (item.sourceId !== defaultArtifactSourceId) continue;
+    const name =
       item.metadata?.name ??
       item.repository.split("/").at(-1) ??
+      item.repository;
+    const declaredVersion = item.metadata?.version ?? item.reference;
+    const version = /^sha256:/i.test(declaredVersion) ? "" : declaredVersion;
+    const key = JSON.stringify([
       item.repository,
-    version: /^sha256:/i.test(version) ? "" : version,
-    architectures: [...new Set(item.metadata?.architectures)],
-    description: item.metadata?.description ?? "",
-  };
+      item.kind,
+      name,
+      version || item.reference,
+    ]);
+    let row = rows.get(key);
+    if (!row) {
+      row = {
+        key,
+        name,
+        kind: item.kind,
+        version,
+        architectures: new Set(),
+        descriptions: new Set(),
+      };
+      rows.set(key, row);
+    }
+    for (const architecture of item.metadata?.architectures ?? []) {
+      row.architectures.add(architecture);
+    }
+    if (item.metadata?.description)
+      row.descriptions.add(item.metadata.description);
+  }
+  return [...rows.values()];
 }
 
 /** Lists and filters the artifacts currently published to the release registry. */
@@ -304,11 +338,9 @@ export function ArtifactSourcesWorkspace({
     };
   }, [client, report]);
 
-  const artifacts = (catalogue?.artifacts ?? [])
-    .filter((item) => item.sourceId === defaultArtifactSourceId)
-    .map(displayArtifact);
+  const artifacts = displayArtifacts(catalogue?.artifacts ?? []);
   const architectures = [
-    ...new Set(artifacts.flatMap((item) => item.architectures)),
+    ...new Set(artifacts.flatMap((item) => [...item.architectures])),
   ].sort();
   const terms = query
     .normalize("NFKC")
@@ -317,15 +349,14 @@ export function ArtifactSourcesWorkspace({
     .split(/\s+/u)
     .filter(Boolean);
   const matches = artifacts.filter((item) => {
-    if (architecture && !item.architectures.includes(architecture))
-      return false;
+    if (architecture && !item.architectures.has(architecture)) return false;
     const text = [
       item.name,
       artifactKinds[item.kind],
       item.version,
-      item.description,
+      ...item.descriptions,
       ...item.architectures,
-      ...item.architectures.map(architectureLabel),
+      ...Array.from(item.architectures, architectureLabel),
     ]
       .join(" ")
       .normalize("NFKC")
@@ -518,7 +549,7 @@ function ArtifactTable({
   items,
   empty,
 }: {
-  readonly items: readonly ReturnType<typeof displayArtifact>[];
+  readonly items: readonly ArtifactRow[];
   readonly empty: string;
 }) {
   return (
@@ -535,14 +566,14 @@ function ArtifactTable({
         </thead>
         <tbody>
           {items.map((item) => (
-            <tr key={`${item.repository}:${item.reference}`}>
+            <tr key={item.key}>
               <th scope="row">{item.name}</th>
               <td>{artifactKinds[item.kind]}</td>
               <td>{item.version || "—"}</td>
               <td>
-                {item.architectures.length ? (
+                {item.architectures.size ? (
                   <div className="artifact-architectures">
-                    {item.architectures.map((architecture) => (
+                    {Array.from(item.architectures, (architecture) => (
                       <ArchitectureBadge
                         key={architecture}
                         architecture={architecture}
@@ -553,7 +584,7 @@ function ArtifactTable({
                   "—"
                 )}
               </td>
-              <td>{item.description || "—"}</td>
+              <td>{item.descriptions.values().next().value ?? "—"}</td>
             </tr>
           ))}
           {items.length === 0 ? (
