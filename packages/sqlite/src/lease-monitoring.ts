@@ -691,4 +691,7 @@ export class SQLiteLeaseMonitoring {
 }
 
 export { SQLiteSystemProfiles } from "./system-profiles.js";
-export type { SystemProfileRow, SystemProfileTarget } from "./system-profiles.js";
+export type {
+  SystemProfileRow,
+  SystemProfileTarget,
+} from "./system-profiles.js";
