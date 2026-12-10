@@ -1,0 +1,357 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
+)
+
+const deviceSyncInterval = 10 * time.Second
+
+var errDeviceRetired = errors.New("this device registration was retired")
+
+type deviceConfig struct {
+	Controller string `json:"controller"`
+	Identity   string `json:"identity"`
+	Credential string `json:"credential"`
+	Name       string `json:"name,omitempty"`
+}
+
+type deviceProfileSettings struct {
+	Revision        int `json:"revision"`
+	IntervalSeconds int `json:"intervalSeconds"`
+}
+
+type deviceState struct {
+	Type      string                 `json:"type"`
+	MachineID string                 `json:"machineId"`
+	Admission string                 `json:"admission"`
+	Profile   *deviceProfileSettings `json:"profile,omitempty"`
+}
+
+type deviceMessage struct {
+	Type          string               `json:"type"`
+	Identity      string               `json:"identity,omitempty"`
+	Name          string               `json:"name,omitempty"`
+	Inventory     *deviceInventory     `json:"inventory,omitempty"`
+	Profile       *deviceProfileSample `json:"profile,omitempty"`
+	DockerChannel bool                 `json:"dockerChannel,omitempty"`
+}
+
+func controllerURL(value string) (*url.URL, error) {
+	address, err := url.Parse(value)
+	if err != nil || (address.Scheme != "http" && address.Scheme != "https") ||
+		address.Hostname() == "" || address.User != nil ||
+		(address.Path != "" && address.Path != "/") || address.RawQuery != "" || address.Fragment != "" {
+		return nil, errors.New("provide the Controller origin, for example http://controller:14301")
+	}
+	address.Path = ""
+	return address, nil
+}
+
+func newDeviceConfig(controller, name string) deviceConfig {
+	id := make([]byte, 16)
+	rand.Read(id)
+	id[6] = id[6]&0x0f | 0x40
+	id[8] = id[8]&0x3f | 0x80
+	secret := make([]byte, 32)
+	rand.Read(secret)
+	return deviceConfig{
+		Controller: controller,
+		Identity:   fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16]),
+		Credential: base64.RawURLEncoding.EncodeToString(secret),
+		Name:       name,
+	}
+}
+
+func readDeviceConfig(directory string) (deviceConfig, error) {
+	var cfg deviceConfig
+	file, err := os.Open(filepath.Join(directory, "device.json"))
+	if err != nil {
+		return cfg, err
+	}
+	defer file.Close()
+	if err := json.NewDecoder(io.LimitReader(file, 16384)).Decode(&cfg); err != nil {
+		return cfg, fmt.Errorf("read installed device identity: %w", err)
+	}
+	if _, err := controllerURL(cfg.Controller); err != nil || cfg.Identity == "" || cfg.Credential == "" {
+		return cfg, errors.New("installed device identity is incomplete")
+	}
+	return cfg, nil
+}
+
+func createDeviceConfig(directory string, cfg deviceConfig) error {
+	if err := prepareDeviceStateDirectory(directory); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(directory, ".device-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if err := json.NewEncoder(file).Encode(cfg); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Link(file.Name(), filepath.Join(directory, "device.json"))
+}
+
+func installDevice(args []string) error {
+	flags := flag.NewFlagSet("install", flag.ContinueOnError)
+	controller := flags.String("controller", "", "Controller origin")
+	name := flags.String("name", "", "Optional machine display name")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	address, err := controllerURL(*controller)
+	if err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("unexpected install argument")
+	}
+	if err := checkInstallPrivilege(); err != nil {
+		return err
+	}
+	directory := deviceStateDirectory()
+	cfg, err := readDeviceConfig(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		err = createDeviceConfig(directory, newDeviceConfig(address.String(), strings.TrimSpace(*name)))
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		cfg, err = readDeviceConfig(directory)
+	}
+	if err != nil {
+		return err
+	}
+	if cfg.Controller != address.String() {
+		return errors.New("this installation already belongs to " + cfg.Controller)
+	}
+	if err := installDeviceService(directory); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	client := devicechannel.New(*address, cfg.Credential)
+	conn, state, err := connectDevice(ctx, client, cfg, false)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	fmt.Println("Hitchlet device registered:", state.MachineID)
+	return nil
+}
+
+func connectDevice(ctx context.Context, client devicechannel.Client, cfg deviceConfig, enableDocker bool) (*devicechannel.Control, deviceState, error) {
+	var state deviceState
+	inventory, err := collectDeviceInventory(ctx)
+	if err != nil {
+		return nil, state, err
+	}
+	conn, err := client.OpenControl(ctx, "/v1/devices/connect")
+	if err != nil {
+		return nil, state, err
+	}
+	state, err = deviceExchange(conn, deviceMessage{
+		Type: "hello", Identity: cfg.Identity, Name: cfg.Name, Inventory: &inventory, DockerChannel: enableDocker,
+	})
+	if err != nil {
+		_ = conn.Close()
+		return nil, state, err
+	}
+	return conn, state, nil
+}
+
+func deviceExchange(conn *devicechannel.Control, message deviceMessage) (deviceState, error) {
+	var state deviceState
+	if err := conn.Send(message, deviceSyncInterval); err != nil {
+		return state, err
+	}
+	if err := conn.Receive(&state, deviceSyncInterval); err != nil {
+		return state, err
+	}
+	return state, deviceStateError(state)
+}
+
+func deviceStateError(state deviceState) error {
+	switch state.Type {
+	case "state":
+		if state.MachineID == "" {
+			return errors.New("Controller returned an incomplete device state")
+		}
+		return nil
+	case "retired":
+		return errDeviceRetired
+	case "denied":
+		return errors.New("Controller rejected the installed device identity")
+	default:
+		return errors.New("Controller returned an unknown device message")
+	}
+}
+
+type deviceCommandHandler func(context.Context, json.RawMessage) error
+
+func readDeviceControl(ctx context.Context, conn *devicechannel.Control, commands map[string]deviceCommandHandler, states chan<- deviceState) error {
+	for {
+		var raw json.RawMessage
+		if err := conn.Receive(&raw, 3*deviceSyncInterval); err != nil {
+			return err
+		}
+		var state deviceState
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return err
+		}
+		if handler := commands[state.Type]; handler != nil {
+			if err := handler(ctx, raw); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := deviceStateError(state); err != nil {
+			return err
+		}
+		select {
+		case states <- state:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func serveConnection(serviceContext context.Context, cfg deviceConfig, directory string) error {
+	address, err := controllerURL(cfg.Controller)
+	if err != nil {
+		return err
+	}
+	client := devicechannel.New(*address, cfg.Credential)
+	commands := dockerChannelHandlers(serviceContext, client, directory)
+	connectCtx, cancel := context.WithTimeout(serviceContext, 25*time.Second)
+	conn, state, err := connectDevice(connectCtx, client, cfg, len(commands) > 0)
+	cancel()
+	if err != nil {
+		return err
+	}
+	ctx, stop := context.WithCancel(serviceContext)
+	defer stop()
+	defer conn.Close()
+	cleanup := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer cleanup()
+	states := make(chan deviceState)
+	done := make(chan error, 1)
+	go func() { done <- readDeviceControl(ctx, conn, commands, states) }()
+	log.Printf("Device %s connected; admission %s", state.MachineID, state.Admission)
+	nextSampleAt := time.Now()
+	timer := time.NewTimer(nextDeviceSync(state.Profile, nextSampleAt))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-done:
+			return err
+		case <-timer.C:
+			message := deviceMessage{Type: "sync"}
+			if state.Profile != nil && !time.Now().Before(nextSampleAt) {
+				message.Profile = sampleDeviceProfile(state.Profile.Revision)
+				nextSampleAt = time.Now().Add(time.Duration(state.Profile.IntervalSeconds) * time.Second)
+			}
+			if err := conn.Send(message, deviceSyncInterval); err != nil {
+				return err
+			}
+		case next := <-states:
+			if next.Admission != state.Admission {
+				log.Printf("Admission changed to %s", next.Admission)
+			}
+			if next.Profile != nil && (state.Profile == nil || next.Profile.Revision != state.Profile.Revision) {
+				nextSampleAt = time.Now()
+			}
+			state = next
+			timer.Reset(nextDeviceSync(state.Profile, nextSampleAt))
+		}
+	}
+}
+
+func nextDeviceSync(profile *deviceProfileSettings, nextSampleAt time.Time) time.Duration {
+	if profile != nil && profile.IntervalSeconds >= 1 && profile.IntervalSeconds <= 60 {
+		return min(deviceSyncInterval, max(time.Until(nextSampleAt), 0))
+	}
+	return deviceSyncInterval
+}
+
+func runDeviceAgent(ctx context.Context, directory string) error {
+	cfg, err := readDeviceConfig(directory)
+	if err != nil {
+		return err
+	}
+	for ctx.Err() == nil {
+		err := serveConnection(ctx, cfg, directory)
+		if errors.Is(err, errDeviceRetired) {
+			log.Print(err)
+			if directory != deviceStateDirectory() {
+				return nil
+			}
+			if err := retireManagedDocker(ctx, directory); err != nil {
+				return fmt.Errorf("remove managed Docker package: %w", err)
+			}
+			if err := os.RemoveAll(filepath.Join(directory, "tools")); err != nil {
+				return fmt.Errorf("remove retired device tools: %w", err)
+			}
+			if err := removeDeviceService(); err != nil {
+				return fmt.Errorf("remove retired device service: %w", err)
+			}
+			return removeDeviceFile(filepath.Join(directory, "device.json"))
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		log.Printf("Controller connection: %v", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+		}
+	}
+	return nil
+}
+
+func runDeviceService(args []string) error {
+	flags := flag.NewFlagSet("agent", flag.ContinueOnError)
+	state := flags.String("state", deviceStateDirectory(), "Service state directory")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("unexpected agent argument")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), deviceStopSignals()...)
+	defer stop()
+	return runAsDeviceService(ctx, *state)
+}
+
+func runDeviceCommand(ctx context.Context, name string, args ...string) error {
+	out, err := deviceCommandOutput(ctx, name, args...)
+	if err != nil {
+		return fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(out))
+	}
+	return nil
+}

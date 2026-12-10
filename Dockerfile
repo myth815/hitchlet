@@ -1,3 +1,21 @@
+FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS device-build
+WORKDIR /src
+COPY apps/device-agent/go.mod apps/device-agent/go.sum ./
+RUN go mod download
+COPY apps/device-agent/ ./
+RUN --mount=type=cache,target=/root/.cache/go-build set -eu; mkdir /out; \
+    for target in linux macos windows; do \
+      for arch in amd64 arm64; do \
+        os="$target"; ext=""; \
+        if [ "$target" = macos ]; then os=darwin; fi; \
+        if [ "$target" = windows ]; then ext=".exe"; fi; \
+        CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags="-s -w" -o "/out/hitchlet-$target-$arch$ext" .; \
+      done; \
+    done
+
+FROM scratch AS device-artifacts
+COPY --from=device-build /out/ /
+
 FROM node:24.22.0-bookworm AS build
 RUN corepack enable && corepack prepare pnpm@10.28.2 --activate
 WORKDIR /workspace
@@ -40,6 +58,7 @@ LABEL org.opencontainers.image.revision=${HITCHLET_BUILD_REVISION}
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 DATA_DIR=/var/lib/hitchlet GUI_DIR=/app/gui
 WORKDIR /app
 COPY --from=build /out/backend ./
+COPY --from=device-artifacts / ./device
 COPY --from=build /workspace/apps/gui/dist ./gui
 RUN mkdir -p /var/lib/hitchlet && chown node:node /var/lib/hitchlet
 USER node

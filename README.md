@@ -122,6 +122,14 @@ node docs/design/verify-schema.cjs
 
 需要 Node.js 24 LTS 与 pnpm 10；不依赖 OpenClaw 或其他宿主项目。按 [运行手册](docs/runbook.md)从空目录安装依赖、显式初始化 Simulator 并领取测试凭据，再启动 API 与 GUI。开发 GUI 使用 `http://localhost:5173`；构建后可由控制器同源发布。Compose 默认禁用执行器并要求 HTTPS 代理以使用安全会话；真实 Docker 使用已配置密钥的 `compose.docker.yaml` 覆盖，详细顺序见手册。管理工作台提供总览、授权 Ticket/操作、后端/Node、profiles、消费者/配额、镜像登记/缓存和既有维护入口。每台新机器仍需按 D25 逐节点取证；本轮未给人的电脑安装开机服务或开启实际电源自动化。
 
+### Go 设备服务和租客 CLI
+
+[apps/device-agent](apps/device-agent) 是 `hitchlet` 二进制的源码。设备登记和运行在租约内的 CLI 共用这里的命令与构建。toolpacks 仓库用 `HITCHLET_DEVICE_BINARIES` 指向以下构建的输出目录。
+
+```sh
+docker build --target device-artifacts --output type=local,dest=./dist/device-binaries .
+```
+
 ## 参与开发
 
 先阅读本文件的[架构与模块封装规范](#架构与模块封装规范)、设计中的模块边界、开发任务及验收条件。按当前实际交付范围推进，复用已验证的租约和后端能力；云计费、多控制端高可用及快照池不作为本次家庭节点接入的前置。
