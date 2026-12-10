@@ -30,7 +30,7 @@ type Fixture = ReturnType<typeof seed>;
 function seed(referenceCount = 0) {
   const db = new DatabaseSync(":memory:");
   dbs.push(db);
-  db.exec(`CREATE TABLE tickets(id,consumer_id,phase,cleanup_status,ready_at_ms);
+  db.exec(`CREATE TABLE tickets(id,consumer_id,phase,cleanup_status,ready_at_ms,request_json);
     CREATE TABLE leases(id,ticket_id,allocation_id,generation,state,revoked_at_ms,expires_at_ms,claimed_at_ms,claim_by_ms);
     CREATE TABLE allocations(id,ticket_id,purpose,runtime_identity_id,generation,control_version,desired_state,observed_state,cleanup_status,manifest_complete,manifest_id,resolved_provision_contract_id,actual_resources_json,image_artifact_id);
     CREATE TABLE image_artifacts(id,requirements_json,content_digest);
@@ -128,6 +128,7 @@ function seed(referenceCount = 0) {
     phase: "ready",
     ready_at_ms: 1000,
     cleanup_status: "running",
+    request_json: "{}",
   });
   insert("leases", {
     id: ids.lease,
@@ -223,6 +224,45 @@ function updateReady(f: Fixture) {
     .prepare("UPDATE allocations SET actual_resources_json=?")
     .run(JSON.stringify(f.ready));
 }
+it("reads startup evidence only from the original requested and confirmed tool set", async () => {
+  const fixture = seed();
+  const startupTools = [{ toolId: "node", version: "24.22.3" }];
+  const confirmed = [
+    {
+      ...startupTools[0],
+      digest: "sha256:" + "2".repeat(64),
+      manifestDigest: "sha256:" + "3".repeat(64),
+    },
+  ];
+  fixture.db
+    .prepare("UPDATE tickets SET request_json=?")
+    .run(JSON.stringify({ startupTools }));
+  fixture.db
+    .prepare("UPDATE operations SET result_json=?")
+    .run(JSON.stringify({ startupTools: confirmed }));
+  fixture.db.prepare("UPDATE allocations SET actual_resources_json=?").run(
+    JSON.stringify({
+      ...fixture.ready,
+      receipt: { ...fixture.ready.receipt, startupTools: confirmed },
+    }),
+  );
+  await expect(read(reader(fixture).service)).resolves.toMatchObject({
+    startupTools: confirmed,
+  });
+
+  const mismatched = seed();
+  mismatched.db
+    .prepare("UPDATE tickets SET request_json=?")
+    .run(JSON.stringify({ startupTools }));
+  mismatched.db.prepare("UPDATE allocations SET actual_resources_json=?").run(
+    JSON.stringify({
+      ...mismatched.ready,
+      receipt: { ...mismatched.ready.receipt, startupTools: confirmed },
+    }),
+  );
+  await expect(read(reader(mismatched).service)).resolves.toBeNull();
+});
+
 describe("ordinary same-lease persisted ready inventory", () => {
   it("validates and hashes the same captured delivery document", async () => {
     const { service, store } = reader(seed());
