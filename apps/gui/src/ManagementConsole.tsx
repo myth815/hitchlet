@@ -8,6 +8,7 @@ import {
   type PreparedManagementRevoke,
 } from "@hitchlet/sdk";
 import { AdminPanel } from "./AdminPanel.js";
+import { ArtifactSourceSettings } from "./ArtifactSourceSettings.js";
 import {
   managementPrepared,
   saveManagementPrepared,
@@ -81,6 +82,7 @@ export function ManagementConsole({
   ticketWorkspace,
   nodeOperationsFor,
   resourceInspector,
+  initialArtifactSource = false,
   machineCreation,
   onNodeAdmissionChanged,
   onUnauthorized,
@@ -92,12 +94,21 @@ export function ManagementConsole({
   ticketWorkspace?: ManagedTicketWorkspace;
   nodeOperationsFor?: string;
   resourceInspector?: boolean;
+  initialArtifactSource?: boolean;
   machineCreation?: (id: string) => void;
   onNodeAdmissionChanged?: () => Promise<void>;
   onUnauthorized?: (error: ComputeClientError) => void;
 }) {
+  const showArtifactSource =
+    resourceInspector && principal.role === "admin" && !machineCreation;
   const [tab, setTab] = React.useState(
-      machineCreation ? "inventory" : ticketWorkspace ? "tickets" : "overview",
+      machineCreation
+        ? "inventory"
+        : showArtifactSource && initialArtifactSource
+          ? "sources"
+          : ticketWorkspace || resourceInspector
+            ? "tickets"
+            : "overview",
     ),
     [busy, setBusy] = React.useState(false),
     [message, setMessage] = React.useState("");
@@ -175,10 +186,14 @@ export function ManagementConsole({
       ),
     [sourceClient, principal.consumerId, updatePending, removePending],
   );
-  const load = React.useCallback(
-    () => client.admin.management.overview(),
-    [client],
-  );
+  const showOverview =
+    !resourceInspector &&
+    !ticketWorkspace &&
+    !nodeOperationsFor &&
+    !machineCreation;
+  const load = React.useCallback(async () => {
+    return showOverview ? client.admin.management.overview() : null;
+  }, [client, showOverview]);
   const overview = useManagementRead(load);
   React.useEffect(() => {
     const failure = overview.failure;
@@ -347,13 +362,16 @@ export function ManagementConsole({
               </p>
             </>
           ) : null}
-          <Observation at={overview.at} error={overview.error} />
+          {showOverview ? (
+            <Observation at={overview.at} error={overview.error} />
+          ) : null}
           <nav className="management-tabs" aria-label="管理页面">
             {[
-              ["overview", "总览"],
+              ...(showOverview ? [["overview", "总览"]] : []),
               ["tickets", "Ticket 与操作"],
               ...(principal.role === "admin"
                 ? [
+                    ...(showArtifactSource ? [["sources", "制品源"]] : []),
                     ["inventory", "后端与节点"],
                     ["profiles", "网络与存储"],
                     ["consumers", "消费者与配额"],
@@ -422,7 +440,12 @@ export function ManagementConsole({
           <button
             disabled={!connected || busy}
             onClick={() => {
-              if (!ticketWorkspace && !nodeOperationsFor) setTab(record.page);
+              if (!ticketWorkspace && !nodeOperationsFor)
+                setTab(
+                  !showOverview && record.page === "overview"
+                    ? "tickets"
+                    : record.page,
+                );
               void resolve(record);
             }}
           >
@@ -467,43 +490,7 @@ export function ManagementConsole({
           onAdmissionChanged={onNodeAdmissionChanged}
         />
       ) : null}
-      {resourceInspector && tab === "overview" && overview.data ? (
-        <section className="admin-card resource-settings-summary">
-          <div className="workbench-toolbar">
-            <h3>资源概况</h3>
-            <button
-              type="button"
-              className="quiet-button"
-              onClick={() => void overview.refresh()}
-            >
-              刷新状态
-            </button>
-          </div>
-          <dl className="workbench-facts">
-            <div>
-              <dt>实体主机</dt>
-              <dd>{overview.data.initialization.machines}</dd>
-            </div>
-            <div>
-              <dt>运行节点</dt>
-              <dd>{overview.data.initialization.nodes}</dd>
-            </div>
-            <div>
-              <dt>后端连接</dt>
-              <dd>{overview.data.initialization.connections}</dd>
-            </div>
-            <div>
-              <dt>已发布镜像版本</dt>
-              <dd>{overview.data.initialization.publishedVersions}</dd>
-            </div>
-          </dl>
-        </section>
-      ) : null}
-      {!resourceInspector &&
-      !ticketWorkspace &&
-      !nodeOperationsFor &&
-      tab === "overview" &&
-      overview.data ? (
+      {showOverview && tab === "overview" && overview.data ? (
         <>
           <div className="admin-grid">
             {Object.entries(overview.data.phases).map(([phase, count]) => (
@@ -587,6 +574,13 @@ export function ManagementConsole({
         <ConsumerSetup {...ui} onCredentialIssued={onCredentialIssued} />
       ) : null}
       {tab === "images" ? <ImageSetup {...ui} /> : null}
+      {showArtifactSource && tab === "sources" ? (
+        <ArtifactSourceSettings
+          client={sourceClient.artifactSources}
+          disabled={disabled}
+          onUnauthorized={onUnauthorized}
+        />
+      ) : null}
       {tab === "maintenance" ? (
         <AdminPanel
           client={client}

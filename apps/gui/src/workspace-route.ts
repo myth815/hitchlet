@@ -13,7 +13,7 @@ const phases: readonly TicketState[] = [
 export type Navigate = (href: string) => void;
 
 export interface WorkspaceRoute {
-  readonly page: "environments" | "tickets" | "sources";
+  readonly page: "environments" | "tickets";
   readonly isHome: boolean;
   readonly id: string | null;
   readonly view: string | null;
@@ -45,15 +45,10 @@ export function workspaceRoute(location: Location): WorkspaceRoute {
     // Leave the list usable for malformed encodings.
   }
   return {
-    page:
-      base === "tickets"
-        ? "tickets"
-        : base === "sources"
-          ? "sources"
-          : "environments",
+    page: base === "tickets" ? "tickets" : "environments",
     isHome: location.pathname === "/",
     id,
-    view: params.get("view"),
+    view: base === "sources" ? "artifact-sources" : params.get("view"),
     resourceKey: params.get("resource"),
     addMachine: params.get("action") === "add-machine",
     nodeId: params.get("nodeId"),

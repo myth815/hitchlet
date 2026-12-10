@@ -31,7 +31,6 @@ import {
 import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
 import { ConsoleShell } from "./ConsoleShell.js";
-import { ArtifactSourcesWorkspace } from "./ArtifactSourcesWorkspace.js";
 import { LegacyEnvironmentLink } from "./LegacyEnvironmentLink.js";
 import {
   EnvironmentWorkspace,
@@ -214,11 +213,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const environmentHome = workspaceHref("environments", null, {
     scope: fullAdmin ? "managed" : null,
   });
-  const activePage = tenantOnly
-    ? "tickets"
-    : route.page === "sources" && !fullAdmin
-      ? "environments"
-      : route.page;
+  const activePage = tenantOnly ? "tickets" : route.page;
   const legacyEnvironmentId =
     tenantOnly && route.page === "environments" && route.view !== "acquire"
       ? route.id
@@ -226,26 +221,25 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const view =
     (principal && route.isHome) || legacyEnvironmentId
       ? "landing"
-      : activePage === "sources"
-        ? "sources"
-        : route.view === "acquire" &&
-            (tenantOnly || route.page === "environments")
-          ? "acquire"
-          : activePage === "tickets"
-            ? managedTickets
-              ? "managed-tickets"
-              : "tickets"
-            : fullAdmin &&
-                (route.view === "topology" ||
-                  route.view === "maintenance" ||
-                  (route.managed &&
-                    !route.view &&
-                    !route.id &&
-                    route.environmentFilter === "active"))
-              ? "topology"
-              : route.view === "maintenance" && canManage
-                ? "management"
-                : "environments";
+      : route.view === "acquire" &&
+          (tenantOnly || route.page === "environments")
+        ? "acquire"
+        : activePage === "tickets"
+          ? managedTickets
+            ? "managed-tickets"
+            : "tickets"
+          : fullAdmin &&
+              (route.view === "topology" ||
+                route.view === "maintenance" ||
+                route.view === "artifact-sources" ||
+                (route.managed &&
+                  !route.view &&
+                  !route.id &&
+                  route.environmentFilter === "active"))
+            ? "topology"
+            : route.view === "maintenance" && canManage
+              ? "management"
+              : "environments";
   const selectedId =
     view === "tickets" && route.page === "tickets" ? route.id : null;
   const ticketSelection = React.useRef({ id: selectedId });
@@ -969,7 +963,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   return (
     <ConsoleShell
       active={activePage}
-      showSources={fullAdmin}
       {...(!tenantOnly ? { environmentHref: environmentHome } : {})}
       onNavigate={navigate}
       showNavigation={!!principal}
@@ -984,12 +977,10 @@ export function App({ client: injected }: { client?: HitchletClient }) {
         className={
           view === "topology"
             ? "workbench workbench-resource-page"
-            : view === "sources"
-              ? "workbench workbench-artifact-page"
-              : "workbench"
+            : "workbench"
         }
       >
-        {view !== "topology" && view !== "sources" ? (
+        {view !== "topology" ? (
           <header className="workbench-header">
             <h1 className="workbench-title">{viewTitle}</h1>
             {principal && activePage === "environments" ? (
@@ -1100,12 +1091,10 @@ export function App({ client: injected }: { client?: HitchletClient }) {
         {principal?.scopes.includes("events:read") ? (
           <div
             className={view === "topology" ? "resource-live-events" : undefined}
-            hidden={view === "sources"}
           >
             <EventUpdates
               key={`events:${principal.consumerId}`}
               client={client}
-              showStatus={view !== "sources"}
               onRefresh={() => {
                 setRefreshRevision((value) => value + 1);
                 if (view === "tickets") void refreshList();
@@ -1193,12 +1182,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                 onUnauthorized={safeError}
               />
             ) : null}
-            {view === "sources" ? (
-              <ArtifactSourcesWorkspace
-                client={client.artifactSources}
-                onUnauthorized={safeError}
-              />
-            ) : null}
             {view === "environments" ? (
               <EnvironmentWorkspace
                 key={`${principal.consumerId}:${route.managed}`}
@@ -1231,6 +1214,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                   <ManagementConsole
                     key={onMachineCreated ? "add-machine" : "installation"}
                     resourceInspector
+                    initialArtifactSource={route.view === "artifact-sources"}
                     client={client}
                     principal={principal}
                     connected={topologyConnected}

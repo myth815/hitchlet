@@ -551,7 +551,6 @@
     .login-card,
     .filter-row,
     .workbench-toolbar,
-    .artifact-filters,
     .source-form
   )
   :is(input:not([type="checkbox"]), select, textarea) {
@@ -705,147 +704,11 @@
   }
 }
 
-.hitchlet-console .workbench-artifact-page {
-  width: 100%;
-  padding: 0;
-}
-
-.sources-workspace {
-  position: relative;
-  height: 100dvh;
-  min-width: 0;
-}
-
-.artifact-content {
-  height: 100%;
-  min-width: 0;
-  padding: clamp(12px, 2vw, 24px);
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-
-.sources-workspace[data-inspector-open="true"] .artifact-content {
-  margin-inline-end: calc(var(--resource-inspector-width, 0px) + 21px);
-}
-
-.artifact-list {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
-}
-
-.artifact-list .workbench-tab-toolbar,
-.artifact-filters,
 .source-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-}
-
-.artifact-list .workbench-tab-toolbar {
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.artifact-list .resource-inspector-tabs {
-  position: static;
-  max-width: 100%;
-  margin: 0;
-  overflow-x: auto;
-}
-
-.artifact-list .resource-inspector-tabs > button {
-  padding-inline: 12px;
-}
-
-.artifact-filters {
-  max-width: 100%;
-  margin-inline-start: auto;
-  flex-wrap: nowrap;
-}
-
-.artifact-filters input {
-  width: clamp(160px, 22vw, 260px);
-  min-width: 0;
-}
-
-.artifact-actions {
-  justify-content: flex-end;
-}
-
-.artifact-table-scroll {
-  overflow-x: auto;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-}
-
-.artifact-table {
-  width: 100%;
-  min-width: 560px;
-  border-collapse: collapse;
-  text-align: left;
-  font-size: 13px;
-}
-
-.artifact-table thead {
-  background: var(--surface-inset);
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.artifact-table th,
-.artifact-table td {
-  padding: 11px 14px;
-  vertical-align: top;
-  overflow-wrap: anywhere;
-}
-
-.artifact-table thead th {
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.artifact-table thead th:first-child {
-  width: 27%;
-}
-
-.artifact-table thead th:nth-child(2) {
-  width: 105px;
-}
-
-.artifact-table thead th:nth-child(3),
-.artifact-table thead th:nth-child(4) {
-  width: 15%;
-}
-
-.artifact-table tbody tr {
-  border-top: 1px solid var(--line);
-}
-
-.artifact-table tbody tr:hover {
-  background: var(--raised);
-}
-
-.artifact-table tbody th {
-  font-weight: 650;
-}
-
-.artifact-architectures {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.artifact-table td:last-child {
-  color: var(--muted);
-  white-space: pre-wrap;
-}
-
-.artifact-table .artifact-empty {
-  padding: 28px 14px;
-  text-align: center;
 }
 
 .artifact-source-settings {
@@ -876,18 +739,13 @@
 
 .source-form fieldset {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   align-items: end;
   gap: 12px;
   min-width: 0;
   margin: 0;
   padding: 0;
   border: 0;
-}
-
-.artifact-source-settings fieldset,
-.resource-inspector .source-form fieldset {
-  grid-template-columns: minmax(0, 1fr);
 }
 
 .source-form label {
@@ -901,37 +759,10 @@
   align-items: center;
 }
 
-.source-form input,
-.source-form select {
+.source-form input {
   min-width: 0;
-}
-
-.source-form ::file-selector-button {
-  margin-inline-end: 8px;
-  padding: 4px 8px;
-  border: 1px solid var(--layer-stroke);
-  border-radius: 6px;
-  background: var(--raised);
-  color: var(--ink);
-  font: inherit;
 }
 
 .source-form button {
   justify-self: start;
-}
-
-@media (max-width: 760px) {
-  .sources-workspace[data-inspector-open="true"] .artifact-content {
-    margin-inline-end: 0;
-    padding-block-end: calc(48dvh + 14px);
-  }
-
-  .artifact-filters {
-    flex: 1 1 100%;
-  }
-
-  .artifact-filters input {
-    flex: 1;
-    width: auto;
-  }
 }

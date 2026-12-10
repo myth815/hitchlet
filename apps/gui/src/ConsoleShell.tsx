@@ -8,7 +8,7 @@ import {
 import "./console-theme.css";
 
 /** Hitchlet's primary navigation destinations. */
-export type ConsolePage = "environments" | "tickets" | "sources";
+export type ConsolePage = "environments" | "tickets";
 
 /** Console palette selection. */
 type Theme = "light" | "dark";
@@ -19,8 +19,6 @@ interface ConsoleShellProps {
   active: ConsolePage;
   /** Destination of the environment tab for roles with a standalone view. */
   environmentHref?: string;
-  /** Lets administrators open the source catalogue. */
-  showSources?: boolean;
   /** Performs in-page navigation for an unmodified link click. */
   onNavigate: (href: string) => void;
   /** Display name of the current principal. */
@@ -109,7 +107,6 @@ function useConsoleTheme(): { theme: Theme; toggleTheme: () => void } {
 export function ConsoleShell({
   active,
   environmentHref,
-  showSources,
   onNavigate,
   account,
   onLogout,
@@ -170,21 +167,6 @@ export function ConsoleShell({
               </svg>
               <span>{ticketLabel}</span>
             </a>
-            {showSources ? (
-              <a
-                className="hitchlet-rail-action"
-                href="/sources"
-                onClick={navigate}
-                aria-current={active === "sources" ? "page" : undefined}
-                title="源管理"
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <ellipse cx="12" cy="5" rx="8" ry="3" />
-                  <path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0" />
-                </svg>
-                <span>源管理</span>
-              </a>
-            ) : null}
           </nav>
         ) : (
           <div />

@@ -859,7 +859,7 @@ describe("consumer console", () => {
     const nav = element.querySelector("nav[aria-label='主导航']")!;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["环境", "Ticket", "源管理"]);
+    ).toEqual(["环境", "Ticket"]);
     expect(element.querySelector('[aria-label="资源拓扑画布"]')).not.toBeNull();
     await click(element, "环境列表");
     expect(
@@ -1079,7 +1079,7 @@ describe("consumer console", () => {
     ).toBe(false);
   });
 
-  it("leaves the event subscription active in source management without showing connection status", async () => {
+  it("opens the installation artifact-source tab from the former source URL with one event subscription", async () => {
     const h = harness({
       initiallyAuthenticated: true,
       authPrincipal: {
@@ -1098,9 +1098,22 @@ describe("consumer console", () => {
       sources: [],
       artifacts: [],
     });
+    vi.spyOn(h.client.artifactSources, "settings").mockResolvedValue(null);
     const element = await mount(h.client, "/sources");
-    expect(element.querySelector("h1")?.textContent).toBe("源管理");
-    expect(element.textContent).not.toContain("最后事件/连接");
+    const inspector = element.querySelector(".resource-inspector")!;
+    expect(inspector.querySelector("h2")?.textContent).toBe("Hitchlet");
+    expect(
+      inspector.querySelector('[role="tab"][aria-selected="true"]')
+        ?.textContent,
+    ).toBe("配置");
+    expect(
+      inspector.querySelector(
+        'nav[aria-label="管理页面"] [aria-pressed="true"]',
+      )?.textContent,
+    ).toBe("制品源");
+    expect(inspector.querySelector('[aria-label="制品源设置"]')).not.toBeNull();
+    expect(inspector.querySelector('[aria-label="制品目录"]')).toBeNull();
+    expect(element.querySelector('a[href="/sources"]')).toBeNull();
     expect(h.streams.filter((stream) => !stream.closed)).toHaveLength(1);
   });
 
@@ -1132,6 +1145,12 @@ describe("consumer console", () => {
     };
     singleSubscription();
     await click(element, "管理工作台");
+    const configInspector = element.querySelector(".resource-inspector")!;
+    expect(
+      configInspector.querySelector('[aria-label="制品源设置"]'),
+    ).toBeNull();
+    expect(configInspector.textContent).not.toContain("总览");
+    expect(configInspector.querySelector('[aria-label="资源概况"]')).toBeNull();
     const original = h.streams[0]!;
     for (let i = 1; i <= 4; i++) {
       await act(async () => {
@@ -1142,7 +1161,24 @@ describe("consumer console", () => {
         );
         await vi.advanceTimersByTimeAsync(15000);
       });
-      await click(element, i % 2 ? "Ticket 与操作" : "总览");
+      const inspector = element.querySelector(".resource-inspector")!;
+      await click(inspector, "信息");
+      const overview = inspector.querySelector('[aria-label="资源概况"]')!;
+      expect(overview.textContent).not.toContain("最近服务端快照");
+      expect(
+        [...overview.querySelectorAll("dt")].map((field) => field.textContent),
+      ).toEqual([
+        "连接",
+        "已登记设备",
+        "运行节点",
+        "后端连接",
+        "已发布镜像版本",
+      ]);
+      await click(overview, "刷新状态");
+      if (i % 2) {
+        await click(inspector, "配置");
+        await click(inspector, "Ticket 与操作");
+      }
       await click(element, "我的环境");
       await click(element, "刷新列表");
       await click(element, "管理工作台");

@@ -1,6 +1,5 @@
 import { PublicCloudPanel } from "./PublicCloudPanel.js";
 import { LeasePerformance } from "./LeasePerformance.js";
-import { ArtifactSourceSettings } from "./ArtifactSourcesWorkspace.js";
 import React from "react";
 import {
   ComputeClientError,
@@ -629,6 +628,90 @@ function visibleResources(
   return visible;
 }
 
+/** Shows the installation's connection and inventory counts in one place. */
+function InstallationOverview({
+  client,
+  connection,
+  registeredDevices,
+  refreshTopology,
+  onUnauthorized,
+}: {
+  readonly client: HitchletClient;
+  readonly connection: HitchletConnection;
+  readonly registeredDevices: number | undefined;
+  readonly refreshTopology: () => Promise<void>;
+  readonly onUnauthorized: (error: ComputeClientError) => void;
+}) {
+  const load = React.useCallback(
+    () =>
+      client.admin.management
+        .overview()
+        .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
+    [client, onUnauthorized],
+  );
+  const overview = useManagementRead(load);
+  const inventory = overview.data?.initialization;
+  const deviceCount = inventory?.machines ?? registeredDevices;
+  return (
+    <section aria-label="资源概况">
+      <div className="workbench-toolbar">
+        <h3>资源概况</h3>
+        <button
+          type="button"
+          className="quiet-button"
+          onClick={() =>
+            void Promise.all([overview.refresh(), refreshTopology()])
+          }
+        >
+          刷新状态
+        </button>
+      </div>
+      <dl className="workbench-facts">
+        <div>
+          <dt>连接</dt>
+          <dd>
+            {
+              {
+                connecting: "连接中",
+                connected: "已连接",
+                unavailable: "暂不可达",
+              }[connection]
+            }
+          </dd>
+        </div>
+        {deviceCount !== undefined ? (
+          <div>
+            <dt>已登记设备</dt>
+            <dd>{deviceCount} 台</dd>
+          </div>
+        ) : null}
+        {inventory ? (
+          <>
+            <div>
+              <dt>运行节点</dt>
+              <dd>{inventory.nodes}</dd>
+            </div>
+            <div>
+              <dt>后端连接</dt>
+              <dd>{inventory.connections}</dd>
+            </div>
+            <div>
+              <dt>已发布镜像版本</dt>
+              <dd>{inventory.publishedVersions}</dd>
+            </div>
+          </>
+        ) : null}
+      </dl>
+      {overview.error ? (
+        <p className="error-inline" role="alert">
+          {overview.data ? "实时更新断开，当前显示上次读取的数据。" : null}
+          {overview.error}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 /** Display authoritative host and child claims and keep maintenance in the environment page. */
 export function TopologyWorkspace({
   client,
@@ -720,7 +803,9 @@ export function TopologyWorkspace({
   const selectedKey =
     requestedKey ??
     oldSelection?.key ??
-    (route.view === "maintenance" ? hitchletRootKey : null);
+    (route.view === "maintenance" || route.view === "artifact-sources"
+      ? hitchletRootKey
+      : null);
   const selection = selectedKey ? itemsByKey.get(selectedKey) : undefined;
   const returnedRequest = returnedKeys.has(
     resourceKey ??
@@ -741,6 +826,12 @@ export function TopologyWorkspace({
         )
       : undefined;
   const addMachine = selection?.kind === "installation" && route.addMachine;
+  const installationTab =
+    addMachine ||
+    route.view === "maintenance" ||
+    route.view === "artifact-sources"
+      ? "config"
+      : "info";
   const connected = connection === "connected";
   const connectionReady = connected && !snapshot.error;
   const [expanded, setExpanded] = React.useState<ReadonlySet<string>>(
@@ -884,55 +975,26 @@ export function TopologyWorkspace({
           onClose={() => navigate(resourceHref(null))}
         >
           <InspectorSections
-            key={
-              addMachine
-                ? "add-machine"
-                : route.view === "maintenance"
-                  ? "maintenance"
-                  : "installation"
-            }
-            initial={
-              addMachine || route.view === "maintenance" ? "config" : "info"
-            }
+            key={addMachine ? "add-machine" : (route.view ?? installationTab)}
+            initial={installationTab}
             sections={[
               {
                 id: "info",
                 content: (
-                  <dl className="workbench-facts">
-                    <div>
-                      <dt>连接</dt>
-                      <dd>
-                        {
-                          {
-                            connecting: "连接中",
-                            connected: "已连接",
-                            unavailable: "暂不可达",
-                          }[connection]
-                        }
-                      </dd>
-                    </div>
-                    {snapshot.data ? (
-                      <div>
-                        <dt>已登记设备</dt>
-                        <dd>{machines.length} 台</dd>
-                      </div>
-                    ) : null}
-                  </dl>
+                  <InstallationOverview
+                    client={client}
+                    connection={connection}
+                    registeredDevices={snapshot.data?.length}
+                    refreshTopology={snapshot.refresh}
+                    onUnauthorized={onUnauthorized}
+                  />
                 ),
               },
               {
                 id: "config",
-                content: (
-                  <>
-                    {!addMachine ? (
-                      <ArtifactSourceSettings
-                        client={client.artifactSources}
-                        disabled={!canWrite}
-                        onUnauthorized={onUnauthorized}
-                      />
-                    ) : null}
-                    {rootActions?.(addMachine ? created : undefined, connected)}
-                  </>
+                content: rootActions?.(
+                  addMachine ? created : undefined,
+                  connected,
                 ),
               },
             ]}

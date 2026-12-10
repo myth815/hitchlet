@@ -679,16 +679,6 @@
   color: var(--accent);
 }
 
-.resource-settings-summary {
-  padding: 16px 20px;
-  border-radius: 12px;
-  background: var(--raised);
-}
-
-.resource-settings-summary h3 {
-  margin: 0;
-}
-
 .resource-settings button:not(.management-tabs button):not([class]) {
   padding: 6px 9px;
   border: 1px solid var(--layer-stroke);

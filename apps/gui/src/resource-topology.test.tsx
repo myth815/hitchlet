@@ -67,9 +67,10 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it("edits and validates the Registry from the Hitchlet root configuration", async () => {
+it("manages the Registry from the Hitchlet root configuration subtab", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },
+    fetch: async (): Promise<Response> => new Response(null, { status: 503 }),
   });
   vi.spyOn(client.admin, "machines").mockResolvedValue([]);
   vi.spyOn(client.admin.inventory, "cloudAccounts").mockResolvedValue({
@@ -90,6 +91,9 @@ it("edits and validates the Registry from the Hitchlet root configuration", asyn
   const save = vi
     .spyOn(client.artifactSources, "save")
     .mockResolvedValue({ ...source, version: 2, origin });
+  const catalogue = vi
+    .spyOn(client.artifactSources, "listForDisplay")
+    .mockResolvedValue({ sources: [source], artifacts: [] });
   const check = vi
     .spyOn(client.artifactSources, "check")
     .mockResolvedValue({ origin: true, cache: true });
@@ -107,13 +111,40 @@ it("edits and validates the Registry from the Hitchlet root configuration", asyn
       canWrite
       refreshRevision={0}
       onUnauthorized={vi.fn()}
+      rootActions={() => (
+        <ManagementConsole
+          resourceInspector
+          client={client}
+          principal={{
+            consumerId: tenantA,
+            role: "admin",
+            source: "session",
+            scopes: ["tickets:revoke"],
+          }}
+          onCredentialIssued={vi.fn()}
+        />
+      )}
     />,
   );
-  await act(async () =>
-    host
-      .querySelector<HTMLButtonElement>('button[role="tab"]:last-child')!
-      .click(),
+  const rootTabs = Array.from(
+    host.querySelectorAll<HTMLButtonElement>('button[role="tab"]'),
   );
+  expect(rootTabs.map((button) => button.textContent)).toEqual([
+    "信息",
+    "配置",
+  ]);
+  expect(host.textContent).not.toContain("制品源");
+  await act(async () => rootTabs[1]!.click());
+  const sources = Array.from(
+    host.querySelectorAll<HTMLButtonElement>(
+      'nav[aria-label="管理页面"] button',
+    ),
+  ).find((button) => button.textContent === "制品源")!;
+  expect(host.querySelector('[aria-label="制品源设置"]')).toBeNull();
+  await act(async () => sources.click());
+  expect(sources.getAttribute("aria-pressed")).toBe("true");
+  expect(host.querySelector('[aria-label="制品目录"]')).toBeNull();
+  expect(host.textContent).not.toContain("发布制品");
   const panel = host.querySelector('[aria-label="制品源设置"]')!;
   const click = (label: string) =>
     act(async () => {
@@ -140,6 +171,7 @@ it("edits and validates the Registry from the Hitchlet root configuration", asyn
   expect(panel.querySelector('[role="status"]')?.textContent).toContain(
     "Registry 目录可读取",
   );
+  expect(catalogue).not.toHaveBeenCalled();
 });
 
 it("manages public cloud accounts through the public cloud node", async () => {
@@ -190,10 +222,10 @@ it("manages public cloud accounts through the public cloud node", async () => {
   const installation = await mount(
     <TopologyWorkspace {...props} route={workspaceRoute(window.location)} />,
   );
-  const settings = installation.querySelector<HTMLButtonElement>(
-    'button[role="tab"]:last-child',
-  );
-  expect(settings?.textContent).toBe("配置");
+  const settings = Array.from(
+    installation.querySelectorAll<HTMLButtonElement>('button[role="tab"]'),
+  ).find((button) => button.textContent === "配置");
+  expect(settings).toBeDefined();
   await act(async () => settings?.click());
   const sections = Array.from(
     installation.querySelectorAll('nav[aria-label="管理页面"] button'),
