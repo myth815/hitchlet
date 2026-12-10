@@ -23,6 +23,7 @@ import { ManagementSchemas as M } from "./management.js";
 import { tartRuntimeFactsSchema } from "./tart-transport.js";
 import { hyperVRuntimeFactsSchema } from "./hyperv-runtime.js";
 import { dockerToolSessionSchema } from "./runtime-tool-pack.js";
+import { MachineDisplayNameSchema } from "./host-enrollment.js";
 
 const id = z.string().uuid();
 const admissionState = z.enum(["enabled", "draining", "disabled"]);
@@ -59,7 +60,7 @@ const requirements = z
   .strict();
 const access = z
   .object({
-    accessProtocols: z.array(z.enum(["ssh", "rdp"])),
+    accessProtocols: z.array(z.enum(["ssh", "rdp", "vnc"])),
     ports: z.array(z.number().int().min(1).max(65535)),
     account: z.string().min(1),
     allowedSourceCidrs: z.array(z.string()),
@@ -242,6 +243,13 @@ export const MachineInputSchema = z
     capacity: minimumResources,
   })
   .strict();
+export const MachineDisplayNameUpdateSchema = z
+  .object({ name: MachineDisplayNameSchema })
+  .strict();
+export const MachineDisplayNameReceiptSchema =
+  MachineDisplayNameUpdateSchema.extend({
+    machineId: id,
+  });
 export const HumanUsePolicySchema = z
   .object({
     blockShutdownForAnyInteractiveSession: z.literal(true),
@@ -608,6 +616,48 @@ export const ProviderConnectionInputSchema = z.union([
   TartConnectionInputSchema,
   HyperVConnectionInputSchema,
 ]);
+export const VmDeviceTransportInputSchema = z
+  .object({ machineId: id, adoptEnrollmentId: id.optional() })
+  .strict();
+export type VmDeviceTransportInput = z.input<
+  typeof VmDeviceTransportInputSchema
+>;
+const VmDeviceChannelSchema = z.enum([
+  "ready",
+  "offline",
+  "driver_unavailable",
+]);
+export const VmDeviceTransportReceiptSchema = z
+  .object({ connectionRevisionId: id })
+  .strict();
+export const VmDeviceTransportsSchema = z.array(
+  z
+    .object({
+      connectionId: id,
+      name: z.string().min(1),
+      backendKind: z.enum(["tart", "hyperv"]),
+      transport: z.enum(["http", "device", "pending"]),
+      channel: VmDeviceChannelSchema,
+      cleanupOnly: z.literal(true).optional(),
+      retired: z.literal(true).optional(),
+      sshHandoff: z
+        .enum(["waiting", "completed", "preserved", "manual_cleanup"])
+        .optional(),
+      adoptableDevices: z
+        .array(
+          z
+            .object({
+              enrollmentId: id,
+              machineId: id,
+              name: z.string().min(1),
+              channel: VmDeviceChannelSchema,
+            })
+            .strict(),
+        )
+        .optional(),
+    })
+    .strict(),
+);
 const dockerQualificationScope = z
   .object({
     status: z.literal("passed"),
@@ -637,6 +687,7 @@ const capabilityReport = z
             firewallForward: dockerQualificationScope.optional(),
             ipv6: dockerQualificationScope.optional(),
             sshBootstrap: dockerQualificationScope.optional(),
+            vncBootstrap: dockerQualificationScope.optional(),
             cleanupRecovery: dockerQualificationScope.optional(),
           })
           .strict(),
@@ -1037,7 +1088,7 @@ export const DockerEngineEvidenceSchema = z
   .strict();
 /** Native Docker evidence obtained through the SSH enrollment. */
 export const DirectDockerEvidenceSchema = DockerEngineEvidenceSchema.extend({
-  transport: z.literal("ssh"),
+  transport: z.enum(["ssh", "device"]),
 });
 /** Evidence for an SSH-managed Docker Engine. */
 export type DirectDockerEvidence = z.infer<typeof DirectDockerEvidenceSchema>;
@@ -1085,7 +1136,7 @@ export const NodeViewSchema = z
         architectures: z.array(z.enum(["amd64", "arm64"])),
         guestOs: z.array(z.enum(["linux", "windows", "macos"])),
         resourceKinds: z.array(z.enum(["container", "vm"])),
-        supportedAccess: z.array(z.enum(["ssh", "rdp"])),
+        supportedAccess: z.array(z.enum(["ssh", "rdp", "vnc"])),
       })
       .strict(),
     observedAtMs: z.number().int().nonnegative().nullable(),
@@ -1332,8 +1383,13 @@ export const AdminSchemas = {
   TartConnectionInputSchema,
   ProviderConnectionInputSchema,
   ProviderOperationReceiptSchema,
+  VmDeviceTransportInputSchema,
+  VmDeviceTransportReceiptSchema,
+  VmDeviceTransportsSchema,
   ImageVersionDraftSchema,
   MachineInputSchema,
+  MachineDisplayNameUpdateSchema,
+  MachineDisplayNameReceiptSchema,
   HumanUsePolicySchema,
   MachineDependencyViewSchema,
   MachinePolicyDryRunSchema,
@@ -1571,6 +1627,12 @@ export function managementRequestContract(
       };
   }
   if (method === "PUT") {
+    if (route("/v1/machines/:id/display-name"))
+      return {
+        request: MachineDisplayNameUpdateSchema,
+        response: MachineDisplayNameReceiptSchema,
+        cas: false,
+      };
     if (route("/v1/machines/:id/maintenance-holds/:id"))
       return {
         request: MaintenanceHoldInputSchema,
@@ -1682,8 +1744,16 @@ export {
   EngineDeploymentViewSchema,
   type EngineDeploymentReceipt,
   type EngineDeploymentView,
+  EngineDeploymentDeferred,
+  engineDeploymentHostIdentity,
   type EngineDeploymentTarget,
+  type SshEngineDeploymentTarget,
+  type DeviceEngineDeploymentTarget,
   type IDockerEngineDeploymentProvider,
   type InstalledDockerEngine,
   UnsupportedEnginePlatform,
 } from "./engine-deployment.js";
+export * from "./engine-environment.js";
+export * from "./engine-retirement.js";
+export * from "./vm-engine-setup.js";
+export * from "./legacy-ssh-handoff.js";

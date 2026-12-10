@@ -5,9 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { PassThrough } from "node:stream";
 import { FileJournal } from "../src/journal.js";
 import { currentCommandDeadlineMs } from "../src/command-exec.js";
-import { createTartRuntimeServer } from "../src/tart-server.js";
+import {
+  createTartRuntimeOperations,
+  createTartRuntimeServer,
+} from "../src/tart-server.js";
+import { serveVmRuntimeStdio } from "../src/vm-stdio.js";
 import type {
   TartAllocationIdentity,
   TartInspection,
@@ -46,6 +53,7 @@ let cert: Buffer;
 let key: Buffer;
 let origin: URL;
 let journal: FileJournal;
+let operations: ReturnType<typeof createTartRuntimeOperations>;
 let calls: string[];
 let destroyLog: string[];
 let destroyHook: (owner: TartAllocationIdentity) => Promise<TartInspection>;
@@ -107,6 +115,12 @@ beforeEach(async () => {
       return destroyHook(owner);
     },
   };
+  operations = createTartRuntimeOperations(
+    { ...identity, nativeRuntimeNamespaceId: facts.nativeRuntimeNamespaceId },
+    driver,
+    journal,
+    async () => facts,
+  );
   server = await createTartRuntimeServer(
     {
       host: "127.0.0.1",
@@ -371,3 +385,69 @@ async function postRaw(
     request.end(body);
   });
 }
+
+it("runs frozen native actions over private pipes and persists their epoch", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const serving = serveVmRuntimeStdio(
+    operations,
+    facts.nativeRuntimeNamespaceId,
+    input,
+    output,
+  );
+  const request = {
+    requestNonce: randomUUID(),
+    installationId: identity.installationId,
+    runtimeIdentityId: identity.runtimeIdentityId,
+  };
+  async function exchange(
+    operation: "facts" | "action",
+    body: unknown,
+    nativeRuntimeNamespaceId = facts.nativeRuntimeNamespaceId,
+  ) {
+    const id = randomUUID();
+    const receipt = once(output, "data");
+    input.write(
+      JSON.stringify({
+        id,
+        operation,
+        nativeRuntimeNamespaceId,
+        request: body,
+      }) + "\n",
+    );
+    const value = JSON.parse(String((await receipt)[0]));
+    expect(value.id).toBe(id);
+    return value;
+  }
+  try {
+    expect(await exchange("facts", request)).toMatchObject({
+      status: 200,
+      body: { ...request, facts },
+    });
+    const action = {
+      ...request,
+      controllerEpoch: 7,
+      deadline: new Date(Date.now() + 120_000).toISOString(),
+      action: { kind: "destroy", identity },
+    };
+    expect(await exchange("action", action, randomUUID())).toMatchObject({
+      status: 409,
+    });
+    expect(await exchange("action", action)).toMatchObject({
+      status: 200,
+      body: { result: inspection },
+    });
+    expect(
+      await exchange("action", { ...action, controllerEpoch: 6 }),
+    ).toMatchObject({
+      status: 409,
+    });
+    expect(destroyLog).toEqual([identity.allocationId]);
+    const reopened = new FileJournal(join(root, "journal.json"));
+    await reopened.initialize();
+    expect(reopened.epoch).toBe(7);
+  } finally {
+    input.end();
+    await serving;
+  }
+});

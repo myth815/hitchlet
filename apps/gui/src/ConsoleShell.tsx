@@ -8,7 +8,7 @@ import {
 import "./console-theme.css";
 
 /** Hitchlet's primary navigation destinations. */
-export type ConsolePage = "environments" | "tickets";
+export type ConsolePage = "environments" | "tickets" | "sources" | "remote";
 
 /** Console palette selection. */
 type Theme = "light" | "dark";
@@ -19,6 +19,8 @@ interface ConsoleShellProps {
   active: ConsolePage;
   /** Destination of the environment tab for roles with a standalone view. */
   environmentHref?: string;
+  /** Lets administrators open the source catalogue. */
+  showSources?: boolean;
   /** Performs in-page navigation for an unmodified link click. */
   onNavigate: (href: string) => void;
   /** Display name of the current principal. */
@@ -107,6 +109,7 @@ function useConsoleTheme(): { theme: Theme; toggleTheme: () => void } {
 export function ConsoleShell({
   active,
   environmentHref,
+  showSources,
   onNavigate,
   account,
   onLogout,
@@ -167,6 +170,34 @@ export function ConsoleShell({
               </svg>
               <span>{ticketLabel}</span>
             </a>
+            <a
+              className="hitchlet-rail-action"
+              href="/remote"
+              onClick={navigate}
+              aria-current={active === "remote" ? "page" : undefined}
+              title="远程"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="13" rx="2" />
+                <path d="m8 8 2.5 2.5L8 13m5.5 0H16m-4 4v3m-4 0h8" />
+              </svg>
+              <span>远程</span>
+            </a>
+            {showSources ? (
+              <a
+                className="hitchlet-rail-action"
+                href="/sources"
+                onClick={navigate}
+                aria-current={active === "sources" ? "page" : undefined}
+                title="源管理"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <ellipse cx="12" cy="5" rx="8" ry="3" />
+                  <path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0" />
+                </svg>
+                <span>源管理</span>
+              </a>
+            ) : null}
           </nav>
         ) : (
           <div />

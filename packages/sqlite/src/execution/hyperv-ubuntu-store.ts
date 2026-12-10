@@ -20,6 +20,7 @@ import type {
 import { leaseContractScopeFor } from "@hitchlet/tickets/contract";
 import { SQLiteHitchletTicketLedger } from "../tickets/hitchlet-ticket-ledger.js";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
+import { childPoolClaimsReleasedSql } from "../tickets/branch-return-fence.js";
 import { prepareMachineAdmission } from "../tickets/machine-admission.js";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
@@ -636,7 +637,7 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
           sql: `UPDATE allocations SET desired_state='absent',cleanup_status='running',control_version=control_version+1,version=version+1,updated_at_ms=?
                 WHERE id=? AND desired_state='present' AND generation=? AND control_version=?
                   AND EXISTS(SELECT 1 FROM hyperv_ubuntu_bases b WHERE b.allocation_id=allocations.id AND b.release_requested_at_ms=?)
-                  AND NOT EXISTS(SELECT 1 FROM capacity_pools p JOIN capacity_claims c ON c.pool_id=p.id WHERE p.parent_allocation_id=allocations.id AND c.state<>'released')`,
+                  AND ${childPoolClaimsReleasedSql("allocations.id")}`,
           params: [
             now,
             id,

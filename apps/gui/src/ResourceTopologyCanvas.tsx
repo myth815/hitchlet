@@ -44,6 +44,8 @@ const labels: Readonly<Record<TopologyEntry["kind"], string>> = {
   "private-cloud": "私有云",
   "cloud-account": "云账号",
   "cloud-vm": "云虚拟机",
+  "retired-hosts": "已反注册设备",
+  "retired-host": "已反注册",
   machine: "物理主机",
   pool: "容量池",
   node: "运行节点",
@@ -162,7 +164,6 @@ interface CanvasProps {
   readonly branches?: ReadonlySet<string>;
   readonly expanded?: ReadonlySet<string>;
   readonly onToggle?: (key: string) => void;
-  readonly onAddMachine?: () => void;
 }
 
 interface Drag {
@@ -196,7 +197,6 @@ export function ResourceTopologyCanvas({
   branches,
   expanded,
   onToggle,
-  onAddMachine,
 }: CanvasProps): ReactNode {
   const connectionLabelId = useId();
   const layout = useMemo(() => layoutTopology(items), [items]);
@@ -529,7 +529,8 @@ export function ResourceTopologyCanvas({
                       </span>
                     ) : !runtime &&
                       (item.kind === "cloud-account" ||
-                        item.kind === "cloud-vm") ? (
+                        item.kind === "cloud-vm" ||
+                        item.kind === "retired-host") ? (
                       <small>{label}</small>
                     ) : null}
                     {statusLabel && indicator !== "running" && (
@@ -615,37 +616,29 @@ export function ResourceTopologyCanvas({
                         {content}
                       </div>
                     )}
-                    {canExpand ||
-                    (item.kind === "installation" && onAddMachine) ? (
+                    {canExpand ? (
                       <div className="resource-branches">
-                        {canExpand ? (
-                          <button
-                            type="button"
-                            aria-expanded={isExpanded}
-                            aria-label={`${isExpanded ? "收起" : "展开"} ${item.name} 的下一级`}
-                            onClick={() => onToggle?.(item.key)}
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          aria-label={`${isExpanded ? "收起" : "展开"} ${item.name} 的下一级`}
+                          onClick={() => onToggle?.(item.key)}
+                        >
+                          <svg
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.4"
+                            aria-hidden="true"
                           >
-                            <svg
-                              viewBox="0 0 16 16"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="1.4"
-                              aria-hidden="true"
-                            >
-                              <path d="M4 2.5v8a2 2 0 0 0 2 2h5M4 5.5h7" />
-                              <circle cx="12" cy="5.5" r="1.5" />
-                              <circle cx="12" cy="12.5" r="1.5" />
-                            </svg>
-                            <span aria-hidden="true">
-                              {isExpanded ? "−" : "+"}
-                            </span>
-                          </button>
-                        ) : null}
-                        {item.kind === "installation" && onAddMachine ? (
-                          <button type="button" onClick={onAddMachine}>
-                            ＋ 添加设备
-                          </button>
-                        ) : null}
+                            <path d="M4 2.5v8a2 2 0 0 0 2 2h5M4 5.5h7" />
+                            <circle cx="12" cy="5.5" r="1.5" />
+                            <circle cx="12" cy="12.5" r="1.5" />
+                          </svg>
+                          <span aria-hidden="true">
+                            {isExpanded ? "−" : "+"}
+                          </span>
+                        </button>
                       </div>
                     ) : null}
                   </div>

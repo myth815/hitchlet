@@ -10,10 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +24,8 @@ import (
 )
 
 const deviceSyncInterval = 10 * time.Second
+
+var relayID = regexp.MustCompile(`^[a-f0-9-]{36}$`)
 
 var errDeviceRetired = errors.New("this device registration was retired")
 
@@ -44,12 +49,12 @@ type deviceState struct {
 }
 
 type deviceMessage struct {
-	Type          string               `json:"type"`
-	Identity      string               `json:"identity,omitempty"`
-	Name          string               `json:"name,omitempty"`
-	Inventory     *deviceInventory     `json:"inventory,omitempty"`
-	Profile       *deviceProfileSample `json:"profile,omitempty"`
-	DockerChannel bool                 `json:"dockerChannel,omitempty"`
+	Type      string               `json:"type"`
+	Identity  string               `json:"identity,omitempty"`
+	Name      string               `json:"name,omitempty"`
+	Inventory *deviceInventory     `json:"inventory,omitempty"`
+	Profile   *deviceProfileSample `json:"profile,omitempty"`
+	Commands  []string             `json:"commands,omitempty"`
 }
 
 func controllerURL(value string) (*url.URL, error) {
@@ -154,7 +159,7 @@ func installDevice(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	client := devicechannel.New(*address, cfg.Credential)
-	conn, state, err := connectDevice(ctx, client, cfg, false)
+	conn, state, err := connectDevice(ctx, client, cfg, nil)
 	if err != nil {
 		return err
 	}
@@ -163,7 +168,7 @@ func installDevice(args []string) error {
 	return nil
 }
 
-func connectDevice(ctx context.Context, client devicechannel.Client, cfg deviceConfig, enableDocker bool) (*devicechannel.Control, deviceState, error) {
+func connectDevice(ctx context.Context, client devicechannel.Client, cfg deviceConfig, commands []string) (*devicechannel.Control, deviceState, error) {
 	var state deviceState
 	inventory, err := collectDeviceInventory(ctx)
 	if err != nil {
@@ -174,7 +179,7 @@ func connectDevice(ctx context.Context, client devicechannel.Client, cfg deviceC
 		return nil, state, err
 	}
 	state, err = deviceExchange(conn, deviceMessage{
-		Type: "hello", Identity: cfg.Identity, Name: cfg.Name, Inventory: &inventory, DockerChannel: enableDocker,
+		Type: "hello", Identity: cfg.Identity, Name: cfg.Name, Inventory: &inventory, Commands: commands,
 	})
 	if err != nil {
 		_ = conn.Close()
@@ -239,15 +244,27 @@ func readDeviceControl(ctx context.Context, conn *devicechannel.Control, command
 	}
 }
 
-func serveConnection(serviceContext context.Context, cfg deviceConfig, directory string) error {
+func serveConnection(serviceContext context.Context, cfg deviceConfig, directory string, vm *deviceVMRuntime) error {
 	address, err := controllerURL(cfg.Controller)
 	if err != nil {
 		return err
 	}
 	client := devicechannel.New(*address, cfg.Credential)
-	commands := dockerChannelHandlers(serviceContext, client, directory)
+	commands := make(map[string]deviceCommandHandler)
+	maps.Copy(commands, dockerChannelHandlers(serviceContext, client, directory))
+	registerLegacySSHCleanup(client, commands)
+	runtimePrepared := make(chan struct{}, 1)
+	registerVMEngineSetup(serviceContext, client, directory, commands, func() {
+		select {
+		case runtimePrepared <- struct{}{}:
+		default:
+		}
+	})
+	if vm != nil {
+		vm.handlers(client, commands)
+	}
 	connectCtx, cancel := context.WithTimeout(serviceContext, 25*time.Second)
-	conn, state, err := connectDevice(connectCtx, client, cfg, len(commands) > 0)
+	conn, state, err := connectDevice(connectCtx, client, cfg, slices.Sorted(maps.Keys(commands)))
 	cancel()
 	if err != nil {
 		return err
@@ -279,6 +296,8 @@ func serveConnection(serviceContext context.Context, cfg deviceConfig, directory
 			if err := conn.Send(message, deviceSyncInterval); err != nil {
 				return err
 			}
+		case <-runtimePrepared:
+			return nil
 		case next := <-states:
 			if next.Admission != state.Admission {
 				log.Printf("Admission changed to %s", next.Admission)
@@ -304,12 +323,42 @@ func runDeviceAgent(ctx context.Context, directory string) error {
 	if err != nil {
 		return err
 	}
+	vmContext, stopVM := context.WithCancel(ctx)
+	vm, err := loadDeviceVMRuntime(vmContext, directory)
+	closeVM := func() {
+		stopVM()
+		if vm != nil {
+			vm.waitForWorker()
+		}
+	}
+	defer closeVM()
+	if err != nil {
+		log.Printf("VM runtime configuration: %v", err)
+	}
 	for ctx.Err() == nil {
-		err := serveConnection(ctx, cfg, directory)
+		err := serveConnection(ctx, cfg, directory, vm)
+		if err == nil {
+			closeVM()
+			vmContext, stopVM = context.WithCancel(ctx)
+			vm, err = loadDeviceVMRuntime(vmContext, directory)
+			if err == nil {
+				continue
+			}
+		}
 		if errors.Is(err, errDeviceRetired) {
 			log.Print(err)
 			if directory != deviceStateDirectory() {
 				return nil
+			}
+			closeVM()
+			if err := retireHostVMEngine(ctx, directory); err != nil {
+				log.Printf("Managed VM engine kept for local reconciliation: %v", err)
+				if errors.Is(err, errVMEngineRestartRequired) {
+					return nil
+				}
+			}
+			if err := removeDeviceFile(filepath.Join(directory, "vm-runtime.json")); err != nil {
+				return fmt.Errorf("remove retired VM runtime configuration: %w", err)
 			}
 			if err := retireManagedDocker(ctx, directory); err != nil {
 				return fmt.Errorf("remove managed Docker package: %w", err)

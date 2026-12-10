@@ -5,7 +5,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/healthz": "http://localhost:3000",
-      "/v1": "http://localhost:3000",
+      "/v1": { target: "http://localhost:3000", ws: true },
     },
   },
 });

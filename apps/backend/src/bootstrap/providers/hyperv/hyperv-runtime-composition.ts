@@ -1,3 +1,4 @@
+import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 import { HyperVSshRelay } from "@hitchlet/provider-hyperv/ssh-relay";
 import {
   AllocationCreateCalls,
@@ -28,6 +29,7 @@ import {
 export type HyperVExecutionCompositionOptions = Readonly<{
   storage: Storage;
   secrets: LocalSecretStore;
+  devices?: Pick<DeviceVmRuntime, "forRevision">;
   /** Wakes the issuing controller after committed provider delivery. */
   events?: TicketLifecycleEvents;
   installationId: string;
@@ -60,6 +62,7 @@ export function createHyperVExecutionComposition(
           plan,
           options.controllerEpoch,
           now(),
+          options.devices,
         )),
     resolveCleanupRuntime:
       options.resolveCleanupRuntime ??
@@ -71,6 +74,8 @@ export function createHyperVExecutionComposition(
           authorization,
           options.controllerEpoch,
           now(),
+          undefined,
+          options.devices,
         )),
     accessMaterials: new SQLiteAccessMaterialStore(
       options.storage,

@@ -374,7 +374,7 @@ export interface CancelRequest {
 /** 申请的技术连接方式；平台只负责交付入口，不接收业务 shell 命令。 */
 export interface AccessRequest {
   /** 传输协议或连接协议的判别值。 */
-  readonly protocol: "ssh" | "rdp" | "none";
+  readonly protocol: "ssh" | "rdp" | "vnc" | "none";
   /** 租客本次使用的公钥，省略时按已验证镜像入口策略签发独立材料。 */
   readonly clientPublicKey?: string;
 }
@@ -606,7 +606,7 @@ export type RenewalDecision =
 /** 消费者真正需要的连接信息；排除资源管理引用、秘密定位符和内部探针详情。 */
 export interface ConsumerAccessEndpoint {
   /** 传输协议或连接协议的判别值。 */
-  readonly protocol: "ssh" | "rdp";
+  readonly protocol: "ssh" | "rdp" | "vnc";
   /** 消费者可达的地址，不是后端管理入口。 */
   readonly host: string;
   /** 技术入口端口，整数 1–65535。 */
@@ -701,7 +701,7 @@ export interface ImageArtifactView {
   /** 不可变内容摘要，不能仅使用可变标签。 */
   readonly digest: Sha256;
   /** 镜像支持并经过验证的连接协议。 */
-  readonly accessProtocols: readonly ("ssh" | "rdp")[];
+  readonly accessProtocols: readonly ("ssh" | "rdp" | "vnc")[];
 }
 
 /** 消费者可申请镜像版本的公开信息；内部版本记录新增字段不会自动进入响应。 */

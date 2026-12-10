@@ -39,3 +39,27 @@ export function vmAllocationOwnerTuple(
     identity.purpose,
   ];
 }
+
+/** Compares the allocated VM owner independently of the current operation. */
+export function sameVmAllocationOwner(
+  left: VmAllocationIdentity,
+  right: VmAllocationIdentity,
+): boolean {
+  const expected = vmAllocationOwnerTuple(right);
+  return vmAllocationOwnerTuple(left).every(
+    (field, index) => field === expected[index],
+  );
+}
+
+/** Validates a native readback against the requested owner and control fence. */
+export function matchesVmAllocationObservation(
+  observed: VmAllocationIdentity,
+  current: VmAllocationIdentity,
+): boolean {
+  return (
+    sameVmAllocationOwner(observed, current) &&
+    (observed.controlVersion < current.controlVersion ||
+      (observed.controlVersion === current.controlVersion &&
+        observed.operationId === current.operationId))
+  );
+}

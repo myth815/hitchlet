@@ -13,7 +13,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { TopologyWorkspace } from "./Environments.js";
 import { ManagementConsole } from "./ManagementConsole.js";
 import { ResourceTopologyCanvas } from "./ResourceTopologyCanvas.js";
-import { resourceTopology, type TreeEntry } from "./resource-topology-model.js";
+import {
+  isInVmTree,
+  resourceTopology,
+  type TreeEntry,
+} from "./resource-topology-model.js";
 import { workspaceRoute } from "./workspace-route.js";
 
 (
@@ -67,7 +71,28 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it("manages the Registry from the Hitchlet root configuration subtab", async () => {
+it("recognizes a VM ancestor through capacity pools and engine nodes", () => {
+  const host = resource("machine", machineId, "Host", null);
+  const rootPool = resource("pool", "root", "Root", host.key);
+  const hostEngine = resource("node", "host-engine", "VM Engine", rootPool.key);
+  const vm = {
+    ...resource("allocation", "vm", "VM", hostEngine.key),
+    runtime: { kind: "os", os: "linux", architecture: "amd64" },
+  } satisfies TreeEntry;
+  const childPool = resource("pool", "child", "Guest capacity", vm.key);
+  const childEngine = resource(
+    "node",
+    "child-engine",
+    "Guest engine",
+    childPool.key,
+  );
+  const tree = [host, rootPool, hostEngine, vm, childPool, childEngine];
+  expect(isInVmTree(tree, hostEngine.key)).toBe(false);
+  expect(isInVmTree(tree, vm.key)).toBe(true);
+  expect(isInVmTree(tree, childEngine.key)).toBe(true);
+});
+
+it("manages the Controller address and Registry from the Hitchlet root configuration subtab", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },
     fetch: async (): Promise<Response> => new Response(null, { status: 503 }),
@@ -78,6 +103,20 @@ it("manages the Registry from the Hitchlet root configuration subtab", async () 
     accounts: [],
     providers: [],
   });
+  let controllerOrigin: string | null = null;
+  const deploymentOrigin = "http://127.0.0.1:14301";
+  vi.spyOn(client.admin.inventory, "controllerAddress").mockImplementation(
+    async () => ({
+      origin: controllerOrigin,
+      deploymentOrigin,
+    }),
+  );
+  const saveAddress = vi
+    .spyOn(client.admin.inventory, "saveControllerAddress")
+    .mockImplementation(async (origin) => {
+      controllerOrigin = origin;
+      return { origin, deploymentOrigin };
+    });
   const source = {
     id: "registry",
     name: "Registry",
@@ -135,6 +174,29 @@ it("manages the Registry from the Hitchlet root configuration subtab", async () 
   ]);
   expect(host.textContent).not.toContain("制品源");
   await act(async () => rootTabs[1]!.click());
+  const address = host.querySelector<HTMLFormElement>(
+    'form[aria-label="Hitchlet 访问域名"]',
+  )!;
+  const field = address.querySelector<HTMLInputElement>(
+    'input[name="controller-origin"]',
+  )!;
+  expect(field.placeholder).toBe(deploymentOrigin);
+  const setAddress = Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    "value",
+  )?.set;
+  const enterAddress = (value: string) =>
+    act(async () => {
+      setAddress?.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  await enterAddress("hitchlet.lan");
+  await act(async () => address.querySelector("button")?.click());
+  expect(saveAddress).toHaveBeenLastCalledWith("https://hitchlet.lan");
+  expect(field.value).toBe("https://hitchlet.lan");
+  await enterAddress("");
+  await act(async () => address.querySelector("button")?.click());
+  expect(saveAddress).toHaveBeenLastCalledWith(null);
   const sources = Array.from(
     host.querySelectorAll<HTMLButtonElement>(
       'nav[aria-label="管理页面"] button',
@@ -948,7 +1010,7 @@ it.each([
     const historyRead = vi
       .spyOn(client.leaseMonitoring, "history")
       .mockResolvedValue({ samples: [], events: [] });
-    vi.spyOn(client.systemProfiles, "status").mockResolvedValue({
+    const systemStatus = {
       available: true,
       enabled: true,
       intervalSeconds: 1,
@@ -956,7 +1018,10 @@ it.each([
       latestAtMs: null,
       processId: null,
       failure: null,
-    });
+    };
+    const nativeStatus = vi
+      .spyOn(client.systemProfiles, "status")
+      .mockResolvedValue(systemStatus);
     const nativeHistory = vi
       .spyOn(client.systemProfiles, "history")
       .mockResolvedValue({ samples: [], events: [] });
@@ -1018,11 +1083,13 @@ it.each([
       ).find((button) => button.textContent === title)!;
       await act(async () => tab.click());
     };
-    const profileTab = Array.from(view.querySelectorAll('[role="tab"]')).find(
-      (tab) => tab.textContent === "Profile",
-    );
+    expect(
+      Array.from(
+        view.querySelectorAll('.resource-inspector [role="tab"]'),
+        (tab) => tab.textContent,
+      ),
+    ).toEqual(["信息", "配置", "Ticket", "账本", "Profile"]);
     if (archived) {
-      expect(profileTab).toBeDefined();
       expect(view.querySelector('[aria-label="租约性能"]')).toBeNull();
       expect(profileRead).not.toHaveBeenCalled();
       expect(historyRead).not.toHaveBeenCalled();
@@ -1039,38 +1106,36 @@ it.each([
         expect.any(Number),
       );
       expect(overview?.querySelector("button")).toBeNull();
-      const engineRange = overview?.querySelector("select")!;
-      await act(async () => {
-        engineRange.value = "3600000";
-        engineRange.dispatchEvent(new Event("change", { bubbles: true }));
-      });
+      expect(overview?.querySelector("select")).toBeNull();
+      const engineRange = overview?.querySelector<HTMLInputElement>(
+        'input[type="radio"][value="3600000"]',
+      )!;
+      await act(async () => engineRange.click());
+      expect(engineRange.checked).toBe(true);
       await openTab("Profile");
       expect(
-        view.querySelector<HTMLSelectElement>(
-          '[aria-label="dockerd 进程 Profile"] select',
+        view.querySelector<HTMLInputElement>(
+          '[aria-label="dockerd 进程 Profile"] input[type="radio"]:checked',
         )?.value,
       ).toBe("3600000");
     } else {
-      expect(profileTab).toBeDefined();
       expect(
         view.querySelector('[aria-label="租约性能"]')?.textContent,
       ).toContain("容器 Profile 总览");
       expect(profileRead).toHaveBeenCalledWith(ticketId);
       expect(historyRead.mock.calls[0]?.[0]).toBe(ticketId);
-      const selector = view.querySelector<HTMLSelectElement>(
-        '[aria-label="租约性能"] select',
+      const range = view.querySelector<HTMLInputElement>(
+        '[aria-label="租约性能"] input[type="radio"][value="3600000"]',
       )!;
-      await act(async () => {
-        selector.value = "3600000";
-        selector.dispatchEvent(new Event("change", { bubbles: true }));
-      });
+      await act(async () => range.click());
       await openTab("Profile");
       expect(
         view.querySelector('[aria-label="租约性能"]')?.textContent,
       ).toContain("工作负载性能");
       expect(
-        view.querySelector<HTMLSelectElement>('[aria-label="租约性能"] select')
-          ?.value,
+        view.querySelector<HTMLInputElement>(
+          '[aria-label="租约性能"] input[type="radio"]:checked',
+        )?.value,
       ).toBe("3600000");
       expect(view.textContent).not.toContain("开启监控");
     }
@@ -1133,7 +1198,7 @@ it.each([
       );
       const hostView = await mount(workspace());
       expect(
-        hostView.querySelector('[aria-label="Linux 整机 Profile 总览"] figure')
+        hostView.querySelector('[aria-label="整机 Profile 总览"] figure')
           ?.textContent,
       ).toContain("整机负载趋势");
       expect(nativeHistory).toHaveBeenCalledWith(
@@ -1142,9 +1207,154 @@ it.each([
         expect.any(Number),
         expect.any(Number),
       );
+      const hostFacts = hostView.querySelector(
+        ".resource-inspector .workbench-facts",
+      )!;
+      const hostOverview = hostView.querySelector(
+        '[aria-label="整机 Profile 总览"]',
+      )!;
+      expect(
+        hostFacts.compareDocumentPosition(hostOverview) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(hostOverview.textContent).not.toContain(
+        "各指标按所选时间窗峰值归一化",
+      );
+      expect(hostOverview.querySelectorAll('input[type="radio"]')).toHaveLength(
+        4,
+      );
+      nativeStatus.mockResolvedValue({
+        ...systemStatus,
+        available: false,
+        enabled: false,
+      });
+      nativeHistory.mockClear();
+      const closedView = await mount(workspace());
+      const closedOverview = closedView.querySelector(
+        '[aria-label="整机 Profile 总览"]',
+      )!;
+      expect(
+        closedOverview.querySelector("h3 + p[role=status]")?.textContent,
+      ).toBe("已关闭");
+      expect(
+        closedOverview.querySelector(".profile-time-range, figure"),
+      ).toBeNull();
+      expect(closedOverview.textContent).not.toContain(
+        "当前资源暂无可用于采样的 Runtime",
+      );
+      expect(nativeHistory).not.toHaveBeenCalled();
     } else {
       expect(hostedTickets).not.toHaveBeenCalled();
       expect(refreshButton).toBeUndefined();
     }
   },
 );
+
+it("retires the open device and scopes offline fallback to that archived device", async () => {
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+    fetch: async () => new Response(null, { status: 503 }),
+  });
+  const host = resource("machine", machineId, "Ubuntu QA", null);
+  const machine: Machine = {
+    machineId,
+    name: host.name,
+    source: "local",
+    cloudAccountId: null,
+    usageMode: "shared",
+    admission: "enabled",
+    version: 1,
+    hostObservation: {
+      state: "missing",
+      humanPresence: "unknown",
+      cpuPercent: null,
+      memoryPercent: null,
+      memoryPressurePercent: null,
+      memoryPressureSource: null,
+      unmanagedActivityHold: null,
+      receivedAtMs: null,
+      probeStatus: null,
+      sessionsComplete: null,
+      interactiveSessionCount: null,
+    },
+    capacity: resources,
+    systemReserve: resources,
+    humanUsePolicy: null,
+    policySource: "missing",
+    physicalUsage: resources,
+    workloadUsage: resources,
+    shutdownDisabledReasons: [],
+    holds: [],
+    dependencyTree: [host],
+    canAdmitTenants: true,
+    disabledReasons: [],
+    nodes: [],
+  };
+  type Retirement = Awaited<
+    ReturnType<typeof client.admin.inventory.retireHost>
+  >;
+  let retirement: Retirement = {
+    machineId,
+    name: host.name,
+    mode: null,
+    state: "registered",
+    affectedTickets: [],
+    pendingAllocations: 0,
+  };
+  vi.spyOn(client.admin, "machines").mockImplementation(async () => [machine]);
+  vi.spyOn(client.admin.inventory, "cloudAccounts").mockResolvedValue({
+    credentialsAvailable: true,
+    accounts: [],
+    providers: [],
+  });
+  vi.spyOn(client.admin.inventory, "hostRetirements").mockImplementation(
+    async () => [retirement],
+  );
+  const retire = vi
+    .spyOn(client.admin.inventory, "retireHost")
+    .mockImplementation(async () => {
+      retirement = { ...retirement, state: "retired", mode: "normal" };
+      return retirement;
+    });
+  window.history.replaceState(
+    null,
+    "",
+    "/environments?resource=machine:" + machineId,
+  );
+  const view = await mount(
+    <TopologyWorkspace
+      client={client}
+      route={workspaceRoute(window.location)}
+      navigate={vi.fn()}
+      connection="connected"
+      canWrite
+      refreshRevision={0}
+      onUnauthorized={vi.fn()}
+    />,
+  );
+  const inspector = () => view.querySelector(".resource-inspector")!;
+  const config = [
+    ...inspector().querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+  ].find((button) => button.textContent === "配置")!;
+  await act(async () => config.click());
+  expect(inspector().querySelector("a[download]")).toBeNull();
+  const normal = [...inspector().querySelectorAll("button")].find(
+    (button) => button.textContent === "反注册",
+  )!;
+  await act(async () => normal.click());
+  expect(retire).toHaveBeenCalledExactlyOnceWith(machineId, "normal");
+  expect(inspector().querySelector("h2")?.textContent).toBe(host.name);
+  expect(inspector().textContent).toContain("本机清理（兜底）");
+  expect(inspector().textContent).not.toContain("选择设备");
+  expect(inspector().textContent).not.toContain("清理范围");
+  expect(
+    inspector()
+      .querySelector('a[download="CleanMachine.sh"]')
+      ?.getAttribute("href"),
+  ).toBe("/join/CleanMachine.sh?machineId=" + machineId);
+  expect(
+    view.querySelectorAll(
+      '[data-resource-id="' + machineId + '"][data-resource-kind]',
+    ),
+  ).toHaveLength(1);
+});

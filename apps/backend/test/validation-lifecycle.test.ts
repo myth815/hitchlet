@@ -322,8 +322,8 @@ async function fixture(
     operatorId: adminId,
   });
   await db.run(
-    "INSERT INTO host_enrollments(id,operator_id,token_hash,expires_at_ms,host_identity,machine_id) VALUES('fixture',?,'fixture',?,'fixture',?)",
-    [adminId, time + 60_000, machine.id],
+    "INSERT INTO host_enrollments(id,host_identity,machine_id) VALUES('fixture','fixture',?)",
+    [machine.id],
   );
   const node = await admin.registerNode({
     name: "fixture",

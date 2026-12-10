@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import ssh2 from "ssh2";
 import type {
   HyperVExecutionProviderOptions,
   HyperVSshEvidence,
@@ -20,6 +22,22 @@ const INFRASTRUCTURE_CHECK = [
   "cat /sys/class/net/*/address",
 ].join(" && ");
 const INFRASTRUCTURE_RELEASE = `(release=$(${linuxGuestReleaseCommand}); printf 'os-release=%s\\n' "$release")`;
+
+/** Returns the SSH fingerprint of the specified public or private key. */
+export function hyperVSshKeyFingerprint(key: string, privateKey = false) {
+  const parsed = ssh2.utils.parseKey(key);
+  if (parsed instanceof Error || parsed.isPrivateKey() !== privateKey)
+    throw Error(
+      privateKey ? "Hyper-V private key invalid" : "Hyper-V public key invalid",
+    );
+  return (
+    "SHA256:" +
+    createHash("sha256")
+      .update(parsed.getPublicSSH())
+      .digest("base64")
+      .replace(/=+$/, "")
+  );
+}
 
 /** Read the Ubuntu identity and local Docker Engine over the pinned guest SSH channel. */
 export async function probeHyperVInfrastructure(

@@ -1,3 +1,4 @@
+import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 import {
   AllocationCreateCalls,
   createOperationWorker,
@@ -27,6 +28,7 @@ import {
 export type TartExecutionCompositionOptions = Readonly<{
   storage: Storage;
   secrets: LocalSecretStore;
+  devices?: Pick<DeviceVmRuntime, "forRevision">;
   /** Wakes the issuing controller after committed provider delivery. */
   events?: TicketLifecycleEvents;
   installationId: string;
@@ -58,6 +60,7 @@ export function createTartExecutionComposition(
           plan,
           options.controllerEpoch,
           now(),
+          options.devices,
         )),
     resolveCleanupRuntime:
       options.resolveCleanupRuntime ??
@@ -69,6 +72,8 @@ export function createTartExecutionComposition(
           authorization,
           options.controllerEpoch,
           now(),
+          undefined,
+          options.devices,
         )),
     accessMaterials: new SQLiteAccessMaterialStore(
       options.storage,

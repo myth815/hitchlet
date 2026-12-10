@@ -13,12 +13,14 @@ const phases: readonly TicketState[] = [
 export type Navigate = (href: string) => void;
 
 export interface WorkspaceRoute {
-  readonly page: "environments" | "tickets";
+  readonly page: "environments" | "tickets" | "sources" | "remote";
   readonly isHome: boolean;
   readonly id: string | null;
   readonly view: string | null;
+  readonly remoteTarget: string | null;
+  readonly remoteProtocol: string | null;
+  readonly remoteAutoConnect: boolean;
   readonly resourceKey: string | null;
-  readonly addMachine: boolean;
   readonly nodeId: string | null;
   readonly requestedKind: "container" | "vm" | null;
   readonly allocationId: string | null;
@@ -45,12 +47,17 @@ export function workspaceRoute(location: Location): WorkspaceRoute {
     // Leave the list usable for malformed encodings.
   }
   return {
-    page: base === "tickets" ? "tickets" : "environments",
+    page:
+      base === "tickets" || base === "sources" || base === "remote"
+        ? base
+        : "environments",
     isHome: location.pathname === "/",
     id,
-    view: base === "sources" ? "artifact-sources" : params.get("view"),
+    view: params.get("view"),
+    remoteTarget: base === "remote" ? params.get("target") : null,
+    remoteProtocol: base === "remote" ? params.get("protocol") : null,
+    remoteAutoConnect: base === "remote" && params.get("connect") === "1",
     resourceKey: params.get("resource"),
-    addMachine: params.get("action") === "add-machine",
     nodeId: params.get("nodeId"),
     requestedKind: kind === "container" || kind === "vm" ? kind : null,
     allocationId: params.get("allocationId"),

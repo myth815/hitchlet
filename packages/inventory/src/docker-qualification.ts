@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  DOCKER_FILTERED_SCOPES,
+  passedDockerFilteredScopes,
   dockerCapabilityVersion,
   passedCapabilityScopes,
 } from "./attestation.js";
@@ -132,10 +132,7 @@ export class DockerCapabilityQualification
       input.networkRevisions.filter(
       (revision: NetworkRevisionMode): boolean => revision.dockerMode !== "bridge",
     );
-    const filteredVerified: boolean = passedCapabilityScopes(
-      input.report.scopes,
-      DOCKER_FILTERED_SCOPES,
-    );
+    const filteredVerified: boolean = passedDockerFilteredScopes(input.report.scopes);
     if (filteredRevisions.length > 0 && !filteredVerified)
     {
       throw new RangeError("Filtered Docker revisions require all six passed test scopes");
@@ -187,9 +184,10 @@ export class DockerCapabilityQualification
       networkPolicyEnforcement: filteredVerified ? "verified" : "unsupported",
       storagePolicyEnforcement:
         input.storageProfileRevisionIds.length > 0 ? "verified" : "unsupported",
-      supportedAccess: passedCapabilityScopes(input.report.scopes, ["sshBootstrap"])
-        ? ["ssh"]
-        : [],
+      supportedAccess: [
+        ...(passedCapabilityScopes(input.report.scopes, ["sshBootstrap"]) ? ["ssh"] : []),
+        ...(passedCapabilityScopes(input.report.scopes, ["vncBootstrap"]) ? ["vnc"] : []),
+      ],
       resourceKinds: ["container"],
       architectures: [input.architecture],
       guestOs: ["linux"],

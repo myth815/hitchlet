@@ -673,6 +673,9 @@ export class OperationWorker
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),
         destroy: this.options.execution.destroy.bind(this.options.execution),
+        ...(this.options.execution.reconcileMissingParent
+          ? { reconcileMissingParent: this.options.execution.reconcileMissingParent.bind(this.options.execution) }
+          : {}),
         defer: (reason: string | undefined) => this.defer(op, token, reason),
       },
     );
@@ -689,7 +692,17 @@ export class OperationWorker
         unknownCreateEffects: this.dependencies.store.unknownCreateEffects.bind(
           this.dependencies.store,
         ),
-        finishCleanup: this.dependencies.lifecycle.finishEnvironmentCleanup.bind(this.dependencies.lifecycle),
+        finishCleanup: async (input: CleanupCompletion): Promise<void> =>
+        {
+          const retiredAccessSecretRef: string | undefined =
+            baseCleanupPlan && recovery.evidence.containment === undefined
+              ? await this.options.execution.retireAccessMaterial?.(baseCleanupPlan)
+              : undefined;
+          await this.dependencies.lifecycle.finishEnvironmentCleanup({
+            ...input,
+            ...(retiredAccessSecretRef === undefined ? {} : { retiredAccessSecretRef }),
+          });
+        },
       },
       {
         cleanupEvidence: recovery.evidence,

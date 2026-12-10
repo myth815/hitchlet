@@ -1,0 +1,147 @@
+.hitchlet-remote {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.workbench-remote-page {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  height: 100dvh;
+  min-width: 0;
+}
+
+.hitchlet-remote-controls {
+  display: grid;
+  gap: 0.8rem;
+}
+
+.hitchlet-remote-row,
+.hitchlet-remote-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.6rem;
+}
+
+.hitchlet-remote label {
+  display: grid;
+  gap: 0.25rem;
+  min-width: min(11rem, 100%);
+}
+
+.hitchlet-remote select,
+.hitchlet-remote button {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  color: var(--ink);
+  background: var(--raised);
+  font: inherit;
+}
+
+.hitchlet-remote button[aria-pressed="true"],
+.hitchlet-remote button[type="submit"]:enabled {
+  color: var(--ink);
+  background: var(--accent-fill);
+  border-color: var(--accent);
+}
+
+.hitchlet-remote button:disabled {
+  opacity: 0.55;
+}
+
+.hitchlet-remote-screen {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #11181b;
+}
+
+.hitchlet-remote-screen-body,
+.hitchlet-remote-screen-body > iron-remote-desktop,
+.hitchlet-remote-screen-body > .xterm {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.hitchlet-remote[hidden],
+.hitchlet-remote-controls[hidden],
+.hitchlet-remote-session[hidden] {
+  display: none;
+}
+
+.hitchlet-remote-session {
+  display: grid;
+  position: relative;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+}
+
+.hitchlet-remote-session-message {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  color: #e5eeee;
+}
+
+.hitchlet-remote-screen--rdp {
+  overflow: auto;
+}
+
+.hitchlet-remote > .hitchlet-remote-controls {
+  align-content: start;
+  padding: clamp(12px, 2vw, 24px);
+  overflow: auto;
+}
+
+.hitchlet-remote-session-tabs {
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 0.25rem;
+  overflow-x: auto;
+  padding: 0.25rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.hitchlet-remote-session-tabs > button,
+.hitchlet-remote-tab {
+  flex: 0 0 auto;
+}
+
+.hitchlet-remote-tab {
+  display: flex;
+  align-items: stretch;
+  border: 1px solid transparent;
+  border-radius: 0.4rem;
+}
+
+.hitchlet-remote-tab[data-active="true"] {
+  border-color: var(--accent);
+  background: var(--accent-fill);
+}
+
+.hitchlet-remote .hitchlet-remote-tab button {
+  border: none;
+  background: transparent;
+  padding-block: 0.28rem;
+}
+
+.hitchlet-remote .hitchlet-remote-tab-close {
+  display: grid;
+  place-items: center;
+  padding-inline: 0.35rem;
+  color: var(--muted);
+}
+
+.hitchlet-remote .hitchlet-remote-tab-close:hover {
+  background: var(--hover);
+  color: var(--ink);
+}

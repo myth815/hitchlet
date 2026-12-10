@@ -16,6 +16,7 @@
   "dependencies": {
     "@differentiableai/foundation": "file:../../vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz",
     "@fastify/static": "10.1.2",
+    "@fastify/websocket": "11.2.0",
     "@hitchlet/access": "workspace:*",
     "@hitchlet/audit": "workspace:*",
     "@hitchlet/capacity": "workspace:*",
@@ -40,6 +41,7 @@
     "@hitchlet/tooling": "workspace:*",
     "fastify": "5.12.7",
     "ssh2": "1.17.0",
+    "ws": "8.22.0",
     "zod": "4.1.12"
   },
   "devDependencies": {
@@ -47,6 +49,7 @@
     "@types/better-sqlite3": "9.6.0",
     "@types/node": "24.10.0",
     "@types/ssh2": "1.15.6",
+    "@types/ws": "8.18.1",
     "tsx": "4.20.6",
     "typescript": "5.9.3",
     "vitest": "3.2.4",

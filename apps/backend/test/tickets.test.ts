@@ -1868,6 +1868,11 @@ describe("persistent simulator lifecycle", () => {
        BEGIN SELECT RAISE(ABORT, 'connection revision is immutable'); END;
        DROP TABLE public_cloud_machine_accounts;
        DROP TABLE public_cloud_accounts;
+       DROP TRIGGER retiring_machine_cannot_admit;
+       DROP TRIGGER retiring_machine_cannot_add_node;
+       DROP TRIGGER active_native_runtime_unique;
+       DROP INDEX nodes_runtime_membership;
+       DROP TABLE host_retirements;
        DROP TABLE host_enrollments;
        DROP TABLE foundation_ticket_ledgers;
        DROP TRIGGER cache_maintenance_gate; DROP TRIGGER ticket_maintenance_gate; DROP TRIGGER allocation_maintenance_gate; DROP TRIGGER allocation_runtime_disk_gate; DROP TABLE system_maintenance; DROP INDEX machine_plug_binding_id;
@@ -1883,7 +1888,7 @@ describe("persistent simulator lifecycle", () => {
        ALTER TABLE machine_snapshots DROP COLUMN heartbeat_json;
        ALTER TABLE machine_snapshots DROP COLUMN heartbeat_hash;
        ALTER TABLE machine_snapshots DROP COLUMN session_epoch;
-       DROP TABLE system_profile_samples; DROP TABLE system_profiles; DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3; COMMIT;`,
+       DROP TABLE system_profile_samples; DROP TABLE system_profiles; DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; ALTER TABLE installations DROP COLUMN controller_origin; DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3; COMMIT;`,
     );
     raw.close();
     const recovered = await openStorage(dir);

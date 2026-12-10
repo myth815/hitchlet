@@ -1,4 +1,3 @@
-import { HostEnrollmentPanel } from "./HostEnrollmentPanel.js";
 import React from "react";
 import {
   ComputeClientError,
@@ -83,7 +82,6 @@ export function ManagementConsole({
   nodeOperationsFor,
   resourceInspector,
   initialArtifactSource = false,
-  machineCreation,
   onNodeAdmissionChanged,
   onUnauthorized,
 }: {
@@ -95,20 +93,16 @@ export function ManagementConsole({
   nodeOperationsFor?: string;
   resourceInspector?: boolean;
   initialArtifactSource?: boolean;
-  machineCreation?: (id: string) => void;
   onNodeAdmissionChanged?: () => Promise<void>;
   onUnauthorized?: (error: ComputeClientError) => void;
 }) {
-  const showArtifactSource =
-    resourceInspector && principal.role === "admin" && !machineCreation;
+  const showArtifactSource = resourceInspector && principal.role === "admin";
   const [tab, setTab] = React.useState(
-      machineCreation
-        ? "inventory"
-        : showArtifactSource && initialArtifactSource
-          ? "sources"
-          : ticketWorkspace || resourceInspector
-            ? "tickets"
-            : "overview",
+      showArtifactSource && initialArtifactSource
+        ? "sources"
+        : ticketWorkspace || resourceInspector
+          ? "tickets"
+          : "overview",
     ),
     [busy, setBusy] = React.useState(false),
     [message, setMessage] = React.useState("");
@@ -187,10 +181,7 @@ export function ManagementConsole({
     [sourceClient, principal.consumerId, updatePending, removePending],
   );
   const showOverview =
-    !resourceInspector &&
-    !ticketWorkspace &&
-    !nodeOperationsFor &&
-    !machineCreation;
+    !resourceInspector && !ticketWorkspace && !nodeOperationsFor;
   const load = React.useCallback(async () => {
     return showOverview ? client.admin.management.overview() : null;
   }, [client, showOverview]);
@@ -349,7 +340,7 @@ export function ManagementConsole({
             : "完整管理工作台"
       }
     >
-      {!ticketWorkspace && !nodeOperationsFor && !machineCreation ? (
+      {!ticketWorkspace && !nodeOperationsFor ? (
         <>
           {!resourceInspector ? (
             <>
@@ -390,24 +381,6 @@ export function ManagementConsole({
             ))}
           </nav>
         </>
-      ) : null}
-      {machineCreation && principal.role === "admin" ? (
-        <nav className="management-tabs" aria-label="设备接入方式">
-          <button
-            type="button"
-            aria-pressed={tab === "inventory"}
-            onClick={() => setTab("inventory")}
-          >
-            添加主机
-          </button>
-          <button
-            type="button"
-            aria-pressed={tab === "cloud"}
-            onClick={() => setTab("cloud")}
-          >
-            公有云
-          </button>
-        </nav>
       ) : null}
       {message ? <p role="status">{message}</p> : null}
       {pending.map((record) => (
@@ -562,13 +535,7 @@ export function ManagementConsole({
       ) : !nodeOperationsFor && tab === "tickets" ? (
         <ManagementTickets {...ui} onUnauthorized={onUnauthorized} />
       ) : null}
-      {tab === "inventory" ? (
-        machineCreation ? (
-          <HostEnrollmentPanel {...ui} onCreated={machineCreation} />
-        ) : (
-          <InventorySetup {...ui} />
-        )
-      ) : null}
+      {tab === "inventory" ? <InventorySetup {...ui} /> : null}
       {tab === "profiles" ? <ProfileSetup {...ui} /> : null}
       {tab === "consumers" ? (
         <ConsumerSetup {...ui} onCredentialIssued={onCredentialIssued} />

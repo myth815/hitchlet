@@ -1,3 +1,10 @@
+import { RemoteClient } from "./remote.js";
+export type {
+  RemoteProtocol,
+  RemoteTarget,
+  RemoteSession,
+} from "@hitchlet/contracts";
+export type { RemoteClient } from "./remote.js";
 import { ArtifactSourceCommands } from "./artifact-sources.js";
 export type {
   ArtifactSource,
@@ -144,6 +151,7 @@ function validateRequest<T>(
 /** Consumer SDK entry point. Authentication is injected and never persisted by the SDK. */
 export class HitchletClient implements ComputeClient {
   readonly leaseMonitoring: LeaseMonitoringClient;
+  readonly remote: RemoteClient;
   readonly systemProfiles: SystemProfilesClient;
   readonly admin: AdminCommands;
   readonly artifactSources: ArtifactSourceCommands;
@@ -185,6 +193,7 @@ export class HitchletClient implements ComputeClient {
     this.options = options;
     this.http = new HttpTransport(baseUrl, options);
     this.leaseMonitoring = new LeaseMonitoringClient(this.http);
+    this.remote = new RemoteClient(this.http);
     this.systemProfiles = new SystemProfilesClient(this.http);
     this.admin = new AdminCommands(this.http);
     this.artifactSources = new ArtifactSourceCommands(this.http);
@@ -306,3 +315,5 @@ export class HitchletClient implements ComputeClient {
 }
 export { ResourceNodeState } from "@hitchlet/contracts";
 export type { ResourceNodeStatus } from "@hitchlet/contracts";
+
+export { parseHostEnrollmentOrigin } from "./inventory.js";

@@ -63,11 +63,15 @@ import {
 } from "../environment-lifecycle-facts.js";
 import { SQLiteEngineDeploymentStore } from "./engine-deployment-store.js";
 
-const nativeDockerRegistration = `(c.backend_kind<>'docker' OR (r.endpoint_ref LIKE 'ssh://%'
-  AND json_extract(r.config_json,'$.transport')='ssh' AND EXISTS(
-    SELECT 1 FROM host_enrollments e WHERE e.id=r.provider_endpoint_id AND e.machine_id=m.id
-      AND e.host_identity=json_extract(r.config_json,'$.attachment.identity')
-  )))`;
+const nativeDockerRegistration = `(c.backend_kind<>'docker' OR EXISTS(
+  SELECT 1 FROM host_enrollments e WHERE e.id=r.provider_endpoint_id AND e.machine_id=m.id
+    AND e.host_identity IS NOT NULL AND (
+      (r.endpoint_ref LIKE 'ssh://%' AND json_extract(r.config_json,'$.transport')='ssh'
+       AND e.host_identity=json_extract(r.config_json,'$.attachment.identity'))
+      OR (r.endpoint_ref='device://'||e.id AND json_extract(r.config_json,'$.transport')='device'
+       AND e.device_credential_hash IS NOT NULL)
+    )
+))`;
 
 type DependencyEntry = MachineDependencyView["dependencyTree"][number];
 type OsRuntime = Extract<DependencyEntry["runtime"], { kind: "os" }>;
@@ -304,7 +308,8 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
   }
   async listMachineDependencies() {
     const rows = await this.db.all<MachineInventoryPlatform>(
-      `${selectInventoryPlatform} ORDER BY m.created_at_ms,m.id`,
+      `${selectInventoryPlatform} WHERE NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id AND r.retired_at_ms IS NOT NULL)
+        ORDER BY m.created_at_ms,m.id`,
     );
     const now = this.now();
     return Promise.all(
@@ -709,6 +714,13 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       capacity: input.capacity,
     };
   }
+  async renameMachine(machineId: string, name: string) {
+    // The display alias is outside the operational version and observation timestamps.
+    return this.db.get<{ machineId: string; name: string }>(
+      "UPDATE machines SET name=? WHERE id=? RETURNING id AS machineId,name",
+      [name, machineId],
+    );
+  }
   async registrationTarget(
     request: RegisterInventoryNode,
   ): Promise<NodeRegistrationTarget | undefined> {
@@ -1089,9 +1101,12 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     const previousCapabilities = parseJson(String(node.capabilities_json)) as
       | Record<string, unknown>
       | undefined;
-    if (providerEvidence.transport !== "ssh")
+    if (
+      providerEvidence.transport !== "ssh" &&
+      providerEvidence.transport !== "device"
+    )
       throw new RangeError(
-        "Docker capability attestation requires a native SSH connection",
+        "Docker capability attestation requires a verified native connection",
       );
     const qualification = this.dockerQualification.qualify({
       engineId: input.engineId,
@@ -1137,7 +1152,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       },
       {
         kind: "run",
-        sql: "UPDATE nodes SET admission='enabled',observed_health='healthy',capabilities_json=?,observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)",
+        sql: "UPDATE nodes SET admission='enabled',observed_health='healthy',capabilities_json=?,observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||nodes.id)",
         params: [
           JSON.stringify(capability),
           checkedAt,
@@ -1261,7 +1276,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       },
       {
         kind: "run",
-        sql: "UPDATE nodes SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='tart' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='tart') AND EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.id=nodes.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=nodes.runtime_identity_id AND pc.current_revision_id=?) AND EXISTS(SELECT 1 FROM capacity_pools p WHERE p.id=nodes.pool_id AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?)",
+        sql: "UPDATE nodes SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='tart' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='tart') AND EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.id=nodes.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=nodes.runtime_identity_id AND pc.current_revision_id=?) AND EXISTS(SELECT 1 FROM capacity_pools p WHERE p.id=nodes.pool_id AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||nodes.id)",
         params: [
           JSON.stringify(capability),
           checkedAtMs,

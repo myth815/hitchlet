@@ -1,27 +1,19 @@
 import { createHash } from "node:crypto";
-import ssh2, {
-  type Client,
-  type ClientChannel,
-  type ConnectConfig,
-} from "ssh2";
+import ssh2, { type Client, type ClientChannel } from "ssh2";
+import type {
+  HostCleanupTarget,
+  HostManagedAccount,
+} from "@hitchlet/contracts/admin";
+import { renderManagedHostCleanup } from "./enrollment-scripts.js";
 const { Client: SshClient, utils } = ssh2;
+const WINDOWS_POWERSHELL_STDIN =
+  'powershell.exe -NoLogo -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"';
 
 interface SshTarget {
   readonly host: string;
   readonly port: number;
   readonly username: string;
   readonly fingerprint: string;
-  readonly hostPublicKey?: string;
-}
-
-interface BootstrapTarget extends SshTarget {
-  readonly authentication:
-    | { readonly kind: "password"; readonly password: string }
-    | {
-        readonly kind: "key";
-        readonly privateKey: string;
-        readonly passphrase?: string | undefined;
-      };
 }
 
 interface CommandResult {
@@ -29,83 +21,29 @@ interface CommandResult {
   readonly output: string;
 }
 
-/** Connects with a verified host key before delivering the temporary administrator credential. */
+interface EnrollmentTarget {
+  readonly host: string;
+  readonly port: number;
+  readonly hostKey: string;
+  readonly username?: string;
+  readonly account?: HostManagedAccount | undefined;
+}
+
+/** Authenticates with the dedicated enrollment key against a verified host identity. */
 export class HostEnrollmentSshConnection {
+  private readonly sessions = new Map<string, Set<Client>>();
+
+  public closeManagementSessions(privateKey: string): void {
+    const id = createHash("sha256").update(privateKey).digest("hex");
+    for (const client of this.sessions.get(id) ?? []) client.destroy();
+  }
+
   public generateKeyPair(): { publicKey: string; privateKey: string } {
     const generated = utils.generateKeyPairSync("ed25519");
     return {
       publicKey: generated.public.trim().split(/\s+/).slice(0, 2).join(" "),
       privateKey: generated.private,
     };
-  }
-
-  /** Invokes the generated join command over an already reachable administrator connection. */
-  public async bootstrap(input: BootstrapTarget, url: string): Promise<void> {
-    const auth = input.authentication;
-    const authentication: ConnectConfig =
-      auth.kind === "password"
-        ? { password: auth.password }
-        : {
-            privateKey: auth.privateKey,
-            ...(auth.passphrase ? { passphrase: auth.passphrase } : {}),
-          };
-    await this.connect(input, authentication, async (client) => {
-      const detected = await command(client, "uname -s");
-      if (
-        detected.code === 0 &&
-        ["Linux", "Darwin"].includes(detected.output.trim())
-      ) {
-        const setup = [
-          "set -eu",
-          "f=$(mktemp)",
-          "trap 'unlink \"$f\"' EXIT",
-          "curl -fsS --max-time 20 " +
-            shellQuote(url + "/RegisterMachine.sh") +
-            ' -o "$f"',
-          'if test "$(id -u)" = 0; then /bin/sh "$f"; else sudo -n /bin/sh "$f"; fi',
-        ].join("\n");
-        // Feed only a fixed shell program; no caller-supplied command text is accepted.
-        const privilege = await command(
-          client,
-          "id -u; sudo -n -l >/dev/null 2>&1",
-        );
-        const ready =
-          privilege.output.trim() !== "0" &&
-          privilege.code !== 0 &&
-          auth.kind === "password"
-            ? await command(
-                client,
-                "sudo -S -p '' /bin/sh -s",
-                auth.password + "\n" + setup,
-                180_000,
-              )
-            : await command(client, "/bin/sh -s", setup, 180_000);
-        if (ready.code !== 0)
-          throw new Error(
-            "Host bootstrap failed or administrator elevation was unavailable",
-          );
-        return;
-      }
-      const windows = [
-        "$ErrorActionPreference = 'Stop'",
-        '$file = Join-Path $env:TEMP ("hitchlet-" + [guid]::NewGuid() + ".cmd")',
-        "try { Invoke-WebRequest -UseBasicParsing -Uri '" +
-          url +
-          "/RegisterMachine.cmd' -OutFile $file -TimeoutSec 20",
-        "& $file; exit $LASTEXITCODE }",
-        "finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }",
-      ].join("\n");
-      const ready = await command(
-        client,
-        powershell(windows),
-        undefined,
-        180_000,
-      );
-      if (ready.code !== 0)
-        throw new Error(
-          "Host bootstrap failed or administrator elevation was unavailable",
-        );
-    });
   }
 
   /**
@@ -116,13 +54,57 @@ export class HostEnrollmentSshConnection {
    * @returns Bounded standard output and the authentication process exit code.
    */
   public async managedLinuxCommand(
-    input: { host: string; port: number; hostKey: string },
+    input: EnrollmentTarget,
+    privateKey: string,
+    program: string,
+    signal?: AbortSignal,
+  ): Promise<CommandResult> {
+    return this.withEnrollment(
+      input,
+      privateKey,
+      (client: Client) =>
+        command(client, "sudo -n /bin/sh -s", program, 240_000),
+      signal,
+    );
+  }
+
+  /** Runs a fixed elevated Windows provider program using the pinned enrollment. */
+  public async managedWindowsCommand(
+    input: EnrollmentTarget,
     privateKey: string,
     program: string,
   ): Promise<CommandResult> {
-    return this.withManagedLinux(input, privateKey, (client: Client) =>
-      command(client, "sudo -n /bin/sh -s", program, 240_000),
+    return this.withEnrollment(input, privateKey, (client) =>
+      command(client, WINDOWS_POWERSHELL_STDIN, program),
     );
+  }
+
+  /** Begins the same ownership-checked cleanup used by the offline script. */
+  public async cleanRetiredHost(
+    input: EnrollmentTarget,
+    privateKey: string,
+    origin: string,
+    controllerId: string,
+    target: HostCleanupTarget,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const platform = target.account?.platform;
+    if (!platform || target.publicKeys.length === 0) return false;
+    const program = renderManagedHostCleanup(
+      platform,
+      origin,
+      controllerId,
+      target,
+    );
+    const shell =
+      platform === "windows" ? WINDOWS_POWERSHELL_STDIN : "sudo -n /bin/sh -s";
+    const result = await this.withEnrollment(
+      input,
+      privateKey,
+      (client) => command(client, shell, program, 4_000),
+      signal,
+    );
+    return result.code === 0;
   }
 
   /**
@@ -135,13 +117,13 @@ export class HostEnrollmentSshConnection {
    * @returns The result of consuming the channel.
    */
   public async managedLinuxStream<T>(
-    input: { host: string; port: number; hostKey: string; username?: string },
+    input: EnrollmentTarget,
     privateKey: string,
     program: string,
     consume: (channel: ClientChannel) => Promise<T>,
     signal: AbortSignal,
   ): Promise<T> {
-    return this.withManagedLinux(
+    return this.withEnrollment(
       input,
       privateKey,
       async (client: Client) => {
@@ -177,11 +159,11 @@ export class HostEnrollmentSshConnection {
    * @throws {Error} A connection, key or protocol error prevented proof.
    */
   public async acceptsManagementKey(
-    input: { host: string; port: number; hostKey: string; username?: string },
+    input: EnrollmentTarget,
     privateKey: string,
   ): Promise<boolean> {
     try {
-      return await this.withManagedLinux(
+      return await this.withEnrollment(
         input,
         privateKey,
         async (): Promise<boolean> => true,
@@ -200,15 +182,15 @@ export class HostEnrollmentSshConnection {
   }
 
   /**
-   * Authenticates to a published Linux enrollment and scopes one use of the connection.
+   * Authenticates to a published enrollment and scopes one use of the connection.
    * @param input - Recorded host and pinned public key.
    * @param privateKey - Matching Controller identity.
    * @param use - Work performed on the authenticated session.
    * @param signal - Deadline for opening and using a streaming Provider session.
    * @returns The result of the work.
    */
-  private async withManagedLinux<T>(
-    input: { host: string; port: number; hostKey: string; username?: string },
+  private async withEnrollment<T>(
+    input: EnrollmentTarget,
     privateKey: string,
     use: (client: Client) => Promise<T>,
     signal?: AbortSignal,
@@ -225,21 +207,17 @@ export class HostEnrollmentSshConnection {
       {
         host: input.host,
         port: input.port,
-        username: input.username ?? "hitchlet",
+        username: input.account?.username ?? input.username ?? "hitchlet",
         fingerprint: fingerprint(parsed.getPublicSSH()),
-        hostPublicKey: input.hostKey,
       },
-      { privateKey },
+      privateKey,
       use,
       signal,
     );
   }
 
   /** Verifies the enrolled account can administer the host and returns a fresh inventory. */
-  public async collect(
-    input: { host: string; port: number; hostKey: string },
-    privateKey: string,
-  ) {
+  public async collect(input: EnrollmentTarget, privateKey: string) {
     const parsed = utils.parseKey(input.hostKey);
     if (
       parsed instanceof Error ||
@@ -251,11 +229,10 @@ export class HostEnrollmentSshConnection {
       {
         host: input.host,
         port: input.port,
-        username: "hitchlet",
+        username: input.account?.username ?? input.username ?? "hitchlet",
         fingerprint: fingerprint(parsed.getPublicSSH()),
-        hostPublicKey: input.hostKey,
       },
-      { privateKey },
+      privateKey,
       async (client) => {
         const detected = await command(client, "uname -s");
         if (
@@ -319,12 +296,16 @@ export class HostEnrollmentSshConnection {
 
   private async connect<T>(
     target: SshTarget,
-    auth: ConnectConfig,
+    privateKey: string,
     use: (client: Client) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
     signal?.throwIfAborted();
     const client: Client = new SshClient();
+    const sessionId = createHash("sha256").update(privateKey).digest("hex");
+    const clients = this.sessions.get(sessionId) ?? new Set<Client>();
+    clients.add(client);
+    this.sessions.set(sessionId, clients);
     const abort = (): void => {
       client.destroy();
     };
@@ -338,13 +319,11 @@ export class HostEnrollmentSshConnection {
           host: target.host,
           port: target.port,
           username: target.username,
-          ...auth,
+          privateKey,
           readyTimeout: 8_000,
           keepaliveInterval: 5_000,
           keepaliveCountMax: 2,
-          ...(target.hostPublicKey
-            ? { algorithms: { serverHostKey: ["ssh-ed25519"] } }
-            : {}),
+          algorithms: { serverHostKey: ["ssh-ed25519"] },
           hostVerifier: (key: Buffer) =>
             fingerprint(key) === target.fingerprint,
         });
@@ -352,6 +331,8 @@ export class HostEnrollmentSshConnection {
       return await use(client);
     } finally {
       signal?.removeEventListener("abort", abort);
+      clients.delete(client);
+      if (clients.size === 0) this.sessions.delete(sessionId);
       client.end();
     }
   }
@@ -404,10 +385,6 @@ function fingerprint(value: Buffer): string {
     "SHA256:" +
     createHash("sha256").update(value).digest("base64").replace(/=+$/, "")
   );
-}
-
-function shellQuote(value: string): string {
-  return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
 function powershell(source: string): string {

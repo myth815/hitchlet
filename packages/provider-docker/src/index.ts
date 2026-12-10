@@ -26,6 +26,7 @@ export {
 export { UbuntuDockerEngine } from "./ubuntu-docker-engine.js";
 
 export {
+  DockerSocketTransport,
   SshDockerTransport,
   type DockerEngineTransport,
 } from "./docker-transport.js";

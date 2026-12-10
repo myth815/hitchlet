@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ToolPackIdSchema } from "@hitchlet/contracts";
+import { HostEnrollmentOriginSchema } from "@hitchlet/contracts/admin";
 import { runtimeToolDigestSchema } from "@hitchlet/contracts/internal";
 
 const toolRegistry = z
@@ -54,20 +55,11 @@ const ConfigSchema = z
       .transform((v) => v === "true"),
     HITCHLET_POWER_CONFIG: z.string().min(1).optional(),
     HITCHLET_SECRET_KEY_FILE: z.string().min(1).optional(),
-    HITCHLET_ENROLLMENT_ORIGIN: z
-      .url()
-      .transform((value) => new URL(value))
-      .refine(
-        (url) =>
-          url.protocol === "https:" &&
-          !url.username &&
-          !url.password &&
-          url.pathname === "/" &&
-          !url.search &&
-          !url.hash,
-      )
-      .transform((url) => url.origin)
-      .optional(),
+    HITCHLET_ENROLLMENT_ORIGIN: HostEnrollmentOriginSchema.transform(
+      (value) => new URL(value).origin,
+    ).optional(),
+    HITCHLET_DEVICE_BIN_DIR: z.string().min(1).optional(),
+    HITCHLET_VM_ENGINE_ASSETS_DIR: z.string().min(1).optional(),
     HITCHLET_ENROLLMENT_SSH_SOURCE: z.ipv4().optional(),
     HITCHLET_TOOL_PACKS_JSON: toolRegistry.optional(),
     COOKIE_SECURE: z
@@ -77,8 +69,7 @@ const ConfigSchema = z
   })
   .superRefine((config, context) => {
     if (
-      (config.HITCHLET_ENROLLMENT_ORIGIN ||
-        config.HITCHLET_ENROLLMENT_SSH_SOURCE) &&
+      config.HITCHLET_ENROLLMENT_SSH_SOURCE &&
       !(
         config.HITCHLET_ENROLLMENT_ORIGIN &&
         config.HITCHLET_ENROLLMENT_SSH_SOURCE &&
@@ -88,7 +79,8 @@ const ConfigSchema = z
       context.addIssue({
         code: "custom",
         path: ["HITCHLET_ENROLLMENT_ORIGIN"],
-        message: "requires the HTTPS origin, SSH source and secret key file",
+        message:
+          "requires the enrollment origin, SSH source and secret key file",
       });
 
     if (config.DISK_RESERVE_MIB >= config.DISK_LOW_WATER_MIB)
@@ -149,6 +141,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     "HITCHLET_SECRET_KEY_FILE",
     "HITCHLET_ENROLLMENT_ORIGIN",
     "HITCHLET_ENROLLMENT_SSH_SOURCE",
+    "HITCHLET_DEVICE_BIN_DIR",
+    "HITCHLET_VM_ENGINE_ASSETS_DIR",
     "HITCHLET_TOOL_PACKS_JSON",
     "HITCHLET_POWER_CONFIG",
     "HITCHLET_CONSOLE_PASSWORDS",

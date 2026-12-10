@@ -1,6 +1,12 @@
 import {
   EngineDeploymentReceiptSchema,
   EngineDeploymentViewSchema,
+  EngineRetirementSchema,
+  VmEngineSetupViewSchema,
+  VmEngineSetupReceiptSchema,
+  EngineEnvironmentRequestSchema,
+  EngineEnvironmentReceiptSchema,
+  EngineEnvironmentReceiptsSchema,
 } from "@hitchlet/contracts/admin";
 import {
   LeaseMonitoringHistorySchema,
@@ -10,10 +16,18 @@ import {
   SystemProfileStatusSchema,
 } from "@hitchlet/contracts/lease-monitoring";
 import {
-  HostEnrollmentStartSchema,
-  HostEnrollmentInvitationSchema,
-  HostEnrollmentStatusSchema,
-  HostEnrollmentSshSchema,
+  DeviceInventorySchema,
+  DeviceDockerAttachSchema,
+  DeviceDockerBindingSchema,
+  HostEnrollmentSetupSchema,
+  ControllerAddressInputSchema,
+  ControllerAddressSettingsSchema,
+  HostRetirementRequestSchema,
+  HostRetirementSchema,
+  HostRetirementsSchema,
+  HostEnrollmentResultSchema,
+  HostInventorySnapshotSchema,
+  HostSshInventoryRefreshSchema,
 } from "@hitchlet/contracts/admin";
 import {
   PowerExecutionStartSchema,
@@ -122,6 +136,7 @@ export function openApiDocument() {
   schemas.ToolPackMountReceipt = z.toJSONSchema(ToolPackMountReceiptSchema);
   const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
   const json = (schema: unknown) => ({ "application/json": { schema } });
+  const text = (schema: unknown) => ({ "text/plain": { schema } });
   const response = (description: string, schema?: unknown) => ({
     description,
     ...(schema ? { content: json(schema) } : {}),
@@ -413,38 +428,147 @@ export function openApiDocument() {
           },
         },
       },
-      "/v1/host-enrollments": {
-        post: adminOperation(
-          "Start or resume dedicated SSH management enrollment when configured",
-          "200",
-          HostEnrollmentStartSchema,
-          HostEnrollmentInvitationSchema,
-        ),
-      },
-      "/v1/host-enrollments/{id}": {
+      "/v1/host-enrollments/setup": {
         get: adminOperation(
-          "Read durable SSH enrollment and inventory status",
+          "Read the reusable scripts for direct SSH host registration",
           "200",
           undefined,
-          HostEnrollmentStatusSchema,
-          [pathId("id")],
+          HostEnrollmentSetupSchema,
         ),
       },
-      "/v1/host-enrollments/{id}/run": {
-        post: adminOperation(
-          "Run the join command over an existing pinned SSH administrator connection",
+      "/join/{script}": {
+        get: {
+          summary: "Download a host registration or cleanup script",
+          security: [],
+          parameters: [
+            parameter("script", "path", {
+              type: "string",
+              enum: [
+                "RegisterMachine.sh",
+                "RegisterMachine.cmd",
+                "CleanMachine.sh",
+                "CleanMachine.cmd",
+              ],
+            }),
+            parameter("machineId", "query", { type: "string", format: "uuid" }),
+          ],
+          responses: {
+            "200": {
+              description: "Registration script",
+              content: text({ type: "string" }),
+            },
+            "404": errors["404"],
+          },
+        },
+      },
+      "/v1/host-retirements": {
+        get: adminOperation(
+          "List registered, draining and retired SSH-managed hosts",
           "200",
-          HostEnrollmentSshSchema,
-          HostEnrollmentStatusSchema,
+          undefined,
+          HostRetirementsSchema,
+        ),
+      },
+      "/v1/machines/{id}/retire": {
+        post: adminOperation(
+          "Stop admission and drain or force-retire a managed machine",
+          "200",
+          HostRetirementRequestSchema,
+          HostRetirementSchema,
           [pathId("id")],
         ),
       },
-      "/v1/host-enrollments/{id}/verify": {
+      "/v1/host-enrollments/retired-grants": {
+        post: {
+          summary:
+            "Read retired public SSH grants for an installed device identity",
+          security: [],
+          requestBody: {
+            required: true,
+            content: text({ type: "string", format: "uuid" }),
+          },
+          responses: {
+            "200": {
+              description: "Retired public grants",
+              content: text({ type: "string" }),
+            },
+          },
+        },
+      },
+      "/v1/host-enrollments/bootstrap": {
+        post: {
+          summary:
+            "Start or resume registration from the installed device identity",
+          security: [],
+          requestBody: {
+            required: true,
+            content: text({ type: "string", format: "uuid" }),
+          },
+          responses: {
+            "200": {
+              description: "Controller SSH public key",
+              content: text({ type: "string" }),
+            },
+            "422": errors["422"],
+          },
+        },
+      },
+      "/v1/host-enrollments/ready": {
+        post: {
+          summary: "Report a prepared SSH endpoint and verify the device",
+          security: [],
+          requestBody: {
+            required: true,
+            content: text({
+              type: "string",
+              description:
+                "Device UUID, IPv4 address, SSH port, host public key and optional display name on separate lines.",
+            }),
+          },
+          responses: {
+            "200": response(
+              "Verification result and the machine UUID after successful registration",
+              z.toJSONSchema(HostEnrollmentResultSchema),
+            ),
+            "404": errors["404"],
+            "409": errors["409"],
+            "422": errors["422"],
+          },
+        },
+      },
+      "/v1/machines/{id}/device-docker": {
         post: adminOperation(
-          "Verify dedicated SSH management and refresh hardware inventory",
+          "Attach the observed Docker Engine through its enrolled device",
+          "200",
+          DeviceDockerAttachSchema,
+          DeviceDockerBindingSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/machines/{id}/device-inventory": {
+        get: adminOperation(
+          "Read the last inventory and synchronization time for a connected device",
+          "200",
+          undefined,
+          DeviceInventorySchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/machines/{id}/ssh-inventory": {
+        get: adminOperation(
+          "Read the last verified SSH inventory for a machine",
+          "200",
+          undefined,
+          HostInventorySnapshotSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/machines/{id}/ssh-inventory/refresh": {
+        post: adminOperation(
+          "Refresh a registered machine's hardware inventory over SSH",
           "200",
           z.object({}).strict(),
-          HostEnrollmentStatusSchema,
+          HostSshInventoryRefreshSchema,
           [pathId("id")],
         ),
       },
@@ -539,6 +663,20 @@ export function openApiDocument() {
           undefined,
           hostSnapshotViewSchema.nullable(),
           [pathId("machineId")],
+        ),
+      },
+      "/v1/admin/controller-address": {
+        get: adminOperation(
+          "Read the Controller address for device enrollment",
+          "200",
+          undefined,
+          ControllerAddressSettingsSchema,
+        ),
+        put: adminOperation(
+          "Save the Controller address for device enrollment",
+          "200",
+          ControllerAddressInputSchema,
+          ControllerAddressSettingsSchema,
         ),
       },
       "/v1/admin/installation": {
@@ -1141,6 +1279,24 @@ export function openApiDocument() {
           AdminSchemas.ProviderOperationReceiptSchema,
         ),
       },
+      "/v1/machines/{machineId}/vm-device-transports": {
+        get: adminOperation(
+          "List VM device transports and available recovery bindings for a machine",
+          "200",
+          undefined,
+          AdminSchemas.VmDeviceTransportsSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/provider-connections/{connectionId}/device-transport": {
+        post: adminOperation(
+          "Switch a native VM runtime transport or bind a replacement device for cleanup",
+          "200",
+          AdminSchemas.VmDeviceTransportInputSchema,
+          AdminSchemas.VmDeviceTransportReceiptSchema,
+          [pathId("connectionId")],
+        ),
+      },
       "/v1/provider-discovery/{operationId}/retry": {
         post: adminOperation(
           "Retry an authenticated VM runtime discovery",
@@ -1171,6 +1327,15 @@ export function openApiDocument() {
           "201",
           AdminSchemas.MachineInputSchema,
           AdminSchemas.MachineReceiptSchema,
+        ),
+      },
+      "/v1/machines/{machineId}/display-name": {
+        put: adminOperation(
+          "Set a machine's display name",
+          "200",
+          AdminSchemas.MachineDisplayNameUpdateSchema,
+          AdminSchemas.MachineDisplayNameReceiptSchema,
+          [pathId("machineId")],
         ),
       },
       "/v1/admin/profile-grants/revoke/preview": {
@@ -1266,6 +1431,38 @@ export function openApiDocument() {
           [pathId("nodeId")],
         ),
       },
+      "/v1/machines/{machineId}/vm-engine-setup": {
+        get: adminOperation(
+          "Read the native virtualization engine setup",
+          "200",
+          undefined,
+          VmEngineSetupViewSchema,
+          [pathId("machineId")],
+        ),
+        post: adminOperation(
+          "Prepare the native virtualization engine on the enrolled host",
+          "202",
+          undefined,
+          VmEngineSetupReceiptSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/nodes/{nodeId}/engine-retirement": {
+        get: adminOperation(
+          "Read the independent Engine retirement",
+          "200",
+          undefined,
+          EngineRetirementSchema.nullable(),
+          [pathId("nodeId")],
+        ),
+        post: adminOperation(
+          "Drain and retire this Engine while preserving its host",
+          "202",
+          undefined,
+          EngineRetirementSchema,
+          [pathId("nodeId")],
+        ),
+      },
       "/v1/machines/{machineId}/engine-deployment": {
         get: adminOperation(
           "Read the selected host's engine deployment",
@@ -1280,6 +1477,33 @@ export function openApiDocument() {
           undefined,
           EngineDeploymentReceiptSchema,
           [pathId("machineId")],
+        ),
+      },
+      "/v1/machines/{machineId}/engine-environments": {
+        get: adminOperation(
+          "List the administrator's saved environment requests for this host",
+          "200",
+          undefined,
+          EngineEnvironmentReceiptsSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/machines/{machineId}/engine-environments/{operationId}": {
+        put: adminOperation(
+          "Deploy or adopt this host's Engine and submit the saved environment request",
+          "202",
+          EngineEnvironmentRequestSchema,
+          EngineEnvironmentReceiptSchema,
+          [pathId("machineId"), pathId("operationId")],
+        ),
+      },
+      "/v1/machines/{machineId}/engine-environments/{operationId}/retry": {
+        post: adminOperation(
+          "Retry the original environment request",
+          "202",
+          undefined,
+          EngineEnvironmentReceiptSchema,
+          [pathId("machineId"), pathId("operationId")],
         ),
       },
       "/v1/infrastructure/hyperv-ubuntu/{allocationId}": {

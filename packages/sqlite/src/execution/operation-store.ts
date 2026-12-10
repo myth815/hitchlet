@@ -1,3 +1,8 @@
+import {
+  retiredGuestAccessRevokedSql,
+  retiredGuestParentProofSql,
+} from "./recovered-docker.js";
+import { retainedHostClaimsSql } from "./recovered-host-capacity.js";
 import { isIPv4 } from "node:net";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
@@ -21,7 +26,10 @@ import { createHash } from "node:crypto";
 import type { Statement } from "../protocol.js";
 import { StorageError, type Storage } from "../index.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
-import { childReturnsSettledSql } from "../tickets/branch-return-fence.js";
+import {
+  childPoolClaimsReleasedSql,
+  childReturnsSettledSql,
+} from "../tickets/branch-return-fence.js";
 import {
   cleanupRunningSql,
   decodeEnvironmentLifecycle,
@@ -90,9 +98,18 @@ const provisionAdmissionFence = `EXISTS (
    AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`;
 
 // An ancestor's cleanup cannot occupy a claim slot until its child contracts settle.
-const cleanupBranchReadySql = childReturnsSettledSql(
-  "(SELECT a.ticket_id FROM allocations a WHERE a.id=operations.allocation_id)",
-);
+const cleanupBranchReadySql = `${childPoolClaimsReleasedSql("operations.allocation_id")}
+  AND ${childReturnsSettledSql("(SELECT a.ticket_id FROM allocations a WHERE a.id=operations.allocation_id)")}`;
+
+// Allocations already accepted before the topology rule may still return using
+// their original ownership, including any in-flight create effects.
+const provisionTopologyAllowedSql = `NOT EXISTS(
+  SELECT 1 FROM allocations allocation
+  JOIN image_artifacts image ON image.id=allocation.image_artifact_id AND image.environment_kind='vm'
+  JOIN nodes node ON node.id=allocation.node_id
+  JOIN pools_with_vm_ancestor guest ON guest.id=node.pool_id
+  WHERE allocation.id=operations.allocation_id
+)`;
 
 /**
  * Resolves the immutable journal decision or the registered capability for an existing plan.
@@ -125,7 +142,8 @@ export class SQLiteOperationStore
     now: number,
   ): Promise<string[]> {
     const rows: Row[] = await this.db.all<Row>(
-      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND kind IN ('allocation.provision','allocation.cleanup') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=?) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
+      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql})
+      AND (kind<>'allocation.provision' OR ${provisionTopologyAllowedSql}) AND kind IN ('allocation.provision','allocation.cleanup') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=?) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
       [this.executionPolicyJson, installationId, epoch, epoch, now, now],
     );
     return rows.flatMap((row: Row): string[] =>
@@ -483,6 +501,7 @@ export class SQLiteOperationStore
                 attempt_count=attempt_count+1,version=version+1,updated_at_ms=(SELECT now_ms FROM operation_clock)
            WHERE id=? AND kind IN ('allocation.provision','allocation.cleanup')
              AND (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql})
+             AND (kind<>'allocation.provision' OR ${provisionTopologyAllowedSql})
              AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?))
              AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=?
              AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1)
@@ -1255,6 +1274,7 @@ export class SQLiteOperationStore
         "Cleanup targets a different image validation",
       );
     }
+    const lostParent = input.cleanupEvidence.containment !== undefined;
     await this.db.batchTransaction([
       {
         kind: "run",
@@ -1290,17 +1310,47 @@ export class SQLiteOperationStore
       },
       {
         kind: "run",
-        sql: `UPDATE allocations SET observed_state='absent',cleanup_status='complete',manifest_complete=CASE WHEN manifest_id IS NULL THEN 0 ELSE 1 END,version=version+1,updated_at_ms=? WHERE id=? AND generation=? AND desired_state='absent' AND control_version=? AND ticket_id IS ? AND image_validation_id IS ? AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.allocation_id=allocations.id AND o.kind='allocation.provision' AND ((${requiresCreateJournalSql("o.intent_json", "o.result_json")} AND o.attempt_count>0 AND COALESCE(json_extract(o.result_json,'$.createJournalVersion'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(COALESCE(o.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')))`,
+        sql: `UPDATE allocations SET observed_state='absent',cleanup_status='complete',access_secret_ref=CASE WHEN ?=1 OR ? IS NOT NULL THEN NULL ELSE access_secret_ref END,manifest_complete=CASE WHEN manifest_id IS NULL THEN 0 ELSE 1 END,version=version+1,updated_at_ms=? WHERE id=? AND generation=? AND desired_state='absent' AND control_version=? AND ticket_id IS ? AND image_validation_id IS ? AND (? IS NULL OR access_secret_ref IS ?) AND (?=0 OR (${retiredGuestAccessRevokedSql("allocations.id")} AND ${retiredGuestParentProofSql})) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.allocation_id=allocations.id AND o.kind='allocation.provision' AND ((${requiresCreateJournalSql("o.intent_json", "o.result_json")} AND o.attempt_count>0 AND COALESCE(json_extract(o.result_json,'$.createJournalVersion'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(COALESCE(o.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')))`,
         params: [
+          lostParent ? 1 : 0,
+          input.retiredAccessSecretRef ?? null,
           now,
           allocationId,
           generation,
           controlVersion,
           ticketId,
           input.validationId ?? null,
+          input.retiredAccessSecretRef ?? null,
+          input.retiredAccessSecretRef ?? null,
+          lostParent ? 1 : 0,
+          JSON.stringify(input.cleanupEvidence.containment ?? null),
           this.executionPolicyJson,
         ],
         expectChanges: 1,
+      },
+      {
+        kind: "run",
+        // Restore only the effective debit for this proved allocation. Other
+        // quarantined allocations can still saturate the physical pool.
+        sql: `WITH held AS (${retainedHostClaimsSql}), outstanding AS (
+          SELECT enrollment_id,sum(cpu_millis) AS cpu,sum(memory_mib) AS memory,
+            sum(CASE WHEN allocation_id=? THEN cpu_millis ELSE 0 END) AS released_cpu,
+            sum(CASE WHEN allocation_id=? THEN memory_mib ELSE 0 END) AS released_memory
+          FROM held GROUP BY enrollment_id HAVING released_cpu>0 OR released_memory>0
+        ), restored AS (
+          SELECT e.machine_id,
+            e.recovery_cpu_millis-o.cpu+o.released_cpu AS cpu,
+            e.recovery_memory_mib-o.memory+o.released_memory AS memory
+          FROM outstanding o JOIN host_enrollments e ON e.id=o.enrollment_id
+        )
+        UPDATE capacity_pools AS p
+        SET total_cpu_millis=max(p.total_cpu_millis,p.system_cpu_millis,restored.cpu),
+            total_memory_mib=max(p.total_memory_mib,p.system_memory_mib,restored.memory),
+            version=p.version+1,updated_at_ms=?
+        FROM restored WHERE restored.machine_id=p.machine_id AND p.parent_allocation_id IS NULL
+          AND (p.total_cpu_millis<max(p.system_cpu_millis,restored.cpu)
+            OR p.total_memory_mib<max(p.system_memory_mib,restored.memory))`,
+        params: [allocationId, allocationId, now],
       },
       {
         kind: "run",

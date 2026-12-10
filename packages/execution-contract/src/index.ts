@@ -97,14 +97,14 @@ export type ProvisionPlan = Readonly<{
   /** Persisted resources supplied only to cleanup so a missing container does
    * not erase the original network ports/bridge facts needed to revoke rules. */
   cleanupResources?: readonly OwnedResource[];
-  accessProtocol: "ssh" | "rdp" | "none";
+  accessProtocol: "ssh" | "rdp" | "vnc" | "none";
   bootstrap: Readonly<{
     mechanism: string;
     contractVersion: string;
     identityReset: true;
   }>;
   access: Readonly<{
-    accessProtocols: readonly ("ssh" | "rdp")[];
+    accessProtocols: readonly ("ssh" | "rdp" | "vnc")[];
     ports: readonly number[];
     account: string;
     allowedSourceCidrs: readonly string[];
@@ -132,7 +132,7 @@ export type OwnedResource = Readonly<{
     resourcesHash: string;
     networkHash: string;
     mountsHash: string;
-    accessProtocol: "ssh" | "rdp" | "none";
+    accessProtocol: "ssh" | "rdp" | "vnc" | "none";
   }>;
 }>;
 export type InventoryEvidence = Readonly<{
@@ -188,7 +188,7 @@ export type ReadyReceipt = Readonly<{
   networkRevisionId: string;
   networkContractHash: string;
   mountContractHash: string;
-  accessProtocol: "ssh" | "rdp" | "none";
+  accessProtocol: "ssh" | "rdp" | "vnc" | "none";
   bootstrapComplete: true;
   offlineLeaseEnforcement: "unsupported";
   /** Guest OS release read over its authenticated readiness channel, when available. */
@@ -204,8 +204,8 @@ export type ReadyReceipt = Readonly<{
     host: string;
     port: number;
     username: string;
-    hostKeyFingerprint: string;
-    clientPublicKeyFingerprint: string;
+    hostKeyFingerprint: string | null;
+    clientPublicKeyFingerprint: string | null;
   }>;
 }>;
 
@@ -218,6 +218,18 @@ export type CleanupReceipt = Readonly<{
   networkRules: "removed" | "never_installed" | "not_applicable";
   verifiedAtMs: number;
   agentResult?: Readonly<Record<string, unknown>>;
+}>;
+
+/** Absence proof for workloads contained in a destroyed native VM. */
+export type MissingParentCleanup = Readonly<{
+  parentVm: { identity: ProvisionIdentity; nativeVmId: string };
+  network: "guest_only" | "verified_external";
+  storage: {
+    sharedGrantIds: readonly string[];
+    toolRoot: "none" | "verified_external";
+  };
+  authorization: "revoked";
+  destructionReceipts: readonly CleanupReceipt[];
 }>;
 
 export type CreateEffect = Readonly<{
@@ -252,6 +264,12 @@ export interface ExecutionPort {
     inventory: InventoryEvidence,
   ): Promise<ReadyReceipt>;
   revokeStop(plan: ProvisionPlan): Promise<void>;
+  /** Deletes an allocation credential after native absence has been verified. */
+  retireAccessMaterial?(plan: ProvisionPlan): Promise<string | undefined>;
+  /** Reconciles guest-contained resources and independent effects when their VM is gone. */
+  reconcileMissingParent?(
+    plan: ProvisionPlan,
+  ): Promise<MissingParentCleanup | undefined>;
   destroy(
     plan: ProvisionPlan,
     resource: OwnedResource,

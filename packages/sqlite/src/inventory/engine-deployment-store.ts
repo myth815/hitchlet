@@ -1,5 +1,6 @@
 import {
   EngineDeploymentReceiptSchema,
+  engineDeploymentHostIdentity,
   HostEnrollmentAttachmentSchema,
   type EngineDeploymentReceipt,
   type EngineDeploymentTarget,
@@ -29,22 +30,32 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
       id: string;
       host_os: string;
       os_version: string | null;
-      attachment_json: string;
+      attachment_json: string | null;
+      device_identity: string | null;
     }>(
-      "SELECT e.id,m.host_os,json_extract(e.snapshot_json,'$.version') AS os_version,e.attachment_json FROM host_enrollments e JOIN machines m ON m.id=e.machine_id WHERE m.id=? AND m.source='local' AND e.attachment_json IS NOT NULL AND e.snapshot_json IS NOT NULL",
+      `SELECT e.id,m.host_os,json_extract(e.snapshot_json,'$.version') AS os_version,e.attachment_json,
+        CASE WHEN e.device_credential_hash IS NOT NULL THEN e.host_identity END AS device_identity
+       FROM host_enrollments e JOIN machines m ON m.id=e.machine_id
+       WHERE m.id=? AND m.source='local' AND e.host_identity IS NOT NULL AND e.snapshot_json IS NOT NULL
+         AND (e.attachment_json IS NOT NULL OR e.device_credential_hash IS NOT NULL)
+         AND NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.enrollment_id=e.id)`,
       [machineId],
     );
-    return (
-      row && {
-        machineId,
-        enrollmentId: row.id,
-        os: row.host_os,
-        osVersion: row.os_version ?? "",
-        attachment: HostEnrollmentAttachmentSchema.parse(
-          JSON.parse(row.attachment_json),
-        ),
-      }
-    );
+    if (!row) return undefined;
+    const target = {
+      machineId,
+      enrollmentId: row.id,
+      os: row.host_os,
+      osVersion: row.os_version ?? "",
+    };
+    return row.device_identity
+      ? { ...target, deviceIdentity: row.device_identity }
+      : {
+          ...target,
+          attachment: HostEnrollmentAttachmentSchema.parse(
+            JSON.parse(row.attachment_json!),
+          ),
+        };
   }
 
   public async status(
@@ -70,7 +81,10 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
     return connection &&
       connection.nodeId === receipt.nodeId &&
       connection.machineId === machineId
-      ? receipt
+      ? {
+          ...receipt,
+          ...(connection.ownership ? { ownership: connection.ownership } : {}),
+        }
       : { ...receipt, phase: "awaiting_connection", nodeId: null, issue: null };
   }
 
@@ -100,7 +114,7 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
   ): Promise<EngineDeploymentReceipt | null> {
     const identity = {
       enrollmentId: target.enrollmentId,
-      hostIdentity: target.attachment.identity,
+      hostIdentity: engineDeploymentHostIdentity(target),
     };
     const intent = JSON.stringify({ ...identity, operatorId });
     const receipt: EngineDeploymentReceipt = {
@@ -118,7 +132,11 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
        SELECT ?,m.id,m.machine_epoch,i.controller_epoch,'host_engine_deploy','docker-engine',?,'running',?,?,?, ?,?,1,?,?,?
          FROM machines m JOIN installations i ON i.singleton=1
          JOIN host_enrollments e ON e.machine_id=m.id AND e.id=? AND e.host_identity=?
-         WHERE m.id=? AND m.source='local' AND m.host_os='linux'
+       WHERE m.id=? AND m.source='local' AND m.host_os='linux'
+           AND NOT EXISTS (SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id)
+           AND NOT EXISTS (SELECT 1 FROM operations o JOIN nodes n ON n.id=o.node_id
+             WHERE n.machine_id=m.id AND o.kind='node.engine_retire' AND n.backend_kind='docker'
+               AND o.state IN('planned','running'))
            AND (? IS NULL OR (
              EXISTS (SELECT 1 FROM operations previous WHERE previous.id=? AND previous.dedup_key='docker-engine:'||m.id AND previous.state='running')
              AND NOT EXISTS(SELECT 1 FROM system_maintenance WHERE singleton=1 AND recovery_json IS NOT NULL)
@@ -146,7 +164,7 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
         now,
         now,
         target.enrollmentId,
-        target.attachment.identity,
+        engineDeploymentHostIdentity(target),
         target.machineId,
         expectedOperationId ?? null,
         expectedOperationId ?? null,
@@ -165,27 +183,42 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
       node_id: string | null;
       revision_id: string;
       machine_id: string | null;
+      ownership: EngineConnectionOwner["ownership"] | null;
     }>(
-      `SELECT c.id,n.id AS node_id,COALESCE(n.machine_id,e.machine_id) AS machine_id,cr.id AS revision_id
+      `SELECT c.id,n.id AS node_id,COALESCE(n.machine_id,e.machine_id) AS machine_id,cr.id AS revision_id,
+          CASE WHEN json_extract(cr.config_json,'$.transport')='device'
+            THEN CASE WHEN EXISTS(SELECT 1 FROM engine_installations installed
+                WHERE installed.runtime_identity_id=r.id AND installed.enrollment_id=e.id)
+              THEN 'managed' ELSE 'attached' END
+          END AS ownership
          FROM runtime_identities r
          JOIN provider_connections c ON c.runtime_identity_id=r.id AND c.backend_kind='docker' AND c.enabled=1
          JOIN provider_connection_revisions cr ON cr.id=c.current_revision_id AND cr.connection_id=c.id AND cr.verified_runtime_identity_id=r.id
          LEFT JOIN nodes n ON n.runtime_identity_id=r.id AND n.provider_connection_id=c.id
          LEFT JOIN host_enrollments e ON e.id=cr.provider_endpoint_id
         WHERE r.backend_kind='docker' AND r.native_kind='docker_engine' AND r.native_id=?
-          AND cr.endpoint_ref LIKE 'ssh://%' AND json_extract(cr.config_json,'$.transport')='ssh'
-          AND json_extract(cr.evidence_json,'$.transport')='ssh' AND cr.secret_version_ref IS NOT NULL
+          AND (
+            (cr.endpoint_ref LIKE 'ssh://%' AND json_extract(cr.config_json,'$.transport')='ssh'
+             AND json_extract(cr.evidence_json,'$.transport')='ssh' AND cr.secret_version_ref IS NOT NULL)
+            OR (cr.endpoint_ref='device://'||e.id AND json_extract(cr.config_json,'$.transport')='device'
+             AND json_extract(cr.evidence_json,'$.transport')='device' AND e.host_identity IS NOT NULL)
+          )
           AND (n.id IS NULL OR e.machine_id IS NULL OR n.machine_id=e.machine_id)
         ORDER BY (n.id IS NOT NULL) DESC,c.id LIMIT 1`,
       [nativeId],
     );
-    if (!row || !(await this.bindings.dockerSshRevision(row.revision_id)))
+    if (
+      !row ||
+      (!(await this.bindings.dockerDeviceRevision(row.revision_id)) &&
+        !(await this.bindings.dockerSshRevision(row.revision_id)))
+    )
       return undefined;
     return {
       connectionId: row.id,
       provider: "docker",
       nodeId: row.node_id,
       machineId: row.machine_id,
+      ...(row.ownership ? { ownership: row.ownership } : {}),
     };
   }
 

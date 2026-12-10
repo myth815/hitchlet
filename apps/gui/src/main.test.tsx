@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { App } from "./App.js";
 import { LoginPanel } from "./Panels.js";
-import { HitchletClient } from "@hitchlet/sdk";
+import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import type {
   AuthenticatedPrincipal,
   EnvironmentView,
@@ -742,7 +742,7 @@ describe("consumer console", () => {
     const active = () => nav.querySelector("[aria-current=page]")?.textContent;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["我的 Ticket"]);
+    ).toEqual(["我的 Ticket", "远程"]);
     expect(active()).toBe("我的 Ticket");
     expect(location.pathname).toBe("/tickets");
     expect(element.querySelector("[aria-label='Ticket 列表']")).not.toBeNull();
@@ -859,7 +859,7 @@ describe("consumer console", () => {
     const nav = element.querySelector("nav[aria-label='主导航']")!;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["环境", "Ticket"]);
+    ).toEqual(["环境", "Ticket", "远程", "源管理"]);
     expect(element.querySelector('[aria-label="资源拓扑画布"]')).not.toBeNull();
     await click(element, "环境列表");
     expect(
@@ -1073,13 +1073,13 @@ describe("consumer console", () => {
     const nav = element.querySelector('nav[aria-label="主导航"]')!;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["我的 Ticket"]);
+    ).toEqual(["我的 Ticket", "远程"]);
     expect(
       h.calls.slice(switchStart).some(({ method }) => method === "DELETE"),
     ).toBe(false);
   });
 
-  it("opens the installation artifact-source tab from the former source URL with one event subscription", async () => {
+  it("keeps registry settings at the installation root and opens the catalogue from the sidebar", async () => {
     const h = harness({
       initiallyAuthenticated: true,
       authPrincipal: {
@@ -1094,12 +1094,27 @@ describe("consumer console", () => {
         ],
       },
     });
-    vi.spyOn(h.client.artifactSources, "listForDisplay").mockResolvedValue({
-      sources: [],
-      artifacts: [],
-    });
-    vi.spyOn(h.client.artifactSources, "settings").mockResolvedValue(null);
-    const element = await mount(h.client, "/sources");
+    const source = {
+      id: "registry",
+      name: "Registry",
+      origin: "https://registry.example",
+      cacheOrigin: null,
+      version: 1,
+      hasCredential: false,
+    };
+    const catalogue = vi
+      .spyOn(h.client.artifactSources, "listForDisplay")
+      .mockResolvedValue({
+        sources: [source],
+        artifacts: [],
+      });
+    const settings = vi
+      .spyOn(h.client.artifactSources, "settings")
+      .mockResolvedValue(source);
+    const element = await mount(
+      h.client,
+      "/environments?view=artifact-sources",
+    );
     const inspector = element.querySelector(".resource-inspector")!;
     expect(inspector.querySelector("h2")?.textContent).toBe("Hitchlet");
     expect(
@@ -1113,8 +1128,169 @@ describe("consumer console", () => {
     ).toBe("制品源");
     expect(inspector.querySelector('[aria-label="制品源设置"]')).not.toBeNull();
     expect(inspector.querySelector('[aria-label="制品目录"]')).toBeNull();
-    expect(element.querySelector('a[href="/sources"]')).toBeNull();
+    expect(catalogue).not.toHaveBeenCalled();
+    const link = element.querySelector<HTMLAnchorElement>(
+      'nav[aria-label="主导航"] a[href="/sources"]',
+    )!;
+    expect(link.textContent).toBe("源管理");
+
+    await act(async () => link.click());
+
+    expect(location.pathname).toBe("/sources");
+    expect(link.getAttribute("aria-current")).toBe("page");
+    expect(element.querySelector('[aria-label="已发布制品"]')).not.toBeNull();
+    expect(element.querySelector('[aria-label="制品源设置"]')).toBeNull();
+    expect(catalogue).toHaveBeenCalledOnce();
+    expect(settings).toHaveBeenCalledOnce();
     expect(h.streams.filter((stream) => !stream.closed)).toHaveLength(1);
+  });
+
+  it("opens host enrollment only from private cloud and ignores the retired add-device action", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      authPrincipal: {
+        ...principal,
+        role: "admin",
+        scopes: [
+          "tickets:read",
+          "tickets:write",
+          "tickets:revoke",
+          "images:read",
+          "events:read",
+        ],
+      },
+    });
+    const readSetup = vi
+      .spyOn(h.client.admin.inventory, "hostEnrollmentSetup")
+      .mockRejectedValueOnce(
+        new ComputeClientError({
+          code: "host_enrollment_not_configured",
+          message: "host_enrollment_not_configured",
+          statusCode: 503,
+        }),
+      )
+      .mockResolvedValue({
+        scripts: {
+          sh: "https://hitchlet.example/join/RegisterMachine.sh",
+          cmd: "https://hitchlet.example/join/RegisterMachine.cmd",
+        },
+        cleanup: {
+          sh: "https://hitchlet.example/join/CleanMachine.sh",
+          cmd: "https://hitchlet.example/join/CleanMachine.cmd",
+        },
+      });
+    vi.spyOn(h.client.admin.inventory, "hostRetirements").mockResolvedValue([]);
+    const element = await mount(h.client, "/");
+    expect(
+      element.querySelector('[aria-label="资源拓扑画布"]')!.textContent,
+    ).not.toContain("添加设备");
+
+    await click(element, "私有云");
+
+    const inspector = element.querySelector(".resource-inspector")!;
+    expect(inspector.querySelector("h2")?.textContent).toBe("私有云");
+    expect(
+      inspector.querySelector('[role="tab"][aria-selected="true"]')
+        ?.textContent,
+    ).toBe("信息");
+    await click(inspector, "登记");
+    expect(
+      inspector.querySelector('[role="tab"][aria-selected="true"]')
+        ?.textContent,
+    ).toBe("登记");
+    expect(inspector.querySelector('[aria-label="主机接入方式"]')).toBeNull();
+    expect(inspector.querySelector(".host-enrollment-name")?.textContent).toBe(
+      "机器名",
+    );
+    expect(inspector.textContent).not.toContain("生成加入命令");
+    expect(readSetup).toHaveBeenCalledOnce();
+    expect(inspector.textContent).toContain("可在「Hitchlet → 配置」中设置");
+    expect(
+      Array.from(
+        inspector.querySelectorAll<HTMLTextAreaElement>(
+          ".host-enrollment textarea",
+        ),
+        (input) => input.value,
+      ),
+    ).toEqual(["", "", ""]);
+
+    await click(inspector, "重试");
+    expect(readSetup).toHaveBeenCalledTimes(2);
+    const commands = Array.from(
+      inspector.querySelectorAll<HTMLTextAreaElement>(
+        ".host-enrollment textarea",
+      ),
+    );
+    expect(
+      Array.from(
+        inspector.querySelectorAll(".host-enrollment [data-platform-icon]"),
+        (icon) => icon.getAttribute("data-platform-icon"),
+      ),
+    ).toEqual(["linux", "macos", "windows"]);
+    expect(commands.map((command) => command.readOnly)).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect(commands[0]?.value).toMatch(/^wget .*RegisterMachine\.sh/);
+    expect(commands[1]?.value).toMatch(
+      /^\/usr\/bin\/curl .*RegisterMachine\.sh/,
+    );
+    expect(commands[2]?.value).toMatch(/irm .*RegisterMachine\.cmd/);
+    expect(inspector.textContent).not.toContain("等待首次连接");
+    expect(
+      Array.from(
+        inspector.querySelectorAll(
+          ".host-enrollment .host-enrollment-command > label",
+        ),
+        (label) => label.textContent,
+      ),
+    ).toEqual(["", "", "PowerShell"]);
+    const original = commands.map((command) => command.value);
+    expect(original[0]).toMatch(/sudo sh \.\/RegisterMachine\.sh$/);
+    expect(original[1]).toMatch(/sudo sh \.\/RegisterMachine\.sh$/);
+    expect(original[2]).toMatch(/\.\\RegisterMachine\.cmd \}$/);
+    expect(original[2]).not.toContain("HITCHLET_BOOTSTRAP_NAME");
+
+    await enter(inspector, "默认使用目标机主机名", "Studio's Mac");
+    expect(commands[0]?.value).toContain("--name 'Studio'\\''s Mac'");
+    expect(commands[1]?.value).toContain("--name 'Studio'\\''s Mac'");
+    expect(commands[2]?.value).toContain("'Studio''s Mac'");
+    expect(readSetup).toHaveBeenCalledTimes(2);
+    expect(inspector.textContent).not.toContain("清理");
+
+    const copyButton = inspector.querySelector<HTMLButtonElement>(
+      '[aria-label="复制 Windows 加入命令"]',
+    )!;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      await act(async () => copyButton.click());
+      expect(writeText).toHaveBeenCalledWith(commands[2]?.value);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+    await enter(inspector, "默认使用目标机主机名", "");
+    expect(commands.map((command) => command.value)).toEqual(original);
+
+    await act(async () => {
+      history.pushState(
+        null,
+        "",
+        "/environments?view=topology&resource=hitchlet&action=add-machine",
+      );
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+
+    const restored = element.querySelector(".resource-inspector")!;
+    expect(restored.querySelector("h2")?.textContent).toBe("Hitchlet");
+    expect(restored.querySelector(".host-enrollment")).toBeNull();
+    expect(readSetup).toHaveBeenCalledTimes(2);
   });
 
   it("keeps one App event subscription through admin polling, events and tab changes, then aborts it before a consumer session", async () => {
@@ -1749,7 +1925,7 @@ describe("consumer console", () => {
     expect(location.pathname).toBe("/tickets");
     expect(
       replacementConsole.querySelector('nav[aria-label="主导航"]')?.textContent,
-    ).toBe("我的 Ticket");
+    ).toBe("我的 Ticket远程");
   });
 
   it("logs out the session without cancelling or releasing any Ticket", async () => {

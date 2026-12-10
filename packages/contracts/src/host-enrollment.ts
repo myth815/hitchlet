@@ -1,72 +1,75 @@
+import { ProfileSampleSchema } from "./lease-monitoring.js";
 import { z } from "zod";
 
 const id = z.uuid();
-const fingerprint = z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/);
 const port = z.number().int().min(1).max(65535);
 const ipv4 = z.ipv4();
-const name = z
+const sshPublicKey = z
+  .string()
+  .regex(/^ssh-ed25519 [A-Za-z0-9+/]+={0,2}$/)
+  .max(120);
+export const HostManagedAccountSchema = z
+  .object({
+    username: z
+      .string()
+      .regex(/^hitchlet(?:-[2-9][0-9]*|-1[0-9]+)?$/)
+      .max(20),
+    platform: z.enum(["linux", "macos", "windows"]),
+    principal: z.string().regex(/^[A-Za-z0-9-]{1,96}$/),
+    marker: id,
+  })
+  .strict();
+
+export const HostCleanupTargetSchema = z
+  .object({
+    identity: id,
+    publicKeys: z.array(sshPublicKey),
+    account: HostManagedAccountSchema.nullable(),
+  })
+  .strict();
+
+const hostRetirementMode = z.enum(["normal", "force"]);
+export const HostRetirementRequestSchema = z
+  .object({ mode: hostRetirementMode })
+  .strict();
+export const HostRetirementSchema = z
+  .object({
+    machineId: id,
+    name: z.string(),
+    mode: hostRetirementMode.nullable(),
+    state: z.enum(["registered", "draining", "retired"]),
+    affectedTickets: z.array(id),
+    pendingAllocations: z.number().int().nonnegative(),
+    deviceService: z.literal(true).optional(),
+  })
+  .strict();
+export const HostRetirementsSchema = z.array(HostRetirementSchema);
+
+export type HostManagedAccount = z.infer<typeof HostManagedAccountSchema>;
+export type HostCleanupTarget = z.infer<typeof HostCleanupTargetSchema>;
+export type HostRetirementMode = z.infer<typeof hostRetirementMode>;
+export type HostRetirement = z.infer<typeof HostRetirementSchema>;
+export const MachineDisplayNameSchema = z
   .string()
   .trim()
   .min(1)
   .max(120)
   .refine((value) => !/[\x00-\x1f\x7f]/.test(value));
 
-export const HostEnrollmentStartSchema = z
-  .object({
-    id,
-    name: name.optional(),
-  })
-  .strict();
-
-export const HostEnrollmentSshSchema = z
-  .object({
-    host: ipv4,
-    port: port.default(22),
-    username: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .refine((value) => !/[\x00-\x1f\x7f]/.test(value)),
-    fingerprint,
-    authentication: z.discriminatedUnion("kind", [
-      z
-        .object({
-          kind: z.literal("password"),
-          password: z
-            .string()
-            .min(1)
-            .max(1024)
-            .refine((value) => !/[\r\n\0]/.test(value)),
-        })
-        .strict(),
-      z
-        .object({
-          kind: z.literal("key"),
-          privateKey: z.string().min(1).max(12000),
-          passphrase: z.string().max(1024).optional(),
-        })
-        .strict(),
-    ]),
-  })
-  .strict();
-
 export const HostEnrollmentAttachmentSchema = z
   .object({
     identity: id,
-    name,
+    name: MachineDisplayNameSchema.optional(),
     host: ipv4,
     port,
-    hostKey: z
-      .string()
-      .regex(/^ssh-ed25519 [A-Za-z0-9+/]+={0,2}$/)
-      .max(120),
+    hostKey: sshPublicKey,
+    account: HostManagedAccountSchema.optional(),
   })
   .strict();
 
 export const HostInventorySnapshotSchema = z
   .object({
-    name,
+    name: MachineDisplayNameSchema,
     os: z.enum(["linux", "macos", "windows"]),
     version: z.string().min(1).max(160),
     architecture: z.enum(["amd64", "arm64"]),
@@ -77,32 +80,183 @@ export const HostInventorySnapshotSchema = z
     addresses: z.array(z.string().max(128)).max(64),
     backends: z.array(z.enum(["docker", "hyperv", "tart", "kvm"])).max(4),
     collectedAt: z.iso.datetime(),
+    dockerEngines: z
+      .array(
+        z
+          .object({
+            nativeId: z.string().min(1).max(128),
+            version: z.string().min(1).max(80),
+            source: z.string().min(1).max(80),
+          })
+          .strict(),
+      )
+      .max(32)
+      .optional(),
   })
   .strict();
 
-export const HostEnrollmentStatusSchema = z
+const deviceProfile = z
   .object({
+    revision: z.number().int().positive(),
+    intervalSeconds: z.number().int().min(1).max(60),
+  })
+  .strict();
+export const DeviceProfileSampleSchema = z
+  .object({
+    revision: deviceProfile.shape.revision,
+    bootId: z.uuid(),
+    uptimeMs: z.number().int().nonnegative(),
+    metrics: ProfileSampleSchema.omit({ observedAtMs: true }),
+  })
+  .strict();
+export type DeviceProfileSample = z.infer<typeof DeviceProfileSampleSchema>;
+
+export const DeviceChannelMessageSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("hello"),
+      identity: z.uuid(),
+      name: MachineDisplayNameSchema.optional(),
+      inventory: HostInventorySnapshotSchema,
+      commands: z
+        .array(
+          z
+            .string()
+            .regex(/^[a-z]+(?:\.[a-z]+)+$/)
+            .max(80),
+        )
+        .max(64)
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("sync"),
+      profile: DeviceProfileSampleSchema.optional(),
+    })
+    .strict(),
+]);
+export const DeviceDockerAttachSchema = z
+  .object({
+    engineId: z.string().trim().min(1).max(128),
+  })
+  .strict();
+export const DeviceDockerBindingSchema = z
+  .object({ connectionId: id, nodeId: id })
+  .strict();
+
+export const DeviceDockerOpenSchema = z
+  .object({
+    type: z.literal("docker.open"),
     id,
-    stage: z.enum(["waiting", "initializing", "verifying", "managed"]),
-    expiresAt: z.iso.datetime(),
-    bootstrapRunning: z.boolean(),
-    error: z
-      .enum(["bootstrap_failed", "ssh_unreachable", "expired"])
-      .nullable(),
-    machineId: id.nullable(),
-    snapshot: HostInventorySnapshotSchema.nullable(),
+    engineId: z.string().min(1).max(128),
   })
   .strict();
 
-export const HostEnrollmentInvitationSchema = HostEnrollmentStatusSchema.extend(
-  {
-    scripts: z.object({ sh: z.url(), cmd: z.url() }).strict(),
-  },
-);
+export const DeviceDockerInstallSchema = z
+  .object({
+    operationId: id,
+  })
+  .strict();
+export const DeviceDockerInstallResultSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("ready"),
+      nativeId: z.string().min(1).max(128),
+      version: z.string().min(1).max(100),
+      managed: z.boolean(),
+    })
+    .strict(),
+  z.object({ type: z.literal("failed") }).strict(),
+]);
 
-export type HostEnrollmentStatus = z.infer<typeof HostEnrollmentStatusSchema>;
-export type HostEnrollmentStart = z.infer<typeof HostEnrollmentStartSchema>;
-export type HostEnrollmentSsh = z.infer<typeof HostEnrollmentSshSchema>;
+export const DeviceDockerDiskSchema = z
+  .object({
+    engineId: z.string().min(1).max(128),
+  })
+  .strict();
+export const DeviceDockerDiskResultSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("ready"),
+      root: z.string().startsWith("/"),
+      availableMiB: z.number().int().nonnegative(),
+      observedAtMs: z.number().int().nonnegative(),
+    })
+    .strict(),
+  z.object({ type: z.literal("failed") }).strict(),
+]);
+
+export const DeviceChannelStateSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("state"),
+      machineId: z.uuid(),
+      admission: z.enum(["enabled", "disabled", "draining"]),
+      profile: deviceProfile.optional(),
+      cleanupOnly: z.literal(true).optional(),
+    })
+    .strict(),
+  z.object({ type: z.literal("retired") }).strict(),
+  z.object({ type: z.literal("denied") }).strict(),
+]);
+export type DeviceChannelState = z.infer<typeof DeviceChannelStateSchema>;
+
+export const DeviceInventorySchema = z
+  .object({
+    snapshot: HostInventorySnapshotSchema,
+    lastSeenAtMs: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const sshVerificationError = z.literal("ssh_unreachable").nullable();
+
+export const HostEnrollmentResultSchema = z
+  .object({ machineId: id.nullable(), error: sshVerificationError })
+  .strict();
+
+export const HostSshInventoryRefreshSchema = z
+  .object({
+    snapshot: HostInventorySnapshotSchema,
+    error: sshVerificationError,
+  })
+  .strict();
+
+/** Origin used for both the enrollment binary download and the device connection. */
+export const HostEnrollmentOriginSchema = z.url().refine((value) => {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return (
+    (url.protocol === "http:" || url.protocol === "https:") &&
+    !url.username &&
+    !url.password &&
+    url.pathname === "/" &&
+    !url.search &&
+    !url.hash
+  );
+});
+
+export const ControllerAddressInputSchema = z
+  .object({ origin: HostEnrollmentOriginSchema.nullable() })
+  .strict();
+
+export const ControllerAddressSettingsSchema =
+  ControllerAddressInputSchema.extend({
+    deploymentOrigin: HostEnrollmentOriginSchema.nullable(),
+  }).strict();
+
+export const HostEnrollmentSetupSchema = z
+  .object({
+    scripts: z.object({ sh: z.url(), cmd: z.url() }).strict().optional(),
+    deviceOrigin: HostEnrollmentOriginSchema.optional(),
+    cleanup: z.object({ sh: z.url(), cmd: z.url() }).strict().optional(),
+  })
+  .strict();
+
+export type HostEnrollmentResult = z.infer<typeof HostEnrollmentResultSchema>;
+export type HostSshInventoryRefresh = z.infer<
+  typeof HostSshInventoryRefreshSchema
+>;
 export type HostEnrollmentAttachment = z.infer<
   typeof HostEnrollmentAttachmentSchema
 >;

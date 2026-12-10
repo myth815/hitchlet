@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
+import { hostEnrollmentSecretRef } from "@hitchlet/inventory";
 import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
 import {
   openStorage,
@@ -35,7 +36,7 @@ describe("SQLite storage worker", () => {
     const tables = await storage.all<{ name: string }>(
       "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
-    expect(tables).toHaveLength(58);
+    expect(tables).toHaveLength(60);
     expect(tables).toContainEqual({ name: "system_profile_samples" });
     expect(tables).toContainEqual({ name: "lease_profile_samples" });
     expect(tables).toContainEqual({ name: "lease_profile_events" });
@@ -56,7 +57,148 @@ describe("SQLite storage worker", () => {
     opened.push(restarted);
     expect(
       await restarted.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 27n });
+    ).toMatchObject({ count: 37n });
+  });
+
+  it("moves managed engine ownership out of transport metadata without altering a frozen revision", async () => {
+    const { dir, storage } = await fixture();
+    await storage.close();
+    const raw = new Database(join(dir, "hitchlet.sqlite"));
+    try {
+      raw.exec(`
+        BEGIN;
+        DROP TRIGGER vm_allocation_requires_host_capacity;
+        DROP VIEW pools_with_vm_ancestor;
+        DROP TABLE engine_installations;
+        ALTER TABLE installations DROP COLUMN controller_origin;
+        DELETE FROM schema_migrations WHERE version>=37;
+        PRAGMA user_version=36;
+        INSERT INTO host_enrollments(id,host_identity) VALUES ('device','physical-device');
+        INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms)
+          VALUES ('managed','docker','docker_engine','managed-native',1),
+            ('attached','docker','docker_engine','attached-native',1);
+        INSERT INTO provider_connections(id,backend_kind,runtime_identity_id)
+          VALUES ('managed-link','docker','managed'),('attached-link','docker','attached');
+        INSERT INTO provider_connection_revisions(
+          id,connection_id,revision,endpoint_ref,provider_endpoint_id,config_json,
+          verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms
+        ) VALUES
+          ('managed-revision','managed-link',1,'device://device','device',
+            '{"transport":"device","ownership":"managed"}','managed',2,'{}',2),
+          ('attached-revision','attached-link',1,'device://device','device',
+            '{"transport":"device","ownership":"attached"}','attached',3,'{}',3);
+        COMMIT;
+      `);
+    } finally {
+      raw.close();
+    }
+    const upgraded = await openStorage(dir);
+    opened.push(upgraded);
+    expect(await upgraded.all("SELECT * FROM engine_installations")).toEqual([
+      {
+        runtime_identity_id: "managed",
+        enrollment_id: "device",
+        installed_at_ms: 2n,
+      },
+    ]);
+    expect(
+      await upgraded.get(
+        "SELECT config_json FROM provider_connection_revisions WHERE id='managed-revision'",
+      ),
+    ).toEqual({ config_json: '{"transport":"device","ownership":"managed"}' });
+  });
+
+  it("retires unused v31 enrollment material and preserves device bindings and machine inventory", async () => {
+    const { dir, storage } = await fixture();
+    await storage.close();
+    const raw = new Database(join(dir, "hitchlet.sqlite"));
+    try {
+      raw.exec(`
+        DROP TRIGGER retiring_machine_cannot_admit; DROP TRIGGER retiring_machine_cannot_add_node; DROP TRIGGER active_native_runtime_unique; DROP INDEX nodes_runtime_membership; DROP TABLE host_retirements;
+        ALTER TABLE host_enrollments DROP COLUMN device_credential_hash;
+        ALTER TABLE host_enrollments DROP COLUMN device_last_seen_at_ms;
+        ALTER TABLE host_enrollments DROP COLUMN recovery_cpu_millis;
+        ALTER TABLE host_enrollments DROP COLUMN recovery_memory_mib;
+        ALTER TABLE host_enrollments ADD COLUMN error TEXT CHECK (error = 'ssh_unreachable');
+        ALTER TABLE host_enrollments ADD COLUMN display_name TEXT;
+        INSERT INTO machines(id,name,usage_mode,host_os,architecture,created_at_ms)
+          VALUES ('registered-machine','Installed host','shared','linux','amd64',1);
+        INSERT INTO host_enrollments(id,host_identity,attachment_json,machine_id,snapshot_json,error)
+          VALUES ('previous-binding','installed-device','{"host":"127.0.0.1"}','registered-machine','{"name":"Installed host"}','ssh_unreachable'),
+                 ('retry-binding','other-device','{"port":1}',NULL,NULL,'ssh_unreachable'),
+                 ('unused-invitation',NULL,NULL,NULL,NULL,NULL);
+        ALTER TABLE installations DROP COLUMN controller_origin;
+        DELETE FROM schema_migrations WHERE version>=32;
+        PRAGMA user_version=31;
+      `);
+    } finally {
+      raw.close();
+    }
+
+    const secretDir = join(dir, "secrets");
+    const unused =
+      hostEnrollmentSecretRef("unused-invitation").slice(7) + ".secret";
+    const active =
+      hostEnrollmentSecretRef("previous-binding").slice(7) + ".secret";
+    const pending =
+      hostEnrollmentSecretRef("retry-binding").slice(7) + ".secret";
+    await mkdir(secretDir);
+    await writeFile(join(secretDir, unused), "retired material", {
+      mode: 0o600,
+    });
+    await writeFile(join(secretDir, active), "enrolled material", {
+      mode: 0o600,
+    });
+    await writeFile(join(secretDir, pending), "retry material", {
+      mode: 0o600,
+    });
+
+    const upgraded = await openStorage(dir);
+    opened.push(upgraded);
+    await expect(readFile(join(secretDir, unused))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(
+      await readFile(
+        join(dir, "backups", "retired-host-enrollment-secrets", unused),
+        "utf8",
+      ),
+    ).toBe("retired material");
+    expect(await readFile(join(secretDir, active), "utf8")).toBe(
+      "enrolled material",
+    );
+    expect(await readFile(join(secretDir, pending), "utf8")).toBe(
+      "retry material",
+    );
+    expect(await upgraded.get("PRAGMA user_version")).toEqual({
+      user_version: 39n,
+    });
+    expect(await upgraded.all("PRAGMA foreign_key_check")).toEqual([]);
+    expect(
+      await upgraded.get(
+        "SELECT name FROM pragma_table_info('host_enrollments') WHERE name IN ('error','display_name')",
+      ),
+    ).toBeUndefined();
+    expect(
+      await upgraded.all(
+        "SELECT id,host_identity,attachment_json,machine_id,snapshot_json FROM host_enrollments ORDER BY id",
+      ),
+    ).toEqual([
+      {
+        id: "previous-binding",
+        host_identity: "installed-device",
+        attachment_json: '{"host":"127.0.0.1"}',
+        machine_id: "registered-machine",
+        snapshot_json: '{"name":"Installed host"}',
+      },
+      {
+        id: "retry-binding",
+        host_identity: "other-device",
+        attachment_json: null,
+        machine_id: null,
+        snapshot_json: null,
+      },
+    ]);
   });
 
   it("preserves a v23 Lease's OOM evidence and sample cursor", async () => {
@@ -316,10 +458,10 @@ describe("SQLite storage worker", () => {
     opened.push(storage);
     expect(
       await storage.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 27n });
+    ).toMatchObject({ count: 37n });
     expect(
       await storage.get<{ user_version: bigint }>("PRAGMA user_version"),
-    ).toMatchObject({ user_version: 28n });
+    ).toMatchObject({ user_version: 39n });
     expect(
       await storage.get(
         "SELECT name FROM pragma_table_info('gui_sessions') WHERE name='source_credential_id'",
@@ -387,7 +529,7 @@ describe("SQLite storage worker", () => {
       ),
     ).toEqual({ n: 1n });
     expect(await upgraded.get("PRAGMA user_version")).toEqual({
-      user_version: 28n,
+      user_version: 39n,
     });
     expect(
       (

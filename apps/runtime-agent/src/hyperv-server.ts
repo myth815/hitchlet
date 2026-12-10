@@ -14,13 +14,17 @@ import {
 import type { HyperVLocalDriver } from "./drivers/hyperv.js";
 import type { FileJournal } from "./journal.js";
 import {
+  createVmRuntimeOperations,
   createVmRuntimeServer,
   type VmRuntimeServerConfig,
 } from "./vm-server.js";
 
 /** Internal composition only; it does not register rentable Hyper-V capability. */
-export function createHyperVRuntimeServer(
-  config: VmRuntimeServerConfig,
+export function createHyperVRuntimeOperations(
+  config: Pick<
+    VmRuntimeServerConfig,
+    "installationId" | "runtimeIdentityId" | "nativeRuntimeNamespaceId"
+  >,
   driver: Pick<
     HyperVLocalDriver,
     | "inspect"
@@ -37,8 +41,7 @@ export function createHyperVRuntimeServer(
     import("@hitchlet/contracts/internal").HyperVTemplateProof[]
   > = async () => [],
 ) {
-  return createVmRuntimeServer(config, journal, {
-    backend: "hyperv",
+  return createVmRuntimeOperations(config, journal, {
     actionRequest: hyperVRuntimeActionRequestSchema,
     actionResponse: z.union([
       hyperVRuntimeActionResponseSchema,
@@ -66,6 +69,35 @@ export function createHyperVRuntimeServer(
             ? driver.bootstrapApply(action.request)
             : action.kind === "reconcile"
               ? driver.reconcile(action.request)
-              : driver[action.kind](action.identity),
+              : action.kind === "inspect"
+                ? driver.inspect(action.identity, action.expectedVmId)
+                : action.kind === "destroy"
+                  ? driver.destroy(action.identity, action.orphanedVmId)
+                  : driver.stop(action.identity),
   });
+}
+
+export function createHyperVRuntimeServer(
+  config: VmRuntimeServerConfig,
+  driver: Pick<
+    HyperVLocalDriver,
+    | "inspect"
+    | "reconcile"
+    | "stop"
+    | "destroy"
+    | "facts"
+    | "bootstrapApply"
+    | "consoleCredentials"
+    | "console"
+  >,
+  journal: FileJournal,
+  templates: () => Promise<
+    import("@hitchlet/contracts/internal").HyperVTemplateProof[]
+  > = async () => [],
+) {
+  return createVmRuntimeServer(
+    config,
+    "hyperv",
+    createHyperVRuntimeOperations(config, driver, journal, templates),
+  );
 }

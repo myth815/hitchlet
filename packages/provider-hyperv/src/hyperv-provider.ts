@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import ssh2 from "ssh2";
 import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
 import {
   hyperVInspectionSchema,
+  sameVmAllocationOwner,
   hyperVGuestBootstrapRequestSchema,
   hyperVGuestBootstrapReceiptSchema,
   type HyperVInspection,
@@ -14,7 +14,10 @@ import {
 } from "@hitchlet/contracts/internal";
 
 import { VirtualMachine, resourceManifest } from "@hitchlet/environments";
-import { probeHyperVInfrastructure } from "./hyperv-ssh-readiness.js";
+import {
+  hyperVSshKeyFingerprint as fingerprint,
+  probeHyperVInfrastructure,
+} from "./hyperv-ssh-readiness.js";
 import type {
   ProvisionPlan,
   ResourceJournal,
@@ -369,7 +372,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       objects.length !== 1 ||
       objects[0]!.id !== vmId ||
       objects[0]!.contractHash !== plan.resolved.contractHash ||
-      !sameOwner(objects[0]!.identity, plan.identity) ||
+      !sameVmAllocationOwner(objects[0]!.identity, plan.identity) ||
       !equal(objects[0]!.evidence, this.resource(plan, got).evidence)
     )
       throw Error("Hyper-V ready inventory changed");
@@ -807,12 +810,9 @@ function assertVm(
   )
     throw Error("Hyper-V native resources/environment are not verified");
 }
-function owner(i: VmAllocationIdentity) {
-  const { operationId: _, controlVersion: __, ...value } = i;
+function owner(identity: VmAllocationIdentity) {
+  const { operationId: _, controlVersion: __, ...value } = identity;
   return value;
-}
-function sameOwner(a: VmAllocationIdentity, b: VmAllocationIdentity) {
-  return equal(owner(a), owner(b));
 }
 function assertIdentity(a: VmAllocationIdentity, b: VmAllocationIdentity) {
   if (!equal(a, b)) throw new RuntimeIdentityMismatch();
@@ -850,18 +850,4 @@ function equal(a: unknown, b: unknown) {
 }
 function hash(v: unknown) {
   return createHash("sha256").update(JSON.stringify(v)).digest("hex");
-}
-function fingerprint(key: string, privateKey = false) {
-  const parsed = ssh2.utils.parseKey(key);
-  if (parsed instanceof Error || parsed.isPrivateKey() !== privateKey)
-    throw Error(
-      privateKey ? "Hyper-V private key invalid" : "Hyper-V public key invalid",
-    );
-  return (
-    "SHA256:" +
-    createHash("sha256")
-      .update(parsed.getPublicSSH())
-      .digest("base64")
-      .replace(/=+$/, "")
-  );
 }

@@ -1,0 +1,284 @@
+import type { z } from "zod";
+import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
+import type { ProvisionPlan } from "@hitchlet/execution-contract";
+import type { SecretStore } from "@hitchlet/identity/secrets";
+import type { Storage } from "@hitchlet/sqlite";
+import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
+import {
+  DockerEngineProvider,
+  type DockerPolicyRuntime,
+  type MissingDockerParent,
+} from "@hitchlet/provider-docker/provider";
+import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
+import type { DockerSshConnections } from "./docker-connections.js";
+import { runtimeAgentTransport, runtimeClient } from "./runtime-credentials.js";
+import { performRuntimeToolPackAction } from "./runtime-tool-packs.js";
+
+type DockerBinding = NonNullable<
+  Awaited<ReturnType<SQLiteRuntimeBindings["dockerAllocation"]>>
+>;
+type DockerProfile = z.infer<typeof NodeRuntimeConfigSchema>;
+type StorageLimits = { lowWaterMiB: number; reserveMiB: number };
+
+export function createDockerExecution(
+  storage: Storage,
+  secrets: SecretStore,
+  controllerEpoch: number,
+  ssh: DockerSshConnections,
+  limits: StorageLimits,
+) {
+  return new DockerEngineProvider(
+    (plan) =>
+      resolveDockerRuntime(
+        storage,
+        secrets,
+        plan,
+        controllerEpoch,
+        ssh,
+        limits,
+      ),
+    new SQLiteAccessMaterialStore(storage, secrets),
+    undefined,
+    undefined,
+    (plan) =>
+      resolveMissingDockerGuest(storage, secrets, plan, controllerEpoch, ssh),
+  );
+}
+
+export async function resolveDockerRuntime(
+  storage: Storage,
+  secrets: SecretStore,
+  plan: ProvisionPlan,
+  controllerEpoch: number,
+  ssh: DockerSshConnections,
+  storageLimits: StorageLimits,
+) {
+  // Resource identity and network/storage meaning stay frozen. Transport keys
+  // follow the current verified SSH revision, including a recovered binding
+  // for an authorized cleanup on the same native Engine.
+  const binding = new SQLiteRuntimeBindings(storage);
+  const cleanup =
+    plan.executionPhase === "cleanup" ? plan.cleanupAuthorization : undefined;
+  const row = await binding.dockerAllocation(plan.identity, cleanup);
+  if (!row)
+    throw new Error(
+      "The operation's frozen Docker connection revision or exact Node is unavailable",
+    );
+  const runtimeProfile = readDockerProfile(plan, row);
+  if (plan.executionPhase !== "cleanup")
+    for (const mount of plan.resolved.mounts)
+      if (mount.secretVersionRef) await secrets.get(mount.secretVersionRef);
+  const recoveredGuest = row.recoveredGuest
+    ? await ssh.forRecoveredGuest(
+        row.revisionId,
+        controllerEpoch,
+        plan.deadlineMs,
+      )
+    : undefined;
+  const transport =
+    recoveredGuest?.transport ??
+    (await ssh.forRevision(row.revisionId, Boolean(cleanup)));
+  const agent = runtimeProfile.runtimeAgent;
+  const agentHost = new URL(agent.baseUrl).hostname;
+  // Move the dial destination only for the agent configured on the guest.
+  const dialHost =
+    recoveredGuest &&
+    (agentHost === recoveredGuest.previousGuestHost ||
+      agentHost === new URL(row.endpointRef).hostname) &&
+    agentHost !== recoveredGuest.guestHost
+      ? recoveredGuest.guestHost
+      : undefined;
+  const policy = dockerPolicyRuntime(
+    plan,
+    row,
+    runtimeProfile,
+    secrets,
+    controllerEpoch,
+    dialHost,
+  );
+  await binding.recordTransportRevision(
+    cleanup?.cleanupOperationId ?? plan.identity.operationId,
+    row.revisionId,
+  );
+  return {
+    transport,
+    ...policy,
+    providerEvidence: row.providerEvidence,
+    ingressSourceCidrs: plan.resolved.network.allowedIngressSourceCidrs,
+    accessHost: runtimeProfile.accessHost,
+    storageLowWaterMiB: storageLimits.lowWaterMiB,
+    storageReserveMiB: storageLimits.reserveMiB,
+    storageFacts: (
+      request: import("@hitchlet/contracts/internal").RuntimeStorageRequest,
+    ) =>
+      ssh
+        .deviceStorage(row.revisionId, controllerEpoch, request)
+        .then((facts) => facts ?? policy.runtimeNetwork.storageFacts(request)),
+  };
+}
+
+function readDockerProfile(
+  plan: ProvisionPlan,
+  row: DockerBinding,
+): DockerProfile {
+  return NodeRuntimeConfigSchema.parse({
+    ...NodeRuntimeConfigSchema.parse(plan.runtimeConfig?.runtimeProfile),
+    runtimeAgent: NodeRuntimeConfigSchema.parse(row.runtimeProfile)
+      .runtimeAgent,
+  });
+}
+
+function dockerPolicyRuntime(
+  plan: ProvisionPlan,
+  row: DockerBinding,
+  profile: DockerProfile,
+  secrets: SecretStore,
+  controllerEpoch: number,
+  dialHost?: string,
+) {
+  if (!row.protection)
+    throw new Error("Current platform management protection is unavailable");
+  const effectiveProtection = NodeRuntimeConfigSchema.parse({
+    ...profile,
+    managementDenyRevisionId: row.protection.revisionId,
+    managementDenyRules: row.protection.rules,
+  });
+  return {
+    engineId: row.nativeEngineId,
+    agentId: profile.runtimeAgent.id,
+    networkCidrBase: profile.networkCidrBase,
+    controllerEpoch,
+    effectiveDenyRevisionId: effectiveProtection.managementDenyRevisionId,
+    userlandProxy: profile.userlandProxy,
+    managementDenyRules: [
+      ...profile.managementDenyRules,
+      ...effectiveProtection.managementDenyRules,
+    ],
+    runtimeNetwork: runtimeClient(profile, secrets, dialHost),
+    toolPackAction: (
+      action: import("@hitchlet/contracts/internal").RuntimeToolPackAction,
+    ) =>
+      performRuntimeToolPackAction(
+        runtimeAgentTransport(
+          profile,
+          secrets,
+          Math.min(30_000, Math.max(1, plan.deadlineMs - Date.now())),
+          undefined,
+          dialHost,
+        ),
+        action,
+      ),
+  } satisfies DockerPolicyRuntime;
+}
+
+async function resolveMissingDockerGuest(
+  storage: Storage,
+  secrets: SecretStore,
+  plan: ProvisionPlan,
+  epoch: number,
+  ssh: DockerSshConnections,
+): Promise<MissingDockerParent | undefined> {
+  if (plan.executionPhase !== "cleanup" || !plan.cleanupAuthorization) return;
+  const bindings = new SQLiteRuntimeBindings(storage);
+  const row = await bindings.dockerAllocation(
+    plan.identity,
+    plan.cleanupAuthorization,
+  );
+  if (!row?.recoveredGuest) return;
+  const guest = await ssh.missingGuest(
+    row.revisionId,
+    epoch,
+    plan.deadlineMs,
+    true,
+  );
+  if (!guest) return;
+
+  return {
+    parentVm: { identity: guest.identity, nativeVmId: guest.vmId },
+    externalRuntime: () =>
+      dockerPolicyRuntime(
+        plan,
+        row,
+        readDockerProfile(plan, row),
+        secrets,
+        epoch,
+      ),
+    async confirmStorageAndAuthorization() {
+      const records = await bindings.retiredGuestDependencies(plan.identity);
+      if (!records)
+        throw new Error(
+          "The original guest's lease or renewal is still active",
+        );
+      const mounts = plan.resolved.mounts;
+      const matchesGrant = (
+        grant: (typeof records.storageGrants)[number],
+        mount: (typeof mounts)[number],
+      ) =>
+        mount.grantId === grant.id &&
+        mount.revisionId === grant.revisionId &&
+        mount.authorizedSubpath === grant.authorizedSubpath &&
+        mount.target === grant.target &&
+        mount.mode === grant.mode;
+      if (
+        records.storageGrants.some(
+          (grant) => !mounts.some((mount) => matchesGrant(grant, mount)),
+        ) ||
+        (plan.identity.purpose === "tenant" &&
+          mounts.some(
+            (mount) =>
+              !records.storageGrants.some((grant) =>
+                matchesGrant(grant, mount),
+              ),
+          ))
+      )
+        throw new Error(
+          "Independent storage grant does not match the frozen allocation",
+        );
+      for (const ref of records.references) {
+        if (
+          ref.kind !== "volume" ||
+          !ref.persistent ||
+          !mounts.some(
+            (mount) =>
+              ref.id === "storage:" + mount.grantId &&
+              ref.source === mount.resolvedSourceRef &&
+              ref.target === mount.target &&
+              ref.mode === mount.mode,
+          )
+        )
+          throw new Error(
+            "Independent storage reference has no verified cleanup scope",
+          );
+      }
+
+      if (records.accessSecretRef) {
+        const ref = records.accessSecretRef;
+        await secrets.remove(ref);
+        const stillExists = await secrets.get(ref).then(
+          () => true,
+          (error: unknown) => {
+            if (
+              error instanceof Error &&
+              "code" in error &&
+              error.code === "ENOENT"
+            )
+              return false;
+            throw error;
+          },
+        );
+        if (stillExists)
+          throw new Error("The original guest access key is still present");
+      }
+      const confirmed = await ssh.missingGuest(
+        row.revisionId,
+        epoch,
+        plan.deadlineMs,
+      );
+      if (confirmed?.vmId !== guest.vmId)
+        throw new Error(
+          "The native parent VM's absence changed during guest cleanup",
+        );
+      return mounts.map((mount) => mount.grantId);
+    },
+  };
+}

@@ -105,6 +105,8 @@ export type HyperVNativeCommand = Readonly<{
   owner: string;
   specHash: string;
   vmId: string | null;
+  verifyOwnedAbsence?: true;
+  orphanedFilesOnly?: true;
   readGuestIdentity?: true;
   console?: HyperVConsoleRequest["action"];
   spec?: Spec;
@@ -146,19 +148,24 @@ export class HyperVLocalDriver {
     const request = hyperVRequestSchema.parse(input);
     return this.lock(request.identity, () => this.reconcileOwned(request));
   }
-  inspect(input: unknown): Promise<HyperVInspection> {
+  inspect(input: unknown, expectedVmId?: string): Promise<HyperVInspection> {
     const identity = vmAllocationIdentitySchema.parse(input);
     return this.lock(identity, async () => {
       const m = await this.load(identity);
-      const o = await this.observe(identity, m);
-      return this.inspection(identity, o, m);
+      if (expectedVmId && m?.vmId && m.vmId !== expectedVmId)
+        return this.unknown(identity, "native_vm_id_changed");
+      const o = await this.observe(identity, m, expectedVmId);
+      const result = this.inspection(identity, o, m);
+      return expectedVmId && result.presence === "absent"
+        ? { ...result, absentVmId: expectedVmId }
+        : result;
     });
   }
   stop(input: unknown): Promise<HyperVInspection> {
     return this.cleanup(input, false);
   }
-  destroy(input: unknown): Promise<HyperVInspection> {
-    return this.cleanup(input, true);
+  destroy(input: unknown, orphanedVmId?: string): Promise<HyperVInspection> {
+    return this.cleanup(input, true, orphanedVmId);
   }
 
   console(input: unknown): Promise<HyperVConsoleResult> {
@@ -589,11 +596,19 @@ export class HyperVLocalDriver {
     return this.inspection(identity, observed, m);
   }
 
-  private cleanup(input: unknown, remove: boolean): Promise<HyperVInspection> {
+  private cleanup(
+    input: unknown,
+    remove: boolean,
+    orphanedVmId?: string,
+  ): Promise<HyperVInspection> {
     const identity = vmAllocationIdentitySchema.parse(input);
     return this.lock(identity, async () => {
       const m = await this.load(identity);
-      const before = await this.observe(identity, m);
+      if (orphanedVmId && m?.vmId !== orphanedVmId)
+        return this.unknown(identity, "native_vm_id_changed");
+      const before = await this.observe(identity, m, orphanedVmId);
+      if (orphanedVmId && before.presence === "present")
+        return this.unknown(identity, "native_vm_still_present");
       if (!m)
         return before.presence === "absent" &&
           !before.directoryPresent &&
@@ -629,13 +644,14 @@ export class HyperVLocalDriver {
       if (remove) m.phase = "deleting";
       await this.store(m);
       try {
-        await this.command(
-          this.native(identity, m, remove ? "remove" : "stop"),
-        );
+        await this.command({
+          ...this.native(identity, m, remove ? "remove" : "stop", orphanedVmId),
+          ...(orphanedVmId ? { orphanedFilesOnly: true } : {}),
+        });
       } catch {
         return this.unknown(identity, "cleanup_outcome_unknown");
       }
-      const after = await this.observe(identity, m);
+      const after = await this.observe(identity, m, orphanedVmId);
       if (remove) {
         if (
           after.presence !== "absent" ||
@@ -740,6 +756,7 @@ export class HyperVLocalDriver {
     identity: VmAllocationIdentity,
     m: Manifest | null,
     action: HyperVNativeCommand["action"],
+    expectedVmId?: string,
   ): HyperVNativeCommand {
     return {
       action,
@@ -747,7 +764,8 @@ export class HyperVLocalDriver {
       owner:
         "hitchlet/v1/" + this.owner(identity) + (m ? "/" + m.specHash : ""),
       specHash: m?.specHash ?? "",
-      vmId: m?.vmId ?? null,
+      vmId: expectedVmId ?? m?.vmId ?? null,
+      ...(expectedVmId ? { verifyOwnedAbsence: true } : {}),
       ...(m?.spec.template.guestOs === "linux"
         ? { readGuestIdentity: true }
         : {}),
@@ -757,10 +775,11 @@ export class HyperVLocalDriver {
   private async observe(
     identity: VmAllocationIdentity,
     m: Manifest | null,
+    expectedVmId?: string,
   ): Promise<Observation> {
     try {
       const o = observationSchema.parse(
-        await this.command(this.native(identity, m, "inspect")),
+        await this.command(this.native(identity, m, "inspect", expectedVmId)),
       );
       return o.inventoryComplete
         ? o

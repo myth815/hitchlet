@@ -24,6 +24,17 @@ export const DOCKER_FILTERED_SCOPES: readonly [
 ] as const;
 
 /**
+  * Verifies filtered networking with a proved interactive transport.
+  * @param scopes - Verification outcomes indexed by scope.
+  * @returns Whether networking and an interactive transport passed.
+  */
+export function passedDockerFilteredScopes(scopes: unknown): boolean
+{
+    return passedCapabilityScopes(scopes, DOCKER_FILTERED_SCOPES.filter((scope: string): boolean => scope !== "sshBootstrap")) &&
+        (passedCapabilityScopes(scopes, ["sshBootstrap"]) || passedCapabilityScopes(scopes, ["vncBootstrap"]));
+}
+
+/**
   * Checks that every requested capability scope passed its validation.
   * @param scopes - Verification outcomes indexed by scope.
   * @param names - Required scope names.
@@ -100,10 +111,12 @@ export function validAttestedCapability(
     return (
         passedCapabilityScopes(report.scopes, ["resourceLimits"]) &&
         (value.networkPolicyEnforcement !== "verified" ||
-            passedCapabilityScopes(report.scopes, DOCKER_FILTERED_SCOPES)) &&
+            passedDockerFilteredScopes(report.scopes)) &&
         (!Array.isArray(value.supportedAccess) ||
             !value.supportedAccess.includes("ssh") ||
-            passedCapabilityScopes(report.scopes, ["sshBootstrap"]))
+            passedCapabilityScopes(report.scopes, ["sshBootstrap"])) &&
+        (!Array.isArray(value.supportedAccess) || !value.supportedAccess.includes("vnc") ||
+            passedCapabilityScopes(report.scopes, ["vncBootstrap"]))
     );
 }
 
@@ -163,7 +176,7 @@ export function dockerCapabilityMatches(
         Array.isArray(value.architectures) &&
         value.architectures.includes(binding.architecture) &&
         typeof binding.providerEvidence.dockerVersion === "string" &&
-        binding.providerEvidence.transport === "ssh" &&
+        (binding.providerEvidence.transport === "ssh" || binding.providerEvidence.transport === "device") &&
         value.providerVersion === dockerCapabilityVersion(binding.providerEvidence.dockerVersion) &&
         ["cpuMillis", "memoryMiB", "scratchMiB"].every(
             (key: string): boolean =>

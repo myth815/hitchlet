@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import { notFound } from "@hitchlet/contracts/application-errors";
+import {
+  ApplicationError,
+  notFound,
+} from "@hitchlet/contracts/application-errors";
 import {
   RuntimeSystemProfileSampleSchema,
   type RuntimeSystemProfileRequest,
@@ -79,10 +82,15 @@ export class SystemProfileMonitor {
     input: SystemProfileSettings,
   ) {
     if (input.enabled) {
-      if (!(await this.store.target(scope, id))) throw notFound();
-      const release = await this.sources.pinSystemProfile(input.source);
-      await this.store.save(scope, id, release, input.intervalSeconds);
-      this.wake();
+      if (await this.store.onDevice(scope, id)) {
+        await this.store.saveDevice(id, input.intervalSeconds);
+      } else {
+        if (!(await this.store.target(scope, id))) throw notFound();
+        if (!input.source) throw new ApplicationError("invalid_request");
+        const release = await this.sources.pinSystemProfile(input.source);
+        await this.store.save(scope, id, release, input.intervalSeconds);
+        this.wake();
+      }
     } else {
       await this.store.stop(scope, id);
     }

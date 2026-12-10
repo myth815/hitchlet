@@ -16,3 +16,12 @@ export function childReturnsSettledSql(parent: string): string {
       ))
   )`;
 }
+
+/** Keeps the parent until all capacity claims in its native child pools have returned. */
+export function childPoolClaimsReleasedSql(parentAllocation: string): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM capacity_pools pool
+    JOIN capacity_claims claim ON claim.pool_id=pool.id AND claim.state<>'released'
+    WHERE pool.parent_allocation_id=${parentAllocation}
+  )`;
+}

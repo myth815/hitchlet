@@ -28,6 +28,14 @@ type managedDockerInstall struct {
 	Removing    bool   `json:"removing,omitempty"`
 }
 
+type dockerRetirement struct {
+	OperationID        string `json:"operationId"`
+	EngineID           string `json:"engineId"`
+	Type               string `json:"type"`
+	InstallOperationID string `json:"installOperationId,omitempty"`
+	Finalized          bool   `json:"finalized,omitempty"`
+}
+
 type dockerInstallReceipt struct {
 	Type     string `json:"type"`
 	NativeID string `json:"nativeId,omitempty"`
@@ -35,20 +43,26 @@ type dockerInstallReceipt struct {
 	Managed  *bool  `json:"managed,omitempty"`
 }
 
-func installDockerForController(serviceContext context.Context, client devicechannel.Client, directory, requestID, operationID string) {
-	if !relayID.MatchString(requestID) || !relayID.MatchString(operationID) {
+func installDockerForController(serviceContext context.Context, client devicechannel.Client, directory, requestID string) {
+	if !relayID.MatchString(requestID) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(serviceContext, 4*time.Minute)
 	defer cancel()
-	engine, managed, err := ensureUbuntuDocker(ctx, directory, operationID)
-	receipt := dockerInstallReceipt{Type: "failed"}
-	if err == nil {
-		receipt = dockerInstallReceipt{Type: "ready", NativeID: engine.NativeID, Version: engine.Version, Managed: &managed}
-	} else {
-		log.Printf("Docker install: %v", err)
-	}
-	_ = client.SendReceipt(ctx, dockerStreamPath(requestID), receipt)
+	_ = client.Respond(ctx, requestID, 4096, func(data []byte) (any, error) {
+		var input struct {
+			OperationID string `json:"operationId"`
+		}
+		if err := json.Unmarshal(data, &input); err != nil || !relayID.MatchString(input.OperationID) {
+			return dockerInstallReceipt{Type: "failed"}, nil
+		}
+		engine, managed, err := ensureUbuntuDocker(ctx, directory, input.OperationID)
+		if err != nil {
+			log.Printf("Docker install: %v", err)
+			return dockerInstallReceipt{Type: "failed"}, nil
+		}
+		return dockerInstallReceipt{Type: "ready", NativeID: engine.NativeID, Version: engine.Version, Managed: &managed}, nil
+	})
 }
 
 func dockerInstallPath(directory string) string {
@@ -91,6 +105,9 @@ func ensureUbuntuDocker(ctx context.Context, directory, operationID string) (obs
 	record, err := readDockerInstall(path)
 	if err != nil {
 		return empty, false, err
+	}
+	if record != nil && record.Removing {
+		return empty, false, errors.New("Docker package removal is still being reconciled")
 	}
 	endpoint := dockerEndpoint{systemDockerSocket, "Docker"}
 	if observed, err := observeDockerEndpoint(ctx, endpoint); err == nil && observed.NativeID != "" {
@@ -169,49 +186,150 @@ func aptDocker(ctx context.Context, args ...string) error {
 	return nil
 }
 
+func retireDockerForController(serviceContext context.Context, client devicechannel.Client, directory, requestID string) {
+	if !relayID.MatchString(requestID) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(serviceContext, 95*time.Second)
+	defer cancel()
+	_ = client.Respond(ctx, requestID, 4096, func(data []byte) (any, error) {
+		var input dockerRetirement
+		if err := json.Unmarshal(data, &input); err != nil || !relayID.MatchString(input.OperationID) ||
+			input.EngineID == "" || len(input.EngineID) > 128 {
+			return map[string]string{"type": "retry"}, nil
+		}
+		dockerInstaller.Lock()
+		defer dockerInstaller.Unlock()
+		receiptPath := filepath.Join(directory, "managed-docker-retirement.json")
+		if prior, err := os.ReadFile(receiptPath); err == nil {
+			var saved dockerRetirement
+			if json.Unmarshal(prior, &saved) == nil && saved.OperationID == input.OperationID && saved.EngineID == input.EngineID {
+				if !saved.Finalized && finalizeDockerRetirement(directory, receiptPath, saved) != nil {
+					return map[string]string{"type": "retry"}, nil
+				}
+				return map[string]string{"type": saved.Type}, nil
+			}
+		}
+		installed, err := readDockerInstall(dockerInstallPath(directory))
+		if err != nil {
+			return map[string]string{"type": "retry"}, nil
+		}
+		if installed != nil && installed.EngineID == input.EngineID {
+			input.InstallOperationID = installed.OperationID
+		}
+		result, err := retireDockerPackage(ctx, directory, input.EngineID)
+		if err != nil {
+			log.Printf("Docker retirement: %v", err)
+		} else {
+			input.Type = result
+			err = saveDockerRetirement(receiptPath, input)
+			if err == nil {
+				err = finalizeDockerRetirement(directory, receiptPath, input)
+			}
+		}
+		if err != nil {
+			return map[string]string{"type": "retry"}, nil
+		}
+		return map[string]string{"type": result}, nil
+	})
+}
+
+func saveDockerRetirement(path string, receipt dockerRetirement) error {
+	return writeInstalledFile(path, 0600, func(file io.Writer) error {
+		return json.NewEncoder(file).Encode(receipt)
+	})
+}
+
+func finalizeDockerRetirement(directory, path string, receipt dockerRetirement) error {
+	if receipt.InstallOperationID != "" {
+		current, err := readDockerInstall(dockerInstallPath(directory))
+		if err != nil {
+			return err
+		}
+		if current != nil && current.OperationID == receipt.InstallOperationID && current.EngineID == receipt.EngineID {
+			if err := forgetDockerInstall(directory, receipt.EngineID); err != nil {
+				return err
+			}
+		}
+	}
+	receipt.Finalized = true
+	return saveDockerRetirement(path, receipt)
+}
+
 func retireManagedDocker(parent context.Context, directory string) error {
 	dockerInstaller.Lock()
 	defer dockerInstaller.Unlock()
+	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
+	defer cancel()
+	if _, err := retireDockerPackage(ctx, directory, ""); err != nil {
+		return err
+	}
+	if err := forgetDockerInstall(directory, ""); err != nil {
+		return err
+	}
+	return removeDeviceFile(filepath.Join(directory, "managed-docker-retirement.json"))
+}
+
+func forgetDockerInstall(directory, engineID string) error {
 	path := dockerInstallPath(directory)
 	record, err := readDockerInstall(path)
 	if err != nil || record == nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
-	defer cancel()
+	if engineID != "" && record.EngineID != engineID {
+		return nil
+	}
+	return removeDeviceFile(path)
+}
+
+func retireDockerPackage(ctx context.Context, directory, engineID string) (string, error) {
+	path := dockerInstallPath(directory)
+	record, err := readDockerInstall(path)
+	if err != nil {
+		return "", err
+	}
+	if record == nil || (engineID != "" && record.EngineID != engineID) {
+		return "retained", nil
+	}
 	endpoint := dockerEndpoint{systemDockerSocket, "Docker"}
-	observed, err := observeDockerEndpoint(ctx, endpoint)
-	if err == nil && (observed.NativeID != record.EngineID || !dockerIsUnused(ctx)) {
+	probe, stop := context.WithTimeout(ctx, 5*time.Second)
+	observed, probeErr := observeDockerEndpoint(probe, endpoint)
+	stop()
+	if probeErr == nil && (observed.NativeID != record.EngineID || !dockerIsUnused(ctx)) {
 		log.Print("Docker Engine retained because it has a different identity or is in use")
-		return removeDeviceFile(path)
+		return "retained", nil
 	}
 	if !record.Removing {
-		if err != nil || record.EngineID == "" {
-			log.Print("Docker Engine retained because its idle state could not be confirmed")
-			return removeDeviceFile(path)
+		if probeErr != nil || record.EngineID == "" {
+			if engineID != "" {
+				return "", errors.New("Docker Engine idle state is unavailable")
+			}
+			return "retained", nil
 		}
 		record.Removing = true
 		if err := writeDockerInstall(path, record); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if _, err := exec.LookPath("dockerd"); err == nil {
-		// Stop the socket and the daemon as one systemd transaction before
-		// dpkg removes the units. Otherwise the socket can retain its listener.
+		// Stop both units together so the socket cannot start a new daemon.
 		if err := runDeviceCommand(ctx, "systemctl", "stop", "docker.socket", "docker.service"); err != nil {
-			return err
+			return "", err
 		}
 		if err := runDeviceCommand(ctx, "systemctl", "disable", "docker.socket", "docker.service"); err != nil {
-			return err
+			return "", err
 		}
 		if err := aptDocker(ctx, "-o", "DPkg::Lock::Timeout=30", "remove", "-y", ubuntuDockerPackage); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if err := runDeviceCommand(ctx, "systemctl", "daemon-reload"); err != nil {
-		return err
+		return "", err
 	}
-	return removeDeviceFile(path)
+	if _, err := exec.LookPath("dockerd"); err == nil {
+		return "", errors.New("Docker daemon is still installed")
+	}
+	return "removed", nil
 }
 
 func dockerIsUnused(ctx context.Context) bool {

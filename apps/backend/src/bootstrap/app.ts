@@ -1,3 +1,11 @@
+import { LegacySshHandoff } from "../workflows/manage-platform/legacy-ssh-handoff.js";
+import { VmEngineAssets } from "./providers/runtime/vm-engine-assets.js";
+import { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
+import { DeviceChannels } from "./device-channels.js";
+import fastifyWebsocket from "@fastify/websocket";
+import { DeviceDesktop } from "./remote/device-desktop.js";
+import { RemoteTargets } from "./remote/targets.js";
+import { registerRemoteRoutes } from "./remote/routes.js";
 import { ArtifactSources, NativeOciRegistry } from "@hitchlet/images";
 import { SQLiteArtifactSourceStore } from "@hitchlet/sqlite/images";
 import { registerArtifactSourceRoutes } from "../entrypoints/http/artifact-source-routes.js";
@@ -10,17 +18,40 @@ import {
 } from "@hitchlet/inventory";
 import {
   SQLiteEngineDeploymentStore,
+  SQLiteEngineEnvironmentStore,
+  SQLiteEngineRetirementStore,
+  SQLiteLegacySshHandoffStore,
+  SQLiteVmEngineSetupStore,
   SQLiteHostEnrollmentStore,
   SQLitePublicCloudAccountStore,
 } from "@hitchlet/sqlite/inventory";
 import { UbuntuDockerEngine } from "@hitchlet/provider-docker";
+import { EngineEnvironments } from "../workflows/manage-infrastructure/engine-environments.js";
+import { registerEngineEnvironmentRoutes } from "../workflows/manage-infrastructure/http/engine-environment-routes.js";
+import { registerEngineRetirementRoutes } from "../entrypoints/http/engine-retirement-routes.js";
+import { EngineRetirementService } from "../workflows/manage-platform/engine-retirement.js";
 import { registerEngineDeploymentRoutes } from "../entrypoints/http/engine-deployment-routes.js";
+import { registerVmEngineSetupRoutes } from "../entrypoints/http/vm-engine-setup-routes.js";
+import { VmEngineSetup } from "../workflows/manage-platform/vm-engine-setup.js";
+import { registerVmDeviceTransportRoutes } from "../entrypoints/http/vm-device-transport-routes.js";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import { registerPublicCloudRoutes } from "../entrypoints/http/public-cloud-routes.js";
+import { DeviceDockerChannels } from "./providers/runtime/device-docker-channels.js";
+import { probeDirectDocker } from "@hitchlet/provider-docker";
+import {
+  UnsupportedEnginePlatform,
+  type EngineDeploymentTarget,
+} from "@hitchlet/contracts/admin";
+import { registerDeviceChannelRoutes } from "../entrypoints/http/device-channel-routes.js";
 import { registerHostEnrollmentRoutes } from "../entrypoints/http/host-enrollment-routes.js";
+import { HostRetirementService } from "../workflows/manage-platform/host-retirement.js";
+import { SQLiteHostRetirementStore } from "@hitchlet/sqlite/inventory";
 import { TicketWriteConflict } from "@hitchlet/tickets/termination";
 import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-ubuntu.js";
-import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
+import {
+  SQLiteHyperVUbuntuStore,
+  SQLiteProviderConnectionStore,
+} from "@hitchlet/sqlite/execution";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
 import { AcquireRejectedError } from "@hitchlet/contracts/application-errors";
 import type {
@@ -161,6 +192,8 @@ import {
   ImageAliasReceiptSchema,
   ProviderConnectionInputSchema,
   MachineInputSchema,
+  MachineDisplayNameUpdateSchema,
+  MachineDisplayNameReceiptSchema,
   NodeInputSchema,
   NodeAdmissionModeSchema,
   NodeAdmissionModeReceiptSchema,
@@ -181,6 +214,8 @@ import {
   ProviderConnectionViewSchema,
   NodeViewSchema,
   AdminInstallationViewSchema,
+  ControllerAddressInputSchema,
+  ControllerAddressSettingsSchema,
   AdminProfileViewSchema,
   AdminValidationViewSchema,
   AdminImageVersionSummarySchema,
@@ -208,7 +243,7 @@ import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
 import type { TartFactsForRevision } from "./providers/runtime/runtime-credentials.js";
 import { LocalSecretStore } from "./local-secret-store.js";
 import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
-import { StorageError } from "@hitchlet/sqlite";
+import { SQLiteInstallationStore, StorageError } from "@hitchlet/sqlite";
 import { z } from "zod";
 
 /** Optional protocol wiring used by isolated application regression fixtures. */
@@ -243,6 +278,8 @@ export interface AppRuntime {
   readonly recoveryState?: () => "ready" | "recovering" | "unavailable";
   readonly secrets?: LocalSecretStore;
   /** Native engine deployment supplied at the Controller composition boundary. */
+  readonly deviceChannels?: DeviceChannels;
+  readonly deviceVmRuntime?: DeviceVmRuntime;
   readonly dockerEngineDeployment?: import("@hitchlet/contracts/admin").IDockerEngineDeploymentProvider;
   /** Shares durable lifecycle wake signals with the controller workers. */
   readonly ticketEvents?: TicketLifecycleEvents;
@@ -352,6 +389,10 @@ export async function buildApp(
       });
     return reply.code(status).send(envelope);
   });
+  await app.register(fastifyWebsocket, {
+    options: { maxPayload: 1024 * 1024, perMessageDeflate: false },
+  });
+
   app.get("/healthz", async () =>
     HealthResponseSchema.parse({
       status: "ok",
@@ -413,11 +454,17 @@ export async function buildApp(
           )
         : undefined;
     const enrollmentSsh = new HostEnrollmentSshConnection();
+    const deviceChannels = runtime.deviceChannels ?? new DeviceChannels();
+    const deviceVmRuntime =
+      runtime.deviceVmRuntime ??
+      new DeviceVmRuntime(runtime.storage, deviceChannels);
+    const deviceDockerChannels = new DeviceDockerChannels(deviceChannels);
     const directDocker = runtime.secrets
       ? new DockerSshConnections(
           runtime.storage,
           runtime.secrets,
           enrollmentSsh,
+          deviceDockerChannels,
         )
       : undefined;
     const admin = new AdminService(
@@ -457,9 +504,10 @@ export async function buildApp(
       config.HITCHLET_OCI_CACHE_ORIGIN ?? null,
     );
     registerArtifactSourceRoutes(app, artifactSources, requireAdmin);
+    const systemProfileStore = new SQLiteSystemProfiles(runtime.storage);
     if (runtime.secrets) {
       const systemProfiles = new SystemProfileMonitor(
-        new SQLiteSystemProfiles(runtime.storage),
+        systemProfileStore,
         artifactSources,
         runtime.secrets,
         (error) =>
@@ -479,72 +527,239 @@ export async function buildApp(
       ),
       requireAdmin,
     );
+    const enrollmentStore = new SQLiteHostEnrollmentStore(runtime.storage);
     const enrollment =
       runtime.secrets && config.HITCHLET_ENROLLMENT_ORIGIN
-        ? new HostEnrollment(
-            new SQLiteHostEnrollmentStore(runtime.storage),
-            runtime.secrets,
-            enrollmentSsh,
-            config.HITCHLET_ENROLLMENT_ORIGIN,
-          )
+        ? new HostEnrollment(enrollmentStore, runtime.secrets, enrollmentSsh)
         : undefined;
-    if (
-      enrollment &&
-      config.HITCHLET_ENROLLMENT_ORIGIN &&
-      config.HITCHLET_ENROLLMENT_SSH_SOURCE
-    ) {
-      registerHostEnrollmentRoutes(app, {
-        service: enrollment,
-        requireAdmin,
-        origin: config.HITCHLET_ENROLLMENT_ORIGIN,
-        sshSource: config.HITCHLET_ENROLLMENT_SSH_SOURCE,
+    const enrollmentOrigin = config.HITCHLET_ENROLLMENT_ORIGIN;
+    const addressStore = new SQLiteInstallationStore(runtime.storage);
+    const controllerOrigin = async () =>
+      (await addressStore.controllerOrigin()) ?? enrollmentOrigin;
+    const installationId = async () => {
+      const row = await runtime.storage?.get<{ installation_id: string }>(
+        "SELECT installation_id FROM installations WHERE singleton=1",
+      );
+      if (!row) throw new Error("Controller installation not initialized");
+      return row.installation_id;
+    };
+    const retirement = runtime.secrets
+      ? new HostRetirementService(
+          new SQLiteHostRetirementStore(runtime.storage),
+          enrollmentStore,
+          runtime.secrets,
+          enrollmentSsh.closeManagementSessions.bind(enrollmentSsh),
+          enrollmentOrigin
+            ? async (attachment, key, target, signal) =>
+                enrollmentSsh.cleanRetiredHost(
+                  attachment,
+                  key,
+                  (await controllerOrigin()) ?? enrollmentOrigin,
+                  await installationId(),
+                  target,
+                  signal,
+                )
+            : undefined,
+        )
+      : undefined;
+    registerHostEnrollmentRoutes(app, {
+      requireAdmin,
+      deviceEnabled: Boolean(config.HITCHLET_DEVICE_BIN_DIR),
+      controllerOrigin,
+      retirement,
+      installationId,
+      enrollment:
+        enrollment &&
+        config.HITCHLET_ENROLLMENT_ORIGIN &&
+        config.HITCHLET_ENROLLMENT_SSH_SOURCE
+          ? {
+              service: enrollment,
+              sshSource: config.HITCHLET_ENROLLMENT_SSH_SOURCE,
+            }
+          : undefined,
+    });
+    if (retirement) {
+      let retiring: Promise<void> | undefined;
+      const reconcile = (): void => {
+        retiring ??= retirement
+          .reconcile()
+          .catch((error: unknown) =>
+            app.log.warn(
+              backgroundFailureLogFields("host-retirement", error),
+              "Could not reconcile host retirement",
+            ),
+          )
+          .finally(() => {
+            retiring = undefined;
+          });
+      };
+      const timer = setInterval(reconcile, 5_000);
+      timer.unref();
+      app.addHook("onReady", async () => {
+        reconcile();
+      });
+      app.addHook("onClose", async () => {
+        clearInterval(timer);
+        await retiring;
       });
     }
-    const discoverEngine =
-      directDocker && enrollment
-        ? (
-            nativeId: string,
-            target: import("@hitchlet/contracts/admin").EngineDeploymentTarget,
-          ) => directDocker.discover(target, nativeId)
-        : undefined;
+    const deviceConnections = new SQLiteProviderConnectionStore(
+      runtime.storage,
+    );
+    const legacyInstaller =
+      enrollment &&
+      new UbuntuDockerEngine(async (target, program) => {
+        if ("deviceIdentity" in target) throw new UnsupportedEnginePlatform();
+        return enrollmentSsh.managedLinuxCommand(
+          target.attachment,
+          await enrollment.managementKey(target.enrollmentId),
+          program,
+        );
+      });
+    const discoverEngine = async (
+      nativeId: string,
+      target: EngineDeploymentTarget,
+      managed: boolean,
+    ) => {
+      if ("deviceIdentity" in target) {
+        const evidence = await probeDirectDocker(
+          deviceDockerChannels.transport(target.enrollmentId, nativeId),
+          nativeId,
+          "device",
+        );
+        await deviceConnections.connectDockerOverDevice(
+          target.enrollmentId,
+          target.machineId,
+          evidence,
+          managed,
+        );
+      } else if (directDocker) {
+        await directDocker.discover(target, nativeId);
+      }
+    };
     const engineDeployments = new EngineDeployment(
       new SQLiteEngineDeploymentStore(runtime.storage),
-      runtime.dockerEngineDeployment ??
-        (enrollment
-          ? new UbuntuDockerEngine(async (target, program) =>
-              enrollmentSsh.managedLinuxCommand(
-                target.attachment,
-                await enrollment.managementKey(target.enrollmentId),
-                program,
-              ),
-            )
-          : undefined),
+      runtime.dockerEngineDeployment ?? {
+        supports(target) {
+          return "deviceIdentity" in target
+            ? Boolean(config.HITCHLET_DEVICE_BIN_DIR) &&
+                target.os === "linux" &&
+                /^Ubuntu(?:\s|$)/.test(target.osVersion)
+            : legacyInstaller?.supports(target) === true;
+        },
+        ensure(target, operationId) {
+          if ("deviceIdentity" in target)
+            return deviceDockerChannels.install(
+              target.enrollmentId,
+              operationId,
+            );
+          if (!legacyInstaller) throw new UnsupportedEnginePlatform();
+          return legacyInstaller.ensure(target);
+        },
+      },
       (input) => admin.registerNode(input),
       randomUUID,
       Date.now,
       discoverEngine,
     );
     registerEngineDeploymentRoutes(app, engineDeployments, requireAdmin);
+    registerVmDeviceTransportRoutes(app, deviceVmRuntime, requireAdmin);
+    const vmAssetsDirectory =
+      config.HITCHLET_VM_ENGINE_ASSETS_DIR ??
+      (config.HITCHLET_DEVICE_BIN_DIR
+        ? path.join(config.HITCHLET_DEVICE_BIN_DIR, "vm-engine-assets")
+        : undefined);
+    const vmEngineAssets = vmAssetsDirectory
+      ? new VmEngineAssets(vmAssetsDirectory)
+      : undefined;
+    if (config.HITCHLET_DEVICE_BIN_DIR)
+      registerDeviceChannelRoutes(app, {
+        enrollments: enrollmentStore,
+        profiles: systemProfileStore,
+        binaryDirectory: config.HITCHLET_DEVICE_BIN_DIR,
+        ...(vmEngineAssets ? { vmEngineAssets } : {}),
+        deviceChannels,
+        engines: engineDeployments,
+        requireAdmin,
+      });
+    const vmEngineSetup = new VmEngineSetup(
+      new SQLiteVmEngineSetupStore(runtime.storage),
+      deviceChannels,
+      deviceVmRuntime,
+      (input) => admin.registerNode(input),
+      Date.now,
+      vmEngineAssets,
+    );
+    const engineRetirements = new EngineRetirementService(
+      new SQLiteEngineRetirementStore(runtime.storage),
+      deviceDockerChannels,
+      Date.now,
+      vmEngineSetup,
+    );
+    const legacySshHandoff = runtime.secrets
+      ? new LegacySshHandoff(
+          new SQLiteLegacySshHandoffStore(runtime.storage),
+          new SQLiteHostRetirementStore(runtime.storage),
+          deviceChannels,
+          runtime.secrets,
+          enrollmentSsh.closeManagementSessions.bind(enrollmentSsh),
+        )
+      : undefined;
     let engineRecovery: Promise<void> | undefined;
+    let engineRecoveryClosing = false;
+    const recoverEngine = (kind: string, operation: () => Promise<void>) =>
+      operation().catch((error: unknown) => {
+        app.log.warn(
+          backgroundFailureLogFields(kind, error),
+          "Could not continue a saved Engine operation",
+        );
+      });
     const reconcileEngineDeployments = (): void => {
-      engineRecovery ??= engineDeployments
-        .reconcile()
-        .catch((error: unknown) => {
-          app.log.warn(
-            backgroundFailureLogFields("engine-deployment-recovery", error),
-            "Could not reconcile interrupted Engine deployments",
-          );
-        })
+      if (
+        engineRecoveryClosing ||
+        (runtime.recoveryState?.() ?? "ready") !== "ready"
+      )
+        return;
+      engineRecovery ??= Promise.all([
+        recoverEngine("engine-deployment-recovery", () =>
+          engineDeployments.reconcile(),
+        ),
+        recoverEngine("engine-retirement-recovery", () =>
+          engineRetirements.reconcile(),
+        ),
+        recoverEngine("vm-engine-setup-recovery", () =>
+          vmEngineSetup.reconcile(),
+        ),
+        ...(legacySshHandoff
+          ? [
+              recoverEngine("legacy-ssh-handoff", () =>
+                legacySshHandoff.reconcile(),
+              ),
+            ]
+          : []),
+      ])
+        .then(() => undefined)
         .finally(() => {
           engineRecovery = undefined;
         });
     };
+    registerEngineRetirementRoutes(
+      app,
+      engineRetirements,
+      requireAdmin,
+      reconcileEngineDeployments,
+    );
+    registerVmEngineSetupRoutes(
+      app,
+      vmEngineSetup,
+      requireAdmin,
+      reconcileEngineDeployments,
+    );
     const engineRecoveryTimer = setInterval(reconcileEngineDeployments, 5_000);
     engineRecoveryTimer.unref();
-    app.addHook("onReady", async () => {
-      reconcileEngineDeployments();
-    });
+    app.addHook("onReady", async () => reconcileEngineDeployments());
     app.addHook("onClose", async () => {
+      engineRecoveryClosing = true;
       clearInterval(engineRecoveryTimer);
       await engineRecovery;
     });
@@ -1032,6 +1247,29 @@ export async function buildApp(
       reply.header("Cache-Control", "no-store");
       return AdminInstallationViewSchema.parse(installation);
     });
+    app.get("/v1/admin/controller-address", async (request, reply) => {
+      await requireAdmin(request);
+      const origin = await addressStore.controllerOrigin();
+      if (origin === undefined) throw new ApplicationError("not_found");
+      reply.header("Cache-Control", "no-store");
+      return ControllerAddressSettingsSchema.parse({
+        origin,
+        deploymentOrigin: enrollmentOrigin ?? null,
+      });
+    });
+    app.put("/v1/admin/controller-address", async (request, reply) => {
+      await requireAdmin(request, true);
+      const input = parseInput(ControllerAddressInputSchema, request.body);
+      const origin = await addressStore.setControllerOrigin(
+        input.origin === null ? null : new URL(input.origin).origin,
+      );
+      if (origin === undefined) throw new ApplicationError("not_found");
+      reply.header("Cache-Control", "no-store");
+      return ControllerAddressSettingsSchema.parse({
+        origin,
+        deploymentOrigin: enrollmentOrigin ?? null,
+      });
+    });
     app.get("/v1/machines", async (request, reply) => {
       await requireAdmin(request);
       reply.header("Cache-Control", "no-store");
@@ -1210,6 +1448,14 @@ export async function buildApp(
           }),
         ),
       );
+    });
+    app.put("/v1/machines/:machineId/display-name", async (request) => {
+      await requireAdmin(request, true);
+      const id = uuidParam(request.params, "machineId");
+      const { name } = parseInput(MachineDisplayNameUpdateSchema, request.body);
+      const machine = await admin.renameMachine(id, name);
+      if (!machine) throw new ApplicationError("not_found");
+      return MachineDisplayNameReceiptSchema.parse(machine);
     });
     app.post("/v1/nodes", async (request, reply) => {
       const actor = await requireAdmin(request, true);
@@ -1627,10 +1873,77 @@ export async function buildApp(
             request.routeOptions.url,
           ) === true,
       );
+    registerRemoteRoutes(
+      app,
+      identify,
+      new RemoteTargets(
+        enrollmentStore,
+        new SQLiteHostRetirementStore(runtime.storage),
+        createTicketQueries(runtime.storage),
+        leaseAccess,
+        hasFullAdminAccess,
+        !!runtime.secrets,
+      ),
+      access,
+      enrollment && runtime.secrets
+        ? new DeviceDesktop(
+            enrollmentStore,
+            enrollment,
+            enrollmentSsh,
+            runtime.secrets,
+          )
+        : undefined,
+      runtime.consoleCredentials,
+    );
     const ticketOperations = createTicketService({
       storage: runtime.storage,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       ...(runtime.ticketEvents ? { events: runtime.ticketEvents } : {}),
+    });
+    const logEngineEnvironmentFailure = (error: unknown) =>
+      app.log.warn(
+        backgroundFailureLogFields("engine-environment-recovery", error),
+        "Could not continue the host container request",
+      );
+    const engineEnvironments = new EngineEnvironments(
+      new SQLiteEngineEnvironmentStore(runtime.storage),
+      engineDeployments,
+      ticketOperations,
+      logEngineEnvironmentFailure,
+      Date.now,
+      vmEngineSetup,
+    );
+    let engineEnvironmentRecovery: Promise<void> | undefined;
+    let engineEnvironmentsClosing = false;
+    const reconcileEngineEnvironments = () => {
+      if (
+        engineEnvironmentsClosing ||
+        (runtime.recoveryState?.() ?? "ready") !== "ready"
+      )
+        return;
+      engineEnvironmentRecovery ??= engineEnvironments
+        .reconcile()
+        .catch(logEngineEnvironmentFailure)
+        .finally(() => {
+          engineEnvironmentRecovery = undefined;
+        });
+    };
+    registerEngineEnvironmentRoutes(
+      app,
+      engineEnvironments,
+      requireAdmin,
+      reconcileEngineEnvironments,
+    );
+    const engineEnvironmentTimer = setInterval(
+      reconcileEngineEnvironments,
+      2_500,
+    );
+    engineEnvironmentTimer.unref();
+    app.addHook("onReady", async () => reconcileEngineEnvironments());
+    app.addHook("onClose", async () => {
+      engineEnvironmentsClosing = true;
+      clearInterval(engineEnvironmentTimer);
+      await engineEnvironmentRecovery;
     });
     const hypervUbuntu = new HyperVUbuntuService(
       new SQLiteHyperVUbuntuStore(runtime.storage),
@@ -2076,6 +2389,7 @@ export async function buildApp(
       if (
         request.url.startsWith("/v1/") ||
         request.url === "/v1" ||
+        request.url.startsWith("/join/") ||
         request.url.startsWith("/healthz")
       )
         return reply.code(404).send(apiError(request.id, "not_found", false));

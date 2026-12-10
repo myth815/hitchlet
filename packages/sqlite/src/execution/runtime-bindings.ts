@@ -1,3 +1,7 @@
+import {
+  recoveredDockerBindingsSql,
+  retiredGuestAccessRevokedSql,
+} from "./recovered-docker.js";
 import { isIPv4 } from "node:net";
 import {
   HostEnrollmentAttachmentSchema,
@@ -45,6 +49,8 @@ export type WorkloadRuntimeTarget = Readonly<{
 export interface HyperVGuestDockerTarget {
   readonly identity: VmAllocationIdentity;
   readonly vmId: string;
+  readonly controlVersion: number;
+  readonly guestSystemUuid: string | null;
   readonly guestHost: string;
   readonly engineId: string;
   readonly ssh: NonNullable<
@@ -138,6 +144,7 @@ export class SQLiteRuntimeBindings {
    */
   public async dockerSshRevision(
     revisionId: string,
+    cleanup = false,
   ): Promise<DockerSshRevision | undefined> {
     const scope = await this.db.get<{
       allocation: string;
@@ -156,7 +163,10 @@ export class SQLiteRuntimeBindings {
       [revisionId],
     );
     if (scope) {
-      const guest = await this.hyperVGuestDockerTarget(scope.allocation);
+      const guest = await this.hyperVGuestDockerTarget(
+        scope.allocation,
+        cleanup,
+      );
       return guest &&
         guest.identity.generation === Number(scope.generation) &&
         guest.vmId === scope.vmId &&
@@ -192,6 +202,18 @@ export class SQLiteRuntimeBindings {
       : undefined;
   }
 
+  public async dockerDeviceRevision(revisionId: string) {
+    return this.db.get<{ enrollmentId: string; engineId: string }>(
+      `SELECT e.id AS enrollmentId,i.native_id AS engineId FROM provider_connection_revisions r
+       JOIN runtime_identities i ON i.id=r.verified_runtime_identity_id AND i.native_kind='docker_engine'
+       JOIN host_enrollments e ON e.id=r.provider_endpoint_id
+       WHERE r.id=? AND r.endpoint_ref='device://'||e.id
+         AND json_extract(r.config_json,'$.transport')='device'
+         AND e.machine_id IS NOT NULL AND e.device_credential_hash IS NOT NULL`,
+      [revisionId],
+    );
+  }
+
   /**
    * Resolves the current SSH transport for an image-cache operation's original Engine.
    * @param operation - Frozen Node, Engine, endpoint, and revision from the cache claim.
@@ -221,9 +243,14 @@ export class SQLiteRuntimeBindings {
            AND active.provider_endpoint_id=frozen.provider_endpoint_id
         WHERE n.id=? AND n.backend_kind='docker' AND i.id=? AND i.native_id=?
           AND frozen.provider_endpoint_id=?
-          AND frozen.endpoint_ref LIKE 'ssh://%' AND json_extract(frozen.config_json,'$.transport')='ssh'
-          AND active.endpoint_ref LIKE 'ssh://%' AND json_extract(active.config_json,'$.transport')='ssh'
-          AND active.secret_version_ref IS NOT NULL`,
+          AND (
+            (frozen.endpoint_ref LIKE 'ssh://%' AND json_extract(frozen.config_json,'$.transport')='ssh'
+             AND active.endpoint_ref LIKE 'ssh://%' AND json_extract(active.config_json,'$.transport')='ssh'
+             AND active.secret_version_ref IS NOT NULL)
+            OR (frozen.endpoint_ref=active.endpoint_ref AND active.endpoint_ref LIKE 'device://%'
+             AND json_extract(frozen.config_json,'$.transport')='device'
+             AND json_extract(active.config_json,'$.transport')='device')
+          )`,
       [
         operation.connectionRevisionId,
         operation.nodeId,
@@ -242,18 +269,22 @@ export class SQLiteRuntimeBindings {
    */
   public async hyperVGuestDockerTarget(
     allocationId: string,
+    cleanup = false,
   ): Promise<HyperVGuestDockerTarget | undefined> {
     const row = await this.db.get<{
       identity: string;
       profile: string;
       vmId: string;
+      controlVersion: bigint;
+      guestSystemUuid: string | null;
       guestHost: string;
       engineId: string;
       artifact: string;
     }>(
-      `SELECT json_extract(o.result_json,'$.identity') AS identity,
+      `SELECT json_extract(o.result_json,'$.identity') AS identity,a.control_version AS controlVersion,
            json_extract(o.intent_json,'$.runtimeConfig.runtimeProfile') AS profile,
            json_extract(o.result_json,'$.infrastructure.vmId') AS vmId,
+           json_extract(o.result_json,'$.infrastructure.guestSystemUuid') AS guestSystemUuid,
            json_extract(o.result_json,'$.infrastructure.guestHost') AS guestHost,
            json_extract(o.result_json,'$.infrastructure.engineId') AS engineId,
            i.artifact_ref AS artifact
@@ -261,13 +292,17 @@ export class SQLiteRuntimeBindings {
       JOIN image_artifacts i ON i.id=a.image_artifact_id AND i.backend_kind='hyperv'
       JOIN operations o ON o.allocation_id=a.id AND o.generation=a.generation
         AND o.kind='allocation.provision' AND o.state='succeeded'
-      WHERE a.id=? AND a.observed_state<>'absent' AND a.cleanup_status<>'complete'
+      WHERE a.id=? AND a.cleanup_status<>'complete'
+        AND (?=1 OR (a.observed_state<>'absent' AND NOT EXISTS(SELECT 1 FROM host_retirements r
+          WHERE r.machine_id=a.machine_id AND r.retired_at_ms IS NOT NULL)))
         AND json_extract(o.result_json,'$.identity.allocationId')=a.id
         AND json_extract(o.result_json,'$.identity.runtimeIdentityId')=a.runtime_identity_id
         AND json_extract(o.result_json,'$.identity.operationId')=o.id
+        AND json_extract(o.result_json,'$.identity.generation')=a.generation
+        AND json_extract(o.result_json,'$.identity.connectionRevisionId')=o.connection_revision_id
         AND json_extract(o.result_json,'$.infrastructure.guestHost') IS NOT NULL
       ORDER BY o.updated_at_ms DESC,o.id LIMIT 1`,
-      [allocationId],
+      [allocationId, cleanup ? 1 : 0],
     );
     if (
       !row ||
@@ -295,6 +330,8 @@ export class SQLiteRuntimeBindings {
     return {
       identity: identity.data,
       vmId: row.vmId,
+      controlVersion: Number(row.controlVersion),
+      guestSystemUuid: row.guestSystemUuid,
       guestHost: row.guestHost,
       engineId: row.engineId,
       ssh: profile.data.infrastructureGuest,
@@ -329,15 +366,19 @@ export class SQLiteRuntimeBindings {
   /**
    * Resolves the currently activated transport linked to the original Docker allocation.
    * @param identity - Frozen allocation and runtime identities selected for the operation.
-   * @returns Configuration, endpoint and credential reference for the original runtime.
+   * @param cleanup - Active cleanup ownership, when a returned Engine may supply transport.
+   * @returns The verified transport and the original Node's runtime configuration.
    */
-  async dockerAllocation(identity: ProvisionPlan["identity"]): Promise<
+  async dockerAllocation(
+    identity: ProvisionPlan["identity"],
+    cleanup: ProvisionPlan["cleanupAuthorization"],
+  ): Promise<
     | {
         revisionId: string;
         endpointRef: string;
         providerEndpointId: string;
-        secretVersionRef: string;
         nativeEngineId: string;
+        recoveredGuest: boolean;
         runtimeProfile: unknown;
         providerEvidence: { dockerVersion: string };
         protection: { revisionId: string; rules: unknown } | undefined;
@@ -347,8 +388,10 @@ export class SQLiteRuntimeBindings {
     const row = await this.db.get<
       Record<string, string | number | bigint | null>
     >(
-      `SELECT r.id actual_revision_id,r.endpoint_ref,r.provider_endpoint_id,r.secret_version_ref,
+      `WITH recovered AS (${recoveredDockerBindingsSql})
+       SELECT r.id actual_revision_id,r.endpoint_ref,r.provider_endpoint_id,r.secret_version_ref,
               r.evidence_json,ri.native_id,n.config_json,
+              recovered.revision_id IS NOT NULL AND json_extract(r.config_json,'$.scope')='hyperv-guest' AS recovered_guest,
               (SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1) AS effective_deny_id,
               (SELECT management_deny_rules_json FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1) AS effective_deny_rules
          FROM allocations a
@@ -359,12 +402,25 @@ export class SQLiteRuntimeBindings {
            AND frozen.verified_runtime_identity_id=ri.id
          JOIN provider_connection_revisions current ON current.id=pc.current_revision_id AND current.connection_id=pc.id
            AND current.verified_runtime_identity_id=ri.id
-         JOIN provider_connection_revisions r ON r.id=current.id
-           AND json_extract(current.config_json,'$.transport')='ssh'
-           AND json_extract(frozen.config_json,'$.transport')='ssh'
-        WHERE a.id=? AND ri.id=? AND n.backend_kind='docker'`,
+         LEFT JOIN operations cleanup ON cleanup.id=? AND cleanup.allocation_id=a.id
+           AND cleanup.kind='allocation.cleanup' AND cleanup.state='running'
+           AND cleanup.connection_revision_id=frozen.id AND cleanup.generation=a.generation
+           AND cleanup.owner_token=? AND cleanup.version=? AND cleanup.control_version=a.control_version
+         LEFT JOIN recovered ON recovered.machine_id=a.machine_id AND recovered.runtime_identity_id=ri.id
+           AND cleanup.id IS NOT NULL AND a.desired_state='absent'
+         LEFT JOIN host_retirements retirement ON retirement.machine_id=a.machine_id AND retirement.retired_at_ms IS NOT NULL
+         JOIN provider_connection_revisions r ON r.id=COALESCE(recovered.revision_id,current.id)
+           AND json_extract(r.config_json,'$.transport') IN ('ssh','device')
+           AND json_extract(r.config_json,'$.transport')=json_extract(frozen.config_json,'$.transport')
+        WHERE a.id=? AND ri.id=? AND n.backend_kind='docker'
+          AND (retirement.machine_id IS NULL OR json_extract(r.config_json,'$.scope') IS NOT 'hyperv-guest'
+            OR (recovered.revision_id IS NOT NULL AND cleanup.locked_until_ms>unixepoch('subsec')*1000
+              AND cleanup.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)))`,
       [
         identity.connectionRevisionId,
+        cleanup?.cleanupOperationId ?? null,
+        cleanup?.ownerToken ?? null,
+        cleanup?.operationVersion ?? null,
         identity.allocationId,
         identity.runtimeIdentityId,
       ],
@@ -374,7 +430,6 @@ export class SQLiteRuntimeBindings {
       typeof row.actual_revision_id !== "string" ||
       typeof row.endpoint_ref !== "string" ||
       typeof row.provider_endpoint_id !== "string" ||
-      typeof row.secret_version_ref !== "string" ||
       typeof row.native_id !== "string" ||
       typeof row.config_json !== "string"
     )
@@ -384,15 +439,15 @@ export class SQLiteRuntimeBindings {
     );
     if (
       typeof evidence.dockerVersion !== "string" ||
-      evidence.transport !== "ssh"
+      (evidence.transport !== "ssh" && evidence.transport !== "device")
     )
-      throw new Error("Current Docker SSH evidence is invalid");
+      throw new Error("Current Docker connection evidence is invalid");
     return {
       revisionId: row.actual_revision_id,
       endpointRef: row.endpoint_ref,
       providerEndpointId: row.provider_endpoint_id,
-      secretVersionRef: row.secret_version_ref,
       nativeEngineId: row.native_id,
+      recoveredGuest: Boolean(row.recovered_guest),
       runtimeProfile: parseJson(row.config_json).runtimeProfile,
       providerEvidence: {
         dockerVersion: evidence.dockerVersion,
@@ -406,6 +461,46 @@ export class SQLiteRuntimeBindings {
             }
           : undefined,
     };
+  }
+
+  /** Reads separate storage and authorization records for a retired guest allocation. */
+  async retiredGuestDependencies(identity: ProvisionPlan["identity"]) {
+    const allocation = await this.db.get<{ accessSecretRef: string | null }>(
+      `SELECT a.access_secret_ref AS accessSecretRef FROM allocations a
+        WHERE a.id=? AND a.generation=? AND a.control_version=? AND a.desired_state='absent'
+          AND ${retiredGuestAccessRevokedSql("a.id")}`,
+      [identity.allocationId, identity.generation, identity.controlVersion],
+    );
+    if (!allocation) return undefined;
+    const [storageGrants, references] = await Promise.all([
+      this.db.all<{
+        id: string;
+        revisionId: string;
+        target: string;
+        mode: string;
+        authorizedSubpath: string;
+      }>(
+        `SELECT g.id,g.storage_profile_revision_id AS revisionId,g.mount_path AS target,g.mode,g.authorized_subpath AS authorizedSubpath
+          FROM allocations a JOIN ticket_storage_grants g ON g.ticket_id=a.ticket_id WHERE a.id=?`,
+        [identity.allocationId],
+      ),
+      this.db.all<{
+        kind: string;
+        id: string | null;
+        source: string | null;
+        target: string | null;
+        mode: string | null;
+        persistent: bigint | null;
+      }>(
+        `SELECT kind,provider_id AS id,json_extract(details_json,'$.source') AS source,
+          json_extract(details_json,'$.target') AS target,json_extract(details_json,'$.mode') AS mode,
+          json_extract(details_json,'$.persistent') AS persistent
+          FROM managed_resources
+          WHERE allocation_id=? AND generation=? AND ownership='reference' AND observed_state<>'absent'`,
+        [identity.allocationId, identity.generation],
+      ),
+    ]);
+    return { ...allocation, storageGrants, references };
   }
 
   /**

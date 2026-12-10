@@ -112,6 +112,7 @@ export const hyperVInspectionSchema = z
     identity: vmAllocationIdentitySchema,
     presence: z.enum(["present", "absent", "unknown"]),
     inventoryComplete: z.boolean(),
+    absentVmId: z.uuid().optional(),
     reason: z.string().optional(),
     vm: hyperVNativeVmSchema.optional(),
     requestedEnvironment: z
@@ -157,6 +158,11 @@ export const hyperVInspectionSchema = z
       ctx.addIssue({
         code: "custom",
         message: "Non-present Hyper-V observation cannot carry a VM",
+      });
+    if (value.absentVmId && value.presence !== "absent")
+      ctx.addIssue({
+        code: "custom",
+        message: "VM absence evidence requires an absent VM",
       });
     if (value.presence === "absent" && !value.inventoryComplete)
       ctx.addIssue({
@@ -225,11 +231,23 @@ export const hyperVRuntimeActionSchema = z.discriminatedUnion("kind", [
   z
     .object({ kind: z.literal("reconcile"), request: hyperVRequestSchema })
     .strict(),
-  ...(["inspect", "stop", "destroy"] as const).map((kind) =>
-    z
-      .object({ kind: z.literal(kind), identity: vmAllocationIdentitySchema })
-      .strict(),
-  ),
+  z
+    .object({
+      kind: z.literal("inspect"),
+      identity: vmAllocationIdentitySchema,
+      expectedVmId: z.uuid().optional(),
+    })
+    .strict(),
+  z
+    .object({ kind: z.literal("stop"), identity: vmAllocationIdentitySchema })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("destroy"),
+      identity: vmAllocationIdentitySchema,
+      orphanedVmId: z.uuid().optional(),
+    })
+    .strict(),
 ]);
 export type HyperVRuntimeAction = z.infer<typeof hyperVRuntimeActionSchema>;
 const binding = {

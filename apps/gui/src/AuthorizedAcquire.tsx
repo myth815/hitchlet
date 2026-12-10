@@ -22,13 +22,22 @@ export function AuthorizedAcquire({
   onAcquire,
   target,
 }: {
-  target?: { readonly nodeId: string; readonly kind: "container" | "vm" };
+  target?:
+    | { readonly nodeId: string; readonly kind: "container" | "vm" }
+    | {
+        readonly machineId: string;
+        readonly kind: "container" | "vm";
+        readonly architecture?: "amd64" | "arm64";
+      };
+
   client: HitchletClient;
   canOperate: boolean;
   busy: boolean;
   blocked: boolean;
   onAcquire: (request: AcquireRequest) => void;
 }) {
+  const machine = target && "machineId" in target ? target : undefined;
+  const nodeId = target && "nodeId" in target ? target.nodeId : undefined;
   const load = React.useCallback(() => client.catalog(), [client]),
     catalog = useManagementRead(load);
   const [versionId, setVersion] = React.useState(""),
@@ -45,12 +54,13 @@ export function AuthorizedAcquire({
       scratchMiB: 2048,
     }),
     [ttl, setTtl] = React.useState(900),
-    [node, setNode] = React.useState(target?.nodeId ?? ""),
+    [node, setNode] = React.useState(nodeId ?? ""),
     [architecture, setArchitecture] = React.useState<"" | "amd64" | "arm64">(
       "",
     ),
     [hardScratch, setHardScratch] = React.useState(false),
     [withoutAccess, setWithoutAccess] = React.useState(false),
+    [vnc, setVnc] = React.useState(false),
     [clientRef, setClientRef] = React.useState(""),
     [requiredCapabilities, setCapabilities] = React.useState<
       RequiredCapability[]
@@ -61,11 +71,26 @@ export function AuthorizedAcquire({
     > | null>(null),
     [error, setError] = React.useState(""),
     [previewing, setPreviewing] = React.useState(false);
-  const versions = catalog.data?.versions.filter(
-    (version) =>
-      !target ||
-      version.platforms.some((platform) => platform.kind === target.kind),
-  );
+  const versions = catalog.data?.versions
+    .map((version) =>
+      machine
+        ? {
+            ...version,
+            platforms: version.platforms.filter(
+              (platform) =>
+                platform.kind === machine.kind &&
+                (machine.kind === "vm" || platform.guestOs === "linux") &&
+                (!machine.architecture ||
+                  platform.architecture === machine.architecture),
+            ),
+          }
+        : version,
+    )
+    .filter(
+      (version) =>
+        !target ||
+        version.platforms.some((platform) => platform.kind === target.kind),
+    );
   const selected = versions?.find((v) => v.id === versionId);
   const availableArchitectures =
     selected?.platforms
@@ -121,7 +146,11 @@ export function AuthorizedAcquire({
       isolation: kind === "vm" ? "virtual_machine" : "shared_kernel",
     },
     lease: { requestedSeconds: ttl },
-    ...(withoutAccess ? { access: { protocol: "none" } } : {}),
+    ...(withoutAccess
+      ? { access: { protocol: "none" } }
+      : vnc && kind === "container"
+        ? { access: { protocol: "vnc" } }
+        : {}),
     storage: mounts,
     locality: "local_only",
     ...(node ? { allowedNodeIds: [node] } : {}),
@@ -136,9 +165,9 @@ export function AuthorizedAcquire({
   currentFingerprint.current = fingerprint;
   React.useEffect(() => setPreview(null), [fingerprint]);
   const targetMissing = Boolean(
-    target &&
+    nodeId &&
       catalog.data &&
-      !catalog.data.nodes.some((entry) => entry.id === target.nodeId),
+      !catalog.data.nodes.some((entry) => entry.id === nodeId),
   );
   const unavailable =
     !canOperate ||
@@ -162,7 +191,7 @@ export function AuthorizedAcquire({
   };
   return (
     <section className="acquire-section">
-      <h2>申请计算环境</h2>
+      {!machine ? <h2>申请计算环境</h2> : null}
       <Observation at={catalog.at} error={catalog.error} />
       {targetMissing ? (
         <p role="status">
@@ -171,7 +200,11 @@ export function AuthorizedAcquire({
       ) : null}
       <button onClick={() => void catalog.refresh()}>刷新授权目录</button>
       <p className="muted">
-        按授权镜像选择资源和租期；预检可选且不占用资源，提交时由服务端裁决并生成票据。
+        {machine
+          ? machine.kind === "vm"
+            ? "在这台设备准备虚拟化引擎，随后提交虚拟机申请。"
+            : "在这台设备安装或接入 Docker Engine，随后提交容器申请。"
+          : "按授权镜像选择资源和租期；预检可选且不占用资源，提交时由服务端裁决并生成票据。"}
       </p>
       <details className="technical-details">
         <summary>资源限制与归还规则</summary>
@@ -196,7 +229,7 @@ export function AuthorizedAcquire({
                 value={versionId}
                 onChange={(e) => {
                   setVersion(e.target.value);
-                  const version = catalog.data?.versions.find(
+                  const version = versions?.find(
                     (v) => v.id === e.target.value,
                   );
                   const platform = target
@@ -372,6 +405,17 @@ export function AuthorizedAcquire({
             />
             无需领取访问材料
           </label>
+          {kind === "container" && !withoutAccess ? (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={vnc}
+                onChange={(event) => setVnc(event.target.checked)}
+              />
+              VNC 图形桌面
+            </label>
+          ) : null}
+
           <details>
             <summary>必要的放置与能力约束</summary>
             <label>
@@ -398,22 +442,24 @@ export function AuthorizedAcquire({
                 ))}
               </select>
             </label>
-            <label>
-              Node / Machine
-              <select
-                value={node}
-                disabled={target !== undefined}
-                onChange={(e) => setNode(e.target.value)}
-              >
-                <option value="">所有授权本地节点</option>
-                {catalog.data?.nodes.map((n) => (
-                  <option key={n.id} value={n.id}>
-                    {n.machineName} / {n.name} · {n.architecture} ·{" "}
-                    {n.admission}/{n.health}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {machine ? null : (
+              <label>
+                Node / Machine
+                <select
+                  value={node}
+                  disabled={target !== undefined}
+                  onChange={(e) => setNode(e.target.value)}
+                >
+                  <option value="">所有授权本地节点</option>
+                  {catalog.data?.nodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.machineName} / {n.name} · {n.architecture} ·{" "}
+                      {n.admission}/{n.health}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             {(
               [
                 "cpuHardLimit",
@@ -601,13 +647,15 @@ export function AuthorizedAcquire({
               onChange={(e) => setClientRef(e.target.value)}
             />
           </label>
-          <button
-            type="button"
-            disabled={previewing || !versionId || !network}
-            onClick={() => void preflight()}
-          >
-            {previewing ? "正在预检…" : "可行性预检（不预留）"}
-          </button>
+          {machine ? null : (
+            <button
+              type="button"
+              disabled={previewing || !versionId || !network}
+              onClick={() => void preflight()}
+            >
+              {previewing ? "正在预检…" : "可行性预检（不预留）"}
+            </button>
+          )}
           {preview ? (
             <div className="explain-box">
               <b>
@@ -632,7 +680,11 @@ export function AuthorizedAcquire({
             className="primary-button"
             disabled={unavailable || !versionId || !network}
           >
-            保存请求并申请 →
+            {machine
+              ? machine.kind === "vm"
+                ? "提交虚拟机申请"
+                : "提交容器申请"
+              : "保存请求并申请 →"}
           </button>
         </fieldset>
       </form>

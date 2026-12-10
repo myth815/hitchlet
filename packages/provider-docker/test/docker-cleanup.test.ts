@@ -207,6 +207,109 @@ it("keeps native exit evidence if the container exits while waiting for tools", 
 });
 
 describe("Docker partial cleanup recovery", () => {
+  it("requires separate network and tool-root receipts before settling a missing parent", async () => {
+    const confirm = vi.fn(async () => ["shared-storage-grant"]);
+    const original = { ...plan.identity, purpose: "tenant" as const };
+    const parentVm = {
+      identity: { ...original, allocationId: "parent" },
+      nativeVmId: "original-vm",
+    };
+    const hostBridge = {
+      ...owned("independent-bridge", "network_policy"),
+      identity: original,
+      details: {
+        networkName: "owned-network",
+        networkSubnet: "172.30.2.0/24",
+        bridgeGateway: "172.30.2.1",
+      },
+    };
+    let verifyNetwork = false;
+    let releaseTools = false;
+    const unused = async (): Promise<never> => {
+      throw new Error("Do not dial the lost Docker Engine");
+    };
+    const remove = vi.fn(
+      async (
+        command: Extract<RuntimeNetworkCommand, { kind: "network.remove" }>,
+      ): Promise<RuntimeNetworkResult> => ({
+        commandId: command.commandId,
+        operationId: command.operationId,
+        allocationId: command.allocationId,
+        generation: command.generation,
+        nativeEngineId: "test-engine",
+        status: verifyNetwork ? "removed" : "unknown",
+        rulesetHash: null,
+        verifiedAt: new Date().toISOString(),
+      }),
+    );
+    const release = vi.fn(
+      async (action: RuntimeToolPackAction): Promise<RuntimeToolPackResult> => {
+        if (!releaseTools) throw new Error("External tool storage remains");
+        if (action.kind !== RuntimeToolPackKind.Release)
+          throw new Error("Expected a tool-root release");
+        return action;
+      },
+    );
+    const execution = new DockerEngineProvider(
+      unused,
+      { getOrCreate: unused },
+      Date.now,
+      undefined,
+      async () => ({
+        parentVm,
+        externalRuntime: () => ({
+          engineId: "test-engine",
+          agentId: "test-agent",
+          controllerEpoch: 1,
+          networkCidrBase: "172.30.0.0/16",
+          effectiveDenyRevisionId: "test-deny",
+          userlandProxy: false,
+          managementDenyRules: [],
+          runtimeNetwork: {
+            remove,
+            revoke: unused,
+            inspect: unused,
+            ensure: unused,
+          },
+          toolPackAction: release,
+        }),
+        confirmStorageAndAuthorization: confirm,
+      }),
+    );
+    const candidate = {
+      ...plan,
+      identity: original,
+      runtimeConfig: { runtimeProfile: { toolPacksEnabled: true } },
+      cleanupResources: [hostBridge],
+    };
+    await expect(execution.reconcileMissingParent(candidate)).rejects.toThrow(
+      "network evidence",
+    );
+    expect(release).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    verifyNetwork = true;
+    await expect(execution.reconcileMissingParent(candidate)).rejects.toThrow(
+      "External tool storage remains",
+    );
+    expect(confirm).not.toHaveBeenCalled();
+    releaseTools = true;
+    await expect(
+      execution.reconcileMissingParent(candidate),
+    ).resolves.toMatchObject({
+      parentVm,
+      network: "verified_external",
+      storage: {
+        sharedGrantIds: ["shared-storage-grant"],
+        toolRoot: "verified_external",
+      },
+      authorization: "revoked",
+      destructionReceipts: [
+        { kind: "network_policy", networkRules: "removed" },
+      ],
+    });
+    expect(remove).toHaveBeenCalledTimes(3);
+    expect(confirm).toHaveBeenCalledOnce();
+  });
   it("never sends persistent references to any delete transport", async () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
@@ -289,6 +392,53 @@ describe("Docker partial cleanup recovery", () => {
       expect(String(fetcher.mock.calls[0]?.[0])).toContain("/docker/info");
     },
   );
+  it("deletes the same native container after its bridge address changes", async () => {
+    const id = "original-container";
+    const name = "/hitchlet-test-allocation-1";
+    const labels = {
+      "io.hitchlet.purpose": plan.identity.purpose,
+      "io.hitchlet.installation": plan.identity.installationId,
+      "io.hitchlet.runtime": plan.identity.runtimeIdentityId,
+      "io.hitchlet.allocation": plan.identity.allocationId,
+      "io.hitchlet.generation": String(plan.identity.generation),
+      "io.hitchlet.operation": plan.identity.operationId,
+      "io.hitchlet.contract": plan.resolved.contractHash,
+    };
+    const deleted: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input));
+        if (pathname === "/docker/info")
+          return Response.json({ ID: "test-engine" });
+        if (pathname === "/docker/containers/json")
+          return Response.json([{ Id: id, Names: [name], Labels: labels }]);
+        if (pathname === "/docker/networks") return Response.json([]);
+        if (pathname === "/docker/volumes")
+          return Response.json({ Volumes: [] });
+        if (pathname === `/docker/containers/${id}/json`)
+          return Response.json({
+            Id: id,
+            Name: name,
+            Config: { Labels: labels },
+            NetworkSettings: { IPAddress: "172.30.2.19" },
+          });
+        if (init?.method === "DELETE") {
+          deleted.push(pathname);
+          return new Response(null, { status: 204 });
+        }
+        throw new Error("Unexpected Docker request " + pathname);
+      }),
+    );
+    await expect(
+      provider().destroy(plan, {
+        ...owned(id, "container"),
+        details: { ipv4: "172.30.2.4" },
+      }),
+    ).resolves.toMatchObject({ resourceId: id, presence: "absent" });
+    expect(deleted).toEqual([`/docker/containers/${id}`]);
+  });
+
   it("keeps unknown inventory and wrong Engine identity blocked instead of treating either as absence", async () => {
     vi.stubGlobal(
       "fetch",

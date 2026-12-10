@@ -5,6 +5,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HitchletClient, type AuthenticatedPrincipal } from "@hitchlet/sdk";
+import { EngineEnvironmentPanel } from "./EngineEnvironmentPanel.js";
 import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
 import { ManagementConsole } from "./ManagementConsole.js";
 import { InventorySetup } from "./InventorySetup.js";
@@ -1249,3 +1250,86 @@ it.each(["network mismatch", "process exit", "no failure"])(
     expect(element.textContent).toContain("当前状态 failed");
   },
 );
+
+it("submits a host-scoped container without choosing a node, then links the original Ticket after refresh", async () => {
+  const machineId = "00000000-0000-4000-8000-000000000004";
+  const ticketId = "00000000-0000-4000-8000-000000000005";
+  const submitted: Array<{ url: string; body: unknown }> = [];
+  const base = `/v1/machines/${machineId}`;
+  let operation = {};
+  let hasOperation = false;
+  let ready = false;
+  const client = new HitchletClient("http://localhost:14301", {
+    auth: { kind: "cookie", csrfToken: "csrf" },
+    fetch: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === base + "/engine-deployment")
+        return Response.json({ available: true, operation: null });
+      if (path === base + "/engine-environments")
+        return Response.json(
+          hasOperation
+            ? [
+                {
+                  ...operation,
+                  ...(ready ? { phase: "ticket_submitted", ticketId } : {}),
+                },
+              ]
+            : [],
+        );
+      if (
+        path.startsWith(base + "/engine-environments/") &&
+        init?.method === "PUT"
+      ) {
+        submitted.push({ url: path, body: JSON.parse(String(init.body)) });
+        operation = {
+          id: path.split("/").at(-1),
+          machineId,
+          clientRef: null,
+          phase: "waiting_for_engine",
+          nodeId: null,
+          ticketId: null,
+          issue: null,
+        };
+        hasOperation = true;
+        return Response.json(operation, { status: 202 });
+      }
+      if (path.endsWith("/catalog")) return Response.json(catalog);
+      throw new Error(path);
+    },
+  });
+  const navigate = vi.fn();
+  const panel = () => (
+    <EngineEnvironmentPanel
+      client={client}
+      machineId={machineId}
+      architecture="arm64"
+      connected
+      navigate={navigate}
+      onEngineRegistered={() => undefined}
+    />
+  );
+  const { element } = await mount(panel());
+  await click(element, "创建 Docker 容器");
+  expect(element.textContent).not.toContain("Node / Machine");
+  expect(element.textContent).not.toContain("可行性预检");
+  await submit(element.querySelector("form")!);
+  expect(submitted).toEqual([
+    {
+      url: expect.stringMatching(
+        new RegExp(`${base}/engine-environments/[a-f0-9-]{36}$`),
+      ),
+      body: expect.objectContaining({
+        kind: "container",
+        image: { versionId: version },
+        networkProfileId: network,
+      }),
+    },
+  ]);
+  expect(submitted[0]?.body).not.toHaveProperty("allowedNodeIds");
+  expect(element.textContent).toContain("正在安装或接入 Docker Engine");
+  ready = true;
+  const refreshed = await mount(panel());
+  const link = refreshed.element.querySelector<HTMLAnchorElement>("a");
+  expect(link?.textContent).toBe("查看票据");
+  expect(link?.getAttribute("href")).toContain(ticketId);
+});

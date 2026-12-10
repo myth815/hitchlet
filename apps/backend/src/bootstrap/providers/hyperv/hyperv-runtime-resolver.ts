@@ -20,6 +20,7 @@ import { probeHyperVSsh } from "@hitchlet/provider-hyperv/ssh-readiness";
 import type { LocalSecretStore } from "../../local-secret-store.js";
 import type { Storage } from "@hitchlet/sqlite";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
+import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 
 const HYPERV_FACTS_TIMEOUT_MS = 30_000;
 
@@ -47,6 +48,7 @@ export async function resolveHyperVExecutionRuntime(
   plan: ProvisionPlan,
   controllerEpoch: number,
   now = Date.now(),
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): Promise<ResolvedHyperVRuntime> {
   const bindings = new SQLiteRuntimeBindings(storage);
   const row = await bindings.vmProvision("hyperv", plan.identity);
@@ -83,6 +85,7 @@ export async function resolveHyperVExecutionRuntime(
       controllerEpoch,
     },
     now,
+    await devices?.forRevision(row.connectionRevisionId, "hyperv"),
   );
 }
 
@@ -95,6 +98,7 @@ export async function resolveHyperVCleanupRuntime(
   controllerEpoch: number,
   now = Date.now(),
   transport?: RuntimeAgentJsonTransport,
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): Promise<ResolvedHyperVCleanupRuntime> {
   if (
     plan.executionPhase !== "cleanup" ||
@@ -113,6 +117,9 @@ export async function resolveHyperVCleanupRuntime(
     throw new Error(
       "Exact HyperV cleanup operation or current revision is unavailable",
     );
+  const selectedTransport =
+    transport ??
+    (await devices?.forRevision(row.connectionRevisionId, "hyperv", true));
   const nodeConfig = row.config;
   if (nodeConfig.executionMode !== "hyperv")
     throw new Error("Exact HyperV Node is not configured for HyperV cleanup");
@@ -129,7 +136,7 @@ export async function resolveHyperVCleanupRuntime(
       runtimeIdentityId: row.runtimeIdentityId,
     },
     Math.min(HYPERV_FACTS_TIMEOUT_MS, remainingMs),
-    transport,
+    selectedTransport,
   );
   if (
     facts.nativeRuntimeNamespaceId !== row.nativeRuntimeNamespaceId ||
@@ -146,7 +153,7 @@ export async function resolveHyperVCleanupRuntime(
       controllerEpoch,
       deadlineMs: plan.deadlineMs,
     },
-    transport,
+    selectedTransport,
   );
   const boundIdentity: HyperVAllocationIdentity = {
     installationId: plan.identity.installationId,
@@ -203,6 +210,7 @@ export async function resolveHyperVRuntimeFromAgent(
   plan: ProvisionPlan,
   binding: HyperVRuntimeBinding,
   now = Date.now(),
+  transport?: RuntimeAgentJsonTransport,
 ): Promise<ResolvedHyperVRuntime> {
   const profile = HyperVNodeRuntimeConfigSchema.parse(binding.profile);
   if (
@@ -223,6 +231,7 @@ export async function resolveHyperVRuntimeFromAgent(
       runtimeIdentityId: binding.runtimeIdentityId,
     },
     Math.min(HYPERV_FACTS_TIMEOUT_MS, remainingMs),
+    transport,
   );
   assertFactsMatchPlan(facts, binding, plan, now);
   const guest = profile.infrastructureGuest;
@@ -250,14 +259,17 @@ export async function resolveHyperVRuntimeFromAgent(
           },
         }
       : {}),
-    runtime: await createHyperVRuntimeClient({
-      profile,
-      secrets: binding.secrets,
-      installationId: binding.installationId,
-      runtimeIdentityId: binding.runtimeIdentityId,
-      controllerEpoch: binding.controllerEpoch,
-      deadlineMs: plan.deadlineMs,
-    }),
+    runtime: await createHyperVRuntimeClient(
+      {
+        profile,
+        secrets: binding.secrets,
+        installationId: binding.installationId,
+        runtimeIdentityId: binding.runtimeIdentityId,
+        controllerEpoch: binding.controllerEpoch,
+        deadlineMs: plan.deadlineMs,
+      },
+      transport,
+    ),
   };
 }
 

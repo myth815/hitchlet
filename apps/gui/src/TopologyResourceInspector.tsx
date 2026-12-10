@@ -16,11 +16,24 @@ import {
   resourceNodeStatusLabel,
 } from "./resource-node-display.js";
 import {
+  managementError,
   Observation,
   rethrowUnauthorized,
   useManagementRead,
 } from "./ManagementUI.js";
-import { EnrolledHostInventory } from "./HostEnrollmentPanel.js";
+import {
+  EnrolledHostInventory,
+  HostRetirementActions,
+} from "./HostEnrollmentPanel.js";
+import {
+  DeviceRemoteDesktop,
+  DeviceRemoteLinks,
+} from "./DeviceRemoteDesktop.js";
+import { DeviceDockerPanel } from "./DeviceDockerPanel.js";
+import { VmEngineSetupPanel } from "./VmEngineSetupPanel.js";
+import { VmDeviceTransportPanel } from "./VmDeviceTransportPanel.js";
+import { EngineEnvironmentPanel } from "./EngineEnvironmentPanel.js";
+import { EngineRetirementPanel } from "./EngineRetirementPanel.js";
 import { EngineDeploymentPanel } from "./EngineDeploymentPanel.js";
 import { SystemPerformance } from "./SystemPerformance.js";
 import { LeasePerformance } from "./LeasePerformance.js";
@@ -30,9 +43,11 @@ import {
   HostedResourceTickets,
   ResourceTicketTimeline,
 } from "./ResourceTicketRecords.js";
-import type {
-  TopologyEntry,
-  TopologyMachine,
+import {
+  isInVmTree,
+  type HostRetirement,
+  type TopologyEntry,
+  type TopologyMachine,
 } from "./resource-topology-model.js";
 import {
   followWorkspaceLink,
@@ -51,6 +66,8 @@ interface TopologyResourceInspectorProps {
   readonly connected: boolean;
   readonly refreshRevision: number;
   readonly refreshTopology: () => Promise<void>;
+  readonly retirement?: HostRetirement | undefined;
+  readonly refreshRetirements: () => Promise<void>;
   readonly onUnauthorized: (error: ComputeClientError) => void;
   readonly onClose: () => void;
   readonly onEngineRegistered: () => void;
@@ -77,6 +94,8 @@ export function TopologyResourceInspector({
   connected,
   refreshRevision,
   refreshTopology,
+  retirement,
+  refreshRetirements,
   onUnauthorized,
   onClose,
   onEngineRegistered,
@@ -111,6 +130,7 @@ export function TopologyResourceInspector({
             (selection?.kind === "allocation" ? selection.id : null),
         )
       : [];
+  const insideVm = isInVmTree(machine.dependencyTree, selection.key);
   const allocationId = selection.kind === "allocation" ? selection.id : null;
   const sourceId =
     selection?.kind === "node" ? (node?.parentAllocationId ?? null) : null;
@@ -148,9 +168,9 @@ export function TopologyResourceInspector({
     isSelectedEngine && engine?.kind === "docker-engine"
       ? "engine"
       : runtime?.kind === "os" &&
-          runtime.os === "linux" &&
           (isSelectedHost ||
-            (selection.kind === "allocation" &&
+            (runtime.os === "linux" &&
+              selection.kind === "allocation" &&
               allocation?.kind === "infrastructure"))
         ? "host"
         : null;
@@ -187,18 +207,6 @@ export function TopologyResourceInspector({
             id: "info",
             content: (
               <>
-                {containerTicketId ? (
-                  <LeasePerformance
-                    key={containerTicketId}
-                    client={client}
-                    ticketId={containerTicketId}
-                    readOnly
-                    display="overview"
-                    timeRange={profileTimeRange}
-                  />
-                ) : nativeProfile ? (
-                  <SystemPerformance {...nativeProfile} overview />
-                ) : null}
                 <dl className="workbench-facts">
                   <div>
                     <dt>资源 ID</dt>
@@ -252,7 +260,11 @@ export function TopologyResourceInspector({
                       <div>
                         <dt>接单状态</dt>
                         <dd>
-                          {machine.canAdmitTenants ? "可接单" : "暂停接单"}
+                          {machine.admission === "enabled"
+                            ? "已开启"
+                            : machine.admission === "draining"
+                              ? "正在排空"
+                              : "已关闭"}
                         </dd>
                       </div>
                     </>
@@ -354,44 +366,108 @@ export function TopologyResourceInspector({
                     canWrite={false}
                   />
                 ) : null}
+                {selection.kind === "machine" &&
+                retirement?.state === "registered" &&
+                !retirement.deviceService &&
+                canWrite ? (
+                  <DeviceRemoteLinks
+                    key={"remote-links:" + machine.machineId}
+                    client={client.remote}
+                    machineId={machine.machineId}
+                    navigate={navigate}
+                  />
+                ) : null}
+                {canWrite &&
+                machine.source === "local" &&
+                selection.kind === "machine" &&
+                runtime?.kind === "os" &&
+                runtime.os === "linux" ? (
+                  <EngineEnvironmentPanel
+                    key={"container-request:" + machine.machineId}
+                    client={client}
+                    machineId={machine.machineId}
+                    architecture={selection.nativeArchitecture ?? null}
+                    connected={connected}
+                    navigate={navigate}
+                    onEngineRegistered={onEngineRegistered}
+                  />
+                ) : null}
+                {canWrite &&
+                machine.source === "local" &&
+                selection.kind === "machine" &&
+                !insideVm &&
+                runtime?.kind === "os" &&
+                (runtime.os === "macos" || runtime.os === "windows") ? (
+                  <EngineEnvironmentPanel
+                    key={"vm-request:" + machine.machineId}
+                    client={client}
+                    machineId={machine.machineId}
+                    architecture={selection.nativeArchitecture ?? null}
+                    kind="vm"
+                    connected={connected}
+                    navigate={navigate}
+                    onEngineRegistered={onEngineRegistered}
+                  />
+                ) : null}
+                {containerTicketId ? (
+                  <LeasePerformance
+                    key={containerTicketId}
+                    client={client}
+                    ticketId={containerTicketId}
+                    readOnly
+                    display="overview"
+                    timeRange={profileTimeRange}
+                  />
+                ) : nativeProfile ? (
+                  <SystemPerformance {...nativeProfile} overview />
+                ) : null}
               </>
             ),
           },
-          ...(containerTicketId
-            ? [
-                {
-                  id: "profile" as const,
-                  content: (
-                    <LeasePerformance
-                      key={containerTicketId}
-                      client={client}
-                      ticketId={containerTicketId}
-                      readOnly
-                      timeRange={profileTimeRange}
-                    />
-                  ),
-                },
-              ]
-            : nativeProfile
-              ? [
-                  {
-                    id: "profile" as const,
-                    content: <SystemPerformance {...nativeProfile} />,
-                  },
-                ]
-              : []),
           {
             id: "config",
             content: (
               <>
                 {isSelectedHost ? (
                   <>
+                    {selection.kind === "machine" &&
+                    canWrite &&
+                    (!retirement || retirement.state === "registered") ? (
+                      <MachineAdmissionToggle
+                        client={client}
+                        machine={machine}
+                        connected={connected}
+                        onRefresh={refreshTopology}
+                      />
+                    ) : null}
+                    {selection.kind === "machine" && canWrite ? (
+                      <MachineDisplayName
+                        client={client}
+                        machine={machine}
+                        connected={connected}
+                        onRefresh={refreshTopology}
+                      />
+                    ) : null}
                     {selection.kind === "machine" && canWrite ? (
                       <EnrolledHostInventory
-                        key={machine.machineId}
+                        key={"inventory:" + machine.machineId}
                         client={client}
                         id={machine.machineId}
                         canWrite
+                      />
+                    ) : null}
+                    {canWrite &&
+                    retirement?.state === "registered" &&
+                    retirement.deviceService &&
+                    selection.kind === "machine" &&
+                    runtime?.kind === "os" &&
+                    runtime.os === "linux" ? (
+                      <DeviceDockerPanel
+                        key={machine.machineId}
+                        client={client}
+                        machineId={machine.machineId}
+                        connected={connected}
+                        onAttached={onEngineRegistered}
                       />
                     ) : null}
                     {canWrite &&
@@ -400,15 +476,58 @@ export function TopologyResourceInspector({
                     runtime?.kind === "os" &&
                     runtime.os === "linux" ? (
                       <EngineDeploymentPanel
-                        key={machine.machineId}
+                        key={"engine:" + machine.machineId}
                         client={client}
                         machineId={machine.machineId}
                         connected={connected}
                         onRegistered={onEngineRegistered}
+                        deviceService={retirement?.deviceService === true}
+                      />
+                    ) : null}
+                    {canWrite &&
+                    machine.source === "local" &&
+                    (!retirement || retirement.state === "registered") &&
+                    selection.kind === "machine" &&
+                    runtime?.kind === "os" &&
+                    (runtime.os === "macos" || runtime.os === "windows") ? (
+                      <>
+                        {!insideVm ? (
+                          <VmEngineSetupPanel
+                            key={"vm-setup:" + machine.machineId}
+                            client={client}
+                            machineId={machine.machineId}
+                            connected={connected}
+                          />
+                        ) : null}
+                        <VmDeviceTransportPanel
+                          key={"vm-transport:" + machine.machineId}
+                          client={client}
+                          machineId={machine.machineId}
+                          connected={connected}
+                          onChanged={refreshTopology}
+                          onUnauthorized={onUnauthorized}
+                        />
+                      </>
+                    ) : null}
+                    {canWrite &&
+                    retirement?.state === "registered" &&
+                    !retirement.deviceService &&
+                    selection.kind === "machine" &&
+                    runtime?.kind === "os" &&
+                    (runtime.os === "linux" ||
+                      runtime.os === "windows" ||
+                      runtime.os === "macos") ? (
+                      <DeviceRemoteDesktop
+                        key={machine.machineId}
+                        client={client.remote}
+                        machineId={machine.machineId}
+                        os={runtime.os}
+                        navigate={navigate}
+                        disabled={!connected}
                       />
                     ) : null}
                     <MachinePanel
-                      key={machine.machineId}
+                      key={"machine:" + machine.machineId}
                       client={client}
                       machines={[machine]}
                       onRefresh={refreshTopology}
@@ -416,6 +535,14 @@ export function TopologyResourceInspector({
                       connected={connected}
                       showDependencyTree={false}
                     />
+                    {retirement && canWrite ? (
+                      <HostRetirementActions
+                        client={client}
+                        host={retirement}
+                        disabled={!connected}
+                        onRetired={refreshRetirements}
+                      />
+                    ) : null}
                   </>
                 ) : null}
                 {allocation ? (
@@ -484,6 +611,7 @@ export function TopologyResourceInspector({
                         return null;
                       const kind =
                         candidate.kind === "docker-engine" ? "container" : "vm";
+                      if (kind === "vm" && insideVm) return null;
                       const href = workspaceHref("environments", null, {
                         view: "acquire",
                         nodeId: target.id,
@@ -510,6 +638,20 @@ export function TopologyResourceInspector({
                 {isSelectedEngine && node
                   ? nodeActions?.(node.id, refreshTopology, connected)
                   : null}
+                {canWrite &&
+                isSelectedEngine &&
+                node &&
+                machine.source === "local" &&
+                engine ? (
+                  <EngineRetirementPanel
+                    key={node.id}
+                    client={client}
+                    nodeId={node.id}
+                    connected={connected}
+                    verified={engine.connection === "verified"}
+                    onChange={refreshTopology}
+                  />
+                ) : null}
                 {selection.kind === "allocation" && !allocation ? (
                   allocationRead.error ? (
                     <Observation
@@ -709,9 +851,132 @@ export function TopologyResourceInspector({
               </>
             ),
           },
+          ...(containerTicketId
+            ? [
+                {
+                  id: "profile" as const,
+                  content: (
+                    <LeasePerformance
+                      key={containerTicketId}
+                      client={client}
+                      ticketId={containerTicketId}
+                      readOnly
+                      timeRange={profileTimeRange}
+                    />
+                  ),
+                },
+              ]
+            : nativeProfile
+              ? [
+                  {
+                    id: "profile" as const,
+                    content: <SystemPerformance {...nativeProfile} />,
+                  },
+                ]
+              : []),
         ]}
       />
     </ResourceInspector>
+  );
+}
+
+function MachineAdmissionToggle({
+  client,
+  machine,
+  connected,
+  onRefresh,
+}: React.ComponentProps<typeof MachineDisplayName>) {
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const active = machine.admission === "enabled";
+  async function change() {
+    setBusy(true);
+    setError("");
+    try {
+      await client.admin.management.admission(
+        "machines",
+        machine.machineId,
+        {
+          admission: active ? "disabled" : "enabled",
+          expectedVersion: machine.version,
+          reason: "Device admission configuration",
+        },
+        crypto.randomUUID(),
+      );
+      await onRefresh();
+    } catch (cause) {
+      setError(managementError(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="admin-card">
+      <button
+        type="button"
+        role="switch"
+        aria-checked={active}
+        disabled={!connected || busy}
+        onClick={() => void change()}
+      >
+        接单
+      </button>
+      {error ? <p role="alert">{error}</p> : null}
+    </section>
+  );
+}
+
+function MachineDisplayName({
+  client,
+  machine,
+  connected,
+  onRefresh,
+}: {
+  readonly client: HitchletClient;
+  readonly machine: TopologyMachine;
+  readonly connected: boolean;
+  readonly onRefresh: () => Promise<void>;
+}) {
+  const [draft, setDraft] = React.useState<string>();
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const value = draft ?? machine.name;
+  const name = value.trim();
+  const canSave =
+    connected && !saving && name.length > 0 && name !== machine.name;
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault();
+    if (!canSave) return;
+    setSaving(true);
+    setError("");
+    try {
+      await client.admin.inventory.renameMachine(machine.machineId, name);
+      await onRefresh();
+      setDraft(undefined);
+    } catch (cause) {
+      setError(managementError(cause));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form className="admin-card" onSubmit={(event) => void save(event)}>
+      <label>
+        机器显示名
+        <input
+          value={value}
+          maxLength={120}
+          disabled={!connected || saving}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </label>
+      <button className="secondary-button" type="submit" disabled={!canSave}>
+        {saving ? "正在保存…" : "保存名称"}
+      </button>
+      {error ? <p role="alert">{error}</p> : null}
+    </form>
   );
 }
 

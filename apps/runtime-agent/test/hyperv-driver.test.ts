@@ -249,16 +249,37 @@ it("keeps an unobserved timed-out import unknown through retry and cleanup", asy
 it("requires removal of both the exact VM and owned disk tree before returning absent", async () => {
   const f = await fixture();
   await f.driver.reconcile(request());
+  const originalId = vm(f.native).id;
+  expect(await f.driver.destroy(cleanup, originalId)).toMatchObject({
+    presence: "unknown",
+    reason: "native_vm_still_present",
+  });
+  expect(count(f.native, "stop")).toBe(0);
+  expect(count(f.native, "remove")).toBe(0);
   f.native.leaveFiles = true;
   expect(await f.driver.destroy(cleanup)).toMatchObject({
     presence: "unknown",
     reason: "owned_resource_or_files_remain",
   });
+  expect(await f.driver.inspect(cleanup, originalId)).toMatchObject({
+    presence: "unknown",
+  });
   f.native.leaveFiles = false;
   const restarted = new HyperVLocalDriver(f.options);
-  expect(await restarted.destroy(cleanup)).toMatchObject({
+  expect(await restarted.destroy(cleanup, originalId)).toMatchObject({
     presence: "absent",
     inventoryComplete: true,
+  });
+  expect(await restarted.inspect(cleanup, originalId)).toMatchObject({
+    presence: "absent",
+    absentVmId: originalId,
+    inventoryComplete: true,
+  });
+  expect(
+    await restarted.inspect(cleanup, "33333333-3333-4333-8333-333333333333"),
+  ).toMatchObject({
+    presence: "unknown",
+    reason: "native_vm_id_changed",
   });
   const before = count(f.native, "remove");
   expect(await restarted.destroy(cleanup)).toMatchObject({

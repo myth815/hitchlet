@@ -135,7 +135,7 @@ const Owned: z.ZodObject<{
         /** Digest of authorized mount points. */
         mountsHash: string;
         /** Access protocol observed at delivery. */
-        accessProtocol: "ssh" | "none";
+        accessProtocol: "ssh" | "vnc" | "none";
     }>;
 }> = z.object({
     id: Id,
@@ -149,7 +149,7 @@ const Owned: z.ZodObject<{
         resourcesHash: Id,
         networkHash: Id,
         mountsHash: Id,
-        accessProtocol: z.enum(["ssh", "none"]),
+        accessProtocol: z.enum(["ssh", "vnc", "none"]),
     }),
 });
 // References are accounted for, but never require a destruction receipt.

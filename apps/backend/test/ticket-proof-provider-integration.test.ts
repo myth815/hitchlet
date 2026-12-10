@@ -2,10 +2,10 @@ import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
 // Synthetic Portainer/SSH/Runtime transports; real ordinary Ticket, Provider,
 // OperationWorker, migrated SQLite journal and proof readers. No host operations.
 import { afterEach, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
@@ -18,10 +18,14 @@ import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
 import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
 import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
-import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
+import {
+  SQLiteAccessMaterialStore,
+  SQLiteLeaseAccessReadStore,
+} from "@hitchlet/sqlite/access";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { HitchletClient } from "../../../packages/sdk/dist/index.js";
 import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
 import { ImagePublicationService } from "@hitchlet/images";
@@ -458,7 +462,7 @@ function dockerTransport(
 
 async function fixture(
   referenceCount: number,
-  accessMode: "ssh" | "none" = "ssh",
+  accessMode: "ssh" | "vnc" | "none" = "ssh",
   starts = true,
   networkEgress: readonly NetworkDestination[] = [],
   containerGroup?: ContainerGroup,
@@ -626,7 +630,7 @@ async function fixture(
                 "firewallInput",
                 "firewallForward",
                 "ipv6",
-                "sshBootstrap",
+                accessMode === "vnc" ? "vncBootstrap" : "sshBootstrap",
                 "cleanupRecovery",
               ]
           ).map((name) => [
@@ -654,7 +658,9 @@ async function fixture(
     });
     expect((await admin.listNodes())[0]!.capabilities).toMatchObject({
       verified: true,
-      supportedAccess: faults.dockerBridge ? [] : ["ssh"],
+      supportedAccess: faults.dockerBridge
+        ? []
+        : [accessMode === "vnc" ? "vnc" : "ssh"],
     });
     const capability = JSON.parse(
       (await storage.get<{ capabilities_json: string }>(
@@ -693,22 +699,26 @@ async function fixture(
             ? "hitchlet-container-group-entrypoint-v1"
             : accessMode === "none"
               ? "hitchlet-container-entrypoint-v1"
-              : "hitchlet-node-ssh-v1",
+              : accessMode === "vnc"
+                ? "hitchlet-node-vnc-v1"
+                : "hitchlet-node-ssh-v1",
           contractVersion: "1",
           identityReset: true,
         },
         ...(containerGroup === undefined ? {} : { containerGroup }),
       }),
       JSON.stringify({
-        accessProtocols: accessMode === "none" ? [] : ["ssh"],
-        ports: accessMode === "none" ? [] : [22],
+        accessProtocols: accessMode === "none" ? [] : [accessMode],
+        ports: accessMode === "none" ? [] : [accessMode === "vnc" ? 5900 : 22],
         account: "workspace",
         allowedSourceCidrs: [],
         discovery: accessMode === "none" ? "none" : "docker-published-port",
         readiness:
           accessMode === "none"
             ? "container-running"
-            : "ssh-public-key-authenticated-fingerprint",
+            : accessMode === "vnc"
+              ? "rfb-password-authenticated"
+              : "ssh-public-key-authenticated-fingerprint",
       }),
     ],
   );
@@ -788,6 +798,20 @@ async function fixture(
     }
     throw new Error("Unexpected Runtime tool action");
   });
+  const keyFile = join(dir, "vnc-fixture.key");
+  let vncSecrets: LocalSecretStore | undefined;
+  if (accessMode === "vnc") {
+    await writeFile(keyFile, randomBytes(32), { mode: 0o600 });
+    vncSecrets = await LocalSecretStore.open(dir, keyFile);
+  }
+  const vncMaterials = vncSecrets
+    ? new SQLiteAccessMaterialStore(storage, vncSecrets, clock)
+    : undefined;
+  const probeVnc = vi.fn(
+    async (_host: string, _port: number, password: string) => {
+      expect(password).toMatch(/^[A-Za-z0-9_-]{8}$/);
+    },
+  );
   const execution = new DockerEngineProvider(
     async () => ({
       transport: {
@@ -838,9 +862,19 @@ async function fixture(
         };
       },
     }),
-    { getOrCreate },
+    {
+      getOrCreate,
+      ...(vncMaterials
+        ? {
+            getOrCreateVnc: vncMaterials.getOrCreateVnc.bind(vncMaterials),
+            retireVnc: vncMaterials.retireVnc.bind(vncMaterials),
+          }
+        : {}),
+    },
     clock,
     probeSsh,
+    undefined,
+    probeVnc,
   );
   const tickets = createTicketService({
     storage,
@@ -860,7 +894,7 @@ async function fixture(
     resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
     networkProfileId: networkId,
     lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600 },
-    ...(accessMode === "none" ? { access: { protocol: "none" as const } } : {}),
+    ...(accessMode === "ssh" ? {} : { access: { protocol: accessMode } }),
     storage: Array.from({ length: referenceCount }, (_, n) => ({
       storageProfileId: profile.id,
       authorizedSubpath:
@@ -926,6 +960,8 @@ async function fixture(
     consumerId,
     transport,
     getOrCreate,
+    vncSecrets,
+    probeVnc,
     networkResult,
     networkId,
     networkProfile,
@@ -3373,6 +3409,54 @@ it("recovers ordinary Docker provisioning after five transient manifest failures
       })
     ).providerCleanup,
   ).toBe("complete");
+});
+
+it("clears the VNC secret and releases a returned lease only after confirmed Docker absence", async () => {
+  const f = await fixture(0, "vnc");
+  const lease = f.ready.lease!;
+  const allocation = f.ready.environmentId!;
+  const accessRef = () =>
+    f.storage.get<{ access_secret_ref: string | null }>(
+      "SELECT access_secret_ref FROM allocations WHERE id=?",
+      [allocation],
+    );
+  const ref = (await accessRef())!.access_secret_ref!;
+  const secrets = f.vncSecrets!;
+  const password = await secrets.get(ref);
+  expect(f.probeVnc).toHaveBeenCalledWith(
+    "192.0.2.1",
+    expect.any(Number),
+    password,
+  );
+  expect(
+    [...f.transport.containers.values()][0]?.NetworkSettings.Ports,
+  ).toHaveProperty("5900/tcp");
+
+  await f.tickets.cancel(f.ready.id, f.consumerId, "consumer_release", {
+    expectedGeneration: lease.generation,
+  });
+  vi.spyOn(secrets, "remove").mockRejectedValueOnce(
+    new Error("fixture credential store failure"),
+  );
+  await f.worker.reconcileCleanupLane();
+  expect(f.transport.containers.size).toBe(0);
+  expect(await secrets.get(ref)).toBe(password);
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe(
+    "releasing",
+  );
+  f.advance(60_000);
+  await f.worker.reconcileCleanupLane();
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe(
+    "released",
+  );
+  expect(await accessRef()).toEqual({ access_secret_ref: null });
+  await expect(secrets.get(ref)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(
+    new SQLiteAccessMaterialStore(f.storage, secrets, f.clock).getOrCreateVnc(
+      allocation,
+    ),
+  ).rejects.toThrow("allocation is not active");
+  expect(await accessRef()).toEqual({ access_secret_ref: null });
 });
 
 it("keeps claim, renew and cleanup independent of historical Docker report dates", async () => {

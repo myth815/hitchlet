@@ -1919,8 +1919,13 @@ it.each([
                 DROP TABLE system_profile_samples; DROP TABLE system_profiles; DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; DROP TABLE ticket_tool_mounts;
                 DROP TABLE artifact_sources; DROP TABLE retired_provider_credentials; DROP TABLE public_cloud_machine_accounts;
                 DROP TABLE public_cloud_accounts;
-                DROP TABLE host_enrollments;
-                DELETE FROM schema_migrations WHERE version>=13;
+                DROP TRIGGER retiring_machine_cannot_admit;
+       DROP TRIGGER retiring_machine_cannot_add_node;
+       DROP TRIGGER active_native_runtime_unique;
+       DROP INDEX nodes_runtime_membership;
+       DROP TABLE host_retirements;
+       DROP TABLE host_enrollments;
+                ALTER TABLE installations DROP COLUMN controller_origin; DELETE FROM schema_migrations WHERE version>=13;
                 PRAGMA user_version=12;`);
         }
         finally

@@ -7,6 +7,10 @@ import {
   type LeaseMonitoringSettings,
   type ProfileFrame,
 } from "@hitchlet/sdk";
+import {
+  ProfileTimeRangeTabs,
+  type ProfileTimeRange,
+} from "./ProfileTimeRange.js";
 import "./lease-monitoring.css";
 
 const emptyHistory: LeaseMonitoringHistory = { samples: [], events: [] };
@@ -32,10 +36,6 @@ type Value = (
 ) => number | undefined;
 type Series = { name: string; color: string; value: Value; unit?: string };
 type Graph = { name: string; unit: string; series: Series[] };
-export type ProfileTimeRange = Readonly<{
-  value: number;
-  onChange: (windowMs: number) => void;
-}>;
 const maximumSamplingIntervalSeconds = 60;
 
 /** Distinguishes omitted overview points from a gap in the original stream. */
@@ -485,6 +485,7 @@ export function LeasePerformance({
   timeRange?: ProfileTimeRange;
 }) {
   const [state, setState] = React.useState<LeaseMonitoring>();
+  const showCharts = state?.enabled === true;
   const [historySnapshot, setHistory] = React.useState<{
     ticketId: string;
     windowMs: number;
@@ -556,6 +557,7 @@ export function LeasePerformance({
   }, [client, ticketId]);
 
   React.useEffect(() => {
+    if (!showCharts) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
@@ -587,7 +589,7 @@ export function LeasePerformance({
       active = false;
       clearTimeout(timer);
     };
-  }, [client, ticketId, windowMs]);
+  }, [client, ticketId, windowMs, showCharts]);
 
   async function configure(enabled: boolean) {
     if (!state) return;
@@ -621,11 +623,11 @@ export function LeasePerformance({
   const preferenceError = error || statusError;
   return (
     <section className="workbench-section" aria-label="租约性能">
-      <div className="workbench-toolbar">
-        <h3>{display === "overview" ? "容器 Profile 总览" : "工作负载性能"}</h3>
-        <span role="status">{states[state.state]}</span>
-      </div>
-      {!state.available && !readOnly && (
+      <h3>{display === "overview" ? "容器 Profile 总览" : "工作负载性能"}</h3>
+      <p className="profile-state" role="status">
+        {states[state.state]}
+      </p>
+      {!state.available && !readOnly && showCharts && (
         <p className="muted">当前租约无法开启性能采样。</p>
       )}
       {!readOnly && (state.available || state.enabled) && (
@@ -688,67 +690,65 @@ export function LeasePerformance({
           {preferenceError}
         </p>
       )}
-      {historyError && (
-        <p className="error-inline" role="alert">
-          {historyError}
-        </p>
-      )}
-      <div className="lease-profile-controls">
-        <label>
-          时间范围{" "}
-          <select
-            value={windowMs}
-            onChange={(event) => setWindowMs(Number(event.currentTarget.value))}
-          >
-            <option value={300_000}>近 5 分钟</option>
-            <option value={3_600_000}>近 1 小时</option>
-            <option value={86_400_000}>近 24 小时</option>
-            <option value={604_800_000}>近 7 天</option>
-            <option value={2_592_000_000}>近 30 天</option>
-          </select>
-        </label>
-        {state.latestAtMs !== null && (
-          <span className="muted">
-            最近采样 {new Date(state.latestAtMs).toLocaleTimeString()}
-          </span>
-        )}
-      </div>
-      {history.events.map((event, index) => (
-        <p key={`${event.observedAtMs}/${index}`} className="error-inline">
-          {new Date(event.observedAtMs).toLocaleString()} ·
-          内存达到容器上限（OOM）
-          {event.exitCode === undefined ? "" : " · 退出码 " + event.exitCode}
-        </p>
-      ))}
-      {display === "overview" ? (
+      {showCharts && (
         <>
-          <p className="muted profile-overview-note">
-            当前容器的指标按所选时间窗峰值归一化。
-          </p>
-          <ProfileChart
-            graph={containerOverview}
-            history={history}
-            now={now}
-            windowMs={windowMs}
-            interval={state.intervalSeconds}
-            cpuLimitMillis={null}
-            normalized
-          />
-        </>
-      ) : (
-        <div className="lease-profile-grid">
-          {graphs.map((graph) => (
-            <ProfileChart
-              key={graph.name}
-              graph={graph}
-              history={history}
-              now={now}
-              windowMs={windowMs}
-              interval={state.intervalSeconds}
-              cpuLimitMillis={state.cpuLimitMillis}
+          {historyError && (
+            <p className="error-inline" role="alert">
+              {historyError}
+            </p>
+          )}
+          <div className="lease-profile-controls">
+            <ProfileTimeRangeTabs
+              value={windowMs}
+              onChange={setWindowMs}
+              allowThirtyDays
             />
+            {state.latestAtMs !== null && (
+              <span className="muted">
+                最近采样 {new Date(state.latestAtMs).toLocaleTimeString()}
+              </span>
+            )}
+          </div>
+          {history.events.map((event, index) => (
+            <p key={`${event.observedAtMs}/${index}`} className="error-inline">
+              {new Date(event.observedAtMs).toLocaleString()} ·
+              内存达到容器上限（OOM）
+              {event.exitCode === undefined
+                ? ""
+                : " · 退出码 " + event.exitCode}
+            </p>
           ))}
-        </div>
+          {display === "overview" ? (
+            <>
+              <p className="muted profile-overview-note">
+                当前容器的指标按所选时间窗峰值归一化。
+              </p>
+              <ProfileChart
+                graph={containerOverview}
+                history={history}
+                now={now}
+                windowMs={windowMs}
+                interval={state.intervalSeconds}
+                cpuLimitMillis={null}
+                normalized
+              />
+            </>
+          ) : (
+            <div className="lease-profile-grid">
+              {graphs.map((graph) => (
+                <ProfileChart
+                  key={graph.name}
+                  graph={graph}
+                  history={history}
+                  now={now}
+                  windowMs={windowMs}
+                  interval={state.intervalSeconds}
+                  cpuLimitMillis={state.cpuLimitMillis}
+                />
+              ))}
+            </div>
+          )}
+        </>
       )}
     </section>
   );

@@ -5,13 +5,7 @@ import {
   type ArtifactSource,
   type HitchletClient,
 } from "@hitchlet/sdk";
-
-const errors: Readonly<Record<string, string>> = {
-  registry_auth_required: "仓库要求认证。请检查源凭据和仓库权限。",
-  registry_unavailable: "无法读取 Registry 目录。请检查地址、网络和目录权限。",
-  access_material_unavailable: "控制器的加密凭据存储不可用。",
-  conflict: "源配置刚刚被修改，请重新读取后再保存。",
-};
+import { useArtifactSourceError } from "./artifact-source-errors.js";
 
 /**
  * Displays and edits the installation's Registry settings.
@@ -31,18 +25,7 @@ export function ArtifactSourceSettings({
   const [editing, setEditing] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState("");
-  const [error, setError] = React.useState("");
-  const report = React.useCallback(
-    (failure: unknown) => {
-      if (failure instanceof ComputeClientError) {
-        if (failure.statusCode === 401) onUnauthorized?.(failure);
-        setError(errors[failure.code] ?? failure.message);
-      } else {
-        setError(failure instanceof Error ? failure.message : "操作失败");
-      }
-    },
-    [onUnauthorized],
-  );
+  const { error, setError, report } = useArtifactSourceError(onUnauthorized);
   const load = React.useCallback(
     () => client.settings(defaultArtifactSourceId),
     [client],

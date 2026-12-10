@@ -8,6 +8,10 @@ export type TopologyMachine = Awaited<
 /** An Inventory dependency projected under a machine. */
 export type TreeEntry = TopologyMachine["dependencyTree"][number];
 
+export type HostRetirement = Awaited<
+  ReturnType<HitchletClient["admin"]["inventory"]["hostRetirements"]>
+>[number];
+
 /** Native CPU architectures reported by the inventory. */
 export type NativeArchitecture = Extract<
   NonNullable<TreeEntry["runtime"]>,
@@ -24,7 +28,9 @@ type BranchKind =
   | "installation"
   | "public-cloud"
   | "private-cloud"
-  | "cloud-account";
+  | "cloud-account"
+  | "retired-hosts"
+  | "retired-host";
 
 /** A virtual branch has navigation identity and no capacity of its own. */
 type BranchEntry = Pick<TreeEntry, "id" | "key" | "name" | "parentKey"> & {
@@ -87,6 +93,20 @@ function resourceOwnerKey(
   return parent?.kind === "pool" ? parent.parentKey : parent?.key;
 }
 
+/** Checks the selected resource and its recorded parent chain for a VM allocation. */
+export function isInVmTree(tree: readonly TreeEntry[], key: string): boolean {
+  const entries = new Map(tree.map((entry) => [entry.key, entry]));
+  const visited = new Set<string>();
+  let entry = entries.get(key);
+  while (entry && !visited.has(entry.key)) {
+    if (entry.kind === "allocation" && entry.runtime?.kind === "os")
+      return true;
+    visited.add(entry.key);
+    entry = entry.parentKey === null ? undefined : entries.get(entry.parentKey);
+  }
+  return false;
+}
+
 /**
  * Reads the native architecture of an OS, engine, or Docker allocation.
  * @param item - The inventory resource being displayed.
@@ -126,6 +146,7 @@ export function resourceTopology(
     "machineId" | "source" | "cloudAccountId" | "dependencyTree"
   >[],
   cloud: CloudTopologyInventory | null,
+  retirements: readonly HostRetirement[] = [],
 ): ResourceTopology {
   const accountBranches = new Map<string, string>();
   const returnedKeys = new Set<string>();
@@ -151,7 +172,13 @@ export function resourceTopology(
     });
   }
 
+  const retiredIds = new Set(
+    retirements
+      .filter((host) => host.state === "retired")
+      .map((host) => host.machineId),
+  );
   for (const machine of machines) {
+    if (retiredIds.has(machine.machineId)) continue;
     const parent =
       machine.source === "local"
         ? privateCloudKey
@@ -180,6 +207,25 @@ export function resourceTopology(
         kind,
         parentKey,
         ...(nativeArchitecture ? { nativeArchitecture } : {}),
+      });
+    }
+  }
+  if (retiredIds.size > 0) {
+    entries.push({
+      id: "retired-hosts",
+      key: "retired-hosts",
+      parentKey: privateCloudKey,
+      kind: "retired-hosts",
+      name: "已反注册设备",
+    });
+    for (const host of retirements) {
+      if (!retiredIds.has(host.machineId)) continue;
+      entries.push({
+        id: host.machineId,
+        key: `machine:${host.machineId}`,
+        parentKey: "retired-hosts",
+        kind: "retired-host",
+        name: host.name,
       });
     }
   }

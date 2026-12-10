@@ -1,3 +1,8 @@
+import {
+  ArchivedHostCleanup,
+  HostEnrollmentPanel,
+} from "./HostEnrollmentPanel.js";
+import { ControllerAddressSettings } from "./ControllerAddressSettings.js";
 import { PublicCloudPanel } from "./PublicCloudPanel.js";
 import { LeasePerformance } from "./LeasePerformance.js";
 import React from "react";
@@ -27,7 +32,6 @@ import {
 import {
   hitchletRootKey,
   installationRoot,
-  privateCloudKey,
   resourceTopology,
   type TopologyEntry,
 } from "./resource-topology-model.js";
@@ -586,12 +590,11 @@ function EnvironmentDetail({
   );
 }
 
-/** Keeps graph selection and creation actions available on refresh and through browser history. */
-function resourceHref(key: string | null, addMachine = false): string {
+/** Keeps graph selection available on refresh and through browser history. */
+function resourceHref(key: string | null): string {
   return workspaceHref("environments", null, {
     view: "topology",
     resource: key,
-    action: addMachine ? "add-machine" : null,
   });
 }
 
@@ -731,10 +734,7 @@ export function TopologyWorkspace({
   canWrite: boolean;
   refreshRevision: number;
   onUnauthorized: (error: ComputeClientError) => void;
-  rootActions?: (
-    onMachineCreated: ((id: string) => void) | undefined,
-    connected: boolean,
-  ) => React.ReactNode;
+  rootActions?: (connected: boolean) => React.ReactNode;
   nodeActions?: (
     nodeId: string,
     onTopologyRefresh: () => Promise<void>,
@@ -755,6 +755,18 @@ export function TopologyWorkspace({
         .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
     [client, onUnauthorized],
   );
+  const loadRetirements = React.useCallback(
+    () =>
+      canWrite
+        ? client.admin.inventory
+            .hostRetirements()
+            .catch((error: unknown) =>
+              rethrowUnauthorized(error, onUnauthorized),
+            )
+        : Promise.resolve([]),
+    [client, canWrite, onUnauthorized],
+  );
+  const retirements = useManagementRead(loadRetirements);
   const snapshot = useManagementRead(load);
   const cloud = useManagementRead(loadCloud);
   React.useEffect(() => {
@@ -763,8 +775,8 @@ export function TopologyWorkspace({
   const machines = snapshot.data ?? noMachines;
   const accounts = cloud.data?.accounts ?? noCloudAccounts;
   const { entries: items, returnedKeys } = React.useMemo(
-    () => resourceTopology(machines, cloud.data),
-    [machines, cloud.data],
+    () => resourceTopology(machines, cloud.data, retirements.data ?? undefined),
+    [machines, cloud.data, retirements.data],
   );
   const itemsByKey = React.useMemo(
     () => new Map(items.map((item) => [item.key, item])),
@@ -807,6 +819,13 @@ export function TopologyWorkspace({
       ? hitchletRootKey
       : null);
   const selection = selectedKey ? itemsByKey.get(selectedKey) : undefined;
+  const retirement =
+    selection?.kind === "machine" || selection?.kind === "retired-host"
+      ? retirements.data?.find((host) => host.machineId === selection.id)
+      : undefined;
+  const refreshRetirements = React.useCallback(async () => {
+    await Promise.all([retirements.refresh(), snapshot.refresh()]);
+  }, [retirements.refresh, snapshot.refresh]);
   const returnedRequest = returnedKeys.has(
     resourceKey ??
       (route.allocationId
@@ -825,11 +844,8 @@ export function TopologyWorkspace({
           entry.dependencyTree.some((item) => item.key === selection?.key),
         )
       : undefined;
-  const addMachine = selection?.kind === "installation" && route.addMachine;
   const installationTab =
-    addMachine ||
-    route.view === "maintenance" ||
-    route.view === "artifact-sources"
+    route.view === "maintenance" || route.view === "artifact-sources"
       ? "config"
       : "info";
   const connected = connection === "connected";
@@ -852,13 +868,6 @@ export function TopologyWorkspace({
     () => visibleResources(children, expanded),
     [children, expanded],
   );
-  const creationActive = React.useRef(false);
-  React.useLayoutEffect(() => {
-    creationActive.current = addMachine;
-    return () => {
-      creationActive.current = false;
-    };
-  }, [addMachine]);
 
   function toggle(key: string): void {
     if (expanded.has(key) && ancestors.has(key)) navigate(resourceHref(key));
@@ -870,15 +879,6 @@ export function TopologyWorkspace({
     });
   }
 
-  function created(id: string): void {
-    void snapshot.refresh();
-    if (!creationActive.current) return;
-    setExpanded(
-      (current) => new Set([...current, hitchletRootKey, privateCloudKey]),
-    );
-    navigate(resourceHref(`machine:${id}`));
-  }
-
   return (
     <div className="resource-workspace" data-inspector-open={!!selection}>
       <section className="resource-canvas" aria-label="资源拓扑">
@@ -886,17 +886,13 @@ export function TopologyWorkspace({
           items={visible}
           connection={snapshot.error ? "unavailable" : connection}
           selected={selection?.key ?? null}
-          hrefFor={(item) => resourceHref(item.key)}
+          hrefFor={(item) =>
+            item.kind === "retired-hosts" ? null : resourceHref(item.key)
+          }
           navigate={navigate}
           branches={branches}
           expanded={expanded}
           onToggle={toggle}
-          {...(rootActions && canWrite
-            ? {
-                onAddMachine: () =>
-                  navigate(resourceHref(hitchletRootKey, true)),
-              }
-            : {})}
         />
         <div className="resource-canvas-toolbar">
           <details className="resource-canvas-menu">
@@ -971,11 +967,11 @@ export function TopologyWorkspace({
       </section>
       {selection?.kind === "installation" ? (
         <ResourceInspector
-          title={addMachine ? "添加设备" : "Hitchlet"}
+          title="Hitchlet"
           onClose={() => navigate(resourceHref(null))}
         >
           <InspectorSections
-            key={addMachine ? "add-machine" : (route.view ?? installationTab)}
+            key={route.view ?? installationTab}
             initial={installationTab}
             sections={[
               {
@@ -992,9 +988,15 @@ export function TopologyWorkspace({
               },
               {
                 id: "config",
-                content: rootActions?.(
-                  addMachine ? created : undefined,
-                  connected,
+                content: (
+                  <>
+                    <ControllerAddressSettings
+                      client={client}
+                      disabled={!canWrite || !connected}
+                      onUnauthorized={onUnauthorized}
+                    />
+                    {rootActions?.(connected)}
+                  </>
                 ),
               },
             ]}
@@ -1060,6 +1062,8 @@ export function TopologyWorkspace({
           onClose={() => navigate(resourceHref(null))}
         >
           <InspectorSections
+            key={selection.key}
+            initial="info"
             sections={[
               {
                 id: "info",
@@ -1076,7 +1080,27 @@ export function TopologyWorkspace({
                   <Observation at={snapshot.at} error={snapshot.error} />
                 ),
               },
+              {
+                id: "register",
+                content: (
+                  <HostEnrollmentPanel
+                    client={client}
+                    disabled={!canWrite || !connected}
+                  />
+                ),
+              },
             ]}
+          />
+        </ResourceInspector>
+      ) : selection?.kind === "retired-host" && retirement ? (
+        <ResourceInspector
+          title={selection.name}
+          onClose={() => navigate(resourceHref(null))}
+        >
+          <ArchivedHostCleanup
+            key={retirement.machineId}
+            host={retirement}
+            disabled={!connectionReady}
           />
         </ResourceInspector>
       ) : machine && selection && "claimed" in selection ? (
@@ -1090,6 +1114,8 @@ export function TopologyWorkspace({
           connected={connectionReady}
           refreshRevision={refreshRevision}
           refreshTopology={snapshot.refresh}
+          retirement={retirement}
+          refreshRetirements={refreshRetirements}
           onUnauthorized={onUnauthorized}
           onClose={() => navigate(resourceHref(null))}
           onEngineRegistered={() => {

@@ -1,16 +1,29 @@
+import type { HostCleanupTarget } from "@hitchlet/contracts/admin";
+import { unixCleanup, unixOwnership } from "./enrollment-unix-ownership.js";
+import {
+  windowsCleanup,
+  windowsOwnership,
+} from "./enrollment-windows-ownership.js";
+
 export interface EnrollmentScriptConfiguration {
   readonly origin: string;
-  readonly token: string;
   readonly sshSource: string;
-  readonly name: string | null;
+  readonly controllerId?: string;
+  readonly clean?: boolean;
+  readonly automaticCleanup?: boolean;
+  readonly target?: HostCleanupTarget;
 }
 
-/** Renders the short-lived, self-contained setup script for the selected shell. */
+/** Renders a reusable, self-contained setup script for the selected shell. */
 export function renderEnrollmentScript(
   script: "sh" | "cmd",
   settings: EnrollmentScriptConfiguration,
 ): string {
-  const { origin, token, sshSource, name } = settings;
+  const { origin, sshSource } = settings;
+  const controllerId =
+    settings.controllerId ?? "00000000-0000-4000-8000-000000000000";
+  const target = settings.target;
+  const cleanupGrants = retiredGrants(target);
   const assign = (value: string): string =>
     "'" + value.replaceAll("'", "'\\''") + "'";
   if (script === "sh") {
@@ -18,52 +31,137 @@ export function renderEnrollmentScript(
       "#!/bin/sh",
       "set -eu",
       "origin=" + assign(origin),
-      "auth=" + assign("Authorization: Bearer " + token),
+      "controller_host=" + assign(new URL(origin).hostname),
       "source=" + assign(sshSource),
-      "display=" + assign(name ?? ""),
-      unixBootstrap,
+      "controller_id=" + assign(controllerId),
+      "cleanup_identity=" + assign(target?.identity ?? ""),
+      "cleanup_grants=" + assign(cleanupGrants),
+      "automatic_cleanup=" + (settings.automaticCleanup ? "1" : "0"),
+      settings.clean ? unixCleanup : unixBootstrap,
     ].join("\n");
   }
-  const psLiteral = (value: string): string =>
-    "'" + value.replaceAll("'", "''") + "'";
-  const body = [
-    "$ErrorActionPreference = 'Stop'",
-    "$origin = " + psLiteral(origin),
-    "$headers = @{ Authorization = " + psLiteral("Bearer " + token) + " }",
-    "$source = " + psLiteral(sshSource),
-    "$displayName = " + psLiteral(name ?? ""),
-    windowsBootstrap,
-  ].join("\n");
   return [
     "@echo off",
     'set "HITCHLET_BOOTSTRAP_FILE=%~f0"',
-    'set "HITCHLET_BOOTSTRAP_NAME=%~1"',
     "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"& ([ScriptBlock]::Create(([regex]::Split((Get-Content -Raw -Encoding UTF8 -LiteralPath $env:HITCHLET_BOOTSTRAP_FILE),'(?m)^#HITCHLET-POWERSHELL\\r?\\n'))[1]))\"",
     "exit /b %errorlevel%",
     "#HITCHLET-POWERSHELL",
-    body,
+    windowsEnrollmentProgram(settings, controllerId, cleanupGrants),
   ].join("\r\n");
 }
 
+function windowsEnrollmentProgram(
+  settings: EnrollmentScriptConfiguration,
+  controllerId: string,
+  cleanupGrants: string,
+): string {
+  const { origin, sshSource, target } = settings;
+  const psLiteral = (value: string): string =>
+    "'" + value.replaceAll("'", "''") + "'";
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$origin = " + psLiteral(origin),
+    "$source = " + psLiteral(sshSource),
+    "$controllerId = " + psLiteral(controllerId),
+    "$cleanupIdentity = " + psLiteral(target?.identity ?? ""),
+    "$cleanupGrants = " + psLiteral(cleanupGrants),
+    "$automaticCleanup = " + (settings.automaticCleanup ? "$true" : "$false"),
+    settings.clean ? windowsCleanup : windowsBootstrap,
+  ].join("\n");
+}
+
+function retiredGrants(target: HostCleanupTarget | undefined): string {
+  return (
+    target?.publicKeys
+      .map((key) =>
+        [
+          target.account?.username ?? "",
+          target.account?.platform ?? "",
+          target.account?.principal ?? "",
+          target.account?.marker ?? "",
+          key,
+        ].join("|"),
+      )
+      .join("\n") ?? ""
+  );
+}
+
+/** Reuses the targeted cleanup under the pinned management SSH session. */
+export function renderManagedHostCleanup(
+  platform: "linux" | "macos" | "windows",
+  origin: string,
+  controllerId: string,
+  target: HostCleanupTarget,
+): string {
+  const settings = {
+    origin,
+    controllerId,
+    target,
+    sshSource: "",
+    clean: true,
+    automaticCleanup: true,
+  };
+  if (platform === "windows")
+    return windowsEnrollmentProgram(
+      settings,
+      controllerId,
+      retiredGrants(target),
+    );
+  const program = renderEnrollmentScript("sh", settings);
+  if (platform !== "linux") return program;
+  // Linux userdel requires the SSH user to have logged out. Queue a root
+  // process independently of that session, with an owner-only temporary file.
+  return [
+    "set -eu",
+    "umask 077",
+    `script=$(mktemp /tmp/hitchlet-retire.XXXXXXXX)`,
+    `trap 'rm -f "$script"' EXIT`,
+    `cat > "$script" <<'HITCHLET_TARGETED_CLEANUP'`,
+    program,
+    "HITCHLET_TARGETED_CLEANUP",
+    String.raw`runner='trap "rm -f \"$1\"" EXIT; /bin/sh "$1"'`,
+    `if command -v systemd-run >/dev/null 2>&1 && systemd-run --quiet --on-active=2s /bin/sh -c "$runner" hitchlet-retire "$script"; then`,
+    "  trap - EXIT",
+    "else",
+    `  nohup /bin/sh -c 'sleep 2; exec /bin/sh -c "$1" hitchlet-retire "$2"' hitchlet-retire "$runner" "$script" </dev/null >/dev/null 2>&1 &`,
+    "  trap - EXIT",
+    "fi",
+  ].join("\n");
+}
+
 const unixBootstrap = [
+  'display=""',
+  'if [ "$#" -ne 0 ]; then',
+  '  if [ "$#" -ne 2 ] || [ "$1" != "--name" ]; then printf "%s\\n" "Usage: RegisterMachine.sh [--name MACHINE_NAME]" >&2; exit 2; fi',
+  '  display="$2"',
+  "fi",
   'test "$(id -u)" = 0 || { printf "%s\\n" "Run the command as an administrator (sudo)." >&2; exit 1; }',
   "system=$(uname -s)",
-  'case "$system" in Linux) state=/var/lib/hitchlet ;; Darwin) state=/var/db/hitchlet ;; *) exit 2 ;; esac',
-  "umask 077",
-  'mkdir -p "$state"',
-  'work=$(mktemp -d "$state/join.XXXXXXXX")',
-  'trap \'rm "$work/public" 2>/dev/null || :; rmdir "$work"\' EXIT',
-  'if ! test -s "$state/identity"; then',
-  '  if test -r /proc/sys/kernel/random/uuid; then cat /proc/sys/kernel/random/uuid > "$state/identity"; else uuidgen | tr ABCDEF abcdef > "$state/identity"; fi',
+  'case "$system" in Linux) state=/var/lib/hitchlet; platform=linux ;; Darwin) state=/var/db/hitchlet; platform=macos ;; *) exit 2 ;; esac',
+  unixOwnership,
+  "identity=$(stored_identity)",
+  'if [ -z "$identity" ]; then identity=$(new_marker); fi',
+  'valid_marker "$identity" || { printf "%s\\n" "Invalid local installation identity." >&2; exit 3; }',
+  'if ! test -s "$state/identity"; then printf "%s\\n" "$identity" > "$work/record"; mv -f "$work/record" "$state/identity"; fi',
+  'enrollment_url="$origin/v1/host-enrollments"',
+  "post_linux() {",
+  '  wget -4 -qO - -T "$3" -t 1 --max-redirect=0 --header="Content-Type: text/plain" --post-data="$2" "$enrollment_url/$1"',
+  "}",
+  'if [ "$system" = Linux ]; then',
+  "  peer=$(getent ahostsv4 \"$controller_host\" | awk 'NR == 1 { print $1; exit }')",
+  '  address=$(ip -4 route get "$peer" | awk \'{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }\')',
+  '  if [ -z "$address" ]; then printf "%s\\n" "Unable to find the local IPv4 route to the Controller." >&2; exit 4; fi',
+  '  post_linux bootstrap "$identity" 20 > "$work/public"',
+  "else",
+  '  address=$(/usr/bin/curl -fsS --max-time 20 -H "Content-Type: text/plain" --data-binary "$identity" --output "$work/public" --write-out "%{local_ip}" "$enrollment_url/bootstrap")',
   "fi",
-  'identity=$(cat "$state/identity")',
-  'address=$(curl -fsS --max-time 20 -H "$auth" -H "Content-Type: text/plain" --data-binary "$identity" --output "$work/public" --write-out "%{local_ip}" "$origin/v1/host-enrollments/bootstrap")',
-  'if test -z "$display"; then display="${1:-$(hostname -s)}"; fi',
   'key=$(cat "$work/public")',
-  'if id hitchlet >/dev/null 2>&1 && ! test -e "$state/managed-user"; then',
-  '  case "$system" in Linux) oldHome=$(getent passwd hitchlet | cut -d: -f6) ;; Darwin) oldHome=$(dscl . -read /Users/hitchlet NFSHomeDirectory | cut -d" " -f2-) ;; esac',
-  '  test -n "$oldHome" && grep -Fq " $key" "$oldHome/.ssh/authorized_keys" || { printf "%s\\n" "Existing hitchlet account is not owned by this enrollment." >&2; exit 3; }',
-  "fi",
+  'valid_key "$key" || { printf "%s\\n" "Controller returned an invalid SSH key." >&2; exit 3; }',
+  'grant="$grants/$controller_id.pub"',
+  'history=""',
+  'if [ -f "$manifest" ] || [ -e "$state/managed-user" ] || id hitchlet >/dev/null 2>&1; then history=$(retired_grants || :); fi',
+  "choose_account",
+  "prune_archived_grants",
   'case "$system" in',
   "  Linux)",
   "    if ! command -v sshd >/dev/null 2>&1 && ! test -x /usr/sbin/sshd; then",
@@ -71,16 +169,15 @@ const unixBootstrap = [
   "        apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -qy install openssh-server sudo",
   "      elif command -v dnf >/dev/null 2>&1; then dnf -qy install openssh-server sudo; else exit 3; fi",
   "    fi",
-  "    if ! id hitchlet >/dev/null 2>&1; then",
-  "      useradd --create-home --shell /bin/sh hitchlet",
+  '    if ! id "$username" >/dev/null 2>&1; then',
+  '      useradd --create-home --comment "Hitchlet-managed-$marker" --shell /bin/sh "$username"',
   "      nonce=$(openssl rand -hex 24)",
-  '      printf "hitchlet:%s\\n" "$nonce" | chpasswd',
+  '      printf "%s:%s\\n" "$username" "$nonce" | chpasswd',
   "    fi",
-  "    home=$(getent passwd hitchlet | cut -d: -f6)",
   "    install -d -m 0755 /run/sshd",
   "    sshPort=$(/usr/sbin/sshd -T | awk '$1 == \"port\" {print $2; exit}')",
   '    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status | grep -q "^Status: active"; then',
-  '      ufw allow from "$source" to any port "$sshPort" proto tcp',
+  '      ufw allow from "$source" to any port "$sshPort" proto tcp comment "hitchlet:$controller_id"',
   "    fi",
   "    if ! systemctl is-active --quiet ssh.service && ! systemctl is-active --quiet sshd.service; then",
   "      systemctl enable --now ssh.service || systemctl enable --now sshd.service",
@@ -88,91 +185,87 @@ const unixBootstrap = [
   "    ;;",
   "  Darwin)",
   "    sshPort=22",
-  "    if ! id hitchlet >/dev/null 2>&1; then",
-  '      /usr/sbin/sysadminctl -addUser hitchlet -fullName "Hitchlet Host Management" -password "$(openssl rand -hex 24)" -admin',
+  '    if ! id "$username" >/dev/null 2>&1; then',
+  '      /usr/sbin/sysadminctl -addUser "$username" -fullName "Hitchlet-managed-$marker" -password "$(openssl rand -hex 24)" -admin',
   "    fi",
-  '    home=$(dscl . -read /Users/hitchlet NFSHomeDirectory | cut -d" " -f2-)',
   '    if ! /usr/sbin/systemsetup -getremotelogin | grep -q ": On"; then /usr/sbin/systemsetup -setremotelogin on; fi',
   "    if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then",
-  "      /usr/sbin/dseditgroup -o edit -a hitchlet -t user com.apple.access_ssh",
+  '      /usr/sbin/dseditgroup -o edit -a "$username" -t user com.apple.access_ssh',
   "    fi",
   "    ;;",
   "esac",
-  'test -n "$home" && test -d "$home"',
-  'mkdir -p "$home/.ssh"',
-  'chmod 700 "$home/.ssh"',
-  'touch "$state/managed-user"',
-  'authfile="$home/.ssh/authorized_keys"',
-  'touch "$authfile"',
-  'if ! grep -Fxq "restrict,from=\\"$source\\" $key" "$authfile"; then printf "\\nrestrict,from=\\"%s\\" %s\\n" "$source" "$key" >> "$authfile"; fi',
-  'chmod 600 "$authfile"',
-  'chown "$(id -u hitchlet):$(id -g hitchlet)" "$home/.ssh" "$authfile"',
-  'printf "%s\\n" "hitchlet ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/hitchlet',
-  "chmod 440 /etc/sudoers.d/hitchlet",
-  "visudo -c -f /etc/sudoers.d/hitchlet >/dev/null",
+  'native_principal=$(principal "$username")',
+  'owned "$username" "$native_principal" "$marker" || exit 3',
+  'save_account "$native_principal"',
+  'previous_key=""',
+  'if [ -f "$grant" ]; then previous_key=$(cat "$grant"); fi',
+  'change_authorized_keys "$username" "$previous_key" "$key"',
+  'printf "%s\\n" "$key" > "$work/record"; mv -f "$work/record" "$grant"',
+  'printf "%s ALL=(ALL) NOPASSWD: ALL\\n" "$username" > "/etc/sudoers.d/hitchlet-$marker"',
+  'chmod 440 "/etc/sudoers.d/hitchlet-$marker"',
+  'visudo -c -f "/etc/sudoers.d/hitchlet-$marker" >/dev/null',
   "hostkey=$(awk '{print $1 \" \" $2}' /etc/ssh/ssh_host_ed25519_key.pub)",
-  'printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity" "$address" "$sshPort" "$hostkey" "$display" | curl -fsS --max-time 30 -H "$auth" -H "Content-Type: text/plain" --data-binary @- "$origin/v1/host-enrollments/ready"',
+  'body=$(printf "%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s" "$identity" "$address" "$sshPort" "$hostkey" "$display" "$username" "$platform" "$native_principal" "$marker")',
+  'if [ "$system" = Linux ]; then',
+  '  result=$(post_linux ready "$body" 30)',
+  "else",
+  '  result=$(/usr/bin/curl -fsS --max-time 30 -H "Content-Type: text/plain" --data-binary "$body" "$enrollment_url/ready")',
+  "fi",
+  'if ! printf "%s" "$result" | grep -q \'"error":null\'; then',
+  '  printf "Controller registration failed: %s\\n" "$result" >&2',
+  "  exit 1",
+  "fi",
+  'printf "%s\\n" "$result"',
   "",
 ].join("\n");
 
 const windowsBootstrap = [
   "$admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())",
   'if (!$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw "Run the command as an administrator." }',
-  "if (!$displayName) { $displayName = $env:HITCHLET_BOOTSTRAP_NAME }",
-  "if (!$displayName) { $displayName = $env:COMPUTERNAME }",
-  '$state = Join-Path $env:ProgramData "Hitchlet"',
-  "New-Item -ItemType Directory -Force -Path $state | Out-Null",
+  "$displayName = $env:HITCHLET_BOOTSTRAP_NAME",
+  windowsOwnership,
   '$idFile = Join-Path $state "identity"',
-  "if (!(Test-Path $idFile)) { [IO.File]::WriteAllText($idFile, [guid]::NewGuid().ToString()) }",
-  "$identity = [IO.File]::ReadAllText($idFile).Trim()",
-  '$key = (Invoke-WebRequest -UseBasicParsing -Uri "$origin/v1/host-enrollments/bootstrap" -Headers $headers -ContentType "text/plain" -Method Post -Body $identity -TimeoutSec 20).Content',
+  "$identity = Read-Installation",
+  "if (!$identity) { $identity = [guid]::NewGuid().ToString() }",
+  'if (!(Is-Marker $identity)) { throw "Invalid local installation identity." }',
+  "if (!(Test-Path -LiteralPath $idFile)) { Save-Text $idFile $identity }",
+  '$enrollmentUrl = "$origin/v1/host-enrollments"',
+  '$key = Invoke-RestMethod -UseBasicParsing -Uri "$enrollmentUrl/bootstrap" -ContentType "text/plain" -Method Post -Body $identity -TimeoutSec 20',
+  'if (!(Is-Key $key)) { throw "Controller returned an invalid SSH key." }',
+  '$history = ""',
+  "if ((Test-Path -LiteralPath $manifest) -or (Get-LocalUser -Name hitchlet -ErrorAction SilentlyContinue)) { $history = Read-RetiredGrants }",
+  "Select-ManagedAccount",
+  "Remove-RetiredGrants $history",
   "$rule = Get-NetFirewallRule -Name OpenSSH-Server-In-TCP -ErrorAction SilentlyContinue",
   "if (!(Get-Service sshd -ErrorAction SilentlyContinue)) { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null }",
   "if (!$rule) {",
   "  if (Get-NetFirewallRule -Name OpenSSH-Server-In-TCP -ErrorAction SilentlyContinue) { Set-NetFirewallRule -Name OpenSSH-Server-In-TCP -RemoteAddress $source }",
   "  else { New-NetFirewallRule -Name OpenSSH-Server-In-TCP -Direction Inbound -Action Allow -Protocol TCP -LocalPort 22 -RemoteAddress $source | Out-Null }",
   "}",
-  '$ownerFile = Join-Path $state "managed-user"',
-  "$configured = Get-LocalUser -Name hitchlet -ErrorAction SilentlyContinue",
-  'if ($configured -and !(Test-Path -LiteralPath $ownerFile)) { throw "Existing hitchlet account is not owned by this enrollment." }',
-  "if (!$configured) {",
+  "if (!(Get-LocalUser -Name $script:username -ErrorAction SilentlyContinue)) {",
   '  $password = ConvertTo-SecureString ("Vs7!"+[guid]::NewGuid().ToString()+[guid]::NewGuid().ToString()) -AsPlainText -Force',
-  '  New-LocalUser -Name hitchlet -Password $password -Description "Hitchlet host management" | Out-Null',
+  '  New-LocalUser -Name $script:username -Password $password -Description "Hitchlet:$script:marker" | Out-Null',
   '  $group = Get-LocalGroup -SID "S-1-5-32-544"',
-  "  Add-LocalGroupMember -Group $group -Member hitchlet",
-  "  [IO.File]::WriteAllText($ownerFile, $identity)",
+  "  Add-LocalGroupMember -Group $group -Member $script:username",
   "}",
+  "$nativePrincipal = (Get-LocalUser -Name $script:username).SID.Value",
+  "Save-Account $nativePrincipal",
   "Set-Service -Name sshd -StartupType Automatic",
   "Start-Service sshd",
-  '$sshRoot = Join-Path $env:ProgramData "ssh"',
-  '$authFile = Join-Path $sshRoot "hitchlet_authorized_keys"',
-  "$entry = 'restrict,from=\"' + $source + '\" ' + $key.Trim()",
-  "if (!(Test-Path $authFile) -or !((Get-Content -LiteralPath $authFile) -contains $entry)) { Add-Content -LiteralPath $authFile -Value $entry -Encoding ascii }",
-  '& icacls.exe $authFile /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" | Out-Null',
-  'if ($LASTEXITCODE -ne 0) { throw "Unable to set SSH key ACL" }',
-  '$configPath = Join-Path $sshRoot "sshd_config"',
-  "$config = [IO.File]::ReadAllText($configPath)",
-  "if ($config -notmatch '(?m)^# Hitchlet dedicated account\\r?$') {",
-  "  $firstMatch = [regex]::Match($config, '(?im)^\\s*Match\\s')",
-  '  $accountConfig = ([char]10 + "# Hitchlet dedicated account" + [char]10 + "Match User hitchlet" + [char]10 + "    AuthorizedKeysFile __PROGRAMDATA__/ssh/hitchlet_authorized_keys" + [char]10 + "    PasswordAuthentication no" + [char]10)',
-  "  if ($firstMatch.Success) { $config = $config.Insert($firstMatch.Index, $accountConfig) } else { $config += $accountConfig }",
-  '  $staged = Join-Path $sshRoot ("hitchlet-" + [guid]::NewGuid().ToString() + ".config")',
-  "  [IO.File]::WriteAllText($staged, $config)",
-  "  try {",
-  '    $sshd = Join-Path $env:WINDIR "System32\\OpenSSH\\sshd.exe"',
-  "    & $sshd -t -f $staged",
-  '    if ($LASTEXITCODE -ne 0) { throw "New SSH configuration failed validation" }',
-  "    [IO.File]::Replace($staged, $configPath, $null)",
-  "  } finally { if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged } }",
-  "  Restart-Service sshd",
-  "}",
+  '$authFile = Join-Path $sshRoot ("hitchlet-" + $script:marker + "-authorized_keys")',
+  '$previousKey = if (Test-Path -LiteralPath $grant) { [IO.File]::ReadAllText($grant).Trim() } else { "" }',
+  "Update-AuthorizedKeys $authFile $previousKey $key",
+  "Save-Text $grant $key",
+  "Set-AccountSshConfiguration",
   '$hostKey = ((Get-Content (Join-Path $env:ProgramData "ssh\\ssh_host_ed25519_key.pub")).Split(" ") | Select-Object -First 2) -join " "',
   "$url = [uri]$origin",
   "$socket = [Net.Sockets.UdpClient]::new()",
   "$socket.Connect($url.DnsSafeHost, $url.Port)",
   "$address = $socket.Client.LocalEndPoint.Address.IPAddressToString",
   "$socket.Dispose()",
-  '$body = [Text.Encoding]::UTF8.GetBytes(($identity,$address,"22",$hostKey,$displayName -join [char]10))',
-  '(Invoke-WebRequest -UseBasicParsing -Uri "$origin/v1/host-enrollments/ready" -Headers $headers -ContentType "text/plain; charset=utf-8" -Method Post -Body $body -TimeoutSec 30).Content',
+  '$body = [Text.Encoding]::UTF8.GetBytes(($identity,$address,"22",$hostKey,$displayName,$script:username,"windows",$nativePrincipal,$script:marker -join [char]10))',
+  '$result = Invoke-RestMethod -UseBasicParsing -Uri "$enrollmentUrl/ready" -ContentType "text/plain; charset=utf-8" -Method Post -Body $body -TimeoutSec 30',
+  'if ($result.error -or !$result.machineId) { throw "Controller registration failed: $($result.error)" }',
+  "$result",
   "",
 ].join("\n");

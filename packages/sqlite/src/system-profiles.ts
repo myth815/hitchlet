@@ -7,6 +7,7 @@ import {
   type SystemProfileScope,
   type SystemProfileStatus,
 } from "@hitchlet/contracts/lease-monitoring";
+import type { DeviceProfileSample } from "@hitchlet/contracts/admin";
 import type { Storage } from "./index.js";
 
 export type SystemProfileRow = Readonly<{
@@ -70,24 +71,84 @@ export class SQLiteSystemProfiles {
     );
   }
 
+  public async onDevice(
+    scope: SystemProfileScope,
+    id: string,
+  ): Promise<boolean> {
+    if (scope !== "host") return false;
+    return Boolean(
+      await this.storage.get(
+        `SELECT m.id FROM machines m JOIN host_enrollments e ON e.machine_id=m.id
+       WHERE m.id=? AND e.device_credential_hash IS NOT NULL
+         AND e.host_identity IS NOT NULL`,
+        [id],
+      ),
+    );
+  }
+
+  public saveDevice(id: string, intervalSeconds: number) {
+    return this.storage.run(
+      `INSERT INTO system_profiles(scope,resource_id,enabled,interval_seconds,release_json,revision)
+       VALUES ('host',?,1,?,'null',1) ON CONFLICT(scope,resource_id) DO UPDATE
+       SET enabled=1,interval_seconds=excluded.interval_seconds,release_json='null',
+         revision=system_profiles.revision+1,failure=NULL`,
+      [id, intervalSeconds],
+    );
+  }
+
+  public async deviceSettings(id: string) {
+    const row = await this.storage.get<{
+      revision: number;
+      interval_seconds: number;
+    }>(
+      `SELECT revision,interval_seconds FROM system_profiles
+       WHERE scope='host' AND resource_id=? AND enabled=1 AND release_json='null'`,
+      [id],
+    );
+    return row
+      ? {
+          revision: Number(row.revision),
+          intervalSeconds: Number(row.interval_seconds),
+        }
+      : undefined;
+  }
+
+  public recordDevice(id: string, profile: DeviceProfileSample, now: number) {
+    return this.record(
+      { scope: "host", resourceId: id, revision: profile.revision },
+      {
+        streamId: profile.bootId,
+        sequence: profile.uptimeMs,
+        sample: {
+          ...profile.metrics,
+          observedAtMs: now,
+        },
+      },
+      undefined,
+    );
+  }
+
   public async status(
     scope: SystemProfileScope,
     resourceId: string,
   ): Promise<SystemProfileStatus> {
-    const [target, row] = await Promise.all([
+    const [target, row, device] = await Promise.all([
       this.target(scope, resourceId),
       this.storage.get<StoredProfile>(
         "SELECT * FROM system_profiles WHERE scope=? AND resource_id=?",
         [scope, resourceId],
       ),
+      this.onDevice(scope, resourceId),
     ]);
     return {
-      available: target !== undefined,
+      available: device || target !== undefined,
+      ...(device ? { agentManaged: true } : {}),
       enabled: Number(row?.enabled ?? 0) === 1,
       intervalSeconds: Number(row?.interval_seconds ?? 5),
-      release: row
-        ? SystemProfileReleaseSchema.parse(JSON.parse(row.release_json))
-        : null,
+      release:
+        row && row.release_json !== "null"
+          ? SystemProfileReleaseSchema.parse(JSON.parse(row.release_json))
+          : null,
       latestAtMs: optionalNumber(row?.latest_at_ms),
       processId: optionalNumber(row?.process_id),
       failure: row?.failure ?? null,
@@ -118,7 +179,7 @@ export class SQLiteSystemProfiles {
 
   public async enabled(): Promise<SystemProfileRow[]> {
     const rows = await this.storage.all<StoredProfile>(
-      "SELECT * FROM system_profiles WHERE enabled=1 ORDER BY scope,resource_id",
+      "SELECT * FROM system_profiles WHERE enabled=1 AND release_json<>'null' ORDER BY scope,resource_id",
     );
     return rows.map(
       (row): SystemProfileRow => ({
@@ -133,7 +194,7 @@ export class SQLiteSystemProfiles {
 
   /** Commits a sample only while the persisted configuration matches its caller. */
   public async record(
-    row: SystemProfileRow,
+    row: Pick<SystemProfileRow, "scope" | "resourceId" | "revision">,
     frame: ProfileFrame,
     pid: number | undefined,
   ): Promise<void> {

@@ -6,10 +6,11 @@ import type {
   ListedSourceArtifact,
   SystemProfileScope,
 } from "@hitchlet/sdk";
+import { NativePerformanceCharts } from "./LeasePerformance.js";
 import {
-  NativePerformanceCharts,
+  ProfileTimeRangeTabs,
   type ProfileTimeRange,
-} from "./LeasePerformance.js";
+} from "./ProfileTimeRange.js";
 import {
   Observation,
   rethrowUnauthorized,
@@ -31,7 +32,7 @@ function profilePack(
   );
 }
 
-/** Presents the separately recorded native counters for a registered Linux system or Docker daemon. */
+/** Presents the separately recorded native counters for a registered system or Docker daemon. */
 export function SystemPerformance({
   client,
   scope,
@@ -58,19 +59,42 @@ export function SystemPerformance({
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
 
-  const load = React.useCallback(async () => {
+  const loadStatus = React.useCallback(async () => {
     try {
-      const until = Date.now();
-      const [status, history] = await Promise.all([
-        client.systemProfiles.status(scope, id),
-        client.systemProfiles.history(scope, id, until - windowMs, until),
-      ]);
-      return { status, history, until };
+      return await client.systemProfiles.status(scope, id);
     } catch (error) {
       return rethrowUnauthorized(error, onUnauthorized);
     }
-  }, [client, scope, id, windowMs, onUnauthorized]);
-  const { data, refresh, at, error: readError } = useManagementRead(load);
+  }, [client, scope, id, onUnauthorized]);
+  const {
+    data: status,
+    refresh,
+    at,
+    error: readError,
+  } = useManagementRead(loadStatus);
+  const showCharts = status?.enabled === true;
+  const agentManaged = status?.agentManaged === true;
+  const canChooseSource =
+    !agentManaged &&
+    status?.available &&
+    !showSources &&
+    (!status.enabled || status.failure === "source_changed");
+  const loadHistory = React.useCallback(async () => {
+    if (!showCharts) return null;
+    try {
+      const until = Date.now();
+      const history = await client.systemProfiles.history(
+        scope,
+        id,
+        until - windowMs,
+        until,
+      );
+      return { history, until };
+    } catch (error) {
+      return rethrowUnauthorized(error, onUnauthorized);
+    }
+  }, [client, scope, id, windowMs, showCharts, onUnauthorized]);
+  const history = useManagementRead(loadHistory);
   const loadSources = React.useCallback(async () => {
     if (!showSources) return [];
     try {
@@ -86,24 +110,27 @@ export function SystemPerformance({
   }, [client, architecture, showSources, onUnauthorized]);
   const sources = useManagementRead(loadSources);
   const choice = sources.data?.find((artifact) => artifact.digest === selected);
-  const status = data?.status;
 
   async function save(enabled: boolean): Promise<void> {
-    if (enabled && !choice) return;
+    if (enabled && !agentManaged && !choice) return;
     setBusy(true);
     setError("");
     try {
       await client.systemProfiles.configure(
         scope,
         id,
-        enabled && choice
+        enabled
           ? {
               enabled: true,
               intervalSeconds: interval,
-              source: {
-                repository: choice.repository,
-                manifestDigest: choice.digest,
-              },
+              ...(choice && !agentManaged
+                ? {
+                    source: {
+                      repository: choice.repository,
+                      manifestDigest: choice.digest,
+                    },
+                  }
+                : {}),
             }
           : { enabled: false },
       );
@@ -122,43 +149,41 @@ export function SystemPerformance({
       aria-label={
         scope === "host"
           ? overview
-            ? "Linux 整机 Profile 总览"
-            : "Linux 整机 Profile"
+            ? "整机 Profile 总览"
+            : "整机 Profile"
           : overview
             ? "dockerd 进程 Profile 总览"
             : "dockerd 进程 Profile"
       }
     >
-      <div className="workbench-toolbar">
-        <h3>
-          {overview
-            ? "Profile 总览"
-            : scope === "host"
-              ? "整机性能"
-              : "dockerd 进程性能"}
-        </h3>
-        {status ? (
-          <span>
-            {status.enabled
-              ? status.latestAtMs === null
-                ? "等待采样"
-                : "已启用"
-              : "已关闭"}
-          </span>
-        ) : null}
-      </div>
-      <p className={overview ? "muted profile-overview-note" : "muted"}>
-        {scope === "host"
-          ? "Linux 整机的 CPU、内存、块设备和网卡。"
-          : "监听此 Engine 套接字的 dockerd 进程。内存为 RSS，读写为进程 I/O。"}
-        {overview ? "各指标按所选时间窗峰值归一化。" : null}
-      </p>
-      {scope === "engine" &&
+      <h3>
+        {overview
+          ? "Profile 总览"
+          : scope === "host"
+            ? "整机性能"
+            : "dockerd 进程性能"}
+      </h3>
+      {status ? (
+        <p className="profile-state" role="status">
+          {showCharts
+            ? status.latestAtMs === null
+              ? "等待采样"
+              : "已启用"
+            : "已关闭"}
+        </p>
+      ) : null}
+      {showCharts && scope === "engine" ? (
+        <p className="muted">
+          监听此 Engine 套接字的 dockerd 进程。内存为 RSS，读写为进程 I/O。
+        </p>
+      ) : null}
+      {showCharts &&
+      scope === "engine" &&
       status?.processId !== null &&
       status?.processId !== undefined ? (
         <p className="muted">最近采样 PID {status.processId}</p>
       ) : null}
-      {!overview && status?.release ? (
+      {!overview && showCharts && status?.release ? (
         <dl className="workbench-facts">
           <div>
             <dt>采集工具</dt>
@@ -180,7 +205,7 @@ export function SystemPerformance({
           {error}
         </p>
       ) : null}
-      {status?.failure ? (
+      {showCharts && status?.failure ? (
         <p className="error-inline" role="alert">
           {status.failure === "source_changed"
             ? "制品源已切换，请重新选择采集工具。"
@@ -189,41 +214,38 @@ export function SystemPerformance({
               : "Runtime 暂时无法回传采样。"}
         </p>
       ) : null}
-      {status && !status.available ? (
-        <p className="muted">当前资源暂无可用于采样的 Runtime。</p>
+      {showCharts ? (
+        <ProfileTimeRangeTabs value={windowMs} onChange={setWindowMs} />
       ) : null}
-      <div className="lease-profile-controls">
-        <label>
-          时间范围
-          <select
-            value={windowMs}
-            onChange={(e) => setWindowMs(Number(e.currentTarget.value))}
-          >
-            <option value={300_000}>近 5 分钟</option>
-            <option value={3_600_000}>近 1 小时</option>
-            <option value={86_400_000}>近 24 小时</option>
-            <option value={604_800_000}>近 7 天</option>
-          </select>
-        </label>
-        {!overview &&
-        canWrite &&
-        status?.available &&
-        !showSources &&
-        (!status.enabled || status.failure === "source_changed") ? (
-          <button type="button" onClick={() => setShowSources(true)}>
-            选择采集工具
-          </button>
-        ) : null}
-        {!overview && canWrite && status?.enabled ? (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void save(false)}
-          >
-            关闭监控
-          </button>
-        ) : null}
-      </div>
+      {!overview &&
+      canWrite &&
+      (agentManaged || canChooseSource || showCharts) ? (
+        <div className="lease-profile-controls">
+          {agentManaged && !showCharts ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void save(true)}
+            >
+              开启监控
+            </button>
+          ) : null}
+          {canChooseSource ? (
+            <button type="button" onClick={() => setShowSources(true)}>
+              选择采集工具
+            </button>
+          ) : null}
+          {showCharts ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void save(false)}
+            >
+              关闭监控
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {showSources ? (
         <form
           className="lease-profile-controls"
@@ -279,16 +301,21 @@ export function SystemPerformance({
           ) : null}
         </form>
       ) : null}
-      {data ? (
+      {showCharts && status && history.data ? (
         <NativePerformanceCharts
-          history={data.history}
-          until={data.until}
+          history={history.data.history}
+          until={history.data.until}
           windowMs={windowMs}
-          interval={data.status.intervalSeconds}
+          interval={status.intervalSeconds}
           scope={scope}
           overview={overview}
         />
-      ) : !readError ? (
+      ) : null}
+      {showCharts && history.error ? (
+        <Observation at={history.at} error={history.error} />
+      ) : null}
+      {(!status && !readError) ||
+      (showCharts && !history.data && !history.error) ? (
         <p role="status">正在读取性能记录…</p>
       ) : null}
     </section>

@@ -52,7 +52,7 @@ beforeAll(async () => {
       "-subj",
       "/CN=localhost",
       "-addext",
-      "subjectAltName=IP:127.0.0.1",
+      "subjectAltName=IP:127.0.0.1,IP:127.0.0.2",
     ],
     { stdio: "ignore" },
   );
@@ -138,6 +138,29 @@ function request() {
     mounts: [],
   };
 }
+it("dials the current address and verifies the certificate against the configured authority", async () => {
+  const storageAt = (authority: string) =>
+    new RuntimeNetworkHttpClient({
+      baseUrl: baseUrl.replace("127.0.0.1", authority),
+      dialHost: "127.0.0.1",
+      loadCredentials: async () => ({
+        token: "fixture-token",
+        ca: cert,
+        cert,
+        key,
+      }),
+    });
+  const input = request();
+  await expect(
+    storageAt("127.0.0.2").storageFacts(input),
+  ).resolves.toMatchObject({
+    requestId: input.requestId,
+  });
+  await expect(
+    storageAt("127.0.0.3").storageFacts(input),
+  ).rejects.toMatchObject({ retryable: false });
+});
+
 it("bounds credential loading before the HTTPS request and can read over TLS on retry", async () => {
   const deferred = Promise.withResolvers<RuntimeNetworkCredentials>();
   const credentials = { token: "fixture-token", ca: cert, cert, key };

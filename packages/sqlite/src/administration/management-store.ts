@@ -615,10 +615,14 @@ export class SQLiteManagementStore
       throw new RangeError(
         "Disabled Node requires trusted capability attestation",
       );
+    const engineRetirementGuard =
+      kind === "nodes" && input.admission === "enabled"
+        ? " AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||nodes.id)"
+        : "";
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `UPDATE ${kind} SET admission=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission=?`,
+        sql: `UPDATE ${kind} SET admission=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission=?${engineRetirementGuard}`,
         params: [
           input.admission,
           this.now(),

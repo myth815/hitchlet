@@ -10,16 +10,29 @@ import {
   type HyperVUbuntuRequest,
 } from "@hitchlet/contracts/admin";
 import { HitchletClient } from "@hitchlet/sdk";
+import { hyperVRuntimeActionRequestSchema } from "@hitchlet/contracts/internal";
+import {
+  HostEnrollmentSshConnection,
+  type SshReadinessInput,
+} from "@hitchlet/provider-ssh";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import {
   prepareMachineAdmission,
   SQLiteHitchletTicketLedger,
+  SQLiteTicketStore,
 } from "@hitchlet/sqlite/tickets";
 import { openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
 import {
   SQLiteHyperVUbuntuStore,
+  SQLiteOperationStore,
+  SQLiteProviderConnectionStore,
   SQLiteRuntimeBindings,
 } from "@hitchlet/sqlite/execution";
+import {
+  SQLiteHostEnrollmentStore,
+  SQLiteHostRetirementStore,
+} from "@hitchlet/sqlite/inventory";
+import { TicketLifecycleAction } from "@hitchlet/contracts/ticket-lifecycle";
 import { expect, it, vi } from "vitest";
 import { buildApp } from "../dist/bootstrap/app.js";
 import { DockerSshConnections } from "../dist/bootstrap/providers/runtime/docker-connections.js";
@@ -28,6 +41,8 @@ import { createLeaseService } from "../dist/bootstrap/tickets/leases.js";
 import { createConsumerTicketLifecycle } from "../dist/bootstrap/tickets/consumer-ticket-lifecycle.js";
 import { createOperationWorker } from "../dist/bootstrap/providers/operation-worker.js";
 import { loadConfig } from "../dist/bootstrap/config.js";
+import { recoverCleanup } from "@hitchlet/environment-lifecycle";
+import { createDockerExecution } from "../dist/bootstrap/providers/runtime/docker-runtime.js";
 import { resourceManifest } from "@hitchlet/environments";
 import { roleScopes } from "@hitchlet/access";
 import type {
@@ -173,6 +188,9 @@ function syntheticHyperV(engineId: string) {
     observe(state: typeof observed, reportedEngineId: string = engineId): void {
       observed = state;
       observedEngineId = reportedEngineId;
+    },
+    loseVm(): void {
+      present = false;
     },
     guestAddress(host: string): void {
       observedGuestHost = host;
@@ -1216,6 +1234,779 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
       items: [{ id: childAllocation }],
       nextCursor: null,
     });
+  } finally {
+    probe.mockRestore();
+    await app?.close();
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it("recovers the child claim after exact native VM absence and separate storage and access verification", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-retire-"));
+  const db = await openStorage(dir);
+  const engineId = "retired-guest-engine";
+  const native = syntheticHyperV(engineId);
+  native.guestAddress("192.0.2.10");
+  const probe = mockVerifiedGuestDocker(db, engineId);
+  const ssh = new HostEnrollmentSshConnection();
+  const hostKey = ssh.generateKeyPair().publicKey;
+  const privateKey = ssh.generateKeyPair().privateKey;
+  let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+  try {
+    const fixture = await seedInventory(db);
+    const keyRef = "secret:" + "a".repeat(32);
+    const { masterKeyFile, secrets } = await seedGuestDockerCredentials(
+      db,
+      dir,
+      fixture.nodeId,
+      keyRef,
+    );
+    await secrets.getOrCreate(keyRef, () => privateKey);
+    await db.run(
+      "UPDATE nodes SET config_json=json_set(config_json,'$.runtimeProfile.infrastructureGuest.hostPublicKey',?) WHERE id=?",
+      [hostKey, fixture.nodeId],
+    );
+    app = await buildApp(
+      loadConfig({
+        DATA_DIR: dir,
+        LOG_LEVEL: "error",
+        HOST: "127.0.0.1",
+        EXECUTION_MODE: "registered",
+        HITCHLET_SECRET_KEY_FILE: masterKeyFile,
+      }),
+      { storage: db, secrets },
+    );
+    const sdk = new HitchletClient(
+      await app.listen({ host: "127.0.0.1", port: 0 }),
+      {
+        auth: { kind: "bearer", token: fixture.token },
+      },
+    );
+    const worker = createOperationWorker({
+      storage: db,
+      execution: native.provider,
+      installationId: fixture.installationId,
+      enabledExecutionMode: ["hyperv", "docker"],
+    });
+    const vm = randomUUID();
+    const prepared = await sdk.admin.prepareHyperVUbuntu(vm, {
+      nodeId: fixture.nodeId,
+      imageVersionId: fixture.imageVersionId,
+      networkProfileId: fixture.networkProfileId,
+      capacity: { cpuMillis: 6_000, memoryMiB: 8_192, scratchMiB: 32_768 },
+    });
+    expect(await worker.run(prepared.provisionOperationId)).toBe(true);
+    const leases = createLeaseService(db);
+    await createConsumerTicketLifecycle(db, leases).reconcile();
+    await leases.reconcilePending();
+    await makeAuditDue(db, prepared.provisionOperationId);
+    await worker.reconcile();
+    const guest = (
+      await sdk.admin.attachHyperVUbuntuDocker(vm, {
+        name: "guest Docker",
+        reserve: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 1_024 },
+      })
+    ).docker;
+    if (!guest) throw new Error("Missing verified child Engine");
+
+    const nestedEngine = await seedConnection(
+      db,
+      "hyperv",
+      randomUUID(),
+      Date.now(),
+    );
+    const nestedNode = randomUUID();
+    await db.run(
+      "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id) VALUES(?,?,'Nested VM Engine','hyperv',?,?,?)",
+      [
+        nestedNode,
+        fixture.machineId,
+        nestedEngine.connectionId,
+        nestedEngine.runtimeId,
+        guest.poolId,
+      ],
+    );
+    const originalSite = await db.get<{ site_id: string }>(
+      "SELECT site_id FROM machines WHERE id=?",
+      [fixture.machineId],
+    );
+    if (!originalSite) throw new Error("Missing Hyper-V site");
+    const matches = await new SQLiteTicketStore(
+      db,
+      new SQLiteHitchletTicketLedger(db),
+    ).schedulingCandidates({
+      kind: "vm",
+      imageVersion: fixture.imageVersionId,
+      providers: ["hyperv"],
+      architectures: ["amd64"],
+      siteIds: [originalSite.site_id],
+      machineIds: [fixture.machineId],
+      nodeIds: [fixture.nodeId, nestedNode],
+    });
+    expect(matches.map((candidate) => candidate.nodeId)).toEqual([
+      fixture.nodeId,
+    ]);
+    await expect(
+      db.run(
+        "INSERT INTO allocations(id,purpose,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,ownership_json,created_at_ms) SELECT ?,'infrastructure',machine_id,?,?,image_artifact_id,1,'present','{}',? FROM allocations WHERE id=?",
+        [randomUUID(), nestedNode, nestedEngine.runtimeId, Date.now(), vm],
+      ),
+    ).rejects.toMatchObject({ code: "STORAGE_CONSTRAINT" });
+    const parent = await db.get<{
+      connectionId: string;
+      revisionId: string;
+      namespace: string;
+    }>(
+      "SELECT c.id AS connectionId,c.current_revision_id AS revisionId,r.native_id AS namespace FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.id=?",
+      [fixture.nodeId],
+    );
+    const docker = await db.get<{ runtimeId: string; revisionId: string }>(
+      "SELECT n.runtime_identity_id AS runtimeId,c.current_revision_id AS revisionId FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id WHERE n.id=?",
+      [guest.nodeId],
+    );
+    if (!parent || !docker)
+      throw new Error("Missing frozen VM or Engine revision");
+
+    const enrollmentId = randomUUID();
+    const credential = createHash("sha256").update(randomUUID()).digest("hex");
+    const now = Date.now();
+    await db.run(
+      "INSERT INTO host_enrollments(id,machine_id,host_identity,device_credential_hash,device_last_seen_at_ms) VALUES(?,?,?,?,?)",
+      [enrollmentId, fixture.machineId, randomUUID(), credential, now],
+    );
+    await new SQLiteProviderConnectionStore(db).activateVmDeviceRevision(
+      parent.connectionId,
+      parent.revisionId,
+      enrollmentId,
+      { nativeRuntimeNamespaceId: parent.namespace },
+    );
+
+    const child = randomUUID(),
+      ticket = randomUUID(),
+      provision = randomUUID();
+    await db.batchTransaction([
+      {
+        kind: "run",
+        sql: "INSERT INTO tickets(id,consumer_id,image_version_id,network_profile_revision_id,phase,request_json,request_hash,accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,created_at_ms,updated_at_ms,queue_deadline_ms,ready_at_ms) VALUES(?,?,?,?,'ready','{}',?,'{}',1000,1024,256,?,?,?,?)",
+        params: [
+          ticket,
+          fixture.actor,
+          fixture.imageVersionId,
+          fixture.networkRevisionId,
+          "a".repeat(64),
+          now,
+          now,
+          now + 60_000,
+          now,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO allocations(id,purpose,ticket_id,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,observed_state,ownership_json,created_at_ms) VALUES(?,'tenant',?,?,?,?,?,1,'present','running','{}',?)",
+        params: [
+          child,
+          ticket,
+          fixture.machineId,
+          guest.nodeId,
+          docker.runtimeId,
+          fixture.childArtifactId,
+          now,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO capacity_claims(id,allocation_id,pool_id,state,cpu_millis,memory_mib,scratch_mib,created_at_ms) VALUES(?,?,?,'committed',1000,1024,256,?)",
+        params: [randomUUID(), child, guest.poolId, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO operations(id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,created_at_ms,updated_at_ms) SELECT ?,a.id,a.runtime_identity_id,?,a.image_artifact_id,1,1,i.controller_epoch,'allocation.provision','create',?,'succeeded',?,json_object('executionMode','docker','purpose',a.purpose),?,?,? FROM allocations a CROSS JOIN installations i WHERE a.id=?",
+        params: [
+          provision,
+          docker.revisionId,
+          child + ":create",
+          "a".repeat(64),
+          now,
+          now,
+          now,
+          child,
+        ],
+      },
+    ]);
+
+    expect(
+      await sdk.admin.inventory.retireHost(fixture.machineId, "force"),
+    ).toMatchObject({ state: "retired", pendingAllocations: 2 });
+    const retirement = new SQLiteHostRetirementStore(db);
+    const pending = () =>
+      db.all<{ id: string; allocationId: string; revision: string }>(
+        "SELECT id,allocation_id AS allocationId,connection_revision_id AS revision FROM operations WHERE kind='allocation.cleanup' AND allocation_id IN (?,?)",
+        [vm, child],
+      );
+    await retirement.resumeRecoveredNativeCleanup(Date.now());
+    expect(await pending()).toEqual([]);
+
+    const bindings = new SQLiteRuntimeBindings(db);
+    expect(await bindings.dockerSshRevision(docker.revisionId)).toBeUndefined();
+    const restored = Date.now() + 1000;
+    const enrollment = new SQLiteHostEnrollmentStore(db);
+    expect(
+      await enrollment.syncDevice(enrollmentId, credential, restored),
+    ).toMatchObject({ cleanupOnly: true });
+    const archived = await db.get<{ retiredAt: bigint }>(
+      "SELECT retired_at_ms AS retiredAt FROM host_retirements WHERE machine_id=?",
+      [fixture.machineId],
+    );
+    if (!archived) throw new Error("Missing retirement record");
+    const recoveryAt = Number(archived.retiredAt);
+    await retirement.resumeRecoveredNativeCleanup(recoveryAt);
+    await retirement.resumeRecoveredNativeCleanup(recoveryAt);
+    expect(await pending()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          allocationId: vm,
+          revision: parent.revisionId,
+        }),
+        expect.objectContaining({
+          allocationId: child,
+          revision: docker.revisionId,
+        }),
+      ]),
+    );
+    const scheduled = await pending();
+    expect(scheduled).toHaveLength(2);
+    const parentCleanup = scheduled.find((op) => op.allocationId === vm);
+    const childCleanup = scheduled.find((op) => op.allocationId === child);
+    if (!parentCleanup || !childCleanup)
+      throw new Error("Recovery operation is missing");
+
+    const epochRecord = await db.get<{ controller_epoch: bigint }>(
+      "SELECT controller_epoch FROM installations WHERE singleton=1",
+    );
+    const epoch = Number(epochRecord?.controller_epoch);
+    const operations = new SQLiteOperationStore(db, {
+      docker: true,
+      hyperv: true,
+    });
+    expect(
+      await operations.dueOperations(fixture.installationId, epoch, Date.now()),
+    ).toEqual([childCleanup.id]);
+    expect(await worker.run(parentCleanup.id)).toBe(false);
+    expect(native.actions).toEqual(["create"]);
+    expect(
+      await bindings.dockerSshRevision(docker.revisionId, true),
+    ).toMatchObject({
+      guest: { vmId: native.vmId, engineId, guestHost: "192.0.2.10" },
+    });
+
+    const token = randomUUID();
+    const claimed = await operations.claimOperation({
+      operationId: childCleanup.id,
+      installationId: fixture.installationId,
+      epoch,
+      token,
+      now: Date.now(),
+    });
+    if (!claimed) throw new Error("Expected to claim the exact child cleanup");
+    const identity = {
+      installationId: fixture.installationId,
+      allocationId: child,
+      runtimeIdentityId: docker.runtimeId,
+      connectionRevisionId: docker.revisionId,
+      operationId: provision,
+      generation: claimed.generation,
+      controlVersion: claimed.controlVersion,
+      purpose: "tenant" as const,
+    };
+    const authorization = {
+      cleanupOperationId: claimed.id,
+      createOperationId: provision,
+      ownerToken: token,
+      operationVersion: claimed.version,
+    };
+    expect(
+      await bindings.dockerAllocation(identity, undefined),
+    ).toBeUndefined();
+    expect(
+      await bindings.dockerAllocation(identity, {
+        ...authorization,
+        ownerToken: randomUUID(),
+      }),
+    ).toBeUndefined();
+    expect(
+      await bindings.dockerAllocation(identity, authorization),
+    ).toMatchObject({
+      revisionId: docker.revisionId,
+      nativeEngineId: engineId,
+      recoveredGuest: true,
+    });
+
+    const wrongAddress = "192.0.2.11";
+    const newAddress = "192.0.2.12";
+    const ethernetMac = "001122334455";
+    const reportedVm = {
+      id: native.vmId,
+      owner: "fixture",
+      directory: "C:\\Hitchlet\\fixture",
+      configurationPath: "C:\\Hitchlet\\fixture\\image.vmcx",
+      diskPaths: [],
+      cpus: 6,
+      memoryMiB: 8192,
+      dynamicMemory: false,
+      generation: 2,
+      state: "running",
+      switchNames: [],
+      dynamicMac: false,
+      biosUuid: native.guestSystemUuid,
+      ethernetMac,
+      ipv4: [wrongAddress, newAddress],
+    };
+    let presence: "present" | "unknown" | "absent" = "present";
+    let proveExactVm = false;
+    let diskRemains = false;
+    let orphanCleanups = 0;
+    const forRevision = vi.fn(async () => ({
+      async exchangeJson(path: string, data: unknown) {
+        expect(path).toBe("/v1/hyperv/actions");
+        const { action, requestNonce, installationId, runtimeIdentityId } =
+          hyperVRuntimeActionRequestSchema.parse(data);
+        if (action.kind === "destroy") {
+          expect(action.orphanedVmId).toBe(native.vmId);
+          expect(presence).toBe("absent");
+          expect(diskRemains).toBe(true);
+          diskRemains = false;
+          orphanCleanups++;
+          return {
+            requestNonce,
+            installationId,
+            runtimeIdentityId,
+            result: {
+              identity: action.identity,
+              presence: "absent",
+              bootstrapStatus: "pending",
+              inventoryComplete: true,
+            },
+          };
+        }
+        if (action.kind !== "inspect")
+          throw new Error("Recovery must preserve the original VM");
+        expect(action.identity).toMatchObject({
+          allocationId: vm,
+          connectionRevisionId: parent.revisionId,
+        });
+        return {
+          requestNonce,
+          installationId,
+          runtimeIdentityId,
+          result: {
+            identity: action.identity,
+            presence: diskRemains ? "unknown" : presence,
+            inventoryComplete: diskRemains || presence !== "unknown",
+            ...(diskRemains ? { reason: "owned_files_remain" } : {}),
+            ...(!diskRemains &&
+            presence === "absent" &&
+            proveExactVm &&
+            action.expectedVmId === native.vmId
+              ? { absentVmId: native.vmId }
+              : {}),
+            bootstrapStatus: "pending",
+            ...(presence === "present" ? { vm: reportedVm } : {}),
+          },
+        };
+      },
+    }));
+    let correctEngine = false;
+    const probeGuest = vi.fn(async (input: SshReadinessInput) => {
+      expect(input).toMatchObject({
+        port: 22,
+        username: "platform",
+        hostPublicKey: hostKey,
+        privateKey,
+      });
+      return {
+        guestSystemUuid: native.guestSystemUuid,
+        ethernetMacs: [ethernetMac],
+        engineId:
+          correctEngine && input.host === newAddress
+            ? engineId
+            : "different-engine",
+      };
+    });
+    const connections = new DockerSshConnections(db, secrets, ssh, undefined, {
+      devices: { forRevision },
+      probeGuest,
+    });
+    const recover = () =>
+      connections.forRecoveredGuest(
+        docker.revisionId,
+        epoch,
+        Date.now() + 5_000,
+      );
+    presence = "unknown";
+    await expect(recover()).rejects.toThrow(
+      "original Hyper-V Ubuntu guest is unavailable",
+    );
+    expect(probeGuest).not.toHaveBeenCalled();
+    presence = "present";
+    reportedVm.id = randomUUID();
+    await expect(recover()).rejects.toThrow(
+      "original Hyper-V Ubuntu guest is unavailable",
+    );
+    expect(probeGuest).not.toHaveBeenCalled();
+    reportedVm.id = native.vmId;
+    await expect(recover()).rejects.toThrow(
+      "No current Hyper-V guest address verified",
+    );
+    expect(probeGuest.mock.calls.map(([target]) => target.host)).toEqual([
+      wrongAddress,
+      newAddress,
+    ]);
+    probeGuest.mockClear();
+    correctEngine = true;
+    const recovered = await recover();
+    expect(recovered).toMatchObject({
+      guestHost: newAddress,
+      previousGuestHost: "192.0.2.10",
+    });
+    expect(forRevision).toHaveBeenLastCalledWith(
+      parent.revisionId,
+      "hyperv",
+      true,
+    );
+    expect(probeGuest.mock.calls.map(([target]) => target.host)).toEqual([
+      wrongAddress,
+      newAddress,
+    ]);
+    const stream = vi
+      .spyOn(ssh, "managedLinuxStream")
+      .mockRejectedValue(new Error("fixture socket unavailable"));
+    await expect(
+      recovered.transport.send({
+        method: "GET",
+        path: "info",
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow("fixture socket unavailable");
+    expect(stream.mock.calls[0]?.[0]).toEqual({
+      host: newAddress,
+      port: 22,
+      hostKey,
+      username: "platform",
+    });
+    expect(
+      await db.get(
+        "SELECT endpoint_ref FROM provider_connection_revisions WHERE id=?",
+        [docker.revisionId],
+      ),
+    ).toEqual({ endpoint_ref: "ssh://192.0.2.10:22" });
+    const childTicket = await operations.readTicketLifecycle(ticket);
+    if (!childTicket) throw new Error("Missing child Ticket");
+    expect(
+      await db.all(
+        "SELECT DISTINCT state FROM capacity_claims WHERE allocation_id IN (?,?)",
+        [vm, child],
+      ),
+    ).toEqual([{ state: "quarantined" }]);
+
+    native.loseVm();
+    await db.run("UPDATE allocations SET observed_state='absent' WHERE id=?", [
+      vm,
+    ]);
+    presence = "absent";
+    expect(
+      await connections.missingGuest(
+        docker.revisionId,
+        epoch,
+        Date.now() + 5000,
+      ),
+    ).toBeUndefined();
+    proveExactVm = true;
+    const accessRef = await secrets.put("fixture-access-private-key");
+    const storageProfile = randomUUID();
+    const storageRevision = randomUUID();
+    const sharedGrant = randomUUID();
+    const mount = {
+      grantId: sharedGrant,
+      revisionId: storageRevision,
+      authorizedSubpath: "shared",
+      approvedSourceRef: "/mnt/work",
+      resolvedSourceRef: "/mnt/work/shared",
+      protocol: "nfs" as const,
+      secretVersionRef: null,
+      grantRevision: 1 as const,
+      target: "/data",
+      mode: "read_only" as const,
+      sourceValidationEvidenceId: "fixture-check",
+    };
+    await db.batchTransaction([
+      {
+        kind: "run",
+        sql: "INSERT INTO storage_profiles(id,name,created_at_ms) VALUES(?,'shared-fixture',?)",
+        params: [storageProfile, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO storage_profile_revisions(id,profile_id,revision,kind,config_json,created_at_ms) VALUES(?,?,1,'nfs','{}',?)",
+        params: [storageRevision, storageProfile, now],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO ticket_storage_grants(id,ticket_id,storage_profile_revision_id,authorized_subpath,mount_path,mode,created_at_ms) VALUES(?,?,?,?,?,'read_only',?)",
+        params: [
+          sharedGrant,
+          ticket,
+          storageRevision,
+          mount.authorizedSubpath,
+          mount.target,
+          now,
+        ],
+      },
+      {
+        kind: "run",
+        sql: "UPDATE allocations SET access_secret_ref=? WHERE id=?",
+        params: [accessRef, child],
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO managed_resources(id,allocation_id,node_id,generation,kind,provider_id,ownership,ownership_json,cleanup_policy,observed_state,details_json) VALUES(?,?,?,1,'volume',?,'reference','{}','keep','present',?)",
+        params: [
+          randomUUID(),
+          child,
+          guest.nodeId,
+          "storage:" + sharedGrant,
+          JSON.stringify({
+            persistent: true,
+            source: mount.resolvedSourceRef,
+            target: mount.target,
+            mode: mount.mode,
+          }),
+        ],
+      },
+    ]);
+    const plan: ProvisionPlan = {
+      identity,
+      cleanupAuthorization: authorization,
+      executionPhase: "cleanup",
+      deadlineMs: Date.now() + 30_000,
+      artifact: {
+        id: fixture.childArtifactId,
+        ref: "fixture-image",
+        digest: "sha256:" + "a".repeat(64),
+      },
+      resources: {
+        request: { cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 256 },
+        limit: { cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 256 },
+        scratchEnforcement: "best_effort",
+        isolation: "shared_kernel",
+        accelerators: [],
+      },
+      resolved: {
+        id: "contract",
+        contractHash: "b".repeat(64),
+        selectionHash: "c".repeat(64),
+        mounts: [mount],
+        network: {
+          grantId: "network-grant",
+          revisionId: fixture.networkRevisionId,
+          frozenPlatformDenyRevisionId: "deny",
+          platformDenyRevisionId: "deny",
+          mode: "isolated_bridge",
+          ipv6: "disabled",
+          allowedEgress: [],
+          allowedIngressSourceCidrs: [],
+          managementDenyRules: [],
+          enforcement: "docker_bridge",
+          verificationRequired: true,
+        },
+      },
+      accessProtocol: "ssh",
+      bootstrap: {
+        mechanism: "hitchlet-node-ssh-v1",
+        contractVersion: "1",
+        identityReset: true,
+      },
+      access: {
+        accessProtocols: ["ssh"],
+        ports: [22],
+        account: "workspace",
+        allowedSourceCidrs: [],
+        discovery: "docker-published-port",
+        readiness: "ssh-public-key-authenticated-fingerprint",
+      },
+    };
+    const resources = (["container", "volume", "network_policy"] as const).map(
+      (kind): OwnedResource => ({
+        id: "fixture-" + kind,
+        kind,
+        identity,
+        contractHash: plan.resolved.contractHash,
+        ownership: "owned",
+        details: { temporary: true },
+        evidence: {
+          artifactDigest: plan.artifact.digest,
+          resourcesHash: "",
+          networkHash: "",
+          mountsHash: "",
+          accessProtocol: "ssh",
+        },
+      }),
+    );
+    const dockerExecution = createDockerExecution(
+      db,
+      secrets,
+      epoch,
+      connections,
+      { lowWaterMiB: 100, reserveMiB: 10 },
+    );
+    const childPlan = { ...plan, cleanupResources: resources };
+    await expect(
+      dockerExecution.reconcileMissingParent({
+        ...childPlan,
+        resolved: { ...plan.resolved, mounts: [] },
+      }),
+    ).rejects.toThrow("Independent storage grant");
+    expect(await secrets.get(accessRef)).toBe("fixture-access-private-key");
+    expect(await worker.run(parentCleanup.id)).toBe(false);
+    const childLease = randomUUID();
+    await db.run(
+      "INSERT INTO leases(id,ticket_id,allocation_id,generation,state,created_at_ms,updated_at_ms,claim_by_ms,claimed_at_ms,expires_at_ms,renew_until_ms) VALUES(?,?,?,1,'active',?,?,?,?,?,?)",
+      [
+        childLease,
+        ticket,
+        child,
+        now,
+        now,
+        now + 30_000,
+        now,
+        now + 60_000,
+        now + 90_000,
+      ],
+    );
+    await expect(
+      dockerExecution.reconcileMissingParent(childPlan),
+    ).rejects.toThrow("lease or renewal is still active");
+    expect(await secrets.get(accessRef)).toBe("fixture-access-private-key");
+    await db.run(
+      "UPDATE leases SET state='revoked',revoked_at_ms=? WHERE id=?",
+      [now, childLease],
+    );
+    const noDockerSocket = vi.fn(async (): Promise<never> => {
+      throw new Error("Missing VM cleanup cannot dial Docker");
+    });
+    diskRemains = true;
+    const cleanup = await recoverCleanup(
+      {
+        create: {
+          state: "succeeded",
+          attemptCount: 1,
+          leaseExpiresAtMs: 0,
+          hasResolvedContract: true,
+        },
+      },
+      {
+        now: Date.now,
+        createPlan: async () => plan,
+        cleanupPlan: async (cleanupResources) => ({
+          ...plan,
+          cleanupResources,
+        }),
+        journaledResources: async () => resources,
+        inspect: noDockerSocket,
+        revokeStop: noDockerSocket,
+        destroy: noDockerSocket,
+        recordObserved: noDockerSocket,
+        defer: noDockerSocket,
+        hasUnknownCreateEffects: async () => false,
+        reconcileMissingParent: (target) =>
+          dockerExecution.reconcileMissingParent(target),
+      },
+    );
+    expect(cleanup).toMatchObject({
+      state: "verified_absent",
+      evidence: {
+        containment: {
+          parentVm: { nativeVmId: native.vmId },
+          network: "guest_only",
+          storage: { sharedGrantIds: [sharedGrant] },
+          authorization: "revoked",
+        },
+        destructionReceipts: [
+          { kind: "container" },
+          { kind: "volume" },
+          { kind: "network_policy" },
+        ],
+      },
+    });
+    if (cleanup.state !== "verified_absent")
+      throw new Error("Expected verified child cleanup");
+    expect(noDockerSocket).not.toHaveBeenCalled();
+    expect(orphanCleanups).toBe(1);
+    await expect(secrets.get(accessRef)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    const finish = (cleanupEvidence: Readonly<Record<string, unknown>>) =>
+      operations.finishCleanup(
+        {
+          operationId: claimed.id,
+          allocationId: child,
+          generation: claimed.generation,
+          ticketId: ticket,
+          token,
+          operationVersion: claimed.version,
+          controlVersion: claimed.controlVersion,
+          cleanupEvidence,
+          now: Date.now(),
+        },
+        {
+          ticketId: ticket,
+          from: "releasing",
+          to: "released",
+          expectedVersion: childTicket.version,
+          action: TicketLifecycleAction.ConfirmReturn,
+        },
+      );
+    expect(await worker.run(parentCleanup.id)).toBe(false);
+    await expect(
+      finish({
+        ...cleanup.evidence,
+        containment: {
+          ...cleanup.evidence.containment,
+          parentVm: {
+            ...cleanup.evidence.containment?.parentVm,
+            nativeVmId: randomUUID(),
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
+    await finish(cleanup.evidence);
+    expect(
+      await db.get("SELECT state FROM capacity_claims WHERE allocation_id=?", [
+        vm,
+      ]),
+    ).toEqual({ state: "quarantined" });
+    expect(
+      await db.get(
+        "SELECT access_secret_ref AS ref FROM allocations WHERE id=?",
+        [child],
+      ),
+    ).toEqual({ ref: null });
+    expect(
+      await db.get("SELECT id FROM ticket_storage_grants WHERE id=?", [
+        sharedGrant,
+      ]),
+    ).toEqual({ id: sharedGrant });
+    expect(await worker.run(parentCleanup.id)).toBe(true);
+    expect(native.actions).toEqual(["create", "stop", "destroy"]);
+    expect(
+      await db.all(
+        "SELECT DISTINCT state FROM capacity_claims WHERE allocation_id IN (?,?)",
+        [vm, child],
+      ),
+    ).toEqual([{ state: "released" }]);
+    expect(
+      await sdk.admin.inventory.retireHost(fixture.machineId, "force"),
+    ).toMatchObject({ pendingAllocations: 0 });
   } finally {
     probe.mockRestore();
     await app?.close();

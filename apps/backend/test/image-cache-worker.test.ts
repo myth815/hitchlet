@@ -688,7 +688,7 @@ describe("image cache operation worker", () => {
           artifactRef,
           digest: target.digest,
         }),
-      ).rejects.toThrow("no current SSH revision");
+      ).rejects.toThrow("no current revision");
     } finally {
       await db.close();
       await rm(directory, { recursive: true, force: true });

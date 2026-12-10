@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  matchesVmAllocationObservation,
   tartAllocationIdentitySchema,
   tartInspectionSchema,
   tartRuntimeActionSchema,
@@ -146,7 +147,11 @@ export class TartRuntimeHttpClient {
     )
       throw new Error("Tart Runtime Agent action identity mismatch");
     const result = tartInspectionSchema.parse(response.result);
-    if (!sameIdentity(result.identity, identity))
+    const matches =
+      action.kind === "inspect"
+        ? matchesVmAllocationObservation(result.identity, identity)
+        : sameIdentity(result.identity, identity);
+    if (!matches)
       throw new Error("Tart Runtime Agent result does not match the action");
     return result;
   }

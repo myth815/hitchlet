@@ -1,3 +1,4 @@
+import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 import { HyperVNodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import {
   SQLiteLeaseAccessReadStore,
@@ -46,6 +47,7 @@ function executor(
   targets: ConsoleTargetReader,
   secrets: LocalSecretStore,
   interactive: boolean,
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
 ) {
   return async (
     request:
@@ -65,21 +67,30 @@ function executor(
       expires < requestExpiry
         ? { ...request, expiresAt: new Date(expires).toISOString() }
         : request;
-    const runtime = await createHyperVRuntimeClient({
-      profile,
-      secrets,
-      installationId: i.installationId,
-      runtimeIdentityId: i.runtimeIdentityId,
-      controllerEpoch: target.controllerEpoch,
-      deadlineMs: Math.min(expires, Date.now() + 15000),
-      revalidateAccess: revalidateConsoleTarget.bind(
-        undefined,
-        targets,
-        i,
-        target,
-        expires,
+    const revalidateAccess = revalidateConsoleTarget.bind(
+      undefined,
+      targets,
+      i,
+      target,
+      expires,
+    );
+    const runtime = await createHyperVRuntimeClient(
+      {
+        profile,
+        secrets,
+        installationId: i.installationId,
+        runtimeIdentityId: i.runtimeIdentityId,
+        controllerEpoch: target.controllerEpoch,
+        deadlineMs: Math.min(expires, Date.now() + 15000),
+        revalidateAccess,
+      },
+      await devices?.forRevision(
+        i.connectionRevisionId,
+        "hyperv",
+        false,
+        revalidateAccess,
       ),
-    });
+    );
     return interactive
       ? runtime.consoleCredentials(
           boundedRequest as import("@hitchlet/contracts/internal").HyperVInteractiveRequest,
@@ -93,12 +104,24 @@ function executor(
 export function createHyperVConsoleExecutor(
   storage: Storage,
   secrets: LocalSecretStore,
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): ConsoleExecutor {
-  return executor(new SQLiteLeaseAccessReadStore(storage), secrets, false);
+  return executor(
+    new SQLiteLeaseAccessReadStore(storage),
+    secrets,
+    false,
+    devices,
+  );
 }
 export function createHyperVCredentialExecutor(
   storage: Storage,
   secrets: LocalSecretStore,
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): ConsoleCredentialExecutor {
-  return executor(new SQLiteLeaseAccessReadStore(storage), secrets, true);
+  return executor(
+    new SQLiteLeaseAccessReadStore(storage),
+    secrets,
+    true,
+    devices,
+  );
 }

@@ -593,7 +593,7 @@ describe("D24 management and safe consumer directory", () => {
         },
         "receipt-machine",
       );
-      await seedDockerHost(f.db, connection.identity, machine.id, f.adminId);
+      await seedDockerHost(f.db, connection.identity, machine.id);
       const node = await client.admin.inventory.createNode(
           {
             name: "Receipt node",

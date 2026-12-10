@@ -19,6 +19,7 @@ export const EngineDeploymentReceiptSchema = z
     phase: EngineDeploymentPhaseSchema,
     nodeId: z.uuid().nullable(),
     engineVersion: z.string().min(1).max(100).nullable(),
+    ownership: z.enum(["attached", "managed"]).optional(),
     issue: z
       .enum([
         "unsupported_platform",
@@ -46,7 +47,7 @@ export type EngineDeploymentReceipt = z.infer<
 export type EngineDeploymentView = z.infer<typeof EngineDeploymentViewSchema>;
 
 /** A managed OS with a known administrative connection. */
-export interface EngineDeploymentTarget {
+interface EngineDeploymentHost {
   /** Immutable Inventory identity used for all deployment updates. */
   readonly machineId: string;
   /** Enrollment identity that owns the SSH credential. */
@@ -55,8 +56,23 @@ export interface EngineDeploymentTarget {
   readonly os: string;
   /** OS version reported by the enrollment probe. */
   readonly osVersion: string;
-  /** Recorded destination and pinned host key. */
+}
+export type SshEngineDeploymentTarget = EngineDeploymentHost & {
   readonly attachment: HostEnrollmentAttachment;
+};
+export type DeviceEngineDeploymentTarget = EngineDeploymentHost & {
+  readonly deviceIdentity: string;
+};
+export type EngineDeploymentTarget =
+  | SshEngineDeploymentTarget
+  | DeviceEngineDeploymentTarget;
+
+export function engineDeploymentHostIdentity(
+  target: EngineDeploymentTarget,
+): string {
+  return "deviceIdentity" in target
+    ? target.deviceIdentity
+    : target.attachment.identity;
 }
 
 /** Docker Engine identity obtained from the target's local daemon. */
@@ -65,6 +81,7 @@ export interface InstalledDockerEngine {
   readonly nativeId: string;
   /** Verified Engine version. */
   readonly version: string;
+  readonly managed?: boolean;
 }
 
 /** Backend-specific actions operating on a managed host. */
@@ -81,8 +98,14 @@ export interface IDockerEngineDeploymentProvider {
    * @param target - Enrolled OS and its pinned management identity.
    * @returns The local Docker Engine's native identity and version.
    */
-  ensure(target: EngineDeploymentTarget): Promise<InstalledDockerEngine>;
+  ensure(
+    target: EngineDeploymentTarget,
+    operationId: string,
+  ): Promise<InstalledDockerEngine>;
 }
 
 /** Signals that the selected OS cannot run this installation path. */
 export class UnsupportedEnginePlatform extends Error {}
+
+/** A device install can continue when its management connection returns. */
+export class EngineDeploymentDeferred extends Error {}

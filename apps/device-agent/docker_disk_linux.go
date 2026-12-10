@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"time"
@@ -17,20 +18,25 @@ type dockerDiskReceipt struct {
 	ObservedAtMS int64  `json:"observedAtMs"`
 }
 
-func sendDockerDiskFacts(parent context.Context, client devicechannel.Client, command dockerChannelCommand) {
-	if !relayID.MatchString(command.ID) || command.EngineID == "" {
+func sendDockerDiskFacts(parent context.Context, client devicechannel.Client, requestID string) {
+	if !relayID.MatchString(requestID) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
-	facts, err := dockerDiskFacts(ctx, command.EngineID)
-	if err != nil {
-		_ = client.SendReceipt(ctx, dockerStreamPath(command.ID), struct {
-			Type string `json:"type"`
-		}{"failed"})
-		return
-	}
-	_ = client.SendReceipt(ctx, dockerStreamPath(command.ID), facts)
+	_ = client.Respond(ctx, requestID, 4096, func(data []byte) (any, error) {
+		var input struct {
+			EngineID string `json:"engineId"`
+		}
+		if err := json.Unmarshal(data, &input); err != nil || input.EngineID == "" {
+			return map[string]string{"type": "failed"}, nil
+		}
+		facts, err := dockerDiskFacts(ctx, input.EngineID)
+		if err != nil {
+			return map[string]string{"type": "failed"}, nil
+		}
+		return facts, nil
+	})
 }
 
 func dockerDiskFacts(ctx context.Context, engineID string) (dockerDiskReceipt, error) {

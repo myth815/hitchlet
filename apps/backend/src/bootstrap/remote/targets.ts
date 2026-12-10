@@ -1,0 +1,188 @@
+import { createHash } from "node:crypto";
+import { isLeaseAccessible } from "@hitchlet/access";
+import {
+  AcceptedAcquireRequestSchema,
+  type OpenRemoteSession,
+  type RemoteProtocol,
+  type RemoteTarget,
+} from "@hitchlet/contracts";
+import type { LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
+import type { Principal } from "../../entrypoints/http/http-authenticator.js";
+import { LeaseTiming } from "@hitchlet/leases";
+import type {
+  SQLiteHostEnrollmentStore,
+  SQLiteHostRetirementStore,
+} from "@hitchlet/sqlite/inventory";
+import { z } from "zod";
+import type { TicketQueries } from "../tickets/queries.js";
+
+function deviceProtocols(platform: string | undefined): RemoteProtocol[] {
+  if (platform === "windows") return ["ssh", "rdp"];
+  if (platform === "linux" || platform === "macos") return ["ssh", "vnc"];
+  return ["ssh"];
+}
+const delivery = z.object({
+  host: z.string().min(1),
+  port: z.number().int().min(1).max(65535),
+  username: z.string().min(1).optional(),
+  hostKeyFingerprint: z.string().nullable().optional(),
+});
+const timing = new LeaseTiming();
+
+export interface RemoteEndpoint {
+  host: string;
+  port: number;
+  binding: string;
+  hostKeyFingerprint?: string;
+  username?: string;
+  generation?: number;
+}
+
+export class RemoteTargets {
+  constructor(
+    private readonly devices: Pick<SQLiteHostEnrollmentStore, "find">,
+    private readonly retirement: Pick<SQLiteHostRetirementStore, "list">,
+    private readonly tickets: Pick<TicketQueries, "list">,
+    private readonly leases: LeaseAccessReadPort,
+    private readonly isAdmin: (actor: Principal) => boolean,
+    private readonly hasLeaseSecrets: boolean,
+  ) {}
+
+  async list(actor: Principal): Promise<RemoteTarget[]> {
+    const targets: RemoteTarget[] = [];
+    if (this.isAdmin(actor)) {
+      for (const device of await this.retirement.list()) {
+        if (device.state !== "registered") continue;
+        const record = await this.devices.find(device.machineId, "machine");
+        if (!record?.attachment || record.retirement) continue;
+        targets.push({
+          kind: "device",
+          id: device.machineId,
+          name: device.name,
+          protocols: deviceProtocols(record.attachment.account?.platform),
+        });
+      }
+    }
+    if (this.canUseLeases(actor)) {
+      let cursor: string | undefined;
+      do {
+        const page = await this.tickets.list(actor.consumerId, {
+          phase: "ready",
+          limit: 100,
+          cursor,
+        });
+        const candidates = await Promise.all(
+          page.items.map(async (ticket) => {
+            const entry = await this.lease(actor, ticket.id);
+            if (!entry) return;
+            return {
+              kind: "lease",
+              id: ticket.id,
+              name: "Ticket " + ticket.id.slice(0, 8),
+              protocols: [entry.protocol],
+            } satisfies RemoteTarget;
+          }),
+        );
+        targets.push(...candidates.filter((target) => target !== undefined));
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+    }
+    return targets;
+  }
+
+  async resolve(
+    actor: Principal,
+    input: OpenRemoteSession,
+  ): Promise<RemoteEndpoint | undefined> {
+    if (input.kind === "lease") {
+      const entry = await this.lease(actor, input.id);
+      return entry?.protocol === input.protocol ? entry.endpoint : undefined;
+    }
+    if (!this.isAdmin(actor)) return;
+    const record = await this.devices.find(input.id, "machine");
+    if (
+      !record?.attachment ||
+      record.retirement ||
+      record.machineId !== input.id ||
+      !deviceProtocols(record.attachment.account?.platform).includes(
+        input.protocol,
+      )
+    )
+      return;
+    const { host, port, hostKey } = record.attachment;
+    const hostKeyFingerprint =
+      "SHA256:" +
+      createHash("sha256")
+        .update(Buffer.from(hostKey.split(" ")[1] ?? "", "base64"))
+        .digest("base64")
+        .replace(/=+$/, "");
+    return {
+      host,
+      port:
+        input.protocol === "ssh"
+          ? port
+          : input.protocol === "rdp"
+            ? 3389
+            : 5900,
+      binding: record.id,
+      hostKeyFingerprint,
+    };
+  }
+
+  private canUseLeases(actor: Principal): boolean {
+    return (
+      actor.consumerStatus === "active" &&
+      actor.role !== "viewer" &&
+      actor.scopes.includes("tickets:write")
+    );
+  }
+
+  private async lease(actor: Principal, id: string) {
+    if (!this.canUseLeases(actor)) return;
+    const context = await this.leases.readLeaseAccessContext(
+      id,
+      actor.consumerId,
+    );
+    const generation = context?.facts.generation;
+    if (
+      !context ||
+      generation == null ||
+      !["docker", "tart", "hyperv"].includes(context.executionMode ?? "") ||
+      !isLeaseAccessible(context.facts, generation, Date.now(), timing)
+    )
+      return;
+    const request = AcceptedAcquireRequestSchema.safeParse(
+      context.readAcceptedRequest(),
+    );
+    if (!request.success) return;
+    const protocol = request.data.access.protocol;
+    if (protocol === "none") return;
+    if (
+      protocol === "vnc" &&
+      (context.executionMode !== "docker" ||
+        !this.hasLeaseSecrets ||
+        !context.accessSecretRef)
+    )
+      return;
+    const parsed = delivery.safeParse(context.readDeliveryAccess());
+    if (!parsed.success) return;
+    const { host, port, username, hostKeyFingerprint } = parsed.data;
+    if (
+      protocol === "ssh" &&
+      (!this.hasLeaseSecrets ||
+        !context.accessSecretRef ||
+        !hostKeyFingerprint ||
+        !username)
+    )
+      return;
+    const endpoint: RemoteEndpoint = {
+      host,
+      port,
+      binding: context.leaseId,
+      generation,
+      ...(hostKeyFingerprint ? { hostKeyFingerprint } : {}),
+      ...(username ? { username } : {}),
+    };
+    return { protocol, endpoint };
+  }
+}

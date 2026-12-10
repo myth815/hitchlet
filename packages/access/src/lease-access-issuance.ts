@@ -93,6 +93,12 @@ export interface LeaseAccessIssuancePorts extends LeaseAccessReadPort
    * @returns Decrypted key material for the validated grant.
    */
   readonly readPrivateKey?: (secretRef: string) => Promise<string>;
+  /**
+   * Reads the allocation-scoped VNC password.
+   * @param secretRef - Existing local secret reference.
+   * @returns Decrypted password for the validated grant.
+   */
+  readonly readVncPassword?: (secretRef: string) => Promise<string>;
 }
 
 /** Inputs supplied by the authenticated access endpoint. */
@@ -215,7 +221,7 @@ export async function issueLeaseAccessGrant(
     access = {
       protocol,
       host: "simulator.invalid",
-      port: protocol === "ssh" ? 22 : 3389,
+      port: protocol === "ssh" ? 22 : protocol === "vnc" ? 5900 : 3389,
       username: "simulator",
       hostKeyFingerprint: protocol === "ssh" ? "SIMULATOR_ONLY" : null,
       expiresAt: new Date(expires).toISOString(),
@@ -227,7 +233,9 @@ export async function issueLeaseAccessGrant(
   }
   else
   {
-    if (!ports.readPrivateKey || !context.accessSecretRef)
+    const reader: ((secretRef: string) => Promise<string>) | undefined =
+      protocol === "vnc" ? ports.readVncPassword : ports.readPrivateKey;
+    if (!reader || !context.accessSecretRef)
     {
       throw new LeaseAccessIssueError("access_material_unavailable");
     }
@@ -240,9 +248,11 @@ export async function issueLeaseAccessGrant(
       string,
       unknown
     >;
-    const privateKey: string = await ports.readPrivateKey(
-      context.accessSecretRef,
-    );
+    const secret: string = await reader(context.accessSecretRef);
+    if (protocol === "vnc" && !/^[A-Za-z0-9_-]{8}$/.test(secret))
+    {
+      throw new LeaseAccessIssueError("access_material_unavailable");
+    }
     access = {
       protocol,
       host: endpoint.host,
@@ -251,7 +261,9 @@ export async function issueLeaseAccessGrant(
       hostKeyFingerprint: endpoint.hostKeyFingerprint,
       expiresAt: new Date(expires).toISOString(),
     };
-    authentication = { kind: "ephemeral_private_key", privateKey };
+    authentication = protocol === "vnc"
+      ? { kind: "ephemeral_password", password: secret }
+      : { kind: "ephemeral_private_key", privateKey: secret };
   }
 
   const grant: LeaseAccessGrant = AccessGrantSchema.parse({

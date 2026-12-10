@@ -1,13 +1,16 @@
 import https from "node:https";
 import { readFile } from "node:fs/promises";
 import type { z } from "zod";
-import type { VmAllocationIdentity } from "@hitchlet/contracts/internal";
+import {
+  VM_RUNTIME_REQUEST_BYTES,
+  type VmAllocationIdentity,
+  type VmRuntimeExchangeResult,
+} from "@hitchlet/contracts/internal";
 import { equalSecret } from "./canonical.js";
 import { withCommandDeadline } from "./command-exec.js";
 import type { FileJournal } from "./journal.js";
 import type { ServerConfig } from "./server.js";
 
-const MAX_BODY_BYTES = 256 * 1024;
 const HTTP_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_ACTION_DEADLINE_MS = 240_000;
 
@@ -28,23 +31,130 @@ type ActionRequest<A> = Binding & {
   deadline: string;
   action: A;
 };
-/** Shared transport for the two concrete VM drivers, not a provider registry. */
-export async function createVmRuntimeServer<
+type VmRuntimeProtocol<A, R, F> = {
+  actionRequest: z.ZodType<ActionRequest<A>>;
+  actionResponse: z.ZodType;
+  factsRequest: z.ZodType<Binding>;
+  factsResponse: z.ZodType;
+  identity(action: A): VmAllocationIdentity;
+  execute(action: A): Promise<R>;
+  facts(): Promise<F>;
+};
+
+/** Applies the same identity, ordering and reply rules across Runtime transports. */
+export function createVmRuntimeOperations<
   A,
   R,
   F extends { nativeRuntimeNamespaceId: string },
 >(
-  config: VmRuntimeServerConfig,
+  config: Pick<
+    VmRuntimeServerConfig,
+    "installationId" | "runtimeIdentityId" | "nativeRuntimeNamespaceId"
+  >,
   journal: FileJournal,
-  protocol: {
-    backend: "tart" | "hyperv";
-    actionRequest: z.ZodType<ActionRequest<A>>;
-    actionResponse: z.ZodType;
-    factsRequest: z.ZodType<Binding>;
-    factsResponse: z.ZodType;
-    identity(action: A): VmAllocationIdentity;
-    execute(action: A): Promise<R>;
-    facts(): Promise<F>;
+  protocol: VmRuntimeProtocol<A, R, F>,
+) {
+  const { installationId, runtimeIdentityId, nativeRuntimeNamespaceId } =
+    config;
+  const allocationTails = new Map<string, Promise<unknown>>();
+  const bound = (input: Binding) =>
+    input.installationId === installationId &&
+    input.runtimeIdentityId === runtimeIdentityId;
+
+  return {
+    async facts(json: unknown): Promise<VmRuntimeExchangeResult> {
+      const parsed = protocol.factsRequest.safeParse(json);
+      if (!parsed.success) return { status: 400 };
+      if (!bound(parsed.data)) return { status: 409 };
+      try {
+        const facts = await protocol.facts();
+        if (facts.nativeRuntimeNamespaceId !== nativeRuntimeNamespaceId)
+          return { status: 409 };
+        return {
+          status: 200,
+          body: protocol.factsResponse.parse({
+            requestNonce: parsed.data.requestNonce,
+            installationId,
+            runtimeIdentityId,
+            facts,
+          }),
+        };
+      } catch {
+        return { status: 409 };
+      }
+    },
+
+    async action(json: unknown): Promise<VmRuntimeExchangeResult> {
+      const parsed = protocol.actionRequest.safeParse(json);
+      if (!parsed.success) return { status: 400 };
+      const { requestNonce, action, controllerEpoch, deadline } = parsed.data;
+      if (!bound(parsed.data)) return { status: 409 };
+      const deadlineMs = Date.parse(deadline);
+      const now = Date.now();
+      if (deadlineMs <= now) return { status: 408 };
+      if (deadlineMs > now + MAX_ACTION_DEADLINE_MS) return { status: 400 };
+
+      const checkDeadline = () => {
+        if (deadlineMs <= Date.now())
+          throw new Error("vm_action_deadline_expired");
+      };
+      try {
+        const { allocationId } = protocol.identity(action);
+        const prior = allocationTails.get(allocationId) ?? Promise.resolve();
+        const run = prior.then(async () => {
+          checkDeadline();
+          await journal.serialize(async () => {
+            checkDeadline();
+            if (controllerEpoch < journal.epoch)
+              throw new Error("stale_controller_epoch");
+            if (controllerEpoch > journal.epoch) {
+              journal.setEpoch(controllerEpoch);
+              await journal.save();
+            }
+          });
+          checkDeadline();
+          return withCommandDeadline(deadlineMs, () =>
+            protocol.execute(action),
+          );
+        });
+        const tail = run.catch(() => undefined);
+        allocationTails.set(allocationId, tail);
+        let result;
+        try {
+          result = await run;
+        } finally {
+          if (allocationTails.get(allocationId) === tail)
+            allocationTails.delete(allocationId);
+        }
+        return {
+          status: 200,
+          body: protocol.actionResponse.parse({
+            requestNonce,
+            installationId,
+            runtimeIdentityId,
+            result,
+          }),
+        };
+      } catch (error) {
+        return {
+          status:
+            error instanceof Error &&
+            error.message === "vm_action_deadline_expired"
+              ? 408
+              : 409,
+        };
+      }
+    },
+  };
+}
+
+/** Authenticates HTTP requests and delegates their validated operation to the local driver. */
+export async function createVmRuntimeServer(
+  config: VmRuntimeServerConfig,
+  backend: "tart" | "hyperv",
+  operations: {
+    facts(input: unknown): Promise<VmRuntimeExchangeResult>;
+    action(input: unknown): Promise<VmRuntimeExchangeResult>;
   },
 ): Promise<https.Server> {
   const [tokenText, ca, cert, key] = await Promise.all([
@@ -54,21 +164,21 @@ export async function createVmRuntimeServer<
     readFile(config.keyFile),
   ]);
   const token = tokenText.trim();
-  const allocationTails = new Map<string, Promise<unknown>>();
   if (!token || token.includes("\n"))
     throw new Error("Runtime Agent token file is empty or invalid");
+  const paths = {
+    actions: `/v1/${backend}/actions`,
+    facts: `/v1/${backend}/facts`,
+  };
 
   const server = https.createServer(
     { key, cert, ca, requestCert: true, rejectUnauthorized: true },
     (request, response) => {
       void (async () => {
-        if (request.method !== "POST") {
-          reply(response, 404);
-          return;
-        }
+        const action = request.url === paths.actions;
         if (
-          request.url !== `/v1/${protocol.backend}/actions` &&
-          request.url !== `/v1/${protocol.backend}/facts`
+          request.method !== "POST" ||
+          (!action && request.url !== paths.facts)
         ) {
           reply(response, 404);
           return;
@@ -81,7 +191,6 @@ export async function createVmRuntimeServer<
           reply(response, 401);
           return;
         }
-
         const raw = await readBoundedBody(request);
         if (raw === "too_large") {
           reply(response, 413);
@@ -94,113 +203,10 @@ export async function createVmRuntimeServer<
           reply(response, 400);
           return;
         }
-
-        if (request.url === `/v1/${protocol.backend}/facts`) {
-          const parsed = protocol.factsRequest.safeParse(json);
-          if (!parsed.success) {
-            reply(response, 400);
-            return;
-          }
-          if (
-            parsed.data.installationId !== config.installationId ||
-            parsed.data.runtimeIdentityId !== config.runtimeIdentityId
-          ) {
-            reply(response, 409);
-            return;
-          }
-          try {
-            const observedFacts = await protocol.facts();
-            if (
-              observedFacts.nativeRuntimeNamespaceId !==
-              config.nativeRuntimeNamespaceId
-            )
-              throw new Error("native_namespace_mismatch");
-            const result = protocol.factsResponse.parse({
-              requestNonce: parsed.data.requestNonce,
-              installationId: config.installationId,
-              runtimeIdentityId: config.runtimeIdentityId,
-              facts: observedFacts,
-            });
-            reply(response, 200, result);
-          } catch {
-            reply(response, 409);
-          }
-          return;
-        }
-
-        const parsed = protocol.actionRequest.safeParse(json);
-        if (!parsed.success) {
-          reply(response, 400);
-          return;
-        }
-        if (
-          parsed.data.installationId !== config.installationId ||
-          parsed.data.runtimeIdentityId !== config.runtimeIdentityId
-        ) {
-          reply(response, 409);
-          return;
-        }
-        const requestedDeadline = Date.parse(parsed.data.deadline);
-        if (requestedDeadline <= Date.now()) {
-          reply(response, 408);
-          return;
-        }
-        if (requestedDeadline > Date.now() + MAX_ACTION_DEADLINE_MS) {
-          reply(response, 400);
-          return;
-        }
-
-        try {
-          const action = parsed.data.action;
-          const allocationId = protocol.identity(action).allocationId;
-          const prior = allocationTails.get(allocationId) ?? Promise.resolve();
-          const run = prior.then(async () => {
-            if (Date.parse(parsed.data.deadline) <= Date.now())
-              throw new Error("vm_action_deadline_expired");
-            await journal.serialize(async () => {
-              if (Date.parse(parsed.data.deadline) <= Date.now())
-                throw new Error("vm_action_deadline_expired");
-              if (parsed.data.controllerEpoch < journal.epoch)
-                throw new Error("stale_controller_epoch");
-              if (parsed.data.controllerEpoch > journal.epoch) {
-                journal.setEpoch(parsed.data.controllerEpoch);
-                await journal.save();
-              }
-            });
-            if (Date.parse(parsed.data.deadline) <= Date.now())
-              throw new Error("vm_action_deadline_expired");
-            return withCommandDeadline(Date.parse(parsed.data.deadline), () =>
-              protocol.execute(action),
-            );
-          });
-          const tail = run.catch(() => undefined);
-          allocationTails.set(allocationId, tail);
-          let result: Awaited<typeof run>;
-          try {
-            result = await run;
-          } finally {
-            if (allocationTails.get(allocationId) === tail)
-              allocationTails.delete(allocationId);
-          }
-          reply(
-            response,
-            200,
-            protocol.actionResponse.parse({
-              requestNonce: parsed.data.requestNonce,
-              installationId: config.installationId,
-              runtimeIdentityId: config.runtimeIdentityId,
-              result,
-            }),
-          );
-        } catch (error) {
-          reply(
-            response,
-            error instanceof Error &&
-              error.message === "vm_action_deadline_expired"
-              ? 408
-              : 409,
-          );
-        }
+        const result = action
+          ? await operations.action(json)
+          : await operations.facts(json);
+        reply(response, result.status, result.body);
       })().catch(() => {
         if (!response.headersSent) reply(response, 500);
       });
@@ -220,7 +226,7 @@ async function readBoundedBody(
   for await (const chunk of request) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += bytes.byteLength;
-    if (size > MAX_BODY_BYTES) return "too_large";
+    if (size > VM_RUNTIME_REQUEST_BYTES) return "too_large";
     chunks.push(bytes);
   }
   return Buffer.concat(chunks).toString("utf8");

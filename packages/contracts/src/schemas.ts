@@ -170,12 +170,15 @@ export const LeaseRequestSchema = z
   .strict();
 export const AccessRequestSchema = z
   .object({
-    protocol: z.enum(["ssh", "rdp", "none"]),
+    protocol: z.enum(["ssh", "rdp", "vnc", "none"]),
     clientPublicKey: z.string().trim().min(32).max(16_384).optional(),
   })
   .strict()
   .refine((v) => v.protocol !== "none" || v.clientPublicKey === undefined, {
     message: "No-access requests do not supply an interactive public key",
+  })
+  .refine((v) => v.protocol !== "vnc" || v.clientPublicKey === undefined, {
+    message: "VNC requests use a lease password",
   });
 export const AcquireRequestSchema = z
   .object({
@@ -794,7 +797,7 @@ export const AccessGrantSchema: z.ZodType<AccessGrant> = z
     generation: positiveInt,
     access: z
       .object({
-        protocol: z.enum(["ssh", "rdp"]),
+        protocol: z.enum(["ssh", "rdp", "vnc"]),
         host: z.string().min(1),
         port: positiveInt.max(65535),
         username: z.string().min(1),
@@ -846,7 +849,7 @@ export const ImageArtifactViewSchema: z.ZodType<ImageArtifactView> = z
     architecture: z.enum(["amd64", "arm64"]),
     guestOs: z.enum(["linux", "windows", "macos"]),
     digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    accessProtocols: z.array(z.enum(["ssh", "rdp"])),
+    accessProtocols: z.array(z.enum(["ssh", "rdp", "vnc"])),
   })
   .strict();
 export const ImageVersionViewSchema: z.ZodType<ImageVersionView> = z

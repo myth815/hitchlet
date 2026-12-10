@@ -19,6 +19,7 @@
     "test": "pnpm build && vitest run"
   },
   "dependencies": {
+    "@hitchlet/contracts": "workspace:*",
     "ssh2": "1.17.0"
   },
   "devDependencies": {

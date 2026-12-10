@@ -1,0 +1,211 @@
+import { randomUUID } from "node:crypto";
+import type { Duplex } from "node:stream";
+import { createWebSocketStream, type WebSocket } from "ws";
+
+type Device = {
+  readonly credential: string;
+  readonly control: WebSocket;
+  readonly commands: ReadonlySet<string>;
+  cleanupOnly: boolean;
+  readonly requests: Map<string, Request>;
+  readonly streams: Map<Duplex, boolean>;
+};
+
+type Request = {
+  readonly cleanup: boolean;
+  readonly accept: (connection: Duplex) => void;
+  readonly cancel: (error: unknown) => void;
+};
+
+type DeviceCommand = { readonly type: string; readonly id: string };
+
+/** Owns the authenticated control sessions and their outbound data streams. */
+export class DeviceChannels {
+  private readonly devices = new Map<string, Device>();
+  private readonly pending = new Map<string, Device>();
+
+  public connect(
+    enrollmentId: string,
+    credential: string,
+    control: WebSocket,
+    commands: readonly string[],
+    cleanupOnly: boolean,
+  ) {
+    const previous = this.devices.get(enrollmentId);
+    const device: Device = {
+      credential,
+      control,
+      commands: new Set(commands),
+      cleanupOnly,
+      requests: new Map(),
+      streams: new Map(),
+    };
+    this.devices.set(enrollmentId, device);
+    previous?.control.close(1000, "Device channel replaced");
+    control.once("close", () => {
+      if (this.devices.get(enrollmentId) === device)
+        this.devices.delete(enrollmentId);
+      const error = new Error("Device disconnected");
+      for (const request of device.requests.values()) request.cancel(error);
+      for (const stream of device.streams.keys()) stream.destroy(error);
+    });
+  }
+
+  public update(
+    enrollmentId: string,
+    control: WebSocket,
+    cleanupOnly: boolean,
+  ) {
+    const device = this.devices.get(enrollmentId);
+    if (device?.control !== control || device.cleanupOnly === cleanupOnly)
+      return;
+    device.cleanupOnly = cleanupOnly;
+    if (!cleanupOnly) return;
+    const error = new Error("Device retired");
+    for (const request of device.requests.values()) {
+      if (!request.cleanup) request.cancel(error);
+    }
+    for (const [stream, cleanup] of device.streams) {
+      if (!cleanup) stream.destroy(error);
+    }
+  }
+
+  public commandState(
+    enrollmentId: string,
+    commands: readonly string[],
+  ): "ready" | "offline" | "driver_unavailable" {
+    const device = this.devices.get(enrollmentId);
+    if (
+      !device ||
+      device.cleanupOnly ||
+      device.control.readyState !== device.control.OPEN
+    )
+      return "offline";
+    return commands.every((command) => device.commands.has(command))
+      ? "ready"
+      : "driver_unavailable";
+  }
+
+  public call<T>(
+    enrollmentId: string,
+    command: (id: string) => DeviceCommand,
+    signal: AbortSignal,
+    options: {
+      request: object;
+      maxBytes: number;
+      decode: (value: unknown) => T;
+      cleanup?: boolean;
+    },
+  ): Promise<T> {
+    return this.openStream(
+      enrollmentId,
+      command,
+      signal,
+      async (stream) => {
+        const request = Buffer.from(JSON.stringify(options.request));
+        await new Promise<void>((resolve, reject) =>
+          stream.write(request, (error) => (error ? reject(error) : resolve())),
+        );
+        return options.decode(await this.readJson(stream, options.maxBytes));
+      },
+      options.cleanup,
+    );
+  }
+
+  private async readJson(stream: Duplex, maxBytes: number): Promise<unknown> {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of stream) {
+      const bytes = Buffer.from(chunk);
+      size += bytes.length;
+      if (size > maxBytes) throw new Error("Invalid device operation receipt");
+      chunks.push(bytes);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  }
+
+  public async openStream<T>(
+    enrollmentId: string,
+    command: (id: string) => DeviceCommand,
+    signal: AbortSignal,
+    use: (stream: Duplex) => Promise<T>,
+    cleanup = false,
+  ): Promise<T> {
+    signal.throwIfAborted();
+    const device = this.devices.get(enrollmentId);
+    if (!device || device.control.readyState !== device.control.OPEN)
+      throw new Error("Device channel is offline");
+    if (device.cleanupOnly && !cleanup)
+      throw new Error("Retired device is available for cleanup only");
+
+    const id = randomUUID();
+    const frame = command(id);
+    if (!device.commands.has(frame.type))
+      throw new Error("Device does not support " + frame.type);
+
+    let stream: Duplex | undefined;
+    let abort: (() => void) | undefined;
+    const clearRequest = () => {
+      this.pending.delete(id);
+      device.requests.delete(id);
+    };
+    try {
+      stream = await new Promise<Duplex>((resolve, reject) => {
+        const cancel = (error: unknown) => {
+          clearRequest();
+          reject(error);
+        };
+        abort = () => cancel(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+        device.requests.set(id, {
+          cleanup,
+          accept(connection) {
+            clearRequest();
+            device.streams.set(connection, cleanup);
+            resolve(connection);
+          },
+          cancel,
+        });
+        this.pending.set(id, device);
+        device.control.send(JSON.stringify(frame), (error) => {
+          if (error) cancel(error);
+        });
+      });
+      if (abort) signal.removeEventListener("abort", abort);
+      const relay = stream;
+      const close = () => relay.destroy(new Error("Device connection closed"));
+      signal.addEventListener("abort", close, { once: true });
+      try {
+        signal.throwIfAborted();
+        return await use(relay);
+      } finally {
+        signal.removeEventListener("abort", close);
+      }
+    } finally {
+      if (abort) signal.removeEventListener("abort", abort);
+      clearRequest();
+      if (stream) {
+        device.streams.delete(stream);
+        stream.destroy();
+      }
+    }
+  }
+
+  public accept(id: string, credential: string, socket: WebSocket): boolean {
+    const device = this.pending.get(id);
+    const request = device?.requests.get(id);
+    if (
+      !device ||
+      device.credential !== credential ||
+      device.control.readyState !== device.control.OPEN ||
+      !request
+    )
+      return false;
+    const stream = createWebSocketStream(socket, { highWaterMark: 64 * 1024 });
+    stream.on("error", () => {
+      // Requests and relays observe the stream error through their own readers.
+    });
+    request.accept(stream);
+    return true;
+  }
+}

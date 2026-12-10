@@ -1,6 +1,16 @@
+import type { DeviceDockerChannels } from "./device-docker-channels.js";
+import type { DeviceVmRuntime } from "./device-vm-runtime.js";
+import {
+  inspectRecoveredHyperVGuest,
+  recoverHyperVGuestAddress,
+} from "../hyperv/hyperv-guest-recovery.js";
+import {
+  hyperVSshKeyFingerprint,
+  probeHyperVInfrastructure,
+} from "@hitchlet/provider-hyperv/ssh-readiness";
 import type {
   DirectDockerEvidence,
-  EngineDeploymentTarget,
+  SshEngineDeploymentTarget,
 } from "@hitchlet/contracts/admin";
 import {
   enrollmentManagementKey,
@@ -45,6 +55,11 @@ export class DockerSshConnections {
     storage: Storage,
     private readonly secrets: { get(ref: string): Promise<string> },
     private readonly ssh: HostEnrollmentSshConnection = new HostEnrollmentSshConnection(),
+    private readonly devices?: DeviceDockerChannels,
+    private readonly hyperVRecovery?: {
+      devices: Pick<DeviceVmRuntime, "forRevision">;
+      probeGuest?: typeof probeHyperVInfrastructure;
+    },
   ) {
     this.bindings = new SQLiteRuntimeBindings(storage);
     this.connections = new SQLiteProviderConnectionStore(storage);
@@ -56,7 +71,7 @@ export class DockerSshConnections {
    * @param expectedEngineId - Native identity observed by the installer.
    */
   public async discover(
-    target: EngineDeploymentTarget,
+    target: SshEngineDeploymentTarget,
     expectedEngineId: string,
   ): Promise<void> {
     const reference: string = hostEnrollmentSecretRef(target.enrollmentId);
@@ -101,11 +116,116 @@ export class DockerSshConnections {
    * @param revisionId - Connection revision associated with the operation.
    * @returns Native Docker transport.
    */
-  public async forRevision(revisionId: string): Promise<DockerEngineTransport> {
-    const binding = await this.bindings.dockerSshRevision(revisionId);
-    if (!binding)
-      throw new Error("Frozen Docker SSH connection is unavailable");
+  public async forRevision(
+    revisionId: string,
+    cleanup = false,
+  ): Promise<DockerEngineTransport> {
+    const device =
+      this.devices && (await this.bindings.dockerDeviceRevision(revisionId));
+    if (device)
+      return this.devices!.transport(
+        device.enrollmentId,
+        device.engineId,
+        cleanup,
+      );
+    const binding = await this.bindings.dockerSshRevision(revisionId, cleanup);
+    if (!binding) throw new Error("Frozen Docker connection is unavailable");
     return this.transport(binding);
+  }
+
+  /** Proves absence of the original guest VM without dialing an obsolete address. */
+  public async missingGuest(
+    revisionId: string,
+    controllerEpoch: number,
+    deadlineMs: number,
+    removeOrphanedDisks = false,
+  ) {
+    const binding = await this.bindings.dockerSshRevision(revisionId, true);
+    if (!binding || !("guest" in binding) || !this.hyperVRecovery) return;
+    const { guest } = binding;
+    const result = await inspectRecoveredHyperVGuest(
+      this.hyperVRecovery.devices,
+      guest,
+      controllerEpoch,
+      deadlineMs,
+      removeOrphanedDisks ? "remove_orphaned_disks" : "inspect",
+    );
+    if (result.presence === "absent" && result.absentVmId === guest.vmId)
+      return guest;
+  }
+
+  /** Rebinds the socket for a claimed cleanup using only the guest's current native address. */
+  public async forRecoveredGuest(
+    revisionId: string,
+    controllerEpoch: number,
+    deadlineMs: number,
+  ) {
+    const binding = await this.bindings.dockerSshRevision(revisionId, true);
+    if (!binding || !("guest" in binding) || !this.hyperVRecovery)
+      throw new Error("The retired Hyper-V guest binding is unavailable");
+    const verify = this.hyperVRecovery.probeGuest ?? probeHyperVInfrastructure;
+    const guestHost = await recoverHyperVGuestAddress(
+      this.hyperVRecovery.devices,
+      binding.guest,
+      controllerEpoch,
+      deadlineMs,
+      async (host, expires) =>
+        this.withTarget(
+          { ...binding, guest: { ...binding.guest, guestHost: host } },
+          (endpoint, privateKey) =>
+            verify({
+              ...endpoint,
+              username: binding.guest.ssh.username,
+              hostPublicKey: endpoint.hostKey,
+              privateKey,
+              hostKeyFingerprint: hyperVSshKeyFingerprint(endpoint.hostKey),
+              clientPublicKeyFingerprint: hyperVSshKeyFingerprint(
+                privateKey,
+                true,
+              ),
+              deadlineMs: expires,
+            }),
+          AbortSignal.timeout(Math.max(1, expires - Date.now())),
+          expires,
+        ),
+    );
+    return {
+      guestHost,
+      previousGuestHost: binding.guest.guestHost,
+      transport: this.transport({
+        ...binding,
+        guest: { ...binding.guest, guestHost },
+      }),
+    };
+  }
+
+  public async deviceStorage(
+    revisionId: string,
+    controllerEpoch: number,
+    request: import("@hitchlet/contracts/internal").RuntimeStorageRequest,
+  ) {
+    if (!this.devices || request.inventory || request.mounts.length)
+      return undefined;
+    const binding = await this.bindings.dockerDeviceRevision(revisionId);
+    if (!binding) return undefined;
+    if (binding.engineId !== request.nativeEngineId)
+      throw new Error("Docker capacity request targets a different Engine");
+    const facts = await this.devices.disk(
+      binding.enrollmentId,
+      binding.engineId,
+    );
+    return {
+      requestId: request.requestId,
+      installationId: request.installationId,
+      runtimeIdentityId: request.runtimeIdentityId,
+      nativeEngineId: request.nativeEngineId,
+      controllerEpoch,
+      observedAtMs: facts.observedAtMs,
+      receivedAtMs: Date.now(),
+      inventory: null,
+      mounts: [],
+      imageStore: { root: facts.root, availableMiB: facts.availableMiB },
+    };
   }
 
   /**
@@ -118,7 +238,7 @@ export class DockerSshConnections {
   ): Promise<DockerCacheRuntime> {
     const revisionId = await this.bindings.dockerImageCacheRevision(operation);
     if (!revisionId)
-      throw new Error("Docker cache target has no current SSH revision");
+      throw new Error("Docker cache target has no current revision");
     return {
       transport: await this.forRevision(revisionId),
       environmentId: operation.providerEndpointId,
@@ -132,7 +252,15 @@ export class DockerSshConnections {
    * @returns Engine identity, versions and inventory.
    */
   public async probe(revisionId: string): Promise<DirectDockerEvidence> {
-    return probeDirectDocker(await this.forRevision(revisionId));
+    const device =
+      this.devices && (await this.bindings.dockerDeviceRevision(revisionId));
+    return device
+      ? probeDirectDocker(
+          this.devices!.transport(device.enrollmentId, device.engineId),
+          device.engineId,
+          "device",
+        )
+      : probeDirectDocker(await this.forRevision(revisionId));
   }
 
   /**
@@ -211,6 +339,7 @@ export class DockerSshConnections {
     binding: DockerSshRevision,
     use: (endpoint: PinnedGuestSocket, key: string) => Promise<T>,
     signal?: AbortSignal,
+    deadlineMs = Date.now() + 10_000,
   ): Promise<T> {
     signal?.throwIfAborted();
     const secret = await this.secrets.get(binding.secretVersionRef);
@@ -226,7 +355,7 @@ export class DockerSshConnections {
               vmId: guest.vmId,
               guestHost: guest.guestHost,
               profile: guest.relay,
-              deadlineMs: Date.now() + 10_000,
+              deadlineMs,
             })
           : { host: guest.guestHost, port: 22 };
       signal?.throwIfAborted();

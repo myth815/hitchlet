@@ -124,7 +124,7 @@ export const SystemProfileSettingsSchema = z.discriminatedUnion("enabled", [
   z
     .object({
       enabled: z.literal(true),
-      source: ToolPackOciSourceSchema,
+      source: ToolPackOciSourceSchema.optional(),
       intervalSeconds: z.number().int().min(1).max(60),
     })
     .strict(),
@@ -134,6 +134,7 @@ export type SystemProfileSettings = z.infer<typeof SystemProfileSettingsSchema>;
 export const SystemProfileStatusSchema = z
   .object({
     available: z.boolean(),
+    agentManaged: z.literal(true).optional(),
     enabled: z.boolean(),
     intervalSeconds: z.number().int().min(1).max(60),
     release: SystemProfileReleaseSchema.nullable(),

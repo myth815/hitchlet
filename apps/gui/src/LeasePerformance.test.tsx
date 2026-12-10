@@ -74,6 +74,11 @@ it.each([
       expect(writes).toEqual([
         { enabled: false, intervalSeconds: 5, retentionDays: 7 },
       ]);
+      expect(host.querySelector("h3 + p[role=status]")?.textContent).toBe(
+        "已关闭",
+      );
+      expect(host.querySelector("figure")).toBeNull();
+      expect(host.querySelector(".profile-time-range")).toBeNull();
     } finally {
       await act(async () => root.unmount());
       host.remove();
@@ -207,11 +212,12 @@ it("hides the old OOM history while loading a different time range", async () =>
       root.render(<LeasePerformance client={client} ticketId="fixture" />),
     );
     expect(host.textContent).toContain("内存达到容器上限（OOM）");
-    await act(async () => {
-      const select = host.querySelector("select")!;
-      select.value = "3600000";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    expect(host.querySelector("select")).toBeNull();
+    const hour = host.querySelector<HTMLInputElement>(
+      'input[type="radio"][value="3600000"]',
+    )!;
+    await act(async () => hour.click());
+    expect(hour.checked).toBe(true);
     expect(host.textContent).not.toContain("内存达到容器上限（OOM）");
     await act(async () =>
       shortHistory.resolve(
@@ -340,11 +346,13 @@ it("keeps a real sampling gap open in a downsampled 30-day curve", async () => {
     await act(async () =>
       root.render(<LeasePerformance client={client} ticketId="fixture" />),
     );
-    const select = host.querySelector("select")!;
-    await act(async () => {
-      select.value = "2592000000";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await act(async () =>
+      host
+        .querySelector<HTMLInputElement>(
+          'input[type="radio"][value="2592000000"]',
+        )!
+        .click(),
+    );
     expect(segments).toHaveLength(1);
   } finally {
     await act(async () => root.unmount());

@@ -1,6 +1,7 @@
 import type {
     CleanupReceipt,
     Inspection,
+    MissingParentCleanup,
     OwnedResource,
     ProvisionPlan,
 } from "@hitchlet/execution-contract";
@@ -79,6 +80,12 @@ export interface CleanupRecoveryEffects
      */
     destroy(plan: ProvisionPlan, resource: OwnedResource): Promise<CleanupReceipt | void>;
     /**
+     * Checks and settles independent effects when a containing VM is natively absent.
+     * @param plan - Original cleanup plan with its persisted resource journal.
+     * @returns Native containment and independent cleanup evidence, when applicable.
+     */
+    reconcileMissingParent?(plan: ProvisionPlan): Promise<MissingParentCleanup | undefined>;
+    /**
      * Persists the reason cleanup cannot safely finish.
      * @param reason - Optional reason cleanup was deferred.
      */
@@ -103,6 +110,8 @@ export type VerifiedCleanupEvidence = Readonly<{
     resources?: readonly Readonly<Pick<OwnedResource, "id" | "kind" | "ownership">>[];
     /** Receipts returned by provider destruction operations. */
     destructionReceipts?: readonly CleanupReceipt[];
+    /** The alternate native evidence that proves a contained allocation's absence. */
+    containment?: Omit<MissingParentCleanup, "destructionReceipts">;
 }>;
 
 /** Result of reconciling the original create intent before returning an allocation. */
@@ -156,6 +165,29 @@ export async function recoverCleanup(
     const basePlan: ProvisionPlan = await effects.createPlan();
     const journaledResources: readonly OwnedResource[] = await effects.journaledResources(basePlan);
     const createPlan: ProvisionPlan = await effects.cleanupPlan(journaledResources);
+    if (effects.reconcileMissingParent && !(await effects.hasUnknownCreateEffects()))
+    {
+        const recovered: MissingParentCleanup | undefined = await effects.reconcileMissingParent(createPlan);
+        if (recovered)
+        {
+            const { destructionReceipts, ...containment }: MissingParentCleanup = recovered;
+            const { identity }: ProvisionPlan = createPlan;
+            return {
+                state: "verified_absent",
+                evidence: {
+                    verifiedAbsentAtMs: effects.now(),
+                    containment,
+                    inventory: {
+                        completeness: "complete",
+                        identity,
+                        runtime: { runtimeIdentityId: identity.runtimeIdentityId, connectionRevisionId: identity.connectionRevisionId },
+                    },
+                    resources: journaledResources.map(({ id, kind, ownership }: OwnedResource) => ({ id, kind, ownership })),
+                    destructionReceipts,
+                },
+            };
+        }
+    }
     let inspection: Inspection = await effects.inspect(createPlan);
     if (inspection.presence === "unknown" && inspection.reason === "runtime_identity_mismatch")
     {

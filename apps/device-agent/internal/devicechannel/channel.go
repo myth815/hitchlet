@@ -4,6 +4,8 @@ package devicechannel
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -35,6 +37,32 @@ func (client Client) dial(ctx context.Context, path string) (*websocket.Conn, er
 		_ = response.Body.Close()
 	}
 	return socket, err
+}
+
+// OpenArtifact reads an immutable release from the enrolled Controller origin.
+func (client Client) OpenArtifact(ctx context.Context, path string) (io.ReadCloser, error) {
+	address := client.origin
+	if address.Scheme == "wss" {
+		address.Scheme = "https"
+	} else {
+		address.Scheme = "http"
+	}
+	address.Path = path
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	httpClient := *http.DefaultClient
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := httpClient.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode != http.StatusOK {
+		response.Body.Close()
+		return nil, fmt.Errorf("Controller artifact download: HTTP %d", response.StatusCode)
+	}
+	return response.Body, nil
 }
 
 // Control has one reader and one writer, independent of streams opened for its commands.
@@ -69,18 +97,34 @@ func (control *Control) Close() error {
 	return control.socket.Close()
 }
 
-func (client Client) SendReceipt(ctx context.Context, path string, receipt any) error {
-	payload, err := json.Marshal(receipt)
-	if err != nil {
-		return err
-	}
-	socket, err := client.dial(ctx, path)
+// Respond reads one bounded JSON request and sends the operation receipt on the same stream.
+func (client Client) Respond(ctx context.Context, id string, maxRequestBytes int64, handle func([]byte) (any, error)) error {
+	socket, err := client.dial(ctx, streamPath(id))
 	if err != nil {
 		return err
 	}
 	defer socket.Close()
 	stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
 	defer stop()
+	socket.SetReadLimit(maxRequestBytes)
+	if err := socket.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	kind, data, err := socket.ReadMessage()
+	if err != nil {
+		return err
+	}
+	if kind != websocket.BinaryMessage {
+		return errors.New("expected binary JSON device request")
+	}
+	receipt, err := handle(data)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(receipt)
+	if err != nil {
+		return err
+	}
 	if err := socket.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
 	}
@@ -92,9 +136,9 @@ func (client Client) SendReceipt(ctx context.Context, path string, receipt any) 
 
 // Relay connects a local binary stream to the Controller. Cancelling the session
 // closes both ends. The setup deadline applies only to opening the WebSocket.
-func (client Client) Relay(ctx, setup context.Context, path string, local io.ReadWriteCloser) error {
+func (client Client) Relay(ctx, setup context.Context, id string, local io.ReadWriteCloser) error {
 	defer local.Close()
-	socket, err := client.dial(setup, path)
+	socket, err := client.dial(setup, streamPath(id))
 	if err != nil {
 		return err
 	}
@@ -138,6 +182,10 @@ func (client Client) Relay(ctx, setup context.Context, path string, local io.Rea
 			return closeStream(socket)
 		}
 	}
+}
+
+func streamPath(id string) string {
+	return "/v1/devices/streams/" + id
 }
 
 func closeStream(socket *websocket.Conn) error {

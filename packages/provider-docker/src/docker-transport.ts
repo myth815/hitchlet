@@ -26,18 +26,18 @@ export interface DockerEngineTransport {
 }
 
 /** Runs one HTTP connection over a pinned, privileged SSH channel to Docker's local socket. */
-export type DockerSshChannel = (
+export type DockerSocketChannel = (
   use: (stream: Duplex) => Promise<void>,
   signal: AbortSignal,
 ) => Promise<void>;
 
 /** Reuses Node's HTTP parser for the Docker socket, including chunked and binary responses. */
-export class SshDockerTransport implements DockerEngineTransport {
+export class DockerSocketTransport implements DockerEngineTransport {
   /**
    * Binds the socket channel factory for a single host enrollment.
-   * @param open - Factory that waits for the returned callback before closing SSH.
+   * @param open - Factory that waits for the returned callback before closing the connection.
    */
-  public constructor(private readonly open: DockerSshChannel) {}
+  public constructor(private readonly open: DockerSocketChannel) {}
 
   /** @inheritdoc */
   public send(input: DockerEngineRequest): Promise<Response> {
@@ -124,3 +124,7 @@ export class SshDockerTransport implements DockerEngineTransport {
     return new Response(body, { status, headers });
   }
 }
+
+/** Direct Docker connection over an authenticated SSH stream. */
+export class SshDockerTransport extends DockerSocketTransport {}
+export type DockerSshChannel = DockerSocketChannel;

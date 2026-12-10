@@ -17,11 +17,13 @@ export function EngineDeploymentPanel({
   machineId,
   connected,
   onRegistered,
+  deviceService = false,
 }: {
   readonly client: HitchletClient;
   readonly machineId: string;
   readonly connected: boolean;
   readonly onRegistered: () => void;
+  readonly deviceService?: boolean;
 }): React.JSX.Element | null {
   const load = React.useCallback(
     () => client.admin.inventory.engineDeployment(machineId),
@@ -59,8 +61,12 @@ export function EngineDeploymentPanel({
       ) : null}
       {operation?.phase === "registered" ? (
         <p role="status">
-          Docker Engine {operation.engineVersion} 已登记（SSH
-          直连）。接单资格可在引擎节点查看。
+          Docker Engine {operation.engineVersion} 已登记
+          {operation.ownership === "managed"
+            ? " · Hitchlet 托管"
+            : operation.ownership === "attached"
+              ? " · 接入已有引擎"
+              : ""}
         </p>
       ) : null}
       {operation?.issue ? <p role="alert">{issues[operation.issue]}</p> : null}
@@ -81,7 +87,11 @@ export function EngineDeploymentPanel({
               });
           }}
         >
-          {operation ? "检查并继续部署" : "部署或接管 Docker Engine"}
+          {operation
+            ? "检查并继续部署"
+            : deviceService
+              ? "安装 Docker Engine"
+              : "部署或接管 Docker Engine"}
         </button>
       ) : null}
     </section>

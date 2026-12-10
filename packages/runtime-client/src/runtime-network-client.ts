@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import https from "node:https";
+import { isIP } from "node:net";
+import { checkServerIdentity } from "node:tls";
 import {
   RuntimeConflictSchema,
   type RuntimeFailure,
@@ -144,11 +146,13 @@ export function buildRuntimeNetworkCommand(
 
 export type RuntimeNetworkClientConfig = Readonly<{
   baseUrl: string;
+  dialHost?: string;
   loadCredentials: () => Promise<RuntimeNetworkCredentials>;
   timeoutMs?: number;
 }>;
 export type RuntimeAgentHttpTransportConfig = Readonly<{
   baseUrl: string;
+  dialHost?: string;
   loadCredentials: () => Promise<RuntimeNetworkCredentials>;
   timeoutMs: number;
 }>;
@@ -225,6 +229,8 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
     const credentials = await this.loadCredentials(timeoutMs);
     const body = Buffer.from(JSON.stringify(payload));
     const target = new URL(path, this.baseUrl);
+    const dialHost = this.config.dialHost;
+    const authority = target.hostname.replace(/^\[|\]$/g, "");
     const remainingMs = Math.ceil(exchangeDeadline - performance.now());
     if (remainingMs < 1) throw new RuntimeAgentTransportError(true);
     const response = await new Promise<{ status: number; body: Buffer }>(
@@ -241,11 +247,21 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
           target,
           {
             method: "POST",
+            ...(dialHost === undefined
+              ? {}
+              : {
+                  hostname: dialHost,
+                  servername: isIP(authority) === 0 ? authority : "",
+                  checkServerIdentity: (_host, cert) =>
+                    checkServerIdentity(authority, cert),
+                  agent: false,
+                }),
             ca: credentials.ca,
             cert: credentials.cert,
             key: credentials.key,
             headers: {
               authorization: `Bearer ${credentials.token}`,
+              ...(dialHost === undefined ? {} : { host: target.host }),
               "content-type": "application/json",
               "content-length": body.byteLength,
             },

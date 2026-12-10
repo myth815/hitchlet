@@ -1,6 +1,16 @@
 import {
   EngineDeploymentReceiptSchema,
   EngineDeploymentViewSchema,
+  EngineRetirementSchema,
+  VmEngineSetupViewSchema,
+  VmEngineSetupReceiptSchema,
+  type VmEngineSetupView,
+  type VmEngineSetupReceipt,
+  type EngineRetirement,
+  EngineEnvironmentReceiptSchema,
+  EngineEnvironmentReceiptsSchema,
+  EngineEnvironmentRequestSchema,
+  type EngineEnvironmentReceipt,
   type EngineDeploymentReceipt,
   type EngineDeploymentView,
   PublicCloudAccountSchema,
@@ -9,14 +19,22 @@ import {
   type PublicCloudAccount,
   type PublicCloudAccountsView,
   type SavePublicCloudAccount,
-  HostEnrollmentInvitationSchema,
-  HostEnrollmentSshSchema,
-  HostEnrollmentStartSchema,
-  HostEnrollmentStatusSchema,
-  type HostEnrollmentSsh,
-  type HostEnrollmentStart,
+  HostEnrollmentOriginSchema,
+  HostEnrollmentSetupSchema,
+  ControllerAddressInputSchema,
+  ControllerAddressSettingsSchema,
+  HostRetirementRequestSchema,
+  HostRetirementSchema,
+  HostRetirementsSchema,
+  type HostRetirementMode,
+  HostInventorySnapshotSchema,
+  DeviceInventorySchema,
+  DeviceDockerAttachSchema,
+  DeviceDockerBindingSchema,
+  HostSshInventoryRefreshSchema,
 } from "@hitchlet/contracts/admin";
 import { parseResponse } from "./response.js";
+import { randomKey, readRequest } from "./request.js";
 import {
   AdminSchemas as S,
   type TartConnectionInput,
@@ -37,6 +55,13 @@ import {
 } from "@hitchlet/contracts/admin";
 import type { HttpTransport } from "./transport.js";
 const path = encodeURIComponent;
+
+/** Validates a command's Controller address using the same origin contract as enrollment. */
+export function parseHostEnrollmentOrigin(value: string): string | undefined {
+  const result = HostEnrollmentOriginSchema.safeParse(value.trim());
+  return result.success ? new URL(result.data).origin : undefined;
+}
+
 /** Registration/configuration uses fixed references, one-shot writes and the shared contracts. Keep each key until its journal receipt is known. */
 export class InventoryCommands {
   constructor(private readonly http: HttpTransport) {}
@@ -58,6 +83,66 @@ export class InventoryCommands {
       {},
       (value) => parseResponse(EngineDeploymentReceiptSchema, value),
       { key: `engine-deployment:${machineId}`, retry: false },
+    );
+  }
+
+  /** Lists the original environment requests on the selected machine. */
+  engineEnvironments(machineId: string): Promise<EngineEnvironmentReceipt[]> {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/engine-environments`,
+      "GET",
+      undefined,
+      (value) => parseResponse(EngineEnvironmentReceiptsSchema, value),
+    );
+  }
+
+  /** Saves one environment request under its stable operation ID. */
+  createEngineEnvironment(
+    machineId: string,
+    id: string,
+    request: unknown,
+  ): Promise<EngineEnvironmentReceipt> {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/engine-environments/${path(id)}`,
+      "PUT",
+      readRequest(EngineEnvironmentRequestSchema, request),
+      (value) => parseResponse(EngineEnvironmentReceiptSchema, value),
+      { key: id, retry: false },
+    );
+  }
+
+  /** Continues the saved environment request without recreating the Engine or Ticket. */
+  retryEngineEnvironment(
+    machineId: string,
+    id: string,
+  ): Promise<EngineEnvironmentReceipt> {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/engine-environments/${path(id)}/retry`,
+      "POST",
+      {},
+      (value) => parseResponse(EngineEnvironmentReceiptSchema, value),
+      { key: id, retry: false },
+    );
+  }
+
+  /** Reads independent retirement of this exact engine. */
+  engineRetirement(nodeId: string): Promise<EngineRetirement | null> {
+    return this.http.request(
+      `/v1/nodes/${path(nodeId)}/engine-retirement`,
+      "GET",
+      undefined,
+      (value) => parseResponse(EngineRetirementSchema.nullable(), value),
+    );
+  }
+
+  /** Pauses new reservations and begins returning the selected engine. */
+  retireEngine(nodeId: string): Promise<EngineRetirement> {
+    return this.http.request(
+      `/v1/nodes/${path(nodeId)}/engine-retirement`,
+      "POST",
+      {},
+      (value) => parseResponse(EngineRetirementSchema, value),
+      { key: `engine-retirement:${nodeId}`, retry: false },
     );
   }
 
@@ -96,12 +181,87 @@ export class InventoryCommands {
       parseResponse(S.AdminInstallationViewSchema, v),
     );
   }
+  controllerAddress() {
+    return this.http.request(
+      "/v1/admin/controller-address",
+      "GET",
+      undefined,
+      (value) => parseResponse(ControllerAddressSettingsSchema, value),
+    );
+  }
+  saveControllerAddress(origin: string | null) {
+    return this.http.request(
+      "/v1/admin/controller-address",
+      "PUT",
+      ControllerAddressInputSchema.parse({ origin }),
+      (value) => parseResponse(ControllerAddressSettingsSchema, value),
+      { key: randomKey(), retry: false },
+    );
+  }
   connections() {
     return this.http.request(
       "/v1/provider-connections",
       "GET",
       undefined,
       (v) => parseResponse(S.ProviderConnectionViewSchema.array(), v),
+    );
+  }
+  /** Reads the native engine setup before connecting a VM Runtime. */
+  vmEngineSetup(machineId: string): Promise<VmEngineSetupView> {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/vm-engine-setup`,
+      "GET",
+      undefined,
+      (value) => parseResponse(VmEngineSetupViewSchema, value),
+    );
+  }
+
+  /** Continues the native setup on this system's enrolled device. */
+  prepareVmEngine(machineId: string): Promise<VmEngineSetupReceipt> {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/vm-engine-setup`,
+      "POST",
+      {},
+      (value) => parseResponse(VmEngineSetupReceiptSchema, value),
+      { key: `vm-engine-setup:${machineId}`, retry: false },
+    );
+  }
+
+  vmDeviceTransports(machineId: string) {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/vm-device-transports`,
+      "GET",
+      undefined,
+      (value) => parseResponse(S.VmDeviceTransportsSchema, value),
+    );
+  }
+  switchVmDeviceTransport(
+    connectionId: string,
+    machineId: string,
+    key = randomKey(),
+  ) {
+    return this.http.request(
+      `/v1/provider-connections/${path(connectionId)}/device-transport`,
+      "POST",
+      S.VmDeviceTransportInputSchema.parse({ machineId }),
+      (value) => parseResponse(S.VmDeviceTransportReceiptSchema, value),
+      { key, retry: false },
+    );
+  }
+  adoptVmDeviceTransport(
+    connectionId: string,
+    machineId: string,
+    enrollmentId: string,
+  ) {
+    return this.http.request(
+      `/v1/provider-connections/${path(connectionId)}/device-transport`,
+      "POST",
+      S.VmDeviceTransportInputSchema.parse({
+        machineId,
+        adoptEnrollmentId: enrollmentId,
+      }),
+      (value) => parseResponse(S.VmDeviceTransportReceiptSchema, value),
+      { key: randomKey(), retry: false },
     );
   }
   discoverTart(body: TartConnectionInput, key: string) {
@@ -156,43 +316,68 @@ export class InventoryCommands {
       { key, retry: false },
     );
   }
-  /** Starts one enrollment identified by the caller-provided operation UUID. */
-  startHostEnrollment(body: HostEnrollmentStart) {
+  /** Reads the reusable platform scripts for direct host registration. */
+  hostEnrollmentSetup() {
     return this.http.request(
-      "/v1/host-enrollments",
-      "POST",
-      HostEnrollmentStartSchema.parse(body),
-      (value) => parseResponse(HostEnrollmentInvitationSchema, value),
-      { key: body.id, retry: false },
-    );
-  }
-  /** Reads progress without retrieving SSH credentials or the invitation. */
-  hostEnrollment(id: string) {
-    return this.http.request(
-      "/v1/host-enrollments/" + path(id),
+      "/v1/host-enrollments/setup",
       "GET",
       undefined,
-      (value) => parseResponse(HostEnrollmentStatusSchema, value),
+      (value) => parseResponse(HostEnrollmentSetupSchema, value),
     );
   }
-  /** Supplies a first-connection SSH credential for this attempt only. */
-  runHostEnrollment(id: string, input: HostEnrollmentSsh) {
+  /** Lists SSH enrollment and retirement records visible to the administrator. */
+  hostRetirements() {
     return this.http.request(
-      "/v1/host-enrollments/" + path(id) + "/run",
+      "/v1/host-retirements",
+      "GET",
+      undefined,
+      (value) => parseResponse(HostRetirementsSchema, value),
+    );
+  }
+  /** Stops admitting new work and either drains or detaches the managed host. */
+  retireHost(machineId: string, mode: HostRetirementMode) {
+    return this.http.request(
+      "/v1/machines/" + path(machineId) + "/retire",
       "POST",
-      HostEnrollmentSshSchema.parse(input),
-      (value) => parseResponse(HostEnrollmentStatusSchema, value),
-      { key: "host-enrollment:" + id + ":run", retry: false },
+      HostRetirementRequestSchema.parse({ mode }),
+      (value) => parseResponse(HostRetirementSchema, value),
+      { key: randomKey(), retry: false },
     );
   }
-  /** Rechecks the dedicated SSH connection and updates the hardware inventory. */
-  verifyHostEnrollment(id: string) {
+  attachDeviceDocker(machineId: string, engineId: string) {
     return this.http.request(
-      "/v1/host-enrollments/" + path(id) + "/verify",
+      "/v1/machines/" + path(machineId) + "/device-docker",
+      "POST",
+      DeviceDockerAttachSchema.parse({ engineId }),
+      (value) => parseResponse(DeviceDockerBindingSchema, value),
+      { key: randomKey(), retry: false },
+    );
+  }
+  deviceInventory(id: string) {
+    return this.http.request(
+      "/v1/machines/" + path(id) + "/device-inventory",
+      "GET",
+      undefined,
+      (value) => parseResponse(DeviceInventorySchema, value),
+    );
+  }
+  /** Reads the last verified SSH inventory of a registered machine. */
+  machineSshInventory(id: string) {
+    return this.http.request(
+      "/v1/machines/" + path(id) + "/ssh-inventory",
+      "GET",
+      undefined,
+      (value) => parseResponse(HostInventorySnapshotSchema, value),
+    );
+  }
+  /** Rechecks the machine's SSH connection and refreshes its hardware inventory. */
+  refreshMachineSshInventory(id: string) {
+    return this.http.request(
+      "/v1/machines/" + path(id) + "/ssh-inventory/refresh",
       "POST",
       {},
-      (value) => parseResponse(HostEnrollmentStatusSchema, value),
-      { key: "host-enrollment:" + id + ":verify", retry: false },
+      (value) => parseResponse(HostSshInventoryRefreshSchema, value),
+      { key: randomKey(), retry: false },
     );
   }
   createMachine(body: MachineInput, key: string) {
@@ -202,6 +387,16 @@ export class InventoryCommands {
       S.MachineInputSchema.parse(body),
       (v) => parseResponse(S.MachineReceiptSchema, v),
       { key, retry: false },
+    );
+  }
+  /** Changes the display label of the machine identified by its UUID. */
+  renameMachine(id: string, name: string) {
+    return this.http.request(
+      `/v1/machines/${path(id)}/display-name`,
+      "PUT",
+      S.MachineDisplayNameUpdateSchema.parse({ name }),
+      (value) => parseResponse(S.MachineDisplayNameReceiptSchema, value),
+      { key: randomKey(), retry: false },
     );
   }
   createNode(body: NodeInput, key: string) {

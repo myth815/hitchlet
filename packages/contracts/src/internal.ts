@@ -29,6 +29,7 @@ export * from "./tart-network.js";
 export * from "./tart-transport.js";
 
 export * from "./vm-runtime-identity.js";
+export * from "./vm-device-runtime.js";
 
 export * from "./hyperv-runtime.js";
 

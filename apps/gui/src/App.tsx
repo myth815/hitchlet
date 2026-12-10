@@ -1,3 +1,4 @@
+import { RemoteWorkspace } from "./RemoteWorkspace.js";
 import React from "react";
 import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import type {
@@ -31,6 +32,7 @@ import {
 import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
 import { ConsoleShell } from "./ConsoleShell.js";
+import { ArtifactSourcesWorkspace } from "./ArtifactSourcesWorkspace.js";
 import { LegacyEnvironmentLink } from "./LegacyEnvironmentLink.js";
 import {
   EnvironmentWorkspace,
@@ -213,7 +215,14 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const environmentHome = workspaceHref("environments", null, {
     scope: fullAdmin ? "managed" : null,
   });
-  const activePage = tenantOnly ? "tickets" : route.page;
+  const activePage =
+    route.page === "remote"
+      ? "remote"
+      : tenantOnly
+        ? "tickets"
+        : route.page === "sources" && !fullAdmin
+          ? "environments"
+          : route.page;
   const legacyEnvironmentId =
     tenantOnly && route.page === "environments" && route.view !== "acquire"
       ? route.id
@@ -221,25 +230,27 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const view =
     (principal && route.isHome) || legacyEnvironmentId
       ? "landing"
-      : route.view === "acquire" &&
-          (tenantOnly || route.page === "environments")
-        ? "acquire"
-        : activePage === "tickets"
-          ? managedTickets
-            ? "managed-tickets"
-            : "tickets"
-          : fullAdmin &&
-              (route.view === "topology" ||
-                route.view === "maintenance" ||
-                route.view === "artifact-sources" ||
-                (route.managed &&
-                  !route.view &&
-                  !route.id &&
-                  route.environmentFilter === "active"))
-            ? "topology"
-            : route.view === "maintenance" && canManage
-              ? "management"
-              : "environments";
+      : activePage === "sources" || activePage === "remote"
+        ? activePage
+        : route.view === "acquire" &&
+            (tenantOnly || route.page === "environments")
+          ? "acquire"
+          : activePage === "tickets"
+            ? managedTickets
+              ? "managed-tickets"
+              : "tickets"
+            : fullAdmin &&
+                (route.view === "topology" ||
+                  route.view === "maintenance" ||
+                  route.view === "artifact-sources" ||
+                  (route.managed &&
+                    !route.view &&
+                    !route.id &&
+                    route.environmentFilter === "active"))
+              ? "topology"
+              : route.view === "maintenance" && canManage
+                ? "management"
+                : "environments";
   const selectedId =
     view === "tickets" && route.page === "tickets" ? route.id : null;
   const ticketSelection = React.useRef({ id: selectedId });
@@ -297,7 +308,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     port: number;
     username: string;
     secret: string;
-    protocol: "ssh" | "rdp";
+    protocol: "ssh" | "rdp" | "vnc";
     hostKeyFingerprint: string | null;
     expiresAt: string;
   } | null>(null);
@@ -398,7 +409,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       replaceRoute(tenantOnly ? ticketsHome : environmentHome);
       return;
     }
-    if (!tenantOnly) return;
+    if (!tenantOnly || route.page === "remote") return;
     if (route.page === "tickets") {
       if (route.managed)
         replaceRoute(
@@ -845,7 +856,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     accessTimer.current = window.setTimeout(() => setGrant(null), 60_000);
     setNotice(
       health?.executionMode === "simulator"
-        ? "访问材料仅在本页内存显示 60 秒。Simulator 无法提供真实 SSH/RDP 连接。"
+        ? "访问材料仅在本页内存显示 60 秒。Simulator 没有可连接的远程端点。"
         : "访问材料仅在本页内存显示 60 秒，请及时妥善保存。",
     );
     return true;
@@ -935,15 +946,19 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       );
     });
 
+  const remoteWorkbench =
+    view === "remote" && !!principal && sessionReady && logoutStatus === "idle";
   const viewTitle = !principal
     ? "连接计算资源控制台"
-    : view === "acquire"
-      ? "申请环境"
-      : tenantOnly
-        ? "我的 Ticket"
-        : activePage === "tickets"
-          ? "Ticket"
-          : "环境工作台";
+    : view === "remote"
+      ? "远程"
+      : view === "acquire"
+        ? "申请环境"
+        : tenantOnly
+          ? "我的 Ticket"
+          : activePage === "tickets"
+            ? "Ticket"
+            : "环境工作台";
   const nextStep = !ticket
     ? ""
     : {
@@ -963,6 +978,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   return (
     <ConsoleShell
       active={activePage}
+      showSources={fullAdmin}
       {...(!tenantOnly ? { environmentHref: environmentHome } : {})}
       onNavigate={navigate}
       showNavigation={!!principal}
@@ -975,12 +991,16 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     >
       <main
         className={
-          view === "topology"
-            ? "workbench workbench-resource-page"
-            : "workbench"
+          remoteWorkbench
+            ? "workbench-remote-page"
+            : view === "topology"
+              ? "workbench workbench-resource-page"
+              : view === "sources"
+                ? "workbench workbench-artifact-page"
+                : "workbench"
         }
       >
-        {view !== "topology" ? (
+        {!remoteWorkbench && view !== "topology" && view !== "sources" ? (
           <header className="workbench-header">
             <h1 className="workbench-title">{viewTitle}</h1>
             {principal && activePage === "environments" ? (
@@ -1067,7 +1087,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             ) : null}
           </header>
         ) : null}
-        {fullAdmin && issuedCredential ? (
+        {!remoteWorkbench && fullAdmin && issuedCredential ? (
           <section
             className={
               view === "topology" ? "panel resource-credential" : "panel"
@@ -1091,10 +1111,12 @@ export function App({ client: injected }: { client?: HitchletClient }) {
         {principal?.scopes.includes("events:read") ? (
           <div
             className={view === "topology" ? "resource-live-events" : undefined}
+            hidden={view === "sources" || remoteWorkbench}
           >
             <EventUpdates
               key={`events:${principal.consumerId}`}
               client={client}
+              showStatus={view !== "sources" && !remoteWorkbench}
               onRefresh={() => {
                 setRefreshRevision((value) => value + 1);
                 if (view === "tickets") void refreshList();
@@ -1128,12 +1150,15 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               : {})}
           />
         ) : null}
-        {notice ? (
+        {!remoteWorkbench && notice ? (
           <div className="notice" role="status">
             {notice}
           </div>
         ) : null}
-        {error && error !== healthError && error !== listError ? (
+        {!remoteWorkbench &&
+        error &&
+        error !== healthError &&
+        error !== listError ? (
           <div className="error-banner" role="alert">
             {error}
           </div>
@@ -1168,17 +1193,33 @@ export function App({ client: injected }: { client?: HitchletClient }) {
           />
         ) : (
           <>
-            <RecoveryPanel
-              commands={commands}
-              busy={!!busy}
-              onResume={(command) => void resumeCommand(command)}
-            />
+            {!remoteWorkbench ? (
+              <RecoveryPanel
+                commands={commands}
+                busy={!!busy}
+                onResume={(command) => void resumeCommand(command)}
+              />
+            ) : null}
             {view === "landing" && legacyEnvironmentId ? (
               <LegacyEnvironmentLink
                 client={client}
                 environmentId={legacyEnvironmentId}
                 consumerId={principal.consumerId}
                 onResolved={followLegacyEnvironment}
+                onUnauthorized={safeError}
+              />
+            ) : null}
+            <RemoteWorkspace
+              key={`remote:${principal.consumerId}:${renderEpoch}`}
+              client={client.remote}
+              visible={view === "remote"}
+              initialTarget={route.remoteTarget}
+              initialProtocol={route.remoteProtocol}
+              autoConnect={route.remoteAutoConnect}
+            />
+            {view === "sources" ? (
+              <ArtifactSourcesWorkspace
+                client={client.artifactSources}
                 onUnauthorized={safeError}
               />
             ) : null}
@@ -1210,9 +1251,8 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                 canWrite={fullAdmin && !!health && !healthError}
                 refreshRevision={refreshRevision}
                 onUnauthorized={safeError}
-                rootActions={(onMachineCreated, topologyConnected) => (
+                rootActions={(topologyConnected) => (
                   <ManagementConsole
-                    key={onMachineCreated ? "add-machine" : "installation"}
                     resourceInspector
                     initialArtifactSource={route.view === "artifact-sources"}
                     client={client}
@@ -1220,9 +1260,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                     connected={topologyConnected}
                     onCredentialIssued={onCredentialIssued}
                     onUnauthorized={safeError}
-                    {...(onMachineCreated
-                      ? { machineCreation: onMachineCreated }
-                      : {})}
                   />
                 )}
                 nodeActions={(nodeId, onTopologyRefresh, topologyConnected) => (
@@ -1588,6 +1625,20 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                         >
                           获取访问材料
                         </button>
+                        {canAccess ? (
+                          <a
+                            className="workbench-link"
+                            href={workspaceHref("remote", null, {
+                              target: "lease:" + ticket.id,
+                              connect: "1",
+                            })}
+                            onClick={(event) =>
+                              followWorkspaceLink(event, navigate)
+                            }
+                          >
+                            网页远程
+                          </a>
+                        ) : null}
                         {canEnd ? (
                           <button
                             className="danger-button"
@@ -1642,9 +1693,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                               {grant.hostKeyFingerprint ??
                                 "服务未提供（不可据此验证主机身份）"}
                             </p>
-                          ) : (
-                            <p>主机指纹：不适用于 RDP</p>
-                          )}
+                          ) : null}
                           <p>{grant.secret}</p>
                           <small>
                             有效至 {dateLabel(grant.expiresAt)} ·

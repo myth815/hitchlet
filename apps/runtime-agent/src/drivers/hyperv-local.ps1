@@ -57,7 +57,7 @@ function Find-OwnedVm{
   $id=[Guid]::Parse([string]$r.vmId)
   $systems=@(Get-CimInstance -Namespace 'root/virtualization/v2' -ClassName Msvm_ComputerSystem -Filter ("Name='"+$id.ToString()+"'") -ErrorAction Stop)
   $found=@($all | Where-Object {$_.Id -eq $id})
-  $others=@($all | Where-Object {$_.Id -ne $id -and (Inside $directory $_.ConfigurationLocation)})
+  $others=@($all | Where-Object {$_.Id -ne $id -and ((Inside $directory $_.ConfigurationLocation) -or $_.Notes -ceq $r.owner)})
   if($others.Count -gt 0){throw 'hyperv_untracked_vm_in_allocation_directory'}
   if($systems.Count -gt 0 -and $found.Count -eq 0){throw 'hyperv_known_vm_not_visible'}
  }else{
@@ -108,6 +108,10 @@ function Observe{
  if(Test-Path -LiteralPath $directory){
   if((Test-Path -LiteralPath $marker) -or !(($r.vmId) -and @(Get-ChildItem -LiteralPath $directory -Force).Count -eq 0)){$null=Read-Marker}
   return @{presence='unknown';inventoryComplete=$true;directoryPresent=$true;reason='owned_files_remain'}
+ }
+ if($r.verifyOwnedAbsence -eq $true){
+  $null=Get-Item -LiteralPath ([IO.Path]::GetPathRoot($directory)) -Force -ErrorAction Stop
+  Assert-NoReparse $directory
  }
  return @{presence='absent';inventoryComplete=$true;directoryPresent=$false}
 }
@@ -160,6 +164,7 @@ if($r.action -eq 'start'){
 }
 if($r.action -in @('stop','remove')){
  $vm=Get-OwnedVm
+ if($vm -and $r.orphanedFilesOnly -eq $true){throw 'hyperv_orphaned_vm_still_present'}
  if($vm -and [string]$vm.State -ne 'Off'){Stop-VM -VM $vm -TurnOff -Confirm:$false -ErrorAction Stop | Out-Null}
  if($r.action -eq 'remove'){
   if($vm){

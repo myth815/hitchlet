@@ -66,8 +66,15 @@ export class HyperVRuntimeHttpClient {
     this.now = options.now ?? Date.now;
   }
 
-  inspect(identity: HyperVAllocationIdentity): Promise<HyperVInspection> {
-    return this.action({ kind: "inspect", identity });
+  inspect(
+    identity: HyperVAllocationIdentity,
+    expectedVmId?: string,
+  ): Promise<HyperVInspection> {
+    return this.action({
+      kind: "inspect",
+      identity,
+      ...(expectedVmId ? { expectedVmId } : {}),
+    });
   }
 
   reconcile(request: HyperVRequest): Promise<HyperVInspection> {
@@ -84,8 +91,15 @@ export class HyperVRuntimeHttpClient {
     return this.action({ kind: "stop", identity });
   }
 
-  destroy(identity: HyperVAllocationIdentity): Promise<HyperVInspection> {
-    return this.action({ kind: "destroy", identity });
+  destroy(
+    identity: HyperVAllocationIdentity,
+    orphanedVmId?: string,
+  ): Promise<HyperVInspection> {
+    return this.action({
+      kind: "destroy",
+      identity,
+      ...(orphanedVmId ? { orphanedVmId } : {}),
+    });
   }
 
   async consoleCredentials(request: HyperVInteractiveRequest) {

@@ -25,7 +25,7 @@ func openDockerRelay(ctx context.Context, client devicechannel.Client, command d
 	if err != nil {
 		return
 	}
-	_ = client.Relay(ctx, setup, dockerStreamPath(command.ID), local)
+	_ = client.Relay(ctx, setup, command.ID, local)
 }
 
 func findCurrentDocker(ctx context.Context, engineID string) (string, localDockerInfo) {

@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
-import { UnsupportedEnginePlatform, type EngineDeploymentReceipt, type EngineDeploymentView, type EngineDeploymentTarget, type IDockerEngineDeploymentProvider, type InstalledDockerEngine } from "@hitchlet/contracts/admin";
+import { EngineDeploymentDeferred, engineDeploymentHostIdentity, UnsupportedEnginePlatform, type EngineDeploymentReceipt, type EngineDeploymentView, type EngineDeploymentTarget, type IDockerEngineDeploymentProvider, type InstalledDockerEngine } from "@hitchlet/contracts/admin";
 import type { RegisteredInventoryNode, RegisterInventoryNode } from "./node-registration.js";
 
 /** Matching management connection and any existing Node owner. */
@@ -9,6 +10,8 @@ export interface EngineConnectionOwner
     readonly connectionId: string;
     /** How the verified Engine is reached. */
     readonly provider?: EngineDeploymentReceipt["provider"];
+    /** Installation ownership for the verified Engine on this enrollment. */
+    readonly ownership?: EngineDeploymentReceipt["ownership"];
     /** Node already associated with this Engine, if registered. */
     readonly nodeId: string | null;
     /** The host owning that Node. */
@@ -74,6 +77,38 @@ export interface EngineDeploymentStore
     finish(receipt: EngineDeploymentReceipt, owner: string, now: number): Promise<void>;
 }
 
+/** An Engine bound to a verified Inventory node. */
+interface RegisteredEngine
+{
+    /** Completed registration. */
+    readonly phase: "registered";
+    /** Verified Inventory node. */
+    readonly nodeId: string;
+    /** Verified management connection used for registration. */
+    readonly connectionId: string;
+    /** Native provider for the bound Engine. */
+    readonly provider: EngineDeploymentReceipt["provider"];
+}
+
+/** The Engine still needs a verified management connection. */
+interface PendingEngineRegistration
+{
+    /** The existing deployment can be resumed. */
+    readonly phase: "awaiting_connection";
+}
+
+/** An Engine could not be registered on the selected target. */
+interface FailedEngineRegistration
+{
+    /** Registration failed. */
+    readonly phase: "failed";
+    /** Reason recorded against the deployment or reported to the caller. */
+    readonly issue: "engine_owned_elsewhere" | "registration_failed";
+}
+
+/** Outcome shared by native discovery and installation. */
+type EngineRegistration = RegisteredEngine | PendingEngineRegistration | FailedEngineRegistration;
+
 /** Coordinates a managed OS's Docker Engine deployment and Inventory binding. */
 export class EngineDeployment
 {
@@ -92,7 +127,7 @@ export class EngineDeployment
         private readonly register: (request: RegisterInventoryNode) => Promise<RegisteredInventoryNode>,
         private readonly nextId: () => string,
         private readonly now: () => number,
-        private readonly discover?: (nativeId: string, target: EngineDeploymentTarget) => Promise<void>,
+        private readonly discover?: (nativeId: string, target: EngineDeploymentTarget, managed: boolean) => Promise<void>,
     )
     {}
 
@@ -108,6 +143,28 @@ export class EngineDeployment
             available: Boolean(target && this.provider?.supports(target)),
             operation: await this.store.status(machineId),
         };
+    }
+
+    /**
+     * Binds an explicitly selected Engine discovered by the enrolled device.
+     * @param machineId - Selected managed operating system.
+     * @param nativeId - Native ID selected from device inventory.
+     * @param operatorId - Administrator receiving the node registration grant.
+     * @returns The verified connection and Inventory node IDs.
+     */
+    public async attach(machineId: string, nativeId: string, operatorId: string): Promise<Pick<RegisteredEngine, "connectionId" | "nodeId">>
+    {
+        const target: EngineDeploymentTarget | undefined = await this.store.target(machineId);
+        if (!target || !("deviceIdentity" in target) || target.os !== "linux")
+        {
+            throw new ApplicationError("not_found");
+        }
+        const registered: EngineRegistration = await this.registerEngine(target, nativeId, operatorId, false);
+        if (registered.phase !== "registered")
+        {
+            throw new ApplicationError("conflict");
+        }
+        return { connectionId: registered.connectionId, nodeId: registered.nodeId };
     }
 
     /**
@@ -207,10 +264,14 @@ export class EngineDeployment
         let engine: InstalledDockerEngine;
         try
         {
-            engine = await provider.ensure(target);
+            engine = await provider.ensure(target, receipt.id);
         }
         catch (error)
         {
+            if (error instanceof EngineDeploymentDeferred)
+            {
+                return;
+            }
             const issue: EngineDeploymentReceipt["issue"] = error instanceof UnsupportedEnginePlatform
                 ? "unsupported_platform"
                 : "deployment_failed";
@@ -231,53 +292,83 @@ export class EngineDeployment
      */
     private async bind(target: EngineDeploymentTarget, receipt: EngineDeploymentReceipt, engine: InstalledDockerEngine, operatorId: string): Promise<EngineDeploymentReceipt>
     {
-        let observed: EngineDeploymentReceipt = { ...receipt, engineVersion: engine.version };
-        let connection: EngineConnectionOwner | undefined = await this.store.connection(engine.nativeId);
-        if (!connection && this.discover)
+        const observed: EngineDeploymentReceipt = {
+            ...receipt,
+            engineVersion: engine.version,
+            ...(engine.managed === undefined ? {} : { ownership: engine.managed ? "managed" : "attached" }),
+        };
+        const outcome: EngineRegistration = await this.registerEngine(target, engine.nativeId, operatorId, engine.managed === true);
+        switch (outcome.phase)
+        {
+            case "registered":
+                return { ...observed, phase: outcome.phase, nodeId: outcome.nodeId, provider: outcome.provider };
+            case "awaiting_connection":
+                return { ...observed, phase: outcome.phase };
+            case "failed":
+                return { ...observed, phase: outcome.phase, issue: outcome.issue };
+        }
+    }
+
+    /**
+     * Resolves one verified native Engine and registers it on the originally selected host.
+     * @param target - Enrolled operating system that owns the Engine.
+     * @param nativeId - Native identity to verify.
+     * @param operatorId - Administrator receiving the node registration grant.
+     * @param managed - The device proved that Hitchlet installed this Engine.
+     * @returns The verified binding or the reason it could not be established.
+     */
+    private async registerEngine(target: EngineDeploymentTarget, nativeId: string, operatorId: string, managed: boolean): Promise<EngineRegistration>
+    {
+        let connection: EngineConnectionOwner | undefined = await this.store.connection(nativeId);
+        if ((!connection || (managed && connection.machineId === target.machineId && connection.ownership === "attached")) && this.discover)
         {
             try
             {
-                await this.discover(engine.nativeId, target);
+                await this.discover(nativeId, target, managed);
             }
             catch
             {
-                return { ...observed, phase: "awaiting_connection" };
+                return { phase: "awaiting_connection" };
             }
-            connection = await this.store.connection(engine.nativeId);
+            connection = await this.store.connection(nativeId);
         }
         if (!connection)
         {
-            return { ...observed, phase: "awaiting_connection" };
+            return { phase: "awaiting_connection" };
         }
-        observed = { ...observed, provider: connection.provider ?? observed.provider };
-        if (connection.machineId && connection.machineId !== receipt.machineId)
+        if (connection.machineId && connection.machineId !== target.machineId)
         {
-            return { ...observed, phase: "failed", issue: "engine_owned_elsewhere" };
+            return { phase: "failed", issue: "engine_owned_elsewhere" };
         }
+        const connectionId: string = connection.connectionId;
+        const provider: EngineDeploymentReceipt["provider"] = connection.provider ?? "docker";
         if (connection.nodeId)
         {
-            return { ...observed, phase: "registered", nodeId: connection.nodeId };
+            return { phase: "registered", nodeId: connection.nodeId, connectionId, provider };
         }
         try
         {
+            const label: string = nativeId.length <= 100
+                ? nativeId
+                : nativeId.slice(0, 86) + "…" + createHash("sha256").update(nativeId).digest("hex").slice(0, 12);
             const node: RegisteredInventoryNode = await this.register({
-                name: "Docker Engine",
-                machineId: receipt.machineId,
-                connectionId: connection.connectionId,
+                name: "Docker Engine · " + label,
+                machineId: target.machineId,
+                connectionId,
                 operatorId,
-                expectedNativeId: engine.nativeId,
-                expectedHostIdentity: target.attachment.identity,
+                expectedNativeId: nativeId,
+                expectedHostIdentity: engineDeploymentHostIdentity(target),
             });
-            return { ...observed, phase: "registered", nodeId: node.id };
+            return { phase: "registered", nodeId: node.id, connectionId, provider };
         }
         catch
         {
-            const current: EngineConnectionOwner | undefined = await this.store.connection(engine.nativeId);
-            if (current?.nodeId && current.machineId === receipt.machineId)
+            const current: EngineConnectionOwner | undefined = await this.store.connection(nativeId);
+            if (current?.nodeId && current.machineId === target.machineId)
             {
-                return { ...observed, phase: "registered", nodeId: current.nodeId };
+                return { phase: "registered", nodeId: current.nodeId, connectionId: current.connectionId, provider: current.provider ?? provider };
             }
-            return { ...observed, phase: "failed", issue: "registration_failed" };
+            return { phase: "failed", issue: "registration_failed" };
         }
     }
 }
