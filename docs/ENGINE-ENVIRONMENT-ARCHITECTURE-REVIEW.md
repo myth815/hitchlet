@@ -26,6 +26,9 @@
 
 ## 包依赖与领域职责
 
+- **DDD 管业务语义。** 用统一语言定义 Ticket、Lease、Environment 和 Engine 的职责及状态规则。例如，Lease 决定使用权何时结束，归还流程按已查实的资源状态释放容量。 [Eric Evans 的 DDD Reference](https://www.domainlanguage.com/ddd/reference/)
+- **端口与适配器管技术差异。** 端口表达调用方需要的能力，适配器把它落实为 Docker、Tart、Hyper-V 或各 OS 的原生操作。环境交付沿用现有 `ExecutionPort`，新增端口以实际替换、测试或职责边界为准。 [Alistair Cockburn 的 Hexagonal Architecture](https://alistair.cockburn.us/hexagonal-architecture/)
+
 保留一个 Controller 和一个 SQLite 账本。箭头表示源码依赖，跨域事务继续由现有 Backend 用例和存储适配器装配。
 
 | 边界                                                                           | 调整后的职责和依赖                                                                                                                                                                                                     |
