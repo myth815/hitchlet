@@ -23,6 +23,8 @@ export function registerLeaseMonitoringRoutes(
   identify: IdentifyRequest,
   hasFullAdminAccess: (principal: Principal) => boolean,
 ): void {
+  // The outer onClose hook owns SQLite. Drain accepted telemetry before it runs.
+  app.addHook("preClose", () => service.close());
   const path = "/v1/tickets/:ticketId/monitoring";
   app.get<TicketRoute>(path, async (request, reply) => {
     const actor = await identify(request);

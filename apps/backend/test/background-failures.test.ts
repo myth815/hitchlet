@@ -23,6 +23,21 @@ describe("controller background failure logs", () => {
     });
   });
 
+  it.each(["cache", "integrity"])(
+    "keeps individual %s failure types without exposing details",
+    (kind) => {
+      const failure = new AggregateError([
+        new AggregateError([new TypeError("native action details")]),
+        new RangeError("ledger write details"),
+      ]);
+      expect(backgroundFailureLogFields(kind, failure)).toEqual({
+        kind,
+        errorName: "AggregateError",
+        errorNames: ["TypeError", "RangeError"],
+      });
+    },
+  );
+
   it("keeps existing single-error and other lane log fields", () => {
     const failure: TypeError = new TypeError("single renewal details");
     expect(backgroundFailureLogFields("lease", failure)).toEqual({

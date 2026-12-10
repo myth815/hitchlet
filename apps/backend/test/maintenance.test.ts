@@ -1089,6 +1089,77 @@ describe("D23 operational lifecycle", () => {
       ),
     ).toEqual({ observed_state: "missing" });
   });
+  it("requires a new delete acknowledgement after a confirmed image is found present again", async () => {
+    const f = await fixture();
+    let now = Date.now();
+    await f.db.run(
+      "INSERT INTO image_caches(node_id,image_artifact_id,desired_state,observed_state,local_ref,digest_verified_at_ms) SELECT n.id,a.id,'present','ready',a.content_digest,? FROM nodes n CROSS JOIN image_artifacts a LIMIT 1",
+      [now],
+    );
+    const cache = (await f.db.get<{
+      node_id: string;
+      image_artifact_id: string;
+    }>("SELECT node_id,image_artifact_id FROM image_caches LIMIT 1"))!;
+    const planned = await new SQLiteImageValidationStore(
+      f.db,
+    ).planCacheEviction({
+      nodeId: cache.node_id,
+      artifactId: cache.image_artifact_id,
+    });
+    expect(planned.state).toBe("queued");
+    now = Date.now();
+    const store = new SQLiteImageCacheStore(f.db, () => now);
+    const [first] = await store.claimDue(1, true);
+    expect(await store.markDeleteStarted(first!, "exact-image")).toBe(true);
+    expect(await store.markDeleteConfirmed(first!)).toBe(true);
+    await store.finish(
+      first!.operationId,
+      first!.ownerToken,
+      "unknown",
+      "provider_error",
+    );
+    const retry = await store.operationReceipt(
+      cache.node_id,
+      first!.operationId,
+    );
+    now = retry!.nextCheckAtMs + 1;
+    const [second] = await store.claimDue(1, true);
+    expect(second).toMatchObject({
+      operationId: first!.operationId,
+      deleteConfirmed: true,
+    });
+    await f.db
+      .run(`CREATE TRIGGER reject_fixture_delete_marker BEFORE UPDATE OF result_json ON operations
+      WHEN NEW.id=OLD.id AND json_extract(NEW.result_json,'$.deleteConfirmed')=0
+      BEGIN SELECT RAISE(IGNORE); END`);
+    await expect(
+      store.markDeleteStarted(second!, "exact-image"),
+    ).rejects.toMatchObject({
+      code: "STORAGE_CAS_FAILED",
+    });
+    await f.db.run("DROP TRIGGER reject_fixture_delete_marker");
+    expect(await store.markDeleteStarted(second!, "exact-image")).toBe(true);
+    expect(await store.markDeleteConfirmed(first!)).toBe(false);
+    expect(await store.recordAbsent(second!)).toBe(false);
+    expect(
+      await store.operationReceipt(cache.node_id, second!.operationId),
+    ).toMatchObject({
+      state: "running",
+      cache: { observedState: "evicting" },
+    });
+    await f.db
+      .run(`CREATE TRIGGER reject_fixture_delete_confirmation BEFORE UPDATE OF result_json ON operations
+      WHEN NEW.id=OLD.id AND json_extract(NEW.result_json,'$.deleteConfirmed')=1
+      BEGIN SELECT RAISE(IGNORE); END`);
+    await expect(store.markDeleteConfirmed(second!)).rejects.toMatchObject({
+      code: "STORAGE_CAS_FAILED",
+    });
+    expect(await store.recordAbsent(second!)).toBe(false);
+    await f.db.run("DROP TRIGGER reject_fixture_delete_confirmation");
+    expect(await store.markDeleteConfirmed(second!)).toBe(true);
+    expect(await store.recordAbsent(second!)).toBe(true);
+  });
+
   it("bounds log files, including oversized records", async () => {
     const dir = await directory(),
       stream = new RotatingLog(dir, 1024, 2);

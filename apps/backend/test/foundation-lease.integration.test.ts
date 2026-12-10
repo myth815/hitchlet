@@ -1916,7 +1916,7 @@ it.each([
             historical.exec(`CREATE TABLE ticket_vscode_mounts AS
                     SELECT allocation_id,generation,operation_id,digest,created_at_ms,mounted_at_ms
                     FROM ticket_tool_mounts WHERE tool_id='vscode';
-                DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; DROP TABLE ticket_tool_mounts;
+                DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; DROP TABLE ticket_tool_mounts;
                 DROP TABLE artifact_sources; DROP TABLE retired_provider_credentials; DROP TABLE public_cloud_machine_accounts;
                 DROP TABLE public_cloud_accounts;
                 DROP TABLE host_enrollments;

@@ -162,10 +162,21 @@ export class BackendOperationWorker {
     private readonly now: () => number,
   ) {}
 
-  /** Schedules infrastructure reclamation before processing durable operations. */
+  /** Runs durable operations and integrity audits explicitly for maintenance callers. */
   async reconcile(): Promise<number> {
+    const worked = await this.reconcileOperations();
+    return worked + (await this.reconcileIntegrityAudits());
+  }
+
+  /** Schedules infrastructure reclamation before processing durable operations. */
+  async reconcileOperations(): Promise<number> {
     await this.effects.scheduleDrainedInfrastructure(this.now());
-    return this.engine.reconcile();
+    return this.engine.reconcileOperations();
+  }
+
+  /** Reads integrity evidence independently of the Ticket scheduling lane. */
+  reconcileIntegrityAudits(): Promise<number> {
+    return this.engine.reconcileIntegrityAudits();
   }
 
   /** Runs the independent cleanup lane. */
@@ -245,7 +256,7 @@ export class BackendOperationWorker {
       if (!onValidationFailure) throw error;
       onValidationFailure(error);
     }
-    return this.reconcile();
+    return this.reconcileOperations();
   }
   expireDue(): Promise<number> {
     return this.effects.ticketReturns.expireDue();

@@ -23,7 +23,7 @@ import {
   migrateDockerExecution,
 } from "./docker-execution-migration.js";
 
-const storageSchemaVersion: number = 23;
+const storageSchemaVersion: number = 27;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -491,6 +491,70 @@ async function open(): Promise<void> {
         join(
           dirname(fileURLToPath(import.meta.url)),
           "migrations/023-lease-monitoring.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 23n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/024-profile-clock-and-events.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 24n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/025-profile-pending-reopen.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 25n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/026-profile-disabled-at.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 26n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/027-profile-oom-precision.sql",
         ),
         "utf8",
       ),

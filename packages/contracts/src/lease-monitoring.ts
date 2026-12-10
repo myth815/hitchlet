@@ -2,6 +2,8 @@ import { z } from "zod";
 
 const id = z.string().uuid();
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+export const leaseProfileReplayWindowMs = 60_000;
+export const leaseProfileRenewalBudgetMs = 8_000;
 
 /** Settings the owner may change without replacing a running environment. */
 export const LeaseMonitoringSettingsSchema = z
@@ -46,6 +48,7 @@ export const LeaseProfileReportSchema = z
     session: id,
     sequence: integer,
     sample: ProfileSampleSchema.optional(),
+    sampleAgeMs: integer.optional(),
   })
   .strict();
 
@@ -79,8 +82,20 @@ export type LeaseMonitoringHistory = z.infer<
   typeof LeaseMonitoringHistorySchema
 >;
 
+/** One native Docker memory event. */
+export const RuntimeProfileOomSchema = z
+  .object({ observedAtMs: integer, exitCode: integer.optional() })
+  .strict();
+export const RuntimeProfileOomV2Schema = RuntimeProfileOomSchema.extend({
+  sampleClockMs: integer.optional(),
+});
+const RuntimeProfileOomV3Schema = RuntimeProfileOomV2Schema.extend({
+  nanoRemainder: integer.max(999_999).optional(),
+});
+export type RuntimeProfileOom = z.infer<typeof RuntimeProfileOomV3Schema>;
+
 /** Fixed action on the same authenticated Docker Runtime transport used for the tool mount. */
-export const RuntimeLeaseProfileSchema = z
+export const RuntimeLeaseProfileV1Schema = z
   .object({
     installationId: id,
     runtimeIdentityId: id,
@@ -95,19 +110,41 @@ export const RuntimeLeaseProfileSchema = z
     cursor: ProfileCursorSchema.optional(),
   })
   .strict();
-export type RuntimeLeaseProfile = z.infer<typeof RuntimeLeaseProfileSchema>;
+export const RuntimeLeaseProfileSchema = RuntimeLeaseProfileV1Schema.extend({
+  controllerNowMs: integer.optional(),
+  stopAtMs: integer.optional(),
+});
+export const RuntimeLeaseProfileV3Schema = RuntimeLeaseProfileSchema.extend({
+  terminalAck: id.optional(),
+});
+export type RuntimeLeaseProfile = z.infer<typeof RuntimeLeaseProfileV3Schema>;
 
-export const RuntimeLeaseProfileReceiptSchema = z
+export const RuntimeLeaseProfileV1ReceiptSchema = z
   .object({
     state: z.enum(["off", "starting", "running", "disconnected", "stopping"]),
     cursor: ProfileCursorSchema.optional(),
     samples: z.array(ProfileFrameSchema).max(120),
-    oom: z
-      .object({ observedAtMs: integer, exitCode: integer.optional() })
-      .strict()
-      .optional(),
+    oom: RuntimeProfileOomSchema.optional(),
   })
   .strict();
+
+export const RuntimeLeaseProfileV2ReceiptSchema =
+  RuntimeLeaseProfileV1ReceiptSchema.omit({ oom: true }).extend({
+    runtimeNowMs: integer.optional(),
+    sampleClockMs: integer.optional(),
+    sampleCenterOffsetMs: z.number().int().optional(),
+    ooms: z.array(RuntimeProfileOomV2Schema).max(256).optional(),
+  });
+export const RuntimeLeaseProfileV3ReceiptSchema =
+  RuntimeLeaseProfileV2ReceiptSchema.extend({
+    ooms: z.array(RuntimeProfileOomV3Schema).max(256).optional(),
+    sampleReceivedClockMs: integer.optional(),
+    terminalId: id.optional(),
+  });
+export const RuntimeLeaseProfileReceiptSchema =
+  RuntimeLeaseProfileV3ReceiptSchema.extend({
+    sampleClockUpperOffsetMs: z.number().int().optional(),
+  });
 export type RuntimeLeaseProfileReceipt = z.infer<
   typeof RuntimeLeaseProfileReceiptSchema
 >;

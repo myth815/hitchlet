@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
@@ -35,8 +35,10 @@ describe("SQLite storage worker", () => {
     const tables = await storage.all<{ name: string }>(
       "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
-    expect(tables).toHaveLength(54);
+    expect(tables).toHaveLength(56);
     expect(tables).toContainEqual({ name: "lease_profile_samples" });
+    expect(tables).toContainEqual({ name: "lease_profile_events" });
+    expect(tables).toContainEqual({ name: "lease_profile_retired_events" });
     expect(tables).toContainEqual({ name: "public_cloud_accounts" });
     expect(tables).not.toContainEqual({ name: "source_artifacts" });
     expect(
@@ -53,7 +55,64 @@ describe("SQLite storage worker", () => {
     opened.push(restarted);
     expect(
       await restarted.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 22n });
+    ).toMatchObject({ count: 26n });
+  });
+
+  it("preserves a v23 Lease's OOM evidence and sample cursor", async () => {
+    const path = resolve("../../packages/sqlite/src/migrations");
+    const [before, upgrade] = await Promise.all([
+      readFile(join(path, "023-lease-monitoring.sql"), "utf8"),
+      readFile(join(path, "024-profile-clock-and-events.sql"), "utf8"),
+    ]);
+    const db = new Database(":memory:");
+    try {
+      db.exec(`CREATE TABLE leases (id TEXT PRIMARY KEY);
+        CREATE TABLE tickets (id TEXT PRIMARY KEY);
+        CREATE TABLE allocations (id TEXT PRIMARY KEY);
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, description TEXT, applied_at_ms INTEGER);
+        INSERT INTO leases VALUES ('lease');
+        INSERT INTO tickets VALUES ('ticket');
+        INSERT INTO allocations VALUES ('allocation');`);
+      db.exec(before);
+      db.exec(`INSERT INTO lease_profiles(
+        lease_id,ticket_id,allocation_id,generation,container_id,connection_revision_id,
+        runtime_identity_id,node_id,session_id,opened_at_ms,enabled,interval_seconds,retention_days,
+        state,cursor_stream,cursor_sequence,last_sample_at_ms,oom_at_ms,oom_exit_code)
+        VALUES ('lease','ticket','allocation',1,'container','connection','runtime','node','session',
+        1000,1,5,7,'running','stream',1,2000,2500,137);
+        INSERT INTO lease_profile_samples VALUES ('lease','stream',1,2000,'{"observedAtMs":2000}');`);
+      db.exec(upgrade);
+      expect(
+        db
+          .prepare(
+            `SELECT session_id,runtime_at_ms,observed_at_ms,exit_code
+        FROM lease_profile_events WHERE lease_id='lease'`,
+          )
+          .get(),
+      ).toEqual({
+        session_id: "session",
+        runtime_at_ms: 2500,
+        observed_at_ms: 2500,
+        exit_code: 137,
+      });
+      expect(
+        db
+          .prepare(
+            `SELECT cursor_stream,cursor_sequence,cursor_clock_offset_ms
+        FROM lease_profiles WHERE lease_id='lease'`,
+          )
+          .get(),
+      ).toEqual({
+        cursor_stream: "stream",
+        cursor_sequence: 1,
+        cursor_clock_offset_ms: null,
+      });
+      expect(
+        db.prepare("SELECT observed_at_ms FROM lease_profile_samples").get(),
+      ).toEqual({ observed_at_ms: 2000 });
+    } finally {
+      db.close();
+    }
   });
 
   it("enforces foreign keys, immutable rows, and active grant cleanup guards", async () => {
@@ -256,10 +315,10 @@ describe("SQLite storage worker", () => {
     opened.push(storage);
     expect(
       await storage.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 22n });
+    ).toMatchObject({ count: 26n });
     expect(
       await storage.get<{ user_version: bigint }>("PRAGMA user_version"),
-    ).toMatchObject({ user_version: 23n });
+    ).toMatchObject({ user_version: 27n });
     expect(
       await storage.get(
         "SELECT name FROM pragma_table_info('gui_sessions') WHERE name='source_credential_id'",
@@ -327,7 +386,7 @@ describe("SQLite storage worker", () => {
       ),
     ).toEqual({ n: 1n });
     expect(await upgraded.get("PRAGMA user_version")).toEqual({
-      user_version: 23n,
+      user_version: 27n,
     });
     expect(
       (

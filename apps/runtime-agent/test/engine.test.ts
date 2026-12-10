@@ -317,3 +317,54 @@ describe("per-bridge iptables hooks", () => {
     ).rejects.toThrow("Allocation bridge iptables hooks are not enabled");
   });
 });
+
+it("keeps live OOM evidence separate from a later or manual Docker exit", async () => {
+  const config = {
+    dockerHost: "unix:///run/docker.sock",
+    nativeEngineId: "fixture-engine",
+    ipv6SysctlRoot: "/fixture",
+  };
+  const id = "a".repeat(64);
+  const other = "b".repeat(64);
+  const at = 1_796_888_500_000;
+  const event = (
+    Action: string,
+    ms: number,
+    ID = id,
+    exitCode?: string,
+    nanos = 0n,
+  ) => ({
+    Action,
+    timeNano: (BigInt(at + ms) * 1_000_000n + nanos).toString(),
+    Actor: { ID, Attributes: { exitCode } },
+  });
+  const fixtures = [
+    event("oom", 10, other),
+    event("oom", 50),
+    event("oom", 50, id, undefined, 1n),
+    event("die", 3_500, id, "137"),
+    event("oom", 4_000),
+    event("kill", 4_020),
+    event("die", 4_030, id, "137"),
+    event("oom", 4_100),
+    event("die", 4_200, id, "137"),
+  ];
+  dockerExec.execFile.mockImplementation((_command, _args, _env, done) =>
+    done(null, fixtures.map((item) => JSON.stringify(item)).join("\n"), ""),
+  );
+  const engine = new LocalEngine(config);
+  await expect(engine.leaseProfileOoms(id, at, at + 5_000)).resolves.toEqual([
+    { observedAtMs: at + 50, nanoRemainder: 0 },
+    { observedAtMs: at + 50, nanoRemainder: 1 },
+    { observedAtMs: at + 4_000, nanoRemainder: 0 },
+    { observedAtMs: at + 4_100, nanoRemainder: 0, exitCode: 137 },
+  ]);
+  expect(dockerExec.execFile.mock.lastCall?.[1]).toEqual(
+    expect.arrayContaining([
+      "container=" + id,
+      "event=oom",
+      "event=die",
+      "event=kill",
+    ]),
+  );
+});

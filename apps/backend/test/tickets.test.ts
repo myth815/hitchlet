@@ -1883,7 +1883,7 @@ describe("persistent simulator lifecycle", () => {
        ALTER TABLE machine_snapshots DROP COLUMN heartbeat_json;
        ALTER TABLE machine_snapshots DROP COLUMN heartbeat_hash;
        ALTER TABLE machine_snapshots DROP COLUMN session_epoch;
-       DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3; COMMIT;`,
+       DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3; COMMIT;`,
     );
     raw.close();
     const recovered = await openStorage(dir);

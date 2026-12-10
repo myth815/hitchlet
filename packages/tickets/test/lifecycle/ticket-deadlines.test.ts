@@ -16,7 +16,7 @@ describe("TicketDeadlineService", () =>
                 { id: "ready", phase: "ready", version: 4, claimedAtMs: 100 },
             ]),
             releaseExpiredQueued: vi.fn(async () => undefined),
-            terminateExpired: vi.fn(async () => undefined),
+            terminateExpired: vi.fn(async () => true),
         };
         const publish: ReturnType<typeof vi.fn> = vi.fn();
         const lifecycle: TicketDeadlineService = new TicketDeadlineService(
@@ -93,7 +93,7 @@ describe("TicketDeadlineService", () =>
             {
                 throw queuedRace;
             }),
-            terminateExpired: vi.fn(async () => undefined),
+            terminateExpired: vi.fn(async () => true),
         };
         const conflictClassifier: TicketDeadlineConflict = (error: unknown): boolean =>
             error === queuedRace;
@@ -144,7 +144,7 @@ describe("TicketDeadlineService", () =>
                 .mockRejectedValueOnce(queuedFailure),
             terminateExpired: vi.fn<TicketDeadlineStore["terminateExpired"]>()
                 .mockRejectedValueOnce(allocatedFailure)
-                .mockResolvedValueOnce(undefined),
+                .mockResolvedValueOnce(true),
         };
         const publish: ReturnType<typeof vi.fn> = vi.fn();
         const lifecycle: TicketDeadlineService = new TicketDeadlineService(

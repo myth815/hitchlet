@@ -9,6 +9,14 @@ import {
 } from "@hitchlet/sdk";
 import "./lease-monitoring.css";
 
+const emptyHistory: LeaseMonitoringHistory = { samples: [], events: [] };
+
+function monitoringReadDenied(error: unknown): boolean {
+  if (!(error instanceof ComputeClientError)) return false;
+  const status = error.statusCode;
+  return status === 401 || status === 403 || status === 404;
+}
+
 const states: Record<LeaseMonitoring["state"], string> = {
   off: "已关闭",
   starting: "正在启动",
@@ -24,6 +32,24 @@ type Value = (
 ) => number | undefined;
 type Series = { name: string; color: string; value: Value };
 type Graph = { name: string; unit: string; series: Series[] };
+const maximumSamplingIntervalSeconds = 60;
+
+/** Distinguishes omitted overview points from a gap in the original stream. */
+function continuous(
+  previous: ProfileFrame | undefined,
+  current: ProfileFrame,
+  limitMs: number,
+): boolean {
+  if (!previous || previous.streamId !== current.streamId) return false;
+  const sequenceSteps = current.sequence - previous.sequence;
+  const elapsedMs = current.sample.observedAtMs - previous.sample.observedAtMs;
+  return (
+    sequenceSteps > 0 &&
+    elapsedMs > 0 &&
+    elapsedMs <= limitMs &&
+    elapsedMs <= (sequenceSteps + 2) * maximumSamplingIntervalSeconds * 1_000
+  );
+}
 
 function rate(field: keyof Sample, divisor: number): Value {
   return (current, previous) => {
@@ -132,22 +158,19 @@ function ProfileChart({
   cpuLimitMillis: number | null;
 }) {
   const canvas = React.useRef<HTMLCanvasElement>(null);
+  const gapLimit = Math.max(interval * 3_000, windowMs / 450);
   const rows = React.useMemo(
     () =>
       graph.series.map(({ value }) =>
         history.samples.map((frame, index) => {
           const previous = history.samples[index - 1];
-          const limit = Math.max(interval * 3_000, windowMs / 450);
           return value(
             frame,
-            previous &&
-              frame.sample.observedAtMs - previous.sample.observedAtMs <= limit
-              ? previous
-              : undefined,
+            continuous(previous, frame, gapLimit) ? previous : undefined,
           );
         }),
       ),
-    [graph, history.samples, interval, windowMs],
+    [graph, history.samples, gapLimit],
   );
   const cpuLimit =
     graph.name === "CPU" && cpuLimitMillis !== null
@@ -208,12 +231,7 @@ function ProfileChart({
           }
           const at = x(frame.sample.observedAtMs);
           const y = 110 - 98 * Math.min(1, value / maximum);
-          if (
-            !previous ||
-            previous.streamId !== frame.streamId ||
-            frame.sample.observedAtMs - previous.sample.observedAtMs >
-              Math.max(interval * 3_000, windowMs / 450)
-          ) {
+          if (!continuous(previous, frame, gapLimit)) {
             context.moveTo(at, y);
             context.fillRect(at - 1, y - 1, 2, 2);
           } else context.lineTo(at, y);
@@ -235,7 +253,7 @@ function ProfileChart({
     const observer = new ResizeObserver(draw);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [available, graph, history, now, windowMs, interval, rows, cpuLimit]);
+  }, [available, graph, history, now, windowMs, gapLimit, rows, cpuLimit]);
   return (
     <figure className="lease-profile-chart">
       <figcaption>
@@ -289,34 +307,41 @@ export function LeasePerformance({
   readOnly?: boolean;
 }) {
   const [state, setState] = React.useState<LeaseMonitoring>();
-  const [history, setHistory] = React.useState<LeaseMonitoringHistory>({
-    samples: [],
-    events: [],
-  });
+  const [historySnapshot, setHistory] = React.useState<{
+    ticketId: string;
+    windowMs: number;
+    until: number;
+    data: LeaseMonitoringHistory;
+  }>();
   const [interval, setIntervalSeconds] = React.useState(5);
   const [retention, setRetentionDays] = React.useState(7);
   const [windowMs, setWindowMs] = React.useState(300_000);
-  const [now, setNow] = React.useState(Date.now);
+  const selectedHistory =
+    historySnapshot?.ticketId === ticketId &&
+    historySnapshot.windowMs === windowMs
+      ? historySnapshot
+      : undefined;
+  const history = selectedHistory?.data ?? emptyHistory;
+  const now = selectedHistory?.until ?? Date.now();
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const loaded = React.useRef(false);
+  const preferenceWrite = React.useRef({ revision: 0, saving: false });
+
+  const [statusError, setStatusError] = React.useState("");
+  const [historyError, setHistoryError] = React.useState("");
 
   React.useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
+      const { revision, saving } = preferenceWrite.current;
       try {
         const next = await client.leaseMonitoring.read(ticketId);
-        const until = Date.now();
-        const series = await client.leaseMonitoring.history(
-          ticketId,
-          until - windowMs,
-          until,
-        );
-        if (!active) return;
+        if (!active || saving || preferenceWrite.current.revision !== revision)
+          return;
         setState(next);
-        setNow(until);
-        setHistory(series);
+        setStatusError("");
         if (!loaded.current) {
           setIntervalSeconds(next.intervalSeconds);
           setRetentionDays(next.retentionDays);
@@ -325,9 +350,54 @@ export function LeasePerformance({
       } catch (reason) {
         if (
           active &&
-          !(reason instanceof ComputeClientError && reason.statusCode === 404)
-        )
-          setError("暂时无法读取性能数据");
+          !saving &&
+          preferenceWrite.current.revision === revision
+        ) {
+          if (monitoringReadDenied(reason)) {
+            setState(undefined);
+            setHistory(undefined);
+            loaded.current = false;
+          }
+          setStatusError(
+            reason instanceof ComputeClientError && reason.statusCode === 404
+              ? ""
+              : "暂时无法读取监控状态",
+          );
+        }
+      } finally {
+        if (active) timer = setTimeout(refresh, 3_000);
+      }
+    };
+    void refresh();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [client, ticketId]);
+
+  React.useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      const until = Date.now();
+      try {
+        const series = await client.leaseMonitoring.history(
+          ticketId,
+          until - windowMs,
+          until,
+        );
+        if (!active) return;
+        setHistory({ ticketId, windowMs, until, data: series });
+        setHistoryError("");
+      } catch (reason) {
+        if (active) {
+          if (monitoringReadDenied(reason)) setHistory(undefined);
+          setHistoryError(
+            reason instanceof ComputeClientError && reason.statusCode === 404
+              ? ""
+              : "暂时无法读取性能曲线",
+          );
+        }
       } finally {
         if (active) timer = setTimeout(refresh, 3_000);
       }
@@ -340,36 +410,45 @@ export function LeasePerformance({
   }, [client, ticketId, windowMs]);
 
   async function configure(enabled: boolean) {
+    if (!state) return;
+    preferenceWrite.current = {
+      revision: preferenceWrite.current.revision + 1,
+      saving: true,
+    };
     setBusy(true);
     setError("");
     const settings: LeaseMonitoringSettings = {
       enabled,
-      intervalSeconds: interval,
-      retentionDays: retention,
+      intervalSeconds: enabled ? interval : state.intervalSeconds,
+      retentionDays: enabled ? retention : state.retentionDays,
     };
     try {
       setState(await client.leaseMonitoring.configure(ticketId, settings));
     } catch {
       setError("无法保存监控设置");
     } finally {
+      preferenceWrite.current.saving = false;
       setBusy(false);
     }
   }
 
-  if (
-    !state ||
-    (!state.available &&
-      state.latestAtMs === null &&
-      history.events.length === 0)
-  )
-    return null;
+  if (!state)
+    return statusError ? (
+      <p className="error-inline" role="alert">
+        {statusError}
+      </p>
+    ) : null;
+  const preferenceError = error || statusError;
   return (
     <section className="workbench-section" aria-label="租约性能">
       <div className="workbench-toolbar">
-        <h3>性能</h3>
+        <h3>工作负载性能</h3>
         <span role="status">{states[state.state]}</span>
       </div>
-      {!readOnly && state.available && (
+      {!state.available && !readOnly && (
+        <p className="muted">当前租约无法开启性能采样。</p>
+      )}
+      {!readOnly && (state.available || state.enabled) && (
         <form
           className="lease-profile-controls"
           onSubmit={(event) => {
@@ -382,9 +461,10 @@ export function LeasePerformance({
             <input
               type="number"
               min={1}
-              max={60}
+              max={maximumSamplingIntervalSeconds}
               required
-              value={interval}
+              value={Number.isNaN(interval) ? "" : interval}
+              disabled={!state.available}
               onChange={(event) =>
                 setIntervalSeconds(event.currentTarget.valueAsNumber)
               }
@@ -397,13 +477,14 @@ export function LeasePerformance({
               min={1}
               max={30}
               required
-              value={retention}
+              value={Number.isNaN(retention) ? "" : retention}
+              disabled={!state.available}
               onChange={(event) =>
                 setRetentionDays(event.currentTarget.valueAsNumber)
               }
             />
           </label>
-          <button type="submit" disabled={busy}>
+          <button type="submit" disabled={busy || !state.available}>
             {state.enabled ? "保存监控设置" : "开启监控"}
           </button>
           {state.enabled && (
@@ -422,9 +503,14 @@ export function LeasePerformance({
           )}
         </form>
       )}
-      {error && (
+      {preferenceError && (
         <p className="error-inline" role="alert">
-          {error}
+          {preferenceError}
+        </p>
+      )}
+      {historyError && (
+        <p className="error-inline" role="alert">
+          {historyError}
         </p>
       )}
       <div className="lease-profile-controls">
@@ -447,8 +533,8 @@ export function LeasePerformance({
           </span>
         )}
       </div>
-      {history.events.map((event) => (
-        <p key={event.observedAtMs} className="error-inline">
+      {history.events.map((event, index) => (
+        <p key={`${event.observedAtMs}/${index}`} className="error-inline">
           {new Date(event.observedAtMs).toLocaleString()} ·
           内存达到容器上限（OOM）
           {event.exitCode === undefined ? "" : " · 退出码 " + event.exitCode}

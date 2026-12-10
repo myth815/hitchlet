@@ -120,7 +120,7 @@ type Scope = Pick<
   | "generation"
 > & { containerId: string };
 
-class ToolRequestError extends Error {
+export class ToolRequestError extends Error {
   constructor(
     readonly code: string,
     readonly status: number,

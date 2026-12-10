@@ -479,6 +479,7 @@ try {
           reportValidationRetryFailure,
         ),
       reconcileCleanup: () => worker.reconcileCleanupLane(),
+      reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
       reconcileCache: () => imageCache.reconcile(),
       reconcileLeaseIntents: () =>
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
@@ -509,7 +510,9 @@ try {
                 ? "Docker lease and expiry reconciliation failed"
                 : kind === "cleanup"
                   ? "Docker allocation cleanup reconciliation failed"
-                  : "Docker reconciliation failed",
+                  : kind === "integrity"
+                    ? "Docker allocation integrity audit failed"
+                    : "Docker reconciliation failed",
         );
       },
     });
@@ -587,6 +590,7 @@ try {
           : admin.refreshTartObservations(),
       reconcile: tick,
       reconcileCleanup: () => worker.reconcileCleanupLane(),
+      reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
       reconcileLeaseIntents: () =>
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
       onReconcileSuccess: () => {
@@ -613,7 +617,9 @@ try {
             ? "Tart lease and expiry reconciliation failed"
             : kind === "cleanup"
               ? "Tart allocation cleanup reconciliation failed"
-              : "Tart operation reconciliation failed",
+              : kind === "integrity"
+                ? "Tart allocation integrity audit failed"
+                : "Tart operation reconciliation failed",
         );
       },
     });

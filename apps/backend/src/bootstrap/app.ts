@@ -32,7 +32,6 @@ import { registerToolPackRoutes } from "../entrypoints/http/tool-pack-routes.js"
 import { registerLeaseMonitoringRoutes } from "../entrypoints/http/lease-monitoring-routes.js";
 import { LeaseMonitoringService } from "../workflows/manage-environment/lease-monitoring.js";
 import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
-import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
 import { exchangeLeaseProfile } from "./providers/runtime/runtime-tool-packs.js";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
@@ -1735,12 +1734,13 @@ export async function buildApp(
     });
     registerToolPackRoutes(app, identify, tools, runtime.recoveryState);
     const { storage, secrets } = runtime;
-    if (tools && secrets) {
+    if (tools && secrets && runtime.resolveToolPack) {
       const monitoring = new LeaseMonitoringService(
         new SQLiteLeaseMonitoring(storage),
-        new SQLiteToolActivationStore(storage),
+        runtime.resolveToolPack,
         leaseAccess,
-        (row, enabled) => exchangeLeaseProfile(storage, secrets, row, enabled),
+        (row, enabled, terminalAck) =>
+          exchangeLeaseProfile(storage, secrets, row, enabled, terminalAck),
         (error) =>
           app.log.warn(
             { errorName: error instanceof Error ? error.name : "Error" },
@@ -1753,7 +1753,6 @@ export async function buildApp(
         identify,
         hasFullAdminAccess,
       );
-      app.addHook("onClose", () => monitoring.close());
     }
     app.post<{ Params: { ticketId: string } }>(
       "/v1/tickets/:ticketId/access",

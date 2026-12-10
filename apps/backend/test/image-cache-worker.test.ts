@@ -135,7 +135,7 @@ describe("image cache operation worker", () => {
       const scan = worker.reconcile();
       await independentCommitted.promise;
       expect(reads).toEqual([first.operationId, independent.operationId]);
-      expect(db.claimDue).toHaveBeenCalledWith(3);
+      expect(db.claimDue).toHaveBeenCalledWith(3, true);
       blocked.resolve();
       await expect(scan).resolves.toEqual({
         claimed: 3,
@@ -146,6 +146,395 @@ describe("image cache operation worker", () => {
     } finally {
       blocked.resolve();
       await slots.close();
+    }
+  });
+  it("advances a second operation on the healthy Engine while the first Engine is pending", async () => {
+    const slow = { ...operation, operationId: "slow", nativeEngineId: "a" };
+    const first = { ...operation, operationId: "first", nativeEngineId: "b" };
+    const second = { ...operation, operationId: "second", nativeEngineId: "b" };
+    const blocked = Promise.withResolvers<void>();
+    const firstReady = Promise.withResolvers<void>();
+    const db = store({
+      claimDue: vi
+        .fn()
+        .mockResolvedValueOnce([slow, first])
+        .mockResolvedValueOnce([second]),
+      recordReady: vi.fn(async (claim) => {
+        if (claim === first) firstReady.resolve();
+        return true;
+      }),
+    });
+    const slots = new ObservationWorkers(4);
+    const worker = new ImageCacheWorker(
+      db,
+      provider({
+        inspectLocal: async (claim) => {
+          if (claim === slow) await blocked.promise;
+          return {
+            presence: "present",
+            localRef: claim.digest,
+            imageId: "sha256:fixture",
+            sizeMiB: 17,
+            architecture: "amd64",
+            os: "linux",
+          };
+        },
+      }),
+      async () => undefined,
+      Date.now,
+      slots,
+    );
+    const pending = worker.reconcile();
+    try {
+      await firstReady.promise;
+      // The store write has completed before the next background selection.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(worker.reconcile()).resolves.toEqual({
+        claimed: 1,
+        succeeded: 1,
+        deferred: 0,
+      });
+      expect(db.claimDue).toHaveBeenLastCalledWith(3, true, ["a"]);
+    } finally {
+      blocked.resolve();
+      await pending;
+      await slots.close();
+    }
+  });
+
+  it("reports a failed retry write after healthy Engine work settles", async () => {
+    const slow = { ...operation, operationId: "slow", nativeEngineId: "a" };
+    const broken = { ...operation, operationId: "broken", nativeEngineId: "b" };
+    const blocked = Promise.withResolvers<void>();
+    const retryAttempt = Promise.withResolvers<void>();
+    const readFailure = new Error("native observation failed");
+    const writeFailure = new Error("retry receipt could not be committed");
+    const db = store({
+      claimDue: vi.fn(async () => [slow, broken]),
+      finish: vi.fn(async () => {
+        retryAttempt.resolve();
+        throw writeFailure;
+      }),
+    });
+    const slots = new ObservationWorkers(2);
+    const worker = new ImageCacheWorker(
+      db,
+      provider({
+        inspectLocal: async (claim) => {
+          if (claim === broken) throw readFailure;
+          await blocked.promise;
+          return {
+            presence: "present",
+            localRef: claim.digest,
+            imageId: "sha256:fixture",
+            sizeMiB: 17,
+            architecture: "amd64",
+            os: "linux",
+          };
+        },
+      }),
+      async () => undefined,
+      Date.now,
+      slots,
+    );
+    const pending = worker.reconcile();
+    const result = Promise.allSettled([pending]);
+    try {
+      await retryAttempt.promise;
+      blocked.resolve();
+      await expect(pending).rejects.toMatchObject({
+        errors: [readFailure, writeFailure],
+      });
+      expect(db.recordReady).toHaveBeenCalledWith(slow, slow.digest, 17);
+    } finally {
+      blocked.resolve();
+      await result;
+      await slots.close();
+    }
+  });
+
+  it.each(["pull", "evict"] as const)(
+    "reports a verified %s receipt write failure even when retry is recorded",
+    async (kind) => {
+      const claim: ClaimedImageCacheOperation = {
+        ...operation,
+        kind: kind === "pull" ? "image-cache.pull" : "image-cache.evict",
+      };
+      const failure = new Error(
+        "verified native result could not be committed",
+      );
+      const failCommit = vi.fn(async () => {
+        throw failure;
+      });
+      const db = store({
+        claimDue: async () => [claim],
+        ...(kind === "pull"
+          ? { recordReady: failCommit }
+          : { recordAbsent: failCommit }),
+      });
+      const runtime = provider({
+        inspectLocal: async () =>
+          kind === "pull"
+            ? {
+                presence: "present",
+                localRef: claim.digest,
+                imageId: "sha256:fixture",
+                sizeMiB: 17,
+                architecture: "amd64",
+                os: "linux",
+              }
+            : { presence: "absent" },
+      });
+      const worker = new ImageCacheWorker(db, runtime, async () => undefined);
+      await expect(worker.reconcile()).rejects.toBe(failure);
+      expect(failCommit).toHaveBeenCalledOnce();
+      expect(db.finish).toHaveBeenCalledExactlyOnceWith(
+        claim.operationId,
+        claim.ownerToken,
+        "unknown",
+        "provider_error",
+      );
+      expect(runtime.pullPinned).not.toHaveBeenCalled();
+      expect(runtime.removePinned).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["pull", "evict"] as const)(
+    "distinguishes cache %s receipt failures from a stale owner and recovers the same operation",
+    async (kind) => {
+      const directory = await mkdtemp(
+        join(tmpdir(), "hitchlet-cache-receipt-"),
+      );
+      const db = await openStorage(directory);
+      try {
+        const seed = await initializeSimulatorLedger(db);
+        let now = Date.now();
+        const operationId = randomUUID();
+        const initial = kind === "pull" ? "unknown" : "evicting";
+        const final = kind === "pull" ? "ready" : "missing";
+        await db.run(
+          `INSERT INTO operations(id,node_id,runtime_identity_id,connection_revision_id,
+            controller_epoch,image_artifact_id,kind,step_key,dedup_key,state,request_hash,
+            intent_json,created_at_ms,updated_at_ms,next_check_at_ms)
+            SELECT ?,n.id,n.runtime_identity_id,c.current_revision_id,i.controller_epoch,
+              a.id,?,?,?,'planned',?,'{}',?,?,?
+            FROM installations i JOIN nodes n JOIN provider_connections c ON c.id=n.provider_connection_id
+              JOIN image_artifacts a ON a.image_version_id=? WHERE i.singleton=1 LIMIT 1`,
+          [
+            operationId,
+            "image-cache." + kind,
+            operationId,
+            operationId,
+            "a".repeat(64),
+            now,
+            now,
+            now,
+            seed.imageVersionId,
+          ],
+        );
+        await db.run(
+          `INSERT INTO image_caches(node_id,image_artifact_id,desired_state,observed_state)
+            SELECT node_id,image_artifact_id,?,? FROM operations WHERE id=?`,
+          [kind === "pull" ? "present" : "absent", initial, operationId],
+        );
+        const store = new SQLiteImageCacheStore(db, () => now, 120_000);
+        const [first] = await store.claimDue(1, true);
+        expect(first?.operationId).toBe(operationId);
+        const settle = (op: ClaimedImageCacheOperation) =>
+          kind === "pull"
+            ? store.recordReady(op, op.digest, 17)
+            : store.recordAbsent(op);
+        const status = () => store.operationReceipt(first!.nodeId, operationId);
+        for (const [sqlFailure, code] of [
+          ["ABORT,'receipt store failed'", "STORAGE_CONSTRAINT"],
+          ["IGNORE", "STORAGE_CAS_FAILED"],
+        ]) {
+          await db.run(
+            `CREATE TRIGGER reject_fixture_cache_receipt BEFORE UPDATE OF state ON operations
+               WHEN NEW.state='succeeded' BEGIN SELECT RAISE(${sqlFailure}); END`,
+          );
+          await expect(settle(first!)).rejects.toMatchObject({ code });
+          expect(await status()).toMatchObject({
+            state: "running",
+            cache: { observedState: initial },
+          });
+          await db.run("DROP TRIGGER reject_fixture_cache_receipt");
+        }
+        if (kind === "evict") {
+          await db.run(
+            "UPDATE operations SET result_json=json_object('deleteAttempted',1) WHERE id=?",
+            [operationId],
+          );
+          expect(await settle(first!)).toBe(false);
+          expect(await status()).toMatchObject({
+            state: "running",
+            cache: { observedState: "evicting" },
+          });
+        }
+        await db.run(
+          "UPDATE installations SET controller_epoch=controller_epoch+1 WHERE singleton=1",
+        );
+        expect(await settle(first!)).toBe(false);
+        await expect(
+          store.finish(
+            operationId,
+            first!.ownerToken,
+            "unknown",
+            "provider_error",
+          ),
+        ).resolves.toBeUndefined();
+        expect(await status()).toMatchObject({
+          state: "running",
+          cache: { observedState: initial },
+        });
+        expect(await store.claimDue(1, true)).toEqual([]);
+        const locked = await db.get<{ until: bigint }>(
+          "SELECT locked_until_ms AS until FROM operations WHERE id=?",
+          [operationId],
+        );
+        now = Number(locked!.until) + 1;
+        const [recovered] = await store.claimDue(1, true);
+        expect(recovered).toMatchObject({ operationId, attemptCount: 2 });
+        expect(recovered!.ownerToken).not.toBe(first!.ownerToken);
+        await expect(
+          store.finish(
+            operationId,
+            first!.ownerToken,
+            "unknown",
+            "provider_error",
+          ),
+        ).resolves.toBeUndefined();
+        if (kind === "evict") {
+          expect(await settle(recovered!)).toBe(false);
+          expect(await store.markDeleteConfirmed(recovered!)).toBe(true);
+        }
+        expect(await settle(recovered!)).toBe(true);
+        expect(await status()).toMatchObject({
+          state: "succeeded",
+          cache: { observedState: final },
+          diagnostic: null,
+        });
+      } finally {
+        await db.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("claims an eligible head from each Engine before filling the global batch", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "hitchlet-cache-fairness-"));
+    const db = await openStorage(directory);
+    try {
+      const f = await initializeSimulatorLedger(db);
+      const artifact = await db.get<{ id: string }>(
+        "SELECT id FROM image_artifacts WHERE image_version_id=?",
+        [f.imageVersionId],
+      );
+      const now = Date.now();
+      for (const engine of ["slow", "healthy"]) {
+        await db.run(
+          "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES(?,'docker','docker_engine',?,?)",
+          [engine, engine, now],
+        );
+        await db.run(
+          "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id) VALUES(?,'docker',?)",
+          [engine, engine],
+        );
+        await db.run(
+          `INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,
+            provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms)
+            VALUES(?,?,1,'ssh://docker.fixture','enrollment',?,?,'{}',?)`,
+          [engine, engine, engine, now, now],
+        );
+      }
+      const pending = ["slow-1", "slow-2", "slow-3", "slow-4", "healthy-1"];
+      for (const [index, id] of pending.entries()) {
+        const engine = id.split("-")[0]!;
+        await db.run(
+          `INSERT INTO operations(id,installation_id,runtime_identity_id,connection_revision_id,
+            controller_epoch,image_artifact_id,kind,step_key,dedup_key,state,request_hash,
+            intent_json,created_at_ms,updated_at_ms,next_check_at_ms)
+           SELECT ?,installation_id,?,?,controller_epoch,?,'image-cache.pull',?,?,'planned',?,'{}',?,?,?
+           FROM installations WHERE singleton=1`,
+          [
+            id,
+            engine,
+            engine,
+            artifact!.id,
+            id,
+            id,
+            "a".repeat(64),
+            now,
+            now,
+            now - 10 + index,
+          ],
+        );
+      }
+      const store = new SQLiteImageCacheStore(db);
+      await db.run(`CREATE TRIGGER fail_second_image_claim BEFORE UPDATE OF state ON operations
+        WHEN NEW.id='healthy-1' AND NEW.state='running'
+        BEGIN SELECT RAISE(ABORT, 'second image claim failed'); END`);
+      await expect(store.claimDue(4, true)).rejects.toThrow(
+        "SQLite constraint rejected the operation",
+      );
+      expect(
+        await db.get(
+          "SELECT state,owner_token FROM operations WHERE id='slow-1'",
+        ),
+      ).toEqual({
+        state: "planned",
+        owner_token: null,
+      });
+      await db.run("DROP TRIGGER fail_second_image_claim");
+      await db.run(`INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,
+        provider_endpoint_id,config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms)
+        SELECT 'bad-config',connection_id,2,endpoint_ref,provider_endpoint_id,'[]',verified_runtime_identity_id,
+          verified_at_ms,evidence_json,created_at_ms FROM provider_connection_revisions WHERE id='healthy'`);
+      await db.run(`INSERT INTO operations(id,installation_id,runtime_identity_id,connection_revision_id,
+        controller_epoch,image_artifact_id,kind,step_key,dedup_key,state,request_hash,
+        intent_json,created_at_ms,updated_at_ms,next_check_at_ms)
+        SELECT 'bad-peer',installation_id,runtime_identity_id,'bad-config',controller_epoch,image_artifact_id,
+          kind,'bad-peer','bad-peer','planned',request_hash,intent_json,created_at_ms,updated_at_ms,next_check_at_ms-1
+        FROM operations WHERE id='healthy-1'`);
+      await db.run(`CREATE TRIGGER fail_invalid_image_diagnostic BEFORE UPDATE OF result_json ON operations
+        WHEN NEW.id='bad-peer' AND json_extract(NEW.result_json,'$.diagnostic')='artifact_verification_failed'
+        BEGIN SELECT RAISE(ABORT,'image diagnostic failed'); END`);
+      await expect(store.claimDue(4, true)).rejects.toThrow(
+        "SQLite constraint rejected the operation",
+      );
+      expect(
+        await db.get(
+          "SELECT state,owner_token FROM operations WHERE id='slow-1'",
+        ),
+      ).toEqual({
+        state: "unknown",
+        owner_token: null,
+      });
+      const independent = await store.claimDue(4, true);
+      expect(independent.map(({ operationId }) => operationId)).toEqual([
+        "slow-1",
+      ]);
+      await db.run("DROP TRIGGER fail_invalid_image_diagnostic");
+      await db.run(
+        `UPDATE operations SET state='cancelled',owner_token=NULL,locked_until_ms=NULL WHERE id='bad-peer'`,
+      );
+      const claims = [...independent, ...(await store.claimDue(4, true))];
+      expect(claims.map(({ operationId }) => operationId)).toEqual([
+        "slow-1",
+        "healthy-1",
+      ]);
+      expect(await new SQLiteImageCacheStore(db).claimDue(4, true)).toEqual([]);
+      const states = await db.all<{ id: string }>(
+        "SELECT id FROM operations WHERE id LIKE 'slow-%' AND state='planned' ORDER BY id",
+      );
+      expect(states.map(({ id }) => id)).toEqual([
+        "slow-2",
+        "slow-3",
+        "slow-4",
+      ]);
+    } finally {
+      await db.close();
+      await rm(directory, { recursive: true, force: true });
     }
   });
   it("reconciles the original pending eviction after recovery activates a replacement SSH key", async () => {
@@ -439,6 +828,59 @@ describe("image cache operation worker", () => {
       "ready",
     );
   });
+
+  it.each([false, true])(
+    "settles an eviction when a reference wins just before native delete (prior attempt=%s)",
+    async (previousAttempt) => {
+      const evict: ClaimedImageCacheOperation = {
+        ...operation,
+        kind: "image-cache.evict",
+        deleteAttempted: previousAttempt,
+        deleteImageId: previousAttempt ? "sha256:image-id" : null,
+      };
+      const sql = store({
+        claimDue: async () => [evict],
+        markDeleteStarted: async () => false,
+        evictionBlock: vi
+          .fn()
+          .mockResolvedValueOnce(undefined)
+          .mockResolvedValueOnce("cache_referenced"),
+      });
+      const runtime = provider({
+        inspectLocal: async () => ({
+          presence: "present",
+          localRef: operation.digest,
+          imageId: "sha256:image-id",
+          sizeMiB: 17,
+          architecture: "amd64",
+          os: "linux",
+        }),
+      });
+      const worker = new ImageCacheWorker(sql, runtime, async () => undefined);
+      expect(await worker.reconcile()).toEqual({
+        claimed: 1,
+        succeeded: 0,
+        deferred: 1,
+      });
+      expect(runtime.removePinned).not.toHaveBeenCalled();
+      if (previousAttempt) {
+        expect(sql.finish).toHaveBeenCalledExactlyOnceWith(
+          evict.operationId,
+          evict.ownerToken,
+          "unknown",
+          "cache_referenced",
+        );
+        expect(sql.finishKnownFailure).not.toHaveBeenCalled();
+      } else {
+        expect(sql.finishKnownFailure).toHaveBeenCalledExactlyOnceWith(
+          evict,
+          "cache_referenced",
+          "ready",
+        );
+        expect(sql.finish).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("does not release an unknown delete after an empty inspect until a fresh delete receipt", async () => {
     const evict: ClaimedImageCacheOperation = {

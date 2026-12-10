@@ -55,6 +55,7 @@ import type {
   RuntimeLeaseProfileReceipt,
 } from "@hitchlet/contracts/lease-monitoring";
 import { RuntimeProfiles } from "./runtime-profiles.js";
+import { ProfileTerminalStore } from "./profile-terminal-store.js";
 import { parseMountInfo } from "./storage.js";
 import {
   clearStagedToolEntries,
@@ -84,7 +85,7 @@ type ToolEngine = Pick<
   "assertEngine" | "inspectToolPackContainer" | "toolPackAllocationContainers"
 > &
   Partial<
-    Pick<LocalEngine, "probeTool" | "startLeaseProfile" | "leaseProfileOom">
+    Pick<LocalEngine, "probeTool" | "startLeaseProfile" | "leaseProfileOoms">
   >;
 type ManagedFile = Readonly<{ path: string; digest: string }>;
 type SessionPrepare = ToolAction<RuntimeToolPackKind.Prepare> & {
@@ -364,7 +365,7 @@ export async function verifyImage(
 
 /** Native Linux host attachment of registered packages on managed Docker. */
 export class RuntimeToolPacks {
-  private readonly profiles = new RuntimeProfiles();
+  private readonly profiles: RuntimeProfiles;
   private pending: Promise<unknown> = Promise.resolve();
   private directoryLock?: FileHandle;
   private readonly downloadPins = new Map<string, number>();
@@ -395,7 +396,13 @@ export class RuntimeToolPacks {
           }>
         | undefined;
     }>,
-  ) {}
+  ) {
+    this.profiles = new RuntimeProfiles(
+      undefined,
+      undefined,
+      new ProfileTerminalStore(join(config.directory, "profile-receipts")),
+    );
+  }
 
   public async claimDirectory(): Promise<void> {
     if (this.directoryLock) return;
@@ -412,6 +419,11 @@ export class RuntimeToolPacks {
       if (pending) return;
       pending = true;
       void this.serialize(async () => {
+        await this.profiles.pruneTerminalReceipts().catch(() => {
+          process.stderr.write(
+            "Runtime profile receipts could not be pruned\n",
+          );
+        });
         try {
           await this.pruneDownloads(policy);
         } catch {
@@ -524,6 +536,7 @@ export class RuntimeToolPacks {
   /** Reconciles the collector through the existing owned workload and tool mount. */
   public async profile(
     input: RuntimeLeaseProfile,
+    boundedClock = false,
   ): Promise<RuntimeLeaseProfileReceipt> {
     const {
       installationId,
@@ -541,7 +554,7 @@ export class RuntimeToolPacks {
       generation,
       containerId,
     };
-    await this.assertIdentity(target);
+    this.assertRuntimeIdentity(target);
     const source = join(
       this.config.directory,
       "allocations",
@@ -551,45 +564,57 @@ export class RuntimeToolPacks {
         requestId: input.sessionId,
       }),
     );
-    if (!this.engine.startLeaseProfile || !this.engine.leaseProfileOom)
-      throw new Error("Workload profiling is unavailable");
-    const startProfile = this.engine.startLeaseProfile.bind(this.engine);
-    const readOom = this.engine.leaseProfileOom.bind(this.engine);
-    return this.profiles.reconcile(input, {
-      start: async (streamId) => {
-        await this.owner(target, source);
-        const tool = { ...target, toolId: "profile", requestId: randomUUID() };
-        const release = await this.sessionAction({
-          ...tool,
-          kind: RuntimeToolPackKind.Resolve,
-        });
-        if (release.kind !== RuntimeToolPackKind.Resolve || !release.release)
-          throw new Error("The Lease has no published profile tool");
-        await this.sessionAction({
-          ...tool,
-          kind: RuntimeToolPackKind.Attach,
-          digest: release.release.digest,
-        });
-        await startProfile(containerId, streamId);
+    return this.profiles.reconcile(
+      input,
+      {
+        prepare: () => this.assertIdentity(target),
+        start: async (streamId) => {
+          if (!this.engine.startLeaseProfile)
+            throw new Error("Workload profiling is unavailable");
+          await this.owner(target, source);
+          const tool = {
+            ...target,
+            toolId: "profile",
+            requestId: randomUUID(),
+          };
+          const release = await this.sessionAction({
+            ...tool,
+            kind: RuntimeToolPackKind.Resolve,
+          });
+          if (release.kind !== RuntimeToolPackKind.Resolve || !release.release)
+            throw new Error("The Lease has no published profile tool");
+          await this.sessionAction({
+            ...tool,
+            kind: RuntimeToolPackKind.Attach,
+            digest: release.release.digest,
+          });
+          await this.engine.startLeaseProfile(containerId, streamId);
+        },
+        readOoms: async (fromMs, untilMs) => {
+          if (!this.engine.leaseProfileOoms)
+            throw new Error("Workload profiling is unavailable");
+          const wall = Date.now();
+          return this.engine.leaseProfileOoms(
+            containerId,
+            fromMs,
+            untilMs ?? wall,
+            (untilMs ?? wall) > wall,
+          );
+        },
+        isRunning: async () => {
+          const ids = await this.engine.toolPackAllocationContainers(
+            allocationId,
+            generation,
+          );
+          if (!ids.includes(containerId)) return false;
+          const { running } = z
+            .object({ running: z.boolean() })
+            .parse(await this.engine.inspectToolPackContainer(containerId));
+          return running;
+        },
       },
-      stop: async () => {
-        const remaining = await this.engine.toolPackAllocationContainers(
-          allocationId,
-          generation,
-        );
-        if (!remaining.includes(containerId)) return;
-        const status = await this.engine.inspectToolPackContainer(containerId);
-        if (!containerFacts.safeParse(status).success) return;
-        await this.sessionAction({
-          ...target,
-          requestId: randomUUID(),
-          toolId: "profile",
-          kind: RuntimeToolPackKind.Detach,
-        });
-      },
-      readOom: (fromMs) =>
-        readOom(containerId, Math.max(input.openedAtMs, fromMs), Date.now()),
-    });
+      boundedClock,
+    );
   }
 
   private enqueue(
@@ -698,18 +723,20 @@ export class RuntimeToolPacks {
     );
   }
 
-  /**
-   * Executes in the host mount namespace, using only fixed storage and mount paths.
-   * @param action - Validated request within the action deadline.
-   * @returns The exact verified state after applying the action.
-   */
-  private async assertIdentity(action: ToolIdentity): Promise<void> {
+  /** Checks the configured owner before reading a local profile receipt. */
+  private assertRuntimeIdentity(action: ToolIdentity): void {
     if (
       action.installationId !== this.identity.installationId ||
       action.runtimeIdentityId !== this.identity.runtimeIdentityId ||
-      action.nativeEngineId !== this.identity.nativeEngineId ||
-      (await this.engine.assertEngine()) !== action.nativeEngineId
+      action.nativeEngineId !== this.identity.nativeEngineId
     )
+      throw new Error("Tool Runtime identity mismatch");
+  }
+
+  /** Confirms the local engine and mount namespace before native operations. */
+  private async assertIdentity(action: ToolIdentity): Promise<void> {
+    this.assertRuntimeIdentity(action);
+    if ((await this.engine.assertEngine()) !== action.nativeEngineId)
       throw new Error("Tool Runtime identity mismatch");
     if (
       process.platform !== "linux" ||

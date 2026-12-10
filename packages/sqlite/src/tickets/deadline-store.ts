@@ -1,4 +1,4 @@
-import type { Storage } from "../index.js";
+import { StorageError, type Storage } from "../index.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import type {
   TicketDeadline,
@@ -61,13 +61,9 @@ export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
     ]);
   }
 
-  async terminateExpired(input: TicketTermination): Promise<void> {
+  async terminateExpired(input: TicketTermination): Promise<boolean> {
     const { id, phase, version, reason, cleanupId, requestHash, now } = input;
-    await this.db.batchTransaction([
-      {
-        kind: "run",
-        sql: `UPDATE tickets SET phase='releasing',terminal_reason=?,cleanup_status='pending',termination_requested_at_ms=?,version=version+1,updated_at_ms=?
-          WHERE id=? AND phase=? AND version=?
+    const current = `id=? AND phase=? AND version=?
             AND (? IS NULL OR EXISTS(SELECT 1 FROM installations WHERE singleton=1 AND controller_epoch=?))
             AND (? IS NULL OR EXISTS(SELECT 1 FROM allocations a WHERE a.ticket_id=tickets.id AND a.desired_state='present' AND a.control_version=?))
             AND (? IS NULL OR EXISTS(
@@ -79,61 +75,78 @@ export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
             AND (? IS NULL OR CASE WHEN phase='ready' THEN EXISTS(
               SELECT 1 FROM leases l WHERE l.ticket_id=tickets.id AND (l.claimed_at_ms IS NOT NULL)=?
                 AND ((l.claimed_at_ms IS NULL AND l.claim_by_ms<=?) OR l.expires_at_ms<=?)
-            ) ELSE provision_deadline_ms<=? END)`,
-        params: [
+            ) ELSE provision_deadline_ms<=? END)`;
+    const fences = [
+      id,
+      phase,
+      version,
+      input.expectedEpoch ?? null,
+      input.expectedEpoch ?? null,
+      input.expectedControlVersion ?? null,
+      input.expectedControlVersion ?? null,
+      input.auditOperationId ?? null,
+      input.auditOperationId ?? null,
+      input.auditToken ?? null,
+      input.auditOperationVersion ?? null,
+      input.expectedEpoch ?? null,
+      now,
+      input.verifyDueDeadline === true ? 1 : null,
+      input.expectedFirstUse === undefined
+        ? null
+        : Number(input.expectedFirstUse),
+      now,
+      now,
+      now,
+    ] as const;
+    try {
+      await this.db.batchTransaction([
+        {
+          kind: "run",
+          sql: `UPDATE tickets SET phase='releasing',terminal_reason=?,cleanup_status='pending',termination_requested_at_ms=?,version=version+1,updated_at_ms=?
+            WHERE ${current}`,
+          params: [reason, now, now, ...fences],
+          expectChanges: 1,
+        },
+        ...(input.auditOperationId
+          ? [
+              {
+                kind: "run" as const,
+                sql: "UPDATE operations SET owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=? WHERE id=? AND owner_token=? AND version=? AND state='succeeded' AND controller_epoch=? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)",
+                params: [
+                  now,
+                  input.auditOperationId,
+                  input.auditToken ?? null,
+                  input.auditOperationVersion ?? null,
+                  input.expectedEpoch ?? null,
+                ],
+                expectChanges: 1,
+              },
+            ]
+          : []),
+        ...allocatedTerminationEffects({
+          ticketId: id,
+          cleanupId,
+          requestHash,
           reason,
           now,
-          now,
-          id,
-          phase,
-          version,
-          input.expectedEpoch ?? null,
-          input.expectedEpoch ?? null,
-          input.expectedControlVersion ?? null,
-          input.expectedControlVersion ?? null,
-          input.auditOperationId ?? null,
-          input.auditOperationId ?? null,
-          input.auditToken ?? null,
-          input.auditOperationVersion ?? null,
-          input.expectedEpoch ?? null,
-          now,
-          input.verifyDueDeadline === true ? 1 : null,
-          input.expectedFirstUse === undefined
-            ? null
-            : Number(input.expectedFirstUse),
-          now,
-          now,
-          now,
-        ],
-        expectChanges: 1,
-      },
-      ...(input.auditOperationId
-        ? [
-            {
-              kind: "run" as const,
-              sql: "UPDATE operations SET owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=? WHERE id=? AND owner_token=? AND version=? AND state='succeeded' AND controller_epoch=? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)",
-              params: [
-                now,
-                input.auditOperationId,
-                input.auditToken ?? null,
-                input.auditOperationVersion ?? null,
-                input.expectedEpoch ?? null,
-              ],
-              expectChanges: 1,
-            },
-          ]
-        : []),
-      ...allocatedTerminationEffects({
-        ticketId: id,
-        cleanupId,
-        requestHash,
-        reason,
-        now,
-        ...(input.expectedControlVersion === undefined
-          ? {}
-          : { expectedControlVersion: input.expectedControlVersion }),
-        ...(input.detail === undefined ? {} : { detail: input.detail }),
-      }),
-    ]);
+          ...(input.expectedControlVersion === undefined
+            ? {}
+            : { expectedControlVersion: input.expectedControlVersion }),
+          ...(input.detail === undefined ? {} : { detail: input.detail }),
+        }),
+      ]);
+      return true;
+    } catch (error: unknown) {
+      if (
+        input.auditOperationId &&
+        error instanceof StorageError &&
+        error.code === "STORAGE_CAS_FAILED" &&
+        !(await this.db.get(`SELECT 1 FROM tickets WHERE ${current}`, fences))
+      ) {
+        // The Ticket or audit changed while inspection was in flight.
+        return false;
+      }
+      throw error;
+    }
   }
 }

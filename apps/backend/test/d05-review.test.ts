@@ -350,58 +350,90 @@ describe("independent D05 protocol and lease review", () => {
     ).toMatchObject({ state: "planned" });
   });
 
-  it("does not let a stale lost-resource observation overwrite a concurrent release", async () => {
-    const f = await fixture();
-    await addPortainerAuditIntent(f);
-    const external = new PersistentSimulator(join(f.dir, "external"));
-    let released = false;
-    const execution = {
-      create: external.create.bind(external),
-      ready: external.ready.bind(external),
-      revokeStop: external.revokeStop.bind(external),
-      destroy: external.destroy.bind(external),
-      inspect: async (plan: Parameters<typeof external.inspect>[0]) => {
-        if (plan.executionPhase === "observe") {
-          if (!released) {
-            released = true;
-            await f.tickets.cancel(f.ready.id, f.consumerId);
-          }
-          return {
-            presence: "absent" as const,
-            evidence: {
-              completeness: "complete" as const,
-              runtime: {
-                runtimeIdentityId: plan.identity.runtimeIdentityId,
-                connectionRevisionId: plan.identity.connectionRevisionId,
+  it.each(["release wins", "write rejected"])(
+    "distinguishes a stale loss from a failed loss write (%s)",
+    async (scenario) => {
+      const f = await fixture();
+      await addPortainerAuditIntent(f);
+      if (scenario === "write rejected") {
+        await f.storage.run(
+          `CREATE TRIGGER reject_fixture_resource_loss BEFORE UPDATE ON tickets
+            WHEN NEW.terminal_reason='resource_lost' BEGIN SELECT RAISE(IGNORE); END`,
+        );
+      }
+      const external = new PersistentSimulator(join(f.dir, "external"));
+      let released = false;
+      const execution = {
+        create: external.create.bind(external),
+        ready: external.ready.bind(external),
+        revokeStop: external.revokeStop.bind(external),
+        destroy: external.destroy.bind(external),
+        inspect: async (plan: Parameters<typeof external.inspect>[0]) => {
+          if (plan.executionPhase === "observe") {
+            if (scenario === "release wins" && !released) {
+              released = true;
+              await f.tickets.cancel(f.ready.id, f.consumerId);
+            }
+            return {
+              presence: "absent" as const,
+              evidence: {
+                completeness: "complete" as const,
+                runtime: {
+                  runtimeIdentityId: plan.identity.runtimeIdentityId,
+                  connectionRevisionId: plan.identity.connectionRevisionId,
+                },
+                identity: plan.identity,
               },
-              identity: plan.identity,
-            },
-          };
-        }
-        return external.inspect(plan);
-      },
-    };
-    const installation = await f.storage.get<{
-      installation_id: string;
-      controller_epoch: bigint;
-    }>(
-      "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
-    );
-    await createOperationWorker({
-      storage: f.storage,
-      execution,
-      installationId: installation!.installation_id,
-      controllerEpoch: Number(installation!.controller_epoch),
-      now: f.now,
-    }).reconcile();
-    expect(released).toBe(true);
-    expect(
-      await f.storage.get<{ phase: string; terminal_reason: string }>(
-        "SELECT phase,terminal_reason FROM tickets WHERE id=?",
-        [f.ready.id],
-      ),
-    ).toMatchObject({ phase: "releasing", terminal_reason: "consumer_cancel" });
-  });
+            };
+          }
+          return external.inspect(plan);
+        },
+      };
+      const installation = await f.storage.get<{
+        installation_id: string;
+        controller_epoch: bigint;
+      }>(
+        "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
+      );
+      const pass = createOperationWorker({
+        storage: f.storage,
+        execution,
+        installationId: installation!.installation_id,
+        controllerEpoch: Number(installation!.controller_epoch),
+        now: f.now,
+      }).reconcile();
+      if (scenario === "write rejected") {
+        await expect(pass).rejects.toMatchObject({
+          code: "STORAGE_CAS_FAILED",
+        });
+      } else {
+        await pass;
+      }
+      expect(released).toBe(scenario === "release wins");
+      expect(
+        await f.storage.get<{ phase: string; terminal_reason: string }>(
+          "SELECT phase,terminal_reason FROM tickets WHERE id=?",
+          [f.ready.id],
+        ),
+      ).toMatchObject(
+        scenario === "release wins"
+          ? { phase: "releasing", terminal_reason: "consumer_cancel" }
+          : { phase: "ready", terminal_reason: null },
+      );
+      expect(
+        await f.storage.get(
+          `SELECT
+            (SELECT count(*) FROM events WHERE aggregate_id=? AND event_type='allocation.observation_unknown') AS false_unknown,
+            (SELECT count(*) FROM operations o JOIN allocations a ON a.id=o.allocation_id
+              WHERE a.ticket_id=? AND o.kind='allocation.cleanup') AS cleanup_count`,
+          [f.ready.id, f.ready.id],
+        ),
+      ).toEqual({
+        false_unknown: 0n,
+        cleanup_count: scenario === "release wins" ? 1n : 0n,
+      });
+    },
+  );
 
   it("confirms Portainer claim and renewal across a storage restart before serving private access", async () => {
     const f = await fixture();

@@ -575,7 +575,8 @@ describe("lease decision scheduling alongside slow work", () => {
       await cleanupFinished.promise;
       await new Promise((resolve) => setTimeout(resolve, 30));
 
-      expect(cacheCalls).toBe(1);
+      expect(cacheCalls).toBeGreaterThan(1);
+      expect(pullState.calls).toBe(1);
       expect(mainCalls).toBeGreaterThan(1);
       expect(backgroundFailure).toBeUndefined();
       expect(
@@ -616,7 +617,8 @@ describe("lease decision scheduling alongside slow work", () => {
       const mainCallsAtClose = mainCalls;
       await new Promise((resolve) => setTimeout(resolve, 30));
       expect(mainCalls).toBe(mainCallsAtClose);
-      expect(cacheCalls).toBe(1);
+      expect(cacheCalls).toBeGreaterThan(1);
+      expect(pullState.calls).toBe(1);
       expect(pullState.calls).toBe(1);
       expect(
         await new SQLiteImageCacheStore(f.storage, f.now).operationReceipt(
@@ -817,4 +819,51 @@ describe("lease decision scheduling alongside slow work", () => {
     mainGate.resolve();
     await closing;
   });
+});
+
+it("continues to reserve Tickets while an unrelated allocation integrity audit is blocked", async () => {
+  const audit = deferred();
+  const started = deferred();
+  const admitted = deferred();
+  const reconcileIntegrity = vi.fn(async () => {
+    started.resolve();
+    await audit.promise;
+  });
+  const scheduled = vi.fn(async () => undefined);
+  let waiting = false;
+  const loops = new ControllerBackgroundLoops({
+    refreshObservations: async () => undefined,
+    reconcile: () =>
+      reconcileTicketScheduling(
+        {
+          reconcileScheduledWork: async () => 0,
+          reconcileOperations: async () => {
+            await scheduled();
+            return 0;
+          },
+        },
+        {
+          reserveNext: async () => {
+            if (waiting) admitted.resolve();
+            return null;
+          },
+        },
+      ),
+    reconcileIntegrity,
+    reconcileLeaseIntents: async () => undefined,
+    onReconcileSuccess: () => undefined,
+    onLeaseSuccess: () => undefined,
+    onFailure: vi.fn(),
+  });
+  loops.start();
+  try {
+    await started.promise;
+    waiting = true;
+    await admitted.promise;
+    expect(reconcileIntegrity).toHaveBeenCalledOnce();
+    expect(scheduled).toHaveBeenCalled();
+  } finally {
+    audit.resolve();
+    await loops.close();
+  }
 });

@@ -17,7 +17,9 @@ export function backgroundFailureLogFields(
     errorName: errorName(error),
     ...((kind === "lease" ||
       kind === "image-validation-retry" ||
-      kind === "observation") &&
+      kind === "observation" ||
+      kind === "cache" ||
+      kind === "integrity") &&
     error instanceof AggregateError
       ? { errorNames: leafErrorNames(error) }
       : {}),

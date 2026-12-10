@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import https from "node:https";
 import {
+  RuntimeAgentHttpTransport,
   RuntimeAgentTransportError,
+  type RuntimeNetworkCredentials,
   RuntimeNetworkHttpClient,
 } from "@hitchlet/runtime-client";
 import {
@@ -136,6 +138,49 @@ function request() {
     mounts: [],
   };
 }
+it("bounds credential loading before the HTTPS request and can read over TLS on retry", async () => {
+  const deferred = Promise.withResolvers<RuntimeNetworkCredentials>();
+  const credentials = { token: "fixture-token", ca: cert, cert, key };
+  let nextLoad = false;
+  let requests = 0;
+  const count = () => {
+    requests++;
+  };
+  server.on("request", count);
+  const transport = new RuntimeAgentHttpTransport({
+    baseUrl,
+    timeoutMs: 40,
+    loadCredentials: async () => (nextLoad ? credentials : deferred.promise),
+  });
+  const watchdog = setTimeout(
+    () =>
+      deferred.reject(new Error("The credential reader outlasted the request")),
+    400,
+  );
+  try {
+    await expect(
+      transport.exchangeJson("/v1/storage-facts", request()),
+    ).rejects.toMatchObject({
+      name: RuntimeAgentTransportError.name,
+      retryable: true,
+    });
+    expect(requests).toBe(0);
+    deferred.resolve(credentials);
+    nextLoad = true;
+    const retried = request();
+    await expect(
+      transport.exchangeJson("/v1/storage-facts", retried, 1000),
+    ).resolves.toMatchObject({
+      requestId: retried.requestId,
+    });
+    expect(requests).toBe(1);
+  } finally {
+    clearTimeout(watchdog);
+    deferred.resolve(credentials);
+    server.off("request", count);
+  }
+});
+
 describe("authenticated storage receipt clock over real HTTPS", () => {
   it.each([10, 5000, 60000, -60000])(
     "uses controller receipt time with remote sample offset %ims",

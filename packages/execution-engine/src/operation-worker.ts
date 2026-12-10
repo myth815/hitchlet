@@ -179,6 +179,16 @@ export class OperationWorker
    */
   public async reconcile(): Promise<number>
   {
+    const worked: number = await this.reconcileOperations();
+    return worked + await this.reconcileIntegrityAudits();
+  }
+
+  /**
+   * Advances durable native operations independently of background integrity sampling.
+   * @returns Number of claimed operations.
+   */
+  public async reconcileOperations(): Promise<number>
+  {
     const due: readonly string[] = await this.dependencies.store.dueOperations(
       this.options.installationId,
       this.options.controllerEpoch ?? 1,
@@ -192,7 +202,6 @@ export class OperationWorker
         worked++;
       }
     }
-    worked += await this.reconcileIntegrityAudits();
     return worked;
   }
   /**
@@ -218,7 +227,7 @@ export class OperationWorker
    * Reconciles integrity in a separate pass whose tokens cannot leak between scans.
    * @returns The number of integrity audits processed.
    */
-  private reconcileIntegrityAudits(): Promise<number>
+  public reconcileIntegrityAudits(): Promise<number>
   {
     const pass: AllocationIntegrityAuditPass = new AllocationIntegrityAuditPass(
       this.dependencies.store,

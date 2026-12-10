@@ -43,7 +43,9 @@ export function createTicketReturns(
     );
   return new TicketReturns(
     {
-      terminateAllocated: deadlines.terminateAllocated.bind(deadlines),
+      terminateAllocated: async (input) => {
+        await deadlines.terminateAllocated(input);
+      },
       expireDue: deadlines.expireDue.bind(deadlines),
       reconcileTerminations:
         reconciliation.reconcileTerminations.bind(reconciliation),

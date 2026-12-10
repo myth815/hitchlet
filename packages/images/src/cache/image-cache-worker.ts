@@ -46,9 +46,11 @@ export interface ImageCacheOperationStore
     /**
      * Claims due operations for the current worker.
      * @param limit - Maximum number of claims available execution slots can advance.
+     * @param onePerEngine - Selects only the first eligible operation from each native Engine.
+     * @param occupiedEngines - Native Engines whose earlier operations still run.
      * @returns Immutable claims ready for reconciliation.
      */
-    claimDue(limit?: number): Promise<readonly ClaimedImageCacheOperation[]>;
+    claimDue(limit?: number, onePerEngine?: boolean, occupiedEngines?: readonly string[]): Promise<readonly ClaimedImageCacheOperation[]>;
 
     /**
      * Confirms that the claim still represents the current operation state.
@@ -156,6 +158,10 @@ export class ImageCacheWorker
 {
     /** Durable operation state and fencing adapter. */
     private readonly store: ImageCacheOperationStore;
+    /** Engine ownership for the lifetime of its operation. */
+    private readonly activeEngines: Set<string> = new Set<string>();
+    /** Serializes durable selection while independent operations run. */
+    private claiming: boolean = false;
     /** Fixed-action container runtime adapter. */
     private readonly provider: ImageCacheExecutionPort;
     /** Host-backed capacity evidence adapter. */
@@ -194,11 +200,37 @@ export class ImageCacheWorker
      */
     public async reconcile(): Promise<ImageCacheReconcileResult>
     {
-        const operations: readonly ClaimedImageCacheOperation[] = this.observations
-            ? await this.store.claimDue(this.observations.capacity)
-            : await this.store.claimDue();
-        if (this.observations)
+        const empty: ImageCacheReconcileResult = { claimed: 0, succeeded: 0, deferred: 0 };
+        if (!this.observations)
         {
+            if (this.claiming)
+            {
+                return empty;
+            }
+            this.claiming = true;
+            try
+            {
+                return await this.reconcileEngine(await this.store.claimDue());
+            }
+            finally
+            {
+                this.claiming = false;
+            }
+        }
+        const capacity: number = this.observations.capacity - this.activeEngines.size;
+        if (this.claiming || capacity <= 0)
+        {
+            return empty;
+        }
+
+        this.claiming = true;
+        const batches: Promise<ImageCacheReconcileResult>[] = [];
+        try
+        {
+            const active: string[] = Array.from(this.activeEngines);
+            const operations: readonly ClaimedImageCacheOperation[] = active.length === 0
+                ? await this.store.claimDue(capacity, true)
+                : await this.store.claimDue(capacity, true, active);
             const engines: Map<string, ClaimedImageCacheOperation[]> = new Map<string, ClaimedImageCacheOperation[]>();
             for (const operation of operations)
             {
@@ -206,16 +238,53 @@ export class ImageCacheWorker
                 group.push(operation);
                 engines.set(operation.nativeEngineId, group);
             }
-            const batches: ImageCacheReconcileResult[] = await Promise.all([...engines.values()].map(
-                (group: ClaimedImageCacheOperation[]): Promise<ImageCacheReconcileResult> => this.reconcileEngine(group),
-            ));
-            return batches.reduce((total: ImageCacheReconcileResult, batch: ImageCacheReconcileResult): ImageCacheReconcileResult => ({
-                claimed: total.claimed + batch.claimed,
-                succeeded: total.succeeded + batch.succeeded,
-                deferred: total.deferred + batch.deferred,
-            }), { claimed: 0, succeeded: 0, deferred: 0 });
+            for (const [engine, group] of engines)
+            {
+                this.activeEngines.add(engine);
+                batches.push(this.runClaimedEngine(engine, group));
+            }
         }
-        return this.reconcileEngine(operations);
+        finally
+        {
+            this.claiming = false;
+        }
+
+        const results: PromiseSettledResult<ImageCacheReconcileResult>[] = await Promise.allSettled(batches);
+        const failures: unknown[] = [];
+        let claimed: number = 0;
+        let succeeded: number = 0;
+        let deferred: number = 0;
+        for (const result of results)
+        {
+            if (result.status === "rejected")
+            {
+                failures.push(result.reason);
+                continue;
+            }
+            claimed += result.value.claimed;
+            succeeded += result.value.succeeded;
+            deferred += result.value.deferred;
+        }
+        reportImageCacheFailures(failures);
+        return { claimed, succeeded, deferred };
+    }
+
+    /**
+     * Releases the Engine's slot when its durable claim finishes.
+     * @param engine - Native Docker Engine identity.
+     * @param operations - Ordered operations claimed for that Engine.
+     * @returns Counts for the Engine's completed work.
+     */
+    private async runClaimedEngine(engine: string, operations: readonly ClaimedImageCacheOperation[]): Promise<ImageCacheReconcileResult>
+    {
+        try
+        {
+            return await this.reconcileEngine(operations);
+        }
+        finally
+        {
+            this.activeEngines.delete(engine);
+        }
     }
 
     /**
@@ -227,18 +296,27 @@ export class ImageCacheWorker
     {
         let succeeded: number = 0;
         let deferred: number = 0;
+        const failures: unknown[] = [];
         for (const operation of operations)
         {
-            const result: "succeeded" | "deferred" = await this.runOne(operation);
-            if (result === "succeeded")
+            try
             {
-                succeeded++;
+                const result: "succeeded" | "deferred" = await this.runOne(operation);
+                if (result === "succeeded")
+                {
+                    succeeded++;
+                }
+                else
+                {
+                    deferred++;
+                }
             }
-            else
+            catch (error: unknown)
             {
-                deferred++;
+                failures.push(error);
             }
         }
+        reportImageCacheFailures(failures);
         return { claimed: operations.length, succeeded, deferred };
     }
 
@@ -263,36 +341,66 @@ export class ImageCacheWorker
         operation: ClaimedImageCacheOperation,
     ): Promise<"succeeded" | "deferred">
     {
+        let evidence: PresentLocalImageInspection | "absent" | "deferred";
         try
         {
             if (!(await this.store.assertCurrent(operation)))
             {
                 return "deferred";
             }
-            if (operation.kind === "image-cache.pull")
-            {
-                return await this.pull(operation);
-            }
-            return await this.evict(operation);
+            evidence = operation.kind === "image-cache.pull"
+                ? await this.pull(operation)
+                : await this.evict(operation);
         }
         catch (error: unknown)
         {
-            const code: ImageCacheDiagnostic = diagnosticFor(error);
-            await this.store
-                .finish(operation.operationId, operation.ownerToken, "unknown", code)
-                .catch((): undefined => undefined);
+            await this.recordRetry(operation, error);
             return "deferred";
+        }
+        if (evidence === "deferred")
+        {
+            return "deferred";
+        }
+        try
+        {
+            const committed: boolean = evidence === "absent"
+                ? await this.store.recordAbsent(operation)
+                : await this.store.recordReady(operation, evidence.localRef, evidence.sizeMiB);
+            return committed ? "succeeded" : "deferred";
+        }
+        catch (error: unknown)
+        {
+            await this.recordRetry(operation, error);
+            throw error;
+        }
+    }
+
+    /**
+     * Records a retry on the original claim while preserving both errors if the retry write fails.
+     * @param operation - Original image-cache operation.
+     * @param error - Original provider or receipt failure.
+     */
+    private async recordRetry(operation: ClaimedImageCacheOperation, error: unknown): Promise<void>
+    {
+        const code: ImageCacheDiagnostic = diagnosticFor(error);
+        try
+        {
+            await this.store.finish(operation.operationId, operation.ownerToken, "unknown", code);
+        }
+        catch (writeError: unknown)
+        {
+            throw new AggregateError([error, writeError], "Image cache retry could not be recorded");
         }
     }
 
     /**
      * Pulls or adopts the exact digest after admission and capacity checks.
      * @param operation - Immutable image-cache operation claim.
-     * @returns Whether the image was recorded as ready or deferred.
+     * @returns Verified local image or a deferred operation.
      */
     private async pull(
         operation: ClaimedImageCacheOperation,
-    ): Promise<"succeeded" | "deferred">
+    ): Promise<PresentLocalImageInspection | "deferred">
     {
         if (!(await this.store.pullAllowed(operation)))
         {
@@ -331,12 +439,7 @@ export class ImageCacheWorker
                 );
                 return "deferred";
             }
-            const recorded: boolean = await this.store.recordReady(
-                operation,
-                local.localRef,
-                local.sizeMiB,
-            );
-            return recorded ? "succeeded" : "deferred";
+            return local;
         }
 
         if (!(await this.store.pullAllowed(operation)))
@@ -383,28 +486,22 @@ export class ImageCacheWorker
             );
             return "deferred";
         }
-        const recorded: boolean = await this.store.recordReady(
-            operation,
-            local.localRef,
-            local.sizeMiB,
-        );
-        return recorded ? "succeeded" : "deferred";
+        return local;
     }
 
     /**
      * Evicts an unreferenced image and verifies its absence after deletion.
      * @param operation - Immutable image-cache operation claim.
-     * @returns Whether the image was recorded absent or deferred.
+     * @returns Verified absence or a deferred operation.
      */
     private async evict(
         operation: ClaimedImageCacheOperation,
-    ): Promise<"succeeded" | "deferred">
+    ): Promise<"absent" | "deferred">
     {
         const local: LocalImageInspection = await this.inspectLocal(operation);
         if (local.presence === "absent" && !operation.deleteAttempted)
         {
-            const recorded: boolean = await this.store.recordAbsent(operation);
-            return recorded ? "succeeded" : "deferred";
+            return "absent";
         }
         if (local.presence === "present" && !matchesClaim(local, operation))
         {
@@ -420,19 +517,7 @@ export class ImageCacheWorker
             await this.store.evictionBlock(operation);
         if (block)
         {
-            if (operation.deleteAttempted)
-            {
-                await this.store.finish(
-                    operation.operationId,
-                    operation.ownerToken,
-                    "unknown",
-                    block,
-                );
-            }
-            else
-            {
-                await this.store.finishKnownFailure(operation, block, "ready");
-            }
+            await this.recordEvictionBlock(operation, block);
             return "deferred";
         }
         const imageId: string | null =
@@ -449,19 +534,7 @@ export class ImageCacheWorker
         }
         if (await this.provider.imageInUse(operation, imageId))
         {
-            if (operation.deleteAttempted)
-            {
-                await this.store.finish(
-                    operation.operationId,
-                    operation.ownerToken,
-                    "unknown",
-                    "image_in_use",
-                );
-            }
-            else
-            {
-                await this.store.finishKnownFailure(operation, "image_in_use", "ready");
-            }
+            await this.recordEvictionBlock(operation, "image_in_use");
             return "deferred";
         }
         if (!(await this.store.assertCurrent(operation)))
@@ -470,11 +543,20 @@ export class ImageCacheWorker
         }
         if (local.presence === "absent" && operation.deleteConfirmed)
         {
-            const recorded: boolean = await this.store.recordAbsent(operation);
-            return recorded ? "succeeded" : "deferred";
+            return "absent";
         }
         if (!(await this.store.markDeleteStarted(operation, imageId)))
         {
+            const currentBlock: "cache_referenced" | "image_in_use" | undefined =
+                await this.store.evictionBlock(operation);
+            if (currentBlock !== undefined)
+            {
+                await this.recordEvictionBlock(operation, currentBlock);
+            }
+            else
+            {
+                await this.store.finish(operation.operationId, operation.ownerToken, "unknown", "operation_superseded");
+            }
             return "deferred";
         }
         await this.provider.removePinned(operation);
@@ -507,8 +589,43 @@ export class ImageCacheWorker
             );
             return "deferred";
         }
-        const recorded: boolean = await this.store.recordAbsent(operation);
-        return recorded ? "succeeded" : "deferred";
+        return "absent";
+    }
+
+    /**
+     * Settles a blocked eviction while retaining unknown native delete work for recovery.
+     * @param operation - Original claimed eviction.
+     * @param blocker - Reference that currently prevents native deletion.
+     */
+    private async recordEvictionBlock(
+        operation: ClaimedImageCacheOperation,
+        blocker: "cache_referenced" | "image_in_use",
+    ): Promise<void>
+    {
+        if (operation.deleteAttempted)
+        {
+            await this.store.finish(operation.operationId, operation.ownerToken, "unknown", blocker);
+        }
+        else
+        {
+            await this.store.finishKnownFailure(operation, blocker, "ready");
+        }
+    }
+}
+
+/**
+ * Reports cache operation failures once all independent claims have settled.
+ * @param failures - Original errors in claim order.
+ */
+function reportImageCacheFailures(failures: readonly unknown[]): void
+{
+    if (failures.length === 1)
+    {
+        throw failures[0];
+    }
+    if (failures.length > 1)
+    {
+        throw new AggregateError(failures, "Image cache reconciliation failed");
     }
 }
 

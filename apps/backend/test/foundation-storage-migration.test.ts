@@ -44,7 +44,7 @@ async function checkHostSetupUpgrade(): Promise<void>
         markVersionEight(directory, "Durable physical host installation and removal progress", true);
 
         storage = await openStorageForRestore(directory);
-        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 23n });
+        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 27n });
         expect(await storage.get("SELECT id FROM host_setups")).toEqual({ id: "host-fixture" });
         expect(await storage.all("SELECT id FROM foundation_ticket_ledgers")).toEqual([]);
         const backups: string[] = await readdir(join(directory, "backups"));
@@ -80,7 +80,7 @@ async function checkLedgerUpgrade(): Promise<void>
         markVersionEight(directory, "Foundation resource contract ledgers", false);
 
         storage = await openStorage(directory);
-        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 23n });
+        expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 27n });
         expect(await new SQLiteHitchletTicketLedger(storage).read("fixture")).toEqual(before);
         expect(await storage.get("SELECT snapshot_json FROM foundation_ticket_ledgers WHERE id = ?", ["fixture"])).toEqual(snapshot);
     }
@@ -235,7 +235,7 @@ function markVersionEight(directory: string, description: string, hostSetup: boo
     const raw: Database.Database = new Database(join(directory, "hitchlet.sqlite"), { fileMustExist: true });
     try
     {
-        raw.exec("DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; DROP TABLE artifact_sources; DROP TABLE retired_provider_credentials; DROP TABLE public_cloud_machine_accounts; DROP TABLE public_cloud_accounts; DROP TABLE host_enrollments; DROP TABLE hitchlet_ticket_relations; DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases; DROP TABLE ticket_tool_mounts; DELETE FROM schema_migrations WHERE version >= 10;");
+        raw.exec("DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; DROP TABLE artifact_sources; DROP TABLE retired_provider_credentials; DROP TABLE public_cloud_machine_accounts; DROP TABLE public_cloud_accounts; DROP TABLE host_enrollments; DROP TABLE hitchlet_ticket_relations; DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases; DROP TABLE ticket_tool_mounts; DELETE FROM schema_migrations WHERE version >= 10;");
         if (hostSetup)
         {
             raw.exec("DROP TABLE foundation_ticket_ledgers");

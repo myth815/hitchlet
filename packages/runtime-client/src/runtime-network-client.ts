@@ -64,6 +64,8 @@ export type RuntimeAgentJsonPath =
   | "/v1/storage-facts"
   | "/v1/tool-pack-actions"
   | "/v1/lease-profile"
+  | "/v2/lease-profile"
+  | "/v3/lease-profile"
   | "/v1/tart/actions"
   | "/v1/tart/facts"
   | "/v1/hyperv/actions"
@@ -207,6 +209,8 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         "/v1/workload-facts",
         "/v1/tool-pack-actions",
         "/v1/lease-profile",
+        "/v2/lease-profile",
+        "/v3/lease-profile",
         "/v1/tart/actions",
         "/v1/tart/facts",
         "/v1/hyperv/actions",
@@ -215,12 +219,12 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
     )
       throw new Error("Runtime Agent route is unsupported");
     assertTimeout(timeoutMs);
-    const exchangeDeadline = Date.now() + timeoutMs;
-    const credentials = await this.config.loadCredentials();
-    const remainingMs = exchangeDeadline - Date.now();
-    if (remainingMs < 1) throw new Error("Runtime Agent request timed out");
+    const exchangeDeadline = performance.now() + timeoutMs;
+    const credentials = await this.loadCredentials(timeoutMs);
     const body = Buffer.from(JSON.stringify(payload));
     const target = new URL(path, this.baseUrl);
+    const remainingMs = Math.ceil(exchangeDeadline - performance.now());
+    if (remainingMs < 1) throw new RuntimeAgentTransportError(true);
     const response = await new Promise<{ status: number; body: Buffer }>(
       (resolve, reject) => {
         const fail = (error: NodeJS.ErrnoException) =>
@@ -298,6 +302,26 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
       return JSON.parse(response.body.toString("utf8"));
     } catch {
       throw new Error("Runtime Agent returned invalid JSON");
+    }
+  }
+
+  /** Uses the exchange budget for credential reads as well as the HTTPS socket. */
+  private async loadCredentials(
+    timeoutMs: number,
+  ): Promise<RuntimeNetworkCredentials> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.config.loadCredentials(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new RuntimeAgentTransportError(true)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
