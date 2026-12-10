@@ -66,6 +66,7 @@ export type RuntimeAgentJsonPath =
   | "/v1/lease-profile"
   | "/v2/lease-profile"
   | "/v3/lease-profile"
+  | "/v1/system-profile"
   | "/v1/tart/actions"
   | "/v1/tart/facts"
   | "/v1/hyperv/actions"
@@ -211,6 +212,7 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         "/v1/lease-profile",
         "/v2/lease-profile",
         "/v3/lease-profile",
+        "/v1/system-profile",
         "/v1/tart/actions",
         "/v1/tart/facts",
         "/v1/hyperv/actions",

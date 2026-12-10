@@ -750,9 +750,24 @@ it.each([
 ] as const)(
   "keeps node detail and displays server lifecycle (archived: %s, lifecycle present: %s)",
   async (archived, lifecyclePresent) => {
-    const host = resource("machine", machineId, "Windows", null);
+    const host: TreeEntry = {
+      ...resource("machine", machineId, "Ubuntu", null),
+      runtime: {
+        kind: "os",
+        os: "linux",
+        architecture: "amd64",
+        release: "Ubuntu 24.04",
+      },
+    };
     const pool = resource("pool", childPoolId, "Docker pool", host.key);
-    const docker = resource("node", runtimeId, "Docker", pool.key);
+    const docker: TreeEntry = {
+      ...resource("node", runtimeId, "Docker", pool.key),
+      runtime: {
+        kind: "docker-engine",
+        provider: "docker",
+        connection: "verified",
+      },
+    };
     const a = resource(
       "allocation",
       tenantA,
@@ -887,6 +902,32 @@ it.each([
     const environmentRead = vi
       .spyOn(client.environments, "get")
       .mockResolvedValue(environment);
+    const profileRead = vi
+      .spyOn(client.leaseMonitoring, "read")
+      .mockResolvedValue({
+        available: !archived,
+        enabled: !archived,
+        intervalSeconds: 1,
+        retentionDays: 7,
+        state: archived ? "off" : "running",
+        latestAtMs: null,
+        cpuLimitMillis: 750,
+      });
+    const historyRead = vi
+      .spyOn(client.leaseMonitoring, "history")
+      .mockResolvedValue({ samples: [], events: [] });
+    vi.spyOn(client.systemProfiles, "status").mockResolvedValue({
+      available: true,
+      enabled: true,
+      intervalSeconds: 1,
+      release: null,
+      latestAtMs: null,
+      processId: null,
+      failure: null,
+    });
+    const nativeHistory = vi
+      .spyOn(client.systemProfiles, "history")
+      .mockResolvedValue({ samples: [], events: [] });
     const hostedTickets = vi
       .spyOn(client.admin.management, "tickets")
       .mockResolvedValue({
@@ -903,7 +944,7 @@ it.each([
       "",
       `/environments?view=topology&nodeId=${runtimeId}&allocationId=${tenantB}`,
     );
-    const view = await mount(
+    const workspace = () => (
       <TopologyWorkspace
         client={client}
         route={workspaceRoute(window.location)}
@@ -915,8 +956,9 @@ it.each([
         nodeActions={(_, refresh) => (
           <button onClick={() => void refresh()}>Node refresh</button>
         )}
-      />,
+      />
     );
+    const view = await mount(workspace());
     const selected = view.querySelector<HTMLAnchorElement>(
       ".resource-node-select[aria-current]",
     );
@@ -944,6 +986,62 @@ it.each([
       ).find((button) => button.textContent === title)!;
       await act(async () => tab.click());
     };
+    const profileTab = Array.from(view.querySelectorAll('[role="tab"]')).find(
+      (tab) => tab.textContent === "Profile",
+    );
+    if (archived) {
+      expect(profileTab).toBeDefined();
+      expect(view.querySelector('[aria-label="租约性能"]')).toBeNull();
+      expect(profileRead).not.toHaveBeenCalled();
+      expect(historyRead).not.toHaveBeenCalled();
+      const overview = view.querySelector(
+        '[aria-label="dockerd 进程 Profile 总览"]',
+      );
+      expect(overview?.querySelector("figure")?.textContent).toContain(
+        "dockerd 进程负载趋势",
+      );
+      expect(nativeHistory).toHaveBeenCalledWith(
+        "engine",
+        runtimeId,
+        expect.any(Number),
+        expect.any(Number),
+      );
+      expect(overview?.querySelector("button")).toBeNull();
+      const engineRange = overview?.querySelector("select")!;
+      await act(async () => {
+        engineRange.value = "3600000";
+        engineRange.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await openTab("Profile");
+      expect(
+        view.querySelector<HTMLSelectElement>(
+          '[aria-label="dockerd 进程 Profile"] select',
+        )?.value,
+      ).toBe("3600000");
+    } else {
+      expect(profileTab).toBeDefined();
+      expect(
+        view.querySelector('[aria-label="租约性能"]')?.textContent,
+      ).toContain("容器 Profile 总览");
+      expect(profileRead).toHaveBeenCalledWith(ticketId);
+      expect(historyRead.mock.calls[0]?.[0]).toBe(ticketId);
+      const selector = view.querySelector<HTMLSelectElement>(
+        '[aria-label="租约性能"] select',
+      )!;
+      await act(async () => {
+        selector.value = "3600000";
+        selector.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await openTab("Profile");
+      expect(
+        view.querySelector('[aria-label="租约性能"]')?.textContent,
+      ).toContain("工作负载性能");
+      expect(
+        view.querySelector<HTMLSelectElement>('[aria-label="租约性能"] select')
+          ?.value,
+      ).toBe("3600000");
+      expect(view.textContent).not.toContain("开启监控");
+    }
     await openTab("账本");
     expect(view.textContent).toContain(
       archived ? "所属容量池占用" : "环境预留容量",
@@ -996,6 +1094,22 @@ it.each([
       });
       await act(async () => refreshButton!.click());
       expect(reads).toHaveBeenCalledTimes(2);
+      window.history.replaceState(
+        null,
+        "",
+        `/environments?view=topology&resource=machine:${machineId}`,
+      );
+      const hostView = await mount(workspace());
+      expect(
+        hostView.querySelector('[aria-label="Linux 整机 Profile 总览"] figure')
+          ?.textContent,
+      ).toContain("整机负载趋势");
+      expect(nativeHistory).toHaveBeenCalledWith(
+        "host",
+        machineId,
+        expect.any(Number),
+        expect.any(Number),
+      );
     } else {
       expect(hostedTickets).not.toHaveBeenCalled();
       expect(refreshButton).toBeUndefined();

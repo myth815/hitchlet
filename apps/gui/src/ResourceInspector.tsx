@@ -12,12 +12,13 @@ const preferenceKey = "hitchlet.resourceInspector.width";
 const minimumWidth = 300;
 
 export interface InspectorSection {
-  readonly id: "info" | "config" | "tickets" | "ledger";
+  readonly id: "info" | "profile" | "config" | "tickets" | "ledger";
   readonly content: ReactNode;
 }
 
 const sectionLabels: Readonly<Record<InspectorSection["id"], string>> = {
   info: "信息",
+  profile: "Profile",
   config: "配置",
   tickets: "Ticket",
   ledger: "账本",

@@ -49,10 +49,13 @@ import {
   runFixedCommand,
   withCommandDeadline,
 } from "./command-exec.js";
-import type { LocalEngine } from "./engine.js";
-import type {
-  RuntimeLeaseProfile,
-  RuntimeLeaseProfileReceipt,
+import { SystemProfileLocationError, type LocalEngine } from "./engine.js";
+import {
+  RuntimeSystemProfileSampleSchema,
+  type RuntimeSystemProfileRequest,
+  type RuntimeSystemProfileSample,
+  type RuntimeLeaseProfile,
+  type RuntimeLeaseProfileReceipt,
 } from "@hitchlet/contracts/lease-monitoring";
 import { RuntimeProfiles } from "./runtime-profiles.js";
 import { ProfileTerminalStore } from "./profile-terminal-store.js";
@@ -64,7 +67,7 @@ import {
   validateLocalToolLaunchPlan,
   type RegistryToolRelease,
 } from "./local-tool-session.js";
-import type { ToolRegistry } from "./tool-registry.js";
+import { ToolRegistry } from "./tool-registry.js";
 import {
   attachedToolDiskPaths,
   lockToolDirectory,
@@ -85,7 +88,13 @@ type ToolEngine = Pick<
   "assertEngine" | "inspectToolPackContainer" | "toolPackAllocationContainers"
 > &
   Partial<
-    Pick<LocalEngine, "probeTool" | "startLeaseProfile" | "leaseProfileOoms">
+    Pick<
+      LocalEngine,
+      | "probeTool"
+      | "startLeaseProfile"
+      | "leaseProfileOoms"
+      | "readSystemProfile"
+    >
   >;
 type ManagedFile = Readonly<{ path: string; digest: string }>;
 type SessionPrepare = ToolAction<RuntimeToolPackKind.Prepare> & {
@@ -533,6 +542,66 @@ export class RuntimeToolPacks {
     return this.enqueue(action);
   }
 
+  /** Resolves the source-managed profile disk and runs its fixed native sampling command. */
+  public sampleSystem(
+    input: RuntimeSystemProfileRequest,
+  ): Promise<RuntimeSystemProfileSample> {
+    return this.serialize(async () => {
+      this.assertRuntimeIdentity(input);
+      if (process.platform !== "linux" || !this.engine.readSystemProfile)
+        throw new SystemProfileLocationError();
+      try {
+        await this.assertNativeMountContext();
+      } catch {
+        throw new SystemProfileLocationError();
+      }
+      const release = input.release;
+      const source = {
+        repository: release.repository,
+        manifestDigest: release.manifestDigest,
+      };
+      const registry = new ToolRegistry(
+        { origin: release.origin, releases: {} },
+        fetch,
+        input.credential,
+      );
+      const cache = join(this.config.directory, "cache");
+      await mkdir(cache, { mode: 0o700, recursive: true });
+      await assertProtectedDirectory(cache);
+      const directory = await this.prepareDownloadDirectory(release.diskDigest);
+      const declaration = await registry.declaration(
+        release.diskDigest,
+        source,
+        directory,
+      );
+      if (
+        declaration.name !== "system-profile" ||
+        declaration.activation?.commands["hitchlet-system-profile"]?.path !==
+          "bin/hitchlet-system-profile"
+      )
+        throw new Error(
+          "The selected release does not provide the Hitchlet profile command",
+        );
+      const pack = await this.cachePack(
+        "system-profile",
+        release.diskDigest,
+        true,
+        source,
+        registry,
+      );
+      const binary = join(pack.point, "bin", "hitchlet-system-profile");
+      const file = await lstat(binary);
+      if (!file.isFile() || (await realpath(binary)) !== binary)
+        throw new Error("The profile command leaves the verified tool disk");
+      const sample = RuntimeSystemProfileSampleSchema.parse(
+        JSON.parse(await this.engine.readSystemProfile(binary, input.scope)),
+      );
+      if ((sample.pid !== undefined) !== (input.scope === "engine"))
+        throw new Error("Native sample does not match the selected resource");
+      return sample;
+    });
+  }
+
   /** Reconciles the collector through the existing owned workload and tool mount. */
   public async profile(
     input: RuntimeLeaseProfile,
@@ -738,6 +807,10 @@ export class RuntimeToolPacks {
     this.assertRuntimeIdentity(action);
     if ((await this.engine.assertEngine()) !== action.nativeEngineId)
       throw new Error("Tool Runtime identity mismatch");
+    await this.assertNativeMountContext();
+  }
+
+  private async assertNativeMountContext(): Promise<void> {
     if (
       process.platform !== "linux" ||
       process.geteuid?.() !== 0 ||
@@ -1369,6 +1442,7 @@ export class RuntimeToolPacks {
   private async ensureImage(
     digest: string,
     source?: ToolPackOciSource,
+    registry: ToolRegistry | undefined = this.config.registry,
   ): Promise<string> {
     const images = join(this.config.directory, "images");
     await mkdir(images, { mode: 0o700, recursive: true });
@@ -1386,9 +1460,9 @@ export class RuntimeToolPacks {
       await assertProtectedDirectory(directory);
       await verifyImage(download, digest);
     } catch (error) {
-      if (!isAbsent(error) || !this.config.registry) throw error;
+      if (!isAbsent(error) || !registry) throw error;
       await this.prepareDownloadDirectory(digest);
-      await this.config.registry.download(digest, download, source, directory);
+      await registry.download(digest, download, source, directory);
       await verifyImage(download, digest);
     }
     const now = new Date();
@@ -1522,6 +1596,7 @@ export class RuntimeToolPacks {
     digest: string,
     pinned = false,
     source?: ToolPackOciSource,
+    sourceRegistry?: ToolRegistry,
   ): Promise<Mount> {
     const registry = this.config.packs;
     const digests = Object.hasOwn(registry, toolId)
@@ -1535,7 +1610,7 @@ export class RuntimeToolPacks {
       const existing = exactMount(await this.mounts(), point);
       const image = existing
         ? await this.assertLoopMount(existing)
-        : await this.ensureImage(digest, source);
+        : await this.ensureImage(digest, source, sourceRegistry);
       if (existing) {
         await verifyImage(image, digest);
         if (

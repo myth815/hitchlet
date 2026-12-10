@@ -50,6 +50,36 @@ it("uses the normal write credential and command key when an owner configures mo
   expect(headers.get("x-csrf-token")).toBe("tenant-csrf");
 });
 
+it("configures a native Profile with a command key and the administrator's CSRF credential", async () => {
+  const confirmation = {
+    available: true,
+    enabled: false,
+    intervalSeconds: 5,
+    release: null,
+    latestAtMs: null,
+    processId: null,
+    failure: null,
+  };
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(new Response(JSON.stringify(confirmation)));
+  const admin = new PublicHitchletClient("https://hitchlet.example", {
+    auth: { kind: "cookie", csrfToken: () => "admin-csrf" },
+    fetch: fetcher,
+  });
+  await expect(
+    admin.systemProfiles.configure("engine", ids.node, { enabled: false }),
+  ).resolves.toEqual(confirmation);
+  const [address, request] = fetcher.mock.calls[0]!;
+  expect(String(address)).toBe(
+    "https://hitchlet.example/v1/admin/system-profiles/engine/" + ids.node,
+  );
+  expect(request?.method).toBe("PUT");
+  const headers = new Headers(request?.headers);
+  expect(headers.get("idempotency-key")).toBeTruthy();
+  expect(headers.get("x-csrf-token")).toBe("admin-csrf");
+});
+
 const at = "2026-10-19T00:00:00.000Z";
 const amounts = { cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 0 };
 

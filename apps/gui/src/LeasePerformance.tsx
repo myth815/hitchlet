@@ -30,8 +30,12 @@ type Value = (
   current: ProfileFrame,
   previous: ProfileFrame | undefined,
 ) => number | undefined;
-type Series = { name: string; color: string; value: Value };
+type Series = { name: string; color: string; value: Value; unit?: string };
 type Graph = { name: string; unit: string; series: Series[] };
+export type ProfileTimeRange = Readonly<{
+  value: number;
+  onChange: (windowMs: number) => void;
+}>;
 const maximumSamplingIntervalSeconds = 60;
 
 /** Distinguishes omitted overview points from a gap in the original stream. */
@@ -57,7 +61,9 @@ function rate(field: keyof Sample, divisor: number): Value {
     const value = current.sample[field],
       prior = previous.sample[field];
     const seconds =
-      (current.sample.observedAtMs - previous.sample.observedAtMs) / 1_000;
+      ((current.monotonicAtMs ?? current.sample.observedAtMs) -
+        (previous.monotonicAtMs ?? previous.sample.observedAtMs)) /
+      1_000;
     if (
       value === undefined ||
       prior === undefined ||
@@ -142,6 +148,86 @@ const graphs: Graph[] = [
   },
 ];
 
+/** Combines rates with the same units, leaving absent data out of the chart. */
+function combinedRate(...rates: Value[]): Value {
+  return (current, previous) => {
+    const values = rates.flatMap((value) => {
+      const reading = value(current, previous);
+      return reading === undefined ? [] : [reading];
+    });
+    return values.length
+      ? values.reduce((sum, value) => sum + value, 0)
+      : undefined;
+  };
+}
+
+const overviewSeries = {
+  cpu: {
+    name: "CPU",
+    unit: "核",
+    color: "#3b82f6",
+    value: rate("cpuUsageMicros", 1_000_000),
+  },
+  memory: {
+    name: "内存",
+    unit: "MiB",
+    color: "#a855f7",
+    value: megabytes("memoryBytes"),
+  },
+  disk: {
+    name: "磁盘",
+    unit: "MiB/s",
+    color: "#e58b32",
+    value: combinedRate(
+      rate("diskReadBytes", 1_048_576),
+      rate("diskWriteBytes", 1_048_576),
+    ),
+  },
+  network: {
+    name: "网络",
+    unit: "MiB/s",
+    color: "#2aa785",
+    value: combinedRate(
+      rate("networkRxBytes", 1_048_576),
+      rate("networkTxBytes", 1_048_576),
+    ),
+  },
+  gpu: {
+    name: "GPU",
+    unit: "%",
+    color: "#ca557d",
+    value: ({ sample }) => sample.gpuUtilizationPercent,
+  },
+} satisfies Record<string, Series>;
+
+const containerOverview: Graph = {
+  name: "容器负载趋势",
+  unit: "窗口峰值比例",
+  series: Object.values(overviewSeries),
+};
+
+const nativeOverview: Record<"host" | "engine", Graph> = {
+  host: {
+    name: "整机负载趋势",
+    unit: "窗口峰值比例",
+    series: [
+      overviewSeries.cpu,
+      overviewSeries.memory,
+      overviewSeries.disk,
+      overviewSeries.network,
+    ],
+  },
+  engine: {
+    name: "dockerd 进程负载趋势",
+    unit: "窗口峰值比例",
+    series: [
+      overviewSeries.cpu,
+      { ...overviewSeries.memory, name: "内存 RSS" },
+      overviewSeries.disk,
+    ],
+  },
+};
+
 function ProfileChart({
   graph,
   history,
@@ -149,6 +235,7 @@ function ProfileChart({
   windowMs,
   interval,
   cpuLimitMillis,
+  normalized = false,
 }: {
   graph: Graph;
   history: LeaseMonitoringHistory;
@@ -156,6 +243,7 @@ function ProfileChart({
   windowMs: number;
   interval: number;
   cpuLimitMillis: number | null;
+  normalized?: boolean;
 }) {
   const canvas = React.useRef<HTMLCanvasElement>(null);
   const gapLimit = Math.max(interval * 3_000, windowMs / 450);
@@ -186,7 +274,7 @@ function ProfileChart({
       const context = element.getContext("2d");
       if (!context) return;
       const width = element.clientWidth || 280;
-      const height = 116;
+      const height = element.clientHeight || 232;
       const scale = window.devicePixelRatio || 1;
       element.width = width * scale;
       element.height = height * scale;
@@ -198,24 +286,34 @@ function ProfileChart({
       );
       const x = (at: number) =>
         2 + ((width - 4) * (at - (now - windowMs))) / windowMs;
+      const bottom = height - 6;
+      const y = (value: number, peak: number): number =>
+        bottom - (bottom - 12) * Math.min(1, value / peak);
       context.strokeStyle = "#a0aab650";
       for (let line = 0; line < 4; line++) {
+        const lineY = 8 + ((bottom - 8) * line) / 3;
         context.beginPath();
-        context.moveTo(0, 8 + line * 34);
-        context.lineTo(width, 8 + line * 34);
+        context.moveTo(0, lineY);
+        context.lineTo(width, lineY);
         context.stroke();
       }
       if (cpuLimit !== null) {
-        const y = 110 - (98 * cpuLimit) / maximum;
+        const limitY = y(cpuLimit, maximum);
         context.beginPath();
         context.strokeStyle = "#e17051";
         context.setLineDash([4, 3]);
-        context.moveTo(2, y);
-        context.lineTo(width - 2, y);
+        context.moveTo(2, limitY);
+        context.lineTo(width - 2, limitY);
         context.stroke();
         context.setLineDash([]);
       }
       rows.forEach((row, index) => {
+        const seriesMaximum = normalized
+          ? Math.max(
+              0.000001,
+              ...row.filter((value): value is number => value !== undefined),
+            )
+          : maximum;
         const series = graph.series[index];
         if (!series) return;
         let previous: ProfileFrame | undefined;
@@ -230,11 +328,11 @@ function ProfileChart({
             return;
           }
           const at = x(frame.sample.observedAtMs);
-          const y = 110 - 98 * Math.min(1, value / maximum);
+          const pointY = y(value, seriesMaximum);
           if (!continuous(previous, frame, gapLimit)) {
-            context.moveTo(at, y);
-            context.fillRect(at - 1, y - 1, 2, 2);
-          } else context.lineTo(at, y);
+            context.moveTo(at, pointY);
+            context.fillRect(at - 1, pointY - 1, 2, 2);
+          } else context.lineTo(at, pointY);
           previous = frame;
         });
         context.stroke();
@@ -245,7 +343,7 @@ function ProfileChart({
         const at = x(event.observedAtMs);
         context.beginPath();
         context.moveTo(at, 2);
-        context.lineTo(at, 112);
+        context.lineTo(at, height - 4);
         context.stroke();
       }
     };
@@ -253,7 +351,17 @@ function ProfileChart({
     const observer = new ResizeObserver(draw);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [available, graph, history, now, windowMs, gapLimit, rows, cpuLimit]);
+  }, [
+    available,
+    graph,
+    history,
+    now,
+    windowMs,
+    gapLimit,
+    rows,
+    cpuLimit,
+    normalized,
+  ]);
   return (
     <figure className="lease-profile-chart">
       <figcaption>
@@ -264,7 +372,25 @@ function ProfileChart({
         </span>
       </figcaption>
       {available ? (
-        <canvas ref={canvas} aria-label={graph.name + "历史曲线"} role="img" />
+        normalized ? (
+          <div className="profile-overview-plot">
+            <div className="profile-overview-axis" aria-hidden="true">
+              <span>100%</span>
+              <span>0%</span>
+            </div>
+            <canvas
+              ref={canvas}
+              aria-label={graph.name + "历史曲线"}
+              role="img"
+            />
+          </div>
+        ) : (
+          <canvas
+            ref={canvas}
+            aria-label={graph.name + "历史曲线"}
+            role="img"
+          />
+        )
       ) : (
         <p className="muted">
           {graph.name.startsWith("GPU")
@@ -274,10 +400,11 @@ function ProfileChart({
       )}
       {available && (
         <div className="lease-profile-legend">
-          {graph.series.map(({ name, color }, index) => {
+          {graph.series.map(({ name, color, unit }, index) => {
             const latest = rows[index]?.findLast(
               (value) => value !== undefined,
             );
+            if (normalized && latest === undefined) return null;
             return (
               <span key={name}>
                 <i style={{ backgroundColor: color }} />
@@ -285,8 +412,9 @@ function ProfileChart({
                 {latest === undefined
                   ? "—"
                   : latest.toLocaleString(undefined, {
-                      maximumFractionDigits: 2,
+                      maximumFractionDigits: normalized ? 3 : 2,
                     })}
+                {unit ? " " + unit : ""}
               </span>
             );
           })}
@@ -296,15 +424,65 @@ function ProfileChart({
   );
 }
 
+/** Renders scoped native counters as an overview or as individual metrics. */
+export function NativePerformanceCharts({
+  history,
+  until,
+  windowMs,
+  interval,
+  scope,
+  overview,
+}: {
+  readonly history: LeaseMonitoringHistory;
+  readonly until: number;
+  readonly windowMs: number;
+  readonly interval: number;
+  readonly scope: "host" | "engine";
+  readonly overview: boolean;
+}) {
+  if (overview) {
+    return (
+      <ProfileChart
+        graph={nativeOverview[scope]}
+        history={history}
+        now={until}
+        windowMs={windowMs}
+        interval={interval}
+        cpuLimitMillis={null}
+        normalized
+      />
+    );
+  }
+  return (
+    <div className="lease-profile-grid">
+      {graphs.slice(0, scope === "host" ? 4 : 3).map((graph) => (
+        <ProfileChart
+          key={graph.name}
+          graph={graph}
+          history={history}
+          now={until}
+          windowMs={windowMs}
+          interval={interval}
+          cpuLimitMillis={null}
+        />
+      ))}
+    </div>
+  );
+}
+
 /** Shows the original allocation's readings and its owner's profile settings. */
 export function LeasePerformance({
   client,
   ticketId,
   readOnly = false,
+  display = "details",
+  timeRange,
 }: {
   client: HitchletClient;
   ticketId: string;
   readOnly?: boolean;
+  display?: "overview" | "details";
+  timeRange?: ProfileTimeRange;
 }) {
   const [state, setState] = React.useState<LeaseMonitoring>();
   const [historySnapshot, setHistory] = React.useState<{
@@ -315,7 +493,9 @@ export function LeasePerformance({
   }>();
   const [interval, setIntervalSeconds] = React.useState(5);
   const [retention, setRetentionDays] = React.useState(7);
-  const [windowMs, setWindowMs] = React.useState(300_000);
+  const [ownWindowMs, setOwnWindowMs] = React.useState(300_000);
+  const windowMs = timeRange?.value ?? ownWindowMs;
+  const setWindowMs = timeRange?.onChange ?? setOwnWindowMs;
   const selectedHistory =
     historySnapshot?.ticketId === ticketId &&
     historySnapshot.windowMs === windowMs
@@ -442,7 +622,7 @@ export function LeasePerformance({
   return (
     <section className="workbench-section" aria-label="租约性能">
       <div className="workbench-toolbar">
-        <h3>工作负载性能</h3>
+        <h3>{display === "overview" ? "容器 Profile 总览" : "工作负载性能"}</h3>
         <span role="status">{states[state.state]}</span>
       </div>
       {!state.available && !readOnly && (
@@ -540,19 +720,36 @@ export function LeasePerformance({
           {event.exitCode === undefined ? "" : " · 退出码 " + event.exitCode}
         </p>
       ))}
-      <div className="lease-profile-grid">
-        {graphs.map((graph) => (
+      {display === "overview" ? (
+        <>
+          <p className="muted profile-overview-note">
+            当前容器的指标按所选时间窗峰值归一化。
+          </p>
           <ProfileChart
-            key={graph.name}
-            graph={graph}
+            graph={containerOverview}
             history={history}
             now={now}
             windowMs={windowMs}
             interval={state.intervalSeconds}
-            cpuLimitMillis={state.cpuLimitMillis}
+            cpuLimitMillis={null}
+            normalized
           />
-        ))}
-      </div>
+        </>
+      ) : (
+        <div className="lease-profile-grid">
+          {graphs.map((graph) => (
+            <ProfileChart
+              key={graph.name}
+              graph={graph}
+              history={history}
+              now={now}
+              windowMs={windowMs}
+              interval={state.intervalSeconds}
+              cpuLimitMillis={state.cpuLimitMillis}
+            />
+          ))}
+        </div>
+      )}
     </section>
   );
 }

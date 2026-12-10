@@ -7,6 +7,7 @@ import {
   RuntimeLeaseProfileV1Schema,
   RuntimeLeaseProfileV1ReceiptSchema,
   RuntimeProfileOomSchema,
+  RuntimeSystemProfileRequestSchema,
 } from "@hitchlet/contracts/lease-monitoring";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -19,6 +20,7 @@ import {
   runtimeToolPackActionSchema,
 } from "@hitchlet/contracts/internal";
 import { equalSecret } from "./canonical.js";
+import { SystemProfileLocationError } from "./engine.js";
 import type { NetworkWorker } from "./worker.js";
 import { runtimeFailure } from "./diagnostic.js";
 import { withToolRequestDeadline } from "./command-exec.js";
@@ -37,7 +39,8 @@ export async function createRuntimeServer(
   worker: NetworkWorker,
   storage?: RuntimeStorageFacts,
   workloads?: RuntimeWorkloadFacts,
-  toolPacks?: Pick<RuntimeToolPacks, "execute" | "profile">,
+  toolPacks?: Pick<RuntimeToolPacks, "execute" | "profile"> &
+    Partial<Pick<RuntimeToolPacks, "sampleSystem">>,
 ): Promise<https.Server> {
   const [tokenText, ca, cert, key] = await Promise.all([
     readFile(config.tokenFile, "utf8"),
@@ -60,7 +63,8 @@ export async function createRuntimeServer(
             request.url !== "/v1/tool-pack-actions" &&
             request.url !== "/v1/lease-profile" &&
             request.url !== "/v2/lease-profile" &&
-            request.url !== "/v3/lease-profile")
+            request.url !== "/v3/lease-profile" &&
+            request.url !== "/v1/system-profile")
         ) {
           response.writeHead(404).end();
           return;
@@ -86,6 +90,34 @@ export async function createRuntimeServer(
           json = JSON.parse(raw);
         } catch {
           response.writeHead(400).end();
+          return;
+        }
+        if (request.url === "/v1/system-profile") {
+          const input = RuntimeSystemProfileRequestSchema.safeParse(json);
+          const collect = toolPacks?.sampleSystem?.bind(toolPacks);
+          if (!input.success || !collect) {
+            response.writeHead(input.success ? 404 : 400).end();
+            return;
+          }
+          try {
+            const value = await withToolRequestDeadline(response, () =>
+              collect(input.data),
+            );
+            if (!response.destroyed)
+              response
+                .writeHead(200, {
+                  "content-type": "application/json",
+                  "cache-control": "no-store",
+                })
+                .end(JSON.stringify(value));
+          } catch (error) {
+            if (!response.destroyed)
+              response
+                .writeHead(
+                  error instanceof SystemProfileLocationError ? 404 : 503,
+                )
+                .end();
+          }
           return;
         }
         if (

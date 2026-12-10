@@ -1,4 +1,8 @@
-import { isFixedCommandTimeout, runFixedCommand } from "./command-exec.js";
+import {
+  FixedCommandFailureError,
+  isFixedCommandTimeout,
+  runFixedCommand,
+} from "./command-exec.js";
 import { isIPv4 } from "node:net";
 import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -33,6 +37,14 @@ export type EngineConfig = Readonly<{
   /** Host /proc/sys/net/ipv6/conf, or a dedicated bind-mounted equivalent. */
   ipv6SysctlRoot: string;
 }>;
+
+/** The enrolled Runtime cannot see the Linux daemon that owns this socket. */
+export class SystemProfileLocationError extends Error {
+  public constructor() {
+    super("Profile sampling requires the Linux environment that owns dockerd");
+    this.name = "SystemProfileLocationError";
+  }
+}
 
 /** Talks only to the configured local daemon through fixed Docker subcommands; never invokes a shell. */
 export class LocalEngine {
@@ -190,6 +202,28 @@ export class LocalEngine {
       throw new Error("Invalid tool execution probe");
     await this.assertEngineIdentity();
     await this.docker(["container", "exec", containerId, program, ...args]);
+  }
+
+  /** Reads a single host or daemon sample from the Runtime's native mount namespace. */
+  public async readSystemProfile(
+    program: string,
+    scope: "host" | "engine",
+  ): Promise<string> {
+    if (process.platform !== "linux") throw new SystemProfileLocationError();
+    await this.assertEngineIdentity();
+    const socket = this.config.dockerHost.slice("unix://".length);
+    const command = scope === "host" ? "--host-once" : "--dockerd-once";
+    try {
+      const result = await runFixedCommand(program, [command, socket], {
+        timeoutMs: 3_000,
+        maxBuffer: 8192,
+      });
+      return result.stdout;
+    } catch (error) {
+      if (error instanceof FixedCommandFailureError && error.exitCode === 78)
+        throw new SystemProfileLocationError();
+      throw error;
+    }
   }
 
   /** Starts the published profile command as the original workload user. */

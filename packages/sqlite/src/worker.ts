@@ -23,7 +23,7 @@ import {
   migrateDockerExecution,
 } from "./docker-execution-migration.js";
 
-const storageSchemaVersion: number = 27;
+const storageSchemaVersion: number = 28;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -555,6 +555,22 @@ async function open(): Promise<void> {
         join(
           dirname(fileURLToPath(import.meta.url)),
           "migrations/027-profile-oom-precision.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 27n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/028-system-profiles.sql",
         ),
         "utf8",
       ),

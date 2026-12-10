@@ -31,6 +31,8 @@ test("upgrades an existing catalogue to Registry settings only and fences connec
       "{}",
     ]);
     await db.batchTransaction([
+      { kind: "run", sql: "DROP TABLE system_profile_samples" },
+      { kind: "run", sql: "DROP TABLE system_profiles" },
       { kind: "run", sql: "DROP TABLE lease_profile_retired_events" },
       { kind: "run", sql: "DROP TABLE lease_profile_events" },
       { kind: "run", sql: "DROP TABLE lease_profile_samples" },

@@ -1,4 +1,11 @@
 import { z } from "zod";
+import {
+  ArtifactRegistryCredentialSchema,
+  OciDigestSchema,
+  SaveArtifactSourceSchema,
+  ToolPackOciSourceSchema,
+  type ArtifactDisplayMetadata,
+} from "./artifact-sources.js";
 
 const id = z.string().uuid();
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -54,7 +61,12 @@ export const LeaseProfileReportSchema = z
 
 /** A sample is ordered inside one collector process, which may be replaced during recovery. */
 export const ProfileFrameSchema = z
-  .object({ streamId: id, sequence: integer, sample: ProfileSampleSchema })
+  .object({
+    streamId: id,
+    sequence: integer,
+    sample: ProfileSampleSchema,
+    monotonicAtMs: integer.optional(),
+  })
   .strict();
 export type ProfileFrame = z.infer<typeof ProfileFrameSchema>;
 
@@ -80,6 +92,98 @@ export const LeaseMonitoringHistorySchema = z
   .strict();
 export type LeaseMonitoringHistory = z.infer<
   typeof LeaseMonitoringHistorySchema
+>;
+
+/** Ubuntu system and Docker daemon are separately addressed by Inventory. */
+export const SystemProfileScopeSchema = z.enum(["host", "engine"]);
+export type SystemProfileScope = z.infer<typeof SystemProfileScopeSchema>;
+
+/**
+ * Recognizes Registry releases with the Linux host and dockerd sampling commands.
+ * @param metadata - Verified tool declaration projected by the source catalogue.
+ * @returns Whether the release implements the system Profile commands.
+ * @remarks The Runtime uses a dedicated release distinct from the workload's profile tool.
+ */
+export function supportsSystemProfile(
+  metadata: ArtifactDisplayMetadata | undefined,
+): boolean {
+  return (
+    metadata?.name === "system-profile" &&
+    metadata.platforms?.some(({ os }) => os === "linux") === true
+  );
+}
+
+export const SystemProfileReleaseSchema = ToolPackOciSourceSchema.extend({
+  diskDigest: OciDigestSchema,
+  origin: SaveArtifactSourceSchema.shape.origin,
+}).strict();
+export type SystemProfileRelease = z.infer<typeof SystemProfileReleaseSchema>;
+
+export const SystemProfileSettingsSchema = z.discriminatedUnion("enabled", [
+  z.object({ enabled: z.literal(false) }).strict(),
+  z
+    .object({
+      enabled: z.literal(true),
+      source: ToolPackOciSourceSchema,
+      intervalSeconds: z.number().int().min(1).max(60),
+    })
+    .strict(),
+]);
+export type SystemProfileSettings = z.infer<typeof SystemProfileSettingsSchema>;
+
+export const SystemProfileStatusSchema = z
+  .object({
+    available: z.boolean(),
+    enabled: z.boolean(),
+    intervalSeconds: z.number().int().min(1).max(60),
+    release: SystemProfileReleaseSchema.nullable(),
+    latestAtMs: integer.nullable(),
+    processId: integer.positive().nullable(),
+    failure: z
+      .enum(["source_changed", "runtime_unavailable", "unsupported_runtime"])
+      .nullable(),
+  })
+  .strict();
+export type SystemProfileStatus = z.infer<typeof SystemProfileStatusSchema>;
+
+export const RuntimeSystemProfileRequestSchema = z
+  .object({
+    installationId: id,
+    runtimeIdentityId: id,
+    nativeEngineId: z.string().min(1).max(256),
+    scope: SystemProfileScopeSchema,
+    release: SystemProfileReleaseSchema,
+    credential: ArtifactRegistryCredentialSchema.optional(),
+  })
+  .strict();
+export type RuntimeSystemProfileRequest = z.infer<
+  typeof RuntimeSystemProfileRequestSchema
+>;
+
+export const RuntimeSystemProfileSampleSchema = z
+  .object({
+    identity: z.string().regex(/^[a-f0-9-]{36}(?:\/[1-9][0-9]*\/[0-9]+)?$/u),
+    uptimeMs: integer,
+    pid: integer.positive().optional(),
+    sample: ProfileSampleSchema,
+  })
+  .strict()
+  .refine(({ identity, pid, sample }) => {
+    const [boot, owner, started] = identity.split("/");
+    if (!id.safeParse(boot).success) return false;
+    if (pid === undefined) return owner === undefined;
+    return (
+      owner === String(pid) &&
+      started !== undefined &&
+      sample.memoryLimitBytes === undefined &&
+      sample.networkRxBytes === undefined &&
+      sample.networkTxBytes === undefined &&
+      sample.gpuUtilizationPercent === undefined &&
+      sample.gpuMemoryBytes === undefined
+    );
+  }, "Native sample counters must belong to the declared system or Docker process");
+export type RuntimeSystemProfileSample = z.infer<
+  typeof RuntimeSystemProfileSampleSchema
 >;
 
 /** One native Docker memory event. */

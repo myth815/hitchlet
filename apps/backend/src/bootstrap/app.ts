@@ -29,9 +29,14 @@ import type {
 } from "@hitchlet/tooling";
 import { createToolPackActivations } from "./access/tool-packs.js";
 import { registerToolPackRoutes } from "../entrypoints/http/tool-pack-routes.js";
+import { registerSystemProfileRoutes } from "../entrypoints/http/system-profile-routes.js";
+import { SystemProfileMonitor } from "../workflows/manage-environment/system-profile-monitor.js";
 import { registerLeaseMonitoringRoutes } from "../entrypoints/http/lease-monitoring-routes.js";
 import { LeaseMonitoringService } from "../workflows/manage-environment/lease-monitoring.js";
-import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
+import {
+  SQLiteLeaseMonitoring,
+  SQLiteSystemProfiles,
+} from "@hitchlet/sqlite/lease-monitoring";
 import { exchangeLeaseProfile } from "./providers/runtime/runtime-tool-packs.js";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
@@ -445,16 +450,26 @@ export async function buildApp(
       if (!hasFullAdminAccess(actor)) throw new AuthFailure("forbidden");
       return actor;
     };
-    registerArtifactSourceRoutes(
-      app,
-      new ArtifactSources(
-        new SQLiteArtifactSourceStore(runtime.storage),
-        new NativeOciRegistry(),
-        runtime.secrets,
-        config.HITCHLET_OCI_CACHE_ORIGIN ?? null,
-      ),
-      requireAdmin,
+    const artifactSources = new ArtifactSources(
+      new SQLiteArtifactSourceStore(runtime.storage),
+      new NativeOciRegistry(),
+      runtime.secrets,
+      config.HITCHLET_OCI_CACHE_ORIGIN ?? null,
     );
+    registerArtifactSourceRoutes(app, artifactSources, requireAdmin);
+    if (runtime.secrets) {
+      const systemProfiles = new SystemProfileMonitor(
+        new SQLiteSystemProfiles(runtime.storage),
+        artifactSources,
+        runtime.secrets,
+        (error) =>
+          app.log.warn(
+            { errorName: error instanceof Error ? error.name : "Error" },
+            "System profile observation failed",
+          ),
+      );
+      registerSystemProfileRoutes(app, systemProfiles, requireAdmin);
+    }
     registerPublicCloudRoutes(
       app,
       new PublicCloudAccounts(

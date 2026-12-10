@@ -6,6 +6,8 @@ import {
   LeaseMonitoringHistorySchema,
   LeaseMonitoringSchema,
   LeaseMonitoringSettingsSchema,
+  SystemProfileSettingsSchema,
+  SystemProfileStatusSchema,
 } from "@hitchlet/contracts/lease-monitoring";
 import {
   HostEnrollmentStartSchema,
@@ -113,6 +115,10 @@ export function openApiDocument() {
     LeaseMonitoringSettingsSchema,
   );
   schemas.LeaseMonitoringHistory = z.toJSONSchema(LeaseMonitoringHistorySchema);
+  schemas.SystemProfileSettings = z.toJSONSchema(SystemProfileSettingsSchema);
+  schemas.SystemProfileStatus = z.toJSONSchema(SystemProfileStatusSchema, {
+    io: "input",
+  });
   schemas.ToolPackMountReceipt = z.toJSONSchema(ToolPackMountReceiptSchema);
   const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
   const json = (schema: unknown) => ({ "application/json": { schema } });
@@ -862,6 +868,56 @@ export function openApiDocument() {
               parameter("Idempotency-Key", "header", { type: "string" }),
             ],
             requestBody: body("ToolPackMountRequest"),
+          },
+        ),
+      },
+      "/v1/admin/system-profiles/{scope}/{id}": {
+        get: operation(
+          "Read a Linux system or Docker daemon Profile",
+          "200",
+          "SystemProfileStatus",
+          {
+            parameters: [
+              parameter("scope", "path", {
+                type: "string",
+                enum: ["host", "engine"],
+              }),
+              pathId("id"),
+            ],
+          },
+        ),
+        put: operation(
+          "Configure a Linux system or Docker daemon Profile",
+          "200",
+          "SystemProfileStatus",
+          {
+            parameters: [
+              parameter("scope", "path", {
+                type: "string",
+                enum: ["host", "engine"],
+              }),
+              pathId("id"),
+              parameter("Idempotency-Key", "header", { type: "string" }),
+            ],
+            requestBody: body("SystemProfileSettings"),
+          },
+        ),
+      },
+      "/v1/admin/system-profiles/{scope}/{id}/samples": {
+        get: operation(
+          "Read history for one Linux system or Docker daemon",
+          "200",
+          "LeaseMonitoringHistory",
+          {
+            parameters: [
+              parameter("scope", "path", {
+                type: "string",
+                enum: ["host", "engine"],
+              }),
+              pathId("id"),
+              parameter("since", "query", { type: "integer", minimum: 0 }),
+              parameter("until", "query", { type: "integer", minimum: 0 }),
+            ],
           },
         ),
       },

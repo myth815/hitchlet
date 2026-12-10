@@ -19,6 +19,7 @@ import {
   ToolPackDeclarationSchema,
   ToolPackOciSourceSchema,
   type ToolPackOciSource,
+  type ArtifactRegistryCredential,
 } from "@hitchlet/contracts";
 import { z } from "zod";
 import { boundedCommandSignal } from "./command-exec.js";
@@ -77,6 +78,7 @@ export class ToolRegistry {
   constructor(
     private readonly config: z.infer<typeof toolRegistrySchema>,
     private readonly fetcher: typeof fetch = fetch,
+    private readonly sourceCredential?: ArtifactRegistryCredential,
   ) {}
 
   download(
@@ -117,7 +119,14 @@ export class ToolRegistry {
 
   private async releaseRequests(source: ToolPackOciSource) {
     const headers: Record<string, string> = {};
-    if (this.config.credentialsFile) {
+    if (this.sourceCredential) {
+      const credential = this.sourceCredential;
+      headers.Authorization =
+        "Basic " +
+        Buffer.from(credential.username + ":" + credential.password).toString(
+          "base64",
+        );
+    } else if (this.config.credentialsFile) {
       const path = this.config.credentialsFile;
       const file = await lstat(path);
       if (

@@ -22,6 +22,8 @@ import {
 } from "./ManagementUI.js";
 import { EnrolledHostInventory } from "./HostEnrollmentPanel.js";
 import { EngineDeploymentPanel } from "./EngineDeploymentPanel.js";
+import { SystemPerformance } from "./SystemPerformance.js";
+import { LeasePerformance } from "./LeasePerformance.js";
 import { MachinePanel } from "./MachinePanel.js";
 import { InspectorSections, ResourceInspector } from "./ResourceInspector.js";
 import {
@@ -135,8 +137,40 @@ export function TopologyResourceInspector({
       ? sourceRead.data
       : null;
   const isSelectedEngine = selection?.kind === "node";
+  const containerTicketId =
+    allocation?.provider === "docker" &&
+    allocation.environmentType === "container"
+      ? allocation.ticketId
+      : null;
   const isSelectedHost =
     selection?.kind === "machine" || selection?.kind === "cloud-vm";
+  const nativeProfileScope =
+    isSelectedEngine && engine?.kind === "docker-engine"
+      ? "engine"
+      : runtime?.kind === "os" &&
+          runtime.os === "linux" &&
+          (isSelectedHost ||
+            (selection.kind === "allocation" &&
+              allocation?.kind === "infrastructure"))
+        ? "host"
+        : null;
+  const [profileWindowMs, setProfileWindowMs] = React.useState(300_000);
+  const profileTimeRange = {
+    value: profileWindowMs,
+    onChange: setProfileWindowMs,
+  };
+  const nativeProfile: React.ComponentProps<typeof SystemPerformance> | null =
+    nativeProfileScope
+      ? {
+          client,
+          scope: nativeProfileScope,
+          id: selection.id,
+          architecture: selection.nativeArchitecture,
+          canWrite,
+          timeRange: profileTimeRange,
+          onUnauthorized,
+        }
+      : null;
   return (
     <ResourceInspector
       title={
@@ -153,6 +187,18 @@ export function TopologyResourceInspector({
             id: "info",
             content: (
               <>
+                {containerTicketId ? (
+                  <LeasePerformance
+                    key={containerTicketId}
+                    client={client}
+                    ticketId={containerTicketId}
+                    readOnly
+                    display="overview"
+                    timeRange={profileTimeRange}
+                  />
+                ) : nativeProfile ? (
+                  <SystemPerformance {...nativeProfile} overview />
+                ) : null}
                 <dl className="workbench-facts">
                   <div>
                     <dt>资源 ID</dt>
@@ -311,6 +357,29 @@ export function TopologyResourceInspector({
               </>
             ),
           },
+          ...(containerTicketId
+            ? [
+                {
+                  id: "profile" as const,
+                  content: (
+                    <LeasePerformance
+                      key={containerTicketId}
+                      client={client}
+                      ticketId={containerTicketId}
+                      readOnly
+                      timeRange={profileTimeRange}
+                    />
+                  ),
+                },
+              ]
+            : nativeProfile
+              ? [
+                  {
+                    id: "profile" as const,
+                    content: <SystemPerformance {...nativeProfile} />,
+                  },
+                ]
+              : []),
           {
             id: "config",
             content: (
