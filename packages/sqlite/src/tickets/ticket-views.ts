@@ -19,6 +19,7 @@ import {
   type ReadRow as Row,
 } from "../read-projection.js";
 import { SQLiteTicketReadStore } from "./read-store.js";
+import { unboundedQueueDeadlineMs } from "./queue-deadline.js";
 
 /** Translates durable Ticket rows to the decoded query and lease facts. */
 export class SQLiteTicketViewReader implements TicketViewReader {
@@ -123,7 +124,10 @@ export class SQLiteTicketViewReader implements TicketViewReader {
           (grant) => grant.storage_profile_revision_id,
         ),
       },
-      queueDeadline: iso(row.queue_deadline_ms),
+      queueDeadline:
+        integer(row.queue_deadline_ms) === unboundedQueueDeadlineMs
+          ? null
+          : iso(row.queue_deadline_ms),
       provisioningDeadline: iso(row.provision_deadline_ms),
       environmentId: row.environment_id,
       lease: projectLease(row),

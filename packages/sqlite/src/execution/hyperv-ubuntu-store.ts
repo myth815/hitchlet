@@ -24,6 +24,7 @@ import { prepareMachineAdmission } from "../tickets/machine-admission.js";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
+import { unboundedQueueDeadlineMs } from "../tickets/queue-deadline.js";
 
 type Row = Record<string, string | bigint | null | undefined>;
 
@@ -156,7 +157,7 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
             capacity.scratchMiB,
             now,
             now,
-            queueDeadlineMs,
+            queueDeadlineMs ?? unboundedQueueDeadlineMs,
             deadline,
             reservation.expectedVersion + 1,
             consumerId,

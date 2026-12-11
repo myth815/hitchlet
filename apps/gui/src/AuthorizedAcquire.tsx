@@ -329,9 +329,14 @@ export function AuthorizedAcquire({
               消费者并发累计资源上限 {catalog.data.quota.maxResources.cpuMillis}
               m / {catalog.data.quota.maxResources.memoryMiB} MiB /{" "}
               {catalog.data.quota.maxResources.scratchMiB} MiB；活动{" "}
-              {catalog.data.quota.maxActiveTickets} 票，排队{" "}
-              {catalog.data.quota.maxQueuedTickets} 票；TTL ≤{" "}
-              {catalog.data.quota.maxLeaseTtlSeconds} 秒，总寿命 ≤{" "}
+              {catalog.data.quota.maxActiveTickets === null
+                ? "不限"
+                : `${catalog.data.quota.maxActiveTickets} 票`}
+              ，排队{" "}
+              {catalog.data.quota.maxQueuedTickets === null
+                ? "不限票数"
+                : `${catalog.data.quota.maxQueuedTickets} 票`}
+              ；TTL ≤ {catalog.data.quota.maxLeaseTtlSeconds} 秒，总寿命 ≤{" "}
               {catalog.data.quota.maxLifetimeSeconds}{" "}
               秒。预检不保证余量，原子预留时再次裁决。
             </p>

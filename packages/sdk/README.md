@@ -25,6 +25,10 @@ For a browser login, `client.session.create(bearerToken)` exchanges the supplied
 
 The consumer follows the same Ticket while it is `pending`, uses the environment once the Ticket is `ready`, and keeps reading the Ticket while it is `closing`. `closed` confirms the return. `failed` describes a failed delivery. `list()` finds Tickets owned by the current consumer. Hitchlet handles acceptance, continuation within the accepted lease preferences, expiration, and verified reclamation. A caller can read optional delivery or cleanup evidence via `client.ticketEvidence` when it also manages related resources.
 
+When waiting for capacity, the Ticket has `status: "pending"` and `progress: "queued"`. A `null` `queueDeadline` means the accepted request can wait indefinitely. Set `lease.queueTimeoutSeconds` to request a finite wait. To withdraw a queued request, call `end` on the original Ticket. A closed Ticket with `cleanupStatus: "not_needed"` and no lease was withdrawn before allocation. If the Ticket has an allocation, read cleanup evidence for the original lease and generation.
+
+`resources.cpuMillis`, `resources.memoryMiB` and `resources.scratchMiB` reserve capacity. On Linux Docker, the optional `resources.limits` object can set higher CPU and memory limits within the consumer's authorization. Use the same scratch amount in both places. The accepted request includes `resources.request` and `resources.limit`.
+
 Persist the original request and key in `onPrepared` to recover across process restarts. A rejected persistence callback prevents the write from being sent. Recover a lost application response by calling `acquire` with the original request and key. Recover a lost early-end response by calling `end` with the same Ticket ID and key, then read the original Ticket. A transport error can leave the result unknown. Use the same key and body when retrying.
 
 The client accepts a `fetch` override as its second constructor argument for existing callers, or a `SdkOptions` object for authentication and deterministic wait/fetch dependencies. Responses, requests, and saved prepared commands are validated against shared contracts before use.

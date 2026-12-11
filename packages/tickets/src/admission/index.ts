@@ -145,6 +145,8 @@ export class RequestAdmission implements TicketApplication {
               }),
         }
       : prepared.frozen;
+    const { queueTimeoutSeconds } = prepared.contract.lease;
+    const maxQueued = prepared.commitFacts.maxQueued;
     let committed: AdmissionCommitOutcome;
     try {
       committed = await this.port.commit({
@@ -158,10 +160,10 @@ export class RequestAdmission implements TicketApplication {
           frozenSelection,
           ...(request.delegable === true ? { delegable: true } : {}),
           ...(options.delegation ? { delegation: options.delegation } : {}),
-          queueDeadlineMs: leaseDeadline(
-            prepared.observedAtMs,
-            prepared.contract.lease.queueTimeoutSeconds,
-          ),
+          queueDeadlineMs:
+            queueTimeoutSeconds === null
+              ? null
+              : leaseDeadline(prepared.observedAtMs, queueTimeoutSeconds),
         },
       });
     } catch (error) {
@@ -174,8 +176,9 @@ export class RequestAdmission implements TicketApplication {
         return this.rejectCode(receiptOwnerId, key, requestHash, "not_found");
       }
       if (
+        maxQueued !== null &&
         committed.queuedCount !== undefined &&
-        committed.queuedCount >= prepared.commitFacts.maxQueued
+        committed.queuedCount >= maxQueued
       ) {
         return this.rejectCode(
           receiptOwnerId,

@@ -116,11 +116,11 @@ export interface AcceleratorRequirement {
   readonly requiredFeatures: readonly string[];
 }
 
-/** 服务端归一化的容量合同。v1 request 与 limit 完全相等；不是消费者需要重复填写的输入。 */
+/** 服务端归一化的容量合同。 */
 export interface ResourceContract {
-  /** 记账预留资源；v1 与 limit 完全相等。 */
+  /** 用于放置和记账的预留资源。 */
   readonly request: ResourceAmounts;
-  /** 执行端必须施加的资源上限；v1 与 request 完全相等。 */
+  /** 执行端的资源上限，磁盘按 scratchEnforcement 实施。 */
   readonly limit: ResourceAmounts;
   /** required 要求经过验证的硬限额；best_effort 只是明确的空间预算。 */
   readonly scratchEnforcement: "required" | "best_effort";
@@ -203,8 +203,10 @@ export interface CursorPage<T> {
 /** 至少含一个元素的只读列表；外部 JSON 仍须运行时检查非空和去重。 */
 export type NonEmptyReadonlyArray<T> = readonly [T, ...T[]];
 
-/** 消费者填写一次资源数量；服务端生成等额 request/limit。省略策略按已授权的镜像/系统默认解析。 */
+/** 消费者填写预留资源和可选的运行上限。 */
 export interface RequestedResources extends ResourceAmounts {
+  /** 省略时等于预留量。Linux Docker 的 CPU 和内存可有更高的上限，磁盘预算仍与预留量相同。 */
+  readonly limits?: ResourceAmounts;
   /** 省略默认 best_effort；required 只匹配真实硬配额能力。 */
   readonly scratchEnforcement?: ResourceContract["scratchEnforcement"];
   /** 省略时 container=shared_kernel、vm=virtual_machine。 */

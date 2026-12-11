@@ -89,6 +89,56 @@ describe("pure admission normalization", () => {
     ).toBe(120);
   });
 
+  it("accepts a per-request deadline on a consumer that can wait indefinitely", () => {
+    const unbounded = { ...context, defaultQueueTimeoutSeconds: null };
+    const accepted = normalizeAcquireRequest(request, unbounded);
+    expect(
+      AcceptedAcquireRequestSchema.parse(accepted).lease.queueTimeoutSeconds,
+    ).toBeNull();
+    expect(
+      normalizeAcquireRequest(
+        { ...request, lease: { queueTimeoutSeconds: 120 } },
+        unbounded,
+      ).lease.queueTimeoutSeconds,
+    ).toBe(120);
+  });
+
+  it("validates which capacity reservations can use different execution limits", () => {
+    const limits = { cpuMillis: 1600, memoryMiB: 2048, scratchMiB: 0 };
+    const container = {
+      ...request,
+      resources: { ...request.resources, limits },
+    };
+    expect(
+      normalizeAcquireRequest(AcquireRequestSchema.parse(container), context)
+        .resources,
+    ).toMatchObject({
+      request: request.resources,
+      limit: limits,
+    });
+    expect(() =>
+      normalizeAcquireRequest({ ...container, kind: "vm" }, context),
+    ).toThrow("Virtual machine limits must equal the reservation");
+    for (const [override, message] of [
+      [{ cpuMillis: 500 }, "cpuMillis limit must cover the reservation"],
+      [{ memoryMiB: 8192 }, "memoryMiB exceeds the authorized maximum"],
+      [{ scratchMiB: 1 }, "scratchMiB limit must equal the reservation"],
+    ] as const) {
+      expect(() =>
+        normalizeAcquireRequest(
+          {
+            ...container,
+            resources: {
+              ...container.resources,
+              limits: { ...limits, ...override },
+            },
+          },
+          context,
+        ),
+      ).toThrow(message);
+    }
+  });
+
   it("rejects policy overruns and never widens authorized scopes", () => {
     const narrowed = normalizeAcquireRequest(
       {

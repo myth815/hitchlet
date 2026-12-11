@@ -14,6 +14,7 @@ import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
 import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
 import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
 import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
+import { createConsumerTicketLifecycle } from "../src/bootstrap/tickets/consumer-ticket-lifecycle.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
@@ -2398,6 +2399,244 @@ it("accepts explicit public preparation deadlines beyond omitted service default
   });
   await f.tickets.cancel(request.ticketId, f.consumerId);
 });
+
+it("runs the existing queue by Docker reservations with independent runtime limits and owner-scoped returns", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    skipReserve: true,
+  });
+  await f.tickets.cancel(f.ready.id, f.consumerId);
+  const app = await buildApp(
+    loadConfig({
+      DATA_DIR: f.dir,
+      LOG_LEVEL: "silent",
+      EXECUTION_MODE: "docker",
+      HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
+    }),
+    { storage: f.storage },
+  );
+  try {
+    const fetchController: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      const reply = await app.inject({
+        method: request.method as "GET" | "POST" | "PUT",
+        url: url.pathname + url.search,
+        headers: Object.fromEntries(request.headers),
+        ...(request.body ? { payload: await request.text() } : {}),
+      });
+      return new Response(reply.body, {
+        status: reply.statusCode,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const admin = new HitchletClient("https://controller.test", {
+      auth: { kind: "bearer", token: f.adminToken },
+      fetch: fetchController,
+    });
+    const sdk = new HitchletClient("https://controller.test", {
+      auth: { kind: "bearer", token: f.consumerToken },
+      fetch: fetchController,
+    });
+    const stored = (await admin.admin.management.consumers()).find(
+      ({ id }) => id === f.consumerId,
+    )!;
+    const { id, version, updatedAtMs: _updated, ...consumer } = stored;
+    const quota = {
+      ...consumer.quota,
+      maxActiveTickets: null,
+      maxQueuedTickets: null,
+      defaultQueueTimeoutSeconds: null,
+      maxResources: { ...consumer.quota.maxResources, cpuMillis: 6000 },
+    };
+    await admin.admin.management.updateConsumer(
+      id,
+      {
+        ...consumer,
+        quota,
+        expectedVersion: version,
+      },
+      "capacity-only-policy",
+    );
+    expect(
+      (await admin.admin.management.consumers()).find(
+        (entry) => entry.id === id,
+      )?.quota,
+    ).toEqual(quota);
+
+    const reserved = { cpuMillis: 1000, memoryMiB: 512, scratchMiB: 0 };
+    const limits = { cpuMillis: 1500, memoryMiB: 1024, scratchMiB: 0 };
+    const request = {
+      image: { versionId: f.ready.pinnedImageVersionId },
+      networkProfileId: f.networkId,
+      resources: { ...reserved, limits },
+      access: { protocol: "none" as const },
+    };
+    const receipts = await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        sdk.tickets.acquire(request, {
+          idempotencyKey: `capacity-only-${index}`,
+        }),
+      ),
+    );
+    expect(new Set(receipts.map(({ ticket }) => ticket.id)).size).toBe(12);
+    expect(receipts[0]?.ticket).toMatchObject({
+      status: "pending",
+      progress: "queued",
+      queueDeadline: null,
+      environmentId: null,
+      lease: null,
+      provisioningDeadline: null,
+      acceptedRequest: {
+        resources: { request: reserved, limit: limits },
+        lease: { queueTimeoutSeconds: null },
+      },
+    });
+    await expect(
+      sdk.tickets.acquire(
+        {
+          ...request,
+          resources: { ...reserved, limits: { ...limits, memoryMiB: 1152 } },
+        },
+        { idempotencyKey: "capacity-only-0" },
+      ),
+    ).rejects.toMatchObject({ code: "idempotency_key_reused" });
+
+    const allocations = [
+      await f.tickets.reserveNext(),
+      await f.tickets.reserveNext(),
+      await f.tickets.reserveNext(),
+    ];
+    const checked = await sdk.tickets.get(receipts[0]!.ticket.id);
+    expect(
+      allocations.filter(Boolean),
+      JSON.stringify(checked.scheduling),
+    ).toHaveLength(3);
+    expect(await f.tickets.reserveNext()).toBeNull();
+    const activeIds = new Set(allocations.map((row) => row!.ticketId));
+    const waiting = receipts.filter(({ ticket }) => !activeIds.has(ticket.id));
+    const [{ ticket: cancelled }, ...remaining] = waiting;
+    expect((await sdk.tickets.get(cancelled.id)).scheduling.availability).toBe(
+      "temporarily_unavailable",
+    );
+    const end = { idempotencyKey: "cancel-waiting" };
+    expect(await sdk.tickets.end(cancelled.id, end)).toMatchObject({
+      id: cancelled.id,
+      status: "closed",
+      terminalReason: "consumer_cancel",
+      cleanupStatus: "not_needed",
+      lease: null,
+      environmentId: null,
+    });
+    expect(await sdk.tickets.end(cancelled.id, end)).toMatchObject({
+      status: "closed",
+      id: cancelled.id,
+    });
+    expect(
+      await f.storage.get("SELECT id FROM allocations WHERE ticket_id=?", [
+        cancelled.id,
+      ]),
+    ).toBeUndefined();
+
+    await f.worker.reconcile();
+    const leases = createLeaseService(f.storage, f.clock);
+    await createConsumerTicketLifecycle(f.storage, leases, f.clock).reconcile();
+    expect(await leases.reconcilePending()).toBe(3);
+    expect(
+      await f.storage.get(
+        "SELECT sum(cpu_millis) AS cpu, sum(memory_mib) AS memory FROM capacity_claims WHERE state<>'released'",
+      ),
+    ).toEqual({ cpu: 3000n, memory: 1536n });
+    expect(
+      [...f.transport.containers.values()].map(({ HostConfig }) => [
+        HostConfig.CpuQuota,
+        HostConfig.Memory,
+      ]),
+    ).toEqual(Array.from({ length: 3 }, () => [150000, 1024 * 1024 * 1024]));
+
+    const activeId = allocations[0]!.ticketId;
+    const original = await sdk.tickets.get(activeId);
+    const returnKey = { idempotencyKey: "release-ready-capacity" };
+    expect(await sdk.tickets.end(activeId, returnKey)).toMatchObject({
+      status: "closing",
+      terminalReason: "consumer_release",
+    });
+    expect(await f.tickets.reserveNext()).toBeNull();
+    f.advance(Math.max(0, Date.now() - f.clock()));
+    expect(await f.worker.reconcileCleanupLane()).toBe(1);
+    const query = {
+      leaseId: original.lease!.id,
+      generation: original.lease!.generation,
+    };
+    const cleanup = await sdk.ticketEvidence.cleanupProof(activeId, query);
+    expect(cleanup).toMatchObject({
+      ticketId: activeId,
+      leaseId: query.leaseId,
+      allocationId: original.environmentId,
+      providerCleanup: "complete",
+      claimState: "released",
+    });
+    expect(await sdk.tickets.end(activeId, returnKey)).toMatchObject({
+      status: "closed",
+      id: activeId,
+      environmentId: original.environmentId,
+    });
+
+    const successor = (await f.tickets.reserveNext())!;
+    const index = receipts.findIndex(
+      ({ ticket }) => ticket.id === successor.ticketId,
+    );
+    expect(
+      remaining.some(({ ticket }) => ticket.id === successor.ticketId),
+    ).toBe(true);
+    const firstRead = await sdk.tickets.get(successor.ticketId);
+    expect(firstRead.lease?.id).toBeTruthy();
+    const retry = await sdk.tickets.acquire(request, {
+      idempotencyKey: `capacity-only-${index}`,
+    });
+    expect(retry.ticket).toMatchObject({
+      id: successor.ticketId,
+      environmentId: firstRead.environmentId,
+      lease: { id: firstRead.lease!.id },
+      progress: "preparing",
+    });
+    await f.worker.reconcile();
+    await createConsumerTicketLifecycle(f.storage, leases, f.clock).reconcile();
+    await leases.reconcilePending();
+    expect(await sdk.tickets.get(successor.ticketId)).toMatchObject({
+      id: successor.ticketId,
+      environmentId: successor.allocationId,
+      lease: { id: firstRead.lease!.id },
+      status: "ready",
+    });
+
+    const explicit = (
+      await sdk.tickets.acquire(
+        { ...request, lease: { queueTimeoutSeconds: 1 } },
+        { idempotencyKey: "explicit-business-wait" },
+      )
+    ).ticket;
+    expect(explicit.queueDeadline).toBeTruthy();
+    f.advance(31 * 60_000);
+    await f.worker.reconcileExpiries();
+    expect(await sdk.tickets.get(explicit.id)).toMatchObject({
+      id: explicit.id,
+      phase: "released",
+      terminalReason: "queue_timeout",
+    });
+    const unbounded = remaining.find(
+      ({ ticket }) => ticket.id !== successor.ticketId,
+    )!.ticket;
+    expect(await sdk.tickets.get(unbounded.id)).toMatchObject({
+      id: unbounded.id,
+      progress: "queued",
+      queueDeadline: null,
+    });
+  } finally {
+    await app.close();
+  }
+}, 20_000);
 
 it("defers a pending startup without delaying another lease or recreating the original container", async () => {
   const blocked = new Set<string>();

@@ -39,6 +39,8 @@ export interface AcquireNormalizationContext
     readonly maximumTtlSeconds: number;
     /** Maximum seconds allowed over the lifetime of one lease. */
     readonly maximumLifetimeSeconds: number;
+    /** Default queue window for the consumer; null permits waiting without a deadline. */
+    readonly defaultQueueTimeoutSeconds?: number | null;
     /** Optional installation ceiling for waiting in the queue. */
     readonly queueTimeoutSeconds?: number;
     /** Optional installation ceiling for preparing an environment. */
@@ -80,13 +82,27 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         throw new NoMatchingEnvironmentError();
     }
 
-    const source: AcquireRequest["resources"] = request.resources;
+    const { cpuMillis, memoryMiB, scratchMiB, limits, ...requirements }: AcquireRequest["resources"] = request.resources;
+    const reserved: ResourceContract["request"] = { cpuMillis, memoryMiB, scratchMiB };
+    const limit: ResourceContract["limit"] = limits ?? reserved;
     for (const key of ["cpuMillis", "memoryMiB", "scratchMiB"] as const)
     {
-        if (source[key] > context.resourceMaximums[key])
+        if (limit[key] < reserved[key])
+        {
+            throw new RangeError(`${key} limit must cover the reservation`);
+        }
+        if (limit[key] > context.resourceMaximums[key])
         {
             throw new RangeError(`${key} exceeds the authorized maximum`);
         }
+    }
+    if (limit.scratchMiB !== scratchMiB)
+    {
+        throw new RangeError("scratchMiB limit must equal the reservation");
+    }
+    if (kind === "vm" && (limit.cpuMillis !== cpuMillis || limit.memoryMiB !== memoryMiB))
+    {
+        throw new RangeError("Virtual machine limits must equal the reservation");
     }
 
     const lease: AcquireRequest["lease"] = request.lease;
@@ -101,24 +117,22 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         maximumLifetimeSeconds,
     );
     const resources: ResourceContract = {
-        request: {
-            cpuMillis: source.cpuMillis,
-            memoryMiB: source.memoryMiB,
-            scratchMiB: source.scratchMiB,
-        },
-        limit: {
-            cpuMillis: source.cpuMillis,
-            memoryMiB: source.memoryMiB,
-            scratchMiB: source.scratchMiB,
-        },
-        scratchEnforcement: source.scratchEnforcement ?? "best_effort",
-        isolation: source.isolation ?? (kind === "container" ? "shared_kernel" : "virtual_machine"),
-        accelerators: (source.accelerators ?? []).map(copyAccelerator),
+        request: reserved,
+        limit: { ...limit },
+        scratchEnforcement: requirements.scratchEnforcement ?? "best_effort",
+        isolation: requirements.isolation ?? (kind === "container" ? "shared_kernel" : "virtual_machine"),
+        accelerators: (requirements.accelerators ?? []).map(copyAccelerator),
     };
+    const defaultQueueTimeout: number | null = context.defaultQueueTimeoutSeconds === undefined
+        ? 1800
+        : context.defaultQueueTimeoutSeconds;
+    const queueTimeout: number | null = lease?.queueTimeoutSeconds ?? defaultQueueTimeout;
     const acceptedLease: AcceptedAcquireRequest["lease"] = {
         maximumLifetimeSeconds,
         requestedSeconds: boundedSeconds(lease?.requestedSeconds, 900, maximumTtlSeconds, "requestedSeconds"),
-        queueTimeoutSeconds: boundedSeconds(lease?.queueTimeoutSeconds, 1800, context.queueTimeoutSeconds ?? 86_400, "queueTimeoutSeconds"),
+        queueTimeoutSeconds: queueTimeout === null
+            ? null
+            : boundedSeconds(lease?.queueTimeoutSeconds, queueTimeout, context.queueTimeoutSeconds ?? 86_400, "queueTimeoutSeconds"),
         provisioningTimeoutSeconds: boundedSeconds(lease?.provisioningTimeoutSeconds, 1200, context.provisioningTimeoutSeconds ?? 86_400, "provisioningTimeoutSeconds"),
         expiryPolicyId: lease?.expiryPolicyId ?? context.defaultExpiryPolicyId,
         maximumTtlSeconds,
