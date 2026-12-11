@@ -27,11 +27,11 @@ func dockerChannelHandlers(serviceContext context.Context, client devicechannel.
 		"docker.open": handle(func(ctx context.Context, command dockerChannelCommand) {
 			openDockerRelay(ctx, client, command)
 		}),
-		"docker.install": handle(func(_ context.Context, command dockerChannelCommand) {
+		"docker.install.checked": handle(func(_ context.Context, command dockerChannelCommand) {
 			// Installation is tied to the service and durable operation, not a socket.
 			installDockerForController(serviceContext, client, directory, command.ID)
 		}),
-		"docker.retire": handle(func(_ context.Context, command dockerChannelCommand) {
+		"docker.retire.checked": handle(func(_ context.Context, command dockerChannelCommand) {
 			retireDockerForController(serviceContext, client, directory, command.ID)
 		}),
 		"docker.disk": handle(func(ctx context.Context, command dockerChannelCommand) {

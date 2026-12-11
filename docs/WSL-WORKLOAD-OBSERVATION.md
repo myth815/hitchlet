@@ -1,6 +1,6 @@
 # Read-only Docker / native workload evidence
 
-This internal Runtime API complements the existing physical Host Agent and shared
+This internal Runtime API complements the Go device inventory and shared
 Machine ledger. It does not issue a shutdown permit and does not make a container,
 WSL distribution or an empty Docker Engine equivalent to an idle physical host.
 

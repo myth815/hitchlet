@@ -2,10 +2,199 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import fastifyWebsocket from "@fastify/websocket";
 import Fastify from "fastify";
-import { expect, it } from "vitest";
+import ssh2 from "ssh2";
+import WebSocket from "ws";
+import { expect, it, vi } from "vitest";
+import { createEd25519Fixture } from "./fixtures/ed25519.js";
 import { AuthFailure } from "@hitchlet/contracts/application-errors";
+import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
+import { DeviceDesktop } from "../src/bootstrap/remote/device-desktop.js";
 import { registerRemoteRoutes } from "../src/bootstrap/remote/routes.js";
 import type { Principal } from "../src/entrypoints/http/http-authenticator.js";
+
+it("uses an independent SSH terminal grant without SSH management for a Go device", async () => {
+  const id = "00000000-0000-4000-8000-000000000001";
+  const ssh = new HostEnrollmentSshConnection();
+  const managed = vi.spyOn(ssh, "managedLinuxCommand");
+  const { publicKey, privateKey } = createEd25519Fixture();
+  const get = vi.fn(async () => JSON.stringify({ publicKey, privateKey }));
+  const desktop = new DeviceDesktop(
+    {
+      find: async () => ({
+        id,
+        machineId: id,
+        deviceService: true,
+        attachment: {
+          identity: id,
+          host: "192.0.2.1",
+          port: 22,
+          hostKey: publicKey,
+          account: {
+            username: "hitchlet",
+            platform: "linux",
+            principal: "1000",
+            marker: id,
+          },
+        },
+      }),
+    },
+    ssh,
+    { get, getOrCreate: vi.fn(), remove: vi.fn() },
+  );
+  expect(await desktop.terminal(id, AbortSignal.timeout(3000))).toEqual({
+    username: "hitchlet",
+    privateKey,
+  });
+  expect(managed).not.toHaveBeenCalled();
+});
+
+it("keeps independent browser SSH shells open for both leased and registered devices", async () => {
+  const { fingerprint, privateKey, publicBlob } = createEd25519Fixture();
+  const unexpectedSocketErrors: Error[] = [];
+  const server = new ssh2.Server({ hostKeys: [privateKey] }, (client) => {
+    client.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ECONNRESET") unexpectedSocketErrors.push(error);
+    });
+    client.on("authentication", (context) => {
+      if (context.method === "publickey" && context.key.data.equals(publicBlob))
+        context.accept();
+      else context.reject();
+    });
+    client.on("ready", () => {
+      client.on("session", (accept) => {
+        const session = accept();
+        session.on("pty", (acceptPty) => acceptPty());
+        session.on("shell", (acceptShell) => acceptShell());
+      });
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string")
+    throw new Error("Expected SSH listener");
+  const id = "00000000-0000-4000-8000-000000000001";
+  const app = Fastify();
+  await app.register(fastifyWebsocket);
+  let allowTerminal = true;
+  const terminalCredentials = { username: "fixture", privateKey };
+  const endpoint = {
+    host: "127.0.0.1",
+    port: address.port,
+    binding: id,
+    username: terminalCredentials.username,
+    hostKeyFingerprint: fingerprint,
+  };
+  registerRemoteRoutes(
+    app,
+    async () => ({
+      consumerId: id,
+      principalId: id,
+      consumerStatus: "active",
+      role: "admin",
+      scopes: [],
+      source: "session",
+      csrfHash: "browser",
+    }),
+    {
+      list: async () => [],
+      desktopSetupProtocol: async () => null,
+      resolve: async (_actor, input) =>
+        input.kind === "lease" ? { ...endpoint, generation: 1 } : endpoint,
+    },
+    {
+      get: async () => ({
+        ticketId: id,
+        leaseId: id,
+        leaseVersion: 1,
+        generation: 1,
+        access: {
+          host: endpoint.host,
+          port: endpoint.port,
+          protocol: "ssh",
+          username: endpoint.username,
+          hostKeyFingerprint: fingerprint,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        authentication: { kind: "ephemeral_private_key", privateKey },
+      }),
+    },
+    {
+      terminal: async () => {
+        if (!allowTerminal) throw new Error("No terminal grant");
+        return terminalCredentials;
+      },
+      enable: async () => ({ state: "unsupported", protocol: "vnc" }),
+      credentials: async () => undefined,
+      configuredProtocol: async () => null,
+      tunnelVnc: async () => false,
+    },
+  );
+  async function open(kind: "device" | "lease") {
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/remote/sessions",
+      payload: { kind, id, protocol: "ssh" },
+    });
+    expect(response.statusCode).toBe(201);
+    const path =
+      "/v1/remote/sessions/" + response.json<{ id: string }>().id + "/ws";
+    const socket = new WebSocket(origin.replace("http:", "ws:") + path, {
+      origin,
+    });
+    await once(socket, "open", { signal: AbortSignal.timeout(3000) });
+    return socket;
+  }
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+  try {
+    allowTerminal = false;
+    const failed = await open("device");
+    const rejected = once(failed, "close", {
+      signal: AbortSignal.timeout(3000),
+    });
+    failed.send(JSON.stringify({ cols: 80, rows: 24 }));
+    expect((await rejected)[0]).toBe(1011);
+    allowTerminal = true;
+    const lease = await open("lease");
+    const leaseReady = once(lease, "message", {
+      signal: AbortSignal.timeout(3000),
+    });
+    lease.send(JSON.stringify({ cols: 80, rows: 24 }));
+    expect(String((await leaseReady)[0])).toBe("ready");
+    const first = await open("device");
+    const firstReady = once(first, "message", {
+      signal: AbortSignal.timeout(3000),
+    });
+    first.send(JSON.stringify({ cols: 80, rows: 24 }));
+    expect(String((await firstReady)[0])).toBe("ready");
+    const second = await open("device");
+    const secondReady = once(second, "message", {
+      signal: AbortSignal.timeout(3000),
+    });
+    second.send(JSON.stringify({ cols: 80, rows: 24 }));
+    expect(String((await secondReady)[0])).toBe("ready");
+    const firstClosed = once(first, "close", {
+      signal: AbortSignal.timeout(3000),
+    });
+    first.close();
+    await firstClosed;
+    expect(second.readyState).toBe(WebSocket.OPEN);
+    const secondClosed = once(second, "close", {
+      signal: AbortSignal.timeout(3000),
+    });
+    second.close();
+    await secondClosed;
+    const leaseClosed = once(lease, "close", {
+      signal: AbortSignal.timeout(3000),
+    });
+    lease.close();
+    await leaseClosed;
+  } finally {
+    await app.close();
+    await new Promise<void>((resolve) => server.close(resolve));
+  }
+  expect(unexpectedSocketErrors).toEqual([]);
+}, 10000);
 
 it.each(["device", "lease"] as const)(
   "binds a browser VNC session to one authorized %s and closes it when access is revoked",
@@ -30,6 +219,10 @@ it.each(["device", "lease"] as const)(
       csrfHash: "browser-1",
     };
     let enabled = true;
+    let graphicalSupported = true;
+    const enable = vi.fn(
+      async () => ({ protocol: "vnc", state: "ready" }) as const,
+    );
     registerRemoteRoutes(
       app,
       async (request, write) => {
@@ -44,8 +237,16 @@ it.each(["device", "lease"] as const)(
       },
       {
         list: async () => [],
+        desktopSetupProtocol: async (actor, machineId) =>
+          actor.role !== "admin" || !enabled || machineId !== id
+            ? undefined
+            : graphicalSupported
+              ? "vnc"
+              : null,
         resolve: async (_actor, input) =>
-          enabled && input.id === id
+          enabled &&
+          input.id === id &&
+          (input.protocol === "ssh" || graphicalSupported)
             ? {
                 host: "127.0.0.1",
                 port: address.port,
@@ -84,7 +285,8 @@ it.each(["device", "lease"] as const)(
           return { username: "", password: "fixture-password" };
         },
         configuredProtocol: async () => "vnc",
-        enable: async () => ({ protocol: "vnc", state: "ready" }),
+        configuration: async () => ({ protocol: "vnc", setupProtocol: "vnc" }),
+        enable,
         terminal: async () => {
           throw new Error("Unexpected terminal");
         },
@@ -118,13 +320,36 @@ it.each(["device", "lease"] as const)(
         ).statusCode,
       ).toBe(404);
       if (kind === "device") {
-        const desktop = await app.inject({
+        const readDesktop = {
           method: "GET",
           url: "/v1/admin/devices/" + id + "/remote-desktop",
           headers,
-        });
+        } as const;
+        const desktop = await app.inject(readDesktop);
         expect(desktop.statusCode).toBe(200);
-        expect(desktop.json()).toEqual({ protocol: "vnc" });
+        expect(desktop.json()).toEqual({
+          protocol: "vnc",
+          setupProtocol: "vnc",
+        });
+        expect(
+          (await app.inject({ ...readDesktop, method: "POST", payload: {} }))
+            .statusCode,
+        ).toBe(200);
+        expect(enable).toHaveBeenCalledExactlyOnceWith(id);
+        graphicalSupported = false;
+        const unsupported = await app.inject(readDesktop);
+        expect(unsupported.statusCode).toBe(200);
+        expect(unsupported.json()).toEqual({
+          protocol: null,
+          setupProtocol: null,
+          reason: "account_unavailable",
+        });
+        expect(
+          (await app.inject({ ...readDesktop, method: "POST", payload: {} }))
+            .statusCode,
+        ).toBe(404);
+        expect(enable).toHaveBeenCalledTimes(1);
+        graphicalSupported = true;
       }
       const open = await app.inject({ ...options, headers });
       expect(open.statusCode).toBe(201);
@@ -275,3 +500,57 @@ it("only resolves the tenant's own live delivery and keeps devices in the admini
   revoked = true;
   expect(await targets.resolve(tenant, lease)).toBeUndefined();
 });
+
+it.each([
+  ["linux", false, "vnc"],
+  ["macos", false, "vnc"],
+  ["windows", false, "rdp"],
+  ["linux", true, "vnc"],
+] as const)(
+  "reports native desktop setup for %s (Go device: %s)",
+  async (platform, deviceService, protocol) => {
+    const { RemoteTargets } = await import(
+      "../src/bootstrap/remote/targets.js"
+    );
+    const id = "00000000-0000-4000-8000-000000000001";
+    const actor: Principal = {
+      consumerId: id,
+      principalId: id,
+      consumerStatus: "active",
+      role: "admin",
+      scopes: [],
+      source: "session",
+      csrfHash: "session",
+    };
+    const targets = new RemoteTargets(
+      {
+        find: async () => ({
+          id,
+          machineId: id,
+          deviceService,
+          attachment: {
+            identity: id,
+            host: "127.0.0.1",
+            port: 22,
+            hostKey: "ssh-ed25519 YWJj",
+            account: {
+              platform,
+              username: "hitchlet",
+              principal: "fixture",
+              marker: id,
+            },
+          },
+        }),
+      },
+      { list: async () => [] },
+      { list: async () => ({ items: [], nextCursor: null }) },
+      { readLeaseAccessContext: async () => undefined },
+      (principal) => principal.role === "admin",
+      false,
+    );
+    expect(await targets.desktopSetupProtocol(actor, id)).toBe(protocol);
+    expect(
+      await targets.desktopSetupProtocol({ ...actor, role: "consumer" }, id),
+    ).toBeUndefined();
+  },
+);

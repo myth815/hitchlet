@@ -1,24 +1,32 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
+  type ReactNode,
 } from "react";
 import type { RemoteClient, RemoteProtocol, RemoteTarget } from "@hitchlet/sdk";
+import {
+  RemoteSessionTabsContext,
+  type RemoteSessionTab,
+} from "./remote-session-tabs.js";
+import type { RemoteAutoConnect } from "./workspace-route.js";
+import {
+  RemoteSessionLabel,
+  remoteProtocolLabels,
+} from "./RemoteSessionLabel.js";
+import { dateLabel } from "./format.js";
 import "./remote-workspace.css";
 
 const key = (item: RemoteTarget) => item.kind + ":" + item.id;
-const protocolName = { ssh: "SSH", rdp: "RDP", vnc: "VNC" } as const;
 
-interface Connection {
-  id: number;
+interface Connection extends Omit<RemoteSessionTab, "status"> {
   name: string;
-  target: string;
-  protocol: RemoteProtocol;
   screen: HTMLDivElement;
   abort: AbortController;
-  status: "connecting" | "connected" | "failed" | "closed";
+  status: RemoteSessionTab["status"] | "failed" | "closed";
 }
 
 export function RemoteWorkspace({
@@ -27,12 +35,16 @@ export function RemoteWorkspace({
   initialTarget,
   initialProtocol,
   autoConnect,
+  onNewShortcutConsumed,
+  children,
 }: {
   client: RemoteClient;
   visible: boolean;
   initialTarget: string | null;
   initialProtocol: string | null;
-  autoConnect: boolean;
+  autoConnect: RemoteAutoConnect;
+  onNewShortcutConsumed: () => void;
+  children?: ReactNode;
 }) {
   const [targets, setTargets] = useState<RemoteTarget[]>([]);
   const [selected, setSelected] = useState("");
@@ -128,6 +140,7 @@ export function RemoteWorkspace({
         name: target.name,
         target: identity,
         protocol: currentProtocol,
+        startedAt: new Date().toISOString(),
         screen: document.createElement("div"),
         abort: attempt,
         status: "connecting",
@@ -200,15 +213,17 @@ export function RemoteWorkspace({
       target?.protocols.find((candidate) => candidate === initialProtocol) ??
       (initialProtocol === null ? target?.protocols[0] : undefined);
     if (!target || !selected) return;
-    const shortcut = initialTarget + ":" + selected;
+    const shortcut = autoConnect + ":" + initialTarget + ":" + selected;
     if (lastShortcut.current === shortcut) return;
     lastShortcut.current = shortcut;
-    void start(target, selected, true);
+    void start(target, selected, autoConnect === "reuse");
+    if (autoConnect === "new") onNewShortcutConsumed();
   }, [
     visible,
     autoConnect,
     initialTarget,
     initialProtocol,
+    onNewShortcutConsumed,
     loading,
     targets,
     start,
@@ -220,8 +235,22 @@ export function RemoteWorkspace({
   }
 
   const configuring = focused === null;
+  const sessionTabs = useMemo(
+    () => ({
+      tabs: connections.flatMap(
+        ({ id, target, protocol, status, startedAt }): RemoteSessionTab[] =>
+          status === "connecting" || status === "connected"
+            ? [{ id, target, protocol, status, startedAt }]
+            : [],
+      ),
+      focus: (id: number) => {
+        if (active.current.has(id)) setFocused(id);
+      },
+    }),
+    [connections],
+  );
 
-  return (
+  const workspace = (
     <section
       className="hitchlet-remote"
       aria-label="远程连接"
@@ -250,12 +279,16 @@ export function RemoteWorkspace({
               aria-pressed={item.id === focused}
               onClick={() => setFocused(item.id)}
             >
-              {item.name} · {protocolName[item.protocol]} · {item.id}
+              {item.name} ·{" "}
+              <RemoteSessionLabel
+                protocol={item.protocol}
+                startedAt={item.startedAt}
+              />
             </button>
             <button
               type="button"
               className="hitchlet-remote-tab-close"
-              aria-label={`关闭 ${item.name} 的 ${protocolName[item.protocol]} 会话 ${item.id}`}
+              aria-label={`关闭会话 · ${item.name} · ${remoteProtocolLabels[item.protocol]} · ${dateLabel(item.startedAt)}`}
               onClick={() => disconnect(item.id)}
             >
               <svg
@@ -330,7 +363,7 @@ export function RemoteWorkspace({
                     setProtocol(item);
                   }}
                 >
-                  {protocolName[item]}
+                  {remoteProtocolLabels[item]}
                 </button>
               ))}
             </div>
@@ -363,6 +396,12 @@ export function RemoteWorkspace({
         />
       ))}
     </section>
+  );
+  return (
+    <RemoteSessionTabsContext.Provider value={sessionTabs}>
+      {workspace}
+      {children}
+    </RemoteSessionTabsContext.Provider>
   );
 }
 

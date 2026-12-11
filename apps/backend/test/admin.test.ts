@@ -189,7 +189,6 @@ describe("Native Docker administration and image validation", () => {
           cpuHardLimit: "verified",
           memoryHardLimit: "verified",
           networkPolicyEnforcement: "verified",
-          admissionMode: "constant_online_manual_inventory",
           capacity: { cpuMillis: 3500, memoryMiB: 3500, scratchMiB: 3500 },
           verifiedNetworkProfileRevisionIds: [blockedProfile.revisionId],
           architectures: ["amd64"],

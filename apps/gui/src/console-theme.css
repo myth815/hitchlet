@@ -268,6 +268,13 @@
   margin-block-end: 16px;
 }
 
+.engine-node-jump {
+  display: inline-grid;
+  place-items: center;
+  min-width: 32px;
+  min-height: 32px;
+}
+
 .workbench-title {
   min-width: 0;
 }
@@ -416,17 +423,6 @@
   align-items: center;
   column-gap: 12px;
   margin: 0 0 4px;
-}
-
-.host-enrollment input,
-.host-enrollment-command-field textarea,
-.host-enrollment-command-field::after {
-  min-inline-size: 0;
-  border: 1px solid var(--layer-stroke);
-  border-radius: 7px;
-  padding: 7px 9px;
-  background: var(--surface-inset);
-  color: var(--ink);
 }
 
 .host-enrollment-commands {
@@ -649,7 +645,24 @@
     .artifact-filters,
     .source-form
   )
-  :is(input:not([type="checkbox"]), select, textarea) {
+  :is(input:not([type="checkbox"]), select, textarea),
+.hitchlet-console
+  .workbench-detail
+  :is(
+    input:not([type]),
+    input:is(
+      [type="text"],
+      [type="search"],
+      [type="url"],
+      [type="email"],
+      [type="tel"],
+      [type="password"],
+      [type="number"]
+    ),
+    select,
+    textarea
+  ),
+.hitchlet-console .host-enrollment-command-field::after {
   min-width: 0;
   border: 1px solid var(--layer-stroke);
   border-radius: 7px;
@@ -659,10 +672,81 @@
 }
 
 .hitchlet-console
+  :is(.artifact-filters, .workbench-detail)
+  select:not([multiple], [size]:not([size="1"])) {
+  appearance: none;
+  padding-inline-end: 30px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5' fill='none' stroke='%2376878b' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 12px;
+}
+
+@media (forced-colors: active) {
+  .hitchlet-console
+    :is(.artifact-filters, .workbench-detail)
+    select:not([multiple], [size]:not([size="1"])) {
+    appearance: auto;
+    padding-inline-end: 9px;
+    background-image: none;
+  }
+}
+
+.switch-button {
+  display: inline-flex;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 20px;
+  background: transparent;
+}
+
+.switch-track {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  inline-size: var(--switch-width, 36px);
+  block-size: var(--switch-height, 22px);
+  padding: 2px;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 20px;
+  color: var(--muted);
+  background: var(--surface-inset);
+}
+
+.switch-track::before {
+  content: "";
+  inline-size: var(--switch-thumb, 14px);
+  block-size: var(--switch-thumb, 14px);
+  border-radius: 50%;
+  background: currentColor;
+}
+
+[aria-checked="true"] > .switch-track {
+  justify-content: flex-end;
+  border-color: var(--accent);
+  background: var(--accent-fill);
+  color: var(--accent);
+}
+
+.switch-track[data-unknown="true"] {
+  justify-content: center;
+}
+
+.switch-track[data-unknown="true"]::before {
+  block-size: 2px;
+}
+
+.switch-button:disabled {
+  opacity: 0.65;
+}
+
+.hitchlet-console
   :is(
     .primary-button,
     .secondary-button,
     .quiet-button,
+    .warning-button,
     .danger-button,
     .pager button
   ) {
@@ -683,7 +767,7 @@
   color: var(--accent-contrast);
 }
 
-.hitchlet-console .danger-button,
+.hitchlet-console button.danger-button,
 .hitchlet-console .error-banner {
   border-color: var(--layer-stroke);
   background: var(--danger-fill);
@@ -696,6 +780,7 @@
   color: var(--success);
 }
 
+.hitchlet-console button.warning-button,
 .hitchlet-console .release-confirm {
   border-color: var(--layer-stroke);
   background: var(--warning-fill);

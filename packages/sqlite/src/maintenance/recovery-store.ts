@@ -185,7 +185,6 @@ export async function restoreLedger(
         sql: "UPDATE agents SET status='disabled',credential_hash=?,current_boot_id=NULL,accepted_controller_epoch=0,session_epoch=session_epoch+1,enrollment_hash=NULL,enrollment_expires_at_ms=NULL,enrollment_consumed=1",
         params: [createHash("sha256").update(randomBytes(32)).digest("hex")],
       },
-      { kind: "run", sql: "DELETE FROM machine_snapshots" },
       {
         kind: "run",
         sql: "UPDATE allocations SET observed_state='unknown',version=version+1 WHERE cleanup_status<>'complete'",

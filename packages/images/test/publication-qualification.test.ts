@@ -28,7 +28,6 @@ const manifest: Readonly<Record<string, unknown>> = { name: "runtime", version: 
 const capabilities: Readonly<Record<string, unknown>> = {
   admissionMode: "constant_online_manual_inventory",
   offline: false,
-  powerEnabled: false,
   connectionRevisionId: "connection-revision",
   engineId: "engine",
   cpuHardLimit: "verified",

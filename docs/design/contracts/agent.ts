@@ -223,44 +223,6 @@ export interface LeaseGuardAcknowledgement {
   readonly acknowledgedAt: UtcTimestamp;
 }
 
-/** 完成本地最终复核后签发的短效停机许可；commit 前仍须再次核对。 */
-export interface ShutdownPermit {
-  /** 短效关机许可标识。 */
-  readonly permitId: Id;
-  /** 所属物理机器的稳定标识。 */
-  readonly machineId: Id;
-  /** 生成观测/回执的 Agent 启动标识。 */
-  readonly bootId: Id;
-  /** 本次排空电源流程的机器版本。 */
-  readonly drainEpoch: number;
-  /** 许可依据的电源策略版本。 */
-  readonly policyVersion: number;
-  /** 该短效证据或许可的最晚有效时间。 */
-  readonly validUntil: UtcTimestamp;
-  /** 受控动作名或到期处置，不接受任意脚本。 */
-  readonly action: 'sleep' | 'shutdown';
-}
-
-/** 操作系统接受正常关机或睡眠的回执，不是已经断电的证据。 */
-export interface ShutdownAcceptedReceipt {
-  /** 该对象的稳定标识。 */
-  readonly id: Id;
-  /** 关联持久操作标识。 */
-  readonly operationId: Id;
-  /** 短效关机许可标识。 */
-  readonly permitId: Id;
-  /** 所属物理机器的稳定标识。 */
-  readonly machineId: Id;
-  /** 生成观测/回执的 Agent 启动标识。 */
-  readonly bootId: Id;
-  /** 动作或合同被接受的服务端时间。 */
-  readonly acceptedAt: UtcTimestamp;
-  /** 受控动作名或到期处置，不接受任意脚本。 */
-  readonly action: 'sleep' | 'shutdown';
-  /** OS 已接受正常动作，固定 true，不代表动作完成。 */
-  readonly nativeRequestAccepted: true;
-}
-
 /** 每票网络策略的内部执行计划，包含冻结允许范围与当前强制拒绝基线。 */
 export interface DockerNetworkPolicyPlan {
   /** 本次持久操作的可序列化身份。 */
@@ -357,27 +319,6 @@ export type AgentControlCommand = AgentCommandEnvelope & ({
   readonly ownership: Ownership;
   /** 接收端至少记录此控制代次，拒绝更旧的恢复/授权命令。 */
   readonly minimumControlVersion: number;
-} | {
-  /** 对象或请求的判别种类。 */
-  readonly kind: 'power.prepare';
-  /** 所属物理机器的稳定标识。 */
-  readonly machineId: Id;
-  /** 本次排空电源流程的机器版本。 */
-  readonly drainEpoch: number;
-  /** 受控动作名或到期处置，不接受任意脚本。 */
-  readonly action: 'sleep' | 'shutdown';
-} | {
-  /** 对象或请求的判别种类。 */
-  readonly kind: 'power.commit';
-  /** 短效且尚未失效的停机许可。 */
-  readonly permit: ShutdownPermit;
-} | {
-  /** 对象或请求的判别种类。 */
-  readonly kind: 'power.cancel';
-  /** 短效关机许可标识。 */
-  readonly permitId: Id;
-  /** 本次排空电源流程的机器版本。 */
-  readonly drainEpoch: number;
 });
 
 /** Agent 全部允许命令的封闭联合；运行时必须同样使用白名单 schema。 */
@@ -400,7 +341,7 @@ export interface LocalExpiryAction extends ObservationMetadata {
 }
 
 /** 最新 Agent 观测；不把历史累积列表无限附在每次心跳中。 */
-export type AgentHeartbeat = import('../../../packages/contracts/src/host-agent').HostHeartbeat | RuntimeAgentHeartbeat;
+export type AgentHeartbeat = RuntimeAgentHeartbeat;
 
 /** 后置 Runtime/VM 心跳设计；D10b 网络协议独立保留，D20 不伪造守卫 ACK。 */
 export interface RuntimeAgentHeartbeat {
@@ -448,7 +389,7 @@ export interface RuntimeAgentHeartbeat {
   readonly errorCodes: readonly string[];
 }
 
-/** 按具体命令推导合法结果；避免 power 命令误返回容器创建回执。 */
+/** 按具体命令推导合法结果。 */
 export type AgentCommandOutput<C extends AgentCommand = AgentCommand> = C extends {
   /** 对象或请求的判别种类。 */
   readonly kind: 'native_provider';
@@ -498,7 +439,7 @@ export type AgentCommandResult<C extends AgentCommand = AgentCommand> = {
 });
 
 /** 控制端的 Agent 传输抽象；回执查询带原命令，以验证类型和参数摘要。 */
-export interface HostAgentTransport {
+export interface RuntimeAgentTransport {
   /** 将完整受控命令持久化投递；重复 commandId/参数返回同结果。
    * @param command 原始受控命令，包含身份、截止与幂等参数。
    * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
@@ -517,7 +458,7 @@ export interface HostAgentTransport {
 }
 
 /** Agent 内部执行入口。accept 的返回类型由输入动作推导，受限于已安装角色与能力。 */
-export interface HostAgentRuntime {
+export interface RuntimeAgent {
   /** 已授权角色；仍需结合对象范围。 */
   readonly role: 'physical_host' | 'runtime';
   /** 收集当前角色负责的观测，标注完整性与错误。
@@ -566,15 +507,6 @@ export interface ControlCommandResults {
   readonly 'lease_guard.install': OperationResult<LeaseGuardAcknowledgement>;
   /** 与 lease_guard.revoke 命令匹配的唯一结果类型。 */
   readonly 'lease_guard.revoke': OperationResult<RevocationEvidence>;
-  /** 与 power.prepare 命令匹配的唯一结果类型。 */
-  readonly 'power.prepare': OperationResult<ShutdownPermit>;
-  /** 与 power.commit 命令匹配的唯一结果类型。 */
-  readonly 'power.commit': OperationResult<ShutdownAcceptedReceipt>;
-  /** 与 power.cancel 命令匹配的唯一结果类型。 */
-  readonly 'power.cancel': OperationResult<{
-    /** 是否收到协作取消；已有副作用仍须对账。 */
-    readonly cancelled: true;
-  }>;
   /** 与 network.ensure 命令匹配的唯一结果类型。 */
   readonly 'network.ensure': OperationResult<DockerNetworkPolicyReceipt>;
   /** 与 network.inspect 命令匹配的唯一结果类型。 */

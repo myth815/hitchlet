@@ -78,7 +78,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/copy-schema.mjs",
+    "build": "node ../../scripts/clean-package-dist.mjs @hitchlet/sqlite && tsc -p tsconfig.json && node scripts/copy-schema.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run"
   },
@@ -98,6 +98,7 @@
     "@hitchlet/maintenance": "workspace:*",
     "@hitchlet/provider-docker": "workspace:*",
     "@hitchlet/resources": "workspace:*",
+    "@hitchlet/scheduling": "workspace:*",
     "@hitchlet/tickets": "workspace:*",
     "@hitchlet/tooling": "workspace:*",
     "better-sqlite3": "13.0.3",

@@ -643,62 +643,8 @@ describe("administrator validation workflow", () => {
   });
 });
 
-function maintenanceMachine(): Awaited<
-  ReturnType<HitchletClient["admin"]["machines"]>
->[number] {
-  const amounts = { cpuMillis: 1000, memoryMiB: 1000, scratchMiB: 1000 };
-  return {
-    machineId: imageId,
-    name: "Synthetic shared machine",
-    usageMode: "shared",
-    admission: "enabled",
-    version: 2,
-    hostObservation: {
-      state: "fresh",
-      humanPresence: "present",
-      cpuPercent: 1,
-      memoryPercent: 1,
-      memoryPressurePercent: 1,
-      memoryPressureSource: "linux_memavailable",
-      unmanagedActivityHold: null,
-      receivedAtMs: 100,
-      probeStatus: "partial",
-      sessionsComplete: false,
-      interactiveSessionCount: 1,
-    },
-    capacity: amounts,
-    systemReserve: amounts,
-    humanUsePolicy: {
-      blockShutdownForAnyInteractiveSession: true,
-      blockShutdownOnUnknownPresence: true,
-      maximumObservationAgeSeconds: 30,
-      admissionDuringInteraction: "within_reserved_budget",
-      humanReserved: amounts,
-      systemReserve: amounts,
-      attendedMaximum: amounts,
-      unattendedMaximum: amounts,
-      cpuPressureLimitPercent: 80,
-      memoryPressureLimitPercent: 80,
-    },
-    source: "local",
-    cloudAccountId: null,
-    policySource: "configured",
-    physicalUsage: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
-    workloadUsage: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
-    holds: [],
-    dependencyTree: [],
-    shutdownDisabledReasons: [],
-    canAdmitTenants: true,
-    disabledReasons: [],
-    nodes: [],
-  };
-}
 async function maintenanceFixture(connected = true) {
-  const { client, publish } = successfulFixture(),
-    machine = maintenanceMachine();
-  // This test exercises real Console -> AdminPanel -> MachinePanel DOM behavior;
-  // SDK method doubles supply synthetic snapshots. Request recovery itself has
-  // separate real SDK/HTTP tests in Management.test.tsx.
+  const { client, publish } = successfulFixture();
   vi.spyOn(client, "withManagementPreparation").mockReturnValue(client);
   vi.spyOn(client.admin.management, "overview").mockRejectedValue(
     new ComputeClientError({
@@ -709,17 +655,6 @@ async function maintenanceFixture(connected = true) {
       retryable: true,
     }),
   );
-  vi.mocked(client.admin.machines).mockResolvedValue([machine]);
-  const preview = vi
-    .spyOn(client.admin, "previewHumanUsePolicy")
-    .mockResolvedValue({ machine, canApply: true, updateDisabledReasons: [] });
-  const save = vi
-    .spyOn(client.admin, "updateHumanUsePolicy")
-    .mockResolvedValue({
-      machineId: machine.machineId,
-      version: 3,
-      policy: machine.humanUsePolicy!,
-    });
   publish.mockResolvedValue({
     versionId,
     status: "published",
@@ -740,7 +675,7 @@ async function maintenanceFixture(connected = true) {
     await new Promise((r) => setTimeout(r, 0));
   });
   await maintenanceClick(element, "验证、机器与系统维护");
-  return { client, publish, preview, save, element, machine };
+  return { client, publish, element };
 }
 function maintenanceButton(element: Element, label: string) {
   const b = [...element.querySelectorAll("button")].find((b) =>
@@ -764,67 +699,6 @@ async function selectMaintenanceRun(element: Element) {
     select.dispatchEvent(new Event("change", { bubbles: true }));
   });
 }
-
-it("permits machine policy and image publish when overview alone is 503 and target reads succeed", async () => {
-  const f = await maintenanceFixture();
-  expect(f.element.textContent).toContain("overview 503");
-  await selectMaintenanceRun(f.element);
-  expect(maintenanceButton(f.element, "按当前entityVersion发布").disabled).toBe(
-    false,
-  );
-  await maintenanceClick(f.element, "预演策略影响");
-  await maintenanceClick(f.element, "保存已预演策略");
-  expect(f.preview).toHaveBeenCalledTimes(1);
-  expect(f.save).toHaveBeenCalledWith(
-    f.machine.machineId,
-    { expectedVersion: 2, policy: f.machine.humanUsePolicy },
-    expect.any(String),
-    expect.any(Function),
-  );
-  await clickPublish(f.element);
-  expect(f.publish).toHaveBeenCalledWith(
-    versionId,
-    7,
-    expect.any(String),
-    expect.any(Function),
-  );
-});
-
-it("retains the actual disconnected state despite successful cached target snapshots", async () => {
-  const f = await maintenanceFixture(false);
-  await selectMaintenanceRun(f.element);
-  expect(f.element.textContent).toContain("控制器连接中断");
-  expect(maintenanceButton(f.element, "按当前entityVersion发布").disabled).toBe(
-    true,
-  );
-  await maintenanceClick(f.element, "预演策略影响");
-  await clickPublish(f.element);
-  expect(f.preview).not.toHaveBeenCalled();
-  expect(f.publish).not.toHaveBeenCalled();
-});
-
-it("stops cached machine writes on its own read failure and resumes after its own successful refresh", async () => {
-  const f = await maintenanceFixture();
-  await selectMaintenanceRun(f.element);
-  await maintenanceClick(f.element, "预演策略影响");
-  expect(maintenanceButton(f.element, "保存已预演策略").disabled).toBe(false);
-  vi.mocked(f.client.admin.machines).mockRejectedValue(
-    new Error("machine read unavailable"),
-  );
-  await maintenanceClick(f.element, "刷新机器观测与依赖");
-  expect(f.element.textContent).toContain("以下为历史依赖数据");
-  await maintenanceClick(f.element, "保存已预演策略");
-  expect(f.save).not.toHaveBeenCalled();
-  // The unrelated image still has its own successful snapshots.
-  expect(maintenanceButton(f.element, "按当前entityVersion发布").disabled).toBe(
-    false,
-  );
-  vi.mocked(f.client.admin.machines).mockResolvedValue([f.machine]);
-  await maintenanceClick(f.element, "刷新机器观测与依赖");
-  await maintenanceClick(f.element, "预演策略影响");
-  await maintenanceClick(f.element, "保存已预演策略");
-  expect(f.save).toHaveBeenCalledTimes(1);
-});
 
 it("does not publish cached image success after its own list read fails, and recovers by reading its target again", async () => {
   const f = await maintenanceFixture();

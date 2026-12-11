@@ -11,15 +11,17 @@ const phases: readonly TicketState[] = [
 ];
 
 export type Navigate = (href: string) => void;
+export type RemoteAutoConnect = "reuse" | "new" | null;
 
 export interface WorkspaceRoute {
+  readonly href: string;
   readonly page: "environments" | "tickets" | "sources" | "remote";
   readonly isHome: boolean;
   readonly id: string | null;
   readonly view: string | null;
   readonly remoteTarget: string | null;
   readonly remoteProtocol: string | null;
-  readonly remoteAutoConnect: boolean;
+  readonly remoteAutoConnect: RemoteAutoConnect;
   readonly resourceKey: string | null;
   readonly nodeId: string | null;
   readonly requestedKind: "container" | "vm" | null;
@@ -33,10 +35,13 @@ export interface WorkspaceRoute {
 }
 
 /** Read the current resource selection and list filters from the browser URL. */
-export function workspaceRoute(location: Location): WorkspaceRoute {
+export function workspaceRoute(
+  location: Pick<Location, "pathname" | "search">,
+): WorkspaceRoute {
   const [, base, rawId] = location.pathname.split("/");
   const params = new URLSearchParams(location.search);
   const show = params.get("show");
+  const connect = base === "remote" ? params.get("connect") : null;
   const kind = params.get("kind");
   const phase = phases.find((value) => value === params.get("phase")) ?? "";
   let id: string | null = null;
@@ -47,6 +52,7 @@ export function workspaceRoute(location: Location): WorkspaceRoute {
     // Leave the list usable for malformed encodings.
   }
   return {
+    href: location.pathname + location.search,
     page:
       base === "tickets" || base === "sources" || base === "remote"
         ? base
@@ -56,7 +62,8 @@ export function workspaceRoute(location: Location): WorkspaceRoute {
     view: params.get("view"),
     remoteTarget: base === "remote" ? params.get("target") : null,
     remoteProtocol: base === "remote" ? params.get("protocol") : null,
-    remoteAutoConnect: base === "remote" && params.get("connect") === "1",
+    remoteAutoConnect:
+      connect === "new" ? "new" : connect === "1" ? "reuse" : null,
     resourceKey: params.get("resource"),
     nodeId: params.get("nodeId"),
     requestedKind: kind === "container" || kind === "vm" ? kind : null,

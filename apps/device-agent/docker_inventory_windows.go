@@ -25,5 +25,5 @@ func observeDockerEndpoint(ctx context.Context, endpoint dockerEndpoint) (observ
 	if err := json.Unmarshal([]byte(response), &info); err != nil {
 		return observedDockerEngine{}, err
 	}
-	return observedDockerEngine{info.ID, info.ServerVersion, endpoint.source}, nil
+	return observedDockerEngine{NativeID: info.ID, Version: info.ServerVersion, Source: endpoint.source}, nil
 }

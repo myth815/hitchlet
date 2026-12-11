@@ -1,5 +1,7 @@
 # Hitchlet 实施与验收记录
 
+> 2026-12-11 电源功能已切换到 [Environment 电源与策略](ENVIRONMENT-POWER.md)。以下早期批次描述仅作历史记录。安装、配置及验收以新文档为准。
+
 2026-11-02 接续更新：review 四修及相邻收尾已完成于 `c7d665a`；用户随后选择优先 Tart。Tart 同账本生命周期、可信 Runtime 通道、固定 guest 初始化/SSH、管理发现/资格/验证发布与租客 VM 选择已进入源码/受控验证阶段；原生 VM 网络计划/Softnet 读回回收及 server composition 已有受控源码；真实资格、观测与恢复边界尚未验收，生产 Tart 启动保持关闭，当前范围与未验证项见 [Tart 驱动说明](TART-DRIVER.md)。下文 D00–D25 的 Docker 批次与后置 VM 描述保留为该阶段历史，不能据此将 Tart 标为已可租用。
 
 实现基线：[设计 v1.3](design/README.md)。当前目标保持 M2（Docker 正式交付）；Hyper-V、Tart 和云扩容不在本轮实现范围。模拟器通过不代表真实 Docker 或宿主通过。
@@ -533,7 +535,7 @@ D25由Luna/high在固定完整范围实现，经主审反馈修订并独立验�
 
 真实关机采用 Microsoft 正常非强制 API 与60秒可取消 grace，prepared/commit 五秒、两次本机复核、API调用前 deadline/父进程身份复核；独立有限 watchdog 以具体 cycle 的五秒控制通信 lease 保护执行者硬崩溃/断联。accepted 仅为受理，120秒心跳消失才推断 off_expected，observedPower仍unknown。WOL固定本地LAN私有/24广播，三次/30秒/原五分钟或更早Ticket截止；新需求在排空前取消、已expected-off且资格通过后有界恢复。所有恢复都要求新OSboot/认证Host及已登记Node健康，真人登录后由HumanUsePolicy继续决定准入。
 
-新增 powerOnly Machine 登记仅支持无虚构 Node 的物理资格，不自动添加外部Docker底座Hold；不删除其他保护。不支持运行中的WSL业务自动证明/暂停，无任务安全证据即阻塞。安装边界、固定入口、逐项guard、qualification绑定和实机证据表见 [原生电源说明](POWER-NATIVE.md)。此节为实现状态，不表示逐机验收通过；本轮无Docker Node的实机证据只能证明Host恢复。
+新增 powerOnly Machine 登记仅支持无虚构 Node 的物理资格，不自动添加外部Docker底座Hold；不删除其他保护。不支持运行中的WSL业务自动证明/暂停，无任务安全证据即阻塞。安装边界、固定入口、逐项guard、qualification绑定和实机证据表见 [原生电源说明](ENVIRONMENT-POWER.md)。此节为实现状态，不表示逐机验收通过；本轮无Docker Node的实机证据只能证明Host恢复。
 
 D22b 子实现本地复验：Node 24 / pnpm 10 全仓 typecheck、build、format:check、git diff --check 通过。完整测试在允许本地 loopback 监听的隔离外测试环境 464/464 通过（contracts22、runtime63、SDK30、controller314、GUI35）；随后补充 watchdog 过期 lease 不可续期与旧 child 事件隔离，聚焦 native power 14/14 再通过，当前预期全仓465项。controller 电源聚焦41/41、GUI电源4/4、SDK电源3/3；覆盖真实 TicketService.acquire 驱动的取消/有界 WOL 与无新 Claim，OS/UDP均为合成端口。本机受限 sandbox 首次全仓测试遇 loopback EPERM，未据此宣称通过，完整允许监听的复验已实际执行。日志留在私有 `/private/tmp/d22b-*`，不提交测试产物/机器信息。Windows PowerShell/API/硬崩溃、自启动、原生守卫时限和逐机真实关机/WOL仍待主审实测，尚未声称任何机器通过资格。
 

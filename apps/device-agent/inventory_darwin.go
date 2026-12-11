@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"os/exec"
+	"path/filepath"
 	"strconv"
 	"syscall"
 )
@@ -30,8 +30,14 @@ func readNativeInventory(ctx context.Context, facts *deviceInventory) error {
 		return err
 	}
 	facts.DiskMiB = fs.Blocks * uint64(fs.Bsize) / (1024 * 1024)
-	if _, err := exec.LookPath("tart"); err == nil {
-		facts.Backends = append(facts.Backends, "tart")
-	}
 	return nil
+}
+
+func observeVMEngine(ctx context.Context) string {
+	for _, candidate := range []string{filepath.Join(deviceStateDirectory(), "engines", "tart"), "/opt/homebrew/bin/tart", "/usr/local/bin/tart"} {
+		if _, err := deviceCommandOutput(ctx, candidate, "--version"); err == nil {
+			return "tart"
+		}
+	}
+	return ""
 }

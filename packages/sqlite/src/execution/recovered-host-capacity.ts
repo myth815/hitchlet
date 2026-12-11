@@ -27,14 +27,15 @@ export const retainedHostClaimsSql = `
 
 export function debitRecoveredHostCapacity(
   enrollmentId: string,
-  revisionId: string,
   now: number,
+  revisionId?: string,
 ): Statement {
   return {
     kind: "run",
     sql: `WITH held AS (${retainedHostClaimsSql}), debt AS (
         SELECT sum(cpu_millis) AS cpu,sum(memory_mib) AS memory
-        FROM held WHERE enrollment_id=? HAVING max(transfer_revision_id=?)=1
+        FROM held WHERE enrollment_id=?
+          ${revisionId === undefined ? "HAVING count(*)>0" : "HAVING max(transfer_revision_id=?)=1"}
       ), available AS (
         SELECT e.machine_id,e.recovery_cpu_millis-debt.cpu AS cpu,
           e.recovery_memory_mib-debt.memory AS memory
@@ -46,6 +47,9 @@ export function debitRecoveredHostCapacity(
       FROM available WHERE available.machine_id=p.machine_id AND p.parent_allocation_id IS NULL
         AND (p.total_cpu_millis>max(p.system_cpu_millis,available.cpu)
           OR p.total_memory_mib>max(p.system_memory_mib,available.memory))`,
-    params: [enrollmentId, revisionId, enrollmentId, now],
+    params:
+      revisionId === undefined
+        ? [enrollmentId, enrollmentId, now]
+        : [enrollmentId, revisionId, enrollmentId, now],
   };
 }

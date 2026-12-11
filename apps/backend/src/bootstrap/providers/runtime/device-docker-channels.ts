@@ -5,15 +5,54 @@ import {
   DeviceDockerDiskResultSchema,
   DeviceDockerInstallResultSchema,
   EngineDeploymentDeferred,
+  DockerEngineInstallConflict,
   DeviceDockerRetireSchema,
   DeviceDockerRetireResultSchema,
+  type EngineDeploymentView,
+  type EngineInstallOption,
+  type HostInventorySnapshot,
 } from "@hitchlet/contracts/admin";
+import type { EngineInventoryNode } from "@hitchlet/inventory";
 import { DockerSocketTransport } from "@hitchlet/provider-docker";
 import type { DeviceChannels } from "../../device-channels.js";
 
 /** Docker operations carried by an authenticated device channel. */
 export class DeviceDockerChannels {
   public constructor(private readonly channels: DeviceChannels) {}
+
+  public installOption(
+    view: EngineDeploymentView,
+    snapshot: HostInventorySnapshot | undefined,
+    nodes: readonly EngineInventoryNode[],
+  ): EngineInstallOption | undefined {
+    if (!view.available) return undefined;
+    const removed = new Set(
+      nodes
+        .filter(
+          (node) =>
+            node.provider === "docker" &&
+            node.retirement?.disposition === "removed",
+        )
+        .map((node) => node.nativeId),
+    );
+    const installed =
+      view.operation?.phase === "registered" ||
+      snapshot?.dockerEngines?.some(
+        (engine) => engine.systemPackage && !removed.has(engine.nativeId),
+      );
+    return {
+      id: "docker:ubuntu-system",
+      family: "docker",
+      provider: "docker",
+      name: "Docker Engine（Ubuntu 系统包）",
+      status:
+        view.operation?.phase === "running"
+          ? "installing"
+          : installed
+            ? "installed"
+            : "available",
+    };
+  }
 
   public transport(
     enrollmentId: string,
@@ -33,11 +72,17 @@ export class DeviceDockerChannels {
   }
 
   public async install(enrollmentId: string, operationId: string) {
+    const command = "docker.install.checked";
+    if (
+      this.channels.commandState(enrollmentId, [command]) ===
+      "driver_unavailable"
+    )
+      throw new DockerEngineInstallConflict("device_installer_update_required");
     let result;
     try {
       result = await this.channels.call(
         enrollmentId,
-        (id) => ({ type: "docker.install", id }),
+        (id) => ({ type: command, id }),
         AbortSignal.timeout(290_000),
         {
           request: DeviceDockerInstallSchema.parse({ operationId }),
@@ -51,8 +96,10 @@ export class DeviceDockerChannels {
         { cause: error },
       );
     }
-    if (result.type === "failed")
+    if (result.type === "failed") {
+      if (result.issue) throw new DockerEngineInstallConflict(result.issue);
       throw new Error("Device could not install Docker");
+    }
     return {
       nativeId: result.nativeId,
       version: result.version,
@@ -67,15 +114,26 @@ export class DeviceDockerChannels {
   ) {
     const receipt = await this.channels.call(
       enrollmentId,
-      (id) => ({ type: "docker.retire", id }),
+      (id) => ({ type: "docker.retire.checked", id }),
       AbortSignal.timeout(100_000),
       {
-        request: DeviceDockerRetireSchema.parse({ engineId, operationId }),
+        request: DeviceDockerRetireSchema.parse({
+          engineId,
+          operationId,
+          uninstall: true,
+        }),
         maxBytes: 4096,
         decode: (value) => DeviceDockerRetireResultSchema.parse(value),
       },
     );
     return receipt.type;
+  }
+
+  public canUninstall(enrollmentId: string): boolean {
+    return (
+      this.channels.commandState(enrollmentId, ["docker.retire.checked"]) !==
+      "driver_unavailable"
+    );
   }
 
   public async disk(enrollmentId: string, engineId: string) {

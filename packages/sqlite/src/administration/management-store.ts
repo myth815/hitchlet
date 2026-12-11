@@ -434,15 +434,6 @@ export class SQLiteManagementStore
       "SELECT (SELECT count(*) FROM provider_connections) AS connections,(SELECT count(*) FROM machines) AS machines,(SELECT count(*) FROM nodes) AS nodes,(SELECT count(*) FROM image_versions WHERE status='published') AS publishedVersions",
     );
   }
-  async machinePower() {
-    const rows = await this.db.all<Row>(
-      "SELECT id,observed_power FROM machines",
-    );
-    return rows.map((row) => ({
-      id: String(row.id),
-      observedPower: String(row.observed_power),
-    }));
-  }
   async versions(): Promise<readonly CatalogArtifactFacts[]> {
     const rows = await this.db.all<Row>(
       "SELECT v.id,v.image_id,v.version,i.name AS image_name,i.owner_consumer_id,a.environment_kind,a.guest_os,a.architecture,a.id AS artifact_id,a.content_digest,a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib FROM image_versions v JOIN images i ON i.id=v.image_id JOIN image_artifacts a ON a.image_version_id=v.id WHERE v.status='published' AND i.status='active' ORDER BY i.name,v.version,a.id",

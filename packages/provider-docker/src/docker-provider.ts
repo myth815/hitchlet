@@ -2855,14 +2855,20 @@ function requiredString(value: unknown, name: string): string {
   return value;
 }
 function ownershipLabels(plan: ProvisionPlan): Record<string, string> {
+  return containerOwnership(plan.identity, plan.resolved.contractHash);
+}
+export function containerOwnership(
+  identity: ProvisionPlan["identity"],
+  contractHash: string,
+): Record<string, string> {
   return {
-    "io.hitchlet.purpose": plan.identity.purpose,
-    "io.hitchlet.installation": plan.identity.installationId,
-    "io.hitchlet.runtime": plan.identity.runtimeIdentityId,
-    "io.hitchlet.allocation": plan.identity.allocationId,
-    "io.hitchlet.generation": String(plan.identity.generation),
-    "io.hitchlet.operation": plan.identity.operationId,
-    "io.hitchlet.contract": plan.resolved.contractHash,
+    "io.hitchlet.purpose": identity.purpose,
+    "io.hitchlet.installation": identity.installationId,
+    "io.hitchlet.runtime": identity.runtimeIdentityId,
+    "io.hitchlet.allocation": identity.allocationId,
+    "io.hitchlet.generation": String(identity.generation),
+    "io.hitchlet.operation": identity.operationId,
+    "io.hitchlet.contract": contractHash,
   };
 }
 function matchesOwnership(labels: Json, plan: ProvisionPlan): boolean {

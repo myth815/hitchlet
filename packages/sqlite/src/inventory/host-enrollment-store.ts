@@ -1,14 +1,23 @@
+import { debitRecoveredHostCapacity } from "../execution/recovered-host-capacity.js";
+import {
+  availableVmAdoptionDevice as unusedDeviceMachine,
+  consolidateUnusedDeviceMachine,
+} from "../execution/vm-device-adoption.js";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import { StorageError } from "../index.js";
 import { randomUUID } from "node:crypto";
 import {
   HostEnrollmentAttachmentSchema,
   HostInventorySnapshotSchema,
   type DeviceChannelState,
-  type HostEnrollmentAttachment,
+  type DeviceHostState,
   type HostInventorySnapshot,
+  type DeviceEngineInventory,
 } from "@hitchlet/contracts/admin";
-import type {
-  HostEnrollmentRecord,
-  HostEnrollmentStore,
+import {
+  acceptsDeviceReport,
+  deviceSyncTimeoutMs,
+  type HostEnrollmentRecord,
 } from "@hitchlet/inventory";
 import type { Storage } from "../index.js";
 
@@ -16,14 +25,13 @@ interface EnrollmentRow {
   id: string;
   attachment_json: string | null;
   machine_id: string | null;
-  snapshot_json: string | null;
   management_secret_ref?: string | null;
   device_credential_hash: string | null;
   retirement: "draining" | "retired" | null;
 }
 
-/** Stores SSH bindings and publishes hosts after verification. */
-export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
+/** Stores device channel registrations and host inventory. */
+export class SQLiteHostEnrollmentStore {
   public constructor(private readonly db: Storage) {}
 
   public async find(
@@ -44,42 +52,65 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
             AND r.provider_endpoint_id=e.id AND json_extract(r.config_json,'$.attachment.identity')=e.host_identity
           ORDER BY pc.id LIMIT 1
         ) AS management_secret_ref,
-        COALESCE(
-          (SELECT CASE WHEN r.retired_at_ms IS NULL THEN 'draining' ELSE 'retired' END FROM host_retirements r WHERE r.enrollment_id=e.id),
-          (SELECT 'retired' FROM operations o WHERE o.kind='host.legacy_ssh_handoff'
-             AND json_extract(o.intent_json,'$.legacyEnrollmentId')=e.id LIMIT 1)
-        ) AS retirement
+        (SELECT CASE WHEN r.retired_at_ms IS NULL THEN 'draining' ELSE 'retired' END
+          FROM host_retirements r WHERE r.enrollment_id=e.id) AS retirement
         FROM host_enrollments e WHERE e.${column}=?`,
         [id],
       ),
     );
   }
 
-  public async claim(identity: string): Promise<string> {
-    const claimed = await this.db.get<{ id: string }>(
-      `INSERT INTO host_enrollments(id,host_identity) VALUES (?,?)
-       ON CONFLICT(host_identity) DO UPDATE SET host_identity=excluded.host_identity
-       RETURNING id`,
-      [randomUUID(), identity],
-    );
-    if (!claimed) throw new Error("Device enrollment record is unavailable");
-    return claimed.id;
-  }
-
-  /** Adds machine, disabled capacity and verified snapshot in the same write transaction. */
-  public async complete(
-    record: HostEnrollmentRecord,
-    attachment: HostEnrollmentAttachment,
-    snapshot: HostInventorySnapshot,
-    displayName: string,
+  /** Moves a newly enrolled service onto the original Machine selected by an administrator. */
+  async bindExistingDevice(
+    machineId: string,
+    enrollmentId: string,
+    actor: string,
+    requestId: string,
+    now: number,
   ): Promise<void> {
-    await this.publish(
-      record.id,
-      attachment.identity,
-      snapshot,
-      displayName,
-      attachment,
-    );
+    const device = await this.find(enrollmentId);
+    if (!device?.machineId) throw new ApplicationError("not_found");
+    if (device.machineId === machineId) return;
+    const sourceMachineId = device.machineId;
+    try {
+      await this.db.batchTransaction([
+        {
+          kind: "run",
+          sql: `UPDATE host_enrollments AS device SET machine_id=?
+              WHERE device.id=? AND device.machine_id=? AND EXISTS(
+                SELECT 1 FROM machines m JOIN machines source ON source.id=device.machine_id
+                WHERE m.id=? AND m.source='local' AND json_extract(m.management_json,'$.deviceBindingRequired')=1
+                  AND NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id)
+                  AND NOT EXISTS(SELECT 1 FROM host_enrollments occupied WHERE occupied.machine_id=m.id)
+                  AND ${unusedDeviceMachine})`,
+          params: [machineId, enrollmentId, sourceMachineId, machineId],
+          expectChanges: 1,
+        },
+        ...consolidateUnusedDeviceMachine(
+          machineId,
+          sourceMachineId,
+          enrollmentId,
+          now,
+        ),
+        debitRecoveredHostCapacity(enrollmentId, now),
+        {
+          kind: "run",
+          sql: `INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json)
+            VALUES('consumer',?,'device.bound_to_machine','machine',?,?,?,json_object('enrollmentId',?))`,
+          params: [actor, machineId, requestId, now, enrollmentId],
+        },
+      ]);
+    } catch (error) {
+      if (
+        error instanceof StorageError &&
+        (error.code === "STORAGE_CAS_FAILED" ||
+          error.code === "STORAGE_CONSTRAINT")
+      ) {
+        if ((await this.find(enrollmentId))?.machineId === machineId) return;
+        throw new ApplicationError("conflict");
+      }
+      throw error;
+    }
   }
 
   /** Binds the first authenticated service connection and publishes its machine. */
@@ -89,6 +120,7 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
     snapshot: HostInventorySnapshot,
     displayName: string,
     now: number,
+    host?: DeviceHostState,
   ): Promise<{ enrollmentId?: string; state: DeviceChannelState }> {
     const row = await this.db.get<{ id: string }>(
       `INSERT INTO host_enrollments(id,host_identity,device_credential_hash)
@@ -108,14 +140,20 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
       return retired
         ? {
             enrollmentId: retired.id,
-            state: await this.syncDevice(retired.id, credentialHash, now),
+            state: await this.syncDevice(
+              retired.id,
+              credentialHash,
+              now,
+              snapshot,
+              host,
+            ),
           }
         : { state: { type: "denied" } };
     }
-    await this.publish(row.id, identity, snapshot, displayName, null);
+    await this.publish(row.id, identity, snapshot, displayName, now);
     return {
       enrollmentId: row.id,
-      state: await this.syncDevice(row.id, credentialHash, now, snapshot),
+      state: await this.syncDevice(row.id, credentialHash, now, snapshot, host),
     };
   }
 
@@ -124,14 +162,19 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
     credentialHash: string,
     now: number,
     snapshot?: HostInventorySnapshot,
+    host?: DeviceHostState,
+    engines?: DeviceEngineInventory,
   ): Promise<DeviceChannelState> {
     const row = await this.db.get<{
       machine_id: string;
       admission: "enabled" | "disabled" | "draining";
       retired_at_ms: number | null;
       cleanup_pending: bigint;
+      device_cut_boot_id: string | null;
+      device_cut_at_ms: bigint | null;
+      device_last_seen_at_ms: bigint | null;
     }>(
-      `SELECT m.id AS machine_id,m.admission,r.retired_at_ms,
+      `SELECT m.id AS machine_id,m.admission,r.retired_at_ms,e.device_cut_boot_id,e.device_cut_at_ms,e.device_last_seen_at_ms,
         EXISTS(SELECT 1 FROM allocations a WHERE a.machine_id=m.id AND a.cleanup_status<>'complete') AS cleanup_pending
        FROM host_enrollments e JOIN machines m ON m.id=e.machine_id
        LEFT JOIN host_retirements r ON r.enrollment_id=e.id
@@ -141,15 +184,83 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
     if (!row) return { type: "denied" };
     const archived = row.retired_at_ms !== null;
     if (archived && row.cleanup_pending === 0n) return { type: "retired" };
-    await this.db.run(
-      `UPDATE host_enrollments SET device_last_seen_at_ms=?,
-        snapshot_json=COALESCE(?,snapshot_json) WHERE id=?`,
-      [
+    // Compare against the previous authenticated report before publishing the new one.
+    // An observation gap breaks an idle interval, but does not invent another boot.
+    const boot = host?.bootId ?? null;
+    const presence = host?.presence ?? "unknown";
+    if (
+      !acceptsDeviceReport(
+        row.device_cut_at_ms === null ? null : Number(row.device_cut_at_ms),
+        row.device_cut_boot_id,
+        row.device_last_seen_at_ms === null
+          ? null
+          : Number(row.device_last_seen_at_ms),
         now,
-        !archived && snapshot ? JSON.stringify(snapshot) : null,
-        enrollmentId,
-      ],
-    );
+        boot,
+        !!snapshot,
+      )
+    )
+      return { type: "denied" };
+    await this.db.batchTransaction([
+      ...(!archived
+        ? [
+            {
+              kind: "run" as const,
+              sql: `UPDATE machines SET observed_power='on',
+       energy_idle_since_ms=CASE WHEN (usage_mode='shared' AND ?<>'absent') OR EXISTS(
+          SELECT 1 FROM host_enrollments WHERE id=? AND
+           (device_boot_id IS NOT ? OR device_last_seen_at_ms IS NULL OR device_last_seen_at_ms<=?))
+          THEN NULL ELSE energy_idle_since_ms END,
+       power_lifecycle=CASE WHEN power_lifecycle IN ('off_expected','off_confirmed','unknown') THEN 'idle' ELSE power_lifecycle END,
+       power_stop_reason=CASE WHEN power_lifecycle IN ('off_expected','off_confirmed','unknown') THEN NULL ELSE power_stop_reason END
+       WHERE id=? AND power_review_id IS NULL AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=machines.id AND retired_at_ms IS NOT NULL)`,
+              params: [
+                presence,
+                enrollmentId,
+                boot,
+                now - deviceSyncTimeoutMs,
+                row.machine_id,
+              ],
+            },
+          ]
+        : []),
+      {
+        kind: "run",
+        sql: `UPDATE host_enrollments SET device_last_seen_at_ms=?,
+        device_boot_seen_at_ms=CASE WHEN ? IS NULL THEN NULL WHEN device_boot_id=? THEN device_boot_seen_at_ms ELSE ? END,
+        device_boot_id=?,device_presence=?,snapshot_json=CASE
+          WHEN ? IS NOT NULL THEN json_patch(snapshot_json,?)
+          ELSE COALESCE(?,snapshot_json)
+        END
+        WHERE id=? AND machine_id=? AND device_credential_hash=? AND device_cut_at_ms IS ?
+          AND (device_last_seen_at_ms IS NULL OR device_last_seen_at_ms<=?)`,
+        params: [
+          now,
+          boot,
+          boot,
+          now,
+          boot,
+          presence,
+          !archived && engines ? 1 : null,
+          !archived && engines
+            ? JSON.stringify({
+                ...engines,
+                dockerEngines: engines.dockerEngines ?? [],
+                enginesObservedAtMs: now,
+              })
+            : null,
+          !archived && snapshot
+            ? JSON.stringify({ ...snapshot, enginesObservedAtMs: now })
+            : null,
+          enrollmentId,
+          row.machine_id,
+          credentialHash,
+          row.device_cut_at_ms,
+          now,
+        ],
+        expectChanges: 1,
+      },
+    ]);
     return {
       type: "state",
       machineId: row.machine_id,
@@ -163,24 +274,20 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
     identity: string,
     snapshot: HostInventorySnapshot,
     displayName: string,
-    attachment: HostEnrollmentAttachment | null,
+    time: number,
   ): Promise<void> {
-    const time = attachment ? Date.parse(snapshot.collectedAt) : Date.now();
     const machineId = randomUUID();
     await this.db.batchTransaction([
       {
         kind: "run",
         sql: `INSERT INTO machines(id,name,source,usage_mode,host_os,architecture,admission,desired_power,observed_power,power_lifecycle,capabilities_json,management_json,created_at_ms,updated_at_ms)
-          SELECT ?,?,'local','shared',?,?,?,'on',?,?,'{}','{}',?,?
-          FROM host_enrollments WHERE id=? AND machine_id IS NULL AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.kind='host.legacy_ssh_handoff' AND json_extract(o.intent_json,'$.legacyEnrollmentId')=host_enrollments.id)`,
+          SELECT ?,?,'local','dedicated',?,?,'enabled','on','on','idle','{}','{}',?,?
+          FROM host_enrollments WHERE id=? AND machine_id IS NULL`,
         params: [
           machineId,
           displayName,
           snapshot.os,
           snapshot.architecture,
-          attachment ? "disabled" : "enabled",
-          attachment ? "unknown" : "on",
-          attachment ? "unknown" : "idle",
           time,
           time,
           enrollmentId,
@@ -196,7 +303,7 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
         )
         INSERT INTO capacity_pools(id,machine_id,total_cpu_millis,total_memory_mib,total_scratch_mib,created_at_ms,updated_at_ms)
           SELECT ?,?,max(0,?-prior_claims.cpu),max(0,?-prior_claims.memory),0,?,?
-          FROM host_enrollments e CROSS JOIN prior_claims WHERE e.id=? AND e.machine_id IS NULL AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.kind='host.legacy_ssh_handoff' AND json_extract(o.intent_json,'$.legacyEnrollmentId')=e.id)`,
+          FROM host_enrollments e CROSS JOIN prior_claims WHERE e.id=? AND e.machine_id IS NULL`,
         params: [
           identity,
           machineId,
@@ -210,10 +317,9 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
       },
       {
         kind: "run",
-        sql: "UPDATE host_enrollments SET machine_id=?,attachment_json=?,snapshot_json=?,recovery_cpu_millis=?,recovery_memory_mib=? WHERE id=? AND machine_id IS NULL AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.kind='host.legacy_ssh_handoff' AND json_extract(o.intent_json,'$.legacyEnrollmentId')=host_enrollments.id)",
+        sql: "UPDATE host_enrollments SET machine_id=?,snapshot_json=?,recovery_cpu_millis=?,recovery_memory_mib=? WHERE id=? AND machine_id IS NULL",
         params: [
           machineId,
-          attachment ? JSON.stringify(attachment) : null,
           JSON.stringify(snapshot),
           snapshot.logicalCpu * 1000,
           snapshot.memoryMiB,
@@ -228,8 +334,8 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
       snapshot_json: string;
       device_last_seen_at_ms: number;
     }>(
-      `SELECT snapshot_json,device_last_seen_at_ms FROM host_enrollments
-       WHERE machine_id=? AND host_identity IS NOT NULL AND device_last_seen_at_ms IS NOT NULL`,
+      `SELECT json_remove(snapshot_json,'$.enginesObservedAtMs') AS snapshot_json,device_last_seen_at_ms
+       FROM host_enrollments WHERE machine_id=? AND device_credential_hash IS NOT NULL AND device_last_seen_at_ms IS NOT NULL`,
       [machineId],
     );
     return row
@@ -240,16 +346,6 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
           lastSeenAtMs: Number(row.device_last_seen_at_ms),
         }
       : undefined;
-  }
-
-  public async refresh(
-    machineId: string,
-    snapshot: HostInventorySnapshot,
-  ): Promise<void> {
-    await this.db.run(
-      "UPDATE host_enrollments SET snapshot_json=? WHERE machine_id=? AND host_identity IS NOT NULL",
-      [JSON.stringify(snapshot), machineId],
-    );
   }
 
   private read(
@@ -267,9 +363,6 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentStore {
         ? HostEnrollmentAttachmentSchema.parse(JSON.parse(row.attachment_json))
         : null,
       machineId: row.machine_id,
-      snapshot: row.snapshot_json
-        ? HostInventorySnapshotSchema.parse(JSON.parse(row.snapshot_json))
-        : null,
     };
   }
 }

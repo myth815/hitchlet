@@ -9,6 +9,7 @@ import {
 } from "@hitchlet/contracts/admin";
 import { InventoryNodeRegistration } from "@hitchlet/inventory";
 import { openStorage } from "@hitchlet/sqlite";
+import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import {
   SQLiteEngineEnvironmentStore,
@@ -235,13 +236,72 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
     expect(docker.start).not.toHaveBeenCalled();
     expect(failure).not.toHaveBeenCalled();
 
+    const backingAllocation = randomUUID(),
+      guestPool = randomUUID(),
+      guestNode = randomUUID();
+    const guestAllocation = randomUUID(),
+      vmArtifact = randomUUID();
+    await storage.run(
+      "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,variant,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms) SELECT ?,id,'hyperv','vm','amd64','linux','retirement-backing','qa','sha256:test',0,0,0,'{}','{}',? FROM image_versions LIMIT 1",
+      [vmArtifact, now],
+    );
+    await storage.run(
+      "INSERT INTO allocations(id,purpose,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,observed_state,ownership_json,created_at_ms) SELECT ?,'infrastructure',machine_id,id,runtime_identity_id,?,1,'present','running','{}',? FROM nodes WHERE id=?",
+      [backingAllocation, vmArtifact, now, nodeId],
+    );
+    await new SQLiteProviderConnectionStore(storage).connectDockerOverDevice(
+      enrollment,
+      machine,
+      {
+        transport: "device",
+        engineId: "nested-docker",
+        dockerVersion: "29.5.2",
+        apiVersion: "1.52",
+        minimumApiVersion: "1.44",
+        os: "linux",
+        architecture: "amd64",
+        cpuCount: 2,
+        memoryBytes: 2147483648,
+        containerCount: 0,
+        unmanagedContainerCount: 0,
+      },
+    );
+    await storage.run(
+      "INSERT INTO capacity_pools(id,machine_id,parent_allocation_id,total_cpu_millis,total_memory_mib,total_scratch_mib) VALUES(?,?,?,500,256,0)",
+      [guestPool, machine, backingAllocation],
+    );
+    await storage.run(
+      "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission) SELECT ?,?,'Guest Docker','docker',c.id,c.runtime_identity_id,?,'enabled' FROM provider_connections c JOIN runtime_identities r ON r.id=c.runtime_identity_id WHERE r.native_id='nested-docker'",
+      [guestNode, machine, guestPool],
+    );
+    await storage.run(
+      "INSERT INTO allocations(id,purpose,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,observed_state,ownership_json,created_at_ms) SELECT ?,'infrastructure',n.machine_id,n.id,n.runtime_identity_id,(SELECT id FROM image_artifacts WHERE environment_kind='container' LIMIT 1),1,'present','running','{}',? FROM nodes n WHERE n.id=?",
+      [guestAllocation, now, guestNode],
+    );
+    await storage.run(
+      "INSERT INTO capacity_claims(id,allocation_id,pool_id,state,cpu_millis,memory_mib,scratch_mib,created_at_ms) VALUES(?,?,?,'committed',200,128,0,?)",
+      [randomUUID(), guestAllocation, guestPool, now],
+    );
     const retired = new EngineRetirementService(
       new SQLiteEngineRetirementStore(storage),
       { retire: vi.fn() },
       () => now,
       setup,
     );
-    await retired.start(nodeId, users.adminId);
+    await retired.start(nodeId, users.adminId, "uninstall");
+    await storage.run(
+      "UPDATE allocations SET desired_state='absent',observed_state='absent',cleanup_status='complete' WHERE id IN(?,?)",
+      [backingAllocation, guestAllocation],
+    );
+    await retired.reconcile();
+    expect(await retired.read(nodeId)).toMatchObject({
+      phase: "draining",
+      pendingAllocations: 1,
+    });
+    await storage.run(
+      "UPDATE capacity_claims SET state='released',released_at_ms=? WHERE allocation_id=?",
+      [now, guestAllocation],
+    );
     await retired.reconcile();
     expect(await retired.read(nodeId)).toMatchObject({
       phase: "waiting_for_restart",
@@ -286,7 +346,7 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
     await retired.reconcile();
     expect(await retired.read(nodeId)).toMatchObject({
       phase: "retired",
-      disposition: "retained",
+      disposition: "detached",
     });
   } finally {
     await storage.close();

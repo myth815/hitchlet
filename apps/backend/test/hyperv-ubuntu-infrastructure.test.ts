@@ -34,6 +34,7 @@ import {
 } from "@hitchlet/sqlite/inventory";
 import { TicketLifecycleAction } from "@hitchlet/contracts/ticket-lifecycle";
 import { expect, it, vi } from "vitest";
+import { createEd25519Fixture } from "./fixtures/ed25519.js";
 import { buildApp } from "../dist/bootstrap/app.js";
 import { DockerSshConnections } from "../dist/bootstrap/providers/runtime/docker-connections.js";
 import { LocalSecretStore } from "../dist/bootstrap/local-secret-store.js";
@@ -1250,8 +1251,8 @@ it("recovers the child claim after exact native VM absence and separate storage 
   native.guestAddress("192.0.2.10");
   const probe = mockVerifiedGuestDocker(db, engineId);
   const ssh = new HostEnrollmentSshConnection();
-  const hostKey = ssh.generateKeyPair().publicKey;
-  const privateKey = ssh.generateKeyPair().privateKey;
+  const hostKey = createEd25519Fixture().publicKey;
+  const { privateKey } = createEd25519Fixture();
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
   try {
     const fixture = await seedInventory(db);

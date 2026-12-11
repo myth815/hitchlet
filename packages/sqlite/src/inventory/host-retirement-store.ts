@@ -13,7 +13,7 @@ import {
 } from "@hitchlet/contracts/admin";
 
 const pending = "a.machine_id=m.id AND a.cleanup_status<>'complete'";
-const view = `SELECT m.id,m.name,r.mode,r.retired_at_ms,(e.device_credential_hash IS NOT NULL) AS device_service,
+const view = `SELECT m.id,m.name,r.mode,r.retired_at_ms,(e.device_credential_hash IS NOT NULL) AS device_service, (e.attachment_json IS NOT NULL) AS remote_ssh,
  (SELECT count(*) FROM allocations a WHERE ${pending}) AS pending,
  (SELECT json_group_array(a.ticket_id) FROM allocations a WHERE ${pending} AND a.ticket_id IS NOT NULL) AS tickets
  FROM machines m JOIN host_enrollments e ON e.machine_id=m.id
@@ -25,6 +25,7 @@ interface RetirementRow {
   mode: HostRetirementMode | null;
   retired_at_ms: bigint | null;
   device_service: bigint;
+  remote_ssh: bigint;
   pending: bigint;
   tickets: string;
 }
@@ -33,6 +34,7 @@ function project(row: RetirementRow): HostRetirement {
   return {
     machineId: row.id,
     ...(row.device_service === 1n ? { deviceService: true } : {}),
+    ...(row.remote_ssh === 1n ? { remoteSsh: true } : {}),
     name: row.name,
     mode: row.mode,
     state:
@@ -289,7 +291,7 @@ export class SQLiteHostRetirementStore {
       ),
       effect(
         `UPDATE operations SET state='cancelled',owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
-        WHERE state IN ('planned','running','unknown','failed') AND kind<>'host.legacy_ssh_handoff' AND
+        WHERE state IN ('planned','running','unknown','failed') AND
           (machine_id=? OR node_id IN (SELECT id FROM nodes WHERE machine_id=?) OR allocation_id IN (${incomplete}))
           AND ${archived}`,
         [now, machineId, machineId, machineId, machineId, now],
@@ -355,14 +357,8 @@ export class SQLiteHostRetirementStore {
           'account',json_extract(e.attachment_json,'$.account')) AS target,r.retired_at_ms AS archivedAt
         FROM host_retirements r JOIN host_enrollments e ON e.id=r.enrollment_id
         WHERE r.host_identity=? AND r.retired_at_ms IS NOT NULL
-        UNION ALL
-        SELECT json_object('identity',legacy.host_identity,'publicKeys',json_extract(o.intent_json,'$.grants.keys'),
-          'account',json_extract(legacy.attachment_json,'$.account')) AS target,o.created_at_ms AS archivedAt
-        FROM host_enrollments legacy JOIN operations o
-          ON o.kind='host.legacy_ssh_handoff' AND json_extract(o.intent_json,'$.legacyEnrollmentId')=legacy.id
-        WHERE legacy.host_identity=? AND json_array_length(o.intent_json,'$.grants.keys')>0
         ORDER BY archivedAt DESC`,
-      [identity, identity],
+      [identity],
     );
     return rows.map(({ target }) =>
       HostCleanupTargetSchema.parse(JSON.parse(target)),

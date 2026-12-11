@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { ComputeClientError, HitchletClient } from "../src/index.js";
+import {
+  ComputeClientError,
+  HitchletClient,
+  parseMachineDisplayName,
+} from "../src/index.js";
 
 const id = "00000000-0000-4000-8000-000000000001";
 
 describe("admin SDK commands", () => {
-  it("reads missing Machine pressure as unknown instead of using raw usage", async () => {
+  it("reads the shared device budget and presence", async () => {
     const client = new HitchletClient("https://controller.test", {
       auth: { kind: "bearer", token: "test" },
       fetch: async () =>
@@ -17,24 +21,15 @@ describe("admin SDK commands", () => {
               cloudAccountId: null,
               usageMode: "shared",
               admission: "enabled",
-              hostObservation: {
-                state: "fresh",
-                humanPresence: "present",
-                cpuPercent: 1,
-                memoryPercent: 99,
-                unmanagedActivityHold: null,
-                receivedAtMs: 1,
-                probeStatus: "partial",
-                sessionsComplete: false,
-                interactiveSessionCount: 1,
-              },
+              humanPresence: "unknown",
+              deviceBindingRequired: false,
+              deviceEnrollmentId: null,
+              budget: {},
+              available: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
               capacity: { cpuMillis: 1, memoryMiB: 1, scratchMiB: 0 },
               systemReserve: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
-              humanUsePolicy: null,
-              policySource: "missing",
               physicalUsage: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
               workloadUsage: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
-              shutdownDisabledReasons: [],
               holds: [],
               dependencyTree: [],
               canAdmitTenants: false,
@@ -47,13 +42,10 @@ describe("admin SDK commands", () => {
         ),
     });
     const [machine] = await client.admin.machines();
-    expect(machine?.hostObservation).toMatchObject({
-      memoryPercent: 99,
-      memoryPressurePercent: null,
-      memoryPressureSource: null,
-    });
+    expect(machine?.humanPresence).toBe("unknown");
+    expect(machine?.budget).toEqual({});
   });
-  it("loads reusable enrollment scripts and reads or refreshes SSH inventory by machine UUID", async () => {
+  it("loads the device enrollment origin and reads device inventory by machine UUID", async () => {
     const calls: string[] = [];
     const snapshot = {
       name: "machine-facts",
@@ -69,7 +61,7 @@ describe("admin SDK commands", () => {
       collectedAt: "2026-12-10T00:00:00.000Z",
     };
     const setup = "/v1/host-enrollments/setup";
-    const inventory = `/v1/machines/${id}/ssh-inventory`;
+    const inventory = `/v1/machines/${id}/device-inventory`;
     const client = new HitchletClient("https://controller.test", {
       auth: { kind: "bearer", token: "test" },
       fetch: async (input, init): Promise<Response> => {
@@ -78,35 +70,32 @@ describe("admin SDK commands", () => {
         return Response.json(
           url.pathname === setup
             ? {
-                scripts: {
-                  sh: `${url.origin}/join/RegisterMachine.sh`,
-                  cmd: `${url.origin}/join/RegisterMachine.cmd`,
-                },
+                deviceOrigin: url.origin,
                 cleanup: {
                   sh: `${url.origin}/join/CleanMachine.sh`,
                   cmd: `${url.origin}/join/CleanMachine.cmd`,
                 },
               }
-            : url.pathname === inventory
-              ? snapshot
-              : { snapshot, error: null },
+            : { snapshot, lastSeenAtMs: 123 },
         );
       },
     });
     const admin = client.admin.inventory;
     expect(await admin.hostEnrollmentSetup()).toMatchObject({
-      scripts: { sh: "https://controller.test/join/RegisterMachine.sh" },
+      deviceOrigin: "https://controller.test",
     });
-    await expect(admin.machineSshInventory(id)).resolves.toEqual(snapshot);
-    await expect(admin.refreshMachineSshInventory(id)).resolves.toEqual({
+    await expect(admin.deviceInventory(id)).resolves.toEqual({
       snapshot,
-      error: null,
+      lastSeenAtMs: 123,
     });
-    expect(calls).toEqual([
-      `GET ${setup}`,
-      `GET ${inventory}`,
-      `POST ${inventory}/refresh`,
-    ]);
+    expect(calls).toEqual(["GET " + setup, "GET " + inventory]);
+  });
+  it("validates aliases with the rename contract without restricting OS hostnames", () => {
+    expect(parseMachineDisplayName("  Ubuntu 测试机  ")).toBe("Ubuntu 测试机");
+    expect(parseMachineDisplayName("机".repeat(120))).toBe("机".repeat(120));
+    for (const name of ["  ", "x".repeat(121), "A\tB", "test\x7f"]) {
+      expect(parseMachineDisplayName(name)).toBeUndefined();
+    }
   });
   it("changes a display name by machine UUID with the standard write key", async () => {
     const client = new HitchletClient("https://controller.test", {

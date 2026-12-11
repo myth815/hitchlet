@@ -8,9 +8,10 @@ import (
 )
 
 type observedDockerEngine struct {
-	NativeID string `json:"nativeId"`
-	Version  string `json:"version"`
-	Source   string `json:"source"`
+	SystemPackage bool   `json:"systemPackage,omitempty"`
+	NativeID      string `json:"nativeId"`
+	Version       string `json:"version"`
+	Source        string `json:"source"`
 }
 
 type dockerEndpoint struct {
@@ -40,9 +41,14 @@ func observeDockerEngines(ctx context.Context) []observedDockerEngine {
 				continue
 			}
 			current, found := engines[result.NativeID]
-			if !found || current.Source == "Docker" {
-				engines[result.NativeID] = result
+			if found {
+				system := current.SystemPackage || result.SystemPackage
+				if current.Source != "Docker" && result.Source == "Docker" {
+					result = current
+				}
+				result.SystemPackage = system
 			}
+			engines[result.NativeID] = result
 		case <-ctx.Done():
 			return orderedDockerEngines(engines)
 		}

@@ -680,6 +680,9 @@ importers:
       '@hitchlet/resources':
         specifier: workspace:*
         version: link:../resources
+      '@hitchlet/scheduling':
+        specifier: workspace:*
+        version: link:../scheduling
       '@hitchlet/tickets':
         specifier: workspace:*
         version: link:../tickets

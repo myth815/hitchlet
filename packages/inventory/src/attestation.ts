@@ -85,11 +85,7 @@ export function validAttestedCapability(
     }
     // A durable Docker qualification is invalidated by changed facts, not elapsed time.
     if (
-        !["constant_online_manual_inventory", "observed_host"].includes(
-            String(value.admissionMode),
-        ) ||
         value.offline !== false ||
-        value.powerEnabled !== false ||
         typeof value.connectionRevisionId !== "string" ||
         value.cpuHardLimit !== "verified" ||
         value.memoryHardLimit !== "verified" ||
@@ -141,12 +137,10 @@ interface DockerCapabilityBinding
     readonly architecture: unknown;
     /** Provider and Docker version evidence. */
     readonly providerEvidence: unknown;
-    /** Expected CPU, memory, and scratch budget. */
-    readonly capacity: unknown;
 }
 
 /**
-  * Verifies the attested capability against the exact provider and budget binding.
+  * Verifies the attested capability against the current provider identity.
   * @param value - Reported Docker capability.
   * @param binding - Expected installation and resource facts.
   * @returns Whether the capability is valid for the current Engine and resource envelope.
@@ -159,14 +153,11 @@ export function dockerCapabilityMatches(
     if (
         !validAttestedCapability(value) ||
         !isRecord(binding.providerEvidence) ||
-        !isRecord(binding.capacity) ||
         !isRecord(value.capacity)
     )
     {
         return false;
     }
-    const expectedCapacity: Record<string, unknown> = binding.capacity;
-    const attestedCapacity: Record<string, unknown> = value.capacity;
     return (
         typeof binding.engineId === "string" &&
         typeof binding.connectionRevisionId === "string" &&
@@ -177,12 +168,7 @@ export function dockerCapabilityMatches(
         value.architectures.includes(binding.architecture) &&
         typeof binding.providerEvidence.dockerVersion === "string" &&
         (binding.providerEvidence.transport === "ssh" || binding.providerEvidence.transport === "device") &&
-        value.providerVersion === dockerCapabilityVersion(binding.providerEvidence.dockerVersion) &&
-        ["cpuMillis", "memoryMiB", "scratchMiB"].every(
-            (key: string): boolean =>
-                typeof expectedCapacity[key] === "number" &&
-                attestedCapacity[key] === expectedCapacity[key],
-        )
+        value.providerVersion === dockerCapabilityVersion(binding.providerEvidence.dockerVersion)
     );
 }
 
@@ -212,9 +198,7 @@ export function validTartAttestedCapability(
     return (
         Number.isFinite(expiry) &&
         expiry > now &&
-        value.admissionMode === "constant_online_manual_inventory" &&
         value.offline === false &&
-        value.powerEnabled === false &&
         value.cpuHardLimit === "verified" &&
         value.memoryHardLimit === "verified" &&
         (value.networkMode === "trusted_nat"
@@ -272,9 +256,7 @@ export function validHyperVAttestedCapability(
     return (
         Number.isFinite(expiry) &&
         expiry > now &&
-        value.admissionMode === "constant_online_manual_inventory" &&
         value.offline === false &&
-        value.powerEnabled === false &&
         value.cpuHardLimit === "verified" &&
         value.memoryHardLimit === "verified" &&
         value.networkMode === "trusted_nat" &&

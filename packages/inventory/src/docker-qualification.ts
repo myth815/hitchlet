@@ -80,8 +80,6 @@ export type DockerQualificationInput = Readonly<{
     /** Available scratch capacity in mebibytes. */
     scratchMiB: number;
   }>;
-  /** Prior capability admission mode, if one was stored. */
-  previousAdmissionMode: unknown;
 }>;
 
 /** Result of qualifying and describing a manual Docker capability report. */
@@ -173,10 +171,6 @@ export class DockerCapabilityQualification
         }),
       )
       .digest("hex");
-    const admissionMode: string =
-      input.previousAdmissionMode === "observed_host"
-        ? "observed_host"
-        : "constant_online_manual_inventory";
     const capability: Record<string, unknown> = {
       cpuHardLimit: "verified",
       memoryHardLimit: "verified",
@@ -203,13 +197,11 @@ export class DockerCapabilityQualification
       observedAt: new Date(checkedAt).toISOString(),
       evidenceValidForSeconds: input.validForSeconds,
       capabilityFingerprint,
-      admissionMode,
       connectionRevisionId: input.connectionRevisionId,
       engineId: input.engineId,
       dockerVersion: input.dockerVersion,
       architecture: input.architecture,
       offline: false,
-      powerEnabled: false,
       manualReport: input.report,
     };
     return { checkedAtMs: checkedAt, capabilityFingerprint, capability };

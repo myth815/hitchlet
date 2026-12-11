@@ -1,8 +1,6 @@
 export { canonicalJson } from "./canonical-json.js";
 /** Internal controller-facing shared types; intentionally excluded from the public root. */
 export * from "./execution-diagnostic.js";
-export { hostSnapshotSchema } from "./host-observation.js";
-export type { HostSnapshot } from "./host-observation.js";
 export type { EffectiveResources } from "./common.js";
 export type { ImageValidationRequest } from "./consumer.js";
 export {
@@ -16,14 +14,12 @@ export type {
   RuntimeNetworkPlan,
   RuntimeNetworkResult,
 } from "./runtime-network.js";
-export * from "./host-agent.js";
 export * from "./runtime-storage.js";
 export * from "./runtime-tool-pack.js";
 export * from "./network-destination.js";
 export * from "./container-group.js";
 export { supportsContainerEntrypoint } from "./container-entrypoint.js";
 export * from "./recovery.js";
-export * from "./power-execution.js";
 export * from "./tart-runtime.js";
 export * from "./tart-network.js";
 export * from "./tart-transport.js";

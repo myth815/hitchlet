@@ -115,6 +115,7 @@ export async function sshTerminal(
         once: true,
       });
     });
+    signal.throwIfAborted();
     const channel = terminal;
     channel.on("error", () => ws.close(1011, "SSH channel failed"));
     const write = (data: Buffer) => {

@@ -167,7 +167,7 @@ export class InventoryNodeRegistration
         const target: NodeRegistrationTarget | undefined = await this.store.registrationTarget(request);
         if (!target)
         {
-            throw new RangeError("Node requires an existing disabled manual machine and verified connection revision");
+            throw new RangeError("Node requires a registered machine and verified connection revision");
         }
         if (request.expectedNativeId !== undefined && request.expectedNativeId !== target.nativeId)
         {
@@ -191,7 +191,7 @@ export class InventoryNodeRegistration
             operatorVersion: operator.version,
             nodeAuthorization: this.grantAccess(operator.authorization, id),
             holdReason: hardware.unmanagedWorkloads > 0
-                ? `${hardware.unmanagedWorkloads} unowned Docker containers observed; manual inventory required`
+                ? `${hardware.unmanagedWorkloads} unowned Docker containers observed`
                 : null,
             config: {
                 providerEndpointId: target.providerEndpointId,

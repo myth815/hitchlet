@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { EngineRetirement } from "@hitchlet/contracts/admin";
+import type {
+  EngineRetirement,
+  EngineRetirementAction,
+} from "@hitchlet/contracts/admin";
 import type { SQLiteEngineRetirementStore } from "@hitchlet/sqlite/inventory";
 import type { VmEngineSetup } from "./vm-engine-setup.js";
 import type { DeviceDockerChannels } from "../../bootstrap/providers/runtime/device-docker-channels.js";
@@ -17,8 +20,12 @@ export class EngineRetirementService {
     return this.store.read(nodeId);
   }
 
-  start(nodeId: string, actor: string) {
-    return this.store.start(nodeId, actor, this.now());
+  start(
+    nodeId: string,
+    actor: string,
+    action: EngineRetirementAction = "detach",
+  ) {
+    return this.store.start(nodeId, actor, this.now(), action);
   }
 
   async reconcile(): Promise<void> {
@@ -28,13 +35,30 @@ export class EngineRetirementService {
       const task = await this.store.claim(id, owner, this.now());
       if (!task) continue;
       const { receipt, intent } = task;
+      const action = intent.action ?? "detach";
       try {
         let disposition: EngineRetirement["disposition"] = "detached";
         if (await this.store.archivedHost(receipt.nodeId)) {
           disposition = "host_retired";
         } else if (
+          action === "uninstall" &&
+          (!intent.enrollmentId ||
+            !(await this.store.matchesUninstallTarget(
+              receipt.nodeId,
+              intent.engineId,
+              intent.enrollmentId,
+            )))
+        ) {
+          await this.store.waiting(
+            receipt,
+            owner,
+            this.now(),
+            "waiting_for_dependencies",
+          );
+          continue;
+        } else if (
           intent.enrollmentId &&
-          (intent.managed || intent.managedRuntime)
+          (action === "uninstall" || intent.managedRuntime)
         ) {
           const native =
             intent.provider === "docker"
@@ -44,7 +68,10 @@ export class EngineRetirementService {
                   provider: intent.provider,
                   installationId: intent.installationId,
                   nativeRuntimeNamespaceId: intent.engineId,
-                  removeEngine: intent.managed,
+                  removeEngine: action === "uninstall",
+                  ...(action === "uninstall"
+                    ? { uninstall: true as const }
+                    : {}),
                 }) ?? Promise.resolve("retry" as const));
           const result = await native.catch(() => "retry" as const);
           if (result === "retry" || result === "restart_required") {
@@ -59,7 +86,16 @@ export class EngineRetirementService {
             );
             continue;
           }
-          disposition = result;
+          if (action === "uninstall" && result === "retained") {
+            await this.store.waiting(
+              receipt,
+              owner,
+              this.now(),
+              "waiting_for_dependencies",
+            );
+            continue;
+          }
+          disposition = action === "detach" ? "detached" : result;
         }
         await this.store.finish(
           receipt,

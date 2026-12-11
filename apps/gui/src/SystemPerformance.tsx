@@ -1,3 +1,4 @@
+import { PowerHistory } from "./PowerSettings.js";
 import React from "react";
 import { supportsSystemProfile } from "@hitchlet/sdk";
 import type {
@@ -5,6 +6,7 @@ import type {
   HitchletClient,
   ListedSourceArtifact,
   SystemProfileScope,
+  SystemProfileSettings,
 } from "@hitchlet/sdk";
 import { NativePerformanceCharts } from "./LeasePerformance.js";
 import {
@@ -68,7 +70,7 @@ export function SystemPerformance({
   }, [client, scope, id, onUnauthorized]);
   const {
     data: status,
-    refresh,
+    acceptSnapshot,
     at,
     error: readError,
   } = useManagementRead(loadStatus);
@@ -78,7 +80,8 @@ export function SystemPerformance({
     !agentManaged &&
     status?.available &&
     !showSources &&
-    (!status.enabled || status.failure === "source_changed");
+    (status.failure === "source_changed" ||
+      (!status.enabled && (!overview || !!error)));
   const loadHistory = React.useCallback(async () => {
     if (!showCharts) return null;
     try {
@@ -111,35 +114,45 @@ export function SystemPerformance({
   const sources = useManagementRead(loadSources);
   const choice = sources.data?.find((artifact) => artifact.digest === selected);
 
-  async function save(enabled: boolean): Promise<void> {
-    if (enabled && !agentManaged && !choice) return;
+  async function save(settings: SystemProfileSettings): Promise<void> {
+    if (busy || !canWrite) return;
     setBusy(true);
     setError("");
     try {
-      await client.systemProfiles.configure(
-        scope,
-        id,
-        enabled
-          ? {
-              enabled: true,
-              intervalSeconds: interval,
-              ...(choice && !agentManaged
-                ? {
-                    source: {
-                      repository: choice.repository,
-                      manifestDigest: choice.digest,
-                    },
-                  }
-                : {}),
-            }
-          : { enabled: false },
+      acceptSnapshot(
+        await client.systemProfiles.configure(scope, id, settings),
       );
       setShowSources(false);
-      await refresh();
     } catch {
       setError("无法保存 Profile 设置。");
     } finally {
       setBusy(false);
+    }
+  }
+
+  function selectSource(): void {
+    setSelected("");
+    setIntervalSeconds(status?.intervalSeconds ?? 5);
+    setShowSources(true);
+  }
+
+  function toggle(): void {
+    if (!status) return;
+    if (status.enabled) {
+      void save({ enabled: false });
+    } else if (agentManaged) {
+      void save({ enabled: true, intervalSeconds: status.intervalSeconds });
+    } else if (status.release) {
+      void save({
+        enabled: true,
+        intervalSeconds: status.intervalSeconds,
+        source: {
+          repository: status.release.repository,
+          manifestDigest: status.release.manifestDigest,
+        },
+      });
+    } else {
+      selectSource();
     }
   }
 
@@ -156,22 +169,39 @@ export function SystemPerformance({
             : "dockerd 进程 Profile"
       }
     >
-      <h3>
-        {overview
-          ? "Profile 总览"
-          : scope === "host"
-            ? "整机性能"
-            : "dockerd 进程性能"}
-      </h3>
-      {status ? (
-        <p className="profile-state" role="status">
-          {showCharts
-            ? status.latestAtMs === null
-              ? "等待采样"
-              : "已启用"
-            : "已关闭"}
-        </p>
-      ) : null}
+      <div className="profile-heading">
+        <h3>
+          {overview
+            ? "Profile 总览"
+            : scope === "host"
+              ? "整机性能"
+              : "dockerd 进程性能"}
+        </h3>
+        {status ? (
+          <div className="profile-heading-controls">
+            <span className="profile-state" role="status">
+              {showCharts
+                ? status.latestAtMs === null
+                  ? "等待采样"
+                  : "已启用"
+                : "已关闭"}
+            </span>
+            {canWrite && (status.available || status.enabled) ? (
+              <button
+                type="button"
+                className="switch-button"
+                role="switch"
+                aria-label="Profile 采样"
+                aria-checked={status.enabled}
+                disabled={busy}
+                onClick={toggle}
+              >
+                <span className="switch-track" aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
       {showCharts && scope === "engine" ? (
         <p className="muted">
           监听此 Engine 套接字的 dockerd 进程。内存为 RSS，读写为进程 I/O。
@@ -217,41 +247,27 @@ export function SystemPerformance({
       {showCharts ? (
         <ProfileTimeRangeTabs value={windowMs} onChange={setWindowMs} />
       ) : null}
-      {!overview &&
-      canWrite &&
-      (agentManaged || canChooseSource || showCharts) ? (
+      {canWrite && canChooseSource ? (
         <div className="lease-profile-controls">
-          {agentManaged && !showCharts ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void save(true)}
-            >
-              开启监控
-            </button>
-          ) : null}
-          {canChooseSource ? (
-            <button type="button" onClick={() => setShowSources(true)}>
-              选择采集工具
-            </button>
-          ) : null}
-          {showCharts ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void save(false)}
-            >
-              关闭监控
-            </button>
-          ) : null}
+          <button type="button" disabled={busy} onClick={selectSource}>
+            选择采集工具
+          </button>
         </div>
       ) : null}
-      {showSources ? (
+      {canWrite && showSources ? (
         <form
           className="lease-profile-controls"
           onSubmit={(e) => {
             e.preventDefault();
-            void save(true);
+            if (!choice) return;
+            void save({
+              enabled: true,
+              intervalSeconds: interval,
+              source: {
+                repository: choice.repository,
+                manifestDigest: choice.digest,
+              },
+            });
           }}
         >
           <label>
@@ -309,6 +325,14 @@ export function SystemPerformance({
           interval={status.intervalSeconds}
           scope={scope}
           overview={overview}
+        />
+      ) : null}
+      {(showCharts || !overview) && scope === "host" ? (
+        <PowerHistory
+          client={client}
+          id={id}
+          windowMs={windowMs}
+          {...(!showCharts ? { timeRange } : {})}
         />
       ) : null}
       {showCharts && history.error ? (

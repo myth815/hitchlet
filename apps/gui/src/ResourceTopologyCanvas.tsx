@@ -394,6 +394,9 @@ export function ResourceTopologyCanvas({
   }
 
   function revealFocusedCard(event: FocusEvent<HTMLDivElement>): void {
+    // Moving a partially visible card on pointer focus can put it outside
+    // the subsequent mouseup. Selection already reveals it after the click.
+    if (!event.target.matches(":focus-visible")) return;
     const card = event.target.closest(".resource-topology-node");
     if (card) revealCard(card);
   }

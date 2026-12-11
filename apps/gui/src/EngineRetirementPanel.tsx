@@ -44,7 +44,7 @@ export function EngineRetirementPanel({
     setBusy(true);
     setError("");
     try {
-      await client.admin.inventory.retireEngine(nodeId);
+      await client.admin.inventory.retireEngine(nodeId, "detach");
       setConfirm(false);
       await state.refresh();
       await onChange();
@@ -67,6 +67,8 @@ export function EngineRetirementPanel({
         <p role="status">等待设备查实本机安装。</p>
       ) : retirement?.phase === "waiting_for_restart" ? (
         <p role="status">等待 Windows 重启后查实引擎已移除。</p>
+      ) : retirement?.phase === "waiting_for_dependencies" ? (
+        <p role="status">安装仍被其他实例或本机任务使用，已保留。</p>
       ) : retirement?.disposition ? (
         <p role="status">{resultLabels[retirement.disposition]}。</p>
       ) : confirm ? (
@@ -77,7 +79,7 @@ export function EngineRetirementPanel({
             disabled={busy || !connected}
             onClick={() => void retire()}
           >
-            确认退役
+            确认解除托管
           </button>
           <button
             type="button"
@@ -93,7 +95,7 @@ export function EngineRetirementPanel({
           disabled={!connected || busy}
           onClick={() => setConfirm(true)}
         >
-          退役引擎
+          解除托管
         </button>
       )}
       {error ? <p role="alert">{error}</p> : null}

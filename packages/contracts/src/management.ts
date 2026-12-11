@@ -261,7 +261,6 @@ export const ManagementOverviewSchema = z
           name: z.string(),
           admission: z.string(),
           observedPower: z.string(),
-          hostObservation: z.string(),
           humanPresence: z.string(),
           capacity: amounts,
           claimed: amounts,

@@ -1,11 +1,16 @@
+import { requiresBeforeWake } from "@hitchlet/scheduling/queue";
 import { LeaseTiming } from "@hitchlet/leases";
 import type { LeaseUsageFacts } from "@hitchlet/contracts/lease-environment";
-import { dockerCapabilityMatches } from "@hitchlet/inventory";
 import {
-  HumanUsePolicySchema,
-  type HumanUsePolicy,
+  devicePresence,
+  hostPowerPermitsDelivery,
+  deviceSyncTimeoutMs,
+  dockerCapabilityMatches,
+} from "@hitchlet/inventory";
+import {
+  MachineBudgetSchema,
+  MachineResourcesSchema,
 } from "@hitchlet/contracts/admin";
-import { hostHeartbeatSchema } from "@hitchlet/contracts/internal";
 import {
   evaluateMachineAdmission,
   type MachineAdmissionContext,
@@ -25,11 +30,17 @@ const leaseTiming: LeaseTiming = new LeaseTiming();
  * is compared inside BEGIN IMMEDIATE before writing a claim or policy. Heartbeat updates
  * do not increment Machine.version, so entity-version CAS alone is insufficient. */
 const snapshotSql = `SELECT json_object(
- 'machine',(SELECT json_object('id',id,'name',name,'usageMode',usage_mode,'source',source,'admission',admission,'power',observed_power,'architecture',architecture,'version',version,'management',json(management_json)) FROM machines WHERE id=:machineId),
+ 'machine',(SELECT json_object('id',id,'name',name,'usageMode',usage_mode,'source',source,'admission',admission,'power',observed_power,'lifecycle',power_lifecycle,'review',power_review_id,'architecture',architecture,'version',version,'management',json(management_json)) FROM machines WHERE id=:machineId),
+ 'device',(SELECT json_object('seen',coalesce(device_live_seen_at_ms,-1),'presence',device_presence,'inventory',json_object('logicalCpu',json_extract(snapshot_json,'$.logicalCpu'),'memoryMiB',json_extract(snapshot_json,'$.memoryMiB'))) FROM host_enrollments WHERE machine_id=:machineId AND device_credential_hash IS NOT NULL),
+ 'transition',(SELECT id FROM operations WHERE machine_id=:machineId AND kind='environment.power' AND state IN('planned','running','unknown')),
  'pools',json((SELECT json_group_array(json_object('id',id,'parentAllocationId',parent_allocation_id,'capacity',json_object('cpuMillis',total_cpu_millis,'memoryMiB',total_memory_mib,'scratchMiB',total_scratch_mib),'reserve',json_object('cpuMillis',system_cpu_millis,'memoryMiB',system_memory_mib,'scratchMiB',system_scratch_mib),'version',version)) FROM (SELECT * FROM capacity_pools WHERE machine_id=:machineId ORDER BY id))),
  'nodes',json((SELECT json_group_array(json_object('id',id,'name',name,'poolId',pool_id,'admission',admission,'observedHealth',observed_health,'capabilities',json(capabilities_json),'config',json(config_json),'backendKind',backend_kind,'connectionRevisionId',cap_connection_revision,'engineId',cap_engine_id,'providerEvidence',json(cap_provider),'version',version,'observedAtMs',observed_at_ms)) FROM (SELECT n.*,pc.current_revision_id AS cap_connection_revision,ri.native_id AS cap_engine_id,r.evidence_json AS cap_provider FROM nodes n LEFT JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id LEFT JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id LEFT JOIN runtime_identities ri ON ri.id=r.verified_runtime_identity_id WHERE n.machine_id=:machineId ORDER BY n.id))),
  'allocations',json((SELECT json_group_array(json_object('id',id,'nodeId',node_id,'purpose',purpose,'backsChildPools',json(CASE WHEN EXISTS(
    SELECT 1 FROM hyperv_ubuntu_bases b WHERE b.allocation_id=allocation.id
+ ) THEN 'true' ELSE 'false' END),
+ 'engineRetiring',json(CASE WHEN EXISTS(
+   SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||allocation.node_id
+     AND o.state IN('planned','running')
  ) THEN 'true' ELSE 'false' END),
  'environmentKind',(SELECT environment_kind FROM image_artifacts WHERE id=allocation.image_artifact_id),
  'backingLease',json((SELECT json_object('state',l.state,'claimedAtMs',l.claimed_at_ms,'expiresAtMs',l.expires_at_ms,'releaseRequestedAtMs',b.release_requested_at_ms)
@@ -38,7 +49,8 @@ const snapshotSql = `SELECT json_object(
  'desiredState',desired_state,'observedState',observed_state,'cleanupStatus',cleanup_status,'version',version)) FROM (SELECT * FROM allocations WHERE machine_id=:machineId AND (id IN (SELECT allocation_id FROM capacity_claims WHERE state<>'released') OR id IN (SELECT parent_allocation_id FROM capacity_pools WHERE parent_allocation_id IS NOT NULL)) ORDER BY id) allocation)),
  'claims',json((SELECT json_group_array(json_object('id',id,'allocationId',allocation_id,'poolId',pool_id,'state',state,'resources',json_object('cpuMillis',cpu_millis,'memoryMiB',memory_mib,'scratchMiB',scratch_mib),'version',version)) FROM (SELECT c.* FROM capacity_claims c WHERE c.state<>'released' AND (c.allocation_id IN (SELECT id FROM allocations WHERE machine_id=:machineId) OR c.pool_id IN (SELECT id FROM capacity_pools WHERE machine_id=:machineId)) ORDER BY c.id))),
  'holds',json((SELECT json_group_array(json_object('id',id,'kind',kind,'reason',reason,'expiresAt',expires_at_ms)) FROM (SELECT * FROM holds WHERE machine_id=:machineId AND released_at_ms IS NULL ORDER BY id))),
- 'host',(SELECT json_object('heartbeat',json(s.heartbeat_json),'receivedAt',s.received_at_ms,'sessionEpoch',s.session_epoch,'agentId',s.agent_id,'bootId',s.agent_boot_id,'agentMachineId',a.machine_id,'status',a.status,'currentBootId',a.current_boot_id,'agentSessionEpoch',a.session_epoch,'acceptedControllerEpoch',a.accepted_controller_epoch) FROM machine_snapshots s LEFT JOIN agents a ON a.id=s.agent_id AND a.kind='host' WHERE s.machine_id=:machineId),
+ 'maintenance',(SELECT json_object('paused',paused,'diskState',disk_state,'recovering',recovery_json IS NOT NULL,'runtimeDisks',json((SELECT json_group_object(d.key,json(d.value)) FROM json_each(runtime_disks_json) d
+     WHERE d.key IN (SELECT id FROM nodes WHERE machine_id=:machineId)))) FROM system_maintenance WHERE singleton=1),
  'controllerEpoch',(SELECT controller_epoch FROM installations WHERE singleton=1)
 ) AS material`;
 // Positional bindings are the worker protocol. Every occurrence binds the same machine.
@@ -47,7 +59,29 @@ const machineParameters = (id: string) =>
   Array<string>(snapshotSql.split(":machineId").length - 1).fill(id);
 
 type Material = {
+  transition: string | null;
+  device: {
+    seen: number;
+    presence: string;
+    inventory: { logicalCpu: number; memoryMiB: number } | null;
+  } | null;
+  maintenance: {
+    paused: number;
+    diskState: string;
+    recovering: number;
+    runtimeDisks: Record<
+      string,
+      {
+        state: string;
+        observedAtMs: number;
+        availableMiB: number;
+        reserveMiB: number;
+      }
+    >;
+  } | null;
   machine: {
+    lifecycle: string;
+    review: string | null;
     id: string;
     name: string;
     source: "local" | "cloud";
@@ -56,16 +90,16 @@ type Material = {
     power: string;
     architecture: string;
     version: number;
-    management: { humanUsePolicy?: unknown };
+    management: { budget?: unknown; deviceBindingRequired?: true };
   } | null;
   pools: MachineAdmissionContext["pools"];
   nodes: (Omit<
     MachineAdmissionContext["nodes"][number],
-    "manualInventory" | "capabilityExpiresAtMs" | "capabilityProofValid"
+    "capabilityExpiresAtMs" | "capabilityProofValid"
   > & {
     version: number;
-    capabilities: { admissionMode?: string; expiresAt?: string };
-    config: { executionMode?: string };
+    capabilities: { capacity?: unknown; expiresAt?: string };
+    config: { executionMode?: string; rootCapacityLimit?: unknown };
     backendKind: string;
     connectionRevisionId: string | null;
     engineId: string | null;
@@ -80,18 +114,6 @@ type Material = {
   holds: (MachineAdmissionContext["holds"][number] & {
     expiresAt: number | null;
   })[];
-  host: {
-    heartbeat: unknown;
-    receivedAt: number;
-    sessionEpoch: number;
-    agentId: string;
-    bootId: string;
-    agentMachineId: string;
-    status: string;
-    currentBootId: string;
-    agentSessionEpoch: number;
-    acceptedControllerEpoch: number;
-  } | null;
   controllerEpoch: number | null;
 };
 export type MachineAdmissionSnapshot = {
@@ -113,35 +135,24 @@ export async function loadMachineAdmission(
   const data = JSON.parse(row.material) as Material;
   if (!data.machine) throw new ApplicationError("not_found");
   const management = data.machine.management;
-  const rawPolicy =
-    management && typeof management === "object"
-      ? management.humanUsePolicy
+  const budget = MachineBudgetSchema.parse(management?.budget ?? {});
+  const inventory = data.device?.inventory;
+  const deviceInventory =
+    inventory &&
+    Number.isSafeInteger(inventory.logicalCpu) &&
+    inventory.logicalCpu > 0 &&
+    Number.isSafeInteger(inventory.memoryMiB) &&
+    inventory.memoryMiB > 0
+      ? inventory
       : undefined;
-  const policy = HumanUsePolicySchema.safeParse(rawPolicy);
-  let observation: MachineAdmissionContext["observation"] = null;
-  if (data.host) {
-    const parsed = hostHeartbeatSchema.safeParse(data.host.heartbeat);
-    if (parsed.success) {
-      const h = data.host;
-      observation = {
-        snapshot: parsed.data.snapshot,
-        receivedAtMs: h.receivedAt,
-        revoked: h.status === "disabled",
-        authenticated:
-          h.status === "active" &&
-          h.agentMachineId === machineId &&
-          parsed.data.snapshot.machineId === machineId &&
-          h.agentId === parsed.data.snapshot.agentId &&
-          h.bootId === parsed.data.snapshot.bootId &&
-          h.currentBootId === h.bootId &&
-          h.sessionEpoch > 0 &&
-          h.sessionEpoch === h.agentSessionEpoch &&
-          parsed.data.sessionEpoch === h.sessionEpoch &&
-          parsed.data.controllerEpoch === data.controllerEpoch &&
-          h.acceptedControllerEpoch === data.controllerEpoch,
-      };
-    }
-  }
+  const maintenance = data.maintenance;
+  const maintenanceReason = db.writeFailure?.()
+    ? "controller_read_only"
+    : maintenance?.paused ||
+        maintenance?.recovering ||
+        maintenance?.diskState !== "healthy"
+      ? "controller_maintenance"
+      : undefined;
   return {
     material: row.material,
     data,
@@ -149,30 +160,100 @@ export async function loadMachineAdmission(
       machineId,
       source: data.machine.source,
       admission: data.machine.admission,
-      power: data.machine.power,
-      policy: policy.success ? policy.data : null,
-      policyInvalid: rawPolicy !== undefined && !policy.success,
-      pools: data.pools,
-      nodes: data.nodes.map((n) => ({
-        ...n,
-        manualInventory:
-          n.capabilities?.admissionMode === "constant_online_manual_inventory",
-        ...(n.backendKind === "docker" && n.config.executionMode === "docker"
+      usageMode: data.machine.usageMode,
+      budget,
+      deviceBindingRequired:
+        data.device === null && management?.deviceBindingRequired === true,
+      ...(maintenanceReason ? { maintenanceReason } : {}),
+      power:
+        !data.machine.review &&
+        !data.transition &&
+        hostPowerPermitsDelivery(
+          data.machine.lifecycle,
+          data.machine.power,
+          data.device?.seen ?? null,
+          now,
+        )
+          ? "on"
+          : "unavailable",
+      ...(data.device
+        ? {
+            devicePresence: devicePresence(
+              data.device.seen,
+              data.device.presence,
+              now,
+            ),
+            deviceValidBeforeMs: data.device.seen + deviceSyncTimeoutMs,
+          }
+        : {}),
+      pools: data.pools.map((pool) =>
+        deviceInventory && pool.parentAllocationId === null
           ? {
-              capabilityProofValid: dockerCapabilityMatches(n.capabilities, {
-                connectionRevisionId: n.connectionRevisionId,
-                engineId: n.engineId,
-                architecture: data.machine!.architecture,
-                providerEvidence: n.providerEvidence,
-                capacity: data.pools.find((p) => p.id === n.poolId)?.capacity,
-              }),
+              ...pool,
+              capacity: {
+                ...pool.capacity,
+                cpuMillis: Math.min(
+                  pool.capacity.cpuMillis,
+                  deviceInventory.logicalCpu * 1000,
+                ),
+                memoryMiB: Math.min(
+                  pool.capacity.memoryMiB,
+                  deviceInventory.memoryMiB,
+                ),
+              },
             }
-          : {}),
-        capabilityExpiresAtMs:
-          typeof n.capabilities?.expiresAt === "string"
-            ? Date.parse(n.capabilities.expiresAt)
-            : null,
-      })),
+          : pool,
+      ),
+      nodes: data.nodes.map((node) => {
+        const limit = MachineResourcesSchema.safeParse(
+          node.capabilities?.capacity,
+        );
+        const rootLimit = MachineResourcesSchema.safeParse(
+          node.config?.rootCapacityLimit,
+        );
+        const disk = maintenance?.runtimeDisks[node.id];
+        const diskFresh =
+          disk && disk.observedAtMs <= now && disk.observedAtMs + 30_000 >= now;
+        const diskIssue =
+          diskFresh && disk.state !== "healthy"
+            ? "runtime_disk_unavailable"
+            : (!diskFresh && node.config.executionMode === "docker") ||
+                (disk && !diskFresh)
+              ? "runtime_disk_unknown"
+              : undefined;
+        return {
+          ...node,
+          ...(limit.success ? { capacityLimit: limit.data } : {}),
+          ...(rootLimit.success ? { rootCapacityLimit: rootLimit.data } : {}),
+          ...(diskIssue ? { availabilityReasons: [diskIssue] } : {}),
+          ...(diskFresh && !diskIssue
+            ? {
+                diskValidBeforeMs: disk.observedAtMs + 30_001,
+                diskAvailableMiB: Math.max(
+                  0,
+                  disk.availableMiB - disk.reserveMiB,
+                ),
+              }
+            : {}),
+          ...(node.backendKind === "docker" &&
+          node.config.executionMode === "docker"
+            ? {
+                capabilityProofValid:
+                  limit.success &&
+                  dockerCapabilityMatches(node.capabilities, {
+                    connectionRevisionId: node.connectionRevisionId,
+                    engineId: node.engineId,
+                    architecture: data.machine!.architecture,
+                    providerEvidence: node.providerEvidence,
+                  }),
+              }
+            : {}),
+          capabilityExpiresAtMs:
+            typeof node.capabilities?.expiresAt === "string"
+              ? Date.parse(node.capabilities.expiresAt)
+              : null,
+        };
+      }),
       allocations: data.allocations.map(({ backingLease, ...allocation }) => ({
         ...allocation,
         childAdmissionUntilMs:
@@ -192,7 +273,6 @@ export async function loadMachineAdmission(
               )
             : h.reason,
         })),
-      observation,
     },
   };
 }
@@ -209,6 +289,48 @@ export function machineAdmissionFence(
       snapshot.material,
     ],
     expectChanges: 1,
+  };
+}
+/** Evaluate every coalesced waiter against one current capacity snapshot.
+ * Bind the eligible Ticket/node pairs to the same snapshot at dispatch. */
+export async function prepareWakeAdmission(
+  db: Storage,
+  operationId: string,
+  machineId: string,
+  now: number,
+) {
+  const snapshot = await loadMachineAdmission(db, machineId, now);
+  const waiters = await db.all<{
+    id: string;
+    node_id: string;
+    requested_cpu_millis: bigint;
+    requested_memory_mib: bigint;
+    requested_scratch_mib: bigint;
+  }>(
+    `SELECT t.id,json_extract(o.result_json,'$.targets.'||t.id) node_id,
+       t.requested_cpu_millis,t.requested_memory_mib,t.requested_scratch_mib
+     FROM operations o JOIN json_each(o.result_json,'$.waiting') w JOIN tickets t ON t.id=w.value
+     WHERE o.id=? AND o.machine_id=? AND t.phase='queued' AND t.queue_deadline_ms>?`,
+    [operationId, machineId, now],
+  );
+  const eligible: Record<string, string> = {};
+  for (const w of waiters) {
+    const evaluation = evaluateMachineAdmission(
+      snapshot.context,
+      now,
+      w.node_id,
+      {
+        cpuMillis: Number(w.requested_cpu_millis),
+        memoryMiB: Number(w.requested_memory_mib),
+        scratchMiB: Number(w.requested_scratch_mib),
+      },
+    );
+    if (!evaluation.reasonCodes.some(requiresBeforeWake))
+      eligible[w.id] = w.node_id;
+  }
+  return {
+    fence: machineAdmissionFence(snapshot),
+    targets: JSON.stringify(eligible),
   };
 }
 export async function prepareMachineAdmission(
@@ -234,20 +356,5 @@ export async function prepareMachineAdmission(
     ...fence,
     sql: fence.sql + ` AND max(?,${sqliteCurrentTimeMs}) < ?`,
     params: [...(fence.params ?? []), now, validBeforeMs],
-  };
-}
-export function policyContext(
-  snapshot: MachineAdmissionSnapshot,
-  policy: HumanUsePolicy,
-) {
-  return {
-    ...snapshot.context,
-    policy,
-    policyInvalid: false,
-    pools: snapshot.context.pools.map((p) =>
-      p.parentAllocationId === null
-        ? { ...p, reserve: policy.systemReserve }
-        : p,
-    ),
   };
 }

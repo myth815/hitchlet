@@ -13,18 +13,38 @@ import (
 )
 
 type deviceInventory struct {
-	Name          string                 `json:"name"`
-	OS            string                 `json:"os"`
-	Version       string                 `json:"version"`
-	Architecture  string                 `json:"architecture"`
-	CPU           string                 `json:"cpu"`
-	LogicalCPU    int                    `json:"logicalCpu"`
-	MemoryMiB     uint64                 `json:"memoryMiB"`
-	DiskMiB       uint64                 `json:"diskMiB"`
-	Addresses     []string               `json:"addresses"`
+	Name          string         `json:"name"`
+	OS            string         `json:"os"`
+	Version       string         `json:"version"`
+	Architecture  string         `json:"architecture"`
+	CPU           string         `json:"cpu"`
+	LogicalCPU    int            `json:"logicalCpu"`
+	MemoryMiB     uint64         `json:"memoryMiB"`
+	DiskMiB       uint64         `json:"diskMiB"`
+	ACRecovery    acRecoveryMode `json:"acRecovery,omitempty"`
+	WolInterfaces []wolInterface `json:"wolInterfaces,omitempty"`
+	Addresses     []string       `json:"addresses"`
+	CollectedAt   string         `json:"collectedAt"`
+	engineInventory
+}
+
+type engineInventory struct {
 	Backends      []string               `json:"backends"`
-	CollectedAt   string                 `json:"collectedAt"`
 	DockerEngines []observedDockerEngine `json:"dockerEngines,omitempty"`
+}
+
+func observeEngineInventory(ctx context.Context) engineInventory {
+	engines := engineInventory{
+		Backends:      []string{},
+		DockerEngines: observeDockerEngines(ctx),
+	}
+	if len(engines.DockerEngines) > 0 {
+		engines.Backends = append(engines.Backends, "docker")
+	}
+	if vm := observeVMEngine(ctx); vm != "" {
+		engines.Backends = append(engines.Backends, vm)
+	}
+	return engines
 }
 
 func deviceCommandOutput(ctx context.Context, name string, args ...string) (string, error) {
@@ -40,7 +60,7 @@ func collectDeviceInventory(ctx context.Context) (deviceInventory, error) {
 	inventory := deviceInventory{
 		Name: name, OS: runtime.GOOS, Architecture: runtime.GOARCH,
 		LogicalCPU: runtime.NumCPU(), CPU: runtime.GOARCH,
-		Addresses: []string{}, Backends: []string{},
+		Addresses:   []string{},
 		CollectedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if inventory.OS == "darwin" {
@@ -63,9 +83,27 @@ func collectDeviceInventory(ctx context.Context) (deviceInventory, error) {
 	if len(inventory.Addresses) > 64 {
 		inventory.Addresses = inventory.Addresses[:64]
 	}
-	inventory.DockerEngines = observeDockerEngines(ctx)
-	if len(inventory.DockerEngines) > 0 {
-		inventory.Backends = append(inventory.Backends, "docker")
-	}
+	inventory.engineInventory = observeEngineInventory(ctx)
+	inventory.collectPowerInventory(ctx)
 	return inventory, nil
+}
+
+func observeEngineChanges(ctx context.Context, reports chan<- engineInventory) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			probe, stop := context.WithTimeout(ctx, 10*time.Second)
+			inventory := observeEngineInventory(probe)
+			stop()
+			select {
+			case reports <- inventory:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
 }

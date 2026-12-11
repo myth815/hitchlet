@@ -1,4 +1,7 @@
-import { EngineRetirementSchema } from "@hitchlet/contracts/admin";
+import {
+  EngineRetirementRequestSchema,
+  EngineRetirementSchema,
+} from "@hitchlet/contracts/admin";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { EngineRetirementService } from "../../workflows/manage-platform/engine-retirement.js";
@@ -24,7 +27,11 @@ export function registerEngineRetirementRoutes(
   app.post(path, async (request, reply) => {
     const actor = await requireAdmin(request, true);
     const { nodeId } = parseInput(params, request.params);
-    const receipt = await service.start(nodeId, actor.consumerId);
+    const { action } = parseInput(
+      EngineRetirementRequestSchema,
+      request.body ?? {},
+    );
+    const receipt = await service.start(nodeId, actor.consumerId, action);
     wake();
     return reply
       .code(202)

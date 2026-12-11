@@ -16,7 +16,7 @@ import type {
   PreparedTicketCommand,
   TicketCommandResult,
 } from './public';
-import type { Allocation, AllocationOwner, OwnedResourceRef, RuntimeIdentity, Consumer, ConsumerAuthorization, FrozenStorageGrant, NetworkDestination, MachineSnapshot } from './domain';
+import type { Allocation, AllocationOwner, OwnedResourceRef, RuntimeIdentity, Consumer, ConsumerAuthorization, FrozenStorageGrant, NetworkDestination } from './domain';
 import type { AcceptedLeaseRequest, EventCursor, ResourceEvent } from './public';
 import type { StorageProtocol } from './common';
 import type {
@@ -35,7 +35,6 @@ import type {
   AgentCommand,
   AgentCommandResult,
   LocalStopTarget,
-  ShutdownAcceptedReceipt,
   NativeProviderPayloads,
   NativeProviderResults,
   NativeProviderCommand,
@@ -88,7 +87,7 @@ type PendingRenewal = Extract<LeaseRenewalView, {
 type ConfirmedMustHaveReceipt = Assert<Equal<ConfirmedRenewal['confirmedReceipt'], RenewReceipt>>;
 type PendingMustNotHaveReceipt = Assert<Equal<PendingRenewal['confirmedReceipt'], null>>;
 type ReadyHasActiveLease = Assert<Equal<ReadyTicketView['lease'], ActiveLeaseView>>;
-type SDKRenewOnlyReturnsConfirmed = Assert<Equal<Awaited<ReturnType<ComputeClient['tickets']['renew']>>, RenewReceipt>>;
+type AutomaticRenewalIsInternal = Assert<Not<Extends<'renew', keyof ComputeClient['tickets']>>>;
 // 互斥归属和后端身份组合。
 type ValidValidationOwner = Assert<Extends<{
   purpose: 'validation';
@@ -136,15 +135,7 @@ type ExplicitPortsNotEmpty = Assert<Not<Extends<{
   protocol: 'tcp';
   ports: readonly [];
 }, NetworkDenyRule>>>;
-type PowerCommit = Extract<AgentCommand, {
-  kind: 'power.commit';
-}>;
-type PowerOutput = Extract<AgentCommandResult<PowerCommit>, {
-  phase: 'succeeded';
-}>['output'];
-type PowerAcceptsShutdownReceipt = Assert<Extends<OperationResult<ShutdownAcceptedReceipt>, PowerOutput>>;
-type PowerRejectsCreateReceipt = Assert<Not<Extends<OperationResult<CreateReceipt>, PowerOutput>>>;
-type InterimReplyHasNoOutput = Assert<Equal<Extract<AgentCommandResult<PowerCommit>, {
+type InterimReplyHasNoOutput = Assert<Equal<Extract<AgentCommandResult<AgentCommand>, {
   phase: 'accepted' | 'running';
 }>['output'], null>>;
 type NativeActionsHaveAllResults = Assert<Equal<keyof NativeProviderPayloads, keyof NativeProviderResults>>;
@@ -161,5 +152,4 @@ type ReservationMayAwaitResolution = Assert<Extends<null, Allocation['resolvedPr
 type ProviderCannotCreateWithoutResolution = Assert<Not<Extends<null, ProvisionPlan['resolved']>>>;
 type EventCursorIsLosslessString = Assert<Equal<ResourceEvent['id'], EventCursor>>;
 type FrozenStorageProtocolIsExplicit = Assert<Equal<FrozenStorageGrant['protocol'], StorageProtocol>>;
-type HostSnapshotStatesAreExplicit = Assert<Equal<MachineSnapshot['probeStatus'], 'complete' | 'partial' | 'failed'>>;
 type EmptyEgressPortRuleIsRejected = Assert<Not<Extends<readonly [], NetworkDestination['ports']>>>;

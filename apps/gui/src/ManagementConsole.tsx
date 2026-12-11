@@ -483,10 +483,6 @@ export function ManagementConsole({
                   {m.name} · {m.admission} · 电源账本 {m.observedPower}
                 </b>
                 <p>
-                  Host {m.hostObservation} · 人 {m.humanPresence}
-                  ；未知不视为无人。
-                </p>
-                <p>
                   总预算 {m.capacity.cpuMillis}m / {m.capacity.memoryMiB} MiB /{" "}
                   {m.capacity.scratchMiB} MiB · 已占 {m.claimed.cpuMillis}m /{" "}
                   {m.claimed.memoryMiB} MiB / {m.claimed.scratchMiB} MiB ·

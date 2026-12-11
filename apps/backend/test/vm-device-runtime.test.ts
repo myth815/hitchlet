@@ -3,10 +3,8 @@ import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import WebSocket from "ws";
-import { hostEnrollmentSecretRef } from "@hitchlet/inventory";
-import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import { DeviceChannelStateSchema } from "@hitchlet/contracts/admin";
 import { openStorage } from "@hitchlet/sqlite";
 import {
@@ -17,15 +15,12 @@ import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import {
   SQLiteHostEnrollmentStore,
   SQLiteHostRetirementStore,
-  SQLiteLegacySshHandoffStore,
 } from "@hitchlet/sqlite/inventory";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { DeviceChannels } from "../src/bootstrap/device-channels.js";
 import { DeviceVmRuntime } from "../src/bootstrap/providers/runtime/device-vm-runtime.js";
-
-import { LegacySshHandoff } from "../src/workflows/manage-platform/legacy-ssh-handoff.js";
 
 const runtimes = [
   {
@@ -52,20 +47,13 @@ const runtimes = [
     },
   },
 ] as const;
-it.each([
-  ...runtimes.flatMap((runtime) =>
-    [false, true].map((adopt) => ({
-      ...runtime,
-      adopt,
-      legacy: false,
-      manualCleanup: false,
-    })),
+it.each(
+  runtimes.flatMap((runtime) =>
+    [false, true].map((adopt) => ({ ...runtime, adopt })),
   ),
-  { ...runtimes[1], adopt: true, legacy: true, manualCleanup: false },
-  { ...runtimes[1], adopt: true, legacy: true, manualCleanup: true },
-])(
-  "keeps the original $backend VM binding during cutover and force recovery (adoption=$adopt, legacy SSH=$legacy, manual cleanup=$manualCleanup)",
-  async ({ backend, os, facts, adopt, legacy, manualCleanup }) => {
+)(
+  "keeps the original $backend VM binding during cutover and force recovery (adoption=$adopt)",
+  async ({ backend, os, facts, adopt }) => {
     const directory = await mkdtemp(
       join(tmpdir(), "hitchlet-vm-device-runtime-"),
     );
@@ -105,7 +93,6 @@ it.each([
 
     let socket: WebSocket | undefined;
     let replacementSocket: WebSocket | undefined;
-    let reconcileRetiredLegacy: (() => Promise<void>) | undefined;
     try {
       const address = (
         await app.listen({ host: "127.0.0.1", port: 0 })
@@ -164,36 +151,6 @@ it.each([
             params: [deviceMachineId],
           },
         ]);
-      }
-      const sshEnrollment = randomUUID();
-      const sshIdentity = randomUUID();
-      const sshAccount = {
-        username: "hitchlet",
-        platform: "windows",
-        principal: "S-1-5-21-456",
-        marker: randomUUID(),
-      };
-      const sshKey = new HostEnrollmentSshConnection().generateKeyPair();
-      const oldRef = hostEnrollmentSecretRef(sshEnrollment);
-      if (legacy) {
-        await secrets.getOrCreate(oldRef, () => JSON.stringify(sshKey));
-        await storage.run(
-          "INSERT INTO host_enrollments(id,host_identity,attachment_json,machine_id,snapshot_json) VALUES(?,?,?,?,?)",
-          [
-            sshEnrollment,
-            sshIdentity,
-            JSON.stringify({
-              identity: sshIdentity,
-              name: "Old Windows host",
-              host: "192.0.2.3",
-              port: 22,
-              hostKey: "ssh-ed25519 AAAAAAAA",
-              account: sshAccount,
-            }),
-            machineId,
-            JSON.stringify({ ...inventory, name: "Old Windows host" }),
-          ],
-        );
       }
       await storage.batchTransaction([
         {
@@ -426,6 +383,11 @@ it.each([
             ],
           }
         : { ...listed, transport: "http" };
+      if (adopt)
+        await storage.run(
+          "UPDATE machines SET management_json=json_set(management_json,'$.deviceBindingRequired',json('true')) WHERE id=?",
+          [machineId],
+        );
       const post = () =>
         app.inject({
           method: "POST",
@@ -514,103 +476,17 @@ it.each([
         connectionRevisionId: string;
       }>();
       expect(connectionRevisionId).not.toBe(frozen);
-      expect(await list()).toEqual([
-        {
-          ...listed,
-          transport: "device",
-          ...(legacy ? { sshHandoff: "waiting" } : {}),
-        },
-      ]);
-      if (legacy) {
-        const enrollmentStore = new SQLiteHostEnrollmentStore(storage);
-        expect(await enrollmentStore.find(sshEnrollment)).toMatchObject({
-          retirement: "retired",
-          machineId: null,
-        });
-        const cleanupChannel = new DeviceChannels();
-        let confirmed = false;
-        const cleanup = vi
-          .spyOn(cleanupChannel, "call")
-          .mockImplementation(async (target, command, _signal, options) => {
-            expect(target).toBe(enrollment.id);
-            expect(command(randomUUID()).type).toBe("host.legacy_ssh_cleanup");
-            expect(options.request).toMatchObject({
-              identity: sshIdentity,
-              account: sshAccount,
-              publicKeys: [sshKey.publicKey],
-            });
-            return options.decode({
-              phase: confirmed ? "completed" : "waiting",
-            });
-          });
-        let checkAt = Date.now() + 50_000;
-        const handoff = new LegacySshHandoff(
-          new SQLiteLegacySshHandoffStore(storage),
-          new SQLiteHostRetirementStore(storage),
-          cleanupChannel,
-          secrets,
-          () => undefined,
-          () => checkAt,
-        );
-        expect((await app.inject("/join/CleanMachine.sh")).statusCode).toBe(
-          200,
-        );
-        expect((await app.inject("/join/RegisterMachine.sh")).statusCode).toBe(
-          404,
-        );
-        if (manualCleanup) {
-          reconcileRetiredLegacy = async () => {
-            checkAt += 60_000;
-            await handoff.reconcile();
-            expect(cleanup).not.toHaveBeenCalled();
-            expect(
-              await storage.get(
-                "SELECT state,json_extract(result_json,'$.phase') AS phase FROM operations WHERE kind='host.legacy_ssh_handoff' AND machine_id=?",
-                [machineId],
-              ),
-            ).toEqual({ state: "succeeded", phase: "manual_cleanup" });
-            expect(
-              await secrets.get(oldRef).then(
-                () => true,
-                () => false,
-              ),
-            ).toBe(false);
-            expect(
-              (
-                await app.inject({
-                  method: "POST",
-                  url: "/v1/host-enrollments/retired-grants",
-                  headers: { "content-type": "text/plain" },
-                  payload: sshIdentity,
-                })
-              ).body,
-            ).toContain(sshKey.publicKey);
-          };
-        } else {
-          await handoff.reconcile();
-          expect(cleanup).toHaveBeenCalledTimes(1);
-          expect(await secrets.get(oldRef)).toBe(JSON.stringify(sshKey));
-          const fallback = await app.inject({
-            method: "POST",
-            url: "/v1/host-enrollments/retired-grants",
-            headers: { "content-type": "text/plain" },
-            payload: sshIdentity,
-          });
-          expect(fallback.statusCode).toBe(200);
-          expect(fallback.body).toContain(sshKey.publicKey);
-          confirmed = true;
-          checkAt += 60_000;
-          await handoff.reconcile();
-          await expect(secrets.get(oldRef)).rejects.toThrow();
-          expect(await list()).toEqual([
-            { ...listed, transport: "device", sshHandoff: "completed" },
-          ]);
-        }
-      }
+      expect(await list()).toEqual([{ ...listed, transport: "device" }]);
       expect((await (adopt ? post() : switchUsing(namespace))).json()).toEqual({
         connectionRevisionId,
       });
       if (adopt) {
+        expect(
+          await storage.get(
+            "SELECT json_extract(management_json,'$.deviceBindingRequired') AS pending FROM machines WHERE id=?",
+            [machineId],
+          ),
+        ).toEqual({ pending: null });
         expect(
           await storage.get("SELECT id FROM machines WHERE id=?", [
             deviceMachineId,
@@ -908,7 +784,6 @@ it.each([
             [replacementMachineId],
           ),
         ).toEqual({ cpu: 4000n, memory: 4096n });
-        await reconcileRetiredLegacy?.();
       }
     } finally {
       replacementSocket?.terminate();

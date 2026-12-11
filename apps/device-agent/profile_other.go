@@ -4,10 +4,7 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"fmt"
-	"os"
-	"sync"
+
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
@@ -22,29 +19,20 @@ type deviceBoot struct {
 	at time.Time
 }
 
-var nativeDeviceBoot = sync.OnceValues(func() (deviceBoot, error) {
+func nativeDeviceBoot() (deviceBoot, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	seconds, err := host.BootTimeWithContext(ctx)
 	if err != nil {
 		return deviceBoot{}, err
 	}
-	name, err := os.Hostname()
-	if err != nil {
-		return deviceBoot{}, err
-	}
-	hash := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", name, seconds)))
-	hash[6] = hash[6]&0x0f | 0x50
-	hash[8] = hash[8]&0x3f | 0x80
-	return deviceBoot{
-		id: fmt.Sprintf("%x-%x-%x-%x-%x", hash[0:4], hash[4:6], hash[6:8], hash[8:10], hash[10:16]),
-		at: time.Unix(int64(seconds), 0),
-	}, nil
-})
+	id := systemBootID()
+	return deviceBoot{id: id, at: time.Unix(int64(seconds), 0)}, nil
+}
 
 func sampleDeviceProfile(revision int) *deviceProfileSample {
 	boot, err := nativeDeviceBoot()
-	if err != nil {
+	if err != nil || boot.id == "" {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

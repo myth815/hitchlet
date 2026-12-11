@@ -31,12 +31,16 @@ export class RemoteClient {
     );
   }
 
-  desktopProtocol(machineId: string) {
+  async desktopProtocol(machineId: string) {
+    return (await this.desktopConfiguration(machineId)).protocol;
+  }
+
+  desktopConfiguration(machineId: string) {
     return this.http.request(
       "/v1/admin/devices/" + encodeURIComponent(machineId) + "/remote-desktop",
       "GET",
       undefined,
-      (body) => ConfiguredDesktopSchema.parse(body).protocol,
+      (body) => ConfiguredDesktopSchema.parse(body),
     );
   }
 

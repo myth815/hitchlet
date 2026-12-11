@@ -524,7 +524,7 @@ CREATE TABLE allocations (
   machine_id TEXT NOT NULL REFERENCES machines(id) ON DELETE RESTRICT,
   node_id TEXT NOT NULL,
   runtime_identity_id TEXT NOT NULL REFERENCES runtime_identities(id) ON DELETE RESTRICT,
-  -- Reservation may wake an offline node before it can inspect source paths.
+  -- Demand wakes the original node while the Ticket is queued. Reservation requires readiness.
   -- Set exactly once after live verification, before the first tenant create.
   resolved_provision_contract_id TEXT REFERENCES resolved_provision_contracts(id) ON DELETE RESTRICT,
   image_artifact_id TEXT NOT NULL REFERENCES image_artifacts(id) ON DELETE RESTRICT,
@@ -706,16 +706,26 @@ CREATE UNIQUE INDEX operations_installation_step
 
 -- A pending proposal does not extend Lease.expires_at_ms. Final acknowledgement
 -- rechecks Lease CAS, Ticket state and claim_by_ms in one short transaction.
-CREATE UNIQUE INDEX machine_plug_binding_id ON machines(json_extract(management_json,'$.smartPlugBinding.id'))
-  WHERE json_extract(management_json,'$.smartPlugBinding.id') IS NOT NULL;
-CREATE UNIQUE INDEX machine_plug_device_id ON machines(json_extract(management_json,'$.smartPlugBinding.device.deviceId'))
-  WHERE json_extract(management_json,'$.smartPlugBinding.device.deviceId') IS NOT NULL;
-CREATE UNIQUE INDEX machine_plug_mac ON machines(lower(json_extract(management_json,'$.smartPlugBinding.device.macAddress')))
-  WHERE json_extract(management_json,'$.smartPlugBinding.device.macAddress') IS NOT NULL;
--- Dry-run mutex is isolated from allocation workers. Future real power intents share this fence.
-CREATE UNIQUE INDEX machine_active_power_intent ON operations(machine_id)
-  WHERE machine_id IS NOT NULL AND kind LIKE 'power.%' AND state IN ('planned','running','unknown');
+ALTER TABLE machines ADD COLUMN energy_settings_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(energy_settings_json));
+ALTER TABLE machines ADD COLUMN energy_idle_since_ms INTEGER;
+ALTER TABLE machines ADD COLUMN power_stop_reason TEXT CHECK(power_stop_reason IN ('manual','energy'));
+ALTER TABLE machines ADD COLUMN power_review_id TEXT REFERENCES operations(id);
 
+CREATE UNIQUE INDEX energy_meter_identity ON machines(json_extract(energy_settings_json,'$.plug.deviceId'))
+ WHERE json_extract(energy_settings_json,'$.plug.deviceId') IS NOT NULL;
+CREATE UNIQUE INDEX environment_power_active ON operations(machine_id)
+ WHERE kind='environment.power' AND state IN ('planned','running','unknown');
+CREATE UNIQUE INDEX allocation_power_active ON operations(allocation_id)
+ WHERE kind='environment.power' AND state IN ('planned','running','unknown');
+CREATE TABLE power_samples(
+ machine_id TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+ device_id TEXT NOT NULL, at_ms INTEGER NOT NULL, watts REAL CHECK(watts IS NULL OR watts>=0),
+ PRIMARY KEY(machine_id,at_ms)
+) STRICT;
+CREATE INDEX power_sample_retention ON power_samples(at_ms);
+-- Brief work or holds entirely between policy ticks also break continuous idle.
+CREATE TRIGGER reset_idle_on_claim AFTER INSERT ON capacity_claims WHEN NEW.state<>'released'
+BEGIN UPDATE machines SET energy_idle_since_ms=NULL WHERE id=(SELECT machine_id FROM capacity_pools WHERE id=NEW.pool_id); END;
 CREATE TABLE lease_renewals (
   id TEXT PRIMARY KEY,
   lease_id TEXT NOT NULL REFERENCES leases(id) ON DELETE RESTRICT,
@@ -766,6 +776,9 @@ CREATE TABLE holds (
   expires_at_ms INTEGER CHECK (expires_at_ms IS NULL OR expires_at_ms > created_at_ms),
   released_at_ms INTEGER
 ) STRICT;
+
+CREATE TRIGGER reset_idle_on_hold AFTER INSERT ON holds
+BEGIN UPDATE machines SET energy_idle_since_ms=NULL WHERE id=NEW.machine_id; END;
 
 CREATE TABLE idempotency_keys (
   consumer_id TEXT NOT NULL REFERENCES consumers(id) ON DELETE RESTRICT,
@@ -1063,12 +1076,11 @@ COMMIT;
 -- 11. Admin revoke atomically sets termination reason, advances control_version,
 --     revokes the Lease, cancels pending renewals, and enqueues cleanup + audit.
 -- 12. off_expected is controller-owned evidence of accepted normal shutdown,
---     not an observed power fact. WOL after its guard requires the same cycle,
---     no contradictory fresh observation and a validated wake capability.
---     Smart-plug fault recovery is a separate machine Operation. Its exact
---     binding, off readback, restore-not-before time and restore-on obligation
---     survive Ticket cancellation and controller restart. Normal idle shutdown
---     never upgrades to forced AC removal. Claims remain occupied until proof.
+--     not a confirmed loss of power. Only an energy stop with a configured
+--     start path and eligible queued demand can trigger automatic wake.
+--     A force restart records the original plug and restore responsibility
+--     before cutting power. Normal idle shutdown never escalates to forced
+--     AC removal. Claims remain occupied until cleanup is verified.
 -- 13. RuntimeAgent installs/verifies network policy from frozen profile+platform
 --     baseline before starting tenant code. Policy rules remain managed owned
 --     resources until teardown; inability to verify is a fail-closed barrier.

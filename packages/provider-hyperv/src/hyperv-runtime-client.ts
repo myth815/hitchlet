@@ -66,6 +66,14 @@ export class HyperVRuntimeHttpClient {
     this.now = options.now ?? Date.now;
   }
 
+  power(
+    identity: HyperVAllocationIdentity,
+    target: string,
+    action: Extract<HyperVRuntimeAction, { kind: "power" }>["action"],
+  ): Promise<HyperVInspection> {
+    return this.action({ kind: "power", identity, target, action });
+  }
+
   inspect(
     identity: HyperVAllocationIdentity,
     expectedVmId?: string,

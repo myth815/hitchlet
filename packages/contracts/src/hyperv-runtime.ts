@@ -1,3 +1,4 @@
+import { InstancePowerActionSchema } from "./energy.js";
 import { z } from "zod";
 import {
   vmAllocationIdentitySchema,
@@ -213,6 +214,14 @@ import {
   hyperVInteractiveReceiptSchema,
 } from "./hyperv-interactive.js";
 export const hyperVRuntimeActionSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("power"),
+      identity: vmAllocationIdentitySchema,
+      target: z.string().min(1).max(256),
+      action: InstancePowerActionSchema,
+    })
+    .strict(),
   z
     .object({
       kind: z.literal("console.credentials"),

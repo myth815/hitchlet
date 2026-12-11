@@ -52,7 +52,6 @@ function qualificationInput(): DockerQualificationInput
     foundStorageRevisionIds: ["storage-revision"],
     runtimeConfigured: true,
     capacity: { cpuMillis: 4000, memoryMiB: 8192, scratchMiB: 4096 },
-    previousAdmissionMode: "observed_host",
   };
 }
 
@@ -65,7 +64,6 @@ describe("Docker manual capability qualification", () =>
 
     expect(result.checkedAtMs).toBe(now);
     expect(result.capability).toMatchObject({
-      admissionMode: "observed_host",
       supportedAccess: ["ssh"],
       networkPolicyEnforcement: "verified",
       storagePolicyEnforcement: "verified",

@@ -1,13 +1,23 @@
+import { SmartPlugs } from "../src/bootstrap/smart-plugs.js";
+import { testPlug } from "./fixtures/test-plug.js";
+import { DevicePower } from "../src/bootstrap/device-power.js";
+import { PowerSettingsSchema } from "@hitchlet/contracts/admin";
+import { loadMachineAdmission } from "@hitchlet/sqlite/tickets";
+import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
+import { beforeEnergy } from "./ledger-before-energy.js";
 import Database from "better-sqlite3";
 import { createTicketQueries } from "../dist/bootstrap/tickets/queries.js";
 import { EnvironmentQueries } from "@hitchlet/environments";
 import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
-import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
+import {
+  SQLiteHostEnrollmentStore,
+  SQLiteMachineNodeStore,
+} from "@hitchlet/sqlite/inventory";
 import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import { executionCreateJournalPolicy } from "../src/bootstrap/providers/execution-registry.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
+import { readFile, mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
@@ -687,7 +697,7 @@ describe("queued scheduling explanations", () => {
           ? "node_health_unavailable"
           : gate === "node-admission"
             ? "node_admission_blocked"
-            : "admission_closed";
+            : "controller_maintenance";
       expect(
         (
           await createTicketQueries(storage, () => now).get(
@@ -764,79 +774,6 @@ describe("queued scheduling explanations", () => {
       reasonCodes: ["machine_admission_blocked"],
     });
   });
-
-  it("keeps hard matching separate from unavailable Host evidence and draining admission", async () => {
-    const { service, storage, now } = await fixture();
-    await storage.run(
-      "UPDATE nodes SET capabilities_json=json_remove(capabilities_json,'$.admissionMode'),version=version+1",
-    );
-    const waiting = await service.acquire(
-      consumerId,
-      "host-waiting",
-      request(),
-    );
-    expect(await service.reserveNext()).toBeNull();
-    const queries = createTicketQueries(storage, () => now);
-    expect(
-      (await queries.get(consumerId, waiting.ticketId))?.scheduling,
-    ).toMatchObject({
-      matchingNodeCount: 1,
-      reasonCodes: expect.arrayContaining(["host_observation_missing"]),
-    });
-    await storage.run(
-      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.admissionMode','constant_online_manual_inventory'),version=version+1",
-    );
-    await storage.run(
-      "UPDATE machines SET admission='draining',version=version+1",
-    );
-    expect(await service.reserveNext()).toBeNull();
-    expect(
-      (await queries.get(consumerId, waiting.ticketId))?.scheduling,
-    ).toMatchObject({
-      matchingNodeCount: 1,
-      reasonCodes: ["machine_admission_blocked"],
-    });
-    await storage.run(
-      "UPDATE machines SET admission='enabled',version=version+1",
-    );
-    expect((await service.reserveNext())?.ticketId).toBe(waiting.ticketId);
-  });
-
-  it.each([
-    [
-      "capability",
-      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.memoryHardLimit','unverified'),version=version+1",
-      "capabilities_unavailable",
-    ],
-    ["image", "DELETE FROM image_artifacts", "image_artifact_unavailable"],
-    [
-      "provider",
-      "UPDATE provider_connections SET enabled=0",
-      "provider_connection_unavailable",
-    ],
-  ])(
-    "reports the actual %s exclusion instead of silently dropping the candidate",
-    async (name, mutation, code) => {
-      const { service, storage, now } = await fixture();
-      const waiting = await service.acquire(consumerId, name, request());
-      await storage.run(mutation);
-      expect(await service.reserveNext()).toBeNull();
-      expect(
-        (
-          await createTicketQueries(storage, () => now).get(
-            consumerId,
-            waiting.ticketId,
-          )
-        )?.scheduling,
-      ).toMatchObject({
-        matchingNodeCount: name === "provider" ? 1 : 0,
-        reasonCodes: [code],
-      });
-      expect(
-        await storage.get("SELECT count(*) AS n FROM allocations"),
-      ).toMatchObject({ n: 0n });
-    },
-  );
 
   it("reports missing verification for the frozen storage revision and reserves only after it is verified", async () => {
     const { service, storage, now } = await fixture();
@@ -1413,6 +1350,96 @@ describe("SQLite Ticket admission", () => {
       { n: 0n },
     );
   });
+  it("coalesces eligible demand without preallocating and excludes the failed wake in the same Ticket window", async () => {
+    const { service, storage, now } = await fixture();
+    const machine = "50000000-0000-4000-8000-000000000001";
+    const owner = "10000000-0000-4000-8000-000000000001";
+    await storage.run(
+      `UPDATE machines SET observed_power='unknown',power_lifecycle='off_expected',power_cycle_id='cycle',power_transition_id='shutdown',shutdown_accepted_at_ms=?,wake_not_before_ms=?,power_transition_deadline_ms=?,power_stop_reason='energy',energy_settings_json=?,version=version+1 WHERE id=?`,
+      [
+        now - 60000,
+        now - 30000,
+        now + 300000,
+        JSON.stringify({
+          energySaving: true,
+          wol: {
+            broadcastAddress: "192.168.0.255",
+            macAddress: "11:22:33:44:55:66",
+          },
+        }),
+        machine,
+      ],
+    );
+    await storage.run(
+      "UPDATE nodes SET observed_health='lost' WHERE machine_id=?",
+      [machine],
+    );
+    await storage.run(
+      "INSERT INTO installations(singleton,installation_id,controller_epoch,created_at_ms) VALUES(1,?,1,?)",
+      ["energy-test", now],
+    );
+    const a = await service.acquire(owner, "energy-1", request());
+    const b = await service.acquire(owner, "energy-2", request());
+    const before = await storage.all(
+      "SELECT id,queue_deadline_ms,phase FROM tickets ORDER BY id",
+    );
+    expect(await service.reserveNext()).toBeNull();
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      await storage.all(
+        "SELECT id,queue_deadline_ms,phase FROM tickets ORDER BY id",
+      ),
+    ).toEqual(before);
+    const operations = await storage.all<{ id: string; result_json: string }>(
+      "SELECT id,result_json FROM operations WHERE kind='environment.power'",
+    );
+    expect(operations).toHaveLength(1);
+    expect(JSON.parse(operations[0]!.result_json).waiting.sort()).toEqual(
+      [a.ticketId, b.ticketId].sort(),
+    );
+    for (const table of ["leases", "allocations", "capacity_claims"])
+      expect(await storage.all("SELECT * FROM " + table)).toEqual([]);
+    const energy = new SQLiteEnergyStore(storage);
+    const planned = await energy.operation(operations[0]!.id, now);
+    const previous = await storage.get<{ quota_json: string }>(
+      "SELECT quota_json FROM consumers WHERE id=?",
+      [owner],
+    );
+    await storage.run(
+      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxActiveTickets',0) WHERE id=?",
+      [owner],
+    );
+    expect(
+      await energy.dispatch(await energy.read(machine, now), planned!),
+    ).toBe(false);
+    await storage.run("UPDATE consumers SET quota_json=? WHERE id=?", [
+      previous!.quota_json,
+      owner,
+    ]);
+    expect(
+      await energy.dispatch(await energy.read(machine, now), planned!),
+    ).toBe(true);
+    await storage.run("UPDATE operations SET state='failed' WHERE id=?", [
+      operations[0]!.id,
+    ]);
+    expect(await service.reserveNext()).toBeNull();
+    expect(
+      await storage.all(
+        "SELECT id FROM operations WHERE kind='environment.power'",
+      ),
+    ).toHaveLength(1);
+    await storage.run(
+      "UPDATE machines SET observed_power='on',power_lifecycle='idle',power_stop_reason=NULL WHERE id=?",
+      [machine],
+    );
+    await storage.run(
+      "UPDATE nodes SET observed_health='healthy',observed_at_ms=? WHERE machine_id=?",
+      [now, machine],
+    );
+    expect(await service.reserveNext()).toMatchObject({
+      ticketId: expect.any(String),
+    });
+  });
   it("keeps manual inventory offline queued despite old wake evidence, then reserves and binds after manual online observation", async () => {
     const { service, storage, now } = await fixture();
     await storage.batchTransaction([
@@ -1856,6 +1883,18 @@ describe("persistent simulator lifecycle", () => {
     raw
       .prepare("UPDATE managed_resources SET provider_id=NULL WHERE id=?")
       .run(child.provider_id);
+    const legacySchema = await readFile(
+      new URL(
+        "../../../packages/sqlite/src/migrations/001-initial.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    raw.exec(
+      legacySchema.match(
+        /CREATE TABLE machine_snapshots \([\s\S]*?\) STRICT;/,
+      )![0],
+    );
     raw.exec(
       `DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases;
        DROP TABLE hitchlet_ticket_relations;
@@ -1873,6 +1912,7 @@ describe("persistent simulator lifecycle", () => {
        DROP TRIGGER active_native_runtime_unique;
        DROP INDEX nodes_runtime_membership;
        DROP TABLE host_retirements;
+       ${beforeEnergy.join(";")};
        DROP TABLE host_enrollments;
        DROP TABLE foundation_ticket_ledgers;
        DROP TRIGGER cache_maintenance_gate; DROP TRIGGER ticket_maintenance_gate; DROP TRIGGER allocation_maintenance_gate; DROP TRIGGER allocation_runtime_disk_gate; DROP TABLE system_maintenance; DROP INDEX machine_plug_binding_id;
@@ -1885,9 +1925,6 @@ describe("persistent simulator lifecycle", () => {
        ALTER TABLE agents DROP COLUMN enrollment_expires_at_ms;
        ALTER TABLE agents DROP COLUMN session_epoch;
        ALTER TABLE agents DROP COLUMN enrollment_consumed;
-       ALTER TABLE machine_snapshots DROP COLUMN heartbeat_json;
-       ALTER TABLE machine_snapshots DROP COLUMN heartbeat_hash;
-       ALTER TABLE machine_snapshots DROP COLUMN session_epoch;
        DROP TABLE system_profile_samples; DROP TABLE system_profiles; DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; ALTER TABLE installations DROP COLUMN controller_origin; DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3; COMMIT;`,
     );
     raw.close();
@@ -4153,3 +4190,340 @@ it.each([
       await expect(attempt).rejects.toThrow("frozen profile authorization");
   },
 );
+
+describe("power evidence at Ticket admission", () => {
+  const mid = "50000000-0000-4000-8000-000000000001";
+  const owner = "10000000-0000-4000-8000-000000000001";
+  const wol = {
+    broadcastAddress: "192.0.2.255",
+    macAddress: "11:22:33:44:55:66",
+  };
+  async function prepare() {
+    const f = await fixture();
+    const { now, storage } = f;
+    await storage.run(
+      "INSERT INTO installations(singleton,installation_id,controller_epoch,created_at_ms) VALUES(1,?,1,?)",
+      ["energy-test", now],
+    );
+    await storage.run(
+      "INSERT INTO host_enrollments(id,host_identity,machine_id,device_credential_hash,device_last_seen_at_ms,device_boot_id,device_boot_seen_at_ms,device_presence) VALUES('demo','demo',?,'demo',?,'firstboot',?,'absent')",
+      [mid, now, now - 1200000],
+    );
+    let online = true,
+      plugOn = true;
+    const meter = {
+      state: async () => plugOn,
+      set: async (on: boolean) => {
+        plugOn = on;
+        online = false;
+      },
+      watts: async () => 0,
+    };
+    const store = new SQLiteEnergyStore(storage);
+    const send = vi.fn(async () => {});
+    const power = new DevicePower(
+      store,
+      { commandState: () => (online ? "ready" : "offline"), call: vi.fn() },
+      new SmartPlugs(
+        store.plugs,
+        [testPlug(meter)],
+        { put: async () => "demo", get: async () => "demo", remove: vi.fn() },
+        () => now,
+      ),
+      () => now,
+      send,
+    );
+    const plug = {
+      model: "cuco.plug.v3" as const,
+      deviceId: "1234",
+      address: "192.0.2.44",
+      token: "b".repeat(32),
+    };
+    await power.configure(
+      mid,
+      PowerSettingsSchema.parse({ acRecoveryFallback: "always" }),
+    );
+    const { plugs } = await power.plugs.register({
+      deviceId: plug.deviceId,
+      address: plug.address,
+      token: plug.token,
+    });
+    await power.plugs.bind(mid, {
+      peripheralId: plugs[0]!.peripheralId,
+      expectedBindingId: null,
+    });
+    return {
+      ...f,
+      send,
+      power,
+      store,
+      meter,
+      off: () => {
+        online = false;
+      },
+    };
+  }
+
+  async function coldMachine() {
+    const f = await prepare();
+    const { storage, now, off } = f;
+
+    await storage.run(
+      "UPDATE machines SET observed_power='unknown',power_lifecycle='off_expected',power_cycle_id='cycle',power_transition_id='shutdown',shutdown_accepted_at_ms=?,wake_not_before_ms=?,power_transition_deadline_ms=?,power_stop_reason='energy',energy_settings_json=?,version=version+1 WHERE id=?",
+      [
+        now - 60000,
+        now - 30000,
+        now + 300000,
+        JSON.stringify({ energySaving: true, wol }),
+        mid,
+      ],
+    );
+    await storage.run(
+      "UPDATE host_enrollments SET device_last_seen_at_ms=? WHERE machine_id=?",
+      [now - 120000, mid],
+    );
+    off();
+
+    return f;
+  }
+  it.each(["forceShutdown", "forceRestart"] as const)(
+    "invalidates the previous boot after %s until a new device report",
+    async (action) => {
+      const { service, now, storage, power, meter, store } = await prepare();
+      const devices = new SQLiteHostEnrollmentStore(storage);
+      const ticket = await service.acquire(owner, "cut", request());
+      expect(
+        (await power.request(mid, action, (await power.view(mid)).bindingId))
+          .state,
+      ).toBe("accepted");
+      expect(await meter.state()).toBe(action === "forceRestart");
+      expect(
+        (await loadMachineAdmission(storage, mid, now)).context.power,
+      ).toBe("unavailable");
+      expect(await service.reserveNext()).toBeNull();
+      await devices.syncDevice("demo", "demo", now + 1, undefined, {
+        bootId: "firstboot",
+        presence: "absent",
+      });
+      expect(await store.read(mid, now + 1)).toMatchObject({
+        online: false,
+        lifecycle: action === "forceRestart" ? "unknown" : "off_confirmed",
+      });
+      if (action === "forceShutdown")
+        await power.request(
+          mid,
+          "restorePower",
+          (await power.view(mid)).bindingId,
+        );
+      expect(await service.reserveNext()).toBeNull();
+      await devices.syncDevice("demo", "demo", now + 2, undefined, {
+        bootId: "secondboot",
+        presence: "absent",
+      });
+      await devices.syncDevice("demo", "demo", now + 3, undefined, {
+        bootId: "firstboot",
+        presence: "present",
+      });
+      expect(await store.read(mid, now + 3)).toMatchObject({
+        online: true,
+        boot: "secondboot",
+        lifecycle: "idle",
+      });
+      const resumed = createTicketService({ storage, now: () => now + 3 });
+      expect(await resumed.reserveNext()).toMatchObject({
+        ticketId: ticket.ticketId,
+      });
+    },
+  );
+  it.each([true, false])(
+    "rechecks demand if CPU disappears during a plug read (on=%s)",
+    async (on) => {
+      const { service, storage, power, meter, send } = await coldMachine();
+      await power.configure(mid, {
+        ...(await power.settings(mid)),
+        acRecoveryFallback: null,
+      });
+      await service.acquire(owner, "lost-during-io", request());
+      expect(await service.reserveNext()).toBeNull();
+      const set = vi.spyOn(meter, "set");
+      vi.spyOn(meter, "state").mockImplementationOnce(async () => {
+        await storage.run(
+          "UPDATE capacity_pools SET system_cpu_millis=total_cpu_millis WHERE machine_id=?",
+          [mid],
+        );
+        return on;
+      });
+      await power.tick();
+      expect(send).not.toHaveBeenCalled();
+      expect(set).not.toHaveBeenCalled();
+      expect(
+        await storage.get(
+          "SELECT state FROM operations WHERE kind='environment.power'",
+        ),
+      ).toEqual({ state: "cancelled" });
+    },
+  );
+  it("keeps an energy shutdown eligible for WOL when the outlet is already on", async () => {
+    const { service, storage, power, meter, send } = await coldMachine();
+    await power.configure(mid, {
+      ...(await power.settings(mid)),
+      acRecoveryFallback: null,
+    });
+    const set = vi.spyOn(meter, "set");
+    expect(
+      await power.request(
+        mid,
+        "restorePower",
+        (await power.view(mid)).bindingId,
+      ),
+    ).toMatchObject({
+      state: "accepted",
+    });
+    expect(set).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      await storage.get("SELECT power_stop_reason FROM machines WHERE id=?", [
+        mid,
+      ]),
+    ).toEqual({ power_stop_reason: "energy" });
+    await service.acquire(owner, "still-wanted", request());
+    expect(await service.reserveNext()).toBeNull();
+    await power.tick();
+    expect(send).toHaveBeenCalledExactlyOnceWith(wol);
+  });
+  it("selects the same automatic route at Ticket admission and actual dispatch", async () => {
+    const { service, storage, power, send } = await coldMachine();
+    await storage.run("UPDATE machines SET energy_settings_json=? WHERE id=?", [
+      JSON.stringify({ energySaving: true, wol: { mode: "auto" } }),
+      mid,
+    ]);
+    await service.acquire(owner, "auto-wake", request());
+    await service.reserveNext();
+    expect(
+      await storage.get(
+        "SELECT id FROM operations WHERE kind='environment.power' AND state='planned'",
+      ),
+    ).toBeUndefined();
+    await storage.run(
+      "UPDATE host_enrollments SET snapshot_json=? WHERE machine_id=?",
+      [
+        JSON.stringify({
+          wolInterfaces: [
+            {
+              name: "eth0",
+              macAddress: wol.macAddress,
+              address: "192.0.2.4",
+              prefix: 24,
+            },
+          ],
+        }),
+        mid,
+      ],
+    );
+    expect(await service.reserveNext()).toBeNull();
+    await power.tick();
+    expect(send).toHaveBeenCalledExactlyOnceWith(wol);
+  });
+  it("skips WOL if free CPU disappeared after the wake was planned", async () => {
+    const { service, storage, power, send } = await coldMachine();
+    await service.acquire(owner, "lost-capacity", request());
+    expect(await service.reserveNext()).toBeNull();
+    const op = await storage.get(
+      "SELECT id FROM operations WHERE kind='environment.power' AND state='planned'",
+    );
+    expect(op).toBeDefined();
+    await storage.run(
+      "UPDATE capacity_pools SET system_cpu_millis=total_cpu_millis,version=version+1 WHERE machine_id=?",
+      [mid],
+    );
+    await power.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      await storage.get("SELECT state FROM operations WHERE id=?", [op!.id!]),
+    ).toEqual({ state: "cancelled" });
+  });
+  it("still sends one wake when only the smaller coalesced request fits", async () => {
+    const { service, storage, power, send } = await coldMachine();
+    await service.acquire(owner, "large", heavierRequest(2000));
+    await service.acquire(owner, "small", request());
+    expect(await service.reserveNext()).toBeNull();
+    const op = await storage.get(
+      "SELECT json_array_length(result_json,'$.waiting') n FROM operations WHERE kind='environment.power' AND state='planned'",
+    );
+    expect(op?.n).toBe(2n);
+    await storage.run(
+      "UPDATE capacity_pools SET system_cpu_millis=total_cpu_millis-1000,version=version+1 WHERE machine_id=?",
+      [mid],
+    );
+    await power.tick();
+    expect(send).toHaveBeenCalledExactlyOnceWith(wol);
+    expect(await storage.all("SELECT id FROM capacity_claims")).toEqual([]);
+  });
+  it("does not reserve on a machine with an unresolved legacy command", async () => {
+    const { service, storage, now, power } = await prepare();
+
+    await storage.run(
+      "INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms) VALUES('evidence',?,1,1,'power.execution','power','old','unknown','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','{}','{}',?,?,?,?)",
+      [mid, now, now + 60000, now, now],
+    );
+    await storage.run(
+      "UPDATE machines SET power_review_id='evidence',power_lifecycle='idle' WHERE id=?",
+      [mid],
+    );
+    await service.acquire(owner, "review-legacy", request());
+
+    expect((await power.view(mid)).policyStatus).toBe("review");
+    expect(await service.reserveNext()).toBeNull();
+  });
+  it("reserves on a ready standby when the remaining window is shorter than a wake attempt", async () => {
+    const { service, storage, now } = await coldMachine();
+    const m2 = mid.replace(/1$/, "2"),
+      n2 = "40000000-0000-4000-8000-000000000002";
+    await storage.run(
+      "INSERT INTO machines(id,name,usage_mode,host_os,architecture,admission,observed_power,energy_settings_json,created_at_ms,updated_at_ms) VALUES(?,'backup','dedicated','linux','amd64','enabled','on',?,?,?)",
+      [m2, JSON.stringify({ preference: "standby" }), now, now],
+    );
+    await storage.run(
+      "INSERT INTO capacity_pools(id,machine_id,total_cpu_millis,total_memory_mib,total_scratch_mib,system_cpu_millis,system_memory_mib,system_scratch_mib,created_at_ms,updated_at_ms) VALUES('90000000-0000-4000-8000-000000000002',?,4000,8192,10000,1000,1024,1000,?,?)",
+      [m2, now, now],
+    );
+    await storage.run(
+      "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES('80000000-0000-4000-8000-000000000004','docker','docker_engine','backup-engine',?)",
+      [now],
+    );
+    await storage.run(
+      "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms) VALUES('80000000-0000-4000-8000-000000000005','docker','80000000-0000-4000-8000-000000000004',?,?)",
+      [now, now],
+    );
+    await storage.run(
+      "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES('80000000-0000-4000-8000-000000000006','80000000-0000-4000-8000-000000000005',1,'fixture','2','80000000-0000-4000-8000-000000000004',?,'{}',?)",
+      [now, now],
+    );
+    await storage.run(
+      "UPDATE provider_connections SET current_revision_id='80000000-0000-4000-8000-000000000006' WHERE id='80000000-0000-4000-8000-000000000005'",
+    );
+    await storage.run(
+      "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,created_at_ms,updated_at_ms,config_json) SELECT ?,?,'backup','docker','80000000-0000-4000-8000-000000000005','80000000-0000-4000-8000-000000000004','90000000-0000-4000-8000-000000000002','enabled','healthy',capabilities_json,observed_at_ms,created_at_ms,updated_at_ms,config_json FROM nodes WHERE machine_id=?",
+      [n2, m2, mid],
+    );
+    await storage.run(
+      "UPDATE consumers SET authorization_json=json_set(authorization_json,'$.nodeIds',json_array('40000000-0000-4000-8000-000000000001',?)) WHERE id=?",
+      [n2, owner],
+    );
+
+    const r = request();
+    const ticket = await service.acquire(owner, "short", {
+      ...r,
+      lease: { ...r.lease, queueTimeoutSeconds: 2 },
+    });
+    expect(await service.reserveNext()).toMatchObject({
+      ticketId: ticket.ticketId,
+      nodeId: n2,
+    });
+    expect(
+      await storage.all(
+        "SELECT id FROM operations WHERE kind='environment.power'",
+      ),
+    ).toEqual([]);
+  });
+});

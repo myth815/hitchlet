@@ -64,18 +64,11 @@ export class DeviceVmRuntime {
           name,
           retired,
           adoptable,
-          sshHandoff,
         }) => ({
           connectionId,
           backendKind,
           name,
           ...(retired ? { retired: true as const } : {}),
-          ...(sshHandoff === "waiting" ||
-          sshHandoff === "completed" ||
-          sshHandoff === "preserved" ||
-          sshHandoff === "manual_cleanup"
-            ? { sshHandoff }
-            : {}),
           transport:
             enrollmentId && activeEndpoint === "device://" + enrollmentId
               ? "device"

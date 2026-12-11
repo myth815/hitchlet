@@ -1,3 +1,4 @@
+import { hostPowerPermitsDelivery } from "@hitchlet/inventory";
 import Database from "better-sqlite3";
 import {
   readFile,
@@ -27,7 +28,7 @@ import {
   migrateDockerExecution,
 } from "./docker-execution-migration.js";
 
-const storageSchemaVersion: number = 39;
+const storageSchemaVersion: number = 45;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -99,6 +100,19 @@ function execute(statement: Statement): unknown {
 async function open(): Promise<void> {
   db = new Database(dbPath, { timeout: 5000 });
   db.defaultSafeIntegers(true);
+  db.function(
+    "hitchlet_host_allows_delivery",
+    { deterministic: true },
+    (lifecycle, observation, seen, now) =>
+      Number(
+        hostPowerPermitsDelivery(
+          String(lifecycle),
+          String(observation),
+          seen === null ? null : Number(seen),
+          Number(now),
+        ),
+      ),
+  );
   db.pragma("foreign_keys = ON");
   db.pragma("busy_timeout = 5000");
   const mode = db.pragma("journal_mode = WAL", { simple: true });
@@ -747,6 +761,84 @@ async function open(): Promise<void> {
     db.exec(
       await readFile(
         new URL("./migrations/039-controller-address.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 39n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/040-environment-power.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 40n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/041-power-evidence.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 41n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/042-smart-plugs.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 42n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/043-smart-plug-providers.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 43n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/044-ac-recovery.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 44n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/045-device-admission.sql", import.meta.url),
         "utf8",
       ),
     );

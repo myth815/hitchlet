@@ -36,7 +36,7 @@ export const recoveredVmBindingsSql = `
   SELECT retired.machine_id,retired.runtime_identity_id,retired.execution_mode
   FROM (${retiredVmBindingsSql}) retired
   JOIN host_enrollments device ON device.id=retired.enrollment_id AND device.machine_id=retired.machine_id
-    AND device.device_credential_hash IS NOT NULL AND device.device_last_seen_at_ms>retired.retired_at_ms
+    AND device.device_credential_hash IS NOT NULL AND device.device_live_seen_at_ms>retired.retired_at_ms
   WHERE retired.endpoint_ref='device://'||device.id AND retired.provider_endpoint_id=device.id
 `;
 

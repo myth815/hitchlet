@@ -21,6 +21,7 @@ type vmEngineRetirement struct {
 	InstallationID string `json:"installationId"`
 	NamespaceID    string `json:"nativeRuntimeNamespaceId"`
 	RemoveEngine   bool   `json:"removeEngine"`
+	Uninstall      bool   `json:"uninstall,omitempty"`
 	ManagedRuntime bool   `json:"managedRuntime,omitempty"`
 	Type           string `json:"type,omitempty"`
 	Finalized      bool   `json:"finalized,omitempty"`
@@ -56,7 +57,7 @@ func retireVMEngine(ctx context.Context, directory string, request vmEngineRetir
 	data, err := os.ReadFile(receiptPath)
 	var prior vmEngineRetirement
 	if err == nil && json.Unmarshal(data, &prior) == nil && prior.OperationID == request.OperationID &&
-		prior.NamespaceID == request.NamespaceID && prior.InstallationID == request.InstallationID {
+		prior.NamespaceID == request.NamespaceID && prior.InstallationID == request.InstallationID && prior.Uninstall == request.Uninstall {
 		if prior.Finalized {
 			return prior.Type, false, nil
 		}
@@ -92,12 +93,15 @@ func retireVMEngine(ctx context.Context, directory string, request vmEngineRetir
 		if err != nil {
 			return "", false, err
 		}
-		if managed != nil {
+		if managed != nil || (request.Uninstall && request.Provider == "hyperv") {
 			outcome, err = retirePlatformVMEngine(ctx, directory, config.Config)
 			if err != nil || outcome == "restart_required" {
 				return outcome, false, err
 			}
 		}
+	}
+	if request.Uninstall && outcome != "removed" {
+		return outcome, false, nil
 	}
 	request.Type = outcome
 	request.ManagedRuntime = ownsVMRuntime(config, directory, request.Provider)

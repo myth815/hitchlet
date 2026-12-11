@@ -6,18 +6,14 @@ import type {
     PlacementCapabilityChecks,
     PlacementDirectory,
     PlacementExecutionMode,
-    PlacementPowerFacts,
     TicketPlacementMatcher,
 } from "@hitchlet/contracts/ticket-admission";
 import { containerGroupFromRequirements } from "@hitchlet/contracts/internal";
 import {
     applyLivePlacement,
     assessCandidate,
-    canScheduleWake,
-    wakeObservationEligible,
     type CandidateArtifact,
     type CandidateDecision,
-    type WakeObservation,
 } from "@hitchlet/scheduling";
 
 /** Applies one matching decision to admission, previews and reservations. */
@@ -153,13 +149,6 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             },
             now,
         );
-        const powerAvailable: boolean =
-            candidate.power.observedPower === "on" ||
-            machineCanWake(candidate.power, now);
-        const admissionOpen: boolean = await this.installed.isAdmissionOpen(
-            candidate.nodeId,
-            now,
-        );
         const admission: PlacementAdmission = await this.directory.machineAdmission(
             candidate,
             now,
@@ -167,8 +156,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         );
         return applyLivePlacement(decision, {
             connected: candidate.connectionRevisionId !== null,
-            powerAvailable,
-            admissionOpen,
+            powerAvailable: !admission.reasonCodes.includes("machine_power_unavailable"),
             admissionReasons: admission.reasonCodes,
         });
     }
@@ -233,61 +221,6 @@ function hasVerifiedCapability(entry: [string, unknown]): boolean
 function readCapabilityName(entry: [string, unknown]): string
 {
     return entry[0];
-}
-
-/**
- * Checks whether a machine has enough current evidence for a verified wake.
- * @param power - Latest power observation and supporting evidence.
- * @param now - Existing scheduling timestamp.
- * @returns Whether placement may wait for a verified wake.
- */
-function machineCanWake(power: PlacementPowerFacts, now: number): boolean
-{
-    const observation: WakeObservation = {
-        observedPower: power.observedPower,
-        desiredPower: power.desiredPower,
-        updatedAtMs: power.updatedAtMs,
-    };
-    if (!wakeObservationEligible(observation, now))
-    {
-        return false;
-    }
-    const observedCapabilities: unknown = power.capabilities;
-    const observedPolicy: unknown = power.policy;
-    if (observedCapabilities === undefined || observedPolicy === undefined)
-    {
-        return false;
-    }
-    const capabilities: Record<string, unknown> = object(observedCapabilities);
-    const policy: Record<string, unknown> = object(observedPolicy);
-    return canScheduleWake(
-        {
-            observation,
-            lifecycle: power.lifecycle,
-            attempts: power.attempts,
-            policy: {
-                enabled: policy.enabled === true,
-                realActions: policy.dryRun === false,
-                wakeOnDemand: policy.wakeOnDemand === true,
-                forbidsForcedPowerOff: policy.permitForcedPhysicalPowerOff === false,
-                maximumWakeAttempts:
-                    typeof policy.maximumWakeAttempts === "number"
-                        ? policy.maximumWakeAttempts
-                        : undefined,
-            },
-            capabilities: {
-                routeVerified:
-                    typeof capabilities.wakeRouteRef === "string" &&
-                    capabilities.wakeRouteRef.length > 0 &&
-                    stringList(capabilities.verificationReportIds).length > 0,
-                wakeFromSleep: capabilities.wakeFromSleep === "verified",
-                coldBoot: capabilities.coldBoot === "verified",
-                wakeWhilePossiblyOn: capabilities.wolWhilePossiblyOn === "verified",
-            },
-            shutdown: power.shutdown,
-        },
-        now,
-    );
 }
 
 /**

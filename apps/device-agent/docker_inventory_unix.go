@@ -59,7 +59,11 @@ func observeDockerEndpoint(ctx context.Context, endpoint dockerEndpoint) (observ
 	if err != nil {
 		return observedDockerEngine{}, err
 	}
-	return observedDockerEngine{strings.TrimSpace(info.ID), strings.TrimSpace(info.ServerVersion), endpoint.source}, nil
+	pkg, _, _ := dockerSystemPackage(ctx, endpoint.address)
+	return observedDockerEngine{
+		NativeID: strings.TrimSpace(info.ID), Version: strings.TrimSpace(info.ServerVersion),
+		Source: endpoint.source, SystemPackage: pkg != "",
+	}, nil
 }
 
 func readLocalDockerInfo(ctx context.Context, address string) (localDockerInfo, error) {

@@ -1,7 +1,6 @@
 import {
   EngineDeploymentReceiptSchema,
   engineDeploymentHostIdentity,
-  HostEnrollmentAttachmentSchema,
   type EngineDeploymentReceipt,
   type EngineDeploymentTarget,
 } from "@hitchlet/contracts/admin";
@@ -30,32 +29,24 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
       id: string;
       host_os: string;
       os_version: string | null;
-      attachment_json: string | null;
-      device_identity: string | null;
+      device_identity: string;
     }>(
-      `SELECT e.id,m.host_os,json_extract(e.snapshot_json,'$.version') AS os_version,e.attachment_json,
-        CASE WHEN e.device_credential_hash IS NOT NULL THEN e.host_identity END AS device_identity
+      `SELECT e.id,m.host_os,json_extract(e.snapshot_json,'$.version') AS os_version,
+        e.host_identity AS device_identity
        FROM host_enrollments e JOIN machines m ON m.id=e.machine_id
-       WHERE m.id=? AND m.source='local' AND e.host_identity IS NOT NULL AND e.snapshot_json IS NOT NULL
-         AND (e.attachment_json IS NOT NULL OR e.device_credential_hash IS NOT NULL)
+       WHERE m.id=? AND m.source='local' AND e.host_identity IS NOT NULL
+         AND e.device_credential_hash IS NOT NULL AND e.snapshot_json IS NOT NULL
          AND NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.enrollment_id=e.id)`,
       [machineId],
     );
     if (!row) return undefined;
-    const target = {
+    return {
       machineId,
       enrollmentId: row.id,
       os: row.host_os,
       osVersion: row.os_version ?? "",
+      deviceIdentity: row.device_identity,
     };
-    return row.device_identity
-      ? { ...target, deviceIdentity: row.device_identity }
-      : {
-          ...target,
-          attachment: HostEnrollmentAttachmentSchema.parse(
-            JSON.parse(row.attachment_json!),
-          ),
-        };
   }
 
   public async status(
@@ -136,7 +127,13 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
            AND NOT EXISTS (SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id)
            AND NOT EXISTS (SELECT 1 FROM operations o JOIN nodes n ON n.id=o.node_id
              WHERE n.machine_id=m.id AND o.kind='node.engine_retire' AND n.backend_kind='docker'
-               AND o.state IN('planned','running'))
+               AND o.state IN('planned','running')
+               AND (json_extract(o.intent_json,'$.action')='uninstall'
+                 OR (json_type(o.intent_json,'$.action') IS NULL AND json_extract(o.intent_json,'$.managed')=1)
+                 OR EXISTS(SELECT 1 FROM runtime_identities r,json_each(e.snapshot_json,'$.dockerEngines') native
+                   WHERE r.id=n.runtime_identity_id
+                     AND json_extract(native.value,'$.nativeId')=r.native_id
+                     AND json_extract(native.value,'$.systemPackage')=1)))
            AND (? IS NULL OR (
              EXISTS (SELECT 1 FROM operations previous WHERE previous.id=? AND previous.dedup_key='docker-engine:'||m.id AND previous.state='running')
              AND NOT EXISTS(SELECT 1 FROM system_maintenance WHERE singleton=1 AND recovery_json IS NOT NULL)

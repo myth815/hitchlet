@@ -1,7 +1,8 @@
+import { wakeAttemptMs } from "@hitchlet/scheduling/queue";
 import type { Statement } from "../protocol.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import { StorageError, type Storage } from "../index.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   loadMachineAdmission,
   prepareMachineAdmission,
@@ -53,13 +54,11 @@ import {
   validateQuotaInteger,
 } from "./reservation-projection.js";
 
-// These predicates serve both the snapshot explanation and the authoritative atomic reservation.
-const activeCount =
-  "(SELECT count(*) FROM tickets WHERE consumer_id=? AND phase IN ('reserved','provisioning','ready','releasing'))";
-const consumerUsage = (column: string) =>
-  `(SELECT coalesce(sum(c.${column}),0) FROM capacity_claims c JOIN allocations a ON a.id=c.allocation_id JOIN tickets t ON t.id=a.ticket_id WHERE t.consumer_id=? AND a.purpose='tenant' AND c.state<>'released')`;
-const frozenProfilesAvailable =
-  "NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id) AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)";
+import {
+  activeCount,
+  consumerUsage,
+  frozenProfilesAvailable,
+} from "./placement-conditions.js";
 const imageCacheAvailable =
   "NOT EXISTS(SELECT 1 FROM image_caches ev JOIN image_artifacts ea ON ea.id=ev.image_artifact_id JOIN image_artifacts target ON target.id=? AND target.content_digest=ea.content_digest WHERE ev.node_id=? AND ev.observed_state='evicting')";
 
@@ -570,8 +569,15 @@ export class SQLiteTicketStore
     query: PlacementSearch,
   ): Promise<readonly PlacementCandidateFacts[]> {
     const candidates: Row[] = await this.storage.all<Row>(
-      `SELECT n.id AS node_id,n.version AS node_version,n.machine_id,n.runtime_identity_id,n.backend_kind,n.pool_id,n.capabilities_json,n.config_json,n.observed_at_ms,m.version AS machine_version,m.site_id,m.labels_json AS machine_labels,m.admission AS machine_admission,m.observed_power,m.power_lifecycle,m.power_cycle_id,m.power_transition_id,m.shutdown_operation_id,m.accepted_shutdown_receipt_id,m.out_of_band_evidence_id,m.wake_not_before_ms,m.shutdown_accepted_at_ms,m.power_transition_deadline_ms,m.wake_attempt_count,m.updated_at_ms AS machine_updated_at_ms,m.desired_power,m.capabilities_json AS machine_capabilities,power_policy.config_json AS power_policy_json,p.version AS pool_version,p.parent_allocation_id,p.total_cpu_millis,p.total_memory_mib,p.total_scratch_mib,p.system_cpu_millis,p.system_memory_mib,p.system_scratch_mib,a.id AS artifact_id,a.architecture,a.guest_os,a.environment_kind,a.requirements_json,a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib,a.access_recipe_json,pcr.id AS connection_revision_id,EXISTS(SELECT 1 FROM operations o JOIN agent_commands c ON c.operation_id=o.id AND c.kind='machine.shutdown' JOIN agents ag ON ag.id=c.agent_id AND ag.machine_id=m.id JOIN agent_receipts r ON r.command_id=c.id AND r.agent_id=c.agent_id WHERE o.id=m.shutdown_operation_id AND o.machine_id=m.id AND o.kind='machine.shutdown' AND o.state IN ('running','succeeded') AND r.id=m.accepted_shutdown_receipt_id AND r.phase='accepted' AND r.observed_at_ms>=m.shutdown_accepted_at_ms AND r.received_at_ms<=m.power_transition_deadline_ms) AS shutdown_evidence
-      FROM nodes n JOIN machines m ON m.id=n.machine_id LEFT JOIN policies power_policy ON power_policy.id=m.policy_id AND power_policy.kind='machine' LEFT JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id LEFT JOIN provider_connection_revisions pcr ON pcr.id=pc.current_revision_id AND pcr.verified_runtime_identity_id=n.runtime_identity_id JOIN capacity_pools p ON p.id=n.pool_id LEFT JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' AND a.environment_kind=? AND (? IS NULL OR a.guest_os=?) AND a.architecture IN (${query.architectures.map(() => "?").join(",")}) WHERE m.source='local' AND n.backend_kind IN (${query.providers.map(() => "?").join(",")}) AND m.site_id IN (${query.siteIds.map(() => "?").join(",")}) AND n.id IN (${query.nodeIds.map(() => "?").join(",")}) AND m.id IN (${query.machineIds.map(() => "?").join(",")})
+      `SELECT n.id AS node_id,n.version AS node_version,n.machine_id,n.runtime_identity_id,n.backend_kind,n.pool_id,n.capabilities_json,n.config_json,n.observed_at_ms,m.version AS machine_version,m.site_id,m.labels_json AS machine_labels,m.admission AS machine_admission,m.power_lifecycle,m.power_stop_reason,m.energy_settings_json,
+      CASE WHEN json_extract(m.energy_settings_json,'$.wol.mode')='auto' THEN (SELECT json_extract(e.snapshot_json,'$.wolInterfaces')
+      FROM host_enrollments e WHERE e.machine_id=m.id AND e.device_credential_hash IS NOT NULL) END AS wol_interfaces,
+      EXISTS(WITH RECURSIVE ancestors(id) AS (
+        SELECT n.pool_id UNION SELECT parent.pool_id FROM ancestors a JOIN capacity_pools child ON child.id=a.id
+        JOIN allocations backing ON backing.id=child.parent_allocation_id JOIN nodes parent ON parent.id=backing.node_id
+      ) SELECT 1 FROM ancestors a JOIN capacity_pools pool ON pool.id=a.id JOIN machines host ON host.id=pool.machine_id WHERE json_extract(host.energy_settings_json,'$.preference')='standby') AS standby,
+      p.version AS pool_version,p.parent_allocation_id,p.total_cpu_millis,p.total_memory_mib,p.total_scratch_mib,p.system_cpu_millis,p.system_memory_mib,p.system_scratch_mib,a.id AS artifact_id,a.architecture,a.guest_os,a.environment_kind,a.requirements_json,a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib,a.access_recipe_json,pcr.id AS connection_revision_id
+      FROM nodes n JOIN machines m ON m.id=n.machine_id LEFT JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id LEFT JOIN provider_connection_revisions pcr ON pcr.id=pc.current_revision_id AND pcr.verified_runtime_identity_id=n.runtime_identity_id JOIN capacity_pools p ON p.id=n.pool_id LEFT JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' AND a.environment_kind=? AND (? IS NULL OR a.guest_os=?) AND a.architecture IN (${query.architectures.map(() => "?").join(",")}) WHERE m.source='local' AND n.backend_kind IN (${query.providers.map(() => "?").join(",")}) AND m.site_id IN (${query.siteIds.map(() => "?").join(",")}) AND n.id IN (${query.nodeIds.map(() => "?").join(",")}) AND m.id IN (${query.machineIds.map(() => "?").join(",")})
       AND (?<>'vm' OR NOT EXISTS(SELECT 1 FROM pools_with_vm_ancestor guest WHERE guest.id=p.id))
       ORDER BY n.id,a.architecture`,
       [
@@ -697,6 +703,85 @@ export class SQLiteTicketStore
       : ["reservation_conflict"];
   }
 
+  public async requestWake(
+    ticket: QueuedTicketPlacement,
+    candidate: PlacementCandidateFacts,
+    check: PlacementReservationCheck,
+    quota: PlacementQuota,
+    now: number,
+  ): Promise<boolean> {
+    const id = randomUUID();
+    const intent = JSON.stringify({
+      action: "wake",
+      origin: "demand",
+      ticketId: ticket.ticketId,
+      nodeId: candidate.nodeId,
+    });
+    const eligible = `FROM machines m JOIN nodes n ON n.machine_id=m.id JOIN tickets t ON t.id=?
+      JOIN consumers c ON c.id=t.consumer_id JOIN system_maintenance s ON s.singleton=1
+      WHERE m.id=? AND m.version=? AND n.id=? AND n.version=? AND t.version=? AND t.phase='queued'
+      AND t.queue_deadline_ms>max(?,${sqliteCurrentTimeMs}) AND c.version=? AND c.quota_json=? AND c.status='active'
+      AND m.admission='enabled' AND n.admission='enabled' AND m.power_review_id IS NULL AND m.power_stop_reason='energy'
+      AND m.power_lifecycle IN ('off_expected','off_confirmed','waking')
+      AND s.paused=0 AND s.disk_state='healthy' AND s.recovery_json IS NULL
+      AND NOT EXISTS(SELECT 1 FROM holds WHERE machine_id=m.id AND kind IN ('maintenance','recovery') AND released_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?))
+      AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=m.id)
+      AND NOT EXISTS(SELECT 1 FROM operations failed WHERE failed.machine_id=m.id AND failed.kind='environment.power'
+        AND failed.state='failed' AND json_extract(failed.intent_json,'$.action')='wake'
+        AND (json_extract(failed.intent_json,'$.ticketId')=t.id OR EXISTS(SELECT 1 FROM json_each(failed.result_json,'$.waiting') WHERE value=t.id)))
+      AND ${activeCount}<? AND ${consumerUsage("cpu_millis")}+?<=? AND ${consumerUsage("memory_mib")}+?<=? AND ${consumerUsage("scratch_mib")}+?<=?`;
+    const params = [
+      ticket.ticketId,
+      candidate.machineId,
+      candidate.machineVersion,
+      candidate.nodeId,
+      candidate.nodeVersion,
+      ticket.version,
+      now,
+      quota.version,
+      quota.fence,
+      now,
+      check.consumerId,
+      check.consumerLimits.maxActiveTickets,
+      check.consumerId,
+      check.requested.cpuMillis,
+      check.consumerLimits.cpuMillis,
+      check.consumerId,
+      check.requested.memoryMiB,
+      check.consumerLimits.memoryMiB,
+      check.consumerId,
+      check.requested.scratchMiB,
+      check.consumerLimits.scratchMiB,
+    ];
+    if (this.storage.writeFailure?.()) return false;
+    // The unique target index coalesces simultaneous waiters. Joining cannot extend the action deadline.
+    const row = await this.storage.get<{ id: string }>(
+      `INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
+      SELECT ?,m.id,m.machine_epoch,(SELECT controller_epoch FROM installations WHERE singleton=1),'environment.power','wake',?,'planned',?,?,json_object('waiting',json_array(t.id),'targets',json_object(t.id,n.id)),?,min(t.queue_deadline_ms,?+${wakeAttemptMs}),?,? ${eligible}
+      ON CONFLICT(machine_id) WHERE kind='environment.power' AND state IN ('planned','running','unknown')
+      DO UPDATE SET result_json=json_set(CASE WHEN EXISTS(SELECT 1 FROM json_each(operations.result_json,'$.waiting') WHERE value=?) THEN operations.result_json
+      ELSE json_insert(operations.result_json,'$.waiting[#]',?) END,'$.targets.'||?,?) WHERE operations.step_key='wake' AND json_extract(operations.intent_json,'$.origin')='demand' AND operations.deadline_ms>?
+      RETURNING id`,
+      [
+        id,
+        "wake:" + id,
+        createHash("sha256").update(intent).digest("hex"),
+        intent,
+        now,
+        now,
+        now,
+        now,
+        ...params,
+        ticket.ticketId,
+        ticket.ticketId,
+        ticket.ticketId,
+        candidate.nodeId,
+        now,
+      ],
+    );
+    return Boolean(row);
+  }
+
   public async reservePlacement(
     reservation: PlacementReservation,
   ): Promise<PlacementReservationOutcome> {
@@ -790,7 +875,7 @@ export class SQLiteTicketStore
       request.scratchMiB,
       limits.scratchMiB,
     ];
-    const humanUseFence = await prepareMachineAdmission(
+    const admissionFence = await prepareMachineAdmission(
       this.storage,
       input.machineId,
       input.nodeId,
@@ -798,7 +883,7 @@ export class SQLiteTicketStore
       input.now,
     );
     const statements: readonly Statement[] = [
-      humanUseFence,
+      admissionFence,
       {
         kind: "run",
         // This allocation CAS runs inside the same IMMEDIATE transaction as Foundation and all reservation writes.

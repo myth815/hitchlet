@@ -9,6 +9,15 @@ export const EngineDeploymentPhaseSchema = z.enum([
   "failed",
 ]);
 
+export const DockerEngineInstallConflictSchema = z.enum([
+  "device_installer_update_required",
+  "containerd_autodiscovery",
+  "containerd_namespace_conflict",
+  "containerd_socket_conflict",
+  "containerd_package_change",
+  "docker_package_conflict",
+]);
+
 /** Durable administrator-visible receipt for one engine on a managed OS. */
 export const EngineDeploymentReceiptSchema = z
   .object({
@@ -26,6 +35,7 @@ export const EngineDeploymentReceiptSchema = z
         "deployment_failed",
         "engine_owned_elsewhere",
         "registration_failed",
+        ...DockerEngineInstallConflictSchema.options,
       ])
       .nullable(),
   })
@@ -109,3 +119,11 @@ export class UnsupportedEnginePlatform extends Error {}
 
 /** A device install can continue when its management connection returns. */
 export class EngineDeploymentDeferred extends Error {}
+
+export class DockerEngineInstallConflict extends Error {
+  constructor(
+    readonly issue: z.infer<typeof DockerEngineInstallConflictSchema>,
+  ) {
+    super(issue);
+  }
+}

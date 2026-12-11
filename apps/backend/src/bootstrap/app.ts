@@ -1,4 +1,5 @@
-import { LegacySshHandoff } from "../workflows/manage-platform/legacy-ssh-handoff.js";
+import { AllocationPower } from "./allocation-power.js";
+import { SQLiteAllocationPower } from "@hitchlet/sqlite/execution";
 import { VmEngineAssets } from "./providers/runtime/vm-engine-assets.js";
 import { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
 import { DeviceChannels } from "./device-channels.js";
@@ -11,23 +12,23 @@ import { SQLiteArtifactSourceStore } from "@hitchlet/sqlite/images";
 import { registerArtifactSourceRoutes } from "../entrypoints/http/artifact-source-routes.js";
 import { backgroundFailureLogFields } from "./logging/background-failures.js";
 import { DockerSshConnections } from "./providers/runtime/docker-connections.js";
-import {
-  EngineDeployment,
-  HostEnrollment,
-  PublicCloudAccounts,
-} from "@hitchlet/inventory";
+import { EngineDeployment, PublicCloudAccounts } from "@hitchlet/inventory";
 import {
   SQLiteEngineDeploymentStore,
   SQLiteEngineEnvironmentStore,
   SQLiteEngineRetirementStore,
-  SQLiteLegacySshHandoffStore,
   SQLiteVmEngineSetupStore,
   SQLiteHostEnrollmentStore,
   SQLitePublicCloudAccountStore,
 } from "@hitchlet/sqlite/inventory";
-import { UbuntuDockerEngine } from "@hitchlet/provider-docker";
 import { EngineEnvironments } from "../workflows/manage-infrastructure/engine-environments.js";
 import { registerEngineEnvironmentRoutes } from "../workflows/manage-infrastructure/http/engine-environment-routes.js";
+import {
+  EngineInstallRequestSchema,
+  EngineInstallAcceptedSchema,
+  MachineEnginesSchema,
+} from "@hitchlet/contracts/admin";
+import { projectMachineEngines } from "@hitchlet/inventory";
 import { registerEngineRetirementRoutes } from "../entrypoints/http/engine-retirement-routes.js";
 import { EngineRetirementService } from "../workflows/manage-platform/engine-retirement.js";
 import { registerEngineDeploymentRoutes } from "../entrypoints/http/engine-deployment-routes.js";
@@ -71,17 +72,11 @@ import {
 import { exchangeLeaseProfile } from "./providers/runtime/runtime-tool-packs.js";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
-import { readFile, stat } from "node:fs/promises";
-import { PowerExecutionService } from "../workflows/maintain-controller/power-execution.js";
+import { MiioNetwork } from "./miio-network.js";
+import { SmartPlugs } from "./smart-plugs.js";
+import { DevicePower } from "./device-power.js";
 import { MaintenanceHoldService } from "@hitchlet/maintenance";
 import { SQLiteMaintenanceHoldStore } from "@hitchlet/sqlite/maintenance";
-import {
-  PowerInstallationSchema,
-  PowerExecutionStartSchema,
-  PowerExecutionCommandSchema,
-  PowerExecutionViewSchema,
-  HostPowerEventSchema,
-} from "@hitchlet/contracts/admin";
 import { roleScopes } from "@hitchlet/access";
 import {
   MaintenanceService,
@@ -101,11 +96,8 @@ import {
   CredentialReceiptSchema,
   RecoveryApprovalSchema,
 } from "@hitchlet/contracts/admin";
-import {
-  PowerService,
-  startPowerRecovery,
-} from "../workflows/maintain-controller/power.js";
-import { PowerSchemas } from "@hitchlet/contracts/admin";
+import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
+import { registerPowerRoutes } from "../entrypoints/http/power-routes.js";
 import { HealthResponseSchema } from "@hitchlet/contracts/health";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
@@ -121,14 +113,6 @@ import {
   ImageSummaryPageSchema,
   AuthenticatedPrincipalSchema,
 } from "@hitchlet/contracts";
-import { HostAgents } from "./host-agents.js";
-import {
-  hostPairingRequestSchema,
-  hostEnrollRequestSchema,
-  hostBootRequestSchema,
-  hostHeartbeatSchema,
-  hostRevokeRequestSchema,
-} from "@hitchlet/contracts/internal";
 import type { Storage } from "@hitchlet/sqlite";
 import { createTicketQueries } from "./tickets/queries.js";
 import { createTicketService } from "./tickets/tickets.js";
@@ -194,9 +178,9 @@ import {
   MachineInputSchema,
   MachineDisplayNameUpdateSchema,
   MachineDisplayNameReceiptSchema,
+  MachineUsageModeUpdateSchema,
+  MachineUsageModeReceiptSchema,
   NodeInputSchema,
-  NodeAdmissionModeSchema,
-  NodeAdmissionModeReceiptSchema,
   NodeRuntimeConfigSchema,
   TartNodeRuntimeConfigSchema,
   HyperVNodeRuntimeConfigSchema,
@@ -232,9 +216,9 @@ import {
   ValidationScheduleReceiptSchema,
   CachePlanReceiptSchema,
   MachineDependencyViewSchema,
-  MachinePolicyUpdateSchema,
-  MachinePolicyDryRunSchema,
-  MachinePolicyReceiptSchema,
+  MachineBudgetUpdateSchema,
+  MachineBudgetReceiptSchema,
+  MachineDeviceBindingSchema,
   MaintenanceHoldInputSchema,
   MaintenanceHoldReleaseSchema,
   MaintenanceHoldReceiptSchema,
@@ -528,10 +512,6 @@ export async function buildApp(
       requireAdmin,
     );
     const enrollmentStore = new SQLiteHostEnrollmentStore(runtime.storage);
-    const enrollment =
-      runtime.secrets && config.HITCHLET_ENROLLMENT_ORIGIN
-        ? new HostEnrollment(enrollmentStore, runtime.secrets, enrollmentSsh)
-        : undefined;
     const enrollmentOrigin = config.HITCHLET_ENROLLMENT_ORIGIN;
     const addressStore = new SQLiteInstallationStore(runtime.storage);
     const controllerOrigin = async () =>
@@ -568,15 +548,6 @@ export async function buildApp(
       controllerOrigin,
       retirement,
       installationId,
-      enrollment:
-        enrollment &&
-        config.HITCHLET_ENROLLMENT_ORIGIN &&
-        config.HITCHLET_ENROLLMENT_SSH_SOURCE
-          ? {
-              service: enrollment,
-              sshSource: config.HITCHLET_ENROLLMENT_SSH_SOURCE,
-            }
-          : undefined,
     });
     if (retirement) {
       let retiring: Promise<void> | undefined;
@@ -606,46 +577,34 @@ export async function buildApp(
     const deviceConnections = new SQLiteProviderConnectionStore(
       runtime.storage,
     );
-    const legacyInstaller =
-      enrollment &&
-      new UbuntuDockerEngine(async (target, program) => {
-        if ("deviceIdentity" in target) throw new UnsupportedEnginePlatform();
-        return enrollmentSsh.managedLinuxCommand(
-          target.attachment,
-          await enrollment.managementKey(target.enrollmentId),
-          program,
-        );
-      });
     const discoverEngine = async (
       nativeId: string,
       target: EngineDeploymentTarget,
       managed: boolean,
     ) => {
-      if ("deviceIdentity" in target) {
-        const evidence = await probeDirectDocker(
-          deviceDockerChannels.transport(target.enrollmentId, nativeId),
-          nativeId,
-          "device",
-        );
-        await deviceConnections.connectDockerOverDevice(
-          target.enrollmentId,
-          target.machineId,
-          evidence,
-          managed,
-        );
-      } else if (directDocker) {
-        await directDocker.discover(target, nativeId);
-      }
+      if (!("deviceIdentity" in target)) return;
+      const evidence = await probeDirectDocker(
+        deviceDockerChannels.transport(target.enrollmentId, nativeId),
+        nativeId,
+        "device",
+      );
+      await deviceConnections.connectDockerOverDevice(
+        target.enrollmentId,
+        target.machineId,
+        evidence,
+        managed,
+      );
     };
     const engineDeployments = new EngineDeployment(
       new SQLiteEngineDeploymentStore(runtime.storage),
       runtime.dockerEngineDeployment ?? {
         supports(target) {
-          return "deviceIdentity" in target
-            ? Boolean(config.HITCHLET_DEVICE_BIN_DIR) &&
-                target.os === "linux" &&
-                /^Ubuntu(?:\s|$)/.test(target.osVersion)
-            : legacyInstaller?.supports(target) === true;
+          return (
+            "deviceIdentity" in target &&
+            Boolean(config.HITCHLET_DEVICE_BIN_DIR) &&
+            target.os === "linux" &&
+            /^Ubuntu(?:\s|$)/.test(target.osVersion)
+          );
         },
         ensure(target, operationId) {
           if ("deviceIdentity" in target)
@@ -653,8 +612,7 @@ export async function buildApp(
               target.enrollmentId,
               operationId,
             );
-          if (!legacyInstaller) throw new UnsupportedEnginePlatform();
-          return legacyInstaller.ensure(target);
+          throw new UnsupportedEnginePlatform();
         },
       },
       (input) => admin.registerNode(input),
@@ -672,16 +630,6 @@ export async function buildApp(
     const vmEngineAssets = vmAssetsDirectory
       ? new VmEngineAssets(vmAssetsDirectory)
       : undefined;
-    if (config.HITCHLET_DEVICE_BIN_DIR)
-      registerDeviceChannelRoutes(app, {
-        enrollments: enrollmentStore,
-        profiles: systemProfileStore,
-        binaryDirectory: config.HITCHLET_DEVICE_BIN_DIR,
-        ...(vmEngineAssets ? { vmEngineAssets } : {}),
-        deviceChannels,
-        engines: engineDeployments,
-        requireAdmin,
-      });
     const vmEngineSetup = new VmEngineSetup(
       new SQLiteVmEngineSetupStore(runtime.storage),
       deviceChannels,
@@ -690,21 +638,91 @@ export async function buildApp(
       Date.now,
       vmEngineAssets,
     );
+    const engineDirectory = new SQLiteEngineRetirementStore(runtime.storage);
     const engineRetirements = new EngineRetirementService(
-      new SQLiteEngineRetirementStore(runtime.storage),
+      engineDirectory,
       deviceDockerChannels,
       Date.now,
       vmEngineSetup,
     );
-    const legacySshHandoff = runtime.secrets
-      ? new LegacySshHandoff(
-          new SQLiteLegacySshHandoffStore(runtime.storage),
-          new SQLiteHostRetirementStore(runtime.storage),
-          deviceChannels,
-          runtime.secrets,
-          enrollmentSsh.closeManagementSessions.bind(enrollmentSsh),
-        )
-      : undefined;
+    const readMachineEngines = async (machineId: string) => {
+      const [inventory, enrollment, nodes, docker, vm] = await Promise.all([
+        enrollmentStore.deviceInventory(machineId),
+        enrollmentStore.find(machineId, "machine"),
+        engineDirectory.engines(machineId),
+        engineDeployments.view(machineId),
+        vmEngineSetup.read(machineId),
+      ]);
+      const dockerReachable =
+        inventory?.snapshot.os === "linux" &&
+        enrollment !== undefined &&
+        !enrollment.retirement &&
+        deviceChannels.commandState(enrollment.id, ["docker.open"]) === "ready";
+      const snapshot = inventory?.snapshot;
+      const vmInstallation = vmEngineSetup.installation(vm, snapshot, nodes);
+      const installers = [
+        {
+          option: deviceDockerChannels.installOption(docker, snapshot, nodes),
+          operationId: docker.operation?.id,
+          start: (actor: string) =>
+            engineDeployments.start(machineId, actor, (error) =>
+              app.log.warn(
+                backgroundFailureLogFields("engine-install", error),
+                "Could not install engine",
+              ),
+            ),
+        },
+        {
+          option: vmInstallation.option,
+          operationId:
+            vm.operation?.provider === vm.provider &&
+            vm.operation.phase !== "retired"
+              ? vm.operation.id
+              : undefined,
+          start: async (actor: string) => {
+            const receipt = await vmEngineSetup.start(
+              machineId,
+              actor,
+              vm.provider,
+            );
+            reconcileEngineDeployments();
+            return receipt;
+          },
+        },
+      ];
+      return {
+        installers,
+        view: projectMachineEngines({
+          machineId,
+          snapshot,
+          nodes: nodes.map((node) =>
+            node.provider === "docker" &&
+            enrollment &&
+            !deviceDockerChannels.canUninstall(enrollment.id)
+              ? { ...node, canUninstall: false }
+              : node,
+          ),
+          docker,
+          vm,
+          dockerReachable,
+          installOptions: installers.flatMap(({ option }) =>
+            option ? [option] : [],
+          ),
+          discoveredVm: vmInstallation.discovered,
+        }),
+      };
+    };
+    app.get("/v1/machines/:machineId/engines", async (request, reply) => {
+      await requireAdmin(request);
+      const machineId = uuidParam(request.params, "machineId");
+      return reply
+        .header("Cache-Control", "no-store")
+        .send(
+          MachineEnginesSchema.parse(
+            (await readMachineEngines(machineId)).view,
+          ),
+        );
+    });
     let engineRecovery: Promise<void> | undefined;
     let engineRecoveryClosing = false;
     const recoverEngine = (kind: string, operation: () => Promise<void>) =>
@@ -730,19 +748,34 @@ export async function buildApp(
         recoverEngine("vm-engine-setup-recovery", () =>
           vmEngineSetup.reconcile(),
         ),
-        ...(legacySshHandoff
-          ? [
-              recoverEngine("legacy-ssh-handoff", () =>
-                legacySshHandoff.reconcile(),
-              ),
-            ]
-          : []),
       ])
         .then(() => undefined)
         .finally(() => {
           engineRecovery = undefined;
         });
     };
+    app.post(
+      "/v1/machines/:machineId/engines/install",
+      async (request, reply) => {
+        const actor = await requireAdmin(request, true);
+        const machineId = uuidParam(request.params, "machineId");
+        const { optionId } = parseInput(
+          EngineInstallRequestSchema,
+          request.body,
+        );
+        const { installers } = await readMachineEngines(machineId);
+        const choice = installers.find(({ option }) => option?.id === optionId);
+        const operationId =
+          choice?.option?.status === "available"
+            ? (await choice.start(actor.consumerId)).id
+            : choice?.operationId;
+        if (!operationId) throw new ApplicationError("conflict");
+        return reply
+          .code(202)
+          .header("Cache-Control", "no-store")
+          .send(EngineInstallAcceptedSchema.parse({ operationId }));
+      },
+    );
     registerEngineRetirementRoutes(
       app,
       engineRetirements,
@@ -963,282 +996,49 @@ export async function buildApp(
         ),
       );
     });
-    const power = new PowerService(runtime.storage);
-    await power.recover();
-    const stopPowerRecovery = startPowerRecovery(power, () =>
-      app.log.warn(
-        "Power preview restoration check failed; obligation remains persisted",
-      ),
+    if (config.HITCHLET_DEVICE_BIN_DIR)
+      registerDeviceChannelRoutes(app, {
+        enrollments: enrollmentStore,
+        profiles: systemProfileStore,
+        binaryDirectory: config.HITCHLET_DEVICE_BIN_DIR,
+        ...(vmEngineAssets ? { vmEngineAssets } : {}),
+        deviceChannels,
+        engines: engineDeployments,
+        requireAdmin,
+      });
+    const energyStore = new SQLiteEnergyStore(runtime.storage);
+    const plugs = new SmartPlugs(
+      energyStore.plugs,
+      [new MiioNetwork(energyStore.plugs, deviceChannels, Date.now)],
+      runtime.secrets,
+      Date.now,
     );
-    app.addHook("onClose", stopPowerRecovery);
-    app.get("/v1/machines/:machineId/power", async (request, reply) => {
-      await requireAdmin(request);
-      reply.header("Cache-Control", "no-store");
-      return PowerSchemas.PowerConfigurationSchema.parse(
-        await power.configuration(uuidParam(request.params, "machineId")),
-      );
-    });
-    app.post(
-      "/v1/machines/:machineId/power-policy/dry-run",
-      async (request, reply) => {
-        await requireAdmin(request);
-        reply.header("Cache-Control", "no-store");
-        return PowerSchemas.PowerPolicyPreviewSchema.parse(
-          await power.previewPolicy(
-            uuidParam(request.params, "machineId"),
-            parseInput(
-              PowerSchemas.PowerConfigurationUpdateSchema,
-              request.body,
-            ),
-          ),
-        );
-      },
+    const power = new DevicePower(energyStore, deviceChannels, plugs);
+    const allocationsPower = new AllocationPower(
+      new SQLiteAllocationPower(runtime.storage),
+      power,
+      directDocker,
+      deviceVmRuntime,
+      runtime.secrets,
     );
-    app.put("/v1/machines/:machineId/power-policy", async (request, reply) => {
-      const actor = await requireAdmin(request, true);
-      const result = await power.configure(
-        uuidParam(request.params, "machineId"),
-        parseInput(PowerSchemas.PowerConfigurationUpdateSchema, request.body),
-        { operatorId: actor.consumerId, requestId: request.id },
-      );
-      reply
-        .header("Cache-Control", "no-store")
-        .header("ETag", `"${result.version}"`);
-      return PowerSchemas.PowerConfigurationSchema.parse(result);
-    });
-    app.put(
-      "/v1/machines/:machineId/power-capabilities",
-      async (request, reply) => {
-        const actor = await requireAdmin(request, true);
-        reply.header("Cache-Control", "no-store");
-        return PowerSchemas.PowerConfigurationSchema.parse(
-          await power.capabilities(
-            uuidParam(request.params, "machineId"),
-            parseInput(PowerSchemas.PowerCapabilityUpdateSchema, request.body),
-            { operatorId: actor.consumerId, requestId: request.id },
-          ),
-        );
-      },
-    );
-    app.put(
-      "/v1/machines/:machineId/smart-plug-binding",
-      async (request, reply) => {
-        const actor = await requireAdmin(request, true);
-        reply.header("Cache-Control", "no-store");
-        return PowerSchemas.PowerConfigurationSchema.parse(
-          await power.bind(
-            uuidParam(request.params, "machineId"),
-            parseInput(PowerSchemas.SmartPlugBindingUpdateSchema, request.body),
-            { operatorId: actor.consumerId, requestId: request.id },
-          ),
-        );
-      },
-    );
-    app.get(
-      "/v1/machines/:machineId/power-previews",
-      async (request, reply) => {
-        await requireAdmin(request);
-        reply.header("Cache-Control", "no-store");
-        return PowerSchemas.PowerPreviewStateSchema.array().parse(
-          await power.list(uuidParam(request.params, "machineId")),
-        );
-      },
-    );
-    app.post(
-      "/v1/machines/:machineId/power-previews",
-      async (request, reply) => {
-        const actor = await requireAdmin(request, true);
-        reply.header("Cache-Control", "no-store").code(201);
-        return PowerSchemas.PowerPreviewStateSchema.parse(
-          await power.start(
-            uuidParam(request.params, "machineId"),
-            parseInput(PowerSchemas.PowerPreviewStartSchema, request.body),
-            { operatorId: actor.consumerId, requestId: request.id },
-          ),
-        );
-      },
-    );
-    app.get(
-      "/v1/machines/:machineId/power-previews/:previewId",
-      async (request, reply) => {
-        await requireAdmin(request);
-        reply.header("Cache-Control", "no-store");
-        return PowerSchemas.PowerPreviewStateSchema.parse(
-          await power.get(
-            uuidParam(request.params, "machineId"),
-            uuidParam(request.params, "previewId"),
-          ),
-        );
-      },
-    );
-    app.post(
-      "/v1/machines/:machineId/power-previews/:previewId/advance",
-      async (request, reply) => {
-        const actor = await requireAdmin(request, true);
-        reply.header("Cache-Control", "no-store");
-        return PowerSchemas.PowerPreviewStateSchema.parse(
-          await power.advance(
-            uuidParam(request.params, "machineId"),
-            uuidParam(request.params, "previewId"),
-            parseInput(PowerSchemas.PowerPreviewAdvanceSchema, request.body),
-            { operatorId: actor.consumerId, requestId: request.id },
-          ),
-        );
-      },
-    );
-    let powerInstallation = PowerInstallationSchema.parse({ machines: [] });
-    if (config.HITCHLET_POWER_CONFIG) {
-      const info = await stat(config.HITCHLET_POWER_CONFIG);
-      if (process.platform !== "win32" && (info.mode & 0o077) !== 0)
-        throw new Error("power_config_permissions");
-      powerInstallation = PowerInstallationSchema.parse(
-        JSON.parse(await readFile(config.HITCHLET_POWER_CONFIG, "utf8")),
-      );
-    }
-    const realPower = new PowerExecutionService(
-      runtime.storage,
-      powerInstallation,
-    );
-    let realPowerPending: Promise<void> | null = null;
-    const realPowerTimer = setInterval(() => {
-      if (realPowerPending) return;
-      realPowerPending = realPower
-        .tick()
-        .catch(() =>
-          app.log.warn(
-            "Real power safety evaluation failed; no additional action authorized",
-          ),
+    registerPowerRoutes(app, power, allocationsPower, requireAdmin);
+    let pendingEnergy: Promise<void> | undefined;
+    const checkEnergy = () => {
+      if (pendingEnergy) return;
+      pendingEnergy = Promise.all([power.tick(), allocationsPower.recover()])
+        .then(() => undefined)
+        .catch((error) =>
+          app.log.warn({ err: error }, "Environment power observation failed"),
         )
         .finally(() => {
-          realPowerPending = null;
+          pendingEnergy = undefined;
         });
-    }, 1000);
-    realPowerTimer.unref();
+    };
+    const energyTimer = setInterval(checkEnergy, 5000);
+    energyTimer.unref();
     app.addHook("onClose", async () => {
-      clearInterval(realPowerTimer);
-      await realPowerPending;
-    });
-    app.get(
-      "/v1/machines/:machineId/power-executions",
-      async (request, reply) => {
-        await requireAdmin(request);
-        reply.header("Cache-Control", "no-store");
-        return PowerExecutionViewSchema.parse(
-          await realPower.view(uuidParam(request.params, "machineId")),
-        );
-      },
-    );
-    app.post(
-      "/v1/machines/:machineId/power-executions",
-      async (request, reply) => {
-        const actor = await requireAdmin(request, true);
-        reply.header("Cache-Control", "no-store");
-        const body = parseInput(PowerExecutionStartSchema, request.body);
-        return realPower.start(
-          uuidParam(request.params, "machineId"),
-          body.qualification,
-          { operatorId: actor.principalId, requestId: request.id },
-        );
-      },
-    );
-    app.post(
-      "/v1/machines/:machineId/power-executions/:cycleId/command",
-      async (request, reply) => {
-        const actor = await requireAdmin(request, true);
-        reply.header("Cache-Control", "no-store");
-        const body = parseInput(PowerExecutionCommandSchema, request.body);
-        return realPower.command(
-          uuidParam(request.params, "machineId"),
-          uuidParam(request.params, "cycleId"),
-          body.expectedVersion,
-          body.action,
-          body.provisionDeadlineMs,
-          { operatorId: actor.principalId, requestId: request.id },
-        );
-      },
-    );
-    const hosts = new HostAgents(runtime.storage);
-    app.post("/v1/agents/:agentId/power", async (request, reply) => {
-      reply.header("Cache-Control", "no-store");
-      const agentId = uuidParam(request.params, "agentId");
-      const session = await hosts.session(
-        agentId,
-        request.headers.authorization,
-      );
-      const event = parseInput(HostPowerEventSchema, request.body);
-      if (
-        session.bootId !== event.bootId ||
-        session.sessionEpoch !== event.sessionEpoch ||
-        session.controllerEpoch !== event.controllerEpoch
-      )
-        throw new ApplicationError("conflict");
-      return realPower.hostEvent(agentId, event);
-    });
-    app.post("/v1/agents/pairings", async (request, reply) => {
-      const actor = await requireAdmin(request, true);
-      reply.header("Cache-Control", "no-store");
-      return reply
-        .code(201)
-        .send(
-          await hosts.pair(
-            parseInput(hostPairingRequestSchema, request.body),
-            actor.principalId,
-            request.id,
-          ),
-        );
-    });
-    app.post("/v1/agents/enroll", async (request, reply) => {
-      reply.header("Cache-Control", "no-store");
-      return reply
-        .code(201)
-        .send(
-          await hosts.enroll(parseInput(hostEnrollRequestSchema, request.body)),
-        );
-    });
-    app.get("/v1/agents/:agentId/session", async (request, reply) => {
-      reply.header("Cache-Control", "no-store");
-      return hosts.session(
-        uuidParam(request.params, "agentId"),
-        request.headers.authorization,
-      );
-    });
-    app.post("/v1/agents/:agentId/boot", async (request, reply) => {
-      reply.header("Cache-Control", "no-store");
-      return hosts.start(
-        uuidParam(request.params, "agentId"),
-        request.headers.authorization,
-        parseInput(hostBootRequestSchema, request.body),
-      );
-    });
-    app.post("/v1/agents/:agentId/heartbeat", async (request, reply) => {
-      reply.header("Cache-Control", "no-store");
-      return hosts.heartbeat(
-        uuidParam(request.params, "agentId"),
-        request.headers.authorization,
-        parseInput(hostHeartbeatSchema, request.body),
-      );
-    });
-    app.get("/v1/agents/:agentId", async (request, reply) => {
-      await requireAdmin(request);
-      reply.header("Cache-Control", "no-store");
-      return hosts.view(uuidParam(request.params, "agentId"));
-    });
-    app.post("/v1/agents/:agentId/revoke", async (request, reply) => {
-      const actor = await requireAdmin(request, true);
-      const input = parseInput(hostRevokeRequestSchema, request.body);
-      await hosts.revoke(
-        uuidParam(request.params, "agentId"),
-        input.expectedSessionEpoch,
-        input.reason,
-        actor.principalId,
-        request.id,
-      );
-      return reply.code(204).send();
-    });
-    app.get("/v1/machines/:machineId/snapshot", async (request, reply) => {
-      await requireAdmin(request);
-      reply.header("Cache-Control", "no-store");
-      return hosts.snapshot(uuidParam(request.params, "machineId"));
+      clearInterval(energyTimer);
+      await pendingEnergy;
     });
     app.get("/v1/admin/installation", async (request, reply) => {
       await requireAdmin(request);
@@ -1274,20 +1074,7 @@ export async function buildApp(
       await requireAdmin(request);
       reply.header("Cache-Control", "no-store");
       return MachineDependencyViewSchema.array().parse(
-        await Promise.all(
-          (await admin.machineDependencies()).map((m) =>
-            realPower.machineView(m),
-          ),
-        ),
-      );
-    });
-    app.get("/v1/machines/:machineId/dry-run", async (request, reply) => {
-      await requireAdmin(request);
-      reply.header("Cache-Control", "no-store");
-      return MachineDependencyViewSchema.parse(
-        await realPower.machineView(
-          await admin.machineDryRun(uuidParam(request.params, "machineId")),
-        ),
+        await admin.machineDependencies(),
       );
     });
     app.get(
@@ -1332,10 +1119,6 @@ export async function buildApp(
           actor: holdActor,
           requestId: request.id,
         });
-        await realPower.cancelForMaintenanceHold(machineId, {
-          operatorId: actor.consumerId,
-          requestId: request.id,
-        });
         reply.header("Cache-Control", "no-store");
         return MaintenanceHoldReceiptSchema.parse(receipt);
       },
@@ -1358,49 +1141,37 @@ export async function buildApp(
         return MaintenanceHoldReceiptSchema.parse(receipt);
       },
     );
-    app.post(
-      "/v1/machines/:machineId/human-use-policy/dry-run",
-      async (request, reply) => {
-        await requireAdmin(request);
-        const body = parseInput(MachinePolicyUpdateSchema, request.body);
-        reply.header("Cache-Control", "no-store");
-        return MachinePolicyDryRunSchema.parse(
-          await admin.machinePolicyDryRun({
-            machineId: uuidParam(request.params, "machineId"),
-            ...body,
-          }),
-        );
-      },
-    );
-    app.put(
-      "/v1/machines/:machineId/human-use-policy",
-      async (request, reply) => {
-        const actor = await requireAdmin(request, true);
-        const body = parseInput(MachinePolicyUpdateSchema, request.body);
-        const result = await admin.updateHumanUsePolicy({
-          machineId: uuidParam(request.params, "machineId"),
-          ...body,
-          operatorId: actor.consumerId,
-          requestId: request.id,
-        });
-        return reply
-          .header("ETag", `\"${result.version}\"`)
-          .send(MachinePolicyReceiptSchema.parse(result));
-      },
-    );
-    app.put("/v1/nodes/:nodeId/admission-mode", async (request, reply) => {
-      const actor = await requireAdmin(request, true),
-        body = parseInput(NodeAdmissionModeSchema, request.body);
-      const result = await admin.updateNodeAdmissionMode({
+    app.put("/v1/machines/:machineId/budget", async (request, reply) => {
+      const actor = await requireAdmin(request, true);
+      const body = parseInput(MachineBudgetUpdateSchema, request.body);
+      const result = await admin.updateBudget({
         ...body,
-        nodeId: uuidParam(request.params, "nodeId"),
+        machineId: uuidParam(request.params, "machineId"),
         operatorId: actor.consumerId,
         requestId: request.id,
       });
       return reply
         .header("ETag", `"${result.version}"`)
-        .send(NodeAdmissionModeReceiptSchema.parse(result));
+        .send(MachineBudgetReceiptSchema.parse(result));
     });
+    app.put(
+      "/v1/machines/:machineId/device-binding",
+      async (request, reply) => {
+        const actor = await requireAdmin(request, true);
+        const { enrollmentId } = parseInput(
+          MachineDeviceBindingSchema,
+          request.body,
+        );
+        await enrollmentStore.bindExistingDevice(
+          uuidParam(request.params, "machineId"),
+          enrollmentId,
+          actor.consumerId,
+          request.id,
+          Date.now(),
+        );
+        return reply.code(204).send();
+      },
+    );
     app.post("/v1/provider-connections", async (request, reply) => {
       await requireAdmin(request, true);
       const body = parseInput(ProviderConnectionInputSchema, request.body);
@@ -1456,6 +1227,19 @@ export async function buildApp(
       const machine = await admin.renameMachine(id, name);
       if (!machine) throw new ApplicationError("not_found");
       return MachineDisplayNameReceiptSchema.parse(machine);
+    });
+    app.put("/v1/machines/:machineId/usage-mode", async (request, reply) => {
+      await requireAdmin(request, true);
+      const id = uuidParam(request.params, "machineId");
+      const { usageMode } = parseInput(
+        MachineUsageModeUpdateSchema,
+        request.body,
+      );
+      const machine = await admin.setMachineUsageMode(id, usageMode);
+      if (!machine) throw new ApplicationError("not_found");
+      return reply
+        .header("Cache-Control", "no-store")
+        .send(MachineUsageModeReceiptSchema.parse(machine));
     });
     app.post("/v1/nodes", async (request, reply) => {
       const actor = await requireAdmin(request, true);
@@ -1873,6 +1657,14 @@ export async function buildApp(
             request.routeOptions.url,
           ) === true,
       );
+    const desktop = runtime.secrets
+      ? new DeviceDesktop(
+          enrollmentStore,
+          enrollmentSsh,
+          runtime.secrets,
+          deviceChannels,
+        )
+      : undefined;
     registerRemoteRoutes(
       app,
       identify,
@@ -1883,16 +1675,10 @@ export async function buildApp(
         leaseAccess,
         hasFullAdminAccess,
         !!runtime.secrets,
+        async (id) => (await desktop?.configuredEndpoint(id))?.port,
       ),
       access,
-      enrollment && runtime.secrets
-        ? new DeviceDesktop(
-            enrollmentStore,
-            enrollment,
-            enrollmentSsh,
-            runtime.secrets,
-          )
-        : undefined,
+      desktop,
       runtime.consoleCredentials,
     );
     const ticketOperations = createTicketService({

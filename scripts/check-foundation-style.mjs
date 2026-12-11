@@ -47,11 +47,6 @@ const alignedFiles = new Set([
   "packages/tickets/src/admission/placed-platform-ticket.ts",
   "packages/tickets/src/admission/scheduler.ts",
 ]);
-// These existing power implementations keep their Prettier formatting after their move.
-const prettierAlignedFiles = new Set([
-  "packages/maintenance/src/power/power-execution-policy.ts",
-  "packages/maintenance/src/power/power-policy.ts",
-]);
 const excludedDirectories = new Set([
   "node_modules",
   "dist",
@@ -129,7 +124,6 @@ async function collectFiles(directory, files) {
       await collectFiles(path, files);
     } else if (entry.isFile() && entry.name.endsWith(".ts")) {
       const localPath = relative(workspace, path).split(sep).join("/");
-      if (prettierAlignedFiles.has(localPath)) continue;
       if (
         /^foundation-.*\.ts$/u.test(entry.name) ||
         alignedFiles.has(localPath) ||

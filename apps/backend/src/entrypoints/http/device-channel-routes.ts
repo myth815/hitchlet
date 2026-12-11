@@ -174,11 +174,19 @@ export function registerDeviceChannelRoutes(
             input.inventory,
             input.name ?? input.inventory.name,
             now,
+            input.host,
           );
           enrollmentId = result.enrollmentId;
           state = result.state;
         } else if (input.type === "sync" && enrollmentId) {
-          state = await enrollments.syncDevice(enrollmentId, credential, now);
+          state = await enrollments.syncDevice(
+            enrollmentId,
+            credential,
+            now,
+            undefined,
+            input.host,
+            input.engines,
+          );
         } else {
           return { type: "denied" } as const;
         }

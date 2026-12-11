@@ -3,7 +3,7 @@ import { once } from "node:events";
 import type { Duplex } from "node:stream";
 import { connect as secure, type DetailedPeerCertificate } from "node:tls";
 import type { WebSocket } from "ws";
-import { bytes } from "./network.js";
+import { bytes, readBytes } from "./network.js";
 
 const version = Buffer.of(0x0d, 0x3e);
 
@@ -82,41 +82,6 @@ export function readRdpRequest(
   return x224;
 }
 
-function exact(
-  socket: Duplex,
-  length: number,
-  signal: AbortSignal,
-): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const cleanup = () => {
-      socket.off("readable", check);
-      socket.off("close", fail);
-      socket.off("end", fail);
-      socket.off("error", fail);
-      signal.removeEventListener("abort", fail);
-    };
-    const fail = () => {
-      cleanup();
-      reject(new Error("RDP upstream closed"));
-    };
-    const check = () => {
-      const data: Buffer | null = socket.read(length);
-      if (data !== null) {
-        cleanup();
-        if (data.length === length) resolve(data);
-        else reject(new Error("Truncated RDP upstream frame"));
-      }
-    };
-    socket.on("readable", check);
-    socket.on("close", fail);
-    socket.on("end", fail);
-    socket.on("error", fail);
-    signal.addEventListener("abort", fail, { once: true });
-    if (signal.aborted || socket.destroyed || socket.readableEnded) fail();
-    else check();
-  });
-}
-
 export async function negotiateRdp(
   ws: WebSocket,
   destination: string,
@@ -127,13 +92,59 @@ export async function negotiateRdp(
   const [data, binary] = await once(ws, "message", { signal });
   if (!binary) invalid();
   const request = readRdpRequest(bytes(data), destination, session);
+  const { tls, header, body } = await negotiateUpstream(request, signal, dial);
+  try {
+    const chain: Buffer[] = [];
+    const seen = new Set<string>();
+    let certificate: DetailedPeerCertificate | undefined =
+      tls.getPeerCertificate(true);
+    while (certificate?.raw && !seen.has(certificate.fingerprint256)) {
+      seen.add(certificate.fingerprint256);
+      chain.push(tlv(0x04, certificate.raw));
+      certificate = certificate.issuerCertificate;
+    }
+    if (!chain.length) invalid();
+    ws.send(
+      tlv(
+        0x30,
+        Buffer.concat([
+          field(0, 0x02, version),
+          field(6, 0x04, Buffer.concat([header, body])),
+          field(7, 0x30, Buffer.concat(chain)),
+          field(9, 0x0c, Buffer.from(destination)),
+        ]),
+      ),
+      { binary: true },
+    );
+    return tls;
+  } catch (error) {
+    tls.destroy();
+    throw error;
+  }
+}
+
+export async function probeRdp(
+  signal: AbortSignal,
+  dial: (signal: AbortSignal) => Promise<Duplex>,
+) {
+  // An X.224 Connection Request offering TLS and CredSSP.
+  const request = Buffer.from("030000130ee00000000000010008000b000000", "hex");
+  const { tls } = await negotiateUpstream(request, signal, dial);
+  tls.destroy();
+}
+
+async function negotiateUpstream(
+  request: Buffer,
+  signal: AbortSignal,
+  dial: (signal: AbortSignal) => Promise<Duplex>,
+) {
   const socket = await dial(signal);
   try {
     socket.write(request);
-    const header = await exact(socket, 4, signal);
+    const header = await readBytes(socket, 4, signal);
     const length = header.readUInt16BE(2);
     if (header[0] !== 3 || header[1] !== 0 || length !== 19) invalid();
-    const body = await exact(socket, length - 4, signal);
+    const body = await readBytes(socket, length - 4, signal);
     if (
       body[0] !== length - 5 ||
       body[1] !== 0xd0 ||
@@ -148,29 +159,7 @@ export async function negotiateRdp(
     tls.on("error", () => {});
     try {
       await once(tls, "secureConnect", { signal });
-      const chain: Buffer[] = [];
-      const seen = new Set<string>();
-      let certificate: DetailedPeerCertificate | undefined =
-        tls.getPeerCertificate(true);
-      while (certificate?.raw && !seen.has(certificate.fingerprint256)) {
-        seen.add(certificate.fingerprint256);
-        chain.push(tlv(0x04, certificate.raw));
-        certificate = certificate.issuerCertificate;
-      }
-      if (!chain.length) invalid();
-      ws.send(
-        tlv(
-          0x30,
-          Buffer.concat([
-            field(0, 0x02, version),
-            field(6, 0x04, Buffer.concat([header, body])),
-            field(7, 0x30, Buffer.concat(chain)),
-            field(9, 0x0c, Buffer.from(destination)),
-          ]),
-        ),
-        { binary: true },
-      );
-      return tls;
+      return { tls, header, body };
     } catch (error) {
       tls.destroy();
       throw error;

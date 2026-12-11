@@ -17,6 +17,7 @@ export interface InspectorSection {
     | "profile"
     | "config"
     | "register"
+    | "peripherals"
     | "tickets"
     | "ledger";
   readonly content: ReactNode;
@@ -27,6 +28,7 @@ const sectionLabels: Readonly<Record<InspectorSection["id"], string>> = {
   profile: "Profile",
   config: "配置",
   register: "登记",
+  peripherals: "外围设备",
   tickets: "Ticket",
   ledger: "账本",
 };

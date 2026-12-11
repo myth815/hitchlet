@@ -119,6 +119,7 @@ export class DockerSshConnections {
   public async forRevision(
     revisionId: string,
     cleanup = false,
+    guestEpoch?: number,
   ): Promise<DockerEngineTransport> {
     const device =
       this.devices && (await this.bindings.dockerDeviceRevision(revisionId));
@@ -130,6 +131,15 @@ export class DockerSshConnections {
       );
     const binding = await this.bindings.dockerSshRevision(revisionId, cleanup);
     if (!binding) throw new Error("Frozen Docker connection is unavailable");
+    if (guestEpoch !== undefined && "guest" in binding)
+      return (
+        await this.currentGuest(
+          binding,
+          guestEpoch,
+          Date.now() + 15000,
+          cleanup,
+        )
+      ).transport;
     return this.transport(binding);
   }
 
@@ -163,6 +173,17 @@ export class DockerSshConnections {
     const binding = await this.bindings.dockerSshRevision(revisionId, true);
     if (!binding || !("guest" in binding) || !this.hyperVRecovery)
       throw new Error("The retired Hyper-V guest binding is unavailable");
+    return this.currentGuest(binding, controllerEpoch, deadlineMs, true);
+  }
+
+  private async currentGuest(
+    binding: Extract<DockerSshRevision, { guest: unknown }>,
+    controllerEpoch: number,
+    deadlineMs: number,
+    cleanup: boolean,
+  ) {
+    if (!this.hyperVRecovery)
+      throw new Error("The guest Runtime is unavailable");
     const verify = this.hyperVRecovery.probeGuest ?? probeHyperVInfrastructure;
     const guestHost = await recoverHyperVGuestAddress(
       this.hyperVRecovery.devices,
@@ -188,6 +209,7 @@ export class DockerSshConnections {
           AbortSignal.timeout(Math.max(1, expires - Date.now())),
           expires,
         ),
+      cleanup,
     );
     return {
       guestHost,

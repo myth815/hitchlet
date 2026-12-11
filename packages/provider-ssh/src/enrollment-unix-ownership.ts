@@ -1,4 +1,4 @@
-/** Records account provenance before granting SSH access and scopes removal to each Controller. */
+/** Uses account provenance to scope cleanup to the recorded Controller grant. */
 export const unixOwnership = String.raw`
 manifest="$state/ownership.json"
 grants="$state/authorizations"
@@ -20,7 +20,6 @@ if ! ln "$work/pid" "$lock" 2>/dev/null; then
 fi
 trap 'rm -f "$work/public" "$work/record" "$work/pid" "$lock"; rmdir "$work"' EXIT
 
-new_marker() { if [ -r /proc/sys/kernel/random/uuid ]; then cat /proc/sys/kernel/random/uuid; else uuidgen | tr ABCDEF abcdef; fi; }
 field() { sed -n 's/^  "'"$1"'": "\([^"]*\)".*/\1/p' "$manifest"; }
 valid_user() { printf '%s\n' "$1" | grep -Eq '^hitchlet(-[0-9]{1,10})?$'; }
 valid_marker() { printf '%s\n' "$1" | grep -Eq '^[a-fA-F0-9-]{36}$'; }
@@ -62,8 +61,7 @@ change_authorized_keys() {
   key_dir="$key_home/.ssh"
   [ -d "$key_home" ] && [ ! -L "$key_home" ] && [ ! -L "$key_dir" ] || return 1
   if [ ! -d "$key_dir" ]; then
-    [ -n "$3" ] || return 0
-    install -d -m 0700 -o "$1" "$key_dir"
+    return 0
   fi
   authorized="$key_dir/authorized_keys"
   [ ! -L "$authorized" ] || return 1
@@ -71,10 +69,9 @@ change_authorized_keys() {
   [ ! -f "$authorized" ] || existing="$authorized"
   temp=$(mktemp "$key_dir/.hitchlet-keys.XXXXXXXX")
   # Match the actual key fields. Options and comments are retained for other keys.
-  awk -v remove="$2" -v add="$3" 'BEGIN {split(remove,k," ");split(add,a," ")}
-    {for (i=1;i<NF;i++) if ((k[1]!="" && $i==k[1] && $(i+1)==k[2]) || (a[1]!="" && $i==a[1] && $(i+1)==a[2])) next; print}' "$existing" > "$temp"
-  if [ -n "$3" ]; then printf 'restrict,pty,from="%s" %s\n' "$source" "$3" >> "$temp"; fi
-  if [ -z "$3" ] && cmp -s "$existing" "$temp"; then rm -f "$temp"; return 0; fi
+  awk -v remove="$2" 'BEGIN {split(remove,k," ")}
+    {for (i=1;i<NF;i++) if ($i==k[1] && $(i+1)==k[2]) next; print}' "$existing" > "$temp"
+  if cmp -s "$existing" "$temp"; then rm -f "$temp"; return 0; fi
   chmod 600 "$temp"
   chown "$1" "$temp"
   mv -f "$temp" "$authorized"
@@ -87,7 +84,7 @@ prune_archived_grants() {
     valid_user "$old_user" || continue
     [ -z "$old_platform" ] || [ "$old_platform" = "$platform" ] || continue
     if [ -n "$(principal "$old_user")" ]; then
-      if change_authorized_keys "$old_user" "$old_key" ""; then
+      if change_authorized_keys "$old_user" "$old_key"; then
         printf '%s\n' "Removed or already absent: retired SSH authorization for $old_user."
       else printf '%s\n' "Ownership unconfirmed: SSH authorization for $old_user." >&2; continue; fi
     fi
@@ -115,49 +112,6 @@ restore_archived_account() {
 $history
 HITCHLET_OWNERSHIP_HISTORY
   return 1
-}
-find_marked_account() {
-  if [ "$system" = Linux ]; then
-    awk -F: '$1 ~ /^hitchlet(-[0-9]+)?$/ && $5 ~ /^Hitchlet-managed-/ {found=1} END {exit !found}' /etc/passwd
-  else dscl . -list /Users RealName 2>/dev/null | grep -Eq '^hitchlet(-[0-9]+)?[[:space:]]+Hitchlet-managed-'; fi
-}
-choose_account() {
-  username=
-  marker=
-  recorded_user=
-  if [ -f "$manifest" ]; then
-    recorded_user=$(field username)
-    recorded_principal=$(field principal)
-    recorded_marker=$(field marker)
-    recorded_identity=$(field installation)
-    if owned "$recorded_user" "$recorded_principal" "$recorded_marker"; then
-      if [ "$recorded_identity" != "$identity" ]; then
-        printf '%s\n' "The recorded managed account belongs to a different local installation identity." >&2
-        exit 3
-      fi
-      username=$recorded_user
-      marker=$recorded_marker
-      return
-    fi
-    if [ "$recorded_identity" = "$identity" ] && valid_user "$recorded_user" && valid_marker "$recorded_marker" && [ -z "$recorded_principal" ]; then
-      if [ -z "$(principal "$recorded_user")" ] || marker_matches "$recorded_user" "$recorded_marker"; then
-        username=$recorded_user
-        marker=$recorded_marker
-        return
-      fi
-    fi
-  fi
-  if restore_archived_account; then return; fi
-  if { [ -e "$state/managed-user" ] && [ -n "$(principal hitchlet)" ]; } ||
-    { [ -z "$recorded_user" ] && find_marked_account; }; then
-    printf '%s\n' "An existing Hitchlet account has no verifiable ownership record. Use the cleanup command to inspect it." >&2
-    exit 3
-  fi
-  username=hitchlet
-  next=2
-  while id "$username" >/dev/null 2>&1; do username="hitchlet-$next"; next=$((next+1)); done
-  marker=$(new_marker)
-  save_account ""
 }
 clean_local_account() {
   if [ ! -f "$manifest" ] && ! restore_archived_account; then

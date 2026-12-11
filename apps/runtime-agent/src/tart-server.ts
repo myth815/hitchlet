@@ -15,7 +15,12 @@ import {
 export type TartRuntimeServerConfig = VmRuntimeServerConfig;
 type TartActions = Pick<
   TartLocalDriver,
-  "inspect" | "reconcile" | "bootstrapApply" | "destroy" | "revokeNetwork"
+  | "power"
+  | "inspect"
+  | "reconcile"
+  | "bootstrapApply"
+  | "destroy"
+  | "revokeNetwork"
 >;
 export function createTartRuntimeOperations(
   config: Pick<
@@ -36,6 +41,8 @@ export function createTartRuntimeOperations(
       action.kind === "reconcile" ? action.request.identity : action.identity,
     execute: async (action) => {
       switch (action.kind) {
+        case "power":
+          return driver.power(action.identity, action.target, action.action);
         case "inspect":
           return driver.inspect(action.identity);
         case "reconcile":

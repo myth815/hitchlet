@@ -32,11 +32,30 @@ export type RemoteSession = z.infer<typeof RemoteSessionSchema>;
 
 export const EnableRemoteDesktopSchema = z.object({}).strict();
 
+const graphicalProtocol = RemoteProtocolSchema.extract(["rdp", "vnc"]);
+
+export const DesktopSetupReasonSchema = z.enum([
+  "offline",
+  "device_service_required",
+  "device_service_update",
+  "account_unavailable",
+  "linux_system",
+  "windows_edition",
+  "macos_screen_sharing",
+  "macos_account_access",
+  "desktop_port_busy",
+  "desktop_unreachable",
+]);
+
+/** The configured protocol and the protocol this device can configure. */
 export const ConfiguredDesktopSchema = z.object({
-  protocol: RemoteProtocolSchema.extract(["rdp", "vnc"]).nullable(),
+  protocol: graphicalProtocol.nullable(),
+  setupProtocol: graphicalProtocol.nullable(),
+  reason: DesktopSetupReasonSchema.optional(),
 });
 
 export const RemoteDesktopStatusSchema = z.object({
-  protocol: RemoteProtocolSchema.extract(["rdp", "vnc"]),
+  protocol: graphicalProtocol,
   state: z.enum(["ready", "manual", "unsupported", "unavailable"]),
+  reason: DesktopSetupReasonSchema.optional(),
 });

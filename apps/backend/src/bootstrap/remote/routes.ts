@@ -72,11 +72,16 @@ function sameOrigin(request: FastifyRequest): boolean {
 export function registerRemoteRoutes(
   app: FastifyInstance,
   identify: IdentifyRequest,
-  targets: Pick<RemoteTargets, "list" | "resolve">,
+  targets: Pick<RemoteTargets, "list" | "resolve" | "desktopSetupProtocol">,
   access: Pick<AccessService, "get">,
   desktop?: Pick<
     DeviceDesktop,
-    "enable" | "credentials" | "terminal" | "tunnelVnc" | "configuredProtocol"
+    | "enable"
+    | "credentials"
+    | "terminal"
+    | "tunnelVnc"
+    | "configuredProtocol"
+    | "configuration"
   >,
   consoleCredentials?: Pick<ConsoleCredentialService, "prepare">,
 ) {
@@ -98,11 +103,19 @@ export function registerRemoteRoutes(
         id: request.params.id,
         protocol: "ssh",
       });
-      if (!(await targets.resolve(actor, input))) throw notFound();
-      const protocol = (await desktop?.configuredProtocol(input.id)) ?? null;
+      const allowed = await targets.desktopSetupProtocol(actor, input.id);
+      if (allowed === undefined) throw notFound();
+      const configuration =
+        desktop && allowed
+          ? await desktop.configuration(input.id, allowed)
+          : {
+              protocol: null,
+              setupProtocol: null,
+              reason: "account_unavailable",
+            };
       return reply
         .header("Cache-Control", "no-store")
-        .send(ConfiguredDesktopSchema.parse({ protocol }));
+        .send(ConfiguredDesktopSchema.parse(configuration));
     },
   );
 
@@ -115,7 +128,8 @@ export function registerRemoteRoutes(
         id: request.params.id,
         protocol: "ssh",
       });
-      if (!desktop || !(await targets.resolve(actor, target))) throw notFound();
+      if (!desktop || !(await targets.desktopSetupProtocol(actor, target.id)))
+        throw notFound();
       parseInput(EnableRemoteDesktopSchema, request.body);
       const result = await desktop.enable(target.id);
       return reply
@@ -321,7 +335,10 @@ export function registerRemoteRoutes(
                 grant.authentication.kind !== "ephemeral_private_key"
               )
                 throw notFound();
-              return { username, privateKey: grant.authentication.privateKey };
+              return {
+                username,
+                privateKey: grant.authentication.privateKey,
+              };
             })
           : remoteDesktop(
               socket,

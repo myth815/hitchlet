@@ -29,7 +29,6 @@ const capability = {
   expiresAt: new Date(now + 60000).toISOString(),
   admissionMode: "constant_online_manual_inventory",
   offline: false,
-  powerEnabled: false,
   connectionRevisionId: id,
   cpuHardLimit: "verified",
   memoryHardLimit: "verified",

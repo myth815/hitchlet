@@ -679,6 +679,23 @@ it.skipIf(!supportsTartHost)(
     expect(
       (await readEvents(root)).filter((e) => e.args[0] === "clone"),
     ).toHaveLength(1);
+    const target = expectedName(identity);
+    await expect(
+      recovered.power(identity, "other-machine", "forceShutdown"),
+    ).rejects.toThrow("tart_power_target_changed");
+    expect(
+      await recovered.power(identity, target, "forceShutdown"),
+    ).toMatchObject({ state: "stopped" });
+    expect(await recovered.power(identity, target, "wake")).toMatchObject({
+      state: "running",
+      vmName: target,
+    });
+    expect(
+      await recovered.power(identity, target, "forceRestart"),
+    ).toMatchObject({ state: "running", vmName: target });
+    expect(
+      (await readEvents(root)).filter((e) => e.args[0] === "clone"),
+    ).toHaveLength(1);
     const cleanup = {
       ...identity,
       operationId: "nat-cleanup",

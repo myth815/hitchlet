@@ -4,10 +4,7 @@ import {
 } from "./fixtures/native-docker.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
-import {
-  HumanUsePolicySchema,
-  type PreparedManagementRequest,
-} from "@hitchlet/contracts/admin";
+import { type PreparedManagementRequest } from "@hitchlet/contracts/admin";
 import { SQLiteProfileRevocationStore } from "@hitchlet/sqlite/administration";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
@@ -446,88 +443,63 @@ describe("profile grant administration and management replay", () => {
       }),
     ).rejects.toBeDefined();
   });
-  it.each(["policy", "admission"])(
-    "recovers %s writes through the original SDK command after losing the response",
-    async (kind) => {
-      const f = await fixture();
-      const node = (await f.db.get<{
-        id: string;
-        version: bigint;
-        machine_id: string;
-      }>("SELECT id,version,machine_id FROM nodes LIMIT 1"))!;
-      const machine = (await f.db.get<{ version: bigint }>(
-        "SELECT version FROM machines WHERE id=?",
-        [node.machine_id],
-      ))!;
-      let prepared: PreparedManagementRequest | undefined;
-      let lose = true;
-      const client = new HitchletClient("https://management.test", {
-        auth: { kind: "bearer", token: f.adminToken },
-        onManagementPrepared: async (command) => {
-          prepared = command;
-        },
-        fetch: async (input, init) => {
-          const result = await f.app.inject({
-            method: init!.method as "PUT",
-            url: new URL(String(input)).pathname,
-            headers: Object.fromEntries(new Headers(init!.headers).entries()),
-            payload: String(init!.body),
-          });
-          if (lose) {
-            lose = false;
-            expect(result.statusCode, result.body).toBe(200);
-            throw new TypeError("lost reply");
-          }
-          return new Response(result.body, {
-            status: result.statusCode,
-            headers: { "content-type": "application/json" },
-          });
-        },
-      });
-      const zero = { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 };
-      const policy = HumanUsePolicySchema.parse({
-        blockShutdownForAnyInteractiveSession: true,
-        blockShutdownOnUnknownPresence: true,
-        maximumObservationAgeSeconds: 30,
-        admissionDuringInteraction: "block_new",
-        humanReserved: zero,
+  it("recovers budget writes through the original SDK command after losing the response", async () => {
+    const f = await fixture();
+    const node = (await f.db.get<{
+      id: string;
+      version: bigint;
+      machine_id: string;
+    }>("SELECT id,version,machine_id FROM nodes LIMIT 1"))!;
+    const machine = (await f.db.get<{ version: bigint }>(
+      "SELECT version FROM machines WHERE id=?",
+      [node.machine_id],
+    ))!;
+    let prepared: PreparedManagementRequest | undefined;
+    let lose = true;
+    const client = new HitchletClient("https://management.test", {
+      auth: { kind: "bearer", token: f.adminToken },
+      onManagementPrepared: async (command) => {
+        prepared = command;
+      },
+      fetch: async (input, init) => {
+        const result = await f.app.inject({
+          method: init!.method as "PUT",
+          url: new URL(String(input)).pathname,
+          headers: Object.fromEntries(new Headers(init!.headers).entries()),
+          payload: String(init!.body),
+        });
+        if (lose) {
+          lose = false;
+          expect(result.statusCode, result.body).toBe(200);
+          throw new TypeError("lost reply");
+        }
+        return new Response(result.body, {
+          status: result.statusCode,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const zero = { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 };
+    await expect(
+      client.admin.updateMachineBudget(node.machine_id, {
+        expectedVersion: Number(machine.version),
+        budget: { maximum: zero },
         systemReserve: zero,
-        attendedMaximum: zero,
-        unattendedMaximum: zero,
-        cpuPressureLimitPercent: 80,
-        memoryPressureLimitPercent: 80,
-      });
-      await expect(
-        kind === "policy"
-          ? client.admin.updateHumanUsePolicy(
-              node.machine_id,
-              { expectedVersion: Number(machine.version), policy },
-              "lost-policy",
-            )
-          : client.admin.updateNodeAdmissionMode(
-              node.id,
-              {
-                expectedVersion: Number(node.version),
-                mode: "constant_online_manual_inventory",
-                reason: "explicit trial",
-              },
-              "lost-admission",
-            ),
-      ).rejects.toBeDefined();
-      expect(prepared).toBeDefined();
-      const saved = prepared!;
-      expect(await client.admin.resumeManagement(saved)).toMatchObject({
-        version: Number(kind === "policy" ? machine.version : node.version) + 1,
-      });
-      await f.db.run(
-        "UPDATE consumer_credentials SET scopes_json=? WHERE consumer_id=?",
-        [JSON.stringify(["tickets:read"]), f.adminId],
-      );
-      await expect(client.admin.resumeManagement(saved)).rejects.toMatchObject({
-        statusCode: 403,
-      });
-    },
-  );
+      }),
+    ).rejects.toBeDefined();
+    expect(prepared).toBeDefined();
+    const saved = prepared!;
+    expect(await client.admin.resumeManagement(saved)).toMatchObject({
+      version: Number(machine.version) + 1,
+    });
+    await f.db.run(
+      "UPDATE consumer_credentials SET scopes_json=? WHERE consumer_id=?",
+      [JSON.stringify(["tickets:read"]), f.adminId],
+    );
+    await expect(client.admin.resumeManagement(saved)).rejects.toMatchObject({
+      statusCode: 403,
+    });
+  });
 });
 
 describe("D24 management and safe consumer directory", () => {
@@ -815,7 +787,6 @@ describe("D24 management and safe consumer directory", () => {
     expect(machine).toMatchObject({
       admission: "disabled",
       observedPower: "unknown",
-      powerEnabled: false,
     });
     expect(await client.admin.inventory.connections()).toEqual([]);
   });

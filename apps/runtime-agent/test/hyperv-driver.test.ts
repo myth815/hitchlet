@@ -133,7 +133,11 @@ class Native {
       entry.vm.state = "running";
       entry.vm.ipv4 = ["192.0.2.10"];
     }
-    if (command.action === "stop" && entry?.vm) entry.vm.state = "stopped";
+    if (
+      (command.action === "stop" || command.action === "shutdown") &&
+      entry?.vm
+    )
+      entry.vm.state = "stopped";
     if (command.action === "remove" && entry) {
       entry.vm = null;
       entry.files = this.leaveFiles;
@@ -834,4 +838,35 @@ it("interactive inspection is non-mutating and expired, foreign, changed or dest
   await f.driver.destroy(cleanup);
   await expect(f.driver.consoleCredentials(f.input)).rejects.toThrow();
   expect(f.applies).toBe(0);
+});
+
+it("distinguishes graceful shutdown and power-off and restarts only the original Hyper-V VM", async () => {
+  const f = await fixture();
+  await f.driver.reconcile(request());
+  const target = vm(f.native).id;
+  expect(
+    await f.driver.power(identity, "unrelated", "forceShutdown"),
+  ).toMatchObject({ presence: "unknown" });
+  expect(count(f.native, "stop")).toBe(0);
+  for (const action of [
+    "shutdown",
+    "wake",
+    "restart",
+    "forceRestart",
+    "forceShutdown",
+    "wake",
+  ] as const) {
+    const state =
+      action === "shutdown" || action === "forceShutdown"
+        ? "stopped"
+        : "running";
+    expect(await f.driver.power(identity, target, action)).toMatchObject({
+      presence: "present",
+      vm: { id: target, state },
+    });
+  }
+  expect(count(f.native, "shutdown")).toBe(2);
+  expect(count(f.native, "stop")).toBe(2);
+  expect(count(f.native, "import")).toBe(1);
+  expect(count(f.native, "remove")).toBe(0);
 });

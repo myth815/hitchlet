@@ -12,6 +12,7 @@ import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
 import { EngineRetirementService } from "../src/workflows/manage-platform/engine-retirement.js";
 import {
   SQLiteEngineRetirementStore,
+  SQLiteMachineNodeStore,
   SQLiteEngineEnvironmentStore,
 } from "@hitchlet/sqlite/inventory";
 import { EngineEnvironments } from "../src/workflows/manage-infrastructure/engine-environments.js";
@@ -227,129 +228,248 @@ it("replays the same Ticket after an interrupted write, and only replaces a dura
   }
 });
 
-it("retires one managed engine only after its capacity claim is released and rebinds an exact native engine", async () => {
-  const directory = await mkdtemp(
-    join(tmpdir(), "hitchlet-engine-retirement-"),
-  );
-  const db = await openStorage(directory);
-  try {
-    const users = await initializeSimulatorLedger(db);
-    const machine = randomUUID(),
-      enrollment = randomUUID(),
-      node = randomUUID(),
-      allocation = randomUUID();
-    let now = Date.now();
-    await db.run(
-      "INSERT INTO machines(id,name,source,usage_mode,host_os,architecture,admission,created_at_ms,updated_at_ms) VALUES(?,'Ubuntu','local','dedicated','linux','arm64','enabled',?,?)",
-      [machine, now, now],
+it.each([
+  { action: undefined, ownedByHitchlet: true },
+  { action: "uninstall" as const, ownedByHitchlet: false },
+])(
+  "drains one exact engine before retirement ($action)",
+  async ({ action, ownedByHitchlet }) => {
+    const directory = await mkdtemp(
+      join(tmpdir(), "hitchlet-engine-retirement-"),
     );
-    await db.run(
-      "INSERT INTO capacity_pools(id,machine_id,total_cpu_millis,total_memory_mib,total_scratch_mib,created_at_ms,updated_at_ms) VALUES(?,?,2000,4096,4096,?,?)",
-      [machine, machine, now, now],
-    );
-    await db.run(
-      "INSERT INTO host_enrollments(id,host_identity,machine_id,snapshot_json,device_credential_hash) VALUES(?,?,?,?,?)",
-      [enrollment, enrollment, machine, "{}", "a".repeat(64)],
-    );
-    const connect = new SQLiteProviderConnectionStore(db);
-    const engine = {
-      transport: "device" as const,
-      engineId: "managed-native-engine",
-      dockerVersion: "29.1.3",
-      apiVersion: "1.52",
-      minimumApiVersion: "1.44",
-      os: "linux",
-      architecture: "arm64" as const,
-      cpuCount: 2,
-      memoryBytes: 4_294_967_296,
-      containerCount: 0,
-      unmanagedContainerCount: 0,
-    };
-    await connect.connectDockerOverDevice(enrollment, machine, engine, true);
-    const binding = (await db.get<{
-      id: string;
-      runtime: string;
-      revision: string;
-    }>(
-      "SELECT id,runtime_identity_id AS runtime,current_revision_id AS revision FROM provider_connections WHERE runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)",
-      [engine.engineId],
-    ))!;
-    await db.run(
-      "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,created_at_ms,updated_at_ms) VALUES(?,?,'Docker','docker',?,?,?,'enabled',?,?)",
-      [node, machine, binding.id, binding.runtime, machine, now, now],
-    );
-    await db.run(
-      "INSERT INTO allocations(id,purpose,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,observed_state,ownership_json,created_at_ms) SELECT ?,'infrastructure',?,?,?,id,1,'present','running','{}',? FROM image_artifacts LIMIT 1",
-      [allocation, machine, node, binding.runtime, now],
-    );
-    await db.run(
-      "INSERT INTO capacity_claims(id,allocation_id,pool_id,state,cpu_millis,memory_mib,scratch_mib,created_at_ms) VALUES(?,?,?,'committed',500,256,0,?)",
-      [randomUUID(), allocation, machine, now],
-    );
-    const store = new SQLiteEngineRetirementStore(db);
-    const retire = vi
-      .fn<() => Promise<"retry" | "removed">>()
-      .mockResolvedValueOnce("retry")
-      .mockResolvedValue("removed");
-    const service = new EngineRetirementService(store, { retire }, () => now);
-    const started = await service.start(node, users.adminId);
-    expect(started).toMatchObject({ phase: "draining", pendingAllocations: 1 });
-    expect(await service.start(node, users.adminId)).toEqual(started);
-    expect(
-      await db.get("SELECT admission FROM nodes WHERE id=?", [node]),
-    ).toEqual({ admission: "draining" });
-    expect(
-      await db.get("SELECT admission FROM machines WHERE id=?", [machine]),
-    ).toEqual({ admission: "enabled" });
-    await service.reconcile();
-    expect(retire).not.toHaveBeenCalled();
-    await db.run(
-      "UPDATE allocations SET desired_state='absent',observed_state='absent',cleanup_status='complete' WHERE id=?",
-      [allocation],
-    );
-    await service.reconcile();
-    expect(retire).not.toHaveBeenCalled();
-    await db.run(
-      "UPDATE capacity_claims SET state='released',released_at_ms=? WHERE allocation_id=?",
-      [now, allocation],
-    );
-    await service.reconcile();
-    expect(await service.read(node)).toMatchObject({
-      phase: "waiting_for_device",
-      pendingAllocations: 0,
-    });
-    expect(retire).toHaveBeenCalledExactlyOnceWith(
-      enrollment,
-      engine.engineId,
-      started.id,
-    );
-    now += 6_000;
-    await service.reconcile();
-    expect(await service.read(node)).toMatchObject({
-      phase: "retired",
-      disposition: "removed",
-    });
-    expect(
-      await db.get("SELECT enabled FROM provider_connections WHERE id=?", [
-        binding.id,
-      ]),
-    ).toEqual({ enabled: 0n });
-    await connect.connectDockerOverDevice(enrollment, machine, engine);
-    expect(await service.read(node)).toBeNull();
-    expect(
-      await db.get("SELECT admission FROM nodes WHERE id=?", [node]),
-    ).toEqual({ admission: "disabled" });
-    const rebound = await db.get(
-      "SELECT enabled,current_revision_id FROM provider_connections WHERE id=?",
-      [binding.id],
-    );
-    expect(rebound).toEqual({
-      enabled: 1n,
-      current_revision_id: expect.any(String),
-    });
-    expect(rebound?.current_revision_id).not.toBe(binding.revision);
-  } finally {
-    await db.close();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+    const db = await openStorage(directory);
+    try {
+      const users = await initializeSimulatorLedger(db);
+      const machine = randomUUID(),
+        enrollment = randomUUID(),
+        node = randomUUID(),
+        allocation = randomUUID();
+      let now = Date.now();
+      await db.run(
+        "INSERT INTO machines(id,name,source,usage_mode,host_os,architecture,admission,created_at_ms,updated_at_ms) VALUES(?,'Ubuntu','local','dedicated','linux','arm64','enabled',?,?)",
+        [machine, now, now],
+      );
+      await db.run(
+        "INSERT INTO capacity_pools(id,machine_id,total_cpu_millis,total_memory_mib,total_scratch_mib,created_at_ms,updated_at_ms) VALUES(?,?,2000,4096,4096,?,?)",
+        [machine, machine, now, now],
+      );
+      await db.run(
+        "INSERT INTO host_enrollments(id,host_identity,machine_id,snapshot_json,device_credential_hash) VALUES(?,?,?,?,?)",
+        [enrollment, enrollment, machine, "{}", "a".repeat(64)],
+      );
+      const connect = new SQLiteProviderConnectionStore(db);
+      const engine = {
+        transport: "device" as const,
+        engineId: randomUUID(),
+        dockerVersion: "29.1.3",
+        apiVersion: "1.52",
+        minimumApiVersion: "1.44",
+        os: "linux",
+        architecture: "arm64" as const,
+        cpuCount: 2,
+        memoryBytes: 4_294_967_296,
+        containerCount: 0,
+        unmanagedContainerCount: 0,
+      };
+      await db.run(
+        "UPDATE host_enrollments SET snapshot_json=?,device_last_seen_at_ms=? WHERE id=?",
+        [
+          JSON.stringify({
+            enginesObservedAtMs: now,
+            dockerEngines: [
+              {
+                nativeId: engine.engineId,
+                systemPackage: true,
+                source: "Docker",
+                version: engine.dockerVersion,
+              },
+              {
+                nativeId: "sibling-native-engine",
+                source: "Docker Rootless",
+                version: engine.dockerVersion,
+              },
+            ],
+          }),
+          now,
+          enrollment,
+        ],
+      );
+      await connect.connectDockerOverDevice(
+        enrollment,
+        machine,
+        engine,
+        ownedByHitchlet,
+      );
+      await connect.connectDockerOverDevice(enrollment, machine, {
+        ...engine,
+        engineId: "sibling-native-engine",
+      });
+      const sibling = randomUUID();
+      const siblingAllocation = randomUUID();
+      await db.run(
+        "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,created_at_ms,updated_at_ms) SELECT ?,?,'Sibling','docker',c.id,c.runtime_identity_id,?,'enabled',?,? FROM provider_connections c JOIN runtime_identities ri ON ri.id=c.runtime_identity_id WHERE ri.native_id=?",
+        [sibling, machine, machine, now, now, "sibling-native-engine"],
+      );
+      await db.run(
+        "INSERT INTO allocations(id,purpose,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,observed_state,ownership_json,created_at_ms) SELECT ?,'infrastructure',n.machine_id,n.id,n.runtime_identity_id,(SELECT id FROM image_artifacts LIMIT 1),1,'present','running','{}',? FROM nodes n WHERE n.id=?",
+        [siblingAllocation, now, sibling],
+      );
+      await db.run(
+        "INSERT INTO capacity_claims(id,allocation_id,pool_id,state,cpu_millis,memory_mib,scratch_mib,created_at_ms) VALUES(?,?,?,'committed',500,256,0,?)",
+        [randomUUID(), siblingAllocation, machine, now],
+      );
+      const binding = (await db.get<{
+        id: string;
+        runtime: string;
+        revision: string;
+      }>(
+        "SELECT id,runtime_identity_id AS runtime,current_revision_id AS revision FROM provider_connections WHERE runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)",
+        [engine.engineId],
+      ))!;
+      await db.run(
+        "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,created_at_ms,updated_at_ms) VALUES(?,?,?,'docker',?,?,?,'enabled',?,?)",
+        [
+          node,
+          machine,
+          "Docker Engine · " + engine.engineId,
+          binding.id,
+          binding.runtime,
+          machine,
+          now,
+          now,
+        ],
+      );
+      await db.run(
+        "INSERT INTO allocations(id,purpose,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,observed_state,ownership_json,created_at_ms) SELECT ?,'infrastructure',?,?,?,id,1,'present','running','{}',? FROM image_artifacts LIMIT 1",
+        [allocation, machine, node, binding.runtime, now],
+      );
+      await db.run(
+        "INSERT INTO capacity_claims(id,allocation_id,pool_id,state,cpu_millis,memory_mib,scratch_mib,created_at_ms) VALUES(?,?,?,'committed',500,256,0,?)",
+        [randomUUID(), allocation, machine, now],
+      );
+      const inventory = new SQLiteMachineNodeStore(db, () => now);
+      const readTopology = async () =>
+        (await inventory.listMachineDependencies()).find(
+          (entry) => entry.machineId === machine,
+        )!;
+      const beforeReturn = await readTopology();
+      expect(
+        beforeReturn.dependencyTree.find((entry) => entry.id === node),
+      ).toMatchObject({ name: "Docker Engine", status: { phase: "running" } });
+      expect(
+        beforeReturn.nodes.find((entry) => entry.id === node)?.observedHealth,
+      ).toBe("unknown");
+      const store = new SQLiteEngineRetirementStore(db);
+      const retire = vi
+        .fn<() => Promise<"retry" | "removed">>()
+        .mockResolvedValueOnce("retry")
+        .mockResolvedValue("removed");
+      const service = new EngineRetirementService(store, { retire }, () => now);
+      expect(await store.engines(machine)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: node,
+            installed: ownedByHitchlet,
+            canUninstall: true,
+          }),
+          expect.objectContaining({ id: sibling, canUninstall: false }),
+        ]),
+      );
+      const started = await service.start(node, users.adminId, action);
+      expect(started).toMatchObject({
+        phase: "draining",
+        pendingAllocations: 1,
+      });
+      expect(await service.start(node, users.adminId, action)).toEqual(started);
+      if (action === "uninstall")
+        await expect(
+          service.start(node, users.adminId, "detach"),
+        ).rejects.toThrow();
+      expect(
+        await db.get("SELECT admission FROM nodes WHERE id=?", [node]),
+      ).toEqual({ admission: "draining" });
+      expect(
+        await db.get("SELECT admission FROM machines WHERE id=?", [machine]),
+      ).toEqual({ admission: "enabled" });
+      await service.reconcile();
+      expect(retire).not.toHaveBeenCalled();
+      await db.run(
+        "UPDATE allocations SET desired_state='absent',observed_state='absent',cleanup_status='complete' WHERE id=?",
+        [allocation],
+      );
+      await service.reconcile();
+      expect(retire).not.toHaveBeenCalled();
+      await db.run(
+        "UPDATE capacity_claims SET state='released',released_at_ms=? WHERE allocation_id=?",
+        [now, allocation],
+      );
+      await service.reconcile();
+      if (action === "uninstall") {
+        expect(await service.read(node)).toMatchObject({
+          phase: "waiting_for_device",
+          pendingAllocations: 0,
+        });
+        expect(retire).toHaveBeenCalledExactlyOnceWith(
+          enrollment,
+          engine.engineId,
+          started.id,
+        );
+        now += 6_000;
+        await service.reconcile();
+      } else {
+        expect(started.action).toBe("detach");
+        expect(retire).not.toHaveBeenCalled();
+      }
+      expect(await service.read(node)).toMatchObject({
+        phase: "retired",
+        disposition: action === "uninstall" ? "removed" : "detached",
+      });
+      expect(
+        await db.get("SELECT enabled FROM provider_connections WHERE id=?", [
+          binding.id,
+        ]),
+      ).toEqual({ enabled: 0n });
+      expect(
+        await db.get(
+          "SELECT n.admission,c.enabled FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id WHERE n.id=?",
+          [sibling],
+        ),
+      ).toEqual({ admission: "enabled", enabled: 1n });
+      expect(
+        await db.get(
+          "SELECT state FROM capacity_claims WHERE allocation_id=?",
+          [siblingAllocation],
+        ),
+      ).toEqual({ state: "committed" });
+      const afterReturn = await readTopology();
+      expect(
+        afterReturn.dependencyTree.some((entry) => entry.id === node),
+      ).toBe(false);
+      expect(
+        afterReturn.dependencyTree.some((entry) => entry.id === sibling),
+      ).toBe(true);
+      await connect.connectDockerOverDevice(enrollment, machine, engine);
+      expect(await service.read(node)).toBeNull();
+      expect(
+        (await readTopology()).dependencyTree.some(
+          (entry) => entry.id === node,
+        ),
+      ).toBe(true);
+      expect(
+        await db.get("SELECT admission FROM nodes WHERE id=?", [node]),
+      ).toEqual({ admission: "disabled" });
+      const rebound = await db.get(
+        "SELECT enabled,current_revision_id FROM provider_connections WHERE id=?",
+        [binding.id],
+      );
+      expect(rebound).toEqual({
+        enabled: 1n,
+        current_revision_id: expect.any(String),
+      });
+      expect(rebound?.current_revision_id).not.toBe(binding.revision);
+    } finally {
+      await db.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);

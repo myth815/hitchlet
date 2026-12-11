@@ -12,14 +12,15 @@ export async function inspectRecoveredHyperVGuest(
   controllerEpoch: number,
   deadlineMs: number,
   absence?: "inspect" | "remove_orphaned_disks",
+  cleanup = true,
 ) {
   const identity = guest.identity;
   const transport = await devices.forRevision(
     identity.connectionRevisionId,
     "hyperv",
-    true,
+    cleanup,
   );
-  if (!transport) throw new Error("The retired Hyper-V device is unavailable");
+  if (!transport) throw new Error("The Hyper-V device is unavailable");
   const runtime = new HyperVRuntimeHttpClient({
     transport,
     installationId: identity.installationId,
@@ -47,19 +48,22 @@ export async function inspectRecoveredHyperVGuest(
   return result;
 }
 
-/** Reads current addresses only from the native Runtime that owns the retired VM. */
+/** Reads current addresses only from the native Runtime that owns the VM. */
 export async function recoverHyperVGuestAddress(
   devices: Pick<DeviceVmRuntime, "forRevision">,
   guest: HyperVGuestDockerTarget,
   controllerEpoch: number,
   deadlineMs: number,
   probe: (host: string, deadlineMs: number) => Promise<GuestEvidence>,
+  cleanup = true,
 ): Promise<string> {
   const observation = await inspectRecoveredHyperVGuest(
     devices,
     guest,
     controllerEpoch,
     deadlineMs,
+    undefined,
+    cleanup,
   );
   const vm = observation.vm;
   if (

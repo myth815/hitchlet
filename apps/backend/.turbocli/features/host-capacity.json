@@ -1,18 +1,16 @@
 {
   "id": "host-capacity",
   "writeSet": {
-    "implementation": ["src/bootstrap/host-agents.ts"],
+    "implementation": ["src/workflows/manage-platform/inventory-admin.ts"],
     "tests": [
-      "test/host-agents.test.ts",
-      "test/human-use.test.ts",
-      "test/machine-policy.test.ts",
+      "test/device-admission.test.ts",
       "test/maintenance-holds.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/host-agents.test.ts test/human-use.test.ts test/machine-policy.test.ts test/maintenance-holds.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/device-admission.test.ts test/maintenance-holds.test.ts"
     }
   ]
 }

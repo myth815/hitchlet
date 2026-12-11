@@ -1,4 +1,3 @@
-import { createHash, randomUUID } from "node:crypto";
 import type { Statement } from "../protocol.js";
 
 export const availableVmAdoptionDevice = `
@@ -9,26 +8,14 @@ export const availableVmAdoptionDevice = `
   AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.machine_id=source.id)
   AND NOT EXISTS(SELECT 1 FROM allocations a WHERE a.machine_id=source.id)
   AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.machine_id=source.id)
-  AND NOT EXISTS(SELECT 1 FROM agents a WHERE a.machine_id=source.id)
+  AND NOT EXISTS(SELECT 1 FROM agents a WHERE a.machine_id=source.id AND a.status='active')
   AND NOT EXISTS(SELECT 1 FROM holds h WHERE h.machine_id=source.id)
   AND NOT EXISTS(SELECT 1 FROM provider_connection_revisions r WHERE r.endpoint_ref='device://'||device.id)
   AND NOT EXISTS(SELECT 1 FROM engine_installations ei WHERE ei.enrollment_id=device.id)
 `;
 
-const replaceableLegacyEnrollment = `legacy.device_credential_hash IS NULL
-  AND legacy.host_identity IS NOT NULL
-  AND json_type(legacy.attachment_json,'$.account')='object'
-  AND NOT EXISTS(SELECT 1 FROM host_retirements h WHERE h.enrollment_id=legacy.id)
-  AND NOT EXISTS(SELECT 1 FROM provider_connection_revisions old
-    JOIN provider_connections connection ON connection.current_revision_id=old.id AND connection.enabled=1
-    WHERE old.provider_endpoint_id=legacy.id AND json_extract(old.config_json,'$.transport')='ssh')
-  AND NOT EXISTS(SELECT 1 FROM provider_connection_revisions old
-    JOIN operations p ON p.connection_revision_id=old.id AND p.kind='allocation.provision'
-    JOIN allocations a ON a.id=p.allocation_id AND a.cleanup_status<>'complete'
-    WHERE old.provider_endpoint_id=legacy.id AND json_extract(old.config_json,'$.transport')='ssh')`;
-
-export const availableLegacyVmHandoff = `NOT EXISTS(SELECT 1 FROM host_enrollments legacy
-  WHERE legacy.machine_id=m.id AND NOT (${replaceableLegacyEnrollment}))`;
+export const availableVmAdoptionTarget = `NOT EXISTS(SELECT 1 FROM host_enrollments attached
+  WHERE attached.machine_id=m.id)`;
 
 export const vmDeviceAdoptionCandidateSql = `
   FROM provider_connections c
@@ -48,7 +35,7 @@ export const vmDeviceAdoptionCandidateSql = `
     AND (
       (source.id=m.id AND r.endpoint_ref='device://'||device.id)
       OR (r.endpoint_ref NOT LIKE 'device://%'
-        AND ${availableLegacyVmHandoff}
+        AND ${availableVmAdoptionTarget}
         AND ${availableVmAdoptionDevice})
     )
 `;
@@ -114,41 +101,7 @@ export function adoptVmDeviceStatements(
   now: number,
 ): Statement[] {
   const { machineId, sourceMachineId, consumerId, requestId } = adoption;
-  const handoffId = randomUUID();
   return [
-    {
-      kind: "run",
-      sql: `INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,request_hash,
-        intent_json,result_json,next_check_at_ms,created_at_ms,updated_at_ms)
-        SELECT ?,m.id,m.machine_epoch,i.controller_epoch,'host.legacy_ssh_handoff','clear-old-ssh',?,?,
-          json_object('legacyEnrollmentId',legacy.id,'deviceEnrollmentId',?),
-          json_object('phase','waiting'),?,?,?
-        FROM machines m JOIN installations i ON i.singleton=1
-        JOIN host_enrollments legacy ON legacy.machine_id=m.id
-        WHERE m.id=? AND ${replaceableLegacyEnrollment}
-        AND EXISTS(SELECT 1 ${vmDeviceAdoptionCandidateSql} AND r.id=? AND source.id=?)`,
-      params: [
-        handoffId,
-        "legacy-ssh-handoff:" + handoffId,
-        createHash("sha256").update(enrollmentId).digest("hex"),
-        enrollmentId,
-        now,
-        now,
-        now,
-        machineId,
-        machineId,
-        enrollmentId,
-        connectionId,
-        originalRevision,
-        sourceMachineId,
-      ],
-    },
-    {
-      kind: "run",
-      sql: `UPDATE host_enrollments SET machine_id=NULL WHERE machine_id=? AND id=(
-        SELECT json_extract(intent_json,'$.legacyEnrollmentId') FROM operations WHERE id=?)`,
-      params: [machineId, handoffId],
-    },
     {
       kind: "run",
       sql: `UPDATE host_enrollments SET machine_id=? WHERE id=? AND machine_id=?
@@ -167,6 +120,51 @@ export function adoptVmDeviceStatements(
         JSON.stringify(adoption.witnesses),
       ],
       expectChanges: 1,
+    },
+    ...consolidateUnusedDeviceMachine(
+      machineId,
+      sourceMachineId,
+      enrollmentId,
+      now,
+    ),
+    {
+      kind: "run",
+      sql: `INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json)
+        VALUES('consumer',?,'host.vm_device_adopted','machine',?,?,?,json_object('sourceMachineId',?,'connectionId',?))`,
+      params: [
+        consumerId,
+        machineId,
+        requestId,
+        now,
+        sourceMachineId,
+        connectionId,
+      ],
+    },
+  ];
+}
+
+/** Moves Profile history and removes the unused provisional machine. */
+export function consolidateUnusedDeviceMachine(
+  machineId: string,
+  sourceMachineId: string,
+  enrollmentId: string,
+  now: number,
+): Statement[] {
+  return [
+    {
+      kind: "run",
+      sql: `UPDATE host_enrollments SET
+        recovery_cpu_millis=(SELECT total_cpu_millis FROM capacity_pools WHERE machine_id=? AND parent_allocation_id IS NULL),
+        recovery_memory_mib=(SELECT total_memory_mib FROM capacity_pools WHERE machine_id=? AND parent_allocation_id IS NULL)
+        WHERE id=? AND machine_id=?`,
+      params: [machineId, machineId, enrollmentId, machineId],
+      expectChanges: 1,
+    },
+    {
+      kind: "run",
+      sql: `UPDATE machines SET management_json=json_remove(management_json,'$.deviceBindingRequired'),
+        version=version+1,updated_at_ms=? WHERE id=? AND json_type(management_json,'$.deviceBindingRequired') IS NOT NULL`,
+      params: [now, machineId],
     },
     {
       kind: "run",
@@ -200,19 +198,6 @@ export function adoptVmDeviceStatements(
       sql: "DELETE FROM machines WHERE id=?",
       params: [sourceMachineId],
       expectChanges: 1,
-    },
-    {
-      kind: "run",
-      sql: `INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json)
-        VALUES('consumer',?,'host.vm_device_adopted','machine',?,?,?,json_object('sourceMachineId',?,'connectionId',?))`,
-      params: [
-        consumerId,
-        machineId,
-        requestId,
-        now,
-        sourceMachineId,
-        connectionId,
-      ],
     },
   ];
 }

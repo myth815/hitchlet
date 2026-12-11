@@ -1,4 +1,4 @@
-/** Shared local-account and SSH authorization handling for enrollment and cleanup. */
+/** Uses account provenance to scope Windows cleanup to the recorded Controller grant. */
 export const windowsOwnership = String.raw`
 $state = Join-Path $env:ProgramData "Hitchlet"
 $grants = Join-Path $state "authorizations"
@@ -53,48 +53,14 @@ function Restore-ArchivedAccount([string]$History) {
   }
   return $false
 }
-function Select-ManagedAccount {
-  if (Test-Path -LiteralPath $manifest) {
-    $saved = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
-    if (Get-Owned $saved.username $saved.principal $saved.marker) {
-      if ($saved.installation -ne $identity) { throw "The recorded managed account belongs to a different local installation identity." }
-      $script:username = $saved.username; $script:marker = $saved.marker
-      return
-    }
-    if ($saved.installation -eq $identity -and !$saved.principal -and (Is-User $saved.username) -and (Is-Marker $saved.marker)) {
-      $pending = Get-LocalUser -Name $saved.username -ErrorAction SilentlyContinue
-      if (!$pending -or $pending.Description -eq "Hitchlet:$($saved.marker)") {
-        $script:username = $saved.username; $script:marker = $saved.marker
-        return
-      }
-    }
-  }
-  if (Restore-ArchivedAccount $history) { return }
-  $candidate = Get-LocalUser -Name hitchlet -ErrorAction SilentlyContinue
-  if (($candidate -and (Test-Path -LiteralPath (Join-Path $state "managed-user"))) -or
-      (!$saved -and (Get-LocalUser | Where-Object { (Is-User $_.Name) -and $_.Description -like 'Hitchlet:*' }))) {
-    throw "An existing Hitchlet account has no verifiable ownership record. Use the cleanup command to inspect it."
-  }
-  $script:username = "hitchlet"
-  $index = 2
-  while (Get-LocalUser -Name $script:username -ErrorAction SilentlyContinue) {
-    $script:username = "hitchlet-$index"
-    $index++
-  }
-  $script:marker = [guid]::NewGuid().ToString()
-  Save-Account ""
-}
-function Update-AuthorizedKeys([string]$File, [string]$Remove, [string]$Add) {
-  if (!(Test-Path -LiteralPath $File) -and !$Add) { return }
+function Update-AuthorizedKeys([string]$File, [string]$Remove) {
+  if (!(Test-Path -LiteralPath $File)) { return }
   if ((Test-Path -LiteralPath $File) -and ((Get-Item -LiteralPath $File).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw "Unexpected SSH authorization file type"
   }
   $lines = @(if (Test-Path -LiteralPath $File) { Get-Content -LiteralPath $File })
-  foreach ($key in @(@($Remove,$Add) | Where-Object { Is-Key $_ })) {
-    $pattern = '(?:^|\s)' + [regex]::Escape($key) + '(?:\s|$)'
-    $lines = @($lines | Where-Object { $_ -notmatch $pattern })
-  }
-  if ($Add) { $lines += ('restrict,pty,from="' + $source + '" ' + $Add) }
+  $pattern = '(?:^|\s)' + [regex]::Escape($Remove) + '(?:\s|$)'
+  $lines = @($lines | Where-Object { $_ -notmatch $pattern })
   Save-Text $File ($lines -join [Environment]::NewLine)
   & icacls.exe $File /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Unable to set SSH key ACL" }
@@ -104,7 +70,7 @@ function Remove-RetiredGrants([string]$History) {
     $old = $line -split '\|',5
     if ($old.Count -ne 5 -or !(Is-Key $old[4]) -or ($old[1] -and $old[1] -ne 'windows')) { continue }
     $file = if (Is-Marker $old[3]) { "hitchlet-$($old[3])-authorized_keys" } else { "hitchlet_authorized_keys" }
-    Update-AuthorizedKeys (Join-Path $sshRoot $file) $old[4] ""
+    Update-AuthorizedKeys (Join-Path $sshRoot $file) $old[4]
     if ((Is-User $old[0]) -and (Is-Marker $old[3]) -and !(Get-Owned $old[0] $old[2] $old[3])) {
       Remove-AccountSshConfiguration $old[0] $old[3]
     }
@@ -125,19 +91,6 @@ function Update-SshConfig([string]$Content) {
     if ($automaticCleanup) { $script:restartSshdAfterCleanup = $true }
     else { Restart-Service sshd }
   }
-}
-function Set-AccountSshConfiguration {
-  $content = [IO.File]::ReadAllText((Join-Path $sshRoot "sshd_config"))
-  $start = "# Begin Hitchlet $script:marker"
-  if ($content.Contains($start)) { return }
-  $block = @(
-    "",$start,"Match User $script:username",
-    "    AuthorizedKeysFile __PROGRAMDATA__/ssh/hitchlet-$script:marker-authorized_keys",
-    "    PasswordAuthentication no","# End Hitchlet $script:marker",""
-  ) -join [Environment]::NewLine
-  $first = [regex]::Match($content,'(?im)^\s*Match\s')
-  if ($first.Success) { $content = $content.Insert($first.Index, $block) } else { $content += $block }
-  Update-SshConfig $content
 }
 function Remove-AccountSshConfiguration([string]$Name,[string]$OwnershipMarker) {
   $config = Join-Path $sshRoot "sshd_config"

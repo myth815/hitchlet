@@ -25,6 +25,10 @@
   gap: 0.6rem;
 }
 
+.resource-inspector .hitchlet-remote-row {
+  align-items: center;
+}
+
 .hitchlet-remote label {
   display: grid;
   gap: 0.25rem;

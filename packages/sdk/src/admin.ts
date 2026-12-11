@@ -1,10 +1,5 @@
 import { parseResponse } from "./response.js";
-import {
-  PowerExecutionSchema,
-  PowerExecutionViewSchema,
-  PowerExecutionStartSchema,
-  PowerExecutionCommandSchema,
-} from "@hitchlet/contracts/admin";
+import {} from "@hitchlet/contracts/admin";
 import {
   DiagnosticsSchema,
   CredentialListSchema,
@@ -19,7 +14,6 @@ import {
 } from "@hitchlet/contracts/admin";
 import {
   AdminSchemas,
-  PowerSchemas,
   type AdminImageValidationRequest,
   PreparedManagementRequestSchema,
   managementRequestContract,
@@ -188,168 +182,6 @@ export class AdminCommands {
       { key: crypto.randomUUID(), retry: false },
     );
   }
-  powerExecutions(machineId: string) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-executions`,
-      "GET",
-      undefined,
-      (v) => parseResponse(PowerExecutionViewSchema, v),
-      {},
-    );
-  }
-  startPowerExecution(
-    machineId: string,
-    body: import("@hitchlet/contracts/admin").PowerExecutionStart,
-  ) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-executions`,
-      "POST",
-      PowerExecutionStartSchema.parse(body),
-      (v) => parseResponse(PowerExecutionSchema, v),
-      { key: crypto.randomUUID(), retry: false },
-    );
-  }
-  commandPowerExecution(
-    machineId: string,
-    cycleId: string,
-    body: import("@hitchlet/contracts/admin").PowerExecutionCommand,
-  ) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-executions/${encodeURIComponent(cycleId)}/command`,
-      "POST",
-      PowerExecutionCommandSchema.parse(body),
-      (v) => parseResponse(PowerExecutionSchema, v),
-      { key: crypto.randomUUID(), retry: false },
-    );
-  }
-  /** Management-only power projection; executable is always false in D22a. */
-  powerConfiguration(machineId: string, isCancelled?: () => boolean) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power`,
-      "GET",
-      undefined,
-      (v) => parseResponse(PowerSchemas.PowerConfigurationSchema, v),
-      isCancelled ? { isCancelled } : {},
-    );
-  }
-  /** Evaluates a proposed policy without persisting it or starting a power cycle. */
-  previewPowerPolicy(
-    machineId: string,
-    body: import("@hitchlet/contracts/admin").PowerConfigurationUpdate,
-    isCancelled?: () => boolean,
-  ) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-policy/dry-run`,
-      "POST",
-      PowerSchemas.PowerConfigurationUpdateSchema.parse(body),
-      (v) => parseResponse(PowerSchemas.PowerPolicyPreviewSchema, v),
-      {
-        key: crypto.randomUUID(),
-        retry: false,
-        ...(isCancelled ? { isCancelled } : {}),
-      },
-    );
-  }
-  /** CAS write; an unknown response must be resolved by reading configuration, never automatic retry. */
-  updatePowerPolicy(
-    machineId: string,
-    body: import("@hitchlet/contracts/admin").PowerConfigurationUpdate,
-    key: string,
-    isCancelled?: () => boolean,
-  ) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-policy`,
-      "PUT",
-      PowerSchemas.PowerConfigurationUpdateSchema.parse(body),
-      (v) => parseResponse(PowerSchemas.PowerConfigurationSchema, v),
-      { key, retry: false, ...(isCancelled ? { isCancelled } : {}) },
-    );
-  }
-  /** Records only unsupported/unverified conclusions. This never certifies hardware. */
-  updatePowerCapabilities(
-    machineId: string,
-    body: import("@hitchlet/contracts/admin").PowerCapabilityUpdate,
-    key: string,
-    isCancelled?: () => boolean,
-  ) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-capabilities`,
-      "PUT",
-      PowerSchemas.PowerCapabilityUpdateSchema.parse(body),
-      (v) => parseResponse(PowerSchemas.PowerConfigurationSchema, v),
-      { key, retry: false, ...(isCancelled ? { isCancelled } : {}) },
-    );
-  }
-  /** One exclusive device identity per machine; fixed secret reference only, never plaintext. */
-  updateSmartPlugBinding(
-    machineId: string,
-    body: import("@hitchlet/contracts/admin").SmartPlugBindingUpdate,
-    key: string,
-    isCancelled?: () => boolean,
-  ) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/smart-plug-binding`,
-      "PUT",
-      PowerSchemas.SmartPlugBindingUpdateSchema.parse(body),
-      (v) => parseResponse(PowerSchemas.PowerConfigurationSchema, v),
-      { key, retry: false, ...(isCancelled ? { isCancelled } : {}) },
-    );
-  }
-  /** Lists persistent sandbox cycles, separate from real Machine state and Agent receipts. */
-  powerPreviews(machineId: string, isCancelled?: () => boolean) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-previews`,
-      "GET",
-      undefined,
-      (v) => parseResponse(PowerSchemas.PowerPreviewStateSchema.array(), v),
-      isCancelled ? { isCancelled } : {},
-    );
-  }
-  /** Retrieves a sandbox cycle after restart or an uncertain management response. */
-  powerPreview(
-    machineId: string,
-    previewId: string,
-    isCancelled?: () => boolean,
-  ) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-previews/${encodeURIComponent(previewId)}`,
-      "GET",
-      undefined,
-      (v) => parseResponse(PowerSchemas.PowerPreviewStateSchema, v),
-      isCancelled ? { isCancelled } : {},
-    );
-  }
-  /** Starts one isolated intent; fault incidents have stable IDs and cannot be cut twice. */
-  startPowerPreview(
-    machineId: string,
-    body: import("@hitchlet/contracts/admin").PowerPreviewStart,
-    key: string,
-    isCancelled?: () => boolean,
-  ) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-previews`,
-      "POST",
-      PowerSchemas.PowerPreviewStartSchema.parse(body),
-      (v) => parseResponse(PowerSchemas.PowerPreviewStateSchema, v),
-      { key, retry: false, ...(isCancelled ? { isCancelled } : {}) },
-    );
-  }
-  /** CAS appends a synthetic event; cancellation retains an existing restoration duty. */
-  advancePowerPreview(
-    machineId: string,
-    previewId: string,
-    body: import("@hitchlet/contracts/admin").PowerPreviewAdvance,
-    key: string,
-    isCancelled?: () => boolean,
-  ) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/power-previews/${encodeURIComponent(previewId)}/advance`,
-      "POST",
-      PowerSchemas.PowerPreviewAdvanceSchema.parse(body),
-      (v) => parseResponse(PowerSchemas.PowerPreviewStateSchema, v),
-      { key, retry: false, ...(isCancelled ? { isCancelled } : {}) },
-    );
-  }
   nodes(isCancelled?: () => boolean) {
     return this.http.request(
       "/v1/nodes",
@@ -365,15 +197,6 @@ export class AdminCommands {
       "GET",
       undefined,
       (v) => parseResponse(AdminSchemas.MachineDependencyViewSchema.array(), v),
-      isCancelled ? { isCancelled } : {},
-    );
-  }
-  machineDryRun(machineId: string, isCancelled?: () => boolean) {
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/dry-run`,
-      "GET",
-      undefined,
-      (v) => parseResponse(AdminSchemas.MachineDependencyViewSchema, v),
       isCancelled ? { isCancelled } : {},
     );
   }
@@ -430,60 +253,27 @@ export class AdminCommands {
       { key, retry: false, ...(isCancelled ? { isCancelled } : {}) },
     );
   }
-  previewHumanUsePolicy(
+  updateMachineBudget(
     machineId: string,
-    body: {
-      expectedVersion: number;
-      policy: import("@hitchlet/contracts/admin").HumanUsePolicy;
-    },
-    isCancelled?: () => boolean,
+    input: import("@hitchlet/contracts/admin").MachineBudgetUpdate,
   ) {
-    const input = AdminSchemas.MachinePolicyUpdateSchema.parse(body);
     return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/human-use-policy/dry-run`,
-      "POST",
-      input,
-      (v) => parseResponse(AdminSchemas.MachinePolicyDryRunSchema, v),
-      {
-        key: crypto.randomUUID(),
-        retry: false,
-        ...(isCancelled ? { isCancelled } : {}),
-      },
-    );
-  }
-  updateHumanUsePolicy(
-    machineId: string,
-    body: {
-      expectedVersion: number;
-      policy: import("@hitchlet/contracts/admin").HumanUsePolicy;
-    },
-    key: string,
-    isCancelled?: () => boolean,
-  ) {
-    const input = AdminSchemas.MachinePolicyUpdateSchema.parse(body);
-    return this.http.request(
-      `/v1/machines/${encodeURIComponent(machineId)}/human-use-policy`,
+      `/v1/machines/${encodeURIComponent(machineId)}/budget`,
       "PUT",
-      input,
-      (v) => parseResponse(AdminSchemas.MachinePolicyReceiptSchema, v),
-      { key, retry: false, ...(isCancelled ? { isCancelled } : {}) },
+      AdminSchemas.MachineBudgetUpdateSchema.parse(input),
+      (value) => parseResponse(AdminSchemas.MachineBudgetReceiptSchema, value),
+      { key: crypto.randomUUID(), retry: false },
     );
   }
-  updateNodeAdmissionMode(
-    nodeId: string,
-    body: import("@hitchlet/contracts/admin").NodeAdmissionModeUpdate,
-    key: string,
-    isCancelled?: () => boolean,
-  ) {
+  bindMachineDevice(machineId: string, enrollmentId: string) {
     return this.http.request(
-      `/v1/nodes/${encodeURIComponent(nodeId)}/admission-mode`,
+      `/v1/machines/${encodeURIComponent(machineId)}/device-binding`,
       "PUT",
-      AdminSchemas.NodeAdmissionModeSchema.parse(body),
-      (v) => parseResponse(AdminSchemas.NodeAdmissionModeReceiptSchema, v),
-      { key, retry: false, ...(isCancelled ? { isCancelled } : {}) },
+      AdminSchemas.MachineDeviceBindingSchema.parse({ enrollmentId }),
+      () => undefined,
+      { key: crypto.randomUUID(), retry: false },
     );
   }
-  /** Safe historical revision metadata; no source roots or credentials. */
   profileRevisions(
     kind: "network" | "storage",
     profileId: string,

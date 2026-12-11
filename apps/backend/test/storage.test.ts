@@ -1,9 +1,16 @@
+import {
+  beforeEnergy,
+  beforePowerEvidence,
+  beforeSmartPlugs,
+} from "./ledger-before-energy.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { hostEnrollmentSecretRef } from "@hitchlet/inventory";
+import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
+import { PowerSettingsSchema } from "@hitchlet/contracts/admin";
 import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
 import {
   openStorage,
@@ -36,7 +43,7 @@ describe("SQLite storage worker", () => {
     const tables = await storage.all<{ name: string }>(
       "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
-    expect(tables).toHaveLength(60);
+    expect(tables).toHaveLength(64);
     expect(tables).toContainEqual({ name: "system_profile_samples" });
     expect(tables).toContainEqual({ name: "lease_profile_samples" });
     expect(tables).toContainEqual({ name: "lease_profile_events" });
@@ -57,7 +64,7 @@ describe("SQLite storage worker", () => {
     opened.push(restarted);
     expect(
       await restarted.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 37n });
+    ).toMatchObject({ count: 43n });
   });
 
   it("moves managed engine ownership out of transport metadata without altering a frozen revision", async () => {
@@ -71,6 +78,7 @@ describe("SQLite storage worker", () => {
         DROP VIEW pools_with_vm_ancestor;
         DROP TABLE engine_installations;
         ALTER TABLE installations DROP COLUMN controller_origin;
+        ${beforeEnergy.join(";")};
         DELETE FROM schema_migrations WHERE version>=37;
         PRAGMA user_version=36;
         INSERT INTO host_enrollments(id,host_identity) VALUES ('device','physical-device');
@@ -115,6 +123,7 @@ describe("SQLite storage worker", () => {
     try {
       raw.exec(`
         DROP TRIGGER retiring_machine_cannot_admit; DROP TRIGGER retiring_machine_cannot_add_node; DROP TRIGGER active_native_runtime_unique; DROP INDEX nodes_runtime_membership; DROP TABLE host_retirements;
+        ${beforeEnergy.join(";")};
         ALTER TABLE host_enrollments DROP COLUMN device_credential_hash;
         ALTER TABLE host_enrollments DROP COLUMN device_last_seen_at_ms;
         ALTER TABLE host_enrollments DROP COLUMN recovery_cpu_millis;
@@ -171,7 +180,7 @@ describe("SQLite storage worker", () => {
       "retry material",
     );
     expect(await upgraded.get("PRAGMA user_version")).toEqual({
-      user_version: 39n,
+      user_version: 45n,
     });
     expect(await upgraded.all("PRAGMA foreign_key_check")).toEqual([]);
     expect(
@@ -458,10 +467,10 @@ describe("SQLite storage worker", () => {
     opened.push(storage);
     expect(
       await storage.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 37n });
+    ).toMatchObject({ count: 43n });
     expect(
       await storage.get<{ user_version: bigint }>("PRAGMA user_version"),
-    ).toMatchObject({ user_version: 39n });
+    ).toMatchObject({ user_version: 45n });
     expect(
       await storage.get(
         "SELECT name FROM pragma_table_info('gui_sessions') WHERE name='source_credential_id'",
@@ -529,7 +538,7 @@ describe("SQLite storage worker", () => {
       ),
     ).toEqual({ n: 1n });
     expect(await upgraded.get("PRAGMA user_version")).toEqual({
-      user_version: 39n,
+      user_version: 45n,
     });
     expect(
       (
@@ -547,4 +556,317 @@ describe("SQLite storage worker", () => {
       ),
     ).toBe(true);
   });
+});
+
+it("migrates previews without inventing power receipts and isolates only unresolved native responsibility", async () => {
+  const { dir, storage } = await fixture();
+  await storage.close();
+  const raw = new Database(join(dir, "hitchlet.sqlite"));
+  try {
+    raw.exec(beforeEnergy.join(";"));
+    for (const id of [
+      "preview",
+      "native",
+      "custom",
+      "independent",
+      "timer",
+      "issued",
+    ]) {
+      raw
+        .prepare(
+          "INSERT INTO machines(id,name,usage_mode,host_os,architecture,created_at_ms,capabilities_json,management_json) VALUES(?,?,'dedicated','linux','amd64',1,?,?)",
+        )
+        .run(
+          id,
+          id,
+          JSON.stringify({ power: { wol: true }, engine: true }),
+          JSON.stringify({ smartPlugBinding: { id }, labels: ["preserved"] }),
+        );
+      raw
+        .prepare(
+          "INSERT INTO policies(id,name,kind,config_json,created_at_ms,updated_at_ms) VALUES(?,?,'machine',?,1,1)",
+        )
+        .run(
+          "power:" + id,
+          id === "custom" ? "Custom policy" : "Power policy " + id,
+          JSON.stringify({ dryRun: true }),
+        );
+    }
+    raw.exec(
+      "UPDATE machines SET policy_id='power:independent' WHERE id='independent'",
+    );
+    const op = raw.prepare(
+      "INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,next_check_at_ms,created_at_ms,updated_at_ms) VALUES(?,?,1,1,?,'step',?,?,?,'{}',?,1,1,1)",
+    );
+    for (const id of ["timer", "issued"])
+      op.run(
+        id,
+        id,
+        "power.execution",
+        id,
+        "running",
+        "d".repeat(64),
+        JSON.stringify({
+          phase: "idle",
+          acceptedAtMs: null,
+          acceptedReceiptId: null,
+          token: id === "timer" ? null : "issued-token",
+        }),
+      );
+    op.run(
+      "test",
+      "preview",
+      "power.dry-run",
+      "test",
+      "running",
+      "a".repeat(64),
+      "{}",
+    );
+    op.run(
+      "evidence",
+      "native",
+      "power.execution",
+      "evidence",
+      "cancelled",
+      "b".repeat(64),
+      '{"phase":"manual","receipt":"original"}',
+    );
+  } finally {
+    raw.close();
+  }
+  const db = await openStorage(dir);
+  opened.push(db);
+  expect(
+    await db.get("SELECT state,result_json FROM operations WHERE id='test'"),
+  ).toEqual({ state: "cancelled", result_json: "{}" });
+  expect(
+    await db.get(
+      "SELECT power_review_id,energy_settings_json,management_json FROM machines WHERE id='native'",
+    ),
+  ).toMatchObject({
+    power_review_id: "evidence",
+    energy_settings_json: "{}",
+    management_json: expect.stringContaining("smartPlugBinding"),
+  });
+  expect(
+    await db.get("SELECT result_json FROM operations WHERE id='evidence'"),
+  ).toEqual({ result_json: '{"phase":"manual","receipt":"original"}' });
+  expect(
+    await db.get(
+      "SELECT capabilities_json,management_json,power_review_id FROM machines WHERE id='preview'",
+    ),
+  ).toEqual({
+    capabilities_json: '{"engine":true}',
+    management_json: '{"labels":["preserved"]}',
+    power_review_id: null,
+  });
+  expect(
+    (await db.all("SELECT id FROM policies ORDER BY id")).map((row) => row.id),
+  ).toEqual([
+    "power:custom",
+    "power:independent",
+    "power:issued",
+    "power:native",
+  ]);
+  const store = new SQLiteEnergyStore(db);
+  await store.save(
+    await store.read("timer", Date.now()),
+    PowerSettingsSchema.parse({ preference: "standby" }),
+  );
+  expect(await db.get("SELECT state FROM operations WHERE id='timer'")).toEqual(
+    { state: "cancelled" },
+  );
+  expect(
+    await db.get(
+      "SELECT power_review_id,management_json FROM machines WHERE id='timer'",
+    ),
+  ).toEqual({
+    power_review_id: null,
+    management_json: '{"labels":["preserved"]}',
+  });
+  expect(
+    await db.get("SELECT power_review_id FROM machines WHERE id='issued'"),
+  ).toEqual({ power_review_id: "issued" });
+  expect(await db.all("PRAGMA foreign_key_check")).toEqual([]);
+});
+
+it("invalidates only pre-cut device reports when upgrading a v40 ledger", async () => {
+  const { dir, storage } = await fixture();
+  await storage.close();
+  const raw = new Database(join(dir, "hitchlet.sqlite"));
+  const now = Date.now();
+  try {
+    raw.exec(beforePowerEvidence.join(";"));
+    for (const [id, boot] of [
+      ["relay-off", "original"],
+      ["cycle", "original"],
+      ["recovered", "new"],
+    ] as const) {
+      raw
+        .prepare(
+          "INSERT INTO machines(id,name,usage_mode,host_os,architecture,created_at_ms,power_lifecycle,observed_power) VALUES(?,?,'dedicated','linux','amd64',1,?,?)",
+        )
+        .run(
+          id,
+          id,
+          id === "relay-off" ? "off_confirmed" : "unknown",
+          id === "relay-off" ? "off" : "unknown",
+        );
+      raw
+        .prepare(
+          "INSERT INTO host_enrollments(id,host_identity,machine_id,device_credential_hash,device_last_seen_at_ms,device_boot_id) VALUES(?,?,?,?,?,?)",
+        )
+        .run(id, id, id, id, now, boot);
+      if (id !== "relay-off")
+        raw
+          .prepare(
+            "INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,next_check_at_ms,created_at_ms,updated_at_ms) VALUES(?,?,1,1,'environment.power','forceRestart',?,'succeeded',?,?,?,1,1,2)",
+          )
+          .run(
+            id,
+            id,
+            id,
+            "b".repeat(64),
+            JSON.stringify({ boot: "original" }),
+            JSON.stringify({ stage: "unknown" }),
+          );
+    }
+  } finally {
+    raw.close();
+  }
+  const db = await openStorage(dir);
+  opened.push(db);
+  const energy = new SQLiteEnergyStore(db);
+  for (const id of ["relay-off", "cycle", "recovered"]) {
+    expect((await energy.read(id, Date.now())).online).toBe(id === "recovered");
+    expect(
+      (
+        await db.get(
+          "SELECT device_last_seen_at_ms FROM host_enrollments WHERE id=?",
+          [id],
+        )
+      )?.device_last_seen_at_ms,
+    ).toBe(BigInt(now));
+  }
+});
+
+it("migrates AC declarations without inferring power-off from the v43 default", async () => {
+  const { dir, storage } = await fixture();
+  await storage.close();
+  const raw = new Database(join(dir, "hitchlet.sqlite"));
+  try {
+    raw.exec(
+      "DELETE FROM schema_migrations WHERE version>=44; PRAGMA user_version=43",
+    );
+    const add = raw.prepare(
+      "INSERT INTO machines(id,name,usage_mode,host_os,architecture,created_at_ms,energy_settings_json) VALUES(?,'office','dedicated','linux','amd64',1,?)",
+    );
+    for (const acAutoStart of [true, false, undefined]) {
+      add.run(
+        String(acAutoStart),
+        JSON.stringify({
+          acAutoStart,
+          preference: "standby",
+          wol: { mode: "auto" },
+        }),
+      );
+    }
+  } finally {
+    raw.close();
+  }
+  const db = await openStorage(dir);
+  opened.push(db);
+  const store = new SQLiteEnergyStore(db);
+  for (const value of [true, false, undefined]) {
+    const s = await store.read(String(value), 10);
+    expect(s.settings).toMatchObject({
+      acRecoveryFallback: value ? "always" : null,
+      preference: "standby",
+      wol: { mode: "auto" },
+    });
+    expect(s.reportedAcRecovery).toBeNull();
+  }
+});
+
+it("migrates v41 outlet ownership with a pending restore without rewriting intent, history or idle policy", async () => {
+  const { dir, storage } = await fixture();
+  await storage.close();
+  const raw = new Database(join(dir, "hitchlet.sqlite"));
+  const machine = "00000000-0000-4000-8000-000000000010";
+  const operation = "00000000-0000-4000-8000-000000000011";
+  const binding = {
+    plug: {
+      model: "cuco.plug.v3",
+      deviceId: "9136",
+      address: "192.0.2.3",
+      acAutoStart: true,
+    },
+    secretRef: "secret:" + "a".repeat(32),
+    energySaving: true,
+    idleMinutes: 27,
+  };
+  const intent = JSON.stringify({
+    action: "forceRestart",
+    origin: "manual",
+    binding,
+  });
+  try {
+    raw.exec(beforeSmartPlugs.join(";"));
+    raw
+      .prepare(
+        "INSERT INTO machines(id,name,usage_mode,host_os,architecture,created_at_ms,energy_settings_json) VALUES(?,'office','dedicated','linux','amd64',1,?)",
+      )
+      .run(machine, JSON.stringify(binding));
+    raw
+      .prepare(
+        "INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,next_check_at_ms,created_at_ms,updated_at_ms) VALUES(?,?,1,1,'environment.power','forceRestart',?,'unknown',?,?,?,1,1,2)",
+      )
+      .run(
+        operation,
+        machine,
+        operation,
+        "a".repeat(64),
+        intent,
+        JSON.stringify({ stage: "cut" }),
+      );
+    raw
+      .prepare(
+        "INSERT INTO power_samples(machine_id,device_id,at_ms,watts) VALUES(?,'9136',5,50)",
+      )
+      .run(machine);
+  } finally {
+    raw.close();
+  }
+  const db = await openStorage(dir);
+  opened.push(db);
+  const store = new SQLiteEnergyStore(db);
+  const s = await store.read(machine, 10);
+  expect(s.settings).toMatchObject({
+    acRecoveryFallback: "always",
+    energySaving: true,
+    idleMinutes: 27,
+  });
+  expect(s.settings).not.toHaveProperty("plug");
+  expect(s.plug).toMatchObject({
+    provider: "xiaomi",
+    model: null,
+    metered: null,
+    deviceId: "9136",
+    secretRef: binding.secretRef,
+    pendingOperationId: operation,
+  });
+  expect(await store.operation(operation, 10)).toMatchObject({
+    stage: "cut",
+    plugBindingId: s.binding?.id,
+    plugDid: "9136",
+  });
+  expect(
+    await db.get("SELECT intent_json FROM operations WHERE id=?", [operation]),
+  ).toEqual({ intent_json: intent });
+  expect((await store.plugs.list(machine)).canChange).toBe(false);
+  expect(await store.samples(machine, 0)).toEqual([]);
+  expect(await db.get("SELECT watts FROM power_samples")).toEqual({
+    watts: 50,
+  });
+  expect(await db.all("PRAGMA foreign_key_check")).toEqual([]);
 });

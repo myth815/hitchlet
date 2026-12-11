@@ -187,6 +187,11 @@ export class AdminService {
   renameMachine(machineId: string, name: string) {
     return this.inventory.renameMachine(machineId, name);
   }
+  setMachineUsageMode(
+    ...args: Parameters<SQLiteMachineNodeStore["setMachineUsageMode"]>
+  ) {
+    return this.inventory.setMachineUsageMode(...args);
+  }
   registerNode(input: RegisterInventoryNode) {
     return this.nodeRegistration.register(input);
   }
@@ -532,26 +537,11 @@ export class AdminService {
   listNodes() {
     return this.inventory.listNodes();
   }
-  updateNodeAdmissionMode(
-    input: Parameters<SQLiteMachineNodeStore["updateNodeAdmissionMode"]>[0],
-  ) {
-    return this.inventory.updateNodeAdmissionMode(input);
-  }
-  machineDryRun(machineId: string) {
-    return this.inventory.machineDryRun(machineId);
-  }
-  machinePolicyDryRun(
-    input: Parameters<SQLiteMachineNodeStore["machinePolicyDryRun"]>[0],
-  ) {
-    return this.inventory.machinePolicyDryRun(input);
-  }
   machineDependencies() {
     return this.inventory.listMachineDependencies();
   }
-  updateHumanUsePolicy(
-    input: Parameters<SQLiteMachineNodeStore["updateHumanUsePolicy"]>[0],
-  ) {
-    return this.inventory.updateHumanUsePolicy(input);
+  updateBudget(input: Parameters<SQLiteMachineNodeStore["updateBudget"]>[0]) {
+    return this.inventory.updateBudget(input);
   }
   getInstallation() {
     return this.inventory.getInstallation();
@@ -663,11 +653,6 @@ function assertObservationMatches(
       engineId: snapshot.engineId,
       architecture: snapshot.architecture,
       providerEvidence: evidence,
-      capacity: {
-        cpuMillis: snapshot.cpuMillis,
-        memoryMiB: snapshot.memoryMiB,
-        scratchMiB: snapshot.scratchMiB,
-      },
     }) ||
     evidence.engineId !== snapshot.engineId ||
     evidence.os !== "linux" ||
@@ -700,10 +685,9 @@ function assertHyperVObservationMatches(
     capability.providerVersion !== `Hyper-V/${facts.hyperVVersion}` ||
     capability.connectionRevisionId !== snapshot.revisionId ||
     !isRecord(capacity) ||
-    capacity.cpuMillis !== snapshot.cpuMillis ||
-    capacity.memoryMiB !== snapshot.memoryMiB ||
-    snapshot.cpuMillis > (facts.hostCpuCount ?? 0) * 1000 ||
-    snapshot.memoryMiB > Math.floor((facts.hostMemoryBytes ?? 0) / 1024 ** 2) ||
+    Number(capacity.cpuMillis) > (facts.hostCpuCount ?? 0) * 1000 ||
+    Number(capacity.memoryMiB) >
+      Math.floor((facts.hostMemoryBytes ?? 0) / 1024 ** 2) ||
     (guestOs !== "linux" && guestOs !== "windows") ||
     !hyperVTemplateProofMatches(facts, {
       nativeRuntimeNamespaceId: snapshot.nativeNamespaceId,

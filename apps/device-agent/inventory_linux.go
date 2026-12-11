@@ -59,3 +59,5 @@ func readNativeInventory(ctx context.Context, facts *deviceInventory) error {
 	}
 	return nil
 }
+
+func observeVMEngine(context.Context) string { return "" }

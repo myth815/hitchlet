@@ -276,6 +276,77 @@ export class TartLocalDriver {
     );
   }
 
+  // Tart stop can escalate. Only advertise it for explicit force operations.
+  power(
+    input: unknown,
+    target: string,
+    action: "wake" | "forceShutdown" | "forceRestart",
+  ): Promise<TartInspection> {
+    const identity = tartAllocationIdentitySchema.parse(input);
+    return this.exclusive(ownerKey(identity), async () => {
+      const path = this.manifestPath(identity);
+      const owned = async () => {
+        const manifest = await this.readManifest(path);
+        if (
+          !manifest ||
+          manifest.phase !== "owned" ||
+          !manifest.instance ||
+          manifest.vmName !== target ||
+          !sameOwner(manifest.identity, identity) ||
+          manifest.identity.operationId !== identity.operationId ||
+          manifest.identity.controlVersion !== identity.controlVersion ||
+          !acceptsFence(manifest, identity) ||
+          !(await this.matchesHome(manifest)) ||
+          (await this.verifyOwned(manifest)) !== "present"
+        )
+          throw new Error("tart_power_target_changed");
+        return manifest;
+      };
+      await owned();
+      let current = await this.inspectOwned(identity);
+      if (current.presence !== "present" || current.vmName !== target)
+        return unknown(identity, "target_absent");
+      if (action !== "wake") {
+        if (current.state !== "running")
+          return unknown(identity, "vm_not_running");
+        await this.runShort(["stop", "--timeout", "1", target]);
+        if (!(await this.stopRunChild(target)))
+          return unknown(identity, "native_stop_unverified");
+        current = await this.inspectOwned(identity);
+        if (action === "forceShutdown") return current;
+      }
+      if (current.presence !== "present" || current.state !== "stopped")
+        return unknown(identity, "vm_not_stopped");
+      const manifest = await owned();
+      const plan = manifest.networkPlan;
+      if (!manifest.instance || !plan || manifest.networkCleanupReceipt)
+        return unknown(identity, "network_unavailable");
+      if (plan.mode === "trusted_nat")
+        await this.startNatRun(target, path, manifest);
+      else {
+        if (!this.networkAdapter)
+          return unknown(identity, "tart_network_adapter_unavailable");
+        const policy = compileTartNetworkPolicy(plan);
+        await this.startRun(
+          target,
+          identity,
+          plan,
+          policy,
+          path,
+          manifest,
+          manifest.instance,
+        );
+      }
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const result = await this.inspectOwned(identity);
+        if (result.presence === "present" && result.state === "running")
+          return result;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      return unknown(identity, "start_not_observed");
+    });
+  }
+
   reconcile(rawRequest: unknown): Promise<TartInspection> {
     const request = tartReconcileRequestSchema.parse(rawRequest);
     return this.exclusive(ownerKey(request.identity), () =>

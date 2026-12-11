@@ -76,6 +76,14 @@ export async function packageRuntime(outputDirectory) {
   const inputs = await sourceMap();
   execFileSync(
     process.execPath,
+    [join(REPO, "scripts/clean-package-dist.mjs"), "@hitchlet/runtime-agent"],
+    {
+      cwd: runtime,
+      stdio: "pipe",
+    },
+  );
+  execFileSync(
+    process.execPath,
     [
       join(REPO, "node_modules/typescript/bin/tsc"),
       "-p",

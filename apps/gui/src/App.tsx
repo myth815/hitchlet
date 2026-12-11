@@ -43,6 +43,7 @@ import {
   followWorkspaceLink,
   workspaceHref,
   workspaceRoute,
+  type WorkspaceRoute,
 } from "./workspace-route.js";
 
 const makeClient = () =>
@@ -187,6 +188,8 @@ export function App({ client: injected }: { client?: HitchletClient }) {
   const [route, setRoute] = React.useState(() =>
     workspaceRoute(window.location),
   );
+  const [lastTopologyRoute, setLastTopologyRoute] =
+    React.useState<WorkspaceRoute | null>(null);
   const [refreshRevision, setRefreshRevision] = React.useState(0);
   const navigate = React.useCallback((href: string) => {
     if (window.location.pathname + window.location.search !== href)
@@ -197,6 +200,10 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     window.history.replaceState(null, "", href);
     setRoute(workspaceRoute(window.location));
   }, []);
+  const finishNewRemoteShortcut = React.useCallback(
+    () => replaceRoute(workspaceHref("remote")),
+    [replaceRoute],
+  );
   React.useEffect(() => {
     const readRoute = () => setRoute(workspaceRoute(window.location));
     window.addEventListener("popstate", readRoute);
@@ -251,6 +258,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               : route.view === "maintenance" && canManage
                 ? "management"
                 : "environments";
+  const remoteReturn =
+    view === "remote" && fullAdmin ? lastTopologyRoute : null;
+  const topologyRoute = view === "topology" ? route : remoteReturn;
+  React.useLayoutEffect(() => {
+    if (view === "topology") setLastTopologyRoute(route);
+    else if (view !== "remote" || !fullAdmin) setLastTopologyRoute(null);
+  }, [view, route, fullAdmin]);
   const selectedId =
     view === "tickets" && route.page === "tickets" ? route.id : null;
   const ticketSelection = React.useRef({ id: selectedId });
@@ -336,6 +350,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
       accessTimer.current = undefined;
     }
     setPrincipal(null);
+    setLastTopologyRoute(null);
     setTickets([]);
     setNextCursor(null);
     previousCursors.current.clear();
@@ -979,7 +994,9 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     <ConsoleShell
       active={activePage}
       showSources={fullAdmin}
-      {...(!tenantOnly ? { environmentHref: environmentHome } : {})}
+      {...(!tenantOnly
+        ? { environmentHref: remoteReturn?.href ?? environmentHome }
+        : {})}
       onNavigate={navigate}
       showNavigation={!!principal}
       {...(principal
@@ -1209,14 +1226,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                 onUnauthorized={safeError}
               />
             ) : null}
-            <RemoteWorkspace
-              key={`remote:${principal.consumerId}:${renderEpoch}`}
-              client={client.remote}
-              visible={view === "remote"}
-              initialTarget={route.remoteTarget}
-              initialProtocol={route.remoteProtocol}
-              autoConnect={route.remoteAutoConnect}
-            />
             {view === "sources" ? (
               <ArtifactSourcesWorkspace
                 client={client.artifactSources}
@@ -1235,47 +1244,64 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                 onUnauthorized={safeError}
               />
             ) : null}
-            {view === "topology" ? (
-              <TopologyWorkspace
-                key={principal.consumerId}
-                client={client}
-                route={route}
-                navigate={navigate}
-                connection={
-                  healthError
-                    ? "unavailable"
-                    : health
-                      ? "connected"
-                      : "connecting"
-                }
-                canWrite={fullAdmin && !!health && !healthError}
-                refreshRevision={refreshRevision}
-                onUnauthorized={safeError}
-                rootActions={(topologyConnected) => (
-                  <ManagementConsole
-                    resourceInspector
-                    initialArtifactSource={route.view === "artifact-sources"}
-                    client={client}
-                    principal={principal}
-                    connected={topologyConnected}
-                    onCredentialIssued={onCredentialIssued}
-                    onUnauthorized={safeError}
-                  />
-                )}
-                nodeActions={(nodeId, onTopologyRefresh, topologyConnected) => (
-                  <ManagementConsole
-                    key={nodeId}
-                    client={client}
-                    principal={principal}
-                    connected={topologyConnected}
-                    onCredentialIssued={onCredentialIssued}
-                    nodeOperationsFor={nodeId}
-                    onNodeAdmissionChanged={onTopologyRefresh}
-                    onUnauthorized={safeError}
-                  />
-                )}
-              />
-            ) : null}
+            <RemoteWorkspace
+              key={`remote:${principal.consumerId}:${renderEpoch}`}
+              client={client.remote}
+              visible={view === "remote"}
+              initialTarget={route.remoteTarget}
+              initialProtocol={route.remoteProtocol}
+              autoConnect={route.remoteAutoConnect}
+              onNewShortcutConsumed={finishNewRemoteShortcut}
+            >
+              {topologyRoute ? (
+                <TopologyWorkspace
+                  visible={view === "topology"}
+                  key={principal.consumerId}
+                  client={client}
+                  route={topologyRoute}
+                  navigate={navigate}
+                  connection={
+                    healthError
+                      ? "unavailable"
+                      : health
+                        ? "connected"
+                        : "connecting"
+                  }
+                  canWrite={fullAdmin && !!health && !healthError}
+                  refreshRevision={refreshRevision}
+                  onUnauthorized={safeError}
+                  rootActions={(topologyConnected) => (
+                    <ManagementConsole
+                      resourceInspector
+                      initialArtifactSource={
+                        topologyRoute.view === "artifact-sources"
+                      }
+                      client={client}
+                      principal={principal}
+                      connected={topologyConnected}
+                      onCredentialIssued={onCredentialIssued}
+                      onUnauthorized={safeError}
+                    />
+                  )}
+                  nodeActions={(
+                    nodeId,
+                    onTopologyRefresh,
+                    topologyConnected,
+                  ) => (
+                    <ManagementConsole
+                      key={nodeId}
+                      client={client}
+                      principal={principal}
+                      connected={topologyConnected}
+                      onCredentialIssued={onCredentialIssued}
+                      nodeOperationsFor={nodeId}
+                      onNodeAdmissionChanged={onTopologyRefresh}
+                      onUnauthorized={safeError}
+                    />
+                  )}
+                />
+              ) : null}
+            </RemoteWorkspace>
             {view === "tickets" ? (
               <div className="workbench-grid">
                 <TicketListPanel

@@ -1145,6 +1145,136 @@ describe("consumer console", () => {
     expect(h.streams.filter((stream) => !stream.closed)).toHaveLength(1);
   });
 
+  it("preserves the selected device and manually expanded branches when leaving Remote", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      authPrincipal: {
+        ...principal,
+        role: "admin",
+        scopes: [
+          "tickets:read",
+          "tickets:write",
+          "tickets:revoke",
+          "images:read",
+          "events:read",
+        ],
+      },
+    });
+    const machineKey = "machine:" + ids.machine;
+    const deviceName = "Ubuntu 测试机";
+    vi.spyOn(h.client.admin, "machines").mockResolvedValue([
+      {
+        machineId: ids.machine,
+        name: deviceName,
+        source: "local",
+        cloudAccountId: null,
+        usageMode: "dedicated",
+        admission: "enabled",
+        version: 1,
+        humanPresence: "unknown",
+        deviceBindingRequired: false,
+        deviceEnrollmentId: null,
+        budget: {},
+        available: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
+        capacity: amounts,
+        systemReserve: amounts,
+        physicalUsage: amounts,
+        workloadUsage: amounts,
+        holds: [],
+        dependencyTree: [
+          {
+            key: machineKey,
+            parentKey: null,
+            kind: "machine",
+            id: ids.machine,
+            name: deviceName,
+            purpose: null,
+            claimed: amounts,
+          },
+        ],
+        canAdmitTenants: true,
+        disabledReasons: [],
+        nodes: [],
+      },
+    ]);
+    vi.spyOn(h.client.admin.inventory, "cloudAccounts").mockResolvedValue({
+      credentialsAvailable: true,
+      accounts: [],
+      providers: [],
+    });
+    vi.spyOn(h.client.admin.inventory, "hostRetirements").mockResolvedValue([
+      {
+        machineId: ids.machine,
+        name: deviceName,
+        mode: null,
+        state: "registered",
+        deviceService: true,
+        remoteSsh: true,
+        affectedTickets: [],
+        pendingAllocations: 0,
+      },
+      {
+        machineId: ids.node,
+        name: "已归档测试机",
+        mode: "normal",
+        state: "retired",
+        affectedTickets: [],
+        pendingAllocations: 0,
+      },
+    ]);
+    vi.spyOn(h.client.remote, "desktopProtocol").mockResolvedValue(null);
+    vi.spyOn(h.client.remote, "targets").mockResolvedValue([
+      { id: ids.machine, kind: "device", name: deviceName, protocols: ["ssh"] },
+    ]);
+    const openSession = vi
+      .spyOn(h.client.remote, "open")
+      .mockRejectedValue(new Error("terminal transport is tested separately"));
+    const href =
+      "/environments?view=topology&resource=" + encodeURIComponent(machineKey);
+    const element = await mount(h.client, href);
+    const topology = element.querySelector<HTMLElement>(".resource-workspace")!;
+    const inspector = topology.querySelector(".resource-inspector")!;
+    expect(inspector.querySelector("h2")?.textContent).toBe(deviceName);
+    const retiredBranch = topology.querySelector<HTMLButtonElement>(
+      '[aria-label="展开 已反注册设备 的下一级"]',
+    )!;
+    await act(async () => retiredBranch.click());
+    expect(retiredBranch.getAttribute("aria-expanded")).toBe("true");
+    expect(topology.textContent).toContain("已归档测试机");
+
+    const nav = element.querySelector('nav[aria-label="主导航"]')!;
+    const protocols = inspector.querySelector('[aria-label="新建远程会话"]')!;
+    await click(protocols, "SSH");
+    expect(openSession).toHaveBeenCalledOnce();
+    expect(location.pathname + location.search).toBe("/remote");
+    expect(topology.hidden).toBe(true);
+    expect(nav.querySelector('a[title="环境"]')?.getAttribute("href")).toBe(
+      href,
+    );
+    await click(nav, "环境");
+    expect(location.pathname + location.search).toBe(href);
+    expect(element.querySelector(".resource-workspace")).toBe(topology);
+    expect(topology.hidden).toBe(false);
+    expect(topology.querySelector(".resource-inspector")).toBe(inspector);
+    expect(retiredBranch.getAttribute("aria-expanded")).toBe("true");
+
+    await click(protocols, "SSH");
+    expect(openSession).toHaveBeenCalledTimes(2);
+    expect(topology.hidden).toBe(true);
+    await act(async () => {
+      const returned = new Promise<void>((resolve) =>
+        window.addEventListener("popstate", () => resolve(), { once: true }),
+      );
+      window.history.back();
+      await returned;
+    });
+    expect(location.pathname + location.search).toBe(href);
+    expect(topology.hidden).toBe(false);
+    expect(topology.querySelector(".resource-inspector")).toBe(inspector);
+    expect(retiredBranch.getAttribute("aria-expanded")).toBe("true");
+    expect(topology.textContent).toContain("已归档测试机");
+  });
+
   it("opens host enrollment only from private cloud and ignores the retired add-device action", async () => {
     const h = harness({
       initiallyAuthenticated: true,
@@ -1170,10 +1300,7 @@ describe("consumer console", () => {
         }),
       )
       .mockResolvedValue({
-        scripts: {
-          sh: "https://hitchlet.example/join/RegisterMachine.sh",
-          cmd: "https://hitchlet.example/join/RegisterMachine.cmd",
-        },
+        deviceOrigin: "https://hitchlet.example",
         cleanup: {
           sh: "https://hitchlet.example/join/CleanMachine.sh",
           cmd: "https://hitchlet.example/join/CleanMachine.cmd",
@@ -1232,11 +1359,11 @@ describe("consumer console", () => {
       true,
       true,
     ]);
-    expect(commands[0]?.value).toMatch(/^wget .*RegisterMachine\.sh/);
+    expect(commands[0]?.value).toMatch(/wget .*\/join\/device\/linux\//);
     expect(commands[1]?.value).toMatch(
-      /^\/usr\/bin\/curl .*RegisterMachine\.sh/,
+      /\/usr\/bin\/curl .*\/join\/device\/macos\//,
     );
-    expect(commands[2]?.value).toMatch(/irm .*RegisterMachine\.cmd/);
+    expect(commands[2]?.value).toMatch(/irm .*\/join\/device\/windows\//);
     expect(inspector.textContent).not.toContain("等待首次连接");
     expect(
       Array.from(
@@ -1247,10 +1374,10 @@ describe("consumer console", () => {
       ),
     ).toEqual(["", "", "PowerShell"]);
     const original = commands.map((command) => command.value);
-    expect(original[0]).toMatch(/sudo sh \.\/RegisterMachine\.sh$/);
-    expect(original[1]).toMatch(/sudo sh \.\/RegisterMachine\.sh$/);
-    expect(original[2]).toMatch(/\.\\RegisterMachine\.cmd \}$/);
-    expect(original[2]).not.toContain("HITCHLET_BOOTSTRAP_NAME");
+    for (const command of original)
+      expect(command).toContain(
+        "install --controller 'https://hitchlet.example'",
+      );
 
     await enter(inspector, "默认使用目标机主机名", "Studio's Mac");
     expect(commands[0]?.value).toContain("--name 'Studio'\\''s Mac'");

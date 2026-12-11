@@ -1,9 +1,4 @@
-import {
-  HumanUsePolicySchema,
-  type HumanUsePolicy,
-} from "@hitchlet/contracts/admin";
-import type { HostSnapshot } from "@hitchlet/contracts/internal";
-import { classifyFreshHumanPresence } from "@hitchlet/inventory";
+import type { MachineBudget } from "@hitchlet/contracts/admin";
 import {
   isNodeObservationFresh,
   nodeObservationValidBefore,
@@ -44,6 +39,8 @@ export type DependencyAllocation = {
   purpose: string;
   /** This allocation supplies capacity to child pools under a platform Ticket. */
   backsChildPools?: boolean;
+  /** The backing engine is draining for detachment or native removal. */
+  engineRetiring?: boolean;
   /** Exclusive Lease deadline for new work; null means the parent grants no new use. */
   childAdmissionUntilMs?: number | null;
   /** Kind of the parent artifact that physically owns its child pool. */
@@ -68,7 +65,11 @@ export type DependencyNode = {
   admission: AdmissionState;
   observedHealth: NodeHealth;
   observedAtMs: number | null;
-  manualInventory: boolean;
+  capacityLimit?: Resources;
+  rootCapacityLimit?: Resources;
+  availabilityReasons?: string[];
+  diskValidBeforeMs?: number;
+  diskAvailableMiB?: number;
   capabilityExpiresAtMs: number | null;
   /** Actual Docker proof bound to current configuration; other backends retain their validity model. */
   capabilityProofValid?: boolean;
@@ -78,73 +79,18 @@ export type MachineAdmissionContext = {
   source: string;
   admission: AdmissionState;
   power: string;
-  policy: HumanUsePolicy | null;
-  policyInvalid?: boolean;
+  devicePresence?: "present" | "absent" | "unknown";
+  deviceValidBeforeMs?: number;
+  usageMode: "shared" | "dedicated";
+  budget: MachineBudget;
+  maintenanceReason?: string;
+  deviceBindingRequired?: boolean;
   pools: PoolBudget[];
   allocations: DependencyAllocation[];
   claims: DependencyClaim[];
   nodes: DependencyNode[];
   holds: { id: string; kind: string; reason: string }[];
-  observation: {
-    snapshot: HostSnapshot;
-    receivedAtMs: number;
-    authenticated: boolean;
-    /** Explicit persisted Agent disablement; expired epoch/boot evidence is only stale. */
-    revoked: boolean;
-  } | null;
 };
-
-/**
- * Evaluates the target against the observed Host envelope before a mode change commits.
- * @param context - Current machine and Node observations and capacity claims.
- * @param now - Controller time in Unix milliseconds.
- * @param nodeId - Node whose planned mode is observed-host admission.
- * @returns Capacity and evidence decision for that planned mode.
- */
-export function evaluateObservedHostAdmission(
-  context: MachineAdmissionContext,
-  now: number,
-  nodeId: string,
-): ReturnType<typeof evaluateMachineAdmission> {
-  return evaluateMachineAdmission(
-    {
-      ...context,
-      nodes: context.nodes.map(
-        (node: DependencyNode): DependencyNode =>
-          node.id === nodeId ? { ...node, manualInventory: false } : node,
-      ),
-    },
-    now,
-    nodeId,
-  );
-}
-
-/**
- * Builds the conservative policy for constant-online manual inventory.
- *
- * @param root - The administrator's configured physical root pool.
- * @returns The policy limited to the static pool after its system reserve.
- */
-export function manualInventoryPolicy(root: PoolBudget): HumanUsePolicy {
-  const maximum = Object.fromEntries(
-    resourceKeys.map((k) => [
-      k,
-      Math.max(0, root.capacity[k] - root.reserve[k]),
-    ]),
-  ) as Resources;
-  return HumanUsePolicySchema.parse({
-    blockShutdownForAnyInteractiveSession: true,
-    blockShutdownOnUnknownPresence: true,
-    maximumObservationAgeSeconds: 30,
-    admissionDuringInteraction: "within_reserved_budget",
-    humanReserved: zeroResources(),
-    systemReserve: root.reserve,
-    unattendedMaximum: maximum,
-    attendedMaximum: maximum,
-    cpuPressureLimitPercent: 90,
-    memoryPressureLimitPercent: 90,
-  });
-}
 
 /**
  * Evaluates human use, physical capacity and Node admission from a snapshot.
@@ -171,121 +117,31 @@ export function evaluateMachineAdmission(
   const roots = context.pools.filter((p) => p.parentAllocationId === null);
   const root = roots[0];
   const node = context.nodes.find((n) => n.id === nodeId);
-  const manual = !!node?.manualInventory;
-  const policy =
-    context.policy ?? (manual && root ? manualInventoryPolicy(root) : null);
-  const observation = context.observation;
-  const maximumAge =
-    Math.min(policy?.maximumObservationAgeSeconds ?? 30, 30) * 1000;
-  const observedAt = observation
-    ? Date.parse(observation.snapshot.observedAt)
-    : NaN;
-  const fresh =
-    !!observation?.authenticated &&
-    observedAt <= observation.receivedAtMs &&
-    observation.receivedAtMs <= now &&
-    now - observation.receivedAtMs <= maximumAge &&
-    now - observedAt <= maximumAge;
-  const humanPresence =
-    fresh && observation
-      ? classifyFreshHumanPresence(
-          observation.snapshot,
-          observation.receivedAtMs,
-          now,
-          maximumAge,
-        )
-      : "unknown";
-  const snapshot = fresh ? observation?.snapshot : undefined;
-  const cpuPercent = snapshot?.resources?.cpuPercent ?? null;
-  const memoryPercent = snapshot?.resources
-    ? (snapshot.resources.memoryUsedBytes /
-        snapshot.resources.memoryTotalBytes) *
-      100
-    : null;
-  const memoryPressurePercent =
-    snapshot?.resources?.memoryPressurePercent ?? null;
-  const memoryPressureSource =
-    snapshot?.resources?.memoryPressureSource ?? null;
-  const boundedPartial =
-    !manual &&
-    fresh &&
-    !!snapshot &&
-    snapshot.probeStatus === "partial" &&
-    humanPresence !== "unknown" &&
-    policy?.admissionDuringInteraction === "within_reserved_budget" &&
-    snapshot.resources !== null &&
-    memoryPressurePercent !== null &&
-    snapshot.unmanagedActivityHold !== true;
-  const unmanagedComputeConsent =
-    !manual &&
-    fresh &&
-    !observation?.revoked &&
-    snapshot?.probeStatus === "complete" &&
-    snapshot.sessionsComplete &&
-    humanPresence === "absent" &&
-    snapshot.unmanagedActivityHold === true &&
-    policy?.admissionDuringInteraction === "within_reserved_budget" &&
-    (policy.unmanagedComputeConsentUntilMs ?? 0) > now &&
-    cpuPercent !== null &&
-    Number.isFinite(cpuPercent) &&
-    cpuPercent < policy.cpuPressureLimitPercent &&
-    memoryPressurePercent !== null &&
-    Number.isFinite(memoryPressurePercent) &&
-    memoryPressurePercent < policy.memoryPressureLimitPercent;
-  const limitations = manual
-    ? [
-        "Constant-online manual inventory trial: frozen conservative budget; shared-host use is not verified",
-      ]
-    : boundedPartial
-      ? [
-          snapshot?.unmanagedActivityHold === null
-            ? "Unmanaged activity remains unknown; only the attended physical envelope is available"
-            : "Host observation is partial; only the attended physical envelope is available",
-          "Partial Host evidence never authorizes automatic power",
-        ]
-      : [];
-  if (context.holds.some((h) => h.kind === "unmanaged_work"))
-    limitations.push(
-      "External unmanaged inventory Hold remains; approved physical budget must include its workload and the Hold prevents power actions",
+  const humanPresence = context.devicePresence ?? "unknown";
+  const attended = context.usageMode === "shared" && humanPresence !== "absent";
+  if (context.maintenanceReason)
+    block(context.maintenanceReason, "Controller cannot accept new work");
+  for (const reason of node?.availabilityReasons ?? [])
+    block(reason, "Runtime disk unavailable");
+  if (
+    node?.diskAvailableMiB !== undefined &&
+    requested.scratchMiB > node.diskAvailableMiB
+  )
+    block(
+      "runtime_disk_unavailable",
+      "Runtime disk cannot fit requested scratch",
     );
-  if (unmanagedComputeConsent)
-    limitations.push(
-      "Temporary explicit compute consent uses only the attended budget; external work remains held and automatic power remains blocked",
-    );
-  const admissionAssurance = manual
-    ? ("manual_inventory_trial" as const)
-    : boundedPartial
-      ? ("bounded_partial_host" as const)
-      : fresh &&
-          snapshot?.probeStatus === "complete" &&
-          memoryPressurePercent !== null
-        ? ("complete_host" as const)
-        : ("unavailable_host" as const);
-  const hostObservation = {
-    state: !observation
-      ? ("missing" as const)
-      : observation.revoked
-        ? ("revoked" as const)
-        : fresh
-          ? ("fresh" as const)
-          : ("stale" as const),
-    humanPresence: humanPresence as "present" | "absent" | "unknown",
-    cpuPercent,
-    memoryPercent,
-    memoryPressurePercent,
-    memoryPressureSource,
-    unmanagedActivityHold: snapshot?.unmanagedActivityHold ?? null,
-    receivedAtMs: observation?.receivedAtMs ?? null,
-    probeStatus: snapshot?.probeStatus ?? null,
-    sessionsComplete: snapshot?.sessionsComplete ?? null,
-    interactiveSessionCount: snapshot?.sessions.length ?? null,
-  };
   if (context.source !== "local")
     block("locality_unavailable", "Machine source is not local");
   if (context.admission !== "enabled")
     block(
       "machine_admission_blocked",
       `Machine admission is ${context.admission}`,
+    );
+  if (context.deviceBindingRequired)
+    block(
+      "device_binding_required",
+      "Attach the device to its original machine",
     );
   if (context.power !== "on")
     block("machine_power_unavailable", `Machine power is ${context.power}`);
@@ -294,8 +150,6 @@ export function evaluateMachineAdmission(
       "capacity_topology_invalid",
       "Machine must have exactly one physical root pool",
     );
-  if (!policy || context.policyInvalid)
-    block("human_use_policy_invalid", "Human-use policy is missing or invalid");
   if (nodeId && !node)
     block("capacity_topology_invalid", "Node is not owned by this Machine");
   if (node && node.admission !== "enabled")
@@ -320,94 +174,15 @@ export function evaluateMachineAdmission(
       "capabilities_expired",
       "Node capabilities are expired or unverified",
     );
-  // A current, positive Host safety signal always vetoes even the static trial path.
-  if (snapshot?.probeStatus === "failed")
-    block("host_probe_failed", "Host probe failed");
-  if (snapshot?.unmanagedActivityHold === true && !unmanagedComputeConsent)
-    block("unmanaged_activity_held", "Unmanaged activity is held");
-  if (!manual) {
-    if (!fresh)
-      block(
-        `host_observation_${hostObservation.state}`,
-        `Host observation is ${hostObservation.state}`,
-      );
-    if (snapshot?.probeStatus !== "complete" && !boundedPartial)
-      block(
-        "host_observation_incomplete",
-        "Host workload observation is incomplete",
-      );
-    if (humanPresence === "unknown")
-      block("human_presence_unknown", "Human presence is unknown");
-    if (
-      snapshot?.unmanagedActivityHold !== false &&
-      !boundedPartial &&
-      !unmanagedComputeConsent
-    )
-      block(
-        "unmanaged_activity_unknown",
-        "Unmanaged activity is unknown or held",
-      );
-  }
-  if (policy) {
-    if (
-      humanPresence === "present" &&
-      policy.admissionDuringInteraction === "block_new"
-    )
-      block(
-        "human_presence_blocked",
-        "Interactive session blocks new allocations",
-      );
-    // Unknown human use in a static trial always receives the attended (smaller) ceiling.
-    if (
-      manual &&
-      policy.admissionDuringInteraction !== "within_reserved_budget"
-    )
-      block(
-        "human_use_policy_invalid",
-        "Manual inventory trial requires an explicit attended budget",
-      );
-    if (
-      (!manual || cpuPercent !== null) &&
-      (cpuPercent === null || cpuPercent >= policy.cpuPressureLimitPercent)
-    )
-      block("cpu_pressure_blocked", "CPU pressure is unknown or above policy");
-    if (
-      (!manual || memoryPressurePercent !== null) &&
-      (memoryPressurePercent === null ||
-        memoryPressurePercent >= policy.memoryPressureLimitPercent)
-    )
-      block(
-        "memory_pressure_blocked",
-        "Memory pressure is unknown or above policy",
-      );
-    for (const p of context.pools)
-      for (const k of resourceKeys) {
-        if (
-          !Number.isSafeInteger(p.capacity[k]) ||
-          !Number.isSafeInteger(p.reserve[k]) ||
-          p.reserve[k] > p.capacity[k]
-        )
-          block("capacity_budget_invalid", `Invalid pool ${p.id} ${k} budget`);
-      }
-    if (root)
-      for (const k of resourceKeys) {
-        if (policy.systemReserve[k] !== root.reserve[k])
-          block(
-            "capacity_budget_invalid",
-            `Root ${k} reserve does not match policy`,
-          );
-        if (
-          policy.systemReserve[k] + policy.attendedMaximum[k] >
-            root.capacity[k] ||
-          policy.systemReserve[k] + policy.unattendedMaximum[k] >
-            root.capacity[k]
-        )
-          block(
-            "capacity_budget_invalid",
-            `Policy ${k} ceiling exceeds physical budget`,
-          );
-      }
-  }
+  if (attended && context.budget.blockWhileInUse)
+    block(
+      humanPresence === "unknown"
+        ? "human_presence_unknown"
+        : "human_presence_blocked",
+      humanPresence === "unknown"
+        ? "Interactive use could not be confirmed"
+        : "Interactive use blocks new allocations",
+    );
   for (const hold of context.holds)
     if (["maintenance", "recovery"].includes(hold.kind))
       block("machine_hold", `Hold: ${hold.reason}`);
@@ -435,8 +210,8 @@ export function evaluateMachineAdmission(
         "Claim is outside its allocation Node pool",
       );
   }
-  // Only a requested/occupied subtree needs a running base. An unused, stopped base
-  // may retain its child-pool definition and disk without disabling unrelated Nodes.
+  // Only the requested branch needs to be running. Other branches still
+  // require physical backing for their retained Claims.
   const targetPools = new Set<string>();
   let destination: PoolBudget | undefined = context.pools.find(
     (pool) => pool.id === node?.poolId,
@@ -465,10 +240,12 @@ export function evaluateMachineAdmission(
     }
   for (const pool of context.pools) {
     const used = usage.get(pool.id)!;
+    const selected = targetPools.has(pool.id);
     for (const k of resourceKeys)
       if (
         !Number.isSafeInteger(used[k]) ||
-        used[k] + pool.reserve[k] > pool.capacity[k]
+        ((selected || pool.id === root?.id) &&
+          used[k] + pool.reserve[k] > pool.capacity[k])
       )
         block("capacity_exhausted", `Pool ${pool.id} ${k} is over budget`);
     if (pool.parentAllocationId !== null) {
@@ -476,16 +253,19 @@ export function evaluateMachineAdmission(
         (a) => a.id === pool.parentAllocationId,
       );
       const parentClaims = active.filter(
-        (c) => c.allocationId === parent?.id && c.state === "committed",
+        (c) =>
+          c.allocationId === parent?.id &&
+          (!selected || c.state === "committed"),
       );
       const backing = parentClaims.reduce(
         (sum, c) => addResources(sum, c.resources),
         zeroResources(),
       );
       if (
-        requiredPools.has(pool.id) &&
+        selected &&
         (!parent ||
           (parent.purpose !== "infrastructure" && !parent.backsChildPools) ||
+          parent.engineRetiring ||
           parent.desiredState !== "present" ||
           parent.observedState !== "running" ||
           parent.cleanupStatus === "complete")
@@ -497,13 +277,15 @@ export function evaluateMachineAdmission(
       if (
         requiredPools.has(pool.id) &&
         (parentClaims.length === 0 ||
-          resourceKeys.some((k) => pool.capacity[k] > backing[k]))
+          resourceKeys.some(
+            (k) => (selected ? pool.capacity[k] : used[k]) > backing[k],
+          ))
       )
         block(
           "infrastructure_capacity_unavailable",
-          `Child pool ${pool.id} exceeds committed infrastructure backing`,
+          `Child pool ${pool.id} exceeds its infrastructure backing`,
         );
-      if (parent && targetPools.has(pool.id)) {
+      if (parent && selected) {
         if (
           parent.environmentKind !== "vm" ||
           !["pending", "running"].includes(parent.cleanupStatus)
@@ -527,7 +309,11 @@ export function evaluateMachineAdmission(
       }
       const siblings = context.pools
         .filter((p) => p.parentAllocationId === pool.parentAllocationId)
-        .reduce((sum, p) => addResources(sum, p.capacity), zeroResources());
+        .reduce(
+          (sum, p) =>
+            addResources(sum, selected ? p.capacity : usage.get(p.id)!),
+          zeroResources(),
+        );
       if (
         requiredPools.has(pool.id) &&
         resourceKeys.some((k) => siblings[k] > backing[k])
@@ -559,61 +345,56 @@ export function evaluateMachineAdmission(
     }
   }
   const physicalUsage = root ? usage.get(root.id)! : zeroResources();
-  const targetPool = context.pools.find((p) => p.id === node?.poolId);
-  if (targetPool) {
-    for (const k of resourceKeys)
-      if (
-        usage.get(targetPool.id)![k] + targetPool.reserve[k] + requested[k] >
-        targetPool.capacity[k]
-      )
-        block("capacity_exhausted", `Insufficient ${k} in Node pool`);
-  }
-  const ceiling = policy
-    ? humanPresence === "absent" &&
-      !manual &&
-      !boundedPartial &&
-      !unmanagedComputeConsent
-      ? policy.unattendedMaximum
-      : policy.attendedMaximum
-    : zeroResources();
-  const proposedPhysical =
-    targetPool?.id === root?.id
-      ? addResources(physicalUsage, requested)
-      : physicalUsage;
-  if (policy)
-    for (const k of resourceKeys)
-      if (proposedPhysical[k] > ceiling[k])
-        block(
-          "machine_capacity_exhausted",
-          `Machine ${k} exceeds ${humanPresence === "absent" && !manual && !boundedPartial && !unmanagedComputeConsent ? "unattended" : "attended"} ceiling`,
-        );
-  const available = Object.fromEntries(
-    resourceKeys.map((k) => [
-      k,
-      Math.max(
-        0,
-        Math.min(
-          (targetPool?.capacity[k] ?? 0) -
-            (targetPool?.reserve[k] ?? 0) -
-            (usage.get(targetPool?.id ?? "")?.[k] ?? 0),
-          targetPool?.id === root?.id
-            ? ceiling[k] - physicalUsage[k]
-            : Number.MAX_SAFE_INTEGER,
-        ),
+  const targetPool = node
+    ? context.pools.find((p) => p.id === node.poolId)
+    : root;
+  const rootCeiling = (key: keyof Resources, includeAttended: boolean) =>
+    Math.max(
+      0,
+      Math.min(
+        root ? root.capacity[key] - root.reserve[key] : 0,
+        context.budget.maximum?.[key] ?? Infinity,
+        includeAttended && attended
+          ? (context.budget.attendedMaximum?.[key] ?? Infinity)
+          : Infinity,
+        node?.rootCapacityLimit?.[key] ?? Infinity,
       ),
-    ]),
-  ) as Resources;
-  // Capacity admission knows safety facts, not the trusted native power grant.
-  const shutdownReasons: string[] = [];
-  if (humanPresence !== "absent")
-    shutdownReasons.push(`Human presence is ${humanPresence}`);
-  if (snapshot?.probeStatus !== "complete" || !fresh)
-    shutdownReasons.push("Host evidence is incomplete or stale");
-  if (snapshot?.unmanagedActivityHold !== false)
-    shutdownReasons.push("Unmanaged activity is unknown or held");
-  shutdownReasons.push(...context.holds.map((h) => `Hold: ${h.reason}`));
-  if (active.length) shutdownReasons.push("Unreleased capacity claims remain");
+    );
+  const available = zeroResources();
+  for (const k of resourceKeys) {
+    const total = Math.min(
+      targetPool?.capacity[k] ?? 0,
+      node?.capacityLimit?.[k] ?? Infinity,
+    );
+    const balance =
+      total -
+      (targetPool?.reserve[k] ?? 0) -
+      (usage.get(targetPool?.id ?? "")?.[k] ?? 0);
+    const physicalBalance = rootCeiling(k, true) - physicalUsage[k];
+    const isRoot = targetPool?.id === root?.id;
+    available[k] = Math.max(
+      0,
+      Math.min(balance, isRoot ? physicalBalance : Infinity),
+    );
+    if (balance < requested[k])
+      block("capacity_exhausted", `Insufficient ${k} in Node pool`);
+    const proposed = physicalUsage[k] + (isRoot ? requested[k] : 0);
+    if (physicalBalance < (isRoot ? requested[k] : 0)) {
+      const needsPresence =
+        humanPresence === "unknown" && proposed <= rootCeiling(k, false);
+      block(
+        needsPresence
+          ? "human_presence_limited_capacity"
+          : "machine_capacity_exhausted",
+        `Insufficient ${k} in physical root pool`,
+      );
+    }
+  }
   const validityBoundaries: number[] = childAdmissionDeadlines;
+  if (node?.diskValidBeforeMs !== undefined)
+    validityBoundaries.push(node.diskValidBeforeMs);
+  if (context.deviceValidBeforeMs !== undefined)
+    validityBoundaries.push(context.deviceValidBeforeMs);
   const nodeValidBeforeMs: number | null = nodeObservationValidBefore(
     node?.observedAtMs ?? null,
   );
@@ -625,37 +406,19 @@ export function evaluateMachineAdmission(
     Number.isFinite(node.capabilityExpiresAtMs)
   )
     validityBoundaries.push(node.capabilityExpiresAtMs);
-  // Static manual inventory uses the attended envelope. Positive Host observations
-  // can veto that path but a stale observation cannot make an allowed decision unsafe.
-  if (!manual && fresh && observation)
-    validityBoundaries.push(
-      Math.min(observedAt, observation.receivedAtMs) + maximumAge + 1,
-    );
-  if (
-    unmanagedComputeConsent &&
-    policy?.unmanagedComputeConsentUntilMs !== undefined
-  )
-    validityBoundaries.push(policy.unmanagedComputeConsentUntilMs);
   const validBeforeMs: number | null =
     reasons.length === 0 && validityBoundaries.length > 0
       ? Math.min(...validityBoundaries)
       : null;
   return {
     validBeforeMs,
-    admissionAssurance,
-    limitations,
-    unmanagedComputeConsent,
     allowed: reasons.length === 0,
     reasons: [...new Set(reasons)],
     reasonCodes: [...new Set(reasonCodes)],
-    hostObservation,
-    policy,
-    manual,
+    humanPresence,
     physicalUsage,
     workloadUsage,
     available,
-    ceiling,
-    shutdownReasons,
     usage,
   };
 }

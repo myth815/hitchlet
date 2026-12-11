@@ -106,8 +106,6 @@ interface LivePlacementEvidence
     readonly connected: boolean;
     /** Whether the machine is on or can be woken with verified evidence. */
     readonly powerAvailable: boolean;
-    /** Whether scheduling is permitted by maintenance and node admission. */
-    readonly admissionOpen: boolean;
     /** Additional reasons from the current host capacity and human-use assessment. */
     readonly admissionReasons: readonly string[];
 }
@@ -206,10 +204,6 @@ export function applyLivePlacement(decision: CandidateDecision, live: LivePlacem
     if (!live.powerAvailable)
     {
         reasons.add("machine_power_unavailable");
-    }
-    if (!live.admissionOpen)
-    {
-        reasons.add("admission_closed");
     }
     for (const reason of live.admissionReasons)
     {

@@ -63,6 +63,14 @@ export class TartRuntimeHttpClient {
     this.now = options.now ?? Date.now;
   }
 
+  power(
+    identity: TartAllocationIdentity,
+    target: string,
+    action: Extract<TartRuntimeAction, { kind: "power" }>["action"],
+  ): Promise<TartInspection> {
+    return this.action({ kind: "power", identity, target, action });
+  }
+
   inspect(identity: TartAllocationIdentity): Promise<TartInspection> {
     return this.action({ kind: "inspect", identity });
   }

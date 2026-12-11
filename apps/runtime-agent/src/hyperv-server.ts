@@ -30,6 +30,7 @@ export function createHyperVRuntimeOperations(
     | "inspect"
     | "reconcile"
     | "stop"
+    | "power"
     | "destroy"
     | "facts"
     | "bootstrapApply"
@@ -61,19 +62,21 @@ export function createHyperVRuntimeOperations(
     ): Promise<
       HyperVInspection | HyperVConsoleResult | HyperVInteractiveReceipt
     > =>
-      action.kind === "console.credentials"
-        ? driver.consoleCredentials(action.request)
-        : action.kind === "console"
-          ? driver.console(action.request)
-          : action.kind === "bootstrap.apply"
-            ? driver.bootstrapApply(action.request)
-            : action.kind === "reconcile"
-              ? driver.reconcile(action.request)
-              : action.kind === "inspect"
-                ? driver.inspect(action.identity, action.expectedVmId)
-                : action.kind === "destroy"
-                  ? driver.destroy(action.identity, action.orphanedVmId)
-                  : driver.stop(action.identity),
+      action.kind === "power"
+        ? driver.power(action.identity, action.target, action.action)
+        : action.kind === "console.credentials"
+          ? driver.consoleCredentials(action.request)
+          : action.kind === "console"
+            ? driver.console(action.request)
+            : action.kind === "bootstrap.apply"
+              ? driver.bootstrapApply(action.request)
+              : action.kind === "reconcile"
+                ? driver.reconcile(action.request)
+                : action.kind === "inspect"
+                  ? driver.inspect(action.identity, action.expectedVmId)
+                  : action.kind === "destroy"
+                    ? driver.destroy(action.identity, action.orphanedVmId)
+                    : driver.stop(action.identity),
   });
 }
 
@@ -84,6 +87,7 @@ export function createHyperVRuntimeServer(
     | "inspect"
     | "reconcile"
     | "stop"
+    | "power"
     | "destroy"
     | "facts"
     | "bootstrapApply"

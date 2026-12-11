@@ -46,6 +46,7 @@ export class RemoteTargets {
     private readonly leases: LeaseAccessReadPort,
     private readonly isAdmin: (actor: Principal) => boolean,
     private readonly hasLeaseSecrets: boolean,
+    private readonly rdpPort?: (id: string) => Promise<number | undefined>,
   ) {}
 
   async list(actor: Principal): Promise<RemoteTarget[]> {
@@ -98,18 +99,24 @@ export class RemoteTargets {
       const entry = await this.lease(actor, input.id);
       return entry?.protocol === input.protocol ? entry.endpoint : undefined;
     }
-    if (!this.isAdmin(actor)) return;
-    const record = await this.devices.find(input.id, "machine");
+    const record = await this.findDevice(actor, input.id);
     if (
       !record?.attachment ||
-      record.retirement ||
-      record.machineId !== input.id ||
       !deviceProtocols(record.attachment.account?.platform).includes(
         input.protocol,
       )
     )
       return;
-    const { host, port, hostKey } = record.attachment;
+    const { host, port: sshPort, hostKey } = record.attachment;
+    const port =
+      input.protocol === "ssh"
+        ? sshPort
+        : input.protocol === "vnc"
+          ? 5900
+          : this.rdpPort
+            ? await this.rdpPort(input.id)
+            : 3389;
+    if (!port) return;
     const hostKeyFingerprint =
       "SHA256:" +
       createHash("sha256")
@@ -118,15 +125,26 @@ export class RemoteTargets {
         .replace(/=+$/, "");
     return {
       host,
-      port:
-        input.protocol === "ssh"
-          ? port
-          : input.protocol === "rdp"
-            ? 3389
-            : 5900,
+      port,
       binding: record.id,
       hostKeyFingerprint,
     };
+  }
+
+  async desktopSetupProtocol(actor: Principal, id: string) {
+    const device = await this.findDevice(actor, id);
+    if (!device) return undefined;
+    return (
+      deviceProtocols(device.attachment?.account?.platform).find(
+        (protocol) => protocol !== "ssh",
+      ) ?? null
+    );
+  }
+
+  private async findDevice(actor: Principal, id: string) {
+    if (!this.isAdmin(actor)) return;
+    const record = await this.devices.find(id, "machine");
+    if (record?.machineId === id && !record.retirement) return record;
   }
 
   private canUseLeases(actor: Principal): boolean {

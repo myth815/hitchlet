@@ -1,3 +1,8 @@
+import { canWakeForDemand, planWakeRoutes } from "@hitchlet/maintenance";
+import {
+  PowerSettingsSchema,
+  WolInterfacesSchema,
+} from "@hitchlet/contracts/admin";
 import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
 import type {
   AcceptedTicketApplication,
@@ -97,6 +102,7 @@ export function projectQueuedPlacement(row: Row): QueuedTicketPlacement {
   let frozenSelection: Record<string, unknown> | undefined;
   return {
     ticketId: String(row.id),
+    queueDeadlineMs: Number(row.queue_deadline_ms),
     consumerId: String(row.consumer_id),
     version: Number(row.version),
     get contract(): AcceptedTicketApplication {
@@ -120,6 +126,15 @@ export function projectQueuedPlacement(row: Row): QueuedTicketPlacement {
  * @returns The versioned candidate with evidence decoded only when assessed.
  */
 export function projectCandidate(row: Row): PlacementCandidateFacts {
+  const energy = readObject(
+    parseJson(row.energy_settings_json, "energy settings"),
+  );
+  const policy = PowerSettingsSchema.parse(energy);
+  const interfaces = row.wol_interfaces
+    ? WolInterfacesSchema.parse(
+        parseJson(row.wol_interfaces, "wake interfaces"),
+      )
+    : [];
   return {
     nodeId: String(row.node_id),
     nodeVersion: Number(row.node_version),
@@ -167,54 +182,18 @@ export function projectCandidate(row: Row): PlacementCandidateFacts {
             },
           },
     power: {
-      observedPower: String(row.observed_power),
-      desiredPower: String(row.desired_power),
-      updatedAtMs: safeObservedInteger(row.machine_updated_at_ms),
-      lifecycle: String(row.power_lifecycle),
-      attempts: safeObservedInteger(row.wake_attempt_count),
-      get capabilities(): unknown {
-        return typeof row.machine_capabilities === "string"
-          ? parseJson(row.machine_capabilities, "machine power capabilities")
-          : undefined;
-      },
-      get policy(): unknown {
-        return typeof row.power_policy_json === "string"
-          ? parseJson(row.power_policy_json, "machine power policy")
-          : undefined;
-      },
-      shutdown: {
-        outOfBandConfirmed:
-          typeof row.out_of_band_evidence_id === "string" &&
-          row.out_of_band_evidence_id.length > 0,
-        accepted:
-          safeObservedInteger(row.shutdown_evidence) === 1 &&
-          typeof row.power_cycle_id === "string" &&
-          typeof row.power_transition_id === "string" &&
-          typeof row.shutdown_operation_id === "string" &&
-          typeof row.accepted_shutdown_receipt_id === "string" &&
-          safeObservedInteger(row.shutdown_accepted_at_ms) !== undefined,
-        wakeNotBeforeMs: safeObservedInteger(row.wake_not_before_ms),
-        transitionDeadlineMs: safeObservedInteger(
-          row.power_transition_deadline_ms,
-        ),
-      },
+      standby: Number(row.standby) === 1,
+      wakeForDemand: canWakeForDemand(
+        typeof row.power_stop_reason === "string"
+          ? row.power_stop_reason
+          : null,
+        String(row.power_lifecycle),
+        policy,
+        String(row.machine_admission),
+        planWakeRoutes(policy.wol, interfaces).routes,
+      ),
     },
   };
-}
-
-/**
- * Preserves the safe time and count projection for power observations.
- * @param value - Number or bigint read from storage.
- * @returns A usable integer or undefined if absent or invalid.
- */
-function safeObservedInteger(value: unknown): number | undefined {
-  if (typeof value === "number")
-    return Number.isSafeInteger(value) ? value : undefined;
-  if (typeof value === "bigint")
-    return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER)
-      ? Number(value)
-      : undefined;
-  return undefined;
 }
 
 /**

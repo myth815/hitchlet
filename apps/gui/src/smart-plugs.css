@@ -1,0 +1,89 @@
+.plug-panel,
+.plug-selector,
+.plug-panel fieldset,
+.plug-panel form,
+.plug-record {
+  display: grid;
+  min-width: 0;
+  gap: 0.65rem;
+  overflow-wrap: anywhere;
+}
+.plug-panel fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.plug-panel :is(h3, p) {
+  margin: 0;
+}
+.plug-panel .profile-heading {
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.plug-record,
+.plug-panel form {
+  padding: 0.8rem;
+  border: 1px solid var(--border, #425253);
+  border-radius: 0.5rem;
+}
+.plug-panel :is(form label, small) {
+  color: var(--muted);
+}
+.plug-panel form label {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.plug-panel input {
+  min-width: 0;
+  width: 100%;
+}
+.plug-panel summary {
+  cursor: pointer;
+}
+.plug-selector > button {
+  justify-self: end;
+}
+.plug-selector,
+.plug-panel,
+.plug-panel fieldset,
+.plug-record,
+.plug-panel form {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 100%;
+}
+.plug-selector .host-configuration-field {
+  min-width: 0;
+  margin: 0;
+}
+.plug-selector {
+  margin-block: 8px 12px;
+}
+.plug-selector .host-configuration-field select {
+  width: 0;
+  text-overflow: ellipsis;
+}
+.plug-selector > .secondary-button {
+  justify-self: start;
+}
+
+.plug-manager {
+  background: var(--panel, #1c2426);
+  color: inherit;
+  border: 1px solid var(--border, #425253);
+  border-radius: 12px;
+  padding: 1rem;
+  inline-size: min(480px, calc(100vw - 2rem));
+  max-block-size: 85vh;
+}
+.plug-manager::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.plug-manager > .profile-heading {
+  margin-block-end: 1rem;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.plug-selector .muted {
+  margin: 0;
+}

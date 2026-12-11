@@ -1,6 +1,7 @@
 import React from "react";
 import type { AcquireRequest, HitchletClient } from "@hitchlet/sdk";
 import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
+import { engineDeploymentIssues } from "./engine-deployment-issues.js";
 import { managementError, useManagementRead } from "./ManagementUI.js";
 import {
   followWorkspaceLink,
@@ -16,10 +17,7 @@ const phases = {
 };
 
 const issues = {
-  unsupported_platform: "当前设备不支持这个引擎。",
-  deployment_failed: "引擎部署失败。",
-  engine_owned_elsewhere: "该引擎已登记到另一台设备。",
-  registration_failed: "引擎已启动，登记失败。",
+  ...engineDeploymentIssues,
   native_setup_failed: "本机引擎安装或核验失败。",
   installer_unavailable: "设备尚未准备 Tart 安装文件。",
   artifact_unavailable: "设备未能下载或校验 Controller 发布的制品。",

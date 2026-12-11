@@ -8,18 +8,20 @@ import {
   enrollmentManagementKey,
   HostEnrollmentError,
   hostEnrollmentSecretRef,
-  type HostEnrollmentStore,
   type HostEnrollmentRecord,
 } from "@hitchlet/inventory";
 import type { SecretStore } from "@hitchlet/identity/secrets";
-import { SQLiteHostRetirementStore } from "@hitchlet/sqlite/inventory";
+import {
+  SQLiteHostRetirementStore,
+  type SQLiteHostEnrollmentStore,
+} from "@hitchlet/sqlite/inventory";
 
 /** Drains managed machines without interrupting their outstanding cleanup transports. */
 export class HostRetirementService {
   private readonly clearingCredentials = new Map<string, Promise<void>>();
   constructor(
     readonly store: SQLiteHostRetirementStore,
-    private readonly enrollments: HostEnrollmentStore,
+    private readonly enrollments: Pick<SQLiteHostEnrollmentStore, "find">,
     private readonly secrets: SecretStore,
     private readonly closeSessions: (privateKey: string) => void,
     private readonly cleanLocal?: (

@@ -315,5 +315,15 @@ export class HitchletClient implements ComputeClient {
 }
 export { ResourceNodeState } from "@hitchlet/contracts";
 export type { ResourceNodeStatus } from "@hitchlet/contracts";
+export type {
+  EngineRetirement,
+  EngineRetirementAction,
+  MachineEngineInstance,
+  MachineEngines,
+} from "@hitchlet/contracts/admin";
 
-export { parseHostEnrollmentOrigin } from "./inventory.js";
+export {
+  parseHostEnrollmentOrigin,
+  parseMachineDisplayName,
+  parsePlugScanSubnets,
+} from "./inventory.js";

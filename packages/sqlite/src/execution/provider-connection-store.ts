@@ -2,7 +2,7 @@ import { debitRecoveredHostCapacity } from "./recovered-host-capacity.js";
 import {
   adoptVmDeviceStatements,
   availableVmAdoptionDevice,
-  availableLegacyVmHandoff,
+  availableVmAdoptionTarget,
   vmAdoptionWitnessesSql,
   vmDeviceAdoptionCandidateSql,
   vmWitnessesStillCurrent,
@@ -267,15 +267,12 @@ export class SQLiteProviderConnectionStore {
       enrollmentId: string | null;
       retired: bigint;
       adoptable: bigint;
-      sshHandoff: string | null;
     }>(
       `SELECT c.id AS connectionId,n.name,c.backend_kind AS backendKind,
           r.endpoint_ref AS activeEndpoint,e.id AS enrollmentId,c.enabled=0 AS retired,
-          (r.endpoint_ref NOT LIKE 'device://%' AND ${availableLegacyVmHandoff}) AS adoptable,
-          (SELECT json_extract(o.result_json,'$.phase') FROM operations o
-           WHERE o.machine_id=m.id AND o.kind='host.legacy_ssh_handoff' ORDER BY o.created_at_ms DESC LIMIT 1) AS sshHandoff
+          (r.endpoint_ref NOT LIKE 'device://%' AND ${availableVmAdoptionTarget}) AS adoptable
         ${vmDeviceTargetSql} AND n.id IS NOT NULL
-          AND ((e.host_identity IS NOT NULL AND e.device_credential_hash IS NOT NULL) OR ${availableLegacyVmHandoff})
+          AND ((e.host_identity IS NOT NULL AND e.device_credential_hash IS NOT NULL) OR ${availableVmAdoptionTarget})
         ORDER BY n.name,c.id`,
       [machineId],
     );
@@ -431,7 +428,7 @@ export class SQLiteProviderConnectionStore {
         params: [revisionId, now, connectionId, originalRevision],
         expectChanges: 1,
       },
-      debitRecoveredHostCapacity(enrollmentId, revisionId, now),
+      debitRecoveredHostCapacity(enrollmentId, now, revisionId),
       {
         kind: "run",
         sql: `INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json)
@@ -477,13 +474,16 @@ export class SQLiteProviderConnectionStore {
     const now = this.now();
     await this.db.batchTransaction([
       ...(adoption
-        ? adoptVmDeviceStatements(
-            adoption,
-            connectionId,
-            originalRevision,
-            enrollmentId,
-            now,
-          )
+        ? [
+            ...adoptVmDeviceStatements(
+              adoption,
+              connectionId,
+              originalRevision,
+              enrollmentId,
+              now,
+            ),
+            debitRecoveredHostCapacity(enrollmentId, now),
+          ]
         : []),
       {
         kind: "run",
@@ -762,7 +762,7 @@ export class SQLiteProviderConnectionStore {
         sql: "UPDATE provider_connections SET current_revision_id=?,version=version+1,updated_at_ms=? WHERE id=?",
         params: [revisionId, now, connectionId],
       },
-      debitRecoveredHostCapacity(enrollmentId, revisionId, now),
+      debitRecoveredHostCapacity(enrollmentId, now, revisionId),
       {
         kind: "run",
         sql: `INSERT INTO engine_installations(runtime_identity_id,enrollment_id,installed_at_ms)

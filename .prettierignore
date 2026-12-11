@@ -48,8 +48,6 @@ packages/identity/**/*.ts
 packages/images/**/*.ts
 packages/inventory/**/*.ts
 packages/maintenance/**/*.ts
-!packages/maintenance/src/power/power-execution-policy.ts
-!packages/maintenance/src/power/power-policy.ts
 packages/tickets/src/lifecycle/**/*.ts
 packages/tickets/test/lifecycle/**/*.ts
 packages/leases/**/*.ts

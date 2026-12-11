@@ -17,7 +17,6 @@ export {
   collaboratorMaintenanceHoldMarker,
   loadMachineAdmission,
   machineAdmissionFence,
-  policyContext,
   prepareMachineAdmission,
   type MachineAdmissionSnapshot,
 } from "./machine-admission.js";

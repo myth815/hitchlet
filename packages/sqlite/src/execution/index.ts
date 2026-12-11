@@ -8,3 +8,7 @@ export {
   type HyperVGuestDockerTarget,
   type VmRuntimeFacts,
 } from "./runtime-bindings.js";
+export {
+  SQLiteAllocationPower,
+  type AllocationPowerTarget,
+} from "./allocation-power.js";

@@ -1,5 +1,14 @@
 import { z } from "zod";
 
+export const EngineRetirementActionSchema = z.enum(["detach", "uninstall"]);
+export type EngineRetirementAction = z.infer<
+  typeof EngineRetirementActionSchema
+>;
+
+export const EngineRetirementRequestSchema = z
+  .object({ action: EngineRetirementActionSchema.default("detach") })
+  .strict();
+
 /** Independently drains an engine and keeps its host registered. */
 export const EngineRetirementSchema = z
   .object({
@@ -9,8 +18,10 @@ export const EngineRetirementSchema = z
       "draining",
       "waiting_for_device",
       "waiting_for_restart",
+      "waiting_for_dependencies",
       "retired",
     ]),
+    action: EngineRetirementActionSchema.optional(),
     pendingAllocations: z.number().int().nonnegative(),
     disposition: z
       .enum(["detached", "removed", "retained", "host_retired"])
@@ -21,7 +32,11 @@ export const EngineRetirementSchema = z
 export type EngineRetirement = z.output<typeof EngineRetirementSchema>;
 
 export const DeviceDockerRetireSchema = z
-  .object({ operationId: z.uuid(), engineId: z.string().min(1).max(128) })
+  .object({
+    operationId: z.uuid(),
+    engineId: z.string().min(1).max(128),
+    uninstall: z.literal(true),
+  })
   .strict();
 
 export const DeviceDockerRetireResultSchema = z
@@ -35,6 +50,7 @@ export const DeviceVmEngineRetireSchema = z
     installationId: z.uuid(),
     nativeRuntimeNamespaceId: z.uuid(),
     removeEngine: z.boolean(),
+    uninstall: z.literal(true).optional(),
   })
   .strict();
 

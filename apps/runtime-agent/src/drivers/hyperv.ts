@@ -99,6 +99,7 @@ export type HyperVNativeCommand = Readonly<{
     | "import"
     | "configure"
     | "start"
+    | "shutdown"
     | "stop"
     | "remove";
   directory: string;
@@ -161,6 +162,65 @@ export class HyperVLocalDriver {
         : result;
     });
   }
+  // Power control keeps the original manifest and all disks. Never call the cleanup path.
+  power(
+    input: unknown,
+    vmId: string,
+    action: import("@hitchlet/contracts/admin").InstancePowerAction,
+  ): Promise<HyperVInspection> {
+    const identity = vmAllocationIdentitySchema.parse(input);
+    return this.lock(identity, async () => {
+      const m = await this.load(identity);
+      if (
+        !m ||
+        m.phase !== "owned" ||
+        m.vmId !== vmId ||
+        canonical(m.identity) !== canonical(identity)
+      )
+        return this.unknown(identity, "power_target_changed");
+      this.fence(m, identity);
+      const read = async () => {
+        const o = await this.observe(identity, m);
+        if (
+          o.presence !== "present" ||
+          !o.inventoryComplete ||
+          !o.vm ||
+          o.vm.id !== vmId ||
+          !this.owns(identity, m, o.vm) ||
+          !this.matches(o.vm, m.spec)
+        )
+          throw Error("Hyper-V power target unavailable");
+        return o;
+      };
+      let current = await read();
+      if (action !== "wake") {
+        if (current.vm?.state !== "running")
+          return this.unknown(identity, "vm_not_running");
+        await this.command(
+          this.native(
+            identity,
+            m,
+            action === "shutdown" || action === "restart" ? "shutdown" : "stop",
+          ),
+        );
+        current = await read();
+        if (current.vm?.state !== "stopped")
+          return this.unknown(identity, "stop_not_observed");
+      }
+      if (
+        action === "restart" ||
+        action === "forceRestart" ||
+        action === "wake"
+      ) {
+        if (current.vm?.state !== "stopped")
+          return this.unknown(identity, "vm_not_stopped");
+        await this.command(this.native(identity, m, "start"));
+        current = await read();
+      }
+      return this.inspection(identity, current, m);
+    });
+  }
+
   stop(input: unknown): Promise<HyperVInspection> {
     return this.cleanup(input, false);
   }

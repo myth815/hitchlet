@@ -5,11 +5,15 @@ import {
   DeviceVmEngineRetireSchema,
   DeviceVmEngineRetireResultSchema,
   VmEngineSetupDeviceReceiptSchema,
+  type EngineInstallOption,
+  type HostInventorySnapshot,
   type PreparedVmRuntime,
   type VmEngineSetupReceipt,
+  type VmEngineSetupView,
 } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type {
+  EngineInventoryNode,
   RegisterInventoryNode,
   RegisteredInventoryNode,
 } from "@hitchlet/inventory";
@@ -39,10 +43,63 @@ export class VmEngineSetup {
     return this.store.read(machineId);
   }
 
-  async start(machineId: string, actor: string) {
-    const { provider } = await this.store.read(machineId);
-    const assets = provider ? await this.assets?.release(provider) : undefined;
-    return this.store.start(machineId, actor, this.now(), assets);
+  installation(
+    view: VmEngineSetupView,
+    snapshot: HostInventorySnapshot | undefined,
+    nodes: readonly EngineInventoryNode[],
+  ): {
+    option?: EngineInstallOption;
+    discovered: VmEngineSetupView["provider"];
+  } {
+    const { provider } = view;
+    if (!provider) return { discovered: null };
+    const operation =
+      view.operation?.provider === provider ? view.operation : null;
+    const local = nodes.filter(
+      (node) => node.provider === provider && node.overDevice,
+    );
+    const attached = local.some(
+      (node) =>
+        node.enabled &&
+        (provider === "hyperv" ||
+          node.installed ||
+          node.id === operation?.nodeId),
+    );
+    const reported =
+      snapshot?.backends.includes(provider) &&
+      !local.some((node) => node.retirement?.disposition === "removed");
+    const installing =
+      operation?.phase === "waiting_for_device" ||
+      operation?.phase === "waiting_for_runtime" ||
+      operation?.phase === "restart_required";
+    return {
+      option: {
+        id: provider + ":native",
+        family: "vm",
+        provider,
+        name: provider === "hyperv" ? "Hyper-V" : "Tart",
+        status: installing
+          ? "installing"
+          : attached || reported
+            ? "installed"
+            : "available",
+      },
+      discovered: reported && !attached ? provider : null,
+    };
+  }
+
+  async start(
+    machineId: string,
+    actor: string,
+    selected?: VmEngineSetupView["provider"],
+  ) {
+    const provider =
+      selected === undefined
+        ? (await this.store.read(machineId)).provider
+        : selected;
+    if (!provider) throw new ApplicationError("invalid_request");
+    const assets = await this.assets?.release(provider);
+    return this.store.start(machineId, actor, this.now(), provider, assets);
   }
 
   async retire(

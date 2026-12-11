@@ -1,3 +1,4 @@
+import { hostAvailableSql } from "../inventory/host-power.js";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import { sqliteCurrentTimeMs } from "../execution/index.js";
 import { localImageEvictionBlockedSql } from "./cache-eviction-references.js";
@@ -345,7 +346,7 @@ export class SQLiteImageCacheStore {
        JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id
        WHERE o.id=? AND o.state='running' AND o.owner_token=? AND o.version=?
          AND n.admission='enabled' AND n.observed_health='healthy' AND n.observed_at_ms<=? AND n.observed_at_ms+${NODE_OBSERVATION_MAX_AGE_MS}>?
-         AND m.admission='enabled' AND m.observed_power='on' AND m.source='local' AND pc.enabled=1
+         AND m.admission='enabled' AND ${hostAvailableSql("m")} AND m.source='local' AND pc.enabled=1
          AND o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
          AND EXISTS(SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL) AND NOT EXISTS(SELECT 1 FROM system_maintenance s,json_each(s.runtime_disks_json) d WHERE d.key=n.id AND (json_extract(d.value,'$.state')<>'healthy' OR json_extract(d.value,'$.observedAtMs')+30000<?))`,
       [op.operationId, op.ownerToken, op.version, now, now, now],

@@ -80,3 +80,13 @@ export class HostEngine
         return { ...this.current };
     }
 }
+
+/**
+ * Projects the readable part of a generated engine name for operators.
+ * @param name - Name stored in Inventory.
+ * @returns The engine label without its generated identity suffix.
+ */
+export function engineDisplayName(name: string): string
+{
+    return name.replace(/\s*·\s*[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i, "");
+}

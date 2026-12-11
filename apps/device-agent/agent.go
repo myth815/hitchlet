@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
@@ -49,9 +50,11 @@ type deviceState struct {
 }
 
 type deviceMessage struct {
+	Host      hostState            `json:"host"`
 	Type      string               `json:"type"`
 	Identity  string               `json:"identity,omitempty"`
 	Name      string               `json:"name,omitempty"`
+	Engines   *engineInventory     `json:"engines,omitempty"`
 	Inventory *deviceInventory     `json:"inventory,omitempty"`
 	Profile   *deviceProfileSample `json:"profile,omitempty"`
 	Commands  []string             `json:"commands,omitempty"`
@@ -178,8 +181,9 @@ func connectDevice(ctx context.Context, client devicechannel.Client, cfg deviceC
 	if err != nil {
 		return nil, state, err
 	}
+	inventory.markControlPath(conn.LocalIP())
 	state, err = deviceExchange(conn, deviceMessage{
-		Type: "hello", Identity: cfg.Identity, Name: cfg.Name, Inventory: &inventory, Commands: commands,
+		Type: "hello", Host: observeHost(ctx), Identity: cfg.Identity, Name: cfg.Name, Inventory: &inventory, Commands: commands,
 	})
 	if err != nil {
 		_ = conn.Close()
@@ -244,15 +248,16 @@ func readDeviceControl(ctx context.Context, conn *devicechannel.Control, command
 	}
 }
 
-func serveConnection(serviceContext context.Context, cfg deviceConfig, directory string, vm *deviceVMRuntime) error {
+func serveConnection(serviceContext context.Context, cfg deviceConfig, directory string, vm *deviceVMRuntime, desktopSetup *sync.Mutex) error {
 	address, err := controllerURL(cfg.Controller)
 	if err != nil {
 		return err
 	}
 	client := devicechannel.New(*address, cfg.Credential)
 	commands := make(map[string]deviceCommandHandler)
+	registerDevicePower(client, commands)
+	registerDesktop(client, commands, desktopSetup)
 	maps.Copy(commands, dockerChannelHandlers(serviceContext, client, directory))
-	registerLegacySSHCleanup(client, commands)
 	runtimePrepared := make(chan struct{}, 1)
 	registerVMEngineSetup(serviceContext, client, directory, commands, func() {
 		select {
@@ -277,6 +282,9 @@ func serveConnection(serviceContext context.Context, cfg deviceConfig, directory
 	states := make(chan deviceState)
 	done := make(chan error, 1)
 	go func() { done <- readDeviceControl(ctx, conn, commands, states) }()
+	engines := make(chan engineInventory, 1)
+	go observeEngineChanges(ctx, engines)
+	var engineReport *engineInventory
 	log.Printf("Device %s connected; admission %s", state.MachineID, state.Admission)
 	nextSampleAt := time.Now()
 	timer := time.NewTimer(nextDeviceSync(state.Profile, nextSampleAt))
@@ -287,8 +295,11 @@ func serveConnection(serviceContext context.Context, cfg deviceConfig, directory
 			return ctx.Err()
 		case err := <-done:
 			return err
+		case inventory := <-engines:
+			engineReport = &inventory
 		case <-timer.C:
-			message := deviceMessage{Type: "sync"}
+			message := deviceMessage{Type: "sync", Host: observeHost(ctx), Engines: engineReport}
+			engineReport = nil
 			if state.Profile != nil && !time.Now().Before(nextSampleAt) {
 				message.Profile = sampleDeviceProfile(state.Profile.Revision)
 				nextSampleAt = time.Now().Add(time.Duration(state.Profile.IntervalSeconds) * time.Second)
@@ -318,11 +329,8 @@ func nextDeviceSync(profile *deviceProfileSettings, nextSampleAt time.Time) time
 	return deviceSyncInterval
 }
 
-func runDeviceAgent(ctx context.Context, directory string) error {
-	cfg, err := readDeviceConfig(directory)
-	if err != nil {
-		return err
-	}
+// One cancellation function owns exactly one loaded VM worker, including failed reloads.
+func startDeviceVMRuntime(ctx context.Context, directory string) (*deviceVMRuntime, func(), error) {
 	vmContext, stopVM := context.WithCancel(ctx)
 	vm, err := loadDeviceVMRuntime(vmContext, directory)
 	closeVM := func() {
@@ -331,16 +339,25 @@ func runDeviceAgent(ctx context.Context, directory string) error {
 			vm.waitForWorker()
 		}
 	}
-	defer closeVM()
+	return vm, closeVM, err
+}
+
+func runDeviceAgent(ctx context.Context, directory string) error {
+	cfg, err := readDeviceConfig(directory)
+	if err != nil {
+		return err
+	}
+	vm, closeVM, err := startDeviceVMRuntime(ctx, directory)
+	defer func() { closeVM() }()
 	if err != nil {
 		log.Printf("VM runtime configuration: %v", err)
 	}
+	var desktopSetup sync.Mutex
 	for ctx.Err() == nil {
-		err := serveConnection(ctx, cfg, directory, vm)
+		err := serveConnection(ctx, cfg, directory, vm, &desktopSetup)
 		if err == nil {
 			closeVM()
-			vmContext, stopVM = context.WithCancel(ctx)
-			vm, err = loadDeviceVMRuntime(vmContext, directory)
+			vm, closeVM, err = startDeviceVMRuntime(ctx, directory)
 			if err == nil {
 				continue
 			}

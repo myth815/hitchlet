@@ -158,7 +158,6 @@ describe("D24 structured GUI and recovery", () => {
               admission: "disabled",
               observedPower: "unknown",
               offline: false,
-              powerEnabled: false,
               capacity: { cpuMillis: 1000, memoryMiB: 2048, scratchMiB: 4096 },
             },
             { status: 201 },

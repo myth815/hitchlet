@@ -26,6 +26,14 @@ const installedIdentity = {
 export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
   z
     .object({
+      kind: z.literal("power"),
+      identity: tartAllocationIdentitySchema,
+      target: z.string().min(1).max(256),
+      action: z.enum(["wake", "forceShutdown", "forceRestart"]),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal("inspect"),
       identity: tartAllocationIdentitySchema,
     })

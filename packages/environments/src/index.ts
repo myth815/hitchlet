@@ -36,3 +36,9 @@ export type {
 } from "./hyperv-ubuntu-store.js";
 
 export { VirtualMachine } from "./virtual-machine.js";
+
+export {
+  instancePowerActions,
+  type InstancePowerState,
+  type EnvironmentPower,
+} from "./environment-power.js";

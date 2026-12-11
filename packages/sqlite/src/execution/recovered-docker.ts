@@ -109,7 +109,7 @@ export const recoveredDockerBindingsSql = `
   FROM host_retirements retired
   JOIN host_enrollments device ON device.id=retired.enrollment_id AND device.machine_id=retired.machine_id
     AND device.device_credential_hash IS NOT NULL
-    AND device.device_last_seen_at_ms>retired.retired_at_ms
+    AND device.device_live_seen_at_ms>retired.retired_at_ms
   JOIN nodes node ON node.machine_id=device.machine_id AND node.backend_kind='docker'
   JOIN provider_connections connection ON connection.id=node.provider_connection_id
     AND connection.runtime_identity_id=node.runtime_identity_id

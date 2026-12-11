@@ -9,13 +9,8 @@ import type {
   HoldReleaseWrite,
 } from "@hitchlet/maintenance";
 import type { Storage } from "../index.js";
-import {
-  collaboratorMaintenanceHoldMarker as marker,
-  loadMachineAdmission,
-  machineAdmissionFence,
-} from "../tickets/machine-admission.js";
+import { collaboratorMaintenanceHoldMarker as marker } from "../tickets/machine-admission.js";
 import type { Statement } from "../protocol.js";
-import { PowerExecutionStore } from "./power-execution-store.js";
 
 type HoldRow = {
   id: string;
@@ -28,15 +23,11 @@ type HoldRow = {
 };
 /** SQLite persistence for collaborator maintenance holds and their joint power-state updates. */
 export class SQLiteMaintenanceHoldStore implements MaintenanceHoldStore {
-  private readonly powerWrites: PowerExecutionStore;
-
   /**
    * Binds the store to the same SQLite ledger used by power operations.
    * @param db - Open installation storage.
    */
-  constructor(private readonly db: Storage) {
-    this.powerWrites = new PowerExecutionStore(db);
-  }
+  constructor(private readonly db: Storage) {}
 
   private isManaged(row: HoldRow | undefined): row is HoldRow {
     return (
@@ -118,15 +109,13 @@ export class SQLiteMaintenanceHoldStore implements MaintenanceHoldStore {
    */
   async acquire(input: HoldAcquireWrite): Promise<void> {
     const now = input.now;
-    const snapshot = await loadMachineAdmission(this.db, input.machineId, now);
     const statements: Statement[] = [
-      machineAdmissionFence(snapshot),
       {
         kind: "run",
         sql: `INSERT INTO holds(id,machine_id,kind,reason,created_by_consumer_id,created_at_ms,expires_at_ms)
           SELECT ?,?,'manual',?,?,?,NULL
-          WHERE EXISTS(SELECT 1 FROM machines m WHERE m.id=? AND m.power_lifecycle NOT IN('shutdown_requested','off_expected','waking','unknown') AND (m.admission<>'draining' OR EXISTS(SELECT 1 FROM operations d WHERE d.machine_id=m.id AND d.kind='power.execution' AND d.state='running' AND json_extract(d.result_json,'$.phase') IN('draining','prepared'))))
-          AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.machine_id=? AND o.kind='power.execution' AND (o.state IN('planned','unknown') OR (o.state='running' AND COALESCE(json_extract(o.result_json,'$.phase') NOT IN('idle','draining','prepared'),1))))
+          WHERE EXISTS(SELECT 1 FROM machines m WHERE m.id=? AND m.admission<>'draining')
+          AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.machine_id=? AND o.kind='environment.power' AND o.state IN ('running','unknown'))
           AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=? AND c.status='active' AND (json_extract(c.authorization_json,'$.nodeIds')='all' OR EXISTS(SELECT 1 FROM nodes n JOIN json_each(c.authorization_json,'$.nodeIds') g ON g.value=n.id WHERE n.machine_id=?)))`,
         params: [
           input.holdId,
@@ -162,9 +151,7 @@ export class SQLiteMaintenanceHoldStore implements MaintenanceHoldStore {
    */
   async release(input: HoldReleaseWrite): Promise<void> {
     const now = input.now;
-    const snapshot = await loadMachineAdmission(this.db, input.machineId, now);
     const statements: Statement[] = [
-      machineAdmissionFence(snapshot),
       {
         kind: "run",
         sql: "UPDATE holds SET released_at_ms=? WHERE id=? AND machine_id=? AND kind='manual' AND created_by_consumer_id=? AND released_at_ms IS NULL AND substr(reason,1,?)=? AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=holds.created_by_consumer_id AND c.status='active')",
@@ -190,10 +177,11 @@ export class SQLiteMaintenanceHoldStore implements MaintenanceHoldStore {
         ],
       },
     ];
-    this.powerWrites.appendMaintenanceHoldRelease(
-      statements,
-      input.invalidation,
-    );
+    statements.push({
+      kind: "run",
+      sql: "UPDATE machines SET energy_idle_since_ms=NULL WHERE id=?",
+      params: [input.machineId],
+    });
     await this.commit(statements);
   }
 

@@ -172,10 +172,10 @@ export class InventoryHyperVQualification
             providerVersion: `Hyper-V/${request.expectedHyperVVersion}`,
             expiresAt: new Date(decision.checkedAtMs + decision.validForSeconds * 1000).toISOString(),
             observedAt: new Date(decision.checkedAtMs).toISOString(), evidenceValidForSeconds: decision.validForSeconds,
-            capabilityFingerprint, admissionMode: "constant_online_manual_inventory", connectionRevisionId,
+            capabilityFingerprint, connectionRevisionId,
             nativeNamespaceId: request.expectedNamespaceId, hyperVVersion: request.expectedHyperVVersion,
             templateRef: request.templateRef, templateDigest: request.templateDigest, architecture: "amd64",
-            offline: false, powerEnabled: false, manualReport: request.report,
+            offline: false, manualReport: request.report,
         };
     }
 }

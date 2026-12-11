@@ -22,7 +22,7 @@ Hitchlet 将闲置计算资源变成可申请、可归还的临时环境。Agent
 
 Docker、Tart macOS / Ubuntu ARM、Hyper-V Windows x64 已分别有真实租用与回收证据；Ubuntu Docker 模板还完成了 Vesta / Prism 服务生命周期验收。Windows 默认开发模板已重建为 guest 管理员。各临时验收栈已关闭，这些事实不代表已经提供常驻统一服务。当前正式上线冲刺重点是新 Mac / Windows 的全自动接入、默认模板准备和跨机分配，现存缺口及验收边界见 [正式交付核查](docs/RELEASE-READINESS-2026-11-05.md)。家庭受信任 VM 默认 NAT，Softnet 为可选能力；Docker 既有隔离行为不变。
 
-D22b Windows 原生正常关机与 WOL 已通过软件主审，失联、执行者崩溃及登录撤销已实测；完整逐机关机/唤醒资格尚未通过。默认关闭自动电源；安装、守卫与启用条件见[原生电源说明](docs/POWER-NATIVE.md)。
+设备配置里的[电源与策略](docs/ENVIRONMENT-POWER.md)支持备用调度、空闲关机、按需唤醒和可选的独占智能插座。节能托管默认关闭。
 
 StudioARM / Colima Docker 与 Runtime 镜像的发布候选准备和后续验收边界见[Studio ARM 发布候选](docs/STUDIO-ARM-RELEASE-CANDIDATE.md)。
 

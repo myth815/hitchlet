@@ -86,11 +86,10 @@ export class ImagePublishingService {
     // In particular, a Hyper-V draft is not a Docker Engine to probe.
     if (target.backendKind !== "docker") return false;
     try {
-      if (target.expected.transport !== "ssh") return false;
       const live = await this.dockerFactsForRevision?.(
         target.connectionRevisionId,
       );
-      if (!live) return false;
+      if (!live || live.transport !== target.expected.transport) return false;
       return (
         [
           "engineId",

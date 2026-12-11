@@ -38,14 +38,6 @@ export class HostEnrollmentSshConnection {
     for (const client of this.sessions.get(id) ?? []) client.destroy();
   }
 
-  public generateKeyPair(): { publicKey: string; privateKey: string } {
-    const generated = utils.generateKeyPairSync("ed25519");
-    return {
-      publicKey: generated.public.trim().split(/\s+/).slice(0, 2).join(" "),
-      privateKey: generated.private,
-    };
-  }
-
   /**
    * Executes a fixed Provider program using the enrolled account and pinned destination.
    * @param input - Enrollment attachment from Inventory.
@@ -216,84 +208,6 @@ export class HostEnrollmentSshConnection {
     );
   }
 
-  /** Verifies the enrolled account can administer the host and returns a fresh inventory. */
-  public async collect(input: EnrollmentTarget, privateKey: string) {
-    const parsed = utils.parseKey(input.hostKey);
-    if (
-      parsed instanceof Error ||
-      parsed.isPrivateKey() ||
-      parsed.type !== "ssh-ed25519"
-    )
-      throw new Error("Invalid SSH host identity");
-    return this.connect(
-      {
-        host: input.host,
-        port: input.port,
-        username: input.account?.username ?? input.username ?? "hitchlet",
-        fingerprint: fingerprint(parsed.getPublicSSH()),
-      },
-      privateKey,
-      async (client) => {
-        const detected = await command(client, "uname -s");
-        if (
-          detected.code === 0 &&
-          ["Linux", "Darwin"].includes(detected.output.trim())
-        ) {
-          const facts = await command(client, "/bin/sh -s", unixInventory);
-          if (facts.code !== 0)
-            throw new Error("SSH account cannot read privileged inventory");
-          const [
-            platform,
-            architecture,
-            name,
-            version,
-            cpu,
-            threads,
-            memory,
-            disk,
-            networks,
-            backends,
-          ] = facts.output.trimEnd().split(/\r?\n/);
-          if (!name || !version || !cpu)
-            throw new Error("Host inventory is incomplete");
-          return {
-            name,
-            os: platform === "Linux" ? ("linux" as const) : ("macos" as const),
-            version,
-            architecture: arch(architecture),
-            cpu,
-            logicalCpu: Number(threads),
-            memoryMiB: Number(memory),
-            diskMiB: Number(disk),
-            addresses: networks?.split(" ").filter(Boolean) ?? [],
-            backends: (backends?.split(" ").filter(Boolean) ?? []) as Array<
-              "docker" | "hyperv" | "tart" | "kvm"
-            >,
-            collectedAt: new Date().toISOString(),
-          };
-        }
-        const facts = await command(client, powershell(windowsInventory));
-        if (facts.code !== 0)
-          throw new Error("SSH account cannot read privileged inventory");
-        return {
-          ...(JSON.parse(facts.output) as {
-            name: string;
-            os: "windows";
-            version: string;
-            architecture: "amd64" | "arm64";
-            cpu: string;
-            logicalCpu: number;
-            memoryMiB: number;
-            diskMiB: number;
-            addresses: string[];
-            backends: Array<"docker" | "hyperv">;
-          }),
-          collectedAt: new Date().toISOString(),
-        };
-      },
-    );
-  }
-
   private async connect<T>(
     target: SshTarget,
     privateKey: string,
@@ -386,58 +300,3 @@ function fingerprint(value: Buffer): string {
     createHash("sha256").update(value).digest("base64").replace(/=+$/, "")
   );
 }
-
-function powershell(source: string): string {
-  return (
-    "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
-    Buffer.from(source, "utf16le").toString("base64")
-  );
-}
-
-function arch(value: string | undefined): "amd64" | "arm64" {
-  if (value === "x86_64") return "amd64";
-  if (value === "arm64" || value === "aarch64") return "arm64";
-  throw new Error("Unsupported architecture");
-}
-
-const unixInventory =
-  [
-    "set -eu",
-    'test "$(sudo -n id -u)" = 0',
-    "uname -s; uname -m; hostname -s",
-    'case "$(uname -s)" in',
-    "  Linux)",
-    '    . /etc/os-release; printf "%s\\n" "$PRETTY_NAME"',
-    '    LC_ALL=C lscpu | awk -F ": *" \'$1=="Model name" && $2!="-" {model=$2} $1=="Vendor ID" {vendor=$2} $1=="Architecture" {arch=$2} END {if (model) print model; else if (vendor) print vendor " " arch; else print arch}\'',
-    "    getconf _NPROCESSORS_ONLN",
-    "    awk '/^MemTotal:/{printf \"%d\\n\",$2/1024}' /proc/meminfo",
-    "    df -Pk / | awk 'NR==2 {printf \"%d\\n\",$2/1024}'",
-    "    hostname -I",
-    '    for kind in docker kvm; do case "$kind" in docker) if command -v docker >/dev/null 2>&1; then printf "%s " docker; fi ;; kvm) if test -c /dev/kvm; then printf "%s " kvm; fi ;; esac; done; printf "\\n"',
-    "    ;;",
-    "  Darwin)",
-    "    sw_vers -productVersion",
-    "    sysctl -n machdep.cpu.brand_string || uname -m",
-    "    sysctl -n hw.logicalcpu",
-    "    sysctl -n hw.memsize | awk '{printf \"%d\\n\",$1/1048576}'",
-    "    df -Pk / | awk 'NR==2 {printf \"%d\\n\",$2/1024}'",
-    '    /sbin/ifconfig | awk \'/inet /{printf "%s ",$2} END {printf "\\n"}\'',
-    '    if command -v docker >/dev/null 2>&1; then printf "%s " docker; fi; if command -v tart >/dev/null 2>&1; then printf "%s " tart; fi; printf "\\n"',
-    "    ;;",
-    "esac",
-  ].join("\n") + "\n";
-
-const windowsInventory = [
-  "$ErrorActionPreference = 'Stop'",
-  "$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())",
-  "if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 }",
-  "$os = Get-CimInstance Win32_OperatingSystem",
-  "$system = Get-CimInstance Win32_ComputerSystem",
-  "$cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1)",
-  '$disk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID=\'"+$env:SystemDrive+"\'")',
-  '$arch = switch ($cpu.Architecture) { 9 {"amd64"} 12 {"arm64"} default { throw "Unsupported architecture" } }',
-  '$backends = @(); if (Get-Service vmms -ErrorAction SilentlyContinue) { $backends += "hyperv" }; if (Get-Command docker -ErrorAction SilentlyContinue) { $backends += "docker" }',
-  '$ips = @(Get-NetIPAddress | Where-Object {$_.AddressFamily -eq "IPv4" -or $_.AddressFamily -eq "IPv6"} | ForEach-Object {$_.IPAddress})',
-  "[Console]::OutputEncoding = [Text.UTF8Encoding]::new()",
-  '@{name=$env:COMPUTERNAME;os="windows";version=$os.Caption+" "+$os.Version;architecture=$arch;cpu=$cpu.Name;logicalCpu=$system.NumberOfLogicalProcessors;memoryMiB=[Math]::Floor($system.TotalPhysicalMemory/1MB);diskMiB=[Math]::Floor($disk.Size/1MB);addresses=$ips;backends=$backends} | ConvertTo-Json -Compress',
-].join("\n");

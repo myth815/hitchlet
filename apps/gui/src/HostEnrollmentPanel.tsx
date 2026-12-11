@@ -1,17 +1,10 @@
 import React from "react";
 import { ComputeClientError, parseHostEnrollmentOrigin } from "@hitchlet/sdk";
-import {
-  managementError,
-  useManagementRead,
-  type ManagementUI,
-} from "./ManagementUI.js";
+import { managementError, type ManagementUI } from "./ManagementUI.js";
 import { ResourcePlatformIcon } from "./ResourcePlatformIcon.js";
 import type { HostRetirement } from "./resource-topology-model.js";
 
 type Client = ManagementUI["client"];
-type Snapshot = Awaited<
-  ReturnType<Client["admin"]["inventory"]["machineSshInventory"]>
->;
 type EnrollmentSetup = Awaited<
   ReturnType<Client["admin"]["inventory"]["hostEnrollmentSetup"]>
 >;
@@ -27,45 +20,6 @@ const platforms = [
   { id: "windows", label: "Windows", terminal: "管理员 PowerShell" },
 ] as const;
 type Platform = (typeof platforms)[number];
-
-function joinCommands(
-  scripts: NonNullable<EnrollmentSetup["scripts"]>,
-  name: string,
-) {
-  const shellLiteral = (value: string) =>
-    "'" + value.replaceAll("'", "'\\''") + "'";
-  const powershellLiteral = (value: string) =>
-    "'" + value.replaceAll(/['‘’‚‛]/gu, (quote) => quote + quote) + "'";
-  const file = "RegisterMachine";
-  const shellRun =
-    " && sudo sh ./" +
-    file +
-    ".sh" +
-    (name ? " --name " + shellLiteral(name) : "");
-  const windowsDownload =
-    "& { irm -UseBasicParsing " +
-    powershellLiteral(scripts.cmd) +
-    " -OutFile " +
-    file +
-    ".cmd -ErrorAction Stop; ";
-  return {
-    linux: "wget -qO " + file + ".sh " + shellLiteral(scripts.sh) + shellRun,
-    macos:
-      "/usr/bin/curl -fsS " +
-      shellLiteral(scripts.sh) +
-      " -o " +
-      file +
-      ".sh" +
-      shellRun,
-    windows: name
-      ? windowsDownload +
-        "$previous = $env:HITCHLET_BOOTSTRAP_NAME; try { " +
-        "$env:HITCHLET_BOOTSTRAP_NAME = " +
-        powershellLiteral(name) +
-        "; .\\RegisterMachine.cmd } finally { $env:HITCHLET_BOOTSTRAP_NAME = $previous } }"
-      : windowsDownload + ".\\" + file + ".cmd }",
-  };
-}
 
 function deviceInstallCommands(origin: string, name: string) {
   const shellLiteral = (value: string) =>
@@ -166,13 +120,9 @@ export function HostEnrollmentPanel({
     host === "localhost." ||
     host === "[::1]" ||
     /^127(?:\.\d+){3}$/.test(host);
-  const commands = setup?.deviceOrigin
-    ? origin
-      ? deviceInstallCommands(origin, name.trim())
-      : undefined
-    : setup?.scripts
-      ? joinCommands(setup.scripts, name.trim())
-      : undefined;
+  const commands = origin
+    ? deviceInstallCommands(origin, name.trim())
+    : undefined;
   const invalidAddress = Boolean(setup?.deviceOrigin && !origin);
   const unavailable = invalidAddress
     ? "等待可用的 Controller 地址"
@@ -289,28 +239,29 @@ export function HostRetirementActions({
   }
 
   return (
-    <section className="admin-card">
-      <h3>反注册</h3>
-      <div className="workbench-toolbar">
-        <button
-          type="button"
-          disabled={disabled || busy || draining || retired}
-          onClick={() => void retire("normal")}
-        >
-          反注册
-        </button>
-        <button
-          type="button"
-          disabled={disabled || busy || retired}
-          onClick={() => void retire("force")}
-        >
-          强制反注册
-        </button>
-      </div>
+    <>
+      <button
+        type="button"
+        className="warning-button"
+        disabled={disabled || busy || draining || retired}
+        onClick={() => void retire("normal")}
+      >
+        反注册
+      </button>
+      <button
+        type="button"
+        className="danger-button"
+        disabled={disabled || busy || retired}
+        onClick={() => void retire("force")}
+      >
+        强制反注册
+      </button>
       {retired ? (
-        <p role="status">已反注册。</p>
+        <p className="host-action-feedback" role="status">
+          已反注册。
+        </p>
       ) : draining ? (
-        <p role="status">
+        <p className="host-action-feedback" role="status">
           已停止接单，等待{" "}
           {host.state === "draining"
             ? host.pendingAllocations
@@ -318,8 +269,12 @@ export function HostRetirementActions({
           项分配归还或回收。
         </p>
       ) : null}
-      {error ? <p role="alert">{error}</p> : null}
-    </section>
+      {error ? (
+        <p className="host-action-feedback" role="alert">
+          {error}
+        </p>
+      ) : null}
+    </>
   );
 }
 
@@ -443,134 +398,5 @@ function EnrollmentCommand({
         </svg>
       </button>
     </div>
-  );
-}
-
-function SshInventoryFacts({ snapshot }: { readonly snapshot: Snapshot }) {
-  return (
-    <dl className="workbench-facts">
-      <div>
-        <dt>系统主机名</dt>
-        <dd>{snapshot.name}</dd>
-      </div>
-      <div>
-        <dt>系统</dt>
-        <dd>
-          {snapshot.version} · {snapshot.architecture}
-        </dd>
-      </div>
-      <div>
-        <dt>CPU</dt>
-        <dd>
-          {snapshot.cpu} · {snapshot.logicalCpu} 核
-        </dd>
-      </div>
-      <div>
-        <dt>内存</dt>
-        <dd>{snapshot.memoryMiB} MiB</dd>
-      </div>
-      <div>
-        <dt>系统盘</dt>
-        <dd>{snapshot.diskMiB} MiB</dd>
-      </div>
-      {snapshot.dockerEngines?.length ? (
-        <div>
-          <dt>发现的 Docker Engine</dt>
-          <dd>
-            <ul>
-              {snapshot.dockerEngines.map((engine) => (
-                <li key={engine.nativeId}>
-                  {engine.source} · {engine.version}
-                </li>
-              ))}
-            </ul>
-          </dd>
-        </div>
-      ) : null}
-      <div>
-        <dt>采集时间</dt>
-        <dd>{new Date(snapshot.collectedAt).toLocaleString()}</dd>
-      </div>
-    </dl>
-  );
-}
-
-/** Displays the last SSH inventory for a registered machine. */
-export function EnrolledHostInventory({
-  client,
-  id,
-  canWrite,
-}: {
-  readonly client: Client;
-  readonly id: string;
-  readonly canWrite: boolean;
-}) {
-  const [snapshot, setSnapshot] = React.useState<Snapshot>();
-  const [lastSeenAt, setLastSeenAt] = React.useState<number>();
-  const [message, setMessage] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
-  React.useEffect(() => {
-    let current = true;
-    async function read() {
-      try {
-        const inventory = await client.admin.inventory.deviceInventory(id);
-        if (current) {
-          setSnapshot(inventory.snapshot);
-          setLastSeenAt(inventory.lastSeenAtMs);
-        }
-        return;
-      } catch (error) {
-        if (
-          !(error instanceof ComputeClientError) ||
-          error.code !== "not_found"
-        )
-          return;
-      }
-      try {
-        const inventory = await client.admin.inventory.machineSshInventory(id);
-        if (current) setSnapshot(inventory);
-      } catch {
-        // Machines can be entered in inventory without an enrollment.
-      }
-    }
-    void read();
-    return () => {
-      current = false;
-    };
-  }, [client, id]);
-
-  async function refresh(): Promise<void> {
-    setBusy(true);
-    setMessage("");
-    try {
-      const inventory =
-        await client.admin.inventory.refreshMachineSshInventory(id);
-      setSnapshot(inventory.snapshot);
-      if (inventory.error)
-        setMessage("SSH 重新采集失败，请检查目标机的连接和 SSH 权限。");
-    } catch (error) {
-      setMessage(managementError(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (!snapshot || (canWrite && lastSeenAt !== undefined)) return null;
-  return (
-    <section className="admin-card">
-      <div className="workbench-toolbar">
-        <h3>{lastSeenAt === undefined ? "SSH 主机库存" : "设备信息"}</h3>
-        {canWrite ? (
-          <button type="button" disabled={busy} onClick={() => void refresh()}>
-            重新采集
-          </button>
-        ) : null}
-      </div>
-      {lastSeenAt !== undefined ? (
-        <p>最近同步 {new Date(lastSeenAt).toLocaleString()}</p>
-      ) : null}
-      <SshInventoryFacts snapshot={snapshot} />
-      {message ? <p role="alert">{message}</p> : null}
-    </section>
   );
 }

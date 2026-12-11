@@ -62,6 +62,7 @@ const phaseLabels: Readonly<Record<NodeStatus["phase"], string>> = {
   reclaiming: "回收中",
   cleanup_blocked: "回收受阻",
   released: "已归还",
+  device_unreachable: "设备失联",
   awaiting_confirmation: "状态待确认",
 };
 
@@ -75,9 +76,8 @@ export function resourceNodeStatusLabel(
   status: NodeStatus | undefined,
   connected: boolean,
 ): string {
-  return connected && status
-    ? phaseLabels[status.phase]
-    : phaseLabels.awaiting_confirmation;
+  if (!connected) return "控制器连接不可用";
+  return status ? phaseLabels[status.phase] : phaseLabels.awaiting_confirmation;
 }
 
 /**

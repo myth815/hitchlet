@@ -302,10 +302,9 @@ export class ManagementService {
   async overview(actor: ManagementActor) {
     const scope = await this.readScope(actor);
     const { reads } = this.dependencies;
-    const [counts, nodeFacts, machinePower, machineFacts] = await Promise.all([
+    const [counts, nodeFacts, machineFacts] = await Promise.all([
       reads.overviewCounts(scope, actor.consumerId),
       reads.nodes(),
-      reads.machinePower(),
       this.dependencies.machines(),
     ]);
     const phases: Record<string, number> = {};
@@ -319,9 +318,6 @@ export class ManagementService {
     const observations = new Map(
       nodeFacts.map((node) => [node.id, nodeHealth(node, observedAtMs)]),
     );
-    const power = new Map(
-      machinePower.map((machine) => [machine.id, machine.observedPower]),
-    );
     const machines = machineFacts
       .filter(
         (machine) =>
@@ -333,9 +329,10 @@ export class ManagementService {
         id: machine.machineId,
         name: machine.name,
         admission: machine.admission,
-        observedPower: power.get(machine.machineId) ?? "unknown",
-        hostObservation: machine.hostObservation.state,
-        humanPresence: machine.hostObservation.humanPresence,
+        observedPower:
+          machine.dependencyTree.find((node) => node.kind === "machine")?.status
+            ?.phase ?? "unknown",
+        humanPresence: machine.humanPresence,
         capacity: machine.capacity,
         claimed: machine.physicalUsage,
         systemReserve: machine.systemReserve,

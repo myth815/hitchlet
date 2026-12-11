@@ -217,6 +217,7 @@ async function fixture(
     capacity?: number;
     enabledExecutionMode?: "disabled" | "simulator" | "docker" | "tart";
     tartMode?: "isolated" | "trusted_nat";
+    dockerTransport?: "ssh" | "device";
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "hitchlet-validation-"));
@@ -262,7 +263,7 @@ async function fixture(
     minimumApiVersion: "1.40",
     os: "linux",
     architecture: "amd64",
-    transport: "ssh" as const,
+    transport: options.dockerTransport ?? "ssh",
     cpuCount: 8,
     memoryBytes: 8 * 1024 ** 3,
     containerCount: 0,
@@ -1642,13 +1643,14 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     expect(first.scheduler).toBe("queued");
     const machine = (await f.admin.machineDependencies())[0]!;
     const policy = {
-      ...machine.humanUsePolicy!,
-      attendedMaximum: { cpuMillis: 100, memoryMiB: 100, scratchMiB: 0 },
+      ...machine.budget,
+      maximum: { cpuMillis: 100, memoryMiB: 100, scratchMiB: 0 },
     };
-    await f.admin.updateHumanUsePolicy({
+    await f.admin.updateBudget({
       machineId: f.machine.id,
       expectedVersion: machine.version,
-      policy,
+      budget: policy,
+      systemReserve: machine.systemReserve,
       operatorId: f.request.requestedBy,
       requestId: randomUUID(),
     });
@@ -1675,12 +1677,13 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
           statements.some((s) => s.sql.startsWith("INSERT INTO allocations"))
         ) {
           changed = true;
-          await f.admin.updateHumanUsePolicy({
+          await f.admin.updateBudget({
             machineId: f.machine.id,
             expectedVersion: machine.version,
-            policy: {
-              ...machine.humanUsePolicy!,
-              attendedMaximum: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
+            systemReserve: machine.systemReserve,
+            budget: {
+              ...machine.budget,
+              maximum: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
             },
             operatorId: f.request.requestedBy,
             requestId: randomUUID(),
@@ -2330,20 +2333,25 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     },
   );
 
-  it.each(["dockerVersion"] as const)(
-    "rechecks live %s before publishing an otherwise current completed report",
-    async (field) => {
-      const f = await fixture();
+  it.each(["ssh", "device"] as const)(
+    "rechecks live Docker evidence through %s before publishing a completed report",
+    async (transport) => {
+      const f = await fixture({ dockerTransport: transport });
       const run = await f.admin.scheduleValidation(f.request);
       await f.worker().run(run.operationId);
       await f.worker().run(await f.cleanupId());
       const expected = await f.version();
-      const original = f.providerEvidence[field];
-      f.providerEvidence[field] = "upgraded-with-same-engine";
+      const original = f.providerEvidence.dockerVersion;
+      f.providerEvidence.dockerVersion = "upgraded-with-same-engine";
       await expect(
         f.admin.publishVersion(f.draft.versionId, expected),
       ).rejects.toMatchObject({ code: "conflict" });
-      f.providerEvidence[field] = original;
+      f.providerEvidence.dockerVersion = original;
+      f.providerEvidence.transport = transport === "ssh" ? "device" : "ssh";
+      await expect(
+        f.admin.publishVersion(f.draft.versionId, expected),
+      ).rejects.toMatchObject({ code: "conflict" });
+      f.providerEvidence.transport = transport;
       await expect(
         f.admin.publishVersion(f.draft.versionId, expected),
       ).resolves.toMatchObject({ status: "published" });

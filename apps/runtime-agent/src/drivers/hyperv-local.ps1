@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
 $r=[Console]::In.ReadToEnd() | ConvertFrom-Json
-if($r.action -notin @('facts','prepare','inspect','import','configure','start','stop','remove','console')){throw 'hyperv_action_unsupported'}
+if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console')){throw 'hyperv_action_unsupported'}
 $available=$null -ne (Get-Command Get-VM -ErrorAction SilentlyContinue)
 if($r.action -eq 'facts'){
  $facts=@{available=$available;hostArchitecture=[string]$env:PROCESSOR_ARCHITECTURE;implementedOperations=@('inspect','import','configure','start','stop','remove')}
@@ -161,6 +161,10 @@ if($r.action -eq 'configure'){
 if($r.action -eq 'start'){
  $vm=Get-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
  if([string]$vm.State -ne 'Running'){Start-VM -VM $vm -ErrorAction Stop | Out-Null}
+}
+if($r.action -eq 'shutdown'){
+ $vm=Get-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
+ if([string]$vm.State -eq 'Running'){Stop-VM -VM $vm -Confirm:$false -ErrorAction Stop | Out-Null}
 }
 if($r.action -in @('stop','remove')){
  $vm=Get-OwnedVm

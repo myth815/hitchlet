@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"time"
@@ -77,6 +78,14 @@ func (client Client) OpenControl(ctx context.Context, path string) (*Control, er
 	}
 	socket.SetReadLimit(16_384)
 	return &Control{socket: socket}, nil
+}
+
+// LocalIP identifies the actual outgoing path, including on multi-homed devices.
+func (control *Control) LocalIP() net.IP {
+	if a, ok := control.socket.LocalAddr().(*net.TCPAddr); ok {
+		return a.IP
+	}
+	return nil
 }
 
 func (control *Control) Receive(frame any, timeout time.Duration) error {

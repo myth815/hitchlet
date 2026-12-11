@@ -335,7 +335,7 @@ export async function pruneHistory(
   // Unreferenced successful installation actions can leave after 30 days. All
   // live power cycles/recovery obligations and published reports survive.
   await db.run(
-    `DELETE FROM operations WHERE state='succeeded' AND updated_at_ms<? AND kind NOT LIKE 'power.%' AND allocation_id IS NULL AND machine_id IS NULL AND node_id IS NULL AND NOT EXISTS(SELECT 1 FROM idempotency_keys i WHERE i.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM agent_commands c WHERE c.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM image_versions v WHERE instr(v.manifest_json,operations.id)>0)`,
+    `DELETE FROM operations WHERE state='succeeded' AND updated_at_ms<? AND allocation_id IS NULL AND machine_id IS NULL AND node_id IS NULL AND NOT EXISTS(SELECT 1 FROM idempotency_keys i WHERE i.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM agent_commands c WHERE c.operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM image_versions v WHERE instr(v.manifest_json,operations.id)>0)`,
     [operationalCutoff],
   );
   return { tickets, renewals, events: Number(result.changes) };

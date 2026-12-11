@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
-import { EngineDeploymentDeferred, engineDeploymentHostIdentity, UnsupportedEnginePlatform, type EngineDeploymentReceipt, type EngineDeploymentView, type EngineDeploymentTarget, type IDockerEngineDeploymentProvider, type InstalledDockerEngine } from "@hitchlet/contracts/admin";
+import { DockerEngineInstallConflict, EngineDeploymentDeferred, engineDeploymentHostIdentity, UnsupportedEnginePlatform, type EngineDeploymentReceipt, type EngineDeploymentView, type EngineDeploymentTarget, type IDockerEngineDeploymentProvider, type InstalledDockerEngine } from "@hitchlet/contracts/admin";
 import type { RegisteredInventoryNode, RegisterInventoryNode } from "./node-registration.js";
 
 /** Matching management connection and any existing Node owner. */
@@ -272,9 +272,9 @@ export class EngineDeployment
             {
                 return;
             }
-            const issue: EngineDeploymentReceipt["issue"] = error instanceof UnsupportedEnginePlatform
-                ? "unsupported_platform"
-                : "deployment_failed";
+            const issue: EngineDeploymentReceipt["issue"] = error instanceof DockerEngineInstallConflict
+                ? error.issue
+                : error instanceof UnsupportedEnginePlatform ? "unsupported_platform" : "deployment_failed";
             await this.store.finish({ ...receipt, phase: "failed", issue }, owner, this.now());
             return;
         }

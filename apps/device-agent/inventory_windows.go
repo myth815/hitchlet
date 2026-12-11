@@ -20,7 +20,6 @@ $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
   cpu = [string]$cpu.Name
   memoryMiB = [uint64]($os.TotalVisibleMemorySize / 1024)
   diskMiB = [uint64]($disk.Size / 1MB)
-  hyperV = [bool](Get-Service vmms -ErrorAction SilentlyContinue)
 } | ConvertTo-Json -Compress
 `)
 	if err != nil {
@@ -31,7 +30,6 @@ $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
 		CPU       string
 		MemoryMiB uint64
 		DiskMiB   uint64
-		HyperV    bool
 	}
 	if err := json.Unmarshal([]byte(result), &value); err != nil {
 		return err
@@ -42,8 +40,15 @@ $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
 	}
 	facts.MemoryMiB = value.MemoryMiB
 	facts.DiskMiB = value.DiskMiB
-	if value.HyperV {
-		facts.Backends = append(facts.Backends, "hyperv")
-	}
+
 	return nil
+}
+
+func observeVMEngine(ctx context.Context) string {
+	out, err := deviceCommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+		`$ErrorActionPreference = 'Stop'; (Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All).State.ToString()`)
+	if err == nil && out == "Enabled" {
+		return "hyperv"
+	}
+	return ""
 }

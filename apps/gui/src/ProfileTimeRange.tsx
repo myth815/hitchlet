@@ -21,8 +21,14 @@ export function ProfileTimeRangeTabs({
 }: ProfileTimeRange & { readonly allowThirtyDays?: boolean }) {
   const group = useId();
   return (
-    <fieldset className="profile-time-range">
-      <legend>时间范围</legend>
+    <div
+      className="profile-time-range"
+      role="radiogroup"
+      aria-labelledby={group + "-label"}
+    >
+      <span className="profile-time-range-label" id={group + "-label"}>
+        时间范围
+      </span>
       <div className="profile-time-range-options">
         {(allowThirtyDays ? leaseWindows : windows).map(([ms, label]) => (
           <label key={ms}>
@@ -37,6 +43,6 @@ export function ProfileTimeRangeTabs({
           </label>
         ))}
       </div>
-    </fieldset>
+    </div>
   );
 }

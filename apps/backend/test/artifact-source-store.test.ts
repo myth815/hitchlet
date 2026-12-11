@@ -1,3 +1,4 @@
+import { beforeEnergy } from "./ledger-before-energy.js";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,6 +55,7 @@ test("upgrades an existing catalogue to Registry settings only and fences connec
         kind: "run",
         sql: "ALTER TABLE installations DROP COLUMN controller_origin",
       },
+      ...beforeEnergy.map((sql) => ({ kind: "run" as const, sql })),
       { kind: "run", sql: "DELETE FROM schema_migrations WHERE version >= 22" },
     ]);
     await db.close();

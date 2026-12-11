@@ -1,6 +1,11 @@
 import {
   EngineDeploymentReceiptSchema,
   EngineDeploymentViewSchema,
+  MachineEnginesSchema,
+  EngineInstallRequestSchema,
+  EngineInstallAcceptedSchema,
+  type MachineEngines,
+  type EngineRetirementAction,
   EngineRetirementSchema,
   VmEngineSetupViewSchema,
   VmEngineSetupReceiptSchema,
@@ -27,11 +32,32 @@ import {
   HostRetirementSchema,
   HostRetirementsSchema,
   type HostRetirementMode,
-  HostInventorySnapshotSchema,
   DeviceInventorySchema,
+  DevicePowerRequestSchema,
+  InstancePowerRequestSchema,
+  DevicePowerReceiptSchema,
+  DevicePowerViewSchema,
+  type DevicePowerAction,
+  type PowerSettingsUpdate,
+  PowerSettingsUpdateSchema,
+  PowerSettingsViewSchema,
+  PowerSamplesSchema,
+  PlugInputSchema,
+  PlugEditSchema,
+  PlugBindingSchema,
+  PlugAbandonSchema,
+  PlugRemovalSchema,
+  PlugListSchema,
+  PlugDiscoverySchema,
+  PlugScanSchema,
+  PlugScanSettingsSchema,
+  PlugScanSiteSchema,
+  PlugScanSettingsViewSchema,
+  type PlugScanSettings,
+  type PlugInput,
+  type PlugBinding,
   DeviceDockerAttachSchema,
   DeviceDockerBindingSchema,
-  HostSshInventoryRefreshSchema,
 } from "@hitchlet/contracts/admin";
 import { parseResponse } from "./response.js";
 import { randomKey, readRequest } from "./request.js";
@@ -39,6 +65,7 @@ import {
   AdminSchemas as S,
   type TartConnectionInput,
   type MachineInput,
+  type MachineUsageMode,
   type NodeInput,
   type NodeRuntimeConfigInput,
   type TartNodeRuntimeConfigInput,
@@ -62,9 +89,46 @@ export function parseHostEnrollmentOrigin(value: string): string | undefined {
   return result.success ? new URL(result.data).origin : undefined;
 }
 
+export function parsePlugScanSubnets(value: string): string[] | undefined {
+  const result = PlugScanSettingsSchema.shape.subnets.safeParse(
+    value
+      .trim()
+      .split(/[\s,，]+/)
+      .filter(Boolean),
+  );
+  return result.success ? (result.data ?? undefined) : undefined;
+}
+
+/** Normalizes the machine alias with the same contract used by the rename request. */
+export function parseMachineDisplayName(value: string): string | undefined {
+  const result = S.MachineDisplayNameUpdateSchema.safeParse({ name: value });
+  return result.success ? result.data.name : undefined;
+}
+
 /** Registration/configuration uses fixed references, one-shot writes and the shared contracts. Keep each key until its journal receipt is known. */
 export class InventoryCommands {
   constructor(private readonly http: HttpTransport) {}
+  /** Reads native engine instances, registered scopes and install options for a machine. */
+  machineEngines(machineId: string): Promise<MachineEngines> {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/engines`,
+      "GET",
+      undefined,
+      (value) => parseResponse(MachineEnginesSchema, value),
+    );
+  }
+
+  /** Starts the selected native installer and returns the durable operation ID. */
+  installMachineEngine(machineId: string, optionId: string) {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/engines/install`,
+      "POST",
+      EngineInstallRequestSchema.parse({ optionId }),
+      (value) => parseResponse(EngineInstallAcceptedSchema, value),
+      { key: `engine-install:${machineId}:${optionId}`, retry: false },
+    );
+  }
+
   /** Reads the engine deployment attached to the selected machine. */
   engineDeployment(machineId: string): Promise<EngineDeploymentView> {
     return this.http.request(
@@ -136,13 +200,19 @@ export class InventoryCommands {
   }
 
   /** Pauses new reservations and begins returning the selected engine. */
-  retireEngine(nodeId: string): Promise<EngineRetirement> {
+  retireEngine(
+    nodeId: string,
+    action?: EngineRetirementAction,
+  ): Promise<EngineRetirement> {
     return this.http.request(
       `/v1/nodes/${path(nodeId)}/engine-retirement`,
       "POST",
-      {},
+      action ? { action } : {},
       (value) => parseResponse(EngineRetirementSchema, value),
-      { key: `engine-retirement:${nodeId}`, retry: false },
+      {
+        key: `engine-retirement:${nodeId}:${action ?? "default"}`,
+        retry: false,
+      },
     );
   }
 
@@ -353,31 +423,172 @@ export class InventoryCommands {
       { key: randomKey(), retry: false },
     );
   }
+  smartPlugs(machineId?: string) {
+    return this.http.request(
+      "/v1/private-cloud/smart-plugs" +
+        (machineId ? "?machineId=" + path(machineId) : ""),
+      "GET",
+      undefined,
+      (v) => parseResponse(PlugListSchema, v),
+    );
+  }
+  plugScanSettings(siteId = "local") {
+    const site = PlugScanSiteSchema.parse({ siteId });
+    return this.http.request(
+      "/v1/private-cloud/smart-plugs/scan-settings?siteId=" +
+        encodeURIComponent(site.siteId),
+      "GET",
+      undefined,
+      (v) => parseResponse(PlugScanSettingsViewSchema, v),
+    );
+  }
+  updatePlugScanSettings(settings: PlugScanSettings) {
+    return this.http.request(
+      "/v1/private-cloud/smart-plugs/scan-settings",
+      "PUT",
+      PlugScanSettingsSchema.parse(settings),
+      (v) => parseResponse(PlugScanSettingsViewSchema, v),
+      { key: randomKey(), retry: false },
+    );
+  }
+  discoverPlugs(input: { siteId?: string; address?: string } = {}) {
+    return this.http.request(
+      "/v1/private-cloud/smart-plugs/discover",
+      "POST",
+      PlugScanSchema.parse(input),
+      (v) => parseResponse(PlugDiscoverySchema, v),
+      { key: randomKey(), retry: false },
+    );
+  }
+  private plugWrite(url: string, method: "POST" | "PUT", input: object) {
+    return this.http.request(
+      url,
+      method,
+      input,
+      (v) => parseResponse(PlugListSchema, v),
+      { key: randomKey(), retry: false },
+    );
+  }
+  registerPlug(input: PlugInput) {
+    return this.plugWrite(
+      "/v1/private-cloud/smart-plugs",
+      "POST",
+      PlugInputSchema.parse(input),
+    );
+  }
+  editPlug(
+    id: string,
+    input: Omit<PlugInput, "siteId" | "deviceId" | "provider">,
+  ) {
+    return this.plugWrite(
+      "/v1/private-cloud/smart-plugs/" + path(id),
+      "PUT",
+      PlugEditSchema.parse(input),
+    );
+  }
+  refreshPlug(id: string) {
+    return this.plugWrite(
+      "/v1/private-cloud/smart-plugs/" + path(id) + "/refresh",
+      "POST",
+      {},
+    );
+  }
+  removePlug(id: string, expectedBindingId: string | null) {
+    return this.plugWrite(
+      "/v1/private-cloud/smart-plugs/" + path(id) + "/remove",
+      "POST",
+      PlugRemovalSchema.parse({ expectedBindingId }),
+    );
+  }
+  abandonPlug(id: string, bindingId: string, operationId: string) {
+    return this.plugWrite(
+      "/v1/private-cloud/smart-plugs/" + path(id) + "/abandon",
+      "POST",
+      PlugAbandonSchema.parse({ bindingId, operationId }),
+    );
+  }
+  bindPlug(machineId: string, input: PlugBinding) {
+    return this.plugWrite(
+      "/v1/machines/" + path(machineId) + "/smart-plug",
+      "PUT",
+      PlugBindingSchema.parse(input),
+    );
+  }
+  powerSettings(machineId: string) {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/power-settings`,
+      "GET",
+      undefined,
+      (value) => parseResponse(PowerSettingsViewSchema, value),
+    );
+  }
+  updatePowerSettings(machineId: string, settings: PowerSettingsUpdate) {
+    // A caller can edit a read view. Neither observation is user configuration.
+    const {
+      wolOptions: _routes,
+      reportedAcRecovery: _ac,
+      ...update
+    }: PowerSettingsUpdate & {
+      wolOptions?: unknown;
+      reportedAcRecovery?: unknown;
+    } = settings;
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/power-settings`,
+      "PUT",
+      PowerSettingsUpdateSchema.parse(update),
+      (value) => parseResponse(PowerSettingsViewSchema, value),
+      { key: randomKey(), retry: false },
+    );
+  }
+  powerSamples(machineId: string, minutes: number) {
+    return this.http.request(
+      `/v1/machines/${path(machineId)}/power-samples?minutes=${minutes}`,
+      "GET",
+      undefined,
+      (value) => parseResponse(PowerSamplesSchema, value),
+    );
+  }
+  devicePower(
+    machineId: string,
+    scope: "machines" | "environments" = "machines",
+  ) {
+    return this.http.request(
+      `/v1/${scope}/${path(machineId)}/device-power`,
+      "GET",
+      undefined,
+      (value) => parseResponse(DevicePowerViewSchema, value),
+    );
+  }
+
+  requestDevicePower(
+    machineId: string,
+    action: DevicePowerAction,
+    scope: "machines" | "environments" = "machines",
+    expectedBindingId?: string | null,
+  ) {
+    return this.http.request(
+      `/v1/${scope}/${path(machineId)}/device-power`,
+      "POST",
+      (scope === "machines"
+        ? DevicePowerRequestSchema
+        : InstancePowerRequestSchema
+      ).parse({
+        action,
+        ...(scope === "machines" && expectedBindingId !== undefined
+          ? { expectedBindingId }
+          : {}),
+      }),
+      (value) => parseResponse(DevicePowerReceiptSchema, value),
+      { key: randomKey(), retry: false },
+    );
+  }
+
   deviceInventory(id: string) {
     return this.http.request(
       "/v1/machines/" + path(id) + "/device-inventory",
       "GET",
       undefined,
       (value) => parseResponse(DeviceInventorySchema, value),
-    );
-  }
-  /** Reads the last verified SSH inventory of a registered machine. */
-  machineSshInventory(id: string) {
-    return this.http.request(
-      "/v1/machines/" + path(id) + "/ssh-inventory",
-      "GET",
-      undefined,
-      (value) => parseResponse(HostInventorySnapshotSchema, value),
-    );
-  }
-  /** Rechecks the machine's SSH connection and refreshes its hardware inventory. */
-  refreshMachineSshInventory(id: string) {
-    return this.http.request(
-      "/v1/machines/" + path(id) + "/ssh-inventory/refresh",
-      "POST",
-      {},
-      (value) => parseResponse(HostSshInventoryRefreshSchema, value),
-      { key: randomKey(), retry: false },
     );
   }
   createMachine(body: MachineInput, key: string) {
@@ -396,6 +607,15 @@ export class InventoryCommands {
       "PUT",
       S.MachineDisplayNameUpdateSchema.parse({ name }),
       (value) => parseResponse(S.MachineDisplayNameReceiptSchema, value),
+      { key: randomKey(), retry: false },
+    );
+  }
+  setMachineUsageMode(id: string, usageMode: MachineUsageMode) {
+    return this.http.request(
+      `/v1/machines/${path(id)}/usage-mode`,
+      "PUT",
+      S.MachineUsageModeUpdateSchema.parse({ usageMode }),
+      (value) => parseResponse(S.MachineUsageModeReceiptSchema, value),
       { key: randomKey(), retry: false },
     );
   }

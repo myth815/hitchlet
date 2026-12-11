@@ -1,3 +1,4 @@
+import { qualifyMachineSql } from "./host-power.js";
 import { randomUUID } from "node:crypto";
 import { StorageError, type Storage } from "../index.js";
 import {
@@ -11,9 +12,10 @@ import {
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
   DockerEngineResourceNode,
+  currentDeviceSync,
+  engineDisplayName,
   HostEngine,
   HostResourceNode,
-  InventoryNodeAdmission,
   DockerCapabilityQualification,
   VirtualMachineEngineResourceNode,
   validAttestedCapability,
@@ -30,24 +32,18 @@ import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import { registrationHardware } from "@hitchlet/inventory";
 import {
   evaluateMachineAdmission,
-  evaluateObservedHostAdmission,
-  hasValidUnmanagedComputeConsent,
-  machinePolicyUpdateReasons,
   isNodeObservationFresh,
   resourceKeys,
   zeroResources,
 } from "@hitchlet/capacity";
 import {
   loadMachineAdmission,
-  machineAdmissionFence,
-  policyContext,
   type MachineAdmissionSnapshot,
 } from "../tickets/machine-admission.js";
 import {
   type EngineDeploymentReceipt,
-  HumanUsePolicySchema,
-  type HumanUsePolicy,
   type MachineDependencyView,
+  type MachineBudgetUpdate,
 } from "@hitchlet/contracts/admin";
 import type { DockerFailure } from "@hitchlet/contracts/internal";
 import {
@@ -84,10 +80,16 @@ interface MachineInventoryPlatform {
   readonly architecture: OsRuntime["architecture"];
   readonly power_lifecycle: string;
   readonly observed_power: string;
+  readonly device_registered: bigint;
+  readonly device_enrollment_id: string | null;
+  readonly device_last_seen_at_ms: bigint | null;
 }
 
 const selectInventoryPlatform = `SELECT m.id,m.host_os,m.architecture,m.power_lifecycle,m.observed_power,c.cloud_account_id,
-  CASE WHEN json_extract(e.snapshot_json,'$.os')=m.host_os THEN json_extract(e.snapshot_json,'$.version') END AS host_os_release
+  CASE WHEN e.device_credential_hash IS NOT NULL THEN e.id END AS device_enrollment_id,
+  (e.device_credential_hash IS NOT NULL) AS device_registered,e.device_live_seen_at_ms AS device_last_seen_at_ms,
+  CASE WHEN e.device_credential_hash IS NOT NULL AND e.device_last_seen_at_ms IS NOT NULL
+    AND json_extract(e.snapshot_json,'$.os')=m.host_os THEN json_extract(e.snapshot_json,'$.version') END AS host_os_release
   FROM machines m LEFT JOIN public_cloud_machine_accounts c ON c.machine_id=m.id
   LEFT JOIN host_enrollments e ON e.machine_id=m.id`;
 
@@ -108,6 +110,28 @@ interface AllocationNodeProjection {
   readonly status: ResourceNodeStatus;
 }
 
+interface TopologyEngineEvidence {
+  readonly id: string;
+  readonly revision_id: string | null;
+  readonly retired: bigint;
+  readonly device_seen_at: bigint | null;
+  readonly engine_seen_at: bigint | null;
+}
+
+const selectTopologyEngineEvidence = `SELECT n.id,c.current_revision_id AS revision_id,
+    EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||n.id AND o.state='succeeded') AS retired,
+    e.device_live_seen_at_ms AS device_seen_at,
+    CASE WHEN EXISTS(SELECT 1 FROM json_each(e.snapshot_json,'$.dockerEngines') report
+      WHERE json_extract(report.value,'$.nativeId')=ri.native_id)
+      THEN json_extract(e.snapshot_json,'$.enginesObservedAtMs') END AS engine_seen_at
+  FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id
+  LEFT JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='docker'
+  LEFT JOIN provider_connection_revisions r ON c.enabled=1 AND r.id=c.current_revision_id
+    AND r.verified_runtime_identity_id=ri.id
+  LEFT JOIN host_enrollments e ON r.endpoint_ref='device://'||e.id AND e.id=r.provider_endpoint_id
+    AND e.device_credential_hash IS NOT NULL AND e.machine_id=n.machine_id
+  WHERE n.machine_id=?`;
+
 const selectAllocationInventory = `SELECT a.id,a.node_id,a.generation,a.control_version,
   a.desired_state,a.observed_state,a.cleanup_status,a.manifest_complete,
   ${cleanupRunningSql} AS cleanup_running,b.release_requested_at_ms,
@@ -124,7 +148,6 @@ const selectAllocationInventory = `SELECT a.id,a.node_id,a.generation,a.control_
   WHERE a.machine_id=? AND a.id IN (SELECT value FROM json_each(?))`;
 
 export class SQLiteMachineNodeStore implements NodeRegistrationStore {
-  private readonly nodeAdmission = new InventoryNodeAdmission();
   private readonly dockerQualification = new DockerCapabilityQualification();
 
   constructor(
@@ -183,129 +206,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       version: integer(r.version),
     }));
   }
-  async updateNodeAdmissionMode(input: {
-    nodeId: string;
-    expectedVersion: number;
-    mode: "observed_host" | "constant_online_manual_inventory";
-    reason: string;
-    operatorId: string;
-    requestId: string;
-  }) {
-    const row = await this.db.get<Row>(
-      "SELECT capabilities_json,version,machine_id,admission,observed_health,observed_at_ms,backend_kind FROM nodes WHERE id=? AND admission<>'retired'",
-      [input.nodeId],
-    );
-    if (!row) throw new ApplicationError("not_found");
-    if (integer(row.version) !== input.expectedVersion)
-      throw new ApplicationError("conflict");
-    const capabilities = parseJson(String(row.capabilities_json)),
-      time = this.now();
-    const statements = [];
-    if (input.mode === "observed_host") {
-      const snapshot = await loadMachineAdmission(
-        this.db,
-        String(row.machine_id),
-        time,
-      );
-      const admission = evaluateObservedHostAdmission(
-        snapshot.context,
-        time,
-        input.nodeId,
-      );
-      const currentConnection = await this.db.get<Row>(
-        "SELECT ri.native_id,pc.current_revision_id,m.architecture FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN machines m ON m.id=n.machine_id WHERE n.id=? AND pc.enabled=1 AND pc.current_revision_id IS NOT NULL",
-        [input.nodeId],
-      );
-      const binding = this.nodeAdmission.observedHost({
-        admission: String(row.admission),
-        observedHealth: String(row.observed_health),
-        observationFresh: isNodeObservationFresh(
-          row.observed_at_ms === null ? null : integer(row.observed_at_ms),
-          time,
-        ),
-        backend: String(row.backend_kind),
-        nodePresent: snapshot.context.nodes.some(
-          (node) => node.id === input.nodeId,
-        ),
-        capability: capabilities,
-        connection: currentConnection && {
-          engineId: String(currentConnection.native_id),
-          revisionId: String(currentConnection.current_revision_id),
-          architecture: String(currentConnection.architecture),
-        },
-        capacity: admission,
-      });
-      if (!binding) throw new ApplicationError("conflict");
-      const machineFence = machineAdmissionFence(snapshot);
-      statements.push(
-        admission.validBeforeMs === null
-          ? machineFence
-          : {
-              ...machineFence,
-              sql: `${machineFence.sql} AND max(?,${sqliteCurrentTimeMs}) < ?`,
-              params: [
-                ...(machineFence.params ?? []),
-                time,
-                admission.validBeforeMs,
-              ],
-            },
-      );
-      statements.push({
-        kind: "run" as const,
-        sql: "UPDATE nodes SET version=version WHERE id=? AND EXISTS(SELECT 1 FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=pc.runtime_identity_id JOIN provider_connection_revisions pcr ON pcr.id=pc.current_revision_id AND pcr.verified_runtime_identity_id=ri.id JOIN machines m ON m.id=n.machine_id WHERE n.id=? AND pc.enabled=1 AND pc.current_revision_id=? AND ri.native_id=? AND m.architecture=?)",
-        params: [
-          input.nodeId,
-          input.nodeId,
-          binding.revisionId,
-          binding.engineId,
-          binding.architecture,
-        ],
-        expectChanges: 1,
-      });
-    }
-    statements.push({
-      kind: "run" as const,
-      sql: "UPDATE nodes SET capabilities_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND capabilities_json=? AND admission<>'retired'",
-      params: [
-        JSON.stringify({
-          ...(capabilities as Record<string, unknown>),
-          admissionMode: input.mode,
-        }),
-        time,
-        input.nodeId,
-        input.expectedVersion,
-        String(row.capabilities_json),
-      ],
-      expectChanges: 1,
-    });
-    statements.push({
-      kind: "run" as const,
-      sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('consumer',?,'node.admission_mode_updated','node',?,?,?,?)",
-      params: [
-        input.operatorId,
-        input.nodeId,
-        input.requestId,
-        time,
-        JSON.stringify({ mode: input.mode, reason: input.reason }),
-      ],
-    });
-    try {
-      await this.db.batchTransaction(statements);
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        error.code === "STORAGE_CAS_FAILED"
-      )
-        throw new ApplicationError("conflict");
-      throw error;
-    }
-    return {
-      nodeId: input.nodeId,
-      version: input.expectedVersion + 1,
-      mode: input.mode,
-    };
-  }
   async listMachineDependencies() {
     const rows = await this.db.all<MachineInventoryPlatform>(
       `${selectInventoryPlatform} WHERE NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id AND r.retired_at_ms IS NOT NULL)
@@ -320,14 +220,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
           row,
         ),
       ),
-    );
-  }
-
-  async machineDryRun(machineId: string) {
-    const now = this.now();
-    return this.projectInventory(
-      await loadMachineAdmission(this.db, machineId, now),
-      now,
     );
   }
 
@@ -351,7 +243,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       ));
     if (!platform) throw new ApplicationError("not_found");
     const ids = snapshot.context.allocations.map((allocation) => allocation.id);
-    const [rows, deployment] = await Promise.all([
+    const [rows, deployment, topology] = await Promise.all([
       ids.length
         ? this.db.all<AllocationInventoryRow>(selectAllocationInventory, [
             platform.id,
@@ -359,58 +251,81 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
           ])
         : [],
       new SQLiteEngineDeploymentStore(this.db).status(platform.id),
+      this.db.all<TopologyEngineEvidence>(selectTopologyEngineEvidence, [
+        platform.id,
+      ]),
     ]);
-    return projectMachine(snapshot, now, platform, rows, deployment);
+    return projectMachine(
+      snapshot,
+      now,
+      platform,
+      rows,
+      deployment,
+      topology,
+      this.now(),
+    );
   }
 
-  async machinePolicyDryRun(input: {
-    machineId: string;
-    expectedVersion: number;
-    policy: HumanUsePolicy;
-  }) {
-    const policy = HumanUsePolicySchema.parse(input.policy),
-      now = this.now();
-    if (!hasValidUnmanagedComputeConsent(policy, now))
-      throw new ApplicationError("invalid_request");
+  async updateBudget(
+    input: MachineBudgetUpdate & {
+      machineId: string;
+      operatorId: string;
+      requestId: string;
+    },
+  ) {
+    const now = this.now();
     const snapshot = await loadMachineAdmission(this.db, input.machineId, now);
-    if (snapshot.data.machine?.version !== input.expectedVersion)
+    const machine = snapshot.data.machine!;
+    if (machine.version !== input.expectedVersion)
       throw new ApplicationError("conflict");
-    const proposed = { ...snapshot, context: policyContext(snapshot, policy) };
-    const updateDisabledReasons = machinePolicyUpdateReasons(proposed.context);
-    return {
-      machine: await this.projectInventory(proposed, now),
-      canApply: updateDisabledReasons.length === 0,
-      updateDisabledReasons,
-    };
-  }
-  async updateHumanUsePolicy(input: {
-    machineId: string;
-    expectedVersion: number;
-    policy: HumanUsePolicy;
-    operatorId: string;
-    requestId: string;
-  }) {
-    const policy = HumanUsePolicySchema.parse(input.policy),
-      time = this.now();
-    if (!hasValidUnmanagedComputeConsent(policy, time))
-      throw new ApplicationError("invalid_request");
-    const snapshot = await loadMachineAdmission(this.db, input.machineId, time);
-    if (snapshot.data.machine?.version !== input.expectedVersion)
-      throw new ApplicationError("conflict");
-    if (machinePolicyUpdateReasons(policyContext(snapshot, policy)).length)
-      throw new ApplicationError("invalid_request");
+    const root = snapshot.context.pools.find(
+      (pool) => pool.parentAllocationId === null,
+    );
+    if (!root) throw new ApplicationError("not_found");
+    const { systemReserve, budget } = input;
+    const columns = {
+      cpuMillis: "cpu_millis",
+      memoryMiB: "memory_mib",
+      scratchMiB: "scratch_mib",
+    } as const;
+    const increased = resourceKeys.filter(
+      (key) => systemReserve[key] > root.reserve[key],
+    );
+    const checks: string[] = [];
+    const limits: (number | string | null)[] = [];
+    for (const key of increased) {
+      const used = snapshot.context.claims
+        .filter(
+          (claim) => claim.poolId === root.id && claim.state !== "released",
+        )
+        .reduce((total, claim) => total + claim.resources[key], 0);
+      if (used + systemReserve[key] > root.capacity[key])
+        throw new ApplicationError("invalid_request");
+
+      const column = columns[key];
+      checks.push(`? + (SELECT coalesce(sum(c.${column}),0) FROM capacity_claims c
+        WHERE c.pool_id=capacity_pools.id AND c.state<>'released')
+        <= min(?,total_${column})`);
+      limits.push(systemReserve[key], root.capacity[key]);
+    }
+    if (increased.length > 0) {
+      checks.push(`(SELECT json_object('logicalCpu',json_extract(snapshot_json,'$.logicalCpu'),
+        'memoryMiB',json_extract(snapshot_json,'$.memoryMiB')) FROM host_enrollments e
+        WHERE e.machine_id=capacity_pools.machine_id AND e.device_credential_hash IS NOT NULL) IS ?`);
+      limits.push(
+        snapshot.data.device
+          ? JSON.stringify(snapshot.data.device.inventory)
+          : null,
+      );
+    }
     try {
       await this.db.batchTransaction([
-        machineAdmissionFence(snapshot),
         {
           kind: "run",
-          sql: "UPDATE machines SET management_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=?",
+          sql: "UPDATE machines SET management_json=json_set(management_json,'$.budget',json(?)),version=version+1,updated_at_ms=? WHERE id=? AND version=?",
           params: [
-            JSON.stringify({
-              ...snapshot.data.machine.management,
-              humanUsePolicy: policy,
-            }),
-            time,
+            JSON.stringify(budget),
+            now,
             input.machineId,
             input.expectedVersion,
           ],
@@ -418,25 +333,30 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
         },
         {
           kind: "run",
-          sql: "UPDATE capacity_pools SET system_cpu_millis=?,system_memory_mib=?,system_scratch_mib=?,version=version+1,updated_at_ms=? WHERE machine_id=? AND parent_allocation_id IS NULL",
+          sql: `UPDATE capacity_pools
+            SET system_cpu_millis=?,system_memory_mib=?,system_scratch_mib=?,version=version+1,updated_at_ms=?
+            WHERE id=? AND machine_id=? AND parent_allocation_id IS NULL
+            ${checks.length ? "AND " + checks.join(" AND ") : ""}`,
           params: [
-            policy.systemReserve.cpuMillis,
-            policy.systemReserve.memoryMiB,
-            policy.systemReserve.scratchMiB,
-            time,
+            systemReserve.cpuMillis,
+            systemReserve.memoryMiB,
+            systemReserve.scratchMiB,
+            now,
+            root.id,
             input.machineId,
+            ...limits,
           ],
           expectChanges: 1,
         },
         {
           kind: "run",
-          sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('consumer',?,'machine.human_use_policy_updated','machine',?,?,?,?)",
+          sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('consumer',?,'machine.budget_updated','machine',?,?,?,?)",
           params: [
             input.operatorId,
             input.machineId,
             input.requestId,
-            time,
-            JSON.stringify({ version: input.expectedVersion + 1, policy }),
+            now,
+            JSON.stringify({ budget, systemReserve }),
           ],
         },
       ]);
@@ -448,9 +368,11 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     return {
       machineId: input.machineId,
       version: input.expectedVersion + 1,
-      policy,
+      budget,
+      systemReserve,
     };
   }
+
   async dueDockerObservations(now: number, minimumAgeMs = 45_000, limit = 16) {
     const rows = await this.db.all<Row>(
       `SELECT n.id AS node_id,n.version AS node_version,n.admission,n.config_json,n.capabilities_json,n.observed_at_ms,
@@ -656,7 +578,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     return true;
   }
   async createMachine(input: {
-    powerOnly?: boolean | undefined;
     id?: string;
     name: string;
     hostOs: "linux" | "windows" | "macos";
@@ -694,15 +615,11 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
           time,
         ],
       },
-      ...(input.powerOnly
-        ? []
-        : [
-            {
-              kind: "run" as const,
-              sql: "INSERT INTO holds(id,machine_id,kind,reason,created_by_consumer_id,created_at_ms) VALUES(?,?,'infrastructure','External always-on Docker base runtime dependency',?,?)",
-              params: [randomUUID(), id, input.operatorId, time],
-            },
-          ]),
+      {
+        kind: "run" as const,
+        sql: "INSERT INTO holds(id,machine_id,kind,reason,created_by_consumer_id,created_at_ms) VALUES(?,?,'infrastructure','External always-on Docker base runtime dependency',?,?)",
+        params: [randomUUID(), id, input.operatorId, time],
+      },
     ]);
     return {
       id,
@@ -710,7 +627,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       admission: "disabled",
       observedPower: "unknown",
       offline: false,
-      powerEnabled: false,
       capacity: input.capacity,
     };
   }
@@ -719,6 +635,22 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     return this.db.get<{ machineId: string; name: string }>(
       "UPDATE machines SET name=? WHERE id=? RETURNING id AS machineId,name",
       [name, machineId],
+    );
+  }
+  async setMachineUsageMode(
+    machineId: string,
+    usageMode: MachineDependencyView["usageMode"],
+  ) {
+    return this.db.get<{
+      machineId: string;
+      usageMode: MachineDependencyView["usageMode"];
+    }>(
+      `UPDATE machines SET version=version+(usage_mode<>?),
+         updated_at_ms=CASE WHEN usage_mode<>? THEN ? ELSE updated_at_ms END,usage_mode=?
+       WHERE id=? AND source='local'
+         AND NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=machines.id AND r.retired_at_ms IS NOT NULL)
+       RETURNING id AS machineId,usage_mode AS usageMode`,
+      [usageMode, usageMode, this.now(), usageMode, machineId],
     );
   }
   async registrationTarget(
@@ -735,7 +667,8 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
            AND r.verified_runtime_identity_id=c.runtime_identity_id
          JOIN runtime_identities ri ON ri.id=c.runtime_identity_id AND ri.backend_kind=c.backend_kind
         WHERE m.id=? AND (m.admission='disabled' AND ? IS NULL OR EXISTS(
-          SELECT 1 FROM host_enrollments e WHERE e.machine_id=m.id AND e.host_identity=? AND e.snapshot_json IS NOT NULL
+          SELECT 1 FROM host_enrollments e WHERE e.machine_id=m.id AND e.host_identity=?
+            AND e.device_credential_hash IS NOT NULL AND e.snapshot_json IS NOT NULL
         ))
           AND NOT EXISTS (
             SELECT 1 FROM hyperv_ubuntu_bases b
@@ -818,7 +751,8 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
                  AND r.verified_runtime_identity_id=c.runtime_identity_id
                JOIN runtime_identities ri ON ri.id=c.runtime_identity_id AND ri.backend_kind=c.backend_kind
               WHERE m.id=? AND (m.admission='disabled' AND ? IS NULL OR EXISTS(
-          SELECT 1 FROM host_enrollments e WHERE e.machine_id=m.id AND e.host_identity=? AND e.snapshot_json IS NOT NULL
+          SELECT 1 FROM host_enrollments e WHERE e.machine_id=m.id AND e.host_identity=?
+            AND e.device_credential_hash IS NOT NULL AND e.snapshot_json IS NOT NULL
         ))
           AND ${nativeDockerRegistration} AND m.version=? AND m.host_os=? AND m.architecture=?
                 AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?
@@ -908,7 +842,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       ...oldConfig,
       executionMode: "docker",
       runtimeProfile: input.config,
-      admissionMode: "constant_online_manual_inventory",
     };
     await this.db.batchTransaction([
       {
@@ -969,7 +902,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       ...parseJson(String(node.config_json)),
       executionMode: "tart",
       runtimeProfile: input.config,
-      admissionMode: "constant_online_manual_inventory",
     };
     await this.db.batchTransaction([
       {
@@ -1094,13 +1026,14 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     if (node.pool_id === undefined || node.pool_id === null)
       throw new Error("Node capacity pool is unavailable");
     const pool = await this.db.get<Row>(
-      "SELECT total_cpu_millis,total_memory_mib,total_scratch_mib FROM capacity_pools WHERE id=?",
+      `SELECT CASE WHEN p.parent_allocation_id IS NULL THEN COALESCE(e.recovery_cpu_millis,p.total_cpu_millis) ELSE p.total_cpu_millis END total_cpu_millis,
+         CASE WHEN p.parent_allocation_id IS NULL THEN COALESCE(e.recovery_memory_mib,p.total_memory_mib) ELSE p.total_memory_mib END total_memory_mib,
+         p.total_scratch_mib
+         FROM capacity_pools p LEFT JOIN host_enrollments e ON e.machine_id=p.machine_id
+         WHERE p.id=?`,
       [node.pool_id],
     );
     if (!pool) throw new Error("Node capacity pool is unavailable");
-    const previousCapabilities = parseJson(String(node.capabilities_json)) as
-      | Record<string, unknown>
-      | undefined;
     if (
       providerEvidence.transport !== "ssh" &&
       providerEvidence.transport !== "device"
@@ -1132,21 +1065,25 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       runtimeConfigured:
         config.executionMode === "docker" && Boolean(config.runtimeProfile),
       capacity: {
-        cpuMillis: integer(pool.total_cpu_millis),
-        memoryMiB: integer(pool.total_memory_mib),
+        cpuMillis: Math.min(
+          integer(pool.total_cpu_millis),
+          Number(providerEvidence.cpuCount) * 1000,
+        ),
+        memoryMiB: Math.min(
+          integer(pool.total_memory_mib),
+          Math.floor(Number(providerEvidence.memoryBytes) / 1024 ** 2),
+        ),
         scratchMiB: integer(pool.total_scratch_mib),
       },
-      previousAdmissionMode: previousCapabilities?.admissionMode,
     });
     const checkedAt = qualification.checkedAtMs;
     const capabilityFingerprint = qualification.capabilityFingerprint;
     const capability = qualification.capability;
-    const admissionMode = String(capability.admissionMode);
     const time = this.now();
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: "UPDATE machines SET admission='enabled',desired_power='on',observed_power='on',power_lifecycle='idle',version=version+1,updated_at_ms=? WHERE id=? AND admission IN('disabled','enabled')",
+        sql: qualifyMachineSql,
         params: [time, String(node.machine_id)],
         expectChanges: 1,
       },
@@ -1176,7 +1113,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
             capabilityFingerprint,
             reportRunId: input.report.runId,
             reportSha256: input.report.sha256,
-            admissionMode,
           }),
         ],
       },
@@ -1187,7 +1123,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       observedHealth: "healthy",
       capabilityFingerprint,
       offline: false,
-      powerEnabled: false,
       version: input.expectedVersion + 1,
     };
   }
@@ -1261,10 +1196,8 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `UPDATE machines SET admission='enabled',desired_power='on',observed_power='on',power_lifecycle='idle',version=version+1,updated_at_ms=?
-          WHERE id=? AND version=? AND admission IN('disabled','enabled')
-            AND max(?,${sqliteCurrentTimeMs})<?
-            AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.machine_id=machines.id AND o.kind='power.execution' AND o.state IN ('planned','running','unknown'))`,
+        sql: `${qualifyMachineSql} AND version=?
+            AND max(?,${sqliteCurrentTimeMs})<?`,
         params: [
           time,
           target.machineId,
@@ -1317,7 +1250,6 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       observedHealth: "healthy",
       capabilityFingerprint,
       offline: false,
-      powerEnabled: false,
       version: target.nodeVersion + 1,
     };
   }
@@ -1339,6 +1271,8 @@ function projectMachine(
   platform: MachineInventoryPlatform,
   rows: readonly AllocationInventoryRow[],
   deployment: EngineDeploymentReceipt | null,
+  topology: readonly TopologyEngineEvidence[],
+  deviceObservationNow: number,
 ) {
   const { context, data } = snapshot,
     machine = data.machine!;
@@ -1347,7 +1281,7 @@ function projectMachine(
     const pool = context.pools.find((p) => p.id === n.poolId);
     return {
       id: n.id,
-      name: n.name,
+      name: engineDisplayName(n.name),
       version: data.nodes.find((row) => row.id === n.id)!.version,
       admission: n.admission,
       observedHealth: isNodeObservationFresh(n.observedAtMs, now)
@@ -1356,20 +1290,22 @@ function projectMachine(
       poolId: n.poolId,
       parentAllocationId: pool?.parentAllocationId ?? null,
       dependencies: [`machine:${machine.id}`, `pool:${n.poolId}`],
-      admissionMode: n.manualInventory
-        ? ("constant_online_manual_inventory" as const)
-        : ("observed_host" as const),
-      admissionAssurance: result.admissionAssurance,
-      limitations: result.limitations,
       canAdmit: result.allowed,
       disabledReasons: result.reasons,
       available: result.available,
     };
   });
-  const first = nodes.find((n) => n.canAdmit) ?? nodes[0];
-  const result = evaluateMachineAdmission(context, now, first?.id);
+  const result = evaluateMachineAdmission(context, now);
   const root = context.pools.find((p) => p.parentAllocationId === null);
   const currentNodes = new Map(nodes.map((node) => [node.id, node]));
+  const engineEvidence = new Map(topology.map((entry) => [entry.id, entry]));
+  const heldNodes = new Set(
+    context.allocations.map((allocation) => allocation.nodeId),
+  );
+  const activeTopologyNodes = data.nodes.filter(
+    (node) =>
+      engineEvidence.get(node.id)?.retired !== 1n || heldNodes.has(node.id),
+  );
   const localHyperVOnline =
     machine.source === "local" &&
     platform.host_os === "windows" &&
@@ -1385,8 +1321,18 @@ function projectMachine(
   const hostStatus = new HostResourceNode({
     powerLifecycle: platform.power_lifecycle,
     observedPower: platform.observed_power,
-    observationFresh: result.hostObservation.state === "fresh",
     localHyperVOnline,
+    ...(platform.device_registered === 1n
+      ? {
+          deviceSync: {
+            nowMs: deviceObservationNow,
+            lastSeenAtMs:
+              platform.device_last_seen_at_ms === null
+                ? null
+                : integer(platform.device_last_seen_at_ms),
+          },
+        }
+      : {}),
   }).status();
   const allocations = new Map<string, AllocationNodeProjection>();
   for (const row of rows) {
@@ -1453,13 +1399,29 @@ function projectMachine(
       purpose: null,
       claimed: result.usage.get(p.id) ?? zeroResources(),
     })),
-    ...data.nodes.map((node): DependencyEntry => {
+    ...activeTopologyNodes.map((node): DependencyEntry => {
       const runtime = HostEngine.fromBinding(node)?.describe();
       const view = currentNodes.get(node.id);
       const parentAllocationId = view?.parentAllocationId;
+      const native = engineEvidence.get(node.id);
       const facts = {
         connectionVerified: runtime?.connection === "verified",
         health: view?.observedHealth ?? "unknown",
+        nativeRunning:
+          native !== undefined &&
+          native.revision_id === node.connectionRevisionId &&
+          native.engine_seen_at !== null &&
+          isNodeObservationFresh(
+            integer(native.engine_seen_at),
+            deviceObservationNow,
+          ) &&
+          currentDeviceSync({
+            nowMs: deviceObservationNow,
+            lastSeenAtMs:
+              native.device_seen_at === null
+                ? null
+                : integer(native.device_seen_at),
+          }),
         owner: parentAllocationId
           ? allocations.get(parentAllocationId)?.status
           : hostStatus,
@@ -1476,7 +1438,7 @@ function projectMachine(
         parentKey: `pool:${node.poolId}`,
         kind: "node",
         id: node.id,
-        name: node.name,
+        name: view?.name ?? engineDisplayName(node.name),
         purpose: null,
         claimed: zeroResources(),
         runtime,
@@ -1548,22 +1510,24 @@ function projectMachine(
     usageMode: machine.usageMode,
     admission: machine.admission,
     version: machine.version,
-    hostObservation: result.hostObservation,
+    humanPresence: result.humanPresence,
+    deviceBindingRequired:
+      platform.device_enrollment_id === null &&
+      machine.management.deviceBindingRequired === true,
+    deviceEnrollmentId: platform.device_enrollment_id,
+    available: result.available,
     capacity: root?.capacity ?? zeroResources(),
     systemReserve: root?.reserve ?? zeroResources(),
-    humanUsePolicy: result.policy,
-    policySource: context.policy
-      ? ("configured" as const)
-      : result.manual
-        ? ("manual_inventory_frozen_budget" as const)
-        : ("missing" as const),
+    budget: context.budget,
     physicalUsage: result.physicalUsage,
     workloadUsage: result.workloadUsage,
     holds: context.holds.map(({ id, kind, reason }) => ({ id, kind, reason })),
     dependencyTree: tree,
-    shutdownDisabledReasons: result.shutdownReasons,
     canAdmitTenants: nodes.some((n) => n.canAdmit),
-    disabledReasons: nodes.some((n) => n.canAdmit) ? [] : result.reasons,
+    disabledReasons:
+      activeTopologyNodes.length === 0
+        ? ["尚未接入可调度引擎"]
+        : result.reasons,
     nodes,
   };
 }

@@ -12,6 +12,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { TopologyWorkspace } from "./Environments.js";
 import { ManagementConsole } from "./ManagementConsole.js";
+import { MachineEnginesPanel } from "./MachineEnginesPanel.js";
 import { ResourceTopologyCanvas } from "./ResourceTopologyCanvas.js";
 import {
   isInVmTree,
@@ -69,6 +70,89 @@ afterEach(async () => {
   document.body.replaceChildren();
   window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
+});
+
+it("keeps installation choices independent of the selected tab and other installed engines", async () => {
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  vi.spyOn(client.admin.inventory, "machineEngines").mockResolvedValue({
+    installOptions: [
+      {
+        id: "docker:ubuntu-system",
+        family: "docker",
+        provider: "docker",
+        name: "Docker Engine",
+        status: "installed",
+      },
+      {
+        id: "hyperv:native",
+        family: "vm",
+        provider: "hyperv",
+        name: "Hyper-V",
+        status: "available",
+      },
+    ],
+    instances: [
+      {
+        id: "docker:system",
+        provider: "docker",
+        name: "Docker",
+        version: "29.1.3",
+        nativeId: "system",
+        state: "managed",
+        scope: "instance",
+        canAdopt: false,
+        canUninstall: true,
+        nodes: [{ id: runtimeId, name: "Docker", active: true }],
+        retirement: null,
+      },
+    ],
+    docker: { operation: null },
+    vm: { operation: null },
+  });
+  const install = vi
+    .spyOn(client.admin.inventory, "installMachineEngine")
+    .mockResolvedValue({ operationId: runtimeId });
+  const host = await mount(
+    <MachineEnginesPanel
+      client={client}
+      machineId={machineId}
+      connected
+      allowVmSetup
+      navigate={vi.fn()}
+      onChanged={vi.fn()}
+      vmTransport={null}
+    />,
+  );
+  const open = [...host.querySelectorAll("button")].find(
+    (button) => button.textContent === "安装引擎",
+  )!;
+  await act(async () => open.click());
+  const options = host.querySelector('[aria-label="支持的引擎安装方案"]')!;
+  expect(options.textContent).toContain("Docker Engine已安装");
+  expect(options.querySelector('[aria-label="安装 Docker Engine"]')).toBeNull();
+  const hyperv = options.querySelector<HTMLButtonElement>(
+    '[aria-label="安装 Hyper-V"]',
+  )!;
+  expect(hyperv.disabled).toBe(false);
+  await act(async () => hyperv.click());
+  expect(install).toHaveBeenCalledExactlyOnceWith(machineId, "hyperv:native");
+  const engine = host.querySelector('[aria-label="Docker Engine"] li')!;
+  expect(engine.querySelector('a[aria-label="定位节点"] svg')).toBeTruthy();
+  expect(engine.textContent).not.toContain("查看节点");
+  const detach = engine.querySelector<HTMLButtonElement>(
+    "button.warning-button",
+  )!;
+  const uninstall = engine.querySelector<HTMLButtonElement>(
+    "button.danger-button",
+  )!;
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  const retire = vi.spyOn(client.admin.inventory, "retireEngine");
+  await act(async () => detach.click());
+  await act(async () => uninstall.click());
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(retire).not.toHaveBeenCalled();
 });
 
 it("recognizes a VM ancestor through capacity pools and engine nodes", () => {
@@ -354,6 +438,10 @@ it("marks authoritative topology states and distinguishes transitions from a con
       status: { kind: "container", phase: "reclaiming", state: null },
     },
     {
+      ...resource("machine", "unreachable", "Unreachable host", null),
+      status: { kind: "host", phase: "device_unreachable", state: null },
+    },
+    {
       ...resource("node", "unconfirmed", "Unconfirmed engine", null),
       status: {
         kind: "docker_engine",
@@ -378,6 +466,7 @@ it("marks authoritative topology states and distinguishes transitions from a con
     ["stopped", "stopped", "已归还"],
     ["reclaiming", "neutral", "回收中"],
     ["unconfirmed", "neutral", "状态待确认"],
+    ["unreachable", "neutral", "设备失联"],
   ];
   for (const [id, marker, label] of expectations) {
     const card = connected.querySelector(`[data-resource-id="${id}"]`);
@@ -407,7 +496,7 @@ it("marks authoritative topology states and distinguishes transitions from a con
     disconnected.querySelectorAll('[data-status-indicator="neutral"]'),
   ).toHaveLength(nodes.length);
   for (const label of disconnected.querySelectorAll("[data-resource-status]")) {
-    expect(label.textContent).toBe("状态待确认");
+    expect(label.textContent).toBe("控制器连接不可用");
   }
 });
 
@@ -891,28 +980,17 @@ it.each([
       usageMode: "dedicated",
       admission: "enabled",
       version: 1,
-      hostObservation: {
-        state: "missing",
-        humanPresence: "unknown",
-        cpuPercent: null,
-        memoryPercent: null,
-        memoryPressurePercent: null,
-        memoryPressureSource: null,
-        unmanagedActivityHold: null,
-        receivedAtMs: null,
-        probeStatus: null,
-        sessionsComplete: null,
-        interactiveSessionCount: null,
-      },
+      humanPresence: "unknown",
+      deviceBindingRequired: false,
+      deviceEnrollmentId: null,
+      budget: {},
+      available: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
       capacity: resources,
       systemReserve: resources,
-      humanUsePolicy: null,
       source: "local",
       cloudAccountId: null,
-      policySource: "missing",
       physicalUsage: resources,
       workloadUsage: resources,
-      shutdownDisabledReasons: [],
       holds: [],
       dependencyTree: [host, pool, docker, a, b],
       canAdmitTenants: true,
@@ -927,12 +1005,9 @@ it.each([
           parentAllocationId: null,
           dependencies: [host.key, pool.key],
           version: 1,
-          admissionMode: "observed_host",
           canAdmit: true,
           disabledReasons: [],
           available: resources,
-          admissionAssurance: "complete_host",
-          limitations: [],
         },
       ],
     };
@@ -1105,7 +1180,11 @@ it.each([
         expect.any(Number),
         expect.any(Number),
       );
-      expect(overview?.querySelector("button")).toBeNull();
+      expect(
+        overview
+          ?.querySelector('.profile-heading [role="switch"]')
+          ?.getAttribute("aria-checked"),
+      ).toBe("true");
       expect(overview?.querySelector("select")).toBeNull();
       const engineRange = overview?.querySelector<HTMLInputElement>(
         'input[type="radio"][value="3600000"]',
@@ -1234,7 +1313,8 @@ it.each([
         '[aria-label="整机 Profile 总览"]',
       )!;
       expect(
-        closedOverview.querySelector("h3 + p[role=status]")?.textContent,
+        closedOverview.querySelector(".profile-heading [role=status]")
+          ?.textContent,
       ).toBe("已关闭");
       expect(
         closedOverview.querySelector(".profile-time-range, figure"),
@@ -1255,35 +1335,37 @@ it("retires the open device and scopes offline fallback to that archived device"
     auth: { kind: "cookie", csrfToken: () => "" },
     fetch: async () => new Response(null, { status: 503 }),
   });
-  const host = resource("machine", machineId, "Ubuntu QA", null);
+  const host = {
+    ...resource("machine", machineId, "Ubuntu QA", null),
+    status: {
+      kind: "host",
+      phase: "running",
+      state: ResourceNodeState.Running,
+    } as const,
+    runtime: {
+      kind: "os",
+      os: "linux",
+      architecture: "arm64",
+      release: "Ubuntu 24.04 LTS",
+    } as const,
+  };
   const machine: Machine = {
     machineId,
     name: host.name,
     source: "local",
     cloudAccountId: null,
-    usageMode: "shared",
+    usageMode: "dedicated",
     admission: "enabled",
     version: 1,
-    hostObservation: {
-      state: "missing",
-      humanPresence: "unknown",
-      cpuPercent: null,
-      memoryPercent: null,
-      memoryPressurePercent: null,
-      memoryPressureSource: null,
-      unmanagedActivityHold: null,
-      receivedAtMs: null,
-      probeStatus: null,
-      sessionsComplete: null,
-      interactiveSessionCount: null,
-    },
+    humanPresence: "unknown",
+    deviceBindingRequired: false,
+    deviceEnrollmentId: null,
+    budget: {},
+    available: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
     capacity: resources,
     systemReserve: resources,
-    humanUsePolicy: null,
-    policySource: "missing",
     physicalUsage: resources,
     workloadUsage: resources,
-    shutdownDisabledReasons: [],
     holds: [],
     dependencyTree: [host],
     canAdmitTenants: true,
@@ -1298,6 +1380,8 @@ it("retires the open device and scopes offline fallback to that archived device"
     name: host.name,
     mode: null,
     state: "registered",
+    deviceService: true,
+    remoteSsh: true,
     affectedTickets: [],
     pendingAllocations: 0,
   };
@@ -1308,12 +1392,151 @@ it("retires the open device and scopes offline fallback to that archived device"
     providers: [],
   });
   vi.spyOn(client.admin.inventory, "hostRetirements").mockImplementation(
-    async () => [retirement],
+    async () => [{ ...retirement, name: machine.name }],
   );
+  vi.spyOn(client.admin.inventory, "deviceInventory").mockResolvedValue({
+    lastSeenAtMs: 1796539200000,
+    snapshot: {
+      name: "ubuntu-test",
+      os: "linux",
+      version: "Ubuntu 24.04 LTS",
+      architecture: "arm64",
+      cpu: "ARM virtual CPU",
+      logicalCpu: 2,
+      memoryMiB: 2048,
+      diskMiB: 4096,
+      addresses: [],
+      backends: ["docker"],
+      collectedAt: "2026-12-06T12:00:00.000Z",
+      dockerEngines: [
+        { nativeId: "engine", source: "Docker", version: "29.5.2" },
+      ],
+    },
+  });
+  vi.spyOn(client.admin.inventory, "machineEngines").mockResolvedValue({
+    installOptions: [],
+    docker: { operation: null },
+    vm: { operation: null },
+    instances: [
+      {
+        id: "docker:engine",
+        provider: "docker",
+        name: "Docker",
+        version: "29.5.2",
+        nativeId: "engine",
+        state: "discovered",
+        scope: "instance",
+        canAdopt: true,
+        canUninstall: false,
+        nodes: [],
+        retirement: null,
+      },
+    ],
+  });
+  vi.spyOn(client.admin.inventory, "devicePower").mockResolvedValue({
+    connected: true,
+    shutdown: true,
+    restart: true,
+    wake: false,
+    forceShutdown: false,
+    forceRestart: false,
+    restorePower: false,
+    policyStatus: "disabled",
+    protection: null,
+    affectedAllocations: 0,
+    graceUntilMs: null,
+    idleSinceMs: null,
+  });
+  vi.spyOn(client.remote, "desktopProtocol").mockResolvedValue(null);
+  vi.spyOn(client.remote, "desktopConfiguration").mockResolvedValue({
+    protocol: null,
+    setupProtocol: "vnc",
+  });
+  vi.spyOn(client.systemProfiles, "status").mockResolvedValue({
+    available: true,
+    enabled: false,
+    intervalSeconds: 5,
+    release: null,
+    latestAtMs: null,
+    processId: null,
+    failure: null,
+  });
+  const environmentRequests = vi.spyOn(
+    client.admin.inventory,
+    "engineEnvironments",
+  );
+  const rename = vi
+    .spyOn(client.admin.inventory, "renameMachine")
+    .mockImplementation(async (id, name) => {
+      host.name = machine.name = name;
+      return { machineId: id, name };
+    });
+  const policy = {
+    preference: "regular",
+    energySaving: false,
+    idleMinutes: 30,
+    graceMinutes: 5,
+    wol: null,
+    acRecoveryFallback: null,
+  } as const;
+  const wolOptions = [
+    {
+      name: "en0",
+      address: "192.0.2.2",
+      prefix: 24,
+      macAddress: "12:34:56:78:90:ab",
+      broadcastAddress: "192.0.2.255",
+      automatic: true,
+      relayName: "Studio",
+      magic: true,
+    },
+    {
+      name: "en1",
+      address: "192.0.3.3",
+      prefix: 24,
+      macAddress: "12:34:56:78:90:ac",
+      broadcastAddress: "192.0.3.255",
+      automatic: false,
+    },
+  ];
+  vi.spyOn(client.admin.inventory, "powerSettings").mockResolvedValue({
+    ...policy,
+    reportedAcRecovery: null,
+    wolOptions,
+  });
+  const updatePower = vi
+    .spyOn(client.admin.inventory, "updatePowerSettings")
+    .mockImplementation(async (_, settings) => ({
+      ...policy,
+      preference: settings.preference,
+      energySaving: settings.energySaving,
+      wol: settings.wol,
+      reportedAcRecovery: null,
+      acRecoveryFallback: settings.acRecoveryFallback,
+      wolOptions,
+    }));
+  const setUsageMode = vi
+    .spyOn(client.admin.inventory, "setMachineUsageMode")
+    .mockImplementation(async (id, mode) => {
+      machine.usageMode = mode;
+      return { machineId: id, usageMode: mode };
+    });
+  const changeAdmission = vi
+    .spyOn(client.admin.management, "admission")
+    .mockImplementation(async (_kind, id, update) => {
+      machine.admission = update.admission;
+      machine.version += 1;
+      return { id, version: machine.version };
+    });
   const retire = vi
     .spyOn(client.admin.inventory, "retireHost")
     .mockImplementation(async () => {
-      retirement = { ...retirement, state: "retired", mode: "normal" };
+      retirement = {
+        ...retirement,
+        name: machine.name,
+        state: "retired",
+        mode: "normal",
+      };
       return retirement;
     });
   window.history.replaceState(
@@ -1333,11 +1556,294 @@ it("retires the open device and scopes offline fallback to that archived device"
     />,
   );
   const inspector = () => view.querySelector(".resource-inspector")!;
+  expect(inspector().textContent).toContain("使用方式完全托管");
+  expect(
+    [...inspector().querySelectorAll("h3")].map(
+      (heading) => heading.textContent,
+    ),
+  ).toEqual(["硬件信息", "软件信息", "配置信息", "远程控制", "Profile 总览"]);
+  expect(
+    inspector().querySelector('[aria-label="硬件信息"]')?.textContent,
+  ).toContain("2048 MiB");
+  expect(
+    inspector().querySelector('[aria-label="软件信息"]')?.textContent,
+  ).toContain("Docker · 29.5.2");
+  expect(
+    inspector().querySelector('[aria-label="配置信息"]')?.textContent,
+  ).toContain("最近同步");
+  expect(
+    inspector().querySelector('[aria-label="已打开的会话"]')?.childElementCount,
+  ).toBe(0);
+  expect(
+    inspector().querySelector('button[aria-label="新建 SSH 会话"]')
+      ?.textContent,
+  ).toBe("SSH");
+  expect(inspector().textContent).not.toMatch(
+    /现场使用|创建 Docker 容器|创建虚拟机/,
+  );
+  expect(environmentRequests).not.toHaveBeenCalled();
   const config = [
     ...inspector().querySelectorAll<HTMLButtonElement>('[role="tab"]'),
   ].find((button) => button.textContent === "配置")!;
   await act(async () => config.click());
+  const settings = inspector().querySelector(
+    '[role="tabpanel"]:not([hidden])',
+  )!;
+  const [operations, configuration, powerSettings, remoteManagement, engines] =
+    settings.querySelectorAll(":scope > section");
+  expect(
+    [...settings.querySelectorAll(":scope > section > h3")].map(
+      (heading) => heading.textContent,
+    ),
+  ).toEqual(["设备操作", "设备配置", "电源与策略", "远程管理"]);
+  expect(
+    [...operations!.querySelectorAll("button")].map(
+      (button) => button.textContent,
+    ),
+  ).toEqual(["关机", "重启", "接单", "反注册", "强制反注册"]);
+  expect(operations!.querySelectorAll("button:disabled")).toHaveLength(0);
+  expect(
+    operations!
+      .querySelector('[role="switch"][aria-label^="关机"]')
+      ?.getAttribute("aria-checked"),
+  ).toBe("true");
+  expect(operations!.querySelector("button.warning-button")?.textContent).toBe(
+    "反注册",
+  );
+  expect(operations!.querySelector("button.danger-button")?.textContent).toBe(
+    "强制反注册",
+  );
+  const editName = () =>
+    configuration!.querySelector<HTMLButtonElement>(
+      'button[aria-label="编辑机器名"]',
+    )!;
+  const nameField = () =>
+    configuration!.querySelector<HTMLInputElement>(
+      'input[aria-label="机器名"]',
+    );
+  expect(configuration!.textContent).toContain("Ubuntu QA");
+  expect(configuration!.textContent).not.toMatch(/保存名称|保存使用方式/);
+  expect(nameField()).toBeNull();
+  await act(async () => editName().click());
+  expect(document.activeElement).toBe(nameField());
+  const typeName = async (name: string) =>
+    act(async () => {
+      const input = nameField()!;
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!.call(input, name);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  const key = async (key: string, isComposing = false) =>
+    act(async () => {
+      nameField()!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key,
+          bubbles: true,
+          isComposing,
+          cancelable: true,
+        }),
+      );
+    });
+  await typeName("   ");
+  await key("Enter");
+  expect(nameField()?.getAttribute("aria-invalid")).toBe("true");
+  expect(configuration!.querySelector('[role="alert"]')?.textContent).toContain(
+    "机器名",
+  );
+  await typeName(" Ubuntu QA 新 ");
+  await key("Enter", true);
+  expect(rename).not.toHaveBeenCalled();
+  await key("Escape");
+  expect(nameField()).toBeNull();
+  await act(async () => editName().click());
+  expect(nameField()?.value).toBe("Ubuntu QA");
+  await key("Enter");
+  expect(rename).not.toHaveBeenCalled();
+  expect(nameField()).toBeNull();
+  expect(powerSettings!.getAttribute("aria-label")).toBe("电源与策略");
+  expect(remoteManagement!.textContent).toContain("VNC未开通");
+  expect(remoteManagement!.querySelector("button")?.textContent).toBe(
+    "开通 VNC",
+  );
+  expect(engines?.getAttribute("aria-label")).toBe("引擎");
+  expect(
+    engines?.querySelector('[aria-label="Docker Engine"]')?.textContent,
+  ).toContain("29.5.2");
+  expect(
+    engines?.querySelector('[aria-label="Docker Engine"] button')?.textContent,
+  ).toBe("接管");
+  const vmTab = engines?.querySelector<HTMLInputElement>('input[value="vm"]');
+  await act(async () => vmTab?.click());
+  expect(
+    engines?.querySelector('[aria-label="VM Engine"]')?.textContent,
+  ).toContain("暂无发现或已接管的引擎");
+  const admission = operations!.querySelector<HTMLButtonElement>(
+    '[role="switch"][aria-label="接单"]',
+  )!;
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  await act(async () => admission.click());
+  expect(confirm).toHaveBeenCalledWith("关闭接单（Ubuntu QA）？");
+  expect(changeAdmission).not.toHaveBeenCalled();
+  expect(admission.getAttribute("aria-checked")).toBe("true");
+  confirm.mockReturnValueOnce(true);
+  await act(async () => admission.click());
+  expect(changeAdmission).toHaveBeenCalledExactlyOnceWith(
+    "machines",
+    machineId,
+    expect.objectContaining({ admission: "disabled", expectedVersion: 1 }),
+    expect.any(String),
+  );
+  expect(admission.getAttribute("aria-checked")).toBe("false");
+  await act(async () => admission.click());
+  expect(confirm).toHaveBeenLastCalledWith("开启接单（Ubuntu QA）？");
+  expect(changeAdmission).toHaveBeenCalledTimes(1);
+  confirm.mockReturnValueOnce(true);
+  await act(async () => admission.click());
+  expect(changeAdmission).toHaveBeenLastCalledWith(
+    "machines",
+    machineId,
+    expect.objectContaining({ admission: "enabled", expectedVersion: 2 }),
+    expect.any(String),
+  );
+  expect(admission.getAttribute("aria-checked")).toBe("true");
+  const setting = (value: string) =>
+    settings.querySelector<HTMLInputElement>(
+      `input[type="radio"][value="${value}"]`,
+    )!;
+  expect(setting("dedicated").checked).toBe(true);
+  expect(setting("regular").checked).toBe(true);
+  expect(powerSettings!.querySelector("fieldset > p.muted")).toBeNull();
+  expect(setting("unknown").checked).toBe(true);
+  const help = powerSettings!.querySelector<HTMLButtonElement>(
+    '[aria-label="来电自启说明"]',
+  )!;
+  expect(powerSettings!.textContent).not.toContain("设备未上报");
+  await act(async () => help.focus());
+  const tip = powerSettings!.querySelector('[role="tooltip"]')!;
+  expect(tip.textContent).toContain("不会修改 BIOS");
+  expect(help.getAttribute("aria-describedby")).toBe(tip.id);
+  await act(async () => {
+    help.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+  });
+  expect(powerSettings!.querySelector('[role="tooltip"]')).toBeNull();
+  await act(async () => help.click());
+  expect(powerSettings!.querySelector('[role="tooltip"]')).not.toBeNull();
+  await act(async () => help.blur());
+  expect(powerSettings!.querySelector('[role="tooltip"]')).toBeNull();
+  expect(updatePower).not.toHaveBeenCalled();
+  await act(async () => setting("shared").click());
+  expect(setting("shared").checked).toBe(true);
+  await act(async () =>
+    powerSettings!
+      .querySelector<HTMLButtonElement>('[aria-label="节能托管"]')!
+      .click(),
+  );
+  await act(async () => setting("standby").click());
+  expect(updatePower).toHaveBeenCalledExactlyOnceWith(machineId, {
+    ...policy,
+    preference: "standby",
+  });
+  expect(setting("standby").checked).toBe(true);
+  const wolSwitch = () =>
+    powerSettings!.querySelector<HTMLButtonElement>(
+      '[role="switch"][aria-label="局域网唤醒 · WOL"]',
+    )!;
+  expect(wolSwitch().getAttribute("aria-checked")).toBe("false");
+  expect(powerSettings!.textContent).not.toContain("配置 WOL");
+  await act(async () => wolSwitch().click());
+  expect(updatePower).toHaveBeenLastCalledWith(machineId, {
+    ...policy,
+    preference: "standby",
+    wol: { mode: "auto" },
+  });
+  expect(wolSwitch().getAttribute("aria-checked")).toBe("true");
+  expect(powerSettings!.textContent).toContain("自动选择 · en0");
+  expect(powerSettings!.textContent).toContain("预计发送端 · Studio");
+  expect(powerSettings!.textContent).toContain("192.0.2.255");
+  const advanced = powerSettings!.querySelector<HTMLSelectElement>(
+    ".wol-settings select",
+  )!;
+  await act(async () => {
+    advanced.value = "1";
+    advanced.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () =>
+    powerSettings!
+      .querySelector<HTMLButtonElement>(
+        ".wol-settings .workbench-toolbar button",
+      )!
+      .click(),
+  );
+  expect(updatePower).toHaveBeenLastCalledWith(machineId, {
+    ...policy,
+    preference: "standby",
+    wol: { macAddress: "12:34:56:78:90:ac", broadcastAddress: "192.0.3.255" },
+  });
+  await act(async () => wolSwitch().click());
+  const disabledRoute = {
+    macAddress: "12:34:56:78:90:ac",
+    broadcastAddress: "192.0.3.255",
+    disabled: true,
+  };
+  expect(updatePower).toHaveBeenLastCalledWith(machineId, {
+    ...policy,
+    preference: "standby",
+    wol: disabledRoute,
+  });
+  expect(wolSwitch().getAttribute("aria-checked")).toBe("false");
+  await act(async () => wolSwitch().click());
+  expect(powerSettings!.textContent).toContain("指定网卡 · en1");
+  await act(async () => wolSwitch().click());
+  expect(
+    powerSettings!
+      .querySelector('[aria-label="节能托管"]')
+      ?.getAttribute("aria-checked"),
+  ).toBe("true");
+  await act(async () =>
+    powerSettings!
+      .querySelector<HTMLButtonElement>('button[type="submit"]')!
+      .click(),
+  );
+  expect(updatePower).toHaveBeenLastCalledWith(machineId, {
+    ...policy,
+    preference: "standby",
+    energySaving: true,
+    wol: disabledRoute,
+  });
+  await act(async () => setting("lastState").click());
+  expect(updatePower).toHaveBeenLastCalledWith(machineId, {
+    ...policy,
+    preference: "standby",
+    energySaving: true,
+    wol: disabledRoute,
+    acRecoveryFallback: "lastState",
+  });
+  expect(setting("lastState").checked).toBe(true);
+  await act(async () => setting("unknown").click());
+  expect(setting("unknown").checked).toBe(true);
+  await act(async () => editName().click());
+  await typeName("  Ubuntu QA 新  ");
+  await key("Enter");
+  expect(rename).toHaveBeenCalledExactlyOnceWith(machineId, "Ubuntu QA 新");
+  expect(nameField()).toBeNull();
+  expect(configuration!.textContent).toContain("Ubuntu QA 新");
+  expect(inspector().querySelector("h2")?.textContent).toBe("Ubuntu QA 新");
+  expect(setUsageMode).toHaveBeenCalledExactlyOnceWith(machineId, "shared");
+  expect(inspector().textContent).toContain("出租额度");
   expect(inspector().querySelector("a[download]")).toBeNull();
+  await act(async () =>
+    operations!
+      .querySelector<HTMLButtonElement>("button.danger-button")!
+      .click(),
+  );
+  expect(confirm).toHaveBeenLastCalledWith(
+    expect.stringContaining("Ubuntu QA 新"),
+  );
+  expect(retire).not.toHaveBeenCalled();
   const normal = [...inspector().querySelectorAll("button")].find(
     (button) => button.textContent === "反注册",
   )!;

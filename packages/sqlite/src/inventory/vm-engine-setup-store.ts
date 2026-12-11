@@ -52,13 +52,12 @@ export class SQLiteVmEngineSetupStore {
     machineId: string,
     actor: string,
     now: number,
+    selected: NonNullable<VmEngineSetupView["provider"]>,
     assets?: VmEngineAssets,
   ) {
-    const view = await this.read(machineId);
-    if (!view.provider) throw new ApplicationError("invalid_request");
     const receipt: VmEngineSetupReceipt = {
       id: randomUUID(),
-      provider: view.provider,
+      provider: selected,
       phase: "waiting_for_device",
       ownership: null,
       nodeId: null,
@@ -71,6 +70,9 @@ export class SQLiteVmEngineSetupStore {
         json_object('actor',?,'enrollmentId',e.id,'hostIdentity',e.host_identity,'runtimeIdentityId',?,'assets',json(?)),?,?,?,?
        FROM machines m ${enrolled} JOIN installations i ON i.singleton=1
        WHERE m.id=? AND m.source='local' AND h.machine_id IS NULL AND ${provider}=?
+       AND NOT EXISTS(SELECT 1 FROM operations retire JOIN nodes n ON n.id=retire.node_id
+         WHERE n.machine_id=m.id AND n.backend_kind=(${provider}) AND retire.kind='node.engine_retire'
+           AND retire.state IN('planned','running') AND json_extract(retire.intent_json,'$.action')='uninstall')
        ON CONFLICT(dedup_key) DO UPDATE SET state='planned',next_check_at_ms=excluded.next_check_at_ms,
         updated_at_ms=excluded.updated_at_ms,version=operations.version+1,
         intent_json=CASE WHEN json_extract(operations.result_json,'$.phase')='retired' OR
@@ -86,7 +88,7 @@ export class SQLiteVmEngineSetupStore {
         receipt.id,
         kind,
         key + machineId,
-        createHash("sha256").update(view.provider).digest("hex"),
+        createHash("sha256").update(selected).digest("hex"),
         actor,
         randomUUID(),
         JSON.stringify(assets ?? null),
@@ -95,11 +97,11 @@ export class SQLiteVmEngineSetupStore {
         now,
         now,
         machineId,
-        view.provider,
+        selected,
       ],
     );
     const saved = (await this.read(machineId)).operation;
-    if (!saved) throw new ApplicationError("conflict");
+    if (saved?.provider !== selected) throw new ApplicationError("conflict");
     return saved;
   }
 

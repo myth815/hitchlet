@@ -66,7 +66,7 @@ export function VmDeviceTransportPanel({
   if (!data?.length && !readError) return null;
   return (
     <section className="admin-card" aria-label="虚拟化引擎连接">
-      <h3>虚拟化引擎连接</h3>
+      <h4>虚拟化引擎连接</h4>
       {data?.some((connection) => connection.transport === "http") ? (
         <p className="muted">
           切换前先停止旧 HTTP Runtime，避免两个进程同时写入本机账本。
@@ -83,7 +83,6 @@ export function VmDeviceTransportPanel({
             adoptableDevices,
             cleanupOnly,
             retired,
-            sshHandoff,
           }) => {
             const selected = adoptableDevices?.find(
               (device) => device.enrollmentId === selectedDevices[connectionId],
@@ -106,20 +105,6 @@ export function VmDeviceTransportPanel({
                         ? "设备通道"
                         : "HTTP Runtime"}
                 </span>{" "}
-                {sshHandoff ? (
-                  <span>
-                    ·{" "}
-                    {
-                      {
-                        waiting: "旧 SSH 授权待清理",
-                        completed: "旧 SSH 登记已清理",
-                        preserved: "旧 SSH 授权已解除，本机账号已保留",
-                        manual_cleanup:
-                          "旧 SSH 授权已归档，请在目标机运行兜底清理命令",
-                      }[sshHandoff]
-                    }
-                  </span>
-                ) : null}
                 {adoptableDevices === undefined && channel !== "ready" ? (
                   <span>· {channelLabel[channel]} </span>
                 ) : null}

@@ -6,6 +6,10 @@ const [packageName] = process.argv.slice(2);
 const buildDirectories = {
   ...PACKAGE_DIRS,
   "@hitchlet/backend": "apps/backend",
+  "@hitchlet/runtime-agent": "apps/runtime-agent",
+  "@hitchlet/inventory": "packages/inventory",
+  "@hitchlet/capacity": "packages/capacity",
+  "@hitchlet/sqlite": "packages/sqlite",
 };
 const packageDirectory = buildDirectories[packageName];
 if (!packageDirectory) {

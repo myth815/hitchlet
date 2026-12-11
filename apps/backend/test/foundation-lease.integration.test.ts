@@ -1,3 +1,4 @@
+import { beforeEnergy } from "./ledger-before-energy.js";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -1924,6 +1925,7 @@ it.each([
        DROP TRIGGER active_native_runtime_unique;
        DROP INDEX nodes_runtime_membership;
        DROP TABLE host_retirements;
+       ${beforeEnergy.join(";")};
        DROP TABLE host_enrollments;
                 ALTER TABLE installations DROP COLUMN controller_origin; DELETE FROM schema_migrations WHERE version>=13;
                 PRAGMA user_version=12;`);

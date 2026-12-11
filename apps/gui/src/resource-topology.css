@@ -839,3 +839,253 @@
 .cloud-account-editor {
   margin: 8px 0;
 }
+
+.device-remote-session-list {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.device-remote-session-list:empty {
+  margin: 0;
+}
+
+.device-remote-heading {
+  justify-content: space-between;
+  margin-block-end: 8px;
+}
+
+.device-remote-heading h3 {
+  margin: 0;
+}
+
+.device-remote-protocols {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+
+.device-remote-protocols .secondary-button {
+  min-height: 28px;
+  padding: 3px 8px;
+}
+
+.host-action-switch {
+  --switch-width: 30px;
+  --switch-height: 18px;
+  --switch-thumb: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-action-feedback {
+  order: 1;
+  flex: 1 0 100%;
+  margin: 0;
+}
+
+.host-configuration-field {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block-end: 8px;
+}
+
+.host-configuration-field label {
+  display: flex;
+  align-items: center;
+  flex: 1 1 160px;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.host-configuration-field :is(input, select) {
+  flex: 1;
+  min-width: 0;
+}
+
+.host-configuration-field p {
+  flex: 1 0 100%;
+  margin: 0;
+}
+
+.host-setting-row {
+  display: grid;
+  grid-template-columns: 4em minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.host-machine-name {
+  margin-block-end: 8px;
+  min-block-size: 32px;
+}
+
+.host-machine-name input {
+  min-inline-size: 0;
+}
+
+.host-machine-name [role="alert"] {
+  grid-column: 2;
+  margin: 0;
+  color: var(--danger);
+}
+
+.host-machine-alias {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.host-name-edit,
+.setting-tip-trigger {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  inline-size: 28px;
+  block-size: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+}
+
+.host-name-edit:hover:not(:disabled),
+.setting-tip-trigger:is(:hover, :focus-visible) {
+  color: var(--accent);
+  background: var(--hover);
+}
+
+.host-setting-tabs {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(max-content, 1fr);
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 9px;
+  background: var(--surface);
+}
+
+.ac-recovery-setting {
+  container-type: inline-size;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.setting-tip {
+  display: inline-flex;
+}
+
+.setting-tip [role="tooltip"] {
+  position: absolute;
+  z-index: 1;
+  inset-inline-end: 0;
+  inset-block-end: calc(50% + 14px);
+  width: min(100%, 22em);
+  box-sizing: border-box;
+  padding: 8px 12px;
+  border: 1px solid var(--layer-stroke);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow-low);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.ac-recovery-setting .host-setting-tabs {
+  grid-auto-columns: auto;
+}
+
+@container (max-width: 420px) {
+  .ac-recovery-setting .host-setting-tabs {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.host-setting-tabs label {
+  position: relative;
+  display: grid;
+  cursor: pointer;
+}
+
+.host-setting-tabs input {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  opacity: 0;
+}
+
+.host-setting-tabs span {
+  display: grid;
+  place-items: center;
+  text-align: center;
+  padding: 5px 3px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.host-setting-tabs label:hover input:enabled + span,
+.host-setting-tabs input:checked + span {
+  background: var(--hover);
+  color: var(--accent);
+}
+
+.host-setting-tabs input:checked + span {
+  border-color: var(--layer-stroke);
+}
+
+.host-setting-tabs input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.host-setting-tabs input:disabled + span {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.host-power-configuration fieldset {
+  margin: 0;
+  padding: 0;
+  border: none;
+  min-inline-size: 0;
+  display: grid;
+  gap: 10px;
+}
+.host-power-configuration summary {
+  cursor: pointer;
+  margin-block: 5px;
+}
+.host-power-configuration details[open] {
+  display: grid;
+  gap: 8px;
+}
+
+.wol-settings {
+  display: grid;
+  min-inline-size: 0;
+  gap: 8px;
+}
+
+.wol-facts {
+  display: grid;
+  gap: 3px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}

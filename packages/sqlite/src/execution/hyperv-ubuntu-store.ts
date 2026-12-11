@@ -1,3 +1,4 @@
+import { hostAvailableSql } from "../inventory/host-power.js";
 import type { PlacedPlatformTicket } from "@hitchlet/contracts/ticket-admission";
 import { randomUUID } from "node:crypto";
 import {
@@ -88,7 +89,7 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
           AND n.observed_health='healthy' AND n.observed_at_ms>?-${NODE_OBSERVATION_MAX_AGE_MS} AND n.observed_at_ms<=?
           AND json_extract(n.config_json,'$.executionMode')='hyperv'
           AND m.host_os='windows' AND m.architecture='amd64' AND m.source='local'
-          AND m.admission='enabled' AND m.observed_power='on'
+          AND m.admission='enabled' AND ${hostAvailableSql("m")}
           AND v.status IN ('draft','validating','published')`,
       [input.imageVersionId, input.networkProfileId, input.nodeId, now, now],
     );

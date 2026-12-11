@@ -1,3 +1,4 @@
+import { SmartPlugs } from "./SmartPlugs.js";
 import {
   ArchivedHostCleanup,
   HostEnrollmentPanel,
@@ -717,6 +718,7 @@ function InstallationOverview({
 
 /** Display authoritative host and child claims and keep maintenance in the environment page. */
 export function TopologyWorkspace({
+  visible: isVisible = true,
   client,
   route,
   navigate,
@@ -727,6 +729,7 @@ export function TopologyWorkspace({
   rootActions,
   onUnauthorized,
 }: {
+  visible?: boolean;
   client: HitchletClient;
   route: WorkspaceRoute;
   navigate: Navigate;
@@ -880,7 +883,11 @@ export function TopologyWorkspace({
   }
 
   return (
-    <div className="resource-workspace" data-inspector-open={!!selection}>
+    <div
+      className="resource-workspace"
+      data-inspector-open={!!selection}
+      hidden={!isVisible}
+    >
       <section className="resource-canvas" aria-label="资源拓扑">
         <ResourceTopologyCanvas
           items={visible}
@@ -1085,6 +1092,15 @@ export function TopologyWorkspace({
                 content: (
                   <HostEnrollmentPanel
                     client={client}
+                    disabled={!canWrite || !connected}
+                  />
+                ),
+              },
+              {
+                id: "peripherals",
+                content: (
+                  <SmartPlugs
+                    inventory={client.admin.inventory}
                     disabled={!canWrite || !connected}
                   />
                 ),

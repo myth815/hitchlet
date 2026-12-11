@@ -1,6 +1,5 @@
 import { MaintenanceHoldInputSchema, type MaintenanceHoldReceipt } from "@hitchlet/contracts/admin";
 import { ApplicationError, AuthFailure } from "@hitchlet/contracts/application-errors";
-import { PowerExecutionLifecycle, type PowerMaintenanceHoldReleaseEffect } from "./power/power-execution.js";
 
 /** Authenticated consumer acting on a collaborator maintenance hold. */
 export interface HoldActor
@@ -73,8 +72,6 @@ export interface HoldReleaseWrite
     readonly requestId: string;
     /** Trusted Controller time in epoch milliseconds. */
     readonly now: number;
-    /** Discarded idle power decision associated with the release. */
-    readonly invalidation: PowerMaintenanceHoldReleaseEffect;
 }
 
 /** Facts and atomic operations required by the maintenance hold lifecycle. */
@@ -119,8 +116,6 @@ export interface MaintenanceHoldStore
 /** Manages owner-bound collaborator maintenance holds and their original receipts. */
 export class MaintenanceHoldService
 {
-    /** Coordinates the power effect committed with a hold release. */
-    private readonly lifecycle: PowerExecutionLifecycle = new PowerExecutionLifecycle();
 
     /**
      * Sets up maintenance hold operations with the existing power lifecycle.
@@ -242,13 +237,6 @@ export class MaintenanceHoldService
             return row;
         }
         const now: number = this.now();
-        const invalidation: PowerMaintenanceHoldReleaseEffect = this.lifecycle.invalidateIdleForMaintenanceHold({
-            machineId: input.machineId,
-            consumerId: input.actor.consumerId,
-            requestId: input.requestId,
-            conditionKey: `maintenance-hold-release:${input.holdId}`,
-            now,
-        });
         try
         {
             await this.store.release({
@@ -257,7 +245,6 @@ export class MaintenanceHoldService
                 consumerId: input.actor.consumerId,
                 requestId: input.requestId,
                 now,
-                invalidation,
             });
         }
         catch (error)

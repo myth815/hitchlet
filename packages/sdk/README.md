@@ -46,32 +46,15 @@ await client.ticketDelegations.recall(parentTicketId, receipt.ticketId);
 
 The persistence callback receives `parentTicketId`, `request`, and `idempotencyKey` before the grant is sent. For a lost response, recover those same values from durable storage or `ComputeClientError.recovery.preparedDelegation` and pass them to `grant` again. The receipt echoes the original key. `recall` begins return of the child and its descendants. Use `list` to observe the child's phase while cleanup finishes.
 
-管理端通过 `client.admin.machines()` / `machineDryRun(machineId)` 读取机器、
-Node、容量池和活跃 Allocation 依赖树。`previewHumanUsePolicy(machineId,
-{expectedVersion, policy})` 只预演，`updateHumanUsePolicy(machineId, body, key)`
-以版本 CAS 保存；`updateNodeAdmissionMode(nodeId, {expectedVersion, mode, reason}, key)`
-显式选择 `observed_host` 或常开手工预算试用。这两个写入使用管理恢复白名单：在 `onManagementPrepared` 保存原请求，响应丢失后以 `resumeManagement(command)` 原版本/body/key恢复。写命令不自动重试；不能用新版本重放旧意图。策略中 `systemReserve` 已含
-`humanReserved`，attended/unattendedMaximum 指物理根池占用包络（含底座），
-不对嵌套子池再扣一次。partial Host 仅在明确有限有人预算下准入且显示未知负载；
-人工试用与这种可信观测路径有独立解释，均不宣称支持自动电源或离线截止。
+管理端使用 `client.admin.machines()` 读取设备、引擎和容量池。通过
+`updateMachineBudget(machineId, { expectedVersion, systemReserve, budget })`
+保存出租上限、系统保留及可选的人机共用规则。预算写入保留已预留的占用。
+用 `bindMachineDevice(machineId, enrollmentId)` 将新登记的 Go 设备手动接回原账本。
+压力数据通过 Profile 查询。
 
-`client.admin.powerConfiguration(machineId)` returns the strict management power
-projection. `previewPowerPolicy` and `updatePowerPolicy` accept
-`{expectedVersion, policy}`; only the latter persists. `updatePowerCapabilities`
-accepts `{expectedMachineVersion, conclusions}` with unsupported/unverified values
-only. `updateSmartPlugBinding` accepts `{expectedMachineVersion, binding|null}`;
-the binding uses exact device ID/MAC and fixed endpoint/secret-version references,
-never plaintext credentials. `powerPreviews`, `powerPreview`, `startPowerPreview`
-and `advancePowerPreview` expose persistent, explicitly synthetic cycles. Advance
-uses `{expectedVersion,event}`; events are evaluate/cancel, simulated local
-shutdown acceptance, simulated off confirmation, bounded wake, or exact plug
-readback/off-result-unknown. All are admin-only; writes take an explicit key and
-are not automatically retried. Query the original cycle/configuration after an
-uncertain response. D22a never sends real power commands, marks hardware verified,
-changes real Machine power/admission, or creates a real Agent receipt. Restore
-supply responsibility survives cancellation, policy changes and restart with its
-original minimum 600-second off deadline. See design section13 for the full schema
-and dry-run/actual execution boundary.
+`client.admin.inventory.powerSettings(machineId)` 读取策略。`updatePowerSettings(machineId, settings)` 保存调度偏好、节能计时和外设绑定。令牌只在绑定或更换时提交，读取设置时不返回。`powerSamples(machineId, minutes)` 返回整机功率历史，空读数代表缺测。
+
+`devicePower(id, scope)` 返回可执行动作及原因。`requestDevicePower(id, action, scope)` 提交一次请求。`scope` 默认为 `machines`，对已交付的子环境用 `environments` 和原 Allocation ID。丢失回执后读取现状，写入不会自动重试。详见 [Environment 电源操作](../../docs/ENVIRONMENT-POWER.md)。
 
 授权紧急吊销通过 `profileRevisions(kind, profileId)` 选择当前或历史不可变修订，
 `previewGrantRevocation({profileKind, profileRevisionId, expectedProfileVersion, reason})`

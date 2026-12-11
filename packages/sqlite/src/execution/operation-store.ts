@@ -1,3 +1,4 @@
+import { hostAvailableSql } from "../inventory/host-power.js";
 import {
   retiredGuestAccessRevokedSql,
   retiredGuestParentProofSql,
@@ -79,7 +80,7 @@ const provisionAdmissionFence = `EXISTS (
           SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id
           JOIN provider_connections pc ON pc.id=n.provider_connection_id
            WHERE n.id=a.node_id
-             AND n.admission='enabled' AND m.admission='enabled' AND m.observed_power='on' AND n.observed_health='healthy'
+             AND n.admission='enabled' AND m.admission='enabled' AND ${hostAvailableSql("m", "(SELECT now_ms FROM operation_clock)")} AND n.observed_health='healthy'
              AND n.observed_at_ms<=(SELECT now_ms FROM operation_clock)
              AND n.observed_at_ms+${NODE_OBSERVATION_MAX_AGE_MS}>(SELECT now_ms FROM operation_clock) AND pc.enabled=1
         )
@@ -854,7 +855,7 @@ export class SQLiteOperationStore
              AND a.desired_state='present' AND a.resolved_provision_contract_id IS NULL
              AND n.version=? AND n.observed_health='healthy'
              AND n.observed_at_ms<=c.now_ms AND n.observed_at_ms+${NODE_OBSERVATION_MAX_AGE_MS}>c.now_ms
-             AND m.observed_power='on'
+             AND ${hostAvailableSql("m", "(SELECT now_ms FROM operation_clock)")}
              AND o.id=? AND o.owner_token=? AND o.version=? AND o.state='running'
              AND o.generation=a.generation AND o.control_version=a.control_version
              AND o.locked_until_ms>c.now_ms AND o.deadline_ms>c.now_ms
