@@ -28,8 +28,16 @@ func macARDPrivileges(ctx context.Context, record string) uint32 {
 	if err != nil {
 		return 0
 	}
-	raw = strings.TrimSpace(strings.TrimPrefix(raw, "naprivs:"))
-	mask, err := strconv.ParseInt(raw, 10, 64)
+	return parseMacARDPrivileges(raw)
+}
+
+func parseMacARDPrivileges(output string) uint32 {
+	output = strings.TrimPrefix(strings.TrimSpace(output), "dsAttrTypeNative:")
+	raw, ok := strings.CutPrefix(output, "naprivs:")
+	if !ok {
+		return 0
+	}
+	mask, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err != nil {
 		return 0
 	}
