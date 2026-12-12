@@ -144,6 +144,14 @@ func installDevice(args []string) error {
 	directory := deviceStateDirectory()
 	cfg, err := readDeviceConfig(directory)
 	if errors.Is(err, os.ErrNotExist) {
+		if desktopPlatform == "macos" {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			err = reconcileRetiredDesktopAccount(ctx, directory)
+			cancel()
+			if err != nil {
+				return err
+			}
+		}
 		err = createDeviceConfig(directory, newDeviceConfig(address.String(), strings.TrimSpace(*name)))
 		if err != nil && !errors.Is(err, os.ErrExist) {
 			return err
@@ -386,6 +394,10 @@ func runDeviceAgent(ctx context.Context, directory string) error {
 				desktopErr = removeManagedDesktopAccount(ctx, directory, cfg.Identity)
 			}
 			desktopSetup.Unlock()
+			if errors.Is(desktopErr, errDesktopCleanupPending) {
+				log.Print(desktopErr)
+				desktopErr = nil
+			}
 			if desktopErr != nil {
 				return fmt.Errorf("remove retired device desktop: %w", desktopErr)
 			}

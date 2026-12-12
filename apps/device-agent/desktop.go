@@ -200,7 +200,7 @@ func managedDesktop(ctx context.Context, directory, identity string, request des
 		return unavailable
 	}
 	if request.Action == "inspect" {
-		if state.Account.Principal == "" {
+		if state.Port == 0 {
 			return inspectUnboundDesktop(ctx)
 		}
 		result := inspectDesktop(ctx, state.Account)

@@ -2,13 +2,62 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 const sharingGroup = "com.apple.access_screensharing"
+const ardKickstart = "/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
+const ardLaunchMarker = "/Library/Application Support/Apple/Remote Desktop/RemoteManagement.launchd"
+
+func macRemoteManagementEnabled() bool {
+	state, err := os.ReadFile(ardLaunchMarker)
+	return err == nil && strings.TrimSpace(string(state)) == "enabled"
+}
+
+func macARDPrivileges(ctx context.Context, record string) uint32 {
+	raw, err := deviceCommandOutput(ctx, "/usr/bin/dscl", ".", "-read", record, "naprivs")
+	if err != nil {
+		return 0
+	}
+	raw = strings.TrimSpace(strings.TrimPrefix(raw, "naprivs:"))
+	mask, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return uint32(mask)
+}
+
+const macARDAccess = 0x80000000
+const macARDObserveOnly = 0x100
+const macARDControl = 0x02
+
+func setMacARDControl(ctx context.Context, account desktopAccount, enabled bool) error {
+	args := []string{"-configure", "-users", account.Username, "-access", "-off", "-privs", "-none"}
+	if enabled {
+		args = []string{"-configure", "-users", account.Username, "-access", "-on", "-privs", "-ControlObserve"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return runDeviceCommand(ctx, ardKickstart, args...)
+}
+
+func macSharingGroupExists(ctx context.Context) bool {
+	return exec.CommandContext(ctx, "/usr/bin/dscl", ".", "-read", "/Groups/"+sharingGroup).Run() == nil
+}
+
+func macSharingMember(ctx context.Context, name string) bool {
+	output, err := deviceCommandOutput(ctx, "/usr/sbin/dseditgroup", "-o", "checkmember", "-m", name, sharingGroup)
+	return err == nil && strings.HasPrefix(output, "yes ")
+}
 
 func localDesktopAccounts(ctx context.Context) (map[string]desktopAccount, error) {
 	list, err := deviceCommandOutput(ctx, "/usr/bin/dscl", ".", "-list", "/Users", "GeneratedUID")
@@ -50,23 +99,69 @@ func removeLocalDesktopAccount(ctx context.Context, account desktopAccount) erro
 	if err != nil || uid < 501 {
 		return errors.New("invalid managed desktop UID")
 	}
-	if exec.CommandContext(ctx, "/usr/bin/dscl", ".", "-read", "/Groups/"+sharingGroup).Run() == nil {
-		_ = exec.CommandContext(ctx, "/usr/sbin/dseditgroup", "-o", "edit", "-d", account.Username, "-t", "user", sharingGroup).Run()
+	var accessErr error
+	if macARDPrivileges(ctx, record) != 0 {
+		accessErr = setMacARDControl(ctx, account, false)
+		if accessErr == nil && macARDPrivileges(ctx, record)&macARDAccess != 0 {
+			accessErr = errors.New("ARD access remained enabled")
+		}
 	}
-	// Close the managed user's desktop and background processes before removing its home.
-	_ = exec.CommandContext(ctx, "/bin/launchctl", "bootout", "gui/"+strconv.Itoa(uid)).Run()
-	_ = exec.CommandContext(ctx, "/usr/bin/pkill", "-TERM", "-u", strconv.Itoa(uid)).Run()
-	if err := runDeviceCommand(ctx, "/usr/sbin/sysadminctl", "-deleteUser", account.Username); err != nil {
-		return err
+	if macSharingMember(ctx, account.Username) {
+		accessErr = errors.Join(accessErr, runDeviceCommand(ctx, "/usr/sbin/dseditgroup", "-o", "edit", "-d", account.Username, "-t", "user", sharingGroup))
+		if macSharingMember(ctx, account.Username) {
+			accessErr = errors.Join(accessErr, errors.New("Screen Sharing access remained enabled"))
+		}
 	}
+	// The existing password must stop working even if macOS requires an
+	// administrator to finish deleting the record interactively.
+	var randomPassword [24]byte
+	rand.Read(randomPassword[:])
+	revokeErr := exec.CommandContext(ctx, "/usr/bin/dscl", ".", "-passwd", record, base64.RawURLEncoding.EncodeToString(randomPassword[:])+"aA1!").Run()
+	// Drain only the verified local user's own launch domains and processes.
+	uidString := strconv.Itoa(uid)
+	_ = exec.CommandContext(ctx, "/bin/launchctl", "bootout", "gui/"+uidString).Run()
+	_ = exec.CommandContext(ctx, "/bin/launchctl", "bootout", "user/"+uidString).Run()
+	_ = exec.CommandContext(ctx, "/usr/bin/pkill", "-TERM", "-u", uidString).Run()
+	deleteErr := deleteMacDesktopAccount(ctx, account, uid, record)
 	users, err := localDesktopAccounts(ctx)
 	if err != nil {
 		return err
 	}
 	if _, found := users[account.Username]; found {
-		return errors.New("managed macOS desktop account was not removed")
+		if revokeErr != nil || accessErr != nil {
+			return errors.Join(errors.New("could not revoke the managed desktop access"), revokeErr, accessErr, deleteErr)
+		}
+		return fmt.Errorf("%w: delete %s in macOS Users & Groups as an administrator", errDesktopCleanupPending, account.Username)
 	}
 	return nil
+}
+
+func deleteMacDesktopAccount(ctx context.Context, account desktopAccount, uid int, record string) error {
+	home, err := deviceCommandOutput(ctx, "/usr/bin/dscl", ".", "-read", record, "NFSHomeDirectory")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(home) != "NFSHomeDirectory: "+record {
+		return errors.New("managed desktop home path changed")
+	}
+	args := []string{"-deleteUser", account.Username}
+	info, err := os.Lstat(record)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		// The default deletion path can fail before removing the record
+		// when the user has never logged in and has no home.
+		args = append(args, "-keepHome")
+	case err != nil:
+		return err
+	default:
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !info.IsDir() || !ok || stat.Uid != uint32(uid) {
+			return errors.New("managed desktop home ownership changed")
+		}
+	}
+	removeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return runDeviceCommand(removeCtx, "/usr/sbin/sysadminctl", args...)
 }
 
 func restoreManagedDesktop(context.Context, string) error { return nil }
@@ -82,7 +177,17 @@ func enableBoundDesktop(ctx context.Context, _ string, request desktopRequest) d
 	if inspectUnboundDesktop(ctx).State != "available" {
 		return desktopReceipt{State: "manual", Reason: "macos_screen_sharing"}
 	}
-	if exec.CommandContext(ctx, "/usr/bin/dscl", ".", "-read", "/Groups/"+sharingGroup).Run() == nil {
+	if macRemoteManagementEnabled() {
+		const bits = macARDAccess | macARDObserveOnly | macARDControl
+		const required = macARDAccess | macARDControl
+		record := "/Users/" + request.Account.Username
+		if macARDPrivileges(ctx, record)&bits != required {
+			if err := setMacARDControl(ctx, request.Account, true); err != nil ||
+				macARDPrivileges(ctx, record)&bits != required {
+				return desktopReceipt{State: "manual", Reason: "macos_account_access"}
+			}
+		}
+	} else if macSharingGroupExists(ctx) && !macSharingMember(ctx, request.Account.Username) {
 		if err := runDeviceCommand(ctx, "/usr/sbin/dseditgroup", "-o", "edit", "-a",
 			request.Account.Username, "-t", "user", sharingGroup); err != nil {
 			return desktopReceipt{State: "manual", Reason: "macos_account_access"}
@@ -91,5 +196,5 @@ func enableBoundDesktop(ctx context.Context, _ string, request desktopRequest) d
 	if err := exec.CommandContext(ctx, "/usr/bin/dscl", ".", "-passwd", "/Users/"+request.Account.Username, request.Password).Run(); err != nil {
 		return desktopReceipt{State: "unavailable"}
 	}
-	return desktopReceipt{State: "ready", Port: 5900}
+	return verifyMacDesktop(ctx, request)
 }

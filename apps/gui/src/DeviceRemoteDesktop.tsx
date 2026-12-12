@@ -52,9 +52,9 @@ const setupReason: Record<Reason, string> = {
 
 const macInstructions = {
   macos_screen_sharing:
-    "在 Mac 的「系统设置 → 通用 → 共享」开启「屏幕共享」，允许 Hitchlet 托管账户访问，再点开通。",
+    "在 Mac 的「系统设置 → 通用 → 共享」开启「屏幕共享」或「远程管理」，再点开通。",
   macos_account_access:
-    "在 Mac 的「系统设置 → 通用 → 共享 → 屏幕共享」中，将 Hitchlet 托管账户加入允许访问的用户，再点开通。",
+    "在 Mac 的「系统设置 → 通用 → 共享」中，将 Hitchlet 托管账户加入当前服务的允许访问列表。使用「远程管理」时为该账户勾选观察和控制，再点开通。",
 };
 
 export function DeviceRemoteDesktop({

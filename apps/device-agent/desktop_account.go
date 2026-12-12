@@ -14,6 +14,8 @@ import (
 
 const accountMarkerPrefix = "Hitchlet-managed-"
 
+var errDesktopCleanupPending = errors.New("desktop access revoked, local desktop account is pending removal")
+
 type desktopAccountState struct {
 	Account desktopAccount `json:"account"`
 	Port    int            `json:"port,omitempty"`
@@ -141,6 +143,26 @@ func removeManagedDesktopAccount(ctx context.Context, directory, identity string
 	}
 	if err := restoreManagedDesktop(ctx, directory); err != nil {
 		return err
+	}
+	return removeDeviceFile(desktopAccountPath(directory))
+}
+
+// A retired Mac can retain an ownership record after its access is withdrawn.
+// Once an administrator deletes the old user, the next install clears it.
+func reconcileRetiredDesktopAccount(ctx context.Context, directory string) error {
+	state, err := readDesktopAccount(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	users, err := localDesktopAccounts(ctx)
+	if err != nil {
+		return err
+	}
+	if _, found := users[state.Account.Username]; found {
+		return fmt.Errorf("%w: %s", errDesktopCleanupPending, state.Account.Username)
 	}
 	return removeDeviceFile(desktopAccountPath(directory))
 }

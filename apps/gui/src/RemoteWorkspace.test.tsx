@@ -325,9 +325,7 @@ it("shows the Mac sharing steps while leaving setup available", async () => {
     const setup = host.querySelector("button")!;
     expect(setup.disabled).toBe(false);
     await act(async () => setup.click());
-    expect(host.textContent).toContain(
-      "将 Hitchlet 托管账户加入允许访问的用户",
-    );
+    expect(host.textContent).toContain("为该账户勾选观察和控制");
     expect(host.querySelector("button")?.disabled).toBe(false);
   } finally {
     await act(async () => root.unmount());

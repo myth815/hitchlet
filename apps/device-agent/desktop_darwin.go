@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"os/exec"
 	"strings"
 )
@@ -21,11 +22,14 @@ func inspectDesktop(ctx context.Context, account desktopAccount) desktopReceipt 
 	if err != nil || strings.Join(strings.Fields(string(name)), " ") != "RealName: Hitchlet-managed-"+account.Marker {
 		return desktopReceipt{State: "unavailable", Reason: "account_unavailable"}
 	}
-	if exec.CommandContext(ctx, "/usr/bin/dscl", ".", "-read", "/Groups/com.apple.access_screensharing").Run() == nil {
-		membership, err := exec.CommandContext(ctx, "/usr/sbin/dseditgroup", "-o", "checkmember", "-m", account.Username, "com.apple.access_screensharing").Output()
-		if err != nil || !strings.HasPrefix(string(membership), "yes ") {
-			return desktopReceipt{State: "manual", Reason: "macos_account_access"}
-		}
+	return desktopReceipt{State: "ready", Port: 5900}
+}
+
+func verifyMacDesktop(ctx context.Context, request desktopRequest) desktopReceipt {
+	if err := readDesktopRFB(ctx, "127.0.0.1:5900", 30, func(conn io.ReadWriter) error {
+		return authenticateMacDesktop(conn, request.Account.Username, request.Password)
+	}); err != nil {
+		return desktopReceipt{State: "manual", Reason: "macos_account_access"}
 	}
 	return desktopReceipt{State: "ready", Port: 5900}
 }
@@ -35,11 +39,11 @@ func enableDesktop(ctx context.Context, request desktopRequest) desktopReceipt {
 	if state.State != "ready" {
 		return state
 	}
-	if err := readDesktopRFB(ctx, "127.0.0.1:5900", 30, nil); err != nil {
+	if macSharingGroupExists(ctx) && !macSharingMember(ctx, request.Account.Username) {
 		return desktopReceipt{State: "manual", Reason: "macos_account_access"}
 	}
 	if err := exec.CommandContext(ctx, "/usr/bin/dscl", ".", "-passwd", "/Users/"+request.Account.Username, request.Password).Run(); err != nil {
 		return desktopReceipt{State: "unavailable"}
 	}
-	return state
+	return verifyMacDesktop(ctx, request)
 }
