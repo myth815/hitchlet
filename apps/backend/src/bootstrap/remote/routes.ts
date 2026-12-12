@@ -262,7 +262,7 @@ export function registerRemoteRoutes(
     } else {
       endpoint = await targets.resolve(actor, input);
       if (
-        !endpoint &&
+        (!endpoint || endpoint.credentials) &&
         input.kind === "lease" &&
         input.protocol === "ssh" &&
         leaseServices &&

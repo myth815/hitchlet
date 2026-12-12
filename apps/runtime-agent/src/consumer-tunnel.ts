@@ -89,11 +89,11 @@ export function registerConsumerTunnel(
         upstream.destroy();
         throw error;
       });
-      const timeout = setTimeout(
-        () => socket.destroy(),
-        Math.min(target.expiresAtMs - Date.now(), 2_147_483_647),
-      ).unref();
-      socket.once("close", () => clearTimeout(timeout));
+      if (socket.destroyed || target.expiresAtMs <= Date.now()) {
+        upstream.destroy();
+        return fail();
+      }
+      // The Controller monitors the current lease after the tunnel is established.
       socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head.length) upstream.write(head);
       upstream.pipe(socket).pipe(upstream);

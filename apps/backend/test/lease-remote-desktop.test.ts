@@ -4,6 +4,7 @@ import type { LeaseRemoteRow } from "@hitchlet/sqlite/execution";
 import type { DesktopPack, LeaseDesktopProtocol } from "@hitchlet/contracts";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import { LeaseRemoteServices } from "../src/bootstrap/remote/lease-remote.js";
+import { DockerDesktop } from "../src/bootstrap/remote/docker-desktop.js";
 import { DeviceDesktop } from "../src/bootstrap/remote/device-desktop.js";
 
 function leaseDesktop(options?: {
@@ -27,6 +28,7 @@ function leaseDesktop(options?: {
       };
   let mounted: DesktopPack | undefined = options ? undefined : "xfce";
   let revision = 0;
+  let workloadState: "running" | "stopped" = "running";
   const result = { changes: 1n, lastInsertRowid: 1n };
   const store: ConstructorParameters<typeof LeaseRemoteServices>[0] = {
     allocation: async () => "ubuntu",
@@ -83,7 +85,7 @@ function leaseDesktop(options?: {
           phase: "ready",
           leaseState: "active",
           desiredState: "present",
-          observedState: "running",
+          observedState: workloadState,
           generation: 1,
           claimedAtMs: now,
           expiresAtMs: now + 60_000,
@@ -114,22 +116,39 @@ function leaseDesktop(options?: {
       },
     },
   );
+  let starts = 0;
+  const open = vi.fn(async () => ({
+    username: "ubuntu",
+    fingerprint: options?.protocol === "ssh" ? "SHA256:host" + ++starts : null,
+  }));
+  const dial = vi.fn(async () => {
+    const stream = new PassThrough();
+    const banner = options?.banner ?? "RFB 003.008\n";
+    setImmediate(() => {
+      stream.write(Buffer.from(banner.slice(0, 2)));
+      setImmediate(() => stream.write(Buffer.from(banner.slice(2))));
+    });
+    return stream;
+  });
   Object.assign(service, {
     target: async () => ({
       toolTarget: {},
-      desktop: { close, open: async () => ({ username: "ubuntu" }) },
+      desktop: { close, open },
     }),
-    dial: async () => {
-      const stream = new PassThrough();
-      const banner = options?.banner ?? "RFB 003.008\n";
-      setImmediate(() => {
-        stream.write(Buffer.from(banner.slice(0, 2)));
-        setImmediate(() => stream.write(Buffer.from(banner.slice(2))));
-      });
-      return stream;
-    },
+    dial,
   });
-  return { service, store, attach, close, mounted: () => mounted };
+  return {
+    service,
+    store,
+    attach,
+    close,
+    open,
+    dial,
+    mounted: () => mounted,
+    stopWorkload: () => {
+      workloadState = "stopped";
+    },
+  };
 }
 
 it("reuses the ready desktop and restores it with a fresh binding after a failed switch", async () => {
@@ -157,7 +176,7 @@ it("ignores a closing snapshot from an earlier desktop instance", async () => {
   const { service, store, close, mounted } = leaseDesktop();
   const [old] = await store.list("lease", 1);
   const snapshot =
-    Promise.withResolvers<Array<LeaseRemoteRow & { cleanup_status: string }>>();
+    Promise.withResolvers<Awaited<ReturnType<typeof store.released>>>();
   vi.mocked(store.released).mockReturnValue(snapshot.promise);
   const pending = service.reconcile();
   const replacement = await service.openManaged(
@@ -167,7 +186,15 @@ it("ignores a closing snapshot from an earlier desktop instance", async () => {
     "basic",
   );
   close.mockClear();
-  snapshot.resolve([{ ...old!, state: "closing", cleanup_status: "pending" }]);
+  snapshot.resolve([
+    {
+      ...old!,
+      state: "closing",
+      cleanup_status: "pending",
+      cleanup_cursor: 1n,
+      cleanup_end: 1n,
+    },
+  ]);
   await pending;
   expect(close).not.toHaveBeenCalled();
   expect(mounted()).toBe("basic");
@@ -226,4 +253,100 @@ it("cleans up a started SSH service when the consumer tunnel cannot verify it", 
   ).rejects.toMatchObject({ code: "access_material_unavailable" });
   expect(close).toHaveBeenCalledExactlyOnceWith("ssh");
   expect(await service.endpoint("owner", "ticket", "ssh")).toBeUndefined();
+});
+
+it("returns the new SSH host key on the first open after a restart", async () => {
+  const { service, open, dial } = leaseDesktop({
+    protocol: "ssh",
+    banner: "SSH-2.0-OpenSSH\r\n",
+  });
+  const original = await service.openManaged("owner", "ticket", "ssh");
+  const reused = await service.openManaged("owner", "ticket", "ssh");
+  expect(reused.hostKeyFingerprint).toBe(original.hostKeyFingerprint);
+  expect(open).toHaveBeenCalledTimes(1);
+
+  dial.mockRejectedValueOnce(new Error("listener stopped with the container"));
+  const reopened = await service.openManaged("owner", "ticket", "ssh");
+  expect(open).toHaveBeenCalledTimes(2);
+  expect(reopened.hostKeyFingerprint).not.toBe(original.hostKeyFingerprint);
+});
+
+it("closes a stopped SSH service only after older on-disk authorization is absent", async () => {
+  const command = vi.fn();
+  const hasArchiveEntry = vi.fn(async () => false);
+  const desktop = new DockerDesktop(
+    {
+      command,
+      isRunning: async () => false,
+      hasArchiveEntry,
+    },
+    "container",
+  );
+  await desktop.close("ssh");
+  expect(command).not.toHaveBeenCalled();
+  expect(hasArchiveEntry).toHaveBeenCalledWith(
+    "container",
+    "/run/hitchlet-consumer-remote/authorized_keys",
+  );
+
+  hasArchiveEntry.mockResolvedValueOnce(true);
+  await expect(desktop.close("ssh")).rejects.toThrow("still has SSH files");
+  expect(command).not.toHaveBeenCalled();
+});
+
+it("keeps scanning beyond an unreachable batch and starts the next sweep from the beginning", async () => {
+  const { service, store, close } = leaseDesktop();
+  const [entry] = await store.list("lease", 1);
+  const closing = { ...entry!, state: "closing" as const };
+  const blocked = Array.from({ length: 24 }, (_, index) => ({
+    ...closing,
+    lease_id: "blocked-lease-" + index,
+    allocation_id: "blocked-allocation-" + index,
+    cleanup_status: "running",
+    cleanup_cursor: BigInt(index + 1),
+    cleanup_end: 25n,
+  }));
+  const completed = {
+    ...closing,
+    cleanup_status: "complete",
+    cleanup_cursor: 25n,
+    cleanup_end: 25n,
+  };
+  vi.spyOn(store, "list").mockImplementation(async () => [{ ...closing }]);
+  const remove = vi.spyOn(store, "remove");
+  close.mockRejectedValue(new Error("device offline"));
+  vi.mocked(store.released)
+    .mockResolvedValueOnce(blocked)
+    .mockResolvedValueOnce([completed]);
+
+  await service.reconcile();
+  expect(remove).not.toHaveBeenCalled();
+  await service.reconcile();
+  expect(remove).toHaveBeenCalledExactlyOnceWith(closing);
+  await service.reconcile();
+  expect(store.released).toHaveBeenNthCalledWith(1, 0n, null);
+  expect(store.released).toHaveBeenNthCalledWith(2, 24n, 25n);
+  expect(store.released).toHaveBeenNthCalledWith(3, 0n, null);
+});
+
+it("keeps the SSH close control available after the leased container stops", async () => {
+  const { service, close, stopWorkload } = leaseDesktop({
+    protocol: "ssh",
+    banner: "SSH-2.0-OpenSSH\r\n",
+  });
+  await service.openManaged("owner", "ticket", "ssh");
+  stopWorkload();
+
+  expect(await service.endpoint("owner", "ticket", "ssh")).toBeUndefined();
+  expect(await service.status("owner", "ticket")).toContainEqual({
+    protocol: "ssh",
+    state: "ready",
+    issue: null,
+  });
+  expect(await service.change("owner", "ticket", "ssh", false)).toContainEqual({
+    protocol: "ssh",
+    state: "closed",
+    issue: null,
+  });
+  expect(close).toHaveBeenCalledExactlyOnceWith("ssh");
 });

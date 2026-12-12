@@ -1250,6 +1250,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               visible={view === "remote"}
               initialTarget={route.remoteTarget}
               initialProtocol={route.remoteProtocol}
+              initialDesktop={route.remoteDesktop}
               autoConnect={route.remoteAutoConnect}
               onNewShortcutConsumed={finishNewRemoteShortcut}
             >

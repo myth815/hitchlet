@@ -2109,3 +2109,36 @@ it.each([false, true])(
     expect(element.querySelector('[aria-label="控制面状态"]')).toBeNull();
   },
 );
+
+it.each([
+  ["device", false],
+  ["device", true],
+  ["lease", false],
+  ["lease", true],
+] as const)(
+  "opens the selected VNC desktop from the App for %s (already open: %s)",
+  async (kind, alreadyOpen) => {
+    const h = harness({ initiallyAuthenticated: true });
+    vi.spyOn(h.client.remote, "targets").mockResolvedValue([
+      {
+        id: ids.machine,
+        kind,
+        name: "Desktop fixture",
+        protocols: alreadyOpen ? ["ssh", "vnc"] : ["ssh"],
+      },
+    ]);
+    const open = vi
+      .spyOn(h.client.remote, "open")
+      .mockRejectedValue(new Error("socket outside this test"));
+    await mount(
+      h.client,
+      `/remote?target=${kind}%3A${ids.machine}&protocol=vnc&desktop=xfce&connect=new`,
+    );
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      kind,
+      id: ids.machine,
+      protocol: "vnc",
+      desktop: "xfce",
+    });
+  },
+);

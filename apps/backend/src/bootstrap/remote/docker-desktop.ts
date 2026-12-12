@@ -6,33 +6,43 @@ import {
 import { remoteVncToolId } from "@hitchlet/contracts/internal";
 import type { DockerAllocationRuntime } from "@hitchlet/provider-docker";
 
-const directory = "/run/hitchlet-consumer-remote";
+const legacySshDirectory = "/run/hitchlet-consumer-remote";
 const vncPack = toolPackMountPath(remoteVncToolId);
 const sshSetup = String.raw`
 set -eu
-base=/run/hitchlet-consumer-remote
+base=/dev/shm/hitchlet-ssh
 action=$1
 secret=$2
-if [ "$action" = stop ] && [ ! -d "$base" ]; then exit 0; fi
-mkdir -m 0755 "$base" 2>/dev/null || :
-test ! -L "$base"
-test "$(stat -c '%u:%a' "$base")" = "0:755"
-exec 9>"$base/ssh.lock"
-flock 9
 workload_gid=$(getent passwd 1000 | cut -d : -f 4)
 [ -n "$workload_gid" ] || workload_gid=1000
 as_workload() { setpriv --reuid=1000 --regid="$workload_gid" --clear-groups "$@"; }
 daemon=/usr/sbin/sshd
-pid="$base/ssh-user/sshd.pid"
-if [ "$action" = stop ]; then
+lock_state() {
+  test ! -L "$1"
+  test "$(stat -c '%u:%a' "$1")" = "0:755"
+  exec 9>"$1/ssh.lock"
+  flock 9
+}
+stop_service() (
+  directory=$1
+  [ -d "$directory" ] || exit 0
+  lock_state "$directory"
+  pid="$directory/ssh-user/sshd.pid"
   if [ -f "$pid" ]; then
     as_workload start-stop-daemon --stop --oknodo --retry TERM/5/KILL/2 --pidfile "$pid" --exec "$daemon" >/dev/null
     rm -f "$pid"
   fi
-  rm -f "$base/authorized_keys" "$base/sshd_config" "$base/host-key" \
-    "$base/host-key.pub" "$base/ssh.log" "$base/packages.log"
+  rm -f "$directory/authorized_keys" "$directory/sshd_config" "$directory/host-key" \
+    "$directory/host-key.pub" "$directory/ssh.log" "$directory/packages.log"
+)
+stop_service "${legacySshDirectory}"
+if [ "$action" = stop ]; then
+  stop_service "$base"
   exit 0
 fi
+mkdir -m 0755 "$base" 2>/dev/null || :
+lock_state "$base"
+pid="$base/ssh-user/sshd.pid"
 if [ ! -x "$daemon" ]; then
   if ! command -v apt-get >/dev/null; then
     printf 'unsupported_image\n'
@@ -60,7 +70,9 @@ cat >"$base/sshd_config" <<CONFIG
 Port ${leaseRemotePorts.ssh}
 HostKey $base/host-key
 PidFile $pid
-AuthorizedKeysFile $base/authorized_keys
+AuthorizedKeysFile none
+AuthorizedKeysCommand /bin/cat $base/authorized_keys
+AuthorizedKeysCommandUser $user
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
@@ -144,7 +156,10 @@ exit 1
 
 export class DockerDesktop {
   constructor(
-    private readonly runtime: DockerAllocationRuntime,
+    private readonly runtime: Pick<
+      DockerAllocationRuntime,
+      "command" | "isRunning" | "hasArchiveEntry"
+    >,
     private readonly containerId: string,
   ) {}
   async open(
@@ -160,7 +175,7 @@ export class DockerDesktop {
         "/bin/sh",
         "-ec",
         protocol === "vnc" ? vncSetup : sshSetup,
-        directory,
+        "hitchlet-remote",
         "start",
         credential,
         vncPack,
@@ -177,15 +192,32 @@ export class DockerDesktop {
     return { username, fingerprint: fingerprint ?? null };
   }
   async close(protocol: LeaseDesktopProtocol) {
-    if (protocol === "vnc" && !(await this.runtime.isRunning(this.containerId)))
+    if (!(await this.runtime.isRunning(this.containerId))) {
+      // The stopped container has discarded its tmpfs. Older SSH state can still
+      // be present in the writable layer and must be removed once it runs again.
+      if (
+        protocol === "ssh" &&
+        (
+          await Promise.all(
+            ["authorized_keys", "host-key", "sshd_config"].map((file) =>
+              this.runtime.hasArchiveEntry(
+                this.containerId,
+                legacySshDirectory + "/" + file,
+              ),
+            ),
+          )
+        ).some(Boolean)
+      )
+        throw new Error("Stopped container still has SSH files to remove");
       return;
+    }
     await this.runtime.command(
       this.containerId,
       [
         "/bin/sh",
         "-ec",
         protocol === "vnc" ? vncSetup : sshSetup,
-        directory,
+        "hitchlet-remote",
         "stop",
         "",
         vncPack,

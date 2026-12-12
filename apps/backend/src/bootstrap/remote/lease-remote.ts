@@ -1,7 +1,11 @@
 import { randomBytes } from "node:crypto";
 import ssh2 from "ssh2";
 import { z } from "zod";
-import { isLeaseAccessible } from "@hitchlet/access";
+import {
+  effectiveLeaseAccessExpiry,
+  isLeaseAccessible,
+  isLeaseAccessAuthorized,
+} from "@hitchlet/access";
 import { LeaseTiming } from "@hitchlet/leases";
 import { conflict, notFound } from "@hitchlet/contracts/application-errors";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
@@ -45,6 +49,7 @@ interface ActiveLease {
 
 export class LeaseRemoteServices {
   private readonly operations = new Map<string, Promise<unknown>>();
+  private cleanupScan: { after: bigint; through: bigint } | undefined;
 
   constructor(
     private readonly store: Pick<
@@ -64,14 +69,19 @@ export class LeaseRemoteServices {
   private async lease(
     owner: string,
     ticket: string,
+    allowStopped = false,
   ): Promise<ActiveLease | undefined> {
     const lease = await this.access.readLeaseAccessContext(ticket, owner);
     const generation = lease?.facts.generation;
+    const authorized =
+      allowStopped && lease?.facts.observedState === "stopped"
+        ? isLeaseAccessAuthorized
+        : isLeaseAccessible;
     if (
       !lease ||
       generation == null ||
       lease.executionMode !== "docker" ||
-      !isLeaseAccessible(lease.facts, generation, Date.now(), timing)
+      !authorized(lease.facts, generation, Date.now(), timing)
     )
       return;
     const allocation = await this.store.allocation(lease.leaseId, generation);
@@ -80,15 +90,12 @@ export class LeaseRemoteServices {
       id: lease.leaseId,
       generation,
       allocation,
-      expiresAt: Math.min(
-        lease.facts.expiresAtMs ?? 0,
-        lease.facts.authorityUntilMs ?? Infinity,
-      ),
+      expiresAt: effectiveLeaseAccessExpiry(lease.facts),
     };
   }
 
   async status(owner: string, ticket: string) {
-    const lease = await this.lease(owner, ticket);
+    const lease = await this.lease(owner, ticket, true);
     if (!lease) throw notFound();
     const rows = await this.store.list(lease.id, lease.generation);
     const desktops = await this.desktopOptions(
@@ -135,20 +142,32 @@ export class LeaseRemoteServices {
     desktop?: DesktopPack,
     expectedBinding?: string,
   ) {
-    return this.withLease(owner, ticket, async (lease) => {
-      const row = (await this.store.list(lease.id, lease.generation)).find(
-        (item) => item.protocol === protocol,
-      );
-      if (expectedBinding && row?.secret_ref !== expectedBinding)
-        throw notFound();
-      if (enabled) {
-        await this.enableService(owner, ticket, lease, protocol, row, desktop);
-      } else if (row && (!desktop || row.desktop === desktop)) {
-        await this.store.update(row, "closing", null);
-        await this.finishClose(row).catch(() => undefined);
-      }
-      return this.status(owner, ticket);
-    });
+    return this.withLease(
+      owner,
+      ticket,
+      async (lease) => {
+        const row = (await this.store.list(lease.id, lease.generation)).find(
+          (item) => item.protocol === protocol,
+        );
+        if (expectedBinding && row?.secret_ref !== expectedBinding)
+          throw notFound();
+        if (enabled) {
+          await this.enableService(
+            owner,
+            ticket,
+            lease,
+            protocol,
+            row,
+            desktop,
+          );
+        } else if (row && (!desktop || row.desktop === desktop)) {
+          await this.store.update(row, "closing", null);
+          await this.finishClose(row).catch(() => undefined);
+        }
+        return this.status(owner, ticket);
+      },
+      !enabled,
+    );
   }
 
   async openManaged(
@@ -161,7 +180,11 @@ export class LeaseRemoteServices {
       const row = (await this.store.list(lease.id, lease.generation)).find(
         (item) => item.protocol === protocol,
       );
-      if (row?.state !== "ready" || (desktop && row.desktop !== desktop))
+      if (
+        row?.state !== "ready" ||
+        (desktop && row.desktop !== desktop) ||
+        (protocol === "ssh" && !(await this.listenerAvailable(row, lease)))
+      )
         await this.enableService(owner, ticket, lease, protocol, row, desktop);
       const endpoint = await this.endpoint(owner, ticket, protocol, desktop);
       if (!endpoint) throw conflict("access_material_unavailable");
@@ -169,15 +192,30 @@ export class LeaseRemoteServices {
     });
   }
 
+  private async listenerAvailable(row: LeaseRemoteRow, lease: ActiveLease) {
+    try {
+      const socket = await this.dial(
+        row,
+        lease.expiresAt,
+        AbortSignal.timeout(5000),
+      );
+      socket.destroy();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async withLease<T>(
     owner: string,
     ticket: string,
     action: (lease: ActiveLease) => Promise<T>,
+    allowStopped = false,
   ) {
-    const lease = await this.lease(owner, ticket);
+    const lease = await this.lease(owner, ticket, allowStopped);
     if (!lease) throw notFound();
     return this.serialize(lease.allocation, async () =>
-      action(await this.requireLease(owner, ticket, lease)),
+      action(await this.requireLease(owner, ticket, lease, allowStopped)),
     );
   }
 
@@ -185,8 +223,9 @@ export class LeaseRemoteServices {
     owner: string,
     ticket: string,
     expected: ActiveLease,
+    allowStopped = false,
   ) {
-    const current = await this.lease(owner, ticket);
+    const current = await this.lease(owner, ticket, allowStopped);
     if (
       current?.id !== expected.id ||
       current.generation !== expected.generation ||
@@ -446,9 +485,20 @@ export class LeaseRemoteServices {
   }
 
   async reconcile() {
+    const scan = this.cleanupScan;
+    const rows = await this.store.released(
+      scan?.after ?? 0n,
+      scan?.through ?? null,
+    );
+    const last = rows.at(-1);
+    this.cleanupScan =
+      last && last.cleanup_cursor < last.cleanup_end
+        ? { after: last.cleanup_cursor, through: last.cleanup_end }
+        : undefined;
+    const busy = new Set(this.operations.keys());
     await Promise.all(
-      (await this.store.released()).map(async (row) => {
-        if (this.operations.has(row.allocation_id)) return;
+      rows.map(async (row) => {
+        if (busy.has(row.allocation_id)) return;
         await this.serialize(row.allocation_id, async () => {
           const current = (
             await this.store.list(row.lease_id, Number(row.generation))

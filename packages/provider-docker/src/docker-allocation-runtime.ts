@@ -62,6 +62,19 @@ export class DockerAllocationRuntime {
       throw new Error("Container does not belong to the allocation");
     return this.inspect(id);
   }
+  async hasArchiveEntry(id: string, path: string) {
+    await this.container(id);
+    const response = await this.transport.send({
+      method: "HEAD",
+      path: "containers/" + id + "/archive?path=" + encodeURIComponent(path),
+      timeoutMs: 10000,
+    });
+    if (response.status === 404) return false;
+    if (!response.ok)
+      throw new Error("Docker archive entry could not be checked");
+    return true;
+  }
+
   async isRunning(id: string) {
     const state = dockerObject((await this.container(id)).State);
     if (state.Running === false && state.Pid === 0 && !state.Restarting)

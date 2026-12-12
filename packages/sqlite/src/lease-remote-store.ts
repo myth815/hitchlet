@@ -76,14 +76,24 @@ export class SQLiteLeaseRemoteStore {
       [row.lease_id, row.generation, row.protocol, row.secret_ref],
     );
   }
-  released() {
-    return this.db.all<LeaseRemoteRow & { cleanup_status: string }>(
-      `SELECT s.*,a.cleanup_status FROM lease_remote_services s
+  released(after: bigint, through: bigint | null) {
+    return this.db.all<
+      LeaseRemoteRow & {
+        cleanup_status: string;
+        cleanup_cursor: bigint;
+        cleanup_end: bigint;
+      }
+    >(
+      `SELECT s.*,a.cleanup_status,s.rowid AS cleanup_cursor,
+              COALESCE(?, (SELECT MAX(rowid) FROM lease_remote_services)) AS cleanup_end
+       FROM lease_remote_services s
        JOIN leases l ON l.id=s.lease_id JOIN tickets t ON t.id=l.ticket_id
        JOIN allocations a ON a.id=s.allocation_id
-       WHERE a.cleanup_status='complete' OR l.generation<>s.generation OR
-             s.state IN ('closing','opening') OR t.phase IN ('releasing','released') OR l.state IN ('revoking','revoked')
-       ORDER BY s.allocation_id LIMIT 24`,
+       WHERE s.rowid>? AND (? IS NULL OR s.rowid<=?) AND
+             (a.cleanup_status='complete' OR l.generation<>s.generation OR
+              s.state IN ('closing','opening') OR t.phase IN ('releasing','released') OR l.state IN ('revoking','revoked'))
+       ORDER BY s.rowid LIMIT 24`,
+      [through, after, through, through],
     );
   }
 }
