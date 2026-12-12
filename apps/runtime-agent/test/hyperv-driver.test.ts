@@ -1,7 +1,9 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
 import {
   HyperVLocalDriver,
@@ -727,6 +729,20 @@ it("the shipped PowerShell native dispatcher admits console before any VM lookup
   expect(source).not.toMatch(
     /New-LocalUser|Set-LocalUser|AutoAdminLogon|Enable-NetFirewall|Set-ExecutionPolicy/,
   );
+});
+
+it("normalizes native RGB565 thumbnails with an optional verified length prefix", (context) => {
+  const fixture = fileURLToPath(
+    new URL("./fixtures/hyperv-thumbnail.ps1", import.meta.url),
+  );
+  const result = spawnSync(
+    process.platform === "win32" ? "powershell.exe" : "pwsh",
+    ["-NoProfile", "-NonInteractive", "-File", fixture],
+    { encoding: "utf8", timeout: 10000 },
+  );
+  if (result.error?.code === "ENOENT") context.skip();
+  expect(result.error).toBeUndefined();
+  expect(result.status, result.stderr).toBe(0);
 });
 
 async function interactiveFixture() {

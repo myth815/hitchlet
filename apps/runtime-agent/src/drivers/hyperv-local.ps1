@@ -190,6 +190,17 @@ if($r.action -in @('stop','remove')){
   }
  }
 }
+function Normalize-Rgb565Thumbnail([byte[]]$imageData,[int]$width,[int]$height){
+ $expected=2*$width*$height
+ if($imageData.Length -eq $expected){return ,$imageData}
+ if($imageData.Length -ne ($expected+4)){throw 'console_frame_length'}
+ # Some hosts prefix the pixel buffer with its total length in big-endian order.
+ [long]$declared=([long]$imageData[0]*16777216)+([long]$imageData[1]*65536)+([long]$imageData[2]*256)+[long]$imageData[3]
+ if($declared -ne $imageData.Length){throw 'console_frame_length'}
+ [byte[]]$pixels=New-Object byte[] $expected
+ [Array]::Copy($imageData,4,$pixels,0,$expected)
+ return ,$pixels
+}
 if($r.action -eq 'console'){
  $vm=Get-OwnedVm
  if(!$vm -or [string]$vm.State -ne 'Running'){throw 'console_owned_running_vm_required'}
@@ -211,7 +222,7 @@ if($r.action -eq 'console'){
   $params['TargetSystem']=$settings[0].Path.Path;$params['WidthPixels']=[UInt16]$width;$params['HeightPixels']=[UInt16]$height
   $out=$manager[0].InvokeMethod('GetVirtualSystemThumbnailImage',$params,$null)
   if([UInt32]$out['ReturnValue'] -ne 0){throw 'console_frame_not_completed'}
-  [byte[]]$pixels=$out['ImageData'];if($pixels.Length -ne 2*$width*$height){throw 'console_frame_length'}
+  [byte[]]$pixels=Normalize-Rgb565Thumbnail ([byte[]]$out['ImageData']) $width $height
   @{status='captured';frame=@{width=$width;height=$height;pixelFormat='rgb565le';dataBase64=[Convert]::ToBase64String($pixels)}}|ConvertTo-Json -Depth 4 -Compress;exit
  }
  if($kind -in @('key','text','secure_attention')){
