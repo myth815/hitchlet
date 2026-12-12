@@ -1,10 +1,11 @@
 import { createContext } from "react";
-import type { RemoteProtocol } from "@hitchlet/sdk";
+import type { DesktopPack, RemoteProtocol } from "@hitchlet/sdk";
 
 export interface RemoteSessionTab {
   readonly id: number;
   readonly target: string;
   readonly protocol: RemoteProtocol;
+  readonly desktop?: DesktopPack;
   readonly startedAt: string;
   readonly status: "connecting" | "connected";
 }

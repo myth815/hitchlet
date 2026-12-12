@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DesktopPackSchema } from "./desktop-packs.js";
 
 export const RemoteProtocolSchema = z.enum(["ssh", "rdp", "vnc"]);
 const kind = z.enum(["device", "lease"]);
@@ -15,8 +16,10 @@ export const OpenRemoteSessionSchema = z
     kind,
     id: z.uuid(),
     protocol: RemoteProtocolSchema,
+    desktop: DesktopPackSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine(({ protocol, desktop }) => !desktop || protocol === "vnc");
 export const RemoteSessionSchema = z.object({
   id: z.uuid(),
   destination: z.string().optional(),
@@ -30,7 +33,13 @@ export type RemoteTarget = z.infer<typeof RemoteTargetSchema>;
 export type OpenRemoteSession = z.infer<typeof OpenRemoteSessionSchema>;
 export type RemoteSession = z.infer<typeof RemoteSessionSchema>;
 
-export const EnableRemoteDesktopSchema = z.object({}).strict();
+export const EnableRemoteDesktopSchema = z
+  .object({ desktop: DesktopPackSchema.optional() })
+  .strict();
+
+export const DisableRemoteDesktopSchema = z
+  .object({ desktop: DesktopPackSchema })
+  .strict();
 
 const graphicalProtocol = RemoteProtocolSchema.extract(["rdp", "vnc"]);
 
@@ -44,6 +53,7 @@ export const DesktopSetupReasonSchema = z.enum([
   "macos_screen_sharing",
   "macos_account_access",
   "desktop_port_busy",
+  "desktop_tool_unavailable",
   "desktop_unreachable",
 ]);
 
@@ -52,10 +62,13 @@ export const ConfiguredDesktopSchema = z.object({
   protocol: graphicalProtocol.nullable(),
   setupProtocol: graphicalProtocol.nullable(),
   reason: DesktopSetupReasonSchema.optional(),
+  desktop: DesktopPackSchema.optional(),
+  desktops: z.array(DesktopPackSchema).optional(),
 });
 
 export const RemoteDesktopStatusSchema = z.object({
   protocol: graphicalProtocol,
   state: z.enum(["ready", "manual", "unsupported", "unavailable"]),
   reason: DesktopSetupReasonSchema.optional(),
+  desktop: DesktopPackSchema.optional(),
 });

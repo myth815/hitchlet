@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 )
 
 const desktopCommand = "device.desktop"
+
+var desktopPacks = []string{"basic", "lxqt", "xfce", "mate", "cinnamon", "plasma", "gnome"}
 
 var (
 	desktopUser      = regexp.MustCompile(`^hitchlet(?:-[2-9][0-9]*|-1[0-9]+)?$`)
@@ -30,12 +33,15 @@ type desktopRequest struct {
 	Action   string         `json:"action"`
 	Account  desktopAccount `json:"account"`
 	Password string         `json:"password,omitempty"`
+	Desktop  string         `json:"desktop,omitempty"`
 }
 
 type desktopReceipt struct {
-	State  string `json:"state"`
-	Port   int    `json:"port,omitempty"`
-	Reason string `json:"reason,omitempty"`
+	State    string   `json:"state"`
+	Port     int      `json:"port,omitempty"`
+	Reason   string   `json:"reason,omitempty"`
+	Desktop  string   `json:"desktop,omitempty"`
+	Desktops []string `json:"desktops,omitempty"`
 }
 
 func decodeDesktopRequest(data []byte) (desktopRequest, error) {
@@ -51,12 +57,17 @@ func decodeDesktopRequest(data []byte) (desktopRequest, error) {
 	}
 	switch request.Action {
 	case "inspect":
-		if request.Password == "" {
+		if request.Password == "" && request.Desktop == "" {
+			return request, nil
+		}
+	case "disable":
+		if desktopPlatform == "linux" && request.Password == "" && slices.Contains(desktopPacks, request.Desktop) {
 			return request, nil
 		}
 	case "enable":
 		if desktopPassword.MatchString(request.Password) &&
-			(desktopPlatform != "linux" || len(request.Password) == 8) {
+			(desktopPlatform != "linux" || len(request.Password) == 8) &&
+			(request.Desktop == "" || (desktopPlatform == "linux" && slices.Contains(desktopPacks, request.Desktop))) {
 			return request, nil
 		}
 	}
@@ -86,6 +97,9 @@ func registerDesktop(client devicechannel.Client, commands map[string]deviceComm
 				defer setup.Unlock()
 				if err := ctx.Err(); err != nil {
 					return nil, err
+				}
+				if request.Action == "disable" {
+					return disableDesktop(ctx, request), nil
 				}
 				return enableDesktop(ctx, request), nil
 			})

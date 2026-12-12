@@ -1243,7 +1243,7 @@ describe("consumer console", () => {
     expect(topology.textContent).toContain("已归档测试机");
 
     const nav = element.querySelector('nav[aria-label="主导航"]')!;
-    const protocols = inspector.querySelector('[aria-label="新建远程会话"]')!;
+    const protocols = inspector.querySelector('[aria-label="远程入口"]')!;
     await click(protocols, "SSH");
     expect(openSession).toHaveBeenCalledOnce();
     expect(location.pathname + location.search).toBe("/remote");

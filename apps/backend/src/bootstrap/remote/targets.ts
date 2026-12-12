@@ -1,3 +1,6 @@
+import type { Duplex } from "node:stream";
+import type { LeaseRemoteServices } from "./lease-remote.js";
+import type { DeviceDesktop } from "./device-desktop.js";
 import { createHash } from "node:crypto";
 import { isLeaseAccessible } from "@hitchlet/access";
 import {
@@ -36,6 +39,11 @@ export interface RemoteEndpoint {
   hostKeyFingerprint?: string;
   username?: string;
   generation?: number;
+  dial?: (signal: AbortSignal) => Promise<Duplex>;
+  credentials?: () => Promise<
+    | { protocol: "ssh"; privateKey: string }
+    | { protocol: "vnc"; password: string }
+  >;
 }
 
 export class RemoteTargets {
@@ -46,7 +54,8 @@ export class RemoteTargets {
     private readonly leases: LeaseAccessReadPort,
     private readonly isAdmin: (actor: Principal) => boolean,
     private readonly hasLeaseSecrets: boolean,
-    private readonly rdpPort?: (id: string) => Promise<number | undefined>,
+    private readonly deviceDesktop?: Pick<DeviceDesktop, "configuredEndpoint">,
+    private readonly leaseServices?: LeaseRemoteServices,
   ) {}
 
   async list(actor: Principal): Promise<RemoteTarget[]> {
@@ -64,7 +73,7 @@ export class RemoteTargets {
         });
       }
     }
-    if (this.canUseLeases(actor)) {
+    if (canUseConsumerRemote(actor)) {
       let cursor: string | undefined;
       do {
         const page = await this.tickets.list(actor.consumerId, {
@@ -74,13 +83,22 @@ export class RemoteTargets {
         });
         const candidates = await Promise.all(
           page.items.map(async (ticket) => {
-            const entry = await this.lease(actor, ticket.id);
-            if (!entry) return;
+            const [entry, enabled] = await Promise.all([
+              this.lease(actor, ticket.id),
+              this.leaseServices?.available(actor.consumerId, ticket.id) ?? [],
+            ]);
+            const protocols = [
+              ...new Set<RemoteProtocol>([
+                ...enabled,
+                ...(entry ? [entry.protocol] : []),
+              ]),
+            ];
+            if (!protocols.length) return;
             return {
               kind: "lease",
               id: ticket.id,
               name: "Ticket " + ticket.id.slice(0, 8),
-              protocols: [entry.protocol],
+              protocols,
             } satisfies RemoteTarget;
           }),
         );
@@ -96,6 +114,16 @@ export class RemoteTargets {
     input: OpenRemoteSession,
   ): Promise<RemoteEndpoint | undefined> {
     if (input.kind === "lease") {
+      if (canUseConsumerRemote(actor) && input.protocol !== "rdp") {
+        const managed = await this.leaseServices?.endpoint(
+          actor.consumerId,
+          input.id,
+          input.protocol,
+          input.desktop,
+        );
+        if (managed) return managed;
+      }
+      if (input.desktop) return;
       const entry = await this.lease(actor, input.id);
       return entry?.protocol === input.protocol ? entry.endpoint : undefined;
     }
@@ -108,14 +136,21 @@ export class RemoteTargets {
     )
       return;
     const { host, port: sshPort, hostKey } = record.attachment;
+    const configured =
+      input.protocol === "ssh"
+        ? undefined
+        : await this.deviceDesktop?.configuredEndpoint(input.id);
+    if (input.desktop && configured?.desktop !== input.desktop) return;
     const port =
       input.protocol === "ssh"
         ? sshPort
-        : input.protocol === "vnc"
-          ? 5900
-          : this.rdpPort
-            ? await this.rdpPort(input.id)
-            : 3389;
+        : configured?.protocol === input.protocol
+          ? configured.port
+          : input.protocol === "vnc"
+            ? 5900
+            : this.deviceDesktop
+              ? undefined
+              : 3389;
     if (!port) return;
     const hostKeyFingerprint =
       "SHA256:" +
@@ -126,7 +161,10 @@ export class RemoteTargets {
     return {
       host,
       port,
-      binding: record.id,
+      binding:
+        configured?.protocol === input.protocol
+          ? (configured.binding ?? record.id)
+          : record.id,
       hostKeyFingerprint,
     };
   }
@@ -147,16 +185,8 @@ export class RemoteTargets {
     if (record?.machineId === id && !record.retirement) return record;
   }
 
-  private canUseLeases(actor: Principal): boolean {
-    return (
-      actor.consumerStatus === "active" &&
-      actor.role !== "viewer" &&
-      actor.scopes.includes("tickets:write")
-    );
-  }
-
   private async lease(actor: Principal, id: string) {
-    if (!this.canUseLeases(actor)) return;
+    if (!canUseConsumerRemote(actor)) return;
     const context = await this.leases.readLeaseAccessContext(
       id,
       actor.consumerId,
@@ -203,4 +233,12 @@ export class RemoteTargets {
     };
     return { protocol, endpoint };
   }
+}
+
+export function canUseConsumerRemote(actor: Principal): boolean {
+  return (
+    actor.consumerStatus === "active" &&
+    actor.role !== "viewer" &&
+    actor.scopes.includes("tickets:write")
+  );
 }

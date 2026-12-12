@@ -43,9 +43,10 @@ describe("SQLite storage worker", () => {
     const tables = await storage.all<{ name: string }>(
       "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
-    expect(tables).toHaveLength(64);
+    expect(tables).toHaveLength(65);
     expect(tables).toContainEqual({ name: "system_profile_samples" });
     expect(tables).toContainEqual({ name: "lease_profile_samples" });
+    expect(tables).toContainEqual({ name: "lease_remote_services" });
     expect(tables).toContainEqual({ name: "lease_profile_events" });
     expect(tables).toContainEqual({ name: "lease_profile_retired_events" });
     expect(tables).toContainEqual({ name: "public_cloud_accounts" });
@@ -64,7 +65,7 @@ describe("SQLite storage worker", () => {
     opened.push(restarted);
     expect(
       await restarted.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 43n });
+    ).toMatchObject({ count: 45n });
   });
 
   it("moves managed engine ownership out of transport metadata without altering a frozen revision", async () => {
@@ -180,7 +181,7 @@ describe("SQLite storage worker", () => {
       "retry material",
     );
     expect(await upgraded.get("PRAGMA user_version")).toEqual({
-      user_version: 45n,
+      user_version: 47n,
     });
     expect(await upgraded.all("PRAGMA foreign_key_check")).toEqual([]);
     expect(
@@ -467,10 +468,10 @@ describe("SQLite storage worker", () => {
     opened.push(storage);
     expect(
       await storage.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 43n });
+    ).toMatchObject({ count: 45n });
     expect(
       await storage.get<{ user_version: bigint }>("PRAGMA user_version"),
-    ).toMatchObject({ user_version: 45n });
+    ).toMatchObject({ user_version: 47n });
     expect(
       await storage.get(
         "SELECT name FROM pragma_table_info('gui_sessions') WHERE name='source_credential_id'",
@@ -538,7 +539,7 @@ describe("SQLite storage worker", () => {
       ),
     ).toEqual({ n: 1n });
     expect(await upgraded.get("PRAGMA user_version")).toEqual({
-      user_version: 45n,
+      user_version: 47n,
     });
     expect(
       (
@@ -756,7 +757,7 @@ it("migrates AC declarations without inferring power-off from the v43 default", 
   const raw = new Database(join(dir, "hitchlet.sqlite"));
   try {
     raw.exec(
-      "DELETE FROM schema_migrations WHERE version>=44; PRAGMA user_version=43",
+      "DROP TABLE lease_remote_services; DELETE FROM schema_migrations WHERE version>=44; PRAGMA user_version=43",
     );
     const add = raw.prepare(
       "INSERT INTO machines(id,name,usage_mode,host_os,architecture,created_at_ms,energy_settings_json) VALUES(?,'office','dedicated','linux','amd64',1,?)",

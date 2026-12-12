@@ -33,7 +33,7 @@ export type TartFactsForRevision = (
   input: TartFactsForRevisionInput,
 ) => ReturnType<typeof tartRuntimeFactsForNode>;
 
-function credentialLoader(
+export function credentialLoader(
   profile: RuntimeAgentProfile,
   secrets: SecretReader,
   revalidateAccess?: () => Promise<void>,

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DesktopPackSchema } from "./desktop-packs.js";
 import {
   ToolPackIdSchema,
   ToolPackVersionSchema,
@@ -12,6 +13,7 @@ export const runtimeToolSessionRoot = runtimeToolRoot + "/.hitchlet";
 export const runtimeToolBin = runtimeToolSessionRoot + "/bin";
 export const runtimeToolCli = runtimeToolBin + "/hitchlet";
 export const runtimeToolSocket = runtimeToolSessionRoot + "/control.sock";
+export const remoteVncToolId = "remote-vnc";
 export const toolReferenceSchema = z
   .string()
   .regex(/^[a-z][a-z0-9-]{0,62}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,95})?$/u);
@@ -19,6 +21,10 @@ export const toolReferenceSchema = z
 export const runtimeToolDigestSchema = z
   .string()
   .regex(/^sha256:[a-f0-9]{64}$/u);
+export const remoteDesktopReleasesSchema = z.partialRecord(
+  DesktopPackSchema,
+  runtimeToolDigestSchema,
+);
 
 export const dockerToolSessionSchema = z
   .object({
@@ -115,6 +121,7 @@ export const runtimeToolPackResultSchema = z
     container.omit({ version: true }).safeExtend({
       kind: z.literal(RuntimeToolPackKind.Resolve),
       managed: z.boolean(),
+      desktopReleases: remoteDesktopReleasesSchema.optional(),
       release: z
         .object({
           version: ToolPackVersionSchema,

@@ -7,13 +7,19 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import type { RemoteClient, RemoteProtocol, RemoteTarget } from "@hitchlet/sdk";
+import type {
+  DesktopPack,
+  RemoteClient,
+  RemoteProtocol,
+  RemoteTarget,
+} from "@hitchlet/sdk";
 import {
   RemoteSessionTabsContext,
   type RemoteSessionTab,
 } from "./remote-session-tabs.js";
 import type { RemoteAutoConnect } from "./workspace-route.js";
 import {
+  desktopPackLabels,
   RemoteSessionLabel,
   remoteProtocolLabels,
 } from "./RemoteSessionLabel.js";
@@ -23,7 +29,7 @@ import "./remote-workspace.css";
 const key = (item: RemoteTarget) => item.kind + ":" + item.id;
 
 interface Connection extends Omit<RemoteSessionTab, "status"> {
-  name: string;
+  destination: RemoteTarget;
   screen: HTMLDivElement;
   abort: AbortController;
   status: RemoteSessionTab["status"] | "failed" | "closed";
@@ -34,6 +40,7 @@ export function RemoteWorkspace({
   visible,
   initialTarget,
   initialProtocol,
+  initialDesktop = null,
   autoConnect,
   onNewShortcutConsumed,
   children,
@@ -42,6 +49,7 @@ export function RemoteWorkspace({
   visible: boolean;
   initialTarget: string | null;
   initialProtocol: string | null;
+  initialDesktop?: DesktopPack | null;
   autoConnect: RemoteAutoConnect;
   onNewShortcutConsumed: () => void;
   children?: ReactNode;
@@ -120,6 +128,7 @@ export function RemoteWorkspace({
       target: RemoteTarget,
       currentProtocol: RemoteProtocol,
       reuse = false,
+      desktop?: DesktopPack,
     ) => {
       const identity = key(target);
       if (reuse) {
@@ -127,6 +136,7 @@ export function RemoteWorkspace({
           (item) =>
             item.target === identity &&
             item.protocol === currentProtocol &&
+            (!desktop || item.desktop === desktop) &&
             !item.abort.signal.aborted,
         );
         if (existing) {
@@ -137,9 +147,10 @@ export function RemoteWorkspace({
       const attempt = new AbortController();
       const item: Connection = {
         id: ++sequence.current,
-        name: target.name,
+        destination: target,
         target: identity,
         protocol: currentProtocol,
+        ...(desktop ? { desktop } : {}),
         startedAt: new Date().toISOString(),
         screen: document.createElement("div"),
         abort: attempt,
@@ -167,6 +178,7 @@ export function RemoteWorkspace({
           kind: target.kind,
           id: target.id,
           protocol: currentProtocol,
+          ...(desktop ? { desktop } : {}),
         });
         const cancel = () => {
           void client.close(session.id).catch(() => {});
@@ -206,23 +218,52 @@ export function RemoteWorkspace({
       return;
     }
     if (loading) return;
-    const target = targets.find(
-      (candidate) => key(candidate) === initialTarget,
-    );
-    const selected =
-      target?.protocols.find((candidate) => candidate === initialProtocol) ??
-      (initialProtocol === null ? target?.protocols[0] : undefined);
+    const [kind, id] = initialTarget.split(":");
+    const reference: RemoteTarget | undefined =
+      (initialDesktop || initialProtocol === "ssh") &&
+      id &&
+      (kind === "lease" || kind === "device")
+        ? {
+            kind,
+            id,
+            name: (kind === "lease" ? "Ticket " : "设备 ") + id.slice(0, 8),
+            protocols: [initialDesktop ? "vnc" : "ssh"],
+          }
+        : undefined;
+    const target =
+      targets.find((candidate) => key(candidate) === initialTarget) ??
+      reference;
+    const selected = initialDesktop
+      ? "vnc"
+      : reference && initialProtocol === "ssh"
+        ? "ssh"
+        : (target?.protocols.find(
+            (candidate) => candidate === initialProtocol,
+          ) ?? (initialProtocol === null ? target?.protocols[0] : undefined));
     if (!target || !selected) return;
-    const shortcut = autoConnect + ":" + initialTarget + ":" + selected;
+    const shortcut =
+      autoConnect +
+      ":" +
+      initialTarget +
+      ":" +
+      selected +
+      ":" +
+      (initialDesktop ?? "");
     if (lastShortcut.current === shortcut) return;
     lastShortcut.current = shortcut;
-    void start(target, selected, autoConnect === "reuse");
+    void start(
+      target,
+      selected,
+      autoConnect === "reuse",
+      initialDesktop ?? undefined,
+    );
     if (autoConnect === "new") onNewShortcutConsumed();
   }, [
     visible,
     autoConnect,
     initialTarget,
     initialProtocol,
+    initialDesktop,
     onNewShortcutConsumed,
     loading,
     targets,
@@ -238,9 +279,25 @@ export function RemoteWorkspace({
   const sessionTabs = useMemo(
     () => ({
       tabs: connections.flatMap(
-        ({ id, target, protocol, status, startedAt }): RemoteSessionTab[] =>
+        ({
+          id,
+          target,
+          protocol,
+          desktop,
+          status,
+          startedAt,
+        }): RemoteSessionTab[] =>
           status === "connecting" || status === "connected"
-            ? [{ id, target, protocol, status, startedAt }]
+            ? [
+                {
+                  id,
+                  target,
+                  protocol,
+                  status,
+                  startedAt,
+                  ...(desktop ? { desktop } : {}),
+                },
+              ]
             : [],
       ),
       focus: (id: number) => {
@@ -279,16 +336,17 @@ export function RemoteWorkspace({
               aria-pressed={item.id === focused}
               onClick={() => setFocused(item.id)}
             >
-              {item.name} ·{" "}
+              {item.destination.name} ·{" "}
               <RemoteSessionLabel
                 protocol={item.protocol}
+                {...(item.desktop ? { desktop: item.desktop } : {})}
                 startedAt={item.startedAt}
               />
             </button>
             <button
               type="button"
               className="hitchlet-remote-tab-close"
-              aria-label={`关闭会话 · ${item.name} · ${remoteProtocolLabels[item.protocol]} · ${dateLabel(item.startedAt)}`}
+              aria-label={`关闭会话 · ${item.destination.name} · ${remoteProtocolLabels[item.protocol]}${item.desktop ? " · " + desktopPackLabels[item.desktop] : ""} · ${dateLabel(item.startedAt)}`}
               onClick={() => disconnect(item.id)}
             >
               <svg
@@ -385,13 +443,8 @@ export function RemoteWorkspace({
           item={item}
           visible={visible && item.id === focused}
           retry={() => {
-            const destination = targets.find(
-              (target) => key(target) === item.target,
-            );
-            if (destination) {
-              disconnect(item.id);
-              void start(destination, item.protocol);
-            }
+            disconnect(item.id);
+            void start(item.destination, item.protocol, false, item.desktop);
           }}
         />
       ))}
@@ -426,7 +479,9 @@ function RemoteScreen({
     connecting: "正在连接…",
     connected: "",
     closed: "会话已结束",
-    failed: "连接失败",
+    failed: item.desktop
+      ? "未能连接 " + desktopPackLabels[item.desktop]
+      : "连接失败",
   }[status];
   return (
     <div

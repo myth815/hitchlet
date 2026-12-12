@@ -1,5 +1,9 @@
 import type { MouseEvent } from "react";
-import type { TicketState } from "@hitchlet/sdk";
+import {
+  DesktopPackSchema,
+  type DesktopPack,
+  type TicketState,
+} from "@hitchlet/sdk";
 
 const phases: readonly TicketState[] = [
   "queued",
@@ -21,6 +25,7 @@ export interface WorkspaceRoute {
   readonly view: string | null;
   readonly remoteTarget: string | null;
   readonly remoteProtocol: string | null;
+  readonly remoteDesktop: DesktopPack | null;
   readonly remoteAutoConnect: RemoteAutoConnect;
   readonly resourceKey: string | null;
   readonly nodeId: string | null;
@@ -62,6 +67,10 @@ export function workspaceRoute(
     view: params.get("view"),
     remoteTarget: base === "remote" ? params.get("target") : null,
     remoteProtocol: base === "remote" ? params.get("protocol") : null,
+    remoteDesktop:
+      base === "remote" && params.get("protocol") === "vnc"
+        ? (DesktopPackSchema.safeParse(params.get("desktop")).data ?? null)
+        : null,
     remoteAutoConnect:
       connect === "new" ? "new" : connect === "1" ? "reuse" : null,
     resourceKey: params.get("resource"),

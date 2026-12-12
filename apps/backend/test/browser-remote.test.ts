@@ -124,6 +124,9 @@ it("keeps independent browser SSH shells open for both leased and registered dev
         if (!allowTerminal) throw new Error("No terminal grant");
         return terminalCredentials;
       },
+      openDesktop: async () => undefined,
+      disable: async () => ({ protocol: null, setupProtocol: "vnc" }),
+      configuration: async () => ({ protocol: null, setupProtocol: null }),
       enable: async () => ({ state: "unsupported", protocol: "vnc" }),
       credentials: async () => undefined,
       configuredProtocol: async () => null,
@@ -287,6 +290,8 @@ it.each(["device", "lease"] as const)(
         configuredProtocol: async () => "vnc",
         configuration: async () => ({ protocol: "vnc", setupProtocol: "vnc" }),
         enable,
+        openDesktop: async () => undefined,
+        disable: async () => ({ protocol: null, setupProtocol: "vnc" }),
         terminal: async () => {
           throw new Error("Unexpected terminal");
         },

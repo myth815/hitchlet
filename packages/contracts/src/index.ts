@@ -1,3 +1,5 @@
+export * from "./consumer-remote.js";
+
 export {
   ReadyInventoryQuerySchema,
   ReadyInventoryHttpQuerySchema,

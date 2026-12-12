@@ -6,6 +6,7 @@ import { expect, it, vi } from "vitest";
 import {
   DeviceRemoteDesktop,
   DeviceRemoteSessions,
+  LeaseRemoteSessions,
 } from "./DeviceRemoteDesktop.js";
 import { dateLabel } from "./format.js";
 import { RemoteWorkspace } from "./RemoteWorkspace.js";
@@ -35,7 +36,10 @@ it("opens shortcuts, focuses the exact device session, and keeps only active ses
     auth: { kind: "cookie", csrfToken: () => "" },
   });
   vi.spyOn(remote, "targets").mockResolvedValue([device, other]);
-  vi.spyOn(remote, "desktopProtocol").mockResolvedValue("vnc");
+  vi.spyOn(remote, "desktopConfiguration").mockResolvedValue({
+    protocol: "vnc",
+    setupProtocol: "vnc",
+  });
   vi.spyOn(remote, "close").mockResolvedValue(undefined);
   let seq = 0;
   const open = vi.spyOn(remote, "open").mockImplementation(async () => ({
@@ -96,11 +100,12 @@ it("opens shortcuts, focuses the exact device session, and keeps only active ses
   try {
     await act(async () => root.render(<Workbench />));
     expect(sessions()).toHaveLength(0);
-    expect(host.textContent).toContain("暂无已打开的会话");
     expect(
-      [...host.querySelectorAll('[aria-label="新建远程会话"] button')].map(
-        (item) => item.textContent,
-      ),
+      [
+        ...host.querySelectorAll(
+          '[aria-label="远程入口"] .device-remote-entry-name',
+        ),
+      ].map((item) => item.textContent),
     ).toEqual(["SSH", "VNC"]);
 
     const firstStart = "2026-12-11T07:00:01.000Z";
@@ -191,7 +196,10 @@ it.each<["vnc" | "rdp" | null, string[]]>([
     const client = new HitchletClient(window.location.origin, {
       auth: { kind: "cookie", csrfToken: () => "" },
     });
-    vi.spyOn(client.remote, "desktopProtocol").mockResolvedValue(graphical);
+    vi.spyOn(client.remote, "desktopConfiguration").mockResolvedValue({
+      protocol: graphical,
+      setupProtocol: graphical,
+    });
     const navigate = vi.fn();
     const host = document.createElement("div");
     const root = createRoot(host);
@@ -324,6 +332,151 @@ it("shows the Mac sharing steps while leaving setup available", async () => {
   } finally {
     await act(async () => root.unmount());
     host.remove();
+    vi.restoreAllMocks();
+  }
+});
+
+it("groups the seven desktops and opens an unopened lease directly on the selected desktop", async () => {
+  const { remote } = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  const ticketId = "a1d486bf-4432-490b-94d8-e38b4fd1658c";
+  vi.spyOn(remote, "targets").mockResolvedValue([]);
+  vi.spyOn(remote, "leaseServices").mockResolvedValue([
+    { protocol: "ssh", state: "closed", issue: null },
+    {
+      protocol: "vnc",
+      state: "closed",
+      issue: null,
+      desktops: [
+        "plasma",
+        "lxqt",
+        "basic",
+        "gnome",
+        "xfce",
+        "mate",
+        "cinnamon",
+      ],
+    },
+  ]);
+  const open = vi.spyOn(remote, "open").mockResolvedValue({ id: ticketId });
+  vi.spyOn(remote, "close").mockResolvedValue(undefined);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  function Workbench() {
+    const [href, navigate] = useState("/environments");
+    const route = workspaceRoute(new URL(href, window.location.origin));
+    return (
+      <RemoteWorkspace
+        client={remote}
+        visible={route.page === "remote"}
+        initialTarget={route.remoteTarget}
+        initialProtocol={route.remoteProtocol}
+        initialDesktop={route.remoteDesktop}
+        autoConnect={route.remoteAutoConnect}
+        onNewShortcutConsumed={() => navigate("/remote")}
+      >
+        <LeaseRemoteSessions
+          client={remote}
+          ticketId={ticketId}
+          navigate={navigate}
+          connected
+        />
+      </RemoteWorkspace>
+    );
+  }
+  try {
+    await act(async () => root.render(<Workbench />));
+    const groups = [
+      ...host.querySelectorAll(".device-remote-entry-list > div"),
+    ];
+    expect(
+      groups.map((group) => group.querySelector("dt")?.textContent),
+    ).toEqual(["命令行", "基础版", "进阶版", "高级版", "豪华版"]);
+    expect(
+      groups.map((group) =>
+        [...group.querySelectorAll("button")].map((item) => item.textContent),
+      ),
+    ).toEqual([
+      ["SSH"],
+      ["Openbox"],
+      ["LXQt", "Xfce", "MATE"],
+      ["Cinnamon", "GNOME"],
+      ["KDE Plasma"],
+    ]);
+    await act(async () => groups[4]?.querySelector("button")?.click());
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      kind: "lease",
+      id: ticketId,
+      protocol: "vnc",
+      desktop: "plasma",
+    });
+    expect(host.querySelector(".hitchlet-remote-tab")?.textContent).toContain(
+      "VNC · KDE Plasma",
+    );
+  } finally {
+    await act(async () => root.unmount());
+    vi.restoreAllMocks();
+  }
+});
+
+it("unloads the active desktop from its row while keeping all the desktop choices", async () => {
+  const { remote } = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  const ticketId = "a1d486bf-4432-490b-94d8-e38b4fd1658c";
+  vi.spyOn(remote, "targets").mockResolvedValue([]);
+  vi.spyOn(remote, "leaseServices").mockResolvedValue([
+    {
+      protocol: "vnc",
+      state: "ready",
+      issue: null,
+      desktop: "xfce",
+      desktops: ["basic", "xfce"],
+    },
+  ]);
+  const unload = vi.spyOn(remote, "changeLeaseService").mockResolvedValue([
+    {
+      protocol: "vnc",
+      state: "closed",
+      issue: null,
+      desktops: ["basic", "xfce"],
+    },
+  ]);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const navigate = vi.fn();
+  try {
+    await act(async () =>
+      root.render(
+        <LeaseRemoteSessions
+          client={remote}
+          ticketId={ticketId}
+          navigate={navigate}
+          connected
+        />,
+      ),
+    );
+    const active = host.querySelector<HTMLButtonElement>(
+      '[aria-label="卸载 Xfce"]',
+    );
+    expect(active).not.toBeNull();
+    await act(async () => active?.click());
+    expect(unload).toHaveBeenCalledExactlyOnceWith(
+      ticketId,
+      "vnc",
+      false,
+      "xfce",
+    );
+    expect(navigate).not.toHaveBeenCalled();
+    expect(host.querySelector(".device-remote-active")).toBeNull();
+    expect(
+      [...host.querySelectorAll(".device-remote-entry-name")].map(
+        (item) => item.textContent,
+      ),
+    ).toEqual(["Openbox", "Xfce"]);
+  } finally {
+    await act(async () => root.unmount());
     vi.restoreAllMocks();
   }
 });

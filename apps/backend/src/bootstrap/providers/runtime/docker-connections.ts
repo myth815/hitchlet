@@ -116,19 +116,22 @@ export class DockerSshConnections {
    * @param revisionId - Connection revision associated with the operation.
    * @returns Native Docker transport.
    */
+  public async forDeviceRevision(revisionId: string, cleanup = false) {
+    const device =
+      this.devices && (await this.bindings.dockerDeviceRevision(revisionId));
+    return (
+      device &&
+      this.devices?.transport(device.enrollmentId, device.engineId, cleanup)
+    );
+  }
+
   public async forRevision(
     revisionId: string,
     cleanup = false,
     guestEpoch?: number,
   ): Promise<DockerEngineTransport> {
-    const device =
-      this.devices && (await this.bindings.dockerDeviceRevision(revisionId));
-    if (device)
-      return this.devices!.transport(
-        device.enrollmentId,
-        device.engineId,
-        cleanup,
-      );
+    const device = await this.forDeviceRevision(revisionId, cleanup);
+    if (device) return device;
     const binding = await this.bindings.dockerSshRevision(revisionId, cleanup);
     if (!binding) throw new Error("Frozen Docker connection is unavailable");
     if (guestEpoch !== undefined && "guest" in binding)

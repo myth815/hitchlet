@@ -1,5 +1,6 @@
 import { useCallback } from "react";
 import type { HitchletClient } from "@hitchlet/sdk";
+import { OsInformationSection } from "./OsInformationSection.js";
 import { dateLabel } from "./format.js";
 import { useManagementRead } from "./ManagementUI.js";
 import type {
@@ -41,8 +42,7 @@ export function HostInformation({
   const architecture = selection.nativeArchitecture ?? inventory?.architecture;
   return (
     <>
-      <section className="workbench-section" aria-label="硬件信息">
-        <h3>硬件信息</h3>
+      <OsInformationSection title="硬件信息">
         {architecture || inventory ? (
           <dl className="workbench-facts">
             {architecture ? (
@@ -73,9 +73,8 @@ export function HostInformation({
         ) : (
           <p className="muted">暂无硬件信息。</p>
         )}
-      </section>
-      <section className="workbench-section" aria-label="软件信息">
-        <h3>软件信息</h3>
+      </OsInformationSection>
+      <OsInformationSection title="软件信息">
         {os || inventory ? (
           <dl className="workbench-facts">
             {os ? (
@@ -108,9 +107,8 @@ export function HostInformation({
         ) : (
           <p className="muted">暂无软件信息。</p>
         )}
-      </section>
-      <section className="workbench-section" aria-label="配置信息">
-        <h3>配置信息</h3>
+      </OsInformationSection>
+      <OsInformationSection title="配置信息">
         <dl className="workbench-facts">
           <div>
             <dt>资源 ID</dt>
@@ -164,7 +162,7 @@ export function HostInformation({
             </>
           ) : null}
         </dl>
-      </section>
+      </OsInformationSection>
     </>
   );
 }

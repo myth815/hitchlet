@@ -1,3 +1,4 @@
+import { LeaseRemoteSessions } from "./DeviceRemoteDesktop.js";
 import { SmartPlugs } from "./SmartPlugs.js";
 import {
   ArchivedHostCleanup,
@@ -569,6 +570,19 @@ function EnvironmentDetail({
         <h3>存储</h3>
         <EnvironmentStorage entry={entry} />
       </section>
+      {entry.provider === "docker" &&
+      !returned &&
+      entry.ticketId &&
+      entry.ticketConsumerId === principal.consumerId &&
+      principal.role !== "viewer" &&
+      principal.scopes.includes("tickets:write") ? (
+        <LeaseRemoteSessions
+          client={client.remote}
+          ticketId={entry.ticketId}
+          navigate={navigate}
+          connected
+        />
+      ) : null}
       {allowTopology && entry.ticketId ? (
         <LeasePerformance
           key={entry.ticketId}

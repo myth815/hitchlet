@@ -51,7 +51,9 @@ export async function remoteDesktop(
             handshake,
             (signal) => connectTcp(endpoint, signal),
           )
-        : await connectTcp(endpoint, handshake);
+        : endpoint.dial
+          ? await endpoint.dial(handshake)
+          : await connectTcp(endpoint, handshake);
     await bridge(upstream);
   } finally {
     ws.off("message", rejectText);
@@ -89,8 +91,14 @@ export async function sshTerminal(
     const { cols, rows } = init.parse(JSON.parse(bytes(data).toString("utf8")));
     const account = await getCredentials();
     signal.throwIfAborted();
+    const upstream = await endpoint.dial?.(wait);
+    if (upstream)
+      signal.addEventListener("abort", () => upstream.destroy(), {
+        once: true,
+      });
     client.connect({
       ...account,
+      ...(upstream ? { sock: upstream } : {}),
       host: endpoint.host,
       port: endpoint.port,
       readyTimeout: 12000,

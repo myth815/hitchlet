@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import {
   RuntimeToolPackKind,
+  remoteVncToolId,
   runtimeToolPackActionSchema,
   runtimeToolPackResultSchema,
   type RuntimeToolPackAction,
@@ -14,6 +15,7 @@ import {
   RuntimeAgentTransportError,
   type RuntimeAgentJsonTransport,
 } from "@hitchlet/runtime-client";
+import { DesktopPackSchema, type DesktopPack } from "@hitchlet/contracts";
 import { runtimeAgentTransport } from "./runtime-credentials.js";
 import type { ResolveToolPackAtRuntime } from "@hitchlet/tooling";
 import {
@@ -208,12 +210,13 @@ async function resolveToolRuntime(
   installationId: string,
   target: DockerToolPackTarget,
   revalidate?: () => Promise<void>,
+  includeReturned = false,
 ) {
-  const runtime = await new SQLiteRuntimeBindings(storage).toolRuntime(target);
-  if (!runtime)
-    throw new Error(
-      "The original workload does not have a managed tool binding",
-    );
+  const runtime = await new SQLiteRuntimeBindings(storage).toolRuntime(
+    target,
+    includeReturned,
+  );
+  if (!runtime) return;
   const profile = NodeRuntimeConfigSchema.parse(runtime.runtimeProfile);
   return {
     transport: runtimeAgentTransport(profile, secrets, 30_000, revalidate),
@@ -230,6 +233,98 @@ async function resolveToolRuntime(
   };
 }
 
+async function requireToolRuntime(
+  ...args: Parameters<typeof resolveToolRuntime>
+) {
+  const runtime = await resolveToolRuntime(...args);
+  if (!runtime)
+    throw new Error(
+      "The original workload does not have a managed tool binding",
+    );
+  return runtime;
+}
+
+/** Mounts the selected desktop package using the allocation's existing tool binding. */
+export class DockerVncTools {
+  constructor(
+    private readonly storage: Storage,
+    private readonly secrets: SecretReader,
+    private readonly installationId: () => Promise<string>,
+  ) {}
+
+  private async catalog(
+    target: DockerToolPackTarget,
+    revalidate?: () => Promise<void>,
+  ) {
+    const runtime = await resolveToolRuntime(
+      this.storage,
+      this.secrets,
+      await this.installationId(),
+      target,
+      revalidate,
+    );
+    if (!runtime) return;
+    const { transport, request } = runtime;
+    const release = await performRuntimeToolPackAction(transport, {
+      ...request,
+      kind: RuntimeToolPackKind.Resolve,
+      toolId: remoteVncToolId,
+    });
+    if (release.kind !== RuntimeToolPackKind.Resolve) return;
+    const desktops: Partial<Record<DesktopPack, string>> =
+      release.desktopReleases ??
+      (release.release ? { basic: release.release.digest } : {});
+    return { transport, request, desktops };
+  }
+
+  async available(target: DockerToolPackTarget) {
+    const release = await this.catalog(target);
+    return DesktopPackSchema.options.filter((desktop) =>
+      Boolean(release?.desktops[desktop]),
+    );
+  }
+
+  async attach(
+    target: DockerToolPackTarget,
+    desktop: DesktopPack,
+    revalidate: () => Promise<void>,
+  ) {
+    const catalog = await this.catalog(target, revalidate);
+    const digest = catalog?.desktops[desktop];
+    if (!catalog || !digest) return;
+    const { transport, request } = catalog;
+    const result = await performRuntimeToolPackAction(transport, {
+      ...request,
+      requestId: randomUUID(),
+      kind: RuntimeToolPackKind.Attach,
+      toolId: remoteVncToolId,
+      digest,
+    });
+    if (result.kind !== RuntimeToolPackKind.Attach)
+      throw new Error("Unexpected desktop mount response");
+    return result.mount.target;
+  }
+
+  async detach(target: DockerToolPackTarget) {
+    const runtime = await resolveToolRuntime(
+      this.storage,
+      this.secrets,
+      await this.installationId(),
+      target,
+      undefined,
+      true,
+    );
+    if (!runtime) return;
+    const result = await performRuntimeToolPackAction(runtime.transport, {
+      ...runtime.request,
+      kind: RuntimeToolPackKind.Detach,
+      toolId: remoteVncToolId,
+    });
+    if (result.kind !== RuntimeToolPackKind.Detach)
+      throw new Error("Unexpected desktop detach response");
+  }
+}
+
 /** Reads the default release from the original workload before the Controller pins it. */
 export async function resolveDockerToolPack(
   storage: Storage,
@@ -237,7 +332,8 @@ export async function resolveDockerToolPack(
   installationId: string,
   ...[target, toolId, revalidate]: Parameters<ResolveToolPackAtRuntime>
 ): ReturnType<ResolveToolPackAtRuntime> {
-  const { managedToolSession, transport, request } = await resolveToolRuntime(
+  if (toolId === remoteVncToolId) return { managed: true, digest: null };
+  const { managedToolSession, transport, request } = await requireToolRuntime(
     storage,
     secrets,
     installationId,
@@ -279,7 +375,11 @@ export async function attachDockerToolPack(
 ): Promise<
   Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Attach }>
 > {
-  const { transport, request } = await resolveToolRuntime(
+  if (toolId === remoteVncToolId)
+    throw new Error(
+      "The remote desktop package is managed by the desktop service",
+    );
+  const { transport, request } = await requireToolRuntime(
     storage,
     secrets,
     installationId,
@@ -319,7 +419,7 @@ export async function detachDockerToolPack(
 ): Promise<
   Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Detach }>
 > {
-  const { transport, request } = await resolveToolRuntime(
+  const { transport, request } = await requireToolRuntime(
     storage,
     secrets,
     installationId,

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   RuntimeToolPackKind,
+  remoteVncToolId,
   runtimeToolPackActionSchema,
   runtimeToolCli,
   runtimeToolRoot,
@@ -226,6 +227,7 @@ function setupRuntime() {
     runtimeIdentityId: "sample-runtime",
   };
   const owners: Set<string> = new Set<string>();
+  const stopped: Set<string> = new Set<string>();
   const engine = {
     assertEngine: async (): Promise<string> => identity.nativeEngineId,
     probeTool: async (): Promise<void> => {},
@@ -235,10 +237,11 @@ function setupRuntime() {
       owners.has(allocationId) ? [firstId] : [],
     inspectToolPackContainer: async (containerId: string): Promise<unknown> => {
       const allocation: string = containerId === firstId ? "first" : "second";
+      const running = !stopped.has(containerId);
       return {
         id: containerId,
-        pid: containerId === firstId ? 30001 : 30002,
-        running: true,
+        pid: running ? (containerId === firstId ? 30001 : 30002) : 0,
+        running,
         startedAt: "stable",
         labels: {
           "io.hitchlet.installation": identity.installationId,
@@ -271,7 +274,11 @@ function setupRuntime() {
   ): RuntimeToolPacks {
     return new RuntimeToolPacks(identity, engine, {
       directory,
-      packs: { "shell-tools": approved, git: [digest] },
+      packs: {
+        "shell-tools": approved,
+        git: [digest],
+        [remoteVncToolId]: [digest],
+      },
       session,
     });
   }
@@ -295,6 +302,7 @@ function setupRuntime() {
     second,
     attachFirst,
     owners,
+    stopped,
     secondId,
     digest,
     makeWorker,
@@ -630,4 +638,51 @@ it("attaches and returns only the original allocation's registered packs", async
   owners.delete("first");
   await worker.execute({ ...first, kind: RuntimeToolPackKind.Release });
   expect(fixture.binds.size).toBe(0);
+});
+
+it("resolves, attaches and detaches the VNC package on a reserved root without a tool session", async () => {
+  const { first, attachFirst, digest, owners, makeWorker } = setupRuntime();
+  const worker = makeWorker();
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+  owners.add("first");
+  const target = {
+    ...first,
+    containerId: attachFirst.containerId,
+    toolId: remoteVncToolId,
+  };
+  await expect(
+    worker.execute({ ...target, kind: RuntimeToolPackKind.Resolve }),
+  ).resolves.toMatchObject({ release: { digest } });
+  await expect(
+    worker.execute({ ...target, kind: RuntimeToolPackKind.Attach, digest }),
+  ).resolves.toMatchObject({
+    mount: { readOnly: true, target: `${runtimeToolRoot}/${remoteVncToolId}` },
+  });
+  await worker.execute({ ...target, kind: RuntimeToolPackKind.Detach });
+  expect(
+    [...fixture.binds.keys()].some((path) => path.endsWith("/remote-vnc")),
+  ).toBe(false);
+  expect(owners.has("first")).toBe(true);
+});
+
+it("detaches the desktop after Docker has stopped while keeping the reserved tool root", async () => {
+  const { first, attachFirst, digest, owners, stopped, makeWorker, directory } =
+    setupRuntime();
+  const worker = makeWorker();
+  await worker.execute({ ...first, kind: RuntimeToolPackKind.Prepare });
+  owners.add("first");
+  const target = {
+    ...first,
+    containerId: attachFirst.containerId,
+    toolId: remoteVncToolId,
+  };
+  await worker.execute({ ...target, kind: RuntimeToolPackKind.Attach, digest });
+  stopped.add(target.containerId);
+  await worker.execute({ ...target, kind: RuntimeToolPackKind.Detach });
+  const source = `${directory}/allocations/first-1`;
+  expect(fixture.binds.has(`${source}/${remoteVncToolId}`)).toBe(false);
+  expect(fixture.binds.has(source)).toBe(true);
+  await expect(
+    worker.execute({ ...target, kind: RuntimeToolPackKind.Attach, digest }),
+  ).rejects.toThrow("not the current authorized workload");
 });

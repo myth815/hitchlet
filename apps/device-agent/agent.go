@@ -380,6 +380,12 @@ func runDeviceAgent(ctx context.Context, directory string) error {
 			if err := retireManagedDocker(ctx, directory); err != nil {
 				return fmt.Errorf("remove managed Docker package: %w", err)
 			}
+			desktopSetup.Lock()
+			desktopErr := retireDesktop(ctx, directory)
+			desktopSetup.Unlock()
+			if desktopErr != nil {
+				return fmt.Errorf("remove retired device desktop: %w", desktopErr)
+			}
 			if err := os.RemoveAll(filepath.Join(directory, "tools")); err != nil {
 				return fmt.Errorf("remove retired device tools: %w", err)
 			}

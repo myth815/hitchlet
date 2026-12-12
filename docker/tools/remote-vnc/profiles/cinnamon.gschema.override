@@ -1,0 +1,10 @@
+[org.cinnamon]
+enabled-applets=['panel1:left:0:menu@cinnamon.org', 'panel1:left:1:panel-launchers@cinnamon.org', 'panel1:left:2:window-list@cinnamon.org', 'panel1:right:0:notifications@cinnamon.org', 'panel1:right:1:calendar@cinnamon.org', 'panel1:right:2:cornerbar@cinnamon.org']
+
+[org.cinnamon.desktop.background]
+picture-uri='file:///opt/hitchlet-tools/remote-vnc/share/backgrounds/gnome/blobs-d.svg'
+
+[org.nemo.desktop]
+home-icon-visible=false
+computer-icon-visible=false
+network-icon-visible=false

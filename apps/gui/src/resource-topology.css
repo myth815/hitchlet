@@ -842,35 +842,79 @@
 
 .device-remote-session-list {
   display: grid;
-  gap: 6px;
-  margin: 0 0 8px;
+  margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.device-remote-session-list:empty {
-  margin: 0;
+.device-remote-entry-list > div > dt {
+  padding-block-start: 14px;
 }
 
-.device-remote-heading {
-  justify-content: space-between;
-  margin-block-end: 8px;
-}
-
-.device-remote-heading h3 {
-  margin: 0;
-}
-
-.device-remote-protocols {
+.device-remote-entries {
   display: flex;
-  justify-content: flex-end;
-  gap: 4px;
-  margin-inline-start: auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
-.device-remote-protocols .secondary-button {
-  min-height: 28px;
-  padding: 3px 8px;
+.device-remote-entry {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.device-remote-entry[data-active] {
+  border-color: var(--accent);
+}
+
+.device-remote-entry-name,
+.device-remote-active {
+  min-height: 30px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+}
+
+.device-remote-entry-name {
+  padding: 3px 9px;
+  font-weight: 600;
+}
+
+.device-remote-active {
+  display: grid;
+  width: 30px;
+  place-items: center;
+  color: var(--accent);
+}
+
+.device-remote-active > span {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.device-remote-active > span::after {
+  position: absolute;
+  inset: 6px 3px;
+  border-radius: 1px;
+  background: var(--surface);
+  content: "";
+}
+
+.device-remote-entry-name:hover,
+.device-remote-active:hover {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+}
+
+.device-remote-session-list {
+  gap: 6px;
+  margin-block-start: 6px;
 }
 
 .host-action-switch {

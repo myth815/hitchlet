@@ -67,6 +67,8 @@ import {
 } from "@hitchlet/contracts/admin";
 import {
   ConsoleCredentialRequestSchema,
+  LeaseRemoteChangeSchema,
+  LeaseRemoteStatusSchema,
   ConsoleCredentialViewSchema,
   ConsoleCommandSchema,
   ConsoleResultSchema,
@@ -104,6 +106,8 @@ export function openApiDocument() {
     ...(converted.$defs ?? {}),
     ...converted.properties,
   }) as Record<string, unknown>;
+  schemas.LeaseRemoteChange = z.toJSONSchema(LeaseRemoteChangeSchema);
+  schemas.LeaseRemoteStatus = z.toJSONSchema(LeaseRemoteStatusSchema);
   schemas.ConsoleCredentialRequest = z.toJSONSchema(
     ConsoleCredentialRequestSchema,
   );
@@ -660,6 +664,25 @@ export function openApiDocument() {
           ],
           requestBody: body("AcquireRequest"),
         }),
+      },
+      "/v1/tickets/{ticketId}/remote-services": {
+        get: operation(
+          "Read Docker remote controls for the consumer's live lease",
+          "200",
+          "LeaseRemoteStatus",
+          {
+            parameters: [pathId("ticketId")],
+          },
+        ),
+        put: operation(
+          "Open or close a Docker remote service on the consumer's live lease",
+          "200",
+          "LeaseRemoteStatus",
+          {
+            parameters: [pathId("ticketId")],
+            requestBody: body("LeaseRemoteChange"),
+          },
+        ),
       },
       "/v1/tickets/{ticketId}": {
         get: operation("Get own ticket", "200", "ConsumerTicketView", {

@@ -163,6 +163,23 @@ export class LocalEngine {
     return root;
   }
 
+  async consumerContainer(containerId: string): Promise<unknown> {
+    if (!/^[a-f0-9]{64}$/u.test(containerId))
+      throw new Error("Invalid container identity");
+    await this.assertEngineIdentity();
+    const format =
+      '{"id":{{json .Id}},"running":{{json .State.Running}},"labels":{{json .Config.Labels}},"networks":{{json .NetworkSettings.Networks}}}';
+    return JSON.parse(
+      await this.docker([
+        "container",
+        "inspect",
+        "--format",
+        format,
+        containerId,
+      ]),
+    );
+  }
+
   /**
    * Reads only the name, lifecycle, ownership and mount facts for a known Docker ID.
    * @param containerId - Full Engine container ID, never a mutable name.

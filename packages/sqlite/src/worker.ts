@@ -28,7 +28,7 @@ import {
   migrateDockerExecution,
 } from "./docker-execution-migration.js";
 
-const storageSchemaVersion: number = 45;
+const storageSchemaVersion: number = 47;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -839,6 +839,32 @@ async function open(): Promise<void> {
     db.exec(
       await readFile(
         new URL("./migrations/045-device-admission.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 45n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/046-consumer-remote.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 46n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/047-desktop-packs.sql", import.meta.url),
         "utf8",
       ),
     );

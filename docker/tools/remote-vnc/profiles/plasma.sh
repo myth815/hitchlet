@@ -1,0 +1,4 @@
+export XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=5
+export LIBGL_ALWAYS_SOFTWARE=1 KWIN_COMPOSE=N
+start_component kwin_x11 --replace
+start_component plasmashell

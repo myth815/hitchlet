@@ -28,6 +28,8 @@ import {
 } from "@hitchlet/contracts";
 import {
   RuntimeToolPackKind,
+  remoteVncToolId,
+  remoteDesktopReleasesSchema,
   runtimeToolPackActionSchema,
   runtimeToolPackResultSchema,
   runtimeToolRoot,
@@ -144,8 +146,8 @@ function sessionRequest(spec: StoredSession) {
 type Mount = ReturnType<typeof parseMountInfo>[number];
 const containerFacts = z.object({
   id: z.string(),
-  pid: z.number().int().positive(),
-  running: z.literal(true),
+  pid: z.number().int().nonnegative(),
+  running: z.boolean(),
   startedAt: z.string().min(1),
   labels: z.record(z.string(), z.string()),
   mounts: z.array(
@@ -395,6 +397,7 @@ export class RuntimeToolPacks {
     private readonly config: Readonly<{
       directory: string;
       packs: Readonly<Record<string, readonly string[]>>;
+      desktops?: z.infer<typeof remoteDesktopReleasesSchema> | undefined;
       registry?: ToolRegistry | undefined;
       cache?: ToolCachePolicy | undefined;
       session?:
@@ -716,6 +719,11 @@ export class RuntimeToolPacks {
   private async sessionAction(
     action: SessionAction,
   ): Promise<RuntimeToolPackResult> {
+    if (
+      action.kind !== RuntimeToolPackKind.Ready &&
+      action.toolId === remoteVncToolId
+    )
+      return this.enqueue(action);
     await this.assertIdentity(action);
     const source = join(
       this.config.directory,
@@ -860,10 +868,19 @@ export class RuntimeToolPacks {
       return runtimeToolPackResultSchema.parse({ ...action, ready: false });
     if (action.kind === RuntimeToolPackKind.Resolve) {
       await this.owner(action, source);
+      const digest =
+        action.toolId === remoteVncToolId
+          ? this.config.packs[remoteVncToolId]?.[0]
+          : undefined;
+      const desktopReleases =
+        action.toolId === remoteVncToolId
+          ? { ...(digest ? { basic: digest } : {}), ...this.config.desktops }
+          : undefined;
       return runtimeToolPackResultSchema.parse({
         ...action,
-        managed: false,
-        release: null,
+        managed: action.toolId === remoteVncToolId,
+        release: digest ? { version: "1", digest } : null,
+        ...(desktopReleases ? { desktopReleases } : {}),
       });
     }
     const toolId: string = action.toolId;
@@ -878,17 +895,20 @@ export class RuntimeToolPacks {
       spec && "purpose" in spec && spec.purpose === "validation"
         ? "validation"
         : "tenant";
-    const before = await this.owner(action, source, purpose);
+    const desktopDetach =
+      action.kind === RuntimeToolPackKind.Detach && toolId === remoteVncToolId;
+    const before = await this.owner(action, source, purpose, desktopDetach);
     const manifest = frozenSessionSchema.safeParse(spec);
     const frozen =
       manifest.success && Object.hasOwn(manifest.data.packages, toolId)
         ? manifest.data.packages[toolId]
         : undefined;
     const verifyGuestUnmount = async () => {
-      const after = await this.owner(action, source, purpose);
+      const after = await this.owner(action, source, purpose, desktopDetach);
+      if (!after.running) return;
       if (
-        before.pid !== after.pid ||
-        before.startedAt !== after.startedAt ||
+        (before.running &&
+          (before.pid !== after.pid || before.startedAt !== after.startedAt)) ||
         exactMount(await this.mounts(after.pid), mountPath)
       )
         throw new Error(
@@ -911,7 +931,7 @@ export class RuntimeToolPacks {
               version === action.version && digest === action.digest,
           )
         : undefined;
-    if (spec && !release)
+    if (spec && !release && toolId !== remoteVncToolId)
       throw new Error("Tool digest is outside the frozen allocation");
     const sourceRef =
       release && "source" in release ? release.source : undefined;
@@ -1557,6 +1577,7 @@ export class RuntimeToolPacks {
     > & { containerId: string },
     source: string,
     purpose: ToolPurpose = "tenant",
+    allowStopped = false,
   ): Promise<z.infer<typeof containerFacts>> {
     const selected: z.infer<typeof containerFacts> = containerFacts.parse(
       await this.engine.inspectToolPackContainer(action.containerId),
@@ -1566,6 +1587,9 @@ export class RuntimeToolPacks {
     );
     const bind = mounts[0];
     if (
+      (selected.running
+        ? selected.pid === 0
+        : !allowStopped || selected.pid !== 0) ||
       selected.id !== action.containerId ||
       selected.labels["io.hitchlet.installation"] !== action.installationId ||
       selected.labels["io.hitchlet.runtime"] !== action.runtimeIdentityId ||
@@ -1602,7 +1626,10 @@ export class RuntimeToolPacks {
     const digests = Object.hasOwn(registry, toolId)
       ? registry[toolId]
       : undefined;
-    if (!pinned && !digests?.includes(digest))
+    const desktopRegistered =
+      toolId === remoteVncToolId &&
+      Object.values(this.config.desktops ?? {}).includes(digest);
+    if (!pinned && !digests?.includes(digest) && !desktopRegistered)
       throw new Error("Tool digest is not registered on this Runtime");
     const point: string = join(this.config.directory, "cache", digest.slice(7));
     let loopAttempted = false;
@@ -1821,7 +1848,7 @@ export class RuntimeToolPacks {
       packages && Object.hasOwn(packages, toolId)
         ? packages[toolId]
         : undefined;
-    const approved =
+    const registered =
       family && "releases" in family
         ? family.releases
             .filter((release) => release.version === version)
@@ -1829,6 +1856,10 @@ export class RuntimeToolPacks {
         : Object.hasOwn(this.config.packs, toolId)
           ? (this.config.packs[toolId] ?? [])
           : [];
+    const approved =
+      toolId === remoteVncToolId
+        ? [...registered, ...Object.values(this.config.desktops ?? {})]
+        : registered;
     if (approved.length)
       await this.releaseUnusedPacks(
         new Set(

@@ -1,3 +1,7 @@
+import {
+  registerConsumerTunnel,
+  type ConsumerTunnel,
+} from "./consumer-tunnel.js";
 import type { RuntimeStorageFacts } from "./storage.js";
 import type { RuntimeWorkloadFacts } from "./workloads.js";
 import type { RuntimeToolPacks } from "./tool-packs.js";
@@ -41,7 +45,8 @@ export async function createRuntimeServer(
   workloads?: RuntimeWorkloadFacts,
   toolPacks?: Pick<RuntimeToolPacks, "execute" | "profile"> &
     Partial<Pick<RuntimeToolPacks, "sampleSystem">>,
-): Promise<https.Server> {
+  consumerTunnel?: ConsumerTunnel,
+): Promise<https.Server & { closeConsumerTunnels?: () => void }> {
   const [tokenText, ca, cert, key] = await Promise.all([
     readFile(config.tokenFile, "utf8"),
     readFile(config.caFile),
@@ -320,7 +325,15 @@ export async function createRuntimeServer(
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
-  return server;
+  return consumerTunnel
+    ? Object.assign(server, {
+        closeConsumerTunnels: registerConsumerTunnel(
+          server,
+          token,
+          consumerTunnel,
+        ),
+      })
+    : server;
 }
 
 export async function listenRuntimeServer(

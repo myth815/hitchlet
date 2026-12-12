@@ -1,3 +1,5 @@
+import { LeaseRemoteServices } from "./remote/lease-remote.js";
+import { SQLiteLeaseRemoteStore } from "@hitchlet/sqlite/execution";
 import { AllocationPower } from "./allocation-power.js";
 import { SQLiteAllocationPower } from "@hitchlet/sqlite/execution";
 import { VmEngineAssets } from "./providers/runtime/vm-engine-assets.js";
@@ -5,6 +7,7 @@ import { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
 import { DeviceChannels } from "./device-channels.js";
 import fastifyWebsocket from "@fastify/websocket";
 import { DeviceDesktop } from "./remote/device-desktop.js";
+import { DockerVncTools } from "./providers/runtime/runtime-tool-packs.js";
 import { RemoteTargets } from "./remote/targets.js";
 import { registerRemoteRoutes } from "./remote/routes.js";
 import { ArtifactSources, NativeOciRegistry } from "@hitchlet/images";
@@ -1014,8 +1017,9 @@ export async function buildApp(
       Date.now,
     );
     const power = new DevicePower(energyStore, deviceChannels, plugs);
+    const allocationTargets = new SQLiteAllocationPower(runtime.storage);
     const allocationsPower = new AllocationPower(
-      new SQLiteAllocationPower(runtime.storage),
+      allocationTargets,
       power,
       directDocker,
       deviceVmRuntime,
@@ -1665,6 +1669,21 @@ export async function buildApp(
           deviceChannels,
         )
       : undefined;
+    const leaseRemote =
+      directDocker && runtime.secrets
+        ? new LeaseRemoteServices(
+            new SQLiteLeaseRemoteStore(runtime.storage),
+            leaseAccess,
+            allocationTargets,
+            directDocker,
+            runtime.secrets,
+            new DockerVncTools(
+              runtime.storage,
+              runtime.secrets,
+              installationId,
+            ),
+          )
+        : undefined;
     registerRemoteRoutes(
       app,
       identify,
@@ -1675,11 +1694,13 @@ export async function buildApp(
         leaseAccess,
         hasFullAdminAccess,
         !!runtime.secrets,
-        async (id) => (await desktop?.configuredEndpoint(id))?.port,
+        desktop,
+        leaseRemote,
       ),
       access,
       desktop,
       runtime.consoleCredentials,
+      leaseRemote,
     );
     const ticketOperations = createTicketService({
       storage: runtime.storage,

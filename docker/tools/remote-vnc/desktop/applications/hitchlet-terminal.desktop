@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Icon=/opt/hitchlet-tools/remote-vnc/share/icons/hitchlet/utilities-terminal.png
+Exec=/opt/hitchlet-tools/remote-vnc/bin/xterm

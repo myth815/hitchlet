@@ -1,7 +1,9 @@
 import type { ConsoleCredentialService } from "@hitchlet/access";
 import { randomUUID } from "node:crypto";
 import {
+  DisableRemoteDesktopSchema,
   EnableRemoteDesktopSchema,
+  LeaseRemoteChangeSchema,
   OpenRemoteSessionSchema,
   RemoteDesktopStatusSchema,
   ConfiguredDesktopSchema,
@@ -21,7 +23,13 @@ import type {
 import { parseInput } from "../../entrypoints/http/requests.js";
 import type { AccessService } from "../access/ssh-access.js";
 import type { DeviceDesktop } from "./device-desktop.js";
-import type { RemoteEndpoint, RemoteTargets } from "./targets.js";
+import {
+  canUseConsumerRemote,
+  type RemoteEndpoint,
+  type RemoteTargets,
+} from "./targets.js";
+import type { LeaseRemoteServices } from "./lease-remote.js";
+import { uuidParam } from "../../entrypoints/http/requests.js";
 import { address } from "./network.js";
 import { remoteDesktop, sshTerminal } from "./transports.js";
 
@@ -76,7 +84,9 @@ export function registerRemoteRoutes(
   access: Pick<AccessService, "get">,
   desktop?: Pick<
     DeviceDesktop,
+    | "openDesktop"
     | "enable"
+    | "disable"
     | "credentials"
     | "terminal"
     | "tunnelVnc"
@@ -84,6 +94,7 @@ export function registerRemoteRoutes(
     | "configuration"
   >,
   consoleCredentials?: Pick<ConsoleCredentialService, "prepare">,
+  leaseServices?: LeaseRemoteServices,
 ) {
   const pending = new Map<string, Session>();
   const attach = new WeakMap<FastifyRequest, Session>();
@@ -130,13 +141,81 @@ export function registerRemoteRoutes(
       });
       if (!desktop || !(await targets.desktopSetupProtocol(actor, target.id)))
         throw notFound();
-      parseInput(EnableRemoteDesktopSchema, request.body);
-      const result = await desktop.enable(target.id);
+      const { desktop: selected } = parseInput(
+        EnableRemoteDesktopSchema,
+        request.body,
+      );
+      const result = selected
+        ? await desktop.enable(target.id, selected)
+        : await desktop.enable(target.id);
       return reply
         .header("Cache-Control", "no-store")
         .send(RemoteDesktopStatusSchema.parse(result));
     },
   );
+
+  app.delete("/v1/admin/devices/:id/remote-desktop", async (request, reply) => {
+    const actor = browserActor(await identify(request, true));
+    const id = uuidParam(request.params, "id");
+    if (!desktop || (await targets.desktopSetupProtocol(actor, id)) !== "vnc")
+      throw notFound();
+    const { desktop: selected } = parseInput(
+      DisableRemoteDesktopSchema,
+      request.query,
+    );
+    const configuration = await desktop.disable(id, selected);
+    return reply
+      .header("Cache-Control", "no-store")
+      .send(ConfiguredDesktopSchema.parse(configuration));
+  });
+
+  if (leaseServices) {
+    const path = "/v1/tickets/:ticketId/remote-services";
+    app.get(path, async (request, reply) => {
+      const actor = browserActor(await identify(request));
+      if (!canUseConsumerRemote(actor)) throw new AuthFailure("forbidden");
+      reply.header("Cache-Control", "no-store");
+      return leaseServices.status(
+        actor.consumerId,
+        uuidParam(request.params, "ticketId"),
+      );
+    });
+    app.put(path, async (request, reply) => {
+      const actor = browserActor(await identify(request, true));
+      if (!canUseConsumerRemote(actor)) throw new AuthFailure("forbidden");
+      const { protocol, enabled, desktop } = parseInput(
+        LeaseRemoteChangeSchema,
+        request.body,
+      );
+      reply.header("Cache-Control", "no-store");
+      return leaseServices.change(
+        actor.consumerId,
+        uuidParam(request.params, "ticketId"),
+        protocol,
+        enabled,
+        desktop,
+      );
+    });
+    let cleanup: Promise<void> | undefined;
+    const reconcile = () => {
+      cleanup ??= leaseServices
+        .reconcile()
+        .catch((error: unknown) =>
+          app.log.warn(
+            { errorName: error instanceof Error ? error.name : "Error" },
+            "Lease remote cleanup failed",
+          ),
+        )
+        .finally(() => {
+          cleanup = undefined;
+        });
+    };
+    const timer = setInterval(reconcile, 2500).unref();
+    app.addHook("preClose", async () => {
+      clearInterval(timer);
+      await cleanup;
+    });
+  }
 
   app.get("/v1/remote/targets", async (request, reply) => {
     const actor = browserActor(await identify(request));
@@ -161,12 +240,52 @@ export function registerRemoteRoutes(
   app.post("/v1/remote/sessions", async (request, reply) => {
     const actor = browserActor(await identify(request, true));
     const input = parseInput(OpenRemoteSessionSchema, request.body);
-    const endpoint = await targets.resolve(actor, input);
+    let endpoint: RemoteEndpoint | undefined;
+    if (input.desktop && input.kind === "lease") {
+      if (!leaseServices || !canUseConsumerRemote(actor)) throw notFound();
+      endpoint = await leaseServices.openManaged(
+        actor.consumerId,
+        input.id,
+        "vnc",
+        input.desktop,
+      );
+    } else if (input.desktop && input.kind === "device") {
+      if (
+        !desktop ||
+        (await targets.desktopSetupProtocol(actor, input.id)) !== "vnc"
+      )
+        throw notFound();
+      const binding = await desktop.openDesktop(input.id, input.desktop);
+      if (!binding) throw conflict("access_material_unavailable");
+      endpoint = await targets.resolve(actor, input);
+      if (endpoint?.binding !== binding) throw notFound();
+    } else {
+      endpoint = await targets.resolve(actor, input);
+      if (
+        !endpoint &&
+        input.kind === "lease" &&
+        input.protocol === "ssh" &&
+        leaseServices &&
+        canUseConsumerRemote(actor)
+      )
+        endpoint = await leaseServices.openManaged(
+          actor.consumerId,
+          input.id,
+          "ssh",
+        );
+    }
     if (!endpoint) throw notFound();
     const id = randomUUID();
     let credentials;
     if (input.protocol !== "ssh") {
-      if (input.kind === "device") {
+      if (endpoint.credentials && input.protocol === "vnc") {
+        const granted = await endpoint.credentials();
+        if (granted.protocol === "vnc" && endpoint.username)
+          credentials = {
+            username: endpoint.username,
+            password: granted.password,
+          };
+      } else if (input.kind === "device") {
         credentials = await desktop?.credentials(input.id, input.protocol);
       } else if (
         input.protocol === "rdp" &&
@@ -317,8 +436,13 @@ export function registerRemoteRoutes(
                 return desktop.terminal(session.input.id, abort.signal);
               }
               const actor = browserActor(await identify(request));
-              const { generation, username } = session.endpoint;
+              const { generation, username, credentials } = session.endpoint;
               if (generation === undefined || !username) throw notFound();
+              if (credentials) {
+                const granted = await credentials();
+                if (granted.protocol !== "ssh") throw notFound();
+                return { username, privateKey: granted.privateKey };
+              }
               const grant = await access.get(
                 actor.consumerId,
                 session.input.id,

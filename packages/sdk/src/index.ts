@@ -1,5 +1,8 @@
+export { DesktopPackSchema } from "@hitchlet/contracts";
 import { RemoteClient } from "./remote.js";
 export type {
+  DesktopPack,
+  LeaseDesktopProtocol,
   RemoteProtocol,
   RemoteTarget,
   RemoteSession,

@@ -23,7 +23,10 @@ import {
 } from "./ManagementUI.js";
 import { HostConfiguration } from "./HostConfiguration.js";
 import { HostInformation } from "./HostInformation.js";
-import { DeviceRemoteSessions } from "./DeviceRemoteDesktop.js";
+import {
+  DeviceRemoteSessions,
+  LeaseRemoteSessions,
+} from "./DeviceRemoteDesktop.js";
 import { EngineRetirementPanel } from "./EngineRetirementPanel.js";
 import { SystemPerformance } from "./SystemPerformance.js";
 import { LeasePerformance } from "./LeasePerformance.js";
@@ -379,6 +382,13 @@ export function TopologyResourceInspector({
                       connected
                     }
                   />
+                ) : allocation ? (
+                  <LeaseRemoteSessions
+                    client={client.remote}
+                    ticketId={allocation.ticketId}
+                    navigate={navigate}
+                    connected={connected}
+                  />
                 ) : null}
                 {containerTicketId ? (
                   <LeasePerformance
@@ -391,7 +401,7 @@ export function TopologyResourceInspector({
                   />
                 ) : nativeProfile ? (
                   <SystemPerformance {...nativeProfile} overview />
-                ) : isSelectedHost ? (
+                ) : isSelectedHost || allocation ? (
                   <section className="workbench-section" aria-label="Profile">
                     <h3>Profile 总览</h3>
                     <p className="muted">暂无 Profile 数据。</p>

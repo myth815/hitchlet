@@ -14,7 +14,7 @@ const targetSql = `WITH RECURSIVE children(id) AS (
  SELECT ? UNION SELECT a.id FROM children c JOIN capacity_pools p ON p.parent_allocation_id=c.id
  JOIN nodes n ON n.pool_id=p.id JOIN allocations a ON a.node_id=n.id AND a.cleanup_status<>'complete'
 )
-SELECT a.id,a.machine_id,a.generation,a.control_version,a.purpose,a.runtime_identity_id,a.observed_state,
+SELECT a.id,a.machine_id,a.node_id,a.generation,a.control_version,a.purpose,a.runtime_identity_id,a.observed_state,
  n.backend_kind,n.config_json,pool.parent_allocation_id,r.native_id,pc.current_revision_id,
  o.id operation_id,o.connection_revision_id,i.installation_id,i.controller_epoch,res.contract_hash,
  (SELECT count(*) FROM children) affected,
@@ -77,6 +77,7 @@ export class SQLiteAllocationPower {
       nativeIds: nativeIds.map(String),
       contractHash: String(r.contract_hash),
       machineId: String(r.machine_id),
+      nodeId: String(r.node_id),
       revisionId: String(r.current_revision_id),
       controllerEpoch: Number(r.controller_epoch),
       provider: String(r.backend_kind),

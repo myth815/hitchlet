@@ -1571,9 +1571,7 @@ it("retires the open device and scopes offline fallback to that archived device"
   expect(
     inspector().querySelector('[aria-label="配置信息"]')?.textContent,
   ).toContain("最近同步");
-  expect(
-    inspector().querySelector('[aria-label="已打开的会话"]')?.childElementCount,
-  ).toBe(0);
+  expect(inspector().querySelector('[aria-label="已打开的会话"]')).toBeNull();
   expect(
     inspector().querySelector('button[aria-label="新建 SSH 会话"]')
       ?.textContent,
