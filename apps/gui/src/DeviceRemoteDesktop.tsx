@@ -189,11 +189,13 @@ export function DeviceRemoteSessions({
   machineId,
   navigate,
   canOpen,
+  sshAvailable = true,
 }: {
   client: RemoteClient;
   machineId: string;
   navigate: Navigate;
   canOpen: boolean;
+  sshAvailable?: boolean;
 }) {
   const load = useCallback(
     () =>
@@ -207,7 +209,12 @@ export function DeviceRemoteSessions({
       target={"device:" + machineId}
       navigate={navigate}
       protocols={
-        canOpen ? (data?.protocol ? ["ssh", data.protocol] : ["ssh"]) : []
+        canOpen
+          ? [
+              ...(sshAvailable ? (["ssh"] as const) : []),
+              ...(data?.protocol ? [data.protocol] : []),
+            ]
+          : []
       }
       desktops={canOpen ? data?.desktops : undefined}
       activeDesktop={canOpen ? data?.desktop : undefined}

@@ -374,10 +374,12 @@ export function TopologyResourceInspector({
                     client={client.remote}
                     machineId={machine.machineId}
                     navigate={navigate}
+                    sshAvailable={retirement?.remoteSsh === true}
                     canOpen={
                       selection.kind === "machine" &&
                       retirement?.state === "registered" &&
-                      retirement.remoteSsh === true &&
+                      (retirement.remoteSsh === true ||
+                        retirement.deviceService === true) &&
                       canWrite &&
                       connected
                     }

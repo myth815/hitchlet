@@ -27,6 +27,7 @@ interface EnrollmentRow {
   machine_id: string | null;
   management_secret_ref?: string | null;
   device_credential_hash: string | null;
+  platform: string | null;
   retirement: "draining" | "retired" | null;
 }
 
@@ -45,7 +46,7 @@ export class SQLiteHostEnrollmentStore {
     }[kind];
     return this.read(
       await this.db.get<EnrollmentRow>(
-        `SELECT e.*,(
+        `SELECT e.*,json_extract(e.snapshot_json,'$.os') AS platform,(
           SELECT r.secret_version_ref FROM provider_connections pc
           JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.connection_id=pc.id
           WHERE pc.enabled=1 AND json_extract(r.config_json,'$.transport')='ssh'
@@ -355,6 +356,11 @@ export class SQLiteHostEnrollmentStore {
     return {
       id: row.id,
       ...(row.device_credential_hash ? { deviceService: true } : {}),
+      ...(row.platform === "linux" ||
+      row.platform === "macos" ||
+      row.platform === "windows"
+        ? { platform: row.platform }
+        : {}),
       ...(row.retirement ? { retirement: row.retirement } : {}),
       ...(row.management_secret_ref
         ? { managementSecretRef: row.management_secret_ref }

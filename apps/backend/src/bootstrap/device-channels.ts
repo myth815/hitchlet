@@ -130,8 +130,11 @@ export class DeviceChannels {
     signal: AbortSignal,
     use: (stream: Duplex) => Promise<T>,
     cleanup = false,
+    setupSignal = signal,
   ): Promise<T> {
-    signal.throwIfAborted();
+    const opening =
+      setupSignal === signal ? signal : AbortSignal.any([signal, setupSignal]);
+    opening.throwIfAborted();
     const device = this.devices.get(enrollmentId);
     if (!device || device.control.readyState !== device.control.OPEN)
       throw new Error("Device channel is offline");
@@ -155,8 +158,8 @@ export class DeviceChannels {
           clearRequest();
           reject(error);
         };
-        abort = () => cancel(signal.reason);
-        signal.addEventListener("abort", abort, { once: true });
+        abort = () => cancel(opening.reason);
+        opening.addEventListener("abort", abort, { once: true });
         device.requests.set(id, {
           cleanup,
           accept(connection) {
@@ -171,7 +174,7 @@ export class DeviceChannels {
           if (error) cancel(error);
         });
       });
-      if (abort) signal.removeEventListener("abort", abort);
+      if (abort) opening.removeEventListener("abort", abort);
       const relay = stream;
       const close = () => relay.destroy(new Error("Device connection closed"));
       signal.addEventListener("abort", close, { once: true });
@@ -182,7 +185,7 @@ export class DeviceChannels {
         signal.removeEventListener("abort", close);
       }
     } finally {
-      if (abort) signal.removeEventListener("abort", abort);
+      if (abort) opening.removeEventListener("abort", abort);
       clearRequest();
       if (stream) {
         device.streams.delete(stream);

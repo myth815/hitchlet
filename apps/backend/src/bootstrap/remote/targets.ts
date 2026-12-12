@@ -1,6 +1,7 @@
 import type { Duplex } from "node:stream";
 import type { LeaseRemoteServices } from "./lease-remote.js";
-import type { DeviceDesktop } from "./device-desktop.js";
+import { protocolFor, type DeviceDesktop } from "./device-desktop.js";
+import type { HostEnrollmentRecord } from "@hitchlet/inventory";
 import { createHash } from "node:crypto";
 import { isLeaseAccessible } from "@hitchlet/access";
 import {
@@ -19,10 +20,17 @@ import type {
 import { z } from "zod";
 import type { TicketQueries } from "../tickets/queries.js";
 
-function deviceProtocols(platform: string | undefined): RemoteProtocol[] {
-  if (platform === "windows") return ["ssh", "rdp"];
-  if (platform === "linux" || platform === "macos") return ["ssh", "vnc"];
-  return ["ssh"];
+function devicePlatform(record: HostEnrollmentRecord) {
+  return record.attachment?.account?.platform ?? record.platform;
+}
+function deviceProtocols(record: HostEnrollmentRecord): RemoteProtocol[] {
+  const platform = devicePlatform(record);
+  return [
+    ...(record.attachment ? (["ssh"] as const) : []),
+    ...(platform && (record.attachment || record.deviceService)
+      ? [protocolFor(platform)]
+      : []),
+  ];
 }
 const delivery = z.object({
   host: z.string().min(1),
@@ -40,6 +48,10 @@ export interface RemoteEndpoint {
   username?: string;
   generation?: number;
   dial?: (signal: AbortSignal) => Promise<Duplex>;
+  relay?: (
+    use: (socket: Duplex) => Promise<void>,
+    signal: AbortSignal,
+  ) => Promise<void>;
   credentials?: () => Promise<
     | { protocol: "ssh"; privateKey: string }
     | { protocol: "vnc"; password: string }
@@ -54,7 +66,8 @@ export class RemoteTargets {
     private readonly leases: LeaseAccessReadPort,
     private readonly isAdmin: (actor: Principal) => boolean,
     private readonly hasLeaseSecrets: boolean,
-    private readonly deviceDesktop?: Pick<DeviceDesktop, "configuredEndpoint">,
+    private readonly deviceDesktop?: Pick<DeviceDesktop, "configuredEndpoint"> &
+      Partial<Pick<DeviceDesktop, "relay">>,
     private readonly leaseServices?: LeaseRemoteServices,
   ) {}
 
@@ -64,12 +77,14 @@ export class RemoteTargets {
       for (const device of await this.retirement.list()) {
         if (device.state !== "registered") continue;
         const record = await this.devices.find(device.machineId, "machine");
-        if (!record?.attachment || record.retirement) continue;
+        if (!record || record.retirement) continue;
+        const protocols = deviceProtocols(record);
+        if (!protocols.length) continue;
         targets.push({
           kind: "device",
           id: device.machineId,
           name: device.name,
-          protocols: deviceProtocols(record.attachment.account?.platform),
+          protocols,
         });
       }
     }
@@ -128,19 +143,28 @@ export class RemoteTargets {
       return entry?.protocol === input.protocol ? entry.endpoint : undefined;
     }
     const record = await this.findDevice(actor, input.id);
-    if (
-      !record?.attachment ||
-      !deviceProtocols(record.attachment.account?.platform).includes(
-        input.protocol,
-      )
-    )
-      return;
-    const { host, port: sshPort, hostKey } = record.attachment;
+    if (!record || !deviceProtocols(record).includes(input.protocol)) return;
+    const desktop = this.deviceDesktop;
     const configured =
       input.protocol === "ssh"
         ? undefined
-        : await this.deviceDesktop?.configuredEndpoint(input.id);
+        : await desktop?.configuredEndpoint(input.id);
     if (input.desktop && configured?.desktop !== input.desktop) return;
+    if (
+      configured?.account &&
+      configured.protocol === input.protocol &&
+      configured.binding &&
+      desktop?.relay
+    )
+      return {
+        host: "127.0.0.1",
+        port: configured.port,
+        binding: configured.binding,
+        relay: (use, signal) =>
+          desktop.relay!(record.id, configured.port, signal, use),
+      };
+    if (!record.attachment) return;
+    const { host, port: sshPort, hostKey } = record.attachment;
     const port =
       input.protocol === "ssh"
         ? sshPort
@@ -173,9 +197,7 @@ export class RemoteTargets {
     const device = await this.findDevice(actor, id);
     if (!device) return undefined;
     return (
-      deviceProtocols(device.attachment?.account?.platform).find(
-        (protocol) => protocol !== "ssh",
-      ) ?? null
+      deviceProtocols(device).find((protocol) => protocol !== "ssh") ?? null
     );
   }
 

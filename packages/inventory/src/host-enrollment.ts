@@ -10,6 +10,8 @@ export interface HostEnrollmentRecord
     readonly attachment: HostEnrollmentAttachment | null;
     /** This identity belongs to the installed device service. */
     readonly deviceService?: boolean;
+    /** Latest operating system reported by the Go device service. */
+    readonly platform?: "linux" | "macos" | "windows";
     /** Published machine after verification. */
     readonly machineId: string | null;
     /** Retirement of the current binding. */

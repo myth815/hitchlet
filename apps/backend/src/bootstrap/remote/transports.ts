@@ -41,6 +41,28 @@ export async function remoteDesktop(
     }
   };
   try {
+    if (endpoint.relay) {
+      const firstMessage =
+        protocol === "rdp"
+          ? once(ws, "message", { signal: handshake })
+          : undefined;
+      void firstMessage?.catch(() => undefined);
+      await endpoint.relay(async (socket) => {
+        const upstream =
+          protocol === "rdp"
+            ? await negotiateRdp(
+                ws,
+                address(endpoint),
+                sessionId,
+                handshake,
+                async () => socket,
+                firstMessage,
+              )
+            : socket;
+        await bridge(upstream);
+      }, signal);
+      return;
+    }
     if (protocol === "vnc" && (await tunnelVnc?.(bridge, signal))) return;
     const upstream =
       protocol === "rdp"

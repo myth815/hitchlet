@@ -256,7 +256,7 @@ func serveConnection(serviceContext context.Context, cfg deviceConfig, directory
 	client := devicechannel.New(*address, cfg.Credential)
 	commands := make(map[string]deviceCommandHandler)
 	registerDevicePower(client, commands)
-	registerDesktop(client, commands, desktopSetup)
+	registerDesktop(client, commands, desktopSetup, directory, cfg.Identity)
 	maps.Copy(commands, dockerChannelHandlers(serviceContext, client, directory))
 	runtimePrepared := make(chan struct{}, 1)
 	registerVMEngineSetup(serviceContext, client, directory, commands, func() {
@@ -382,6 +382,9 @@ func runDeviceAgent(ctx context.Context, directory string) error {
 			}
 			desktopSetup.Lock()
 			desktopErr := retireDesktop(ctx, directory)
+			if desktopErr == nil {
+				desktopErr = removeManagedDesktopAccount(ctx, directory, cfg.Identity)
+			}
 			desktopSetup.Unlock()
 			if desktopErr != nil {
 				return fmt.Errorf("remove retired device desktop: %w", desktopErr)

@@ -88,8 +88,9 @@ export async function negotiateRdp(
   session: string,
   signal: AbortSignal,
   dial: (signal: AbortSignal) => Promise<Duplex>,
+  firstMessage = once(ws, "message", { signal }),
 ) {
-  const [data, binary] = await once(ws, "message", { signal });
+  const [data, binary] = await firstMessage;
   if (!binary) invalid();
   const request = readRdpRequest(bytes(data), destination, session);
   const { tls, header, body } = await negotiateUpstream(request, signal, dial);

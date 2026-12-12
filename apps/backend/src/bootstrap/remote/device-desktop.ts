@@ -17,6 +17,7 @@ import type { Duplex } from "node:stream";
 import {
   enrollmentManagementKey,
   hostEnrollmentSecretRef,
+  type HostEnrollmentRecord,
 } from "@hitchlet/inventory";
 import type { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import type { SQLiteHostEnrollmentStore } from "@hitchlet/sqlite/inventory";
@@ -27,14 +28,17 @@ import { probeRdp } from "./rdcleanpath.js";
 import type { DeviceChannels } from "../device-channels.js";
 
 const command = "device.desktop";
+const managedCommand = "device.desktop.managed";
+const relayCommand = "device.desktop.relay";
 type Protocol = "rdp" | "vnc";
 type Reason = z.infer<typeof DesktopSetupReasonSchema>;
 type Configuration = z.infer<typeof ConfiguredDesktopSchema>;
 type Result = z.infer<typeof RemoteDesktopStatusSchema>;
 const port = z.number().int().min(1).max(65535);
-const configuredVnc = z.object({
+const configuredDesktop = z.object({
   port,
-  desktop: DesktopPackSchema,
+  desktop: DesktopPackSchema.optional(),
+  account: HostManagedAccountSchema.optional(),
   binding: z.uuid(),
 });
 const desktopFacts = {
@@ -42,7 +46,12 @@ const desktopFacts = {
   desktops: z.array(DesktopPackSchema).optional(),
 };
 const receipt = z.discriminatedUnion("state", [
-  z.object({ state: z.literal("ready"), port, ...desktopFacts }),
+  z.object({
+    state: z.literal("ready"),
+    port,
+    account: HostManagedAccountSchema.optional(),
+    ...desktopFacts,
+  }),
   z.object({
     ...desktopFacts,
     state: z.enum(["available", "manual", "unsupported", "unavailable"]),
@@ -50,7 +59,7 @@ const receipt = z.discriminatedUnion("state", [
   }),
 ]);
 
-function protocolFor(platform: string): Protocol {
+export function protocolFor(platform: string): Protocol {
   return platform === "windows" ? "rdp" : "vnc";
 }
 
@@ -63,7 +72,8 @@ export class DeviceDesktop {
       LocalSecretStore,
       "get" | "getOrCreate" | "remove"
     >,
-    private readonly channels?: Pick<DeviceChannels, "call" | "commandState">,
+    private readonly channels?: Pick<DeviceChannels, "call" | "commandState"> &
+      Partial<Pick<DeviceChannels, "openStream">>,
   ) {}
 
   async terminal(id: string, signal: AbortSignal) {
@@ -99,22 +109,38 @@ export class DeviceDesktop {
         port: number;
         desktop?: DesktopPack;
         binding?: string;
+        account?: z.infer<typeof HostManagedAccountSchema>;
       }
     | undefined
   > {
-    const { record, account } = await this.device(id);
+    const found = await this.registeredDevice(id);
+    if (!found) return;
+    const { record, platform } = found;
     const ref = hostDesktopSecretRefs(record.id).configured;
     const stored = await this.secrets.get(ref).catch(() => "");
-    const protocol = protocolFor(account.platform);
+    const protocol = protocolFor(platform);
+    const managed = !record.attachment?.account;
     const parsed = port.safeParse(Number(stored));
     // Existing verified desktop registrations used a marker at the standard port.
-    if (stored === "configured")
+    if (!managed && stored === "configured")
       return { protocol, port: protocol === "rdp" ? 3389 : 5900 };
-    if (parsed.success) return { protocol, port: parsed.data };
-    if (protocol === "vnc" && stored.startsWith("{")) {
+    if (!managed && parsed.success) return { protocol, port: parsed.data };
+    if (stored.startsWith("{")) {
       try {
-        const endpoint = configuredVnc.safeParse(JSON.parse(stored));
-        if (endpoint.success) return { protocol, ...endpoint.data };
+        const endpoint = configuredDesktop.safeParse(JSON.parse(stored));
+        if (
+          endpoint.success &&
+          (!managed || endpoint.data.account?.platform === platform)
+        ) {
+          const { port, binding, desktop, account } = endpoint.data;
+          return {
+            protocol,
+            port,
+            binding,
+            ...(desktop ? { desktop } : {}),
+            ...(account ? { account } : {}),
+          };
+        }
       } catch {
         return;
       }
@@ -126,7 +152,9 @@ export class DeviceDesktop {
   }
 
   async configuration(id: string, protocol: Protocol): Promise<Configuration> {
-    const { record, account } = await this.device(id);
+    const found = await this.registeredDevice(id);
+    if (!found) throw notFound();
+    const { record } = found;
     const configured = await this.configuredEndpoint(id);
     const reason = this.setupAvailability(record);
     if (reason)
@@ -136,16 +164,14 @@ export class DeviceDesktop {
         reason,
       };
     try {
-      const current = await this.call(
-        record.id,
-        { action: "inspect", account },
-        7000,
-      );
+      const current = await this.call(record, { action: "inspect" }, 7000);
       if (current.state === "ready")
         return {
           protocol:
             configured?.port === current.port &&
-            configured.desktop === current.desktop
+            configured.desktop === current.desktop &&
+            configured.account?.principal === current.account?.principal &&
+            configured.account?.marker === current.account?.marker
               ? protocol
               : null,
           setupProtocol: protocol,
@@ -164,14 +190,19 @@ export class DeviceDesktop {
   }
 
   async credentials(id: string, protocol: Protocol) {
-    const { record, account } = await this.device(id);
-    if ((await this.configuredEndpoint(id))?.protocol !== protocol) return;
+    const found = await this.registeredDevice(id);
+    if (!found) return;
+    const { record, platform } = found;
+    const configured = await this.configuredEndpoint(id);
+    if (configured?.protocol !== protocol) return;
+    const account = configured.account ?? record.attachment?.account;
+    if (!account) return;
     const password = await this.secrets
       .get(hostDesktopSecretRefs(record.id).password)
       .catch(() => "");
     if (!password) return;
     return {
-      username: account.platform === "linux" ? "" : account.username,
+      username: platform === "linux" ? "" : account.username,
       password,
     };
   }
@@ -182,16 +213,17 @@ export class DeviceDesktop {
 
   disable(id: string, desktop: DesktopPack): Promise<Configuration> {
     return this.serialize(id, async () => {
-      const { record, account } = await this.device(id);
-      if (account.platform !== "linux") throw notFound();
+      const found = await this.registeredDevice(id);
+      if (!found || found.platform !== "linux") throw notFound();
+      const { record } = found;
       if (this.setupAvailability(record))
         throw conflict("access_material_unavailable");
       const configured = await this.configuredEndpoint(id);
       if (configured?.desktop && configured.desktop !== desktop)
         return this.configuration(id, "vnc");
       const result = await this.call(
-        record.id,
-        { action: "disable", account, desktop },
+        record,
+        { action: "disable", desktop },
         20000,
       ).catch(() => {
         throw conflict("access_material_unavailable");
@@ -234,19 +266,18 @@ export class DeviceDesktop {
   }
 
   private async configure(id: string, desktop?: DesktopPack): Promise<Result> {
-    const { record, account } = await this.device(id);
-    const protocol = protocolFor(account.platform);
+    const found = await this.registeredDevice(id);
+    if (!found) throw notFound();
+    const { record, platform } = found;
+    const protocol = protocolFor(platform);
+    const managed = !record.attachment?.account;
     const unavailable = { protocol, state: "unavailable" } as const;
-    if (desktop && account.platform !== "linux") return unavailable;
+    if (desktop && platform !== "linux") return unavailable;
     const reason = this.setupAvailability(record);
     if (reason) return { ...unavailable, reason };
     const refs = hostDesktopSecretRefs(record.id);
     try {
-      const before = await this.call(
-        record.id,
-        { action: "inspect", account },
-        7000,
-      );
+      const before = await this.call(record, { action: "inspect" }, 7000);
       if (before.state === "manual" || before.state === "unsupported")
         return {
           protocol,
@@ -272,9 +303,8 @@ export class DeviceDesktop {
       const password = await this.secrets.getOrCreate(
         refs.password,
         () =>
-          randomBytes(account.platform === "linux" ? 6 : 24).toString(
-            "base64url",
-          ) + (account.platform === "linux" ? "" : "aA1!"),
+          randomBytes(platform === "linux" ? 6 : 24).toString("base64url") +
+          (platform === "linux" ? "" : "aA1!"),
       );
       const previous =
         desktop && before.state === "ready" && before.desktop !== desktop
@@ -282,12 +312,12 @@ export class DeviceDesktop {
           : undefined;
       if (previous) await this.secrets.remove(refs.configured);
       const apply = async (selected?: DesktopPack): Promise<Result> => {
-        if ((await this.device(id)).record.id !== record.id) throw notFound();
+        if ((await this.registeredDevice(id))?.record.id !== record.id)
+          throw notFound();
         const result = await this.call(
-          record.id,
+          record,
           {
             action: "enable",
-            account,
             password,
             ...(selected ? { desktop: selected } : {}),
           },
@@ -300,19 +330,18 @@ export class DeviceDesktop {
             state: result.state,
             ...(result.reason ? { reason: result.reason } : {}),
           };
-        if (selected && result.desktop !== selected) return unavailable;
+        if (
+          (selected && result.desktop !== selected) ||
+          (managed && result.account?.platform !== platform)
+        )
+          return unavailable;
         try {
-          await this.verifyConnection(
-            id,
-            account.platform,
-            record.attachment.host,
-            result.port,
-          );
+          await this.verifyConnection(id, record, platform, result.port);
         } catch {
           if (result.desktop && before.state !== "ready") {
             const cleanup = await this.call(
-              record.id,
-              { action: "disable", account, desktop: result.desktop },
+              record,
+              { action: "disable", desktop: result.desktop },
               20000,
             ).catch(() => undefined);
             if (cleanup?.state === "available") {
@@ -323,24 +352,29 @@ export class DeviceDesktop {
           return { ...unavailable, reason: "desktop_unreachable" };
         }
         try {
-          if ((await this.device(id)).record.id !== record.id) throw notFound();
+          if ((await this.registeredDevice(id))?.record.id !== record.id)
+            throw notFound();
           const stored = await this.configuredEndpoint(id);
           if (
             stored?.port !== result.port ||
-            stored.desktop !== result.desktop
+            stored.desktop !== result.desktop ||
+            stored.account?.principal !== result.account?.principal ||
+            stored.account?.marker !== result.account?.marker
           ) {
             if (stored) await this.secrets.remove(refs.configured);
             await this.secrets.getOrCreate(refs.configured, () =>
-              result.desktop
+              result.desktop || result.account
                 ? JSON.stringify({
                     port: result.port,
                     desktop: result.desktop,
+                    account: result.account,
                     binding: randomUUID(),
                   })
                 : String(result.port),
             );
           }
-          if ((await this.device(id)).record.id !== record.id) throw notFound();
+          if ((await this.registeredDevice(id))?.record.id !== record.id)
+            throw notFound();
         } catch {
           await this.secrets.remove(refs.configured);
           await this.secrets.remove(refs.password);
@@ -361,23 +395,31 @@ export class DeviceDesktop {
     }
   }
 
-  private setupAvailability(record: {
-    id: string;
-    deviceService?: boolean;
-  }): Reason | undefined {
+  private setupAvailability(record: HostEnrollmentRecord): Reason | undefined {
     if (!record.deviceService) return "device_service_required";
-    const state = this.channels?.commandState(record.id, [command]);
+    const state = this.channels?.commandState(
+      record.id,
+      record.attachment?.account ? [command] : [managedCommand, relayCommand],
+    );
     if (state === "offline") return "offline";
     if (state !== "ready") return "device_service_update";
   }
 
-  private call(id: string, request: object, timeoutMs: number) {
+  private call(
+    record: HostEnrollmentRecord,
+    request: object,
+    timeoutMs: number,
+  ) {
+    const account = record.attachment?.account;
     return this.channels!.call(
-      id,
-      (requestId) => ({ type: command, id: requestId }),
+      record.id,
+      (requestId) => ({
+        type: account ? command : managedCommand,
+        id: requestId,
+      }),
       AbortSignal.timeout(timeoutMs),
       {
-        request,
+        request: { ...request, ...(account ? { account } : {}) },
         maxBytes: 1024,
         decode: (value) => receipt.parse(value),
       },
@@ -386,8 +428,8 @@ export class DeviceDesktop {
 
   private async verifyConnection(
     id: string,
+    record: HostEnrollmentRecord,
     platform: string,
-    host: string,
     port: number,
   ) {
     const signal = AbortSignal.timeout(8000);
@@ -396,6 +438,15 @@ export class DeviceDesktop {
       if (!/^RFB 003\.(?:007|008|889)\n$/.test(version.toString("ascii")))
         throw new Error("Unexpected VNC server");
     };
+    if (!record.attachment?.account) {
+      await this.relay(record.id, port, signal, (socket) =>
+        platform === "windows"
+          ? probeRdp(signal, async () => socket)
+          : checkVnc(socket),
+      );
+      return;
+    }
+    const host = record.attachment.host;
     if (platform === "linux") {
       await this.tunnelVnc(id, checkVnc, signal);
     } else if (platform === "windows") {
@@ -410,6 +461,30 @@ export class DeviceDesktop {
         socket.destroy();
       }
     }
+  }
+
+  relay(
+    enrollmentId: string,
+    port: number,
+    signal: AbortSignal,
+    use: (socket: Duplex) => Promise<void>,
+  ) {
+    if (!this.channels?.openStream) throw notFound();
+    return this.channels.openStream(
+      enrollmentId,
+      (id) => ({ type: relayCommand, id, port }),
+      signal,
+      use,
+      false,
+      AbortSignal.timeout(10000),
+    );
+  }
+
+  private async registeredDevice(machineId: string) {
+    const record = await this.store.find(machineId, "machine");
+    const platform = record?.attachment?.account?.platform ?? record?.platform;
+    if (record?.machineId === machineId && !record.retirement && platform)
+      return { record, platform };
   }
 
   private async device(machineId: string) {
