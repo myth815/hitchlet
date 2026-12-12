@@ -44,6 +44,7 @@ import {
 import type {
   RuntimeNetworkCommand,
   RuntimeNetworkResult,
+  RuntimeStorageResult,
   NetworkDestination,
   ContainerGroup,
   RuntimeToolPackAction,
@@ -486,6 +487,10 @@ async function fixture(
     toolSession?: ToolSession;
     toolStartupReady?: (allocationId: string) => boolean;
     toolStorageInterrupted?: () => boolean;
+    auditMounts?: (
+      mounts: RuntimeStorageResult["mounts"],
+    ) => RuntimeStorageResult["mounts"];
+    releaseTools?: () => void;
     gatewayMissingTun?: boolean;
     gatewayForwardingDisabled?: boolean;
   } = { loseGatewayCreateResponse: false },
@@ -775,6 +780,7 @@ async function fixture(
       });
     }
     if (action.kind === RuntimeToolPackKind.Release) {
+      faults.releaseTools?.();
       expect(
         [...transport.containers.values()].some(
           (container) =>
@@ -816,6 +822,11 @@ async function fixture(
       storageFacts: async (request) => {
         if (request.mounts.length && faults.toolStorageInterrupted?.())
           throw new RuntimeAgentTransportError(true);
+        const mounts = request.mounts.map((m) => ({
+          grantId: m.grantId,
+          resolvedSourceRef: resolve(m.approvedSourceRef, m.authorizedSubpath),
+          sourceValidationEvidenceId: "synthetic:" + m.grantId,
+        }));
         return {
           requestId: request.requestId,
           installationId: request.installationId,
@@ -825,14 +836,9 @@ async function fixture(
           controllerEpoch: 1,
           inventory: null,
           imageStore: { root: "/var/lib/docker", availableMiB: 100000 },
-          mounts: request.mounts.map((m) => ({
-            grantId: m.grantId,
-            resolvedSourceRef: resolve(
-              m.approvedSourceRef,
-              m.authorizedSubpath,
-            ),
-            sourceValidationEvidenceId: "synthetic:" + m.grantId,
-          })),
+          mounts: mounts.length
+            ? (faults.auditMounts?.(mounts) ?? mounts)
+            : mounts,
         };
       },
     }),
@@ -2769,6 +2775,146 @@ it("keeps the delivered Docker group's ownership audit available during an appli
   );
   expect(provision).toMatchObject({ state: "healthy", reason: null });
   expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe("ready");
+});
+
+it.each(["native_missing", "storage_changed"] as const)(
+  "keeps the original lease through unknown mount evidence and terminates proven %s",
+  async (loss) => {
+    let observe = (mounts: RuntimeStorageResult["mounts"]) => mounts;
+    const f = await fixture(2, "none", true, [], undefined, {
+      loseGatewayCreateResponse: false,
+      dockerBridge: true,
+      auditMounts: (mounts) => observe(mounts),
+    });
+    const id = f.ready.id;
+    const generation = f.ready.lease!.generation;
+    const original = [...f.transport.containers.keys()][0]!;
+    const audit = async () => {
+      f.advance(31_000);
+      await f.worker.reconcile();
+      return f.storage
+        .get(`SELECT json_extract(result_json,'$.integrity.state') AS state,
+        json_extract(result_json,'$.integrity.reason') AS reason
+        FROM operations WHERE kind='allocation.provision'`);
+    };
+    for (const [fault, expected] of [
+      [
+        new RuntimeAgentTransportError(false, "CERT_HAS_EXPIRED"),
+        "CERT_HAS_EXPIRED",
+      ],
+      [
+        new RuntimeAgentTransportError(true),
+        "runtime_agent_transport_unavailable",
+      ],
+      [
+        new RuntimeAgentResponseError(401),
+        "runtime_agent_authentication_failed",
+      ],
+      [null, "storage_evidence_unverified"],
+    ] as const) {
+      observe = () => {
+        if (fault) throw fault;
+        return [];
+      };
+      expect(await audit()).toEqual({ state: "unknown", reason: expected });
+      expect(await f.queries.get(f.consumerId, id)).toMatchObject({
+        phase: "ready",
+        terminalReason: null,
+        lease: { id: f.ready.lease!.id, generation },
+      });
+      expect(f.transport.containers.has(original)).toBe(true);
+      expect(f.transport.deletes).toEqual([]);
+      expect(await f.storage.get("SELECT state FROM capacity_claims")).toEqual({
+        state: "committed",
+      });
+    }
+    observe = (mounts) => mounts;
+    expect(await audit()).toEqual({ state: "healthy", reason: null });
+    if (loss === "native_missing") {
+      // Simulate a complete native inventory that no longer contains this container.
+      expect(f.transport.containers.delete(original)).toBe(true);
+      observe = () => {
+        throw new RuntimeAgentTransportError(false, "CERT_HAS_EXPIRED");
+      };
+    } else {
+      observe = (mounts) =>
+        mounts.map((m, index) =>
+          index === 0
+            ? { ...m, sourceValidationEvidenceId: "changed:" + m.grantId }
+            : m,
+        );
+    }
+    await audit();
+    expect(await f.queries.get(f.consumerId, id)).toMatchObject({
+      phase: "releasing",
+      terminalReason: "resource_lost",
+    });
+    expect(
+      (
+        await f.storage.get<{ payload_json: string }>(
+          "SELECT payload_json FROM events WHERE aggregate_id=? AND event_type='ticket.terminated'",
+          [id],
+        )
+      )?.payload_json,
+    ).toContain(
+      loss === "native_missing"
+        ? "RESOURCE_OBJECT_MISSING"
+        : "STORAGE_SOURCE_CHANGED",
+    );
+  },
+);
+
+it("resumes the original Docker cleanup when authenticated tool release recovers", async () => {
+  let expired = false;
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: ["node@24.22.3"] },
+    releaseTools: () => {
+      if (expired)
+        throw new RuntimeAgentTransportError(false, "CERT_HAS_EXPIRED");
+    },
+  });
+  const generation = f.ready.lease!.generation;
+  await f.tickets.cancel(f.ready.id, f.consumerId, "consumer_cancel", {
+    expectedGeneration: generation,
+  });
+  expired = true;
+  await f.worker.reconcileCleanupLane();
+  const pending = await f.storage.get<{
+    id: string;
+    state: string;
+    next_check_at_ms: bigint;
+  }>(
+    "SELECT id,state,next_check_at_ms FROM operations WHERE kind='allocation.cleanup'",
+  );
+  expect(pending?.state).not.toBe("succeeded");
+  expect(
+    (
+      await f.storage.get<{ state: string }>(
+        "SELECT state FROM capacity_claims",
+      )
+    )?.state,
+  ).not.toBe("released");
+  expired = false;
+  f.advance(Number(pending!.next_check_at_ms) - f.clock() + 1);
+  await f.worker.reconcileCleanupLane();
+  expect(
+    await f.storage.get(
+      "SELECT id,state FROM operations WHERE kind='allocation.cleanup'",
+    ),
+  ).toEqual({ id: pending!.id, state: "succeeded" });
+  expect(
+    await cleanupProofReader(f).read(f.consumerId, f.ready.id, {
+      leaseId: f.ready.lease!.id,
+      generation,
+    }),
+  ).toMatchObject({
+    cleanupOperationId: pending!.id,
+    claimState: "released",
+    providerCleanup: "complete",
+    after: { presence: "absent" },
+  });
 });
 
 it("waits for tenant Docker health and delivers the original container after recovery", async () => {
