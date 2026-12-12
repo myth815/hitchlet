@@ -94,7 +94,7 @@ func submitPower(ctx context.Context, data []byte) (any, error) {
 	return receipt, nil
 }
 
-// Check immediately before handing the request to the OS. No unattended native timer survives the check.
+// Check immediately before committing the native power request.
 func executeDevicePower(ctx context.Context, request powerRequest, observe func(context.Context) string, submit func(context.Context, powerAction) error) error {
 	if request.RequireVacant && observe(ctx) != "absent" {
 		return errors.New("interactive session not ruled out")

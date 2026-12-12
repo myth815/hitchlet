@@ -10,5 +10,7 @@ func scheduleDevicePower(ctx context.Context, action powerAction) error {
 	if action == powerRestart {
 		flag = "-r"
 	}
-	return exec.CommandContext(ctx, "/sbin/shutdown", flag, "now", "Hitchlet device maintenance").Run()
+	// Give the device channel time to report that shutdown was scheduled
+	// before launchd tears down the connection.
+	return exec.CommandContext(ctx, "/sbin/shutdown", flag, "+5s", "Hitchlet device maintenance").Run()
 }
