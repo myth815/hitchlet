@@ -161,7 +161,11 @@ func reconcileRetiredDesktopAccount(ctx context.Context, directory string) error
 	if err != nil {
 		return err
 	}
-	if _, found := users[state.Account.Username]; found {
+	if account, found := users[state.Account.Username]; found {
+		if account.Marker != state.Account.Marker ||
+			(state.Account.Principal != "" && !sameDesktopAccount(account, state.Account)) {
+			return fmt.Errorf("desktop account %s changed ownership", state.Account.Username)
+		}
 		return fmt.Errorf("%w: %s", errDesktopCleanupPending, state.Account.Username)
 	}
 	return removeDeviceFile(desktopAccountPath(directory))
