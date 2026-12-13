@@ -4,11 +4,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -48,12 +44,6 @@ func dockerEndpoints() []dockerEndpoint {
 	return endpoints
 }
 
-type localDockerInfo struct {
-	ID            string
-	ServerVersion string
-	DockerRootDir string
-}
-
 func observeDockerEndpoint(ctx context.Context, endpoint dockerEndpoint) (observedDockerEngine, error) {
 	info, err := readLocalDockerInfo(ctx, endpoint.address)
 	if err != nil {
@@ -62,33 +52,11 @@ func observeDockerEndpoint(ctx context.Context, endpoint dockerEndpoint) (observ
 	pkg, _, _ := dockerSystemPackage(ctx, endpoint.address)
 	return observedDockerEngine{
 		NativeID: strings.TrimSpace(info.ID), Version: strings.TrimSpace(info.ServerVersion),
-		Source: endpoint.source, SystemPackage: pkg != "",
+		ContainerOS: dockerContainerOS(info.OSType), Source: endpoint.source, SystemPackage: pkg != "",
 	}, nil
 }
 
-func readLocalDockerInfo(ctx context.Context, address string) (localDockerInfo, error) {
-	var info localDockerInfo
-	dialer := net.Dialer{}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", address)
-		},
-	}
-	defer transport.CloseIdleConnections()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/info", nil)
-	if err != nil {
-		return info, err
-	}
-	response, err := transport.RoundTrip(request)
-	if err != nil {
-		return info, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return info, fmt.Errorf("Docker inventory returned HTTP %d", response.StatusCode)
-	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1024*1024)).Decode(&info); err != nil {
-		return info, err
-	}
-	return info, nil
+func dialLocalDocker(ctx context.Context, address string) (net.Conn, error) {
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, "unix", address)
 }

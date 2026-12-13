@@ -75,6 +75,13 @@ export interface EngineDeploymentStore
      * @param now - Current Controller time.
      */
     finish(receipt: EngineDeploymentReceipt, owner: string, now: number): Promise<void>;
+    /**
+     * Releases the claim while a native installation remains pending.
+     * @param receipt - Unfinished deployment and the current device status.
+     * @param owner - Token of the owner releasing the claim.
+     * @param now - Time of the device result.
+     */
+    wait(receipt: EngineDeploymentReceipt, owner: string, now: number): Promise<void>;
 }
 
 /** An Engine bound to a verified Inventory node. */
@@ -140,7 +147,7 @@ export class EngineDeployment
     {
         const target: EngineDeploymentTarget | undefined = await this.store.target(machineId);
         return {
-            available: Boolean(target && this.provider?.supports(target)),
+            available: Boolean(target && await this.provider?.supports(target)),
             operation: await this.store.status(machineId),
         };
     }
@@ -155,7 +162,7 @@ export class EngineDeployment
     public async attach(machineId: string, nativeId: string, operatorId: string): Promise<Pick<RegisteredEngine, "connectionId" | "nodeId">>
     {
         const target: EngineDeploymentTarget | undefined = await this.store.target(machineId);
-        if (!target || !("deviceIdentity" in target) || target.os !== "linux")
+        if (!target || !("deviceIdentity" in target))
         {
             throw new ApplicationError("not_found");
         }
@@ -177,7 +184,7 @@ export class EngineDeployment
     public async start(machineId: string, operatorId: string, onFailure: (failure: unknown) => void): Promise<EngineDeploymentReceipt>
     {
         const target: EngineDeploymentTarget | undefined = await this.store.target(machineId);
-        if (!target || !this.provider?.supports(target))
+        if (!target || !this.provider || !(await this.provider.supports(target)))
         {
             throw new ApplicationError("invalid_request");
         }
@@ -230,7 +237,7 @@ export class EngineDeployment
     private async resume(attempt: InterruptedEngineDeployment): Promise<void>
     {
         const target: EngineDeploymentTarget | undefined = await this.store.target(attempt.machineId);
-        if (!target || !this.provider?.supports(target))
+        if (!target || !this.provider)
         {
             return;
         }
@@ -270,6 +277,10 @@ export class EngineDeployment
         {
             if (error instanceof EngineDeploymentDeferred)
             {
+                if (error.retry)
+                {
+                    await this.store.wait({ ...receipt, issue: error.retry.issue ?? null }, owner, this.now());
+                }
                 return;
             }
             const issue: EngineDeploymentReceipt["issue"] = error instanceof DockerEngineInstallConflict
@@ -279,6 +290,11 @@ export class EngineDeployment
             return;
         }
         const outcome: EngineDeploymentReceipt = await this.bind(target, receipt, engine, operatorId);
+        if (outcome.phase === "awaiting_connection" && engine.managed === true)
+        {
+            await this.store.wait(outcome, owner, this.now());
+            return;
+        }
         await this.store.finish(outcome, owner, this.now());
     }
 
@@ -295,6 +311,7 @@ export class EngineDeployment
         const observed: EngineDeploymentReceipt = {
             ...receipt,
             engineVersion: engine.version,
+            issue: null,
             ...(engine.managed === undefined ? {} : { ownership: engine.managed ? "managed" : "attached" }),
         };
         const outcome: EngineRegistration = await this.registerEngine(target, engine.nativeId, operatorId, engine.managed === true);

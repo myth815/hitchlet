@@ -22,6 +22,7 @@ var vmAssetDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 type vmEngineAsset struct {
 	Digest string `json:"digest"`
 	Bytes  int64  `json:"bytes"`
+	Format string `json:"format,omitempty"`
 }
 
 type vmEngineAssets struct {
@@ -87,7 +88,7 @@ func localVMRuntimeBundle(directory, provider string, asset *vmEngineAsset) stri
 
 func localTartAsset(directory string, asset *vmEngineAsset) string {
 	manual := filepath.Join(directory, "engine-assets", "tart")
-	if asset == nil || !vmAssetDigest.MatchString(asset.Digest) || isVMAssetFile(manual) {
+	if asset == nil || !vmAssetDigest.MatchString(asset.Digest) || (asset.Format != "bundle" && isVMAssetFile(manual)) {
 		return manual
 	}
 	return filepath.Join(vmEngineReleaseDirectory(directory), "tart-"+asset.Digest)
@@ -134,7 +135,11 @@ func downloadVMEngineAsset(ctx context.Context, open openVMAsset, provider, kind
 	if !vmAssetDigest.MatchString(asset.Digest) || asset.Bytes < 1 || asset.Bytes > vmAssetLimit {
 		return errors.New("invalid VM engine artifact")
 	}
-	reader, err := open(ctx, "/join/vm-engine-assets/"+provider+"/"+asset.Digest+"/"+kind)
+	return downloadEngineArtifact(ctx, open, "/join/vm-engine-assets/"+provider+"/"+asset.Digest+"/"+kind, asset, target, mode)
+}
+
+func downloadEngineArtifact(ctx context.Context, open openVMAsset, route string, asset vmEngineAsset, target string, mode os.FileMode) error {
+	reader, err := open(ctx, route)
 	if err != nil {
 		return err
 	}
@@ -146,13 +151,23 @@ func downloadVMEngineAsset(ctx context.Context, open openVMAsset, provider, kind
 			return err
 		}
 		if size != asset.Bytes || hex.EncodeToString(digest.Sum(nil)) != asset.Digest {
-			return errors.New("VM engine artifact checksum mismatch")
+			return errors.New("engine artifact checksum mismatch")
 		}
 		return nil
 	})
 }
 
 func unpackVMRuntime(archive, destination, provider string) error {
+	if err := unpackVMEngineArchive(archive, destination); err != nil {
+		return err
+	}
+	if !validVMRuntimeBundle(destination, provider) {
+		return errors.New("VM Runtime archive is missing a required file")
+	}
+	return nil
+}
+
+func unpackVMEngineArchive(archive, destination string) error {
 	file, err := os.Open(archive)
 	if err != nil {
 		return err
@@ -220,9 +235,6 @@ func unpackVMRuntime(archive, destination, provider string) error {
 		default:
 			return errors.New("VM Runtime archive contains a non-regular file")
 		}
-	}
-	if !validVMRuntimeBundle(destination, provider) {
-		return errors.New("VM Runtime archive is missing a required file")
 	}
 	return nil
 }

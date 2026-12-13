@@ -1,3 +1,4 @@
+import type { DockerDesktopAssets } from "../../bootstrap/providers/runtime/docker-desktop-assets.js";
 import type { VmEngineAssets } from "../../bootstrap/providers/runtime/vm-engine-assets.js";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -5,6 +6,8 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   DeviceInventorySchema,
+  DockerDesktopPlatformSchema,
+  DockerDesktopArchitectureSchema,
   DeviceDockerAttachSchema,
   DeviceDockerBindingSchema,
   DeviceChannelMessageSchema,
@@ -41,6 +44,7 @@ type Options = {
   profiles: Pick<SQLiteSystemProfiles, "deviceSettings" | "recordDevice">;
   binaryDirectory: string;
   vmEngineAssets?: VmEngineAssets;
+  desktopAssets?: DockerDesktopAssets;
   deviceChannels: DeviceChannels;
   engines: Pick<EngineDeployment, "attach">;
   requireAdmin: IdentifyRequest;
@@ -53,6 +57,7 @@ export function registerDeviceChannelRoutes(
     profiles,
     binaryDirectory,
     vmEngineAssets,
+    desktopAssets,
     deviceChannels,
     engines,
     requireAdmin,
@@ -117,6 +122,30 @@ export function registerDeviceChannelRoutes(
           .header("Cache-Control", "public, max-age=31536000, immutable")
           .type("application/octet-stream")
           .send(content.stream);
+      },
+    );
+
+  if (desktopAssets)
+    app.get(
+      "/join/docker-engine-assets/:os/:arch/:digest",
+      async (request, reply) => {
+        const { os, arch, digest } = parseInput(
+          z.object({
+            os: DockerDesktopPlatformSchema,
+            arch: DockerDesktopArchitectureSchema,
+            digest: z.string().regex(/^[a-f0-9]{64}$/),
+          }),
+          request.params,
+        );
+        const path = desktopAssets.path(os, arch, digest);
+        const artifact = await stat(path).catch(() => undefined);
+        if (!artifact?.isFile())
+          return reply.code(404).send(apiError(request.id, "not_found", false));
+        return reply
+          .header("Content-Length", artifact.size)
+          .header("Cache-Control", "public, max-age=31536000, immutable")
+          .type("application/octet-stream")
+          .send(createReadStream(path));
       },
     );
 

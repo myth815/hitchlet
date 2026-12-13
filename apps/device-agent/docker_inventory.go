@@ -8,6 +8,7 @@ import (
 )
 
 type observedDockerEngine struct {
+	ContainerOS   string `json:"containerOS,omitempty"`
 	SystemPackage bool   `json:"systemPackage,omitempty"`
 	NativeID      string `json:"nativeId"`
 	Version       string `json:"version"`

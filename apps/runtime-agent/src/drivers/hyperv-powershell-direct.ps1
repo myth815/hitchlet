@@ -13,7 +13,7 @@ try {
     if ($credential -isnot [System.Management.Automation.PSCredential]) { throw 'guest_credential_invalid' }
     $interactive = $inputCommand.mode.StartsWith('interactive.')
     $asset = if ($interactive) { 'hyperv-windows-interactive.ps1' } else { 'hyperv-windows-guest.ps1' }
-    $program = Get-Content -LiteralPath (Join-Path $PSScriptRoot $asset) -Raw
+    $program = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $hitchletProgram) $asset) -Raw
     $newPassword = $null
     if ($inputCommand.mode -eq 'interactive.apply') {
         $newPassword = ConvertTo-SecureString -String $inputCommand.password -AsPlainText -Force

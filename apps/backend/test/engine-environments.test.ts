@@ -229,11 +229,13 @@ it("replays the same Ticket after an interrupted write, and only replaces a dura
 });
 
 it.each([
-  { action: undefined, ownedByHitchlet: true },
-  { action: "uninstall" as const, ownedByHitchlet: false },
-])(
-  "drains one exact engine before retirement ($action)",
-  async ({ action, ownedByHitchlet }) => {
+  { action: undefined, ownedByHitchlet: true, os: "linux", arch: "arm64" },
+  { action: "uninstall", ownedByHitchlet: false, os: "linux", arch: "arm64" },
+  { action: "uninstall", ownedByHitchlet: true, os: "macos", arch: "arm64" },
+  { action: "uninstall", ownedByHitchlet: true, os: "windows", arch: "amd64" },
+] as const)(
+  "drains one exact engine before retirement on $os ($action)",
+  async ({ action, ownedByHitchlet, os, arch }) => {
     const directory = await mkdtemp(
       join(tmpdir(), "hitchlet-engine-retirement-"),
     );
@@ -246,8 +248,8 @@ it.each([
         allocation = randomUUID();
       let now = Date.now();
       await db.run(
-        "INSERT INTO machines(id,name,source,usage_mode,host_os,architecture,admission,created_at_ms,updated_at_ms) VALUES(?,'Ubuntu','local','dedicated','linux','arm64','enabled',?,?)",
-        [machine, now, now],
+        "INSERT INTO machines(id,name,source,usage_mode,host_os,architecture,admission,created_at_ms,updated_at_ms) VALUES(?,'Host','local','dedicated',?,?,'enabled',?,?)",
+        [machine, os, arch, now, now],
       );
       await db.run(
         "INSERT INTO capacity_pools(id,machine_id,total_cpu_millis,total_memory_mib,total_scratch_mib,created_at_ms,updated_at_ms) VALUES(?,?,2000,4096,4096,?,?)",
@@ -265,7 +267,7 @@ it.each([
         apiVersion: "1.52",
         minimumApiVersion: "1.44",
         os: "linux",
-        architecture: "arm64" as const,
+        architecture: arch,
         cpuCount: 2,
         memoryBytes: 4_294_967_296,
         containerCount: 0,
@@ -279,8 +281,8 @@ it.each([
             dockerEngines: [
               {
                 nativeId: engine.engineId,
-                systemPackage: true,
-                source: "Docker",
+                systemPackage: os === "linux",
+                source: os === "linux" ? "Docker" : "Docker Desktop",
                 version: engine.dockerVersion,
               },
               {

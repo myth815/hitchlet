@@ -46,7 +46,13 @@ const safeUninstallScope = `
     WHEN 'docker' THEN EXISTS(
       SELECT 1 FROM json_each(e.snapshot_json,'$.dockerEngines') observed
       WHERE json_extract(observed.value,'$.nativeId')=ri.native_id
-        AND json_extract(observed.value,'$.systemPackage')=1)
+        AND (
+          json_extract(observed.value,'$.systemPackage')=1
+          OR (m.host_os IN ('macos','windows')
+            AND json_extract(observed.value,'$.source') IN ('Docker Desktop','Docker Desktop Linux')
+            AND EXISTS(SELECT 1 FROM engine_installations installed
+              WHERE installed.runtime_identity_id=ri.id AND installed.enrollment_id=e.id))
+        ))
     WHEN 'hyperv' THEN NOT EXISTS(
       SELECT 1 FROM nodes sibling
       JOIN provider_connections other ON other.id=sibling.provider_connection_id AND other.enabled=1
@@ -133,6 +139,7 @@ export class SQLiteEngineRetirementStore {
     return Boolean(
       await this.db.get(
         `SELECT 1 FROM nodes n JOIN runtime_identities ri ON ri.id=n.runtime_identity_id
+       JOIN machines m ON m.id=n.machine_id
        JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1
        JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=ri.id
        JOIN host_enrollments e ON e.id=r.provider_endpoint_id AND e.machine_id=n.machine_id

@@ -34,9 +34,10 @@ import {
 } from "@hitchlet/inventory";
 import type { TartFactsForRevision } from "../../bootstrap/providers/runtime/runtime-credentials.js";
 import type { ExecutionSelection } from "@hitchlet/execution-engine";
-import type {
-  NodeCapabilityAttestationInput,
-  TartNodeRuntimeConfigInput,
+import {
+  MachineResourcesSchema,
+  type NodeCapabilityAttestationInput,
+  type TartNodeRuntimeConfigInput,
 } from "@hitchlet/contracts/admin";
 import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 
@@ -647,7 +648,9 @@ function assertObservationMatches(
   capability: Record<string, unknown>,
   evidence: import("@hitchlet/contracts/admin").DirectDockerEvidence,
 ) {
+  const capacity = MachineResourcesSchema.safeParse(capability.capacity);
   if (
+    !capacity.success ||
     !dockerCapabilityMatches(capability, {
       connectionRevisionId: snapshot.revisionId,
       engineId: snapshot.engineId,
@@ -657,8 +660,7 @@ function assertObservationMatches(
     evidence.engineId !== snapshot.engineId ||
     evidence.os !== "linux" ||
     evidence.architecture !== snapshot.architecture ||
-    snapshot.cpuMillis > evidence.cpuCount * 1000 ||
-    snapshot.memoryMiB > Math.floor(evidence.memoryBytes / 1024 ** 2)
+    !fitsObservedHostBudget(capacity.data, evidence)
   )
     throw new Error("Live Docker observation does not match attested Node");
 }

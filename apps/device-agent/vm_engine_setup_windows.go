@@ -35,7 +35,7 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 			return vmEngineSetupReceipt{}, err
 		}
 		ownership = "managed"
-		restart, err := powershell(`$ErrorActionPreference = 'Stop'; $result = Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -All -NoRestart; $result.RestartNeeded.ToString()`)
+		restart, err := powershell(`$ErrorActionPreference = 'Stop'; $WarningPreference = 'SilentlyContinue'; $ProgressPreference = 'SilentlyContinue'; $result = Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -All -NoRestart; $result.RestartNeeded.ToString()`)
 		if err != nil {
 			return vmEngineSetupReceipt{}, err
 		}
@@ -55,6 +55,12 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 		return vmEngineSetupReceipt{Phase: "failed", Issue: "unsupported_platform"}, nil
 	}
 	if _, err := powershell(`$ErrorActionPreference = 'Stop'; Get-VMHost | Out-Null`); err != nil {
+		// Servicing can already say Enabled while Hyper-V's module and service
+		// are still pending activation at the next Windows boot.
+		pending, pendingErr := powershell(`Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'`)
+		if pendingErr == nil && strings.EqualFold(strings.TrimSpace(pending), "true") {
+			return vmEngineSetupReceipt{Phase: "restart_required", Ownership: ownership}, nil
+		}
 		return vmEngineSetupReceipt{}, err
 	}
 	return vmEngineSetupReceipt{Phase: "ready", Ownership: ownership}, nil
@@ -65,7 +71,13 @@ func retirePlatformVMEngine(ctx context.Context, _, _ string) (string, error) {
 $ErrorActionPreference = 'Stop'
 $feature = 'Microsoft-Hyper-V-All'
 $state = (Get-WindowsOptionalFeature -Online -FeatureName $feature).State.ToString()
-if ($state -in @('Disabled','DisabledWithPayloadRemoved')) { 'removed'; return }
+if ($state -in @('Disabled','DisabledWithPayloadRemoved')) {
+  if ((Get-Service vmms -ErrorAction SilentlyContinue) -and
+      (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')) {
+    'restart_required'; return
+  }
+  'removed'; return
+}
 if ($state -eq 'DisablePending') { 'restart_required'; return }
 if ($state -ne 'Enabled') { 'retained'; return }
 # Keep the shared role if any VM, manually created switch or Windows virtualization workload still uses it.

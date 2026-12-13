@@ -40,14 +40,6 @@ type dockerRetirement struct {
 	Executable         string `json:"executable,omitempty"`
 }
 
-type dockerInstallReceipt struct {
-	Type     string `json:"type"`
-	NativeID string `json:"nativeId,omitempty"`
-	Version  string `json:"version,omitempty"`
-	Managed  *bool  `json:"managed,omitempty"`
-	Issue    string `json:"issue,omitempty"`
-}
-
 func installDockerForController(serviceContext context.Context, client devicechannel.Client, directory, requestID string) {
 	if !relayID.MatchString(requestID) {
 		return

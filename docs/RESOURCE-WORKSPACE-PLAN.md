@@ -91,9 +91,11 @@ Go 设备服务在 Ubuntu 上使用系统包源安装 `docker.io`，从本机 Un
 ### 独立引擎退役与虚拟机安装
 
 - 引擎节点的「配置」可以独立退役。Controller 先将该节点改为排空，保留设备登记和同宿主其他节点。原分配回收、租约和续租结清且容量占用释放后，才关闭该引擎的连接。设备分别记录原生引擎和 Hitchlet Runtime 的归属。既有原生引擎解除接入，Hitchlet 安装的 Runtime 和制品由设备清理。托管原生引擎由原设备检查本机归属和现有工作负载，确认可移除后再清理。需要重启的 Windows 操作保留同一回执，重启由管理员安排。
-- Windows AMD64 的设备服务可启用 Hyper-V，并在重启回连后读取本机能力。Apple Silicon 的设备服务优先使用已有 Tart，也可以从 Controller 下载并安装指定的 Tart 可执行文件。设备保存安装归属，退役时核对可执行文件摘要再清理。
-- 使用 `node scripts/package-vm-engine.mjs <hyperv|tart> <Controller 制品目录> <对应平台的 Node 24 可执行文件> [Tart 可执行文件]` 组装发行制品。Controller 从 `HITCHLET_VM_ENGINE_ASSETS_DIR` 读取发行记录，默认使用设备二进制目录下的 `vm-engine-assets`。设备按安装操作固定的 SHA-256 和字节数从原 Controller 下载并校验，在本机初始化专用目录和命名空间。重启后续用同一制品。初次缺制品时保留原申请，制品发布后继续。制品下载或校验失败后可手动重试当前发行版。已有 Runtime 沿用原配置，手动预置的本机资产也可使用。Controller 通过设备通道读回原生能力和命名空间，再登记运行节点。
-- Windows 和 macOS 的设备右栏可以保存虚拟机申请。与 Ubuntu 容器流程一样，Controller 等原节点具备接单条件后提交原 Ticket。当前按源码与受控回归推进，Windows 和 macOS 的实机验收另行安排。
+- Windows AMD64 的设备服务可启用 Hyper-V，并在重启回连后读取本机能力。Apple Silicon 的设备服务优先使用已有 Tart，也可以从 Controller 下载并安装厂商签名的完整 Tart.app。设备保存安装归属，卸载时核对包的签名与归属，再移除自身管理的安装。
+- Windows 和 macOS 通过 Go 设备服务发现并接管本地 Linux 容器引擎，Windows 使用命名管道，macOS 使用 Unix socket。按 daemon 原生身份选实例。解除托管复用引擎退役与租约回收流程。
+- Docker Desktop 安装使用对应平台的厂商制品。以 `node scripts/package-docker-desktop.mjs <macos|windows> <amd64|arm64> <厂商 DMG 或 EXE> <Controller 制品目录>` 发布已核对的安装包。Controller 从 `HITCHLET_DOCKER_ENGINE_ASSETS_DIR` 读取，默认使用设备二进制目录下的 `docker-engine-assets`。Go 安装 Docker Desktop 后等待目标用户完成厂商的首次启动流程。Windows 默认使用 WSL 2。首次启动完成后 Go 上报实际 daemon，Controller 验证实例身份并接管。卸载前核对设备安装记录、daemon 和本机工作负载。遇到共享安装或有其他使用者时保留安装。
+- 使用 `node scripts/package-vm-engine.mjs <hyperv|tart> <Controller 制品目录> <对应平台的 Node 24 可执行文件> [已签名的 Tart.app]` 组装发行制品。Controller 从 `HITCHLET_VM_ENGINE_ASSETS_DIR` 读取发行记录，默认使用设备二进制目录下的 `vm-engine-assets`。设备按安装操作固定的 SHA-256 和字节数从原 Controller 下载并校验，在本机初始化专用目录和命名空间。重启后续用同一制品。初次缺制品时保留原申请，制品发布后继续。制品下载或校验失败后可手动重试当前发行版。已有 Runtime 沿用原配置，手动预置的本机资产也可使用。Controller 通过设备通道读回原生能力和命名空间，再登记运行节点。
+- Windows 和 macOS 的设备右栏可以保存虚拟机申请。与 Ubuntu 容器流程一样，Controller 等原节点具备接单条件后提交原 Ticket。Hyper-V 和 Tart 的安装、解除托管、重新接管与卸载已在 14301 的两台登记测试机验证。Windows Docker Desktop 的同一 daemon 已验证接管、解除托管、重新接管与卸载。macOS 测试来宾未提供 Docker Desktop 所需的硬件虚拟化。此轮验收的范围是引擎生命周期。
 
 ### 后续虚拟化 Provider
 

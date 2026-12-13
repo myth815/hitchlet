@@ -5,6 +5,7 @@ import {
   dockerAllocationRuntime,
 } from "./allocation-power.js";
 import { SQLiteAllocationPower } from "@hitchlet/sqlite/execution";
+import { DockerDesktopAssets } from "./providers/runtime/docker-desktop-assets.js";
 import { VmEngineAssets } from "./providers/runtime/vm-engine-assets.js";
 import { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
 import { DeviceChannels } from "./device-channels.js";
@@ -46,6 +47,7 @@ import { registerPublicCloudRoutes } from "../entrypoints/http/public-cloud-rout
 import { DeviceDockerChannels } from "./providers/runtime/device-docker-channels.js";
 import { probeDirectDocker } from "@hitchlet/provider-docker";
 import {
+  DockerEngineInstallConflict,
   UnsupportedEnginePlatform,
   type EngineDeploymentTarget,
 } from "@hitchlet/contracts/admin";
@@ -601,24 +603,42 @@ export async function buildApp(
         managed,
       );
     };
+    const desktopAssetsDirectory =
+      config.HITCHLET_DOCKER_ENGINE_ASSETS_DIR ??
+      (config.HITCHLET_DEVICE_BIN_DIR
+        ? path.join(config.HITCHLET_DEVICE_BIN_DIR, "docker-engine-assets")
+        : undefined);
+    const desktopAssets = desktopAssetsDirectory
+      ? new DockerDesktopAssets(desktopAssetsDirectory)
+      : undefined;
     const engineDeployments = new EngineDeployment(
       new SQLiteEngineDeploymentStore(runtime.storage),
       runtime.dockerEngineDeployment ?? {
-        supports(target) {
-          return (
-            "deviceIdentity" in target &&
-            Boolean(config.HITCHLET_DEVICE_BIN_DIR) &&
-            target.os === "linux" &&
-            /^Ubuntu(?:\s|$)/.test(target.osVersion)
-          );
+        async supports(target) {
+          if (!("deviceIdentity" in target) || !config.HITCHLET_DEVICE_BIN_DIR)
+            return false;
+          if (target.os === "linux")
+            return /^Ubuntu(?:\s|$)/.test(target.osVersion);
+          return Boolean(await desktopAssets?.release(target));
         },
-        ensure(target, operationId) {
-          if ("deviceIdentity" in target)
+        async ensure(target, operationId) {
+          if (!("deviceIdentity" in target))
+            throw new UnsupportedEnginePlatform();
+          if (target.os === "linux")
             return deviceDockerChannels.install(
               target.enrollmentId,
               operationId,
             );
-          throw new UnsupportedEnginePlatform();
+          const artifact = await desktopAssets?.release(target);
+          if (!artifact)
+            throw new DockerEngineInstallConflict(
+              "docker_desktop_artifact_unavailable",
+            );
+          return deviceDockerChannels.installDesktop(
+            target.enrollmentId,
+            operationId,
+            artifact,
+          );
         },
       },
       (input) => admin.registerNode(input),
@@ -660,7 +680,6 @@ export async function buildApp(
         vmEngineSetup.read(machineId),
       ]);
       const dockerReachable =
-        inventory?.snapshot.os === "linux" &&
         enrollment !== undefined &&
         !enrollment.retirement &&
         deviceChannels.commandState(enrollment.id, ["docker.open"]) === "ready";
@@ -1008,6 +1027,7 @@ export async function buildApp(
         profiles: systemProfileStore,
         binaryDirectory: config.HITCHLET_DEVICE_BIN_DIR,
         ...(vmEngineAssets ? { vmEngineAssets } : {}),
+        ...(desktopAssets ? { desktopAssets } : {}),
         deviceChannels,
         engines: engineDeployments,
         requireAdmin,

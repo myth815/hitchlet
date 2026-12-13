@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+
+	"golang.org/x/sys/unix"
 )
 
 const platformVMEngine = "tart"
@@ -19,7 +21,7 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 	if runtime.GOARCH != "arm64" {
 		return vmEngineSetupReceipt{Phase: "failed", Issue: "unsupported_platform"}, nil
 	}
-	managed := filepath.Join(directory, "engines", "tart")
+	managed := managedTartInstallation(directory)
 	if _, err := os.Stat(managed); err == nil {
 		owned, err := verifiedTartInstall(directory, managed)
 		if err != nil || !owned {
@@ -40,6 +42,9 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 	var asset *vmEngineAsset
 	if request.Assets != nil {
 		asset = request.Assets.Tart
+	}
+	if asset != nil && asset.Format == "bundle" {
+		return installTartBundle(ctx, directory, request.OperationID, localTartAsset(directory, asset))
 	}
 	source, err := os.Open(localTartAsset(directory, asset))
 	if errors.Is(err, os.ErrNotExist) {
@@ -80,8 +85,15 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 }
 
 func retirePlatformVMEngine(ctx context.Context, directory, configFile string) (string, error) {
-	executable := filepath.Join(directory, "engines", "tart")
+	executable := managedTartInstallation(directory)
 	if _, err := os.Stat(executable); errors.Is(err, os.ErrNotExist) {
+		if executable == managedTartBundleBinary(directory) {
+			if _, err := os.Lstat(filepath.Join(directory, "engines", "tart.app")); err == nil {
+				return "retained", nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+		}
 		return "removed", nil
 	} else if err != nil {
 		return "", err
@@ -120,10 +132,64 @@ func retirePlatformVMEngine(ctx context.Context, directory, configFile string) (
 	if len(vms) > 0 {
 		return "retained", nil
 	}
-	if err := removeDeviceFile(executable); err != nil {
+	if executable == managedTartBundleBinary(directory) {
+		bundle := filepath.Join(directory, "engines", "tart.app")
+		if err := runDeviceCommand(ctx, "/usr/bin/codesign", "--verify", "--strict", "--deep", bundle); err != nil {
+			return "retained", nil
+		}
+		if err := os.RemoveAll(bundle); err != nil {
+			return "", err
+		}
+	} else if err := removeDeviceFile(executable); err != nil {
 		return "", err
 	}
 	return "removed", nil
+}
+
+func managedTartInstallation(directory string) string {
+	binary := managedTartBundleBinary(directory)
+	if _, err := os.Lstat(filepath.Join(directory, "engines", "tart.app")); !errors.Is(err, os.ErrNotExist) {
+		return binary
+	}
+	return filepath.Join(directory, "engines", "tart")
+}
+
+func installTartBundle(ctx context.Context, directory, operationID, archive string) (vmEngineSetupReceipt, error) {
+	var failed vmEngineSetupReceipt
+	if _, err := os.Stat(archive); errors.Is(err, os.ErrNotExist) {
+		return vmEngineSetupReceipt{Phase: "failed", Issue: "installer_unavailable"}, nil
+	}
+	engines := filepath.Join(directory, "engines")
+	if err := os.MkdirAll(engines, 0700); err != nil {
+		return failed, err
+	}
+	stage, err := os.MkdirTemp(engines, ".tart-bundle-")
+	if err != nil {
+		return failed, err
+	}
+	defer os.RemoveAll(stage)
+	if err := unpackVMEngineArchive(archive, stage); err != nil {
+		return failed, err
+	}
+	bundle := filepath.Join(stage, "tart.app")
+	if err := runDeviceCommand(ctx, "/usr/bin/codesign", "--verify", "--strict", "--deep", bundle); err != nil {
+		return failed, err
+	}
+	binary := filepath.Join(bundle, "Contents", "MacOS", "tart")
+	if _, err := deviceCommandOutput(ctx, binary, "--version"); err != nil {
+		return failed, err
+	}
+	digest, err := tartExecutableDigest(binary)
+	if err != nil {
+		return failed, err
+	}
+	if err := recordVMEngineInstall(directory, operationID, digest); err != nil {
+		return failed, err
+	}
+	if err := unix.RenamexNp(bundle, filepath.Join(engines, "tart.app"), unix.RENAME_EXCL); err != nil {
+		return failed, err
+	}
+	return vmEngineSetupReceipt{Phase: "ready", Ownership: "managed"}, nil
 }
 
 func verifiedTartInstall(directory, path string) (bool, error) {
@@ -131,14 +197,19 @@ func verifiedTartInstall(directory, path string) (bool, error) {
 	if err != nil || record == nil {
 		return false, err
 	}
+	digest, err := tartExecutableDigest(path)
+	return err == nil && record.ArtifactDigest == digest, err
+}
+
+func tartExecutableDigest(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	defer file.Close()
 	digest := sha256.New()
 	if _, err := io.Copy(digest, file); err != nil {
-		return false, err
+		return "", err
 	}
-	return record.ArtifactDigest == hex.EncodeToString(digest.Sum(nil)), nil
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }

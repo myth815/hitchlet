@@ -155,10 +155,14 @@ func configuredVMIdentity(configFile, installationID string) (*vmEngineRuntimeId
 }
 
 func locateTartForRuntime(ctx context.Context, directory string) string {
-	for _, name := range []string{filepath.Join(directory, "engines", "tart"), "/opt/homebrew/bin/tart", "/usr/local/bin/tart"} {
+	for _, name := range []string{managedTartBundleBinary(directory), filepath.Join(directory, "engines", "tart"), "/opt/homebrew/bin/tart", "/usr/local/bin/tart"} {
 		if _, err := deviceCommandOutput(ctx, name, "--version"); err == nil {
 			return name
 		}
 	}
 	return ""
+}
+
+func managedTartBundleBinary(directory string) string {
+	return filepath.Join(directory, "engines", "tart.app", "Contents", "MacOS", "tart")
 }

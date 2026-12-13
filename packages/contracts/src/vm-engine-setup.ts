@@ -16,7 +16,9 @@ const vmEngineAsset = z
 export const VmEngineAssetsSchema = z
   .object({
     runtime: vmEngineAsset,
-    tart: vmEngineAsset.optional(),
+    tart: vmEngineAsset
+      .extend({ format: z.literal("bundle").optional() })
+      .optional(),
   })
   .strict();
 

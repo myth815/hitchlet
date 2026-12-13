@@ -16,6 +16,10 @@ export const DockerEngineInstallConflictSchema = z.enum([
   "containerd_socket_conflict",
   "containerd_package_change",
   "docker_package_conflict",
+  "docker_desktop_artifact_unavailable",
+  "docker_desktop_package_conflict",
+  "docker_desktop_needs_start",
+  "docker_desktop_virtualization_unavailable",
 ]);
 
 /** Durable administrator-visible receipt for one engine on a managed OS. */
@@ -66,6 +70,7 @@ interface EngineDeploymentHost {
   readonly os: string;
   /** OS version reported by the enrollment probe. */
   readonly osVersion: string;
+  readonly architecture?: "amd64" | "arm64";
 }
 export type SshEngineDeploymentTarget = EngineDeploymentHost & {
   readonly attachment: HostEnrollmentAttachment;
@@ -101,7 +106,7 @@ export interface IDockerEngineDeploymentProvider {
    * @param target - Current enrolled host inventory.
    * @returns Whether the Provider can attempt deployment there.
    */
-  supports(target: EngineDeploymentTarget): boolean;
+  supports(target: EngineDeploymentTarget): boolean | Promise<boolean>;
 
   /**
    * Adopts an already working Engine or installs and observes the local Engine.
@@ -118,7 +123,19 @@ export interface IDockerEngineDeploymentProvider {
 export class UnsupportedEnginePlatform extends Error {}
 
 /** A device install can continue when its management connection returns. */
-export class EngineDeploymentDeferred extends Error {}
+export class EngineDeploymentDeferred extends Error {
+  constructor(
+    message: string,
+    options?: ErrorOptions & {
+      retry?: { issue?: EngineDeploymentReceipt["issue"] };
+    },
+  ) {
+    super(message, options);
+    this.retry = options?.retry;
+  }
+
+  readonly retry: { issue?: EngineDeploymentReceipt["issue"] } | undefined;
+}
 
 export class DockerEngineInstallConflict extends Error {
   constructor(

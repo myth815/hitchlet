@@ -18,8 +18,8 @@ $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
 [pscustomobject]@{
   version = [string]$os.Caption
   cpu = [string]$cpu.Name
-  memoryMiB = [uint64]($os.TotalVisibleMemorySize / 1024)
-  diskMiB = [uint64]($disk.Size / 1MB)
+  memoryMiB = [uint64][math]::Floor($os.TotalVisibleMemorySize / 1024)
+  diskMiB = [uint64][math]::Floor($disk.Size / 1MB)
 } | ConvertTo-Json -Compress
 `)
 	if err != nil {

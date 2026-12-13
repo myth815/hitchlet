@@ -28,10 +28,11 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
     const row = await this.db.get<{
       id: string;
       host_os: string;
+      architecture: "amd64" | "arm64";
       os_version: string | null;
       device_identity: string;
     }>(
-      `SELECT e.id,m.host_os,json_extract(e.snapshot_json,'$.version') AS os_version,
+      `SELECT e.id,m.host_os,m.architecture,json_extract(e.snapshot_json,'$.version') AS os_version,
         e.host_identity AS device_identity
        FROM host_enrollments e JOIN machines m ON m.id=e.machine_id
        WHERE m.id=? AND m.source='local' AND e.host_identity IS NOT NULL
@@ -44,6 +45,7 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
       machineId,
       enrollmentId: row.id,
       os: row.host_os,
+      architecture: row.architecture,
       osVersion: row.os_version ?? "",
       deviceIdentity: row.device_identity,
     };
@@ -88,9 +90,10 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
        WHERE o.kind='host_engine_deploy' AND o.state='running'
          AND json_type(o.intent_json,'$.operatorId')='text'
          AND NOT EXISTS(SELECT 1 FROM system_maintenance WHERE singleton=1 AND recovery_json IS NOT NULL)
-         AND (o.controller_epoch<i.controller_epoch OR o.locked_until_ms<=?)
+         AND (o.controller_epoch<i.controller_epoch OR o.locked_until_ms<=?
+           OR (o.owner_token IS NULL AND o.next_check_at_ms<=?))
        ORDER BY o.created_at_ms,o.id`,
-      [now],
+      [now, now],
     );
   }
 
@@ -123,7 +126,7 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
        SELECT ?,m.id,m.machine_epoch,i.controller_epoch,'host_engine_deploy','docker-engine',?,'running',?,?,?, ?,?,1,?,?,?
          FROM machines m JOIN installations i ON i.singleton=1
          JOIN host_enrollments e ON e.machine_id=m.id AND e.id=? AND e.host_identity=?
-       WHERE m.id=? AND m.source='local' AND m.host_os='linux'
+       WHERE m.id=? AND m.source='local' AND m.host_os=?
            AND NOT EXISTS (SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id)
            AND NOT EXISTS (SELECT 1 FROM operations o JOIN nodes n ON n.id=o.node_id
              WHERE n.machine_id=m.id AND o.kind='node.engine_retire' AND n.backend_kind='docker'
@@ -144,7 +147,8 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
          intent_json=json_set(operations.intent_json,'$.operatorId',
            COALESCE(json_extract(operations.intent_json,'$.operatorId'),json_extract(excluded.intent_json,'$.operatorId'))),
          machine_epoch=excluded.machine_epoch, controller_epoch=excluded.controller_epoch,
-         result_json=json_set(operations.result_json,'$.phase','running','$.issue',NULL)
+         result_json=json_set(operations.result_json,'$.phase','running','$.issue',
+           CASE WHEN operations.state='running' THEN json_extract(operations.result_json,'$.issue') END)
        WHERE operations.state<>'succeeded' AND operations.request_hash=excluded.request_hash
          AND (? IS NULL OR (operations.id=? AND operations.state='running'))
          AND (operations.owner_token IS NULL OR operations.locked_until_ms<=excluded.updated_at_ms
@@ -163,6 +167,7 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
         target.enrollmentId,
         engineDeploymentHostIdentity(target),
         target.machineId,
+        target.os,
         expectedOperationId ?? null,
         expectedOperationId ?? null,
         expectedOperationId ?? null,
@@ -217,6 +222,29 @@ export class SQLiteEngineDeploymentStore implements EngineDeploymentStore {
       machineId: row.machine_id,
       ...(row.ownership ? { ownership: row.ownership } : {}),
     };
+  }
+
+  public async wait(
+    receipt: EngineDeploymentReceipt,
+    owner: string,
+    now: number,
+  ): Promise<void> {
+    const written = await this.db.run(
+      `UPDATE operations SET result_json=?,owner_token=NULL,locked_until_ms=NULL,next_check_at_ms=?,updated_at_ms=?,version=version+1
+        WHERE id=? AND machine_id=? AND owner_token=? AND kind='host_engine_deploy'
+          AND machine_epoch=(SELECT machine_epoch FROM machines WHERE id=?)
+          AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
+      [
+        JSON.stringify(receipt),
+        now,
+        now,
+        receipt.id,
+        receipt.machineId,
+        owner,
+        receipt.machineId,
+      ],
+    );
+    if (Number(written.changes) !== 1) throw new ApplicationError("conflict");
   }
 
   public async finish(

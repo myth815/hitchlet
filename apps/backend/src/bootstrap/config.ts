@@ -59,6 +59,7 @@ const ConfigSchema = z
     ).optional(),
     HITCHLET_DEVICE_BIN_DIR: z.string().min(1).optional(),
     HITCHLET_VM_ENGINE_ASSETS_DIR: z.string().min(1).optional(),
+    HITCHLET_DOCKER_ENGINE_ASSETS_DIR: z.string().min(1).optional(),
     HITCHLET_TOOL_PACKS_JSON: toolRegistry.optional(),
     COOKIE_SECURE: z
       .enum(["true", "false"])
@@ -125,6 +126,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     "HITCHLET_ENROLLMENT_ORIGIN",
     "HITCHLET_DEVICE_BIN_DIR",
     "HITCHLET_VM_ENGINE_ASSETS_DIR",
+    "HITCHLET_DOCKER_ENGINE_ASSETS_DIR",
     "HITCHLET_TOOL_PACKS_JSON",
     "HITCHLET_CONSOLE_PASSWORDS",
     "COOKIE_SECURE",

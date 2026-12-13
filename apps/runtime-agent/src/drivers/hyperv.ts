@@ -2,7 +2,6 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename } from "node:fs/promises";
 import { join, win32 } from "node:path";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   hyperVInteractiveRequestSchema,
@@ -30,6 +29,7 @@ import {
   type HyperVGuestBootstrapReceipt,
 } from "@hitchlet/contracts/internal";
 import { canonical } from "../canonical.js";
+import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 import { currentCommandDeadlineMs } from "../command-exec.js";
 
 import {
@@ -977,13 +977,7 @@ export const runHyperVNative: HyperVNativeRunner = (request, timeoutMs) => {
   return new Promise((resolve, reject) => {
     const child = execFile(
       "powershell.exe",
-      [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-File",
-        fileURLToPath(new URL("./hyperv-local.ps1", import.meta.url)),
-      ],
+      hyperVPowerShellProgram(new URL("./hyperv-local.ps1", import.meta.url)),
       {
         timeout: timeoutMs,
         maxBuffer: request.action === "console" ? 3 * 1024 * 1024 : 1024 * 1024,

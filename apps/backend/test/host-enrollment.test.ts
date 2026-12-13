@@ -2,11 +2,16 @@ import { createSocket } from "node:dgram";
 import { createCipheriv, createDecipheriv } from "node:crypto";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
+import WebSocket from "ws";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
-import type { HostInventorySnapshot } from "@hitchlet/contracts/admin";
+import {
+  DeviceChannelStateSchema,
+  type HostInventorySnapshot,
+} from "@hitchlet/contracts/admin";
 import { hostEnrollmentSecretRef } from "@hitchlet/inventory";
 import { openStorage, SQLiteInstallationStore } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
@@ -692,6 +697,144 @@ it("selects native Hyper-V even when a Docker engine is present", async () => {
   expect((await install()).json()).toEqual({ operationId });
 });
 
+it.each([
+  { os: "macos", arch: "arm64", suffix: ".dmg", vm: "tart:native" },
+  { os: "windows", arch: "amd64", suffix: ".exe", vm: "hyperv:native" },
+] as const)(
+  "dispatches a platform-matched Docker Desktop installer on $os alongside its VM engine",
+  async ({ os, arch, suffix, vm }) => {
+    const { app, directory, storage, users } = await enrollmentFixture();
+    const content = Buffer.from("installer fixture");
+    const digest = createHash("sha256").update(content).digest("hex");
+    const artifact = { digest, bytes: content.length };
+    const release = join(directory, "docker-engine-assets", os, arch);
+    await mkdir(release, { recursive: true });
+    await writeFile(join(release, digest + suffix), content);
+    await writeFile(join(release, "release.json"), JSON.stringify(artifact));
+    const binary = await app.inject(
+      `/join/docker-engine-assets/${os}/${arch}/${digest}`,
+    );
+    expect(binary.rawPayload).toEqual(content);
+    expect(binary.headers["cache-control"]).toContain("immutable");
+
+    const authorization = "Bearer " + randomBytes(32).toString("base64url");
+    const address = (await app.listen({ host: "127.0.0.1", port: 0 })).replace(
+      "http:",
+      "ws:",
+    );
+    const socket = new WebSocket(address + "/v1/devices/connect", {
+      headers: { authorization },
+    });
+    try {
+      await once(socket, "open");
+      const hello = once(socket, "message", {
+        signal: AbortSignal.timeout(3000),
+      });
+      socket.send(
+        JSON.stringify({
+          type: "hello",
+          identity: randomUUID(),
+          commands: [
+            "docker.open",
+            "docker.install.desktop",
+            "docker.retire.checked",
+          ],
+          inventory: {
+            ...inventory(os),
+            os,
+            architecture: arch,
+            version: "test build",
+            backends: ["docker"],
+            dockerEngines: [
+              {
+                nativeId: "unrelated",
+                source: "Docker",
+                version: "29.1.3",
+                containerOS: "linux",
+              },
+            ],
+          },
+        }),
+      );
+      const device = DeviceChannelStateSchema.parse(
+        JSON.parse(String((await hello)[0])),
+      );
+      if (device.type !== "state") throw new Error("Missing device state");
+
+      const base = "/v1/machines/" + device.machineId;
+      const headers = { authorization: "Bearer " + users.adminToken };
+      const engines = await app.inject({ url: base + "/engines", headers });
+      expect(engines.json()).toMatchObject({
+        installOptions: [
+          { id: "docker:desktop", status: "available" },
+          { id: vm, status: "available" },
+        ],
+        instances: [{ nativeId: "unrelated", canAdopt: true }],
+      });
+      const command = once(socket, "message", {
+        signal: AbortSignal.timeout(3000),
+      });
+      const accepted = await app.inject({
+        url: base + "/engines/install",
+        method: "POST",
+        headers,
+        payload: { optionId: "docker:desktop" },
+      });
+      expect(accepted.statusCode).toBe(202);
+      const { operationId } = accepted.json();
+      const frame = JSON.parse(String((await command)[0]));
+      expect(frame.type).toBe("docker.install.desktop");
+      const stream = new WebSocket(
+        address + "/v1/devices/streams/" + frame.id,
+        { headers: { authorization } },
+      );
+      try {
+        const [bytes] = await once(stream, "message", {
+          signal: AbortSignal.timeout(3000),
+        });
+        expect(JSON.parse(String(bytes))).toEqual({ operationId, artifact });
+        stream.send(
+          Buffer.from(
+            JSON.stringify({
+              type: "pending",
+              issue: "docker_desktop_needs_start",
+            }),
+          ),
+        );
+        stream.close();
+        await expect
+          .poll(async () => {
+            const view = await app.inject({ url: base + "/engines", headers });
+            return view.json().docker.operation;
+          })
+          .toMatchObject({
+            id: operationId,
+            phase: "running",
+            issue: "docker_desktop_needs_start",
+          });
+        expect(
+          await storage.get("SELECT owner_token FROM operations WHERE id=?", [
+            operationId,
+          ]),
+        ).toEqual({ owner_token: null });
+        expect(
+          await new SQLiteEngineDeploymentStore(storage).recoverable(
+            Date.now(),
+          ),
+        ).toContainEqual({
+          operationId,
+          machineId: device.machineId,
+          operatorId: users.adminId,
+        });
+      } finally {
+        stream.terminate();
+      }
+    } finally {
+      socket.terminate();
+    }
+  },
+);
+
 it("deploys to the selected host once and resumes management binding against the exact Engine identity", async () => {
   const selected = randomUUID();
   const other = randomUUID();
@@ -977,6 +1120,10 @@ it("reclaims the original Engine operation on startup without a second submissio
     phase: "running",
   });
   expect(await store.recoverable(now)).toEqual([]);
+  await storage.run(
+    "UPDATE operations SET result_json=json_set(result_json,'$.issue','docker_desktop_needs_start') WHERE id=?",
+    [operation],
+  );
   await app.close();
   await new SQLiteInstallationStore(storage).advanceControllerEpoch();
   expect(await store.recoverable(now)).toEqual([
@@ -1013,6 +1160,7 @@ it("reclaims the original Engine operation on startup without a second submissio
       id: operation,
       phase: "awaiting_connection",
       engineVersion: "29.1.3",
+      issue: null,
     });
   expect(attempts).toEqual([machine]);
   expect(

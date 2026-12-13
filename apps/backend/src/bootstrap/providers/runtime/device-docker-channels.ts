@@ -1,7 +1,9 @@
 import {
   DeviceDockerOpenSchema,
   DeviceDockerInstallSchema,
+  DeviceDockerDesktopInstallSchema,
   DeviceDockerDiskSchema,
+  type DockerDesktopArtifactSchema,
   DeviceDockerDiskResultSchema,
   DeviceDockerInstallResultSchema,
   EngineDeploymentDeferred,
@@ -12,6 +14,7 @@ import {
   type EngineInstallOption,
   type HostInventorySnapshot,
 } from "@hitchlet/contracts/admin";
+import type { z } from "zod";
 import type { EngineInventoryNode } from "@hitchlet/inventory";
 import { DockerSocketTransport } from "@hitchlet/provider-docker";
 import type { DeviceChannels } from "../../device-channels.js";
@@ -25,7 +28,8 @@ export class DeviceDockerChannels {
     snapshot: HostInventorySnapshot | undefined,
     nodes: readonly EngineInventoryNode[],
   ): EngineInstallOption | undefined {
-    if (!view.available) return undefined;
+    if (!view.available || !snapshot) return undefined;
+    const desktop = snapshot.os === "macos" || snapshot.os === "windows";
     const removed = new Set(
       nodes
         .filter(
@@ -38,13 +42,18 @@ export class DeviceDockerChannels {
     const installed =
       view.operation?.phase === "registered" ||
       snapshot?.dockerEngines?.some(
-        (engine) => engine.systemPackage && !removed.has(engine.nativeId),
+        (engine) =>
+          (desktop
+            ? engine.source === "Docker Desktop" ||
+              engine.source === "Docker Desktop Linux" ||
+              engine.source === "Docker Desktop Windows"
+            : engine.systemPackage) && !removed.has(engine.nativeId),
       );
     return {
-      id: "docker:ubuntu-system",
+      id: desktop ? "docker:desktop" : "docker:ubuntu-system",
       family: "docker",
       provider: "docker",
-      name: "Docker Engine（Ubuntu 系统包）",
+      name: desktop ? "Docker Desktop" : "Docker Engine（Ubuntu 系统包）",
       status:
         view.operation?.phase === "running"
           ? "installing"
@@ -96,9 +105,61 @@ export class DeviceDockerChannels {
         { cause: error },
       );
     }
+    if (result.type !== "ready") {
+      if (result.type === "failed" && result.issue)
+        throw new DockerEngineInstallConflict(result.issue);
+      throw new Error("Device could not install Docker");
+    }
+    return {
+      nativeId: result.nativeId,
+      version: result.version,
+      managed: result.managed,
+    };
+  }
+
+  public async installDesktop(
+    enrollmentId: string,
+    operationId: string,
+    artifact: z.output<typeof DockerDesktopArtifactSchema>,
+  ) {
+    const command = "docker.install.desktop";
+    const state = this.channels.commandState(enrollmentId, [command]);
+    if (state === "driver_unavailable")
+      throw new DockerEngineInstallConflict("device_installer_update_required");
+    if (state === "offline")
+      throw new EngineDeploymentDeferred(
+        "Waiting for the Docker Desktop device",
+        { retry: {} },
+      );
+
+    const result = await this.channels
+      .call(
+        enrollmentId,
+        (id) => ({ type: command, id }),
+        AbortSignal.timeout(15_000),
+        {
+          request: DeviceDockerDesktopInstallSchema.parse({
+            operationId,
+            artifact,
+          }),
+          maxBytes: 4096,
+          decode: (value) => DeviceDockerInstallResultSchema.parse(value),
+        },
+      )
+      .catch((cause: unknown) => {
+        throw new EngineDeploymentDeferred(
+          "Waiting for the Docker Desktop device",
+          { cause, retry: {} },
+        );
+      });
+    if (result.type === "pending") {
+      throw new EngineDeploymentDeferred("Docker Desktop is preparing", {
+        retry: result.issue ? { issue: result.issue } : {},
+      });
+    }
     if (result.type === "failed") {
       if (result.issue) throw new DockerEngineInstallConflict(result.issue);
-      throw new Error("Device could not install Docker");
+      throw new Error("Device could not install Docker Desktop");
     }
     return {
       nativeId: result.nativeId,

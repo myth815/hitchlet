@@ -97,6 +97,7 @@ export const HostInventorySnapshotSchema = z
             version: z.string().min(1).max(80),
             source: z.string().min(1).max(80),
             systemPackage: z.boolean().optional(),
+            containerOS: z.enum(["linux", "windows"]).optional(),
           })
           .strict(),
       )
@@ -177,6 +178,19 @@ export const DeviceDockerInstallSchema = z
     operationId: id,
   })
   .strict();
+export const DockerDesktopPlatformSchema = z.enum(["macos", "windows"]);
+export const DockerDesktopArchitectureSchema = z.enum(["amd64", "arm64"]);
+export const DockerDesktopArtifactSchema = z
+  .object({
+    digest: z.string().regex(/^[a-f0-9]{64}$/),
+    bytes: z.number().int().positive().safe(),
+  })
+  .strict();
+export const DeviceDockerDesktopInstallSchema =
+  DeviceDockerInstallSchema.extend({
+    artifact: DockerDesktopArtifactSchema,
+  });
+
 export const DeviceDockerInstallResultSchema = z.discriminatedUnion("type", [
   z
     .object({
@@ -184,6 +198,12 @@ export const DeviceDockerInstallResultSchema = z.discriminatedUnion("type", [
       nativeId: z.string().min(1).max(128),
       version: z.string().min(1).max(100),
       managed: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("pending"),
+      issue: z.literal("docker_desktop_needs_start").optional(),
     })
     .strict(),
   z

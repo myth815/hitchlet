@@ -76,7 +76,7 @@ export function projectMachineEngines(facts: EngineInventoryFacts): MachineEngin
         rows.set(id, {
             id, provider: "docker", name: engine.source, version: engine.version,
             nativeId: engine.nativeId, state: "discovered", scope: "instance",
-            canAdopt: facts.dockerReachable, canUninstall: false, nodes: [], retirement: null,
+            canAdopt: facts.dockerReachable && engine.containerOS !== "windows", canUninstall: false, nodes: [], retirement: null,
         });
     }
     for (const node of facts.nodes)
@@ -84,12 +84,13 @@ export function projectMachineEngines(facts: EngineInventoryFacts): MachineEngin
         // Hyper-V is a single Windows role on a verified device. An unverified or
         // independently configured VM namespace remains its own execution scope.
         const localRole: boolean = node.provider === "hyperv" && node.overDevice && facts.snapshot?.os === "windows";
-        const managedTart: boolean = node.provider === "tart" && node.overDevice && node.installed;
+        const localTart: boolean = node.provider === "tart" && node.overDevice &&
+            (node.installed || node.id === facts.vm.operation?.nodeId);
         const id: string = node.provider === "docker" ? "docker:" + node.nativeId
-            : localRole || managedTart ? node.provider + ":" + facts.machineId
+            : localRole || localTart ? node.provider + ":" + facts.machineId
                 : node.provider + ":runtime:" + node.runtimeId;
         const before: MachineEngineInstance | undefined = rows.get(id);
-        if (!before && !node.enabled && node.provider === "docker" && node.retirement?.disposition === "detached")
+        if (!before && !node.enabled && node.retirement?.disposition === "detached")
         {
             continue;
         }
@@ -103,8 +104,8 @@ export function projectMachineEngines(facts: EngineInventoryFacts): MachineEngin
             nativeId: node.provider === "docker" ? node.nativeId : null,
             state: active ? (node.installed || before?.state === "managed" ? "managed" : "attached")
                 : discovered ? "discovered" : "detached",
-            scope: node.provider === "docker" || localRole || managedTart ? "instance" : "runtime",
-            canAdopt: Boolean(!active && discovered && facts.dockerReachable),
+            scope: node.provider === "docker" || localRole || localTart ? "instance" : "runtime",
+            canAdopt: Boolean(!active && discovered && before?.canAdopt),
             canUninstall: linked.filter((entry: MachineEngineInstance["nodes"][number]): boolean => entry.active).length === 1 && (node.canUninstall || before?.canUninstall === true),
             nodes: linked,
             retirement: node.retirement ?? before?.retirement ?? null,

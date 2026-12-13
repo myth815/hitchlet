@@ -99,7 +99,8 @@ export function MachineEnginesPanel({
   const dockerOperation = family === "docker" ? view?.docker.operation : null;
   const vmOperation = family === "vm" ? view?.vm.operation : null;
   const installing =
-    dockerOperation?.phase === "running" ||
+    (dockerOperation?.phase === "running" &&
+      dockerOperation.issue !== "docker_desktop_needs_start") ||
     vmOperation?.phase === "waiting_for_device" ||
     vmOperation?.phase === "waiting_for_runtime";
 
@@ -209,13 +210,20 @@ export function MachineEnginesPanel({
       {vmOperation?.issue === "artifact_unavailable" ? (
         <p role="status">等待运行时制品可用。</p>
       ) : null}
+      {dockerOperation?.issue === "docker_desktop_needs_start" ? (
+        <p role="status">{engineDeploymentIssues.docker_desktop_needs_start}</p>
+      ) : null}
+      {vmOperation?.issue === "installer_unavailable" ? (
+        <p role="alert">这台设备没有可用的 Tart 安装制品。</p>
+      ) : null}
       {dockerOperation?.phase === "awaiting_connection" ? (
         <p role="status">正在等待引擎通过连接核验。</p>
       ) : null}
       {dockerOperation?.phase === "failed" && dockerOperation.issue ? (
         <p role="alert">{engineDeploymentIssues[dockerOperation.issue]}</p>
       ) : dockerOperation?.phase === "failed" ||
-        vmOperation?.phase === "failed" ? (
+        (vmOperation?.phase === "failed" &&
+          vmOperation.issue !== "installer_unavailable") ? (
         <p role="alert">引擎准备失败，可以重试。</p>
       ) : null}
       {error || state.error ? (

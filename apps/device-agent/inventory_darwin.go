@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"path/filepath"
 	"strconv"
 	"syscall"
 )
@@ -34,10 +33,8 @@ func readNativeInventory(ctx context.Context, facts *deviceInventory) error {
 }
 
 func observeVMEngine(ctx context.Context) string {
-	for _, candidate := range []string{filepath.Join(deviceStateDirectory(), "engines", "tart"), "/opt/homebrew/bin/tart", "/usr/local/bin/tart"} {
-		if _, err := deviceCommandOutput(ctx, candidate, "--version"); err == nil {
-			return "tart"
-		}
+	if locateTartForRuntime(ctx, deviceStateDirectory()) != "" {
+		return "tart"
 	}
 	return ""
 }
