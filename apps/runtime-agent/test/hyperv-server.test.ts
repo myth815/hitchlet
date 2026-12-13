@@ -224,25 +224,27 @@ it("serves only authenticated, runtime-bound, nonce-echoed Hyper-V actions and p
     deadline: new Date(Date.now() - 1_000).toISOString(),
   });
   expect(expired.status).toBe(408);
-  const overlongDeadline = await post("/v1/hyperv/actions", {
+  const longerDeadline = new Date(Date.now() + 300_000).toISOString();
+  const longer = await post("/v1/hyperv/actions", {
     ...request,
     requestNonce: "3b241101-e2bb-4255-8caf-4136c566a968",
-    deadline: new Date(Date.now() + 300_000).toISOString(),
+    deadline: longerDeadline,
   });
-  expect(overlongDeadline.status).toBe(400);
-  expect(calls).toEqual(["inspect"]);
+  expect(longer.status).toBe(200);
+  expect(observedActionDeadline).toBe(Date.parse(longerDeadline));
+  expect(calls).toEqual(["inspect", "inspect"]);
   const stopped = await post("/v1/hyperv/actions", {
     ...request,
     action: { kind: "stop", identity },
   });
   expect(stopped.status).toBe(200);
-  expect(calls).toEqual(["inspect", "stop"]);
+  expect(calls).toEqual(["inspect", "inspect", "stop"]);
   const bootstrap = await post("/v1/hyperv/actions", {
     ...request,
     action: { kind: "bootstrap.apply", identity },
   });
   expect(bootstrap.status).toBe(400);
-  expect(calls).toEqual(["inspect", "stop"]);
+  expect(calls).toEqual(["inspect", "inspect", "stop"]);
   await expect(
     postRaw("/v1/hyperv/actions", Buffer.from(JSON.stringify(request)), {
       clientCertificate: false,

@@ -45,7 +45,12 @@ switch ($request.action) {
       Set-ItemProperty $settings fDenyTSConnections $before.denied
     }
     $service = Get-Service TermService
-    if (-not $before.running -and $service.Status -eq 'Running') { Stop-Service TermService }
+    if (-not $before.running -and $service.Status -eq 'Running') {
+      # This Windows RDP dependency could not have been running while TermService was stopped.
+      $redirector = Get-Service UmRdpService -ErrorAction SilentlyContinue
+      if ($redirector -and $redirector.Status -ne 'Stopped') { Stop-Service UmRdpService }
+      Stop-Service TermService
+    }
     if ($before.startType -eq 'Disabled' -and $service.StartType -eq 'Manual') {
       Set-Service TermService -StartupType Disabled
     }

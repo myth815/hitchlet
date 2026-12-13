@@ -6,8 +6,6 @@ import {
 import { isIPv4 } from "node:net";
 import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { RuntimeProfileOom } from "@hitchlet/contracts/lease-monitoring";
-import { runtimeToolCli } from "@hitchlet/contracts/internal";
 import {
   runtimeContainerWorkloadSchema,
   type RuntimeContainerWorkload,
@@ -241,99 +239,6 @@ export class LocalEngine {
         throw new SystemProfileLocationError();
       throw error;
     }
-  }
-
-  /** Starts the published profile command as the original workload user. */
-  async startLeaseProfile(
-    containerId: string,
-    streamId: string,
-  ): Promise<void> {
-    await this.assertEngineIdentity();
-    await this.docker([
-      "container",
-      "exec",
-      "--detach",
-      "--env",
-      "HITCHLET_PROFILE_SESSION=" + streamId,
-      "--env",
-      "HITCHLET_PROFILE_SAMPLE_AGE=1",
-      containerId,
-      runtimeToolCli,
-      "profile",
-    ]);
-  }
-
-  /** Reads Docker's exact-container OOM events, including those that leave PID 1 running. */
-  async leaseProfileOoms(
-    containerId: string,
-    fromMs: number,
-    untilMs: number,
-    readBuffered = false,
-  ): Promise<RuntimeProfileOom[]> {
-    const args = [
-      "events",
-      "--since",
-      new Date(fromMs).toISOString(),
-      "--until",
-      new Date(untilMs).toISOString(),
-      "--filter",
-      "container=" + containerId,
-      "--filter",
-      "event=oom",
-      "--filter",
-      "event=die",
-      "--filter",
-      "event=kill",
-      "--format",
-      '{"Action":{{json .Action}},"Actor":{{json .Actor}},"timeNano":"{{.TimeNano}}"}',
-    ];
-    let raw: string;
-    try {
-      raw = await this.docker(args, readBuffered ? 1_000 : undefined);
-    } catch (error: unknown) {
-      if (!readBuffered || !isFixedCommandTimeout(error)) throw error;
-      // The daemon streams its retained history before waiting for future events.
-      // Keep complete records while Runtime continues reconciliation of that epoch.
-      raw = error.stdout.slice(0, error.stdout.lastIndexOf("\n") + 1);
-    }
-    const evidence: RuntimeProfileOom[] = [];
-    let pending: RuntimeProfileOom | undefined;
-    for (const line of raw.split("\n").filter(Boolean)) {
-      const event = JSON.parse(line) as {
-        Action?: string;
-        timeNano?: string;
-        Actor?: { ID?: string; Attributes?: { exitCode?: string } };
-      };
-      if (
-        event.Actor?.ID !== containerId ||
-        !/^\d{1,20}$/u.test(event.timeNano ?? "")
-      )
-        continue;
-      const nanos = BigInt(event.timeNano!);
-      const observedAtMs = Number(nanos / 1_000_000n);
-      if (event.Action === "oom") {
-        if (
-          !Number.isSafeInteger(observedAtMs) ||
-          observedAtMs < fromMs ||
-          observedAtMs > untilMs
-        )
-          continue;
-        pending = { observedAtMs, nanoRemainder: Number(nanos % 1_000_000n) };
-        evidence.push(pending);
-      } else if (event.Action === "kill") {
-        pending = undefined;
-      } else if (event.Action === "die" && pending) {
-        const exitCode = event.Actor.Attributes?.exitCode;
-        if (
-          exitCode === "137" &&
-          observedAtMs >= pending.observedAtMs &&
-          observedAtMs - pending.observedAtMs <= 2_000
-        )
-          pending.exitCode = 137;
-        pending = undefined;
-      }
-    }
-    return evidence.slice(-256);
   }
 
   /**

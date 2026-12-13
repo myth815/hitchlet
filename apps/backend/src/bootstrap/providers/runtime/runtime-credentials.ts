@@ -16,7 +16,6 @@ import {
 } from "@hitchlet/provider-tart/runtime-client";
 
 type SecretReader = { get(ref: string): Promise<string> };
-const TART_ACTION_TIMEOUT_MS = 240_000;
 const TART_FACTS_TIMEOUT_MS = 30_000;
 type RuntimeAgentProfile = Readonly<{
   runtimeAgent: z.infer<typeof NodeRuntimeConfigSchema>["runtimeAgent"];
@@ -106,11 +105,7 @@ export function createTartRuntimeClient(
   return new TartRuntimeHttpClient({
     transport:
       transport ??
-      runtimeAgentTransport(
-        input.profile,
-        input.secrets,
-        Math.min(TART_ACTION_TIMEOUT_MS, remainingMs),
-      ),
+      runtimeAgentTransport(input.profile, input.secrets, remainingMs),
     installationId: input.installationId,
     runtimeIdentityId: input.runtimeIdentityId,
     controllerEpoch: input.controllerEpoch,
@@ -236,7 +231,7 @@ export async function createHyperVRuntimeClient(
       runtimeAgentTransport(
         input.profile,
         input.secrets,
-        Math.min(240000, remaining),
+        remaining,
         input.revalidateAccess,
       ),
     installationId: input.installationId,

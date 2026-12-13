@@ -22,6 +22,13 @@ func inspectDesktop(ctx context.Context, account desktopAccount) desktopReceipt 
 	if err != nil || strings.Join(strings.Fields(string(name)), " ") != "RealName: Hitchlet-managed-"+account.Marker {
 		return desktopReceipt{State: "unavailable", Reason: "account_unavailable"}
 	}
+	if macRemoteManagementEnabled() {
+		if !macARDCanControl(macARDPrivileges(ctx, record)) {
+			return desktopReceipt{State: "manual", Reason: "macos_account_access"}
+		}
+	} else if macSharingGroupExists(ctx) && !macSharingMember(ctx, account.Username) {
+		return desktopReceipt{State: "manual", Reason: "macos_account_access"}
+	}
 	return desktopReceipt{State: "ready", Port: 5900}
 }
 
@@ -38,9 +45,6 @@ func enableDesktop(ctx context.Context, request desktopRequest) desktopReceipt {
 	state := inspectDesktop(ctx, request.Account)
 	if state.State != "ready" {
 		return state
-	}
-	if macSharingGroupExists(ctx) && !macSharingMember(ctx, request.Account.Username) {
-		return desktopReceipt{State: "manual", Reason: "macos_account_access"}
 	}
 	if err := exec.CommandContext(ctx, "/usr/bin/dscl", ".", "-passwd", "/Users/"+request.Account.Username, request.Password).Run(); err != nil {
 		return desktopReceipt{State: "unavailable"}

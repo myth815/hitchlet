@@ -31,8 +31,6 @@ export {
   type DockerEngineTransport,
 } from "./docker-transport.js";
 
-export { DockerPower, type DockerPowerTarget } from "./docker-power.js";
-
 export {
   DockerAllocationRuntime,
   type DockerAllocationTarget,

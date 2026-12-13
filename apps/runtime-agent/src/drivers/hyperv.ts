@@ -483,10 +483,7 @@ export class HyperVLocalDriver {
       if (m.bootstrapReceipt) return this.inspection(identity, observed, m);
       if (!this.options.guestBootstrap)
         return this.inspection(identity, observed, m);
-      const deadlineMs = Math.min(
-        currentCommandDeadlineMs() ?? Infinity,
-        Date.now() + 30_000,
-      );
+      const deadlineMs = currentCommandDeadlineMs() ?? Date.now() + 30_000;
       if (deadlineMs <= Date.now())
         throw Error("Hyper-V bootstrap deadline expired");
       m.identity = identity;
@@ -918,14 +915,20 @@ export class HyperVLocalDriver {
     await rename(tmp, path);
   }
   private async command(command: HyperVNativeCommand) {
+    const actionBudgetMs =
+      command.action === "import" ||
+      command.action === "remove" ||
+      command.action === "shutdown"
+        ? Infinity
+        : 15_000;
     const timeout = Math.floor(
       Math.min(
-        command.action === "import" ? 120000 : 15000,
+        actionBudgetMs,
         (currentCommandDeadlineMs() ?? Infinity) - Date.now(),
       ),
     );
     if (timeout <= 0) throw Error("Hyper-V command deadline reached");
-    return this.run(command, timeout);
+    return this.run(command, Number.isFinite(timeout) ? timeout : 0);
   }
   private lock<T>(
     identity: VmAllocationIdentity,

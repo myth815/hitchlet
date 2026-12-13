@@ -5,14 +5,7 @@ import {
 import type { RuntimeStorageFacts } from "./storage.js";
 import type { RuntimeWorkloadFacts } from "./workloads.js";
 import type { RuntimeToolPacks } from "./tool-packs.js";
-import {
-  RuntimeLeaseProfileSchema,
-  RuntimeLeaseProfileV3Schema,
-  RuntimeLeaseProfileV1Schema,
-  RuntimeLeaseProfileV1ReceiptSchema,
-  RuntimeProfileOomSchema,
-  RuntimeSystemProfileRequestSchema,
-} from "@hitchlet/contracts/lease-monitoring";
+import { RuntimeSystemProfileRequestSchema } from "@hitchlet/contracts/lease-monitoring";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -43,7 +36,7 @@ export async function createRuntimeServer(
   worker: NetworkWorker,
   storage?: RuntimeStorageFacts,
   workloads?: RuntimeWorkloadFacts,
-  toolPacks?: Pick<RuntimeToolPacks, "execute" | "profile"> &
+  toolPacks?: Pick<RuntimeToolPacks, "execute"> &
     Partial<Pick<RuntimeToolPacks, "sampleSystem">>,
   consumerTunnel?: ConsumerTunnel,
 ): Promise<https.Server & { closeConsumerTunnels?: () => void }> {
@@ -66,9 +59,6 @@ export async function createRuntimeServer(
             request.url !== "/v1/storage-facts" &&
             request.url !== "/v1/workload-facts" &&
             request.url !== "/v1/tool-pack-actions" &&
-            request.url !== "/v1/lease-profile" &&
-            request.url !== "/v2/lease-profile" &&
-            request.url !== "/v3/lease-profile" &&
             request.url !== "/v1/system-profile")
         ) {
           response.writeHead(404).end();
@@ -122,61 +112,6 @@ export async function createRuntimeServer(
                   error instanceof SystemProfileLocationError ? 404 : 503,
                 )
                 .end();
-          }
-          return;
-        }
-        if (
-          request.url === "/v1/lease-profile" ||
-          request.url === "/v2/lease-profile" ||
-          request.url === "/v3/lease-profile"
-        ) {
-          const legacy = request.url === "/v1/lease-profile";
-          const boundedClock = request.url === "/v3/lease-profile";
-          const schema = boundedClock
-            ? RuntimeLeaseProfileV3Schema
-            : legacy
-              ? RuntimeLeaseProfileV1Schema
-              : RuntimeLeaseProfileSchema;
-          const input = schema.safeParse(json);
-          if (!input.success || !toolPacks) {
-            response.writeHead(400).end();
-            return;
-          }
-          try {
-            const result = await withToolRequestDeadline(response, () =>
-              toolPacks.profile(input.data, boundedClock),
-            );
-            if (!response.destroyed) {
-              const payload = legacy
-                ? RuntimeLeaseProfileV1ReceiptSchema.parse({
-                    state: result.state,
-                    samples: result.samples,
-                    ...(result.cursor ? { cursor: result.cursor } : {}),
-                    ...(result.ooms?.length
-                      ? {
-                          oom: RuntimeProfileOomSchema.strip().parse(
-                            result.ooms.at(-1),
-                          ),
-                        }
-                      : {}),
-                  })
-                : boundedClock || result.ooms === undefined
-                  ? result
-                  : {
-                      ...result,
-                      ooms: result.ooms.map(
-                        ({ nanoRemainder: _nanos, ...oom }) => oom,
-                      ),
-                    };
-              response
-                .writeHead(200, {
-                  "content-type": "application/json",
-                  "cache-control": "no-store",
-                })
-                .end(JSON.stringify(payload));
-            }
-          } catch {
-            if (!response.destroyed) response.writeHead(503).end();
           }
           return;
         }

@@ -4,6 +4,7 @@ import https from "node:https";
 import { isIP } from "node:net";
 import { checkServerIdentity } from "node:tls";
 import {
+  MAX_RUNTIME_TIMER_MS,
   RuntimeConflictSchema,
   type RuntimeFailure,
 } from "@hitchlet/contracts/internal";
@@ -65,9 +66,6 @@ export type RuntimeAgentJsonPath =
   | "/v1/workload-facts"
   | "/v1/storage-facts"
   | "/v1/tool-pack-actions"
-  | "/v1/lease-profile"
-  | "/v2/lease-profile"
-  | "/v3/lease-profile"
   | "/v1/system-profile"
   | "/v1/tart/actions"
   | "/v1/tart/facts"
@@ -213,9 +211,6 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         "/v1/storage-facts",
         "/v1/workload-facts",
         "/v1/tool-pack-actions",
-        "/v1/lease-profile",
-        "/v2/lease-profile",
-        "/v3/lease-profile",
         "/v1/system-profile",
         "/v1/tart/actions",
         "/v1/tart/facts",
@@ -345,10 +340,13 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
 }
 
 function assertTimeout(timeoutMs: number): void {
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 240_000)
-    throw new RangeError(
-      "Runtime Agent timeout must be between 1 and 240000ms",
-    );
+  // Node timers truncate durations above their signed 32-bit limit.
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > MAX_RUNTIME_TIMER_MS
+  )
+    throw new RangeError("Runtime Agent timeout is outside the timer range");
 }
 
 /** HTTPS/mTLS adapter. Credentials are read from mounted files and never placed in URLs or logs. */

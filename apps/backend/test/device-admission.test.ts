@@ -60,7 +60,7 @@ async function fixture() {
         )![0];
         old.exec(structure);
         old.exec(
-          "DROP TABLE lease_remote_services; DELETE FROM schema_migrations WHERE version>=45; PRAGMA user_version=44;",
+          "ALTER TABLE lease_profiles DROP COLUMN events_read_through_ms; DROP TABLE lease_remote_services; DELETE FROM schema_migrations WHERE version>=45; PRAGMA user_version=44;",
         );
       } finally {
         old.close();

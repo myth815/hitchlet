@@ -77,3 +77,18 @@ func TestVMRuntimePipeFixture(t *testing.T) {
 	}
 	os.Exit(0)
 }
+
+func TestVMRuntimePreservesOperationDeadline(t *testing.T) {
+	expiry := time.Now().Add(15 * time.Minute).UTC()
+	raw, err := json.Marshal(map[string]time.Time{"deadline": expiry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := vmRuntimeDeadline("action", raw)
+	if err != nil || !got.Equal(expiry) {
+		t.Fatalf("action deadline = %v, error %v, want %v", got, err, expiry)
+	}
+	if _, err := vmRuntimeDeadline("action", json.RawMessage(`{}`)); err == nil {
+		t.Fatal("accepted action without a deadline")
+	}
+}

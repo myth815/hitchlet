@@ -46,7 +46,6 @@ export type HyperVRuntimeHttpClientOptions = Readonly<{
   now?: () => number;
 }>;
 
-const MAX_ACTION_HTTP_TIMEOUT_MS = 240_000;
 const FACTS_HTTP_TIMEOUT_MS = 30_000;
 
 /** Authenticated HyperV Runtime Agent adapter; transport owns HTTPS, mTLS, secrets and bounds. */
@@ -143,11 +142,6 @@ export class HyperVRuntimeHttpClient {
     const operationRemainingMs = this.options.deadlineMs - now;
     if (operationRemainingMs < 1)
       throw new Error("HyperV Runtime Agent action deadline has expired");
-    const actionDeadlineMs = Math.min(
-      this.options.deadlineMs,
-      now + MAX_ACTION_HTTP_TIMEOUT_MS,
-    );
-    const actionBudgetMs = actionDeadlineMs - now;
     const identity =
       action.kind === "reconcile" ||
       action.kind === "bootstrap.apply" ||
@@ -157,7 +151,7 @@ export class HyperVRuntimeHttpClient {
         : action.identity;
     const request = hyperVRuntimeActionRequestSchema.parse({
       requestNonce: randomUUID(),
-      deadline: new Date(actionDeadlineMs).toISOString(),
+      deadline: new Date(this.options.deadlineMs).toISOString(),
       controllerEpoch: this.options.controllerEpoch,
       installationId: this.options.installationId,
       runtimeIdentityId: this.options.runtimeIdentityId,
@@ -178,7 +172,7 @@ export class HyperVRuntimeHttpClient {
       await this.options.transport.exchangeJson(
         "/v1/hyperv/actions",
         request,
-        actionBudgetMs,
+        operationRemainingMs,
       ),
     );
     if (

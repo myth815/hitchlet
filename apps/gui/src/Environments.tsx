@@ -576,12 +576,14 @@ function EnvironmentDetail({
       entry.ticketConsumerId === principal.consumerId &&
       principal.role !== "viewer" &&
       principal.scopes.includes("tickets:write") ? (
-        <LeaseRemoteSessions
-          client={client.remote}
-          ticketId={entry.ticketId}
-          navigate={navigate}
-          connected
-        />
+        <>
+          <LeaseRemoteSessions
+            client={client.remote}
+            ticketId={entry.ticketId}
+            navigate={navigate}
+            connected
+          />
+        </>
       ) : null}
       {allowTopology && entry.ticketId ? (
         <LeasePerformance
@@ -738,6 +740,7 @@ export function TopologyWorkspace({
   navigate,
   connection,
   canWrite,
+  consumerId,
   refreshRevision,
   nodeActions,
   rootActions,
@@ -749,6 +752,7 @@ export function TopologyWorkspace({
   navigate: Navigate;
   connection: HitchletConnection;
   canWrite: boolean;
+  consumerId?: string | undefined;
   refreshRevision: number;
   onUnauthorized: (error: ComputeClientError) => void;
   rootActions?: (connected: boolean) => React.ReactNode;
@@ -1141,6 +1145,7 @@ export function TopologyWorkspace({
           selection={selection}
           navigate={navigate}
           canWrite={canWrite}
+          consumerId={consumerId}
           connected={connectionReady}
           refreshRevision={refreshRevision}
           refreshTopology={snapshot.refresh}

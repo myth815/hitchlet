@@ -742,6 +742,13 @@ export class OperationWorker
   {
     const now: number = this.now();
     const attempt: number = op.attemptCount;
+    const mode: string | undefined = executionMode(op.intent);
+    const provisionDeadline: number | undefined =
+      (mode === "hyperv" || mode === "tart") && op.kind === "allocation.provision" &&
+      creationJournalRequired(op.result) && op.desiredState === "present" &&
+      op.controlVersion === op.allocationControlVersion && op.deadlineMs > now
+        ? op.deadlineMs
+        : undefined;
     await this.dependencies.store.deferOperation({
       operationId: op.id,
       allocationId: op.allocationId,
@@ -758,6 +765,7 @@ export class OperationWorker
         now,
         diagnostic,
         readinessDeadline,
+        provisionDeadline,
       ),
       ...(failure && op.result.firstExecutionFailure === undefined
         ? {

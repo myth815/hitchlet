@@ -1,3 +1,4 @@
+import { ProfileHeading } from "./ProfileHeading.js";
 import * as React from "react";
 import {
   ComputeClientError,
@@ -477,12 +478,14 @@ export function LeasePerformance({
   readOnly = false,
   display = "details",
   timeRange,
+  inResourceInspector = false,
 }: {
   client: HitchletClient;
   ticketId: string;
   readOnly?: boolean;
   display?: "overview" | "details";
   timeRange?: ProfileTimeRange;
+  inResourceInspector?: boolean;
 }) {
   const [state, setState] = React.useState<LeaseMonitoring>();
   const showCharts = state?.enabled === true;
@@ -623,68 +626,80 @@ export function LeasePerformance({
   const preferenceError = error || statusError;
   return (
     <section className="workbench-section" aria-label="租约性能">
-      <h3>{display === "overview" ? "容器 Profile 总览" : "工作负载性能"}</h3>
-      <p className="profile-state" role="status">
-        {states[state.state]}
-      </p>
-      {!state.available && !readOnly && showCharts && (
+      <ProfileHeading
+        title={display === "overview" ? "Profile 总览" : "工作负载性能"}
+        status={states[state.state]}
+        toggle={
+          inResourceInspector && !readOnly && (state.available || state.enabled)
+            ? {
+                enabled: state.enabled,
+                busy,
+                onChange: () => void configure(!state.enabled),
+              }
+            : undefined
+        }
+      />
+      {!inResourceInspector && !state.available && !readOnly && showCharts && (
         <p className="muted">当前租约无法开启性能采样。</p>
       )}
-      {!readOnly && (state.available || state.enabled) && (
-        <form
-          className="lease-profile-controls"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void configure(true);
-          }}
-        >
-          <label>
-            采样间隔（秒）
-            <input
-              type="number"
-              min={1}
-              max={maximumSamplingIntervalSeconds}
-              required
-              value={Number.isNaN(interval) ? "" : interval}
-              disabled={!state.available}
-              onChange={(event) =>
-                setIntervalSeconds(event.currentTarget.valueAsNumber)
-              }
-            />
-          </label>
-          <label>
-            保留天数
-            <input
-              type="number"
-              min={1}
-              max={30}
-              required
-              value={Number.isNaN(retention) ? "" : retention}
-              disabled={!state.available}
-              onChange={(event) =>
-                setRetentionDays(event.currentTarget.valueAsNumber)
-              }
-            />
-          </label>
-          <button type="submit" disabled={busy || !state.available}>
-            {state.enabled ? "保存监控设置" : "开启监控"}
-          </button>
-          {state.enabled && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void configure(false)}
-            >
-              关闭监控
+      {!inResourceInspector &&
+        display === "details" &&
+        !readOnly &&
+        (state.available || state.enabled) && (
+          <form
+            className="lease-profile-controls"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void configure(true);
+            }}
+          >
+            <label>
+              采样间隔（秒）
+              <input
+                type="number"
+                min={1}
+                max={maximumSamplingIntervalSeconds}
+                required
+                value={Number.isNaN(interval) ? "" : interval}
+                disabled={!state.available}
+                onChange={(event) =>
+                  setIntervalSeconds(event.currentTarget.valueAsNumber)
+                }
+              />
+            </label>
+            <label>
+              保留天数
+              <input
+                type="number"
+                min={1}
+                max={30}
+                required
+                value={Number.isNaN(retention) ? "" : retention}
+                disabled={!state.available}
+                onChange={(event) =>
+                  setRetentionDays(event.currentTarget.valueAsNumber)
+                }
+              />
+            </label>
+            <button type="submit" disabled={busy || !state.available}>
+              {state.enabled ? "保存监控设置" : "开启监控"}
             </button>
-          )}
-          {!state.enabled && (
-            <span className="muted">
-              开启后，你和有管理权限的管理员可以查看该租约的性能数据。
-            </span>
-          )}
-        </form>
-      )}
+            {state.enabled && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void configure(false)}
+              >
+                关闭监控
+              </button>
+            )}
+            {!state.enabled && (
+              <span className="muted">
+                开启后，你和有管理权限的管理员可以查看该租约的性能数据。
+              </span>
+            )}
+          </form>
+        )}
       {preferenceError && (
         <p className="error-inline" role="alert">
           {preferenceError}
@@ -719,20 +734,15 @@ export function LeasePerformance({
             </p>
           ))}
           {display === "overview" ? (
-            <>
-              <p className="muted profile-overview-note">
-                当前容器的指标按所选时间窗峰值归一化。
-              </p>
-              <ProfileChart
-                graph={containerOverview}
-                history={history}
-                now={now}
-                windowMs={windowMs}
-                interval={state.intervalSeconds}
-                cpuLimitMillis={null}
-                normalized
-              />
-            </>
+            <ProfileChart
+              graph={containerOverview}
+              history={history}
+              now={now}
+              windowMs={windowMs}
+              interval={state.intervalSeconds}
+              cpuLimitMillis={null}
+              normalized
+            />
           ) : (
             <div className="lease-profile-grid">
               {graphs.map((graph) => (

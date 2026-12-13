@@ -1,6 +1,10 @@
-import { EnvironmentListQuerySchema } from "@hitchlet/contracts";
+import {
+  DockerInspectionSchema,
+  EnvironmentListQuerySchema,
+  type DockerInspection,
+} from "@hitchlet/contracts";
 import type { EnvironmentQueryService } from "@hitchlet/contracts/environment-query";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { normalizeLimitQuery, parseInput, uuidParam } from "./requests.js";
 import {
@@ -14,6 +18,7 @@ import type { ManagementService } from "../../workflows/manage-platform/manageme
 interface EnvironmentRouteOptions {
   readonly identify: IdentifyRequest;
   readonly hasFullAdminAccess: (principal: Principal) => boolean;
+  readonly inspectDocker: (id: string) => Promise<DockerInspection>;
   readonly environmentQueries: EnvironmentQueryService;
   readonly managementAuthorization: Pick<ManagementService, "authorize">;
 }
@@ -51,7 +56,7 @@ export function registerEnvironmentRoutes(
       query,
     );
   });
-  app.get("/v1/environments/:environmentId", async (request, reply) => {
+  async function visibleEnvironment(request: FastifyRequest) {
     const actor = await identify(request);
     if (!actor.scopes.includes("tickets:read"))
       throw new AuthFailure("forbidden");
@@ -74,7 +79,23 @@ export function registerEnvironmentRoutes(
       }
     }
     if (!environment) throw new ApplicationError("not_found");
+    return environment;
+  }
+  app.get("/v1/environments/:environmentId", async (request, reply) => {
+    const environment = await visibleEnvironment(request);
     reply.header("Cache-Control", "no-store");
     return environment;
+  });
+  app.get("/v1/environments/:environmentId/docker", async (request, reply) => {
+    const environment = await visibleEnvironment(request);
+    if (
+      environment.provider !== "docker" ||
+      environment.environmentType !== "container"
+    )
+      throw new ApplicationError("not_found");
+    reply.header("Cache-Control", "no-store");
+    return DockerInspectionSchema.parse(
+      await options.inspectDocker(environment.id),
+    );
   });
 }

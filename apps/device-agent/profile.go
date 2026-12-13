@@ -1,12 +1,9 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
-	"os/signal"
 )
 
 type profileCounters struct {
@@ -26,24 +23,9 @@ type deviceProfileSample struct {
 	Metrics  profileCounters `json:"metrics"`
 }
 
-// Hosts and leases use one executable. The lease session selects cgroup counters
-// and the allocation-scoped reporting socket.
 func profileCommand(out io.Writer, args []string) error {
-	ctx, stop := signal.NotifyContext(context.Background(), deviceStopSignals()...)
-	defer stop()
-	session := os.Getenv("HITCHLET_PROFILE_SESSION")
-	if len(args) == 0 && session != "" {
-		return reportLeaseProfile(ctx, session)
-	}
 	if len(args) != 1 || args[0] != "--once" {
 		return errors.New("usage: hitchlet profile --once")
-	}
-	if session != "" {
-		sample, err := readLeaseProfileCounters()
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(sample)
 	}
 	sample := sampleDeviceProfile(1)
 	if sample == nil {

@@ -1040,6 +1040,7 @@ it("fences profile rows by the live Lease and keeps its last committed samples f
       { observedAtMs: nodeTime(exitOom), exitCode: exitOom.exitCode },
     ],
     runtimeNowMs: f.clock() + skew,
+    eventsReadThroughMs: f.clock() + skew,
     cursor: { streamId, sequence: 1 },
   };
   await monitoring.recordResult(first, batch, f.clock());
@@ -1049,6 +1050,7 @@ it("fences profile rows by the live Lease and keeps its last committed samples f
     cursorStream: streamId,
     cursorSequence: 1,
     cursorClockOffset: -skew,
+    eventsReadThroughMs: f.clock() + skew,
   });
   await monitoring.configure(
     f.ready.id,
@@ -1086,6 +1088,7 @@ it("fences profile rows by the live Lease and keeps its last committed samples f
   );
   const reopened = (await monitoring.dueProfiles())[0]!;
   expect(reopened.sessionId).not.toBe(first.sessionId);
+  expect(reopened.eventsReadThroughMs).toBeNull();
   await monitoring.recordResult(
     first,
     { state: "off", samples: [] },

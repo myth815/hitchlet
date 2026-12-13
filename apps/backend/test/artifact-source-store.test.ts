@@ -42,7 +42,6 @@ test("upgrades an existing catalogue to Registry settings only and fences connec
       { kind: "run", sql: "DROP TABLE lease_profile_retired_events" },
       { kind: "run", sql: "DROP TABLE lease_profile_events" },
       { kind: "run", sql: "DROP TABLE lease_profile_samples" },
-      { kind: "run", sql: "DROP TABLE lease_profiles" },
       {
         kind: "run",
         sql: "ALTER TABLE host_enrollments ADD COLUMN error TEXT CHECK (error IN ('bootstrap_failed','ssh_unreachable'))",
@@ -56,6 +55,7 @@ test("upgrades an existing catalogue to Registry settings only and fences connec
         sql: "ALTER TABLE installations DROP COLUMN controller_origin",
       },
       ...beforeEnergy.map((sql) => ({ kind: "run" as const, sql })),
+      { kind: "run", sql: "DROP TABLE lease_profiles" },
       { kind: "run", sql: "DELETE FROM schema_migrations WHERE version >= 22" },
     ]);
     await db.close();

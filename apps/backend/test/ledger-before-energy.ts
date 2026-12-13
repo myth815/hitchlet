@@ -1,5 +1,6 @@
 // Restore the actual v39 shape before migration tests rewind to an older version.
 export const beforeScanSettings = [
+  "ALTER TABLE lease_profiles DROP COLUMN events_read_through_ms",
   "DROP TABLE lease_remote_services",
   "DROP TABLE private_cloud_scan_settings",
   "DELETE FROM schema_migrations WHERE version>=43",

@@ -84,8 +84,8 @@ it("keeps native lifecycle internal and returns unready/unknown honestly with bo
     "/v1/hyperv/facts",
   ]);
   expect(calls[0]?.request.controllerEpoch).toBe(7);
-  expect(Date.parse(calls[0]?.request.deadline)).toBe(241_000);
-  expect(calls[0]?.timeout).toBe(240_000);
+  expect(Date.parse(calls[0]?.request.deadline)).toBe(301_000);
+  expect(calls[0]?.timeout).toBe(300_000);
   expect(calls[4]?.timeout).toBe(30_000);
 });
 it.each(["requestNonce", "installationId", "runtimeIdentityId"] as const)(

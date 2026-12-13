@@ -10,27 +10,10 @@ import {
   type RuntimeToolPackResult,
 } from "@hitchlet/contracts/internal";
 import type { Storage } from "@hitchlet/sqlite";
-import {
-  RuntimeAgentResponseError,
-  RuntimeAgentTransportError,
-  type RuntimeAgentJsonTransport,
-} from "@hitchlet/runtime-client";
+import { type RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 import { DesktopPackSchema, type DesktopPack } from "@hitchlet/contracts";
 import { runtimeAgentTransport } from "./runtime-credentials.js";
 import type { ResolveToolPackAtRuntime } from "@hitchlet/tooling";
-import {
-  leaseProfileRenewalBudgetMs,
-  RuntimeLeaseProfileV2ReceiptSchema,
-  RuntimeLeaseProfileV3ReceiptSchema,
-  RuntimeLeaseProfileV3Schema,
-  RuntimeLeaseProfileSchema,
-  RuntimeLeaseProfileV1Schema,
-  RuntimeLeaseProfileV1ReceiptSchema,
-  type RuntimeLeaseProfile,
-  type RuntimeLeaseProfileReceipt,
-} from "@hitchlet/contracts/lease-monitoring";
-import type { LeaseProfileRow } from "@hitchlet/sqlite/lease-monitoring";
-
 /** Immutable Controller binding of a current owned Docker workload. */
 export type DockerToolPackTarget = Readonly<{
   allocationId: string;
@@ -68,132 +51,6 @@ export async function performRuntimeToolPackAction(
 }
 
 type SecretReader = Readonly<{ get(ref: string): Promise<string> }>;
-
-/** Exchanges one profile batch using the existing Runtime transport and allocation target. */
-export async function exchangeLeaseProfile(
-  storage: Storage,
-  secrets: SecretReader,
-  row: LeaseProfileRow,
-  enabled: boolean,
-  terminalAck?: string,
-): Promise<RuntimeLeaseProfileReceipt> {
-  const installation = await storage.get<{ id: string }>(
-    "SELECT installation_id AS id FROM installations WHERE singleton=1",
-  );
-  const runtime = await new SQLiteRuntimeBindings(storage).toolRuntime(
-    row,
-    !enabled,
-  );
-  if (!installation || !runtime?.managedToolSession) {
-    if (!enabled) return { state: "off", samples: [] };
-    throw new Error(
-      "The current allocation has no managed profile tool session",
-    );
-  }
-  const profile = NodeRuntimeConfigSchema.parse(runtime.runtimeProfile);
-  const budget =
-    terminalAck !== undefined || (enabled && row.state === "running")
-      ? leaseProfileRenewalBudgetMs
-      : 30_000;
-  const transport = runtimeAgentTransport(profile, secrets, budget);
-  const request = RuntimeLeaseProfileV3Schema.parse({
-    installationId: installation.id,
-    runtimeIdentityId: row.runtimeIdentityId,
-    nativeEngineId: runtime.nativeEngineId,
-    allocationId: row.allocationId,
-    containerId: row.containerId,
-    generation: row.generation,
-    sessionId: row.sessionId,
-    openedAtMs: row.openedAtMs,
-    controllerNowMs: Date.now(),
-    ...(terminalAck === undefined ? {} : { terminalAck }),
-    enabled,
-    ...(row.enabled === 1 && row.stopAtMs != null
-      ? { stopAtMs: row.stopAtMs }
-      : {}),
-    intervalSeconds: row.intervalSeconds,
-    ...(row.cursorStream !== null && row.cursorSequence !== null
-      ? { cursor: { streamId: row.cursorStream, sequence: row.cursorSequence } }
-      : {}),
-  });
-  return exchangeRuntimeLeaseProfile(
-    transport,
-    request,
-    Date.now,
-    () => performance.now(),
-    budget,
-  );
-}
-
-/** Measures the clock bounds over the authenticated exchange and negotiates older Runtime routes. */
-export async function exchangeRuntimeLeaseProfile(
-  transport: RuntimeAgentJsonTransport,
-  request: RuntimeLeaseProfile,
-  now: () => number = Date.now,
-  monotonic: () => number = () => performance.now(),
-  budget = 30_000,
-): Promise<RuntimeLeaseProfileReceipt> {
-  const began = monotonic();
-  const remaining = (): number => {
-    const left = budget - Math.ceil(monotonic() - began);
-    if (left <= 0) throw new RuntimeAgentTransportError(true);
-    return left;
-  };
-  const absent = (error: unknown): boolean =>
-    error instanceof RuntimeAgentResponseError && error.statusCode === 404;
-
-  try {
-    const sentAt = now();
-    const sentTick = monotonic();
-    const receipt = RuntimeLeaseProfileV3ReceiptSchema.parse(
-      await transport.exchangeJson(
-        "/v3/lease-profile",
-        { ...request, controllerNowMs: sentAt },
-        remaining(),
-      ),
-    );
-    const elapsed = Math.ceil(monotonic() - sentTick);
-    const { sampleReceivedClockMs, sampleClockMs } = receipt;
-    if (sampleReceivedClockMs === undefined || sampleClockMs === undefined) {
-      if (receipt.samples.length > 0)
-        throw new Error("Runtime profile samples have no clock bounds");
-      return receipt;
-    }
-    const lower = sentAt - sampleReceivedClockMs - 1;
-    const upper = sentAt + elapsed - sampleClockMs + 1;
-    if (upper < lower)
-      throw new Error("Runtime profile clock bounds are inconsistent");
-    return {
-      ...receipt,
-      sampleCenterOffsetMs: Math.round((lower + upper) / 2),
-      sampleClockUpperOffsetMs: upper,
-    };
-  } catch (error: unknown) {
-    if (!absent(error) || request.terminalAck !== undefined) throw error;
-  }
-
-  const { terminalAck: _ack, ...v2 } = request;
-  try {
-    return RuntimeLeaseProfileV2ReceiptSchema.parse(
-      await transport.exchangeJson(
-        "/v2/lease-profile",
-        RuntimeLeaseProfileSchema.parse(v2),
-        remaining(),
-      ),
-    );
-  } catch (error: unknown) {
-    if (!absent(error)) throw error;
-  }
-  const { controllerNowMs: _time, stopAtMs: _stop, ...legacyInput } = v2;
-  const { oom, ...legacy } = RuntimeLeaseProfileV1ReceiptSchema.parse(
-    await transport.exchangeJson(
-      "/v1/lease-profile",
-      RuntimeLeaseProfileV1Schema.parse(legacyInput),
-      remaining(),
-    ),
-  );
-  return { ...legacy, ...(oom ? { ooms: [oom] } : {}) };
-}
 
 /**
  * Resolves the frozen tenant workload through the currently approved Runtime credentials.

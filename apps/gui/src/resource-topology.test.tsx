@@ -1200,7 +1200,7 @@ it.each([
     } else {
       expect(
         view.querySelector('[aria-label="租约性能"]')?.textContent,
-      ).toContain("容器 Profile 总览");
+      ).toContain("Profile 总览");
       expect(profileRead).toHaveBeenCalledWith(ticketId);
       expect(historyRead.mock.calls[0]?.[0]).toBe(ticketId);
       const range = view.querySelector<HTMLInputElement>(

@@ -35,6 +35,7 @@ export type LeaseProfileRow = ProfileTarget & {
   cursorClockOffset: number | null;
   restartPending?: number;
   lastSampleAtMs: number | null;
+  eventsReadThroughMs: number | null;
   live: number;
   stopAtMs: number | null;
 };
@@ -63,7 +64,8 @@ const selection = `p.lease_id AS leaseId,p.ticket_id AS ticketId,`.concat(
   p.interval_seconds AS intervalSeconds,p.retention_days AS retentionDays,p.state AS state,
   p.cursor_stream AS cursorStream,p.cursor_sequence AS cursorSequence,p.cursor_clock_offset_ms AS cursorClockOffset,
   CASE WHEN p.last_sample_at_ms>=${sqliteCurrentTimeMs} - p.retention_days * 86400000
-    THEN p.last_sample_at_ms END AS lastSampleAtMs,p.restart_pending AS restartPending, ${stopAt} AS stopAtMs`,
+    THEN p.last_sample_at_ms END AS lastSampleAtMs,p.events_read_through_ms AS eventsReadThroughMs,
+  p.restart_pending AS restartPending, ${stopAt} AS stopAtMs`,
 );
 const matchedLease = `JOIN leases l ON l.id=p.lease_id
   JOIN allocations a ON a.id=p.allocation_id JOIN tickets t ON t.id=p.ticket_id`;
@@ -100,7 +102,7 @@ export class SQLiteLeaseMonitoring {
         WHERE l.ticket_id=t.id AND ${live}
         AND EXISTS(SELECT 1 FROM operations op WHERE op.allocation_id=a.id AND op.generation=a.generation
           AND op.kind='allocation.provision' AND op.state='succeeded'
-          AND json_type(op.intent_json,'$.runtimeConfig.runtimeProfile.toolSession')='object')) AS available
+          AND json_extract(op.intent_json,'$.executionMode')='docker')) AS available
         FROM tickets t WHERE t.id=? AND (? IS NULL OR t.consumer_id=?)`,
       [ticketId, owner ?? null, owner ?? null],
     );
@@ -128,7 +130,7 @@ export class SQLiteLeaseMonitoring {
     };
   }
 
-  /** Reads the owned workload behind a live, frozen tool session. */
+  /** Reads the owned workload of a live lease. */
   public async profileTarget(
     ticketId: string,
     owner: string | undefined,
@@ -143,7 +145,6 @@ export class SQLiteLeaseMonitoring {
         JOIN operations o ON o.allocation_id=a.id AND o.generation=a.generation
           AND o.kind='allocation.provision' AND o.state='succeeded'
           AND json_extract(o.intent_json,'$.executionMode')='docker'
-          AND json_type(o.intent_json,'$.runtimeConfig.runtimeProfile.toolSession')='object'
         WHERE t.id=? AND (? IS NULL OR t.consumer_id=?) AND ${live}
         ORDER BY o.created_at_ms DESC,m.id LIMIT 1`,
       [ticketId, owner ?? null, owner ?? null],
@@ -175,7 +176,7 @@ export class SQLiteLeaseMonitoring {
       );
       return this.view(ticketId, owner);
     }
-    if (!target) throw conflict("tool_pack_unsupported");
+    if (!target) throw conflict("lease_not_accessible");
     const result = await this.storage.run(
       `INSERT INTO lease_profiles (lease_id,ticket_id,allocation_id,generation,container_id,
         connection_revision_id,runtime_identity_id,node_id,session_id,opened_at_ms,enabled,interval_seconds,retention_days,state)
@@ -189,6 +190,7 @@ export class SQLiteLeaseMonitoring {
          cursor_stream=CASE WHEN ${preserveSession} THEN lease_profiles.cursor_stream END,
          cursor_sequence=CASE WHEN ${preserveSession} THEN lease_profiles.cursor_sequence END,
          cursor_clock_offset_ms=CASE WHEN ${preserveSession} THEN lease_profiles.cursor_clock_offset_ms END,
+         events_read_through_ms=CASE WHEN ${preserveSession} THEN lease_profiles.events_read_through_ms END,
          state=CASE WHEN ${preserveSession} THEN lease_profiles.state ELSE 'starting' END,
          allocation_id=excluded.allocation_id,generation=excluded.generation,container_id=excluded.container_id,
          connection_revision_id=excluded.connection_revision_id,runtime_identity_id=excluded.runtime_identity_id,node_id=excluded.node_id,
@@ -239,6 +241,10 @@ export class SQLiteLeaseMonitoring {
         row.cursorSequence === null ? null : Number(row.cursorSequence),
       lastSampleAtMs:
         row.lastSampleAtMs === null ? null : Number(row.lastSampleAtMs),
+      eventsReadThroughMs:
+        row.eventsReadThroughMs === null
+          ? null
+          : Number(row.eventsReadThroughMs),
     }));
   }
 
@@ -337,7 +343,11 @@ export class SQLiteLeaseMonitoring {
         event.sampleClockMs !== undefined &&
         receipt.sampleCenterOffsetMs !== undefined
           ? event.sampleClockMs + receipt.sampleCenterOffsetMs
-          : Math.min(now, event.observedAtMs + runtimeOffset);
+          : Math.min(
+              now,
+              event.observedAtMs +
+                (receipt.eventClockOffsetMs ?? runtimeOffset),
+            );
       const latestAt =
         upperOffset === undefined || event.sampleClockMs === undefined
           ? projectedAt
@@ -459,6 +469,21 @@ export class SQLiteLeaseMonitoring {
           ]
         : []),
       ...events,
+      ...(receipt.eventsReadThroughMs === undefined
+        ? []
+        : [
+            {
+              kind: "run" as const,
+              sql: `UPDATE lease_profiles AS p SET events_read_through_ms=?
+                WHERE ${current} AND p.state<>'off'
+                AND (p.events_read_through_ms IS NULL OR p.events_read_through_ms<?)`,
+              params: [
+                receipt.eventsReadThroughMs,
+                ...identity,
+                receipt.eventsReadThroughMs,
+              ],
+            },
+          ]),
       ...(first && last
         ? [
             {
@@ -540,7 +565,8 @@ export class SQLiteLeaseMonitoring {
               kind: "run" as const,
               sql: `UPDATE lease_profiles AS p SET session_id=?,
           opened_at_ms=MAX(?,${sqliteCurrentTimeMs}),disabled_at_ms=NULL,enabled=1,state='starting',
-          cursor_stream=NULL,cursor_sequence=NULL,cursor_clock_offset_ms=NULL,restart_pending=0
+          cursor_stream=NULL,cursor_sequence=NULL,cursor_clock_offset_ms=NULL,
+          events_read_through_ms=NULL,restart_pending=0
           WHERE ${current} AND p.state='off' AND p.restart_pending=1
             AND EXISTS(SELECT 1 FROM tickets t ${lease} WHERE t.id=p.ticket_id
               AND l.id=p.lease_id AND ${live} AND p.generation=a.generation)`,

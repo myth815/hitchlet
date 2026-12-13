@@ -65,7 +65,7 @@ describe("SQLite storage worker", () => {
     opened.push(restarted);
     expect(
       await restarted.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 45n });
+    ).toMatchObject({ count: 46n });
   });
 
   it("moves managed engine ownership out of transport metadata without altering a frozen revision", async () => {
@@ -181,7 +181,7 @@ describe("SQLite storage worker", () => {
       "retry material",
     );
     expect(await upgraded.get("PRAGMA user_version")).toEqual({
-      user_version: 47n,
+      user_version: 48n,
     });
     expect(await upgraded.all("PRAGMA foreign_key_check")).toEqual([]);
     expect(
@@ -468,10 +468,10 @@ describe("SQLite storage worker", () => {
     opened.push(storage);
     expect(
       await storage.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toMatchObject({ count: 45n });
+    ).toMatchObject({ count: 46n });
     expect(
       await storage.get<{ user_version: bigint }>("PRAGMA user_version"),
-    ).toMatchObject({ user_version: 47n });
+    ).toMatchObject({ user_version: 48n });
     expect(
       await storage.get(
         "SELECT name FROM pragma_table_info('gui_sessions') WHERE name='source_credential_id'",
@@ -539,7 +539,7 @@ describe("SQLite storage worker", () => {
       ),
     ).toEqual({ n: 1n });
     expect(await upgraded.get("PRAGMA user_version")).toEqual({
-      user_version: 47n,
+      user_version: 48n,
     });
     expect(
       (
@@ -757,7 +757,7 @@ it("migrates AC declarations without inferring power-off from the v43 default", 
   const raw = new Database(join(dir, "hitchlet.sqlite"));
   try {
     raw.exec(
-      "DROP TABLE lease_remote_services; DELETE FROM schema_migrations WHERE version>=44; PRAGMA user_version=43",
+      "ALTER TABLE lease_profiles DROP COLUMN events_read_through_ms; DROP TABLE lease_remote_services; DELETE FROM schema_migrations WHERE version>=44; PRAGMA user_version=43",
     );
     const add = raw.prepare(
       "INSERT INTO machines(id,name,usage_mode,host_os,architecture,created_at_ms,energy_settings_json) VALUES(?,'office','dedicated','linux','amd64',1,?)",

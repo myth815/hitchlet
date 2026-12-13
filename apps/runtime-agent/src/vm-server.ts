@@ -12,7 +12,6 @@ import type { FileJournal } from "./journal.js";
 import type { ServerConfig } from "./server.js";
 
 const HTTP_REQUEST_TIMEOUT_MS = 15_000;
-const MAX_ACTION_DEADLINE_MS = 240_000;
 
 export type VmRuntimeServerConfig = ServerConfig &
   Readonly<{
@@ -90,9 +89,7 @@ export function createVmRuntimeOperations<
       const { requestNonce, action, controllerEpoch, deadline } = parsed.data;
       if (!bound(parsed.data)) return { status: 409 };
       const deadlineMs = Date.parse(deadline);
-      const now = Date.now();
-      if (deadlineMs <= now) return { status: 408 };
-      if (deadlineMs > now + MAX_ACTION_DEADLINE_MS) return { status: 400 };
+      if (deadlineMs <= Date.now()) return { status: 408 };
 
       const checkDeadline = () => {
         if (deadlineMs <= Date.now())

@@ -67,6 +67,7 @@ import {
 } from "@hitchlet/contracts/admin";
 import {
   ConsoleCredentialRequestSchema,
+  DockerInspectionSchema,
   LeaseRemoteChangeSchema,
   LeaseRemoteStatusSchema,
   ConsoleCredentialViewSchema,
@@ -108,6 +109,7 @@ export function openApiDocument() {
   }) as Record<string, unknown>;
   schemas.LeaseRemoteChange = z.toJSONSchema(LeaseRemoteChangeSchema);
   schemas.LeaseRemoteStatus = z.toJSONSchema(LeaseRemoteStatusSchema);
+  schemas.DockerInspection = z.toJSONSchema(DockerInspectionSchema);
   schemas.ConsoleCredentialRequest = z.toJSONSchema(
     ConsoleCredentialRequestSchema,
   );
@@ -642,6 +644,18 @@ export function openApiDocument() {
             parameters: [pathId("environmentId")],
             description:
               "Requires tickets:read. Owners can read their existing allocations. Active management roles can read other tenant allocations under their Ticket grants; active full administrators can also read infrastructure and topology.",
+          },
+        ),
+      },
+      "/v1/environments/{environmentId}/docker": {
+        get: operation(
+          "Inspect the Docker containers of an accessible environment",
+          "200",
+          "DockerInspection",
+          {
+            parameters: [pathId("environmentId")],
+            description:
+              "Uses environment read permissions. Returns null when runtime facts are unavailable.",
           },
         ),
       },

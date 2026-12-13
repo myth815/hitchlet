@@ -43,7 +43,6 @@ export type TartRuntimeHttpClientOptions = Readonly<{
   now?: () => number;
 }>;
 
-const MAX_ACTION_HTTP_TIMEOUT_MS = 240_000;
 const FACTS_HTTP_TIMEOUT_MS = 30_000;
 
 /** Authenticated Tart Runtime Agent adapter; transport owns HTTPS, mTLS, secrets and bounds. */
@@ -116,11 +115,6 @@ export class TartRuntimeHttpClient {
     const operationRemainingMs = this.options.deadlineMs - now;
     if (operationRemainingMs < 1)
       throw new Error("Tart Runtime Agent action deadline has expired");
-    const actionDeadlineMs = Math.min(
-      this.options.deadlineMs,
-      now + MAX_ACTION_HTTP_TIMEOUT_MS,
-    );
-    const actionBudgetMs = actionDeadlineMs - now;
     const identity =
       action.kind === "reconcile" ? action.request.identity : action.identity;
     if (
@@ -130,7 +124,7 @@ export class TartRuntimeHttpClient {
       throw new Error("Tart bootstrap identity does not match the action");
     const request = tartRuntimeActionRequestSchema.parse({
       requestNonce: randomUUID(),
-      deadline: new Date(actionDeadlineMs).toISOString(),
+      deadline: new Date(this.options.deadlineMs).toISOString(),
       controllerEpoch: this.options.controllerEpoch,
       installationId: this.options.installationId,
       runtimeIdentityId: this.options.runtimeIdentityId,
@@ -145,7 +139,7 @@ export class TartRuntimeHttpClient {
       await this.options.transport.exchangeJson(
         "/v1/tart/actions",
         request,
-        actionBudgetMs,
+        operationRemainingMs,
       ),
     );
     if (

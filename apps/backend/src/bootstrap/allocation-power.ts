@@ -13,7 +13,7 @@ import {
   type InstancePowerState as Observed,
   type EnvironmentPower,
 } from "@hitchlet/environments";
-import { DockerPower } from "@hitchlet/provider-docker";
+import { DockerAllocationRuntime } from "@hitchlet/provider-docker";
 import type {
   AllocationPowerTarget,
   SQLiteAllocationPower,
@@ -26,6 +26,20 @@ import {
 } from "./providers/runtime/runtime-credentials.js";
 import type { LocalSecretStore } from "./local-secret-store.js";
 import type { DevicePower } from "./device-power.js";
+
+export async function dockerAllocationRuntime(
+  docker: Pick<DockerSshConnections, "forRevision">,
+  target: AllocationPowerTarget,
+) {
+  return new DockerAllocationRuntime(
+    await docker.forRevision(
+      target.revisionId,
+      false,
+      target.parent ? target.controllerEpoch : undefined,
+    ),
+    target,
+  );
+}
 
 function confirmed(value: string | undefined): Observed {
   if (value === "running" || value === "stopped") return value;
@@ -236,14 +250,7 @@ export class AllocationPower implements EnvironmentPower {
   ): Promise<Observed> {
     const verify = () => this.store.revalidate(t, action ?? "wake");
     if (t.provider === "docker" && this.docker) {
-      const engine = new DockerPower(
-        await this.docker.forRevision(
-          t.revisionId,
-          false,
-          t.parent ? t.controllerEpoch : undefined,
-        ),
-        t,
-      );
+      const engine = await dockerAllocationRuntime(this.docker, t);
       return action ? engine.power(action, verify) : engine.state();
     }
     const secrets = this.secrets;

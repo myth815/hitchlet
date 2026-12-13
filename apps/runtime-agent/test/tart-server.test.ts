@@ -198,13 +198,15 @@ it("serves only authenticated, runtime-bound, nonce-echoed Tart actions and pers
     deadline: new Date(Date.now() - 1_000).toISOString(),
   });
   expect(expired.status).toBe(408);
-  const overlongDeadline = await post("/v1/tart/actions", {
+  const longerDeadline = new Date(Date.now() + 300_000).toISOString();
+  const longer = await post("/v1/tart/actions", {
     ...request,
     requestNonce: "3b241101-e2bb-4255-8caf-4136c566a968",
-    deadline: new Date(Date.now() + 300_000).toISOString(),
+    deadline: longerDeadline,
   });
-  expect(overlongDeadline.status).toBe(400);
-  expect(calls).toEqual(["inspect"]);
+  expect(longer.status).toBe(200);
+  expect(observedActionDeadline).toBe(Date.parse(longerDeadline));
+  expect(calls).toEqual(["inspect", "inspect"]);
   const bootstrap = await post("/v1/tart/actions", {
     ...request,
     requestNonce: "3b241101-e2bb-4255-8caf-4136c566a970",
@@ -228,7 +230,7 @@ it("serves only authenticated, runtime-bound, nonce-echoed Tart actions and pers
     },
   });
   expect(bootstrap.status).toBe(200);
-  expect(calls).toEqual(["inspect", "bootstrap.apply"]);
+  expect(calls).toEqual(["inspect", "inspect", "bootstrap.apply"]);
   await expect(
     postRaw("/v1/tart/actions", Buffer.from(JSON.stringify(request)), {
       clientCertificate: false,

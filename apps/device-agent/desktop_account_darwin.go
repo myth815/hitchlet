@@ -48,6 +48,11 @@ const macARDAccess = 0x80000000
 const macARDObserveOnly = 0x100
 const macARDControl = 0x02
 
+func macARDCanControl(privileges uint32) bool {
+	const mask = macARDAccess | macARDObserveOnly | macARDControl
+	return privileges&mask == macARDAccess|macARDControl
+}
+
 func setMacARDControl(ctx context.Context, account desktopAccount, enabled bool) error {
 	args := []string{"-configure", "-users", account.Username, "-access", "-off", "-privs", "-none"}
 	if enabled {
@@ -186,12 +191,10 @@ func enableBoundDesktop(ctx context.Context, _ string, request desktopRequest) d
 		return desktopReceipt{State: "manual", Reason: "macos_screen_sharing"}
 	}
 	if macRemoteManagementEnabled() {
-		const bits = macARDAccess | macARDObserveOnly | macARDControl
-		const required = macARDAccess | macARDControl
 		record := "/Users/" + request.Account.Username
-		if macARDPrivileges(ctx, record)&bits != required {
+		if !macARDCanControl(macARDPrivileges(ctx, record)) {
 			if err := setMacARDControl(ctx, request.Account, true); err != nil ||
-				macARDPrivileges(ctx, record)&bits != required {
+				!macARDCanControl(macARDPrivileges(ctx, record)) {
 				return desktopReceipt{State: "manual", Reason: "macos_account_access"}
 			}
 		}

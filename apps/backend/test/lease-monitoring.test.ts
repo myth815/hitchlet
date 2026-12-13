@@ -2,22 +2,18 @@ import { randomUUID } from "node:crypto";
 import Fastify from "fastify";
 import { registerLeaseMonitoringRoutes } from "../src/entrypoints/http/lease-monitoring-routes.js";
 import type { LeaseAccessContext } from "@hitchlet/contracts/lease-access";
-import {
-  RuntimeLeaseProfileV1Schema,
-  type LeaseMonitoring,
-  type RuntimeLeaseProfile,
-} from "@hitchlet/contracts/lease-monitoring";
+import { type LeaseMonitoring } from "@hitchlet/contracts/lease-monitoring";
 import {
   RuntimeAgentResponseError,
   RuntimeAgentTransportError,
 } from "@hitchlet/runtime-client";
-import { exchangeRuntimeLeaseProfile } from "../src/bootstrap/providers/runtime/runtime-tool-packs.js";
 import type {
   LeaseProfileRow,
   ProfileTarget,
 } from "@hitchlet/sqlite/lease-monitoring";
-import type { ResolveToolPackAtRuntime } from "@hitchlet/tooling";
+import type { AllocationPowerTarget } from "@hitchlet/sqlite/execution";
 import { expect, it, vi } from "vitest";
+import { DockerLeaseProfile } from "../src/bootstrap/providers/runtime/docker-profile.js";
 import { LeaseMonitoringService } from "../src/workflows/manage-environment/lease-monitoring.js";
 
 const target: ProfileTarget = {
@@ -59,6 +55,7 @@ function row(
     cursorSequence: null,
     cursorClockOffset: null,
     lastSampleAtMs: null,
+    eventsReadThroughMs: null,
   };
 }
 
@@ -99,6 +96,117 @@ function fixture(rows: LeaseProfileRow[] = []) {
   };
 }
 
+it("replays native Docker events after an events failure even when samples advance", async () => {
+  let now = 1_900_000_000_000;
+  const skew = 6_000;
+  const eventAt = now - skew - 4_000;
+  const start = now - skew - 60_000;
+  const source = row("lease");
+  source.openedAtMs = now - 30_000;
+  source.lastSampleAtMs = now - 5_000;
+  source.eventsReadThroughMs = now - skew - 5_000;
+  const allocation: AllocationPowerTarget = {
+    identity: {
+      ...target,
+      installationId: "controller",
+      operationId: "operation",
+      controlVersion: 1,
+      purpose: "tenant",
+    },
+    engineId: "engine",
+    nativeIds: [target.containerId],
+    contractHash: "frozen",
+    machineId: "host",
+    nodeId: target.nodeId,
+    revisionId: target.connectionRevisionId,
+    controllerEpoch: 1,
+    provider: "docker",
+    config: "{}",
+    observed: "running",
+    affected: 1,
+    protection: false,
+    parent: null,
+  };
+  const labels = {
+    "io.hitchlet.purpose": "tenant",
+    "io.hitchlet.installation": "controller",
+    "io.hitchlet.allocation": target.allocationId,
+    "io.hitchlet.runtime": target.runtimeIdentityId,
+    "io.hitchlet.operation": "operation",
+    "io.hitchlet.contract": "frozen",
+    "io.hitchlet.generation": "1",
+  };
+  let retry = false;
+  const events = vi.fn((since: number, until: number) => {
+    expect(until).toBe(now - skew);
+    if (!retry) return new Response(null, { status: 503 });
+    const event =
+      since <= eventAt && eventAt <= until
+        ? `{"timeNano":${BigInt(eventAt) * 1_000_000n},"Actor":{"ID":"${target.containerId}"},"Action":"oom"}\n`
+        : "";
+    return new Response(event);
+  });
+  const profiler = new DockerLeaseProfile(
+    { target: async () => allocation },
+    {
+      forDeviceRevision: async () => ({
+        async send({ path }) {
+          if (path === "info")
+            return Response.json({
+              ID: "engine",
+              SystemTime: new Date(now - skew).toISOString(),
+            });
+          if (path.endsWith("/json"))
+            return Response.json({
+              Id: target.containerId,
+              Config: { Labels: labels },
+              State: {
+                Running: true,
+                StartedAt: new Date(start).toISOString(),
+              },
+            });
+          if (path.includes("/stats"))
+            return Response.json({
+              read: new Date(now - skew).toISOString(),
+              memory_stats: { usage: 256 },
+            });
+          const query = new URL(path, "http://docker.invalid/").searchParams;
+          return events(
+            Math.round(Number(query.get("since")) * 1000),
+            Math.round(Number(query.get("until")) * 1000),
+          );
+        },
+      }),
+    },
+    () => now,
+  );
+  const first = await profiler.sample(source, true);
+  expect(first.samples).toHaveLength(1);
+  expect(first.eventsReadThroughMs).toBeUndefined();
+  expect(first.ooms).toBeUndefined();
+  retry = true;
+  now += 5_000;
+  const second = await profiler.sample(
+    {
+      ...source,
+      lastSampleAtMs: first.samples[0]!.sample.observedAtMs,
+      cursorStream: first.samples[0]!.streamId,
+      cursorSequence: first.samples[0]!.sequence,
+    },
+    true,
+  );
+  expect(events.mock.calls.map(([since]) => since)).toEqual([
+    source.eventsReadThroughMs - 2_000,
+    source.eventsReadThroughMs - 2_000,
+  ]);
+  expect(second).toMatchObject({
+    eventsReadThroughMs: now - skew,
+    eventClockOffsetMs: skew,
+    ooms: [{ observedAtMs: eventAt, nanoRemainder: 0 }],
+    samples: [{ sequence: 2 }],
+  });
+});
+
 it("keeps healthy leases polling while another lease on the same Runtime is hung", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const blocked = Promise.withResolvers<void>();
@@ -106,10 +214,7 @@ it("keeps healthy leases polling while another lease on the same Runtime is hung
   const firstHealthy = Promise.withResolvers<void>();
   const secondHealthy = Promise.withResolvers<void>();
   const f = fixture([row("slow"), row("healthy")]);
-  const resolve: ResolveToolPackAtRuntime = async () => ({
-    managed: true,
-    digest: "digest",
-  });
+  const resolve = async () => true;
   let healthChecks = 0;
   f.store.recordResult.mockImplementation(async (entry) => {
     if (entry.leaseId !== "healthy") return;
@@ -172,7 +277,7 @@ it("honors the Worker limit and refreshes a queued preference before sending the
   });
   const service = new LeaseMonitoringService(
     f.store,
-    async () => ({ managed: false }),
+    async () => false,
     f.access,
     exchange,
     f.failed,
@@ -191,12 +296,13 @@ it("honors the Worker limit and refreshes a queued preference before sending the
   }
 });
 
-it("uses the frozen profile release to advertise and enable monitoring", async () => {
+it("uses the current collector capability to advertise and enable monitoring", async () => {
   const f = fixture();
   const resolve = vi
-    .fn<ResolveToolPackAtRuntime>()
-    .mockResolvedValueOnce({ managed: true, digest: null })
-    .mockResolvedValueOnce({ managed: true, digest: "digest" });
+    .fn<(target: ProfileTarget) => Promise<boolean>>()
+    .mockResolvedValueOnce(false)
+    .mockResolvedValueOnce(false)
+    .mockResolvedValue(true);
   const service = new LeaseMonitoringService(
     f.store,
     resolve,
@@ -214,9 +320,9 @@ it("uses the frozen profile release to advertise and enable monitoring", async (
     });
     await expect(
       service.configure("ticket", "owner", settings),
-    ).rejects.toMatchObject({ code: "tool_pack_unsupported" });
+    ).rejects.toMatchObject({ code: "execution_mode_unsupported" });
     expect(f.store.configure).not.toHaveBeenCalled();
-    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledTimes(2);
     f.store.profileTarget.mockResolvedValue({
       ...target,
       generation: 2,
@@ -225,14 +331,18 @@ it("uses the frozen profile release to advertise and enable monitoring", async (
     await expect(service.view("ticket", "owner")).resolves.toMatchObject({
       available: true,
     });
-    await service.configure("ticket", "owner", settings);
+    await expect(
+      service.configure("ticket", "owner", settings),
+    ).resolves.toMatchObject({ available: true });
     expect(f.store.configure).toHaveBeenCalledTimes(1);
-    expect(
-      resolve.mock.calls.map(([entry, tool]) => [entry.generation, tool]),
-    ).toEqual([
-      [1, "profile"],
-      [2, "profile"],
+    expect(resolve.mock.calls.map(([entry]) => entry.generation)).toEqual([
+      1, 1, 2, 2, 2,
     ]);
+
+    resolve.mockResolvedValue(false);
+    await expect(
+      service.configure("ticket", "owner", { ...settings, enabled: false }),
+    ).resolves.toMatchObject({ available: false });
   } finally {
     await service.close();
   }
@@ -256,7 +366,7 @@ it("keeps other Runtimes polling when one Runtime has four hanging leases and ro
   let laterSlowCalls = 0;
   const service = new LeaseMonitoringService(
     f.store,
-    async () => ({ managed: false }),
+    async () => false,
     f.access,
     async (entry) => {
       started.push(entry.leaseId);
@@ -304,7 +414,7 @@ it("polls 62 healthy leases in one sweep without waiting for the next timer tick
   });
   const service = new LeaseMonitoringService(
     f.store,
-    async () => ({ managed: false }),
+    async () => false,
     f.access,
     async ({ leaseId }) => {
       started.push(leaseId);
@@ -327,114 +437,6 @@ it("polls 62 healthy leases in one sweep without waiting for the next timer tick
   }
 });
 
-const profileInput: RuntimeLeaseProfile = {
-  installationId: randomUUID(),
-  runtimeIdentityId: randomUUID(),
-  nativeEngineId: "fixture-engine",
-  allocationId: randomUUID(),
-  containerId: "a".repeat(64),
-  generation: 1,
-  sessionId: randomUUID(),
-  openedAtMs: 1000,
-  controllerNowMs: 1100,
-  enabled: true,
-  intervalSeconds: 5,
-};
-
-it("keeps polling a legacy Runtime through its strict v1 contract", async () => {
-  const oom = { observedAtMs: 1100 };
-  const exchangeJson = vi.fn(async (path: string, request: unknown) => {
-    if (path !== "/v1/lease-profile") throw new RuntimeAgentResponseError(404);
-    expect(RuntimeLeaseProfileV1Schema.safeParse(request).success).toBe(true);
-    return { state: "running", samples: [], oom };
-  });
-  await expect(
-    exchangeRuntimeLeaseProfile(
-      { exchangeJson },
-      { ...profileInput, enabled: false, stopAtMs: 1050 },
-    ),
-  ).resolves.toEqual({
-    state: "running",
-    samples: [],
-    ooms: [oom],
-  });
-  expect(exchangeJson.mock.calls.map(([path]) => path)).toEqual([
-    "/v3/lease-profile",
-    "/v2/lease-profile",
-    "/v1/lease-profile",
-  ]);
-  expect(exchangeJson.mock.calls[2]?.[1]).not.toHaveProperty("controllerNowMs");
-  expect(exchangeJson.mock.calls[2]?.[1]).not.toHaveProperty("stopAtMs");
-});
-
-it("uses v2 telemetry directly and propagates a failure of a supported route", async () => {
-  const receipt = {
-    state: "running",
-    samples: [],
-    ooms: [],
-    runtimeNowMs: 800,
-  };
-  const error = new RuntimeAgentResponseError(503);
-  const exchangeJson = vi
-    .fn()
-    .mockRejectedValueOnce(new RuntimeAgentResponseError(404))
-    .mockResolvedValueOnce(receipt)
-    .mockRejectedValueOnce(error);
-  await expect(
-    exchangeRuntimeLeaseProfile({ exchangeJson }, profileInput),
-  ).resolves.toEqual(receipt);
-  await expect(
-    exchangeRuntimeLeaseProfile({ exchangeJson }, profileInput),
-  ).rejects.toBe(error);
-  expect(exchangeJson.mock.calls.map(([path]) => path)).toEqual([
-    "/v3/lease-profile",
-    "/v2/lease-profile",
-    "/v3/lease-profile",
-  ]);
-});
-
-it("treats a budget exhausted during route fallback as a retryable timeout", async () => {
-  let tick = 0;
-  const exchangeJson = vi.fn(async () => {
-    tick += 100;
-    throw new RuntimeAgentResponseError(404);
-  });
-  await expect(
-    exchangeRuntimeLeaseProfile(
-      { exchangeJson },
-      profileInput,
-      () => 1_000,
-      () => tick,
-      100,
-    ),
-  ).rejects.toMatchObject({
-    name: RuntimeAgentTransportError.name,
-    retryable: true,
-  });
-  expect(exchangeJson).toHaveBeenCalledTimes(1);
-});
-
-it("bounds the clock by request transit while excluding time spent in Runtime", async () => {
-  let tick = 0;
-  const exchangeJson = vi.fn(async () => {
-    tick += 1_100;
-    return {
-      state: "running",
-      samples: [],
-      sampleReceivedClockMs: 1_400,
-      sampleClockMs: 1_900,
-    };
-  });
-  const receipt = await exchangeRuntimeLeaseProfile(
-    { exchangeJson },
-    profileInput,
-    () => 1_000,
-    () => tick,
-  );
-  expect(receipt.sampleCenterOffsetMs).toBe(-100);
-  expect(receipt.sampleClockUpperOffsetMs).toBe(201);
-});
-
 it("drains the in-flight terminal receipt before Fastify closes the ledger", async () => {
   const f = fixture([row("final")]);
   const exchangeEntered = Promise.withResolvers<void>();
@@ -447,7 +449,7 @@ it("drains the in-flight terminal receipt before Fastify closes the ledger", asy
   });
   const service = new LeaseMonitoringService(
     f.store,
-    async () => ({ managed: false, digest: null }),
+    async () => false,
     f.access,
     async (_row, _enabled, ack) => {
       if (ack === terminalId) {
@@ -520,7 +522,7 @@ it("acknowledges terminal native evidence only after storage has committed it", 
   });
   const service = new LeaseMonitoringService(
     f.store,
-    async () => ({ managed: false, digest: null }),
+    async () => false,
     f.access,
     exchange,
     f.failed,
@@ -565,7 +567,7 @@ it.each([
       .mockImplementationOnce(async () => second.resolve());
     const service = new LeaseMonitoringService(
       f.store,
-      async () => ({ managed: false }),
+      async () => false,
       f.access,
       exchange,
       f.failed,
@@ -604,7 +606,7 @@ it("reserves space for an established collector while lifecycle calls hang on tw
   const f = fixture([...delayed, healthy]);
   const service = new LeaseMonitoringService(
     f.store,
-    async () => ({ managed: false }),
+    async () => false,
     f.access,
     async ({ leaseId }) => {
       if (leaseId === healthy.leaseId) {
@@ -638,7 +640,7 @@ it("keeps an established collector polling on the Runtime shared with hung cold 
   const f = fixture([coldA, coldB, healthy]);
   const service = new LeaseMonitoringService(
     f.store,
-    async () => ({ managed: false }),
+    async () => false,
     f.access,
     async ({ leaseId }) => {
       calls.push(leaseId);

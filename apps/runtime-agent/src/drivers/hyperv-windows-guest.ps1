@@ -100,6 +100,7 @@ if ($LASTEXITCODE -ne 0) { throw 'guest_sshd_config_invalid' }
 $state.configHash=[BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($config))).Replace('-','').ToLowerInvariant()
 $state.hostKeyFingerprint=Fingerprint ((Get-Content -LiteralPath ($hostKey+'.pub') -Raw).Trim())
 WriteState $state
+Set-Service -Name sshd -StartupType Automatic
 Start-Service -Name sshd
 while ($watch.ElapsedMilliseconds -lt $BudgetMs) {
     $applied=ReadApplied $state

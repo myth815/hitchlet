@@ -2,7 +2,8 @@ import { z } from "zod";
 
 export const VM_RUNTIME_REQUEST_BYTES = 256 * 1024;
 export const VM_RUNTIME_RESPONSE_BYTES = 1024 * 1024;
-
+/** Largest duration an individual Node.js Runtime timer can represent. */
+export const MAX_RUNTIME_TIMER_MS = 2_147_483_647;
 export const VmRuntimeDeviceRequestSchema = z
   .object({
     nativeRuntimeNamespaceId: z.uuid(),

@@ -1,4 +1,5 @@
 export * from "./consumer-remote.js";
+export * from "./docker-inspection.js";
 
 export {
   ReadyInventoryQuerySchema,

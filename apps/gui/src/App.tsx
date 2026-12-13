@@ -1258,6 +1258,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                 <TopologyWorkspace
                   visible={view === "topology"}
                   key={principal.consumerId}
+                  consumerId={principal.consumerId}
                   client={client}
                   route={topologyRoute}
                   navigate={navigate}

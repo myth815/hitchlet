@@ -52,7 +52,6 @@ import {
 
 const execFileAsync = promisify(execFile);
 const SHORT_COMMAND_MS = 15_000;
-const CLONE_COMMAND_MS = 120_000;
 const IP_DEADLINE_MS = 90_000;
 const IP_POLL_MS = 1_000;
 const RUN_EXIT_MS = 5_000;
@@ -638,7 +637,7 @@ export class TartLocalDriver {
 
       await this.runShort(
         ["clone", request.template.name, vmName],
-        CLONE_COMMAND_MS,
+        Number.POSITIVE_INFINITY,
       );
       // Persist immutable instance facts before any mutable configuration command.
       const instance = await this.readInstanceIdentity(vmName);
@@ -932,7 +931,12 @@ export class TartLocalDriver {
     input: string,
   ): Promise<{ stdout: string; stderr: string }> {
     if (this.closed) throw new Error("tart_driver_closed");
-    const timeout = commandBudget(undefined, GUEST_BOOTSTRAP_TIMEOUT_MS);
+    const timeout = commandBudget(
+      undefined,
+      currentCommandDeadlineMs() === undefined
+        ? GUEST_BOOTSTRAP_TIMEOUT_MS
+        : Number.POSITIVE_INFINITY,
+    );
     if (timeout <= 0) throw new Error("tart_command_deadline_expired");
     return new Promise((resolvePromise, reject) => {
       const child = spawn(this.executable, [...args], {
@@ -1918,14 +1922,13 @@ export class TartLocalDriver {
         (currentCommandDeadlineMs() ?? Number.POSITIVE_INFINITY) - Date.now(),
       ),
     );
-    if (!Number.isFinite(boundedTimeout) || boundedTimeout <= 0)
-      throw new Error("tart_command_deadline_expired");
+    if (boundedTimeout <= 0) throw new Error("tart_command_deadline_expired");
     try {
       return await execFileAsync(this.executable, [...args], {
         cwd: this.home,
         env: this.env,
         shell: false,
-        timeout: boundedTimeout,
+        timeout: Number.isFinite(boundedTimeout) ? boundedTimeout : 0,
         killSignal: "SIGKILL",
         maxBuffer: MAX_OUTPUT,
         encoding: "utf8",
@@ -2110,10 +2113,7 @@ export class TartLocalDriver {
   }
 
   private async discoverIp(vmName: string): Promise<string | undefined> {
-    const deadline = Math.min(
-      Date.now() + IP_DEADLINE_MS,
-      currentCommandDeadlineMs() ?? Number.POSITIVE_INFINITY,
-    );
+    const deadline = currentCommandDeadlineMs() ?? Date.now() + IP_DEADLINE_MS;
     while (Date.now() < deadline) {
       const current = await this.inventory(deadline);
       if (current.status !== "complete" || !current.names.has(vmName))

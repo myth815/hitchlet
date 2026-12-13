@@ -70,7 +70,7 @@ describe("fixed Windows PowerShell Direct channel (controlled runner, no Windows
       mode: "inspect",
       request,
       credentialFile: "/private/guest.xml",
-      budgetMs: 30000,
+      budgetMs: 99_000,
     });
     expect(JSON.stringify(run.mock.calls)).not.toContain("privateKey");
   });

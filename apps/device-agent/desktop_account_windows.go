@@ -6,9 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -124,5 +127,25 @@ func enableBoundDesktop(ctx context.Context, directory string, request desktopRe
 	}, &result); err != nil {
 		return desktopReceipt{State: "unavailable"}
 	}
-	return result
+	if result.State != "ready" {
+		return result
+	}
+	// The service can report Running before the RDP listener accepts connections.
+	ready, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	interval := time.NewTicker(200 * time.Millisecond)
+	defer interval.Stop()
+	dialer := net.Dialer{Timeout: time.Second}
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(result.Port))
+	for {
+		if conn, err := dialer.DialContext(ready, "tcp", address); err == nil {
+			conn.Close()
+			return result
+		}
+		select {
+		case <-ready.Done():
+			return desktopReceipt{State: "unavailable", Reason: "desktop_unreachable"}
+		case <-interval.C:
+		}
+	}
 }

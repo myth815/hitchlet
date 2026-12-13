@@ -18,6 +18,7 @@ import { tartRuntimeFactsSchema } from "./tart-transport.js";
 import { hyperVRuntimeFactsSchema } from "./hyperv-runtime.js";
 import { dockerToolSessionSchema } from "./runtime-tool-pack.js";
 import { MachineDisplayNameSchema } from "./host-enrollment.js";
+import { MAX_RUNTIME_TIMER_MS } from "./vm-device-runtime.js";
 
 const id = z.string().uuid();
 const admissionState = z.enum(["enabled", "draining", "disabled"]);
@@ -831,7 +832,12 @@ export const ImageValidationRequestSchema = z
     networkProfileId: id,
     storage: z.array(StorageRequestSchema),
     resources: ResourceContractSchema,
-    deadlineSeconds: z.number().int().positive().max(1800).default(1800),
+    deadlineSeconds: z
+      .number()
+      .int()
+      .positive()
+      .max(Math.floor(MAX_RUNTIME_TIMER_MS / 1000))
+      .default(1800),
   })
   .strict();
 export const ImagePublishRequestSchema = z

@@ -22,6 +22,7 @@ import {
   useManagementRead,
 } from "./ManagementUI.js";
 import { HostConfiguration } from "./HostConfiguration.js";
+import { AllocationInformation } from "./AllocationInformation.js";
 import { HostInformation } from "./HostInformation.js";
 import {
   DeviceRemoteSessions,
@@ -55,6 +56,7 @@ interface TopologyResourceInspectorProps {
   readonly selection: ResourceSelection;
   readonly navigate: Navigate;
   readonly canWrite: boolean;
+  readonly consumerId?: string | undefined;
   readonly connected: boolean;
   readonly refreshRevision: number;
   readonly refreshTopology: () => Promise<void>;
@@ -83,6 +85,7 @@ export function TopologyResourceInspector({
   selection,
   navigate,
   canWrite,
+  consumerId,
   connected,
   refreshRevision,
   refreshTopology,
@@ -154,6 +157,10 @@ export function TopologyResourceInspector({
     allocation.environmentType === "container"
       ? allocation.ticketId
       : null;
+  const canConfigureLeaseProfile =
+    canWrite &&
+    consumerId !== undefined &&
+    consumerId === allocation?.ticketConsumerId;
   const isSelectedHost =
     selection?.kind === "machine" || selection?.kind === "cloud-vm";
   const nativeProfileScope =
@@ -245,6 +252,15 @@ export function TopologyResourceInspector({
                     selection={selection}
                     connected={connected}
                   />
+                ) : allocation ? (
+                  <AllocationInformation
+                    key={allocation.id}
+                    client={client}
+                    allocation={allocation}
+                    selection={selection}
+                    connected={connected}
+                    refreshRevision={refreshRevision}
+                  />
                 ) : (
                   <dl className="workbench-facts">
                     {!isSelectedEngine ? (
@@ -309,24 +325,6 @@ export function TopologyResourceInspector({
                           <dt>接单状态</dt>
                           <dd>{node.canAdmit ? "可接单" : "暂停接单"}</dd>
                         </div>
-                      </>
-                    ) : null}
-                    {allocation ? (
-                      <>
-                        {allocation.lease?.expiresAt ? (
-                          <div>
-                            <dt>租期截止</dt>
-                            <dd>{dateLabel(allocation.lease.expiresAt)}</dd>
-                          </div>
-                        ) : null}
-                        {allocation.lease?.claimBy &&
-                        !allocation.lease.claimedAt &&
-                        allocation.ticketPhase === "ready" ? (
-                          <div>
-                            <dt>首次接用截止</dt>
-                            <dd>{dateLabel(allocation.lease.claimBy)}</dd>
-                          </div>
-                        ) : null}
                       </>
                     ) : null}
                   </dl>
@@ -397,7 +395,8 @@ export function TopologyResourceInspector({
                     key={containerTicketId}
                     client={client}
                     ticketId={containerTicketId}
-                    readOnly
+                    readOnly={!canConfigureLeaseProfile}
+                    inResourceInspector
                     display="overview"
                     timeRange={profileTimeRange}
                   />
@@ -451,7 +450,7 @@ export function TopologyResourceInspector({
                     />
                   </div>
                 ) : null}
-                {allocation ? (
+                {allocation && allocation.environmentType === "vm" ? (
                   <dl className="workbench-facts">
                     <div>
                       <dt>交付类型</dt>
@@ -729,7 +728,8 @@ export function TopologyResourceInspector({
                       key={containerTicketId}
                       client={client}
                       ticketId={containerTicketId}
-                      readOnly
+                      readOnly={!canConfigureLeaseProfile}
+                      inResourceInspector
                       timeRange={profileTimeRange}
                     />
                   ),

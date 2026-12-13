@@ -379,6 +379,23 @@ it("caps native calls by the existing command deadline", async () => {
     true,
   );
 });
+it("gives a large template import the remaining provisioning budget", async () => {
+  const f = await fixture();
+  const provisionBudget = 300_000;
+  await withCommandDeadline(Date.now() + provisionBudget, () =>
+    f.driver.reconcile(request()),
+  );
+  const imported = f.native.calls.find(
+    ({ command }) => command.action === "import",
+  );
+  expect(imported?.timeout).toBeGreaterThan(240_000);
+  expect(imported?.timeout).toBeLessThanOrEqual(provisionBudget);
+  const probes = f.native.calls.filter(
+    ({ command }) => command.action === "inspect",
+  );
+  expect(probes.length).toBeGreaterThan(0);
+  expect(probes.every(({ timeout }) => timeout <= 15_000)).toBe(true);
+});
 it("rejects unsupported guest architecture or non-dedicated host roots before any native command", async () => {
   const f = await fixture();
   expect(() =>
@@ -876,13 +893,30 @@ it("distinguishes graceful shutdown and power-off and restarts only the original
       action === "shutdown" || action === "forceShutdown"
         ? "stopped"
         : "running";
-    expect(await f.driver.power(identity, target, action)).toMatchObject({
+    expect(
+      await withCommandDeadline(Date.now() + 60_000, () =>
+        f.driver.power(identity, target, action),
+      ),
+    ).toMatchObject({
       presence: "present",
       vm: { id: target, state },
     });
   }
   expect(count(f.native, "shutdown")).toBe(2);
   expect(count(f.native, "stop")).toBe(2);
+  const shutdownCalls = f.native.calls.filter(
+    ({ command }) => command.action === "shutdown",
+  );
+  expect(shutdownCalls).toHaveLength(2);
+  for (const { timeout } of shutdownCalls) {
+    expect(timeout).toBeGreaterThan(40_000);
+    expect(timeout).toBeLessThanOrEqual(60_000);
+  }
+  expect(
+    f.native.calls
+      .filter(({ command }) => command.action === "stop")
+      .map(({ timeout }) => timeout),
+  ).toEqual([15_000, 15_000]);
   expect(count(f.native, "import")).toBe(1);
   expect(count(f.native, "remove")).toBe(0);
 });

@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import {
     AllocationCreateCalls,
+    OperationRecovery,
     executeAllocationAttempt,
 } from "@hitchlet/execution-engine";
 import { recoverExhaustedProvision } from "../src/operation-attempt.js";
@@ -138,4 +139,17 @@ it("defers unresolved exhausted validation after terminating its validation reco
     expect(effects.terminateValidation).toHaveBeenCalledOnce();
     expect(effects.defer).toHaveBeenCalledWith("validation_execution_failed");
     expect(effects.provisionObserved).not.toHaveBeenCalled();
+});
+
+it("uses the frozen VM provision deadline after the former retry cutoff", () =>
+{
+    expect(OperationRecovery.defer(6, 20_000, "operation_not_ready", undefined, 300_000)).toEqual({
+        state: "unknown",
+        nextCheckAtMs: 22_000,
+        diagnostic: "operation_not_ready",
+        readinessPending: false,
+    });
+    expect(OperationRecovery.defer(6, 299_500, "operation_not_ready", undefined, 300_000).nextCheckAtMs)
+        .toBe(300_000);
+    expect(OperationRecovery.defer(6, 300_000, "operation_not_ready").state).toBe("failed");
 });

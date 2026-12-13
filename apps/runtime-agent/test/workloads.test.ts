@@ -272,15 +272,6 @@ it("serves only authenticated read-only facts over the existing mTLS transport",
       execute: async () => {
         throw new Error("Unexpected tool command");
       },
-      profile: async () => ({
-        state: "running",
-        samples: [],
-        runtimeNowMs: 1500,
-        ooms: [
-          { observedAtMs: 1300 },
-          { observedAtMs: 1400, exitCode: 137, sampleClockMs: 1600 },
-        ],
-      }),
     },
   );
   const address = await listenRuntimeServer(server, "127.0.0.1", 0);
@@ -304,45 +295,6 @@ it("serves only authenticated read-only facts over the existing mTLS transport",
   expect(
     (await readRuntimeWorkloadFacts(transport, f.request)).workloadState,
   ).toBe("idle");
-  const profileInput = {
-    installationId: randomUUID(),
-    runtimeIdentityId: randomUUID(),
-    nativeEngineId: identity.nativeEngineId,
-    allocationId: randomUUID(),
-    containerId: "a".repeat(64),
-    generation: 1,
-    sessionId: randomUUID(),
-    openedAtMs: 1000,
-    enabled: true,
-    intervalSeconds: 5,
-  };
-  await expect(
-    transport.exchangeJson("/v1/lease-profile", profileInput),
-  ).resolves.toEqual({
-    state: "running",
-    samples: [],
-    oom: { observedAtMs: 1400, exitCode: 137 },
-  });
-  await expect(
-    transport.exchangeJson("/v2/lease-profile", {
-      ...profileInput,
-      controllerNowMs: 1500,
-    }),
-  ).resolves.toEqual({
-    state: "running",
-    samples: [],
-    runtimeNowMs: 1500,
-    ooms: [
-      { observedAtMs: 1300 },
-      { observedAtMs: 1400, exitCode: 137, sampleClockMs: 1600 },
-    ],
-  });
-  await expect(
-    transport.exchangeJson("/v3/lease-profile", {
-      ...profileInput,
-      controllerNowMs: 1500,
-    }),
-  ).resolves.toMatchObject({ state: "running", runtimeNowMs: 1500 });
   credentials.token = "wrong-token";
   await expect(readRuntimeWorkloadFacts(transport, f.request)).rejects.toThrow(
     /401/,

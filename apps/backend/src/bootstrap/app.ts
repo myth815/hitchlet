@@ -1,6 +1,9 @@
 import { LeaseRemoteServices } from "./remote/lease-remote.js";
 import { SQLiteLeaseRemoteStore } from "@hitchlet/sqlite/execution";
-import { AllocationPower } from "./allocation-power.js";
+import {
+  AllocationPower,
+  dockerAllocationRuntime,
+} from "./allocation-power.js";
 import { SQLiteAllocationPower } from "@hitchlet/sqlite/execution";
 import { VmEngineAssets } from "./providers/runtime/vm-engine-assets.js";
 import { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
@@ -72,7 +75,7 @@ import {
   SQLiteLeaseMonitoring,
   SQLiteSystemProfiles,
 } from "@hitchlet/sqlite/lease-monitoring";
-import { exchangeLeaseProfile } from "./providers/runtime/runtime-tool-packs.js";
+import { DockerLeaseProfile } from "./providers/runtime/docker-profile.js";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
 import { MiioNetwork } from "./miio-network.js";
@@ -1864,18 +1867,30 @@ export async function buildApp(
     registerEnvironmentRoutes(app, {
       identify,
       environmentQueries,
+      inspectDocker: async (id) => {
+        if (!directDocker) return null;
+        try {
+          const target = await allocationTargets.target(id);
+          if (target.provider !== "docker") return null;
+          return await (
+            await dockerAllocationRuntime(directDocker, target)
+          ).inspection();
+        } catch {
+          return null;
+        }
+      },
       hasFullAdminAccess,
       managementAuthorization,
     });
     registerToolPackRoutes(app, identify, tools, runtime.recoveryState);
     const { storage, secrets } = runtime;
-    if (tools && secrets && runtime.resolveToolPack) {
+    if (directDocker) {
+      const profiler = new DockerLeaseProfile(allocationTargets, directDocker);
       const monitoring = new LeaseMonitoringService(
         new SQLiteLeaseMonitoring(storage),
-        runtime.resolveToolPack,
+        (target) => profiler.supports(target),
         leaseAccess,
-        (row, enabled, terminalAck) =>
-          exchangeLeaseProfile(storage, secrets, row, enabled, terminalAck),
+        (row, enabled) => profiler.sample(row, enabled),
         (error) =>
           app.log.warn(
             { errorName: error instanceof Error ? error.name : "Error" },

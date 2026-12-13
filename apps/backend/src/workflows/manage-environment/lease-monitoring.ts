@@ -9,10 +9,9 @@ import type {
   LeaseProfileRow,
   ProfileTarget,
 } from "@hitchlet/sqlite/lease-monitoring";
-import type { ResolveToolPackAtRuntime } from "@hitchlet/tooling";
 import { ObservationWorkers } from "../../entrypoints/background/observation-workers.js";
 
-/** Coordinates the Lease preference and the existing Runtime tool session. */
+/** Coordinates persisted Lease preferences and workload samples. */
 export class LeaseMonitoringService {
   private readonly workers = new ObservationWorkers(4);
   private readonly loop: NodeJS.Timeout;
@@ -25,7 +24,6 @@ export class LeaseMonitoringService {
   private establishedRuntimes = new Set<string>();
   private readonly dispatchOrder = new Map<string, number>();
   private nextDispatch = 0;
-  private readonly frozenSupport = new Map<string, Promise<boolean>>();
   private closed = false;
   private lastPrunedAt = 0;
 
@@ -40,7 +38,9 @@ export class LeaseMonitoringService {
       | "recordResult"
       | "prune"
     >,
-    private readonly resolve: ResolveToolPackAtRuntime,
+    private readonly supports: (
+      target: ProfileTarget & { leaseId: string },
+    ) => Promise<boolean>,
     private readonly access: LeaseAccessReadPort,
     private readonly exchange: (
       row: LeaseProfileRow,
@@ -58,11 +58,17 @@ export class LeaseMonitoringService {
   public async view(ticketId: string, owner?: string) {
     const state = await this.store.view(ticketId, owner);
     if (!state.available) return state;
+    return {
+      ...state,
+      available: Boolean(await this.supportedTarget(ticketId, owner)),
+    };
+  }
+
+  private async supportedTarget(ticketId: string, owner: string | undefined) {
     const target = await this.store.profileTarget(ticketId, owner);
-    const available = target
-      ? await this.supports(target).catch(() => false)
-      : false;
-    return { ...state, available };
+    return target && (await this.supports(target).catch(() => false))
+      ? target
+      : undefined;
   }
 
   public history(
@@ -90,18 +96,13 @@ export class LeaseMonitoringService {
       settings.enabled &&
       (lease.executionMode !== "docker" || generation === null)
     )
-      throw conflict("tool_pack_unsupported");
+      throw conflict("execution_mode_unsupported");
     const target = settings.enabled
-      ? await this.store.profileTarget(ticketId, owner)
+      ? await this.supportedTarget(ticketId, owner)
       : undefined;
-    if (
-      settings.enabled &&
-      (!target ||
-        target.leaseId !== lease.leaseId ||
-        !(await this.supports(target)))
-    )
-      throw conflict("tool_pack_unsupported");
-    const result = await this.store.configure(
+    if (settings.enabled && target?.leaseId !== lease.leaseId)
+      throw conflict("execution_mode_unsupported");
+    await this.store.configure(
       ticketId,
       owner,
       lease.leaseId,
@@ -110,28 +111,7 @@ export class LeaseMonitoringService {
       this.now(),
     );
     this.wake();
-    return result;
-  }
-
-  private supports(
-    target: ProfileTarget & { leaseId: string },
-  ): Promise<boolean> {
-    const key = `${target.allocationId}/${target.generation}/${target.containerId}`;
-    const cached = this.frozenSupport.get(key);
-    if (cached) return cached;
-    if (this.frozenSupport.size >= 512) {
-      const oldest = this.frozenSupport.keys().next();
-      if (!oldest.done) this.frozenSupport.delete(oldest.value);
-    }
-    const read = this.resolve(target, "profile", async () => {})
-      .then((result) => result.managed && result.digest !== null)
-      .catch((error: unknown) => {
-        if (this.frozenSupport.get(key) === read)
-          this.frozenSupport.delete(key);
-        throw error;
-      });
-    this.frozenSupport.set(key, read);
-    return read;
+    return this.view(ticketId, owner);
   }
 
   public async close(): Promise<void> {

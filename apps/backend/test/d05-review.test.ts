@@ -350,6 +350,112 @@ describe("independent D05 protocol and lease review", () => {
     ).toMatchObject({ state: "planned" });
   });
 
+  it.each([
+    ["planned shutdown", "succeeded", 0, false, "ready"],
+    ["restart in flight", "running", 0, false, "ready"],
+    ["wake completing during the audit", "succeeded", 0, false, "ready"],
+    ["different control version shutdown", "succeeded", 1, false, "releasing"],
+    ["VM missing after a planned shutdown", "succeeded", 0, true, "releasing"],
+  ] as const)(
+    "uses the current power intent to decide resource loss for %s",
+    async (label, powerState, controlVersionOffset, missing, phase) => {
+      const f = await fixture();
+      const { allocationId, provisionId } = await addPortainerAuditIntent(f);
+      const powerId = randomUUID();
+      await f.storage.run(
+        `INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,
+                                generation,control_version,controller_epoch,kind,step_key,dedup_key,state,
+                                request_hash,intent_json,result_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
+         SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,
+                generation,control_version+?,controller_epoch,'environment.power',?, ?,?,
+                request_hash,'{}',json_object('observed','stopped'),?,?,?,?
+         FROM operations WHERE id=?`,
+        [
+          powerId,
+          controlVersionOffset,
+          powerState === "running" ? "restart" : "shutdown",
+          powerId,
+          powerState,
+          f.now(),
+          f.now() + 120_000,
+          f.now(),
+          f.now(),
+          provisionId,
+        ],
+      );
+      if (powerState === "succeeded")
+        await f.storage.run(
+          "UPDATE allocations SET observed_state='stopped' WHERE id=?",
+          [allocationId],
+        );
+      const external = new PersistentSimulator(join(f.dir, "external"));
+      const installation = await f.storage.get<{
+        installation_id: string;
+        controller_epoch: bigint;
+      }>(
+        "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
+      );
+      const worker = createOperationWorker({
+        storage: f.storage,
+        installationId: installation!.installation_id,
+        controllerEpoch: Number(installation!.controller_epoch),
+        now: f.now,
+        execution: {
+          create: external.create.bind(external),
+          ready: external.ready.bind(external),
+          revokeStop: external.revokeStop.bind(external),
+          destroy: external.destroy.bind(external),
+          inspect: async (plan) => {
+            if (label === "wake completing during the audit") {
+              await f.storage.run(
+                "UPDATE operations SET step_key='wake',result_json=json_object('observed','running'),updated_at_ms=? WHERE id=?",
+                [Date.now() + 1, powerId],
+              );
+              await f.storage.run(
+                "UPDATE allocations SET observed_state='running' WHERE id=?",
+                [allocationId],
+              );
+            }
+            const evidence = {
+              completeness: "complete" as const,
+              runtime: {
+                runtimeIdentityId: plan.identity.runtimeIdentityId,
+                connectionRevisionId: plan.identity.connectionRevisionId,
+              },
+              identity: plan.identity,
+            };
+            return missing
+              ? { presence: "absent", evidence }
+              : {
+                  presence: "present",
+                  evidence: { ...evidence, objects: [] },
+                  integrity: { state: "lost", reason: "native_vm_not_running" },
+                };
+          },
+        },
+      });
+      await worker.reconcileIntegrityAudits();
+      expect(
+        await f.storage.get("SELECT phase FROM tickets WHERE id=?", [
+          f.ready.id,
+        ]),
+      ).toEqual({ phase });
+      expect(
+        await f.storage.get(
+          "SELECT state FROM capacity_claims WHERE allocation_id=?",
+          [allocationId],
+        ),
+      ).toEqual({ state: "committed" });
+      if (phase === "ready")
+        expect(
+          await f.storage.get(
+            "SELECT owner_token,json_extract(result_json,'$.integrity.reason') AS reason FROM operations WHERE id=?",
+            [provisionId],
+          ),
+        ).toEqual({ owner_token: null, reason: "native_vm_not_running" });
+    },
+  );
+
   it.each(["release wins", "write rejected"])(
     "distinguishes a stale loss from a failed loss write (%s)",
     async (scenario) => {

@@ -1917,7 +1917,7 @@ it.each([
             historical.exec(`CREATE TABLE ticket_vscode_mounts AS
                     SELECT allocation_id,generation,operation_id,digest,created_at_ms,mounted_at_ms
                     FROM ticket_tool_mounts WHERE tool_id='vscode';
-                DROP TABLE system_profile_samples; DROP TABLE system_profiles; DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; DROP TABLE ticket_tool_mounts;
+                DROP TABLE system_profile_samples; DROP TABLE system_profiles; DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE ticket_tool_mounts;
                 DROP TABLE artifact_sources; DROP TABLE retired_provider_credentials; DROP TABLE public_cloud_machine_accounts;
                 DROP TABLE public_cloud_accounts;
                 DROP TRIGGER retiring_machine_cannot_admit;
@@ -1925,7 +1925,7 @@ it.each([
        DROP TRIGGER active_native_runtime_unique;
        DROP INDEX nodes_runtime_membership;
        DROP TABLE host_retirements;
-       ${beforeEnergy.join(";")};
+       ${beforeEnergy.join(";")}; DROP TABLE lease_profiles;
        DROP TABLE host_enrollments;
                 ALTER TABLE installations DROP COLUMN controller_origin; DELETE FROM schema_migrations WHERE version>=13;
                 PRAGMA user_version=12;`);

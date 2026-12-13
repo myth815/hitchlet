@@ -1,3 +1,4 @@
+import { ProfileHeading } from "./ProfileHeading.js";
 import { PowerHistory } from "./PowerSettings.js";
 import React from "react";
 import { supportsSystemProfile } from "@hitchlet/sdk";
@@ -169,39 +170,29 @@ export function SystemPerformance({
             : "dockerd 进程 Profile"
       }
     >
-      <div className="profile-heading">
-        <h3>
-          {overview
+      <ProfileHeading
+        title={
+          overview
             ? "Profile 总览"
             : scope === "host"
               ? "整机性能"
-              : "dockerd 进程性能"}
-        </h3>
-        {status ? (
-          <div className="profile-heading-controls">
-            <span className="profile-state" role="status">
-              {showCharts
-                ? status.latestAtMs === null
-                  ? "等待采样"
-                  : "已启用"
-                : "已关闭"}
-            </span>
-            {canWrite && (status.available || status.enabled) ? (
-              <button
-                type="button"
-                className="switch-button"
-                role="switch"
-                aria-label="Profile 采样"
-                aria-checked={status.enabled}
-                disabled={busy}
-                onClick={toggle}
-              >
-                <span className="switch-track" aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
+              : "dockerd 进程性能"
+        }
+        status={
+          status
+            ? showCharts
+              ? status.latestAtMs === null
+                ? "等待采样"
+                : "已启用"
+              : "已关闭"
+            : undefined
+        }
+        toggle={
+          status && canWrite && (status.available || status.enabled)
+            ? { enabled: status.enabled, busy, onChange: toggle }
+            : undefined
+        }
+      />
       {showCharts && scope === "engine" ? (
         <p className="muted">
           监听此 Engine 套接字的 dockerd 进程。内存为 RSS，读写为进程 I/O。

@@ -104,18 +104,36 @@ func (vm *deviceVMRuntime) handlers(client devicechannel.Client, commands map[st
 	}
 }
 
-func (vm *deviceVMRuntime) respond(session context.Context, client devicechannel.Client, id, operation string) {
-	timeout := 30 * time.Second
-	if operation == "action" {
-		timeout = 240 * time.Second
+const vmFactsTimeout = 30 * time.Second
+
+func vmRuntimeDeadline(operation string, request json.RawMessage) (time.Time, error) {
+	if operation == "facts" {
+		return time.Now().Add(vmFactsTimeout), nil
 	}
-	ctx, cancel := context.WithTimeout(session, timeout)
-	defer cancel()
+	var limits struct {
+		Deadline time.Time `json:"deadline"`
+	}
+	if err := json.Unmarshal(request, &limits); err != nil {
+		return time.Time{}, err
+	}
+	if limits.Deadline.IsZero() {
+		return time.Time{}, errors.New("VM runtime action is missing its deadline")
+	}
+	return limits.Deadline, nil
+}
+
+func (vm *deviceVMRuntime) respond(session context.Context, client devicechannel.Client, id, operation string) {
+	ctx := session
+	if operation == "facts" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(session, vmFactsTimeout)
+		defer cancel()
+	}
+	type receipt struct {
+		Status int             `json:"status"`
+		Body   json.RawMessage `json:"body,omitempty"`
+	}
 	_ = client.Respond(ctx, id, vmRequestBytes, func(data []byte) (any, error) {
-		// Once a request reaches the local journal, finishing the operation does
-		// not depend on this particular Controller socket staying connected.
-		operationContext, stop := context.WithTimeout(vm.serviceContext, timeout)
-		defer stop()
 		var request vmPipeRequest
 		if err := json.Unmarshal(data, &request); err != nil {
 			return nil, err
@@ -123,6 +141,16 @@ func (vm *deviceVMRuntime) respond(session context.Context, client devicechannel
 		if !relayID.MatchString(request.NativeRuntimeNamespaceID) || len(request.Request) == 0 {
 			return nil, errors.New("VM runtime request is missing its namespace or action")
 		}
+		deadline, err := vmRuntimeDeadline(operation, request.Request)
+		if err != nil {
+			return receipt{Status: 400}, nil
+		}
+		if !time.Now().Before(deadline) {
+			return receipt{Status: 408}, nil
+		}
+		// The local operation and its journal outlive a dropped Controller socket.
+		operationContext, stop := context.WithDeadline(vm.serviceContext, deadline)
+		defer stop()
 		request.ID = id
 		request.Operation = operation
 		worker, err := vm.localWorker()
@@ -130,10 +158,7 @@ func (vm *deviceVMRuntime) respond(session context.Context, client devicechannel
 			return nil, err
 		}
 		result, err := worker.exchange(operationContext, request)
-		return struct {
-			Status int             `json:"status"`
-			Body   json.RawMessage `json:"body,omitempty"`
-		}{result.Status, result.Body}, err
+		return receipt{result.Status, result.Body}, err
 	})
 }
 

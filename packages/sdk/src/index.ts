@@ -1,6 +1,10 @@
 export { DesktopPackSchema } from "@hitchlet/contracts";
 import { RemoteClient } from "./remote.js";
 export type {
+  DockerInspection,
+  DockerContainerInspection,
+} from "@hitchlet/contracts";
+export type {
   DesktopPack,
   LeaseDesktopProtocol,
   RemoteProtocol,
@@ -24,6 +28,8 @@ export { defaultArtifactSourceId } from "@hitchlet/contracts";
 import { parseResponse } from "./response.js";
 import {
   HealthResponseSchema,
+  DockerInspectionSchema,
+  type DockerInspection,
   EnvironmentListQuerySchema,
   EnvironmentPageSchema,
   EnvironmentViewSchema,
@@ -169,6 +175,7 @@ export class HitchletClient implements ComputeClient {
   readonly environments: {
     list(query?: EnvironmentListQuery): Promise<CursorPage<EnvironmentView>>;
     get(environmentId: Id): Promise<EnvironmentView>;
+    inspectDocker(environmentId: Id): Promise<DockerInspection>;
   };
   readonly images: {
     list(query?: PageQuery): Promise<{
@@ -246,6 +253,13 @@ export class HitchletClient implements ComputeClient {
           "GET",
           undefined,
           (value) => parseResponse(EnvironmentViewSchema, value),
+        ),
+      inspectDocker: (environmentId) =>
+        this.http.request(
+          `/v1/environments/${encodeURIComponent(environmentId)}/docker`,
+          "GET",
+          undefined,
+          (value) => parseResponse(DockerInspectionSchema, value),
         ),
     };
     this.images = {

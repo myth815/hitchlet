@@ -74,9 +74,9 @@ it.each([
       expect(writes).toEqual([
         { enabled: false, intervalSeconds: 5, retentionDays: 7 },
       ]);
-      expect(host.querySelector("h3 + p[role=status]")?.textContent).toBe(
-        "已关闭",
-      );
+      expect(
+        host.querySelector(".profile-heading [role=status]")?.textContent,
+      ).toBe("已关闭");
       expect(host.querySelector("figure")).toBeNull();
       expect(host.querySelector(".profile-time-range")).toBeNull();
     } finally {
@@ -361,3 +361,72 @@ it("keeps a real sampling gap open in a downsampled 30-day curve", async () => {
     host.remove();
   }
 });
+
+it.each(["overview", "details"] as const)(
+  "uses the same Profile switch and range tabs in the resource inspector's %s",
+  async (display) => {
+    const client = new HitchletClient("http://fixture.invalid");
+    let state: LeaseMonitoring = {
+      available: true,
+      enabled: false,
+      intervalSeconds: 5,
+      retentionDays: 7,
+      latestAtMs: null,
+      state: "off",
+      cpuLimitMillis: 250,
+    };
+    vi.spyOn(client.leaseMonitoring, "read").mockImplementation(
+      async () => state,
+    );
+    vi.spyOn(client.leaseMonitoring, "history").mockResolvedValue({
+      samples: [],
+      events: [],
+    });
+    const configure = vi
+      .spyOn(client.leaseMonitoring, "configure")
+      .mockImplementation(async (_, settings) => {
+        state = {
+          ...state,
+          enabled: settings.enabled,
+          state: settings.enabled ? "running" : "off",
+        };
+        return state;
+      });
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () =>
+        root.render(
+          <LeasePerformance
+            client={client}
+            ticketId="fixture"
+            display={display}
+            inResourceInspector
+          />,
+        ),
+      );
+      const button = host.querySelector<HTMLButtonElement>(
+        '.profile-heading [role="switch"]',
+      )!;
+      expect(button.getAttribute("aria-checked")).toBe("false");
+      expect(host.querySelector(".profile-time-range")).toBeNull();
+      await act(async () => button.click());
+      expect(configure).toHaveBeenLastCalledWith("fixture", {
+        enabled: true,
+        intervalSeconds: 5,
+        retentionDays: 7,
+      });
+      expect(button.getAttribute("aria-checked")).toBe("true");
+      expect(
+        host.querySelector(".profile-time-range input[type=radio]"),
+      ).not.toBeNull();
+      await act(async () => button.click());
+      expect(button.getAttribute("aria-checked")).toBe("false");
+      expect(host.querySelector("figure")).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  },
+);

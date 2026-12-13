@@ -9,6 +9,24 @@ import { allocatedTerminationEffects } from "./termination-store.js";
 
 type Row = Record<string, string | number | bigint | null>;
 
+// A power command can supersede only an audit of the same allocation version.
+const matchesPower = (alias: string) =>
+  `${alias}.allocation_id=own.id AND ${alias}.generation=own.generation
+   AND ${alias}.control_version=own.control_version
+   AND ${alias}.runtime_identity_id=own.runtime_identity_id
+   AND ${alias}.connection_revision_id=o.connection_revision_id
+   AND ${alias}.kind='environment.power'`;
+const expectedVmStop = `EXISTS (
+  SELECT 1 FROM operations p WHERE ${matchesPower("p")} AND (
+    (p.state IN ('running','unknown') AND p.deadline_ms>${sqliteCurrentTimeMs})
+    OR (p.state='succeeded' AND p.updated_at_ms>=o.updated_at_ms)
+    OR (own.observed_state IN ('stopped','unknown') AND p.state='succeeded'
+      AND p.step_key IN ('shutdown','forceShutdown') AND json_extract(p.result_json,'$.observed')='stopped'
+      AND p.id=(SELECT p2.id FROM operations p2 WHERE ${matchesPower("p2")}
+         AND p2.state='succeeded' ORDER BY p2.rowid DESC LIMIT 1))
+  )
+)`;
+
 /** Reads due Ticket deadlines and writes the original termination and cleanup intent. */
 export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
   constructor(private readonly db: Storage) {}
@@ -63,6 +81,11 @@ export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
 
   async terminateExpired(input: TicketTermination): Promise<boolean> {
     const { id, phase, version, reason, cleanupId, requestHash, now } = input;
+    const auditedVmStop =
+      reason === "resource_lost" &&
+      input.detail === "native_vm_not_running" &&
+      input.auditOperationId !== undefined;
+    if (auditedVmStop && (await this.recordExpectedVmStop(input))) return false;
     const current = `id=? AND phase=? AND version=?
             AND (? IS NULL OR EXISTS(SELECT 1 FROM installations WHERE singleton=1 AND controller_epoch=?))
             AND (? IS NULL OR EXISTS(SELECT 1 FROM allocations a WHERE a.ticket_id=tickets.id AND a.desired_state='present' AND a.control_version=?))
@@ -71,6 +94,7 @@ export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
               WHERE o.id=? AND o.kind='allocation.provision' AND own.ticket_id=tickets.id
                 AND o.owner_token=? AND o.version=? AND o.state='succeeded' AND o.controller_epoch=?
                 AND o.locked_until_ms>max(?,${sqliteCurrentTimeMs})
+                ${auditedVmStop ? `AND NOT ${expectedVmStop}` : ""}
             ))
             AND (? IS NULL OR CASE WHEN phase='ready' THEN EXISTS(
               SELECT 1 FROM leases l WHERE l.ticket_id=tickets.id AND (l.claimed_at_ms IS NOT NULL)=?
@@ -144,9 +168,48 @@ export class SQLiteTicketDeadlineStore implements TicketDeadlineStore {
         !(await this.db.get(`SELECT 1 FROM tickets WHERE ${current}`, fences))
       ) {
         // The Ticket or audit changed while inspection was in flight.
+        if (auditedVmStop) await this.recordExpectedVmStop(input);
         return false;
       }
       throw error;
     }
+  }
+
+  private async recordExpectedVmStop(
+    input: TicketTermination,
+  ): Promise<boolean> {
+    const { now } = input;
+    const result = await this.db.run(
+      `UPDATE operations AS o SET result_json=json_set(COALESCE(result_json,'{}'),'$.integrity',json(?)),
+              owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
+       WHERE o.id=? AND o.kind='allocation.provision' AND o.state='succeeded' AND o.owner_token=?
+         AND o.version=? AND o.controller_epoch=? AND o.locked_until_ms>max(?,${sqliteCurrentTimeMs})
+         AND o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
+         AND EXISTS (
+           SELECT 1 FROM allocations own JOIN tickets t ON t.id=own.ticket_id
+           WHERE own.id=o.allocation_id AND own.desired_state='present' AND own.generation=o.generation
+             AND own.control_version=o.control_version AND own.control_version=?
+             AND t.id=? AND t.phase=? AND t.version=? AND ${expectedVmStop}
+         )`,
+      [
+        JSON.stringify({
+          state: "unknown",
+          reason: "native_vm_not_running",
+          observedAtMs: now,
+          nextCheckAtMs: now + 30_000,
+        }),
+        now,
+        input.auditOperationId ?? null,
+        input.auditToken ?? null,
+        input.auditOperationVersion ?? null,
+        input.expectedEpoch ?? null,
+        now,
+        input.expectedControlVersion ?? null,
+        input.id,
+        input.phase,
+        input.version,
+      ],
+    );
+    return result.changes === 1n;
   }
 }

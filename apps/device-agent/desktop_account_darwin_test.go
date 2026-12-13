@@ -17,3 +17,22 @@ func TestParseMacARDPrivileges(t *testing.T) {
 		}
 	}
 }
+
+func TestMacARDCanControl(t *testing.T) {
+	for _, tc := range []struct {
+		privileges uint32
+		control    bool
+	}{
+		{macARDAccess | macARDControl, true},
+		{macARDAccess | macARDControl | 0x4, true},
+		{macARDAccess, false},
+		{macARDControl, false},
+		{macARDAccess | macARDObserveOnly, false},
+		{macARDAccess | macARDControl | macARDObserveOnly, false},
+		{0, false},
+	} {
+		if got := macARDCanControl(tc.privileges); got != tc.control {
+			t.Errorf("macARDCanControl(%#x) = %v, want %v", tc.privileges, got, tc.control)
+		}
+	}
+}
