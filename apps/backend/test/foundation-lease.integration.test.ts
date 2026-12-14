@@ -1,3 +1,5 @@
+import type { ToolPackUnmountRequest, ToolPackUnmountReceipt } from "@hitchlet/contracts";
+import { SQLiteLeaseMemory } from "@hitchlet/sqlite/execution";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -1966,7 +1968,7 @@ it.each([
         expect(genericOperationIds).toEqual([mounted.operationId]);
         expect(await controller.storage.get("SELECT count(*) AS mounts FROM ticket_tool_mounts WHERE mounted_at_ms IS NOT NULL")).toEqual({mounts: 2n});
         expect(await resumed.legacyTickets.get(ticketId)).toEqual(ownLease);
-        const removal: Parameters<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>[2] = { ...body, mountOperationId: mounted.operationId };
+        const removal: ToolPackUnmountRequest = { ...body, mountOperationId: mounted.operationId };
         const unloadKey: Readonly<Record<"idempotencyKey", string>> = { idempotencyKey: "git-unload" };
         const reopenedKey: Readonly<Record<"idempotencyKey", string>> = { idempotencyKey: "git-reopen" };
         await expect(publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removal, unloadKey))
@@ -1980,14 +1982,27 @@ it.each([
         expect(await lostDetach.json()).toMatchObject({ error: { code: "tool_pack_unmount_unconfirmed", retryable: true } });
         await expect(publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, reopenedKey))
             .rejects.toMatchObject({ statusCode: 409, code: "tool_pack_transition_pending" });
-        const unmounted: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>> = await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removal, unloadKey);
+        const unmounted: ToolPackUnmountReceipt = await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removal, unloadKey);
         expect(unmounted).toMatchObject({ ...removal, ticketId, toolId: "git", status: "unmounted", operationId: detachOperationIds[0] });
         expect(new Set<string>(detachOperationIds).size).toBe(1);
         const reopened: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["mountToolPack"]>> = await publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, reopenedKey);
         expect(reopened.operationId).not.toBe(mounted.operationId);
         expect(await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removal, unloadKey)).toEqual(unmounted);
         expect(await publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, key)).toEqual(mounted);
+        const exactReceipt: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>> =
+            await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", { ...body, operationId: mounted.operationId });
+        expect(exactReceipt).toEqual({ ...body, ticketId, toolId: "git", status: "unmounted", operationId: mounted.operationId });
+        expect(await controller.storage.get("SELECT operation_id FROM ticket_tool_mounts WHERE tool_id='git'"))
+            .toEqual({ operation_id: reopened.operationId });
         expect(detachOperationIds).toHaveLength(3);
+        const removeReopened: Parameters<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>[2] = {
+            ...body, operationId: reopened.operationId,
+        };
+        const removedReopened: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>> =
+            await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removeReopened);
+        expect(removedReopened).toEqual({ ...removeReopened, ticketId, toolId: "git", status: "unmounted" });
+        expect(await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removeReopened)).toEqual(removedReopened);
+        expect(detachOperationIds).toHaveLength(4);
         expect(genericOperationIds).toEqual([mounted.operationId, reopened.operationId]);
         const storage: Storage = controller.storage;
         const originalTransaction: Storage["batchTransaction"] = storage.batchTransaction;
@@ -2078,6 +2093,60 @@ it.each([
             throw new Error("Fixture lost the response after mounting");
         }
         await delay(100);
+    }
+}, 15_000);
+
+it("charges confirmed Docker memory growth to the original claim until reclamation", async function testMemoryClaim(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    const controller: LeaseController = await openController(fixture);
+    try
+    {
+        const sdk: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
+        const acquired: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, {idempotencyKey: "memory-test-acquire"});
+        const ticketId: string = acquired.ticket.id;
+        await controller.tickets.refreshSimulatorFixtureObservation();
+        await controller.tickets.reserveNext();
+        await controller.worker.reconcileBeforeScheduling();
+        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(ticketId, {timeoutMilliseconds: 2_000});
+        await controller.leases.renew(fixture.consumerId, ticketId, "memory-test-claim", {
+            generation: ready.lease.generation, expectedLeaseVersion: ready.lease.version,
+        });
+        await controller.leases.reconcilePending();
+
+        // Present Docker facts on the same real SQLite allocation fixture. Native
+        // resource application is exercised separately on the local Docker Engine.
+        const db: Storage = controller.storage;
+        const initial: number = fixture.request.resources.memoryMiB;
+        await db.run("UPDATE allocations SET resource_contract_json=json_set(resource_contract_json,'$.memoryCeilingMiB',?) WHERE ticket_id=?", [initial + 256, ticketId]);
+        await db.run("UPDATE nodes SET config_json=json_set(config_json,'$.executionMode','docker'), admission='draining' WHERE id=(SELECT node_id FROM allocations WHERE ticket_id=?)", [ticketId]);
+        await db.run("UPDATE capacity_pools SET total_memory_mib=?,system_memory_mib=0 WHERE id=(SELECT pool_id FROM capacity_claims WHERE allocation_id=(SELECT id FROM allocations WHERE ticket_id=?))", [initial + 192, ticketId]);
+        const memory: SQLiteLeaseMemory = new SQLiteLeaseMemory(db);
+        const cmd: Parameters<SQLiteLeaseMemory["reserve"]>[0] = {
+            consumerId: fixture.consumerId, ticketId, leaseId: ready.lease.id,
+            generation: ready.lease.generation, memoryMiB: initial + 128,
+        };
+        await expect(memory.reserve({ ...cmd, memoryMiB: initial + 257 })).rejects.toMatchObject({ code: "memory_ceiling_exceeded" });
+        const reserved: Awaited<ReturnType<SQLiteLeaseMemory["reserve"]>> = await memory.reserve(cmd);
+        expect(reserved).toMatchObject({ confirmedMiB: initial, pendingMiB: initial + 128, charged: BigInt(initial + 128) });
+        expect(await memory.reserve(cmd)).toMatchObject({ claim: reserved.claim, pendingMiB: initial + 128 });
+        await expect(memory.reserve({ ...cmd, memoryMiB: initial + 129 })).rejects.toMatchObject({ code: "memory_expansion_in_progress" });
+        await memory.confirm(cmd, reserved.allocation);
+        expect(await memory.read(cmd)).toMatchObject({ confirmedMiB: initial + 128, pendingMiB: null });
+        await expect(memory.reserve({ ...cmd, memoryMiB: initial + 256 })).rejects.toMatchObject({ code: "memory_capacity_unavailable" });
+
+        await db.run("UPDATE nodes SET config_json=json_set(config_json,'$.executionMode','simulator') WHERE id=?", [reserved.node]);
+        await sdk.legacyTickets.release(ticketId, {reclaimable: true}, {idempotencyKey: "memory-test-release"});
+        expect(await db.get("SELECT state,memory_mib FROM capacity_claims WHERE id=?", [reserved.claim]))
+            .toEqual({ state: "committed", memory_mib: BigInt(initial + 128) });
+        await controller.worker.reconcileBeforeScheduling();
+        expect(await db.get("SELECT state,memory_mib FROM capacity_claims WHERE id=?", [reserved.claim]))
+            .toEqual({ state: "released", memory_mib: BigInt(initial + 128) });
+    }
+    finally
+    {
+        await controller.close();
+        await rm(fixture.root, { recursive: true, force: true });
     }
 }, 15_000);
 

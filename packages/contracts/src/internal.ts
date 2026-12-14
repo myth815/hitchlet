@@ -41,3 +41,5 @@ export { hasFixedSshEndpoint } from "./ssh-endpoint.js";
 
 export type { ImageValidationCleanupTransition } from "./image-validation-cleanup.js";
 export type { TicketDelegationOutcome } from "./ticket-delegation.js";
+
+export { memoryExpansionEvidenceSchema } from "./lease-memory.js";

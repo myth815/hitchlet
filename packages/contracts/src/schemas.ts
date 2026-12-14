@@ -116,6 +116,8 @@ export const RequestedResourcesSchema = z
     cpuMillis: positiveInt.max(1_000_000),
     memoryMiB: positiveInt.max(1_048_576),
     scratchMiB: nonnegativeInt.max(1_048_576),
+    cpuLimitMillis: positiveInt.max(1_000_000).optional(),
+    memoryLimitMiB: positiveInt.max(1_048_576).optional(),
     scratchEnforcement: z.enum(["required", "best_effort"]).optional(),
     isolation: z.enum(["shared_kernel", "virtual_machine"]).optional(),
     accelerators: z.array(AcceleratorRequirementSchema).optional(),
@@ -388,6 +390,7 @@ export const ResourceContractSchema = z
   .object({
     request: ResourceAmountsSchema,
     limit: ResourceAmountsSchema,
+    memoryCeilingMiB: positiveInt.max(1_048_576).optional(),
     scratchEnforcement: z.enum(["required", "best_effort"]),
     isolation: z.enum(["shared_kernel", "virtual_machine"]),
     accelerators: z.array(AcceleratorRequirementSchema),
@@ -397,7 +400,9 @@ export const ResourceContractSchema = z
     (contract) =>
       contract.request.cpuMillis <= contract.limit.cpuMillis &&
       contract.request.memoryMiB <= contract.limit.memoryMiB &&
-      contract.request.scratchMiB <= contract.limit.scratchMiB,
+      contract.request.scratchMiB <= contract.limit.scratchMiB &&
+      (contract.memoryCeilingMiB === undefined ||
+        contract.limit.memoryMiB <= contract.memoryCeilingMiB),
     "Requested resources must not exceed execution limits",
   );
 const resourceContractSchema = ResourceContractSchema;

@@ -130,6 +130,34 @@ describe("pure admission normalization", () => {
     ).toThrow(RangeError);
   });
 
+  it("freezes a Docker CPU ceiling and an independent memory growth budget", () => {
+    const elastic = AcquireRequestSchema.parse({
+      ...request,
+      resources: {
+        ...request.resources,
+        cpuLimitMillis: 5000,
+        memoryLimitMiB: 2048,
+      },
+    });
+    expect(normalizeAcquireRequest(elastic, context).resources).toMatchObject({
+      request: { cpuMillis: 1000, memoryMiB: 512 },
+      limit: { cpuMillis: 5000, memoryMiB: 512 },
+      memoryCeilingMiB: 2048,
+    });
+    expect(() =>
+      normalizeAcquireRequest({ ...elastic, kind: "vm" }, context),
+    ).toThrow();
+    expect(() =>
+      normalizeAcquireRequest(
+        {
+          ...elastic,
+          resources: { ...elastic.resources, memoryLimitMiB: 256 },
+        },
+        context,
+      ),
+    ).toThrow("An execution ceiling cannot be below the initial request");
+  });
+
   it("copies nested caller data into the accepted snapshot", () => {
     const features = ["avx2"];
     const labels = { purpose: "build" };

@@ -29,3 +29,5 @@ export {
   SshDockerTransport,
   type DockerEngineTransport,
 } from "./docker-transport.js";
+
+export { DockerLeaseMemoryRuntime } from "./lease-memory.js";

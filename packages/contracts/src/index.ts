@@ -109,3 +109,13 @@ export {
 } from "./ticket-delegation.js";
 export type { TicketDelegationDirectory } from "./ticket-delegation.js";
 export * from "./artifact-sources.js";
+
+export {
+  LeaseMemoryExpansionRequestSchema,
+  LeaseMemoryExpansionReceiptSchema,
+} from "./lease-memory.js";
+
+export {
+  ExactToolPackUnmountRequestSchema,
+  ExactToolPackUnmountReceiptSchema,
+} from "./tool-pack.js";

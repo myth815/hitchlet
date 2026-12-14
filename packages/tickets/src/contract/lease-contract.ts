@@ -58,7 +58,9 @@ export interface LeaseContractScope
     readonly ticketId: string;
     /** Frozen CPU request in millicores. */
     readonly cpuMillis: number;
-    /** Frozen memory request in MiB. */
+    /** Optional CPU ceiling authorized for a single descendant. */
+    readonly cpuLimitMillis?: number;
+    /** Total memory that may be committed within this grant. */
     readonly memoryMiB: number;
     /** Frozen scratch request in MiB. */
     readonly scratchMiB: number;
@@ -82,6 +84,9 @@ export function leaseContractScopeFor(
     return {
         ticketId,
         ...contract.resources.request,
+        memoryMiB: contract.resources.memoryCeilingMiB ?? contract.resources.request.memoryMiB,
+        ...(contract.resources.limit.cpuMillis === contract.resources.request.cpuMillis
+            ? {} : { cpuLimitMillis: contract.resources.limit.cpuMillis }),
         placement: {
             imageVersionId: contract.image.versionId,
             networkRevisionId,
@@ -279,7 +284,8 @@ function allowsDelegation(
         expiresAt === null ||
         !Number.isSafeInteger(expiresAt) ||
         expiresAt < 0 ||
-        !placementWithin(upstream.placement, proposed.placement)
+        !placementWithin(upstream.placement, proposed.placement) ||
+        (proposed.cpuLimitMillis ?? proposed.cpuMillis) > (upstream.cpuLimitMillis ?? upstream.cpuMillis)
     )
     {
         return false;

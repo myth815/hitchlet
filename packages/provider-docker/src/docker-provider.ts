@@ -28,6 +28,7 @@ import type {
 } from "@hitchlet/contracts/internal";
 import {
   RuntimeToolPackKind,
+  memoryExpansionEvidenceSchema,
   runtimeMemberLinkSchema,
   runtimeToolRoot,
   type RuntimeToolPackAction,
@@ -40,6 +41,8 @@ import {
   containerIpv4,
   runtimeLinksForResources,
   groupContainerBody,
+  dockerCpuControls,
+  dockerCpuShares,
 } from "./container-group.js";
 import type {
   ExecutionPort,
@@ -518,8 +521,7 @@ export class DockerEngineProvider implements ExecutionPort {
                 "NET_BIND_SERVICE",
               ],
               SecurityOpt: ["no-new-privileges:true"],
-              CpuQuota: Math.floor(plan.resources.limit.cpuMillis * 100),
-              CpuPeriod: 100_000,
+              ...dockerCpuControls(plan.resources),
               Memory: plan.resources.limit.memoryMiB * 1024 * 1024,
               MemorySwap: plan.resources.limit.memoryMiB * 1024 * 1024,
               PidsLimit: 512,
@@ -2727,14 +2729,22 @@ function requiredString(value: unknown, name: string): string {
   return value;
 }
 function ownershipLabels(plan: ProvisionPlan): Record<string, string> {
+  return containerOwnership(plan.identity, plan.resolved.contractHash);
+}
+
+/** The original Docker provision identity, shared by inspection and live memory writes. */
+export function containerOwnership(
+  identity: ProvisionPlan["identity"],
+  contractHash: string,
+): Record<string, string> {
   return {
-    "io.hitchlet.purpose": plan.identity.purpose,
-    "io.hitchlet.installation": plan.identity.installationId,
-    "io.hitchlet.runtime": plan.identity.runtimeIdentityId,
-    "io.hitchlet.allocation": plan.identity.allocationId,
-    "io.hitchlet.generation": String(plan.identity.generation),
-    "io.hitchlet.operation": plan.identity.operationId,
-    "io.hitchlet.contract": plan.resolved.contractHash,
+    "io.hitchlet.purpose": identity.purpose,
+    "io.hitchlet.installation": identity.installationId,
+    "io.hitchlet.runtime": identity.runtimeIdentityId,
+    "io.hitchlet.allocation": identity.allocationId,
+    "io.hitchlet.generation": String(identity.generation),
+    "io.hitchlet.operation": identity.operationId,
+    "io.hitchlet.contract": contractHash,
   };
 }
 function matchesOwnership(labels: Json, plan: ProvisionPlan): boolean {
@@ -2843,6 +2853,28 @@ function bindingsFor(
   const hostPort = String(30_000 + (value % 20_000));
   return { "22/tcp": [{ HostIp: "0.0.0.0", HostPort: hostPort }] };
 }
+function dockerMemoryMatches(plan: ProvisionPlan, memoryMiB: number): boolean {
+  const initial = plan.resources.limit.memoryMiB;
+  if (
+    plan.executionPhase !== "observe" ||
+    typeof plan.integritySnapshot !== "string" ||
+    plan.containerRole === "gateway" ||
+    plan.resources.memoryCeilingMiB === undefined
+  )
+    return initial === memoryMiB;
+  const snapshot = record(JSON.parse(plan.integritySnapshot));
+  if (snapshot.memoryExpansion === undefined) return initial === memoryMiB;
+  const { initialMiB, confirmedMiB, pendingMiB } =
+    memoryExpansionEvidenceSchema.parse(snapshot.memoryExpansion);
+  const offset = initialMiB - initial;
+  const total = memoryMiB + offset;
+  return (
+    offset >= 0 &&
+    (pendingMiB ?? confirmedMiB) <= plan.resources.memoryCeilingMiB &&
+    (total === confirmedMiB || total === pendingMiB)
+  );
+}
+
 function containerMatchesFrozen(
   container: Json,
   plan: ProvisionPlan,
@@ -2861,6 +2893,7 @@ function containerMatchesFrozen(
   const mounts = Array.isArray(container.Mounts)
     ? container.Mounts.map(record)
     : [];
+  const shares = dockerCpuShares(plan.resources);
   const workspace = mounts.find(
     (mount) => mount.Destination === (plan.ownedVolumeTarget ?? "/workspace"),
   );
@@ -2893,7 +2926,8 @@ function containerMatchesFrozen(
     (host.NetworkMode === networkName ||
       (networkId !== undefined && host.NetworkMode === networkId)) &&
     actualCpu === plan.resources.limit.cpuMillis &&
-    actualMemory === plan.resources.limit.memoryMiB &&
+    (shares === undefined || Number(host.CpuShares) === shares) &&
+    dockerMemoryMatches(plan, actualMemory) &&
     Number(host.MemorySwap) === Number(host.Memory) &&
     host.Privileged !== true &&
     record(host.Sysctls)["net.ipv6.conf.all.disable_ipv6"] === "1" &&

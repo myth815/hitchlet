@@ -28,6 +28,9 @@ export type ApplicationErrorCode =
   | "tool_busy"
   | "tool_pack_mount_conflict"
   | "tool_pack_transition_pending"
+  | "memory_expansion_in_progress"
+  | "memory_ceiling_exceeded"
+  | "memory_capacity_unavailable"
   | "console_credentials_disabled";
 export class ApplicationError extends Error {
   constructor(readonly code: ApplicationErrorCode) {

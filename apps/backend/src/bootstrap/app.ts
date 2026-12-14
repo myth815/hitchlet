@@ -33,6 +33,12 @@ import type {
 } from "@hitchlet/tooling";
 import { createToolPackActivations } from "./access/tool-packs.js";
 import { registerToolPackRoutes } from "../entrypoints/http/tool-pack-routes.js";
+import { registerLeaseMemoryRoutes } from "../entrypoints/http/lease-memory-routes.js";
+import { LeaseMemory } from "./lease-memory.js";
+import {
+  SQLiteLeaseMemory,
+  SQLiteRuntimeBindings,
+} from "@hitchlet/sqlite/execution";
 import { FoundationEventStream } from "../entrypoints/http/foundation-event-stream.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
 import { readFile, stat } from "node:fs/promises";
@@ -1748,6 +1754,17 @@ export async function buildApp(
       managementAuthorization,
     });
     registerToolPackRoutes(app, identify, tools, runtime.recoveryState);
+    if (directDocker)
+      registerLeaseMemoryRoutes(
+        app,
+        identify,
+        new LeaseMemory(
+          new SQLiteLeaseMemory(runtime.storage),
+          new SQLiteRuntimeBindings(runtime.storage),
+          directDocker,
+        ),
+        runtime.recoveryState,
+      );
     app.post<{ Params: { ticketId: string } }>(
       "/v1/tickets/:ticketId/access",
       async (request, reply) => {

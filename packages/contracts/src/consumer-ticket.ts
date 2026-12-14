@@ -1,3 +1,7 @@
+import type {
+  LeaseMemoryExpansionRequest,
+  LeaseMemoryExpansionReceipt,
+} from "./lease-memory.js";
 import type { CursorPage, Id, UtcTimestamp } from "./common.js";
 import type {
   AcquireReceipt,
@@ -19,6 +23,8 @@ import type {
   TicketReadyInventory,
 } from "./ready-inventory.js";
 import type {
+  ExactToolPackUnmountRequest,
+  ExactToolPackUnmountReceipt,
   ToolPackMountRequest,
   ToolPackMountReceipt,
   ToolPackUnmountRequest,
@@ -232,6 +238,17 @@ export interface TicketCapabilityClient {
     request: ToolPackUnmountRequest,
     options: { readonly idempotencyKey: string },
   ): Promise<ToolPackUnmountReceipt>;
+  /** Uses the original mount receipt as the replay identity. */
+  unmountToolPack(
+    ticketId: Id,
+    toolId: string,
+    request: ExactToolPackUnmountRequest,
+  ): Promise<ExactToolPackUnmountReceipt>;
+  /** Expands memory for the current Docker lease after reserving the additional capacity. */
+  expandMemory(
+    ticketId: Id,
+    request: LeaseMemoryExpansionRequest,
+  ): Promise<LeaseMemoryExpansionReceipt>;
   /**
    * Prepare the one-time credential for a console connection.
    * @param ticketId - The consumer's original Ticket ID.

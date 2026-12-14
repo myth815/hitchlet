@@ -45,8 +45,6 @@ export type DetachToolPackAtRuntime = (
     revalidate: () => Promise<void>,
 ) => Promise<void>;
 
-/** Owner-scoped unmount request linked to its original activation. */
-export type ToolDeactivationRequest = ToolActivationRequest & ToolPackUnmountRequest;
 /** Durable detach identity and completion state. */
 export interface ToolUnmountOperation
 {
@@ -95,6 +93,15 @@ export interface ToolActivationRequest extends ToolPackMountRequest
     readonly key: string;
 }
 
+/** Owner, tool, and generation shared by both activation paths. */
+export type ToolActivationSubject = Omit<ToolActivationRequest, "key">;
+
+/** An exact unmount is journaled against the mount itself. Legacy calls also carry a replay key. */
+export type ToolDeactivationRequest = ToolActivationSubject & ToolPackUnmountRequest & {
+    /** Optional client-assigned idempotency key for the legacy endpoint. */
+    readonly key?: string;
+};
+
 /** Durable mount identity and pinned content. */
 export interface ToolMountOperation
 {
@@ -114,7 +121,7 @@ export interface ToolActivationStore
      * @param request - Authenticated owner, Ticket, lease and generation.
      * @returns The exact workload and runtime selected by the current lease.
      */
-    readTarget(request: ToolActivationRequest): Promise<ToolPackRuntimeTarget>;
+    readTarget(request: ToolActivationSubject): Promise<ToolPackRuntimeTarget>;
 
     /**
      * Prepares or reads back the durable mount operation and its pinned package.
@@ -239,9 +246,9 @@ export class ToolPackActivations
      * @param request - Lease, generation, and mount operation.
      * @returns The verified detach receipt.
      */
-    public unmount(consumerId: string, ticketId: string, toolId: string, key: string, request: ToolPackUnmountRequest): Promise<ToolPackUnmountReceipt>
+    public unmount(consumerId: string, ticketId: string, toolId: string, key: string | undefined, request: ToolPackUnmountRequest): Promise<ToolPackUnmountReceipt>
     {
-        const command: ToolDeactivationRequest = { ...request, consumerId, ticketId, toolId: ToolPackIdSchema.parse(toolId), key };
+        const command: ToolDeactivationRequest = { ...request, consumerId, ticketId, toolId: ToolPackIdSchema.parse(toolId), ...(key === undefined ? {} : { key }) };
         return this.serialize(command, () => this.unmountOriginal(command));
     }
 
@@ -287,7 +294,7 @@ export class ToolPackActivations
      * @param work - Authorized activation action.
      * @returns The action result.
      */
-    private async serialize<T>(request: ToolActivationRequest, work: () => Promise<T>): Promise<T>
+    private async serialize<T>(request: ToolActivationSubject, work: () => Promise<T>): Promise<T>
     {
         const key: string = JSON.stringify([request.ticketId, request.generation, request.toolId]);
         const previous: Promise<unknown> = this.pending.get(key) ?? Promise.resolve();
@@ -333,7 +340,7 @@ export class ToolPackActivations
      * Applies the current Lease usage policy to the owner-scoped contract.
      * @param request - Original Ticket, owner and Lease generation.
      */
-    private async assertLeaseAccessible(request: ToolActivationRequest): Promise<void>
+    private async assertLeaseAccessible(request: ToolActivationSubject): Promise<void>
     {
         const lease: LeaseAccessContext | undefined = await this.leases.readLeaseAccessContext(request.ticketId, request.consumerId);
         if (lease === undefined)
@@ -355,7 +362,7 @@ export class ToolPackActivations
      * @param request - Owner, Lease generation and original Ticket.
      * @param original - Workload bound before preparation.
      */
-    private async assertCurrentTarget(request: ToolActivationRequest, original: ToolPackRuntimeTarget): Promise<void>
+    private async assertCurrentTarget(request: ToolActivationSubject, original: ToolPackRuntimeTarget): Promise<void>
     {
         const current: ToolPackRuntimeTarget = await this.store.readTarget(request);
         await this.assertLeaseAccessible(request);

@@ -153,6 +153,7 @@ export function manualInventoryPolicy(root: PoolBudget): HumanUsePolicy {
  * @param now - Controller time used for lease and observation checks.
  * @param nodeId - The Node that would receive the request, if one is specified.
  * @param requested - The new CPU, memory and scratch allocation to evaluate.
+ * @param operation - New placement or additional memory for a running allocation.
  * @returns Admission, reasons, capacity budgets and the exclusive validity boundary of an allowed decision.
  * @remarks Callers making a persistent allocation must fence this snapshot at write time.
  */
@@ -161,7 +162,12 @@ export function evaluateMachineAdmission(
   now: number,
   nodeId?: string,
   requested = zeroResources(),
+  operation: "placement" | "memory_expansion" = "placement",
 ) {
+  const placing = operation === "placement";
+  const checkedResources: readonly (keyof Resources)[] = placing
+    ? resourceKeys
+    : ["memoryMiB"];
   const reasons: string[] = [];
   const reasonCodes: string[] = [];
   const block = (code: string, detail: string) => {
@@ -280,15 +286,17 @@ export function evaluateMachineAdmission(
     sessionsComplete: snapshot?.sessionsComplete ?? null,
     interactiveSessionCount: snapshot?.sessions.length ?? null,
   };
-  if (context.source !== "local")
-    block("locality_unavailable", "Machine source is not local");
-  if (context.admission !== "enabled")
-    block(
-      "machine_admission_blocked",
-      `Machine admission is ${context.admission}`,
-    );
-  if (context.power !== "on")
-    block("machine_power_unavailable", `Machine power is ${context.power}`);
+  if (placing) {
+    if (context.source !== "local")
+      block("locality_unavailable", "Machine source is not local");
+    if (context.admission !== "enabled")
+      block(
+        "machine_admission_blocked",
+        `Machine admission is ${context.admission}`,
+      );
+    if (context.power !== "on")
+      block("machine_power_unavailable", `Machine power is ${context.power}`);
+  }
   if (roots.length !== 1)
     block(
       "capacity_topology_invalid",
@@ -298,88 +306,95 @@ export function evaluateMachineAdmission(
     block("human_use_policy_invalid", "Human-use policy is missing or invalid");
   if (nodeId && !node)
     block("capacity_topology_invalid", "Node is not owned by this Machine");
-  if (node && node.admission !== "enabled")
-    block("node_admission_blocked", `Node admission is ${node.admission}`);
-  if (node && node.observedHealth !== "healthy")
-    block("node_health_unavailable", `Node health is ${node.observedHealth}`);
-  if (node && !isNodeObservationFresh(node.observedAtMs, now))
-    block("node_observation_stale", "Node observation is stale or unknown");
-  if (node?.capabilityProofValid === false)
-    block(
-      "capabilities_unavailable",
-      "Node capability evidence does not match current configuration",
-    );
-  if (
-    node &&
-    node.capabilityProofValid === undefined &&
-    (node.capabilityExpiresAtMs === null ||
-      !Number.isFinite(node.capabilityExpiresAtMs) ||
-      node.capabilityExpiresAtMs <= now)
-  )
-    block(
-      "capabilities_expired",
-      "Node capabilities are expired or unverified",
-    );
-  // A current, positive Host safety signal always vetoes even the static trial path.
-  if (snapshot?.probeStatus === "failed")
-    block("host_probe_failed", "Host probe failed");
-  if (snapshot?.unmanagedActivityHold === true && !unmanagedComputeConsent)
-    block("unmanaged_activity_held", "Unmanaged activity is held");
-  if (!manual) {
-    if (!fresh)
+  if (placing) {
+    if (node && node.admission !== "enabled")
+      block("node_admission_blocked", `Node admission is ${node.admission}`);
+    if (node && node.observedHealth !== "healthy")
+      block("node_health_unavailable", `Node health is ${node.observedHealth}`);
+    if (node && !isNodeObservationFresh(node.observedAtMs, now))
+      block("node_observation_stale", "Node observation is stale or unknown");
+    if (node?.capabilityProofValid === false)
       block(
-        `host_observation_${hostObservation.state}`,
-        `Host observation is ${hostObservation.state}`,
+        "capabilities_unavailable",
+        "Node capability evidence does not match current configuration",
       );
-    if (snapshot?.probeStatus !== "complete" && !boundedPartial)
-      block(
-        "host_observation_incomplete",
-        "Host workload observation is incomplete",
-      );
-    if (humanPresence === "unknown")
-      block("human_presence_unknown", "Human presence is unknown");
     if (
-      snapshot?.unmanagedActivityHold !== false &&
-      !boundedPartial &&
-      !unmanagedComputeConsent
+      node &&
+      node.capabilityProofValid === undefined &&
+      (node.capabilityExpiresAtMs === null ||
+        !Number.isFinite(node.capabilityExpiresAtMs) ||
+        node.capabilityExpiresAtMs <= now)
     )
       block(
-        "unmanaged_activity_unknown",
-        "Unmanaged activity is unknown or held",
+        "capabilities_expired",
+        "Node capabilities are expired or unverified",
       );
+    // A current, positive Host safety signal always vetoes even the static trial path.
+    if (snapshot?.probeStatus === "failed")
+      block("host_probe_failed", "Host probe failed");
+    if (snapshot?.unmanagedActivityHold === true && !unmanagedComputeConsent)
+      block("unmanaged_activity_held", "Unmanaged activity is held");
+    if (!manual) {
+      if (!fresh)
+        block(
+          `host_observation_${hostObservation.state}`,
+          `Host observation is ${hostObservation.state}`,
+        );
+      if (snapshot?.probeStatus !== "complete" && !boundedPartial)
+        block(
+          "host_observation_incomplete",
+          "Host workload observation is incomplete",
+        );
+      if (humanPresence === "unknown")
+        block("human_presence_unknown", "Human presence is unknown");
+      if (
+        snapshot?.unmanagedActivityHold !== false &&
+        !boundedPartial &&
+        !unmanagedComputeConsent
+      )
+        block(
+          "unmanaged_activity_unknown",
+          "Unmanaged activity is unknown or held",
+        );
+    }
+    if (policy) {
+      if (
+        humanPresence === "present" &&
+        policy.admissionDuringInteraction === "block_new"
+      )
+        block(
+          "human_presence_blocked",
+          "Interactive session blocks new allocations",
+        );
+      // Unknown human use in a static trial always receives the attended (smaller) ceiling.
+      if (
+        manual &&
+        policy.admissionDuringInteraction !== "within_reserved_budget"
+      )
+        block(
+          "human_use_policy_invalid",
+          "Manual inventory trial requires an explicit attended budget",
+        );
+      if (
+        (!manual || cpuPercent !== null) &&
+        (cpuPercent === null || cpuPercent >= policy.cpuPressureLimitPercent)
+      )
+        block(
+          "cpu_pressure_blocked",
+          "CPU pressure is unknown or above policy",
+        );
+      if (
+        (!manual || memoryPressurePercent !== null) &&
+        (memoryPressurePercent === null ||
+          memoryPressurePercent >= policy.memoryPressureLimitPercent)
+      )
+        block(
+          "memory_pressure_blocked",
+          "Memory pressure is unknown or above policy",
+        );
+    }
   }
   if (policy) {
-    if (
-      humanPresence === "present" &&
-      policy.admissionDuringInteraction === "block_new"
-    )
-      block(
-        "human_presence_blocked",
-        "Interactive session blocks new allocations",
-      );
-    // Unknown human use in a static trial always receives the attended (smaller) ceiling.
-    if (
-      manual &&
-      policy.admissionDuringInteraction !== "within_reserved_budget"
-    )
-      block(
-        "human_use_policy_invalid",
-        "Manual inventory trial requires an explicit attended budget",
-      );
-    if (
-      (!manual || cpuPercent !== null) &&
-      (cpuPercent === null || cpuPercent >= policy.cpuPressureLimitPercent)
-    )
-      block("cpu_pressure_blocked", "CPU pressure is unknown or above policy");
-    if (
-      (!manual || memoryPressurePercent !== null) &&
-      (memoryPressurePercent === null ||
-        memoryPressurePercent >= policy.memoryPressureLimitPercent)
-    )
-      block(
-        "memory_pressure_blocked",
-        "Memory pressure is unknown or above policy",
-      );
     for (const p of context.pools)
       for (const k of resourceKeys) {
         if (
@@ -408,7 +423,7 @@ export function evaluateMachineAdmission(
           );
       }
   }
-  for (const hold of context.holds)
+  for (const hold of placing ? context.holds : [])
     if (["maintenance", "recovery"].includes(hold.kind))
       block("machine_hold", `Hold: ${hold.reason}`);
   const active = context.claims.filter((c) => c.state !== "released");
@@ -465,7 +480,7 @@ export function evaluateMachineAdmission(
     }
   for (const pool of context.pools) {
     const used = usage.get(pool.id)!;
-    for (const k of resourceKeys)
+    for (const k of checkedResources)
       if (
         !Number.isSafeInteger(used[k]) ||
         used[k] + pool.reserve[k] > pool.capacity[k]
@@ -497,7 +512,7 @@ export function evaluateMachineAdmission(
       if (
         requiredPools.has(pool.id) &&
         (parentClaims.length === 0 ||
-          resourceKeys.some((k) => pool.capacity[k] > backing[k]))
+          checkedResources.some((k) => pool.capacity[k] > backing[k]))
       )
         block(
           "infrastructure_capacity_unavailable",
@@ -513,7 +528,7 @@ export function evaluateMachineAdmission(
             `Infrastructure dependency ${parent.id} cannot accept new work`,
           );
         }
-        if (parent.backsChildPools) {
+        if (parent.backsChildPools && placing) {
           const until = parent.childAdmissionUntilMs;
           if (until == null || !Number.isSafeInteger(until) || now >= until) {
             block(
@@ -530,7 +545,7 @@ export function evaluateMachineAdmission(
         .reduce((sum, p) => addResources(sum, p.capacity), zeroResources());
       if (
         requiredPools.has(pool.id) &&
-        resourceKeys.some((k) => siblings[k] > backing[k])
+        checkedResources.some((k) => siblings[k] > backing[k])
       )
         block(
           "infrastructure_capacity_unavailable",
@@ -561,7 +576,7 @@ export function evaluateMachineAdmission(
   const physicalUsage = root ? usage.get(root.id)! : zeroResources();
   const targetPool = context.pools.find((p) => p.id === node?.poolId);
   if (targetPool) {
-    for (const k of resourceKeys)
+    for (const k of checkedResources)
       if (
         usage.get(targetPool.id)![k] + targetPool.reserve[k] + requested[k] >
         targetPool.capacity[k]
@@ -581,7 +596,7 @@ export function evaluateMachineAdmission(
       ? addResources(physicalUsage, requested)
       : physicalUsage;
   if (policy)
-    for (const k of resourceKeys)
+    for (const k of checkedResources)
       if (proposedPhysical[k] > ceiling[k])
         block(
           "machine_capacity_exhausted",
@@ -617,8 +632,10 @@ export function evaluateMachineAdmission(
   const nodeValidBeforeMs: number | null = nodeObservationValidBefore(
     node?.observedAtMs ?? null,
   );
-  if (nodeValidBeforeMs !== null) validityBoundaries.push(nodeValidBeforeMs);
+  if (placing && nodeValidBeforeMs !== null)
+    validityBoundaries.push(nodeValidBeforeMs);
   if (
+    placing &&
     node &&
     node.capabilityProofValid === undefined &&
     node.capabilityExpiresAtMs !== null &&

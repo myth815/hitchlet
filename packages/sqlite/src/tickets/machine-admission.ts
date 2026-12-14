@@ -217,6 +217,7 @@ export async function prepareMachineAdmission(
   nodeId: string,
   requested: Resources,
   now: number,
+  operation: "placement" | "memory_expansion" = "placement",
 ) {
   const snapshot = await loadMachineAdmission(db, machineId, now);
   const evaluation = evaluateMachineAdmission(
@@ -224,6 +225,7 @@ export async function prepareMachineAdmission(
     now,
     nodeId,
     requested,
+    operation,
   );
   if (!evaluation.allowed)
     throw new StorageError("STORAGE_CAS_FAILED", evaluation.reasons.join("; "));

@@ -43,6 +43,9 @@ import {
   ToolPackMountReceiptSchema,
   ToolPackUnmountReceiptSchema,
   ToolPackUnmountRequestSchema,
+  ExactToolPackUnmountReceiptSchema,
+  LeaseMemoryExpansionRequestSchema,
+  LeaseMemoryExpansionReceiptSchema,
 } from "@hitchlet/contracts";
 import { toPublicJsonSchema } from "@hitchlet/contracts";
 import { z } from "zod";
@@ -108,6 +111,15 @@ export function openApiDocument() {
   schemas.ToolPackMountReceipt = z.toJSONSchema(ToolPackMountReceiptSchema);
   schemas.ToolPackUnmountRequest = z.toJSONSchema(ToolPackUnmountRequestSchema);
   schemas.ToolPackUnmountReceipt = z.toJSONSchema(ToolPackUnmountReceiptSchema);
+  schemas.ExactToolPackUnmountReceipt = z.toJSONSchema(
+    ExactToolPackUnmountReceiptSchema,
+  );
+  schemas.LeaseMemoryExpansionRequest = z.toJSONSchema(
+    LeaseMemoryExpansionRequestSchema,
+  );
+  schemas.LeaseMemoryExpansionReceipt = z.toJSONSchema(
+    LeaseMemoryExpansionReceiptSchema,
+  );
   const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
   const json = (schema: unknown) => ({ "application/json": { schema } });
   const response = (description: string, schema?: unknown) => ({
@@ -869,9 +881,49 @@ export function openApiDocument() {
                 type: "string",
                 pattern: "^[a-z][a-z0-9-]{0,62}$",
               }),
-              parameter("Idempotency-Key", "header", { type: "string" }),
+              parameter(
+                "leaseId",
+                "query",
+                { type: "string", format: "uuid" },
+                false,
+              ),
+              parameter(
+                "generation",
+                "query",
+                { type: "integer", minimum: 1 },
+                false,
+              ),
+              parameter(
+                "operationId",
+                "query",
+                { type: "string", format: "uuid" },
+                false,
+              ),
+              parameter("Idempotency-Key", "header", { type: "string" }, false),
             ],
-            requestBody: body("ToolPackUnmountRequest"),
+            description:
+              "Use leaseId, generation and the mount operationId in the query, or send the legacy request body with Idempotency-Key.",
+            requestBody: { ...body("ToolPackUnmountRequest"), required: false },
+            responses: {
+              "200": response("Verified unmount", {
+                oneOf: [
+                  ref("ExactToolPackUnmountReceipt"),
+                  ref("ToolPackUnmountReceipt"),
+                ],
+              }),
+              ...errors,
+            },
+          },
+        ),
+      },
+      "/v1/tickets/{ticketId}/memory": {
+        put: operation(
+          "Expand memory within the original Docker lease",
+          "200",
+          "LeaseMemoryExpansionReceipt",
+          {
+            parameters: [pathId("ticketId")],
+            requestBody: body("LeaseMemoryExpansionRequest"),
           },
         ),
       },

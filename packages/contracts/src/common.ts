@@ -116,12 +116,14 @@ export interface AcceleratorRequirement {
   readonly requiredFeatures: readonly string[];
 }
 
-/** 服务端归一化的容量合同。v1 request 与 limit 完全相等；不是消费者需要重复填写的输入。 */
+/** 服务端归一化的容量合同。 */
 export interface ResourceContract {
-  /** 记账预留资源；v1 与 limit 完全相等。 */
+  /** 初始记账预留资源。 */
   readonly request: ResourceAmounts;
-  /** 执行端必须施加的资源上限；v1 与 request 完全相等。 */
+  /** 交付时执行端施加的上限。 */
   readonly limit: ResourceAmounts;
+  /** 已授权的 Docker 内存扩额上限，每次扩额仍需实际预留。 */
+  readonly memoryCeilingMiB?: number;
   /** required 要求经过验证的硬限额；best_effort 只是明确的空间预算。 */
   readonly scratchEnforcement: "required" | "best_effort";
   /** 隔离强度；不能把共享内核容器视为独立内核。 */
@@ -203,8 +205,12 @@ export interface CursorPage<T> {
 /** 至少含一个元素的只读列表；外部 JSON 仍须运行时检查非空和去重。 */
 export type NonEmptyReadonlyArray<T> = readonly [T, ...T[]];
 
-/** 消费者填写一次资源数量；服务端生成等额 request/limit。省略策略按已授权的镜像/系统默认解析。 */
+/** 消费者申请的初始资源。Docker 可单独填写 CPU 上限和内存扩额上限。 */
 export interface RequestedResources extends ResourceAmounts {
+  /** Docker CPU 运行上限，单位 mCPU。默认等于 cpuMillis。 */
+  readonly cpuLimitMillis?: number;
+  /** Docker 内存扩额上限，单位 MiB。默认等于 memoryMiB。 */
+  readonly memoryLimitMiB?: number;
   /** 省略默认 best_effort；required 只匹配真实硬配额能力。 */
   readonly scratchEnforcement?: ResourceContract["scratchEnforcement"];
   /** 省略时 container=shared_kernel、vm=virtual_machine。 */

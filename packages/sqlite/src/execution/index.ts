@@ -8,3 +8,5 @@ export {
   type HyperVGuestDockerTarget,
   type VmRuntimeFacts,
 } from "./runtime-bindings.js";
+
+export { SQLiteLeaseMemory } from "./lease-memory.js";

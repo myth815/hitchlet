@@ -194,6 +194,7 @@ export class HitchletClient implements ComputeClient {
       console: capabilities.console.bind(capabilities),
       mountToolPack: capabilities.mountToolPack.bind(capabilities),
       unmountToolPack: capabilities.unmountToolPack.bind(capabilities),
+      expandMemory: capabilities.expandMemory.bind(capabilities),
       prepareConsoleCredentials:
         capabilities.prepareConsoleCredentials.bind(capabilities),
       getConsoleCredentials:

@@ -95,6 +95,32 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         }
     }
 
+    const cpuLimit: number = source.cpuLimitMillis ?? source.cpuMillis;
+    const memoryCeiling: number = source.memoryLimitMiB ?? source.memoryMiB;
+    if (cpuLimit < source.cpuMillis)
+    {
+        throw new AdmissionLimitError({
+            field: "resources.cpuLimitMillis", reason: "below_initial_request", requested: cpuLimit, limit: source.cpuMillis,
+        });
+    }
+    if (memoryCeiling < source.memoryMiB)
+    {
+        throw new AdmissionLimitError({
+            field: "resources.memoryLimitMiB", reason: "below_initial_request", requested: memoryCeiling, limit: source.memoryMiB,
+        });
+    }
+    if (memoryCeiling > context.resourceMaximums.memoryMiB)
+    {
+        throw new AdmissionLimitError({
+            field: "resources.memoryLimitMiB", reason: "above_maximum", requested: memoryCeiling, limit: context.resourceMaximums.memoryMiB,
+        });
+    }
+    const elastic: boolean = cpuLimit !== source.cpuMillis || memoryCeiling !== source.memoryMiB;
+    if (elastic && (kind !== "container" || !providers.includes("docker")))
+    {
+        throw new NoMatchingEnvironmentError();
+    }
+
     const lease: AcquireRequest["lease"] = request.lease;
     const maximumLifetimeSeconds: number = boundedSeconds(
         lease?.maximumLifetimeSeconds,
@@ -113,10 +139,11 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
             scratchMiB: source.scratchMiB,
         },
         limit: {
-            cpuMillis: source.cpuMillis,
+            cpuMillis: cpuLimit,
             memoryMiB: source.memoryMiB,
             scratchMiB: source.scratchMiB,
         },
+        ...(memoryCeiling === source.memoryMiB ? {} : { memoryCeilingMiB: memoryCeiling }),
         scratchEnforcement: source.scratchEnforcement ?? "best_effort",
         isolation: source.isolation ?? (kind === "container" ? "shared_kernel" : "virtual_machine"),
         accelerators: (source.accelerators ?? []).map(copyAccelerator),
@@ -136,7 +163,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         kind,
         ...(request.guestOs ? { guestOs: request.guestOs } : {}),
         allowedArchitectures: nonEmpty(architectures),
-        allowedProviders: nonEmpty(providers),
+        allowedProviders: nonEmpty(elastic ? ["docker"] : providers),
         locality: request.locality ?? "local_only",
         siteIds: sites,
         allowedMachineIds: nonEmpty(machines),

@@ -122,6 +122,32 @@ function acquireRequest() {
   };
 }
 
+it("expands memory on the same lease and rejects a receipt for a different generation", async () => {
+  const input = { leaseId: ids.lease, generation: 2, memoryMiB: 768 };
+  const receipt = { ...input, ticketId: ids.ticket, maximumMemoryMiB: 1024 };
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(receipt))
+    .mockResolvedValueOnce(Response.json({ ...receipt, generation: 3 }));
+  const tenant = new PublicHitchletClient("https://hitchlet.example", {
+    auth: { kind: "bearer", token: "fixture-tenant" },
+    fetch: fetcher,
+  });
+  await expect(
+    tenant.ticketCapabilities.expandMemory(ids.ticket, input),
+  ).resolves.toEqual(receipt);
+  const [address, request] = fetcher.mock.calls[0]!;
+  expect(String(address)).toBe(
+    `https://hitchlet.example/v1/tickets/${ids.ticket}/memory`,
+  );
+  expect(request?.method).toBe("PUT");
+  expect(request?.body).toBe(JSON.stringify(input));
+  expect(new Headers(request?.headers).get("idempotency-key")).toBeTruthy();
+  await expect(
+    tenant.ticketCapabilities.expandMemory(ids.ticket, input),
+  ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+});
+
 it("recovers the exact delegation and checks the echoed key for the same parent", async () => {
   const requested = { recipientId: ids.consumer, request: acquireRequest() };
   const fetcher = vi

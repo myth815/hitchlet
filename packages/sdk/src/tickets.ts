@@ -9,6 +9,10 @@ import {
   ReadyInventoryQuerySchema,
   TicketCleanupProofSchema,
   TicketReadyInventorySchema,
+  ExactToolPackUnmountRequestSchema,
+  ExactToolPackUnmountReceiptSchema,
+  LeaseMemoryExpansionRequestSchema,
+  LeaseMemoryExpansionReceiptSchema,
   ToolPackIdSchema,
   ToolPackMountRequestSchema,
   ToolPackMountReceiptSchema,
@@ -28,6 +32,10 @@ import type {
   TicketCleanupProof,
   TicketEvidenceClient,
   TicketReadyInventory,
+  ExactToolPackUnmountRequest,
+  ExactToolPackUnmountReceipt,
+  LeaseMemoryExpansionRequest,
+  LeaseMemoryExpansionReceipt,
   ToolPackMountRequest,
   ToolPackMountReceipt,
   ToolPackUnmountReceipt,
@@ -208,12 +216,58 @@ export class TicketCapabilities
     return receipt;
   }
 
-  async unmountToolPack(
+  /** Grows the leased memory without replacing the workload. */
+  async expandMemory(
+    ticketId: Id,
+    request: LeaseMemoryExpansionRequest,
+  ): Promise<LeaseMemoryExpansionReceipt> {
+    const input = readRequest(LeaseMemoryExpansionRequestSchema, request);
+    const receipt = await this.http.request(
+      `/v1/tickets/${encodeURIComponent(ticketId)}/memory`,
+      "PUT",
+      input,
+      (value) => parseResponse(LeaseMemoryExpansionReceiptSchema, value),
+      { ticketId, key: randomKey() },
+    );
+    if (
+      receipt.ticketId !== ticketId ||
+      receipt.leaseId !== input.leaseId ||
+      receipt.generation !== input.generation ||
+      receipt.memoryMiB < input.memoryMiB
+    ) {
+      throw new ComputeClientError({
+        code: "INVALID_RESPONSE",
+        message: "Memory expansion receipt does not match the selected lease.",
+        recovery: { ticketId },
+      });
+    }
+    return receipt;
+  }
+
+  unmountToolPack(
     ticketId: Id,
     toolId: string,
     request: ToolPackUnmountRequest,
     options: { readonly idempotencyKey: string },
-  ): Promise<ToolPackUnmountReceipt> {
+  ): Promise<ToolPackUnmountReceipt>;
+  unmountToolPack(
+    ticketId: Id,
+    toolId: string,
+    request: ExactToolPackUnmountRequest,
+  ): Promise<ExactToolPackUnmountReceipt>;
+  async unmountToolPack(
+    ticketId: Id,
+    toolId: string,
+    request: ToolPackUnmountRequest | ExactToolPackUnmountRequest,
+    options?: { readonly idempotencyKey: string },
+  ): Promise<ToolPackUnmountReceipt | ExactToolPackUnmountReceipt> {
+    if ("operationId" in request)
+      return this.unmountExactToolPack(ticketId, toolId, request);
+    if (!options)
+      throw new ComputeClientError({
+        code: "invalid_request",
+        message: "The original unmount key is required.",
+      });
     const selected = readRequest(ToolPackIdSchema, toolId);
     const body = readRequest(ToolPackUnmountRequestSchema, request);
     const receipt = await this.http.request(
@@ -233,6 +287,42 @@ export class TicketCapabilities
       throw new ComputeClientError({
         code: "INVALID_RESPONSE",
         message: "Tool unmount receipt does not match the original mount.",
+      });
+    }
+    return receipt;
+  }
+
+  /** Detaches the exact mount identified by its receipt. */
+  private async unmountExactToolPack(
+    ticketId: Id,
+    toolId: string,
+    request: ExactToolPackUnmountRequest,
+  ): Promise<ExactToolPackUnmountReceipt> {
+    const selected = readRequest(ToolPackIdSchema, toolId);
+    const body = readRequest(ExactToolPackUnmountRequestSchema, request);
+    const query = new URLSearchParams({
+      leaseId: body.leaseId,
+      generation: String(body.generation),
+      operationId: body.operationId,
+    });
+    const receipt = await this.http.request(
+      `/v1/tickets/${encodeURIComponent(ticketId)}/tool-packs/${encodeURIComponent(selected)}?${query}`,
+      "DELETE",
+      undefined,
+      (value) => parseResponse(ExactToolPackUnmountReceiptSchema, value),
+      { ticketId },
+    );
+    if (
+      receipt.ticketId !== ticketId ||
+      receipt.toolId !== selected ||
+      receipt.leaseId !== body.leaseId ||
+      receipt.generation !== body.generation ||
+      receipt.operationId !== body.operationId
+    ) {
+      throw new ComputeClientError({
+        code: "INVALID_RESPONSE",
+        message: "Tool pack unmount receipt does not match the selected mount.",
+        recovery: { ticketId },
       });
     }
     return receipt;

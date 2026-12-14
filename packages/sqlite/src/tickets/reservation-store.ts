@@ -1,3 +1,4 @@
+import { consumerUsage } from "./consumer-usage.js";
 import type { Statement } from "../protocol.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import { StorageError, type Storage } from "../index.js";
@@ -57,8 +58,7 @@ import {
 // These predicates serve both the snapshot explanation and the authoritative atomic reservation.
 const activeCount =
   "(SELECT count(*) FROM tickets WHERE consumer_id=? AND phase IN ('reserved','provisioning','ready','releasing'))";
-const consumerUsage = (column: string) =>
-  `(SELECT coalesce(sum(c.${column}),0) FROM capacity_claims c JOIN allocations a ON a.id=c.allocation_id JOIN tickets t ON t.id=a.ticket_id WHERE t.consumer_id=? AND a.purpose='tenant' AND c.state<>'released')`;
+
 const frozenProfilesAvailable =
   "NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id) AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)";
 const imageCacheAvailable =

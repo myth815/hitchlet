@@ -223,4 +223,8 @@ full admin用 `client.admin.profileRevisions(kind, profileId)` 查询历史，�
 
 已接用且有效的容器租约可用 `ticketCapabilities.mountToolPack(ticketId, toolId, { leaseId, generation }, options)` 调用 `POST /v1/tickets/{ticketId}/tool-packs/{toolId}`。响应包含原 Ticket、租约、代次、工具 ID、冻结摘要、操作 ID 和已证实的只读挂载路径。响应丢失时用原幂等键重试，归还时由 Runtime 清理该代次的挂载。
 
+使用原挂载回执的 `operationId` 调用 `ticketCapabilities.unmountToolPack(ticketId, toolId, { leaseId, generation, operationId })` 可卸载该次挂载。旧的四参数调用继续使用原卸载键和 `mountOperationId`，两种调用复用同一条卸载记录。
+
+Docker 申请的 `cpuMillis` 和 `memoryMiB` 是初始预留。可选的 `cpuLimitMillis` 设定 CPU 硬上限，`memoryLimitMiB` 设定允许扩到的内存上限。通过 `ticketCapabilities.expandMemory(ticketId, { leaseId, generation, memoryMiB })` 申请增长，Controller 先预留差额，再读取 Docker 实际上限确认。预检或申请超限时，SDK 的 `parseAdmissionLimit(error.details)` 可读取字段、请求值和限制值。
+
 工具内部的可执行文件、进程启动和关闭以及应用入口由消费端管理。已有挂载的操作 ID 和摘要保存在原租约代次，工具包由 Runtime 在归还时统一卸载。

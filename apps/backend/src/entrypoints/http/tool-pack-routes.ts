@@ -1,4 +1,6 @@
 import {
+  ExactToolPackUnmountRequestSchema,
+  ExactToolPackUnmountReceiptSchema,
   ToolPackIdSchema,
   ToolPackMountReceiptSchema,
   ToolPackMountRequestSchema,
@@ -16,6 +18,14 @@ import {
 } from "@hitchlet/tooling";
 
 type MountRoute = { Params: { ticketId: string; toolId: string } };
+
+const exactUnmountQuery = ExactToolPackUnmountRequestSchema.extend({
+  generation: z
+    .string()
+    .regex(/^[1-9][0-9]*$/u)
+    .transform(Number)
+    .pipe(ExactToolPackUnmountRequestSchema.shape.generation),
+});
 
 /**
  * Registers the consumer endpoint for verified mounts.
@@ -51,13 +61,39 @@ export function registerToolPackRoutes(
       return reply
         .code(409)
         .send(apiError(request.id, "tool_pack_unsupported", false));
-    const key = request.headers["idempotency-key"];
-    if (typeof key !== "string" || !key || key.length > 200)
-      throw new RangeError("Invalid Idempotency-Key");
-
     const ticketId = parseInput(z.string().uuid(), request.params.ticketId);
     const toolId = parseInput(ToolPackIdSchema, request.params.toolId);
     try {
+      if (request.method === "DELETE" && request.body === undefined) {
+        const { operationId, leaseId, generation } = parseInput(
+          exactUnmountQuery,
+          request.query,
+        );
+        const receipt = await tools.unmount(
+          actor.consumerId,
+          ticketId,
+          toolId,
+          undefined,
+          {
+            leaseId,
+            generation,
+            mountOperationId: operationId,
+          },
+        );
+        return reply.header("Cache-Control", "no-store").send(
+          ExactToolPackUnmountReceiptSchema.parse({
+            ticketId: receipt.ticketId,
+            toolId: receipt.toolId,
+            leaseId: receipt.leaseId,
+            generation: receipt.generation,
+            operationId: receipt.mountOperationId,
+            status: receipt.status,
+          }),
+        );
+      }
+      const key = request.headers["idempotency-key"];
+      if (typeof key !== "string" || !key || key.length > 200)
+        throw new RangeError("Invalid Idempotency-Key");
       if (request.method === "DELETE") {
         const receipt = await tools.unmount(
           actor.consumerId,

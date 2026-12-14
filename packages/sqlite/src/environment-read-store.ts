@@ -25,7 +25,10 @@ import {
 const environmentProjection = `SELECT a.id,CASE WHEN base.allocation_id IS NOT NULL THEN 'infrastructure' ELSE a.purpose END AS purpose,a.ticket_id,t.consumer_id,t.phase,
   a.generation,a.control_version,a.desired_state,a.observed_state,a.cleanup_status,a.manifest_complete,
   ${cleanupRunningSql} AS cleanup_running,a.created_at_ms,a.updated_at_ms,
-  a.machine_id,a.node_id,a.runtime_identity_id,a.resource_contract_json,t.request_json,
+  a.machine_id,a.node_id,a.runtime_identity_id,
+  CASE WHEN json_type(a.actual_resources_json,'$.memoryExpansion.confirmedMiB')='integer'
+    THEN json_set(a.resource_contract_json,'$.limit.memoryMiB',json_extract(a.actual_resources_json,'$.memoryExpansion.confirmedMiB'))
+    ELSE a.resource_contract_json END AS resource_contract_json,t.request_json,
   base.release_requested_at_ms,
   p.id AS pool_id,parent.id AS parent_allocation_id,
   i.name,ia.environment_kind,ia.architecture,ia.guest_os,n.backend_kind,

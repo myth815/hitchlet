@@ -91,3 +91,22 @@ export const ToolPackUnmountReceiptSchema = ToolPackUnmountRequestSchema.extend(
 export type ToolPackUnmountReceipt = z.infer<
   typeof ToolPackUnmountReceiptSchema
 >;
+
+/** Detach the one mount addressed by its original receipt. */
+export const ExactToolPackUnmountRequestSchema =
+  ToolPackMountRequestSchema.extend({
+    operationId: z.uuid(),
+  }).strict();
+export type ExactToolPackUnmountRequest = z.infer<
+  typeof ExactToolPackUnmountRequestSchema
+>;
+
+export const ExactToolPackUnmountReceiptSchema =
+  ExactToolPackUnmountRequestSchema.extend({
+    ticketId: z.uuid(),
+    toolId: ToolPackIdSchema,
+    status: z.literal("unmounted"),
+  }).strict();
+export type ExactToolPackUnmountReceipt = z.infer<
+  typeof ExactToolPackUnmountReceiptSchema
+>;

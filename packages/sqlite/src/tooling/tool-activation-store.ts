@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type {
     ToolActivationRequest,
     ToolActivationStore,
+    ToolActivationSubject,
     ToolDeactivationRequest,
     ToolUnmountOperation,
     ToolMountOperation,
@@ -11,7 +12,8 @@ import { conflict, notFound } from "@hitchlet/contracts/application-errors";
 import type { Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
-import { delegatedAuthorityUntilSql, SQLiteIdempotencyStore } from "../tickets/index.js";
+import { SQLiteIdempotencyStore } from "../tickets/index.js";
+import { activeLeaseUseSql } from "../lease-access-read-store.js";
 
 /** Owner-scoped lease and provision facts projected by SQLite. */
 interface ToolLeaseRow
@@ -50,13 +52,6 @@ interface StoredToolUnmount
     readonly unmountedAt: number | bigint | null;
 }
 
-const activeToolLease: string = `t.phase='ready' AND l.state='active' AND a.desired_state='present' AND a.observed_state='running'
-    AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms > (${sqliteCurrentTimeMs})
-    AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807) > (${sqliteCurrentTimeMs})
-    AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id)
-    AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r
-        ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)`;
-
 /** Keeps tool mount authority and confirmation in the customer's serving ledger. */
 export class SQLiteToolActivationStore implements ToolActivationStore
 {
@@ -77,7 +72,7 @@ export class SQLiteToolActivationStore implements ToolActivationStore
      * @param request - Owner, original Ticket, lease and environment generation.
      * @returns A native target scoped to the active allocation.
      */
-    public async readTarget(request: ToolActivationRequest): Promise<ToolPackRuntimeTarget>
+    public async readTarget(request: ToolActivationSubject): Promise<ToolPackRuntimeTarget>
     {
         const row: ToolLeaseRow | undefined = await this.storage.get<ToolLeaseRow>(`
             SELECT a.id AS allocationId,a.generation,a.runtime_identity_id AS runtimeIdentityId,a.node_id AS nodeId,l.id AS leaseId,
@@ -214,7 +209,7 @@ export class SQLiteToolActivationStore implements ToolActivationStore
                         AND EXISTS (
                         SELECT 1 FROM tickets t JOIN leases l ON l.ticket_id=t.id JOIN allocations a ON a.id=l.allocation_id
                         WHERE t.id=? AND t.consumer_id=? AND l.id=? AND a.id=tool.allocation_id
-                            AND a.generation=tool.generation AND l.generation=a.generation AND l.generation=? AND ${activeToolLease})`,
+                            AND a.generation=tool.generation AND l.generation=a.generation AND l.generation=? AND ${activeLeaseUseSql})`,
                     params: [operation.operationId, toolId, operation.digest, ticketId, consumerId, request.leaseId, request.generation],
                     expectChanges: 1,
                 },
@@ -240,11 +235,14 @@ export class SQLiteToolActivationStore implements ToolActivationStore
     public async prepareUnmount(request: ToolDeactivationRequest, target: ToolPackRuntimeTarget): Promise<ToolUnmountOperation>
     {
         const { consumerId, key, ticketId, toolId, mountOperationId }: ToolDeactivationRequest = request;
-        const hash: string = unmountHash(request);
-        const reservation: Awaited<ReturnType<SQLiteIdempotencyStore["reserve"]>> = await this.idempotency.reserve({ consumerId, scope: unmountScope(toolId), key, hash, ticketId, now: Date.now() });
-        if (reservation.row.request_hash !== hash)
+        if (key !== undefined)
         {
-            throw conflict("idempotency_key_reused");
+            const hash: string = unmountHash(request);
+            const reservation: Awaited<ReturnType<SQLiteIdempotencyStore["reserve"]>> = await this.idempotency.reserve({ consumerId, scope: unmountScope(toolId), key, hash, ticketId, now: Date.now() });
+            if (reservation.row.request_hash !== hash)
+            {
+                throw conflict("idempotency_key_reused");
+            }
         }
         await this.storage.run(`INSERT INTO ticket_tool_unmounts(
             mount_operation_id,operation_id,allocation_id,generation,tool_id,digest,created_at_ms)
@@ -270,7 +268,9 @@ export class SQLiteToolActivationStore implements ToolActivationStore
      */
     public async confirmUnmount(request: ToolDeactivationRequest, operation: ToolUnmountOperation): Promise<void>
     {
-        const completion: Statement = toolCompletion(request, unmountScope(request.toolId), unmountHash(request), { operationId: operation.operationId });
+        const key: string | undefined = request.key;
+        const completion: Statement | undefined = key === undefined ? undefined
+            : toolCompletion({ ...request, key }, unmountScope(request.toolId), unmountHash(request), { operationId: operation.operationId });
         try
         {
             await this.storage.batchTransaction([
@@ -278,10 +278,10 @@ export class SQLiteToolActivationStore implements ToolActivationStore
                     WHERE tool.operation_id=? AND tool.mount_operation_id=? AND tool.unmounted_at_ms IS NULL AND EXISTS (
                         SELECT 1 FROM tickets t JOIN leases l ON l.ticket_id=t.id JOIN allocations a ON a.id=l.allocation_id
                         WHERE t.id=? AND t.consumer_id=? AND l.id=? AND a.id=tool.allocation_id
-                            AND a.generation=tool.generation AND l.generation=a.generation AND l.generation=? AND ${activeToolLease})`,
+                            AND a.generation=tool.generation AND l.generation=a.generation AND l.generation=? AND ${activeLeaseUseSql})`,
                   params: [operation.operationId, request.mountOperationId, request.ticketId, request.consumerId, request.leaseId, request.generation], expectChanges: 1 },
                 { kind: "run", sql: "DELETE FROM ticket_tool_mounts WHERE operation_id=?", params: [request.mountOperationId], expectChanges: 1 },
-                completion,
+                ...(completion === undefined ? [] : [completion]),
             ]);
         }
         catch (error: unknown)

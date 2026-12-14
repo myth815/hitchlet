@@ -119,3 +119,13 @@ export type {
   TicketDelegationReceipt,
   TicketDelegationRequest,
 } from "./ticket-delegation.js";
+
+export type {
+  LeaseMemoryExpansionRequest,
+  LeaseMemoryExpansionReceipt,
+} from "./lease-memory.js";
+
+export type {
+  ExactToolPackUnmountRequest,
+  ExactToolPackUnmountReceipt,
+} from "./tool-pack.js";

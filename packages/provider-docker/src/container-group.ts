@@ -244,8 +244,7 @@ export function groupContainerBody(
           }
         : {}),
       SecurityOpt: ["no-new-privileges:true"],
-      CpuQuota: Math.floor(plan.resources.limit.cpuMillis * 100),
-      CpuPeriod: 100000,
+      ...dockerCpuControls(plan.resources),
       Memory: plan.resources.limit.memoryMiB * 1024 * 1024,
       MemorySwap: plan.resources.limit.memoryMiB * 1024 * 1024,
       PidsLimit: 512,
@@ -278,5 +277,26 @@ export function groupContainerBody(
         [network]: { Aliases: [name], IPAMConfig: { IPv4Address: ipv4 } },
       },
     },
+  };
+}
+
+/** Maps a split CPU request to relative Docker scheduling weight. */
+export function dockerCpuShares(
+  resources: ProvisionPlan["resources"],
+): number | undefined {
+  if (resources.request.cpuMillis === resources.limit.cpuMillis)
+    return undefined;
+  return Math.max(
+    2,
+    Math.min(262_144, Math.floor((resources.request.cpuMillis * 1024) / 1000)),
+  );
+}
+
+export function dockerCpuControls(resources: ProvisionPlan["resources"]) {
+  const shares = dockerCpuShares(resources);
+  return {
+    CpuQuota: resources.limit.cpuMillis * 100,
+    CpuPeriod: 100_000,
+    ...(shares === undefined ? {} : { CpuShares: shares }),
   };
 }
