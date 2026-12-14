@@ -1,4 +1,5 @@
 import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
+import { AdmissionLimitSchema } from "@hitchlet/contracts/application-errors";
 import type {
   AcceptedTicketApplication,
   AcquireReceipt,
@@ -19,12 +20,16 @@ export function projectReceipt(row: Row): AcquireReceipt {
     typeof row.safe_response_json === "string"
       ? readObject(parseJson(row.safe_response_json, "acquire response"))
       : {};
+  const admissionLimit = AdmissionLimitSchema.safeParse(
+    response.admissionLimit,
+  );
   return {
     requestHash: String(row.request_hash),
     ticketId: typeof row.ticket_id === "string" ? row.ticket_id : null,
     ...(typeof response.code === "string"
       ? { rejectedCode: response.code }
       : {}),
+    ...(admissionLimit.success ? { admissionLimit: admissionLimit.data } : {}),
   };
 }
 

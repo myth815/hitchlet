@@ -538,6 +538,16 @@ async function checkDelegationBranch(): Promise<void>
             recipientId: randomUUID(),
         }, { idempotencyKey: "rejected-grant" })).rejects.toMatchObject({ code: "idempotency_key_reused" });
         await controller.storage.run("UPDATE consumers SET status='active',version=version+1 WHERE id=?", [middle.id]);
+        const middleQuota: unknown = (await controller.storage.get("SELECT quota_json FROM consumers WHERE id=?", [middle.id]))?.quota_json;
+        if (typeof middleQuota !== "string")
+        {
+            throw new Error("Missing recipient quota fixture");
+        }
+        await controller.storage.run("UPDATE consumers SET quota_json=json_set(quota_json,'$.maxLeaseTtlSeconds',300),version=version+1 WHERE id=?", [middle.id]);
+        const quotaGrant: Promise<TicketDelegationReceipt> = root.ticketDelegations.grant(rootId, grant, { idempotencyKey: "reject-recipient-quota" });
+        await expect(quotaGrant).rejects.toMatchObject({ code: "invalid_request", operationOutcome: "rejected" });
+        await expect(quotaGrant).rejects.toHaveProperty("details", {});
+        await controller.storage.run("UPDATE consumers SET quota_json=?,version=version+1 WHERE id=?", [middleQuota, middle.id]);
         const middleReceipt: TicketDelegationReceipt = await root.ticketDelegations.grant(rootId, grant, { idempotencyKey: "middle-grant" });
         const middleId: string = middleReceipt.ticketId;
         expect(await root.ticketDelegations.grant(rootId, grant, { idempotencyKey: "middle-grant" })).toEqual({ ...middleReceipt, replayed: true });

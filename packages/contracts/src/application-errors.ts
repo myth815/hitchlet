@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 export type ApplicationErrorCode =
   | "management_result_unknown"
   | "agent_epoch_conflict"
@@ -56,6 +58,46 @@ export const preconditionFailed = (
     | "ticket_version_conflict" = "lease_version_conflict",
 ) => new ApplicationError(code);
 
+/** Safe feedback derived from the caller's request and applicable limits. */
+export const AdmissionLimitSchema = z
+  .object({
+    field: z.enum([
+      "lease.requestedSeconds",
+      "lease.maximumLifetimeSeconds",
+      "lease.queueTimeoutSeconds",
+      "lease.provisioningTimeoutSeconds",
+      "resources.cpuMillis",
+      "resources.memoryMiB",
+      "resources.scratchMiB",
+      "resources.cpuLimitMillis",
+      "resources.memoryLimitMiB",
+    ]),
+    reason: z.enum(["above_maximum", "below_initial_request"]),
+    requested: z.number().int().nonnegative(),
+    limit: z.number().int().nonnegative(),
+  })
+  .strict();
+export type AdmissionLimit = z.infer<typeof AdmissionLimitSchema>;
+
+export class AdmissionLimitError extends RangeError {
+  constructor(readonly limit: AdmissionLimit) {
+    super(describeAdmissionLimit(limit));
+    this.name = "AdmissionLimitError";
+  }
+}
+
+function describeAdmissionLimit({
+  field,
+  reason,
+  requested,
+  limit,
+}: AdmissionLimit): string {
+  const name = field.slice(field.indexOf(".") + 1);
+  if (reason === "below_initial_request")
+    return `An execution ceiling cannot be below the initial request (${name}: requested ${requested}, minimum ${limit})`;
+  return `${name} exceeds the authorized maximum (requested ${requested}, maximum ${limit})`;
+}
+
 /** Constructed only after the original acquire key is durably fenced as rejected. */
 export class AcquireRejectedError extends ApplicationError {
   readonly operationOutcome = "rejected" as const;
@@ -66,9 +108,11 @@ export class AcquireRejectedError extends ApplicationError {
       | "not_found"
       | "queue_limit_exceeded",
     message?: string,
+    readonly admissionLimit?: AdmissionLimit,
   ) {
     super(code);
     this.name = "AcquireRejectedError";
-    if (message) this.message = message;
+    if (admissionLimit) this.message = describeAdmissionLimit(admissionLimit);
+    else if (message) this.message = message;
   }
 }

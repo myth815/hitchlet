@@ -1801,6 +1801,65 @@ it("exposes a durable acquire-key rejection through the built SDK and keeps it r
   ).toEqual({ ticket_id: null, response_status: null });
 });
 
+it("reports the rejected lease duration on preview, acquire and replay without admitting the old key", async () => {
+  const f = await fixture();
+  const { sdk } = await acquireSdk(f);
+  await f.db.run(
+    "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxLeaseTtlSeconds',1800,'$.maxLifetimeSeconds',7200) WHERE id=?",
+    [f.consumerId],
+  );
+  const key = randomUUID();
+  const request = { ...ordinaryRequest(f), lease: { requestedSeconds: 5400 } };
+  const problem = {
+    code: "invalid_request",
+    statusCode: 422,
+    retryable: false,
+    details: {
+      field: "lease.requestedSeconds",
+      reason: "above_maximum",
+      requested: 5400,
+      limit: 1800,
+    },
+  };
+  await expect(sdk.preview(request)).rejects.toMatchObject({
+    ...problem,
+    operationOutcome: null,
+  });
+  expect(
+    await f.db.get(
+      "SELECT count(*) n FROM idempotency_keys WHERE consumer_id=?",
+      [f.consumerId],
+    ),
+  ).toEqual({ n: 0n });
+  await expect(
+    sdk.tickets.acquire(request, { idempotencyKey: key }),
+  ).rejects.toMatchObject({ ...problem, operationOutcome: "rejected" });
+  await f.db.run(
+    "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxLeaseTtlSeconds',5400) WHERE id=?",
+    [f.consumerId],
+  );
+  await expect(sdk.preview(request)).resolves.toMatchObject({
+    availability: "available",
+  });
+  await expect(
+    sdk.tickets.acquire(request, { idempotencyKey: key }),
+  ).rejects.toMatchObject({ ...problem, operationOutcome: "rejected" });
+  expect(
+    await f.db.get("SELECT count(*) n FROM tickets WHERE consumer_id=?", [
+      f.consumerId,
+    ]),
+  ).toEqual({ n: 0n });
+  const newAttempt = await sdk.tickets.acquire(request, {
+    idempotencyKey: randomUUID(),
+  });
+  expect(newAttempt.ticket.id).toBeTruthy();
+  expect(
+    await f.db.get("SELECT count(*) n FROM tickets WHERE consumer_id=?", [
+      f.consumerId,
+    ]),
+  ).toEqual({ n: 1n });
+});
+
 it("returns the existing Ticket rather than rejection when the same acquire key already succeeded", async () => {
   const f = await fixture();
   const { sdk } = await acquireSdk(f);

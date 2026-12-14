@@ -61,6 +61,7 @@ export class ComputeClientError extends Error {
   readonly retryable: boolean;
   readonly statusCode: number | null;
   readonly operationOutcome: "rejected" | null;
+  readonly details: ApiErrorResponse["error"]["details"];
   readonly recovery: RecoveryReference;
 
   constructor(args: {
@@ -69,6 +70,7 @@ export class ComputeClientError extends Error {
     requestId?: string | null;
     statusCode?: number | null;
     operationOutcome?: "rejected" | null;
+    details?: ApiErrorResponse["error"]["details"];
     retryable?: boolean;
     recovery?: Partial<RecoveryReference>;
     cause?: unknown;
@@ -79,6 +81,7 @@ export class ComputeClientError extends Error {
     this.requestId = args.requestId ?? null;
     this.statusCode = args.statusCode ?? null;
     this.operationOutcome = args.operationOutcome ?? null;
+    this.details = Object.freeze({ ...args.details });
     this.retryable = args.retryable ?? false;
     this.recovery = Object.freeze({
       command: args.recovery?.command ?? null,
@@ -448,6 +451,7 @@ export class HttpTransport {
         throw new ComputeClientError({
           code: payload.code,
           message: payload.message,
+          details: payload.details,
           requestId: payload.requestId,
           retryable: payload.retryable,
           statusCode: response.status,

@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { AcquireRequestSchema, type AcquireRequest } from "@hitchlet/contracts";
 import {
   AcquireRejectedError,
+  AdmissionLimitError,
+  type AdmissionLimit,
   ApplicationError,
 } from "@hitchlet/contracts/application-errors";
 import { availability } from "@hitchlet/scheduling";
@@ -110,6 +112,7 @@ export class RequestAdmission implements TicketApplication {
     ) as unknown as AcquireRequest;
     const automaticLease: boolean = options.automaticLease === true;
     const receiptOwnerId: string = options.delegation?.issuerId ?? consumerId;
+    const mayReportQuota = receiptOwnerId === consumerId;
     const requestHash: string =
       options.delegation?.requestHash ?? hashRequest(request, automaticLease);
     if (options.replayOnly) {
@@ -129,7 +132,13 @@ export class RequestAdmission implements TicketApplication {
       if (!candidates.some(({ decision }) => decision.environmentMatches))
         throw new ApplicationError("environment_unsupported");
     } catch (error) {
-      return this.rejectError(receiptOwnerId, key, requestHash, error);
+      return this.rejectError(
+        receiptOwnerId,
+        key,
+        requestHash,
+        error,
+        mayReportQuota,
+      );
     }
 
     const issued: IssuedTicket = TicketLifecycle.issue(this.port.id());
@@ -165,7 +174,13 @@ export class RequestAdmission implements TicketApplication {
         },
       });
     } catch (error) {
-      return this.rejectError(receiptOwnerId, key, requestHash, error);
+      return this.rejectError(
+        receiptOwnerId,
+        key,
+        requestHash,
+        error,
+        mayReportQuota,
+      );
     }
     if (committed.kind === "receipt")
       return replay(committed.receipt, requestHash);
@@ -189,6 +204,7 @@ export class RequestAdmission implements TicketApplication {
         key,
         requestHash,
         committed.error,
+        mayReportQuota,
       );
     }
     if (automaticLease) this.port.queued(committed.ticketId);
@@ -243,6 +259,7 @@ export class RequestAdmission implements TicketApplication {
     key: string,
     requestHash: string,
     error: unknown,
+    mayReportQuota: boolean,
   ): Promise<AcquireResult> {
     if (error instanceof AcquireRejectedError) throw error;
     const code = rejectionCode(error);
@@ -253,6 +270,9 @@ export class RequestAdmission implements TicketApplication {
       requestHash,
       code,
       error instanceof RangeError ? error.message : undefined,
+      mayReportQuota && error instanceof AdmissionLimitError
+        ? error.limit
+        : undefined,
     );
   }
 
@@ -262,6 +282,7 @@ export class RequestAdmission implements TicketApplication {
     requestHash: string,
     code: (typeof rejectionCodes)[number],
     message?: string,
+    admissionLimit?: AdmissionLimit,
   ): Promise<AcquireResult> {
     const receipt = await this.port.reject(
       consumerId,
@@ -269,6 +290,7 @@ export class RequestAdmission implements TicketApplication {
       requestHash,
       code,
       this.port.now(),
+      admissionLimit,
     );
     return replay(receipt, requestHash, message);
   }
@@ -340,6 +362,7 @@ function replay(
     throw new AcquireRejectedError(
       row.rejectedCode as (typeof rejectionCodes)[number],
       message,
+      row.admissionLimit,
     );
   if (message) throw new RangeError(message);
   throw new Error("Idempotent response is incomplete");

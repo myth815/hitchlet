@@ -41,6 +41,7 @@ import {
 } from "@hitchlet/tickets/contract";
 import type { TicketDelegationIntent } from "@hitchlet/contracts";
 import { delegatedAuthorityUntilSql } from "./delegation-authority.js";
+import type { AdmissionLimit } from "@hitchlet/contracts/application-errors";
 import type { ReadRow as Row } from "../read-projection.js";
 import {
   parseJson,
@@ -284,6 +285,7 @@ export class SQLiteTicketStore
     hash: string,
     code: string,
     now: number,
+    admissionLimit?: AdmissionLimit,
   ): Promise<AcquireReceipt> {
     // The same PK is inserted by createQueuedTicket inside its Ticket transaction.
     // A rejection that wins here prevents an in-flight same-key Ticket commit.
@@ -293,7 +295,11 @@ export class SQLiteTicketStore
         consumerId,
         key,
         hash,
-        JSON.stringify({ operationOutcome: "rejected", code }),
+        JSON.stringify({
+          operationOutcome: "rejected",
+          code,
+          ...(admissionLimit === undefined ? {} : { admissionLimit }),
+        }),
         now,
         now + 180 * 86400000,
       ],

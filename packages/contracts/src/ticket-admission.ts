@@ -1,3 +1,4 @@
+import type { AdmissionLimit } from "./application-errors.js";
 import type { TicketDelegationIntent } from "./ticket-delegation.js";
 import type { ResourceAmounts } from "./common.js";
 import type { AcquireRequest } from "./consumer.js";
@@ -65,6 +66,7 @@ export interface AcquireReceipt {
   readonly requestHash: string;
   readonly ticketId: string | null;
   readonly rejectedCode?: string;
+  readonly admissionLimit?: AdmissionLimit;
 }
 
 /** Candidate accepted request and frozen grants passed to the persistence adapter. */
@@ -139,6 +141,7 @@ export interface RequestAdmissionPort {
    * @param requestHash - Canonical request fingerprint.
    * @param code - Public rejection code.
    * @param now - Rejection time.
+   * @param admissionLimit - Safe limit feedback to retain with the original decision.
    * @returns The winner of the idempotency-key write.
    */
   reject(
@@ -147,6 +150,7 @@ export interface RequestAdmissionPort {
     requestHash: string,
     code: string,
     now: number,
+    admissionLimit?: AdmissionLimit,
   ): Promise<AcquireReceipt>;
   /**
    * Evaluates currently available candidates against the frozen request.
@@ -339,6 +343,7 @@ export interface AdmissionPersistence extends AdmissionFactsPort {
    * @param requestHash - Canonical request fingerprint.
    * @param code - Public rejection code.
    * @param now - Rejection time.
+   * @param admissionLimit - Safe limit feedback to retain with the original decision.
    * @returns The winner of the idempotency-key write.
    */
   rejectApplication(
@@ -347,6 +352,7 @@ export interface AdmissionPersistence extends AdmissionFactsPort {
     requestHash: string,
     code: string,
     now: number,
+    admissionLimit?: AdmissionLimit,
   ): Promise<AcquireReceipt>;
   /**
    * Issues the Ticket and commits its receipt and grants atomically.

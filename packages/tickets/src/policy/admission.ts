@@ -5,6 +5,7 @@ import type {
     ResourceContract,
     ResourceKind,
 } from "@hitchlet/contracts";
+import { AdmissionLimitError, type AdmissionLimit } from "@hitchlet/contracts/application-errors";
 
 /** The requested placement and the authorized directory have no valid intersection. */
 export class NoMatchingEnvironmentError extends RangeError
@@ -85,7 +86,12 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
     {
         if (source[key] > context.resourceMaximums[key])
         {
-            throw new RangeError(`${key} exceeds the authorized maximum`);
+            throw new AdmissionLimitError({
+                field: `resources.${key}`,
+                reason: "above_maximum",
+                requested: source[key],
+                limit: context.resourceMaximums[key],
+            });
         }
     }
 
@@ -94,7 +100,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         lease?.maximumLifetimeSeconds,
         86_400,
         context.maximumLifetimeSeconds,
-        "maximumLifetimeSeconds",
+        "lease.maximumLifetimeSeconds",
     );
     const maximumTtlSeconds: number = Math.min(
         context.maximumTtlSeconds,
@@ -117,9 +123,9 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
     };
     const acceptedLease: AcceptedAcquireRequest["lease"] = {
         maximumLifetimeSeconds,
-        requestedSeconds: boundedSeconds(lease?.requestedSeconds, 900, maximumTtlSeconds, "requestedSeconds"),
-        queueTimeoutSeconds: boundedSeconds(lease?.queueTimeoutSeconds, 1800, context.queueTimeoutSeconds ?? 86_400, "queueTimeoutSeconds"),
-        provisioningTimeoutSeconds: boundedSeconds(lease?.provisioningTimeoutSeconds, 1200, context.provisioningTimeoutSeconds ?? 86_400, "provisioningTimeoutSeconds"),
+        requestedSeconds: boundedSeconds(lease?.requestedSeconds, 900, maximumTtlSeconds, "lease.requestedSeconds"),
+        queueTimeoutSeconds: boundedSeconds(lease?.queueTimeoutSeconds, 1800, context.queueTimeoutSeconds ?? 86_400, "lease.queueTimeoutSeconds"),
+        provisioningTimeoutSeconds: boundedSeconds(lease?.provisioningTimeoutSeconds, 1200, context.provisioningTimeoutSeconds ?? 86_400, "lease.provisioningTimeoutSeconds"),
         expiryPolicyId: lease?.expiryPolicyId ?? context.defaultExpiryPolicyId,
         maximumTtlSeconds,
     };
@@ -154,11 +160,11 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
  * @param field - Duration field used in a rejection message.
  * @returns The accepted duration in seconds.
  */
-function boundedSeconds(explicit: number | undefined, fallback: number, maximum: number, field: string): number
+function boundedSeconds(explicit: number | undefined, fallback: number, maximum: number, field: Extract<AdmissionLimit["field"], `lease.${string}`>): number
 {
     if (explicit !== undefined && explicit > maximum)
     {
-        throw new RangeError(`${field} exceeds the authorized maximum`);
+        throw new AdmissionLimitError({ field, reason: "above_maximum", requested: explicit, limit: maximum });
     }
     return Math.min(explicit ?? fallback, maximum);
 }

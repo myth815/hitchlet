@@ -22,7 +22,10 @@ import { TicketWriteConflict } from "@hitchlet/tickets/termination";
 import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-ubuntu.js";
 import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
-import { AcquireRejectedError } from "@hitchlet/contracts/application-errors";
+import {
+  AcquireRejectedError,
+  AdmissionLimitError,
+} from "@hitchlet/contracts/application-errors";
 import type {
   AttachToolPackAtRuntime,
   DetachToolPackAtRuntime,
@@ -338,11 +341,24 @@ export async function buildApp(
       "request failed",
     );
     const envelope = apiError(request.id, code, status === 503);
-    if (error instanceof AcquireRejectedError)
+    if (
+      error instanceof AdmissionLimitError ||
+      error instanceof AcquireRejectedError
+    ) {
+      const limit =
+        error instanceof AdmissionLimitError
+          ? error.limit
+          : error.admissionLimit;
       return reply.code(status).send({
-        ...envelope,
-        error: { ...envelope.error, operationOutcome: "rejected" },
+        error: {
+          ...envelope.error,
+          ...(limit ? { message: error.message, details: limit } : {}),
+          ...(error instanceof AcquireRejectedError
+            ? { operationOutcome: error.operationOutcome }
+            : {}),
+        },
       });
+    }
     return reply.code(status).send(envelope);
   });
   app.get("/healthz", async () =>
