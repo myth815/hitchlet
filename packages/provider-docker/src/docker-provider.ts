@@ -4,6 +4,7 @@ import {
   buildRuntimeNetworkCommand,
   buildRuntimeNetworkPlan,
   hashRuntimeNetworkRules,
+  RuntimeAgentResponseError,
   RuntimeAgentTransportError,
   type RuntimeNetworkPort,
 } from "@hitchlet/runtime-client";
@@ -104,6 +105,25 @@ type RuntimeAccess = Readonly<{
 
 type Json = Record<string, unknown>;
 
+class FrozenStorageSourceChangedError extends Error {
+  constructor() {
+    super("Frozen storage source changed");
+  }
+}
+
+function runtimeObservationFailure(
+  error: unknown,
+): Extract<Inspection, { presence: "unknown" }>["reason"] | undefined {
+  if (error instanceof RuntimeAgentTransportError)
+    return error.code ?? "runtime_agent_transport_unavailable";
+  if (
+    error instanceof RuntimeAgentResponseError &&
+    (error.statusCode === 401 || error.statusCode === 403)
+  )
+    return "runtime_agent_authentication_failed";
+  return undefined;
+}
+
 /**
  * Executes Hitchlet allocations on a Linux Docker Engine.
  * Every operation re-authenticates and compares Engine ID before inspecting or
@@ -174,8 +194,38 @@ export class DockerEngineProvider implements ExecutionPort {
   private async assertMounts(plan: ProvisionPlan): Promise<void> {
     if (!plan.resolved.mounts.length) return;
     const fresh = await this.resolveMounts(plan);
-    if (JSON.stringify(fresh) !== JSON.stringify(plan.resolved.mounts))
-      throw new Error("Frozen storage source changed");
+    if (
+      fresh.some((mount, index) => {
+        const frozen = plan.resolved.mounts[index]!;
+        return (
+          mount.resolvedSourceRef !== frozen.resolvedSourceRef ||
+          mount.sourceValidationEvidenceId !== frozen.sourceValidationEvidenceId
+        );
+      })
+    )
+      throw new FrozenStorageSourceChangedError();
+  }
+
+  private async observeMountIntegrity(
+    plan: ProvisionPlan,
+    evidence: InventoryEvidence,
+  ): Promise<Inspection> {
+    try {
+      await this.assertMounts(plan);
+    } catch (error) {
+      if (error instanceof FrozenStorageSourceChangedError)
+        return {
+          presence: "present",
+          evidence,
+          integrity: { state: "lost", reason: "STORAGE_SOURCE_CHANGED" },
+        };
+      return {
+        presence: "unknown",
+        reason:
+          runtimeObservationFailure(error) ?? "storage_evidence_unverified",
+      };
+    }
+    return { presence: "present", evidence, integrity: { state: "healthy" } };
   }
 
   private async assertReadyMounts(plan: ProvisionPlan): Promise<void> {
@@ -1054,7 +1104,6 @@ export class DockerEngineProvider implements ExecutionPort {
     plan: ProvisionPlan,
     _inventory: InventoryEvidence,
   ): Promise<ReadyReceipt> {
-    await this.assertReadyMounts(plan);
     if (plan.resources.scratchEnforcement === "required")
       throw new Error("Group scratch hard limits are unsupported");
     const runtime = await this.runtime(plan, true);
@@ -1298,8 +1347,11 @@ export class DockerEngineProvider implements ExecutionPort {
     let runtime: RuntimeAccess;
     try {
       runtime = await this.runtime(plan, plan.executionPhase === "observe");
-    } catch {
-      return { presence: "unknown", reason: "runtime_identity_mismatch" };
+    } catch (error) {
+      return {
+        presence: "unknown",
+        reason: runtimeObservationFailure(error) ?? "runtime_identity_mismatch",
+      };
     }
     try {
       const candidates = await this.requestArray(
@@ -1563,11 +1615,7 @@ export class DockerEngineProvider implements ExecutionPort {
             integrity: { state: "lost", reason: "RESOURCE_OBJECT_MISSING" },
           };
         await this.readyGroup(plan, evidence);
-        return {
-          presence: "present",
-          evidence,
-          integrity: { state: "healthy" },
-        };
+        return this.observeMountIntegrity(plan, evidence);
       }
       const networkResource = networksOwned[0]!;
       const containerDetail = await this.request(
@@ -1654,20 +1702,12 @@ export class DockerEngineProvider implements ExecutionPort {
             integrity: { state: "lost", reason: "NETWORK_GUARANTEE_LOST" },
           };
       }
-      {
-        try {
-          await this.assertMounts(plan);
-        } catch {
-          return {
-            presence: "present",
-            evidence,
-            integrity: { state: "lost", reason: "STORAGE_SOURCE_UNVERIFIED" },
-          };
-        }
-      }
-      return { presence: "present", evidence, integrity: { state: "healthy" } };
-    } catch {
-      return { presence: "unknown", reason: "inventory_incomplete" };
+      return this.observeMountIntegrity(plan, evidence);
+    } catch (error) {
+      return {
+        presence: "unknown",
+        reason: runtimeObservationFailure(error) ?? "inventory_incomplete",
+      };
     }
   }
 
@@ -1745,8 +1785,8 @@ export class DockerEngineProvider implements ExecutionPort {
   ): Promise<ReadyReceipt> {
     const plan = _plan;
     assertDockerRecipe(plan);
-    if (plan.containerGroup) return this.readyGroup(plan, _inventory);
     await this.assertReadyMounts(plan);
+    if (plan.containerGroup) return this.readyGroup(plan, _inventory);
     if (plan.resources.scratchEnforcement === "required")
       throw new Error(
         "Docker overlay scratch hard limits are unsupported by this Provider",

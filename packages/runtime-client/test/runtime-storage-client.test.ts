@@ -1,6 +1,6 @@
 import { beforeAll, afterAll, describe, it, expect } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -185,6 +185,86 @@ describe("authenticated storage receipt clock over real HTTPS", () => {
     await expect(client().storageFacts(request())).resolves.toHaveProperty(
       "imageStore",
     );
+  });
+  it("retains the safe certificate-expiry code from a rejected TLS handshake", async () => {
+    const keyPath = join(directory, "key.pem");
+    const certificate = join(directory, "cert.pem");
+    const config = join(directory, "expired.cnf");
+    const requestFile = join(directory, "expired.csr");
+    const expiredFile = join(directory, "expired.pem");
+    const serial = join(directory, "expired.serial");
+    const index = join(directory, "expired.index");
+    await Promise.all([
+      writeFile(serial, "01\n"),
+      writeFile(index, ""),
+      writeFile(
+        config,
+        `[ca]\ndefault_ca=fixture\n[fixture]\ndatabase=${index}\nserial=${serial}\nnew_certs_dir=${directory}\ndefault_md=sha256\npolicy=subject\n[subject]\ncommonName=supplied\n[server]\nsubjectAltName=IP:127.0.0.1\n`,
+      ),
+    ]);
+    const openssl = (...args: string[]) =>
+      execFileSync("openssl", args, { stdio: "ignore" });
+    openssl(
+      "req",
+      "-new",
+      "-key",
+      keyPath,
+      "-subj",
+      "/CN=localhost",
+      "-out",
+      requestFile,
+    );
+    openssl(
+      "ca",
+      "-batch",
+      "-selfsign",
+      "-config",
+      config,
+      "-keyfile",
+      keyPath,
+      "-cert",
+      certificate,
+      "-in",
+      requestFile,
+      "-startdate",
+      "20000101000000Z",
+      "-enddate",
+      "20000102000000Z",
+      "-extensions",
+      "server",
+      "-notext",
+      "-out",
+      expiredFile,
+    );
+    const expired = await readFile(expiredFile);
+    const endpoint = https.createServer({ key, cert: expired });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        endpoint.once("error", reject);
+        endpoint.listen(0, "127.0.0.1", resolve);
+      });
+      const address = endpoint.address();
+      if (!address || typeof address === "string")
+        throw new Error("missing address");
+      const verifier = new RuntimeNetworkHttpClient({
+        baseUrl: `https://127.0.0.1:${address.port}`,
+        timeoutMs: 1000,
+        loadCredentials: async () => ({
+          token: "fixture-token",
+          ca: expired,
+          cert,
+          key,
+        }),
+      });
+      await expect(verifier.storageFacts(request())).rejects.toMatchObject({
+        name: "RuntimeAgentTransportError",
+        retryable: false,
+        code: "CERT_HAS_EXPIRED",
+      });
+    } finally {
+      endpoint.closeAllConnections();
+      await new Promise<void>((resolve) => endpoint.close(() => resolve()));
+    }
   });
   it("enforces the complete request deadline even while authenticated response bytes keep arriving", async () => {
     mismatch = undefined;

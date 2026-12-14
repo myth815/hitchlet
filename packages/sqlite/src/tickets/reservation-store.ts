@@ -1,6 +1,7 @@
 import { consumerUsage } from "./consumer-usage.js";
 import type { Statement } from "../protocol.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
+import { unboundedQueueDeadlineMs } from "./queue-deadline.js";
 import { StorageError, type Storage } from "../index.js";
 import { createHash } from "node:crypto";
 import {
@@ -95,7 +96,7 @@ export interface ReservationWrite {
     readonly scratchMiB: number;
   };
   readonly consumerLimits: {
-    readonly maxActiveTickets: number;
+    readonly maxActiveTickets: number | null;
     readonly cpuMillis: number;
     readonly memoryMiB: number;
     readonly scratchMiB: number;
@@ -124,7 +125,7 @@ interface QueuedTicketWrite {
   readonly queueDeadline: number;
   readonly quotaJson: string;
   readonly consumerVersion: number;
-  readonly maxQueued: number;
+  readonly maxQueued: number | null;
   readonly storageRows: readonly {
     profileId: string;
     revisionId: string;
@@ -210,7 +211,7 @@ export class SQLiteTicketStore
       scratchMiB: contract.resources.request.scratchMiB,
       clientRef: contract.clientRef ?? null,
       now,
-      queueDeadline: command.queueDeadlineMs,
+      queueDeadline: command.queueDeadlineMs ?? unboundedQueueDeadlineMs,
       quotaJson: JSON.stringify(quotaSnapshot),
       consumerVersion,
       maxQueued,
@@ -257,7 +258,7 @@ export class SQLiteTicketStore
         consumerActive = currentConsumer?.status === "active";
       }
       const currentQueue: Row | undefined =
-        consumerActive === false
+        consumerActive === false || maxQueued === null
           ? undefined
           : await this.queuedCount(consumerId);
       return {
@@ -476,7 +477,7 @@ export class SQLiteTicketStore
     const statements: readonly Statement[] = [
       {
         kind: "run",
-        sql: "INSERT INTO tickets(id,consumer_id,phase,image_version_id,network_profile_revision_id,request_json,request_hash,accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,client_ref,version,created_at_ms,updated_at_ms,queue_deadline_ms,scheduling_reason_json) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM tickets WHERE consumer_id=? AND phase=?) < ? AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=? AND c.version=? AND c.status='active' AND c.quota_json=?) AND EXISTS(SELECT 1 FROM image_versions v JOIN images i ON i.id=v.image_id WHERE v.id=? AND v.status='published' AND i.status='active' AND (i.owner_consumer_id IS NULL OR i.owner_consumer_id=?)) AND EXISTS(SELECT 1 FROM network_profiles p WHERE p.id=? AND p.current_revision_id=? AND p.status='active') AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=?) AND ?=(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1)",
+        sql: "INSERT INTO tickets(id,consumer_id,phase,image_version_id,network_profile_revision_id,request_json,request_hash,accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,client_ref,version,created_at_ms,updated_at_ms,queue_deadline_ms,scheduling_reason_json) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE COALESCE((SELECT count(*) FROM tickets WHERE consumer_id=? AND phase=?) < ?, 1) AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=? AND c.version=? AND c.status='active' AND c.quota_json=?) AND EXISTS(SELECT 1 FROM image_versions v JOIN images i ON i.id=v.image_id WHERE v.id=? AND v.status='published' AND i.status='active' AND (i.owner_consumer_id IS NULL OR i.owner_consumer_id=?)) AND EXISTS(SELECT 1 FROM network_profiles p WHERE p.id=? AND p.current_revision_id=? AND p.status='active') AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=?) AND ?=(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1)",
         params: [
           ticketId,
           input.consumerId,
@@ -626,11 +627,14 @@ export class SQLiteTicketStore
       version: Number(row.version),
       fence: row.quota_json,
       limits: {
-        maxActiveTickets: validateQuotaInteger(
-          quota.maxActiveTickets,
-          "maxActiveTickets",
-          0,
-        ),
+        maxActiveTickets:
+          quota.maxActiveTickets === null
+            ? null
+            : validateQuotaInteger(
+                quota.maxActiveTickets,
+                "maxActiveTickets",
+                0,
+              ),
         cpuMillis: validateQuotaInteger(
           maximum.cpuMillis,
           "maxResources.cpuMillis",
@@ -671,7 +675,7 @@ export class SQLiteTicketStore
     input: PlacementReservationCheck,
   ): Promise<string[]> {
     const row = await this.storage.get<Row>(
-      `SELECT ${activeCount} >= ? AS consumer_active_quota_exceeded,
+      `SELECT COALESCE(${activeCount} >= ?, 0) AS consumer_active_quota_exceeded,
        ${consumerUsage("cpu_millis")} + ? > ? OR ${consumerUsage("memory_mib")} + ? > ? OR ${consumerUsage("scratch_mib")} + ? > ? AS consumer_resource_quota_exceeded,
        NOT (${frozenProfilesAvailable}) AS profile_grant_revoked,
        NOT (${imageCacheAvailable}) AS image_cache_evicting
@@ -815,7 +819,7 @@ export class SQLiteTicketStore
           frozenProfilesAvailable +
           ") AND EXISTS(SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN capacity_pools p ON p.id=n.pool_id WHERE n.id=? AND n.version=? AND m.id=? AND m.version=? AND m.source='local' AND m.admission='enabled' AND n.admission='enabled' AND p.version=? AND p.id=? AND " +
           capCheck +
-          `) AND ${activeCount} < ? AND ${consumerUsage("cpu_millis")} + ? <= ? AND ${consumerUsage("memory_mib")} + ? <= ? AND ${consumerUsage("scratch_mib")} + ? <= ? AND ${imageCacheAvailable}`,
+          `) AND COALESCE(${activeCount} < ?, 1) AND ${consumerUsage("cpu_millis")} + ? <= ? AND ${consumerUsage("memory_mib")} + ? <= ? AND ${consumerUsage("scratch_mib")} + ? <= ? AND ${imageCacheAvailable}`,
         params: [
           input.now,
           input.allocationId,

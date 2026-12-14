@@ -83,10 +83,19 @@ export async function prepareAdmission(
       ),
     );
   }
-  const maxQueued = nonNegativeInteger(
-    quota.maxQueuedTickets,
-    "maxQueuedTickets",
-  );
+  const maxQueued =
+    quota.maxQueuedTickets === null
+      ? null
+      : nonNegativeInteger(quota.maxQueuedTickets, "maxQueuedTickets");
+  const defaultQueueTimeoutSeconds =
+    quota.defaultQueueTimeoutSeconds === undefined
+      ? 1800
+      : quota.defaultQueueTimeoutSeconds === null
+        ? null
+        : positiveInteger(
+            quota.defaultQueueTimeoutSeconds,
+            "defaultQueueTimeoutSeconds",
+          );
   const maxTtl = positiveInteger(
     quota.maxLeaseTtlSeconds,
     "maxLeaseTtlSeconds",
@@ -124,6 +133,7 @@ export async function prepareAdmission(
         quota.maxLifetimeSeconds,
         "maxLifetimeSeconds",
       ),
+      defaultQueueTimeoutSeconds,
       ...(options.queueTimeoutSeconds === undefined
         ? {}
         : { queueTimeoutSeconds: options.queueTimeoutSeconds }),

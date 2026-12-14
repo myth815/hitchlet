@@ -468,7 +468,7 @@ try {
           tickets,
           reportValidationRetryFailure,
         ),
-      reconcileCleanup: () => worker.reconcileCleanupLane(),
+      reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
       reconcileCache: () => imageCache.reconcile(),
       reconcileLeaseIntents: () =>
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
@@ -576,7 +576,7 @@ try {
           ? admin.refreshHyperVObservations()
           : admin.refreshTartObservations(),
       reconcile: tick,
-      reconcileCleanup: () => worker.reconcileCleanupLane(),
+      reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
       reconcileLeaseIntents: () =>
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
       onReconcileSuccess: () => {
@@ -654,6 +654,16 @@ try {
 /** Wakes scheduling after a committed consumer application. */
 function wakeTicketScheduling(): void {
   backgroundLoops?.wakeReconcile();
+}
+
+/** Gives the existing queue a scheduling pass after cleanup processes an allocation. */
+async function reconcileCleanupAndWakeScheduling(
+  worker: Pick<
+    ReturnType<typeof createOperationWorker>,
+    "reconcileCleanupLane"
+  >,
+): Promise<void> {
+  if ((await worker.reconcileCleanupLane()) > 0) wakeTicketScheduling();
 }
 
 /** Wakes lease finalization after the Provider commits readiness. */

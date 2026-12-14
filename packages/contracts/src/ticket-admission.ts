@@ -26,8 +26,8 @@ export interface PlacedPlatformTicket {
   readonly application: AcceptedTicketApplication;
   /** Identity of the Consumer entitled to the placed Ticket. */
   readonly consumerId: string;
-  /** Absolute end of the queue window. */
-  readonly queueDeadlineMs: number;
+  /** Absolute end of the queue window, or null when waiting has no deadline. */
+  readonly queueDeadlineMs: number | null;
   /** Absolute end of the provision window. */
   readonly provisionDeadlineMs: number;
 }
@@ -81,8 +81,8 @@ export interface AdmissionCommitCommand {
   readonly issued: IssuedTicket;
   readonly prepared: PreparedAdmission;
   readonly frozenSelection: Record<string, unknown>;
-  /** Absolute queue deadline calculated from the accepted policy. */
-  readonly queueDeadlineMs: number;
+  /** Absolute queue deadline calculated from the accepted policy, if any. */
+  readonly queueDeadlineMs: number | null;
   /** Whether the recipient may later grant its own child Tickets. */
   readonly delegable?: boolean;
   /** Authenticated grant and caller idempotency when this is a child. */
@@ -290,7 +290,7 @@ export interface NetworkDenyAdmissionFacts {
 export interface AdmissionCommitFacts {
   readonly consumerId: string;
   readonly consumerVersion: number;
-  readonly maxQueued: number;
+  readonly maxQueued: number | null;
   readonly quotaSnapshot: unknown;
   readonly networkProfileId: string;
   readonly denyRevisionId: string;
@@ -579,7 +579,9 @@ export interface PlacementQuota {
   readonly version: number;
   /** Opaque persisted quota observation echoed back for the atomic write. */
   readonly fence: string;
-  readonly limits: ResourceAmounts & { readonly maxActiveTickets: number };
+  readonly limits: ResourceAmounts & {
+    readonly maxActiveTickets: number | null;
+  };
 }
 
 /** Snapshot needed to check the current blockers for one reservation. */

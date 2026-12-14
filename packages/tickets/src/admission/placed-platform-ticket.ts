@@ -26,7 +26,7 @@ export class PlatformTicketAdmission
             reservation: new TicketLifecycle(issued).reserve(),
             application,
             consumerId,
-            queueDeadlineMs: leaseDeadline(now, application.lease.queueTimeoutSeconds),
+            queueDeadlineMs: application.lease.queueTimeoutSeconds === null ? null : leaseDeadline(now, application.lease.queueTimeoutSeconds),
             provisionDeadlineMs: leaseDeadline(now, application.lease.provisioningTimeoutSeconds),
         };
     }

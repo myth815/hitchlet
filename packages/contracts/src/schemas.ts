@@ -118,6 +118,7 @@ export const RequestedResourcesSchema = z
     scratchMiB: nonnegativeInt.max(1_048_576),
     cpuLimitMillis: positiveInt.max(1_000_000).optional(),
     memoryLimitMiB: positiveInt.max(1_048_576).optional(),
+    limits: ResourceAmountsSchema.optional(),
     scratchEnforcement: z.enum(["required", "best_effort"]).optional(),
     isolation: z.enum(["shared_kernel", "virtual_machine"]).optional(),
     accelerators: z.array(AcceleratorRequirementSchema).optional(),
@@ -410,7 +411,7 @@ const acceptedLeaseSchema: z.ZodType<AcceptedLeaseRequest> = z
   .object({
     requestedSeconds: positiveInt,
     maximumLifetimeSeconds: positiveInt,
-    queueTimeoutSeconds: positiveInt,
+    queueTimeoutSeconds: positiveInt.nullable(),
     provisioningTimeoutSeconds: positiveInt,
     expiryPolicyId: id,
     maximumTtlSeconds: positiveInt,
@@ -522,7 +523,7 @@ const ticketViewObjectSchema = TicketSummarySchema.extend({
       storageProfileRevisionIds: z.array(id),
     })
     .strict(),
-  queueDeadline: utc,
+  queueDeadline: utc.nullable(),
   provisioningDeadline: utc.nullable(),
   lease: LeaseViewSchema.nullable(),
   placement: TicketPlacementViewSchema.nullable(),

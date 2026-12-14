@@ -131,8 +131,8 @@ export interface LeaseRequest {
   readonly requestedSeconds?: number; // 默认 900；最终受消费者政策约束。
   /** 最大总寿命秒数，省略默认 86400。 */
   readonly maximumLifetimeSeconds?: number; // 默认 86400。
-  /** 排队时限秒数，省略默认 1800。 */
-  readonly queueTimeoutSeconds?: number; // 默认 1800。
+  /** 排队时限秒数。省略时采用消费者默认设置。 */
+  readonly queueTimeoutSeconds?: number;
   /** 环境准备时限秒数，省略默认 1200。 */
   readonly provisioningTimeoutSeconds?: number; // 默认 1200。
   /** 到期策略引用，省略由服务端选择当前允许策略。 */
@@ -140,7 +140,10 @@ export interface LeaseRequest {
 }
 
 /** 受理时固定的租期合同；后续调整Consumer配额不改写该票已经接受的上限。 */
-export interface AcceptedLeaseRequest extends Required<LeaseRequest> {
+export interface AcceptedLeaseRequest
+  extends Required<Omit<LeaseRequest, "queueTimeoutSeconds">> {
+  /** 受理时冻结的排队时限，null 表示排队没有时限。 */
+  readonly queueTimeoutSeconds: number | null;
   /** 此票每次续租可请求的最大TTL，秒；expiry仍不得超过renewUntil。 */
   readonly maximumTtlSeconds: number;
 }
@@ -204,8 +207,8 @@ export interface TicketView extends TicketSummary {
     /** 本次固定的存储修订集合。 */
     readonly storageProfileRevisionIds: readonly Id[];
   };
-  /** 排队最晚截止。 */
-  readonly queueDeadline: UtcTimestamp;
+  /** 排队最晚截止，null 表示排队没有时限。 */
+  readonly queueDeadline: UtcTimestamp | null;
   /** 预留后环境准备截止；尚未预留时为 null。 */
   readonly provisioningDeadline: UtcTimestamp | null;
   /** 租约偏好或已确认租约快照，依所属类型区分。 */

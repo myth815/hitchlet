@@ -40,6 +40,8 @@ export interface AcquireNormalizationContext
     readonly maximumTtlSeconds: number;
     /** Maximum seconds allowed over the lifetime of one lease. */
     readonly maximumLifetimeSeconds: number;
+    /** Default queue window for the consumer; null permits waiting without a deadline. */
+    readonly defaultQueueTimeoutSeconds?: number | null;
     /** Optional installation ceiling for waiting in the queue. */
     readonly queueTimeoutSeconds?: number;
     /** Optional installation ceiling for preparing an environment. */
@@ -95,7 +97,16 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         }
     }
 
-    const cpuLimit: number = source.cpuLimitMillis ?? source.cpuMillis;
+    const legacy: ResourceContract["limit"] | undefined = source.limits;
+    if (legacy && (source.cpuLimitMillis !== undefined || source.memoryLimitMiB !== undefined))
+    {
+        throw new RangeError("Choose either legacy execution limits or flat resource limits");
+    }
+    if (legacy)
+    {
+        checkLegacyLimits(legacy);
+    }
+    const cpuLimit: number = source.cpuLimitMillis ?? legacy?.cpuMillis ?? source.cpuMillis;
     const memoryCeiling: number = source.memoryLimitMiB ?? source.memoryMiB;
     if (cpuLimit < source.cpuMillis)
     {
@@ -115,7 +126,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
             field: "resources.memoryLimitMiB", reason: "above_maximum", requested: memoryCeiling, limit: context.resourceMaximums.memoryMiB,
         });
     }
-    const elastic: boolean = cpuLimit !== source.cpuMillis || memoryCeiling !== source.memoryMiB;
+    const elastic: boolean = !legacy && (cpuLimit !== source.cpuMillis || memoryCeiling !== source.memoryMiB);
     if (elastic && (kind !== "container" || !providers.includes("docker")))
     {
         throw new NoMatchingEnvironmentError();
@@ -138,7 +149,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
             memoryMiB: source.memoryMiB,
             scratchMiB: source.scratchMiB,
         },
-        limit: {
+        limit: legacy ? { ...legacy } : {
             cpuMillis: cpuLimit,
             memoryMiB: source.memoryMiB,
             scratchMiB: source.scratchMiB,
@@ -148,10 +159,15 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         isolation: source.isolation ?? (kind === "container" ? "shared_kernel" : "virtual_machine"),
         accelerators: (source.accelerators ?? []).map(copyAccelerator),
     };
+    const defaultQueueTimeout: number | null = context.defaultQueueTimeoutSeconds === undefined
+        ? 1800 : context.defaultQueueTimeoutSeconds;
+    const queueTimeout: number | null = lease?.queueTimeoutSeconds ?? defaultQueueTimeout;
     const acceptedLease: AcceptedAcquireRequest["lease"] = {
         maximumLifetimeSeconds,
         requestedSeconds: boundedSeconds(lease?.requestedSeconds, 900, maximumTtlSeconds, "lease.requestedSeconds"),
-        queueTimeoutSeconds: boundedSeconds(lease?.queueTimeoutSeconds, 1800, context.queueTimeoutSeconds ?? 86_400, "lease.queueTimeoutSeconds"),
+        queueTimeoutSeconds: queueTimeout === null
+            ? null
+            : boundedSeconds(lease?.queueTimeoutSeconds, queueTimeout, context.queueTimeoutSeconds ?? 86_400, "lease.queueTimeoutSeconds"),
         provisioningTimeoutSeconds: boundedSeconds(lease?.provisioningTimeoutSeconds, 1200, context.provisioningTimeoutSeconds ?? 86_400, "lease.provisioningTimeoutSeconds"),
         expiryPolicyId: lease?.expiryPolicyId ?? context.defaultExpiryPolicyId,
         maximumTtlSeconds,
@@ -177,6 +193,30 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         labels: { ...(request.labels ?? {}) },
         ...(request.clientRef === undefined ? {} : { clientRef: request.clientRef }),
     };
+
+    /** Preserves validation and execution caps for the recorded legacy request shape. */
+    function checkLegacyLimits(limits: ResourceContract["limit"]): void
+    {
+        for (const key of ["cpuMillis", "memoryMiB", "scratchMiB"] as const)
+        {
+            if (limits[key] < source[key])
+            {
+                throw new RangeError(`${key} limit must cover the reservation`);
+            }
+            if (limits[key] > context.resourceMaximums[key])
+            {
+                throw new RangeError(`${key} exceeds the authorized maximum`);
+            }
+        }
+        if (limits.scratchMiB !== source.scratchMiB)
+        {
+            throw new RangeError("scratchMiB limit must equal the reservation");
+        }
+        if (kind === "vm" && (limits.cpuMillis !== source.cpuMillis || limits.memoryMiB !== source.memoryMiB))
+        {
+            throw new RangeError("Virtual machine limits must equal the reservation");
+        }
+    }
 }
 
 /**

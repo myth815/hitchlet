@@ -23,7 +23,10 @@ export class RuntimeAgentResponseError extends Error {
 
 /** An authenticated exchange ended before receiving a complete response. */
 export class RuntimeAgentTransportError extends Error {
-  constructor(readonly retryable: boolean) {
+  constructor(
+    readonly retryable: boolean,
+    readonly code?: "CERT_HAS_EXPIRED",
+  ) {
     super("Runtime Agent request failed");
     this.name = "RuntimeAgentTransportError";
   }
@@ -227,6 +230,7 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
               ? error
               : new RuntimeAgentTransportError(
                   transientTransportCodes.has(error.code ?? ""),
+                  error.code === "CERT_HAS_EXPIRED" ? error.code : undefined,
                 ),
           );
         const request = https.request(

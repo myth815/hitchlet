@@ -23,8 +23,15 @@ export const ConsumerAuthorizationSchema = z
   .strict();
 export const ConsumerQuotaSchema = z
   .object({
-    maxQueuedTickets: z.number().int().min(1).max(10000),
-    maxActiveTickets: z.number().int().min(1).max(10000),
+    maxQueuedTickets: z.number().int().min(1).max(10000).nullable(),
+    maxActiveTickets: z.number().int().min(1).max(10000).nullable(),
+    defaultQueueTimeoutSeconds: z
+      .number()
+      .int()
+      .min(1)
+      .max(86_400)
+      .nullable()
+      .optional(),
     maxLeaseTtlSeconds: z.number().int().min(1).max(31536000),
     maxLifetimeSeconds: z.number().int().min(1).max(31536000),
     maxResources: ResourceAmountsSchema,

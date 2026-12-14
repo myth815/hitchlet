@@ -249,8 +249,39 @@ export function ConsumerSetup({
           <div className="admin-grid">
             {(
               [
-                ["maxQueuedTickets", "最大排队票数"],
-                ["maxActiveTickets", "最大活动票数"],
+                ["maxQueuedTickets", "最大排队票数", 10000],
+                ["maxActiveTickets", "最大活动票数", 10000],
+                ["defaultQueueTimeoutSeconds", "默认排队时限（秒）", 86400],
+              ] as const
+            ).map(([key, label, max]) => (
+              <label key={key}>
+                {label}
+                <input
+                  type="number"
+                  min="1"
+                  max={max}
+                  step="1"
+                  placeholder="不限"
+                  value={
+                    form.quota[key] === undefined
+                      ? 1800
+                      : (form.quota[key] ?? "")
+                  }
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      quota: {
+                        ...form.quota,
+                        [key]:
+                          e.target.value === "" ? null : e.target.valueAsNumber,
+                      },
+                    })
+                  }
+                />
+              </label>
+            ))}
+            {(
+              [
                 ["maxLeaseTtlSeconds", "单次 TTL 秒"],
                 ["maxLifetimeSeconds", "最大总寿命秒"],
               ] as const
