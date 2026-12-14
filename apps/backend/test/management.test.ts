@@ -1821,10 +1821,12 @@ it("reports the rejected lease duration on preview, acquire and replay without a
       limit: 1800,
     },
   };
-  await expect(sdk.preview(request)).rejects.toMatchObject({
-    ...problem,
-    operationOutcome: null,
-  });
+  const failure = await sdk.preview(request).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ ...problem, operationOutcome: null });
+  if (!(failure instanceof Error) || !("details" in failure))
+    throw new Error("Expected SDK error details");
+  expect(sdk.parseAdmissionLimit(failure.details)).toEqual(problem.details);
+  expect(sdk.parseAdmissionLimit({})).toBeUndefined();
   expect(
     await f.db.get(
       "SELECT count(*) n FROM idempotency_keys WHERE consumer_id=?",

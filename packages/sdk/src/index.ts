@@ -49,6 +49,10 @@ import { SessionCommands } from "./session.js";
 import { AdminCommands } from "./admin.js";
 import { ManagementSchemas } from "@hitchlet/contracts/admin";
 import { AcquireRequestSchema, type AcquireRequest } from "@hitchlet/contracts";
+import {
+  AdmissionLimitSchema,
+  type AdmissionLimit,
+} from "@hitchlet/contracts/application-errors";
 
 export { ComputeClientError } from "./transport.js";
 export {
@@ -268,6 +272,10 @@ export class HitchletClient implements ComputeClient {
     return this.http.request("/v1/catalog", "GET", undefined, (v) =>
       parseResponse(ManagementSchemas.AuthorizedCatalogSchema, v),
     );
+  }
+  /** Reads typed admission feedback from an HTTP error's details, if present. */
+  parseAdmissionLimit(details: unknown): AdmissionLimit | undefined {
+    return AdmissionLimitSchema.safeParse(details).data;
   }
   /** Read-only feasibility. It does not reserve capacity or change a Ticket. */
   preview(request: AcquireRequest) {
