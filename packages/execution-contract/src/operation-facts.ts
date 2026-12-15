@@ -1,3 +1,5 @@
+import type { DockerFailure } from "@hitchlet/contracts/internal";
+
 /** Durable execution claim and its frozen allocation context. */
 export interface ClaimedOperation {
   /** Claimed operation identity. */
@@ -255,4 +257,16 @@ export interface OperationDeferral {
   readonly diagnostic: string;
   /** Whether native readiness observation is still pending. */
   readonly readinessPending: boolean;
+}
+
+/** Bounded native evidence and its retry or return decision for a tenant allocation. */
+export interface DockerProvisionRecovery {
+  /** Number of confirmed exits that have called for restart. */
+  readonly restartAttempts: number;
+  /** Native evidence bound to the operation that inspected the allocation. */
+  readonly detail: DockerFailure;
+  /** Next automatic restart attempt, if it fits before the original deadline. */
+  readonly retryAtMs: number | null;
+  /** Original allocation cleanup intent when restart is impossible. */
+  readonly cleanupId?: string;
 }

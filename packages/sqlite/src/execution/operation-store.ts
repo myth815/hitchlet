@@ -1,4 +1,5 @@
 import { isIPv4 } from "node:net";
+import { allocatedTerminationEffects } from "../tickets/termination-store.js";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
@@ -36,6 +37,7 @@ import type {
   FrozenProvisionInputs,
   FailedOperationFacts,
   OperationDeferral,
+  DockerProvisionRecovery,
   OperationRetryIntent,
   JournaledResource,
   ProvisionAttemptFacts,
@@ -53,6 +55,19 @@ import {
   storedString,
   textOrNull,
 } from "./operation-facts.js";
+
+/** The old readiness loop observed the exit but never scheduled a restart. */
+function legacyDockerExitDue(now: string): string {
+  return `(kind='allocation.provision' AND deadline_ms>${now}
+    AND json_extract(result_json,'$.awaitedDockerReadiness')=1
+    AND json_extract(result_json,'$.dockerRestartAttempts') IS NULL
+    AND json_extract(result_json,'$.legacyDockerExitObserved') IS NULL
+    AND json_extract(result_json,'$.firstExecutionFailure.provider')='docker'
+    AND json_extract(result_json,'$.firstExecutionFailure.category')='process_exited'
+    AND EXISTS(SELECT 1 FROM allocations a JOIN tickets t ON t.id=a.ticket_id
+      WHERE a.id=operations.allocation_id AND a.desired_state='present'
+        AND a.control_version=operations.control_version AND t.phase='provisioning'))`;
+}
 
 type Row = Record<string, string | number | bigint | null>;
 
@@ -125,8 +140,8 @@ export class SQLiteOperationStore
     now: number,
   ): Promise<string[]> {
     const rows: Row[] = await this.db.all<Row>(
-      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND kind IN ('allocation.provision','allocation.cleanup') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=?) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
-      [this.executionPolicyJson, installationId, epoch, epoch, now, now],
+      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND kind IN ('allocation.provision','allocation.cleanup') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=? OR ${legacyDockerExitDue("?")})) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
+      [this.executionPolicyJson, installationId, epoch, epoch, now, now, now],
     );
     return rows.flatMap((row: Row): string[] =>
       typeof row.id === "string" ? [row.id] : [],
@@ -476,6 +491,8 @@ export class SQLiteOperationStore
         sql: `${operationWriteClock}
           UPDATE operations SET result_json=CASE
               WHEN kind<>'allocation.provision' THEN result_json
+              WHEN ${legacyDockerExitDue("(SELECT now_ms FROM operation_clock)")}
+                THEN json_set(result_json,'$.legacyDockerExitObserved',1)
               WHEN ${requiresCreateJournalSql("intent_json", "result_json")} AND attempt_count=0
                 THEN json_set(COALESCE(result_json,'{}'),'$.requiresCreateJournal',1,'$.createJournalVersion',1)
               ELSE json_set(COALESCE(result_json,'{}'),'$.requiresCreateJournal',${requiresCreateJournalSql("intent_json", "result_json")})
@@ -487,7 +504,7 @@ export class SQLiteOperationStore
              AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=?
              AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1)
                OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))
-             AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=(SELECT now_ms FROM operation_clock))
+             AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=(SELECT now_ms FROM operation_clock) OR ${legacyDockerExitDue("(SELECT now_ms FROM operation_clock)")}))
                OR (state='running' AND locked_until_ms<=(SELECT now_ms FROM operation_clock)))`,
         params: [
           now,
@@ -1364,6 +1381,7 @@ export class SQLiteOperationStore
     operationVersion: number;
     now: number;
     decision: OperationDeferral;
+    dockerRecovery?: DockerProvisionRecovery;
     firstExecutionFailure?: ExecutionFailure &
       Readonly<{
         operationId: string;
@@ -1381,19 +1399,28 @@ export class SQLiteOperationStore
       operationVersion,
       now,
       decision,
+      dockerRecovery,
     } = input;
+    const cleanupId = dockerRecovery?.cleanupId;
     await this.db.batchTransaction([
       {
         kind: "run",
         sql: "UPDATE operations SET state=?,result_json=json_patch(COALESCE(result_json,'{}'),json(?)),next_check_at_ms=?,owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=? WHERE id=? AND owner_token=? AND version=? AND (controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))",
         params: [
-          decision.state,
+          cleanupId ? "cancelled" : decision.state,
           JSON.stringify({
-            code: "operation_pending",
+            code: cleanupId ? "provision_failed" : "operation_pending",
             diagnostic: decision.diagnostic,
-            ...(decision.readinessPending
-              ? { awaitedDockerReadiness: true }
-              : {}),
+            ...(dockerRecovery
+              ? {
+                  awaitedDockerReadiness: null,
+                  awaitedContainerHealthcheck: null,
+                  restartExistingDocker: cleanupId ? null : true,
+                  dockerRestartAttempts: dockerRecovery.restartAttempts,
+                }
+              : decision.readinessPending
+                ? { awaitedDockerReadiness: true, restartExistingDocker: null }
+                : {}),
             ...(input.firstExecutionFailure
               ? { firstExecutionFailure: input.firstExecutionFailure }
               : {}),
@@ -1436,6 +1463,66 @@ export class SQLiteOperationStore
             AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=? AND a.ticket_id=tickets.id AND a.control_version=? AND a.cleanup_status<>'complete')`,
         params: [now, ticketId, allocationId, input.controlVersion],
       },
+      ...(dockerRecovery && ticketId
+        ? [
+            {
+              kind: "run" as const,
+              sql: `INSERT INTO events(aggregate_type,aggregate_id,aggregate_version,event_type,consumer_id,occurred_at_ms,payload_json)
+          SELECT 'ticket',t.id,t.version,'ticket.container_recovery',t.consumer_id,?,json(?)
+          FROM tickets t JOIN allocations a ON a.ticket_id=t.id
+          WHERE t.id=? AND t.phase='provisioning' AND a.id=? AND a.desired_state='present' AND a.control_version=?`,
+              params: [
+                now,
+                JSON.stringify({
+                  operationId,
+                  allocationId,
+                  diagnostic: decision.diagnostic,
+                  failure: dockerRecovery.detail,
+                  attempt: dockerRecovery.restartAttempts,
+                  outcome: cleanupId
+                    ? "returning"
+                    : dockerRecovery.retryAtMs === null
+                      ? "deadline"
+                      : "retry_scheduled",
+                  retryAt:
+                    dockerRecovery.retryAtMs === null
+                      ? null
+                      : new Date(dockerRecovery.retryAtMs).toISOString(),
+                  backoffMs:
+                    dockerRecovery.retryAtMs === null
+                      ? null
+                      : dockerRecovery.retryAtMs - now,
+                }),
+                ticketId,
+                allocationId,
+                input.controlVersion,
+              ],
+              expectChanges: 1,
+            },
+          ]
+        : []),
+      ...(cleanupId && ticketId
+        ? [
+            {
+              kind: "run" as const,
+              sql: `UPDATE tickets SET phase='releasing',terminal_reason='provision_failed',cleanup_status='pending',
+          termination_requested_at_ms=?,version=version+1,updated_at_ms=?
+          WHERE id=? AND phase='provisioning'`,
+              params: [now, now, ticketId],
+              expectChanges: 1,
+            },
+            ...allocatedTerminationEffects({
+              ticketId,
+              cleanupId,
+              now,
+              reason: "provision_failed",
+              expectedControlVersion: input.controlVersion,
+              requestHash: createHash("sha256")
+                .update(`${operationId}:provision_failed`)
+                .digest("hex"),
+            }),
+          ]
+        : []),
     ]);
   }
 }

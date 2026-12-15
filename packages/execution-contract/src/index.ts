@@ -235,6 +235,8 @@ export type CreateEffect = Readonly<{
 }>;
 
 export interface ResourceJournal {
+  /** Resume the original native resources after a confirmed exit without replacing any of them. */
+  readonly restartExisting?: true;
   /** Durable unknown intent precedes a Docker create; an existing intent must never resend. */
   beforeCreate?(effect: CreateEffect): Promise<void>;
   /** Check the durable operation fence immediately before each new side effect. */
@@ -270,6 +272,7 @@ export type {
   ClaimedIntegrityAudit,
   ClaimedOperation,
   FrozenProvisionInputs,
+  DockerProvisionRecovery,
   FailedOperationFacts,
   OperationDeferral,
   OperationRetryIntent,

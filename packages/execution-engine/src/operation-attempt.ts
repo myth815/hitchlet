@@ -67,6 +67,8 @@ export interface AllocationAttemptFailure
     readonly waitUntil?: number;
     /** Whether qualification failed and must also enter termination. */
     readonly terminateValidation?: boolean;
+    /** Decision on a confirmed native failure of the original tenant allocation. */
+    readonly dockerRecovery?: "restart" | "return";
 }
 
 /** Effects bound to one claimed operation by the controller. */
@@ -104,7 +106,12 @@ export interface AllocationAttemptEffects
      * @param detail - Safe provider details, when available.
      * @param waitUntil - Existing overall deadline for a pending readiness check.
      */
-    defer(diagnostic: string, detail?: ExecutionFailure, waitUntil?: number): Promise<void>;
+    defer(
+        diagnostic: string,
+        detail?: ExecutionFailure,
+        waitUntil?: number,
+        dockerRecovery?: AllocationAttemptFailure["dockerRecovery"],
+    ): Promise<void>;
 
     /**
      * Converts a provider failure to results understood by the execution engine.
@@ -175,7 +182,7 @@ export async function executeAllocationAttempt(
     catch (error: unknown)
     {
         const failure: AllocationAttemptFailure = effects.classifyFailure(error);
-        await effects.defer(failure.diagnostic, failure.detail, failure.waitUntil);
+        await effects.defer(failure.diagnostic, failure.detail, failure.waitUntil, failure.dockerRecovery);
         if (failure.terminateValidation)
         {
             await effects.terminateValidation();

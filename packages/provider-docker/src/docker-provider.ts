@@ -412,6 +412,7 @@ export class DockerEngineProvider implements ExecutionPort {
       );
     const priorObjects =
       prior.presence === "present" ? prior.evidence.objects : [];
+    this.assertRestartResources(plan, journal, priorObjects);
     const priorNetwork = priorObjects.find(
       (item) => item.kind === "network_policy",
     );
@@ -644,9 +645,12 @@ export class DockerEngineProvider implements ExecutionPort {
         networkId,
       )
     )
-      throw new Error(
-        "Existing Docker container no longer matches its frozen contract",
-      );
+      throw new DockerRequestError({
+        provider: "docker",
+        stage: "container_inspect",
+        category: "configuration_mismatch",
+        reasonCode: "container_frozen_contract_mismatch",
+      });
 
     // Identity, engine and actual bindings are inspected before the host rule
     // is installed. Container remains stopped until the agent acknowledges it.
@@ -812,6 +816,29 @@ export class DockerEngineProvider implements ExecutionPort {
     return image;
   }
 
+  /** Recovery may start original resources only, once a complete inventory proves they still exist. */
+  private assertRestartResources(
+    plan: ProvisionPlan,
+    journal: ResourceJournal,
+    objects: readonly OwnedResource[],
+  ): void {
+    if (!journal.restartExisting) return;
+    const count = (kind: OwnedResource["kind"]): number =>
+      objects.filter((resource) => resource.kind === kind).length;
+    const members = plan.containerGroup ? containerMembers(plan).length : 1;
+    if (
+      count("network_policy") !== 1 ||
+      count("container") !== members ||
+      count("volume") !== members
+    )
+      throw new DockerRequestError({
+        provider: "docker",
+        stage: "container_inspect",
+        category: "configuration_mismatch",
+        reasonCode: "container_recovery_resources_missing",
+      });
+  }
+
   private async createGroup(
     plan: ProvisionPlan,
     journal: ResourceJournal,
@@ -827,6 +854,7 @@ export class DockerEngineProvider implements ExecutionPort {
     if (prior.presence === "unknown")
       throw new Error("Cannot resume group with unknown ownership");
     const objects = prior.presence === "present" ? prior.evidence.objects : [];
+    this.assertRestartResources(plan, journal, objects);
     const priorNetwork = objects.find((o) => o.kind === "network_policy");
     const createdNetwork = priorNetwork
       ? { Id: priorNetwork.id }
@@ -981,9 +1009,12 @@ export class DockerEngineProvider implements ExecutionPort {
           networkId,
         )
       )
-        throw new Error(
-          "Group member differs from frozen image, limits, mounts or network identity",
-        );
+        throw new DockerRequestError({
+          provider: "docker",
+          stage: "container_inspect",
+          category: "configuration_mismatch",
+          reasonCode: "container_frozen_contract_mismatch",
+        });
       await journal.recordCreated(
         this.owned(plan, id, "container", {
           memberName: member.name,

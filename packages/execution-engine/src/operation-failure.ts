@@ -1,4 +1,4 @@
-import type { ExecutionFailure } from "@hitchlet/contracts/internal";
+import type { DockerFailure, ExecutionFailure } from "@hitchlet/contracts/internal";
 import type { ClaimedOperation } from "@hitchlet/execution-contract";
 import type { AllocationAttemptFailure } from "./operation-attempt.js";
 
@@ -53,6 +53,27 @@ export function classifyAttemptFailure(
                     : "container_healthcheck_unhealthy",
                 detail: evidence.detail,
                 terminateValidation: true,
+            };
+        }
+    }
+    if (operation.kind === "allocation.provision" && typeof operation.ticketId === "string" &&
+        evidence?.detail.provider === "docker")
+    {
+        const failure: DockerFailure = evidence.detail;
+        if (failure.category === "process_exited")
+        {
+            return {
+                diagnostic: "container_process_exited",
+                detail: failure,
+                dockerRecovery: failure.containerState === "dead" ? "return" : "restart",
+            };
+        }
+        if (operation.result.restartExistingDocker === true && failure.category === "configuration_mismatch")
+        {
+            return {
+                diagnostic: failure.reasonCode ?? "container_recovery_configuration_mismatch",
+                detail: failure,
+                dockerRecovery: "return",
             };
         }
     }

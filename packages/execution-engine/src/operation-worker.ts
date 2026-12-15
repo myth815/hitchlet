@@ -434,8 +434,8 @@ export class OperationWorker
         controlCurrent: op.controlVersion === op.allocationControlVersion,
         beforeDeadline: op.deadlineMs > now,
         allowCreate,
-        containerReadinessPending:
-          op.result.awaitedDockerReadiness === true || op.result.awaitedContainerHealthcheck === true,
+        containerReadinessPending: op.result.restartExistingDocker !== true &&
+          (op.result.awaitedDockerReadiness === true || op.result.awaitedContainerHealthcheck === true),
         requireOwnershipFence: creationJournalRequired(op.result),
       },
       {
@@ -458,6 +458,7 @@ export class OperationWorker
         create: async () =>
         {
           await this.options.execution.create(plan, {
+            ...(op.result.restartExistingDocker === true && { restartExisting: true }),
             beforeCreate: (effect: CreateEffect) =>
               this.dependencies.store.beforeCreate({
                 operationId: op.id,
@@ -713,10 +714,22 @@ export class OperationWorker
     diagnostic: string = "operation_not_ready",
     failure?: ExecutionFailure,
     readinessDeadline?: number,
+    dockerRecovery?: AllocationAttemptFailure["dockerRecovery"],
   ): Promise<void>
   {
     const now: number = this.now();
     const attempt: number = op.attemptCount;
+    const previousRestarts: unknown = op.result.dockerRestartAttempts;
+    const restartAttempts: number = typeof previousRestarts === "number" ? previousRestarts + 1 : 1;
+    const decision = OperationRecovery.defer(
+      dockerRecovery === "restart" ? restartAttempts : attempt,
+      now,
+      diagnostic,
+      readinessDeadline,
+    );
+    const retryAtMs: number | null = dockerRecovery === "restart" && decision.nextCheckAtMs < op.deadlineMs
+      ? decision.nextCheckAtMs
+      : null;
     await this.dependencies.store.deferOperation({
       operationId: op.id,
       allocationId: op.allocationId,
@@ -728,12 +741,17 @@ export class OperationWorker
       token,
       operationVersion: op.version,
       now,
-      decision: OperationRecovery.defer(
-        attempt,
-        now,
-        diagnostic,
-        readinessDeadline,
-      ),
+      decision: dockerRecovery === "restart"
+        ? { ...decision, nextCheckAtMs: retryAtMs ?? op.deadlineMs }
+        : decision,
+      ...(dockerRecovery && failure?.provider === "docker" && {
+        dockerRecovery: {
+          detail: failure,
+          restartAttempts,
+          retryAtMs,
+          ...(dockerRecovery === "return" && { cleanupId: randomUUID() }),
+        },
+      }),
       ...(failure && op.result.firstExecutionFailure === undefined
         ? {
             firstExecutionFailure: {

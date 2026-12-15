@@ -18,6 +18,7 @@ import {
   type RuntimeToolPackAction,
 } from "@hitchlet/contracts/internal";
 import { afterEach, expect, it, vi } from "vitest";
+import { withCommandDeadline } from "../src/command-exec.js";
 import {
   clearStagedToolEntries,
   createLocalToolServer,
@@ -241,6 +242,41 @@ it("rechecks probes when the same container starts a different workload", async 
   expect(await session.ready()).toBe(false);
   await session.mount();
   expect(await session.ready()).toBe(true);
+});
+
+it("starts the same container again after the socket creator's command has expired", async () => {
+  const session = await fixture(false);
+  const creation = new AbortController();
+  await withCommandDeadline(
+    Date.now() + 25_000,
+    async () => {
+      session.server.listen(0, "127.0.0.1");
+      await once(session.server, "listening");
+    },
+    creation.signal,
+  );
+  const address = session.server.address();
+  if (!address || typeof address === "string")
+    throw new Error("Fixture listener unavailable");
+  const call = (action: string, tool: string) =>
+    fetch(`http://127.0.0.1:${address.port}/tool`, {
+      method: "POST",
+      body: JSON.stringify({ action, tool }),
+    });
+  try {
+    expect((await call("mount", "sample")).status).toBe(200);
+    expect((await call("ready", "hitchlet")).status).toBe(200);
+    creation.abort();
+    session.workload.pid = 456;
+    session.workload.startedAt = "restarted";
+    expect(await session.ready()).toBe(false);
+    expect((await call("mount", "sample")).status).toBe(200);
+    expect((await call("ready", "hitchlet")).status).toBe(200);
+    expect(await session.ready()).toBe(true);
+  } finally {
+    session.server.closeAllConnections();
+    await new Promise<void>((resolve) => session.server.close(() => resolve()));
+  }
 });
 
 it("revokes optional aliases from the previous workload before admitting its restart", async () => {

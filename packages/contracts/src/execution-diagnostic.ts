@@ -32,6 +32,8 @@ export const DockerFailureSchema = z
         "bridge_contract_mismatch",
         "container_identity_mismatch",
         "container_process_exited",
+        "container_recovery_resources_missing",
+        "container_frozen_contract_mismatch",
         "container_running_unverified",
         "container_network_mode_mismatch",
         "container_network_attachment_mismatch",
@@ -54,6 +56,7 @@ export const DockerFailureSchema = z
       ])
       .optional(),
     exitCode: z.number().int().optional(),
+    exitedAt: z.iso.datetime().optional(),
     oomKilled: z.boolean().optional(),
     statusCode: z.number().int().min(100).max(599).optional(),
   })

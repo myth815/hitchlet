@@ -105,6 +105,10 @@ export function assertContainerRunning(
   if (state.Running === true) return;
   const status = state.Status;
   const exited = status === "exited" || status === "dead";
+  const finishedAt =
+    exited && typeof state.FinishedAt === "string"
+      ? Date.parse(state.FinishedAt)
+      : NaN;
   const knownState =
     status === "created" ||
     status === "running" ||
@@ -125,6 +129,9 @@ export function assertContainerRunning(
     typeof state.ExitCode === "number" &&
     Number.isSafeInteger(state.ExitCode)
       ? { exitCode: state.ExitCode }
+      : {}),
+    ...(Number.isFinite(finishedAt) && finishedAt > 0
+      ? { exitedAt: new Date(finishedAt).toISOString() }
       : {}),
     ...(exited && typeof state.OOMKilled === "boolean"
       ? { oomKilled: state.OOMKilled }

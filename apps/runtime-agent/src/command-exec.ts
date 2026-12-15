@@ -63,10 +63,13 @@ export async function withToolRequestDeadline<T>(
   response.once("close", cancel);
   if (response.destroyed) cancel();
   try {
-    return await withCommandDeadline(
-      Date.now() + 25_000,
+    // A server accepted this request after the command that opened its socket.
+    return await commandScope.run(
+      {
+        deadlineMs: Date.now() + 25_000,
+        signal: controller.signal,
+      },
       work,
-      controller.signal,
     );
   } finally {
     response.off("close", cancel);

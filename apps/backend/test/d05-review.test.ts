@@ -6,6 +6,9 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
+import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
+import { OperationRecovery } from "@hitchlet/execution-engine";
+import { TicketLifecycle } from "@hitchlet/tickets";
 import { createTicketService } from "../dist/bootstrap/tickets/tickets.js";
 import { createTicketQueries } from "../dist/bootstrap/tickets/queries.js";
 import { createLeaseService } from "../dist/bootstrap/tickets/leases.js";
@@ -94,6 +97,136 @@ async function fixture() {
     },
   };
 }
+
+it("records an original Docker exit, promotes only a confirmed retry, and releases the same allocation on terminal recovery", async () => {
+  const f = await fixture();
+  const ticket = await f.tickets.acquire(f.consumerId, "confirmed-exit", {
+    image: { versionId: f.versionId },
+    resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+    networkProfileId: f.networkProfileId,
+    lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600 },
+  });
+  await f.tickets.reserveNext();
+  const row = (await f.storage.get<{
+    installation_id: string;
+    controller_epoch: number;
+  }>("SELECT installation_id,controller_epoch FROM installations"))!;
+  const operation = (await f.storage.get<{ id: string }>(
+    "SELECT o.id FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE a.ticket_id=?",
+    [ticket.ticketId],
+  ))!;
+  const store = new SQLiteOperationStore(f.storage, {
+    docker: true,
+    simulator: false,
+  });
+  const lifecycle = (await store.readTicketLifecycle(ticket.ticketId))!;
+  const now = Date.now();
+  await store.markProvisioning(
+    new TicketLifecycle(lifecycle).beginProvisioning(),
+    now,
+  );
+  const exit = {
+    provider: "docker" as const,
+    stage: "readiness" as const,
+    category: "process_exited" as const,
+    containerState: "exited" as const,
+    exitCode: 1,
+  };
+  await f.storage.run(
+    `UPDATE operations SET state='failed',attempt_count=8,next_check_at_ms=?,
+    result_json=json_object('awaitedDockerReadiness',json('true'),'createJournalVersion',1,'firstExecutionFailure',json(?)) WHERE id=?`,
+    [now, JSON.stringify(exit), operation.id],
+  );
+  const claim = async (token: string, at: number) =>
+    store.claimOperation({
+      operationId: operation.id,
+      installationId: row.installation_id,
+      epoch: Number(row.controller_epoch),
+      token,
+      now: at,
+    });
+  const first = (await claim("owner", now))!;
+  expect(first.result.awaitedDockerReadiness).toBe(true);
+  const originalLease = (await f.queries.get(f.consumerId, ticket.ticketId))!
+    .lease!;
+  const decision = OperationRecovery.defer(1, now, "container_process_exited");
+  const input = {
+    operationId: first.id,
+    allocationId: first.allocationId,
+    ticketId: ticket.ticketId,
+    controlVersion: first.controlVersion,
+    token: "owner",
+    operationVersion: first.version,
+    now,
+    decision,
+    dockerRecovery: {
+      restartAttempts: 1,
+      detail: exit,
+      retryAtMs: decision.nextCheckAtMs,
+    },
+  };
+  await store.deferOperation(input);
+  expect(await claim("too-soon", now)).toBeUndefined();
+  const events = () =>
+    f.storage.all<{ payload_json: string }>(
+      "SELECT payload_json FROM events WHERE event_type='ticket.container_recovery' AND aggregate_id=? AND consumer_id=? ORDER BY id",
+      [ticket.ticketId, f.consumerId],
+    );
+  expect(
+    (await events()).map((event) => JSON.parse(event.payload_json)),
+  ).toMatchObject([
+    {
+      operationId: first.id,
+      allocationId: first.allocationId,
+      outcome: "retry_scheduled",
+      retryAt: new Date(decision.nextCheckAtMs).toISOString(),
+      backoffMs: 2000,
+    },
+  ]);
+  const retry = (await claim("retry", decision.nextCheckAtMs))!;
+  expect(retry.allocationId).toBe(first.allocationId);
+  expect(retry.result.restartExistingDocker).toBe(true);
+  expect(retry.result.awaitedDockerReadiness).toBeUndefined();
+  const cleanupId = randomUUID();
+  const terminal = {
+    ...input,
+    token: "retry",
+    operationVersion: retry.version,
+    now: decision.nextCheckAtMs,
+    dockerRecovery: {
+      restartAttempts: 1,
+      detail: { ...exit, containerState: "dead" as const },
+      retryAtMs: null,
+      cleanupId,
+    },
+  };
+  await store.deferOperation(terminal);
+  await expect(store.deferOperation(terminal)).rejects.toThrow();
+  expect(await f.queries.get(f.consumerId, ticket.ticketId)).toMatchObject({
+    phase: "releasing",
+    terminalReason: "provision_failed",
+    lease: {
+      id: originalLease.id,
+      generation: originalLease.generation,
+      state: "revoking",
+    },
+  });
+  expect(
+    await f.storage.get(
+      "SELECT state,allocation_id FROM operations WHERE id=?",
+      [cleanupId],
+    ),
+  ).toMatchObject({
+    state: "planned",
+    allocation_id: first.allocationId,
+  });
+  expect(
+    (await events()).map((event) => JSON.parse(event.payload_json)),
+  ).toMatchObject([
+    { outcome: "retry_scheduled" },
+    { outcome: "returning", retryAt: null, backoffMs: null },
+  ]);
+});
 
 async function addPortainerAuditIntent(f: Awaited<ReturnType<typeof fixture>>) {
   const allocation = await f.storage.get<{ allocation_id: string }>(

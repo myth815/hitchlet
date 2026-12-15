@@ -6,6 +6,7 @@ import type {
   ClaimedOperation,
   CreateEffect,
   FrozenProvisionInputs,
+  DockerProvisionRecovery,
   JournaledResource,
   OperationDeferral,
   OperationRetryStore,
@@ -136,6 +137,8 @@ interface DeferredOperation extends ClaimedWrite
   readonly decision: OperationDeferral;
   /** First classified native diagnostic, when one is available. */
   readonly firstExecutionFailure?: FirstExecutionFailure;
+  /** Bounded native evidence and retry decision for the original Ticket. */
+  readonly dockerRecovery?: DockerProvisionRecovery;
 }
 
 /** Image qualification evidence covered by a current execution claim. */
