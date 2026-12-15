@@ -44,7 +44,7 @@ import {
 import { z } from "zod";
 import {
   assertCommandActive,
-  boundedCommandSignal,
+  currentCommandSignal,
   finishCommandCleanup,
   runFixedCommand,
   withCommandDeadline,
@@ -342,7 +342,7 @@ export async function verifyImage(
     throw new Error("Tool package must be an immutable root-owned image");
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(file, {
-    signal: boundedCommandSignal(20_000),
+    signal: currentCommandSignal(),
   }))
     hash.update(chunk);
   const after = await lstat(file, { bigint: true });
@@ -483,16 +483,14 @@ export class RuntimeToolPacks {
         );
       }
     }
-    await this.serialize(() =>
-      withCommandDeadline(Date.now() + 25_000, async () => {
-        try {
-          await this.assertIdentity(this.identity);
-          await this.releaseUnusedPacks();
-        } catch {
-          process.stderr.write("Docker tool cache recovery could not run\n");
-        }
-      }),
-    );
+    await this.serialize(async () => {
+      try {
+        await this.assertIdentity(this.identity);
+        await this.releaseUnusedPacks();
+      } catch {
+        process.stderr.write("Docker tool cache recovery could not run\n");
+      }
+    });
   }
 
   /**
@@ -516,7 +514,7 @@ export class RuntimeToolPacks {
   private enqueue(
     action: RuntimeToolPackAction,
   ): Promise<RuntimeToolPackResult> {
-    return this.serialize(this.run.bind(this, action));
+    return this.serialize(this.apply.bind(this, action));
   }
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
@@ -612,20 +610,8 @@ export class RuntimeToolPacks {
   }
 
   /**
-   * Gives each serialized action an execution budget including disk verification.
-   * @param input - Runtime command to execute.
-   * @returns Verified state of the requested action.
-   */
-  private run(input: RuntimeToolPackAction): Promise<RuntimeToolPackResult> {
-    return withCommandDeadline(
-      Date.now() + 25_000,
-      this.apply.bind(this, input),
-    );
-  }
-
-  /**
    * Executes in the host mount namespace, using only fixed storage and mount paths.
-   * @param action - Validated request within the action deadline.
+   * @param action - Validated request from the tool operation.
    * @returns The exact verified state after applying the action.
    */
   private async assertIdentity(action: ToolIdentity): Promise<void> {
@@ -1173,7 +1159,7 @@ export class RuntimeToolPacks {
       await pipeline(
         createReadStream(file.path),
         createWriteStream(temporary, { flags: "wx", mode: 0o500 }),
-        { signal: boundedCommandSignal(20_000) },
+        { signal: currentCommandSignal() },
       );
       await chmod(temporary, 0o555);
       await verifyImage(temporary, file.digest);

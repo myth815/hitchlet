@@ -18,7 +18,10 @@ import {
   type RuntimeToolPackAction,
 } from "@hitchlet/contracts/internal";
 import { afterEach, expect, it, vi } from "vitest";
-import { withCommandDeadline } from "../src/command-exec.js";
+import {
+  currentCommandDeadlineMs,
+  withCommandDeadline,
+} from "../src/command-exec.js";
 import {
   clearStagedToolEntries,
   createLocalToolServer,
@@ -258,6 +261,11 @@ it("starts the same container again after the socket creator's command has expir
   const address = session.server.address();
   if (!address || typeof address === "string")
     throw new Error("Fixture listener unavailable");
+  const execute = session.execute.getMockImplementation()!;
+  session.execute.mockImplementationOnce(async (command) => {
+    expect(currentCommandDeadlineMs()).toBeUndefined();
+    return execute(command);
+  });
   const call = (action: string, tool: string) =>
     fetch(`http://127.0.0.1:${address.port}/tool`, {
       method: "POST",

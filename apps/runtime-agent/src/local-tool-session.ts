@@ -35,7 +35,7 @@ import {
   finishCommandCleanup,
   FixedCommandFailureError,
   runFixedCommand,
-  withToolRequestDeadline,
+  withToolRequestLifetime,
 } from "./command-exec.js";
 
 const invocation = z
@@ -860,7 +860,7 @@ export function createLocalToolServer(
     }
     try {
       const { attachment: _attachment, ...reply } =
-        await withToolRequestDeadline(response, () =>
+        await withToolRequestLifetime(response, () =>
           serialized(() => apply(input)),
         );
       send(200, reply);

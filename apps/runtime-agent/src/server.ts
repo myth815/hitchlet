@@ -14,7 +14,7 @@ import {
 import { equalSecret } from "./canonical.js";
 import type { NetworkWorker } from "./worker.js";
 import { runtimeFailure } from "./diagnostic.js";
-import { withToolRequestDeadline } from "./command-exec.js";
+import { withToolRequestLifetime } from "./command-exec.js";
 
 export type ServerConfig = Readonly<{
   host: string;
@@ -89,7 +89,7 @@ export async function createRuntimeServer(
             return;
           }
           try {
-            const result = await withToolRequestDeadline(response, () =>
+            const result = await withToolRequestLifetime(response, () =>
               toolPacks.execute(action.data),
             );
             if (response.destroyed) return;

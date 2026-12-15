@@ -5,7 +5,7 @@ import type { ServerResponse } from "node:http";
 
 const execute = promisify(execFile);
 const commandScope = new AsyncLocalStorage<{
-  deadlineMs: number;
+  deadlineMs?: number;
   signal?: AbortSignal | undefined;
 }>();
 const COMMAND_TIMEOUT_MS = 5_000;
@@ -54,7 +54,7 @@ export function withCommandDeadline<T>(
   );
 }
 
-export async function withToolRequestDeadline<T>(
+export async function withToolRequestLifetime<T>(
   response: ServerResponse,
   work: () => Promise<T>,
 ): Promise<T> {
@@ -64,13 +64,7 @@ export async function withToolRequestDeadline<T>(
   if (response.destroyed) cancel();
   try {
     // A server accepted this request after the command that opened its socket.
-    return await commandScope.run(
-      {
-        deadlineMs: Date.now() + 25_000,
-        signal: controller.signal,
-      },
-      work,
-    );
+    return await commandScope.run({ signal: controller.signal }, work);
   } finally {
     response.off("close", cancel);
   }
@@ -87,18 +81,22 @@ export function currentCommandDeadlineMs(): number | undefined {
 
 export function assertCommandActive(): void {
   const scope = commandScope.getStore();
-  if (scope && (scope.signal?.aborted || scope.deadlineMs <= Date.now()))
+  if (
+    scope?.signal?.aborted ||
+    (scope?.deadlineMs !== undefined && scope.deadlineMs <= Date.now())
+  )
     throw new FixedCommandTimeoutError();
 }
 
-export function boundedCommandSignal(fallbackMs: number): AbortSignal {
+/** The current caller controls I/O even when the request has no clock deadline. */
+export function currentCommandSignal(): AbortSignal | undefined {
   assertCommandActive();
   const scope = commandScope.getStore();
-  const remaining = scope ? scope.deadlineMs - Date.now() : fallbackMs;
-  const timeout = AbortSignal.timeout(
-    Math.max(0, Math.min(fallbackMs, remaining)),
+  if (scope?.deadlineMs === undefined) return scope?.signal;
+  const deadline = AbortSignal.timeout(
+    Math.max(0, scope.deadlineMs - Date.now()),
   );
-  return scope?.signal ? AbortSignal.any([scope.signal, timeout]) : timeout;
+  return scope.signal ? AbortSignal.any([scope.signal, deadline]) : deadline;
 }
 
 /** Runs a fixed argv command with a hard kill and no command details in errors. */

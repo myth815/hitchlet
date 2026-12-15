@@ -21,7 +21,7 @@ import {
   type ToolPackOciSource,
 } from "@hitchlet/contracts";
 import { z } from "zod";
-import { boundedCommandSignal } from "./command-exec.js";
+import { currentCommandSignal } from "./command-exec.js";
 import { isMissingToolCachePath } from "./tool-cache.js";
 
 export const toolRegistrySchema = z
@@ -139,7 +139,7 @@ export class ToolRegistry {
           "base64",
         );
     }
-    const signal = boundedCommandSignal(25_000);
+    const signal = currentCommandSignal();
     const fetchBlob = (name: string, accept?: string) =>
       this.request(source.repository, name, headers, signal, accept);
     return { fetchBlob, signal };
@@ -335,7 +335,7 @@ export class ToolRegistry {
     repository: string,
     name: string,
     headers: Record<string, string>,
-    signal: AbortSignal,
+    signal: AbortSignal | undefined,
     accept?: string,
   ): Promise<Response> {
     const response = await this.fetcher(
@@ -343,7 +343,7 @@ export class ToolRegistry {
       {
         headers: accept ? { ...headers, Accept: accept } : headers,
         redirect: "error",
-        signal,
+        ...(signal && { signal }),
       },
     ).catch(() => {
       throw new Error("The approved Registry could not be reached");
