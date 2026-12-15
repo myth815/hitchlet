@@ -20,6 +20,8 @@ export interface ProvisionLifecycleFacts
     readonly allowCreate: boolean;
     /** Whether the existing container is awaiting readiness. */
     readonly containerReadinessPending: boolean;
+    /** A confirmed Docker exit resumes the same reserved resources without a new admission. */
+    readonly restartExisting?: boolean;
     /** Whether the operation requires ownership checks around readiness. */
     readonly requireOwnershipFence: boolean;
 }
@@ -135,7 +137,7 @@ export async function executeProvisionLifecycle(
     if (
         facts.allowCreate &&
         !facts.containerReadinessPending &&
-        (await effects.admissionOpen()) &&
+        (facts.restartExisting || await effects.admissionOpen()) &&
         (inspection.presence === "absent" || inspection.presence === "present")
     )
     {

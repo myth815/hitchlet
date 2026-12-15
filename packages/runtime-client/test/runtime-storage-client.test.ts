@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import https from "node:https";
 import {
+  RuntimeAgentHttpTransport,
   RuntimeAgentTransportError,
   RuntimeNetworkHttpClient,
 } from "@hitchlet/runtime-client";
@@ -66,6 +67,13 @@ beforeAll(async () => {
       const chunks: Buffer[] = [];
       request.on("data", (chunk) => chunks.push(chunk));
       request.on("end", () => {
+        if (request.url === "/v1/tool-pack-actions") {
+          const job = setTimeout(() => {
+            response.writeHead(200).end(JSON.stringify({ ready: true }));
+          }, 100);
+          response.on("close", () => clearTimeout(job));
+          return;
+        }
         if (interrupt) {
           response.writeHead(200, { "content-type": "application/json" });
           response.write('{"pending":"', () => response.destroy());
@@ -276,4 +284,40 @@ describe("authenticated storage receipt clock over real HTTPS", () => {
     expect(Date.now() - start).toBeLessThan(1500);
     drip = false;
   });
+});
+
+it("uses the tool action's authorized deadline instead of the transport default", async () => {
+  const transport = new RuntimeAgentHttpTransport({
+    baseUrl,
+    timeoutMs: 25,
+    loadCredentials: async () => ({
+      token: "fixture-token",
+      ca: cert,
+      cert,
+      key,
+    }),
+  });
+  await expect(
+    transport.exchangeJson(
+      "/v1/tool-pack-actions",
+      {},
+      {
+        deadlineMs: Date.now() + 20 * 60_000,
+      },
+    ),
+  ).resolves.toEqual({ ready: true });
+  await expect(
+    transport.exchangeJson("/v1/tool-pack-actions", {}),
+  ).rejects.toMatchObject({
+    retryable: true,
+  });
+  await expect(
+    transport.exchangeJson(
+      "/v1/tool-pack-actions",
+      {},
+      {
+        deadlineMs: Date.now() - 1,
+      },
+    ),
+  ).rejects.toMatchObject({ retryable: true });
 });

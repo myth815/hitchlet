@@ -31,16 +31,20 @@ export type DockerToolPackTarget = Readonly<{
  * Calls the authenticated fixed Runtime tool route and binds the response to the command.
  * @param transport - Existing mTLS/Bearer Runtime transport.
  * @param action - Request issued for one allocation and Engine.
+ * @param deadlineMs - End of the already authorized allocation or lease action.
  * @returns Verified native mount facts for that action.
  */
 export async function performRuntimeToolPackAction(
   transport: RuntimeAgentJsonTransport,
   action: RuntimeToolPackAction,
+  deadlineMs: number,
 ): Promise<RuntimeToolPackResult> {
   const request: RuntimeToolPackAction =
     runtimeToolPackActionSchema.parse(action);
   const result: RuntimeToolPackResult = runtimeToolPackResultSchema.parse(
-    await transport.exchangeJson("/v1/tool-pack-actions", request),
+    await transport.exchangeJson("/v1/tool-pack-actions", request, {
+      deadlineMs,
+    }),
   );
   const returned: Record<string, unknown> = result;
   if (
@@ -78,7 +82,8 @@ async function resolveToolRuntime(
     );
   const profile = NodeRuntimeConfigSchema.parse(runtime.runtimeProfile);
   return {
-    transport: runtimeAgentTransport(profile, secrets, 30_000, revalidate),
+    transport: runtimeAgentTransport(profile, secrets, undefined, revalidate),
+    deadlineMs: runtime.authorizedUntilMs,
     managedToolSession: runtime.managedToolSession,
     request: {
       requestId: randomUUID(),
@@ -99,19 +104,24 @@ export async function resolveDockerToolPack(
   installationId: string,
   ...[target, toolId, revalidate]: Parameters<ResolveToolPackAtRuntime>
 ): ReturnType<ResolveToolPackAtRuntime> {
-  const { managedToolSession, transport, request } = await resolveToolRuntime(
-    storage,
-    secrets,
-    installationId,
-    target,
-    revalidate,
-  );
+  const { managedToolSession, transport, request, deadlineMs } =
+    await resolveToolRuntime(
+      storage,
+      secrets,
+      installationId,
+      target,
+      revalidate,
+    );
   if (!managedToolSession) return { managed: false };
-  const result = await performRuntimeToolPackAction(transport, {
-    ...request,
-    kind: RuntimeToolPackKind.Resolve,
-    toolId,
-  });
+  const result = await performRuntimeToolPackAction(
+    transport,
+    {
+      ...request,
+      kind: RuntimeToolPackKind.Resolve,
+      toolId,
+    },
+    deadlineMs,
+  );
   if (result.kind !== RuntimeToolPackKind.Resolve || !result.managed)
     throw new Error("The allocation's frozen tool session was not verified");
   return { managed: true, digest: result.release?.digest ?? null };
@@ -141,7 +151,7 @@ export async function attachDockerToolPack(
 ): Promise<
   Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Attach }>
 > {
-  const { transport, request } = await resolveToolRuntime(
+  const { transport, request, deadlineMs } = await resolveToolRuntime(
     storage,
     secrets,
     installationId,
@@ -157,6 +167,7 @@ export async function attachDockerToolPack(
       digest,
       toolId,
     },
+    deadlineMs,
   );
   if (result.kind !== RuntimeToolPackKind.Attach)
     throw new Error("Unexpected tool mount response");
@@ -183,19 +194,23 @@ export async function detachDockerToolPack(
 ): Promise<
   Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Detach }>
 > {
-  const { transport, request } = await resolveToolRuntime(
+  const { transport, request, deadlineMs } = await resolveToolRuntime(
     storage,
     secrets,
     installationId,
     target,
     revalidate,
   );
-  const result = await performRuntimeToolPackAction(transport, {
-    ...request,
-    requestId: operationId,
-    kind: RuntimeToolPackKind.Detach,
-    toolId,
-  }).catch((error: unknown) => {
+  const result = await performRuntimeToolPackAction(
+    transport,
+    {
+      ...request,
+      requestId: operationId,
+      kind: RuntimeToolPackKind.Detach,
+      toolId,
+    },
+    deadlineMs,
+  ).catch((error: unknown) => {
     if (
       error instanceof RuntimeAgentResponseError &&
       error.diagnostic?.category === "tool_busy"

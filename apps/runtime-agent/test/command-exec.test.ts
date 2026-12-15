@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import {
   FixedCommandTimeoutError,
   runFixedCommand,
   withCommandDeadline,
+  withToolRequestLifetime,
 } from "../src/command-exec.js";
 
 const directories: string[] = [];
@@ -65,3 +67,35 @@ it("does not misclassify maxBuffer termination as a deadline timeout", async () 
     exitCode: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
   });
 });
+
+it(
+  "allows a tool-owned native command to finish under its caller lifetime",
+  { timeout: 10_000 },
+  async () => {
+    const server = createServer((_, response) => {
+      void withToolRequestLifetime(response, () =>
+        runFixedCommand(process.execPath, [
+          "-e",
+          'setTimeout(() => process.stdout.write("done"), 5200);',
+        ]),
+      ).then(
+        (result) => response.end(result.stdout),
+        () => response.writeHead(500).end(),
+      );
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw Error("Expected loopback listener");
+    try {
+      const result = await fetch("http://127.0.0.1:" + address.port);
+      expect(result.status).toBe(200);
+      expect(await result.text()).toBe("done");
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);

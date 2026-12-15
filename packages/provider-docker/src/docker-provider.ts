@@ -105,9 +105,14 @@ type RuntimeAccess = Readonly<{
 
 type Json = Record<string, unknown>;
 
-class FrozenStorageSourceChangedError extends Error {
+class FrozenStorageSourceChangedError extends DockerRequestError {
   constructor() {
-    super("Frozen storage source changed");
+    super({
+      provider: "docker",
+      stage: "readiness",
+      category: "configuration_mismatch",
+      reasonCode: "container_frozen_contract_mismatch",
+    });
   }
 }
 
@@ -395,7 +400,7 @@ export class DockerEngineProvider implements ExecutionPort {
   ): Promise<readonly OwnedResource[]> {
     assertDockerRecipe(plan);
     if (plan.containerGroup) return this.createGroup(plan, journal);
-    await this.assertStorageCapacity(plan);
+    if (!journal.restartExisting) await this.assertStorageCapacity(plan);
     await this.assertMounts(plan);
     await journal.assertActive?.();
     const runtime = await this.runtime(plan, true);
@@ -492,39 +497,11 @@ export class DockerEngineProvider implements ExecutionPort {
     });
     await journal.recordCreated(volumeResource);
 
-    const local = await this.request(runtime, "GET", "info");
-    const architecture = dockerArchitecture(local.Architecture);
-    await this.verifyDistributionArtifact(
+    const image = await this.provisionImage(
       runtime,
-      plan.artifact.ref,
-      plan.artifact.digest,
-      architecture,
+      plan,
+      journal.restartExisting === true,
     );
-    let image = await this.inspectImage(
-      runtime,
-      plan.artifact.ref,
-      plan.artifact.digest,
-      architecture,
-    );
-    if (!image) {
-      await this.pullImage(runtime, plan.artifact.ref);
-      await this.verifyDistributionArtifact(
-        runtime,
-        plan.artifact.ref,
-        plan.artifact.digest,
-        architecture,
-      );
-      image = await this.inspectImage(
-        runtime,
-        plan.artifact.ref,
-        plan.artifact.digest,
-        architecture,
-      );
-    }
-    if (!image)
-      throw new Error(
-        "Pinned artifact digest is not present on the selected Engine",
-      );
 
     const portBindings = bindingsFor(plan);
     const exposed = Object.fromEntries(
@@ -726,7 +703,7 @@ export class DockerEngineProvider implements ExecutionPort {
         networkPlan.expectedRulesetHash,
       );
     }
-    await this.assertStorageCapacity(plan);
+    if (!journal.restartExisting) await this.assertStorageCapacity(plan);
     await this.assertMounts(plan);
     await journal.assertActive?.();
     if (record(inspectedContainer.State).Running !== true)
@@ -736,6 +713,7 @@ export class DockerEngineProvider implements ExecutionPort {
         `containers/${encodeURIComponent(containerId)}/start`,
         undefined,
         [304],
+        this.provisionTimeLeft(plan),
       );
     const started = await this.request(
       runtime,
@@ -775,44 +753,30 @@ export class DockerEngineProvider implements ExecutionPort {
     return [completedNetwork, volumeResource, containerResource, ...references];
   }
 
-  private async groupImage(
+  private async provisionImage(
     runtime: RuntimeAccess,
-    member: ProvisionPlan,
+    plan: ProvisionPlan,
+    restartExisting: boolean,
   ): Promise<Json> {
     const architecture = dockerArchitecture(
       (await this.request(runtime, "GET", "info")).Architecture,
     );
-    await this.verifyDistributionArtifact(
-      runtime,
-      member.artifact.ref,
-      member.artifact.digest,
-      architecture,
-    );
-    let image = await this.inspectImage(
-      runtime,
-      member.artifact.ref,
-      member.artifact.digest,
-      architecture,
-    );
-    if (!image) {
-      await this.pullImage(runtime, member.artifact.ref);
-      await this.verifyDistributionArtifact(
-        runtime,
-        member.artifact.ref,
-        member.artifact.digest,
-        architecture,
-      );
-      image = await this.inspectImage(
-        runtime,
-        member.artifact.ref,
-        member.artifact.digest,
-        architecture,
-      );
+    const { ref, digest } = plan.artifact;
+    if (!restartExisting)
+      await this.verifyDistributionArtifact(runtime, ref, digest, architecture);
+    let image = await this.inspectImage(runtime, ref, digest, architecture);
+    if (!image && !restartExisting) {
+      await this.pullImage(runtime, plan);
+      await this.verifyDistributionArtifact(runtime, ref, digest, architecture);
+      image = await this.inspectImage(runtime, ref, digest, architecture);
     }
     if (!image)
-      throw new Error(
-        "Pinned member image is unavailable on the selected Engine",
-      );
+      throw new DockerRequestError({
+        provider: "docker",
+        stage: "image_inspect",
+        category: "configuration_mismatch",
+        reasonCode: "container_frozen_contract_mismatch",
+      });
     return image;
   }
 
@@ -844,7 +808,7 @@ export class DockerEngineProvider implements ExecutionPort {
     journal: ResourceJournal,
   ): Promise<readonly OwnedResource[]> {
     const members = containerMembers(plan);
-    await this.assertStorageCapacity(plan);
+    if (!journal.restartExisting) await this.assertStorageCapacity(plan);
     await this.assertMounts(plan);
     await journal.assertActive?.();
     const runtime = await this.runtime(plan, true),
@@ -943,7 +907,11 @@ export class DockerEngineProvider implements ExecutionPort {
     for (const member of members) {
       const memberVolumeName =
         member.name === "gateway" ? stateVolumeName : volumeName;
-      const image = await this.groupImage(runtime, member.plan);
+      const image = await this.provisionImage(
+        runtime,
+        member.plan,
+        journal.restartExisting === true,
+      );
       const nativeName = memberNativeName(name, member.name);
       const priorContainer = objects.find(
         (o) => o.kind === "container" && o.details?.memberName === member.name,
@@ -1097,6 +1065,7 @@ export class DockerEngineProvider implements ExecutionPort {
           `containers/${encodeURIComponent(c.id)}/start`,
           undefined,
           [304],
+          this.provisionTimeLeft(plan),
         );
       const started = await this.request(
         runtime,
@@ -2331,12 +2300,25 @@ export class DockerEngineProvider implements ExecutionPort {
     return runtime;
   }
 
+  /** Long native writes share the allocation's frozen deadline. */
+  private provisionTimeLeft(plan: ProvisionPlan): number {
+    const remaining = plan.deadlineMs - Date.now();
+    if (remaining <= 0)
+      throw new DockerRequestError({
+        provider: "docker",
+        stage: "docker_request",
+        category: "timeout",
+      });
+    return remaining;
+  }
+
   private async request(
     runtime: RuntimeAccess,
     method: string,
     path: string,
     body?: unknown,
     allowed: readonly number[] = [],
+    timeoutMs = 15_000,
   ): Promise<Json> {
     if (method !== "GET") await this.assertEngineIdentity(runtime);
     const stage = requestStage(path, method);
@@ -2349,7 +2331,7 @@ export class DockerEngineProvider implements ExecutionPort {
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        timeoutMs: 15_000,
+        timeoutMs,
       })
       .catch((error: unknown) => {
         throw new DockerRequestError({
@@ -2445,12 +2427,16 @@ export class DockerEngineProvider implements ExecutionPort {
       );
   }
 
-  private async pullImage(runtime: RuntimeAccess, ref: string): Promise<void> {
+  private async pullImage(
+    runtime: RuntimeAccess,
+    plan: ProvisionPlan,
+  ): Promise<void> {
+    const { ref } = plan.artifact;
     await this.assertEngineIdentity(runtime);
     const response = await runtime.transport.send({
       method: "POST",
       path: `images/create?fromImage=${encodeURIComponent(ref)}`,
-      timeoutMs: 300_000,
+      timeoutMs: this.provisionTimeLeft(plan),
     });
     if (!response.ok || !response.body)
       throw new Error(`Pinned Docker image pull failed (${response.status})`);

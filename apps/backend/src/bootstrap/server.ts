@@ -759,8 +759,9 @@ async function resolveDockerRuntime(
       action: import("@hitchlet/contracts/internal").RuntimeToolPackAction,
     ) =>
       performRuntimeToolPackAction(
-        runtimeAgentTransport(runtimeProfile, secrets, 30_000),
+        runtimeAgentTransport(runtimeProfile, secrets),
         action,
+        plan.deadlineMs,
       ),
   };
 }

@@ -434,6 +434,7 @@ export class OperationWorker
         controlCurrent: op.controlVersion === op.allocationControlVersion,
         beforeDeadline: op.deadlineMs > now,
         allowCreate,
+        restartExisting: op.result.restartExistingDocker === true,
         containerReadinessPending: op.result.restartExistingDocker !== true &&
           (op.result.awaitedDockerReadiness === true || op.result.awaitedContainerHealthcheck === true),
         requireOwnershipFence: creationJournalRequired(op.result),

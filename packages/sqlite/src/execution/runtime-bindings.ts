@@ -13,6 +13,7 @@ import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import type { ClaimedImageCacheOperation } from "@hitchlet/images";
 import type { Storage } from "../index.js";
 import { parseJson } from "../admin-row-values.js";
+import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
 
 type VmRuntimeRow = Readonly<{
   installation_id: string;
@@ -433,6 +434,7 @@ export class SQLiteRuntimeBindings {
         nativeEngineId: string;
         runtimeProfile: unknown;
         managedToolSession: boolean;
+        authorizedUntilMs: number;
       }
     | undefined
   > {
@@ -440,10 +442,13 @@ export class SQLiteRuntimeBindings {
       native_id: string;
       config_json: string;
       managed_session: number | bigint | null;
+      authorized_until_ms: number | bigint | null;
     }>(
       `SELECT ri.native_id,n.config_json,
-         json_type(o.intent_json,'$.runtimeConfig.runtimeProfile.toolSession')='object' AS managed_session
+         json_type(o.intent_json,'$.runtimeConfig.runtimeProfile.toolSession')='object' AS managed_session,
+         min(l.expires_at_ms,COALESCE(${delegatedAuthorityUntilSql("a.ticket_id")},l.expires_at_ms)) AS authorized_until_ms
        FROM allocations a
+       JOIN leases l ON l.allocation_id=a.id AND l.generation=a.generation AND l.state='active'
        JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id
        JOIN runtime_identities ri ON ri.id=n.runtime_identity_id
        JOIN managed_resources m ON m.allocation_id=a.id AND m.generation=a.generation
@@ -467,13 +472,15 @@ export class SQLiteRuntimeBindings {
     if (
       !row ||
       typeof row.native_id !== "string" ||
-      typeof row.config_json !== "string"
+      typeof row.config_json !== "string" ||
+      row.authorized_until_ms === null
     )
       return undefined;
     return {
       nativeEngineId: row.native_id,
       runtimeProfile: parseJson(row.config_json).runtimeProfile,
       managedToolSession: Number(row.managed_session) === 1,
+      authorizedUntilMs: Number(row.authorized_until_ms),
     };
   }
 

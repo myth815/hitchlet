@@ -71,11 +71,16 @@ export type RuntimeAgentJsonPath =
   | "/v1/hyperv/actions"
   | "/v1/hyperv/facts";
 
+/** A transport interval for observations or an already authorized operation deadline. */
+export type RuntimeAgentExchangeTiming =
+  | number
+  | Readonly<{ deadlineMs: number }>;
+
 export type RuntimeAgentJsonTransport = Readonly<{
   exchangeJson(
     path: RuntimeAgentJsonPath,
     payload: unknown,
-    timeoutMs?: number,
+    timing?: RuntimeAgentExchangeTiming,
   ): Promise<unknown>;
 }>;
 
@@ -149,7 +154,7 @@ export type RuntimeNetworkClientConfig = Readonly<{
 export type RuntimeAgentHttpTransportConfig = Readonly<{
   baseUrl: string;
   loadCredentials: () => Promise<RuntimeNetworkCredentials>;
-  timeoutMs: number;
+  timeoutMs?: number | undefined;
 }>;
 /** Authenticated, nonce-bound response plus a local receipt clock. The remote
  * observedAtMs is diagnostic only; capacity age is measured from receivedAtMs. */
@@ -194,13 +199,13 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
     this.baseUrl = new URL(config.baseUrl);
     if (this.baseUrl.protocol !== "https:")
       throw new Error("Runtime Agent URL must use HTTPS");
-    assertTimeout(config.timeoutMs);
+    if (config.timeoutMs !== undefined) assertTimeout(config.timeoutMs);
   }
 
   async exchangeJson(
     path: RuntimeAgentJsonPath,
     payload: unknown,
-    timeoutMs = this.config.timeoutMs,
+    timing: RuntimeAgentExchangeTiming | undefined = this.config.timeoutMs,
   ): Promise<unknown> {
     if (
       ![
@@ -215,11 +220,16 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
       ].includes(path)
     )
       throw new Error("Runtime Agent route is unsupported");
-    assertTimeout(timeoutMs);
-    const exchangeDeadline = Date.now() + timeoutMs;
+    if (timing === undefined)
+      throw new TypeError("Runtime exchange requires its caller timing");
+    if (typeof timing === "number") assertTimeout(timing);
+    const exchangeDeadline =
+      typeof timing === "number" ? Date.now() + timing : timing.deadlineMs;
+    if (!Number.isSafeInteger(exchangeDeadline))
+      throw new RangeError("Invalid Runtime action deadline");
     const credentials = await this.config.loadCredentials();
     const remainingMs = exchangeDeadline - Date.now();
-    if (remainingMs < 1) throw new Error("Runtime Agent request timed out");
+    if (remainingMs < 1) throw new RuntimeAgentTransportError(true);
     const body = Buffer.from(JSON.stringify(payload));
     const target = new URL(path, this.baseUrl);
     const response = await new Promise<{ status: number; body: Buffer }>(
@@ -245,7 +255,7 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
               "content-type": "application/json",
               "content-length": body.byteLength,
             },
-            timeout: remainingMs,
+            ...(remainingMs <= 2_147_483_647 && { timeout: remainingMs }),
           },
           (res) => {
             const chunks: Buffer[] = [];
@@ -275,7 +285,17 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         );
         const onTimeout = () =>
           request.destroy(new RuntimeAgentTransportError(true));
-        const deadline = setTimeout(onTimeout, remainingMs);
+        let deadline: ReturnType<typeof setTimeout>;
+        function waitForDeadline(): void {
+          const remaining = exchangeDeadline - Date.now();
+          if (remaining <= 0) onTimeout();
+          else
+            deadline = setTimeout(
+              waitForDeadline,
+              Math.min(remaining, 2_147_483_647),
+            );
+        }
+        waitForDeadline();
         request.once("close", () => clearTimeout(deadline));
         request.on("timeout", onTimeout);
         request.on("error", fail);

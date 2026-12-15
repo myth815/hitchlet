@@ -144,3 +144,20 @@ it("does not make readiness decisions while a create effect remains unresolved",
     expect(f.calls).toEqual(["begin", "record", "defer:create_effect_outcome_unknown"]);
     expect(f.effects.ready).not.toHaveBeenCalled();
 });
+
+it("restarts the confirmed original allocation without requesting new admission", async () =>
+{
+    const f: ReturnType<typeof fixture> = fixture({
+        inspect: vi.fn<ProvisionLifecycleEffects["inspect"]>().mockResolvedValue(present),
+        admissionOpen: vi.fn(async () => false),
+    });
+    await executeProvisionLifecycle({...facts,restartExisting:true},f.effects);
+    expect(f.calls).toEqual(["begin","create","record","fence","ready","fence","complete-tenant"]);
+    expect(f.effects.admissionOpen).not.toHaveBeenCalled();
+
+    const unknown: ReturnType<typeof fixture> = fixture({
+        inspect: vi.fn(async () => ({ presence:"unknown", reason:"inventory_incomplete" })),
+    });
+    await executeProvisionLifecycle({...facts,restartExisting:true},unknown.effects);
+    expect(unknown.effects.create).not.toHaveBeenCalled();
+});

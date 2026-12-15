@@ -76,7 +76,10 @@ const operationWriteClock = `WITH operation_clock(now_ms) AS MATERIALIZED (
   SELECT max(?, ${sqliteCurrentTimeMs})
 )`;
 
-// A provider may create only while the same allocation, node, and runtime are eligible.
+const restartingDocker =
+  "json_type(operations.result_json,'$.dockerRestartAttempts') IS NOT NULL";
+
+// The original allocation authority also fences a restart. New placement and scratch admission apply only to creation.
 const provisionAdmissionFence = `EXISTS (
      SELECT 1 FROM allocations a
       WHERE a.id=operations.allocation_id AND a.desired_state='present' AND a.control_version=operations.control_version
@@ -86,13 +89,15 @@ const provisionAdmissionFence = `EXISTS (
           SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id
           JOIN provider_connections pc ON pc.id=n.provider_connection_id
            WHERE n.id=a.node_id
-             AND n.admission='enabled' AND m.admission='enabled' AND m.observed_power='on' AND n.observed_health='healthy'
+             AND (n.admission='enabled' OR (${restartingDocker} AND n.admission='draining'))
+             AND (m.admission='enabled' OR (${restartingDocker} AND m.admission='draining'))
+             AND m.observed_power='on' AND n.observed_health='healthy'
              AND n.observed_at_ms<=(SELECT now_ms FROM operation_clock)
              AND n.observed_at_ms+${NODE_OBSERVATION_MAX_AGE_MS}>(SELECT now_ms FROM operation_clock) AND pc.enabled=1
         )
    )
    AND EXISTS (SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL)
-   AND NOT EXISTS (
+   AND (${restartingDocker} OR NOT EXISTS (
      SELECT 1 FROM allocations a JOIN nodes n ON n.id=a.node_id
       WHERE a.id=operations.allocation_id AND json_extract(n.config_json,'$.executionMode')='docker'
         AND NOT EXISTS (
@@ -101,7 +106,7 @@ const provisionAdmissionFence = `EXISTS (
              AND json_extract(d.value,'$.observedAtMs')<=(SELECT now_ms FROM operation_clock)
              AND json_extract(d.value,'$.observedAtMs')+30000>=(SELECT now_ms FROM operation_clock)
              AND json_extract(d.value,'$.availableMiB')-json_extract(d.value,'$.reserveMiB')>=json_extract(a.resource_contract_json,'$.request.scratchMiB'))
-   )
+   ))
    AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`;
 
 // An ancestor's cleanup cannot occupy a claim slot until its child contracts settle.
@@ -557,7 +562,7 @@ export class SQLiteOperationStore
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `${operationWriteClock} UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),?,json(?)) WHERE id=? AND kind='allocation.provision' AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock) AND deadline_ms>(SELECT now_ms FROM operation_clock) AND ${provisionAdmissionFence} AND json_extract(result_json,'$.createJournalVersion')=1 AND json_type(result_json,?) IS NULL`,
+        sql: `${operationWriteClock} UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),?,json(?)) WHERE id=? AND kind='allocation.provision' AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock) AND deadline_ms>(SELECT now_ms FROM operation_clock) AND NOT (${restartingDocker}) AND ${provisionAdmissionFence} AND json_extract(result_json,'$.createJournalVersion')=1 AND json_type(result_json,?) IS NULL`,
         params: [
           input.now,
           path,

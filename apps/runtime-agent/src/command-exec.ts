@@ -7,6 +7,7 @@ const execute = promisify(execFile);
 const commandScope = new AsyncLocalStorage<{
   deadlineMs?: number;
   signal?: AbortSignal | undefined;
+  requestOwned?: true;
 }>();
 const COMMAND_TIMEOUT_MS = 5_000;
 
@@ -45,6 +46,7 @@ export function withCommandDeadline<T>(
   return commandScope.run(
     {
       deadlineMs: Math.min(deadlineMs, parent?.deadlineMs ?? deadlineMs),
+      ...(parent?.requestOwned && { requestOwned: true }),
       signal:
         parent?.signal && signal
           ? AbortSignal.any([parent.signal, signal])
@@ -64,7 +66,10 @@ export async function withToolRequestLifetime<T>(
   if (response.destroyed) cancel();
   try {
     // A server accepted this request after the command that opened its socket.
-    return await commandScope.run({ signal: controller.signal }, work);
+    return await commandScope.run(
+      { signal: controller.signal, requestOwned: true },
+      work,
+    );
   } finally {
     response.off("close", cancel);
   }
@@ -109,22 +114,22 @@ export async function runFixedCommand(
   }> = {},
 ): Promise<{ stdout: string; stderr: string }> {
   assertCommandActive();
-  const remaining = currentCommandDeadlineMs();
-  const timeout = Math.floor(
-    Math.min(
-      COMMAND_TIMEOUT_MS,
-      remaining === undefined ? COMMAND_TIMEOUT_MS : remaining - Date.now(),
-    ),
-  );
-  if (timeout <= 0) throw new FixedCommandTimeoutError();
+  const scope = commandScope.getStore();
+  const remaining =
+    scope?.deadlineMs === undefined ? undefined : scope.deadlineMs - Date.now();
+  const timeout = scope?.requestOwned
+    ? remaining
+    : Math.min(COMMAND_TIMEOUT_MS, remaining ?? COMMAND_TIMEOUT_MS);
+  if (timeout !== undefined && timeout <= 0)
+    throw new FixedCommandTimeoutError();
 
   try {
     return await execute(binary, [...args], {
       ...options,
       maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
-      timeout,
+      ...(timeout !== undefined && { timeout }),
       killSignal: "SIGKILL",
-      signal: commandScope.getStore()?.signal,
+      signal: scope?.signal,
     });
   } catch (error) {
     const commandError = error as {

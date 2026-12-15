@@ -71,7 +71,7 @@ export function runtimeClient(
 export function runtimeAgentTransport(
   profile: RuntimeAgentProfile,
   secrets: SecretReader,
-  timeoutMs: number,
+  timeoutMs?: number,
   revalidateAccess?: () => Promise<void>,
 ) {
   return new RuntimeAgentHttpTransport({
