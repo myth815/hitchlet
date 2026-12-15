@@ -429,6 +429,7 @@ export class DockerEngineProvider implements ExecutionPort {
     const network = priorNetwork
       ? { Id: priorNetwork.id }
       : await this.createNative(
+          plan.deadlineMs,
           journal,
           runtime,
           "network_policy",
@@ -468,6 +469,7 @@ export class DockerEngineProvider implements ExecutionPort {
     const volume = priorVolume
       ? { Name: priorVolume.id }
       : await this.createNative(
+          plan.deadlineMs,
           journal,
           runtime,
           "volume",
@@ -516,6 +518,7 @@ export class DockerEngineProvider implements ExecutionPort {
     const container = priorContainer
       ? { Id: priorContainer.id }
       : await this.createNative(
+          plan.deadlineMs,
           journal,
           runtime,
           "container",
@@ -713,7 +716,7 @@ export class DockerEngineProvider implements ExecutionPort {
         `containers/${encodeURIComponent(containerId)}/start`,
         undefined,
         [304],
-        this.provisionTimeLeft(plan),
+        plan.deadlineMs,
       );
     const started = await this.request(
       runtime,
@@ -823,6 +826,7 @@ export class DockerEngineProvider implements ExecutionPort {
     const createdNetwork = priorNetwork
       ? { Id: priorNetwork.id }
       : await this.createNative(
+          plan.deadlineMs,
           journal,
           runtime,
           "network_policy",
@@ -867,6 +871,7 @@ export class DockerEngineProvider implements ExecutionPort {
     ]) {
       if (!objects.some((o) => o.kind === "volume" && o.id === v.name))
         await this.createNative(
+          plan.deadlineMs,
           journal,
           runtime,
           "volume",
@@ -926,6 +931,7 @@ export class DockerEngineProvider implements ExecutionPort {
       const container = priorContainer
         ? { Id: priorContainer.id }
         : await this.createNative(
+            plan.deadlineMs,
             journal,
             runtime,
             "container",
@@ -1065,7 +1071,7 @@ export class DockerEngineProvider implements ExecutionPort {
           `containers/${encodeURIComponent(c.id)}/start`,
           undefined,
           [304],
-          this.provisionTimeLeft(plan),
+          plan.deadlineMs,
         );
       const started = await this.request(
         runtime,
@@ -1323,6 +1329,7 @@ export class DockerEngineProvider implements ExecutionPort {
   }
 
   private async createNative(
+    deadlineMs: number,
     journal: ResourceJournal,
     runtime: RuntimeAccess,
     kind: CreateEffect["kind"],
@@ -1340,7 +1347,7 @@ export class DockerEngineProvider implements ExecutionPort {
       ...(key === undefined ? {} : { key }),
     });
     // A timeout, transport error or unclassified rejection remains unknown. Never infer non-execution from it.
-    return this.request(runtime, "POST", path, body);
+    return this.request(runtime, "POST", path, body, [], deadlineMs);
   }
 
   async inspect(plan: ProvisionPlan): Promise<Inspection> {
@@ -1949,6 +1956,7 @@ export class DockerEngineProvider implements ExecutionPort {
   }
 
   async revokeStop(plan: ProvisionPlan): Promise<void> {
+    plan.cleanupAuthorization?.liveClaim?.signal.throwIfAborted();
     const runtime = await this.runtime(plan);
     const inspection = await this.inspect(plan);
     if (inspection.presence === "unknown")
@@ -2089,6 +2097,7 @@ export class DockerEngineProvider implements ExecutionPort {
       return this.cleanupReceipt(plan, resource, "not_applicable"); // Complete inventory confirms this journaled object is already absent.
     if (current && !matchesResource(current, resource))
       throw new Error("Docker resource ownership changed before deletion");
+    plan.cleanupAuthorization?.liveClaim?.signal.throwIfAborted();
     if (resource.kind === "container")
       await this.request(
         runtime,
@@ -2301,8 +2310,8 @@ export class DockerEngineProvider implements ExecutionPort {
   }
 
   /** Long native writes share the allocation's frozen deadline. */
-  private provisionTimeLeft(plan: ProvisionPlan): number {
-    const remaining = plan.deadlineMs - Date.now();
+  private provisionTimeLeft(deadlineMs: number): number {
+    const remaining = deadlineMs - Date.now();
     if (remaining <= 0)
       throw new DockerRequestError({
         provider: "docker",
@@ -2318,9 +2327,11 @@ export class DockerEngineProvider implements ExecutionPort {
     path: string,
     body?: unknown,
     allowed: readonly number[] = [],
-    timeoutMs = 15_000,
+    deadlineMs?: number,
   ): Promise<Json> {
     if (method !== "GET") await this.assertEngineIdentity(runtime);
+    const timeoutMs =
+      deadlineMs === undefined ? 15_000 : this.provisionTimeLeft(deadlineMs);
     const stage = requestStage(path, method);
     const response = await runtime.transport
       .send({
@@ -2436,7 +2447,7 @@ export class DockerEngineProvider implements ExecutionPort {
     const response = await runtime.transport.send({
       method: "POST",
       path: `images/create?fromImage=${encodeURIComponent(ref)}`,
-      timeoutMs: this.provisionTimeLeft(plan),
+      timeoutMs: this.provisionTimeLeft(plan.deadlineMs),
     });
     if (!response.ok || !response.body)
       throw new Error(`Pinned Docker image pull failed (${response.status})`);
@@ -2676,7 +2687,10 @@ export class DockerEngineProvider implements ExecutionPort {
     network: RuntimeNetworkPlan,
     kind: RuntimeNetworkCommand["kind"],
   ): Promise<RuntimeNetworkResult> {
-    if (!Number.isSafeInteger(plan.deadlineMs) || plan.deadlineMs <= this.now())
+    const claim = plan.cleanupAuthorization?.liveClaim;
+    claim?.signal.throwIfAborted();
+    const deadlineMs = claim ? await claim.renew() : plan.deadlineMs;
+    if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= this.now())
       throw new Error("Network operation deadline has expired");
     const metadata = {
       installationId: plan.identity.installationId,
@@ -2688,7 +2702,7 @@ export class DockerEngineProvider implements ExecutionPort {
       generation: plan.identity.generation,
       controlVersion: plan.identity.controlVersion,
       controllerEpoch: runtime.controllerEpoch,
-      deadline: new Date(plan.deadlineMs).toISOString(),
+      deadline: new Date(deadlineMs).toISOString(),
       plan: network,
     };
     if (kind === "network.ensure")

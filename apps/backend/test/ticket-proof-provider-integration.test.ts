@@ -490,7 +490,8 @@ async function fixture(
     auditMounts?: (
       mounts: RuntimeStorageResult["mounts"],
     ) => RuntimeStorageResult["mounts"];
-    releaseTools?: () => void;
+    releaseTools?: () => void | Promise<void>;
+    cleanupLane?: AbortSignal;
     gatewayMissingTun?: boolean;
     gatewayForwardingDisabled?: boolean;
   } = { loseGatewayCreateResponse: false },
@@ -780,7 +781,7 @@ async function fixture(
       });
     }
     if (action.kind === RuntimeToolPackKind.Release) {
-      faults.releaseTools?.();
+      await faults.releaseTools?.();
       expect(
         [...transport.containers.values()].some(
           (container) =>
@@ -854,6 +855,7 @@ async function fixture(
   });
   const worker = createOperationWorker({
     storage,
+    ...(faults.cleanupLane && { cleanupLane: faults.cleanupLane }),
     execution,
     installationId: installation.installation_id,
     now: clock,
@@ -2863,6 +2865,86 @@ it.each(["native_missing", "storage_changed"] as const)(
     );
   },
 );
+
+it("keeps slow tool cleanup off dispatch and releases the original capacity beyond the first claim window", async () => {
+  const enteredRelease = Promise.withResolvers<void>();
+  const completeRelease = Promise.withResolvers<void>();
+  const readCleanup = (f: Awaited<ReturnType<typeof fixture>>) =>
+    f.storage.get<{
+      state: string;
+      attempt_count: bigint;
+      locked_until_ms: bigint | null;
+    }>(
+      "SELECT state,attempt_count,locked_until_ms FROM operations WHERE kind='allocation.cleanup'",
+    );
+  const releaseTools = vi.fn(() => {
+    enteredRelease.resolve();
+    return completeRelease.promise;
+  });
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: ["node@24.22.3"] },
+    cleanupLane: new AbortController().signal,
+    releaseTools,
+  });
+  const lease = f.ready.lease!;
+  await f.tickets.cancel(f.ready.id, f.consumerId, "consumer_cancel", {
+    expectedGeneration: lease.generation,
+  });
+  await f.worker.reconcile();
+  expect(await readCleanup(f)).toMatchObject({
+    state: "planned",
+    attempt_count: 0n,
+  });
+
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const cleanup = f.worker.reconcileCleanupLane();
+  try {
+    await Promise.race([
+      enteredRelease.promise,
+      cleanup.then(() => {
+        throw new Error("Cleanup did not reach the tool release");
+      }),
+    ]);
+    const initial = await readCleanup(f);
+    for (const elapsedMs of [10_000, 10_000, 10_000]) {
+      f.advance(elapsedMs);
+      await vi.advanceTimersByTimeAsync(elapsedMs);
+      const renewed = await readCleanup(f);
+      expect(Number(renewed?.locked_until_ms)).toBeGreaterThan(
+        f.clock() + 20_000,
+      );
+    }
+    f.advance(2_000);
+    expect(f.clock()).toBeGreaterThan(Number(initial?.locked_until_ms));
+    await f.worker.reconcile();
+    expect(await readCleanup(f)).toMatchObject({
+      state: "running",
+      attempt_count: 1n,
+    });
+  } finally {
+    completeRelease.resolve();
+    await cleanup;
+    vi.useRealTimers();
+  }
+
+  expect(releaseTools).toHaveBeenCalledOnce();
+  expect(await readCleanup(f)).toMatchObject({
+    state: "succeeded",
+    attempt_count: 1n,
+  });
+  expect(
+    await cleanupProofReader(f).read(f.consumerId, f.ready.id, {
+      leaseId: lease.id,
+      generation: lease.generation,
+    }),
+  ).toMatchObject({
+    claimState: "released",
+    providerCleanup: "complete",
+    after: { presence: "absent" },
+  });
+});
 
 it("resumes the original Docker cleanup when authenticated tool release recovers", async () => {
   let expired = false;

@@ -3,7 +3,7 @@ import {
     AllocationCreateCalls,
     executeAllocationAttempt,
 } from "@hitchlet/execution-engine";
-import { recoverExhaustedProvision } from "../src/operation-attempt.js";
+import { recoverExhaustedProvision, withOperationClaim } from "../src/operation-attempt.js";
 import type { Inspection, OwnedResource } from "@hitchlet/execution-contract";
 import type { AllocationAttempt, AllocationAttemptEffects, ExhaustedProvisionEffects } from "../src/operation-attempt.js";
 
@@ -138,4 +138,35 @@ it("defers unresolved exhausted validation after terminating its validation reco
     expect(effects.terminateValidation).toHaveBeenCalledOnce();
     expect(effects.defer).toHaveBeenCalledWith("validation_execution_failed");
     expect(effects.provisionObserved).not.toHaveBeenCalled();
+});
+
+it("keeps a slow operation alive while its owner renews and cancels it when the claim is lost", async () =>
+{
+    vi.useFakeTimers();
+    try
+    {
+        const lost: Error = new Error("Operation claim was lost");
+        const renew: ReturnType<typeof vi.fn<() => Promise<void>>> = vi.fn(async () => undefined);
+        let signal: AbortSignal | undefined;
+        const work: Promise<unknown> = withOperationClaim(renew, async (active: AbortSignal) =>
+        {
+            signal = active;
+            await new Promise<void>((resolve: () => void) => active.addEventListener("abort", () => resolve(), { once: true }));
+            return active.reason;
+        });
+
+        await vi.advanceTimersByTimeAsync(32_000);
+        expect(renew).toHaveBeenCalledTimes(4);
+        expect(signal?.aborted).toBe(false);
+
+        renew.mockRejectedValueOnce(lost);
+        await vi.advanceTimersByTimeAsync(8_000);
+        await expect(work).resolves.toBe(lost);
+        expect(signal?.aborted).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+    }
+    finally
+    {
+        vi.useRealTimers();
+    }
 });

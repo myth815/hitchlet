@@ -143,10 +143,20 @@ export class SQLiteOperationStore
     installationId: string,
     epoch: number,
     now: number,
+    includeCleanup = true,
   ): Promise<string[]> {
     const rows: Row[] = await this.db.all<Row>(
-      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND kind IN ('allocation.provision','allocation.cleanup') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=? OR ${legacyDockerExitDue("?")})) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
-      [this.executionPolicyJson, installationId, epoch, epoch, now, now, now],
+      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND kind IN ('allocation.provision','allocation.cleanup') AND (? OR kind='allocation.provision') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=? OR ${legacyDockerExitDue("?")})) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
+      [
+        includeCleanup ? 1 : 0,
+        this.executionPolicyJson,
+        installationId,
+        epoch,
+        epoch,
+        now,
+        now,
+        now,
+      ],
     );
     return rows.flatMap((row: Row): string[] =>
       typeof row.id === "string" ? [row.id] : [],
@@ -549,6 +559,36 @@ export class SQLiteOperationStore
         expectChanges: 1,
       },
     ]);
+  }
+
+  async renewDockerCleanupClaim(
+    operationId: string,
+    token: string,
+    version: number,
+    now: number,
+  ): Promise<number> {
+    const [row] = (await this.db.batchTransaction([
+      {
+        kind: "get",
+        sql: `${operationWriteClock}
+          UPDATE operations SET locked_until_ms=(SELECT now_ms FROM operation_clock)+30000
+          WHERE id=? AND kind='allocation.cleanup' AND state='running' AND owner_token=? AND version=?
+            AND locked_until_ms>(SELECT now_ms FROM operation_clock)
+            AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
+            AND ${cleanupBranchReadySql}
+            AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id
+              AND a.generation=operations.generation AND a.control_version=operations.control_version
+              AND a.desired_state='absent')
+          RETURNING locked_until_ms`,
+        params: [now, operationId, token, version],
+      },
+    ])) as readonly (Row | undefined)[];
+    if (!row)
+      throw new StorageError(
+        "STORAGE_CAS_FAILED",
+        "Docker cleanup claim is no longer current",
+      );
+    return Number(row.locked_until_ms);
   }
 
   async beforeCreate(input: {

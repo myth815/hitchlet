@@ -32,6 +32,7 @@ import {
   AllocationCreateCalls,
   executeAllocationAttempt,
   recoverExhaustedProvision,
+  withOperationClaim,
   type AllocationAttemptFailure,
 } from "./operation-attempt.js";
 import {
@@ -68,6 +69,8 @@ export interface OperationWorkerOptions
   readonly id?: () => string;
   /** Shared in-process guard, where workers use the same installation. */
   readonly createCalls?: AllocationCreateCalls;
+  /** When installed, this lane owns cleanup and cancels its I/O during Controller shutdown. */
+  readonly cleanupLane?: AbortSignal;
 }
 
 /** Cross-domain effects composed by the application with its atomic transactions. */
@@ -181,6 +184,7 @@ export class OperationWorker
       this.options.installationId,
       this.options.controllerEpoch ?? 1,
       this.now(),
+      this.options.cleanupLane === undefined,
     );
     let worked: number = 0;
     for (const operationId of due)
@@ -302,7 +306,16 @@ export class OperationWorker
           op,
           token,
         ),
-        cleanup: this.cleanup.bind(this, op, token),
+        cleanup: () =>
+        {
+          if (executionMode(op.intent) !== "docker")
+          {
+            return this.cleanup(op, token);
+          }
+          const renew: () => Promise<number> = (): Promise<number> =>
+            this.dependencies.store.renewDockerCleanupClaim(op.id, token, op.version, this.now());
+          return withOperationClaim(renew, (signal: AbortSignal) => this.cleanup(op, token, { renew, signal }), this.options.cleanupLane);
+        },
         defer: this.defer.bind(this, op, token),
         classifyFailure: (error: unknown): AllocationAttemptFailure => classifyAttemptFailure(op, this.dependencies.providerFailure(error)),
         terminateValidation: this.terminateFailedValidation.bind(this, op),
@@ -598,8 +611,13 @@ export class OperationWorker
    * Recovers cleanup by inspecting only the original allocation and its known effects.
    * @param op - Claimed cleanup operation.
    * @param token - Current owner token.
+   * @param liveClaim - Renewable ownership used by the Docker cleanup provider.
    */
-  private async cleanup(op: ClaimedOperation, token: string): Promise<void>
+  private async cleanup(
+    op: ClaimedOperation,
+    token: string,
+    liveClaim?: NonNullable<ProvisionPlan["cleanupAuthorization"]>["liveClaim"],
+  ): Promise<void>
   {
     const createOperation: ProvisionAttemptFacts | undefined = await this.dependencies.store.createOperation(
       op.allocationId,
@@ -618,13 +636,14 @@ export class OperationWorker
       const plan: ProvisionPlan = await this.planner.resolve(op, createOperation.id);
       baseCleanupPlan = {
         ...plan,
-        deadlineMs: this.now() + 30_000,
+        deadlineMs: liveClaim ? await liveClaim.renew() : this.now() + 30_000,
         executionPhase: "cleanup",
         cleanupAuthorization: {
           cleanupOperationId: op.id,
           createOperationId: createOperation.id,
           ownerToken: token,
           operationVersion: op.version,
+          ...(liveClaim && { liveClaim }),
         },
       };
       return baseCleanupPlan;
@@ -670,6 +689,7 @@ export class OperationWorker
     {
       return;
     }
+    liveClaim?.signal.throwIfAborted();
     const completed: boolean = await completeReturn(
       {
         readEnvironmentLifecycle:
@@ -708,6 +728,7 @@ export class OperationWorker
    * @param diagnostic - Stable reason to defer.
    * @param failure - Optional classified provider failure.
    * @param readinessDeadline - Deadline already assigned to a pending readiness observation.
+   * @param dockerRecovery - Decision for the original Docker allocation.
    */
   private async defer(
     op: ClaimedOperation,
@@ -722,7 +743,7 @@ export class OperationWorker
     const attempt: number = op.attemptCount;
     const previousRestarts: unknown = op.result.dockerRestartAttempts;
     const restartAttempts: number = typeof previousRestarts === "number" ? previousRestarts + 1 : 1;
-    const decision = OperationRecovery.defer(
+    const decision: ReturnType<typeof OperationRecovery.defer> = OperationRecovery.defer(
       dockerRecovery === "restart" ? restartAttempts : attempt,
       now,
       diagnostic,

@@ -84,7 +84,7 @@ export type ProvisionPlan = Readonly<{
     network: ProvisionNetwork;
     mounts: readonly ResolvedStorageMount[];
   }>;
-  /** Cleanup has its own short command deadline; the create deadline stays frozen. */
+  /** The create deadline stays frozen when operations use their own cleanup authority. */
   executionPhase?: "provision" | "cleanup" | "observe";
   /** Saved ready evidence supplied only to read-only integrity observation. */
   integritySnapshot?: unknown;
@@ -94,6 +94,11 @@ export type ProvisionPlan = Readonly<{
     createOperationId: string;
     ownerToken: string;
     operationVersion: number;
+    /** Present for Docker cleanup that owns a renewable Controller claim. */
+    liveClaim?: Readonly<{
+      signal: AbortSignal;
+      renew(): Promise<number>;
+    }>;
   }>;
   /** Persisted resources supplied only to cleanup so a missing container does
    * not erase the original network ports/bridge facts needed to revoke rules. */

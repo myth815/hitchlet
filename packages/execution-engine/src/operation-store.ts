@@ -166,9 +166,10 @@ export interface OperationWorkerStore extends OperationRetryStore
    * @param installationId - Installation that owns the operations.
    * @param epoch - Active controller epoch.
    * @param now - Current controller time in epoch milliseconds.
+   * @param includeCleanup - Whether this pass also owns cleanup.
    * @returns Original identifiers in scheduling order.
    */
-  dueOperations(installationId: string, epoch: number, now: number): Promise<readonly string[]>;
+  dueOperations(installationId: string, epoch: number, now: number, includeCleanup: boolean): Promise<readonly string[]>;
 
   /**
    * Enumerates due cleanup operations independently of provisioning.
@@ -236,6 +237,16 @@ export interface OperationWorkerStore extends OperationRetryStore
    * @param now - Current controller time in epoch milliseconds.
    */
   assertProvisionActive(operationId: string, token: string, version: number, now: number): Promise<void>;
+
+  /**
+   * Renews the original Docker cleanup claim.
+   * @param operationId - Original cleanup operation.
+   * @param token - Current owner token.
+   * @param version - Current claim version.
+   * @param now - Current Controller clock in epoch milliseconds.
+   * @returns The renewed claim expiry in epoch milliseconds.
+   */
+  renewDockerCleanupClaim(operationId: string, token: string, version: number, now: number): Promise<number>;
 
   /**
    * Journals create intent before issuing the provider request.

@@ -105,6 +105,7 @@ export interface AllocationAttemptEffects
      * @param diagnostic - Reason for deferral.
      * @param detail - Safe provider details, when available.
      * @param waitUntil - Existing overall deadline for a pending readiness check.
+     * @param dockerRecovery - Decision for the original Docker allocation.
      */
     defer(
         diagnostic: string,
@@ -172,7 +173,7 @@ export async function executeAllocationAttempt(
 
         if (trackFlight)
         {
-            await withProvisionLease(effects.renew, provisionOrInspect.bind(undefined, effects, attempt));
+            await withOperationClaim(effects.renew, provisionOrInspect.bind(undefined, effects, attempt));
         }
         else
         {
@@ -286,21 +287,29 @@ async function provisionOrInspect(effects: AllocationAttemptEffects, attempt: Al
  * Renews the current owner fence while awaiting the provider.
  * @param renew - Revalidates and renews the same operation lease.
  * @param execute - Work protected by the current owner's fence.
- * @remarks A failed renewal stops the heartbeat. The provider result still goes through the existing durable fences.
+ * @param stop - Optional cancellation from the lane owner.
+ * @returns The result from the current claim owner.
+ * @remarks Revocation cancels caller-owned I/O. Durable result fences still apply.
  */
-async function withProvisionLease(renew: () => Promise<void>, execute: () => Promise<void>): Promise<void>
+export async function withOperationClaim<T>(
+    renew: () => Promise<unknown>,
+    execute: (signal: AbortSignal) => Promise<T>,
+    stop?: AbortSignal,
+): Promise<T>
 {
+    stop?.throwIfAborted();
     await renew();
 
-    let pending: Promise<void> | undefined;
-    let failed: unknown;
+    const controller: AbortController = new AbortController();
+    const signal: AbortSignal = stop ? AbortSignal.any([controller.signal, stop]) : controller.signal;
+    let pending: Promise<unknown> | undefined;
 
     /**
      * Renews only after the previous renewal finishes.
      */
     function tick(): void
     {
-        if (!pending && !failed)
+        if (!pending && !signal.aborted)
         {
             pending = renew().catch(markFailure).finally(clearPending);
         }
@@ -312,7 +321,7 @@ async function withProvisionLease(renew: () => Promise<void>, execute: () => Pro
      */
     function markFailure(error: unknown): void
     {
-        failed = error;
+        controller.abort(error);
     }
 
     /**
@@ -327,7 +336,8 @@ async function withProvisionLease(renew: () => Promise<void>, execute: () => Pro
     timer.unref();
     try
     {
-        await execute();
+        signal.throwIfAborted();
+        return await execute(signal);
     }
     finally
     {

@@ -31,20 +31,22 @@ export type DockerToolPackTarget = Readonly<{
  * Calls the authenticated fixed Runtime tool route and binds the response to the command.
  * @param transport - Existing mTLS/Bearer Runtime transport.
  * @param action - Request issued for one allocation and Engine.
- * @param deadlineMs - End of the already authorized allocation or lease action.
+ * @param authority - Original authorization expiry or the active cleanup claimant's signal.
  * @returns Verified native mount facts for that action.
  */
 export async function performRuntimeToolPackAction(
   transport: RuntimeAgentJsonTransport,
   action: RuntimeToolPackAction,
-  deadlineMs: number,
+  authority: number | Readonly<{ signal: AbortSignal }>,
 ): Promise<RuntimeToolPackResult> {
   const request: RuntimeToolPackAction =
     runtimeToolPackActionSchema.parse(action);
   const result: RuntimeToolPackResult = runtimeToolPackResultSchema.parse(
-    await transport.exchangeJson("/v1/tool-pack-actions", request, {
-      deadlineMs,
-    }),
+    await transport.exchangeJson(
+      "/v1/tool-pack-actions",
+      request,
+      typeof authority === "number" ? { deadlineMs: authority } : authority,
+    ),
   );
   const returned: Record<string, unknown> = result;
   if (

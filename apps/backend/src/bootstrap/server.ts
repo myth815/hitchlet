@@ -165,6 +165,7 @@ consoleCredentials = secrets
 let recoveryState: "ready" | "recovering" | "unavailable" = controlsReady
   ? "ready"
   : "recovering";
+const cleanupLane = new AbortController();
 let backgroundLoops: ControllerBackgroundLoops | undefined;
 let app: Awaited<ReturnType<typeof buildApp>> | undefined;
 
@@ -379,6 +380,7 @@ try {
     );
     const worker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
+      cleanupLane: cleanupLane.signal,
       events: ticketEvents,
       storage,
       execution: dispatchedExecution,
@@ -633,6 +635,7 @@ try {
       : {}),
   });
   app.addHook("onClose", async () => {
+    cleanupLane.abort();
     clearInterval(maintenanceTimer);
     await maintenanceRunning;
     await backgroundLoops?.close();
@@ -644,6 +647,7 @@ try {
   backgroundLoops?.start();
   maintenanceTick();
 } catch (error) {
+  cleanupLane.abort();
   await backgroundLoops?.close();
   ticketEvents.dispose();
   await Promise.all(closeHyperVTransports.map((close) => close()));
@@ -761,7 +765,9 @@ async function resolveDockerRuntime(
       performRuntimeToolPackAction(
         runtimeAgentTransport(runtimeProfile, secrets),
         action,
-        plan.deadlineMs,
+        plan.cleanupAuthorization?.liveClaim
+          ? { signal: plan.cleanupAuthorization.liveClaim.signal }
+          : plan.deadlineMs,
       ),
   };
 }
@@ -844,6 +850,7 @@ process.once("SIGTERM", () => {
 try {
   await app!.listen({ host: config.HOST, port: config.PORT });
 } catch (error) {
+  cleanupLane.abort();
   await backgroundLoops?.close();
   await Promise.all(closeHyperVTransports.map((close) => close()));
   await storage.close().catch(() => undefined);

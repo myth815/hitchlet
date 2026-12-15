@@ -144,6 +144,42 @@ function request() {
     mounts: [],
   };
 }
+it("uses the cleanup claim instead of the global HTTPS socket timeout", async () => {
+  const original = https.globalAgent.options.timeout;
+  https.globalAgent.options.timeout = 30;
+  const transport = new RuntimeAgentHttpTransport({
+    baseUrl,
+    loadCredentials: async () => ({
+      token: "fixture-token",
+      ca: cert,
+      cert,
+      key,
+    }),
+  });
+  try {
+    await expect(
+      transport.exchangeJson(
+        "/v1/tool-pack-actions",
+        {},
+        {
+          signal: new AbortController().signal,
+        },
+      ),
+    ).resolves.toEqual({ ready: true });
+    await expect(
+      transport.exchangeJson(
+        "/v1/tool-pack-actions",
+        {},
+        {
+          signal: AbortSignal.timeout(20),
+        },
+      ),
+    ).rejects.toMatchObject({ retryable: true });
+  } finally {
+    https.globalAgent.options.timeout = original;
+  }
+});
+
 describe("authenticated storage receipt clock over real HTTPS", () => {
   it.each([10, 5000, 60000, -60000])(
     "uses controller receipt time with remote sample offset %ims",

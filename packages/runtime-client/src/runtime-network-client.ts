@@ -71,10 +71,11 @@ export type RuntimeAgentJsonPath =
   | "/v1/hyperv/actions"
   | "/v1/hyperv/facts";
 
-/** A transport interval for observations or an already authorized operation deadline. */
+/** Observation interval, fixed authorization expiry, or a renewable caller claim. */
 export type RuntimeAgentExchangeTiming =
   | number
-  | Readonly<{ deadlineMs: number }>;
+  | Readonly<{ deadlineMs: number }>
+  | Readonly<{ signal: AbortSignal }>;
 
 export type RuntimeAgentJsonTransport = Readonly<{
   exchangeJson(
@@ -223,13 +224,29 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
     if (timing === undefined)
       throw new TypeError("Runtime exchange requires its caller timing");
     if (typeof timing === "number") assertTimeout(timing);
+    const signal =
+      typeof timing === "object" && "signal" in timing
+        ? timing.signal
+        : undefined;
     const exchangeDeadline =
-      typeof timing === "number" ? Date.now() + timing : timing.deadlineMs;
-    if (!Number.isSafeInteger(exchangeDeadline))
+      typeof timing === "number"
+        ? Date.now() + timing
+        : "deadlineMs" in timing
+          ? timing.deadlineMs
+          : undefined;
+    if (
+      exchangeDeadline !== undefined &&
+      !Number.isSafeInteger(exchangeDeadline)
+    )
       throw new RangeError("Invalid Runtime action deadline");
+    if (signal?.aborted) throw new RuntimeAgentTransportError(true);
     const credentials = await this.config.loadCredentials();
-    const remainingMs = exchangeDeadline - Date.now();
-    if (remainingMs < 1) throw new RuntimeAgentTransportError(true);
+    const remainingMs =
+      exchangeDeadline === undefined
+        ? undefined
+        : exchangeDeadline - Date.now();
+    if (signal?.aborted || (remainingMs !== undefined && remainingMs < 1))
+      throw new RuntimeAgentTransportError(true);
     const body = Buffer.from(JSON.stringify(payload));
     const target = new URL(path, this.baseUrl);
     const response = await new Promise<{ status: number; body: Buffer }>(
@@ -255,7 +272,11 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
               "content-type": "application/json",
               "content-length": body.byteLength,
             },
-            ...(remainingMs <= 2_147_483_647 && { timeout: remainingMs }),
+            // Node's global Agent otherwise adds its own five-second socket timer.
+            timeout:
+              remainingMs !== undefined && remainingMs <= 2_147_483_647
+                ? remainingMs
+                : 0,
           },
           (res) => {
             const chunks: Buffer[] = [];
@@ -285,20 +306,27 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         );
         const onTimeout = () =>
           request.destroy(new RuntimeAgentTransportError(true));
-        let deadline: ReturnType<typeof setTimeout>;
-        function waitForDeadline(): void {
-          const remaining = exchangeDeadline - Date.now();
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        function waitForDeadline(until: number): void {
+          const remaining = until - Date.now();
           if (remaining <= 0) onTimeout();
           else
             deadline = setTimeout(
-              waitForDeadline,
+              () => waitForDeadline(until),
               Math.min(remaining, 2_147_483_647),
             );
         }
-        waitForDeadline();
-        request.once("close", () => clearTimeout(deadline));
+        request.once("close", () => {
+          clearTimeout(deadline);
+          signal?.removeEventListener("abort", onTimeout);
+        });
         request.on("timeout", onTimeout);
         request.on("error", fail);
+        if (signal) {
+          request.setSocketKeepAlive(true);
+          signal.addEventListener("abort", onTimeout, { once: true });
+        }
+        if (exchangeDeadline !== undefined) waitForDeadline(exchangeDeadline);
         request.end(body);
       },
     );
