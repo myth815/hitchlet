@@ -467,6 +467,7 @@ async function fixture(
     gatewayCapabilities?: string[];
     skipProvision?: boolean;
     skipReserve?: boolean;
+    provisioningTimeoutSeconds?: number;
     dockerBridge?: boolean;
     createdEmptyNetworkId?: boolean;
     createdMissingNetworkId?: boolean;
@@ -865,7 +866,8 @@ async function fixture(
     image: { versionId },
     resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
     networkProfileId: networkId,
-    lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600 },
+    lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600,
+      ...(faults.provisioningTimeoutSeconds !== undefined && {provisioningTimeoutSeconds:faults.provisioningTimeoutSeconds}) },
     ...(accessMode === "none" ? { access: { protocol: "none" as const } } : {}),
     storage: Array.from({ length: referenceCount }, (_, n) => ({
       storageProfileId: profile.id,
@@ -2729,11 +2731,41 @@ it("defers a pending startup without delaying another lease or recreating the or
   expect(f.transport.containers.get(original.Id)).toBe(original);
 });
 
+it("preserves a queued and slowly provisioning original without consumer deadlines", async () => {
+  let startupReady = false;
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    skipReserve: true,
+    toolSession: { required: ["node@24.22.3"] },
+    toolStartupReady: () => startupReady,
+  });
+  f.advance(45 * 60_000);
+  await f.worker.reconcileBeforeScheduling();
+  expect(await f.queries.get(f.consumerId,f.ready.id))
+    .toMatchObject({phase:"queued",queueDeadline:null,provisioningDeadline:null,lease:null});
+  await f.storage.run("UPDATE nodes SET observed_at_ms=?", [f.clock()]);
+  await f.tickets.reserveNext();
+  await f.worker.reconcile();
+  expect(startCalls(f)).toHaveLength(1);
+  expect(await f.queries.get(f.consumerId,f.ready.id))
+    .toMatchObject({phase:"provisioning",provisioningDeadline:null});
+  f.advance(21 * 60_000);
+  await f.storage.run("UPDATE nodes SET observed_at_ms=?", [f.clock()]);
+  startupReady=true;
+  await f.worker.reconcileBeforeScheduling();
+  await f.worker.reconcile();
+  expect(startCalls(f)).toHaveLength(1);
+  expect(await f.queries.get(f.consumerId,f.ready.id))
+    .toMatchObject({phase:"ready",provisioningDeadline:null,lease:{generation:1}});
+});
+
 it("returns a lease whose startup tools remain pending at the provisioning deadline", async () => {
   const f = await fixture(0, "none", true, [], undefined, {
     loseGatewayCreateResponse: false,
     dockerBridge: true,
     skipProvision: true,
+    provisioningTimeoutSeconds: 1200,
     toolSession: { required: ["node@24.22.3"] },
     toolStartupReady: () => false,
   });

@@ -11,7 +11,7 @@ type Command<K extends RuntimeNetworkCommand["kind"]> = Extract<
 /** Narrow boundary used by the Docker Provider to delegate only host firewall work. */
 export interface RuntimeNetworkPort {
   ensure(command: Command<"network.ensure">): Promise<RuntimeNetworkResult>;
-  inspect(command: Command<"network.inspect">): Promise<RuntimeNetworkResult>;
+  inspect(command: Command<"network.inspect">, signal?: AbortSignal): Promise<RuntimeNetworkResult>;
   revoke(command: Command<"network.revoke">): Promise<RuntimeNetworkResult>;
   remove(command: Command<"network.remove">): Promise<RuntimeNetworkResult>;
 }

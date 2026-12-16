@@ -123,7 +123,10 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
       );
   }
 
-  async pullPinned(op: ClaimedImageCacheOperation): Promise<void> {
+  async pullPinned(
+    op: ClaimedImageCacheOperation,
+    signal: AbortSignal,
+  ): Promise<void> {
     const runtime = await this.runtime(op);
     await this.assertEngine(runtime, op.nativeEngineId);
     let response: Response;
@@ -131,7 +134,7 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
       response = await runtime.transport.send({
         method: "POST",
         path: `images/create?fromImage=${encodeURIComponent(op.artifactRef)}`,
-        timeoutMs: 300_000,
+        signal,
       });
     } catch {
       throw new ImageCachePortError(

@@ -1,3 +1,4 @@
+import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
@@ -278,7 +279,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           fingerprint(material.publicKey) !==
             receipt.clientPublicKeyFingerprint ||
           receipt.clientPublicKeyFingerprint !== material.fingerprint ||
-          this.now() >= plan.deadlineMs
+          (plan.deadlineMs !== null && this.now() >= plan.deadlineMs)
         )
           throw Error("Hyper-V observed access facts changed");
         failureReason = "ssh_endpoint_failed";
@@ -293,7 +294,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           clientPublicKeyFingerprint: material.fingerprint,
           guestOs: receipt.guestOs,
           architecture: "amd64",
-          deadlineMs: plan.deadlineMs,
+          deadlineMs: await provisionCommandDeadline(plan),
         });
         if (
           probe.authenticated !== true ||
@@ -303,7 +304,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           probe.scratchWritable !== true ||
           probe.hostKeyFingerprint !== receipt.hostKeyFingerprint ||
           probe.clientPublicKeyFingerprint !== material.fingerprint ||
-          this.now() >= plan.deadlineMs
+          (plan.deadlineMs !== null && this.now() >= plan.deadlineMs)
         )
           throw Error("Hyper-V observed SSH evidence mismatch");
         failureReason = "final_native_recheck_failed";
@@ -427,7 +428,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     if (readback.vm.id !== vmId || !equal(readback.bootstrapReceipt, receipt))
       throw Error("Hyper-V bootstrap readback changed");
     const host = readback.vm.ipv4.find(isIPv4);
-    if (!host || this.now() >= plan.deadlineMs)
+    if (!host || (plan.deadlineMs !== null && this.now() >= plan.deadlineMs))
       throw Error("Hyper-V SSH endpoint is unavailable");
     const endpoint = await this.endpoint(plan, resolved, vmId, host);
     const ssh = await this.options.ssh.verify({
@@ -440,10 +441,10 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       guestOs: request.guestOs,
       architecture: "amd64",
       includeOsRelease: true,
-      deadlineMs: plan.deadlineMs,
+      deadlineMs: await provisionCommandDeadline(plan),
     });
     if (
-      this.now() >= plan.deadlineMs ||
+      (plan.deadlineMs !== null && this.now() >= plan.deadlineMs) ||
       ssh.authenticated !== true ||
       ssh.username !== plan.access.account ||
       ssh.hostKeyFingerprint !== receipt.hostKeyFingerprint ||
@@ -495,9 +496,10 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       this.options.verifyInfrastructure ?? probeHyperVInfrastructure;
     const expires =
       performance.now() +
-      (waitForBoot ? Math.min(75_000, plan.deadlineMs - this.now()) : 0);
+      (waitForBoot ? Math.min(75_000, (plan.deadlineMs ?? Infinity) - this.now()) : 0);
     let current = initial;
     for (;;) {
+      plan.provisionClaim?.signal.throwIfAborted();
       const { id, ipv4, biosUuid, ethernetMac } = current.vm;
       if (id !== initial.vm.id)
         throw Error(
@@ -514,7 +516,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
               hostKeyFingerprint,
               clientPublicKeyFingerprint,
               includeOsRelease: waitForBoot,
-              deadlineMs: plan.deadlineMs,
+              deadlineMs: await provisionCommandDeadline(plan),
             },
             this.now,
           );
@@ -537,7 +539,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
             observation.vm.biosUuid !== biosUuid ||
             observation.vm.ethernetMac !== ethernetMac ||
             !observation.vm.ipv4.includes(host) ||
-            this.now() >= plan.deadlineMs
+            (plan.deadlineMs !== null && this.now() >= plan.deadlineMs)
           )
             throw Error(
               "Hyper-V infrastructure endpoint changed during readiness",
@@ -556,7 +558,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           };
         }
       }
-      if (performance.now() >= expires || this.now() >= plan.deadlineMs)
+      if (performance.now() >= expires || (plan.deadlineMs !== null && this.now() >= plan.deadlineMs))
         throw Error(
           "Hyper-V infrastructure Ubuntu boot did not expose its native Docker Engine",
         );
@@ -662,7 +664,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       vmId,
       guestHost: host,
       profile: resolved.sshRelay,
-      deadlineMs: plan.deadlineMs,
+      deadlineMs: await provisionCommandDeadline(plan),
     });
   }
   private async runtime(plan: ProvisionPlan) {

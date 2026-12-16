@@ -58,7 +58,7 @@ import {
 
 /** The old readiness loop observed the exit but never scheduled a restart. */
 function legacyDockerExitDue(now: string): string {
-  return `(kind='allocation.provision' AND deadline_ms>${now}
+  return `(kind='allocation.provision' AND (deadline_ms IS NULL OR deadline_ms>${now})
     AND json_extract(result_json,'$.awaitedDockerReadiness')=1
     AND json_extract(result_json,'$.dockerRestartAttempts') IS NULL
     AND json_extract(result_json,'$.legacyDockerExitObserved') IS NULL
@@ -79,7 +79,7 @@ const operationWriteClock = `WITH operation_clock(now_ms) AS MATERIALIZED (
 const restartingDocker =
   "json_type(operations.result_json,'$.dockerRestartAttempts') IS NOT NULL";
 
-// The original allocation authority also fences a restart. New placement and scratch admission apply only to creation.
+// The original allocation authority also fences a restart of the same workload.
 const provisionAdmissionFence = `EXISTS (
      SELECT 1 FROM allocations a
       WHERE a.id=operations.allocation_id AND a.desired_state='present' AND a.control_version=operations.control_version
@@ -97,16 +97,6 @@ const provisionAdmissionFence = `EXISTS (
         )
    )
    AND EXISTS (SELECT 1 FROM system_maintenance WHERE paused=0 AND disk_state='healthy' AND recovery_json IS NULL)
-   AND (${restartingDocker} OR NOT EXISTS (
-     SELECT 1 FROM allocations a JOIN nodes n ON n.id=a.node_id
-      WHERE a.id=operations.allocation_id AND json_extract(n.config_json,'$.executionMode')='docker'
-        AND NOT EXISTS (
-          SELECT 1 FROM system_maintenance s,json_each(s.runtime_disks_json) d
-           WHERE d.key=n.id AND json_extract(d.value,'$.state')='healthy'
-             AND json_extract(d.value,'$.observedAtMs')<=(SELECT now_ms FROM operation_clock)
-             AND json_extract(d.value,'$.observedAtMs')+30000>=(SELECT now_ms FROM operation_clock)
-             AND json_extract(d.value,'$.availableMiB')-json_extract(d.value,'$.reserveMiB')>=json_extract(a.resource_contract_json,'$.request.scratchMiB'))
-   ))
    AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`;
 
 // An ancestor's cleanup cannot occupy a claim slot until its child contracts settle.
@@ -550,15 +540,23 @@ export class SQLiteOperationStore
     token: string,
     version: number,
     now: number,
-  ) {
-    await this.db.batchTransaction([
+  ): Promise<number> {
+    const [row] = (await this.db.batchTransaction([
       {
-        kind: "run",
-        sql: `${operationWriteClock} UPDATE operations SET locked_until_ms=(SELECT now_ms FROM operation_clock)+30000 WHERE id=? AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock) AND deadline_ms>(SELECT now_ms FROM operation_clock) AND ${provisionAdmissionFence}`,
+        kind: "get",
+        sql: `${operationWriteClock}
+          UPDATE operations SET locked_until_ms=(SELECT now_ms FROM operation_clock)+30000
+          WHERE id=? AND owner_token=? AND version=? AND state='running'
+            AND locked_until_ms>(SELECT now_ms FROM operation_clock)
+            AND (deadline_ms IS NULL OR deadline_ms>(SELECT now_ms FROM operation_clock))
+            AND ${provisionAdmissionFence}
+          RETURNING CASE WHEN deadline_ms IS NULL THEN locked_until_ms ELSE min(deadline_ms,locked_until_ms) END AS authority_until_ms`,
         params: [now, operationId, token, version],
-        expectChanges: 1,
       },
-    ]);
+    ])) as readonly (Row | undefined)[];
+    if (!row)
+      throw new StorageError("STORAGE_CAS_FAILED", "Provision claim is no longer current");
+    return Number(row.authority_until_ms);
   }
 
   async renewDockerCleanupClaim(
@@ -591,6 +589,37 @@ export class SQLiteOperationStore
     return Number(row.locked_until_ms);
   }
 
+  async renewDockerIntegrityAudit(
+    operationId: string,
+    token: string,
+    version: number,
+    now: number,
+  ): Promise<number> {
+    const [row] = (await this.db.batchTransaction([
+      {
+        kind: "get",
+        sql: `${operationWriteClock}
+          UPDATE operations SET locked_until_ms=(SELECT now_ms FROM operation_clock)+30000
+          WHERE id=? AND kind='allocation.provision' AND state='succeeded' AND owner_token=? AND version=?
+            AND json_extract(intent_json,'$.executionMode')='docker'
+            AND json_extract(result_json,'$.integrity.state')='checking'
+            AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
+            AND locked_until_ms>(SELECT now_ms FROM operation_clock)
+            AND EXISTS(SELECT 1 FROM allocations a
+              LEFT JOIN tickets t ON t.id=a.ticket_id
+              LEFT JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
+              WHERE a.id=operations.allocation_id AND a.generation=operations.generation
+                AND a.control_version=operations.control_version AND a.desired_state='present'
+                AND (t.phase='ready' OR (b.allocation_id IS NOT NULL AND b.release_requested_at_ms IS NULL)))
+          RETURNING locked_until_ms`,
+        params: [now, operationId, token, version],
+      },
+    ])) as readonly (Row | undefined)[];
+    if (!row)
+      throw new StorageError("STORAGE_CAS_FAILED", "Docker integrity audit claim is no longer current");
+    return Number(row.locked_until_ms);
+  }
+
   async beforeCreate(input: {
     operationId: string;
     token: string;
@@ -602,7 +631,7 @@ export class SQLiteOperationStore
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `${operationWriteClock} UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),?,json(?)) WHERE id=? AND kind='allocation.provision' AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock) AND deadline_ms>(SELECT now_ms FROM operation_clock) AND NOT (${restartingDocker}) AND ${provisionAdmissionFence} AND json_extract(result_json,'$.createJournalVersion')=1 AND json_type(result_json,?) IS NULL`,
+        sql: `${operationWriteClock} UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),?,json(?)) WHERE id=? AND kind='allocation.provision' AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock) AND (deadline_ms IS NULL OR deadline_ms>(SELECT now_ms FROM operation_clock)) AND NOT (${restartingDocker}) AND ${provisionAdmissionFence} AND json_extract(result_json,'$.createJournalVersion')=1 AND json_type(result_json,?) IS NULL`,
         params: [
           input.now,
           path,
@@ -656,7 +685,7 @@ export class SQLiteOperationStore
         kind: "run",
         sql: `${operationWriteClock}
           UPDATE tickets SET phase=?,version=version+1,updated_at_ms=(SELECT now_ms FROM operation_clock)
-           WHERE id=? AND phase=? AND version=? AND provision_deadline_ms>(SELECT now_ms FROM operation_clock)
+           WHERE id=? AND phase=? AND version=? AND (provision_deadline_ms IS NULL OR provision_deadline_ms>(SELECT now_ms FROM operation_clock))
              AND COALESCE(${delegatedAuthorityUntilSql("tickets.id")},9223372036854775807)>(SELECT now_ms FROM operation_clock)`,
         params: [now, move.to, move.ticketId, move.from, move.expectedVersion],
         expectChanges: 1,
@@ -900,7 +929,7 @@ export class SQLiteOperationStore
              AND m.observed_power='on'
              AND o.id=? AND o.owner_token=? AND o.version=? AND o.state='running'
              AND o.generation=a.generation AND o.control_version=a.control_version
-             AND o.locked_until_ms>c.now_ms AND o.deadline_ms>c.now_ms
+             AND o.locked_until_ms>c.now_ms AND (o.deadline_ms IS NULL OR o.deadline_ms>c.now_ms)
              AND (o.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
                OR (json_extract(o.intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))
              AND (CASE a.purpose
@@ -913,7 +942,7 @@ export class SQLiteOperationStore
              AND json_extract(COALESCE(t.accepted_contract_json,v.accepted_contract_json,
                    json_extract(o.intent_json,'$.infrastructure')),'$.network.platformDenyRevisionId')=?
              AND (
-               (a.purpose='tenant' AND t.phase IN ('reserved','provisioning') AND t.version=? AND t.provision_deadline_ms>c.now_ms
+               (a.purpose='tenant' AND t.phase IN ('reserved','provisioning') AND t.version=? AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>c.now_ms)
                  AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>c.now_ms)
                OR (a.purpose='validation' AND v.state IN ('queued','running') AND v.version=? AND v.deadline_ms>c.now_ms)
                OR (a.purpose='infrastructure' AND b.allocation_id IS NOT NULL AND b.release_requested_at_ms IS NULL
@@ -1134,11 +1163,11 @@ export class SQLiteOperationStore
           UPDATE operations SET state='succeeded',result_json=json_patch(json_remove(COALESCE(result_json,'{}'),'$.code','$.diagnostic','$.reason'),json(?)),owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
           WHERE id=? AND owner_token=? AND version=? AND state='running'
             AND locked_until_ms>(SELECT now_ms FROM operation_clock)
-            AND deadline_ms>(SELECT now_ms FROM operation_clock)
+            AND (deadline_ms IS NULL OR deadline_ms>(SELECT now_ms FROM operation_clock))
             AND ?>(SELECT now_ms FROM operation_clock)
             AND ?>(SELECT now_ms FROM operation_clock)
             AND EXISTS(SELECT 1 FROM tickets t CROSS JOIN operation_clock c
-              WHERE t.id=? AND t.phase=? AND t.version=? AND t.provision_deadline_ms>c.now_ms
+              WHERE t.id=? AND t.phase=? AND t.version=? AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>c.now_ms)
                 AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>=?
                 AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>c.now_ms)
             AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')
@@ -1245,7 +1274,7 @@ export class SQLiteOperationStore
           UPDATE operations SET state='succeeded',result_json=json_patch(json_remove(COALESCE(result_json,'{}'),'$.code','$.diagnostic','$.reason'),json(?)),owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
           WHERE id=? AND owner_token=? AND version=? AND state='running'
             AND locked_until_ms>(SELECT now_ms FROM operation_clock)
-            AND deadline_ms>(SELECT now_ms FROM operation_clock)
+            AND (deadline_ms IS NULL OR deadline_ms>(SELECT now_ms FROM operation_clock))
             AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')
             AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
         params: [

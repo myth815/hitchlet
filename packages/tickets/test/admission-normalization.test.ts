@@ -32,14 +32,14 @@ const context: AcquireNormalizationContext = {
 };
 
 describe("pure admission normalization", () => {
-  it("does not treat omitted queue/provision defaults as installation hard limits", () => {
+  it("does not add deadlines when neither the consumer nor the installation requests them", () => {
     const {
       queueTimeoutSeconds: _queue,
       provisioningTimeoutSeconds: _provision,
       ...withoutLimits
     } = context;
     expect(normalizeAcquireRequest(request, withoutLimits).lease).toMatchObject(
-      { queueTimeoutSeconds: 1800, provisioningTimeoutSeconds: 1200 },
+      { queueTimeoutSeconds: null, provisioningTimeoutSeconds: null },
     );
     const longer = {
       ...request,
@@ -73,7 +73,7 @@ describe("pure admission normalization", () => {
     expect(accepted.lease).toEqual({
       requestedSeconds: 900,
       maximumLifetimeSeconds: 7200,
-      queueTimeoutSeconds: 600,
+      queueTimeoutSeconds: null,
       provisioningTimeoutSeconds: 300,
       expiryPolicyId: id,
       maximumTtlSeconds: 3600,

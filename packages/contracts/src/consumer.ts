@@ -133,17 +133,19 @@ export interface LeaseRequest {
   readonly maximumLifetimeSeconds?: number; // 默认 86400。
   /** 排队时限秒数。省略时采用消费者默认设置。 */
   readonly queueTimeoutSeconds?: number;
-  /** 环境准备时限秒数，省略默认 1200。 */
-  readonly provisioningTimeoutSeconds?: number; // 默认 1200。
+  /** 环境准备时限秒数。省略表示未请求准备截止。 */
+  readonly provisioningTimeoutSeconds?: number;
   /** 到期策略引用，省略由服务端选择当前允许策略。 */
   readonly expiryPolicyId?: Id;
 }
 
 /** 受理时固定的租期合同；后续调整Consumer配额不改写该票已经接受的上限。 */
 export interface AcceptedLeaseRequest
-  extends Required<Omit<LeaseRequest, "queueTimeoutSeconds">> {
+  extends Required<Omit<LeaseRequest, "queueTimeoutSeconds" | "provisioningTimeoutSeconds">> {
   /** 受理时冻结的排队时限，null 表示排队没有时限。 */
   readonly queueTimeoutSeconds: number | null;
+  /** 受理时冻结的准备时限，null 表示没有准备截止。 */
+  readonly provisioningTimeoutSeconds: number | null;
   /** 此票每次续租可请求的最大TTL，秒；expiry仍不得超过renewUntil。 */
   readonly maximumTtlSeconds: number;
 }

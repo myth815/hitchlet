@@ -1,4 +1,5 @@
 import type { Inspection, OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
+import { withOperationClaim } from "./operation-attempt.js";
 import {
     classifyInfrastructureAudit,
     classifyIntegrityAudit,
@@ -37,6 +38,8 @@ export interface IntegrityAuditClaim
     readonly epoch: number;
     /** Allocation category selecting the infrastructure audit path. */
     readonly kind: "ticket" | "infrastructure";
+    /** Selects observation under the renewable native Docker audit claim. */
+    readonly docker?: true;
     /** Serialized successful provider receipt passed through to provider inspection. */
     readonly integritySnapshot: unknown;
     /** Expected owned-resource manifest decoded from the successful receipt. */
@@ -85,6 +88,8 @@ export interface InfrastructureAuditWrite
 /** Provider and persistence operations bound to the existing audit claim. */
 export interface RuntimeRecoveryEffects
 {
+    /** Cancels work during Controller shutdown. */
+    readonly stop?: AbortSignal;
     /**
      * Reads the current clock in epoch milliseconds.
      * @returns Current time in epoch milliseconds.
@@ -101,6 +106,8 @@ export interface RuntimeRecoveryEffects
      * @returns Semantic claim facts, or undefined when another worker owns it.
      */
     claim(candidate: IntegrityAuditCandidate): Promise<IntegrityAuditClaim | undefined>;
+    /** Revalidates the exact Docker audit, independently of the original create. */
+    renewDockerAudit?(claim: IntegrityAuditClaim): Promise<number>;
     /**
      * Builds the frozen plan from the claimed allocation facts.
      * @param claim - Current audit claim.
@@ -147,7 +154,7 @@ export interface RuntimeRecoveryEffects
 }
 
 /**
- * Scans and reconciles due integrity audits one claimed operation at a time.
+ * Scans and reconciles independently claimed integrity audits.
  * @param effects - Due-scan, claim, provider-inspection, and persistence ports.
  * @returns Number of audit claims acquired during this pass.
  */
@@ -156,15 +163,19 @@ export async function reconcileRuntimeIntegrity(
 ): Promise<number>
 {
     const candidates: readonly IntegrityAuditCandidate[] = await effects.dueCandidates();
-    let worked: number = 0;
-    for (const candidate of candidates)
+    const handled=await Promise.allSettled(candidates.map(reconcile));
+    const errors=handled.flatMap(result=>result.status==="rejected"?[result.reason]:[]);
+    if (errors.length) throw new AggregateError(errors,"Integrity audit reconciliation failed");
+    return handled.filter(result=>result.status==="fulfilled" && result.value).length;
+
+    async function reconcile(candidate:IntegrityAuditCandidate):Promise<boolean>
     {
+        if (effects.stop?.aborted) return false;
         const claim: IntegrityAuditClaim | undefined = await effects.claim(candidate);
         if (!claim)
         {
-            continue;
+            return false;
         }
-        worked += 1;
         if (claim.kind === "infrastructure")
         {
             await reconcileInfrastructure(claim, effects);
@@ -173,8 +184,8 @@ export async function reconcileRuntimeIntegrity(
         {
             await reconcileAllocation(claim, effects);
         }
+        return true;
     }
-    return worked;
 }
 
 /**
@@ -190,8 +201,7 @@ async function reconcileAllocation(
     try
     {
         const basePlan: ProvisionPlan = await effects.plan(claim);
-        const observationPlan: ProvisionPlan = observePlan(basePlan, claim, effects.now());
-        const inspection: Inspection = await effects.inspect(observationPlan);
+        const inspection: Inspection = await inspectAllocation(basePlan, claim, effects);
         let journal: string[] = [];
         let journalComplete: boolean = true;
         let observed: string[] = [];
@@ -265,8 +275,7 @@ async function reconcileInfrastructure(
     try
     {
         const basePlan: ProvisionPlan = await effects.plan(claim);
-        const observationPlan: ProvisionPlan = observePlan(basePlan, claim, effects.now());
-        const inspection: Inspection = await effects.inspect(observationPlan);
+        const inspection: Inspection = await inspectAllocation(basePlan, claim, effects);
         if (
             inspection.presence === "present" &&
             inspection.integrity?.state === "healthy" &&
@@ -307,18 +316,26 @@ async function reconcileInfrastructure(
 }
 
 /**
- * Binds an audit observation to the existing plan, receipt, and bounded deadline.
+ * Binds inspection to the original audit ownership and provider requirements.
  * @param plan - Frozen provision plan for the claimed allocation.
  * @param claim - Receipt snapshot associated with the audit claim.
- * @param now - Current time used to create the observation deadline.
- * @returns Observation-only plan with a fresh bounded deadline.
+ * @param effects - Provider inspection and audit renewal.
+ * @returns Observed provider facts.
  */
-function observePlan(plan: ProvisionPlan, claim: IntegrityAuditClaim, now: number): ProvisionPlan
+function inspectAllocation(plan: ProvisionPlan, claim: IntegrityAuditClaim, effects: RuntimeRecoveryEffects): Promise<Inspection>
 {
-    return {
-        ...plan,
-        deadlineMs: now + 15_000,
-        executionPhase: "observe",
-        integritySnapshot: claim.integritySnapshot,
-    };
+    const observation: ProvisionPlan = { ...plan, executionPhase: "observe", integritySnapshot: claim.integritySnapshot };
+    if (claim.docker)
+    {
+        const renew = effects.renewDockerAudit;
+        if (!renew) throw new Error("Docker observation requires the current audit claim");
+        const renewObservation=()=>renew(claim);
+        return withOperationClaim(renewObservation, async signal =>
+        {
+            const result = await effects.inspect({ ...observation, deadlineMs: null, observationClaim:{renew:renewObservation,signal} });
+            signal.throwIfAborted();
+            return result;
+        }, effects.stop);
+    }
+    return effects.inspect({ ...observation, deadlineMs: effects.now() + 15_000 });
 }

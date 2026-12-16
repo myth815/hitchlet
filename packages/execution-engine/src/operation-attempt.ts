@@ -52,6 +52,7 @@ export interface AllocationAttempt
     readonly attemptCount: number;
     /** Whether this claim requires a durable create ownership journal. */
     readonly requiresCreateJournal: boolean;
+    readonly renewWhileProvisioning?: boolean;
     /** Number of attempts after which to inspect, or null for journal-driven recovery. */
     readonly createAttemptLimit: number | null;
 }
@@ -64,7 +65,7 @@ export interface AllocationAttemptFailure
     /** Provider detail safe to include in the operation history. */
     readonly detail?: ExecutionFailure;
     /** Deadline for the current readiness wait, if applicable. */
-    readonly waitUntil?: number;
+    readonly waitUntil?: number | null;
     /** Whether qualification failed and must also enter termination. */
     readonly terminateValidation?: boolean;
     /** Decision on a confirmed native failure of the original tenant allocation. */
@@ -83,17 +84,17 @@ export interface AllocationAttemptEffects
     /**
      * Revalidates and renews the existing ownership fence without extending the original deadline.
      */
-    renew(): Promise<void>;
+    renew(): Promise<unknown>;
 
     /**
      * Performs or reconciles the original provision operation.
      */
-    provision(): Promise<void>;
+    provision(signal?: AbortSignal): Promise<void>;
 
     /**
      * Inspects actual resources after reaching the provider attempt budget.
      */
-    inspectExhaustedProvision(): Promise<void>;
+    inspectExhaustedProvision(signal?: AbortSignal): Promise<void>;
 
     /**
      * Cleans up or reconciles the original allocation.
@@ -110,7 +111,7 @@ export interface AllocationAttemptEffects
     defer(
         diagnostic: string,
         detail?: ExecutionFailure,
-        waitUntil?: number,
+        waitUntil?: number | null,
         dockerRecovery?: AllocationAttemptFailure["dockerRecovery"],
     ): Promise<void>;
 
@@ -171,7 +172,7 @@ export async function executeAllocationAttempt(
             return;
         }
 
-        if (trackFlight)
+        if (trackFlight || attempt.renewWhileProvisioning)
         {
             await withOperationClaim(effects.renew, provisionOrInspect.bind(undefined, effects, attempt));
         }
@@ -271,15 +272,15 @@ export async function recoverExhaustedProvision(
  * @param effects - Current attempt's actual provider work.
  * @param attempt - Frozen capabilities and attempt count recorded by the durable claim.
  */
-async function provisionOrInspect(effects: AllocationAttemptEffects, attempt: AllocationAttempt): Promise<void>
+async function provisionOrInspect(effects: AllocationAttemptEffects, attempt: AllocationAttempt, signal?: AbortSignal): Promise<void>
 {
     if (attempt.createAttemptLimit !== null && attempt.attemptCount >= attempt.createAttemptLimit)
     {
-        await effects.inspectExhaustedProvision();
+        await effects.inspectExhaustedProvision(signal);
     }
     else
     {
-        await effects.provision();
+        await effects.provision(signal);
     }
 }
 

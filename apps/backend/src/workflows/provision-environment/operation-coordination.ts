@@ -83,11 +83,11 @@ export class OperationLifecycleCoordinator {
     const context = await this.transactions.ticketHandoffContext(
       handoff.ticketId,
     );
-    if (!context || provisionDeadline <= this.now()) return false;
+    if (!context) return false;
     const starts: number = this.now();
     const window: InitialLeaseWindow | undefined =
       this.leaseTiming.openInitialWindow(context.terms, starts);
-    if (!window || starts >= provisionDeadline) return false;
+    if (!window || (provisionDeadline !== null && starts >= provisionDeadline)) return false;
 
     const ticket = new TicketLifecycle(context.ticket).confirmDelivery();
     await this.transactions.completeReady({ ...evidence, ...window }, ticket);
@@ -171,6 +171,11 @@ export class BackendOperationWorker {
   /** Runs the independent cleanup lane. */
   reconcileCleanupLane(): Promise<number> {
     return this.engine.reconcileCleanupLane();
+  }
+
+  /** Refreshes delivered native allocations on the integrity lane. */
+  reconcileIntegrityAudits(): Promise<number> {
+    return this.engine.reconcileIntegrityAudits();
   }
 
   /**

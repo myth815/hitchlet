@@ -212,7 +212,8 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
             now,
             installationId: this.options.installationId ?? null,
             controllerEpoch: this.options.controllerEpoch ?? 1,
-            deadline: this.options.provisioningDeadline(now, ticket.contract.lease.provisioningTimeoutSeconds),
+            deadline: ticket.contract.lease.provisioningTimeoutSeconds === null ? null
+                : this.options.provisioningDeadline(now, ticket.contract.lease.provisioningTimeoutSeconds),
         });
     }
 }

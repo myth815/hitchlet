@@ -1,3 +1,4 @@
+import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
 import {
@@ -119,7 +120,7 @@ export async function resolveHyperVCleanupRuntime(
   const profile = HyperVNodeRuntimeConfigSchema.parse(
     nodeConfig.runtimeProfile,
   );
-  const remainingMs = plan.deadlineMs - now;
+  const remainingMs = (await provisionCommandDeadline(plan)) - now;
   if (remainingMs < 1) throw new Error("HyperV cleanup deadline has expired");
   const facts = await hyperVRuntimeFactsForNode(
     {
@@ -144,7 +145,7 @@ export async function resolveHyperVCleanupRuntime(
       installationId: row.installationId,
       runtimeIdentityId: row.runtimeIdentityId,
       controllerEpoch,
-      deadlineMs: plan.deadlineMs,
+      deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
     },
     transport,
   );
@@ -212,7 +213,7 @@ export async function resolveHyperVRuntimeFromAgent(
   )
     throw new Error("HyperV Runtime Agent does not match the frozen plan");
 
-  const remainingMs = plan.deadlineMs - now;
+  const remainingMs = (await provisionCommandDeadline(plan)) - now;
   if (remainingMs < 1)
     throw new Error("HyperV Runtime Agent action deadline has expired");
   const facts = await hyperVRuntimeFactsForNode(
@@ -256,7 +257,7 @@ export async function resolveHyperVRuntimeFromAgent(
       installationId: binding.installationId,
       runtimeIdentityId: binding.runtimeIdentityId,
       controllerEpoch: binding.controllerEpoch,
-      deadlineMs: plan.deadlineMs,
+      deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
     }),
   };
 }

@@ -48,8 +48,9 @@ export interface ImageCacheExecutionPort
     /**
      * Pulls only the pinned image identified by the operation claim.
      * @param op - Immutable image operation claim.
+     * @param signal - Lifetime of the renewable cache claim.
      */
-    pullPinned(op: ClaimedImageCacheOperation): Promise<void>;
+    pullPinned(op: ClaimedImageCacheOperation, signal: AbortSignal): Promise<void>;
 
     /**
      * Checks whether the exact native image identity is in use.

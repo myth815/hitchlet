@@ -1,3 +1,4 @@
+import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { TartNodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
@@ -103,7 +104,7 @@ export async function resolveTartCleanupRuntime(
   if (nodeConfig.executionMode !== "tart")
     throw new Error("Exact Tart Node is not configured for Tart cleanup");
   const profile = TartNodeRuntimeConfigSchema.parse(nodeConfig.runtimeProfile);
-  const remainingMs = plan.deadlineMs - now;
+  const remainingMs = (await provisionCommandDeadline(plan)) - now;
   if (remainingMs < 1) throw new Error("Tart cleanup deadline has expired");
   const facts = await tartRuntimeFactsForNode(
     {
@@ -128,7 +129,7 @@ export async function resolveTartCleanupRuntime(
       installationId: row.installationId,
       runtimeIdentityId: row.runtimeIdentityId,
       controllerEpoch,
-      deadlineMs: plan.deadlineMs,
+      deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
     },
     transport,
   );
@@ -196,7 +197,7 @@ export async function resolveTartRuntimeFromAgent(
   )
     throw new Error("Tart Runtime Agent does not match the frozen plan");
 
-  const remainingMs = plan.deadlineMs - now;
+  const remainingMs = (await provisionCommandDeadline(plan)) - now;
   if (remainingMs < 1)
     throw new Error("Tart Runtime Agent action deadline has expired");
   const facts = await tartRuntimeFactsForNode(
@@ -221,7 +222,7 @@ export async function resolveTartRuntimeFromAgent(
       installationId: binding.installationId,
       runtimeIdentityId: binding.runtimeIdentityId,
       controllerEpoch: binding.controllerEpoch,
-      deadlineMs: plan.deadlineMs,
+      deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
     }),
   };
 }

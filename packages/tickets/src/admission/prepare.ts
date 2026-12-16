@@ -88,11 +88,9 @@ export async function prepareAdmission(
       ? null
       : nonNegativeInteger(quota.maxQueuedTickets, "maxQueuedTickets");
   const defaultQueueTimeoutSeconds =
-    quota.defaultQueueTimeoutSeconds === undefined
-      ? 1800
-      : quota.defaultQueueTimeoutSeconds === null
-        ? null
-        : positiveInteger(
+    quota.defaultQueueTimeoutSeconds == null
+      ? null
+      : positiveInteger(
             quota.defaultQueueTimeoutSeconds,
             "defaultQueueTimeoutSeconds",
           );

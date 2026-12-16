@@ -565,7 +565,7 @@ describe("D23 operational lifecycle", () => {
     ).sampleDisk();
     expect(await admissionOpen(db)).toBe(true);
   });
-  it("requires fresh runtime capacity and rechecks it inside allocation insertion with no mounts", async () => {
+  it("allocates without an image-store sample while still respecting the controller pause", async () => {
     const f = await fixture(),
       node = (await f.db.get<{ id: string }>("SELECT id FROM nodes"))!;
     await f.db.run(
@@ -583,47 +583,27 @@ describe("D23 operational lifecycle", () => {
         time,
       ],
     };
-    const facts = async (state: string, at = time) =>
-      f.db.run("UPDATE system_maintenance SET runtime_disks_json=?", [
-        JSON.stringify({
-          [node.id]: {
-            nodeId: node.id,
-            state,
-            availableMiB: 100000,
-            reserveMiB: 128,
-            observedAtMs: at,
-            sampledAtMs: time + 5000,
-          },
-        }),
-      ]);
-    expect(await admissionOpen(f.db, node.id, time)).toBe(false);
+    expect(await admissionOpen(f.db, node.id)).toBe(true);
+    await f.db.run("UPDATE system_maintenance SET runtime_disks_json=?", [
+      JSON.stringify({
+        [node.id]: {
+          state: "healthy",
+          availableMiB: 708,
+          reserveMiB: 128,
+          observedAtMs: time - 31_000,
+        },
+      }),
+    ]);
+    expect(await admissionOpen(f.db, node.id)).toBe(true);
+    expect(
+      (await new MaintenanceService(f.db, f.dir).health()).runtimeDisks[0],
+    ).toMatchObject({ nodeId: node.id, availableMiB: 708 });
+    await f.db.run("UPDATE system_maintenance SET paused=1");
+    expect(await admissionOpen(f.db, node.id)).toBe(false);
     await expect(f.db.batchTransaction([insert])).rejects.toMatchObject({
       code: "STORAGE_MAINTENANCE",
     });
-    await facts("unknown");
-    expect(await admissionOpen(f.db, node.id, time)).toBe(false);
-    await facts("healthy", time - 31000);
-    expect(await admissionOpen(f.db, node.id, time)).toBe(false);
-    await expect(f.db.batchTransaction([insert])).rejects.toMatchObject({
-      code: "STORAGE_MAINTENANCE",
-    });
-    await facts("healthy", time + 10);
-    expect(await admissionOpen(f.db, node.id, time)).toBe(false);
-    await expect(f.db.batchTransaction([insert])).rejects.toMatchObject({
-      code: "STORAGE_MAINTENANCE",
-    });
-    await facts("healthy");
-    expect(await admissionOpen(f.db, node.id, time)).toBe(true);
-    // A previously successful application read cannot authorize the later SQL
-    // reservation when another observation has changed the capacity fact.
-    await facts("full");
-    await expect(f.db.batchTransaction([insert])).rejects.toMatchObject({
-      code: "STORAGE_MAINTENANCE",
-    });
-    expect(await f.db.get("SELECT count(*) n FROM allocations")).toEqual({
-      n: 0n,
-    });
-    await facts("healthy");
+    await f.db.run("UPDATE system_maintenance SET paused=0");
     await f.db.batchTransaction([insert]);
     expect(await f.db.get("SELECT count(*) n FROM allocations")).toEqual({
       n: 1n,

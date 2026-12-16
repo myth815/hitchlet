@@ -2,7 +2,7 @@ import { request, type ClientRequest, type IncomingMessage } from "node:http";
 import { Readable, type Duplex } from "node:stream";
 
 /** One native Docker HTTP request, independent of the management connection. */
-export interface DockerEngineRequest {
+export type DockerEngineRequest = Readonly<{
   /** HTTP method issued to the daemon. */
   readonly method: string;
   /** Engine API path relative to the API root. */
@@ -11,9 +11,12 @@ export interface DockerEngineRequest {
   readonly headers?: Readonly<Record<string, string>>;
   /** Optional bytes or text to send to Docker. */
   readonly body?: Uint8Array | string;
-  /** Deadline for receiving and consuming the response. */
-  readonly timeoutMs: number;
-}
+}> &
+  /** An isolated transport attempt has a bounded lifetime. */
+  (| { readonly timeoutMs: number; readonly signal?: never }
+    /** A durable operation can own and renew its own lifetime. */
+    | { readonly timeoutMs?: never; readonly signal: AbortSignal }
+  );
 
 /** Transport for one authenticated Docker daemon. */
 export interface DockerEngineTransport {
@@ -42,7 +45,9 @@ export class SshDockerTransport implements DockerEngineTransport {
   /** @inheritdoc */
   public send(input: DockerEngineRequest): Promise<Response> {
     return new Promise<Response>((resolve, reject): void => {
-      const signal: AbortSignal = AbortSignal.timeout(input.timeoutMs);
+      const signal: AbortSignal =
+        input.signal ?? AbortSignal.timeout(input.timeoutMs);
+      signal.throwIfAborted();
       const abort = (): void => reject(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       void this.open(

@@ -67,7 +67,10 @@ export type ProvisionIdentity = RuntimeBinding &
     purpose: "tenant" | "validation" | "infrastructure";
   }>;
 export type ProvisionPlan = Readonly<{
-  deadlineMs: number;
+  /** Frozen preparation deadline, or null when none was requested. */
+  deadlineMs: number | null;
+  /** Current operation ownership for native calls that require a finite command credential. */
+  provisionClaim?: Readonly<{ renew(): Promise<number>; signal: AbortSignal }>;
   runtimeConfig?: Readonly<Record<string, unknown>>;
   identity: ProvisionIdentity;
   artifact: ComputeArtifact;
@@ -88,6 +91,8 @@ export type ProvisionPlan = Readonly<{
   executionPhase?: "provision" | "cleanup" | "observe";
   /** Saved ready evidence supplied only to read-only integrity observation. */
   integritySnapshot?: unknown;
+  /** Original renewable authority for read-only integrity observations. */
+  observationClaim?: Readonly<{renew(): Promise<number>; signal: AbortSignal}>;
   /** In-memory proof inputs for the exact durable cleanup operation holding this plan. */
   cleanupAuthorization?: Readonly<{
     cleanupOperationId: string;
@@ -294,3 +299,12 @@ export type {
   IVirtualMachine,
   IVirtualMachineProvider,
 } from "./virtual-machine.js";
+
+/** A provider attempt's finite authorization when its protocol requires a timestamp. */
+export async function provisionCommandDeadline(plan: ProvisionPlan): Promise<number>
+{
+  plan.provisionClaim?.signal.throwIfAborted();
+  if (plan.deadlineMs !== null) return plan.deadlineMs;
+  if (!plan.provisionClaim) throw new Error("Native command requires current provision ownership");
+  return plan.provisionClaim.renew();
+}

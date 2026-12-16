@@ -621,7 +621,7 @@ export interface PlacementReservation extends PlacementIntent {
   readonly installationId: string | null;
   readonly controllerEpoch: number;
   readonly now: number;
-  readonly deadline: number;
+  readonly deadline: number | null;
 }
 
 /** Outcome of attempting to place the same version of a queued Ticket. */

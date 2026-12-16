@@ -35,13 +35,14 @@ export class AllocationIntegrityAuditPass
    * @param reportLoss - Ticket return operation for verified loss evidence.
    */
   public constructor(
-    private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest">,
+    private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "renewDockerIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest">,
     private readonly planner: FrozenProvisionPlanner,
     private readonly epoch: number,
     private readonly nextToken: () => string,
     private readonly now: () => number,
     private readonly inspect: (plan: ProvisionPlan) => Promise<Inspection>,
     private readonly reportLoss: (input: LostAllocation) => Promise<void>,
+    private readonly stop?: AbortSignal,
   )
   {
   }
@@ -53,9 +54,12 @@ export class AllocationIntegrityAuditPass
   public async reconcile(): Promise<number>
   {
     return reconcileRuntimeIntegrity({
+      ...(this.stop && {stop:this.stop}),
       now: this.now,
       dueCandidates: (): Promise<readonly IntegrityAuditCandidate[]> => this.store.dueIntegrityAudits(this.now()),
       claim: this.claim.bind(this),
+      renewDockerAudit: (claim: IntegrityAuditClaim) =>
+        this.store.renewDockerIntegrityAudit(claim.operationId, claim.token, claim.operationVersion, this.now()),
       plan: this.plan.bind(this),
       inspect: this.inspect,
       integrityManifest: (claim: IntegrityAuditClaim) =>
@@ -110,6 +114,7 @@ export class AllocationIntegrityAuditPass
       controlVersion: operation.controlVersion,
       epoch: this.epoch,
       kind: infrastructure ? "infrastructure" : "ticket",
+      ...(operation.intent.executionMode === "docker" && { docker: true }),
       integritySnapshot: receiptSnapshot,
       expectedManifest: infrastructure
         ? undefined

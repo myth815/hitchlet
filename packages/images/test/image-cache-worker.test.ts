@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
     ImageCacheWorker,
     type ImageCacheOperationStore,
@@ -9,7 +9,7 @@ import type {
 import type { ImageCacheExecutionPort } from "@hitchlet/images";
 
 /**
- * Exercises a bound image pull through the worker's capacity and digest checks.
+ * Exercises a bound image pull through the worker's renewable claim and exact digest checks.
  */
 async function reconcilesAnAdmittedPinnedImagePull(): Promise<void>
 {
@@ -38,10 +38,11 @@ async function reconcilesAnAdmittedPinnedImagePull(): Promise<void>
         deleteImageId: null,
     };
     let pulled: boolean = false;
+    let renewals = 0;
     let readyRecorded: boolean = false;
     const store: ImageCacheOperationStore = {
         claimDue: async (): Promise<readonly ClaimedImageCacheOperation[]> => [operation],
-        assertCurrent: async (): Promise<boolean> => true,
+        assertCurrent: async (): Promise<boolean> => { renewals++; return true; },
         pullAllowed: async (): Promise<boolean> => true,
         evictionBlock: async (): Promise<undefined> => undefined,
         recordReady: async (): Promise<boolean> =>
@@ -67,8 +68,10 @@ async function reconcilesAnAdmittedPinnedImagePull(): Promise<void>
             }
             : { presence: "absent" },
         verifyRegistryManifest: async (): Promise<void> => undefined,
-        pullPinned: async (): Promise<void> =>
+        pullPinned: async (_, signal): Promise<void> =>
         {
+            await new Promise<void>((resolve) => setTimeout(resolve,305_000));
+            signal.throwIfAborted();
             pulled = true;
         },
         imageInUse: async (): Promise<boolean> => false,
@@ -77,27 +80,29 @@ async function reconcilesAnAdmittedPinnedImagePull(): Promise<void>
     const worker: ImageCacheWorker = new ImageCacheWorker(
         store,
         provider,
-        async () => ({
-            verified: true,
-            evidenceId: "capacity-1",
-            observedAtMs: 1_000,
-            availableMiB: 100,
-            requiredMiB: 10,
-            lowWaterMiB: 10,
-        }),
-        () => 1_000,
     );
 
-    await expect(worker.reconcile()).resolves.toEqual({
+    vi.useFakeTimers();
+    try
+    {
+        const work=worker.reconcile();
+        await vi.advanceTimersByTimeAsync(305_000);
+        await expect(work).resolves.toEqual({
         claimed: 1,
         succeeded: 1,
         deferred: 0,
     });
     expect(pulled).toBe(true);
-    expect(readyRecorded).toBe(true);
+        expect(readyRecorded).toBe(true);
+        expect(renewals).toBeGreaterThan(30);
+    }
+    finally
+    {
+        vi.useRealTimers();
+    }
 }
 
 it(
-    "pulls and records a pinned image only after capacity proof",
+    "a pinned image can pull for longer than five minutes while its claim renews",
     reconcilesAnAdmittedPinnedImagePull,
 );

@@ -209,7 +209,6 @@ describe("image cache operation worker", () => {
         new DockerImageCacheProvider((claim) =>
           ssh.forImageCacheOperation(claim),
         ),
-        async () => undefined,
       );
       await expect(worker.reconcile()).resolves.toEqual({
         claimed: 1,
@@ -247,53 +246,20 @@ describe("image cache operation worker", () => {
     }
   });
 
-  it("fails closed before a pull without fresh verified disk capacity evidence", async () => {
+  it("pulls a verified fixed digest without a speculative size budget and records readback", async () => {
     const sql = store();
     const port = provider();
-    const worker = new ImageCacheWorker(
-      sql,
-      port,
-      async () => undefined,
-      () => 100_000,
-    );
-    await expect(worker.reconcile()).resolves.toEqual({
-      claimed: 1,
-      succeeded: 0,
-      deferred: 1,
-    });
-    expect(port.verifyRegistryManifest).not.toHaveBeenCalled();
-    expect(port.pullPinned).not.toHaveBeenCalled();
-    expect(sql.finishKnownFailure).toHaveBeenCalledWith(
-      operation,
-      "capacity_unverified",
-      "missing",
-    );
-  });
-
-  it("uses receipt freshness despite remote clock skew, verifies the fixed digest and records readback", async () => {
-    const sql = store();
-    const port = provider();
-    const worker = new ImageCacheWorker(
-      sql,
-      port,
-      async () => ({
-        verified: true,
-        evidenceId: "host-disk-snapshot",
-        observedAtMs: 99_999,
-        sampledAtMs: 105_000,
-        availableMiB: 1200,
-        requiredMiB: 800,
-        lowWaterMiB: 200,
-      }),
-      () => 100_000,
-    );
+    const worker = new ImageCacheWorker(sql, port);
     await expect(worker.reconcile()).resolves.toEqual({
       claimed: 1,
       succeeded: 1,
       deferred: 0,
     });
     expect(port.verifyRegistryManifest).toHaveBeenCalledWith(operation);
-    expect(port.pullPinned).toHaveBeenCalledWith(operation);
+    expect(port.pullPinned).toHaveBeenCalledWith(
+      operation,
+      expect.any(AbortSignal),
+    );
     expect(sql.recordReady).toHaveBeenCalledWith(
       operation,
       operation.digest,
@@ -313,7 +279,7 @@ describe("image cache operation worker", () => {
         os: "linux",
       })),
     });
-    const worker = new ImageCacheWorker(sql, port, async () => undefined);
+    const worker = new ImageCacheWorker(sql, port);
     await expect(worker.reconcile()).resolves.toEqual({
       claimed: 1,
       succeeded: 1,
@@ -341,7 +307,7 @@ describe("image cache operation worker", () => {
         os: "linux",
       })),
     });
-    const worker = new ImageCacheWorker(sql, port, async () => undefined);
+    const worker = new ImageCacheWorker(sql, port);
     await expect(worker.reconcile()).resolves.toEqual({
       claimed: 1,
       succeeded: 0,
@@ -367,7 +333,7 @@ describe("image cache operation worker", () => {
         os: "linux",
       })),
     });
-    const worker = new ImageCacheWorker(sql, port, async () => undefined);
+    const worker = new ImageCacheWorker(sql, port);
     await expect(worker.reconcile()).resolves.toEqual({
       claimed: 1,
       succeeded: 0,
@@ -392,7 +358,7 @@ describe("image cache operation worker", () => {
     const port = provider({
       inspectLocal: vi.fn(async () => ({ presence: "absent" as const })),
     });
-    const worker = new ImageCacheWorker(sql, port, async () => undefined);
+    const worker = new ImageCacheWorker(sql, port);
     await expect(worker.reconcile()).resolves.toEqual({
       claimed: 1,
       succeeded: 1,
@@ -415,7 +381,7 @@ describe("image cache operation worker", () => {
     const port = provider({
       inspectLocal: vi.fn(async () => ({ presence: "absent" as const })),
     });
-    const worker = new ImageCacheWorker(sql, port, async () => undefined);
+    const worker = new ImageCacheWorker(sql, port);
     await expect(worker.reconcile()).resolves.toEqual({
       claimed: 1,
       succeeded: 1,
@@ -425,40 +391,6 @@ describe("image cache operation worker", () => {
     expect(sql.markDeleteStarted).not.toHaveBeenCalled();
     expect(port.removePinned).not.toHaveBeenCalled();
     expect(sql.recordAbsent).toHaveBeenCalledWith(evict);
-  });
-
-  it("treats a missing exact-digest image as absent and fails a pull closed without capacity proof", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: URL | RequestInfo) => {
-        const url = String(input);
-        if (url.endsWith("/docker/info"))
-          return Response.json({ ID: operation.nativeEngineId });
-        if (url.includes("/docker/images/"))
-          return Response.json({ message: "No such image" }, { status: 404 });
-        throw new Error("unexpected request");
-      }),
-    );
-    const sql = store();
-    const port = new DockerImageCacheProvider(async () => ({
-      environmentId: operation.providerEndpointId,
-      transport: {
-        send: ({ path, method }) =>
-          fetch("http://docker.fixture/docker/" + path, { method }),
-      },
-      engineId: operation.nativeEngineId,
-    }));
-    const worker = new ImageCacheWorker(sql, port, async () => undefined);
-    await expect(worker.reconcile()).resolves.toEqual({
-      claimed: 1,
-      succeeded: 0,
-      deferred: 1,
-    });
-    expect(sql.finishKnownFailure).toHaveBeenCalledWith(
-      operation,
-      "capacity_unverified",
-      "missing",
-    );
   });
 
   it("completes GC after a known exact-image delete and post-delete inspect 404", async () => {
@@ -507,7 +439,7 @@ describe("image cache operation worker", () => {
       },
       engineId: evict.nativeEngineId,
     }));
-    const worker = new ImageCacheWorker(sql, port, async () => undefined);
+    const worker = new ImageCacheWorker(sql, port);
     await expect(worker.reconcile()).resolves.toEqual({
       claimed: 1,
       succeeded: 1,

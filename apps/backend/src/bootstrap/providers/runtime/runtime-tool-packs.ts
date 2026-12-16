@@ -1,3 +1,4 @@
+import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { randomUUID } from "node:crypto";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
@@ -57,6 +58,26 @@ export async function performRuntimeToolPackAction(
   )
     throw new Error("Runtime tool response identity mismatch");
   return result;
+}
+
+/**
+ * Runs a provision or cleanup tool action under its owning operation.
+ * @param transport - Selected Runtime transport.
+ * @param action - Tool action bound to the original allocation.
+ * @param plan - Original plan carrying the current operation authority.
+ * @returns Verified Runtime outcome.
+ */
+export function performProvisionToolPackAction(
+  transport: RuntimeAgentJsonTransport,
+  action: RuntimeToolPackAction,
+  plan: Pick<ProvisionPlan, "cleanupAuthorization" | "provisionClaim" | "deadlineMs">,
+): Promise<RuntimeToolPackResult> {
+  const claim = plan.cleanupAuthorization?.liveClaim;
+  const provision = plan.deadlineMs === null ? plan.provisionClaim : undefined;
+  const owner = claim ?? provision;
+  const authority = owner ? { signal: owner.signal } : plan.deadlineMs;
+  if (authority === null) throw new Error("Runtime tool activation requires current provision ownership");
+  return performRuntimeToolPackAction(transport, action, authority);
 }
 
 type SecretReader = Readonly<{ get(ref: string): Promise<string> }>;

@@ -1,3 +1,4 @@
+import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash } from "node:crypto";
 import { isIPv4 } from "node:net";
 import ssh2 from "ssh2";
@@ -372,10 +373,10 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       guestOS: tartGuestOS(plan),
       architecture: "arm64",
       includeOsRelease: true,
-      deadlineMs: plan.deadlineMs,
+      deadlineMs: await provisionCommandDeadline(plan),
     });
     if (
-      this.now() >= plan.deadlineMs ||
+      (plan.deadlineMs !== null && this.now() >= plan.deadlineMs) ||
       Date.parse(network.expiresAt) <= this.now() ||
       ssh.authenticated !== true ||
       ssh.username !== plan.access.account ||
@@ -712,7 +713,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
         {
           ...plan,
           deadlineMs: Math.min(
-            plan.deadlineMs,
+            plan.deadlineMs ?? Infinity,
             this.now() + EVIDENCE_MAX_AGE_MS,
           ),
         },
@@ -732,7 +733,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     >;
     let ssh: TartSshProbeEvidence;
     const deadlineMs = Math.min(
-      plan.deadlineMs,
+      plan.deadlineMs ?? Infinity,
       this.now() + EVIDENCE_MAX_AGE_MS,
     );
     try {
@@ -803,7 +804,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     const evidence = tartNetworkObservationSchema.parse(observed.network);
     const now = this.now();
     const verifiedAt = Date.parse(evidence.observedAt);
-    const expiresAtMs = plan.deadlineMs;
+    const expiresAtMs = await provisionCommandDeadline(plan);
     if (networkPlan.mode === "trusted_nat") {
       if (
         evidence.status !== "not_enforced" ||
@@ -1216,9 +1217,9 @@ function assertBootstrapReceipt(
     receipt.networkEvidenceReference !== request.networkEvidence.reference ||
     receipt.networkEvidenceExpiresAt !== request.networkEvidence.expiresAt ||
     Date.parse(receipt.observedAt) > now ||
-    Date.parse(receipt.observedAt) > plan.deadlineMs ||
+    (plan.deadlineMs !== null && Date.parse(receipt.observedAt) > plan.deadlineMs) ||
     Date.parse(receipt.networkEvidenceExpiresAt) <= now ||
-    Date.parse(receipt.networkEvidenceExpiresAt) > plan.deadlineMs ||
+    (plan.deadlineMs !== null && Date.parse(receipt.networkEvidenceExpiresAt) > plan.deadlineMs) ||
     fingerprint(receipt.hostPublicKey) !== receipt.hostKeyFingerprint
   )
     throw new Error("Tart guest bootstrap receipt does not match the request");

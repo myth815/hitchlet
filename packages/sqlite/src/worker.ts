@@ -23,7 +23,7 @@ import {
   migrateDockerExecution,
 } from "./docker-execution-migration.js";
 
-const storageSchemaVersion: number = 23;
+const storageSchemaVersion: number = 24;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -35,7 +35,6 @@ function sqliteErrorCode(error: unknown): string {
     [
       "new admission is paused",
       "new allocation is paused",
-      "runtime storage capacity is unavailable",
       "new prewarm is paused",
     ].includes(error.message)
   )
@@ -136,9 +135,8 @@ async function open(): Promise<void> {
     const space = await statfs(dirname(dbPath));
     const required =
       Number(db.pragma("page_count", { simple: true })) *
-        Number(db.pragma("page_size", { simple: true })) +
-      128 * 1048576;
-    if (Number(space.bavail) * Number(space.bsize) <= required)
+      Number(db.pragma("page_size", { simple: true }));
+    if (Number(space.bavail) * Number(space.bsize) < required)
       throw new Error(
         "Insufficient reserve for pre-upgrade backup; remain in maintenance",
       );
@@ -491,6 +489,22 @@ async function open(): Promise<void> {
         join(
           dirname(fileURLToPath(import.meta.url)),
           "migrations/023-ticket-tool-unmounts.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 23n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/024-retire-docker-allocation-disk-gate.sql",
         ),
         "utf8",
       ),

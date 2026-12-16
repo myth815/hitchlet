@@ -16,7 +16,7 @@ export class MaintenanceService {
   constructor(
     private readonly db: Storage,
     dataDir: string,
-    limits = { lowWaterMiB: 1024, reserveMiB: 128 },
+    limits = { lowWaterMiB: 0, reserveMiB: 0 },
     private readonly now = Date.now,
     space: FilesystemSpaceProbe = statfs,
     retention = { dailyCopies: 7, weeklyCopies: 4 },

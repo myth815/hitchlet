@@ -159,8 +159,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         isolation: source.isolation ?? (kind === "container" ? "shared_kernel" : "virtual_machine"),
         accelerators: (source.accelerators ?? []).map(copyAccelerator),
     };
-    const defaultQueueTimeout: number | null = context.defaultQueueTimeoutSeconds === undefined
-        ? 1800 : context.defaultQueueTimeoutSeconds;
+    const defaultQueueTimeout: number | null = context.defaultQueueTimeoutSeconds ?? null;
     const queueTimeout: number | null = lease?.queueTimeoutSeconds ?? defaultQueueTimeout;
     const acceptedLease: AcceptedAcquireRequest["lease"] = {
         maximumLifetimeSeconds,
@@ -168,7 +167,9 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         queueTimeoutSeconds: queueTimeout === null
             ? null
             : boundedSeconds(lease?.queueTimeoutSeconds, queueTimeout, context.queueTimeoutSeconds ?? 86_400, "lease.queueTimeoutSeconds"),
-        provisioningTimeoutSeconds: boundedSeconds(lease?.provisioningTimeoutSeconds, 1200, context.provisioningTimeoutSeconds ?? 86_400, "lease.provisioningTimeoutSeconds"),
+        provisioningTimeoutSeconds: lease?.provisioningTimeoutSeconds === undefined
+            ? context.provisioningTimeoutSeconds ?? null
+            : boundedSeconds(lease.provisioningTimeoutSeconds, lease.provisioningTimeoutSeconds, context.provisioningTimeoutSeconds ?? 86_400, "lease.provisioningTimeoutSeconds"),
         expiryPolicyId: lease?.expiryPolicyId ?? context.defaultExpiryPolicyId,
         maximumTtlSeconds,
     };

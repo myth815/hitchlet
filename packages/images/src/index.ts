@@ -7,8 +7,6 @@ export {
 } from "./cache/image-cache-port.js";
 export {
   ImageCacheWorker,
-  type CacheCapacityEvidence,
-  type ImageCacheCapacityGuard,
     type ImageCacheReconcileResult,
   type ImageCacheOperationStore,
 } from "./cache/image-cache-worker.js";

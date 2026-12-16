@@ -102,7 +102,7 @@ export interface ReservationWrite {
     readonly scratchMiB: number;
   };
   readonly now: number;
-  readonly deadline: number;
+  readonly deadline: number | null;
 }
 
 /** Frozen application values used by the SQLite issue transaction. */

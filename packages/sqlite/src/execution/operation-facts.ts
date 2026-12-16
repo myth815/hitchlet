@@ -61,7 +61,7 @@ export function decodeClaim(row: Row): ClaimedOperation | undefined {
     controlVersion: Number(row.control_version),
     allocationControlVersion: Number(row.allocation_control_version),
     desiredState: textOrNull(row.desired_state),
-    deadlineMs: Number(row.deadline_ms),
+    deadlineMs: row.deadline_ms === null ? null : Number(row.deadline_ms),
     attemptCount: Number(row.attempt_count),
     resolvedContractId: textOrNull(row.resolved_provision_contract_id),
     connectionRevisionId: textOrNull(row.connection_revision_id),

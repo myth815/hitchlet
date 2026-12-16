@@ -1,3 +1,4 @@
+import { withOperationClaim } from "@hitchlet/execution-engine";
 import {
     ImageCachePortError,
     type ImageCacheExecutionPort,
@@ -8,33 +9,6 @@ import {
     type ClaimedImageCacheOperation,
     type ImageCacheDiagnostic,
 } from "./types.js";
-
-/** Verified local capacity required before a new image pull. */
-export type CacheCapacityEvidence = Readonly<{
-    /** Confirms the sample came from an accepted host observation. */
-    verified: true;
-    /** Identity of the capacity evidence. */
-    evidenceId: string;
-    /** Controller receipt time; remote sample time never gates admission. */
-    observedAtMs: number;
-    /** Optional remote wall-clock sample retained only for diagnosis. */
-    sampledAtMs?: number;
-    /** Available host capacity in mebibytes. */
-    availableMiB: number;
-    /** Capacity required for the image pull in mebibytes. */
-    requiredMiB: number;
-    /** Required free reserve after the pull in mebibytes. */
-    lowWaterMiB: number;
-}>;
-
-/**
- * Supplies fresh, host-backed capacity evidence before a new image pull.
- * @param operation - Immutable image-cache operation claim.
- * @returns Verified evidence or undefined when capacity could not be proven.
- */
-export type ImageCacheCapacityGuard = (
-    operation: ClaimedImageCacheOperation,
-) => Promise<CacheCapacityEvidence | undefined>;
 
 /**
  * Durable operation port consumed by the portable image-cache worker.
@@ -156,32 +130,22 @@ export class ImageCacheWorker
     private readonly store: ImageCacheOperationStore;
     /** Fixed-action container runtime adapter. */
     private readonly provider: ImageCacheExecutionPort;
-    /** Host-backed capacity evidence adapter. */
-    private readonly capacity: ImageCacheCapacityGuard;
-    /**
-     * Clock used to validate the freshness of capacity receipts.
-     * @returns Current time in epoch milliseconds.
-     */
-    private readonly now: () => number;
-
+    private readonly stop: AbortSignal | undefined;
     /**
      * Connects the portable worker to durable storage and runtime ports.
      * @param store - Operation storage adapter.
      * @param provider - Fixed-action image runtime adapter.
-     * @param capacity - Host-backed capacity evidence provider.
-     * @param now - Clock used for evidence freshness checks.
+     * @param stop - Cancellation when the owning cache lane shuts down.
      */
     public constructor(
         store: ImageCacheOperationStore,
         provider: ImageCacheExecutionPort,
-        capacity: ImageCacheCapacityGuard,
-        now: () => number = Date.now,
+        stop?: AbortSignal,
     )
     {
         this.store = store;
         this.provider = provider;
-        this.capacity = capacity;
-        this.now = now;
+        this.stop = stop;
     }
 
     /**
@@ -240,7 +204,7 @@ export class ImageCacheWorker
     }
 
     /**
-     * Pulls or adopts the exact digest after admission and capacity checks.
+     * Pulls or adopts the exact digest under the original admission and registry identity.
      * @param operation - Immutable image-cache operation claim.
      * @returns Whether the image was recorded as ready or deferred.
      */
@@ -302,12 +266,6 @@ export class ImageCacheWorker
             );
             return "deferred";
         }
-        const evidence: CacheCapacityEvidence | undefined = await this.capacity(operation);
-        if (!validCapacityEvidence(evidence, this.now()))
-        {
-            await this.store.finishKnownFailure(operation, "capacity_unverified", "missing");
-            return "deferred";
-        }
         await this.provider.verifyRegistryManifest(operation);
         if (
             !(await this.store.assertCurrent(operation)) ||
@@ -321,7 +279,13 @@ export class ImageCacheWorker
             );
             return "deferred";
         }
-        await this.provider.pullPinned(operation);
+        await withOperationClaim(async (): Promise<void> =>
+        {
+            if (!(await this.store.assertCurrent(operation)))
+            {
+                throw new ImageCachePortError("engine_unavailable", "Image pull owner was superseded");
+            }
+        }, (signal: AbortSignal) => this.provider.pullPinned(operation, signal), this.stop);
         if (!(await this.store.assertCurrent(operation)))
         {
             return "deferred";
@@ -482,33 +446,6 @@ function matchesClaim(
         local.localRef === operation.digest &&
         local.architecture === operation.architecture &&
         local.os === "linux"
-    );
-}
-
-/**
- * Validates that capacity evidence is fresh and leaves the configured reserve.
- * @param evidence - Capacity sample supplied for this operation.
- * @param now - Current controller time in epoch milliseconds.
- * @returns Whether the evidence is current and sufficient for this pull.
- */
-function validCapacityEvidence(
-    evidence: CacheCapacityEvidence | undefined,
-    now: number,
-): evidence is CacheCapacityEvidence
-{
-    return (
-        !!evidence &&
-        evidence.verified === true &&
-        evidence.evidenceId.length > 0 &&
-        Number.isSafeInteger(evidence.observedAtMs) &&
-        evidence.observedAtMs <= now &&
-        now - evidence.observedAtMs <= 30_000 &&
-        Number.isSafeInteger(evidence.availableMiB) &&
-        Number.isSafeInteger(evidence.requiredMiB) &&
-        Number.isSafeInteger(evidence.lowWaterMiB) &&
-        evidence.availableMiB >= evidence.requiredMiB + evidence.lowWaterMiB &&
-        evidence.requiredMiB > 0 &&
-        evidence.lowWaterMiB >= 0
     );
 }
 

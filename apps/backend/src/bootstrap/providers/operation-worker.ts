@@ -98,8 +98,8 @@ export function createOperationWorker(
         lifecycle.finishEnvironmentCleanup.bind(lifecycle),
       reportResourceLost: ticketReturns.reportResourceLost.bind(ticketReturns),
     },
-    canAdmit: (nodeId: string, now: number): Promise<boolean> =>
-      admissionOpen(storage, nodeId, now),
+    canAdmit: (nodeId: string): Promise<boolean> =>
+      admissionOpen(storage, nodeId),
     createAttemptLimit,
     providerFailure,
   });

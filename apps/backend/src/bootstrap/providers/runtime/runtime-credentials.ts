@@ -89,13 +89,13 @@ export function createTartRuntimeClient(
     installationId: string;
     runtimeIdentityId: string;
     controllerEpoch: number;
-    deadlineMs: number;
+    deadlineMs: number | (() => Promise<number>);
     now?: () => number;
   }>,
   transport?: RuntimeAgentJsonTransport,
 ): TartRuntimeHttpClient {
   const now = input.now ?? Date.now;
-  const remainingMs = input.deadlineMs - now();
+  const remainingMs = typeof input.deadlineMs === "number" ? input.deadlineMs - now() : TART_ACTION_TIMEOUT_MS;
   if (remainingMs < 1)
     throw new Error("Tart Runtime Agent action deadline has expired");
   return new TartRuntimeHttpClient({
@@ -205,7 +205,7 @@ export async function createHyperVRuntimeClient(
     installationId: string;
     runtimeIdentityId: string;
     controllerEpoch: number;
-    deadlineMs: number;
+    deadlineMs: number | (() => Promise<number>);
     revalidateAccess?: () => Promise<void>;
   },
   transport?: RuntimeAgentJsonTransport,
@@ -213,7 +213,7 @@ export async function createHyperVRuntimeClient(
   const { HyperVRuntimeHttpClient } = await import(
     "@hitchlet/provider-hyperv/runtime-client"
   );
-  const remaining = input.deadlineMs - Date.now();
+  const remaining = typeof input.deadlineMs === "number" ? input.deadlineMs - Date.now() : 240_000;
   if (remaining < 1) throw Error("Hyper-V Runtime deadline expired");
   return new HyperVRuntimeHttpClient({
     transport:

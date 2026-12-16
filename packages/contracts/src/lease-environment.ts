@@ -209,7 +209,7 @@ export interface EnvironmentHandoff<Receipt, Resource> {
   /** Owned resources and references verified for this generation. */
   readonly objects: readonly Resource[];
   /** Latest time at which the workflow can commit readiness, in epoch milliseconds. */
-  readonly provisionDeadline: number;
+  readonly provisionDeadline: number | null;
 }
 
 /** Verified handoff and its initial Lease window, ready for a single commit. */

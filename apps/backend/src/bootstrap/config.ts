@@ -26,9 +26,8 @@ const ConfigSchema = z
       .default("info"),
     BACKUP_DAILY_COPIES: z.coerce.number().int().min(1).max(365).default(7),
     BACKUP_WEEKLY_COPIES: z.coerce.number().int().min(1).max(52).default(4),
-    DISK_LOW_WATER_MIB: z.coerce.number().int().min(1).default(1024),
-    DISK_RESERVE_MIB: z.coerce.number().int().min(1).default(128),
-    IMAGE_PULL_BUDGET_MIB: z.coerce.number().int().min(1).default(8192),
+    DISK_LOW_WATER_MIB: z.coerce.number().int().nonnegative().default(0),
+    DISK_RESERVE_MIB: z.coerce.number().int().nonnegative().default(0),
     LOG_MAX_BYTES: z.coerce.number().int().min(1024).default(10485760),
     LOG_FILES: z.coerce.number().int().min(1).max(20).default(5),
     DATA_DIR: z.string().min(1),
@@ -91,11 +90,11 @@ const ConfigSchema = z
         message: "requires the HTTPS origin, SSH source and secret key file",
       });
 
-    if (config.DISK_RESERVE_MIB >= config.DISK_LOW_WATER_MIB)
+    if (config.DISK_RESERVE_MIB > config.DISK_LOW_WATER_MIB)
       context.addIssue({
         code: "custom",
         path: ["DISK_RESERVE_MIB"],
-        message: "must be below DISK_LOW_WATER_MIB",
+        message: "must be at most DISK_LOW_WATER_MIB",
       });
     if (config.EXECUTION_MODE === "simulator" && !config.SIMULATOR_DATA_DIR)
       context.addIssue({
@@ -138,7 +137,6 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     "BACKUP_WEEKLY_COPIES",
     "DISK_LOW_WATER_MIB",
     "DISK_RESERVE_MIB",
-    "IMAGE_PULL_BUDGET_MIB",
     "LOG_MAX_BYTES",
     "LOG_FILES",
     "DATA_DIR",

@@ -9,6 +9,7 @@ type BackgroundKind =
   | "reconcile"
   | "cleanup"
   | "lease"
+  | "integrity"
   | "cache";
 
 type ControllerBackgroundOptions = Readonly<{
@@ -16,6 +17,8 @@ type ControllerBackgroundOptions = Readonly<{
   reconcile(): Promise<void>;
   /** One independent durable allocation-cleanup operation at a time. */
   reconcileCleanup?(): Promise<unknown>;
+  /** Reads native state without occupying the Ticket scheduling lane. */
+  reconcileIntegrity?(): Promise<unknown>;
   reconcileLeaseIntents(): Promise<unknown>;
   /** Docker independent lane. Simulator controllers omit it. */
   reconcileCache?(): Promise<unknown>;
@@ -137,11 +140,7 @@ export class ControllerBackgroundLoops {
   private leaseTimer: NodeJS.Timeout | undefined;
   private cleanupTimer: NodeJS.Timeout | undefined;
   private cacheTimer: NodeJS.Timeout | undefined;
-  private observationRunning = false;
-  private reconcileRunning = false;
-  private leaseRunning = false;
-  private cleanupRunning = false;
-  private cacheRunning = false;
+  private readonly running = new Set<BackgroundKind>();
   private stopped = false;
   private closePromise: Promise<void> | undefined;
   private readonly tasks = new Set<Promise<void>>();
@@ -156,6 +155,7 @@ export class ControllerBackgroundLoops {
   /** Schedules acceptance for verified provisioning. */
   wakeLease(): void {
     this.launch("lease");
+    if (this.options.reconcileIntegrity) this.launch("integrity");
   }
 
   /** Schedules committed termination on the dedicated cleanup lane when present. */
@@ -178,7 +178,10 @@ export class ControllerBackgroundLoops {
       observationInterval,
     );
     this.reconcileTimer = setInterval(
-      () => this.launch("reconcile"),
+      () => {
+        this.launch("reconcile");
+        if (this.options.reconcileIntegrity) this.launch("integrity");
+      },
       reconcileInterval,
     );
     this.leaseTimer = setInterval(() => this.launch("lease"), leaseInterval);
@@ -214,30 +217,15 @@ export class ControllerBackgroundLoops {
   }
 
   private launch(kind: BackgroundKind): void {
-    if (this.stopped) return;
-    if (
-      kind === "observation"
-        ? this.observationRunning
-        : kind === "reconcile"
-          ? this.reconcileRunning
-          : kind === "cleanup"
-            ? this.cleanupRunning
-            : kind === "lease"
-              ? this.leaseRunning
-              : this.cacheRunning
-    )
-      return;
-    if (kind === "observation") this.observationRunning = true;
-    else if (kind === "reconcile") this.reconcileRunning = true;
-    else if (kind === "cleanup") this.cleanupRunning = true;
-    else if (kind === "lease") this.leaseRunning = true;
-    else this.cacheRunning = true;
+    if (this.stopped || this.running.has(kind)) return;
+    this.running.add(kind);
     const task = Promise.resolve()
       .then(() => {
         if (kind === "observation") return this.options.refreshObservations();
         if (kind === "reconcile") return this.options.reconcile();
         if (kind === "cleanup") return this.options.reconcileCleanup?.();
         if (kind === "lease") return this.options.reconcileLeaseIntents();
+        if (kind === "integrity") return this.options.reconcileIntegrity?.();
         return this.options.reconcileCache?.();
       })
       .then(() => {
@@ -248,11 +236,7 @@ export class ControllerBackgroundLoops {
       })
       .catch((error: unknown) => this.options.onFailure(kind, error))
       .finally(() => {
-        if (kind === "observation") this.observationRunning = false;
-        else if (kind === "reconcile") this.reconcileRunning = false;
-        else if (kind === "cleanup") this.cleanupRunning = false;
-        else if (kind === "lease") this.leaseRunning = false;
-        else this.cacheRunning = false;
+        this.running.delete(kind);
         this.tasks.delete(task);
       });
     this.tasks.add(task);

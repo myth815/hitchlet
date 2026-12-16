@@ -25,35 +25,18 @@ import { pruneHistory } from "./history-retention.js";
 export async function admissionOpen(
   db: Storage,
   nodeId?: string,
-  now = Date.now(),
 ): Promise<boolean> {
   if (db.writeFailure?.()) return false;
   const row = await db.get<{ open: bigint }>(
     "SELECT (paused=0 AND disk_state='healthy' AND recovery_json IS NULL) AS open FROM system_maintenance WHERE singleton=1",
   );
   if (row?.open !== 1n) return false;
-  if (nodeId) {
-    const node = await db.get<{ config_json: string }>(
-      "SELECT config_json FROM nodes WHERE id=? AND admission='enabled'",
-      [nodeId],
-    );
-    if (!node) return false;
-    const facts = await db.get<{ runtime_disks_json: string }>(
-      "SELECT runtime_disks_json FROM system_maintenance WHERE singleton=1",
-    );
-    const disk = facts
-      ? JSON.parse(facts.runtime_disks_json)[nodeId]
-      : undefined;
-    if (
-      (JSON.parse(node.config_json).executionMode === "docker" && !disk) ||
-      (disk &&
-        (disk.state !== "healthy" ||
-          disk.observedAtMs > now ||
-          disk.observedAtMs + 30000 < now))
-    )
-      return false;
-  }
-  return true;
+  if (nodeId === undefined) return true;
+  const node = await db.get<{ id: string }>(
+    "SELECT id FROM nodes WHERE id=? AND admission='enabled'",
+    [nodeId],
+  );
+  return node !== undefined;
 }
 
 /**
@@ -102,7 +85,7 @@ export class LocalMaintenanceStore {
   constructor(
     private readonly db: Storage,
     private readonly dataDir: string,
-    private readonly limits = { lowWaterMiB: 1024, reserveMiB: 128 },
+    private readonly limits = { lowWaterMiB: 0, reserveMiB: 0 },
     private readonly now = Date.now,
     private readonly space: FilesystemSpaceProbe = statfs,
     private readonly retention = { dailyCopies: 7, weeklyCopies: 4 },
@@ -178,7 +161,9 @@ export class LocalMaintenanceStore {
         row.disk_json === "{}"
           ? { availableMiB: null, ...this.limits, observedAtMs: 0 }
           : JSON.parse(row.disk_json),
-      runtimeDisks: Object.values(JSON.parse(row.runtime_disks_json)),
+      runtimeDisks: Object.entries<Record<string, unknown>>(
+        JSON.parse(row.runtime_disks_json),
+      ).map(([nodeId, observation]) => ({ ...observation, nodeId })),
       recovery: row.recovery_json
         ? (() => {
             const recovery = JSON.parse(row.recovery_json!);

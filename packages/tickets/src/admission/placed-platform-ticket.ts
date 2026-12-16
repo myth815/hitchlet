@@ -22,6 +22,10 @@ export class PlatformTicketAdmission
     {
         const application: AcceptedTicketApplication = AcceptedAcquireRequestSchema.parse(input);
         const issued: IssuedTicket = TicketLifecycle.issue(ticketId);
+        if (application.lease.provisioningTimeoutSeconds === null)
+        {
+            throw new RangeError("Platform placement requires its authorized preparation deadline");
+        }
         return {
             reservation: new TicketLifecycle(issued).reserve(),
             application,

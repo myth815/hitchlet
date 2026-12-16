@@ -27,7 +27,7 @@ export interface ClaimedOperation {
   /** Current desired allocation state. */
   readonly desiredState: string | null;
   /** Original operation deadline in epoch milliseconds. */
-  readonly deadlineMs: number;
+  readonly deadlineMs: number | null;
   /** Number of attempts recorded when the claim was acquired. */
   readonly attemptCount: number;
   /** Existing provision contract bound to the allocation. */

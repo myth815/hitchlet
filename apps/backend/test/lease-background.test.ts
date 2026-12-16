@@ -130,6 +130,52 @@ async function fixture(withRenewal = true) {
 }
 
 describe("lease decision scheduling alongside slow work", () => {
+  it("renews the exact Docker integrity audit and rejects a changed allocation", async () => {
+    const f=await fixture(false);
+    const operation=await f.storage.get<{id:string;version:number;controller_epoch:number;allocation_id:string}>(
+      "SELECT o.id,o.version,o.controller_epoch,o.allocation_id FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE a.ticket_id=? AND o.kind='allocation.provision'",
+      [f.ticketId]);
+    expect(operation).toBeDefined();
+    const {id:simulatorId,version,controller_epoch,allocation_id}=operation!;
+    const id="fixture-docker-audit";
+    await f.storage.run(`INSERT INTO operations
+      (id,allocation_id,runtime_identity_id,connection_revision_id,generation,control_version,controller_epoch,kind,step_key,
+       dedup_key,state,request_hash,intent_json,result_json,version,next_check_at_ms,created_at_ms,updated_at_ms)
+      SELECT ?,allocation_id,runtime_identity_id,connection_revision_id,generation,control_version,controller_epoch,kind,step_key,
+       ?,state,request_hash,json_set(intent_json,'$.executionMode','docker'),result_json,version,next_check_at_ms,created_at_ms,updated_at_ms
+      FROM operations WHERE id=?`,[id,id,simulatorId]);
+    const store=new SQLiteOperationStore(f.storage,{docker:true});
+    const now=f.now()+100;
+    const audit=await store.claimIntegrityAudit({operationId:id,operationVersion:version,token:"original-audit",
+      epoch:controller_epoch,now,intervalMs:30_000});
+    expect(audit).toBeDefined();
+    await expect(store.renewDockerIntegrityAudit(id,"another-audit",audit!.operation.version,now+20_000)).rejects.toMatchObject({code:"STORAGE_CAS_FAILED"});
+    await expect(store.renewDockerIntegrityAudit(id,"original-audit",audit!.operation.version,now+20_000)).resolves.toBe(now+50_000);
+    await f.storage.run("UPDATE allocations SET desired_state='absent' WHERE id=?",[allocation_id]);
+    await expect(store.renewDockerIntegrityAudit(id,"original-audit",audit!.operation.version,now+25_000)).rejects.toMatchObject({code:"STORAGE_CAS_FAILED"});
+  });
+
+  it("continues Ticket scheduling while integrity observation is waiting", async () => {
+    vi.useFakeTimers();
+    const audit=deferred();
+    const reconcile=vi.fn(async()=>{});
+    const integrity=vi.fn(()=>audit.promise);
+    const loops=new ControllerBackgroundLoops({
+      refreshObservations:async()=>{},reconcile,reconcileIntegrity:integrity,
+      reconcileLeaseIntents:async()=>{},onLeaseSuccess:()=>{},onReconcileSuccess:()=>{},
+      onFailure:(_,error)=>{throw error;},
+    });
+    loops.start();
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(integrity).toHaveBeenCalledOnce();
+      expect(reconcile).toHaveBeenCalledTimes(5);
+    } finally {
+      audit.resolve();
+      await loops.close();
+    }
+  });
+
   it("uses the registered journal capability at claim time and retains it for later recovery", async () => {
     const f = await fixture(false);
     const waiting = await f.tickets.acquire(
@@ -520,15 +566,6 @@ describe("lease decision scheduling alongside slow work", () => {
     const cacheWorker = new ImageCacheWorker(
       new SQLiteImageCacheStore(f.storage, f.now),
       provider,
-      async () => ({
-        verified: true,
-        evidenceId: "test-host-storage-snapshot",
-        observedAtMs: f.now(),
-        availableMiB: 1_000,
-        requiredMiB: 500,
-        lowWaterMiB: 100,
-      }),
-      f.now,
     );
     const mainStarted = deferred();
     const cleanupFinished = deferred();

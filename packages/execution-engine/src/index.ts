@@ -41,6 +41,7 @@ export {
   AllocationCreateCalls,
   executeAllocationAttempt,
   recoverExhaustedProvision,
+  withOperationClaim,
   type AllocationAttemptFailure,
   type ExhaustedProvisionEffects,
 } from "./operation-attempt.js";

@@ -412,7 +412,7 @@ const acceptedLeaseSchema: z.ZodType<AcceptedLeaseRequest> = z
     requestedSeconds: positiveInt,
     maximumLifetimeSeconds: positiveInt,
     queueTimeoutSeconds: positiveInt.nullable(),
-    provisioningTimeoutSeconds: positiveInt,
+    provisioningTimeoutSeconds: positiveInt.nullable(),
     expiryPolicyId: id,
     maximumTtlSeconds: positiveInt,
   })

@@ -360,9 +360,11 @@ success. Regular and pre-upgrade backups retain7 daily plus4 weekly buckets
 (configurable); upgrade snapshots have fixed `upgrade-<ms>-v<schema>.sqlite` names.
 Logs rotate to a bounded count; low storage discards archived logs before probing.
 
-Configuration: DISK_LOW_WATER_MIB=1024, DISK_RESERVE_MIB=128,
-IMAGE_PULL_BUDGET_MIB=8192, LOG_MAX_BYTES=10485760, LOG_FILES=5,
-BACKUP_DAILY_COPIES=7, BACKUP_WEEKLY_COPIES=4. Reserve must be less than low water.
+Controller disk policy defaults to DISK_LOW_WATER_MIB=0 and DISK_RESERVE_MIB=0.
+An explicit reserve must not exceed the low-water mark. Runtime image-store
+observations inform health and cache eviction. Docker reports actual creation or
+pull failures for the selected Engine. LOG_MAX_BYTES=10485760, LOG_FILES=5,
+BACKUP_DAILY_COPIES=7, BACKUP_WEEKLY_COPIES=4.
 D23 adds migration007;001–006 remain byte-for-byte unchanged. Every upgrade from
 an older schema first creates and verifies an online snapshot; failure leaves
 maintenance markers and does not start a partially migrated service. Offline

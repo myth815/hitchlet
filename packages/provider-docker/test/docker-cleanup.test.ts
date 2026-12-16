@@ -9,6 +9,7 @@ import type {
 } from "@hitchlet/contracts/internal";
 import { RuntimeToolPackKind } from "@hitchlet/contracts/internal";
 import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
+import type { DockerEngineRequest } from "../src/docker-transport.js";
 import { hashRuntimeNetworkRules } from "@hitchlet/runtime-client";
 import type {
   ProvisionPlan,
@@ -207,6 +208,48 @@ it("keeps native exit evidence if the container exits while waiting for tools", 
 });
 
 describe("Docker partial cleanup recovery", () => {
+  it("runs the original provisioning inventory under the live claim without per-request deadlines", async () => {
+    const controller = new AbortController();
+    const send = vi.fn(async (request: DockerEngineRequest) => {
+      if (request.path === "info") return Response.json({ ID: "test-engine" });
+      if (request.path === "volumes") return Response.json({ Volumes: [] });
+      return Response.json([]);
+    });
+    const execution = new DockerEngineProvider(
+      async () => ({ engineId: "test-engine", transport: { send } }) as
+        ReturnType<ConstructorParameters<typeof DockerEngineProvider>[0]>,
+      { getOrCreate: async () => { throw new Error("Unexpected access material"); } },
+    );
+    const provision = { ...plan, deadlineMs: null, executionPhase: "provision" as const,
+      provisionClaim: { signal: controller.signal, renew: async () => Date.now()+60000 } };
+    await expect(execution.inspect(provision)).resolves.toMatchObject({ presence: "absent" });
+    expect(send.mock.calls.map(([request])=>request.path)).toEqual(["info","containers/json?all=true","networks","volumes"]);
+    for (const [request] of send.mock.calls) {
+      expect(request.signal).toBe(controller.signal);
+      expect(request.timeoutMs).toBeUndefined();
+    }
+  });
+  it("keeps read-only Docker inventory and its final identity check on the audit signal", async () => {
+    const controller = new AbortController();
+    const send = vi.fn(async (request: DockerEngineRequest) => {
+      if (request.path === "info") return Response.json({ ID: "test-engine", ServerVersion: "test" });
+      if (request.path === "volumes") return Response.json({ Volumes: [] });
+      return Response.json([]);
+    });
+    const resolve = vi.fn(async () => ({ engineId:"test-engine", providerEvidence:{dockerVersion:"test"}, transport:{send} })) as
+      unknown as ConstructorParameters<typeof DockerEngineProvider>[0];
+    const provider = new DockerEngineProvider(resolve,
+      {getOrCreate:async()=>{throw new Error("Unexpected access material");}});
+    await expect(provider.inspect({...plan,deadlineMs:null,executionPhase:"observe",
+      observationClaim:{signal:controller.signal,renew:async()=>Date.now()+30_000}}))
+      .resolves.toMatchObject({presence:"absent"});
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(send.mock.calls.map(([request])=>request.path)).toEqual(["info","containers/json?all=true","networks","volumes","info"]);
+    for (const [request] of send.mock.calls) {
+      expect(request.signal).toBe(controller.signal);
+      expect(request.timeoutMs).toBeUndefined();
+    }
+  });
   it("never sends persistent references to any delete transport", async () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
@@ -218,44 +261,38 @@ describe("Docker partial cleanup recovery", () => {
     ).rejects.toThrow("never destroy");
     expect(fetch).not.toHaveBeenCalled();
   });
-  it.each(["low", "unknown"])(
-    "requires actual runtime capacity before creating even without mounts (%s)",
-    async (state) => {
-      const fetch = vi.fn(
-        async (input: RequestInfo | URL, _init?: RequestInit) =>
-          String(input).includes("system/version")
-            ? Response.json({ ServerVersion: "2.45.2" })
-            : Response.json({ ID: "test-engine", ServerVersion: "29.0.0" }),
-      );
-      vi.stubGlobal("fetch", fetch);
-      const getOrCreate = vi.fn();
-      const execution = provider({
-        getOrCreate,
-        storageFacts: async (request) => {
-          if (state === "unknown") throw new Error("capacity unknown");
-          return {
-            ...request,
-            observedAtMs: Date.now(),
-            controllerEpoch: 1,
-            imageStore: { root: "/var/lib/docker", availableMiB: 0 },
-            mounts: [],
-            inventory: null,
-          };
-        },
-      });
-      await expect(
-        execution.create(plan, { recordCreated: async () => {} }),
-      ).rejects.toThrow(
-        state === "unknown" ? "capacity unknown" : "below admission reserve",
-      );
-      expect(getOrCreate).not.toHaveBeenCalled();
-      expect(
-        fetch.mock.calls.every(
-          ([, init]) => !init || (init as RequestInit).method === "GET",
-        ),
-      ).toBe(true);
-    },
-  );
+  it("lets Docker attempt creation and reports a real ENOSPC without reading an unrelated disk sample", async () => {
+    const storageFacts = vi
+      .fn()
+      .mockRejectedValue(new Error("an unrelated disk sample is missing"));
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname.split("/docker/")[1];
+      if (path === "networks/create")
+        return Response.json({ message: "no space left on device" }, { status: 500 });
+      if (path === "containers/json" || path === "networks") return Response.json([]);
+      if (path === "volumes") return Response.json({ Volumes: [] });
+      return Response.json({ ID: "test-engine", ServerVersion: "29.0.0" });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const execution = provider({
+      storageFacts,
+      getOrCreate: async () => ({
+        privateKey: "fixture-private",
+        publicKey: "fixture-public",
+        fingerprint: "fixture-fingerprint",
+        secretRef: "secret:fixture",
+      }),
+    });
+    await expect(
+      execution.create(plan, {
+        beforeCreate: async () => {},
+        recordCreated: async () => {},
+      }),
+    ).rejects.toMatchObject({
+      diagnostic: { reasonCode: "runtime_disk_full", statusCode: 500 },
+    });
+    expect(storageFacts).not.toHaveBeenCalled();
+  });
   it.each(["container", "volume"] as const)(
     "accepts journaled %s absence from a complete same-Engine inventory while the network remains",
     async (kind) => {

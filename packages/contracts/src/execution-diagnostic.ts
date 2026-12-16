@@ -34,6 +34,7 @@ export const DockerFailureSchema = z
         "container_process_exited",
         "container_recovery_resources_missing",
         "container_frozen_contract_mismatch",
+        "runtime_disk_full",
         "container_running_unverified",
         "container_network_mode_mismatch",
         "container_network_attachment_mismatch",

@@ -42,7 +42,7 @@ export type HyperVRuntimeHttpClientOptions = Readonly<{
   installationId: string;
   runtimeIdentityId: string;
   controllerEpoch: number;
-  deadlineMs: number;
+  deadlineMs: number | (() => Promise<number>);
   now?: () => number;
 }>;
 
@@ -61,7 +61,7 @@ export class HyperVRuntimeHttpClient {
       options.controllerEpoch < 1
     )
       throw new Error("HyperV Runtime Agent controller epoch is invalid");
-    if (!Number.isSafeInteger(options.deadlineMs) || options.deadlineMs < 1)
+    if (typeof options.deadlineMs === "number" && (!Number.isSafeInteger(options.deadlineMs) || options.deadlineMs < 1))
       throw new Error("HyperV Runtime Agent operation deadline is invalid");
     this.now = options.now ?? Date.now;
   }
@@ -117,12 +117,13 @@ export class HyperVRuntimeHttpClient {
 
   private async actionResult(rawAction: HyperVRuntimeAction) {
     const action = hyperVRuntimeActionSchema.parse(rawAction);
+    const deadlineMs = typeof this.options.deadlineMs === "number" ? this.options.deadlineMs : await this.options.deadlineMs();
     const now = this.now();
-    const operationRemainingMs = this.options.deadlineMs - now;
+    const operationRemainingMs = deadlineMs - now;
     if (operationRemainingMs < 1)
       throw new Error("HyperV Runtime Agent action deadline has expired");
     const actionDeadlineMs = Math.min(
-      this.options.deadlineMs,
+      deadlineMs,
       now + MAX_ACTION_HTTP_TIMEOUT_MS,
     );
     const actionBudgetMs = actionDeadlineMs - now;

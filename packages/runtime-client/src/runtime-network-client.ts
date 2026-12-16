@@ -387,8 +387,9 @@ export class RuntimeNetworkHttpClient implements RuntimeNetworkPort {
   }
   inspect(
     command: Extract<RuntimeNetworkCommand, { kind: "network.inspect" }>,
+    signal?: AbortSignal,
   ): Promise<RuntimeNetworkResult> {
-    return this.send(command, "network.inspect");
+    return this.send(command, "network.inspect", signal);
   }
   revoke(
     command: Extract<RuntimeNetworkCommand, { kind: "network.revoke" }>,
@@ -403,10 +404,11 @@ export class RuntimeNetworkHttpClient implements RuntimeNetworkPort {
 
   async storageFacts(
     request: Omit<RuntimeStorageRequest, "inventory"> & { inventory?: boolean },
+    signal?:AbortSignal,
   ): Promise<ReceivedRuntimeStorageFacts> {
     const parsed = runtimeStorageRequestSchema.parse(request);
     const result = runtimeStorageResultSchema.parse(
-      await this.exchangeJson("/v1/storage-facts", parsed),
+      await this.exchangeJson("/v1/storage-facts", parsed, signal),
     );
     if (
       result.requestId !== parsed.requestId ||
@@ -431,18 +433,20 @@ export class RuntimeNetworkHttpClient implements RuntimeNetworkPort {
   async exchangeJson(
     path: RuntimeAgentJsonPath,
     payload: unknown,
+    signal?:AbortSignal,
   ): Promise<unknown> {
-    return this.transport.exchangeJson(path, payload, this.timeoutMs);
+    return this.transport.exchangeJson(path, payload, signal ? {signal} : this.timeoutMs);
   }
 
   private async send(
     command: RuntimeNetworkCommand,
     kind: RuntimeNetworkCommand["kind"],
+    signal?:AbortSignal,
   ): Promise<RuntimeNetworkResult> {
     const parsed = runtimeNetworkCommandSchema.parse(command);
     if (parsed.kind !== kind)
       throw new Error("Runtime Agent command/action mismatch");
-    const json = await this.exchangeJson("/v1/network-actions", parsed);
+    const json = await this.exchangeJson("/v1/network-actions", parsed, signal);
     const result = runtimeNetworkResultSchema.parse(json);
     assertRuntimeNetworkResponse(parsed, result);
     return result;

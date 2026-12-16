@@ -13,16 +13,13 @@ import {
 import { createHyperVExecutionComposition } from "./providers/hyperv/hyperv-runtime-composition.js";
 import { hyperVRuntimeFactsForRevision } from "./providers/runtime/runtime-credentials.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
-import {
-  MaintenanceService,
-  admissionOpen,
-} from "../workflows/maintain-controller/maintenance.js";
+import { MaintenanceService } from "../workflows/maintain-controller/maintenance.js";
 import {
   runtimeAgentTransport,
   runtimeClient,
   tartRuntimeFactsForRevision,
 } from "./providers/runtime/runtime-credentials.js";
-import { performRuntimeToolPackAction } from "./providers/runtime/runtime-tool-packs.js";
+import { performProvisionToolPackAction } from "./providers/runtime/runtime-tool-packs.js";
 import { backgroundFailureLogFields } from "./logging/background-failures.js";
 import { RotatingLog } from "./logging/rotating-log.js";
 import { randomUUID } from "node:crypto";
@@ -352,35 +349,12 @@ try {
       new DockerImageCacheProvider((operation) =>
         requireDockerSsh().forImageCacheOperation(operation),
       ),
-      async (operation) => {
-        if (!(await admissionOpen(storage))) return undefined;
-        const node = await runtimeBindings.nodeRuntimeProfile(
-          operation.nodeId,
-          operation.runtimeIdentityId,
-        );
-        if (!node) return undefined;
-        const profile = NodeRuntimeConfigSchema.parse(node.runtimeProfile);
-        const facts = await runtimeClient(profile, secrets).storageFacts({
-          requestId: randomUUID(),
-          installationId: node.installationId,
-          runtimeIdentityId: operation.runtimeIdentityId,
-          nativeEngineId: operation.nativeEngineId,
-          mounts: [],
-        });
-        return {
-          verified: true,
-          evidenceId: facts.requestId,
-          observedAtMs: facts.receivedAtMs,
-          sampledAtMs: facts.observedAtMs,
-          availableMiB: facts.imageStore.availableMiB,
-          requiredMiB: operation.sizeMiB ?? config.IMAGE_PULL_BUDGET_MIB,
-          lowWaterMiB: config.DISK_LOW_WATER_MIB,
-        };
-      },
+      cleanupLane.signal,
     );
     const worker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
       cleanupLane: cleanupLane.signal,
+      integrityLane: cleanupLane.signal,
       events: ticketEvents,
       storage,
       execution: dispatchedExecution,
@@ -472,6 +446,7 @@ try {
         ),
       reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
       reconcileCache: () => imageCache.reconcile(),
+      reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
       reconcileLeaseIntents: () =>
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
       onReconcileSuccess: () => {
@@ -499,7 +474,9 @@ try {
               ? "Docker image-cache reconciliation failed"
               : kind === "lease"
                 ? "Docker lease and expiry reconciliation failed"
-                : kind === "cleanup"
+                : kind === "integrity"
+                  ? "Native allocation integrity observation failed"
+                  : kind === "cleanup"
                   ? "Docker allocation cleanup reconciliation failed"
                   : "Docker reconciliation failed",
         );
@@ -526,6 +503,7 @@ try {
     )({
       storage,
       secrets,
+      integrityLane: cleanupLane.signal,
       events: ticketEvents,
       installationId: installation.installationId,
       controllerEpoch: epoch,
@@ -579,6 +557,7 @@ try {
           : admin.refreshTartObservations(),
       reconcile: tick,
       reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
+      reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
       reconcileLeaseIntents: () =>
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
       onReconcileSuccess: () => {
@@ -603,7 +582,9 @@ try {
           backgroundFailureLogFields(kind, error),
           kind === "lease"
             ? "Tart lease and expiry reconciliation failed"
-            : kind === "cleanup"
+            : kind === "integrity"
+              ? "Native allocation integrity observation failed"
+              : kind === "cleanup"
               ? "Tart allocation cleanup reconciliation failed"
               : "Tart operation reconciliation failed",
         );
@@ -754,21 +735,13 @@ async function resolveDockerRuntime(
       ...effectiveProtection.managementDenyRules,
     ],
     runtimeNetwork: network,
-    storageLowWaterMiB: config.DISK_LOW_WATER_MIB,
-    storageReserveMiB: config.DISK_RESERVE_MIB,
     storageFacts: (
       request: import("@hitchlet/contracts/internal").RuntimeStorageRequest,
-    ) => network.storageFacts(request),
+      signal?:AbortSignal,
+    ) => network.storageFacts(request,signal),
     toolPackAction: (
       action: import("@hitchlet/contracts/internal").RuntimeToolPackAction,
-    ) =>
-      performRuntimeToolPackAction(
-        runtimeAgentTransport(runtimeProfile, secrets),
-        action,
-        plan.cleanupAuthorization?.liveClaim
-          ? { signal: plan.cleanupAuthorization.liveClaim.signal }
-          : plan.deadlineMs,
-      ),
+    ) => performProvisionToolPackAction(runtimeAgentTransport(runtimeProfile, secrets), action, plan),
   };
 }
 

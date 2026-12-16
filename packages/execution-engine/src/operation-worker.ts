@@ -71,6 +71,8 @@ export interface OperationWorkerOptions
   readonly createCalls?: AllocationCreateCalls;
   /** When installed, this lane owns cleanup and cancels its I/O during Controller shutdown. */
   readonly cleanupLane?: AbortSignal;
+  /** When set, the independent integrity lane owns observation and shutdown. */
+  readonly integrityLane?: AbortSignal;
 }
 
 /** Cross-domain effects composed by the application with its atomic transactions. */
@@ -194,7 +196,7 @@ export class OperationWorker
         worked++;
       }
     }
-    worked += await this.reconcileIntegrityAudits();
+    if (!this.options.integrityLane) worked += await this.reconcileIntegrityAudits();
     return worked;
   }
   /**
@@ -220,7 +222,7 @@ export class OperationWorker
    * Reconciles integrity in a separate pass whose tokens cannot leak between scans.
    * @returns The number of integrity audits processed.
    */
-  private reconcileIntegrityAudits(): Promise<number>
+  public reconcileIntegrityAudits(): Promise<number>
   {
     const pass: AllocationIntegrityAuditPass = new AllocationIntegrityAuditPass(
       this.dependencies.store,
@@ -230,6 +232,7 @@ export class OperationWorker
       this.clock,
       this.inspect.bind(this),
       this.dependencies.lifecycle.reportResourceLost.bind(this.dependencies.lifecycle),
+      this.options.integrityLane,
     );
     return pass.reconcile();
   }
@@ -289,6 +292,7 @@ export class OperationWorker
         desiredPresent: environment.desiredState === "present",
         attemptCount: op.attemptCount,
         requiresCreateJournal: creationJournalRequired(op.result),
+        renewWhileProvisioning: op.deadlineMs === null && executionMode(op.intent) !== "simulator",
         createAttemptLimit: this.dependencies.createAttemptLimit(executionMode(op.intent)),
       },
       {
@@ -334,9 +338,19 @@ export class OperationWorker
     op: ClaimedOperation,
     operationId: string,
     token: string,
+    signal?: AbortSignal,
   ): Promise<void>
   {
-    await this.provision(op, await this.planner.resolve(op, operationId), token);
+    await this.provision(op, await this.provisionPlan(op, operationId, token, signal), token);
+  }
+
+  /** Resolves the frozen plan and, when installed, its current renewable ownership. */
+  private async provisionPlan(op: ClaimedOperation, operationId: string, token: string, signal?: AbortSignal): Promise<ProvisionPlan>
+  {
+    const plan: ProvisionPlan = await this.planner.resolve(op, operationId);
+    return signal ? {...plan, provisionClaim: {
+      signal, renew: () => this.dependencies.store.assertProvisionActive(op.id, token, op.version, this.now()),
+    }} : plan;
   }
 
   /**
@@ -398,9 +412,10 @@ export class OperationWorker
   private async inspectExhaustedProvision(
     op: ClaimedOperation,
     token: string,
+    signal?: AbortSignal,
   ): Promise<void>
   {
-    const plan: ProvisionPlan = await this.planner.resolve(op, op.id);
+    const plan: ProvisionPlan = await this.provisionPlan(op, op.id, token, signal);
     const subject: OperationSubject = operationSubject(op);
     await recoverExhaustedProvision(
       subject.kind === "validation" ? "validation" : "other",
@@ -445,7 +460,7 @@ export class OperationWorker
         managedHyperVUbuntu: op.intent.managedHyperVUbuntu === true,
         desiredPresent: op.desiredState === "present",
         controlCurrent: op.controlVersion === op.allocationControlVersion,
-        beforeDeadline: op.deadlineMs > now,
+        beforeDeadline: op.deadlineMs === null || op.deadlineMs > now,
         allowCreate,
         restartExisting: op.result.restartExistingDocker === true,
         containerReadinessPending: op.result.restartExistingDocker !== true &&
@@ -481,8 +496,8 @@ export class OperationWorker
                 effect,
                 now: this.now(),
               }),
-            assertActive: () =>
-              this.dependencies.store.assertProvisionActive(
+            assertActive: async () =>
+              void await this.dependencies.store.assertProvisionActive(
                 op.id,
                 token,
                 op.version,
@@ -494,8 +509,8 @@ export class OperationWorker
         recordObserved: (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),
-        assertActive: () =>
-          this.dependencies.store.assertProvisionActive(
+        assertActive: async () =>
+          void await this.dependencies.store.assertProvisionActive(
             op.id,
             token,
             op.version,
@@ -735,7 +750,7 @@ export class OperationWorker
     token: string,
     diagnostic: string = "operation_not_ready",
     failure?: ExecutionFailure,
-    readinessDeadline?: number,
+    readinessDeadline?: number | null,
     dockerRecovery?: AllocationAttemptFailure["dockerRecovery"],
   ): Promise<void>
   {
@@ -749,7 +764,7 @@ export class OperationWorker
       diagnostic,
       readinessDeadline,
     );
-    const retryAtMs: number | null = dockerRecovery === "restart" && decision.nextCheckAtMs < op.deadlineMs
+    const retryAtMs: number | null = dockerRecovery === "restart" && (op.deadlineMs === null || decision.nextCheckAtMs < op.deadlineMs)
       ? decision.nextCheckAtMs
       : null;
     await this.dependencies.store.deferOperation({
@@ -764,7 +779,7 @@ export class OperationWorker
       operationVersion: op.version,
       now,
       decision: dockerRecovery === "restart"
-        ? { ...decision, nextCheckAtMs: retryAtMs ?? op.deadlineMs }
+        ? { ...decision, nextCheckAtMs: retryAtMs ?? op.deadlineMs ?? decision.nextCheckAtMs }
         : decision,
       ...(dockerRecovery && failure?.provider === "docker" && {
         dockerRecovery: {
