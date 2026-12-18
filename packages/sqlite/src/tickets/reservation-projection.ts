@@ -2,6 +2,8 @@ import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
 import { AdmissionLimitSchema } from "@hitchlet/contracts/application-errors";
 import type {
   AcceptedTicketApplication,
+  AcquireClosedCleanupReceiptFacts,
+  AcquireClosedReceiptFacts,
   AcquireReceipt,
   DirectoryAdmissionFact,
   PlacementCandidateFacts,
@@ -23,14 +25,111 @@ export function projectReceipt(row: Row): AcquireReceipt {
   const admissionLimit = AdmissionLimitSchema.safeParse(
     response.admissionLimit,
   );
+  const closed: AcquireClosedReceiptFacts | undefined =
+    response.operationOutcome === "closed"
+      ? projectClosedReceipt(response)
+      : undefined;
   return {
     requestHash: String(row.request_hash),
-    ticketId: typeof row.ticket_id === "string" ? row.ticket_id : null,
+    ticketId:
+      closed === undefined && typeof row.ticket_id === "string"
+        ? row.ticket_id
+        : null,
     ...(typeof response.code === "string"
       ? { rejectedCode: response.code }
       : {}),
     ...(admissionLimit.success ? { admissionLimit: admissionLimit.data } : {}),
+    ...(closed === undefined ? {} : { closed }),
   };
+}
+
+/**
+ * Decodes terminal closure facts stored under the original acquisition key.
+ * @param response - Decoded safe response body of the original receipt row.
+ * @returns Validated closure facts.
+ */
+function projectClosedReceipt(
+  response: Record<string, unknown>,
+): AcquireClosedReceiptFacts {
+  const reason = response.reason;
+  if (reason !== "withdrawn" && reason !== "history_retention")
+    throw new Error("Invalid closed acquire receipt");
+  const closedAtMs = response.closedAtMs;
+  if (
+    typeof closedAtMs !== "number" ||
+    !Number.isSafeInteger(closedAtMs) ||
+    closedAtMs < 0
+  )
+    throw new Error("Invalid closed acquire receipt");
+  const ticketId = response.ticketId;
+  if (ticketId !== null && typeof ticketId !== "string")
+    throw new Error("Invalid closed acquire receipt");
+  const cleanup =
+    response.cleanup === undefined
+      ? undefined
+      : projectClosedCleanup(response.cleanup);
+  if (
+    reason === "history_retention" &&
+    (ticketId === null || cleanup === undefined)
+  )
+    throw new Error("Invalid closed acquire receipt");
+  return {
+    reason,
+    closedAtMs,
+    ticketId,
+    ...(cleanup === undefined ? {} : { cleanup }),
+  };
+}
+
+/**
+ * Decodes verified cleanup evidence kept when history retention pruned a Ticket.
+ * @param value - Decoded cleanup facts.
+ * @returns Validated cleanup facts.
+ */
+function projectClosedCleanup(
+  value: unknown,
+): AcquireClosedCleanupReceiptFacts {
+  const cleanup: Record<string, unknown> = readObject(value);
+  const releasedAtMs = cleanup.releasedAtMs;
+  if (
+    typeof releasedAtMs !== "number" ||
+    !Number.isSafeInteger(releasedAtMs) ||
+    releasedAtMs < 0
+  )
+    throw new Error("Invalid closed acquire cleanup");
+  const cleanupStatus = cleanup.cleanupStatus;
+  if (cleanupStatus !== "complete" && cleanupStatus !== "not_needed")
+    throw new Error("Invalid closed acquire cleanup");
+  const terminalReason = cleanup.terminalReason;
+  if (terminalReason !== null && typeof terminalReason !== "string")
+    throw new Error("Invalid closed acquire cleanup");
+  const allocationIds = readStringArray(
+    cleanup.allocationIds,
+    "closed acquire cleanup",
+  );
+  const operationIds = readStringArray(
+    cleanup.operationIds,
+    "closed acquire cleanup",
+  );
+  return {
+    releasedAtMs,
+    cleanupStatus,
+    terminalReason,
+    allocationIds,
+    operationIds,
+  };
+}
+
+/**
+ * Validates an identifier list stored in cleanup evidence.
+ * @param value - Decoded JSON value.
+ * @param label - Business field used in an invalid data diagnostic.
+ * @returns The validated identifiers.
+ */
+function readStringArray(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+    throw new Error(`Invalid ${label}`);
+  return value as string[];
 }
 
 /**

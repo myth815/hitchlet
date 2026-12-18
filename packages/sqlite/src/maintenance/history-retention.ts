@@ -72,8 +72,13 @@ export async function pruneHistory(
       /* A new FK/JSON dependency retains the entire transaction. */
     }
   }
-  const oldTickets = await db.all<{ id: string; released_at_ms: bigint }>(
-    `SELECT id,released_at_ms FROM tickets WHERE phase='released' AND released_at_ms<? AND cleanup_status IN('complete','not_needed') AND ${closedTicketLedger} AND ${noRetainedChildren} AND NOT EXISTS(SELECT 1 FROM idempotency_keys i WHERE i.ticket_id=tickets.id AND i.route_scope='tickets.console.credentials.intent' AND COALESCE(json_extract(i.safe_response_json,'$.state'),'unknown')<>'destroyed') ORDER BY released_at_ms LIMIT 100`,
+  const oldTickets = await db.all<{
+    id: string;
+    released_at_ms: bigint;
+    cleanup_status: "complete" | "not_needed";
+    terminal_reason: string | null;
+  }>(
+    `SELECT id,released_at_ms,cleanup_status,terminal_reason FROM tickets WHERE phase='released' AND released_at_ms<? AND cleanup_status IN('complete','not_needed') AND ${closedTicketLedger} AND ${noRetainedChildren} AND NOT EXISTS(SELECT 1 FROM idempotency_keys i WHERE i.ticket_id=tickets.id AND i.route_scope='tickets.console.credentials.intent' AND COALESCE(json_extract(i.safe_response_json,'$.state'),'unknown')<>'destroyed') ORDER BY released_at_ms LIMIT 100`,
     [ticketCutoff],
   );
   for (const t of oldTickets) {
@@ -114,10 +119,30 @@ export async function pruneHistory(
       ops.map((o) => o.id),
     );
     if (refs.referenced) continue;
+    // Preserve the original acquisition key as a minimal terminal receipt in the
+    // same commit that removes the Ticket and its verified cleanup history.
+    const closedReceipt: string = JSON.stringify({
+      operationOutcome: "closed",
+      reason: "history_retention",
+      ticketId: t.id,
+      closedAtMs: now,
+      cleanup: {
+        releasedAtMs: Number(t.released_at_ms),
+        cleanupStatus: t.cleanup_status,
+        terminalReason: t.terminal_reason,
+        allocationIds: allocations.map((a) => a.id),
+        operationIds: ops.map((o) => o.id),
+      },
+    });
     const sub = "SELECT id FROM allocations WHERE ticket_id=?",
       opSub = `SELECT id FROM operations WHERE allocation_id IN(${sub})`;
     const statements: Statement[] = [
       refs.fence,
+      {
+        kind: "run",
+        sql: "UPDATE idempotency_keys SET ticket_id=NULL,response_status=200,safe_response_json=?,retain_until_ms=? WHERE ticket_id=? AND route_scope='tickets.acquire'",
+        params: [closedReceipt, Number.MAX_SAFE_INTEGER, t.id],
+      },
       {
         kind: "run",
         sql: `DELETE FROM idempotency_keys WHERE ticket_id=? OR operation_id IN(${opSub}) OR renewal_id IN(SELECT r.id FROM lease_renewals r JOIN leases l ON l.id=r.lease_id WHERE l.ticket_id=?)`,

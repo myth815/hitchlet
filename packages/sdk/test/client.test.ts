@@ -4,7 +4,11 @@ import {
   HitchletClient as PublicHitchletClient,
 } from "../src/index.js";
 import { LegacyFixtureClient as HitchletClient } from "./fixtures/legacy-client.js";
-import type { PreparedTicketCommand } from "@hitchlet/contracts/public";
+import { acquireRequestHash } from "@hitchlet/contracts";
+import type {
+  PreparedConsumerAcquireCommand,
+  PreparedTicketCommand,
+} from "@hitchlet/contracts/public";
 
 const ids = {
   consumer: "00000000-0000-4000-8000-000000000001",
@@ -287,6 +291,8 @@ it("uses the consumer Ticket contract for apply, read, end and list", async () =
     "end",
     "get",
     "list",
+    "lookupAcquire",
+    "withdrawAcquire",
   ]);
   await expect(
     client.tickets.acquire(acquireRequest(), {
@@ -343,6 +349,261 @@ it("uses the consumer Ticket contract for apply, read, end and list", async () =
     expect(new Headers(request?.headers).get("x-csrf-token")).toBe("test-csrf");
     expect(request?.body).toBe(JSON.stringify({ desiredState: "closed" }));
   }
+});
+
+it("looks up and withdraws a prepared consumer application under its original key", async () => {
+  const prepared: PreparedConsumerAcquireCommand = {
+    contract: "consumer",
+    schemaVersion: 1,
+    kind: "acquire",
+    idempotencyKey: "line-1:acquire",
+    request: acquireRequest(),
+  };
+  const requestHash = acquireRequestHash(prepared.request, true);
+  const cleanup = {
+    releasedAt: at,
+    cleanupStatus: "complete" as const,
+    terminalReason: "consumer_cancel",
+    allocationIds: [ids.lease],
+    operationIds: [ids.renewal],
+  };
+  const closed = {
+    outcome: "closed",
+    requestHash,
+    reason: "history_retention",
+    ticketId: ids.ticket,
+    closedAt: at,
+    cleanup,
+  };
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(response({ outcome: "unknown", requestHash }))
+    .mockResolvedValueOnce(response(closed))
+    .mockResolvedValueOnce(
+      response({ outcome: "accepted", requestHash, ticketId: ids.ticket }),
+    );
+  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+    fetch: fetcher,
+    auth: { kind: "cookie", csrfToken: "test-csrf" },
+  });
+  await expect(client.tickets.lookupAcquire(prepared)).resolves.toEqual({
+    outcome: "unknown",
+    requestHash,
+  });
+  await expect(client.tickets.withdrawAcquire(prepared)).resolves.toEqual(
+    closed,
+  );
+  await expect(client.tickets.lookupAcquire(prepared)).resolves.toEqual({
+    outcome: "accepted",
+    requestHash,
+    ticketId: ids.ticket,
+  });
+
+  const [lookupAddress, lookupInit] = fetcher.mock.calls[0]!;
+  const lookupUrl = new URL(String(lookupAddress));
+  expect(lookupUrl.pathname).toBe("/v1/ticket-acquisitions/receipt");
+  expect(lookupUrl.searchParams.get("requestHash")).toBe(requestHash);
+  expect(lookupInit?.method).toBe("GET");
+  expect(lookupInit?.body).toBeUndefined();
+  expect(new Headers(lookupInit?.headers).get("idempotency-key")).toBe(
+    "line-1:acquire",
+  );
+  expect(new Headers(lookupInit?.headers).get("hitchlet-ticket-contract")).toBe(
+    "consumer",
+  );
+
+  const [withdrawAddress, withdrawInit] = fetcher.mock.calls[1]!;
+  expect(String(withdrawAddress)).toBe(
+    "https://hitchlet.invalid/v1/ticket-acquisitions/withdraw",
+  );
+  expect(withdrawInit?.method).toBe("POST");
+  expect(withdrawInit?.body).toBe(JSON.stringify(prepared.request));
+  expect(new Headers(withdrawInit?.headers).get("idempotency-key")).toBe(
+    "line-1:acquire",
+  );
+  expect(
+    new Headers(withdrawInit?.headers).get("hitchlet-ticket-contract"),
+  ).toBe("consumer");
+});
+
+it("refuses unbound lookup or withdrawal results before they can be mistaken for a decision", async () => {
+  const prepared: PreparedConsumerAcquireCommand = {
+    contract: "consumer",
+    schemaVersion: 1,
+    kind: "acquire",
+    idempotencyKey: "line-2:acquire",
+    request: acquireRequest(),
+  };
+  const requestHash = acquireRequestHash(prepared.request, true);
+  const build = (fetcher: typeof fetch) =>
+    new PublicHitchletClient("https://hitchlet.invalid", { fetch: fetcher });
+
+  const unused = vi.fn<typeof fetch>();
+  await expect(
+    build(unused).tickets.lookupAcquire({ ...prepared, kind: "end" } as never),
+  ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+  await expect(
+    build(unused).tickets.withdrawAcquire({
+      ...prepared,
+      contract: "legacy",
+    } as never),
+  ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+  expect(unused).not.toHaveBeenCalled();
+
+  const mismatch = vi.fn<typeof fetch>(async () =>
+    response({
+      outcome: "accepted",
+      requestHash: "b".repeat(64),
+      ticketId: ids.ticket,
+    }),
+  );
+  await expect(
+    build(mismatch).tickets.lookupAcquire(prepared),
+  ).rejects.toMatchObject({
+    code: "INVALID_RESPONSE",
+    recovery: { command: prepared, idempotencyKey: prepared.idempotencyKey },
+  });
+
+  const unknown = vi.fn<typeof fetch>(async () =>
+    response({ outcome: "unknown", requestHash }),
+  );
+  await expect(
+    build(unknown).tickets.withdrawAcquire(prepared),
+  ).rejects.toMatchObject({
+    code: "INVALID_RESPONSE",
+  });
+
+  const inconsistent = vi.fn<typeof fetch>(async () =>
+    response({
+      outcome: "closed",
+      requestHash,
+      reason: "withdrawn",
+      ticketId: ids.ticket,
+      closedAt: at,
+    }),
+  );
+  await expect(
+    build(inconsistent).tickets.lookupAcquire(prepared),
+  ).rejects.toMatchObject({
+    code: "INVALID_RESPONSE",
+  });
+
+  const missingCleanup = vi.fn<typeof fetch>(async () =>
+    response({
+      outcome: "closed",
+      requestHash,
+      reason: "history_retention",
+      ticketId: ids.ticket,
+      closedAt: at,
+    }),
+  );
+  await expect(
+    build(missingCleanup).tickets.lookupAcquire(prepared),
+  ).rejects.toMatchObject({
+    code: "INVALID_RESPONSE",
+  });
+});
+
+it("keeps a closed original key distinct from a changed request or an unreadable lookup", async () => {
+  const prepared: PreparedConsumerAcquireCommand = {
+    contract: "consumer",
+    schemaVersion: 1,
+    kind: "acquire",
+    idempotencyKey: "line-3:acquire",
+    request: acquireRequest(),
+  };
+  const requestHash = acquireRequestHash(prepared.request, true);
+  const cleanup = {
+    releasedAt: at,
+    cleanupStatus: "not_needed" as const,
+    terminalReason: null,
+    allocationIds: [],
+    operationIds: [],
+  };
+  const closedFacts = {
+    ticketId: ids.ticket,
+    reason: "history_retention",
+    closedAt: at,
+    cleanup,
+  };
+  const closedFetch = vi.fn<typeof fetch>(async () =>
+    response(
+      {
+        error: {
+          code: "acquire_closed",
+          message: "acquire_closed",
+          details: closedFacts,
+          retryable: false,
+          requestId: ids.renewal,
+          operationOutcome: "closed",
+        },
+      },
+      409,
+    ),
+  );
+  const closedClient = new PublicHitchletClient("https://hitchlet.invalid", {
+    fetch: closedFetch,
+  });
+  const closedError = await closedClient.tickets
+    .acquire(prepared.request, { idempotencyKey: prepared.idempotencyKey })
+    .catch((error: unknown): unknown => error);
+  expect(closedError).toMatchObject({
+    code: "acquire_closed",
+    statusCode: 409,
+    operationOutcome: "closed",
+    details: closedFacts,
+    recovery: { command: prepared, idempotencyKey: prepared.idempotencyKey },
+  });
+
+  const reusedFetch = vi.fn<typeof fetch>(async () =>
+    response(
+      {
+        error: {
+          code: "idempotency_key_reused",
+          message: "idempotency_key_reused",
+          details: {},
+          retryable: false,
+          requestId: ids.renewal,
+        },
+      },
+      409,
+    ),
+  );
+  await expect(
+    new PublicHitchletClient("https://hitchlet.invalid", {
+      fetch: reusedFetch,
+    }).tickets.lookupAcquire(prepared),
+  ).rejects.toMatchObject({
+    code: "idempotency_key_reused",
+    statusCode: 409,
+    operationOutcome: null,
+    recovery: { command: prepared, idempotencyKey: prepared.idempotencyKey },
+  });
+
+  const unavailableFetch = vi.fn<typeof fetch>(async () =>
+    response(
+      {
+        error: {
+          code: "storage_unavailable",
+          message: "storage_unavailable",
+          details: {},
+          retryable: true,
+          requestId: ids.renewal,
+        },
+      },
+      503,
+    ),
+  );
+  await expect(
+    new PublicHitchletClient("https://hitchlet.invalid", {
+      fetch: unavailableFetch,
+    }).tickets.lookupAcquire(prepared),
+  ).rejects.toMatchObject({
+    code: "storage_unavailable",
+    statusCode: 503,
+    operationOutcome: null,
+  });
+  expect(requestHash).toMatch(/^[a-f0-9]{64}$/);
 });
 
 it("returns the prepared consumer command when a write's result stays unknown", async () => {

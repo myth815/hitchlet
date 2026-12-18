@@ -126,6 +126,8 @@ export function createTicketService(
       returns,
     ),
     acquire: requests.acquire.bind(requests),
+    lookupAcquire: requests.lookupAcquire.bind(requests),
+    withdrawAcquire: requests.withdrawAcquire.bind(requests),
     preview: requests.preview.bind(requests),
     reserveNext: scheduler.reserveNext.bind(scheduler),
     refreshSimulatorFixtureObservation: refreshSimulatorFixtureObservation.bind(

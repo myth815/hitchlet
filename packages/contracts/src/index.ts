@@ -61,6 +61,11 @@ export {
   ConsumerTicketSummaryPageSchema,
   ConsumerTicketViewSchema,
   ConsumerAcquireReceiptSchema,
+  AcquireRequestHashSchema,
+  AcquireReceiptQuerySchema,
+  AcquireHistoryCleanupFactsSchema,
+  AcquireClosedFactsSchema,
+  AcquireDecisionSchema,
   ConsumerTicketEndRequestSchema,
   PreparedConsumerAcquireCommandSchema,
   PreparedConsumerEndCommandSchema,
@@ -92,6 +97,10 @@ export {
   PublicSchemas,
   toPublicJsonSchema,
 } from "./schemas.js";
+export {
+  acquireClosedFacts,
+  acquireRequestHash,
+} from "./ticket-acquisition.js";
 
 export * from "./console.js";
 

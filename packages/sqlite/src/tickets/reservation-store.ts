@@ -310,6 +310,34 @@ export class SQLiteTicketStore
     return projectReceipt(result);
   }
 
+  public async withdrawAcquire(
+    consumerId: string,
+    key: string,
+    requestHash: string,
+    now: number,
+  ): Promise<AcquireReceipt> {
+    // The same PK as acceptance: whichever write commits first decides the original key.
+    await this.storage.run(
+      "INSERT INTO idempotency_keys(consumer_id,route_scope,idempotency_key,request_hash,response_status,safe_response_json,created_at_ms,retain_until_ms) VALUES(?,'tickets.acquire',?,?,200,?,?,?) ON CONFLICT(consumer_id,route_scope,idempotency_key) DO NOTHING",
+      [
+        consumerId,
+        key,
+        requestHash,
+        JSON.stringify({
+          operationOutcome: "closed",
+          reason: "withdrawn",
+          ticketId: null,
+          closedAtMs: now,
+        }),
+        now,
+        Number.MAX_SAFE_INTEGER,
+      ],
+    );
+    const result = await this.idempotency(consumerId, key);
+    if (!result) throw new Error("Acquire withdrawal receipt unavailable");
+    return projectReceipt(result);
+  }
+
   public async consumer(
     consumerId: string,
   ): Promise<ConsumerAdmissionFacts | undefined> {

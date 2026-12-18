@@ -2,7 +2,17 @@ import type { AdmissionLimit } from "./application-errors.js";
 import type { TicketDelegationIntent } from "./ticket-delegation.js";
 import type { ResourceAmounts } from "./common.js";
 import type { AcquireRequest } from "./consumer.js";
+import type {
+  AcquireClosedReceiptFacts,
+  AcquireDecision,
+} from "./ticket-acquisition.js";
 import type { AcceptedAcquireRequestSchema } from "./schemas.js";
+
+export type {
+  AcquireClosedCleanupReceiptFacts,
+  AcquireClosedReceiptFacts,
+  AcquireClosedReason,
+} from "./ticket-acquisition.js";
 import type {
   IssuedTicket,
   TicketLifecycleAction,
@@ -67,6 +77,8 @@ export interface AcquireReceipt {
   readonly ticketId: string | null;
   readonly rejectedCode?: string;
   readonly admissionLimit?: AdmissionLimit;
+  /** Terminal closure recorded under the same idempotency key. */
+  readonly closed?: AcquireClosedReceiptFacts;
 }
 
 /** Candidate accepted request and frozen grants passed to the persistence adapter. */
@@ -151,6 +163,20 @@ export interface RequestAdmissionPort {
     code: string,
     now: number,
     admissionLimit?: AdmissionLimit,
+  ): Promise<AcquireReceipt>;
+  /**
+   * Atomically seals the original application key as closed when no decision exists.
+   * @param consumerId - Consumer owning the key.
+   * @param key - Application key being withdrawn.
+   * @param requestHash - Canonical original request fingerprint.
+   * @param now - Closure time.
+   * @returns The winning receipt: accepted, rejected, closed or the new closure.
+   */
+  withdrawAcquire(
+    consumerId: string,
+    key: string,
+    requestHash: string,
+    now: number,
   ): Promise<AcquireReceipt>;
   /**
    * Evaluates currently available candidates against the frozen request.
@@ -316,6 +342,32 @@ export interface TicketApplication {
   ): Promise<AcquireResult>;
 
   /**
+   * Reads the durable decision for an original consumer acquisition key without changing state.
+   * @param consumerId - Authenticated consumer owning the original key.
+   * @param key - Original acquisition idempotency key.
+   * @param requestHash - Canonical original request fingerprint computed by the shared helper.
+   * @returns The original decision, or unknown when no receipt exists for this consumer.
+   */
+  lookupAcquire(
+    consumerId: string,
+    key: string,
+    requestHash: string,
+  ): Promise<AcquireDecision>;
+
+  /**
+   * Seals an undecided consumer acquisition key as closed, or returns its original decision.
+   * @param consumerId - Authenticated consumer owning the original intent.
+   * @param key - Original acquisition idempotency key.
+   * @param input - Original acquisition request used to recompute its canonical fingerprint.
+   * @returns The accepted, rejected or closed decision; never unknown.
+   */
+  withdrawAcquire(
+    consumerId: string,
+    key: string,
+    input: unknown,
+  ): Promise<AcquireDecision>;
+
+  /**
    * Evaluates an application without reserving capacity.
    * @param consumerId - Authenticated consumer making the inquiry.
    * @param input - Submitted resource requirements and preferences.
@@ -353,6 +405,20 @@ export interface AdmissionPersistence extends AdmissionFactsPort {
     code: string,
     now: number,
     admissionLimit?: AdmissionLimit,
+  ): Promise<AcquireReceipt>;
+  /**
+   * Seals an undecided key as closed and returns the winning receipt.
+   * @param consumerId - Consumer owning the key.
+   * @param key - Application key being withdrawn.
+   * @param requestHash - Canonical original request fingerprint.
+   * @param now - Closure time.
+   * @returns The accepted, rejected or closed receipt for the key.
+   */
+  withdrawAcquire(
+    consumerId: string,
+    key: string,
+    requestHash: string,
+    now: number,
   ): Promise<AcquireReceipt>;
   /**
    * Issues the Ticket and commits its receipt and grants atomically.

@@ -36,6 +36,7 @@ import {
   ConsoleCredentialViewSchema,
   ConsoleCommandSchema,
   ConsoleResultSchema,
+  AcquireDecisionSchema,
   TicketDelegationEntrySchema,
   TicketDelegationReceiptSchema,
   TicketDelegationRequestSchema,
@@ -96,6 +97,7 @@ export function openApiDocument() {
   schemas.ConsoleCredentialView = z.toJSONSchema(ConsoleCredentialViewSchema);
   schemas.ConsoleCommand = z.toJSONSchema(ConsoleCommandSchema);
   schemas.ConsoleResult = z.toJSONSchema(ConsoleResultSchema);
+  schemas.AcquireDecision = z.toJSONSchema(AcquireDecisionSchema);
   schemas.TicketDelegationEntry = z.toJSONSchema(TicketDelegationEntrySchema);
   schemas.TicketDelegationList = {
     type: "array",
@@ -643,6 +645,39 @@ export function openApiDocument() {
           ],
           requestBody: body("AcquireRequest"),
         }),
+      },
+      "/v1/ticket-acquisitions/receipt": {
+        get: operation(
+          "Read the original acquisition decision",
+          "200",
+          "AcquireDecision",
+          {
+            description:
+              "Read-only lookup by the original consumer Idempotency-Key and canonical requestHash (which includes the consumer automatic lease mode). Requires tickets:read. Unknown is returned only when no receipt exists for the authenticated consumer; storage failures return an error.",
+            parameters: [
+              parameter("Idempotency-Key", "header", { type: "string" }),
+              parameter("requestHash", "query", {
+                type: "string",
+                pattern: "^[a-f0-9]{64}$",
+              }),
+            ],
+          },
+        ),
+      },
+      "/v1/ticket-acquisitions/withdraw": {
+        post: operation(
+          "Seal an undecided acquisition and read its original decision",
+          "200",
+          "AcquireDecision",
+          {
+            description:
+              "Requires tickets:write. Recomputes the canonical fingerprint of the original request and returns accepted, rejected or closed; an undecided key is atomically sealed as closed with reason withdrawn. Never creates a Ticket in this call and never invokes the scheduler.",
+            parameters: [
+              parameter("Idempotency-Key", "header", { type: "string" }),
+            ],
+            requestBody: body("AcquireRequest"),
+          },
+        ),
       },
       "/v1/tickets/{ticketId}": {
         get: operation("Get own ticket", "200", "ConsumerTicketView", {

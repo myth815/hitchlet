@@ -30,6 +30,7 @@ import type {
   ToolPackUnmountRequest,
   ToolPackUnmountReceipt,
 } from "./tool-pack.js";
+import type { AcquireDecision } from "./ticket-acquisition.js";
 
 /** Header used to select the consumer workflow contract during migration. */
 export const consumerTicketContractHeader: string = "hitchlet-ticket-contract";
@@ -130,6 +131,24 @@ export interface TicketClient {
     request: AcquireRequest,
     options?: ConsumerTicketWriteOptions<PreparedConsumerAcquireCommand>,
   ): Promise<ConsumerAcquireReceipt>;
+
+  /**
+   * Reads the durable decision for the original application key without changing state.
+   * @param prepared - The original prepared application persisted before its first submission.
+   * @returns Accepted with the original Ticket, rejected, closed, or unknown when absent.
+   */
+  lookupAcquire(
+    prepared: PreparedConsumerAcquireCommand,
+  ): Promise<AcquireDecision>;
+
+  /**
+   * Withdraws an original application whose return intent was persisted while its result is unknown.
+   * @param prepared - The original prepared application persisted before its first submission.
+   * @returns Accepted with the original Ticket, the original rejection, or the terminal closure.
+   */
+  withdrawAcquire(
+    prepared: PreparedConsumerAcquireCommand,
+  ): Promise<AcquireDecision>;
 
   /**
    * Check the progress of the original Ticket.

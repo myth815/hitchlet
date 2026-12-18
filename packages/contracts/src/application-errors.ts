@@ -1,4 +1,8 @@
 import { z } from "zod";
+import type {
+  AcquireClosedFacts,
+  AcquireRejectionCode,
+} from "./ticket-acquisition.js";
 
 export type ApplicationErrorCode =
   | "management_result_unknown"
@@ -9,6 +13,7 @@ export type ApplicationErrorCode =
   | "forbidden"
   | "conflict"
   | "queue_limit_exceeded"
+  | "acquire_closed"
   | "idempotency_key_reused"
   | "lease_not_renewable"
   | "profile_grant_revoked"
@@ -105,11 +110,7 @@ function describeAdmissionLimit({
 export class AcquireRejectedError extends ApplicationError {
   readonly operationOutcome = "rejected" as const;
   constructor(
-    code:
-      | "invalid_request"
-      | "environment_unsupported"
-      | "not_found"
-      | "queue_limit_exceeded",
+    code: AcquireRejectionCode,
     message?: string,
     readonly admissionLimit?: AdmissionLimit,
   ) {
@@ -117,5 +118,14 @@ export class AcquireRejectedError extends ApplicationError {
     this.name = "AcquireRejectedError";
     if (admissionLimit) this.message = describeAdmissionLimit(admissionLimit);
     else if (message) this.message = message;
+  }
+}
+
+/** Raised when a late acquisition replay reaches an original key that is terminally closed. */
+export class AcquireClosedError extends ApplicationError {
+  readonly operationOutcome = "closed" as const;
+  constructor(readonly closed: AcquireClosedFacts) {
+    super("acquire_closed");
+    this.name = "AcquireClosedError";
   }
 }

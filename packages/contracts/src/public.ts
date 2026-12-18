@@ -101,6 +101,18 @@ export type {
   TicketEvidenceClient,
 } from "./consumer-ticket.js";
 
+export type {
+  AcquireAcceptedDecision,
+  AcquireClosedDecision,
+  AcquireClosedFacts,
+  AcquireClosedReason,
+  AcquireDecision,
+  AcquireHistoryCleanupFacts,
+  AcquireRejectedDecision,
+  AcquireRejectionCode,
+  AcquireUnknownDecision,
+} from "./ticket-acquisition.js";
+
 export * from "./console.js";
 export type {
   ToolPackMountRequest,

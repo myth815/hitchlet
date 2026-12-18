@@ -60,7 +60,7 @@ export class ComputeClientError extends Error {
   readonly requestId: string | null;
   readonly retryable: boolean;
   readonly statusCode: number | null;
-  readonly operationOutcome: "rejected" | null;
+  readonly operationOutcome: "rejected" | "closed" | null;
   readonly details: ApiErrorResponse["error"]["details"];
   readonly recovery: RecoveryReference;
 
@@ -69,7 +69,7 @@ export class ComputeClientError extends Error {
     message: string;
     requestId?: string | null;
     statusCode?: number | null;
-    operationOutcome?: "rejected" | null;
+    operationOutcome?: "rejected" | "closed" | null;
     details?: ApiErrorResponse["error"]["details"];
     retryable?: boolean;
     recovery?: Partial<RecoveryReference>;
@@ -108,6 +108,8 @@ export interface RequestContext {
   readonly ticketId?: string;
   readonly renewalId?: string;
   readonly key?: string;
+  /** Send the original Idempotency-Key on a read-only receipt lookup. */
+  readonly keyOnRead?: boolean;
   /** One-shot bearer credential exchange; omitted from recovery data and never retried. */
   readonly authExchangeToken?: string;
   /** Require the configured cookie-mode CSRF provider, used by session logout. */
@@ -243,6 +245,12 @@ export class HttpTransport {
           message: "A prepared idempotency key is required for every write.",
           recovery,
         });
+    }
+    if (
+      context.authExchangeToken === undefined &&
+      context.key !== undefined &&
+      (sendsJson || context.keyOnRead === true)
+    ) {
       headers.set("Idempotency-Key", context.key);
     }
     if (
@@ -460,8 +468,9 @@ export class HttpTransport {
               context.preparedDelegation !== undefined) &&
             method === "POST" &&
             !!context.key &&
-            payload.operationOutcome === "rejected"
-              ? "rejected"
+            (payload.operationOutcome === "rejected" ||
+              payload.operationOutcome === "closed")
+              ? payload.operationOutcome
               : null,
           recovery,
         });

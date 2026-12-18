@@ -3,6 +3,8 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   AcquireReceiptSchema,
   AcquireRequestSchema,
+  AcquireDecisionSchema,
+  AcquireReceiptQuerySchema,
   ConsumerAcquireReceiptSchema,
   ConsumerTicketEndRequestSchema,
   EventQuerySchema,
@@ -39,6 +41,8 @@ import { registerReadyInventoryRoute } from "./ready-inventory-route.js";
 const existingTicketRoutes: ReadonlySet<string> = new Set([
   "GET /v1/tickets",
   "POST /v1/tickets",
+  "GET /v1/ticket-acquisitions/receipt",
+  "POST /v1/ticket-acquisitions/withdraw",
   "GET /v1/tickets/:ticketId",
   "PATCH /v1/tickets/:ticketId",
   "GET /v1/tickets/:ticketId/ready-inventory",
@@ -167,6 +171,44 @@ export function registerTicketRoutes(
             })
           : AcquireReceiptSchema.parse({ ticket, idempotencyKey: key }),
       );
+  });
+  app.get("/v1/ticket-acquisitions/receipt", async (request, reply) => {
+    const actor = await identify(request);
+    if (!actor.scopes.includes("tickets:read"))
+      return reply.code(403).send(apiError(request.id, "forbidden", false));
+    const key = request.headers["idempotency-key"];
+    if (typeof key !== "string" || !key || key.length > 200)
+      return reply
+        .code(422)
+        .send(apiError(request.id, "invalid_idempotency_key", false));
+    const query = parseInput(AcquireReceiptQuerySchema, request.query);
+    const decision = await applications.lookupAcquire(
+      actor.consumerId,
+      key,
+      query.requestHash,
+    );
+    return reply
+      .header("Cache-Control", "no-store")
+      .send(AcquireDecisionSchema.parse(decision));
+  });
+  app.post("/v1/ticket-acquisitions/withdraw", async (request, reply) => {
+    const actor = await identify(request, true);
+    if (actor.role === "viewer" || !actor.scopes.includes("tickets:write"))
+      return reply.code(403).send(apiError(request.id, "forbidden", false));
+    const key = request.headers["idempotency-key"];
+    if (typeof key !== "string" || !key || key.length > 200)
+      return reply
+        .code(422)
+        .send(apiError(request.id, "invalid_idempotency_key", false));
+    const body = parseInput(AcquireRequestSchema, request.body);
+    const decision = await applications.withdrawAcquire(
+      actor.consumerId,
+      key,
+      body,
+    );
+    return reply
+      .header("Cache-Control", "no-store")
+      .send(AcquireDecisionSchema.parse(decision));
   });
   app.get<{ Params: { ticketId: string } }>(
     "/v1/tickets/:ticketId",

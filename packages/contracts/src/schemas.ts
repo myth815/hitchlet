@@ -66,6 +66,12 @@ import type {
   PreparedConsumerAcquireCommand,
   PreparedConsumerEndCommand,
 } from "./consumer-ticket.js";
+import type {
+  AcquireClosedFacts,
+  AcquireDecision,
+  AcquireHistoryCleanupFacts,
+} from "./ticket-acquisition.js";
+import { AdmissionLimitSchema } from "./application-errors.js";
 
 const id = z.string().uuid();
 const siteKey = z
@@ -381,7 +387,7 @@ export const ApiErrorResponseSchema: z.ZodType<ApiErrorResponse> = z
         details: z.record(z.string(), z.json()),
         retryable: z.boolean(),
         requestId: id,
-        operationOutcome: z.literal("rejected").optional(),
+        operationOutcome: z.enum(["rejected", "closed"]).optional(),
       })
       .strict(),
   })
@@ -667,6 +673,70 @@ export const ConsumerAcquireReceiptSchema: z.ZodType<ConsumerAcquireReceipt> = z
   .strict();
 export const ConsumerTicketEndRequestSchema: z.ZodType<ConsumerTicketEndRequest> =
   z.object({ desiredState: z.literal("closed") }).strict();
+/** Canonical lowercase SHA-256 fingerprint of one normalized acquisition request. */
+export const AcquireRequestHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+/** Read-only lookup criteria for the original consumer acquisition receipt. */
+export const AcquireReceiptQuerySchema = z
+  .object({ requestHash: AcquireRequestHashSchema })
+  .strict();
+/** Verified cleanup facts kept with a history-pruned acquisition key. */
+export const AcquireHistoryCleanupFactsSchema: z.ZodType<AcquireHistoryCleanupFacts> =
+  z
+    .object({
+      releasedAt: utc,
+      cleanupStatus: z.enum(["complete", "not_needed"]),
+      terminalReason: z.string().nullable(),
+      allocationIds: z.array(id),
+      operationIds: z.array(id),
+    })
+    .strict();
+const acquireClosedFactsSchema = z
+  .object({
+    ticketId: id.nullable(),
+    reason: z.enum(["withdrawn", "history_retention"]),
+    closedAt: utc,
+    cleanup: AcquireHistoryCleanupFactsSchema.optional(),
+  })
+  .strict();
+/** Terminal facts shared by a closed decision and a closed-key acquire error. */
+export const AcquireClosedFactsSchema: z.ZodType<AcquireClosedFacts> =
+  acquireClosedFactsSchema as unknown as z.ZodType<AcquireClosedFacts>;
+/** Durable outcome of one consumer acquisition key, discriminated by outcome. */
+export const AcquireDecisionSchema: z.ZodType<AcquireDecision> =
+  z.discriminatedUnion("outcome", [
+    z
+      .object({
+        outcome: z.literal("accepted"),
+        requestHash: AcquireRequestHashSchema,
+        ticketId: id,
+      })
+      .strict(),
+    z
+      .object({
+        outcome: z.literal("rejected"),
+        requestHash: AcquireRequestHashSchema,
+        code: z.enum([
+          "invalid_request",
+          "environment_unsupported",
+          "not_found",
+          "queue_limit_exceeded",
+        ]),
+        admissionLimit: AdmissionLimitSchema.optional(),
+      })
+      .strict(),
+    acquireClosedFactsSchema
+      .extend({
+        outcome: z.literal("closed"),
+        requestHash: AcquireRequestHashSchema,
+      })
+      .strict(),
+    z
+      .object({
+        outcome: z.literal("unknown"),
+        requestHash: AcquireRequestHashSchema,
+      })
+      .strict(),
+  ]) as unknown as z.ZodType<AcquireDecision>;
 const preparedConsumerTicketWriteShape = {
   contract: z.literal("consumer"),
   schemaVersion: z.literal(1),
@@ -960,6 +1030,7 @@ export const PublicSchemas = {
   ConsumerTicketSummaryPage: ConsumerTicketSummaryPageSchema,
   ConsumerTicketView: ConsumerTicketViewSchema,
   ConsumerAcquireReceipt: ConsumerAcquireReceiptSchema,
+  AcquireDecision: AcquireDecisionSchema,
   ConsumerTicketEndRequest: ConsumerTicketEndRequestSchema,
   AcceptedAcquireRequest: AcceptedAcquireRequestSchema,
   TicketView: TicketViewSchema,
@@ -1057,8 +1128,10 @@ export type SchemaContractChecks = [
   Assert<Fits<ReadyTicketView, typeof ReadyTicketViewSchema>>,
   Assert<Fits<ReleasedTicketView, typeof ReleasedTicketViewSchema>>,
   Assert<Fits<PreparedTicketCommand, typeof preparedTicketCommandUnion>>,
+  Assert<Fits<AcquireDecision, typeof AcquireDecisionSchema>>,
 ];
 export const schemaContractChecks: SchemaContractChecks = [
+  true,
   true,
   true,
   true,

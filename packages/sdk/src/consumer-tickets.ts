@@ -1,12 +1,15 @@
 import {
+  AcquireDecisionSchema,
   ConsumerAcquireReceiptSchema,
   ConsumerTicketSummaryPageSchema,
   ConsumerTicketViewSchema,
   PreparedConsumerAcquireCommandSchema,
   PreparedConsumerEndCommandSchema,
   TicketListQuerySchema,
+  acquireRequestHash,
 } from "@hitchlet/contracts";
 import type {
+  AcquireDecision,
   AcquireRequest,
   ConsumerAcquireReceipt,
   ConsumerTicketSummary,
@@ -88,6 +91,45 @@ function readTicket(
   return ticket;
 }
 
+/**
+ * Verifies that a decision answers the prepared original application request.
+ * @param decision - Response validated by the public decision schema.
+ * @param command - Original prepared acquisition persisted before submission.
+ * @param requestHash - Canonical fingerprint computed from that original request.
+ * @returns The verified decision.
+ */
+function readDecision(
+  decision: AcquireDecision,
+  command: PreparedConsumerAcquireCommand,
+  requestHash: string,
+): AcquireDecision {
+  if (decision.requestHash !== requestHash)
+    throw new ComputeClientError({
+      code: "INVALID_RESPONSE",
+      message: "The acquisition decision does not match the original request.",
+      recovery: {
+        command,
+        idempotencyKey: command.idempotencyKey,
+      },
+    });
+  if (
+    decision.outcome === "closed" &&
+    (decision.reason === "withdrawn"
+      ? decision.ticketId !== null || decision.cleanup !== undefined
+      : decision.ticketId === null || decision.cleanup === undefined)
+  )
+    throw new ComputeClientError({
+      code: "INVALID_RESPONSE",
+      message:
+        "The closed acquisition decision has inconsistent terminal facts.",
+      recovery: {
+        command,
+        idempotencyKey: command.idempotencyKey,
+      },
+    });
+  return decision;
+}
+
 /** The four ordinary operations on the same consumer Ticket resource. */
 export class ConsumerTickets implements TicketClient {
   /**
@@ -132,6 +174,70 @@ export class ConsumerTickets implements TicketClient {
       });
     }
     return receipt;
+  }
+
+  /**
+   * Read the durable decision for the original application key without changing state.
+   * @param prepared - Original prepared application persisted before submission.
+   * @returns Accepted with the original Ticket, rejected, closed, or unknown when absent.
+   */
+  public async lookupAcquire(
+    prepared: PreparedConsumerAcquireCommand,
+  ): Promise<AcquireDecision> {
+    const command: PreparedConsumerAcquireCommand = readRequest(
+      PreparedConsumerAcquireCommandSchema,
+      prepared,
+    );
+    const requestHash: string = acquireRequestHash(command.request, true);
+    const decision: AcquireDecision = await this.http.request(
+      `/v1/ticket-acquisitions/receipt${queryString({ requestHash })}`,
+      "GET",
+      undefined,
+      (value: unknown): AcquireDecision =>
+        parseResponse(AcquireDecisionSchema, value),
+      {
+        command,
+        key: command.idempotencyKey,
+        keyOnRead: true,
+        ticketContract: "consumer",
+      },
+    );
+    return readDecision(decision, command, requestHash);
+  }
+
+  /**
+   * Seal an undecided original application key as closed or read its original decision.
+   * @param prepared - Original prepared application persisted before submission.
+   * @returns Accepted with the original Ticket, the original rejection, or the terminal closure.
+   */
+  public async withdrawAcquire(
+    prepared: PreparedConsumerAcquireCommand,
+  ): Promise<AcquireDecision> {
+    const command: PreparedConsumerAcquireCommand = readRequest(
+      PreparedConsumerAcquireCommandSchema,
+      prepared,
+    );
+    const requestHash: string = acquireRequestHash(command.request, true);
+    const decision: AcquireDecision = await this.http.request(
+      "/v1/ticket-acquisitions/withdraw",
+      "POST",
+      command.request,
+      (value: unknown): AcquireDecision =>
+        parseResponse(AcquireDecisionSchema, value),
+      { command, key: command.idempotencyKey, ticketContract: "consumer" },
+    );
+    const verified: AcquireDecision = readDecision(
+      decision,
+      command,
+      requestHash,
+    );
+    if (verified.outcome === "unknown")
+      throw new ComputeClientError({
+        code: "INVALID_RESPONSE",
+        message: "A withdrawal cannot return an unknown acquisition decision.",
+        recovery: { command, idempotencyKey: command.idempotencyKey },
+      });
+    return verified;
   }
 
   /**

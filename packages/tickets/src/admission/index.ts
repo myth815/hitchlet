@@ -1,6 +1,13 @@
-import { createHash } from "node:crypto";
-import { AcquireRequestSchema, type AcquireRequest } from "@hitchlet/contracts";
 import {
+  acquireClosedFacts,
+  acquireRequestHash,
+  AcquireRequestSchema,
+  type AcquireDecision,
+  type AcquireRequest,
+  type AcquireRejectionCode,
+} from "@hitchlet/contracts";
+import {
+  AcquireClosedError,
   AcquireRejectedError,
   AdmissionLimitError,
   type AdmissionLimit,
@@ -88,6 +95,7 @@ export class RequestAdmission implements TicketApplication {
         prepareAdmission(consumerId, request, store, options),
       receipt: store.admissionReceipt.bind(store),
       reject: store.rejectApplication.bind(store),
+      withdrawAcquire: store.withdrawAcquire.bind(store),
       candidates: assessApplication.bind(undefined, matching),
       commit: ({ command }): Promise<AdmissionCommitOutcome> =>
         store.admit(command),
@@ -101,12 +109,7 @@ export class RequestAdmission implements TicketApplication {
     input: unknown,
     options: AcquireOptions = {},
   ): Promise<AcquireResult> {
-    if (
-      !key ||
-      key.length > 200 ||
-      (!options.delegation && key.startsWith(delegationAdmissionKeyPrefix))
-    )
-      throw new RangeError("Invalid idempotency key");
+    validateAcquireKey(key, options.delegation !== undefined);
     const request = AcquireRequestSchema.parse(
       input,
     ) as unknown as AcquireRequest;
@@ -114,7 +117,8 @@ export class RequestAdmission implements TicketApplication {
     const receiptOwnerId: string = options.delegation?.issuerId ?? consumerId;
     const mayReportQuota = receiptOwnerId === consumerId;
     const requestHash: string =
-      options.delegation?.requestHash ?? hashRequest(request, automaticLease);
+      options.delegation?.requestHash ??
+      acquireRequestHash(request, automaticLease);
     if (options.replayOnly) {
       const prior = await this.port.receipt(receiptOwnerId, key);
       if (!prior) throw new ApplicationError("not_found");
@@ -216,6 +220,46 @@ export class RequestAdmission implements TicketApplication {
       phase: issued.phase,
       replayed: false,
     };
+  }
+
+  public async lookupAcquire(
+    consumerId: string,
+    key: string,
+    requestHash: string,
+  ): Promise<AcquireDecision> {
+    validateAcquireKey(key, false);
+    const hash: string = validateRequestHash(requestHash);
+    const prior: AcquireReceipt | undefined = await this.port.receipt(
+      consumerId,
+      key,
+    );
+    return prior
+      ? decisionFromReceipt(prior, hash)
+      : { outcome: "unknown", requestHash: hash };
+  }
+
+  public async withdrawAcquire(
+    consumerId: string,
+    key: string,
+    input: unknown,
+  ): Promise<AcquireDecision> {
+    validateAcquireKey(key, false);
+    const request = AcquireRequestSchema.parse(
+      input,
+    ) as unknown as AcquireRequest;
+    const requestHash: string = acquireRequestHash(request, true);
+    const prior: AcquireReceipt | undefined = await this.port.receipt(
+      consumerId,
+      key,
+    );
+    if (prior) return decisionFromReceipt(prior, requestHash);
+    const sealed: AcquireReceipt = await this.port.withdrawAcquire(
+      consumerId,
+      key,
+      requestHash,
+      this.port.now(),
+    );
+    return decisionFromReceipt(sealed, requestHash);
   }
 
   public async preview(
@@ -342,11 +386,64 @@ async function assessApplicationCandidate(
   };
 }
 
-function hashRequest(request: AcquireRequest, automaticLease: boolean): string {
-  const serialized = stable(
-    automaticLease ? { request, automaticLease } : request,
-  );
-  return createDigest(serialized);
+/**
+ * Validates a consumer acquisition key before any read or seal.
+ * @param key - Original idempotency key.
+ * @param delegated - Whether this call is the delegated-child application path.
+ */
+function validateAcquireKey(key: string, delegated: boolean): void {
+  if (
+    !key ||
+    key.length > 200 ||
+    (!delegated && key.startsWith(delegationAdmissionKeyPrefix))
+  )
+    throw new RangeError("Invalid idempotency key");
+}
+
+/**
+ * Validates the canonical request fingerprint supplied to a lookup.
+ * @param requestHash - Lowercase SHA-256 hex digest.
+ * @returns The validated digest.
+ */
+function validateRequestHash(requestHash: string): string {
+  if (!/^[a-f0-9]{64}$/.test(requestHash))
+    throw new RangeError("Invalid request hash");
+  return requestHash;
+}
+
+/**
+ * Projects one durable receipt into the public acquisition decision.
+ * @param row - Receipt stored under the original consumer key.
+ * @param requestHash - Canonical fingerprint recomputed for this query.
+ * @returns Accepted, rejected or closed decision after fingerprint validation.
+ */
+function decisionFromReceipt(
+  row: AcquireReceipt,
+  requestHash: string,
+): AcquireDecision {
+  if (row.requestHash !== requestHash)
+    throw new ApplicationError("idempotency_key_reused");
+  if (row.closed)
+    return {
+      outcome: "closed",
+      requestHash,
+      ...acquireClosedFacts(row.closed),
+    };
+  if (row.ticketId)
+    return { outcome: "accepted", requestHash, ticketId: row.ticketId };
+  if (
+    row.rejectedCode &&
+    rejectionCodes.includes(row.rejectedCode as (typeof rejectionCodes)[number])
+  )
+    return {
+      outcome: "rejected",
+      requestHash,
+      code: row.rejectedCode as AcquireRejectionCode,
+      ...(row.admissionLimit === undefined
+        ? {}
+        : { admissionLimit: row.admissionLimit }),
+    };
+  throw new Error("Idempotent response is incomplete");
 }
 
 function replay(
@@ -356,6 +453,7 @@ function replay(
 ): AcquireResult {
   if (row.requestHash !== requestHash)
     throw new ApplicationError("idempotency_key_reused");
+  if (row.closed) throw new AcquireClosedError(acquireClosedFacts(row.closed));
   if (row.ticketId)
     return { ticketId: row.ticketId, phase: "queued", replayed: true };
   if (
@@ -388,23 +486,4 @@ function rejectionCode(
   )
     return error.code as (typeof rejectionCodes)[number];
   return undefined;
-}
-
-function stable(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${stable(record[key])}`)
-      .join(",")}}`;
-  }
-  const serialized = JSON.stringify(value);
-  if (serialized === undefined)
-    throw new Error("Value is not JSON serializable");
-  return serialized;
-}
-
-function createDigest(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
 }

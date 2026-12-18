@@ -184,6 +184,8 @@ export class HitchletClient implements ComputeClient {
     );
     this.tickets = {
       acquire: consumer.acquire.bind(consumer),
+      lookupAcquire: consumer.lookupAcquire.bind(consumer),
+      withdrawAcquire: consumer.withdrawAcquire.bind(consumer),
       get: consumer.get.bind(consumer),
       end: consumer.end.bind(consumer),
       list: consumer.list.bind(consumer),

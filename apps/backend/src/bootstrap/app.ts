@@ -23,9 +23,11 @@ import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-u
 import { SQLiteHyperVUbuntuStore } from "@hitchlet/sqlite/execution";
 import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
 import {
+  AcquireClosedError,
   AcquireRejectedError,
   AdmissionLimitError,
 } from "@hitchlet/contracts/application-errors";
+import type { AcquireClosedFacts } from "@hitchlet/contracts";
 import type {
   AttachToolPackAtRuntime,
   DetachToolPackAtRuntime,
@@ -347,6 +349,15 @@ export async function buildApp(
       "request failed",
     );
     const envelope = apiError(request.id, code, status === 503);
+    if (error instanceof AcquireClosedError) {
+      return reply.code(409).send({
+        error: {
+          ...envelope.error,
+          operationOutcome: error.operationOutcome,
+          details: closedAcquireDetails(error.closed),
+        },
+      });
+    }
     if (
       error instanceof AdmissionLimitError ||
       error instanceof AcquireRejectedError
@@ -2126,4 +2137,31 @@ function ifMatchVersion(value: string | string[] | undefined): number {
   if (!Number.isSafeInteger(version) || version < 1)
     throw new RangeError("If-Match entity version is invalid");
   return version;
+}
+
+/**
+ * Projects closed-key facts into the structured details of a late acquire error.
+ * @param closed - Durable terminal facts of the original acquisition key.
+ * @returns JSON-serializable error details.
+ */
+function closedAcquireDetails(
+  closed: AcquireClosedFacts,
+): Record<string, unknown> {
+  const cleanup = closed.cleanup;
+  return {
+    ticketId: closed.ticketId,
+    reason: closed.reason,
+    closedAt: closed.closedAt,
+    ...(cleanup === undefined
+      ? {}
+      : {
+          cleanup: {
+            releasedAt: cleanup.releasedAt,
+            cleanupStatus: cleanup.cleanupStatus,
+            terminalReason: cleanup.terminalReason,
+            allocationIds: [...cleanup.allocationIds],
+            operationIds: [...cleanup.operationIds],
+          },
+        }),
+  };
 }

@@ -99,6 +99,21 @@ function createPort(): AdmissionFixture
             prepare,
             receipt: async (_consumerId: string, key: string): Promise<AcquireReceipt | undefined> => receipts.get(key),
             reject,
+            withdrawAcquire: async (_consumerId: string, key: string, requestHash: string): Promise<AcquireReceipt> =>
+            {
+                const existing: AcquireReceipt | undefined = receipts.get(key);
+                if (existing)
+                {
+                    return existing;
+                }
+                const receipt: AcquireReceipt = {
+                    requestHash,
+                    ticketId: null,
+                    closed: { reason: "withdrawn", closedAtMs: 1_700_000_001_000, ticketId: null },
+                };
+                receipts.set(key, receipt);
+                return receipt;
+            },
             candidates,
             commit,
             queued: (): void => undefined,
