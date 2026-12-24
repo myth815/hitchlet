@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { openStorage, SQLiteInstallationStore } from "@hitchlet/sqlite";
 
-it("opens a migrated database through the standalone SQLite adapter", async () => {
+it("opens a new database through the standalone SQLite adapter", async () => {
   const directory: string = await mkdtemp(
     join(tmpdir(), "hitchlet-sqlite-package-"),
   );

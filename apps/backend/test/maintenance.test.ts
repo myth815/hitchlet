@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -295,28 +295,18 @@ describe("D23 operational lifecycle", () => {
       }),
     ).rejects.toThrow("empty isolated");
   });
-  it("preserves pre-upgrade bytes and stays closed when a real migration fails", async () => {
+  it("rejects restoring an unknown non-empty ledger and preserves it without upgrade snapshots", async () => {
     const dir = await directory();
-    const raw = new Database(join(dir, "v6.sqlite"));
-    for (const name of (
-      await readdir(join(process.cwd(), "../../packages/sqlite/src/migrations"))
-    )
-      .filter((f) => /^00[1-6]-/.test(f))
-      .sort())
-      raw.exec(
-        await readFile(
-          join(process.cwd(), "../../packages/sqlite/src/migrations", name),
-          "utf8",
-        ),
-      );
+    const raw = new Database(join(dir, "unknown.sqlite"));
     raw.exec(
-      "CREATE TABLE system_maintenance(collision TEXT); INSERT INTO system_maintenance VALUES('preserve-me')",
+      "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, description TEXT NOT NULL); INSERT INTO schema_migrations VALUES(8,'old unsupported schema'); CREATE TABLE foreign_ledger(id INTEGER PRIMARY KEY, value TEXT NOT NULL); INSERT INTO foreign_ledger VALUES(1,'preserve-me')",
     );
+    raw.pragma("user_version = 8");
     raw.close();
     const destination = await directory();
     await expect(
       restoreBackup({
-        backupFile: join(dir, "v6.sqlite"),
+        backupFile: join(dir, "unknown.sqlite"),
         destination,
         oldControllerStopped: true,
       }),
@@ -326,18 +316,25 @@ describe("D23 operational lifecycle", () => {
         await readFile(join(destination, "maintenance-state.json"), "utf8"),
       ),
     ).toMatchObject({ state: "migration_failed", admission: "closed" });
-    const backups = await readdir(join(destination, "backups"));
-    expect(backups).toHaveLength(1);
-    const old = new Database(join(destination, "backups", backups[0]!), {
+    const preserved = new Database(join(destination, "hitchlet.sqlite"), {
       readonly: true,
     });
-    expect(old.prepare("SELECT * FROM system_maintenance").get()).toEqual({
-      collision: "preserve-me",
-    });
-    expect(
-      old.prepare("SELECT max(version) n FROM schema_migrations").get(),
-    ).toEqual({ n: 6 });
-    old.close();
+    try {
+      expect(
+        preserved.prepare("SELECT id, value FROM foreign_ledger").all(),
+      ).toEqual([{ id: 1, value: "preserve-me" }]);
+      expect(
+        preserved
+          .prepare("SELECT version FROM schema_migrations ORDER BY version")
+          .all(),
+      ).toEqual([{ version: 8 }]);
+      expect(preserved.pragma("user_version", { simple: true })).toBe(8);
+    } finally {
+      preserved.close();
+    }
+    const entries = await readdir(destination);
+    expect(entries).not.toContain("backups");
+    expect(entries.filter((name) => name.startsWith("upgrade-"))).toEqual([]);
   });
   it("rotates credentials and all derived sessions atomically, with admin-only no-store API", async () => {
     const f = await fixture();
@@ -1268,7 +1265,7 @@ it("credential API authenticates and binds generation/key, validates input and n
   ).toHaveProperty("get");
 });
 
-it("credential reservation uses the real migrated ledger constraints and stable generation slot", async () => {
+it("credential reservation uses the current ledger constraints and stable generation slot", async () => {
   const { ConsoleCredentialStore } = await import("@hitchlet/sqlite/access");
   const f = await fixture(),
     now = Date.now();

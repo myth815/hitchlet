@@ -1,8 +1,7 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import Database from "better-sqlite3";
 import { afterEach, expect, it, vi } from "vitest";
 import { openStorage, type Storage } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
@@ -22,7 +21,7 @@ afterEach(async () => {
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), "hitchlet-device-admission-"));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
-  let db: Storage = await openStorage(directory);
+  const db: Storage = await openStorage(directory);
   cleanups.push(() => db.close());
   const users = await initializeSimulatorLedger(db);
   const machine = (await db.get<{ id: string }>("SELECT id FROM machines"))!.id;
@@ -44,29 +43,6 @@ async function fixture() {
         execution: new PersistentSimulator(join(directory, "external")),
       });
     },
-    async upgrade() {
-      await db.close();
-      const old = new Database(join(directory, "hitchlet.sqlite"));
-      try {
-        const initial = await readFile(
-          new URL(
-            "../../../packages/sqlite/src/migrations/001-initial.sql",
-            import.meta.url,
-          ),
-          "utf8",
-        );
-        const structure = initial.match(
-          /CREATE TABLE machine_snapshots \([\s\S]*?\) STRICT;/,
-        )![0];
-        old.exec(structure);
-        old.exec(
-          "ALTER TABLE lease_profiles DROP COLUMN events_read_through_ms; DROP TABLE lease_remote_services; DELETE FROM schema_migrations WHERE version>=45; PRAGMA user_version=44;",
-        );
-      } finally {
-        old.close();
-      }
-      db = await openStorage(directory);
-    },
     tickets() {
       return createTicketService({
         storage: db,
@@ -78,7 +54,7 @@ async function fixture() {
 }
 const zero = { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 };
 
-it("migrates saved budgets, leaves Profile independent and binds a device back to the original Machine", async () => {
+it("applies saved budgets, leaves Profile independent and binds a device back to the original Machine", async () => {
   const f = await fixture();
   const tickets = f.tickets();
   const ticket = await tickets.acquire(f.users.consumerId, randomUUID(), {
@@ -106,39 +82,24 @@ it("migrates saved budgets, leaves Profile independent and binds a device back t
     "UPDATE machines SET management_json=?,usage_mode='shared' WHERE id=?",
     [
       JSON.stringify({
-        humanUsePolicy: {
-          unattendedMaximum: maximum,
-          attendedMaximum: attended,
-          admissionDuringInteraction: "block_new",
-          cpuPressureLimitPercent: 80,
-          memoryPressureLimitPercent: 80,
-        },
+        budget: { maximum, attendedMaximum: attended, blockWhileInUse: true },
+        deviceBindingRequired: true,
       }),
       f.machine,
     ],
   );
   await f.db.run(
-    "INSERT INTO agents(id,machine_id,kind,credential_hash) VALUES(?,?,'host',?)",
-    [randomUUID(), f.machine, "retired-host-credential"],
+    "UPDATE nodes SET config_json=json_set(config_json,'$.rootCapacityLimit',json(?)) WHERE machine_id=?",
+    [JSON.stringify(attended), f.machine],
   );
-  await f.db.run(
-    "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.admissionMode','constant_online_manual_inventory')",
-  );
-  await f.upgrade();
   const inventory = new SQLiteMachineNodeStore(f.db);
-  const [legacy] = await inventory.listMachineDependencies();
-  expect(legacy).toMatchObject({
+  const [initial] = await inventory.listMachineDependencies();
+  expect(initial).toMatchObject({
     machineId: f.machine,
     budget: { maximum, attendedMaximum: attended, blockWhileInUse: true },
     deviceBindingRequired: true,
     canAdmitTenants: false,
   });
-  expect(
-    await f.db.get(
-      "SELECT 1 FROM sqlite_schema WHERE name='machine_snapshots'",
-    ),
-  ).toBeUndefined();
-  expect(await f.db.all("SELECT id FROM agents WHERE kind='host'")).toEqual([]);
   expect(await frozen()).toEqual(expected);
   await f.simulator().reconcileBeforeScheduling();
   const ready = await frozen();
@@ -215,6 +176,12 @@ it("migrates saved budgets, leaves Profile independent and binds a device back t
       [f.machine],
     ),
   ).toEqual({ cpu: 1000n });
+  const [updated] = await inventory.listMachineDependencies();
+  expect(updated).toMatchObject({
+    machineId: f.machine,
+    budget: { maximum, attendedMaximum: attended, blockWhileInUse: false },
+    deviceBindingRequired: false,
+  });
   expect(await frozen()).toEqual(ready);
   expect(await f.db.all("PRAGMA foreign_key_check")).toEqual([]);
 });

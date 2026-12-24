@@ -4,7 +4,6 @@ import { DevicePower } from "../src/bootstrap/device-power.js";
 import { PowerSettingsSchema } from "@hitchlet/contracts/admin";
 import { loadMachineAdmission } from "@hitchlet/sqlite/tickets";
 import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
-import { beforeEnergy } from "./ledger-before-energy.js";
 import Database from "better-sqlite3";
 import { createTicketQueries } from "../dist/bootstrap/tickets/queries.js";
 import { EnvironmentQueries } from "@hitchlet/environments";
@@ -17,7 +16,7 @@ import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import { executionCreateJournalPolicy } from "../src/bootstrap/providers/execution-registry.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readFile, mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
@@ -1824,11 +1823,11 @@ describe("persistent simulator lifecycle", () => {
     expect(await queries.get(otherOwner, ticketId)).toBeNull();
   });
 
-  it("review: upgrades native resource primary keys, preserves UUID parents and evidence, and projects blocked cleanup using UUIDs", async () => {
+  it("review: separates native resource provider ids from UUID primary keys, preserves parent links and evidence, and projects blocked cleanup using UUIDs", async () => {
     const { service, storage, dir, now } = await fixture();
     const ticket = await service.acquire(
       "10000000-0000-4000-8000-000000000001",
-      "native-resource-upgrade",
+      "native-resource-identity",
       request(),
     );
     const allocation = await service.reserveNext();
@@ -1836,7 +1835,7 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
       [allocation!.allocationId],
     );
-    const external = join(dir, "upgrade-external");
+    const external = join(dir, "native-resource-external");
     await createOperationWorker({
       storage,
       execution: new PersistentSimulator(external),
@@ -1846,6 +1845,7 @@ describe("persistent simulator lifecycle", () => {
     const before = await storage.all<{
       id: string;
       provider_id: string;
+      parent_resource_id: string | null;
       kind: string;
       allocation_id: string;
       node_id: string;
@@ -1866,68 +1866,12 @@ describe("persistent simulator lifecycle", () => {
       "SELECT actual_resources_json FROM allocations WHERE id=?",
       [allocation!.allocationId],
     );
+    await storage.run(
+      "UPDATE managed_resources SET parent_resource_id=? WHERE id=?",
+      [parent.id, child.id],
+    );
+    child.parent_resource_id = parent.id;
     await storage.close();
-    const raw = new Database(join(dir, "hitchlet.sqlite"));
-    raw.pragma("foreign_keys=ON");
-    raw.exec("BEGIN; PRAGMA defer_foreign_keys=ON;");
-    raw
-      .prepare(
-        "UPDATE managed_resources SET id=provider_id WHERE kind<>'container'",
-      )
-      .run();
-    raw
-      .prepare(
-        "UPDATE managed_resources SET parent_resource_id=? WHERE provider_id=?",
-      )
-      .run(parent.provider_id, child.provider_id);
-    raw
-      .prepare("UPDATE managed_resources SET provider_id=NULL WHERE id=?")
-      .run(child.provider_id);
-    const legacySchema = await readFile(
-      new URL(
-        "../../../packages/sqlite/src/migrations/001-initial.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
-    raw.exec(
-      legacySchema.match(
-        /CREATE TABLE machine_snapshots \([\s\S]*?\) STRICT;/,
-      )![0],
-    );
-    raw.exec(
-      `DROP TRIGGER hyperv_base_draining_no_new_claim; DROP TABLE hyperv_ubuntu_bases;
-       DROP TABLE hitchlet_ticket_relations;
-       DROP TABLE ticket_tool_mounts;
-       DROP TABLE artifact_sources;
-       DROP TABLE retired_provider_credentials;
-       DROP TRIGGER connection_revision_no_update;
-       UPDATE provider_connection_revisions SET endpoint_ref='simulator://local' WHERE endpoint_ref='fixture';
-       CREATE TRIGGER connection_revision_no_update BEFORE UPDATE ON provider_connection_revisions
-       BEGIN SELECT RAISE(ABORT, 'connection revision is immutable'); END;
-       DROP TABLE public_cloud_machine_accounts;
-       DROP TABLE public_cloud_accounts;
-       DROP TRIGGER retiring_machine_cannot_admit;
-       DROP TRIGGER retiring_machine_cannot_add_node;
-       DROP TRIGGER active_native_runtime_unique;
-       DROP INDEX nodes_runtime_membership;
-       DROP TABLE host_retirements;
-       ${beforeEnergy.join(";")};
-       DROP TABLE host_enrollments;
-       DROP TABLE foundation_ticket_ledgers;
-       DROP TRIGGER cache_maintenance_gate; DROP TRIGGER ticket_maintenance_gate; DROP TRIGGER allocation_maintenance_gate; DROP TRIGGER IF EXISTS allocation_runtime_disk_gate; DROP TABLE system_maintenance; DROP INDEX machine_plug_binding_id;
-       DROP INDEX machine_plug_device_id;
-       DROP INDEX machine_plug_mac;
-       DROP INDEX machine_active_power_intent;
-       DROP TABLE agent_boots;
-       ALTER TABLE agents DROP COLUMN host_identity;
-       ALTER TABLE agents DROP COLUMN enrollment_hash;
-       ALTER TABLE agents DROP COLUMN enrollment_expires_at_ms;
-       ALTER TABLE agents DROP COLUMN session_epoch;
-       ALTER TABLE agents DROP COLUMN enrollment_consumed;
-       DROP TABLE system_profile_samples; DROP TABLE system_profiles; DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE lease_profiles; ALTER TABLE installations DROP COLUMN controller_origin; DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3; COMMIT;`,
-    );
-    raw.close();
     const recovered = await openStorage(dir);
     opened.push(recovered);
     const after = await recovered.all<{
@@ -1938,6 +1882,21 @@ describe("persistent simulator lifecycle", () => {
       "SELECT id,provider_id,parent_resource_id FROM managed_resources ORDER BY provider_id",
     );
     expect(after.every((r) => /^[a-f0-9-]{36}$/.test(r.id))).toBe(true);
+    expect(after).toEqual(
+      before
+        .map(({ id, provider_id, parent_resource_id }) => ({
+          id,
+          provider_id,
+          parent_resource_id,
+        }))
+        .sort((left, right) =>
+          left.provider_id < right.provider_id
+            ? -1
+            : left.provider_id > right.provider_id
+              ? 1
+              : 0,
+        ),
+    );
     expect(after.find((r) => r.provider_id === preserved.provider_id)!.id).toBe(
       preserved.id,
     );

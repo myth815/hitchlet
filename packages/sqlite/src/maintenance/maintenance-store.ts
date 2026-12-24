@@ -399,41 +399,6 @@ export class LocalMaintenanceStore {
         await unlink(join(this.dataDir, "backups", `${item.id}.sqlite`));
         await unlink(join(this.dataDir, "backups", `${item.id}.json`));
       }
-    // Pre-migration snapshots have no operation in the old schema. Their fixed
-    // worker-generated names carry creation time and receive the same bounded
-    // day/week policy; unrelated files are never touched.
-    const upgrades = (await backupFiles(join(this.dataDir, "backups")))
-      .flatMap((file) => {
-        const match = /^upgrade-(\d+)-v\d+\.sqlite$/.exec(file);
-        return match ? [{ file, time: Number(match[1]) }] : [];
-      })
-      .sort((a, b) => b.time - a.time);
-    const upgradeKeep = new Set<string>(),
-      upgradeDays = new Set<number>(),
-      upgradeWeeks = new Set<number>();
-    for (const item of upgrades) {
-      const day = Math.floor(item.time / 86400000);
-      if (
-        !upgradeDays.has(day) &&
-        upgradeDays.size < this.retention.dailyCopies
-      ) {
-        upgradeDays.add(day);
-        upgradeKeep.add(item.file);
-      }
-    }
-    for (const item of upgrades) {
-      const week = Math.floor(item.time / (7 * 86400000));
-      if (
-        !upgradeWeeks.has(week) &&
-        upgradeWeeks.size < this.retention.weeklyCopies
-      ) {
-        upgradeWeeks.add(week);
-        upgradeKeep.add(item.file);
-      }
-    }
-    for (const item of upgrades)
-      if (!upgradeKeep.has(item.file))
-        await unlink(join(this.dataDir, "backups", item.file));
   }
   async diagnostics() {
     const row = await this.db.get<{
