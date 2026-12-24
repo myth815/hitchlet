@@ -5,7 +5,8 @@ import { pipeline } from "node:stream/promises";
 import { Client, type ClientChannel, type ConnectConfig } from "ssh2";
 import { createWebSocketStream, type RawData, type WebSocket } from "ws";
 import { z } from "zod";
-import { address, bytes, connectTcp } from "./network.js";
+import { bytes, connectTcp } from "./network.js";
+import { address } from "../../workflows/manage-remote/address.js";
 import { negotiateRdp } from "./rdcleanpath.js";
 import type { RemoteEndpoint } from "@hitchlet/lease-remote";
 

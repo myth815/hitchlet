@@ -35,7 +35,7 @@ import {
 import {
   executionEnabled,
   type ExecutionSelection,
-} from "../../bootstrap/providers/execution-registry.js";
+} from "@hitchlet/execution-engine";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 
 /** Composes a platform Consumer’s Ticket with a reusable Hyper-V Ubuntu environment. */

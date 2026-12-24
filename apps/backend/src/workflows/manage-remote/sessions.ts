@@ -5,9 +5,9 @@ import type { OpenRemoteSession, RemoteTarget } from "@hitchlet/contracts";
 import { conflict, notFound } from "@hitchlet/contracts/application-errors";
 import type { DeviceDesktopAccess } from "@hitchlet/device-remote";
 import type { Principal } from "@hitchlet/identity";
-import type { AccessService } from "../../bootstrap/access/ssh-access.js";
+import type { LeaseAccessGrant } from "@hitchlet/access";
 import type { LeaseRemoteServices } from "@hitchlet/lease-remote";
-import { address } from "../../bootstrap/remote/network.js";
+import { address } from "./address.js";
 import {
   canUseConsumerRemote,
   type RemoteEndpoint,
@@ -95,7 +95,14 @@ export class RemoteSessions {
 
   constructor(
     private readonly targets: RemoteTargetAccess,
-    private readonly access: Pick<AccessService, "get">,
+    private readonly access: {
+      get(
+        consumerId: string,
+        ticketId: string,
+        key: string,
+        generation: number,
+      ): Promise<LeaseAccessGrant>;
+    },
     private readonly desktop?: RemoteDesktopAccess,
     private readonly consoleCredentials?: Pick<
       ConsoleCredentialService,

@@ -8,6 +8,8 @@ import {
   type EngineInstallOption,
   type HostInventorySnapshot,
   type PreparedVmRuntime,
+  type VmEngineAssets,
+  type VmEngineProvider,
   type VmEngineSetupReceipt,
   type VmEngineSetupView,
 } from "@hitchlet/contracts/admin";
@@ -19,21 +21,47 @@ import type {
   VmEngineSetupClaim,
   VmEngineSetupStore,
 } from "@hitchlet/inventory";
-import type { DeviceChannels } from "../../bootstrap/device-channels.js";
-import type { VmEngineAssets } from "../../bootstrap/providers/runtime/vm-engine-assets.js";
-import type { DeviceVmRuntime } from "../../bootstrap/providers/runtime/device-vm-runtime.js";
+import type {
+  TartRuntimeFacts,
+  HyperVRuntimeFacts,
+} from "@hitchlet/contracts/internal";
+
+/** Commands issued to the enrolled host and decoded at the device boundary. */
+interface VmEngineCommands {
+  call<T>(
+    enrollmentId: string,
+    command: (id: string) => {
+      type: "vm.engine.prepare" | "vm.engine.retire";
+      id: string;
+    },
+    signal: AbortSignal,
+    options: {
+      request: object;
+      maxBytes: number;
+      decode: (value: unknown) => T;
+    },
+  ): Promise<T>;
+}
 
 /** Runs native setup and registers a verified VM Runtime through Inventory. */
 export class VmEngineSetup {
   constructor(
     private readonly store: VmEngineSetupStore,
-    private readonly channels: Pick<DeviceChannels, "call">,
-    private readonly runtime: Pick<DeviceVmRuntime, "preparedFacts">,
+    private readonly channels: VmEngineCommands,
+    private readonly runtime: {
+      preparedFacts(
+        enrollmentId: string,
+        backend: VmEngineProvider,
+        runtime: PreparedVmRuntime,
+      ): Promise<TartRuntimeFacts | HyperVRuntimeFacts>;
+    },
     private readonly register: (
       input: RegisterInventoryNode,
     ) => Promise<RegisteredInventoryNode>,
     private readonly now: () => number = Date.now,
-    private readonly assets?: Pick<VmEngineAssets, "release">,
+    private readonly assets?: {
+      release(provider: VmEngineProvider): Promise<VmEngineAssets | undefined>;
+    },
   ) {}
 
   read(machineId: string) {

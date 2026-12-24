@@ -9,7 +9,7 @@ import type {
   LeaseMonitoringSelection,
   LeaseMonitoringStore,
 } from "@hitchlet/maintenance";
-import { ObservationWorkers } from "../../entrypoints/background/observation-workers.js";
+import { ObservationWorkers } from "./observation-workers.js";
 
 /** Coordinates persisted Lease preferences and workload samples. */
 export class LeaseMonitoringService {

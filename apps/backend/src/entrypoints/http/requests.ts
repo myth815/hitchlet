@@ -98,3 +98,14 @@ export function uuidParam(value: unknown, key: string): string {
     throw new ApplicationError("invalid_request");
   return candidate;
 }
+
+/** Parses the optimistic entity version for administrative writes. */
+export function ifMatchVersion(value: string | string[] | undefined): number {
+  if (typeof value !== "string")
+    throw new RangeError("If-Match entity version is required");
+  const match = /^"?(\d+)"?$/.exec(value);
+  const version = match ? Number(match[1]) : Number.NaN;
+  if (!Number.isSafeInteger(version) || version < 1)
+    throw new RangeError("If-Match entity version is invalid");
+  return version;
+}

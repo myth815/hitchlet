@@ -1,7 +1,11 @@
 {
   "id": "image-qualification",
   "writeSet": {
-    "implementation": ["src/workflows/manage-platform/image-publishing.ts"],
+    "implementation": [
+      "src/workflows/manage-platform/image-publishing.ts",
+      "src/entrypoints/http/image-commands.ts",
+      "src/entrypoints/http/image-queries.ts"
+    ],
     "tests": [
       "test/capability-validity.test.ts",
       "test/docker-image-reference.test.ts",

@@ -21,7 +21,7 @@ import {
 import type { ImageCacheExecutionPort } from "@hitchlet/images";
 import { DockerImageCacheProvider } from "@hitchlet/provider-docker/cache";
 import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
-import { ObservationWorkers } from "../src/entrypoints/background/observation-workers.js";
+import { ObservationWorkers } from "../src/workflows/manage-environment/observation-workers.js";
 
 const operation: ClaimedImageCacheOperation = {
   operationId: "op-cache",

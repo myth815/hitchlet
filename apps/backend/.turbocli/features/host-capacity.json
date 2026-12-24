@@ -5,7 +5,9 @@
       "src/workflows/manage-platform/inventory-admin.ts",
       "src/workflows/manage-platform/{engine-retirement,host-retirement,vm-engine-setup}.ts",
       "src/workflows/manage-infrastructure/engine-environments.ts",
-      "src/bootstrap/sqlite/inventory.ts"
+      "src/bootstrap/sqlite/inventory.ts",
+      "src/entrypoints/http/inventory-routes.ts",
+      "src/bootstrap/engine-services.ts"
     ],
     "tests": [
       "test/device-admission.test.ts",

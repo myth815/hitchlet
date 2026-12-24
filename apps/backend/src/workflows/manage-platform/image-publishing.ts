@@ -4,7 +4,7 @@ import type { DirectDockerEvidence } from "@hitchlet/contracts/admin";
 import type {
   HyperVFactsForRevision,
   TartFactsForRevision,
-} from "../../bootstrap/providers/runtime/runtime-credentials.js";
+} from "@hitchlet/inventory";
 import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 import {
   ImagePublicationService as ImagePublicationUseCase,

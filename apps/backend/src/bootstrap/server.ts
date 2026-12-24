@@ -3,7 +3,7 @@ import type { DockerSshConnections } from "./providers/runtime/docker-connection
 import { configuredExecutionModes } from "./providers/execution-registry.js";
 import { runtimeClient } from "./providers/runtime/runtime-credentials.js";
 import { backgroundFailureLogFields } from "./logging/background-failures.js";
-import { ObservationWorkers } from "../entrypoints/background/observation-workers.js";
+import { ObservationWorkers } from "../workflows/manage-environment/observation-workers.js";
 import { RotatingLog } from "./logging/rotating-log.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";

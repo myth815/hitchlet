@@ -9,10 +9,6 @@ export function bytes(data: RawData): Buffer {
   return Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
 }
 
-export function address({ host, port }: RemoteEndpoint): string {
-  return (host.includes(":") ? "[" + host + "]" : host) + ":" + port;
-}
-
 export async function connectTcp(
   endpoint: RemoteEndpoint,
   signal: AbortSignal,

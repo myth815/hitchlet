@@ -16,7 +16,7 @@ import type {
   SystemProfileSchedule,
   SystemProfileStore,
 } from "@hitchlet/maintenance";
-import { ObservationWorkers } from "../../entrypoints/background/observation-workers.js";
+import { ObservationWorkers } from "./observation-workers.js";
 
 function streamId(runtime: string, identity: string): string {
   const bytes = createHash("sha256")

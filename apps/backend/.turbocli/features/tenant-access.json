@@ -2,6 +2,7 @@
   "id": "tenant-access",
   "writeSet": {
     "implementation": [
+      "src/entrypoints/http/ticket-access-routes.ts",
       "src/bootstrap/access/ssh-access.ts",
       "src/bootstrap/providers/hyperv/hyperv-console.ts",
       "src/bootstrap/access/tool-packs.ts",

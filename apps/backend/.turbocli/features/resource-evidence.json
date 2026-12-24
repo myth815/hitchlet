@@ -1,18 +1,23 @@
 {
   "id": "resource-evidence",
   "writeSet": {
-    "implementation": ["src/entrypoints/http/tickets/*-route.ts"],
+    "implementation": [
+      "src/entrypoints/http/tickets/*-route.ts",
+      "src/entrypoints/http/event-routes.ts",
+      "src/entrypoints/http/foundation-event-stream.ts"
+    ],
     "tests": [
       "test/cleanup-proof-retention.test.ts",
       "test/ticket-cleanup-proof.test.ts",
       "test/ticket-proof-provider-integration.test.ts",
-      "test/ticket-ready-inventory.test.ts"
+      "test/ticket-ready-inventory.test.ts",
+      "test/d05-review.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/cleanup-proof-retention.test.ts test/ticket-cleanup-proof.test.ts test/ticket-proof-provider-integration.test.ts test/ticket-ready-inventory.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/cleanup-proof-retention.test.ts test/ticket-cleanup-proof.test.ts test/ticket-proof-provider-integration.test.ts test/ticket-ready-inventory.test.ts test/d05-review.test.ts"
     }
   ]
 }

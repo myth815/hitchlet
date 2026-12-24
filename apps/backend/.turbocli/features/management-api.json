@@ -5,7 +5,9 @@
       "src/bootstrap/admin-command-journal.ts",
       "src/workflows/manage-platform/*.ts",
       "src/entrypoints/management-http/*.ts",
-      "src/bootstrap/sqlite/management.ts"
+      "src/bootstrap/sqlite/management.ts",
+      "src/entrypoints/http/management-journal.ts",
+      "src/entrypoints/http/profile-routes.ts"
     ],
     "tests": [
       "test/admin-read-api.test.ts",
