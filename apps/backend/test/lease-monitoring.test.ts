@@ -11,7 +11,7 @@ import type {
   LeaseProfileRow,
   ProfileTarget,
 } from "@hitchlet/sqlite/lease-monitoring";
-import type { AllocationPowerTarget } from "@hitchlet/sqlite/execution";
+import type { AllocationPowerTarget } from "@hitchlet/power-control";
 import { expect, it, vi } from "vitest";
 import { DockerLeaseProfile } from "../src/bootstrap/providers/runtime/docker-profile.js";
 import { LeaseMonitoringService } from "../src/workflows/manage-environment/lease-monitoring.js";

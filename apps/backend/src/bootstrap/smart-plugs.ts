@@ -4,12 +4,10 @@ import type {
   PlugDiscovery,
   PlugInput,
   PlugScanSettings,
+  WolInterface,
 } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
-import type {
-  SQLiteSmartPlugStore,
-  PlugRecord,
-} from "@hitchlet/sqlite/inventory";
+import type { PlugList, PlugRecord } from "@hitchlet/power-control";
 import type { LocalSecretStore } from "./local-secret-store.js";
 import {
   normalizeSubnets,
@@ -26,6 +24,38 @@ import { PlugListSchema } from "@hitchlet/contracts/admin";
 
 type Secrets = Pick<LocalSecretStore, "put" | "get" | "remove"> &
   Partial<Pick<LocalSecretStore, "getOrCreate">>;
+
+/** Outlet registration, bindings and pending credential cleanup for this site. */
+export interface SmartPlugStore {
+  list(machineId?: string): Promise<Omit<PlugList, "providers">>;
+  scanSettings(site: string): Promise<PlugScanSettings>;
+  saveScanSettings(settings: PlugScanSettings): Promise<void>;
+  records(): Promise<PlugRecord[]>;
+  get(id: string): Promise<PlugRecord>;
+  bind(machineId: string, input: PlugBinding): Promise<void>;
+  remove(plug: PlugRecord, expected: string | null): Promise<void>;
+  reserveSecret(ref: string): Promise<void>;
+  unused(): Promise<{ ref: string }[]>;
+  cleaned(ref: string): Promise<void>;
+  rename(plug: PlugRecord, name: string): Promise<void>;
+  save(
+    plug: PlugRecord,
+    previous: PlugRecord | undefined,
+    now: number,
+  ): Promise<void>;
+  observe(plug: PlugRecord, now: number): Promise<void>;
+  peers(
+    site: string,
+    exclude: string | null,
+  ): Promise<
+    {
+      id: string;
+      name: string;
+      seenAtMs: number;
+      interfaces: WolInterface[];
+    }[]
+  >;
+}
 function conflict(): never {
   throw new ApplicationError("conflict");
 }
@@ -33,7 +63,7 @@ function conflict(): never {
 export class SmartPlugs {
   private readonly preparing = new Set<string>();
   constructor(
-    private readonly store: SQLiteSmartPlugStore,
+    private readonly store: SmartPlugStore,
     private readonly adapters: readonly PlugAdapter[],
     private readonly secrets: Secrets | undefined,
     private readonly now: () => number,

@@ -10,10 +10,9 @@ import {
 import {
   MiioRequestSchema,
   MiioRepliesSchema,
-  WolInterfacesSchema,
   type PlugScanSettingsView,
 } from "@hitchlet/contracts/admin";
-import type { SQLiteSmartPlugStore } from "@hitchlet/sqlite/inventory";
+import type { SmartPlugStore } from "./smart-plugs.js";
 import type { DeviceChannels } from "./device-channels.js";
 import {
   datagram,
@@ -113,7 +112,7 @@ export class MiioNetwork implements PlugAdapter {
     { key: string; at: number; result: Promise<PlugScanResult> }
   >();
   constructor(
-    private readonly store: Pick<SQLiteSmartPlugStore, "peers">,
+    private readonly store: Pick<SmartPlugStore, "peers">,
     private readonly channels: Pick<DeviceChannels, "call" | "commandState">,
     private readonly now: () => number,
   ) {}
@@ -122,15 +121,13 @@ export class MiioNetwork implements PlugAdapter {
     for (const peer of await this.store.peers(site, exclude)) {
       if (
         !currentDeviceSync({
-          lastSeenAtMs: Number(peer.seen),
+          lastSeenAtMs: peer.seenAtMs,
           nowMs: this.now(),
         }) ||
         this.channels.commandState(peer.id, [command]) !== "ready"
       )
         continue;
-      for (const nic of WolInterfacesSchema.parse(
-        JSON.parse(peer.interfaces),
-      )) {
+      for (const nic of peer.interfaces) {
         paths.push({
           cidr: discoverySubnet(nic.address + "/" + nic.prefix).cidr,
           id: peer.id + "/" + nic.address,
