@@ -1,18 +1,6 @@
-/** Durable execution operations used by the recovery scheduling pass. */
-interface RecoveryWorkerPort {
-  reconcileBeforeScheduling(
-    onValidationFailure?: (error: unknown) => void,
-  ): Promise<number>;
-  reconcileScheduledWork(
-    onValidationFailure?: (error: unknown) => void,
-  ): Promise<number>;
-  reconcileOperations(): Promise<number>;
-}
-
-/** Ticket placement operation used while starting a scheduling pass. */
-interface TicketReservationPort {
-  reserveNext(): Promise<unknown>;
-}
+import type { TicketPlacement } from "@hitchlet/contracts/ticket-admission";
+import type { BackendOperationWorker } from "../provision-environment/operation-coordination.js";
+import { reconcileTicketScheduling } from "../provision-environment/scheduling.js";
 
 /** Pending lease decisions reconciled once during startup recovery. */
 interface LeaseReconciliationPort {
@@ -21,8 +9,13 @@ interface LeaseReconciliationPort {
 
 /** Keeps startup replay on the main lane and delays new reservations until it settles. */
 export function createTartRecoveryTick(input: {
-  worker: RecoveryWorkerPort;
-  tickets: TicketReservationPort;
+  worker: Pick<
+    BackendOperationWorker,
+    | "reconcileBeforeScheduling"
+    | "reconcileScheduledWork"
+    | "reconcileOperations"
+  >;
+  tickets: Pick<TicketPlacement, "reserveNext">;
   leases: LeaseReconciliationPort;
   onValidationFailure?: (error: unknown) => void;
 }): () => Promise<void> {
@@ -37,11 +30,11 @@ export function createTartRecoveryTick(input: {
         await input.leases.reconcilePending();
         initialRecoveryComplete = true;
       }
-      await input.worker.reconcileScheduledWork(input.onValidationFailure);
-      for (let index = 0; index < 32; index += 1) {
-        if (!(await input.tickets.reserveNext())) break;
-      }
-      await input.worker.reconcileOperations();
+      await reconcileTicketScheduling(
+        input.worker,
+        input.tickets,
+        input.onValidationFailure,
+      );
     } finally {
       running = false;
     }

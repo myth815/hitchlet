@@ -865,7 +865,10 @@ export async function buildApp(
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       ...(runtime.ticketEvents ? { events: runtime.ticketEvents } : {}),
     });
-    const managementAuthorization = createManagementService(runtime.storage, ticketOperations);
+    const managementAuthorization = createManagementService(runtime.storage, {
+      preview: ticketOperations.catalogPreview,
+      queries: ticketOperations.queries,
+    });
     const journalRequests = new Map<
       string,
       { consumerId: string; key: string; path: string }

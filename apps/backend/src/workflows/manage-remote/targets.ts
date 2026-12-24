@@ -12,7 +12,7 @@ import type { Principal } from "@hitchlet/identity";
 import { LeaseTiming } from "@hitchlet/leases";
 import { z } from "zod";
 import type { LeaseRemoteServices } from "../../bootstrap/remote/lease-remote.js";
-import type { TicketQueries } from "../../bootstrap/tickets/queries.js";
+import type { TicketQueries } from "@hitchlet/tickets";
 
 const delivery = z.object({
   host: z.string().min(1),

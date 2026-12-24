@@ -79,6 +79,8 @@ export interface TicketService
     TicketEndOperations {
   readonly delegations: TicketDelegations;
   readonly queries: TicketQueries;
+  /** Catalog feasibility considers inventory even when the Controller is read-only. */
+  readonly catalogPreview: TicketApplication["preview"];
   refreshSimulatorFixtureObservation(): Promise<void>;
 }
 
@@ -93,16 +95,19 @@ export function composeTicketService(
   const now: () => number = options.now ?? Date.now;
   const id: () => string = options.id ?? randomUUID;
   const store = options.placement;
+  const checks = {
+    environmentContractReason,
+    supportsPlacementArtifactAccess,
+    validAttestedCapability,
+  };
   const matching = new TicketCandidateMatcher(store, {
+    ...checks,
     executionEnabled: executionEnabled.bind(
       undefined,
       options.enabledExecutionMode,
     ),
-    environmentContractReason,
-    supportsPlacementArtifactAccess,
-    validAttestedCapability,
   });
-  const requests: TicketApplication = RequestAdmission.from(store, matching, {
+  const admissionOptions = {
     now,
     id,
     ...(options.queueTimeoutSeconds === undefined
@@ -113,7 +118,19 @@ export function composeTicketService(
       : { provisioningTimeoutSeconds: options.provisioningTimeoutSeconds }),
     onQueued: (ticketId: string): void =>
       options.events?.publish(TicketLifecycleEvent.Queued, ticketId),
-  });
+  };
+  const requests = RequestAdmission.from(store, matching, admissionOptions);
+  const catalog =
+    options.enabledExecutionMode === undefined
+      ? requests
+      : RequestAdmission.from(
+          store,
+          new TicketCandidateMatcher(store, {
+            ...checks,
+            executionEnabled: executionEnabled.bind(undefined, undefined),
+          }),
+          admissionOptions,
+        );
   const scheduler = new TicketScheduler(store, matching, {
     now,
     id,
@@ -138,6 +155,7 @@ export function composeTicketService(
     lookupAcquire: requests.lookupAcquire.bind(requests),
     withdrawAcquire: requests.withdrawAcquire.bind(requests),
     preview: requests.preview.bind(requests),
+    catalogPreview: catalog.preview.bind(catalog),
     reserveNext: scheduler.reserveNext.bind(scheduler),
     async refreshSimulatorFixtureObservation(): Promise<void> {
       if (options.installationId) {
