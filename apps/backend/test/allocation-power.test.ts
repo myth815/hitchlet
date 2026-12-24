@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import type { AllocationPowerTarget } from "@hitchlet/sqlite/execution";
+import type { AllocationPowerTarget } from "@hitchlet/power-control";
 import { containerOwnership } from "@hitchlet/provider-docker/provider";
 import type { DockerEngineTransport } from "@hitchlet/provider-docker";
 import { AllocationPower } from "../src/bootstrap/allocation-power.js";
@@ -202,13 +202,11 @@ it.each(["wake", "shutdown", "forceShutdown"] as const)(
       unresolved: async () => [
         {
           id: "op",
-          step_key: "shutdown",
-          allocation_id: "a",
-          deadline_ms: 0n,
-          intent_json: JSON.stringify({
-            identity: t.identity,
-            nativeIds: t.nativeIds,
-          }),
+          action: "shutdown" as const,
+          allocationId: "a",
+          deadlineMs: 0,
+          identity: t.identity,
+          nativeIds: t.nativeIds,
         },
       ],
     };
