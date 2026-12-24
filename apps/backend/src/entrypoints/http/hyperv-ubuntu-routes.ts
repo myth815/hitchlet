@@ -3,9 +3,9 @@ import {
   HyperVUbuntuRequestSchema,
 } from "@hitchlet/contracts/admin";
 import type { FastifyInstance } from "fastify";
-import { parseInput, uuidParam } from "../../../entrypoints/http/requests.js";
-import type { IdentifyRequest } from "../../../entrypoints/http/http-authenticator.js";
-import type { HyperVUbuntuService } from "../hyperv-ubuntu.js";
+import { parseInput, uuidParam } from "./requests.js";
+import type { IdentifyRequest } from "./http-authenticator.js";
+import type { HyperVUbuntuService } from "../../workflows/manage-infrastructure/hyperv-ubuntu.js";
 
 /**
  * Registers the operator API for managed Ubuntu bases and Docker child nodes.

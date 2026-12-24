@@ -9,7 +9,6 @@ import { DockerDesktopAssets } from "./providers/runtime/docker-desktop-assets.j
 import { VmEngineAssets } from "./providers/runtime/vm-engine-assets.js";
 import { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
 import { DeviceChannels } from "./device-channels.js";
-import fastifyWebsocket from "@fastify/websocket";
 import { DeviceDesktop, DeviceTargets } from "@hitchlet/device-remote";
 import { NativeDesktopTransport } from "./remote/device-desktop.js";
 import { deviceSessionPorts } from "./sqlite/device-session.js";
@@ -31,7 +30,7 @@ import {
   SQLitePublicCloudAccountStore,
 } from "@hitchlet/sqlite/inventory";
 import { EngineEnvironments } from "../workflows/manage-infrastructure/engine-environments.js";
-import { registerEngineEnvironmentRoutes } from "../workflows/manage-infrastructure/http/engine-environment-routes.js";
+import { registerEngineEnvironmentRoutes } from "../entrypoints/http/engine-environment-routes.js";
 import {
   EngineInstallRequestSchema,
   EngineInstallAcceptedSchema,
@@ -57,19 +56,12 @@ import { registerDeviceChannelRoutes } from "../entrypoints/http/device-channel-
 import { registerHostEnrollmentRoutes } from "../entrypoints/http/host-enrollment-routes.js";
 import { HostRetirementService } from "../workflows/manage-platform/host-retirement.js";
 import { SQLiteHostRetirementStore } from "@hitchlet/sqlite/inventory";
-import { TicketWriteConflict } from "@hitchlet/tickets/termination";
 import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-ubuntu.js";
 import {
   SQLiteHyperVUbuntuStore,
   SQLiteProviderConnectionStore,
 } from "@hitchlet/sqlite/execution";
-import { registerHyperVUbuntuRoutes } from "../workflows/manage-infrastructure/http/hyperv-ubuntu-routes.js";
-import {
-  AcquireClosedError,
-  AcquireRejectedError,
-  AdmissionLimitError,
-} from "@hitchlet/contracts/application-errors";
-import type { AcquireClosedFacts } from "@hitchlet/contracts";
+import { registerHyperVUbuntuRoutes } from "../entrypoints/http/hyperv-ubuntu-routes.js";
 import type {
   AttachToolPackAtRuntime,
   DetachToolPackAtRuntime,
@@ -120,13 +112,9 @@ import {
 } from "@hitchlet/contracts/admin";
 import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
 import { registerPowerRoutes } from "../entrypoints/http/power-routes.js";
-import { HealthResponseSchema } from "@hitchlet/contracts/health";
-import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
-import fastifyStatic from "@fastify/static";
-import { existsSync } from "node:fs";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import path from "node:path";
 import type { Config } from "./config.js";
-import { redact } from "./config.js";
 import { randomUUID } from "node:crypto";
 import {
   AccessCommandRequestSchema,
@@ -167,7 +155,6 @@ import {
   AuthFailure,
   type Principal,
 } from "../entrypoints/http/http-authenticator.js";
-import { openApiDocument } from "../entrypoints/http/openapi.js";
 import {
   ConsoleService,
   type ConsoleCredentialService,
@@ -248,7 +235,9 @@ import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
 import type { TartFactsForRevision } from "./providers/runtime/runtime-credentials.js";
 import { LocalSecretStore } from "./local-secret-store.js";
 import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
-import { SQLiteInstallationStore, StorageError } from "@hitchlet/sqlite";
+import { SQLiteInstallationStore } from "@hitchlet/sqlite";
+import { classifyStorageFailure } from "./sqlite/failure.js";
+import { createHttpApp } from "../entrypoints/http/app.js";
 import { z } from "zod";
 
 /** Optional protocol wiring used by isolated application regression fixtures. */
@@ -299,138 +288,21 @@ export async function buildApp(
   config: Config,
   runtime: AppRuntime = {},
 ): Promise<FastifyInstance> {
-  const app = Fastify({
-    genReqId: () => randomUUID(),
-    logger: {
-      level: config.LOG_LEVEL,
-      ...(runtime.logStream ? { stream: runtime.logStream } : {}),
-      redact: {
-        paths: ["req.headers.*"],
-        censor: "[REDACTED]",
-      },
-    },
+  return createHttpApp(config, {
+    logStream: runtime.logStream,
+    recoveryState: runtime.recoveryState,
+    classifyFailure: classifyStorageFailure,
+    register: runtime.storage
+      ? (app) => registerControllerRoutes(app, config, runtime)
+      : undefined,
   });
-  // Install the shared API envelope before registering routes or awaiting any
-  // plugin compilation, so static-enabled and API-only apps behave identically.
-  app.setErrorHandler((error, request, reply) => {
-    const errorCode =
-      error instanceof Error && "code" in error ? error.code : undefined;
-    const applicationStatus =
-      error instanceof ApplicationError
-        ? error.code === "forbidden"
-          ? 403
-          : error.code === "not_found"
-            ? 404
-            : error.code === "invalid_request" ||
-                error.code === "environment_unsupported"
-              ? 422
-              : error.code === "queue_limit_exceeded"
-                ? 429
-                : error.code === "agent_epoch_conflict" ||
-                    error.code === "generation_conflict" ||
-                    error.code === "lease_version_conflict" ||
-                    error.code === "ticket_version_conflict"
-                  ? 412
-                  : 409
-        : undefined;
-    const inputParserStatus =
-      errorCode === "FST_ERR_CTP_INVALID_JSON_BODY" ||
-      errorCode === "FST_ERR_CTP_EMPTY_JSON_BODY"
-        ? 400
-        : errorCode === "FST_ERR_CTP_BODY_TOO_LARGE"
-          ? 413
-          : errorCode === "FST_ERR_CTP_INVALID_MEDIA_TYPE"
-            ? 415
-            : undefined;
-    const status =
-      applicationStatus ??
-      inputParserStatus ??
-      (error instanceof AuthFailure
-        ? error.code === "unauthenticated"
-          ? 401
-          : 403
-        : error instanceof RangeError
-          ? 422
-          : errorCode === "STORAGE_MAINTENANCE" ||
-              errorCode === "STORAGE_FULL" ||
-              errorCode === "STORAGE_IO" ||
-              errorCode === "STORAGE_READ_ONLY" ||
-              errorCode === "STORAGE_BUSY"
-            ? 503
-            : error instanceof TicketWriteConflict ||
-                errorCode === "STORAGE_CAS_FAILED"
-              ? 412
-              : errorCode === "STORAGE_CONSTRAINT"
-                ? 409
-                : 500);
-    const code =
-      error instanceof ApplicationError
-        ? error.code
-        : error instanceof AuthFailure
-          ? error.code
-          : status === 400 || status === 413 || status === 415 || status === 422
-            ? "invalid_request"
-            : status === 503
-              ? errorCode === "STORAGE_MAINTENANCE"
-                ? "admission_paused"
-                : "storage_unavailable"
-              : status === 412
-                ? "version_conflict"
-                : status === 409
-                  ? "conflict"
-                  : "internal_error";
-    request.log.warn(
-      {
-        requestId: request.id,
-        errorName: error instanceof Error ? error.name : "UnknownError",
-        storageCode: error instanceof StorageError ? error.code : undefined,
-      },
-      "request failed",
-    );
-    const envelope = apiError(request.id, code, status === 503);
-    if (error instanceof AcquireClosedError) {
-      return reply.code(409).send({
-        error: {
-          ...envelope.error,
-          operationOutcome: error.operationOutcome,
-          details: closedAcquireDetails(error.closed),
-        },
-      });
-    }
-    if (
-      error instanceof AdmissionLimitError ||
-      error instanceof AcquireRejectedError
-    ) {
-      const limit =
-        error instanceof AdmissionLimitError
-          ? error.limit
-          : error.admissionLimit;
-      return reply.code(status).send({
-        error: {
-          ...envelope.error,
-          ...(limit ? { message: error.message, details: limit } : {}),
-          ...(error instanceof AcquireRejectedError
-            ? { operationOutcome: error.operationOutcome }
-            : {}),
-        },
-      });
-    }
-    return reply.code(status).send(envelope);
-  });
-  await app.register(fastifyWebsocket, {
-    options: { maxPayload: 1024 * 1024, perMessageDeflate: false },
-  });
+}
 
-  app.get("/healthz", async () =>
-    HealthResponseSchema.parse({
-      status: "ok",
-      stage: "D05",
-      executionMode: config.EXECUTION_MODE,
-      recoveryState: runtime.recoveryState?.() ?? "ready",
-    }),
-  );
-  app.get("/v1/openapi.json", async () => openApiDocument());
-
+function registerControllerRoutes(
+  app: FastifyInstance,
+  config: Config,
+  runtime: AppRuntime,
+): void {
   if (runtime.storage) {
     const maintenance =
       runtime.maintenance ??
@@ -448,7 +320,7 @@ export async function buildApp(
           weeklyCopies: config.BACKUP_WEEKLY_COPIES,
         },
       );
-    const auth = new Authenticator(runtime.storage);
+    const auth = new Authenticator(new SQLiteIdentityStore(runtime.storage));
     const identities = new SQLiteIdentityStore(runtime.storage);
     const environmentQueries = new EnvironmentQueries(
       new SQLiteEnvironmentReadStore(runtime.storage),
@@ -2277,40 +2149,6 @@ export async function buildApp(
       }
     });
   }
-  if (existsSync(config.GUI_DIR)) {
-    await app.register(fastifyStatic, {
-      root: path.resolve(config.GUI_DIR),
-      prefix: "/",
-      wildcard: false,
-    });
-    app.setNotFoundHandler(async (request, reply) => {
-      if (
-        request.url.startsWith("/v1/") ||
-        request.url === "/v1" ||
-        request.url.startsWith("/join/") ||
-        request.url.startsWith("/healthz")
-      )
-        return reply.code(404).send(apiError(request.id, "not_found", false));
-      const index = path.join(path.resolve(config.GUI_DIR), "index.html");
-      if (existsSync(index))
-        return reply.type("text/html").sendFile("index.html");
-      return reply.code(404).send({ error: "Not Found" });
-    });
-  }
-  if (!existsSync(config.GUI_DIR))
-    app.setNotFoundHandler(async (request, reply) => {
-      if (
-        request.url.startsWith("/v1/") ||
-        request.url === "/v1" ||
-        request.url.startsWith("/healthz")
-      )
-        return reply.code(404).send(apiError(request.id, "not_found", false));
-      return reply.code(404).send(apiError(request.id, "not_found", false));
-    });
-  app.addHook("onRequest", async (request) => {
-    request.log.debug(redact({ headers: request.headers }));
-  });
-  return app;
 }
 
 function encodeCursor(id: string): string {
@@ -2342,31 +2180,4 @@ function ifMatchVersion(value: string | string[] | undefined): number {
   if (!Number.isSafeInteger(version) || version < 1)
     throw new RangeError("If-Match entity version is invalid");
   return version;
-}
-
-/**
- * Projects closed-key facts into the structured details of a late acquire error.
- * @param closed - Durable terminal facts of the original acquisition key.
- * @returns JSON-serializable error details.
- */
-function closedAcquireDetails(
-  closed: AcquireClosedFacts,
-): Record<string, unknown> {
-  const cleanup = closed.cleanup;
-  return {
-    ticketId: closed.ticketId,
-    reason: closed.reason,
-    closedAt: closed.closedAt,
-    ...(cleanup === undefined
-      ? {}
-      : {
-          cleanup: {
-            releasedAt: cleanup.releasedAt,
-            cleanupStatus: cleanup.cleanupStatus,
-            terminalReason: cleanup.terminalReason,
-            allocationIds: [...cleanup.allocationIds],
-            operationIds: [...cleanup.operationIds],
-          },
-        }),
-  };
 }

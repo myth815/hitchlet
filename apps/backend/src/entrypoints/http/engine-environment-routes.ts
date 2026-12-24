@@ -5,8 +5,8 @@ import {
 } from "@hitchlet/contracts/admin";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { parseInput } from "../../../entrypoints/http/requests.js";
-import type { EngineEnvironments } from "../engine-environments.js";
+import { parseInput } from "./requests.js";
+import type { EngineEnvironments } from "../../workflows/manage-infrastructure/engine-environments.js";
 
 const machine = z.object({ machineId: z.uuid() });
 const operation = machine.extend({ operationId: z.uuid() });

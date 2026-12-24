@@ -2,11 +2,11 @@ import type { FastifyRequest } from "fastify";
 import {
   IdentityAuthenticator,
   IdentityFailure,
+  type IdentityCredentialStore,
   type IdentityRequest,
   type Principal,
 } from "@hitchlet/identity";
 import { AuthFailure } from "@hitchlet/contracts/application-errors";
-import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
 
 /** Resolves the caller from a Fastify HTTP request at the backend boundary. */
 export type IdentifyRequest = (
@@ -19,13 +19,10 @@ export class Authenticator {
   private readonly authenticator: IdentityAuthenticator;
 
   public constructor(
-    storage: import("@hitchlet/sqlite").Storage,
+    credentials: IdentityCredentialStore,
     now: () => number = Date.now,
   ) {
-    this.authenticator = new IdentityAuthenticator(
-      new SQLiteIdentityStore(storage, now),
-      now,
-    );
+    this.authenticator = new IdentityAuthenticator(credentials, now);
   }
 
   public createSession(consumerId: string, credentialId: string) {
