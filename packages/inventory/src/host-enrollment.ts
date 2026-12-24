@@ -30,6 +30,42 @@ export function hostEnrollmentSecretRef(id: string): string
     return "secret:" + createHash("sha256").update("host-enrollment:" + id).digest("hex").slice(0, 32);
 }
 
+/** Protected references shared by desktop setup and device retirement. */
+export interface HostDesktopSecretRefs
+{
+    /** Password for the managed desktop. */
+    readonly password: string;
+    /** Current verified endpoint and binding. */
+    readonly configured: string;
+}
+
+/**
+ * Derive the references for a single enrollment.
+ * @param enrollmentId - Stable enrollment identity.
+ * @returns References owned by the enrollment.
+ */
+export function hostDesktopSecretRefs(enrollmentId: string): HostDesktopSecretRefs
+{
+    return {
+        password: desktopSecretRef(enrollmentId, "password"),
+        configured: desktopSecretRef(enrollmentId, "configured"),
+    };
+}
+
+/**
+ * Scope a secret to the enrollment and its purpose.
+ * @param enrollmentId - Stable enrollment identity.
+ * @param purpose - Desktop material being referenced.
+ * @returns Opaque store reference.
+ */
+function desktopSecretRef(enrollmentId: string, purpose: keyof HostDesktopSecretRefs): string
+{
+    return "secret:" + createHash("sha256")
+        .update("host-desktop:" + enrollmentId + ":" + purpose)
+        .digest("hex")
+        .slice(0, 32);
+}
+
 /**
  * Reads the dedicated host key material for an authenticated Provider connection.
  * @param serialized - Protected enrollment credential record.

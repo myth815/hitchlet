@@ -2,9 +2,12 @@ import type { Duplex } from "node:stream";
 import type {
     ConfiguredDesktopSchema,
     DesktopPack,
+    OpenRemoteSession,
     RemoteDesktopStatusSchema,
+    RemoteTarget,
 } from "@hitchlet/contracts";
-import type { HostManagedAccount } from "@hitchlet/contracts/admin";
+import type { HostManagedAccount, HostRetirement } from "@hitchlet/contracts/admin";
+import type { Principal } from "@hitchlet/identity";
 import type { SecretStore } from "@hitchlet/identity/secrets";
 import type { HostEnrollmentRecord } from "@hitchlet/inventory";
 import type { z } from "zod";
@@ -258,4 +261,69 @@ export interface DeviceDesktopAccess
      * @returns Whether an attached Linux VNC connection was used.
      */
     tunnelVnc(id: string, bridge: Bridge, signal: AbortSignal): Promise<boolean>;
+}
+
+/** A bound connection to a managed device. */
+export interface DeviceEndpoint
+{
+    /** Local relay or attached device address. */
+    readonly host: string;
+    /** Port of the selected service. */
+    readonly port: number;
+    /** Changes when the underlying desktop or enrollment changes. */
+    readonly binding: string;
+    /** Verified host key for an SSH attachment. */
+    readonly hostKeyFingerprint?: string;
+    /**
+     * Transfer traffic through the live device channel.
+     * @param use - Callback owning the stream lifetime.
+     * @param signal - Cancellation for the session.
+     */
+    relay?(use: Bridge, signal: AbortSignal): Promise<void>;
+}
+
+/** Facts available to administrative target selection. */
+export interface DeviceTargetPorts
+{
+    /** Enrollment lookup used by desktop operations and target resolution. */
+    readonly findMachine: DeviceRemotePorts["findMachine"];
+    /** Desktop operations available on this Controller. */
+    readonly desktop?: Pick<DeviceDesktopAccess, "configuredEndpoint"> &
+        Partial<Pick<DeviceDesktopAccess, "relay">>;
+    /**
+     * Read the current registered and retiring machines.
+     * @returns Retirement projections for all managed devices.
+     */
+    listDevices(): Promise<HostRetirement[]>;
+    /**
+     * Check the existing full administrator policy.
+     * @param actor - Authenticated caller.
+     * @returns Whether the caller can manage devices.
+     */
+    isAdmin(actor: Principal): boolean;
+}
+
+/** Administrative targets are resolved independently of tenant leases. */
+export interface DeviceTargetAccess
+{
+    /**
+     * List available device protocols for this administrator.
+     * @param actor - Authenticated caller.
+     * @returns Visible registered devices.
+     */
+    list(actor: Principal): Promise<RemoteTarget[]>;
+    /**
+     * Resolve the selected protocol against the current binding.
+     * @param actor - Authenticated caller.
+     * @param input - Requested device and protocol.
+     * @returns Verified endpoint when access is available.
+     */
+    resolve(actor: Principal, input: OpenRemoteSession): Promise<DeviceEndpoint | undefined>;
+    /**
+     * Determine whether this device offers a desktop configuration.
+     * @param actor - Authenticated caller.
+     * @param id - Machine identifier.
+     * @returns The setup protocol, null for a device without a desktop, or undefined for an unavailable device.
+     */
+    desktopSetupProtocol(actor: Principal, id: string): Promise<DesktopProtocol | null | undefined>;
 }

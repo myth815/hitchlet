@@ -1,9 +1,4 @@
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
-  randomBytes,
-} from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -150,12 +145,3 @@ export class LocalSecretStore implements SecretStore {
 }
 
 /** Lookup keys for the generated desktop password and its successful setup receipt. */
-export function hostDesktopSecretRefs(enrollmentId: string) {
-  const ref = (purpose: string) =>
-    "secret:" +
-    createHash("sha256")
-      .update("host-desktop:" + enrollmentId + ":" + purpose)
-      .digest("hex")
-      .slice(0, 32);
-  return { password: ref("password"), configured: ref("configured") };
-}

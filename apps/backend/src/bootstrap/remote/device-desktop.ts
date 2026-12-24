@@ -9,13 +9,11 @@ import {
   RemoteDesktopStatusSchema,
 } from "@hitchlet/contracts";
 import { z } from "zod";
-import {
-  hostDesktopSecretRefs,
-  type LocalSecretStore,
-} from "../local-secret-store.js";
+import type { LocalSecretStore } from "../local-secret-store.js";
 import type { Duplex } from "node:stream";
 import {
   enrollmentManagementKey,
+  hostDesktopSecretRefs,
   hostEnrollmentSecretRef,
   type HostEnrollmentRecord,
 } from "@hitchlet/inventory";

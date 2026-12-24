@@ -1,4 +1,3 @@
-import { hostDesktopSecretRefs } from "../../bootstrap/local-secret-store.js";
 import ssh2 from "ssh2";
 import type {
   HostCleanupTarget,
@@ -6,6 +5,7 @@ import type {
 } from "@hitchlet/contracts/admin";
 import {
   enrollmentManagementKey,
+  hostDesktopSecretRefs,
   HostEnrollmentError,
   hostEnrollmentSecretRef,
   type HostEnrollmentRecord,
