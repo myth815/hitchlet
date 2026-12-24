@@ -1,5 +1,13 @@
 import type { RecoveryControlPlan } from "@hitchlet/contracts/internal";
 import { openStorage } from "@hitchlet/sqlite";
+import {
+  SQLiteRecoveryStore,
+  restoreLedger,
+} from "@hitchlet/sqlite/maintenance";
+import {
+  SQLiteProviderConnectionStore,
+  SQLiteRuntimeBindings,
+} from "@hitchlet/sqlite/execution";
 import { LocalSecretStore } from "../local-secret-store.js";
 import { DockerSshConnections } from "../providers/runtime/docker-connections.js";
 import { recoveryControlVerifier } from "../providers/runtime/recovery-control.js";
@@ -10,7 +18,8 @@ import {
 
 /** Offline recovery actions on a stopped Controller's isolated ledger. */
 export const offlineRecovery = {
-  restore: restoreBackup,
+  restore: (input: Parameters<typeof restoreBackup>[0]) =>
+    restoreBackup(input, restoreLedger, LocalSecretStore.open),
   async stageDockerCredential(
     dataDir: string,
     keyFile: string,
@@ -20,10 +29,15 @@ export const offlineRecovery = {
     const storage = await openStorage(dataDir);
     try {
       const secrets = await LocalSecretStore.open(dataDir, keyFile);
-      return await new DockerSshConnections(
-        storage,
+      const connections = new DockerSshConnections(
+        new SQLiteProviderConnectionStore(storage),
+        new SQLiteRuntimeBindings(storage),
         secrets,
-      ).stageRecoveryCredential(revisionId, newSecretRef);
+      );
+      return await connections.stageRecoveryCredential(
+        revisionId,
+        newSecretRef,
+      );
     } finally {
       await storage.close();
     }
@@ -32,10 +46,16 @@ export const offlineRecovery = {
     const storage = await openStorage(dataDir);
     try {
       const secrets = await LocalSecretStore.open(dataDir, keyFile);
+      const bindings = new SQLiteRuntimeBindings(storage);
+      const connections = new DockerSshConnections(
+        new SQLiteProviderConnectionStore(storage),
+        bindings,
+        secrets,
+      );
       await acceptRecoveryControls(
-        storage,
+        new SQLiteRecoveryStore(storage),
         plan,
-        recoveryControlVerifier(storage, secrets),
+        recoveryControlVerifier(bindings, secrets, connections),
       );
     } finally {
       await storage.close();

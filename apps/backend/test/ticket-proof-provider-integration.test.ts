@@ -18,7 +18,7 @@ import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
 import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.js";
 import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
 import { createConsumerTicketLifecycle } from "../src/bootstrap/sqlite/consumer-ticket-lifecycle.js";
-import { AccessService } from "../src/bootstrap/access/ssh-access.js";
+import { createLeaseAccess } from "../src/bootstrap/sqlite/access.js";
 import {
   SQLiteAccessMaterialStore,
   SQLiteLeaseAccessReadStore,
@@ -903,8 +903,13 @@ async function fixture(
     image: { versionId },
     resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
     networkProfileId: networkId,
-    lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600,
-      ...(faults.provisioningTimeoutSeconds !== undefined && {provisioningTimeoutSeconds:faults.provisioningTimeoutSeconds}) },
+    lease: {
+      requestedSeconds: 900,
+      maximumLifetimeSeconds: 3600,
+      ...(faults.provisioningTimeoutSeconds !== undefined && {
+        provisioningTimeoutSeconds: faults.provisioningTimeoutSeconds,
+      }),
+    },
     ...(accessMode === "none" ? { access: { protocol: "none" as const } } : {}),
     ...(accessMode === "ssh" ? {} : { access: { protocol: accessMode } }),
     storage: Array.from({ length: referenceCount }, (_, n) => ({
@@ -2092,7 +2097,7 @@ it.each([
         ),
       ).toBe(true);
       await expect(
-        new AccessService(
+        createLeaseAccess(
           f.storage,
           new SQLiteLeaseAccessReadStore(f.storage),
           f.clock,
@@ -3873,22 +3878,31 @@ it("preserves a queued and slowly provisioning original without consumer deadlin
   });
   f.advance(45 * 60_000);
   await f.worker.reconcileBeforeScheduling();
-  expect(await f.queries.get(f.consumerId,f.ready.id))
-    .toMatchObject({phase:"queued",queueDeadline:null,provisioningDeadline:null,lease:null});
+  expect(await f.queries.get(f.consumerId, f.ready.id)).toMatchObject({
+    phase: "queued",
+    queueDeadline: null,
+    provisioningDeadline: null,
+    lease: null,
+  });
   await f.storage.run("UPDATE nodes SET observed_at_ms=?", [f.clock()]);
   await f.tickets.reserveNext();
   await f.worker.reconcile();
   expect(startCalls(f)).toHaveLength(1);
-  expect(await f.queries.get(f.consumerId,f.ready.id))
-    .toMatchObject({phase:"provisioning",provisioningDeadline:null});
+  expect(await f.queries.get(f.consumerId, f.ready.id)).toMatchObject({
+    phase: "provisioning",
+    provisioningDeadline: null,
+  });
   f.advance(21 * 60_000);
   await f.storage.run("UPDATE nodes SET observed_at_ms=?", [f.clock()]);
-  startupReady=true;
+  startupReady = true;
   await f.worker.reconcileBeforeScheduling();
   await f.worker.reconcile();
   expect(startCalls(f)).toHaveLength(1);
-  expect(await f.queries.get(f.consumerId,f.ready.id))
-    .toMatchObject({phase:"ready",provisioningDeadline:null,lease:{generation:1}});
+  expect(await f.queries.get(f.consumerId, f.ready.id)).toMatchObject({
+    phase: "ready",
+    provisioningDeadline: null,
+    lease: { generation: 1 },
+  });
 });
 
 it("returns a lease whose startup tools remain pending at the provisioning deadline", async () => {

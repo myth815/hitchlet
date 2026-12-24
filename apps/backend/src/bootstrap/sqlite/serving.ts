@@ -1,5 +1,9 @@
 import type { Storage } from "@hitchlet/sqlite";
-import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
+import {
+  SQLiteRuntimeBindings,
+  SQLiteProviderConnectionStore,
+} from "@hitchlet/sqlite/execution";
+import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import {
   recoveryControlsReady,
   replaceRuntimeDiskObservations,
@@ -44,7 +48,7 @@ import { createLeaseService } from "./leases.js";
 
 /** Runtime effects bound to the original installation and current credential store. */
 function toolEffects(
-  storage: Storage,
+  bindings: SQLiteRuntimeBindings,
   secrets: LocalSecretStore,
   installationId: () => Promise<string>,
 ): Pick<
@@ -54,7 +58,7 @@ function toolEffects(
   return {
     async mountToolPack(target, digest, operationId, toolId, revalidate) {
       await attachDockerToolPack(
-        storage,
+        bindings,
         secrets,
         await installationId(),
         target,
@@ -66,7 +70,7 @@ function toolEffects(
     },
     async unmountToolPack(target, operationId, toolId, revalidate) {
       await detachDockerToolPack(
-        storage,
+        bindings,
         secrets,
         await installationId(),
         target,
@@ -77,7 +81,7 @@ function toolEffects(
     },
     async resolveToolPack(target, toolId, revalidate) {
       return resolveDockerToolPack(
-        storage,
+        bindings,
         secrets,
         await installationId(),
         target,
@@ -103,6 +107,7 @@ export async function sqliteController(
   http: typeof buildApp,
 ) {
   const installations = new SQLiteInstallationStore(storage);
+  const runtimeBindings = new SQLiteRuntimeBindings(storage);
   const maintenance = createMaintenance(storage, config);
   const secrets = config.HITCHLET_SECRET_KEY_FILE
     ? await LocalSecretStore.open(
@@ -111,7 +116,10 @@ export async function sqliteController(
       )
     : undefined;
   const deviceChannels = new DeviceChannels();
-  const deviceVmRuntime = new DeviceVmRuntime(storage, deviceChannels);
+  const deviceVmRuntime = new DeviceVmRuntime(
+    new SQLiteProviderConnectionStore(storage),
+    deviceChannels,
+  );
   const options: ControllerOptions = {
     deviceChannels,
     deviceVmRuntime,
@@ -151,7 +159,7 @@ export async function sqliteController(
           devices.deviceVmRuntime,
         ),
         ...(consoleCredentials ? { consoleCredentials } : {}),
-        ...toolEffects(storage, secrets, devices.installationId),
+        ...toolEffects(runtimeBindings, secrets, devices.installationId),
       }
     : {};
   return {
@@ -164,11 +172,24 @@ export async function sqliteController(
     close: () => storage.close(),
     observations: {
       imageCacheStore: new SQLiteImageCacheStore(storage),
-      runtimeBindings: new SQLiteRuntimeBindings(storage),
+      runtimeBindings,
       replaceDisks: replaceRuntimeDiskObservations.bind(undefined, storage),
     },
     execution: {
-      createDockerExecution: createDockerExecution.bind(undefined, storage),
+      createDockerExecution: (
+        credentials: LocalSecretStore,
+        epoch: number,
+        ssh: NonNullable<typeof devices.directDocker>,
+        limits: { lowWaterMiB: number; reserveMiB: number },
+      ) =>
+        createDockerExecution(
+          runtimeBindings,
+          new SQLiteAccessMaterialStore(storage, credentials),
+          credentials,
+          epoch,
+          ssh,
+          limits,
+        ),
       createOperationWorker: (
         input: Omit<Parameters<typeof createOperationWorker>[0], "storage">,
       ) => createOperationWorker({ ...input, storage }),

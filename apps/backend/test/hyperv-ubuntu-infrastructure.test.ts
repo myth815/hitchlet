@@ -1,3 +1,5 @@
+import { SQLiteRecoveryStore } from "@hitchlet/sqlite/maintenance";
+import { SQLiteAccessMaterialStore as AccessMaterials } from "@hitchlet/sqlite/access";
 import Database from "better-sqlite3";
 import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
@@ -1634,10 +1636,17 @@ it("recovers the child claim after exact native VM absence and separate storage 
             : "different-engine",
       };
     });
-    const connections = new DockerSshConnections(db, secrets, ssh, undefined, {
-      devices: { forRevision },
-      probeGuest,
-    });
+    const connections = new DockerSshConnections(
+      new SQLiteProviderConnectionStore(db),
+      new SQLiteRuntimeBindings(db),
+      secrets,
+      ssh,
+      undefined,
+      {
+        devices: { forRevision },
+        probeGuest,
+      },
+    );
     const recover = () =>
       connections.forRecoveredGuest(
         docker.revisionId,
@@ -1854,7 +1863,8 @@ it("recovers the child claim after exact native VM absence and separate storage 
       }),
     );
     const dockerExecution = createDockerExecution(
-      db,
+      new SQLiteRuntimeBindings(db),
+      new AccessMaterials(db, secrets),
       secrets,
       epoch,
       connections,

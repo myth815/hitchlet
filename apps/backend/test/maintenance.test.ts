@@ -1,3 +1,4 @@
+import { SQLiteRecoveryStore } from "@hitchlet/sqlite/maintenance";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -6,12 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { openStorage, type Storage } from "@hitchlet/sqlite";
+import { createMaintenanceService } from "../src/bootstrap/sqlite/maintenance.js";
+import { admissionOpen, restoreLedger } from "@hitchlet/sqlite/maintenance";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import {
-  MaintenanceService,
-  admissionOpen,
-} from "../src/workflows/maintain-controller/maintenance.js";
-import {
-  restoreBackup,
+  restoreBackup as restoreController,
   acceptRecoveryControls,
   approveRecovery,
 } from "../dist/workflows/maintain-controller/controller-recovery.js";
@@ -28,6 +28,11 @@ import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
 import { SQLiteImageValidationStore } from "@hitchlet/sqlite/images";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { RotatingLog } from "../src/bootstrap/logging/rotating-log.js";
+import { SQLiteRuntimeBindings as RecoveryBindings } from "@hitchlet/sqlite/execution";
+import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
+import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
+const restoreBackup = (input: Parameters<typeof restoreController>[0]) =>
+  restoreController(input, restoreLedger, LocalSecretStore.open);
 
 const dirs: string[] = [],
   dbs: Storage[] = [],
@@ -186,7 +191,7 @@ describe("D23 operational lifecycle", () => {
     ).toBe("ready");
     let free = 50;
     const space = async () => ({ bavail: free, bsize: 1048576 });
-    const maintenance = new MaintenanceService(
+    const maintenance = createMaintenanceService(
       f.db,
       f.dir,
       { lowWaterMiB: 100, reserveMiB: 10 },
@@ -213,7 +218,7 @@ describe("D23 operational lifecycle", () => {
     expect((await maintenance.sampleDisk()).admission).toBe("disk_full");
     await maintenance.maintain();
     expect(await maintenance.backups()).toHaveLength(0);
-    const unknown = new MaintenanceService(
+    const unknown = createMaintenanceService(
       f.db,
       f.dir,
       { lowWaterMiB: 100, reserveMiB: 10 },
@@ -229,7 +234,7 @@ describe("D23 operational lifecycle", () => {
   });
   it("restores a real temporary database in isolation, rejects old credentials, and requires explicit takeover and approval", async () => {
     const f = await fixture(),
-      maintenance = new MaintenanceService(f.db, f.dir);
+      maintenance = createMaintenanceService(f.db, f.dir);
     const view = await maintenance.backup();
     const target = await directory(),
       restored = await restoreBackup({
@@ -255,13 +260,18 @@ describe("D23 operational lifecycle", () => {
     ).toBeDefined();
     expect(await admissionOpen(db)).toBe(false);
     await expect(
-      new MaintenanceService(db, target).resume("before checks"),
+      createMaintenanceService(db, target).resume("before checks"),
     ).rejects.toBeDefined();
     await expect(
-      approveRecovery(db, f.admin, randomUUID(), "too early"),
+      approveRecovery(
+        new SQLiteRecoveryStore(db),
+        f.admin,
+        randomUUID(),
+        "too early",
+      ),
     ).rejects.toThrow("control");
     await acceptRecoveryControls(
-      db,
+      new SQLiteRecoveryStore(db),
       { oldControllerStopped: true, connections: [], runtimes: [] },
       {
         provider: async () => {
@@ -273,13 +283,13 @@ describe("D23 operational lifecycle", () => {
       },
     );
     await approveRecovery(
-      db,
+      new SQLiteRecoveryStore(db),
       f.admin,
       randomUUID(),
       "isolated fixture reviewed",
     );
     expect(await admissionOpen(db)).toBe(false);
-    await new MaintenanceService(db, target).resume("explicit admin open");
+    await createMaintenanceService(db, target).resume("explicit admin open");
     expect(await admissionOpen(db)).toBe(true);
     await db.check();
     expect(
@@ -372,7 +382,7 @@ describe("D23 operational lifecycle", () => {
       db = await openStorage(dir);
     dbs.push(db);
     expect(
-      (await new MaintenanceService(db, dir).diagnostics()).schemaVersion,
+      (await createMaintenanceService(db, dir).diagnostics()).schemaVersion,
     ).toBe(1);
   });
   it("rotates credentials and all derived sessions atomically, with admin-only no-store API", async () => {
@@ -546,7 +556,7 @@ describe("D23 operational lifecycle", () => {
     };
     const first = await app.inject(request);
     expect(first.statusCode).toBe(202);
-    await new MaintenanceService(f.db, f.dir).pause("operator pause");
+    await createMaintenanceService(f.db, f.dir).pause("operator pause");
     const replay = await app.inject(request);
     expect(replay.statusCode).toBeLessThan(300);
     expect(replay.json().ticket.id).toBe(first.json().ticket.id);
@@ -561,7 +571,7 @@ describe("D23 operational lifecycle", () => {
         })
       ).statusCode,
     ).toBe(503);
-    const maintenance = new MaintenanceService(f.db, f.dir),
+    const maintenance = createMaintenanceService(f.db, f.dir),
       backup = await maintenance.backup("replay", f.admin);
     await f.db.run(
       "UPDATE operations SET state='running',result_json=NULL WHERE id=?",
@@ -592,7 +602,7 @@ describe("D23 operational lifecycle", () => {
     ).rejects.toMatchObject({ code: "STORAGE_FULL" });
     expect(await admissionOpen(db)).toBe(false);
     await db.run("PRAGMA max_page_count=2147483646");
-    await new MaintenanceService(
+    await createMaintenanceService(
       db,
       dir,
       { lowWaterMiB: 10, reserveMiB: 1 },
@@ -632,7 +642,7 @@ describe("D23 operational lifecycle", () => {
     ]);
     expect(await admissionOpen(f.db, node.id)).toBe(true);
     expect(
-      (await new MaintenanceService(f.db, f.dir).health()).runtimeDisks[0],
+      (await createMaintenanceService(f.db, f.dir).health()).runtimeDisks[0],
     ).toMatchObject({ nodeId: node.id, availableMiB: 708 });
     await f.db.run("UPDATE system_maintenance SET paused=1");
     expect(await admissionOpen(f.db, node.id)).toBe(false);
@@ -685,7 +695,7 @@ describe("D23 operational lifecycle", () => {
       "SELECT id,expires_at_ms,claimed_at_ms FROM leases WHERE ticket_id=?",
       [ticket.ticketId],
     );
-    const view = await new MaintenanceService(f.db, f.dir).backup(),
+    const view = await createMaintenanceService(f.db, f.dir).backup(),
       target = await directory();
     await restoreBackup({
       backupFile: join(f.dir, "backups", `${view.id}.sqlite`),
@@ -748,7 +758,7 @@ describe("D23 operational lifecycle", () => {
     // The report is still valid at the planning clock and stale at the writer.
     await expect(
       approveRecovery(
-        db,
+        new SQLiteRecoveryStore(db),
         f.admin,
         stalledApproval,
         "read before writer was available",
@@ -773,7 +783,7 @@ describe("D23 operational lifecycle", () => {
       ],
     );
     await approveRecovery(
-      db,
+      new SQLiteRecoveryStore(db),
       f.admin,
       randomUUID(),
       "fresh authenticated inventory and integrity reviewed",
@@ -864,7 +874,7 @@ describe("D23 operational lifecycle", () => {
   });
   it("continues healthy daily backups during an administrator pause", async () => {
     const f = await fixture(),
-      maintenance = new MaintenanceService(
+      maintenance = createMaintenanceService(
         f.db,
         f.dir,
         { lowWaterMiB: 10, reserveMiB: 1 },
@@ -910,8 +920,13 @@ describe("D23 operational lifecycle", () => {
     };
     let calls = 0;
     const verifier = recoveryControlVerifier(
-      f.db,
+      new RecoveryBindings(f.db),
       { get: async () => "unused" },
+      new DockerSshConnections(
+        new SQLiteProviderConnectionStore(f.db),
+        new RecoveryBindings(f.db),
+        { get: async () => "unused" },
+      ),
       () => ({
         storageFacts: async (request) => {
           if (calls++ === 0) throw new Error("Runtime Agent returned HTTP 401");
@@ -1049,7 +1064,7 @@ describe("D23 operational lifecycle", () => {
         unknownResources: 0,
       }));
     await acceptRecoveryControls(
-      f.db,
+      new SQLiteRecoveryStore(f.db),
       {
         oldControllerStopped: true,
         connections,

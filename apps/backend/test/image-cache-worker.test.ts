@@ -10,7 +10,10 @@ import {
 } from "@hitchlet/images";
 import { openStorage } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
-import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
+import {
+  SQLiteProviderConnectionStore,
+  SQLiteRuntimeBindings,
+} from "@hitchlet/sqlite/execution";
 import {
   SQLiteImageCacheStore,
   type ClaimedImageCacheOperation,
@@ -124,11 +127,7 @@ describe("image cache operation worker", () => {
       },
     });
     const slots = new ObservationWorkers(3);
-    const worker = new ImageCacheWorker(
-      db,
-      runtime,
-      slots,
-    );
+    const worker = new ImageCacheWorker(db, runtime, slots);
     try {
       const scan = worker.reconcile();
       await independentCommitted.promise;
@@ -628,11 +627,15 @@ describe("image cache operation worker", () => {
       const replacement = await new SQLiteProviderConnectionStore(
         db,
       ).activateDockerSshRevision(original, "secret:replacement", facts);
-      const ssh = new DockerSshConnections(db, {
-        get: async (): Promise<string> => {
-          throw new Error("Unexpected credential read");
+      const ssh = new DockerSshConnections(
+        new SQLiteProviderConnectionStore(db),
+        new SQLiteRuntimeBindings(db),
+        {
+          get: async (): Promise<string> => {
+            throw new Error("Unexpected credential read");
+          },
         },
-      });
+      );
       const open = vi
         .spyOn(ssh, "forRevision")
         .mockImplementation(async (revisionId) => {

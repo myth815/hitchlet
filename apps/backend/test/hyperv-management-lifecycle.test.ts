@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
 import { openStorage } from "@hitchlet/sqlite";
-import { AccessService } from "../src/bootstrap/access/ssh-access.js";
+import { createLeaseAccess } from "../src/bootstrap/sqlite/access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
@@ -496,7 +496,7 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
     (await composition.leases.get(adminId, ticket.ticketId, claim.renewal.id))
       ?.state,
   ).toBe("confirmed");
-  const access = await new AccessService(
+  const access = await createLeaseAccess(
     db,
     new SQLiteLeaseAccessReadStore(db),
     now,
@@ -526,7 +526,7 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
     (await composition.leases.get(adminId, ticket.ticketId, renewal.renewal.id))
       ?.state,
   ).toBe("confirmed");
-  const returningAccess = new AccessService(
+  const returningAccess = createLeaseAccess(
     db,
     new SQLiteLeaseAccessReadStore(db),
     now,

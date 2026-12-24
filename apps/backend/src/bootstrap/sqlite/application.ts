@@ -43,14 +43,18 @@ import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import { Authenticator } from "../../entrypoints/http/http-authenticator.js";
 import { AdminService } from "../../workflows/manage-platform/inventory-admin.js";
 import { approveRecovery } from "../../workflows/maintain-controller/controller-recovery.js";
-import { MaintenanceService } from "../../workflows/maintain-controller/maintenance.js";
+import { createMaintenanceService } from "./maintenance.js";
+import type { MaintenanceService } from "../../workflows/maintain-controller/maintenance.js";
 import { AdminCommandJournal } from "../admin-command-journal.js";
 import { DeviceChannels } from "../device-channels.js";
 import { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
 import { DeviceDockerChannels } from "../providers/runtime/device-docker-channels.js";
 import { DockerSshConnections } from "../providers/runtime/docker-connections.js";
 import { DockerVncTools } from "../providers/runtime/runtime-tool-packs.js";
-import { AccessService } from "../access/ssh-access.js";
+import { createLeaseAccess } from "./access.js";
+import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
+import { SQLiteAdminCommandStore } from "@hitchlet/sqlite/audit";
+import { SQLiteRecoveryStore } from "@hitchlet/sqlite/maintenance";
 import { createToolPackActivations } from "../access/tool-packs.js";
 import { configuredExecutionModes } from "../providers/execution-registry.js";
 import { createManagementService } from "./management.js";
@@ -73,13 +77,18 @@ function management(
     auth: new Authenticator(identities),
     identities,
     maintenance,
-    managementJournal: new AdminCommandJournal(storage),
+    managementJournal: new AdminCommandJournal(
+      new SQLiteAdminCommandStore(storage),
+    ),
     managementAuthorization: createManagementService(storage, {
       preview: tickets.catalogPreview,
       queries: tickets.queries,
     }),
     holds: new SQLiteMaintenanceHoldStore(storage),
-    approveRecovery: approveRecovery.bind(undefined, storage),
+    approveRecovery: approveRecovery.bind(
+      undefined,
+      new SQLiteRecoveryStore(storage),
+    ),
   };
 }
 
@@ -93,10 +102,15 @@ export function createDeviceActions(
   const deviceChannels = options.deviceChannels ?? new DeviceChannels();
   const deviceDockerChannels = new DeviceDockerChannels(deviceChannels);
   const deviceVmRuntime =
-    options.deviceVmRuntime ?? new DeviceVmRuntime(storage, deviceChannels);
+    options.deviceVmRuntime ??
+    new DeviceVmRuntime(
+      new SQLiteProviderConnectionStore(storage),
+      deviceChannels,
+    );
   const directDocker = options.secrets
     ? new DockerSshConnections(
-        storage,
+        new SQLiteProviderConnectionStore(storage),
+        new SQLiteRuntimeBindings(storage),
         options.secrets,
         enrollmentSsh,
         deviceDockerChannels,
@@ -168,7 +182,7 @@ function tenant(
     eventReader: new ResourceEventHistory(
       new SQLiteResourceEventSource(storage),
     ),
-    access: new AccessService(storage, leaseAccess, Date.now, options.secrets),
+    access: createLeaseAccess(storage, leaseAccess, Date.now, options.secrets),
     consoleService: options.console
       ? new ConsoleService(leaseAccess, options.console, new LeaseTiming())
       : undefined,
@@ -176,7 +190,7 @@ function tenant(
       options.mountToolPack &&
       (options.resolveToolPack || Object.keys(registry).length > 0)
         ? createToolPackActivations(
-            storage,
+            new SQLiteToolActivationStore(storage),
             leaseAccess,
             registry,
             options.mountToolPack,
@@ -187,7 +201,11 @@ function tenant(
     proofs: new SQLiteTicketProofStore(storage),
     remote: new SQLiteLeaseRemoteStore(storage),
     desktopTools: options.secrets
-      ? new DockerVncTools(storage, options.secrets, installationId)
+      ? new DockerVncTools(
+          new SQLiteRuntimeBindings(storage),
+          options.secrets,
+          installationId,
+        )
       : undefined,
     memory: new SQLiteLeaseMemory(storage),
     bindings: new SQLiteRuntimeBindings(storage),
@@ -239,7 +257,7 @@ export function createMaintenance(
   storage: Storage,
   config: Config,
 ): MaintenanceService {
-  return new MaintenanceService(
+  return createMaintenanceService(
     storage,
     config.DATA_DIR,
     {

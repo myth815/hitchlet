@@ -6,13 +6,12 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import WebSocket from "ws";
 import { DeviceChannelStateSchema } from "@hitchlet/contracts/admin";
-import { openStorage, type Storage } from "@hitchlet/sqlite";
+import { openStorage } from "@hitchlet/sqlite";
 import {
   SQLiteOperationStore,
   SQLiteProviderConnectionStore,
   SQLiteRuntimeBindings,
 } from "@hitchlet/sqlite/execution";
-import type { VmDeviceBindings } from "@hitchlet/inventory";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import {
   SQLiteHostEnrollmentStore,
@@ -24,64 +23,6 @@ import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { DeviceChannels } from "../src/bootstrap/device-channels.js";
 import { DeviceVmRuntime } from "../src/bootstrap/providers/runtime/device-vm-runtime.js";
 
-function booleanFlag(value: bigint | number | boolean): boolean {
-  return value === true || Number(value) === 1;
-}
-
-function vmDeviceBindings(storage: Storage): VmDeviceBindings {
-  const store = new SQLiteProviderConnectionStore(storage);
-  return {
-    async listVmDeviceConnections(machineId) {
-      return (await store.listVmDeviceConnections(machineId)).map((row) => ({
-        ...row,
-        retired: booleanFlag(row.retired),
-        adoptable: booleanFlag(row.adoptable),
-      }));
-    },
-    vmRecoveryConnections: (machineId) =>
-      store.vmRecoveryConnections(machineId),
-    listVmAdoptionDevices: (machineId) =>
-      store.listVmAdoptionDevices(machineId),
-    async vmDeviceCandidate(connectionId, machineId) {
-      const row = await store.vmDeviceCandidate(connectionId, machineId);
-      return row && { ...row, retired: booleanFlag(row.retired) };
-    },
-    vmDeviceAdoptionCandidate: (connectionId, machineId, enrollmentId) =>
-      store.vmDeviceAdoptionCandidate(connectionId, machineId, enrollmentId),
-    vmRecoveryCandidate: (connectionId, machineId) =>
-      store.vmRecoveryCandidate(connectionId, machineId),
-    async vmBindingWitnesses(connectionId, recovery) {
-      return (await store.vmBindingWitnesses(connectionId, recovery)).map(
-        (witness) => ({
-          ...witness,
-          generation: Number(witness.generation),
-          controlVersion: Number(witness.controlVersion),
-          controllerEpoch: Number(witness.controllerEpoch),
-        }),
-      );
-    },
-    activateVmDeviceRevision: (
-      connectionId,
-      originalRevision,
-      enrollmentId,
-      facts,
-      adoption,
-    ) =>
-      store.activateVmDeviceRevision(
-        connectionId,
-        originalRevision,
-        enrollmentId,
-        facts,
-        adoption,
-      ),
-    activateVmRecoveryRevision: (input) =>
-      store.activateVmRecoveryRevision(input),
-    async vmDeviceRevision(revisionId, backend) {
-      const row = await store.vmDeviceRevision(revisionId, backend);
-      return row && { ...row, cleanupOnly: booleanFlag(row.cleanupOnly) };
-    },
-  };
-}
 
 const runtimes = [
   {
@@ -121,7 +62,10 @@ it.each(
     const storage = await openStorage(directory);
     const users = await initializeSimulatorLedger(storage);
     const channels = new DeviceChannels();
-    const runtime = new DeviceVmRuntime(vmDeviceBindings(storage), channels);
+    const runtime = new DeviceVmRuntime(
+      new SQLiteProviderConnectionStore(storage),
+      channels,
+    );
     const key = join(directory, "secrets.key");
     await writeFile(key, randomBytes(32), { mode: 0o600 });
     const secrets = await LocalSecretStore.open(directory, key);

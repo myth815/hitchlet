@@ -25,7 +25,7 @@ import { createTicketService } from "../dist/bootstrap/sqlite/tickets.js";
 import { createOperationWorker } from "../dist/bootstrap/sqlite/operation-worker.js";
 import { PersistentSimulator } from "../dist/bootstrap/providers/simulator.js";
 import { LeaseService } from "../src/bootstrap/sqlite/leases.js";
-import { AccessService } from "../src/bootstrap/access/ssh-access.js";
+import { createLeaseAccess } from "../src/bootstrap/sqlite/access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
@@ -3853,7 +3853,7 @@ describe("Tart VM ticket ledger integration", () => {
     expect(
       (await leases.get(consumerId, ticket.ticketId, claim.renewal.id))?.state,
     ).toBe("confirmed");
-    const access = await new AccessService(
+    const access = await createLeaseAccess(
       storage,
       new SQLiteLeaseAccessReadStore(storage),
       () => clock,

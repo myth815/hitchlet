@@ -1,8 +1,9 @@
+import { SQLiteAdminCommandStore } from "@hitchlet/sqlite/audit";
 import {
   seedDockerConnection,
   seedDockerHost,
 } from "./fixtures/native-docker.js";
-import { AccessService } from "../src/bootstrap/access/ssh-access.js";
+import { createLeaseAccess } from "../src/bootstrap/sqlite/access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { type PreparedManagementRequest } from "@hitchlet/contracts/admin";
 import { SQLiteProfileRevocationStore } from "@hitchlet/sqlite/administration";
@@ -428,7 +429,7 @@ describe("profile grant administration and management replay", () => {
       ))!.expires_at_ms,
     ).toBe(lease.expires_at_ms);
     await expect(
-      new AccessService(f.db, new SQLiteLeaseAccessReadStore(f.db)).get(
+      createLeaseAccess(f.db, new SQLiteLeaseAccessReadStore(f.db)).get(
         f.consumerId,
         t.ticketId,
         "post-revocation-access",
@@ -1134,7 +1135,7 @@ describe("D24 management and safe consumer directory", () => {
       f.adminId,
     ]);
     expect((await request()).statusCode).toBe(403);
-    const journal = new AdminCommandJournal(f.db);
+    const journal = new AdminCommandJournal(new SQLiteAdminCommandStore(f.db));
     await journal.prepare(f.adminId, "crash-key", "POST /v1/machines", {
       name: "unknown",
     });
@@ -1377,7 +1378,9 @@ describe("D24 management and safe consumer directory", () => {
   });
   it("reviews an unknown command outside the recent 100 receipts without resolving its outcome", async () => {
     const f = await fixture(),
-      journal = new AdminCommandJournal(f.db, () => Date.now() - 10000),
+      journal = new AdminCommandJournal(
+        new SQLiteAdminCommandStore(f.db, () => Date.now() - 10000),
+      ),
       path = "POST /v1/machines";
     await journal.prepare(f.adminId, "old-unknown", path, { name: "original" });
     await f.db.batchTransaction(
