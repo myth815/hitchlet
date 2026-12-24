@@ -86,7 +86,7 @@ func loadDeviceVMRuntime(ctx context.Context, directory string) (*deviceVMRuntim
 	return &deviceVMRuntime{serviceContext: ctx, backend: backend, config: config}, nil
 }
 
-func (vm *deviceVMRuntime) handlers(client devicechannel.Client, commands map[string]deviceCommandHandler) {
+func (vm *deviceVMRuntime) handlers(client devicechannel.Client, commands map[string]devicechannel.CommandHandler) {
 	for _, operation := range []string{"facts", "action"} {
 		commands[vm.backend+"."+operation] = func(session context.Context, raw json.RawMessage) error {
 			var command struct {

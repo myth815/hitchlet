@@ -7,8 +7,8 @@ import (
 	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
 )
 
-func registerPlatformDockerCommands(serviceContext context.Context, client devicechannel.Client, directory string, commands map[string]deviceCommandHandler) {
-	handle := func(run func(context.Context, dockerChannelCommand)) deviceCommandHandler {
+func registerPlatformDockerCommands(serviceContext context.Context, client devicechannel.Client, directory string, commands map[string]devicechannel.CommandHandler) {
+	handle := func(run func(context.Context, dockerChannelCommand)) devicechannel.CommandHandler {
 		return func(ctx context.Context, raw json.RawMessage) error {
 			var command dockerChannelCommand
 			if err := json.Unmarshal(raw, &command); err != nil {

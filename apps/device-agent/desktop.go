@@ -80,7 +80,7 @@ func decodeDesktopRequest(data []byte) (desktopRequest, error) {
 	return request, errors.New("invalid desktop operation")
 }
 
-func registerDesktop(client devicechannel.Client, commands map[string]deviceCommandHandler, setup *sync.Mutex, directory, identity string) {
+func registerDesktop(client devicechannel.Client, commands map[string]devicechannel.CommandHandler, setup *sync.Mutex, directory, identity string) {
 	commands[desktopCommand] = func(session context.Context, raw json.RawMessage) error {
 		var frame struct {
 			ID string `json:"id"`

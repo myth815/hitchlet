@@ -32,8 +32,8 @@ type dockerInstallReceipt struct {
 	Issue    string `json:"issue,omitempty"`
 }
 
-func dockerChannelHandlers(service context.Context, client devicechannel.Client, directory string) map[string]deviceCommandHandler {
-	commands := map[string]deviceCommandHandler{
+func dockerChannelHandlers(service context.Context, client devicechannel.Client, directory string) map[string]devicechannel.CommandHandler {
+	commands := map[string]devicechannel.CommandHandler{
 		"docker.open": func(ctx context.Context, raw json.RawMessage) error {
 			var command dockerChannelCommand
 			if err := json.Unmarshal(raw, &command); err != nil {

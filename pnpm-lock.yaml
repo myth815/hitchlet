@@ -41,6 +41,12 @@ importers:
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@hitchlet/device-remote':
+        specifier: workspace:*
+        version: link:../../packages/device-remote
+      '@hitchlet/device-session':
+        specifier: workspace:*
+        version: link:../../packages/device-session
       '@hitchlet/environment-lifecycle':
         specifier: workspace:*
         version: link:../../packages/environment-lifecycle
@@ -267,6 +273,50 @@ importers:
         specifier: 4.1.12
         version: 4.1.12
     devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/device-remote:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/identity':
+        specifier: workspace:*
+        version: link:../identity
+      '@hitchlet/inventory':
+        specifier: workspace:*
+        version: link:../inventory
+      zod:
+        specifier: 4.1.12
+        version: 4.1.12
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/device-session:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      zod:
+        specifier: 4.1.12
+        version: 4.1.12
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
       typescript:
         specifier: 5.9.3
         version: 5.9.3

@@ -47,6 +47,8 @@ packages/execution-engine/**/*.ts
 packages/identity/**/*.ts
 packages/images/**/*.ts
 packages/inventory/**/*.ts
+packages/device-session/**/*.ts
+packages/device-remote/**/*.ts
 packages/maintenance/**/*.ts
 packages/tickets/src/lifecycle/**/*.ts
 packages/tickets/test/lifecycle/**/*.ts

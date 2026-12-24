@@ -31,7 +31,7 @@ type vmEngineSetupReceipt struct {
 	Runtime   *vmEngineRuntimeIdentity `json:"runtime,omitempty"`
 }
 
-func registerVMEngineSetup(serviceContext context.Context, client devicechannel.Client, directory string, commands map[string]deviceCommandHandler, runtimePrepared func()) {
+func registerVMEngineSetup(serviceContext context.Context, client devicechannel.Client, directory string, commands map[string]devicechannel.CommandHandler, runtimePrepared func()) {
 	if platformVMEngine == "" {
 		return
 	}

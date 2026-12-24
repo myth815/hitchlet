@@ -227,9 +227,7 @@ func deviceStateError(state deviceState) error {
 	}
 }
 
-type deviceCommandHandler func(context.Context, json.RawMessage) error
-
-func readDeviceControl(ctx context.Context, conn *devicechannel.Control, commands map[string]deviceCommandHandler, states chan<- deviceState) error {
+func readDeviceControl(ctx context.Context, conn *devicechannel.Control, commands map[string]devicechannel.CommandHandler, states chan<- deviceState) error {
 	for {
 		var raw json.RawMessage
 		if err := conn.Receive(&raw, 3*deviceSyncInterval); err != nil {
@@ -262,7 +260,7 @@ func serveConnection(serviceContext context.Context, cfg deviceConfig, directory
 		return err
 	}
 	client := devicechannel.New(*address, cfg.Credential)
-	commands := make(map[string]deviceCommandHandler)
+	commands := make(map[string]devicechannel.CommandHandler)
 	registerDevicePower(client, commands)
 	registerDesktop(client, commands, desktopSetup, directory, cfg.Identity)
 	maps.Copy(commands, dockerChannelHandlers(serviceContext, client, directory))

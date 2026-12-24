@@ -49,13 +49,13 @@ func decodeDevicePower(data []byte) (powerRequest, error) {
 	return request, nil
 }
 
-func registerDevicePower(client devicechannel.Client, commands map[string]deviceCommandHandler) {
+func registerDevicePower(client devicechannel.Client, commands map[string]devicechannel.CommandHandler) {
 	commands[devicePowerCommand] = powerHandler(client, 256, submitPower)
 	commands[deviceWolCommand] = powerHandler(client, 256, sendWakePacket)
 	commands["device.miio"] = powerHandler(client, 4096, exchangeMiio)
 }
 
-func powerHandler(client devicechannel.Client, limit int64, handle func(context.Context, []byte) (any, error)) deviceCommandHandler {
+func powerHandler(client devicechannel.Client, limit int64, handle func(context.Context, []byte) (any, error)) devicechannel.CommandHandler {
 	return func(session context.Context, raw json.RawMessage) error {
 		var frame struct {
 			ID string `json:"id"`

@@ -8,6 +8,8 @@ const buildDirectories = {
   "@hitchlet/backend": "apps/backend",
   "@hitchlet/runtime-agent": "apps/runtime-agent",
   "@hitchlet/inventory": "packages/inventory",
+  "@hitchlet/device-session": "packages/device-session",
+  "@hitchlet/device-remote": "packages/device-remote",
   "@hitchlet/capacity": "packages/capacity",
   "@hitchlet/sqlite": "packages/sqlite",
 };

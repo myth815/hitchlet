@@ -15,6 +15,9 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// CommandHandler handles one command on the current device connection.
+type CommandHandler func(context.Context, json.RawMessage) error
+
 type Client struct {
 	origin     url.URL
 	credential string

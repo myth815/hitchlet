@@ -37,8 +37,8 @@ type desktopDockerState struct {
 	Issue       string `json:"issue,omitempty"`
 }
 
-func registerPlatformDockerCommands(service context.Context, client devicechannel.Client, directory string, commands map[string]deviceCommandHandler) {
-	handle := func(respond func(context.Context, []byte) any) deviceCommandHandler {
+func registerPlatformDockerCommands(service context.Context, client devicechannel.Client, directory string, commands map[string]devicechannel.CommandHandler) {
+	handle := func(respond func(context.Context, []byte) any) devicechannel.CommandHandler {
 		return func(ctx context.Context, raw json.RawMessage) error {
 			var command dockerChannelCommand
 			if err := json.Unmarshal(raw, &command); err != nil {

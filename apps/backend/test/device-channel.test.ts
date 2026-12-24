@@ -214,7 +214,7 @@ it("reconnects one device, fences other credentials, and returns current admissi
     expect((await changeMode("shared")).statusCode).toBe(200);
     expect((await viewMachine()).version).toBe(sharedView.version);
     expect(machine.canAdmitTenants).toBe(false);
-    first.socket.close();
+    const replaced = once(first.socket, "close");
     const impostor = await handshake(randomBytes(32).toString("base64url"));
     expect(impostor.state).toEqual({ type: "denied" });
     impostor.socket.close();
@@ -227,6 +227,7 @@ it("reconnects one device, fences other credentials, and returns current admissi
       acRecoveryFallback: null,
     });
     expect(reconnect.state).toEqual(first.state);
+    expect((await replaced)[0]).toBe(1000);
     await storage.run("UPDATE machines SET admission='disabled' WHERE id=?", [
       machineId,
     ]);
