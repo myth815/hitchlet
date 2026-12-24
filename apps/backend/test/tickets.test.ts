@@ -42,7 +42,7 @@ import type {
   TartNetworkPlan,
   TartReconcileRequest,
 } from "@hitchlet/contracts/internal";
-import { createTartExecutionComposition } from "../src/bootstrap/providers/tart/tart-runtime-composition.js";
+import { createTartExecutionComposition } from "../src/bootstrap/sqlite/tart-runtime-composition.js";
 import { resolveTartCleanupRuntime } from "../src/bootstrap/providers/tart/tart-runtime-resolver.js";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 import { createTicketService as createSourceTicketService } from "../src/bootstrap/sqlite/tickets.js";

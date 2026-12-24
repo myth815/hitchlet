@@ -29,8 +29,8 @@ import {
   createHyperVConsoleExecutor,
 } from "../providers/hyperv/hyperv-console.js";
 import { createDockerExecution } from "../providers/runtime/docker-runtime.js";
-import { createTartExecutionComposition } from "../providers/tart/tart-runtime-composition.js";
-import { createHyperVExecutionComposition } from "../providers/hyperv/hyperv-runtime-composition.js";
+import { createTartExecutionComposition } from "./tart-runtime-composition.js";
+import { createHyperVExecutionComposition } from "./hyperv-runtime-composition.js";
 import {
   hyperVRuntimeFactsForRevision,
   tartRuntimeFactsForRevision,

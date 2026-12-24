@@ -1,10 +1,10 @@
-import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
+import type { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
 import {
   AllocationCreateCalls,
   createOperationWorker,
-} from "../../sqlite/operation-worker.js";
-import { createLeaseService } from "../../sqlite/leases.js";
-import { createTicketService } from "../../sqlite/tickets.js";
+} from "./operation-worker.js";
+import { createLeaseService } from "./leases.js";
+import { createTicketService } from "./tickets.js";
 import { type TicketLifecycleEvents } from "@hitchlet/tickets";
 import {
   ExecutionProviderDispatcher,
@@ -14,7 +14,7 @@ import {
 import type { Storage } from "@hitchlet/sqlite";
 import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
-import type { LocalSecretStore } from "../../local-secret-store.js";
+import type { LocalSecretStore } from "../local-secret-store.js";
 import type { ExecutionPort } from "@hitchlet/execution-contract";
 import {
   TartExecutionProvider,
@@ -24,7 +24,7 @@ import {
   createTartReadinessPorts,
   resolveTartCleanupRuntime,
   resolveTartExecutionRuntime,
-} from "./tart-runtime-resolver.js";
+} from "../providers/tart/tart-runtime-resolver.js";
 
 export type TartExecutionCompositionOptions = Readonly<{
   storage: Storage;

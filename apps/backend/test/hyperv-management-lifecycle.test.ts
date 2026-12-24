@@ -10,7 +10,7 @@ import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
 import { createInventoryAdmin } from "../src/bootstrap/sqlite/inventory.js";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
-import { createHyperVExecutionComposition } from "../src/bootstrap/providers/hyperv/hyperv-runtime-composition.js";
+import { createHyperVExecutionComposition } from "../src/bootstrap/sqlite/hyperv-runtime-composition.js";
 import type {
   HyperVInspection,
   HyperVRuntimeFacts,
