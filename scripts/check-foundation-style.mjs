@@ -14,6 +14,8 @@ const alignedPackages = [
   "packages/inventory/",
   "packages/device-session/",
   "packages/device-remote/",
+  "packages/power-control/",
+  "packages/ticket-admission/",
   "packages/maintenance/",
   "packages/leases/",
   "packages/tickets/src/fulfillment/",

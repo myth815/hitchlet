@@ -49,6 +49,8 @@ packages/images/**/*.ts
 packages/inventory/**/*.ts
 packages/device-session/**/*.ts
 packages/device-remote/**/*.ts
+packages/power-control/**/*.ts
+packages/ticket-admission/**/*.ts
 packages/maintenance/**/*.ts
 packages/tickets/src/lifecycle/**/*.ts
 packages/tickets/test/lifecycle/**/*.ts

@@ -20,6 +20,7 @@ export {
 } from "./policy/lifecycle.js";
 export { TicketQueries } from "./lifecycle/ticket-queries.js";
 export { TicketLifecycle } from "./lifecycle/ticket-lifecycle.js";
+export { delegationAdmissionKeyPrefix } from "./lifecycle/command-content.js";
 export { FoundationTicketReturnReconciler } from "./lifecycle/contract-returns.js";
 export { TicketReturns } from "./lifecycle/ticket-returns.js";
 export {

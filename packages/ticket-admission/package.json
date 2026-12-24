@@ -1,0 +1,32 @@
+{
+  "name": "@hitchlet/ticket-admission",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ticket application, matching and placement",
+  "type": "module",
+  "files": [
+    "dist/**"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node ../../scripts/clean-package-dist.mjs @hitchlet/ticket-admission && tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@hitchlet/contracts": "workspace:*",
+    "@hitchlet/scheduling": "workspace:*",
+    "@hitchlet/resources": "workspace:*",
+    "@hitchlet/tickets": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  }
+}

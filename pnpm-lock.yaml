@@ -510,6 +510,31 @@ importers:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
+  packages/power-control:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/environments':
+        specifier: workspace:*
+        version: link:../environments
+      '@hitchlet/inventory':
+        specifier: workspace:*
+        version: link:../inventory
+      '@hitchlet/maintenance':
+        specifier: workspace:*
+        version: link:../maintenance
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
   packages/provider-docker:
     dependencies:
       '@hitchlet/contracts':
@@ -758,6 +783,31 @@ importers:
       '@types/ssh2':
         specifier: 1.15.6
         version: 1.15.6
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
+  packages/ticket-admission:
+    dependencies:
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/resources':
+        specifier: workspace:*
+        version: link:../resources
+      '@hitchlet/scheduling':
+        specifier: workspace:*
+        version: link:../scheduling
+      '@hitchlet/tickets':
+        specifier: workspace:*
+        version: link:../tickets
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
       typescript:
         specifier: 5.9.3
         version: 5.9.3
