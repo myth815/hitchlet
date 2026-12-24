@@ -4,12 +4,7 @@
     "scope": {
       "implementation": ["src/**/*.ts"],
       "tests": ["test/**"],
-      "assets": [
-        "package.json",
-        "tsconfig.json",
-        "README.md",
-        "src/migrations/*.sql"
-      ]
+      "assets": ["package.json", "tsconfig.json", "README.md", "src/schema.sql"]
     },
     "shared": [],
     "projectLevel": ["package.json", "tsconfig.json"],

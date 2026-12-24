@@ -299,7 +299,7 @@ describe("D23 operational lifecycle", () => {
     const dir = await directory();
     const raw = new Database(join(dir, "unknown.sqlite"));
     raw.exec(
-      "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, description TEXT NOT NULL); INSERT INTO schema_migrations VALUES(8,'old unsupported schema'); CREATE TABLE foreign_ledger(id INTEGER PRIMARY KEY, value TEXT NOT NULL); INSERT INTO foreign_ledger VALUES(1,'preserve-me')",
+      "CREATE TABLE foreign_ledger(id INTEGER PRIMARY KEY, value TEXT NOT NULL); INSERT INTO foreign_ledger VALUES(1,'preserve-me')",
     );
     raw.pragma("user_version = 8");
     raw.close();
@@ -323,11 +323,6 @@ describe("D23 operational lifecycle", () => {
       expect(
         preserved.prepare("SELECT id, value FROM foreign_ledger").all(),
       ).toEqual([{ id: 1, value: "preserve-me" }]);
-      expect(
-        preserved
-          .prepare("SELECT version FROM schema_migrations ORDER BY version")
-          .all(),
-      ).toEqual([{ version: 8 }]);
       expect(preserved.pragma("user_version", { simple: true })).toBe(8);
     } finally {
       preserved.close();
@@ -335,6 +330,50 @@ describe("D23 operational lifecycle", () => {
     const entries = await readdir(destination);
     expect(entries).not.toContain("backups");
     expect(entries.filter((name) => name.startsWith("upgrade-"))).toEqual([]);
+  });
+  it("rejects restoring a same-version unknown non-empty ledger and preserves it without upgrade snapshots", async () => {
+    const dir = await directory();
+    const raw = new Database(join(dir, "unknown.sqlite"));
+    raw.exec(
+      "CREATE TABLE foreign_ledger(id INTEGER PRIMARY KEY, value TEXT NOT NULL); INSERT INTO foreign_ledger VALUES(1,'preserve-me')",
+    );
+    raw.pragma("user_version = 1");
+    raw.close();
+    const destination = await directory();
+    await expect(
+      restoreBackup({
+        backupFile: join(dir, "unknown.sqlite"),
+        destination,
+        oldControllerStopped: true,
+      }),
+    ).rejects.toMatchObject({ code: "STORAGE_OPEN_FAILED" });
+    expect(
+      JSON.parse(
+        await readFile(join(destination, "maintenance-state.json"), "utf8"),
+      ),
+    ).toMatchObject({ state: "migration_failed", admission: "closed" });
+    const preserved = new Database(join(destination, "hitchlet.sqlite"), {
+      readonly: true,
+    });
+    try {
+      expect(
+        preserved.prepare("SELECT id, value FROM foreign_ledger").all(),
+      ).toEqual([{ id: 1, value: "preserve-me" }]);
+      expect(preserved.pragma("user_version", { simple: true })).toBe(1);
+    } finally {
+      preserved.close();
+    }
+    const entries = await readdir(destination);
+    expect(entries).not.toContain("backups");
+    expect(entries.filter((name) => name.startsWith("upgrade-"))).toEqual([]);
+  });
+  it("reports schema version 1 from PRAGMA user_version in maintenance diagnostics", async () => {
+    const dir = await directory(),
+      db = await openStorage(dir);
+    dbs.push(db);
+    expect(
+      (await new MaintenanceService(db, dir).diagnostics()).schemaVersion,
+    ).toBe(1);
   });
   it("rotates credentials and all derived sessions atomically, with admin-only no-store API", async () => {
     const f = await fixture();

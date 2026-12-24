@@ -7,14 +7,13 @@ SQLite's EXCLUSIVE locking mode for its lifetime. A second controller opening
 the same local database fails during startup. Closing the returned handle waits
 for the worker to close SQLite and release that lock.
 
-`packages/sqlite/src/migrations/001-initial.sql` is the single current schema.
+`packages/sqlite/src/schema.sql` is the single current schema.
 The build copies this one file into `dist`. The worker initializes it in one
 immediate transaction only when the database has no schema objects; a failure
 rolls the whole initialization back. Reopening a current ledger leaves it
-untouched. A non-empty database with any other structure is rejected without
-overwriting it, and older schema versions are not upgraded. The
-`schema_migrations` table contains one row for the initial schema version and
-`PRAGMA user_version` mirrors it. Unknown structures fail closed.
+untouched. `PRAGMA user_version = 1` is the single schema version fact.
+Unknown or older non-empty structures fail closed without being overwritten or
+upgraded.
 
 The API offers parameterized `run`, `get`, `all`, and `batchTransaction` calls.
 Each batch entry declares `run`, `get`, or `all`; entries are data, not callbacks.
@@ -32,9 +31,9 @@ The initial schema creates one local maintenance row and database-side admission
 Initialization or restore failures preserve maintenance markers. See the [operational runbook](../../docs/runbook.md#d23-operational-maintenance-and-isolated-restore)
 for offline restore, independent secrets, credential revocation and retention.
 
-D21 adds no migration: versioned HumanUsePolicy lives in existing Machine
-management JSON and uses the existing root pool reserve columns. Migrations
-`src/tickets/machine-admission.ts` owns one deterministic
+D21 adds no schema change: versioned HumanUsePolicy lives in existing Machine
+management JSON and uses the existing root pool reserve columns. Machine
+admission `src/tickets/machine-admission.ts` owns one deterministic
 read of the Machine dependency/budget/Host input and its exact comparison fence.
 `../capacity/src/admission.ts` owns the pure admission rule used by scheduling, internal
 validation and management previews. Claim insertion and policy updates compare

@@ -3,12 +3,7 @@
   "writeSet": {
     "implementation": ["src/**/*.ts"],
     "tests": ["test/**"],
-    "assets": [
-      "package.json",
-      "tsconfig.json",
-      "README.md",
-      "src/migrations/*.sql"
-    ]
+    "assets": ["package.json", "tsconfig.json", "README.md", "src/schema.sql"]
   },
   "testEntries": [
     {

@@ -1,6 +1,5 @@
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile } from "node:fs/promises";
 import { resolve } from "node:path";
-const source = resolve("src/migrations/001-initial.sql");
-const target = resolve("dist/migrations/001-initial.sql");
-await mkdir(resolve("dist/migrations"), { recursive: true });
+const source = resolve("src/schema.sql");
+const target = resolve("dist/schema.sql");
 await copyFile(source, target);

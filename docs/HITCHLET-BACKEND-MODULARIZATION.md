@@ -216,7 +216,7 @@ SQLite Worker 继续单写。用例提供类型化输入，各模块在自己的
 pnpm install --frozen-lockfile
 pnpm build
 pnpm --filter @hitchlet/backend exec vitest run test/foundation-lease.integration.test.ts test/foundation-ticket-store.test.ts test/lease-background.test.ts test/operation-store-integrity.test.ts
-pnpm --filter @hitchlet/backend exec vitest run test/hyperv-ubuntu-infrastructure.test.ts test/hyperv-provider.test.ts test/management.test.ts test/foundation-storage-migration.test.ts
+pnpm --filter @hitchlet/backend exec vitest run test/hyperv-ubuntu-infrastructure.test.ts test/hyperv-provider.test.ts test/management.test.ts test/foundation-ledger-recall.test.ts
 pnpm --filter @hitchlet/runtime-agent exec vitest run test/tool-packs.test.ts
 pnpm --filter @hitchlet/sdk exec vitest run test/client.test.ts
 pnpm format:check

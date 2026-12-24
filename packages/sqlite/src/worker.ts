@@ -12,7 +12,7 @@ const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let initializing = false;
 const storageSchemaVersion: number = 1;
-const schemaFile = new URL("./migrations/001-initial.sql", import.meta.url);
+const schemaFile = new URL("./schema.sql", import.meta.url);
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -92,30 +92,21 @@ function configureDurability(database: Database.Database): void {
 }
 
 function assertCurrentSchema(database: Database.Database): void {
-  const marker = database
-    .prepare(
-      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'",
-    )
-    .get();
-  if (!marker)
-    throw new Error("Storage database has an unknown non-empty structure");
-  let versions: { version: bigint }[];
+  const userVersion = Number(database.pragma("user_version", { simple: true }));
+  if (userVersion !== storageSchemaVersion)
+    throw new Error(`Unsupported schema version ${String(userVersion)}`);
+  let row: { singleton: bigint } | undefined;
   try {
-    versions = database
-      .prepare("SELECT version FROM schema_migrations ORDER BY version")
-      .all() as { version: bigint }[];
+    row = database
+      .prepare(
+        "SELECT singleton, paused, disk_state, recovery_json, version FROM system_maintenance WHERE singleton=1",
+      )
+      .get() as { singleton: bigint } | undefined;
   } catch {
     throw new Error("Storage database has an unknown non-empty structure");
   }
-  const userVersion = Number(database.pragma("user_version", { simple: true }));
-  if (
-    versions.length !== 1 ||
-    versions[0]?.version !== BigInt(storageSchemaVersion) ||
-    userVersion !== storageSchemaVersion
-  )
-    throw new Error(
-      `Unsupported schema version ${String(versions.at(-1)?.version ?? "none")}`,
-    );
+  if (row?.singleton !== 1n)
+    throw new Error("Storage database has an unknown non-empty structure");
 }
 
 async function open(): Promise<void> {
@@ -172,13 +163,12 @@ async function open(): Promise<void> {
     assertCurrentSchema(connection);
     configureDurability(connection);
   }
-  assertCurrentSchema(connection);
   const fk = connection.pragma("foreign_keys", { simple: true });
   const sync = connection.pragma("synchronous", { simple: true });
   if ((fk !== 1 && fk !== 1n) || (sync !== 2 && sync !== 2n))
     throw new Error("SQLite durability configuration mismatch");
   // Acquire and retain SQLite's exclusive lock before accepting requests.
-  connection.exec("BEGIN EXCLUSIVE; SELECT 1 FROM schema_migrations; COMMIT;");
+  connection.exec("BEGIN EXCLUSIVE; SELECT 1 FROM system_maintenance; COMMIT;");
   initializing = false;
   await unlink(join(dirname(dbPath), "maintenance-state.json")).catch(
     () => undefined,

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
@@ -39,7 +39,7 @@ describe("SQLite storage worker", () => {
     const tables = await storage.all<{ name: string }>(
       "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
-    expect(tables).toHaveLength(65);
+    expect(tables).toHaveLength(64);
     for (const name of [
       "system_profile_samples",
       "lease_profile_samples",
@@ -47,18 +47,11 @@ describe("SQLite storage worker", () => {
       "lease_profile_events",
       "lease_profile_retired_events",
       "public_cloud_accounts",
-      "schema_migrations",
     ])
       expect(tables).toContainEqual({ name });
     expect(tables).not.toContainEqual({ name: "agent_boots" });
     expect(tables).not.toContainEqual({ name: "source_artifacts" });
-    expect(await storage.all("SELECT * FROM schema_migrations")).toEqual([
-      {
-        version: 1n,
-        description: "Initial recursive-domain schema",
-        applied_at_ms: 0n,
-      },
-    ]);
+    expect(tables).not.toContainEqual({ name: "schema_migrations" });
     expect(await storage.get("PRAGMA user_version")).toEqual({
       user_version: 1n,
     });
@@ -83,13 +76,11 @@ describe("SQLite storage worker", () => {
     await storage.close();
     const restarted = await openStorage(dir);
     opened.push(restarted);
-    expect(await restarted.all("SELECT * FROM schema_migrations")).toEqual([
-      {
-        version: 1n,
-        description: "Initial recursive-domain schema",
-        applied_at_ms: 0n,
-      },
-    ]);
+    expect(
+      await restarted.get(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name='schema_migrations'",
+      ),
+    ).toBeUndefined();
     expect(await restarted.get("PRAGMA user_version")).toEqual({
       user_version: 1n,
     });
@@ -233,14 +224,20 @@ describe("SQLite storage worker", () => {
     });
   }, 5000);
 
-  it("ships exactly the single migration source file with matching bytes", async () => {
-    const sourceDir = resolve("../../packages/sqlite/src/migrations");
-    const builtDir = resolve("../../packages/sqlite/dist/migrations");
-    expect((await readdir(sourceDir)).sort()).toEqual(["001-initial.sql"]);
-    expect((await readdir(builtDir)).sort()).toEqual(["001-initial.sql"]);
-    const source = await readFile(join(sourceDir, "001-initial.sql"));
-    const built = await readFile(join(builtDir, "001-initial.sql"));
+  it("ships exactly the single schema source file with matching bytes", async () => {
+    const source = await readFile(
+      resolve("../../packages/sqlite/src/schema.sql"),
+    );
+    const built = await readFile(
+      resolve("../../packages/sqlite/dist/schema.sql"),
+    );
     expect(built.equals(source)).toBe(true);
+    await expect(
+      stat(resolve("../../packages/sqlite/src/migrations")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(
+      stat(resolve("../../packages/sqlite/dist/migrations")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("rejects an unknown non-empty database without modifying it or creating backups", async () => {
@@ -278,13 +275,41 @@ describe("SQLite storage worker", () => {
     }
   });
 
-  it("rejects an unsupported historical schema marker without rewriting it", async () => {
+  it("rejects a same-version unknown database without modifying it or creating backups", async () => {
     const dir = await emptyDir();
     const file = join(dir, "hitchlet.sqlite");
     const raw = new Database(file);
     raw.exec(
-      `CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, description TEXT, applied_at_ms INTEGER);
-       INSERT INTO schema_migrations VALUES(50,'historical schema',1);
+      "PRAGMA user_version = 1; CREATE TABLE foreign_data(id TEXT PRIMARY KEY); INSERT INTO foreign_data VALUES('preserve-me');",
+    );
+    raw.close();
+    const bytes = await readFile(file);
+
+    await expect(openStorage(dir)).rejects.toMatchObject({
+      code: "STORAGE_OPEN_FAILED",
+    });
+    expect((await readFile(file)).equals(bytes)).toBe(true);
+    await expect(stat(join(dir, "backups"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    const check = new Database(file, { readonly: true });
+    try {
+      expect(check.prepare("SELECT id FROM foreign_data").all()).toEqual([
+        { id: "preserve-me" },
+      ]);
+      expect(check.pragma("user_version", { simple: true })).toBe(1);
+    } finally {
+      check.close();
+    }
+  });
+
+  it("rejects an unsupported historical schema version without rewriting it", async () => {
+    const dir = await emptyDir();
+    const file = join(dir, "hitchlet.sqlite");
+    const raw = new Database(file);
+    raw.exec(
+      `CREATE TABLE legacy_records(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+       INSERT INTO legacy_records VALUES(50,'historical schema');
        PRAGMA user_version = 50;`,
     );
     raw.close();
@@ -297,8 +322,8 @@ describe("SQLite storage worker", () => {
     const check = new Database(file, { readonly: true });
     try {
       expect(
-        check.prepare("SELECT version FROM schema_migrations").all(),
-      ).toEqual([{ version: 50 }]);
+        check.prepare("SELECT id, value FROM legacy_records").all(),
+      ).toEqual([{ id: 50, value: "historical schema" }]);
       expect(check.pragma("user_version", { simple: true })).toBe(50);
     } finally {
       check.close();
@@ -316,13 +341,11 @@ describe("SQLite storage worker", () => {
     expect(await reopened.all("SELECT id,name FROM images")).toEqual([
       { id: "i", name: "image" },
     ]);
-    expect(await reopened.all("SELECT * FROM schema_migrations")).toEqual([
-      {
-        version: 1n,
-        description: "Initial recursive-domain schema",
-        applied_at_ms: 0n,
-      },
-    ]);
+    expect(
+      await reopened.get(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name='schema_migrations'",
+      ),
+    ).toBeUndefined();
     expect(await reopened.get("PRAGMA user_version")).toEqual({
       user_version: 1n,
     });

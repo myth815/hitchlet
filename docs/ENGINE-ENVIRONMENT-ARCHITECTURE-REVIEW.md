@@ -10,7 +10,7 @@
 
 1. **统一引擎 ID 之前，先区分原生实例与执行作用域。** Docker 清单按 daemon 的原生 ID 归并连接。Tart 和 Hyper-V 的设备接入会把 Runtime 命名空间写入 `runtime_identities.native_id`，退役命令又把这个值叫作 `engineId`。直接统一会把 VM 命名空间当成原生引擎，影响退役范围和容量归属。 [Docker 清单](../apps/device-agent/docker_inventory.go#L21) · [VM Runtime 绑定](../packages/sqlite/src/inventory/vm-engine-setup-store.ts#L182) · [退役意图](../packages/sqlite/src/inventory/engine-retirement-store.ts#L59)
 2. **拆包按规则的所有者，平台差异留在现有适配器。** `inventory` 已经有部署与退役用例，执行已有 `ExecutionPort`。本轮在这两个边界收敛重复语义，新增接口以实际替换需求为准。 [引擎部署计划](RESOURCE-WORKSPACE-PLAN.md#模块职责和依赖) · [ExecutionPort](../packages/execution-contract/src/index.ts#L252)
-3. **迁移先做可撤回的读取，再做增量写入。** 现有 SQLite 对 Runtime、连接修订、分配身份和操作绑定设有不可变约束。新引擎关系只能补充这些事实。先验证真实形态的旧账本，再考虑引擎管理入口切换。 [账本不可变约束](../packages/sqlite/src/migrations/001-initial.sql#L837)
+3. **迁移先做可撤回的读取，再做增量写入。** 现有 SQLite 对 Runtime、连接修订、分配身份和操作绑定设有不可变约束。新引擎关系只能补充这些事实。先验证真实形态的旧账本，再考虑引擎管理入口切换。 [账本不可变约束](../packages/sqlite/src/schema.sql#L837)
 
 ## 引擎实例与执行身份
 
@@ -72,4 +72,4 @@ DockerEngine 和 VMEngine 共用部署意图、验真、退役裁决和操作回
 3. **逐条切换管理入口。** 先用一个已验真实例贯通读回、停单与退役，再验证同一设备上两个引擎能分别定址。先以两个真实 Docker daemon 验证多实例路由，再检验单个 VM 引擎的多作用域证据。验证退役一个引擎时另一个仍可服务、共享根预算只算一份。补上活跃租约跨切换继续续租和归还、强制退役复活，以及父 VM 消失后子资源查实。旧入口只在存量或历史操作有确定接续路径后收口。
 4. **单独统一 Environment 能力。** 先以 Linux 容器和 Linux VM 对照采样、重连恢复与归还清理。再逐步接入 Windows 和 macOS，有实机证据后再声明对应能力。
 
-已有回归入口可作为演练基础。 [存储迁移](../apps/backend/test/foundation-storage-migration.test.ts) · [VM 设备通道](../apps/backend/test/vm-device-runtime.test.ts) · [父 VM 与 Docker 子分配](../apps/backend/test/hyperv-ubuntu-infrastructure.test.ts)
+已有回归入口可作为演练基础。 [账本召回](../apps/backend/test/foundation-ledger-recall.test.ts) · [VM 设备通道](../apps/backend/test/vm-device-runtime.test.ts) · [父 VM 与 Docker 子分配](../apps/backend/test/hyperv-ubuntu-infrastructure.test.ts)

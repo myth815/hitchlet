@@ -406,7 +406,7 @@ export class LocalMaintenanceStore {
       pending: bigint;
       cleanup: bigint;
     }>(
-      "SELECT (SELECT max(version) FROM schema_migrations) schema_version,(SELECT count(*) FROM operations WHERE state IN('planned','running','unknown')) pending,(SELECT count(*) FROM allocations WHERE cleanup_status<>'complete') cleanup",
+      "SELECT (SELECT user_version FROM pragma_user_version) schema_version,(SELECT count(*) FROM operations WHERE state IN('planned','running','unknown')) pending,(SELECT count(*) FROM allocations WHERE cleanup_status<>'complete') cleanup",
     );
     return DiagnosticsSchema.parse({
       generatedAtMs: this.now(),

@@ -55,7 +55,7 @@ StudioARM / Colima Docker 与 Runtime 镜像的发布候选准备和后续验收
 | 浏览器/Node传输、认证与原命令恢复 | `packages/sdk/src`；GUI只通过SDK访问控制器 |
 | HTTP认证、CSRF、角色投影与响应 | `bootstrap/app.ts` 装配，`entrypoints/` 注册传输入口 |
 | 用例与恢复编排 | `apps/backend/src/workflows` 协调跨域流程，领域包提供规则和所需端口 |
-| 持久事务与版本fence | `@hitchlet/sqlite` 运行 SQLite Worker；实际 DDL 以 [SQL 迁移](packages/sqlite/src/migrations) 为准 |
+| 持久事务与版本fence | `@hitchlet/sqlite` 运行 SQLite Worker；实际 DDL 以 [当前结构](packages/sqlite/src/schema.sql) 为准 |
 | 原生执行、Runtime/Host协议 | `packages/execution-engine`、专用 Provider 与 `apps/runtime-agent`；`apps/backend/src/bootstrap/providers` 注入原生连接和身份 |
 | 当前部署证据与限制 | [Docker验收](docs/DOCKER-ACCEPTANCE.md)、[运行手册](docs/runbook.md)；[实施记录](docs/IMPLEMENTATION.md)与设计VERIFICATION保留历史批次事实 |
 

@@ -848,12 +848,6 @@ CREATE TABLE runtime_identities (
       OR (backend_kind = 'tart' AND native_kind = 'tart_host'))
 ) STRICT;
 
-CREATE TABLE schema_migrations (
-  version INTEGER PRIMARY KEY CHECK (version > 0),
-  description TEXT NOT NULL,
-  applied_at_ms INTEGER NOT NULL CHECK (applied_at_ms >= 0)
-) STRICT;
-
 CREATE TABLE smart_plugs (
   peripheral_id TEXT PRIMARY KEY,
   site_id TEXT NOT NULL,
@@ -1315,6 +1309,4 @@ BEGIN SELECT RAISE(ABORT,'VM allocations cannot use capacity inside a VM'); END;
 -- Initial state
 
 INSERT INTO system_maintenance(singleton) VALUES (1);
-INSERT INTO schema_migrations(version, description, applied_at_ms)
-VALUES (1, 'Initial recursive-domain schema', 0);
 PRAGMA user_version = 1;

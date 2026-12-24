@@ -34,7 +34,7 @@ it("initializes the complete current schema directly in an empty directory", asy
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
       ),
-    ).toEqual({ count: 65n });
+    ).toEqual({ count: 64n });
     expect(
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL",
@@ -55,13 +55,11 @@ it("initializes the complete current schema directly in an empty directory", asy
         "SELECT name FROM sqlite_schema WHERE type='table' AND name='agent_boots'",
       ),
     ).toBeUndefined();
-    expect(await storage.all("SELECT * FROM schema_migrations")).toEqual([
-      {
-        version: 1n,
-        description: "Initial recursive-domain schema",
-        applied_at_ms: 0n,
-      },
-    ]);
+    expect(
+      await storage.get(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name='schema_migrations'",
+      ),
+    ).toBeUndefined();
     expect(await storage.get("PRAGMA user_version")).toEqual({
       user_version: 1n,
     });
@@ -91,8 +89,10 @@ it("initializes the complete current schema directly in an empty directory", asy
       { id: "i", name: "image" },
     ]);
     expect(
-      await storage.get("SELECT count(*) AS count FROM schema_migrations"),
-    ).toEqual({ count: 1n });
+      await storage.get(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name='schema_migrations'",
+      ),
+    ).toBeUndefined();
   } finally {
     await cleanup();
   }
@@ -138,14 +138,44 @@ it("rejects a non-empty unknown database without modifying it", async () => {
   }
 });
 
-it("rejects an old or incomplete schema marker without upgrading it", async () => {
+it("rejects a same-version unknown database without modifying it", async () => {
   try {
     const dir = await directory();
     const file = join(dir, "hitchlet.sqlite");
     const raw = new Database(file);
     raw.exec(
-      `CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, description TEXT, applied_at_ms INTEGER);
-       INSERT INTO schema_migrations VALUES(50,'historical schema',1);
+      "PRAGMA user_version = 1; CREATE TABLE foreign_data(id TEXT PRIMARY KEY); INSERT INTO foreign_data VALUES('preserve-me');",
+    );
+    raw.close();
+    const bytes = await readFile(file);
+
+    await expect(openStorage(dir)).rejects.toMatchObject({
+      code: "STORAGE_OPEN_FAILED",
+    });
+    expect((await readFile(file)).equals(bytes)).toBe(true);
+    const check = new Database(file, { readonly: true });
+    try {
+      expect(check.prepare("SELECT id FROM foreign_data").all()).toEqual([
+        { id: "preserve-me" },
+      ]);
+      expect(check.pragma("user_version", { simple: true })).toBe(1);
+    } finally {
+      check.close();
+    }
+    expect(await readdir(dir)).toEqual(["hitchlet.sqlite"]);
+  } finally {
+    await cleanup();
+  }
+});
+
+it("rejects an old unsupported schema version without upgrading it", async () => {
+  try {
+    const dir = await directory();
+    const file = join(dir, "hitchlet.sqlite");
+    const raw = new Database(file);
+    raw.exec(
+      `CREATE TABLE legacy_records(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+       INSERT INTO legacy_records VALUES(50,'historical schema');
        PRAGMA user_version = 50;`,
     );
     raw.close();
@@ -157,8 +187,8 @@ it("rejects an old or incomplete schema marker without upgrading it", async () =
     const check = new Database(file, { readonly: true });
     try {
       expect(
-        check.prepare("SELECT version FROM schema_migrations").all(),
-      ).toEqual([{ version: 50 }]);
+        check.prepare("SELECT id, value FROM legacy_records").all(),
+      ).toEqual([{ id: 50, value: "historical schema" }]);
       expect(check.pragma("user_version", { simple: true })).toBe(50);
     } finally {
       check.close();
@@ -169,10 +199,7 @@ it("rejects an old or incomplete schema marker without upgrading it", async () =
 });
 
 it("rolls back the complete schema transaction when initialization fails", async () => {
-  const schema = await readFile(
-    resolve("src/migrations/001-initial.sql"),
-    "utf8",
-  );
+  const schema = await readFile(resolve("src/schema.sql"), "utf8");
   const raw = new Database(":memory:");
   try {
     expect(() =>
