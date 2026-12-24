@@ -8,6 +8,7 @@ import type { LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
 import type { DeviceSessionPorts } from "@hitchlet/device-session";
 import type {
   EngineDeploymentStore,
+  EngineInventoryNode,
   HostEnrollmentRecord,
 } from "@hitchlet/inventory";
 import type { MaintenanceHoldStore } from "@hitchlet/maintenance";
@@ -111,7 +112,9 @@ export interface DeviceActions {
   };
   retirements: ConstructorParameters<typeof HostRetirementService>[0];
   deployments: EngineDeploymentStore;
-  engineDirectory: ConstructorParameters<typeof EngineRetirementService>[0];
+  engineDirectory: ConstructorParameters<typeof EngineRetirementService>[0] & {
+    engines(machineId: string): Promise<readonly EngineInventoryNode[]>;
+  };
   vmSetup: ConstructorParameters<typeof VmEngineSetup>[0];
   engineEnvironments: ConstructorParameters<typeof EngineEnvironments>[0];
   hypervUbuntu: ConstructorParameters<typeof HyperVUbuntuService>[0];

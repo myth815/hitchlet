@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { connect, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import type { RawData } from "ws";
-import type { RemoteEndpoint } from "../../workflows/manage-remote/targets.js";
+import type { RemoteEndpoint } from "@hitchlet/lease-remote";
 
 export function bytes(data: RawData): Buffer {
   if (Buffer.isBuffer(data)) return data;

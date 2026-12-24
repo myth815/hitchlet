@@ -22,6 +22,7 @@ import {
   MachineEnginesSchema,
 } from "@hitchlet/contracts/admin";
 import { projectMachineEngines } from "@hitchlet/inventory";
+import { runtimeAgentTransport } from "./providers/runtime/runtime-credentials.js";
 import { registerEngineRetirementRoutes } from "../entrypoints/http/engine-retirement-routes.js";
 import { EngineRetirementService } from "../workflows/manage-platform/engine-retirement.js";
 import { registerEngineDeploymentRoutes } from "../entrypoints/http/engine-deployment-routes.js";
@@ -250,11 +251,16 @@ export function registerControllerRoutes(
   );
   registerArtifactSourceRoutes(app, artifactSources, requireAdmin);
   const systemProfileStore = runtime.devices.profiles;
-  if (runtime.secrets) {
+  const profileSecrets = runtime.secrets;
+  if (profileSecrets) {
     const systemProfiles = new SystemProfileMonitor(
       systemProfileStore,
       artifactSources,
-      runtime.secrets,
+      (profile, request) =>
+        runtimeAgentTransport(profile, profileSecrets, 30_000).exchangeJson(
+          "/v1/system-profile",
+          request,
+        ),
       (error) =>
         app.log.warn(
           { errorName: error instanceof Error ? error.name : "Error" },
@@ -530,7 +536,7 @@ export function registerControllerRoutes(
       const choice = installers.find(({ option }) => option?.id === optionId);
       const operationId =
         choice?.option?.status === "available"
-          ? (await choice.start(actor.consumerId)).id
+          ? (await choice.start(actor.consumerId))?.id
           : choice?.operationId;
       if (!operationId) throw new ApplicationError("conflict");
       return reply
@@ -1415,19 +1421,19 @@ export function registerControllerRoutes(
     : undefined;
   const deviceTargets = new DeviceTargets({
     findMachine,
-    listDevices: retirementStore.list.bind(retirementStore),
+    listDevices: async () => [...(await retirementStore.list())],
     isAdmin: hasFullAdminAccess,
     ...(desktop ? { desktop } : {}),
   });
   const leaseRemote =
-    directDocker && runtime.secrets
+    directDocker && runtime.secrets && runtime.tenant.desktopTools
       ? createLeaseRemoteServices({
           store: runtime.tenant.remote,
           access: leaseAccess,
           allocations: allocationTargets,
           docker: directDocker,
           secrets: runtime.secrets,
-          tools: runtime.tenant.desktopTools!,
+          tools: runtime.tenant.desktopTools,
         })
       : undefined;
   registerRemoteRoutes(
