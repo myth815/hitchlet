@@ -130,66 +130,66 @@ export function evaluateMachineAdmission(
   if (nodeId && !node)
     block("capacity_topology_invalid", "Node is not owned by this Machine");
   if (placing) {
-  if (context.maintenanceReason)
-    block(context.maintenanceReason, "Controller cannot accept new work");
-  for (const reason of node?.availabilityReasons ?? [])
-    block(reason, "Runtime disk unavailable");
-  if (
-    node?.diskAvailableMiB !== undefined &&
-    requested.scratchMiB > node.diskAvailableMiB
-  )
-    block(
-      "runtime_disk_unavailable",
-      "Runtime disk cannot fit requested scratch",
-    );
-  if (context.source !== "local")
-    block("locality_unavailable", "Machine source is not local");
-  if (context.admission !== "enabled")
-    block(
-      "machine_admission_blocked",
-      `Machine admission is ${context.admission}`,
-    );
-  if (context.deviceBindingRequired)
-    block(
-      "device_binding_required",
-      "Attach the device to its original machine",
-    );
-  if (context.power !== "on")
-    block("machine_power_unavailable", `Machine power is ${context.power}`);
-  if (node && node.admission !== "enabled")
-    block("node_admission_blocked", `Node admission is ${node.admission}`);
-  if (node && node.observedHealth !== "healthy")
-    block("node_health_unavailable", `Node health is ${node.observedHealth}`);
-  if (node && !isNodeObservationFresh(node.observedAtMs, now))
-    block("node_observation_stale", "Node observation is stale or unknown");
-  if (node?.capabilityProofValid === false)
-    block(
-      "capabilities_unavailable",
-      "Node capability evidence does not match current configuration",
-    );
-  if (
-    node &&
-    node.capabilityProofValid === undefined &&
-    (node.capabilityExpiresAtMs === null ||
-      !Number.isFinite(node.capabilityExpiresAtMs) ||
-      node.capabilityExpiresAtMs <= now)
-  )
-    block(
-      "capabilities_expired",
-      "Node capabilities are expired or unverified",
-    );
-  if (attended && context.budget.blockWhileInUse)
-    block(
-      humanPresence === "unknown"
-        ? "human_presence_unknown"
-        : "human_presence_blocked",
-      humanPresence === "unknown"
-        ? "Interactive use could not be confirmed"
-        : "Interactive use blocks new allocations",
-    );
-  for (const hold of context.holds)
-    if (["maintenance", "recovery"].includes(hold.kind))
-      block("machine_hold", `Hold: ${hold.reason}`);
+    if (context.maintenanceReason)
+      block(context.maintenanceReason, "Controller cannot accept new work");
+    for (const reason of node?.availabilityReasons ?? [])
+      block(reason, "Runtime disk unavailable");
+    if (
+      node?.diskAvailableMiB !== undefined &&
+      requested.scratchMiB > node.diskAvailableMiB
+    )
+      block(
+        "runtime_disk_unavailable",
+        "Runtime disk cannot fit requested scratch",
+      );
+    if (context.source !== "local")
+      block("locality_unavailable", "Machine source is not local");
+    if (context.admission !== "enabled")
+      block(
+        "machine_admission_blocked",
+        `Machine admission is ${context.admission}`,
+      );
+    if (context.deviceBindingRequired)
+      block(
+        "device_binding_required",
+        "Attach the device to its original machine",
+      );
+    if (context.power !== "on")
+      block("machine_power_unavailable", `Machine power is ${context.power}`);
+    if (node && node.admission !== "enabled")
+      block("node_admission_blocked", `Node admission is ${node.admission}`);
+    if (node && node.observedHealth !== "healthy")
+      block("node_health_unavailable", `Node health is ${node.observedHealth}`);
+    if (node && !isNodeObservationFresh(node.observedAtMs, now))
+      block("node_observation_stale", "Node observation is stale or unknown");
+    if (node?.capabilityProofValid === false)
+      block(
+        "capabilities_unavailable",
+        "Node capability evidence does not match current configuration",
+      );
+    if (
+      node &&
+      node.capabilityProofValid === undefined &&
+      (node.capabilityExpiresAtMs === null ||
+        !Number.isFinite(node.capabilityExpiresAtMs) ||
+        node.capabilityExpiresAtMs <= now)
+    )
+      block(
+        "capabilities_expired",
+        "Node capabilities are expired or unverified",
+      );
+    if (attended && context.budget.blockWhileInUse)
+      block(
+        humanPresence === "unknown"
+          ? "human_presence_unknown"
+          : "human_presence_blocked",
+        humanPresence === "unknown"
+          ? "Interactive use could not be confirmed"
+          : "Interactive use blocks new allocations",
+      );
+    for (const hold of context.holds)
+      if (["maintenance", "recovery"].includes(hold.kind))
+        block("machine_hold", `Hold: ${hold.reason}`);
   }
   const active = context.claims.filter((c) => c.state !== "released");
   const usage = new Map(context.pools.map((p) => [p.id, zeroResources()]));

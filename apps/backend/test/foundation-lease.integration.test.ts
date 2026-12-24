@@ -2112,19 +2112,25 @@ it("charges confirmed Docker memory growth to the original claim until reclamati
         };
         await expect(memory.reserve({ ...cmd, memoryMiB: initial + 257 })).rejects.toMatchObject({ code: "memory_ceiling_exceeded" });
         const reserved: Awaited<ReturnType<SQLiteLeaseMemory["reserve"]>> = await memory.reserve(cmd);
-        expect(reserved).toMatchObject({ confirmedMiB: initial, pendingMiB: initial + 128, charged: BigInt(initial + 128) });
-        expect(await memory.reserve(cmd)).toMatchObject({ claim: reserved.claim, pendingMiB: initial + 128 });
+        expect(reserved).toMatchObject({ confirmedMiB: initial, pendingMiB: initial + 128 });
+        const claimId: string = String((await db.get(
+            "SELECT id FROM capacity_claims WHERE allocation_id=? AND state='committed'",
+            [reserved.allocation],
+        ))?.id);
+        expect(await db.get("SELECT memory_mib FROM capacity_claims WHERE id=?", [claimId]))
+            .toEqual({ memory_mib: BigInt(initial + 128) });
+        expect(await memory.reserve(cmd)).toMatchObject({ allocation: reserved.allocation, pendingMiB: initial + 128 });
         await expect(memory.reserve({ ...cmd, memoryMiB: initial + 129 })).rejects.toMatchObject({ code: "memory_expansion_in_progress" });
         await memory.confirm(cmd, reserved.allocation);
         expect(await memory.read(cmd)).toMatchObject({ confirmedMiB: initial + 128, pendingMiB: null });
         await expect(memory.reserve({ ...cmd, memoryMiB: initial + 256 })).rejects.toMatchObject({ code: "memory_capacity_unavailable" });
 
-        await db.run("UPDATE nodes SET config_json=json_set(config_json,'$.executionMode','simulator') WHERE id=?", [reserved.node]);
+        await db.run("UPDATE nodes SET config_json=json_set(config_json,'$.executionMode','simulator') WHERE id=(SELECT node_id FROM allocations WHERE id=?)", [reserved.allocation]);
         await sdk.legacyTickets.release(ticketId, {reclaimable: true}, {idempotencyKey: "memory-test-release"});
-        expect(await db.get("SELECT state,memory_mib FROM capacity_claims WHERE id=?", [reserved.claim]))
+        expect(await db.get("SELECT state,memory_mib FROM capacity_claims WHERE id=?", [claimId]))
             .toEqual({ state: "committed", memory_mib: BigInt(initial + 128) });
         await controller.worker.reconcileBeforeScheduling();
-        expect(await db.get("SELECT state,memory_mib FROM capacity_claims WHERE id=?", [reserved.claim]))
+        expect(await db.get("SELECT state,memory_mib FROM capacity_claims WHERE id=?", [claimId]))
             .toEqual({ state: "released", memory_mib: BigInt(initial + 128) });
     }
     finally

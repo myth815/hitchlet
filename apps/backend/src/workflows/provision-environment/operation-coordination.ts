@@ -87,7 +87,8 @@ export class OperationLifecycleCoordinator {
     const starts: number = this.now();
     const window: InitialLeaseWindow | undefined =
       this.leaseTiming.openInitialWindow(context.terms, starts);
-    if (!window || (provisionDeadline !== null && starts >= provisionDeadline)) return false;
+    if (!window || (provisionDeadline !== null && starts >= provisionDeadline))
+      return false;
 
     const ticket = new TicketLifecycle(context.ticket).confirmDelivery();
     await this.transactions.completeReady({ ...evidence, ...window }, ticket);

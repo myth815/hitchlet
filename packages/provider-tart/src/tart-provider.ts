@@ -1200,9 +1200,11 @@ function assertBootstrapReceipt(
     receipt.networkEvidenceReference !== request.networkEvidence.reference ||
     receipt.networkEvidenceExpiresAt !== request.networkEvidence.expiresAt ||
     Date.parse(receipt.observedAt) > now ||
-    (plan.deadlineMs !== null && Date.parse(receipt.observedAt) > plan.deadlineMs) ||
+    (plan.deadlineMs !== null &&
+      Date.parse(receipt.observedAt) > plan.deadlineMs) ||
     Date.parse(receipt.networkEvidenceExpiresAt) <= now ||
-    (plan.deadlineMs !== null && Date.parse(receipt.networkEvidenceExpiresAt) > plan.deadlineMs) ||
+    (plan.deadlineMs !== null &&
+      Date.parse(receipt.networkEvidenceExpiresAt) > plan.deadlineMs) ||
     fingerprint(receipt.hostPublicKey) !== receipt.hostKeyFingerprint
   )
     throw new Error("Tart guest bootstrap receipt does not match the request");

@@ -18,6 +18,7 @@ import {
 import { ImageValidationService } from "@hitchlet/images";
 import { InventoryHyperVQualification } from "@hitchlet/inventory";
 import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
+import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 import type { ExecutionSelection } from "@hitchlet/execution-engine";
 import {
   AdminService,
@@ -66,8 +67,10 @@ export function createInventoryAdmin(
     validations: new ImageValidationService(
       new SQLiteValidationStore(storage, now),
       now,
-      undefined,
+      options.tartFactsForRevision,
       options.enabledExecutionMode,
+      options.hyperVFactsForRevision,
+      { tart: tartTemplateProofMatches, hyperV: hyperVTemplateProofMatches },
     ),
     publishing: new ImagePublishingService(
       new SQLiteImagePublicationStore(storage, now),

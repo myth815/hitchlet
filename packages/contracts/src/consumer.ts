@@ -141,7 +141,9 @@ export interface LeaseRequest {
 
 /** 受理时固定的租期合同；后续调整Consumer配额不改写该票已经接受的上限。 */
 export interface AcceptedLeaseRequest
-  extends Required<Omit<LeaseRequest, "queueTimeoutSeconds" | "provisioningTimeoutSeconds">> {
+  extends Required<
+    Omit<LeaseRequest, "queueTimeoutSeconds" | "provisioningTimeoutSeconds">
+  > {
   /** 受理时冻结的排队时限，null 表示排队没有时限。 */
   readonly queueTimeoutSeconds: number | null;
   /** 受理时冻结的准备时限，null 表示没有准备截止。 */

@@ -57,7 +57,10 @@ export class TartRuntimeHttpClient {
       options.controllerEpoch < 1
     )
       throw new Error("Tart Runtime Agent controller epoch is invalid");
-    if (typeof options.deadlineMs === "number" && (!Number.isSafeInteger(options.deadlineMs) || options.deadlineMs < 1))
+    if (
+      typeof options.deadlineMs === "number" &&
+      (!Number.isSafeInteger(options.deadlineMs) || options.deadlineMs < 1)
+    )
       throw new Error("Tart Runtime Agent operation deadline is invalid");
     this.now = options.now ?? Date.now;
   }
@@ -111,7 +114,10 @@ export class TartRuntimeHttpClient {
 
   private async action(rawAction: TartRuntimeAction): Promise<TartInspection> {
     const action = tartRuntimeActionSchema.parse(rawAction);
-    const deadlineMs = typeof this.options.deadlineMs === "number" ? this.options.deadlineMs : await this.options.deadlineMs();
+    const deadlineMs =
+      typeof this.options.deadlineMs === "number"
+        ? this.options.deadlineMs
+        : await this.options.deadlineMs();
     const now = this.now();
     const operationRemainingMs = deadlineMs - now;
     if (operationRemainingMs < 1)

@@ -23,7 +23,6 @@ import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { DeviceChannels } from "../src/bootstrap/device-channels.js";
 import { DeviceVmRuntime } from "../src/bootstrap/providers/runtime/device-vm-runtime.js";
 
-
 const runtimes = [
   {
     backend: "tart",

@@ -1,0 +1,13 @@
+{
+  "id": "maintenance-and-observation",
+  "writeSet": {
+    "implementation": ["src/**/*.ts"],
+    "tests": ["test/**"],
+    "assets": ["package.json", "tsconfig.json", "README.md"]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/maintenance... build && pnpm --filter @hitchlet/maintenance exec vitest run"
+    }
+  ]
+}

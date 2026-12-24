@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ControllerBackgroundLoops } from "../src/entrypoints/background/controller-lanes.js";
-import {
-  refreshProviderObservations,
-} from "../src/workflows/provision-environment/scheduling.js";
+import { refreshProviderObservations } from "../src/workflows/provision-environment/scheduling.js";
 import { backgroundFailureLogFields } from "../src/bootstrap/logging/background-failures.js";
 
 function deferred() {

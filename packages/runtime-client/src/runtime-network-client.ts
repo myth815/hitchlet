@@ -247,7 +247,10 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
     )
       throw new RangeError("Invalid Runtime action deadline");
     if (signal?.aborted) throw new RuntimeAgentTransportError(true);
-    const budget = exchangeDeadline === undefined ? undefined : exchangeDeadline - Date.now();
+    const budget =
+      exchangeDeadline === undefined
+        ? undefined
+        : exchangeDeadline - Date.now();
     if (budget !== undefined && budget < 1)
       throw new RuntimeAgentTransportError(true);
     const credentials =
@@ -259,8 +262,12 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
     const target = new URL(path, this.baseUrl);
     const dialHost = this.config.dialHost;
     const authority = target.hostname.replace(/^\[|\]$/g, "");
-    const remainingMs = exchangeDeadline === undefined ? undefined : exchangeDeadline - Date.now();
-    if (remainingMs !== undefined && remainingMs < 1) throw new RuntimeAgentTransportError(true);
+    const remainingMs =
+      exchangeDeadline === undefined
+        ? undefined
+        : exchangeDeadline - Date.now();
+    if (remainingMs !== undefined && remainingMs < 1)
+      throw new RuntimeAgentTransportError(true);
     const response = await new Promise<{ status: number; body: Buffer }>(
       (resolve, reject) => {
         const fail = (error: NodeJS.ErrnoException) =>
@@ -449,7 +456,7 @@ export class RuntimeNetworkHttpClient implements RuntimeNetworkPort {
 
   async storageFacts(
     request: Omit<RuntimeStorageRequest, "inventory"> & { inventory?: boolean },
-    signal?:AbortSignal,
+    signal?: AbortSignal,
   ): Promise<ReceivedRuntimeStorageFacts> {
     const parsed = runtimeStorageRequestSchema.parse(request);
     const result = runtimeStorageResultSchema.parse(
@@ -478,15 +485,19 @@ export class RuntimeNetworkHttpClient implements RuntimeNetworkPort {
   async exchangeJson(
     path: RuntimeAgentJsonPath,
     payload: unknown,
-    signal?:AbortSignal,
+    signal?: AbortSignal,
   ): Promise<unknown> {
-    return this.transport.exchangeJson(path, payload, signal ? {signal} : this.timeoutMs);
+    return this.transport.exchangeJson(
+      path,
+      payload,
+      signal ? { signal } : this.timeoutMs,
+    );
   }
 
   private async send(
     command: RuntimeNetworkCommand,
     kind: RuntimeNetworkCommand["kind"],
-    signal?:AbortSignal,
+    signal?: AbortSignal,
   ): Promise<RuntimeNetworkResult> {
     const parsed = runtimeNetworkCommandSchema.parse(command);
     if (parsed.kind !== kind)

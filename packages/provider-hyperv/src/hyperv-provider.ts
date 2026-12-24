@@ -519,7 +519,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       this.options.verifyInfrastructure ?? probeHyperVInfrastructure;
     const expires =
       performance.now() +
-      (waitForBoot ? Math.max(0, (await provisionCommandDeadline(plan)) - this.now()) : 0);
+      (waitForBoot
+        ? Math.max(0, (await provisionCommandDeadline(plan)) - this.now())
+        : 0);
     let current = initial;
     for (;;) {
       plan.provisionClaim?.signal.throwIfAborted();
@@ -581,7 +583,10 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           };
         }
       }
-      if (performance.now() >= expires || (plan.deadlineMs !== null && this.now() >= plan.deadlineMs))
+      if (
+        performance.now() >= expires ||
+        (plan.deadlineMs !== null && this.now() >= plan.deadlineMs)
+      )
         throw Error(
           "Hyper-V infrastructure Ubuntu boot did not expose its native Docker Engine",
         );

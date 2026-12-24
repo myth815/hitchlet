@@ -574,7 +574,10 @@ export class SQLiteOperationStore
       },
     ])) as readonly (Row | undefined)[];
     if (!row)
-      throw new StorageError("STORAGE_CAS_FAILED", "Provision claim is no longer current");
+      throw new StorageError(
+        "STORAGE_CAS_FAILED",
+        "Provision claim is no longer current",
+      );
     return Number(row.authority_until_ms);
   }
 
@@ -635,7 +638,10 @@ export class SQLiteOperationStore
       },
     ])) as readonly (Row | undefined)[];
     if (!row)
-      throw new StorageError("STORAGE_CAS_FAILED", "Docker integrity audit claim is no longer current");
+      throw new StorageError(
+        "STORAGE_CAS_FAILED",
+        "Docker integrity audit claim is no longer current",
+      );
     return Number(row.locked_until_ms);
   }
 

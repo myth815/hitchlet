@@ -216,14 +216,34 @@ describe("Docker partial cleanup recovery", () => {
       return Response.json([]);
     });
     const execution = new DockerEngineProvider(
-      async () => ({ engineId: "test-engine", transport: { send } }) as
-        ReturnType<ConstructorParameters<typeof DockerEngineProvider>[0]>,
-      { getOrCreate: async () => { throw new Error("Unexpected access material"); } },
+      async () =>
+        ({ engineId: "test-engine", transport: { send } }) as ReturnType<
+          ConstructorParameters<typeof DockerEngineProvider>[0]
+        >,
+      {
+        getOrCreate: async () => {
+          throw new Error("Unexpected access material");
+        },
+      },
     );
-    const provision = { ...plan, deadlineMs: null, executionPhase: "provision" as const,
-      provisionClaim: { signal: controller.signal, renew: async () => Date.now()+60000 } };
-    await expect(execution.inspect(provision)).resolves.toMatchObject({ presence: "absent" });
-    expect(send.mock.calls.map(([request])=>request.path)).toEqual(["info","containers/json?all=true","networks","volumes"]);
+    const provision = {
+      ...plan,
+      deadlineMs: null,
+      executionPhase: "provision" as const,
+      provisionClaim: {
+        signal: controller.signal,
+        renew: async () => Date.now() + 60000,
+      },
+    };
+    await expect(execution.inspect(provision)).resolves.toMatchObject({
+      presence: "absent",
+    });
+    expect(send.mock.calls.map(([request]) => request.path)).toEqual([
+      "info",
+      "containers/json?all=true",
+      "networks",
+      "volumes",
+    ]);
     for (const [request] of send.mock.calls) {
       expect(request.signal).toBe(controller.signal);
       expect(request.timeoutMs).toBeUndefined();
@@ -232,19 +252,40 @@ describe("Docker partial cleanup recovery", () => {
   it("keeps read-only Docker inventory and its final identity check on the audit signal", async () => {
     const controller = new AbortController();
     const send = vi.fn(async (request: DockerEngineRequest) => {
-      if (request.path === "info") return Response.json({ ID: "test-engine", ServerVersion: "test" });
+      if (request.path === "info")
+        return Response.json({ ID: "test-engine", ServerVersion: "test" });
       if (request.path === "volumes") return Response.json({ Volumes: [] });
       return Response.json([]);
     });
-    const resolve = vi.fn(async () => ({ engineId:"test-engine", providerEvidence:{dockerVersion:"test"}, transport:{send} })) as
-      unknown as ConstructorParameters<typeof DockerEngineProvider>[0];
-    const provider = new DockerEngineProvider(resolve,
-      {getOrCreate:async()=>{throw new Error("Unexpected access material");}});
-    await expect(provider.inspect({...plan,deadlineMs:null,executionPhase:"observe",
-      observationClaim:{signal:controller.signal,renew:async()=>Date.now()+30_000}}))
-      .resolves.toMatchObject({presence:"absent"});
+    const resolve = vi.fn(async () => ({
+      engineId: "test-engine",
+      providerEvidence: { dockerVersion: "test" },
+      transport: { send },
+    })) as unknown as ConstructorParameters<typeof DockerEngineProvider>[0];
+    const provider = new DockerEngineProvider(resolve, {
+      getOrCreate: async () => {
+        throw new Error("Unexpected access material");
+      },
+    });
+    await expect(
+      provider.inspect({
+        ...plan,
+        deadlineMs: null,
+        executionPhase: "observe",
+        observationClaim: {
+          signal: controller.signal,
+          renew: async () => Date.now() + 30_000,
+        },
+      }),
+    ).resolves.toMatchObject({ presence: "absent" });
     expect(resolve).toHaveBeenCalledOnce();
-    expect(send.mock.calls.map(([request])=>request.path)).toEqual(["info","containers/json?all=true","networks","volumes","info"]);
+    expect(send.mock.calls.map(([request]) => request.path)).toEqual([
+      "info",
+      "containers/json?all=true",
+      "networks",
+      "volumes",
+      "info",
+    ]);
     for (const [request] of send.mock.calls) {
       expect(request.signal).toBe(controller.signal);
       expect(request.timeoutMs).toBeUndefined();
@@ -371,8 +412,12 @@ describe("Docker partial cleanup recovery", () => {
     const fetcher = vi.fn(async (input: RequestInfo | URL) => {
       const path = new URL(String(input)).pathname.split("/docker/")[1];
       if (path === "networks/create")
-        return Response.json({ message: "no space left on device" }, { status: 500 });
-      if (path === "containers/json" || path === "networks") return Response.json([]);
+        return Response.json(
+          { message: "no space left on device" },
+          { status: 500 },
+        );
+      if (path === "containers/json" || path === "networks")
+        return Response.json([]);
       if (path === "volumes") return Response.json({ Volumes: [] });
       return Response.json({ ID: "test-engine", ServerVersion: "29.0.0" });
     });

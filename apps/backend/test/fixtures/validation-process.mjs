@@ -52,7 +52,12 @@ const execution = {
       ]);
       if (input.mode === "hold-effect") {
         // An original process owns the live claim; only the frozen plan can cross IPC.
-        const { provisionClaim, observationClaim, cleanupAuthorization, ...frozenPlan } = plan;
+        const {
+          provisionClaim,
+          observationClaim,
+          cleanupAuthorization,
+          ...frozenPlan
+        } = plan;
         process.send({
           phase: "held",
           effectPlan: frozenPlan,

@@ -60,7 +60,10 @@ export class HyperVRuntimeHttpClient {
       options.controllerEpoch < 1
     )
       throw new Error("HyperV Runtime Agent controller epoch is invalid");
-    if (typeof options.deadlineMs === "number" && (!Number.isSafeInteger(options.deadlineMs) || options.deadlineMs < 1))
+    if (
+      typeof options.deadlineMs === "number" &&
+      (!Number.isSafeInteger(options.deadlineMs) || options.deadlineMs < 1)
+    )
       throw new Error("HyperV Runtime Agent operation deadline is invalid");
     this.now = options.now ?? Date.now;
   }
@@ -138,7 +141,10 @@ export class HyperVRuntimeHttpClient {
 
   private async actionResult(rawAction: HyperVRuntimeAction) {
     const action = hyperVRuntimeActionSchema.parse(rawAction);
-    const deadlineMs = typeof this.options.deadlineMs === "number" ? this.options.deadlineMs : await this.options.deadlineMs();
+    const deadlineMs =
+      typeof this.options.deadlineMs === "number"
+        ? this.options.deadlineMs
+        : await this.options.deadlineMs();
     const now = this.now();
     const operationRemainingMs = deadlineMs - now;
     if (operationRemainingMs < 1)

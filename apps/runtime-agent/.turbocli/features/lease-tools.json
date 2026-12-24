@@ -1,0 +1,13 @@
+{
+  "id": "lease-tools",
+  "writeSet": {
+    "implementation": ["src/tool-*.ts", "src/local-tool-session.ts"],
+    "tests": ["test/tool-*.test.ts", "test/local-tool-session.test.ts"],
+    "assets": []
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/runtime-agent exec vitest run test/tool-cache.test.ts test/tool-packs.test.ts test/tool-registry.test.ts test/local-tool-session.test.ts"
+    }
+  ]
+}

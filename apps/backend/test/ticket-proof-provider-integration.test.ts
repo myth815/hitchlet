@@ -1234,7 +1234,7 @@ it("preserves backlog intervals through forward and backward Runtime clock chang
     cursorSequence: 5,
     cursorClockOffset: 0,
     state: "stopping",
-    enabled: 1,
+    enabled: true,
   });
   const history = await monitoring.history(
     f.ready.id,
@@ -1408,7 +1408,7 @@ it("acknowledges pre-expiry samples with the shared v2 clock even before Ticket 
     lease.id,
   ]);
   const [expired] = await monitoring.dueProfiles(lease.id);
-  expect(expired).toMatchObject({ live: 0, stopAtMs: cutoff });
+  expect(expired).toMatchObject({ live: false, stopAtMs: cutoff });
   expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe("ready");
   const streamId = randomUUID();
   const firmwareOffset = 4_000;
@@ -1696,7 +1696,10 @@ it("preserves the pending OOM session across close and reopen in one lease", asy
     intervalSeconds: 2,
   });
   const [pending] = await monitoring.dueProfiles(lease.id);
-  expect(pending).toMatchObject({ sessionId: first!.sessionId, enabled: 0 });
+  expect(pending).toMatchObject({
+    sessionId: first!.sessionId,
+    enabled: false,
+  });
   const event = {
     observedAtMs: now - 1000,
     sampleClockMs: now - 1000,
@@ -1715,7 +1718,7 @@ it("preserves the pending OOM session across close and reopen in one lease", asy
   );
   const [newSession] = await monitoring.dueProfiles(lease.id);
   expect(newSession).toMatchObject({
-    enabled: 1,
+    enabled: true,
     state: "starting",
     intervalSeconds: 2,
   });
@@ -1733,7 +1736,7 @@ it("preserves the pending OOM session across close and reopen in one lease", asy
   );
   expect((await monitoring.dueProfiles(lease.id))[0]).toMatchObject({
     sessionId: newSession!.sessionId,
-    enabled: 1,
+    enabled: true,
     state: "starting",
   });
   await monitoring.recordResult(

@@ -1421,7 +1421,7 @@ export function registerControllerRoutes(
     : undefined;
   const deviceTargets = new DeviceTargets({
     findMachine,
-    listDevices: async () => [...(await retirementStore.list())],
+    listDevices: retirementStore.list.bind(retirementStore),
     isAdmin: hasFullAdminAccess,
     ...(desktop ? { desktop } : {}),
   });

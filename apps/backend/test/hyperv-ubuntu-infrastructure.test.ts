@@ -2269,7 +2269,7 @@ it("uses verified native Docker SSH through the admin SDK", async () => {
         unknownResources: 0,
       }));
       await acceptRecoveryControls(
-        restored,
+        new SQLiteRecoveryStore(restored),
         { oldControllerStopped: true, connections: [], runtimes: [] },
         {
           provider: activeProvider,

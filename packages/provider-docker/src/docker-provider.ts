@@ -102,7 +102,7 @@ type RuntimeAccess = Readonly<{
   runtimeNetwork: RuntimeNetworkPort;
   storageFacts?: (
     request: RuntimeStorageRequest,
-    signal?:AbortSignal,
+    signal?: AbortSignal,
   ) => Promise<RuntimeStorageResult>;
   toolPackAction?: (
     action: RuntimeToolPackAction,
@@ -178,39 +178,50 @@ export class DockerEngineProvider implements ExecutionPort {
     plan: ProvisionPlan,
   ): Promise<ProvisionPlan["resolved"]["mounts"]> {
     if (!plan.resolved.mounts.length) return [];
-    return this.readMounts(plan,await this.runtime(plan,true));
+    return this.readMounts(plan, await this.runtime(plan, true));
   }
 
   /** Reads storage facts using the authenticated Engine and current observation owner. */
-  private async readMounts(plan:ProvisionPlan,runtime:RuntimeAccess): Promise<ProvisionPlan["resolved"]["mounts"]> {
+  private async readMounts(
+    plan: ProvisionPlan,
+    runtime: RuntimeAccess,
+  ): Promise<ProvisionPlan["resolved"]["mounts"]> {
     if (!runtime.storageFacts)
       throw new Error("Runtime Agent storage facts unavailable");
-    const facts = await runtime.storageFacts({
-      requestId: randomUUID(),
-      installationId: plan.identity.installationId,
-      runtimeIdentityId: plan.identity.runtimeIdentityId,
-      nativeEngineId: runtime.engineId,
-      inventory: false,
-      mounts: plan.resolved.mounts.map((m) => ({
-        grantId: m.grantId,
-        revisionId: m.revisionId,
-        approvedSourceRef: m.approvedSourceRef,
-        authorizedSubpath: m.authorizedSubpath,
-        protocol: m.protocol,
-        secretVersionRef: m.secretVersionRef,
-        target: m.target,
-        mode: m.mode,
-      })),
-    }, plan.observationClaim?.signal);
+    const facts = await runtime.storageFacts(
+      {
+        requestId: randomUUID(),
+        installationId: plan.identity.installationId,
+        runtimeIdentityId: plan.identity.runtimeIdentityId,
+        nativeEngineId: runtime.engineId,
+        inventory: false,
+        mounts: plan.resolved.mounts.map((m) => ({
+          grantId: m.grantId,
+          revisionId: m.revisionId,
+          approvedSourceRef: m.approvedSourceRef,
+          authorizedSubpath: m.authorizedSubpath,
+          protocol: m.protocol,
+          secretVersionRef: m.secretVersionRef,
+          target: m.target,
+          mode: m.mode,
+        })),
+      },
+      plan.observationClaim?.signal,
+    );
     return plan.resolved.mounts.map((m) => {
       const found = facts.mounts.find((f) => f.grantId === m.grantId);
       if (!found) throw new Error("Incomplete mount facts");
       return { ...m, ...found };
     });
   }
-  private async assertMounts(plan: ProvisionPlan,runtime?:RuntimeAccess): Promise<void> {
+  private async assertMounts(
+    plan: ProvisionPlan,
+    runtime?: RuntimeAccess,
+  ): Promise<void> {
     if (!plan.resolved.mounts.length) return;
-    const fresh = await (runtime ? this.readMounts(plan,runtime) : this.resolveMounts(plan));
+    const fresh = await (runtime
+      ? this.readMounts(plan, runtime)
+      : this.resolveMounts(plan));
     if (
       fresh.some((mount, index) => {
         const frozen = plan.resolved.mounts[index]!;
@@ -226,10 +237,10 @@ export class DockerEngineProvider implements ExecutionPort {
   private async observeMountIntegrity(
     plan: ProvisionPlan,
     evidence: InventoryEvidence,
-    runtime:RuntimeAccess,
+    runtime: RuntimeAccess,
   ): Promise<Inspection> {
     try {
-      await this.assertMounts(plan,runtime);
+      await this.assertMounts(plan, runtime);
     } catch (error) {
       if (error instanceof FrozenStorageSourceChangedError)
         return {
@@ -431,7 +442,7 @@ export class DockerEngineProvider implements ExecutionPort {
         : undefined;
     const name = resourceName(plan);
     const labels = ownershipLabels(plan);
-    const prior = await this.inspectWithRuntime(plan,runtime);
+    const prior = await this.inspectWithRuntime(plan, runtime);
     if (prior.presence === "unknown")
       throw new Error(
         "Cannot resume Docker creation while ownership is unknown",
@@ -624,7 +635,7 @@ export class DockerEngineProvider implements ExecutionPort {
         runtime,
         `containers/${encodeURIComponent(containerId)}/archive?path=%2Frun%2Fhitchlet`,
         tarFile(accessFile.name, Buffer.from(`${accessFile.value}\n`)),
-      plan,
+        plan,
       );
     const containerResource = this.owned(plan, containerId, "container", {
       name,
@@ -834,7 +845,7 @@ export class DockerEngineProvider implements ExecutionPort {
     const runtime = await this.runtime(plan, true),
       name = resourceName(plan),
       labels = ownershipLabels(plan);
-    const prior = await this.inspectWithRuntime(plan,runtime);
+    const prior = await this.inspectWithRuntime(plan, runtime);
     if (prior.presence === "unknown")
       throw new Error("Cannot resume group with unknown ownership");
     const objects = prior.presence === "present" ? prior.evidence.objects : [];
@@ -1126,16 +1137,20 @@ export class DockerEngineProvider implements ExecutionPort {
   private async readyGroup(
     plan: ProvisionPlan,
     inventory: InventoryEvidence,
-    authenticated?:RuntimeAccess,
+    authenticated?: RuntimeAccess,
   ): Promise<ReadyReceipt> {
     if (plan.resources.scratchEnforcement === "required")
       throw new Error("Group scratch hard limits are unsupported");
-    const inspectionPlan=plan.executionPhase==="observe"?plan:{...plan,executionPhase:"provision" as const};
-    const runtime = authenticated ?? await this.runtime(inspectionPlan,true);
-    if (plan.executionPhase!=="observe") {
-      const inspection=await this.inspectWithRuntime(inspectionPlan,runtime);
-      if (inspection.presence!=="present") throw new Error("Group inventory is unavailable");
-      inventory=inspection.evidence;
+    const inspectionPlan =
+      plan.executionPhase === "observe"
+        ? plan
+        : { ...plan, executionPhase: "provision" as const };
+    const runtime = authenticated ?? (await this.runtime(inspectionPlan, true));
+    if (plan.executionPhase !== "observe") {
+      const inspection = await this.inspectWithRuntime(inspectionPlan, runtime);
+      if (inspection.presence !== "present")
+        throw new Error("Group inventory is unavailable");
+      inventory = inspection.evidence;
     }
     const objects = inventory.objects;
     const networkResource = objects.find((o) => o.kind === "network_policy"),
@@ -1378,11 +1393,14 @@ export class DockerEngineProvider implements ExecutionPort {
         reason: runtimeObservationFailure(error) ?? "runtime_identity_mismatch",
       };
     }
-    return this.inspectWithRuntime(plan,runtime);
+    return this.inspectWithRuntime(plan, runtime);
   }
 
   /** Checks objects on the verified Engine connection for this operation. */
-  private async inspectWithRuntime(plan:ProvisionPlan,runtime:RuntimeAccess):Promise<Inspection> {
+  private async inspectWithRuntime(
+    plan: ProvisionPlan,
+    runtime: RuntimeAccess,
+  ): Promise<Inspection> {
     try {
       const candidates = await this.requestArray(
         runtime,
@@ -1601,7 +1619,8 @@ export class DockerEngineProvider implements ExecutionPort {
         }
       }
       if (owned.length === 0) {
-        if (plan.executionPhase === "observe") await this.verifyRuntime(runtime, true);
+        if (plan.executionPhase === "observe")
+          await this.verifyRuntime(runtime, true);
         return {
           presence: "absent",
           evidence: {
@@ -1614,7 +1633,8 @@ export class DockerEngineProvider implements ExecutionPort {
           },
         };
       }
-      if (plan.executionPhase === "observe") await this.verifyRuntime(runtime, true);
+      if (plan.executionPhase === "observe")
+        await this.verifyRuntime(runtime, true);
       if (owned.some((r) => r.kind === "container"))
         owned.push(...this.storageReferences(plan));
       const evidence: InventoryEvidence = {
@@ -1648,8 +1668,8 @@ export class DockerEngineProvider implements ExecutionPort {
             evidence,
             integrity: { state: "lost", reason: "RESOURCE_OBJECT_MISSING" },
           };
-        await this.readyGroup(plan,evidence,runtime);
-        return this.observeMountIntegrity(plan, evidence,runtime);
+        await this.readyGroup(plan, evidence, runtime);
+        return this.observeMountIntegrity(plan, evidence, runtime);
       }
       const networkResource = networksOwned[0]!;
       const containerDetail = await this.request(
@@ -1736,7 +1756,7 @@ export class DockerEngineProvider implements ExecutionPort {
             integrity: { state: "lost", reason: "NETWORK_GUARANTEE_LOST" },
           };
       }
-      return this.observeMountIntegrity(plan, evidence,runtime);
+      return this.observeMountIntegrity(plan, evidence, runtime);
     } catch (error) {
       return {
         presence: "unknown",
@@ -2438,20 +2458,33 @@ export class DockerEngineProvider implements ExecutionPort {
   ): Promise<RuntimeAccess> {
     const resolved = await this.resolveRuntime(plan);
     const cleanup = plan.cleanupAuthorization?.liveClaim;
-    const observationSignal = plan.executionPhase === "observe" ? plan.observationClaim?.signal : undefined;
+    const observationSignal =
+      plan.executionPhase === "observe"
+        ? plan.observationClaim?.signal
+        : undefined;
     const signal = observationSignal ?? cleanup?.signal;
-    const runtime: RuntimeAccess = signal || plan.provisionClaim || plan.executionPhase === "provision"
-      ? { ...resolved, transport: {
-          send: ({ timeoutMs: _timeout, signal: _signal, ...input }) =>
-            resolved.transport.send({ ...input, ...(signal ? { signal } : this.provisionTiming(plan)) }),
-        } }
-      : resolved;
+    const runtime: RuntimeAccess =
+      signal || plan.provisionClaim || plan.executionPhase === "provision"
+        ? {
+            ...resolved,
+            transport: {
+              send: ({ timeoutMs: _timeout, signal: _signal, ...input }) =>
+                resolved.transport.send({
+                  ...input,
+                  ...(signal ? { signal } : this.provisionTiming(plan)),
+                }),
+            },
+          }
+        : resolved;
     await this.verifyRuntime(runtime, verifyVersions);
     return runtime;
   }
 
   /** Revalidates the Engine reached through this same resolved connection. */
-  private async verifyRuntime(runtime: RuntimeAccess, verifyVersions: boolean): Promise<void> {
+  private async verifyRuntime(
+    runtime: RuntimeAccess,
+    verifyVersions: boolean,
+  ): Promise<void> {
     const evidence = await this.request(runtime, "GET", "info");
     if (requiredString(evidence.ID, "Docker Engine ID") !== runtime.engineId)
       throw new Error(
@@ -2469,14 +2502,24 @@ export class DockerEngineProvider implements ExecutionPort {
   }
 
   /** Uses the durable owner for cancellation, plus a consumer deadline only when one exists. */
-  private provisionTiming(plan: ProvisionPlan): { signal: AbortSignal } | { timeoutMs: number } {
+  private provisionTiming(
+    plan: ProvisionPlan,
+  ): { signal: AbortSignal } | { timeoutMs: number } {
     const claim = plan.provisionClaim;
     if (claim) {
-      return {signal: plan.deadlineMs === null ? claim.signal
-        : AbortSignal.any([claim.signal, AbortSignal.timeout(this.provisionTimeLeft(plan.deadlineMs))])};
+      return {
+        signal:
+          plan.deadlineMs === null
+            ? claim.signal
+            : AbortSignal.any([
+                claim.signal,
+                AbortSignal.timeout(this.provisionTimeLeft(plan.deadlineMs)),
+              ]),
+      };
     }
-    if (plan.deadlineMs === null) throw new Error("Docker provision requires current operation ownership");
-    return {timeoutMs: this.provisionTimeLeft(plan.deadlineMs)};
+    if (plan.deadlineMs === null)
+      throw new Error("Docker provision requires current operation ownership");
+    return { timeoutMs: this.provisionTimeLeft(plan.deadlineMs) };
   }
 
   /** Long native writes share the allocation's frozen deadline. */
@@ -2500,7 +2543,7 @@ export class DockerEngineProvider implements ExecutionPort {
     plan?: ProvisionPlan,
   ): Promise<Json> {
     if (method !== "GET") await this.assertEngineIdentity(runtime);
-    const timing = plan ? this.provisionTiming(plan) : {timeoutMs: 15_000};
+    const timing = plan ? this.provisionTiming(plan) : { timeoutMs: 15_000 };
     const stage = requestStage(path, method);
     const response = await runtime.transport
       .send({
@@ -2861,10 +2904,15 @@ export class DockerEngineProvider implements ExecutionPort {
     network: RuntimeNetworkPlan,
     kind: RuntimeNetworkCommand["kind"],
   ): Promise<RuntimeNetworkResult> {
-    const observation=plan.executionPhase==="observe" && kind==="network.inspect"?plan.observationClaim:undefined;
+    const observation =
+      plan.executionPhase === "observe" && kind === "network.inspect"
+        ? plan.observationClaim
+        : undefined;
     const claim = observation ?? plan.cleanupAuthorization?.liveClaim;
     claim?.signal.throwIfAborted();
-    const deadlineMs = claim ? await claim.renew() : await provisionCommandDeadline(plan);
+    const deadlineMs = claim
+      ? await claim.renew()
+      : await provisionCommandDeadline(plan);
     claim?.signal.throwIfAborted();
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= this.now())
       throw new Error("Network operation deadline has expired");
