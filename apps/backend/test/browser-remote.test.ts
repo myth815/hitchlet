@@ -8,7 +8,8 @@ import { expect, it, vi } from "vitest";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
 import { AuthFailure } from "@hitchlet/contracts/application-errors";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
-import { DeviceDesktop } from "../src/bootstrap/remote/device-desktop.js";
+import { DeviceDesktop, DeviceTargets } from "@hitchlet/device-remote";
+import { NativeDesktopTransport } from "../src/bootstrap/remote/device-desktop.js";
 import { registerRemoteRoutes } from "../src/bootstrap/remote/routes.js";
 import type { Principal } from "../src/entrypoints/http/http-authenticator.js";
 
@@ -18,29 +19,27 @@ it("uses an independent SSH terminal grant without SSH management for a Go devic
   const managed = vi.spyOn(ssh, "managedLinuxCommand");
   const { publicKey, privateKey } = createEd25519Fixture();
   const get = vi.fn(async () => JSON.stringify({ publicKey, privateKey }));
-  const desktop = new DeviceDesktop(
-    {
-      find: async () => ({
-        id,
-        machineId: id,
-        deviceService: true,
-        attachment: {
-          identity: id,
-          host: "192.0.2.1",
-          port: 22,
-          hostKey: publicKey,
-          account: {
-            username: "hitchlet",
-            platform: "linux",
-            principal: "1000",
-            marker: id,
-          },
+  const desktop = new DeviceDesktop({
+    findMachine: async () => ({
+      id,
+      machineId: id,
+      deviceService: true,
+      attachment: {
+        identity: id,
+        host: "192.0.2.1",
+        port: 22,
+        hostKey: publicKey,
+        account: {
+          username: "hitchlet",
+          platform: "linux",
+          principal: "1000",
+          marker: id,
         },
-      }),
-    },
-    ssh,
-    { get, getOrCreate: vi.fn(), remove: vi.fn() },
-  );
+      },
+    }),
+    transport: new NativeDesktopTransport(ssh),
+    secrets: { get, getOrCreate: vi.fn(), remove: vi.fn() },
+  });
   expect(await desktop.terminal(id, AbortSignal.timeout(3000))).toEqual({
     username: "hitchlet",
     privateKey,
@@ -395,7 +394,9 @@ it.each(["device", "lease"] as const)(
 );
 
 it("only resolves the tenant's own live delivery and keeps devices in the administrator scope", async () => {
-  const { RemoteTargets } = await import("../src/bootstrap/remote/targets.js");
+  const { RemoteTargets } = await import(
+    "../src/workflows/manage-remote/targets.js"
+  );
   const id = "00000000-0000-4000-8000-000000000001";
   const tenant: Principal = {
     consumerId: id,
@@ -415,11 +416,10 @@ it("only resolves the tenant's own live delivery and keeps devices in the admini
   let revoked = false;
   const amounts = { cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 1024 };
   const targets = new RemoteTargets(
-    {
-      find: async () => ({
+    new DeviceTargets({
+      findMachine: async () => ({
         id,
         machineId: id,
-        snapshot: null,
         attachment: {
           identity: id,
           host: "127.0.0.1",
@@ -427,8 +427,9 @@ it("only resolves the tenant's own live delivery and keeps devices in the admini
           hostKey: "ssh-ed25519 YWJj",
         },
       }),
-    },
-    { list: async () => [] },
+      listDevices: async () => [],
+      isAdmin: (actor) => actor.role === "admin",
+    }),
     { list: async () => ({ items: [], nextCursor: null }) },
     {
       readLeaseAccessContext: async (ticketId, consumerId) => {
@@ -487,7 +488,6 @@ it("only resolves the tenant's own live delivery and keeps devices in the admini
         };
       },
     },
-    (actor) => actor.role === "admin",
     true,
   );
   const lease = { kind: "lease", id, protocol: "ssh" } as const;
@@ -515,7 +515,7 @@ it.each([
   "reports native desktop setup for %s (Go device: %s)",
   async (platform, deviceService, protocol) => {
     const { RemoteTargets } = await import(
-      "../src/bootstrap/remote/targets.js"
+      "../src/workflows/manage-remote/targets.js"
     );
     const id = "00000000-0000-4000-8000-000000000001";
     const actor: Principal = {
@@ -528,8 +528,8 @@ it.each([
       csrfHash: "session",
     };
     const targets = new RemoteTargets(
-      {
-        find: async () => ({
+      new DeviceTargets({
+        findMachine: async () => ({
           id,
           machineId: id,
           deviceService,
@@ -546,11 +546,11 @@ it.each([
             },
           },
         }),
-      },
-      { list: async () => [] },
+        listDevices: async () => [],
+        isAdmin: (actor) => actor.role === "admin",
+      }),
       { list: async () => ({ items: [], nextCursor: null }) },
       { readLeaseAccessContext: async () => undefined },
-      (principal) => principal.role === "admin",
       false,
     );
     expect(await targets.desktopSetupProtocol(actor, id)).toBe(protocol);

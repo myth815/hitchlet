@@ -7,7 +7,7 @@ import { createWebSocketStream, type RawData, type WebSocket } from "ws";
 import { z } from "zod";
 import { address, bytes, connectTcp } from "./network.js";
 import { negotiateRdp } from "./rdcleanpath.js";
-import type { RemoteEndpoint } from "./targets.js";
+import type { RemoteEndpoint } from "../../workflows/manage-remote/targets.js";
 
 export async function remoteDesktop(
   ws: WebSocket,

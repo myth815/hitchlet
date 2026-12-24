@@ -13,8 +13,10 @@ import {
   DeviceChannelMessageSchema,
   DeviceChannelStateSchema,
 } from "@hitchlet/contracts/admin";
-import type { SQLiteHostEnrollmentStore } from "@hitchlet/sqlite/inventory";
-import type { SQLiteSystemProfiles } from "@hitchlet/sqlite/lease-monitoring";
+import {
+  processDeviceMessage,
+  type DeviceSessionPorts,
+} from "@hitchlet/device-session";
 import type { DeviceChannels } from "../../bootstrap/device-channels.js";
 import type { EngineDeployment } from "@hitchlet/inventory";
 import type { IdentifyRequest } from "./http-authenticator.js";
@@ -37,11 +39,10 @@ function readMessage(data: string) {
 }
 
 type Options = {
-  enrollments: Pick<
-    SQLiteHostEnrollmentStore,
-    "connectDevice" | "syncDevice" | "deviceInventory"
-  >;
-  profiles: Pick<SQLiteSystemProfiles, "deviceSettings" | "recordDevice">;
+  deviceInventory: (
+    id: string,
+  ) => Promise<z.infer<typeof DeviceInventorySchema> | undefined>;
+  session: DeviceSessionPorts;
   binaryDirectory: string;
   vmEngineAssets?: VmEngineAssets;
   desktopAssets?: DockerDesktopAssets;
@@ -53,8 +54,8 @@ type Options = {
 export function registerDeviceChannelRoutes(
   app: FastifyInstance,
   {
-    enrollments,
-    profiles,
+    deviceInventory,
+    session,
     binaryDirectory,
     vmEngineAssets,
     desktopAssets,
@@ -67,7 +68,7 @@ export function registerDeviceChannelRoutes(
   app.get("/v1/machines/:id/device-inventory", async (request, reply) => {
     await requireAdmin(request);
     const { id } = parseInput(machineParams, request.params);
-    const inventory = await enrollments.deviceInventory(id);
+    const inventory = await deviceInventory(id);
     reply.header("Cache-Control", "no-store");
     if (!inventory)
       return reply.code(404).send(apiError(request.id, "not_found", false));
@@ -191,46 +192,16 @@ export function registerDeviceChannelRoutes(
         return;
       }
       busy = true;
-      void (async () => {
-        const input = message.data;
-        const now = Date.now();
-        let state;
-        if (input.type === "hello" && !enrollmentId) {
-          clearTimeout(firstMessage);
-          const result = await enrollments.connectDevice(
-            input.identity,
-            credential,
-            input.inventory,
-            input.name ?? input.inventory.name,
-            now,
-            input.host,
-          );
-          enrollmentId = result.enrollmentId;
-          state = result.state;
-        } else if (input.type === "sync" && enrollmentId) {
-          state = await enrollments.syncDevice(
-            enrollmentId,
-            credential,
-            now,
-            undefined,
-            input.host,
-            input.engines,
-          );
-        } else {
-          return { type: "denied" } as const;
-        }
-        if (state.type !== "state") return state;
-        if (state.cleanupOnly) return state;
-        const profile = await profiles.deviceSettings(state.machineId);
-        if (
-          profile &&
-          input.type === "sync" &&
-          input.profile?.revision === profile.revision
-        )
-          await profiles.recordDevice(state.machineId, input.profile, now);
-        return profile ? { ...state, profile } : state;
-      })()
-        .then((state) => {
+      if (message.data.type === "hello" && !enrollmentId)
+        clearTimeout(firstMessage);
+      void processDeviceMessage(session, {
+        message: message.data,
+        credentialHash: credential,
+        enrollmentId,
+        nowMs: Date.now(),
+      })
+        .then(({ state, enrollmentId: binding }) => {
+          enrollmentId = binding;
           if (socket.readyState !== socket.OPEN) return;
           socket.send(JSON.stringify(DeviceChannelStateSchema.parse(state)));
           if (

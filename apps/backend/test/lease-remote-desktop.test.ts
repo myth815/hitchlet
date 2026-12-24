@@ -5,7 +5,8 @@ import type { DesktopPack, LeaseDesktopProtocol } from "@hitchlet/contracts";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import { LeaseRemoteServices } from "../src/bootstrap/remote/lease-remote.js";
 import { DockerDesktop } from "../src/bootstrap/remote/docker-desktop.js";
-import { DeviceDesktop } from "../src/bootstrap/remote/device-desktop.js";
+import { DeviceDesktop } from "@hitchlet/device-remote";
+import { NativeDesktopTransport } from "../src/bootstrap/remote/device-desktop.js";
 
 function leaseDesktop(options?: {
   protocol: LeaseDesktopProtocol;
@@ -204,11 +205,11 @@ it("ignores a closing snapshot from an earlier desktop instance", async () => {
 });
 
 it("queues two different device desktop choices without sharing their result", async () => {
-  const desktop = new DeviceDesktop(
-    { find: vi.fn() },
-    new HostEnrollmentSshConnection(),
-    { get: vi.fn(), getOrCreate: vi.fn(), remove: vi.fn() },
-  );
+  const desktop = new DeviceDesktop({
+    findMachine: vi.fn(),
+    transport: new NativeDesktopTransport(new HostEnrollmentSshConnection()),
+    secrets: { get: vi.fn(), getOrCreate: vi.fn(), remove: vi.fn() },
+  });
   const release = Promise.withResolvers<void>();
   const configure = vi.fn(async (_id, requested: DesktopPack) => {
     if (requested === "xfce") await release.promise;

@@ -10,9 +10,11 @@ import { VmEngineAssets } from "./providers/runtime/vm-engine-assets.js";
 import { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
 import { DeviceChannels } from "./device-channels.js";
 import fastifyWebsocket from "@fastify/websocket";
-import { DeviceDesktop } from "./remote/device-desktop.js";
+import { DeviceDesktop, DeviceTargets } from "@hitchlet/device-remote";
+import { NativeDesktopTransport } from "./remote/device-desktop.js";
+import { deviceSessionPorts } from "./sqlite/device-session.js";
 import { DockerVncTools } from "./providers/runtime/runtime-tool-packs.js";
-import { RemoteTargets } from "./remote/targets.js";
+import { RemoteTargets } from "../workflows/manage-remote/targets.js";
 import { registerRemoteRoutes } from "./remote/routes.js";
 import { ArtifactSources, NativeOciRegistry } from "@hitchlet/images";
 import { SQLiteArtifactSourceStore } from "@hitchlet/sqlite/images";
@@ -567,9 +569,10 @@ export async function buildApp(
       if (!row) throw new Error("Controller installation not initialized");
       return row.installation_id;
     };
+    const retirementStore = new SQLiteHostRetirementStore(runtime.storage);
     const retirement = runtime.secrets
       ? new HostRetirementService(
-          new SQLiteHostRetirementStore(runtime.storage),
+          retirementStore,
           enrollmentStore,
           runtime.secrets,
           enrollmentSsh.closeManagementSessions.bind(enrollmentSsh),
@@ -1059,8 +1062,8 @@ export async function buildApp(
     });
     if (config.HITCHLET_DEVICE_BIN_DIR)
       registerDeviceChannelRoutes(app, {
-        enrollments: enrollmentStore,
-        profiles: systemProfileStore,
+        deviceInventory: enrollmentStore.deviceInventory.bind(enrollmentStore),
+        session: deviceSessionPorts(enrollmentStore, systemProfileStore),
         binaryDirectory: config.HITCHLET_DEVICE_BIN_DIR,
         ...(vmEngineAssets ? { vmEngineAssets } : {}),
         ...(desktopAssets ? { desktopAssets } : {}),
@@ -1720,14 +1723,21 @@ export async function buildApp(
             request.routeOptions.url,
           ) === true,
       );
+    const findMachine = (id: string) => enrollmentStore.find(id, "machine");
     const desktop = runtime.secrets
-      ? new DeviceDesktop(
-          enrollmentStore,
-          enrollmentSsh,
-          runtime.secrets,
-          deviceChannels,
-        )
+      ? new DeviceDesktop({
+          findMachine,
+          secrets: runtime.secrets,
+          channels: deviceChannels,
+          transport: new NativeDesktopTransport(enrollmentSsh),
+        })
       : undefined;
+    const deviceTargets = new DeviceTargets({
+      findMachine,
+      listDevices: retirementStore.list.bind(retirementStore),
+      isAdmin: hasFullAdminAccess,
+      ...(desktop ? { desktop } : {}),
+    });
     const leaseRemote =
       directDocker && runtime.secrets
         ? new LeaseRemoteServices(
@@ -1747,13 +1757,10 @@ export async function buildApp(
       app,
       identify,
       new RemoteTargets(
-        enrollmentStore,
-        new SQLiteHostRetirementStore(runtime.storage),
+        deviceTargets,
         createTicketQueries(runtime.storage),
         leaseAccess,
-        hasFullAdminAccess,
         !!runtime.secrets,
-        desktop,
         leaseRemote,
       ),
       access,

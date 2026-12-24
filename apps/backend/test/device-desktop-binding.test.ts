@@ -1,8 +1,9 @@
 import { PassThrough } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
-import { DeviceDesktop } from "../src/bootstrap/remote/device-desktop.js";
-import { RemoteTargets } from "../src/bootstrap/remote/targets.js";
+import { DeviceDesktop, DeviceTargets } from "@hitchlet/device-remote";
+import { NativeDesktopTransport } from "../src/bootstrap/remote/device-desktop.js";
+import { RemoteTargets } from "../src/workflows/manage-remote/targets.js";
 import type { Principal } from "../src/entrypoints/http/http-authenticator.js";
 
 const id = "109465ec-e723-4cab-b085-f6958c26b32a";
@@ -31,36 +32,37 @@ it("opens a fresh Go device's desktop and reconnects without an SSH attachment",
   let bound = false;
   const ssh = new HostEnrollmentSshConnection();
   const sshStream = vi.spyOn(ssh, "managedLinuxStream");
-  const channels: NonNullable<ConstructorParameters<typeof DeviceDesktop>[3]> =
-    {
-      commandState: () => "ready",
-      call: async (_id, command, _signal, { request, decode }) => {
-        expect(command(id)).toMatchObject({ type: "device.desktop.managed" });
-        expect(request).not.toHaveProperty("account");
-        if ("action" in request && request.action === "enable") {
-          expect(request).toHaveProperty("password", expect.any(String));
-          bound = true;
-        }
-        return decode(
-          bound
-            ? { state: "ready", port: 5900, account }
-            : { state: "available" },
-        );
-      },
-      openStream: async (_id, command, _signal, use) => {
-        expect(command(id)).toMatchObject({
-          type: "device.desktop.relay",
-          port: 5900,
-        });
-        const socket = new PassThrough();
-        socket.write("RFB 003.008\n");
-        return use(socket);
-      },
-    };
-  const desktop = new DeviceDesktop(
-    store,
-    ssh,
-    {
+  const channels: NonNullable<
+    ConstructorParameters<typeof DeviceDesktop>[0]["channels"]
+  > = {
+    commandState: () => "ready",
+    call: async (_id, command, _signal, { request, decode }) => {
+      expect(command(id)).toMatchObject({ type: "device.desktop.managed" });
+      expect(request).not.toHaveProperty("account");
+      if ("action" in request && request.action === "enable") {
+        expect(request).toHaveProperty("password", expect.any(String));
+        bound = true;
+      }
+      return decode(
+        bound
+          ? { state: "ready", port: 5900, account }
+          : { state: "available" },
+      );
+    },
+    openStream: async (_id, command, _signal, use) => {
+      expect(command(id)).toMatchObject({
+        type: "device.desktop.relay",
+        port: 5900,
+      });
+      const socket = new PassThrough();
+      socket.write("RFB 003.008\n");
+      return use(socket);
+    },
+  };
+  const desktop = new DeviceDesktop({
+    findMachine: store.find,
+    transport: new NativeDesktopTransport(ssh),
+    secrets: {
       get: async (ref) => {
         const current = secrets.get(ref);
         if (current === undefined) throw new Error("Missing secret");
@@ -76,11 +78,13 @@ it("opens a fresh Go device's desktop and reconnects without an SSH attachment",
       },
     },
     channels,
-  );
+  });
   const remote = new RemoteTargets(
-    store,
-    {
-      list: async () => [
+    new DeviceTargets({
+      findMachine: store.find,
+      isAdmin: () => true,
+      desktop,
+      listDevices: async () => [
         {
           machineId: id,
           state: "registered",
@@ -90,12 +94,10 @@ it("opens a fresh Go device's desktop and reconnects without an SSH attachment",
           pendingAllocations: 0,
         },
       ],
-    },
+    }),
     { list: vi.fn() },
     { readLeaseAccessContext: vi.fn() },
-    () => true,
     false,
-    desktop,
   );
 
   expect(await remote.desktopSetupProtocol(actor, id)).toBe("vnc");
