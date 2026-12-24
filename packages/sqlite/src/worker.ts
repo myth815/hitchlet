@@ -1,3 +1,4 @@
+import { hostPowerPermitsDelivery } from "@hitchlet/inventory";
 import Database from "better-sqlite3";
 import {
   readFile,
@@ -11,6 +12,10 @@ import { fileURLToPath } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
 import { dirname, join } from "node:path";
 import { commitFoundationTicket } from "./foundation-ticket-commit.js";
+import {
+  archiveUnusedEnrollmentSecrets,
+  rebuildNodesForRetirement,
+} from "./host-enrollment-migration.js";
 import type { Command, Request, Reply, Statement } from "./protocol.js";
 
 if (!parentPort) throw new Error("Storage worker requires a parent port");
@@ -23,7 +28,7 @@ import {
   migrateDockerExecution,
 } from "./docker-execution-migration.js";
 
-const storageSchemaVersion: number = 24;
+const storageSchemaVersion: number = 50;
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -94,6 +99,19 @@ function execute(statement: Statement): unknown {
 async function open(): Promise<void> {
   db = new Database(dbPath, { timeout: 5000 });
   db.defaultSafeIntegers(true);
+  db.function(
+    "hitchlet_host_allows_delivery",
+    { deterministic: true },
+    (lifecycle, observation, seen, now) =>
+      Number(
+        hostPowerPermitsDelivery(
+          String(lifecycle),
+          String(observation),
+          seen === null ? null : Number(seen),
+          Number(now),
+        ),
+      ),
+  );
   db.pragma("foreign_keys = ON");
   db.pragma("busy_timeout = 5000");
   const mode = db.pragma("journal_mode = WAL", { simple: true });
@@ -483,12 +501,23 @@ async function open(): Promise<void> {
       )
       .get() as { version: bigint };
   }
+  // The released Phase 1 ledger and the device branch independently used 23/24.
+  // Their physical changes survive; only free the conflicting version markers.
+  if (applied?.version === 23n || applied?.version === 24n) {
+    const normalized = db.prepare(`
+      DELETE FROM schema_migrations WHERE
+        (version=23 AND description='Durable lease tool unmount operations')
+        OR (version=24 AND description='Retire the Docker image-store gate on allocation')
+    `).run();
+    if (normalized.changes > 0)
+      applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };
+  }
   if (applied?.version === 22n) {
     db.exec(
       await readFile(
         join(
           dirname(fileURLToPath(import.meta.url)),
-          "migrations/023-ticket-tool-unmounts.sql",
+          "migrations/023-lease-monitoring.sql",
         ),
         "utf8",
       ),
@@ -504,7 +533,7 @@ async function open(): Promise<void> {
       await readFile(
         join(
           dirname(fileURLToPath(import.meta.url)),
-          "migrations/024-retire-docker-allocation-disk-gate.sql",
+          "migrations/024-profile-clock-and-events.sql",
         ),
         "utf8",
       ),
@@ -514,6 +543,369 @@ async function open(): Promise<void> {
         "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
       )
       .get() as { version: bigint };
+  }
+  if (applied?.version === 24n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/025-profile-pending-reopen.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 25n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/026-profile-disabled-at.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 26n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/027-profile-oom-precision.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 27n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/028-system-profiles.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 28n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/030-direct-host-enrollment.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 30n) {
+    const statement = await readFile(
+      join(
+        dirname(fileURLToPath(import.meta.url)),
+        "migrations/031-machine-display-names.sql",
+      ),
+      "utf8",
+    );
+    const connection = db;
+    connection.pragma("foreign_keys = OFF");
+    connection.pragma("legacy_alter_table = ON");
+    try {
+      connection
+        .transaction(() => {
+          connection.exec(statement);
+          if (connection.prepare("PRAGMA foreign_key_check").get())
+            throw new Error(
+              "Machine display name migration broke a foreign key",
+            );
+        })
+        .immediate();
+    } finally {
+      connection.pragma("legacy_alter_table = OFF");
+      connection.pragma("foreign_keys = ON");
+    }
+    applied = connection
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 31n) {
+    db.exec(
+      await readFile(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "migrations/032-remove-enrollment-progress.sql",
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 32n) {
+    const statement = await readFile(
+      join(
+        dirname(fileURLToPath(import.meta.url)),
+        "migrations/033-retire-legacy-host-enrollment.sql",
+      ),
+      "utf8",
+    );
+    await archiveUnusedEnrollmentSecrets(db, dirname(dbPath));
+    db.exec(statement);
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 33n) {
+    const statement = await readFile(
+      new URL("./migrations/034-host-retirement.sql", import.meta.url),
+      "utf8",
+    );
+    const connection = db;
+    connection.pragma("foreign_keys = OFF");
+    connection.pragma("legacy_alter_table = ON");
+    try {
+      connection
+        .transaction(() => {
+          rebuildNodesForRetirement(connection);
+          connection.exec(statement);
+          if (connection.prepare("PRAGMA foreign_key_check").get())
+            throw new Error("Host retirement migration broke a foreign key");
+        })
+        .immediate();
+    } finally {
+      connection.pragma("legacy_alter_table = OFF");
+      connection.pragma("foreign_keys = ON");
+    }
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 34n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/035-host-capacity-recovery.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 35n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/036-device-channel.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 36n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/037-engine-installations.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 37n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/038-no-nested-vms.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 38n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/039-controller-address.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 39n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/040-environment-power.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 40n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/041-power-evidence.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 41n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/042-smart-plugs.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 42n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/043-smart-plug-providers.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 43n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/044-ac-recovery.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 44n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/045-device-admission.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 45n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/046-consumer-remote.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 46n) {
+    db.exec(
+      await readFile(
+        new URL("./migrations/047-desktop-packs.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  if (applied?.version === 47n) {
+    db.exec(
+      await readFile(
+        new URL(
+          "./migrations/048-lease-profile-event-cursor.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+    applied = db
+      .prepare(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      )
+      .get() as { version: bigint };
+  }
+  for (const [version, migration] of [
+    [48n, "049-ticket-tool-unmounts.sql"],
+    [49n, "050-retire-docker-allocation-disk-gate.sql"],
+  ] as const) {
+    if (applied?.version !== version) continue;
+    db.exec(await readFile(new URL("./migrations/" + migration, import.meta.url), "utf8"));
+    applied = db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get() as { version: bigint };
   }
   if (applied?.version !== BigInt(storageSchemaVersion))
     throw new Error(

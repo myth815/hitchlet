@@ -53,7 +53,6 @@ it("qualifies NAT with resource/SSH/cleanup evidence without firewall or IPv6 cl
     expiresAt: new Date(now + 60_000).toISOString(),
     admissionMode: "constant_online_manual_inventory",
     offline: false,
-    powerEnabled: false,
     cpuHardLimit: "verified",
     memoryHardLimit: "verified",
     capabilityFingerprint: "a".repeat(64),

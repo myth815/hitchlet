@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/copy-host-assets.mjs",
+    "build": "node ../../scripts/clean-package-dist.mjs @hitchlet/runtime-agent && tsc -p tsconfig.json && node scripts/copy-host-assets.mjs",
     "typecheck": "pnpm --filter @hitchlet/runtime-agent^... build && tsc --noEmit -p tsconfig.json",
     "test": "pnpm --filter @hitchlet/runtime-agent... build && vitest run"
   },

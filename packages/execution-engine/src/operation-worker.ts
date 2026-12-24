@@ -73,6 +73,8 @@ export interface OperationWorkerOptions
   readonly cleanupLane?: AbortSignal;
   /** When set, the independent integrity lane owns observation and shutdown. */
   readonly integrityLane?: AbortSignal;
+  /** Optional execution slots for independent native audit reads. */
+  readonly observations?: import("@hitchlet/contracts/observation-execution").ObservationExecution;
 }
 
 /** Cross-domain effects composed by the application with its atomic transactions. */
@@ -182,6 +184,16 @@ export class OperationWorker
    */
   public async reconcile(): Promise<number>
   {
+    const worked: number = await this.reconcileOperations();
+    return worked + await this.reconcileIntegrityAudits();
+  }
+
+  /**
+   * Advances durable native operations independently of background integrity sampling.
+   * @returns Number of claimed operations.
+   */
+  public async reconcileOperations(): Promise<number>
+  {
     const due: readonly string[] = await this.dependencies.store.dueOperations(
       this.options.installationId,
       this.options.controllerEpoch ?? 1,
@@ -233,6 +245,7 @@ export class OperationWorker
       this.inspect.bind(this),
       this.dependencies.lifecycle.reportResourceLost.bind(this.dependencies.lifecycle),
       this.options.integrityLane,
+      this.options.observations,
     );
     return pass.reconcile();
   }
@@ -697,6 +710,9 @@ export class OperationWorker
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),
         destroy: this.options.execution.destroy.bind(this.options.execution),
+        ...(this.options.execution.reconcileMissingParent
+          ? { reconcileMissingParent: this.options.execution.reconcileMissingParent.bind(this.options.execution) }
+          : {}),
         defer: (reason: string | undefined) => this.defer(op, token, reason),
       },
     );
@@ -714,7 +730,17 @@ export class OperationWorker
         unknownCreateEffects: this.dependencies.store.unknownCreateEffects.bind(
           this.dependencies.store,
         ),
-        finishCleanup: this.dependencies.lifecycle.finishEnvironmentCleanup.bind(this.dependencies.lifecycle),
+        finishCleanup: async (input: CleanupCompletion): Promise<void> =>
+        {
+          const retiredAccessSecretRef: string | undefined =
+            baseCleanupPlan && recovery.evidence.containment === undefined
+              ? await this.options.execution.retireAccessMaterial?.(baseCleanupPlan)
+              : undefined;
+          await this.dependencies.lifecycle.finishEnvironmentCleanup({
+            ...input,
+            ...(retiredAccessSecretRef === undefined ? {} : { retiredAccessSecretRef }),
+          });
+        },
       },
       {
         cleanupEvidence: recovery.evidence,
@@ -758,11 +784,19 @@ export class OperationWorker
     const attempt: number = op.attemptCount;
     const previousRestarts: unknown = op.result.dockerRestartAttempts;
     const restartAttempts: number = typeof previousRestarts === "number" ? previousRestarts + 1 : 1;
+    const mode: string | undefined = executionMode(op.intent);
+    const provisionDeadline: number | undefined =
+      (mode === "hyperv" || mode === "tart") && op.kind === "allocation.provision" &&
+      creationJournalRequired(op.result) && op.desiredState === "present" &&
+      op.controlVersion === op.allocationControlVersion && op.deadlineMs !== null && op.deadlineMs > now
+        ? op.deadlineMs
+        : undefined;
     const decision: ReturnType<typeof OperationRecovery.defer> = OperationRecovery.defer(
       dockerRecovery === "restart" ? restartAttempts : attempt,
       now,
       diagnostic,
       readinessDeadline,
+      provisionDeadline,
     );
     const retryAtMs: number | null = dockerRecovery === "restart" && (op.deadlineMs === null || decision.nextCheckAtMs < op.deadlineMs)
       ? decision.nextCheckAtMs

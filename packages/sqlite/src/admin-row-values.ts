@@ -40,8 +40,8 @@ export function nullableString(value: unknown) {
 }
 export function projectEvidence(value: string) {
   const e = parseJson(value);
-  if (e.transport !== "ssh")
-    throw new TypeError("Docker evidence requires native SSH");
+  if (e.transport !== "ssh" && e.transport !== "device")
+    throw new TypeError("Docker evidence requires a native connection");
   return {
     engineId: str(e.engineId),
     dockerVersion: str(e.dockerVersion),
@@ -49,7 +49,8 @@ export function projectEvidence(value: string) {
     minimumApiVersion: str(e.minimumApiVersion),
     os: str(e.os),
     architecture: str(e.architecture),
-    transport: "ssh" as const,
+    transport:
+      e.transport === "device" ? ("device" as const) : ("ssh" as const),
     ...(e.distribution === "Colima" || e.distribution === "Docker Desktop"
       ? { distribution: e.distribution }
       : {}),
@@ -100,7 +101,9 @@ export function projectCapabilities(value: string, now = Date.now()) {
       ? c.resourceKinds.filter((x) => x === "container" || x === "vm")
       : [],
     supportedAccess: Array.isArray(c.supportedAccess)
-      ? c.supportedAccess.filter((x) => x === "ssh" || x === "rdp")
+      ? c.supportedAccess.filter(
+          (x) => x === "ssh" || x === "rdp" || x === "vnc",
+        )
       : [],
   };
 }

@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+pack=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+. "$pack/bin/environment"
+
+export DISPLAY=$1
+port=$2
+local_only=$3
+password=$4
+state=$5
+geometry=$6
+export XAUTHORITY="$state/Xauthority"
+umask 077
+cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+touch "$XAUTHORITY"
+"$pack/bin/xauth" add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie"
+
+LD_PRELOAD="$HITCHLET_VNC_XKB_HELPER" "$pack/bin/Xtigervnc" "$DISPLAY" -rfbport "$port" \
+    -localhost "$local_only" -SecurityTypes VncAuth -PasswordFile "$password" \
+    -auth "$XAUTHORITY" -geometry "$geometry" -depth 24 -nolisten tcp \
+    -xkbdir "$pack/share/X11/xkb" -fp "$HITCHLET_VNC_FONTS" &
+server=$!
+ready=false
+for attempt in 1 2 3 4 5; do
+    kill -0 "$server"
+    if timeout 1 "$pack/bin/xdpyinfo" >/dev/null 2>&1; then
+        ready=true
+        break
+    fi
+    sleep 1
+done
+test "$ready" = true
+export XDG_RUNTIME_DIR="$state/runtime" XDG_CONFIG_HOME="$state/config" XDG_CACHE_HOME="$state/cache"
+export XDG_DATA_HOME="$state/data" XDG_STATE_HOME="$state/state"
+mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+"$pack/bin/dbus-daemon" --nofork --config-file="$pack/etc/session.conf" \
+    --address="$DBUS_SESSION_BUS_ADDRESS" &
+bus=$!
+for attempt in 1 2 3 4 5; do
+    kill -0 "$bus"
+    test -S "$XDG_RUNTIME_DIR/bus" && break
+    sleep 0.2
+done
+test -S "$XDG_RUNTIME_DIR/bus"
+export XDG_SESSION_TYPE=x11
+children="$server $bus"
+start_component() {
+    program=$1
+    shift
+    "$pack/bin/$program" "$@" &
+    children="$children $!"
+}
+. "$pack/bin/desktop-profile"
+sleep 2
+kill -0 $children
+touch "$state/ready"
+while sleep 2; do
+    kill -0 $children || exit 1
+done

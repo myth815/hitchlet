@@ -1,5 +1,12 @@
+import { LeaseRemoteSessions } from "./DeviceRemoteDesktop.js";
+import { SmartPlugs } from "./SmartPlugs.js";
+import {
+  ArchivedHostCleanup,
+  HostEnrollmentPanel,
+} from "./HostEnrollmentPanel.js";
+import { ControllerAddressSettings } from "./ControllerAddressSettings.js";
 import { PublicCloudPanel } from "./PublicCloudPanel.js";
-import { ArtifactSourceSettings } from "./ArtifactSourcesWorkspace.js";
+import { LeasePerformance } from "./LeasePerformance.js";
 import React from "react";
 import {
   ComputeClientError,
@@ -27,7 +34,6 @@ import {
 import {
   hitchletRootKey,
   installationRoot,
-  privateCloudKey,
   resourceTopology,
   type TopologyEntry,
 } from "./resource-topology-model.js";
@@ -194,6 +200,9 @@ export function TicketEnvironmentSection({
           </dl>
           <EnvironmentStorage entry={entry} />
         </>
+      ) : null}
+      {environmentId ? (
+        <LeasePerformance key={ticketId} client={client} ticketId={ticketId} />
       ) : null}
     </section>
   );
@@ -561,6 +570,29 @@ function EnvironmentDetail({
         <h3>存储</h3>
         <EnvironmentStorage entry={entry} />
       </section>
+      {entry.provider === "docker" &&
+      !returned &&
+      entry.ticketId &&
+      entry.ticketConsumerId === principal.consumerId &&
+      principal.role !== "viewer" &&
+      principal.scopes.includes("tickets:write") ? (
+        <>
+          <LeaseRemoteSessions
+            client={client.remote}
+            ticketId={entry.ticketId}
+            navigate={navigate}
+            connected
+          />
+        </>
+      ) : null}
+      {allowTopology && entry.ticketId ? (
+        <LeasePerformance
+          key={entry.ticketId}
+          client={client}
+          ticketId={entry.ticketId}
+          readOnly
+        />
+      ) : null}
       {entry.latestOperation ? (
         <section className="workbench-section">
           <h3>最近操作</h3>
@@ -575,12 +607,11 @@ function EnvironmentDetail({
   );
 }
 
-/** Keeps graph selection and creation actions available on refresh and through browser history. */
-function resourceHref(key: string | null, addMachine = false): string {
+/** Keeps graph selection available on refresh and through browser history. */
+function resourceHref(key: string | null): string {
   return workspaceHref("environments", null, {
     view: "topology",
     resource: key,
-    action: addMachine ? "add-machine" : null,
   });
 }
 
@@ -617,29 +648,114 @@ function visibleResources(
   return visible;
 }
 
+/** Shows the installation's connection and inventory counts in one place. */
+function InstallationOverview({
+  client,
+  connection,
+  registeredDevices,
+  refreshTopology,
+  onUnauthorized,
+}: {
+  readonly client: HitchletClient;
+  readonly connection: HitchletConnection;
+  readonly registeredDevices: number | undefined;
+  readonly refreshTopology: () => Promise<void>;
+  readonly onUnauthorized: (error: ComputeClientError) => void;
+}) {
+  const load = React.useCallback(
+    () =>
+      client.admin.management
+        .overview()
+        .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
+    [client, onUnauthorized],
+  );
+  const overview = useManagementRead(load);
+  const inventory = overview.data?.initialization;
+  const deviceCount = inventory?.machines ?? registeredDevices;
+  return (
+    <section aria-label="资源概况">
+      <div className="workbench-toolbar">
+        <h3>资源概况</h3>
+        <button
+          type="button"
+          className="quiet-button"
+          onClick={() =>
+            void Promise.all([overview.refresh(), refreshTopology()])
+          }
+        >
+          刷新状态
+        </button>
+      </div>
+      <dl className="workbench-facts">
+        <div>
+          <dt>连接</dt>
+          <dd>
+            {
+              {
+                connecting: "连接中",
+                connected: "已连接",
+                unavailable: "暂不可达",
+              }[connection]
+            }
+          </dd>
+        </div>
+        {deviceCount !== undefined ? (
+          <div>
+            <dt>已登记设备</dt>
+            <dd>{deviceCount} 台</dd>
+          </div>
+        ) : null}
+        {inventory ? (
+          <>
+            <div>
+              <dt>运行节点</dt>
+              <dd>{inventory.nodes}</dd>
+            </div>
+            <div>
+              <dt>后端连接</dt>
+              <dd>{inventory.connections}</dd>
+            </div>
+            <div>
+              <dt>已发布镜像版本</dt>
+              <dd>{inventory.publishedVersions}</dd>
+            </div>
+          </>
+        ) : null}
+      </dl>
+      {overview.error ? (
+        <p className="error-inline" role="alert">
+          {overview.data ? "实时更新断开，当前显示上次读取的数据。" : null}
+          {overview.error}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 /** Display authoritative host and child claims and keep maintenance in the environment page. */
 export function TopologyWorkspace({
+  visible: isVisible = true,
   client,
   route,
   navigate,
   connection,
   canWrite,
+  consumerId,
   refreshRevision,
   nodeActions,
   rootActions,
   onUnauthorized,
 }: {
+  visible?: boolean;
   client: HitchletClient;
   route: WorkspaceRoute;
   navigate: Navigate;
   connection: HitchletConnection;
   canWrite: boolean;
+  consumerId?: string | undefined;
   refreshRevision: number;
   onUnauthorized: (error: ComputeClientError) => void;
-  rootActions?: (
-    onMachineCreated: ((id: string) => void) | undefined,
-    connected: boolean,
-  ) => React.ReactNode;
+  rootActions?: (connected: boolean) => React.ReactNode;
   nodeActions?: (
     nodeId: string,
     onTopologyRefresh: () => Promise<void>,
@@ -660,6 +776,18 @@ export function TopologyWorkspace({
         .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
     [client, onUnauthorized],
   );
+  const loadRetirements = React.useCallback(
+    () =>
+      canWrite
+        ? client.admin.inventory
+            .hostRetirements()
+            .catch((error: unknown) =>
+              rethrowUnauthorized(error, onUnauthorized),
+            )
+        : Promise.resolve([]),
+    [client, canWrite, onUnauthorized],
+  );
+  const retirements = useManagementRead(loadRetirements);
   const snapshot = useManagementRead(load);
   const cloud = useManagementRead(loadCloud);
   React.useEffect(() => {
@@ -668,8 +796,8 @@ export function TopologyWorkspace({
   const machines = snapshot.data ?? noMachines;
   const accounts = cloud.data?.accounts ?? noCloudAccounts;
   const { entries: items, returnedKeys } = React.useMemo(
-    () => resourceTopology(machines, cloud.data),
-    [machines, cloud.data],
+    () => resourceTopology(machines, cloud.data, retirements.data ?? undefined),
+    [machines, cloud.data, retirements.data],
   );
   const itemsByKey = React.useMemo(
     () => new Map(items.map((item) => [item.key, item])),
@@ -708,8 +836,17 @@ export function TopologyWorkspace({
   const selectedKey =
     requestedKey ??
     oldSelection?.key ??
-    (route.view === "maintenance" ? hitchletRootKey : null);
+    (route.view === "maintenance" || route.view === "artifact-sources"
+      ? hitchletRootKey
+      : null);
   const selection = selectedKey ? itemsByKey.get(selectedKey) : undefined;
+  const retirement =
+    selection?.kind === "machine" || selection?.kind === "retired-host"
+      ? retirements.data?.find((host) => host.machineId === selection.id)
+      : undefined;
+  const refreshRetirements = React.useCallback(async () => {
+    await Promise.all([retirements.refresh(), snapshot.refresh()]);
+  }, [retirements.refresh, snapshot.refresh]);
   const returnedRequest = returnedKeys.has(
     resourceKey ??
       (route.allocationId
@@ -728,7 +865,10 @@ export function TopologyWorkspace({
           entry.dependencyTree.some((item) => item.key === selection?.key),
         )
       : undefined;
-  const addMachine = selection?.kind === "installation" && route.addMachine;
+  const installationTab =
+    route.view === "maintenance" || route.view === "artifact-sources"
+      ? "config"
+      : "info";
   const connected = connection === "connected";
   const connectionReady = connected && !snapshot.error;
   const [expanded, setExpanded] = React.useState<ReadonlySet<string>>(
@@ -749,13 +889,6 @@ export function TopologyWorkspace({
     () => visibleResources(children, expanded),
     [children, expanded],
   );
-  const creationActive = React.useRef(false);
-  React.useLayoutEffect(() => {
-    creationActive.current = addMachine;
-    return () => {
-      creationActive.current = false;
-    };
-  }, [addMachine]);
 
   function toggle(key: string): void {
     if (expanded.has(key) && ancestors.has(key)) navigate(resourceHref(key));
@@ -767,33 +900,24 @@ export function TopologyWorkspace({
     });
   }
 
-  function created(id: string): void {
-    void snapshot.refresh();
-    if (!creationActive.current) return;
-    setExpanded(
-      (current) => new Set([...current, hitchletRootKey, privateCloudKey]),
-    );
-    navigate(resourceHref(`machine:${id}`));
-  }
-
   return (
-    <div className="resource-workspace" data-inspector-open={!!selection}>
+    <div
+      className="resource-workspace"
+      data-inspector-open={!!selection}
+      hidden={!isVisible}
+    >
       <section className="resource-canvas" aria-label="资源拓扑">
         <ResourceTopologyCanvas
           items={visible}
           connection={snapshot.error ? "unavailable" : connection}
           selected={selection?.key ?? null}
-          hrefFor={(item) => resourceHref(item.key)}
+          hrefFor={(item) =>
+            item.kind === "retired-hosts" ? null : resourceHref(item.key)
+          }
           navigate={navigate}
           branches={branches}
           expanded={expanded}
           onToggle={toggle}
-          {...(rootActions && canWrite
-            ? {
-                onAddMachine: () =>
-                  navigate(resourceHref(hitchletRootKey, true)),
-              }
-            : {})}
         />
         <div className="resource-canvas-toolbar">
           <details className="resource-canvas-menu">
@@ -868,58 +992,35 @@ export function TopologyWorkspace({
       </section>
       {selection?.kind === "installation" ? (
         <ResourceInspector
-          title={addMachine ? "添加设备" : "Hitchlet"}
+          title="Hitchlet"
           onClose={() => navigate(resourceHref(null))}
         >
           <InspectorSections
-            key={
-              addMachine
-                ? "add-machine"
-                : route.view === "maintenance"
-                  ? "maintenance"
-                  : "installation"
-            }
-            initial={
-              addMachine || route.view === "maintenance" ? "config" : "info"
-            }
+            key={route.view ?? installationTab}
+            initial={installationTab}
             sections={[
               {
                 id: "info",
                 content: (
-                  <dl className="workbench-facts">
-                    <div>
-                      <dt>连接</dt>
-                      <dd>
-                        {
-                          {
-                            connecting: "连接中",
-                            connected: "已连接",
-                            unavailable: "暂不可达",
-                          }[connection]
-                        }
-                      </dd>
-                    </div>
-                    {snapshot.data ? (
-                      <div>
-                        <dt>已登记设备</dt>
-                        <dd>{machines.length} 台</dd>
-                      </div>
-                    ) : null}
-                  </dl>
+                  <InstallationOverview
+                    client={client}
+                    connection={connection}
+                    registeredDevices={snapshot.data?.length}
+                    refreshTopology={snapshot.refresh}
+                    onUnauthorized={onUnauthorized}
+                  />
                 ),
               },
               {
                 id: "config",
                 content: (
                   <>
-                    {!addMachine ? (
-                      <ArtifactSourceSettings
-                        client={client.artifactSources}
-                        disabled={!canWrite}
-                        onUnauthorized={onUnauthorized}
-                      />
-                    ) : null}
-                    {rootActions?.(addMachine ? created : undefined, connected)}
+                    <ControllerAddressSettings
+                      client={client}
+                      disabled={!canWrite || !connected}
+                      onUnauthorized={onUnauthorized}
+                    />
+                    {rootActions?.(connected)}
                   </>
                 ),
               },
@@ -986,6 +1087,8 @@ export function TopologyWorkspace({
           onClose={() => navigate(resourceHref(null))}
         >
           <InspectorSections
+            key={selection.key}
+            initial="info"
             sections={[
               {
                 id: "info",
@@ -1002,7 +1105,36 @@ export function TopologyWorkspace({
                   <Observation at={snapshot.at} error={snapshot.error} />
                 ),
               },
+              {
+                id: "register",
+                content: (
+                  <HostEnrollmentPanel
+                    client={client}
+                    disabled={!canWrite || !connected}
+                  />
+                ),
+              },
+              {
+                id: "peripherals",
+                content: (
+                  <SmartPlugs
+                    inventory={client.admin.inventory}
+                    disabled={!canWrite || !connected}
+                  />
+                ),
+              },
             ]}
+          />
+        </ResourceInspector>
+      ) : selection?.kind === "retired-host" && retirement ? (
+        <ResourceInspector
+          title={selection.name}
+          onClose={() => navigate(resourceHref(null))}
+        >
+          <ArchivedHostCleanup
+            key={retirement.machineId}
+            host={retirement}
+            disabled={!connectionReady}
           />
         </ResourceInspector>
       ) : machine && selection && "claimed" in selection ? (
@@ -1013,9 +1145,12 @@ export function TopologyWorkspace({
           selection={selection}
           navigate={navigate}
           canWrite={canWrite}
+          consumerId={consumerId}
           connected={connectionReady}
           refreshRevision={refreshRevision}
           refreshTopology={snapshot.refresh}
+          retirement={retirement}
+          refreshRetirements={refreshRetirements}
           onUnauthorized={onUnauthorized}
           onClose={() => navigate(resourceHref(null))}
           onEngineRegistered={() => {

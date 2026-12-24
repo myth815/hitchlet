@@ -3,15 +3,13 @@ import { dockerCapabilityMatches, validAttestedCapability } from "@hitchlet/inve
 
 describe("provider attestation", () =>
 {
-    it("binds Docker evidence to the revision, Engine, provider version and all budget dimensions", () =>
+    it("binds Docker evidence to the revision, Engine, provider version", () =>
     {
         const connectionRevisionId: string = "revision";
         const engineId: string = "engine";
         const capacity: Record<string, unknown> = { cpuMillis: 1000, memoryMiB: 2048, scratchMiB: 3000 };
         const value: Record<string, unknown> = {
-            admissionMode: "observed_host",
             offline: false,
-            powerEnabled: false,
             connectionRevisionId,
             engineId,
             cpuHardLimit: "verified",
@@ -33,19 +31,12 @@ describe("provider attestation", () =>
             engineId,
             architecture: "amd64",
             providerEvidence: { dockerVersion: "29.1.3", transport: "ssh" },
-            capacity,
         };
 
         expect(validAttestedCapability(value)).toBe(true);
         expect(dockerCapabilityMatches(value, binding)).toBe(true);
         expect(
             dockerCapabilityMatches(value, { ...binding, engineId: "new" }),
-        ).toBe(false);
-        expect(
-            dockerCapabilityMatches(value, {
-                ...binding,
-                capacity: { ...capacity, scratchMiB: 3001 },
-            }),
         ).toBe(false);
     });
 });

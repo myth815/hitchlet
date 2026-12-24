@@ -10,6 +10,7 @@ import type { DockerEngineTransport } from "./docker-transport.js";
 export async function probeDirectDocker(
   transport: DockerEngineTransport,
   expectedEngineId?: string,
+  channel: DirectDockerEvidence["transport"] = "ssh",
 ): Promise<DirectDockerEvidence> {
   const [info, version, containers] = await Promise.all(
     ["info", "version", "containers/json?all=true"].map(
@@ -61,7 +62,7 @@ export async function probeDirectDocker(
   ) {
     throw new Error("Direct Docker connection reached a different Engine");
   }
-  return { ...evidence, transport: "ssh" };
+  return { ...evidence, transport: channel };
 }
 
 /**

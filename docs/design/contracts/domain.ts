@@ -89,10 +89,6 @@ export interface ConsumerQuota {
   readonly maxLifetimeSeconds: number;
 }
 
-/** D20 已实现协议以 contracts 运行时 schema 为唯一字段权威。接收时间/新鲜度在 HostSnapshotView 中。 */
-export type MachineSnapshot = import('../../../packages/contracts/src/host-observation').HostSnapshot;
-export type HostSnapshotView = import('../../../packages/contracts/src/host-agent').HostSnapshotView;
-
 /** 安装实例的稳定身份和控制权代次；初始化未完成前不得开放调度。 */
 export interface Installation {
   /** 该对象的稳定标识。 */
@@ -105,9 +101,6 @@ export interface Installation {
   readonly currentNetworkDenyRevisionId: Id;
 }
 
-/** D20 原生适配器枚举的脱敏交互会话；字段以运行时 schema 为准，锁屏/断开仍受保护。 */
-export type HumanSession = MachineSnapshot['sessions'][number];
-
 /** 完整会话枚举及人类活动观测；过期或枚举不完整必须判为 unknown。 */
 export interface HumanPresenceReport extends ObservationMetadata {
   /** 该对象的领域状态；按判别值读取对应字段。 */
@@ -115,51 +108,18 @@ export interface HumanPresenceReport extends ObservationMetadata {
   /** 会话枚举是否完整；false 时不得推断无人。 */
   readonly enumerationComplete: boolean;
   /** 完整枚举得到的脱敏交互会话。 */
-  readonly sessions: readonly HumanSession[];
   /** 近期交互活动；不替代已登录会话保护。 */
   readonly activeInteraction: boolean | 'unknown';
   /** 稳定诊断码；成功或无错误时省略。 */
   readonly errorCode?: string;
 }
 
-/** Runtime schema is authoritative; do not duplicate HumanUsePolicy fields here. */
-import type { HumanUsePolicy } from '../../../packages/contracts/src/admin';
-export type { HumanUsePolicy } from '../../../packages/contracts/src/admin';
+/** Runtime schema is authoritative; do not duplicate MachineBudget fields here. */
+import type { MachineBudget } from '../../../packages/contracts/src/admin';
+export type { MachineBudget } from '../../../packages/contracts/src/admin';
 
-/** D22a power configuration and management types come from the runtime schema authority.
- * D22a fixes dryRun=true; capability conclusions/bindings cannot assert real verification.
- * Real prepared permits, Agent receipts and MachinePowerStatus below remain D22b design only. */
-import type { PowerPolicy, PowerCapabilities } from '../../../packages/contracts/src/power';
-export type { PowerPolicy, FaultRecoveryPolicy, SmartPlugBinding, PowerCapabilities } from '../../../packages/contracts/src/power';
-
-/** 电源流程状态。off_expected 为本平台停机后的推断，off_confirmed 才有可信断电证据。 */
-export type PowerPhase = 'idle' | 'draining' | 'shutdown_requested' | 'off_expected' | 'off_confirmed' | 'unknown' | 'waking';
-
-/** 一次启停周期的持久状态，保留回执、版本与超时，防止旧停机计划影响新请求。 */
-export interface MachinePowerStatus {
-  /** 当前生命周期阶段，不能据此推断业务执行结果。 */
-  readonly phase: PowerPhase;
-  /** 本次启停周期标识；无周期时为 null。 */
-  readonly cycleId: Id | null;
-  /** 当前动作标识，避免同周期重试混淆。 */
-  readonly transitionId: Id | null;
-  /** 正常停机持久操作标识；null 表示无对应停机操作。 */
-  readonly shutdownOperationId: Id | null;
-  /** OS 已接受停机的回执引用；不是断电证据。 */
-  readonly acceptedShutdownReceiptId: Id | null;
-  /** 动作或合同被接受的服务端时间。 */
-  readonly acceptedAt: UtcTimestamp | null;
-  /** 最早可发唤醒时间；null 表示尚不可按推断唤醒。 */
-  readonly wakeNotBefore: UtcTimestamp | null;
-  /** 本周期已发送唤醒的次数。 */
-  readonly wakeAttemptCount: number;
-  /** 当前动作总截止；null 表示无活动动作。 */
-  readonly transitionDeadline: UtcTimestamp | null;
-  /** 可信带外电源证据标识；null 表示未取得。 */
-  readonly outOfBandEvidenceId: Id | null;
-  /** 最近持久状态更新时间。 */
-  readonly updatedAt: UtcTimestamp;
-}
+import type { PowerSettings, DevicePowerView } from '../../../packages/contracts/src/energy';
+export type { PowerSettings, DevicePowerView } from '../../../packages/contracts/src/energy';
 
 /** 物理资产内部模型。包含工作根、人的会话与策略，不能整体作为消费者响应。 */
 export interface Machine extends Versioned {
@@ -184,7 +144,7 @@ export interface Machine extends Versioned {
   /** 最近可信电源事实；掉线只得到 unknown。 */
   readonly observedPower: 'on' | 'sleeping' | 'off' | 'unknown';
   /** 持久电源流程状态，独立于观察事实。 */
-  readonly powerStatus: MachinePowerStatus;
+  readonly powerStatus: DevicePowerView;
   /** 机器准入/电源栅栏版本；新计划会使旧许可失效。 */
   readonly machineEpoch: number;
   /** 机器总资源；可出租预算还需扣除保留与已占用。 */
@@ -194,11 +154,9 @@ export interface Machine extends Versioned {
   /** 管理员批准的内部工作根，不能由租客覆盖。 */
   readonly approvedWorkRoots: readonly string[];
   /** 人的会话及保留预算策略。 */
-  readonly humanUsePolicy: HumanUsePolicy;
+  readonly budget: MachineBudget;
   /** 此机器独立配置的电源规则。 */
-  readonly powerPolicy: PowerPolicy;
-  /** 此机器实测的电源动作能力。 */
-  readonly powerCapabilities: PowerCapabilities;
+  readonly powerSettings: PowerSettings;
   /** 最近可信人类观测；null 不代表无人。 */
   readonly presence: HumanPresenceReport | null;
   /** 阻止关机或分配的活动 Hold 标识。 */

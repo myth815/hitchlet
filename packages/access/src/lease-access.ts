@@ -35,10 +35,27 @@ export function isLeaseAccessible(
     usage: LeaseUsagePort,
 ): facts is AccessibleLeaseFacts
 {
+    return facts.observedState === "running" && isLeaseAccessAuthorized(facts, generation, now, usage);
+}
+
+/**
+ * Checks the current Lease and grants independently of workload power.
+ * @param facts - Lease state read from the current persisted allocation.
+ * @param generation - Generation requested by the caller.
+ * @param now - Current time in milliseconds.
+ * @param usage - Lease policy responsible for first use and expiry.
+ * @returns Whether the current Lease authorizes operations on the allocation.
+ */
+export function isLeaseAccessAuthorized(
+    facts: LeaseAccessFacts,
+    generation: number,
+    now: number,
+    usage: LeaseUsagePort,
+): facts is AccessibleLeaseFacts
+{
     return (
         facts.phase === "ready" &&
         facts.desiredState === "present" &&
-        facts.observedState === "running" &&
         facts.claimedAtMs !== null &&
         Number.isSafeInteger(facts.generation) &&
         facts.generation === generation &&

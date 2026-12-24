@@ -1,5 +1,6 @@
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import type { StartupToolReceipt } from "@hitchlet/contracts";
+import { probeVnc } from "./vnc-readiness.js";
 import type { DockerEngineTransport } from "./docker-transport.js";
 import {
   buildRuntimeNetworkCommand,
@@ -51,6 +52,7 @@ import type {
   CleanupReceipt,
   CreateEffect,
   Inspection,
+  MissingParentCleanup,
   InventoryEvidence,
   OwnedResource,
   ProvisionPlan,
@@ -79,6 +81,10 @@ export type DockerAccessMaterialStore = Readonly<{
   ): Promise<
     Readonly<{ privateKey: string; publicKey: string; fingerprint: string }>
   >;
+  getOrCreateVnc?(
+    allocationId: string,
+  ): Promise<Readonly<{ password: string }>>;
+  retireVnc?(plan: ProvisionPlan): Promise<string | undefined>;
 }>;
 
 type RuntimeAccess = Readonly<{
@@ -102,6 +108,25 @@ type RuntimeAccess = Readonly<{
     action: RuntimeToolPackAction,
   ) => Promise<RuntimeToolPackResult>;
 }>;
+
+export type DockerPolicyRuntime = Pick<
+  RuntimeAccess,
+  | "engineId"
+  | "networkCidrBase"
+  | "agentId"
+  | "controllerEpoch"
+  | "effectiveDenyRevisionId"
+  | "userlandProxy"
+  | "managementDenyRules"
+  | "runtimeNetwork"
+  | "toolPackAction"
+>;
+
+export type MissingDockerParent = {
+  parentVm: MissingParentCleanup["parentVm"];
+  externalRuntime: () => DockerPolicyRuntime;
+  confirmStorageAndAuthorization(): Promise<readonly string[]>;
+};
 
 type Json = Record<string, unknown>;
 
@@ -143,6 +168,10 @@ export class DockerEngineProvider implements ExecutionPort {
     private readonly accessMaterials: DockerAccessMaterialStore,
     private readonly now = Date.now,
     private readonly checkSshReady: typeof probeSsh = probeSsh,
+    private readonly missingParent?: (
+      plan: ProvisionPlan,
+    ) => Promise<MissingDockerParent | undefined>,
+    private readonly checkVncReady: typeof probeVnc = probeVnc,
   ) {}
 
   async resolveMounts(
@@ -300,7 +329,7 @@ export class DockerEngineProvider implements ExecutionPort {
    */
   private toolPackRootAction(
     plan: ProvisionPlan,
-    runtime: RuntimeAccess,
+    runtime: DockerPolicyRuntime,
     kind: RuntimeToolPackKind.Prepare | RuntimeToolPackKind.Release,
   ): Promise<RuntimeToolPackResult> {
     if (!runtime.toolPackAction)
@@ -387,10 +416,19 @@ export class DockerEngineProvider implements ExecutionPort {
     await this.assertMounts(plan);
     await journal.assertActive?.();
     const runtime = await this.runtime(plan, true);
-    const accessMaterial =
-      plan.accessProtocol === "none"
-        ? undefined
-        : await this.accessMaterials.getOrCreate(plan.identity.allocationId);
+    const sshAccess =
+      plan.accessProtocol === "ssh"
+        ? await this.accessMaterials.getOrCreate(plan.identity.allocationId)
+        : undefined;
+    const vncAccess =
+      plan.accessProtocol === "vnc"
+        ? await this.vncAccess(plan.identity.allocationId)
+        : undefined;
+    const accessFile = sshAccess
+      ? { name: "authorized_keys", value: sshAccess.publicKey }
+      : vncAccess
+        ? { name: "vnc-password", value: vncAccess.password }
+        : undefined;
     const name = resourceName(plan);
     const labels = ownershipLabels(plan);
     const prior = await this.inspectWithRuntime(plan,runtime);
@@ -579,17 +617,14 @@ export class DockerEngineProvider implements ExecutionPort {
       );
     const existingDetail = priorContainer ? containerReadback : undefined;
     if (
-      accessMaterial &&
+      accessFile &&
       (!existingDetail || record(existingDetail.State).Running !== true)
     )
       await this.putArchive(
         runtime,
         `containers/${encodeURIComponent(containerId)}/archive?path=%2Frun%2Fhitchlet`,
-        tarFile(
-          "authorized_keys",
-          Buffer.from(`${accessMaterial.publicKey}\n`),
-        ),
-        plan,
+        tarFile(accessFile.name, Buffer.from(`${accessFile.value}\n`)),
+      plan,
       );
     const containerResource = this.owned(plan, containerId, "container", {
       name,
@@ -1424,6 +1459,7 @@ export class DockerEngineProvider implements ExecutionPort {
             memorySwapBytes: Number(record(detail.HostConfig).MemorySwap),
             hostPort: ports[0]?.hostPort ?? null,
             hostAddress: ports[0]?.hostAddress ?? null,
+            containerPort: ports[0]?.containerPort ?? null,
             ...(plan.containerGroup && member
               ? {
                   memberName: member.name,
@@ -1484,7 +1520,10 @@ export class DockerEngineProvider implements ExecutionPort {
                     containerId: resource.id,
                     protocol: "tcp" as const,
                     hostPort,
-                    containerPort: 22,
+                    containerPort:
+                      typeof resource.details?.containerPort === "number"
+                        ? resource.details.containerPort
+                        : publishedAccessPort(plan),
                     hostAddress,
                   },
                 ]
@@ -1905,6 +1944,25 @@ export class DockerEngineProvider implements ExecutionPort {
     };
     if (plan.accessProtocol === "none") return receipt;
     const ports = containerPorts(detail);
+    if (plan.accessProtocol === "vnc") {
+      const endpoint = ports.find(
+        (port) => port.containerPort === 5900 && port.protocol === "tcp",
+      );
+      if (!endpoint)
+        throw new Error("VNC endpoint has no published host binding");
+      const { password } = await this.vncAccess(plan.identity.allocationId);
+      await this.checkVncReady(runtime.accessHost, endpoint.hostPort, password);
+      return {
+        ...receipt,
+        access: {
+          host: runtime.accessHost,
+          port: endpoint.hostPort,
+          username: plan.access.account,
+          hostKeyFingerprint: null,
+          clientPublicKeyFingerprint: null,
+        },
+      };
+    }
     const ssh = ports.find(
       (port) => port.containerPort === 22 && port.protocol === "tcp",
     );
@@ -1941,6 +1999,100 @@ export class DockerEngineProvider implements ExecutionPort {
         hostKeyFingerprint: fingerprint,
         clientPublicKeyFingerprint: materials.fingerprint,
       },
+    };
+  }
+
+  async retireAccessMaterial(plan: ProvisionPlan) {
+    if (plan.accessProtocol !== "vnc") return;
+    if (!this.accessMaterials.retireVnc)
+      throw new Error("VNC allocation credential storage is unavailable");
+    return this.accessMaterials.retireVnc(plan);
+  }
+
+  private async vncAccess(allocationId: string) {
+    if (!this.accessMaterials.getOrCreateVnc)
+      throw new Error("VNC allocation credential storage is unavailable");
+    return this.accessMaterials.getOrCreateVnc(allocationId);
+  }
+
+  /** Verifies cleanup using the native parent when the original Engine no longer exists. */
+  async reconcileMissingParent(
+    plan: ProvisionPlan,
+  ): Promise<MissingParentCleanup | undefined> {
+    const lost = await this.missingParent?.(plan);
+    if (!lost) return;
+    const resources = plan.cleanupResources ?? [];
+    if (
+      resources.some(
+        (resource) =>
+          resource.kind !== "container" &&
+          resource.kind !== "network_policy" &&
+          !(resource.kind === "volume" && resource.details?.temporary === true),
+      )
+    )
+      throw new Error(
+        "Guest cleanup contains an independently owned resource without absence evidence",
+      );
+
+    let external: DockerPolicyRuntime | undefined;
+    const externalRuntime = () => (external ??= lost.externalRuntime());
+    let network: MissingParentCleanup["network"] = "guest_only";
+    const destructionReceipts: CleanupReceipt[] = [];
+    for (const resource of resources) {
+      if (resource.kind !== "network_policy" || plainBridge(plan)) {
+        destructionReceipts.push(
+          this.cleanupReceipt(plan, resource, "not_applicable"),
+        );
+      } else {
+        const runtime = externalRuntime();
+        const networkName = requiredString(
+          resource.details?.networkName,
+          "journaled Docker network name",
+        );
+        const savedPorts = Array.isArray(resource.details?.publishedPorts)
+          ? (resource.details
+              .publishedPorts as RuntimeNetworkPlan["publishedPorts"])
+          : [];
+        const previous = this.removedBridge(resource, networkName);
+        const policy = this.networkPlan(
+          plan,
+          runtime,
+          resource.id,
+          networkName,
+          [],
+          savedPorts,
+          undefined,
+          previous,
+        );
+        const removed = await this.agentCommand(
+          plan,
+          runtime,
+          policy,
+          "network.remove",
+        );
+        assertNetworkResult(removed, plan, runtime, "removed", null);
+        network = "verified_external";
+        destructionReceipts.push(
+          this.cleanupReceipt(plan, resource, "removed", removed),
+        );
+      }
+    }
+    let toolRoot: MissingParentCleanup["storage"]["toolRoot"] = "none";
+    if (hasDockerToolRoot(plan)) {
+      await this.toolPackRootAction(
+        plan,
+        externalRuntime(),
+        RuntimeToolPackKind.Release,
+      );
+      toolRoot = "verified_external";
+    }
+    const sharedGrantIds = await lost.confirmStorageAndAuthorization();
+    return {
+      parentVm: lost.parentVm,
+      network,
+      storage: { sharedGrantIds, toolRoot },
+      authorization: "revoked",
+      destructionReceipts,
     };
   }
 
@@ -2178,23 +2330,9 @@ export class DockerEngineProvider implements ExecutionPort {
         if (!hasNoAttachedEndpoints(detail))
           throw new Error("Docker bridge still has attached endpoints");
       }
-      const removeInspection: Json = detail.Id
+      const removeInspection = detail.Id
         ? detail
-        : {
-            Id: resource.id,
-            Name: networkName,
-            Options: {
-              "com.docker.network.bridge.name": resource.details?.bridgeName,
-            },
-            IPAM: {
-              Config: [
-                {
-                  Subnet: resource.details?.networkSubnet,
-                  Gateway: resource.details?.bridgeGateway,
-                },
-              ],
-            },
-          };
+        : this.removedBridge(resource, networkName);
       const agentPlan = this.networkPlan(
         plan,
         runtime,
@@ -2253,6 +2391,24 @@ export class DockerEngineProvider implements ExecutionPort {
       return this.cleanupReceipt(plan, resource, "removed", removed);
     } else throw new Error("Unsupported Docker resource ownership kind");
     return this.cleanupReceipt(plan, resource, "not_applicable");
+  }
+
+  private removedBridge(resource: OwnedResource, networkName: string): Json {
+    return {
+      Id: resource.id,
+      Name: networkName,
+      Options: {
+        "com.docker.network.bridge.name": resource.details?.bridgeName,
+      },
+      IPAM: {
+        Config: [
+          {
+            Subnet: resource.details?.networkSubnet,
+            Gateway: resource.details?.bridgeGateway,
+          },
+        ],
+      },
+    };
   }
 
   private cleanupReceipt(
@@ -2609,7 +2765,7 @@ export class DockerEngineProvider implements ExecutionPort {
 
   private networkPlan(
     plan: ProvisionPlan,
-    runtime: RuntimeAccess,
+    runtime: DockerPolicyRuntime,
     networkId: string,
     networkName: string,
     containerIds: string[],
@@ -2701,7 +2857,7 @@ export class DockerEngineProvider implements ExecutionPort {
 
   private async agentCommand(
     plan: ProvisionPlan,
-    runtime: RuntimeAccess,
+    runtime: DockerPolicyRuntime,
     network: RuntimeNetworkPlan,
     kind: RuntimeNetworkCommand["kind"],
   ): Promise<RuntimeNetworkResult> {
@@ -2794,7 +2950,7 @@ export class DockerEngineProvider implements ExecutionPort {
 function assertNetworkResult(
   result: RuntimeNetworkResult,
   plan: ProvisionPlan,
-  runtime: RuntimeAccess,
+  runtime: DockerPolicyRuntime,
   status: RuntimeNetworkResult["status"],
   hash: string | null,
 ) {
@@ -2933,6 +3089,10 @@ function cidrContains(pool: string, subnet: string): boolean {
   const mask = base.prefix === 0 ? 0 : (0xffffffff << (32 - base.prefix)) >>> 0;
   return (base.address & mask) === (allocated.address & mask);
 }
+function publishedAccessPort(plan: ProvisionPlan): number {
+  return plan.accessProtocol === "vnc" ? 5900 : 22;
+}
+
 function bindingsFor(
   plan: ProvisionPlan,
 ): Record<string, Array<{ HostIp: string; HostPort: string }>> {
@@ -2943,7 +3103,11 @@ function bindingsFor(
     .digest()
     .readUInt16BE(0);
   const hostPort = String(30_000 + (value % 20_000));
-  return { "22/tcp": [{ HostIp: "0.0.0.0", HostPort: hostPort }] };
+  return {
+    [publishedAccessPort(plan) + "/tcp"]: [
+      { HostIp: "0.0.0.0", HostPort: hostPort },
+    ],
+  };
 }
 function dockerMemoryMatches(plan: ProvisionPlan, memoryMiB: number): boolean {
   const initial = plan.resources.limit.memoryMiB;

@@ -75,8 +75,9 @@ export interface TicketDeadlineStore
     /**
      * Atomically opens the original cleanup intent for an allocated Ticket.
      * @param input - Termination command with operation fences.
+     * @returns Whether the termination committed.
      */
-    terminateExpired(input: TicketTermination): Promise<void>;
+    terminateExpired(input: TicketTermination): Promise<boolean>;
 }
 
 /**
@@ -110,11 +111,16 @@ export class TicketDeadlineService
     /**
      * Ends an allocated Ticket and journals cleanup atomically, including resource loss.
      * @param input - Original Ticket and any operation fences from the resource audit.
+     * @returns Whether the termination committed.
      */
-    public async terminateAllocated(input: TicketTermination): Promise<void>
+    public async terminateAllocated(input: TicketTermination): Promise<boolean>
     {
-        await this.store.terminateExpired(input);
-        this.events?.publish(TicketLifecycleEvent.Closing, input.id);
+        const committed: boolean = await this.store.terminateExpired(input);
+        if (committed)
+        {
+            this.events?.publish(TicketLifecycleEvent.Closing, input.id);
+        }
+        return committed;
     }
 
     /**
@@ -141,7 +147,7 @@ export class TicketDeadlineService
                 }
                 else
                 {
-                    await this.terminateAllocated({
+                    const committed: boolean = await this.terminateAllocated({
                         id: ending.ticketId,
                         phase: ending.from,
                         version: ending.expectedVersion,
@@ -152,6 +158,10 @@ export class TicketDeadlineService
                         verifyDueDeadline: true,
                         ...(ending.expectedFirstUse === undefined ? {} : { expectedFirstUse: ending.expectedFirstUse }),
                     });
+                    if (!committed)
+                    {
+                        continue;
+                    }
                 }
                 expired++;
             }

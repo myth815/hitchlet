@@ -55,7 +55,7 @@ export class LeaseMemory {
         state.allocation,
         state.controlVersion,
       );
-      const binding = await this.bindings.dockerAllocation(target.identity);
+      const binding = await this.bindings.dockerAllocation(target.identity, undefined);
       if (!binding) throw conflict("management_result_unknown");
       const runtime = new DockerLeaseMemoryRuntime(
         await this.docker.forRevision(binding.revisionId),
@@ -78,6 +78,7 @@ export class LeaseMemory {
         );
         const currentBinding = await this.bindings.dockerAllocation(
           currentTarget.identity,
+          undefined,
         );
         if (
           JSON.stringify(currentTarget) !== JSON.stringify(target) ||

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  DOCKER_FILTERED_SCOPES,
+  passedDockerFilteredScopes,
   dockerCapabilityVersion,
   passedCapabilityScopes,
 } from "./attestation.js";
@@ -80,8 +80,6 @@ export type DockerQualificationInput = Readonly<{
     /** Available scratch capacity in mebibytes. */
     scratchMiB: number;
   }>;
-  /** Prior capability admission mode, if one was stored. */
-  previousAdmissionMode: unknown;
 }>;
 
 /** Result of qualifying and describing a manual Docker capability report. */
@@ -132,10 +130,7 @@ export class DockerCapabilityQualification
       input.networkRevisions.filter(
       (revision: NetworkRevisionMode): boolean => revision.dockerMode !== "bridge",
     );
-    const filteredVerified: boolean = passedCapabilityScopes(
-      input.report.scopes,
-      DOCKER_FILTERED_SCOPES,
-    );
+    const filteredVerified: boolean = passedDockerFilteredScopes(input.report.scopes);
     if (filteredRevisions.length > 0 && !filteredVerified)
     {
       throw new RangeError("Filtered Docker revisions require all six passed test scopes");
@@ -176,10 +171,6 @@ export class DockerCapabilityQualification
         }),
       )
       .digest("hex");
-    const admissionMode: string =
-      input.previousAdmissionMode === "observed_host"
-        ? "observed_host"
-        : "constant_online_manual_inventory";
     const capability: Record<string, unknown> = {
       cpuHardLimit: "verified",
       memoryHardLimit: "verified",
@@ -187,9 +178,10 @@ export class DockerCapabilityQualification
       networkPolicyEnforcement: filteredVerified ? "verified" : "unsupported",
       storagePolicyEnforcement:
         input.storageProfileRevisionIds.length > 0 ? "verified" : "unsupported",
-      supportedAccess: passedCapabilityScopes(input.report.scopes, ["sshBootstrap"])
-        ? ["ssh"]
-        : [],
+      supportedAccess: [
+        ...(passedCapabilityScopes(input.report.scopes, ["sshBootstrap"]) ? ["ssh"] : []),
+        ...(passedCapabilityScopes(input.report.scopes, ["vncBootstrap"]) ? ["vnc"] : []),
+      ],
       resourceKinds: ["container"],
       architectures: [input.architecture],
       guestOs: ["linux"],
@@ -205,13 +197,11 @@ export class DockerCapabilityQualification
       observedAt: new Date(checkedAt).toISOString(),
       evidenceValidForSeconds: input.validForSeconds,
       capabilityFingerprint,
-      admissionMode,
       connectionRevisionId: input.connectionRevisionId,
       engineId: input.engineId,
       dockerVersion: input.dockerVersion,
       architecture: input.architecture,
       offline: false,
-      powerEnabled: false,
       manualReport: input.report,
     };
     return { checkedAtMs: checkedAt, capabilityFingerprint, capability };

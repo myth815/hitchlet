@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
 $r=[Console]::In.ReadToEnd() | ConvertFrom-Json
-if($r.action -notin @('facts','prepare','inspect','import','configure','start','stop','remove','console')){throw 'hyperv_action_unsupported'}
+if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console')){throw 'hyperv_action_unsupported'}
 $available=$null -ne (Get-Command Get-VM -ErrorAction SilentlyContinue)
 if($r.action -eq 'facts'){
  $facts=@{available=$available;hostArchitecture=[string]$env:PROCESSOR_ARCHITECTURE;implementedOperations=@('inspect','import','configure','start','stop','remove')}
@@ -57,7 +57,7 @@ function Find-OwnedVm{
   $id=[Guid]::Parse([string]$r.vmId)
   $systems=@(Get-CimInstance -Namespace 'root/virtualization/v2' -ClassName Msvm_ComputerSystem -Filter ("Name='"+$id.ToString()+"'") -ErrorAction Stop)
   $found=@($all | Where-Object {$_.Id -eq $id})
-  $others=@($all | Where-Object {$_.Id -ne $id -and (Inside $directory $_.ConfigurationLocation)})
+  $others=@($all | Where-Object {$_.Id -ne $id -and ((Inside $directory $_.ConfigurationLocation) -or $_.Notes -ceq $r.owner)})
   if($others.Count -gt 0){throw 'hyperv_untracked_vm_in_allocation_directory'}
   if($systems.Count -gt 0 -and $found.Count -eq 0){throw 'hyperv_known_vm_not_visible'}
  }else{
@@ -109,6 +109,10 @@ function Observe{
   if((Test-Path -LiteralPath $marker) -or !(($r.vmId) -and @(Get-ChildItem -LiteralPath $directory -Force).Count -eq 0)){$null=Read-Marker}
   return @{presence='unknown';inventoryComplete=$true;directoryPresent=$true;reason='owned_files_remain'}
  }
+ if($r.verifyOwnedAbsence -eq $true){
+  $null=Get-Item -LiteralPath ([IO.Path]::GetPathRoot($directory)) -Force -ErrorAction Stop
+  Assert-NoReparse $directory
+ }
  return @{presence='absent';inventoryComplete=$true;directoryPresent=$false}
 }
 function Get-OwnedVm{
@@ -158,8 +162,13 @@ if($r.action -eq 'start'){
  $vm=Get-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
  if([string]$vm.State -ne 'Running'){Start-VM -VM $vm -ErrorAction Stop | Out-Null}
 }
+if($r.action -eq 'shutdown'){
+ $vm=Get-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
+ if([string]$vm.State -eq 'Running'){Stop-VM -VM $vm -Confirm:$false -ErrorAction Stop | Out-Null}
+}
 if($r.action -in @('stop','remove')){
  $vm=Get-OwnedVm
+ if($vm -and $r.orphanedFilesOnly -eq $true){throw 'hyperv_orphaned_vm_still_present'}
  if($vm -and [string]$vm.State -ne 'Off'){Stop-VM -VM $vm -TurnOff -Confirm:$false -ErrorAction Stop | Out-Null}
  if($r.action -eq 'remove'){
   if($vm){
@@ -180,6 +189,17 @@ if($r.action -in @('stop','remove')){
    [IO.Directory]::Delete($directory)
   }
  }
+}
+function Normalize-Rgb565Thumbnail([byte[]]$imageData,[int]$width,[int]$height){
+ $expected=2*$width*$height
+ if($imageData.Length -eq $expected){return ,$imageData}
+ if($imageData.Length -ne ($expected+4)){throw 'console_frame_length'}
+ # Some hosts prefix the pixel buffer with its total length in big-endian order.
+ [long]$declared=([long]$imageData[0]*16777216)+([long]$imageData[1]*65536)+([long]$imageData[2]*256)+[long]$imageData[3]
+ if($declared -ne $imageData.Length){throw 'console_frame_length'}
+ [byte[]]$pixels=New-Object byte[] $expected
+ [Array]::Copy($imageData,4,$pixels,0,$expected)
+ return ,$pixels
 }
 if($r.action -eq 'console'){
  $vm=Get-OwnedVm
@@ -202,7 +222,7 @@ if($r.action -eq 'console'){
   $params['TargetSystem']=$settings[0].Path.Path;$params['WidthPixels']=[UInt16]$width;$params['HeightPixels']=[UInt16]$height
   $out=$manager[0].InvokeMethod('GetVirtualSystemThumbnailImage',$params,$null)
   if([UInt32]$out['ReturnValue'] -ne 0){throw 'console_frame_not_completed'}
-  [byte[]]$pixels=$out['ImageData'];if($pixels.Length -ne 2*$width*$height){throw 'console_frame_length'}
+  [byte[]]$pixels=Normalize-Rgb565Thumbnail ([byte[]]$out['ImageData']) $width $height
   @{status='captured';frame=@{width=$width;height=$height;pixelFormat='rgb565le';dataBase64=[Convert]::ToBase64String($pixels)}}|ConvertTo-Json -Depth 4 -Compress;exit
  }
  if($kind -in @('key','text','secure_attention')){

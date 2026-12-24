@@ -1,4 +1,3 @@
-import { HostEnrollmentPanel } from "./HostEnrollmentPanel.js";
 import React from "react";
 import {
   ComputeClientError,
@@ -8,6 +7,7 @@ import {
   type PreparedManagementRevoke,
 } from "@hitchlet/sdk";
 import { AdminPanel } from "./AdminPanel.js";
+import { ArtifactSourceSettings } from "./ArtifactSourceSettings.js";
 import {
   managementPrepared,
   saveManagementPrepared,
@@ -81,7 +81,7 @@ export function ManagementConsole({
   ticketWorkspace,
   nodeOperationsFor,
   resourceInspector,
-  machineCreation,
+  initialArtifactSource = false,
   onNodeAdmissionChanged,
   onUnauthorized,
 }: {
@@ -92,12 +92,17 @@ export function ManagementConsole({
   ticketWorkspace?: ManagedTicketWorkspace;
   nodeOperationsFor?: string;
   resourceInspector?: boolean;
-  machineCreation?: (id: string) => void;
+  initialArtifactSource?: boolean;
   onNodeAdmissionChanged?: () => Promise<void>;
   onUnauthorized?: (error: ComputeClientError) => void;
 }) {
+  const showArtifactSource = resourceInspector && principal.role === "admin";
   const [tab, setTab] = React.useState(
-      machineCreation ? "inventory" : ticketWorkspace ? "tickets" : "overview",
+      showArtifactSource && initialArtifactSource
+        ? "sources"
+        : ticketWorkspace || resourceInspector
+          ? "tickets"
+          : "overview",
     ),
     [busy, setBusy] = React.useState(false),
     [message, setMessage] = React.useState("");
@@ -175,10 +180,11 @@ export function ManagementConsole({
       ),
     [sourceClient, principal.consumerId, updatePending, removePending],
   );
-  const load = React.useCallback(
-    () => client.admin.management.overview(),
-    [client],
-  );
+  const showOverview =
+    !resourceInspector && !ticketWorkspace && !nodeOperationsFor;
+  const load = React.useCallback(async () => {
+    return showOverview ? client.admin.management.overview() : null;
+  }, [client, showOverview]);
   const overview = useManagementRead(load);
   React.useEffect(() => {
     const failure = overview.failure;
@@ -334,7 +340,7 @@ export function ManagementConsole({
             : "完整管理工作台"
       }
     >
-      {!ticketWorkspace && !nodeOperationsFor && !machineCreation ? (
+      {!ticketWorkspace && !nodeOperationsFor ? (
         <>
           {!resourceInspector ? (
             <>
@@ -347,13 +353,16 @@ export function ManagementConsole({
               </p>
             </>
           ) : null}
-          <Observation at={overview.at} error={overview.error} />
+          {showOverview ? (
+            <Observation at={overview.at} error={overview.error} />
+          ) : null}
           <nav className="management-tabs" aria-label="管理页面">
             {[
-              ["overview", "总览"],
+              ...(showOverview ? [["overview", "总览"]] : []),
               ["tickets", "Ticket 与操作"],
               ...(principal.role === "admin"
                 ? [
+                    ...(showArtifactSource ? [["sources", "制品源"]] : []),
                     ["inventory", "后端与节点"],
                     ["profiles", "网络与存储"],
                     ["consumers", "消费者与配额"],
@@ -372,24 +381,6 @@ export function ManagementConsole({
             ))}
           </nav>
         </>
-      ) : null}
-      {machineCreation && principal.role === "admin" ? (
-        <nav className="management-tabs" aria-label="设备接入方式">
-          <button
-            type="button"
-            aria-pressed={tab === "inventory"}
-            onClick={() => setTab("inventory")}
-          >
-            添加主机
-          </button>
-          <button
-            type="button"
-            aria-pressed={tab === "cloud"}
-            onClick={() => setTab("cloud")}
-          >
-            公有云
-          </button>
-        </nav>
       ) : null}
       {message ? <p role="status">{message}</p> : null}
       {pending.map((record) => (
@@ -422,7 +413,12 @@ export function ManagementConsole({
           <button
             disabled={!connected || busy}
             onClick={() => {
-              if (!ticketWorkspace && !nodeOperationsFor) setTab(record.page);
+              if (!ticketWorkspace && !nodeOperationsFor)
+                setTab(
+                  !showOverview && record.page === "overview"
+                    ? "tickets"
+                    : record.page,
+                );
               void resolve(record);
             }}
           >
@@ -467,43 +463,7 @@ export function ManagementConsole({
           onAdmissionChanged={onNodeAdmissionChanged}
         />
       ) : null}
-      {resourceInspector && tab === "overview" && overview.data ? (
-        <section className="admin-card resource-settings-summary">
-          <div className="workbench-toolbar">
-            <h3>资源概况</h3>
-            <button
-              type="button"
-              className="quiet-button"
-              onClick={() => void overview.refresh()}
-            >
-              刷新状态
-            </button>
-          </div>
-          <dl className="workbench-facts">
-            <div>
-              <dt>实体主机</dt>
-              <dd>{overview.data.initialization.machines}</dd>
-            </div>
-            <div>
-              <dt>运行节点</dt>
-              <dd>{overview.data.initialization.nodes}</dd>
-            </div>
-            <div>
-              <dt>后端连接</dt>
-              <dd>{overview.data.initialization.connections}</dd>
-            </div>
-            <div>
-              <dt>已发布镜像版本</dt>
-              <dd>{overview.data.initialization.publishedVersions}</dd>
-            </div>
-          </dl>
-        </section>
-      ) : null}
-      {!resourceInspector &&
-      !ticketWorkspace &&
-      !nodeOperationsFor &&
-      tab === "overview" &&
-      overview.data ? (
+      {showOverview && tab === "overview" && overview.data ? (
         <>
           <div className="admin-grid">
             {Object.entries(overview.data.phases).map(([phase, count]) => (
@@ -522,10 +482,6 @@ export function ManagementConsole({
                 <b>
                   {m.name} · {m.admission} · 电源账本 {m.observedPower}
                 </b>
-                <p>
-                  Host {m.hostObservation} · 人 {m.humanPresence}
-                  ；未知不视为无人。
-                </p>
                 <p>
                   总预算 {m.capacity.cpuMillis}m / {m.capacity.memoryMiB} MiB /{" "}
                   {m.capacity.scratchMiB} MiB · 已占 {m.claimed.cpuMillis}m /{" "}
@@ -575,18 +531,19 @@ export function ManagementConsole({
       ) : !nodeOperationsFor && tab === "tickets" ? (
         <ManagementTickets {...ui} onUnauthorized={onUnauthorized} />
       ) : null}
-      {tab === "inventory" ? (
-        machineCreation ? (
-          <HostEnrollmentPanel {...ui} onCreated={machineCreation} />
-        ) : (
-          <InventorySetup {...ui} />
-        )
-      ) : null}
+      {tab === "inventory" ? <InventorySetup {...ui} /> : null}
       {tab === "profiles" ? <ProfileSetup {...ui} /> : null}
       {tab === "consumers" ? (
         <ConsumerSetup {...ui} onCredentialIssued={onCredentialIssued} />
       ) : null}
       {tab === "images" ? <ImageSetup {...ui} /> : null}
+      {showArtifactSource && tab === "sources" ? (
+        <ArtifactSourceSettings
+          client={sourceClient.artifactSources}
+          disabled={disabled}
+          onUnauthorized={onUnauthorized}
+        />
+      ) : null}
       {tab === "maintenance" ? (
         <AdminPanel
           client={client}

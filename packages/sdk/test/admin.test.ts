@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { ComputeClientError, HitchletClient } from "../src/index.js";
+import {
+  ComputeClientError,
+  HitchletClient,
+  parseMachineDisplayName,
+} from "../src/index.js";
 
 const id = "00000000-0000-4000-8000-000000000001";
 
 describe("admin SDK commands", () => {
-  it("reads missing Machine pressure as unknown instead of using raw usage", async () => {
+  it("reads the shared device budget and presence", async () => {
     const client = new HitchletClient("https://controller.test", {
       auth: { kind: "bearer", token: "test" },
       fetch: async () =>
@@ -17,24 +21,15 @@ describe("admin SDK commands", () => {
               cloudAccountId: null,
               usageMode: "shared",
               admission: "enabled",
-              hostObservation: {
-                state: "fresh",
-                humanPresence: "present",
-                cpuPercent: 1,
-                memoryPercent: 99,
-                unmanagedActivityHold: null,
-                receivedAtMs: 1,
-                probeStatus: "partial",
-                sessionsComplete: false,
-                interactiveSessionCount: 1,
-              },
+              humanPresence: "unknown",
+              deviceBindingRequired: false,
+              deviceEnrollmentId: null,
+              budget: {},
+              available: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
               capacity: { cpuMillis: 1, memoryMiB: 1, scratchMiB: 0 },
               systemReserve: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
-              humanUsePolicy: null,
-              policySource: "missing",
               physicalUsage: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
               workloadUsage: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
-              shutdownDisabledReasons: [],
               holds: [],
               dependencyTree: [],
               canAdmitTenants: false,
@@ -47,63 +42,80 @@ describe("admin SDK commands", () => {
         ),
     });
     const [machine] = await client.admin.machines();
-    expect(machine?.hostObservation).toMatchObject({
-      memoryPercent: 99,
-      memoryPressurePercent: null,
-      memoryPressureSource: null,
-    });
+    expect(machine?.humanPresence).toBe("unknown");
+    expect(machine?.budget).toEqual({});
   });
-  it("uses the native host enrollment routes for invitation, progress and verification", async () => {
+  it("loads the device enrollment origin and reads device inventory by machine UUID", async () => {
     const calls: string[] = [];
-    const status = {
-      id,
-      stage: "waiting",
-      expiresAt: "2026-12-09T12:00:00.000Z",
-      bootstrapRunning: false,
-      error: null,
-      machineId: null,
-      snapshot: null,
+    const snapshot = {
+      name: "machine-facts",
+      os: "linux",
+      version: "Ubuntu 24.04",
+      architecture: "amd64",
+      cpu: "fixture",
+      logicalCpu: 2,
+      memoryMiB: 4096,
+      diskMiB: 8192,
+      addresses: ["127.0.0.1"],
+      backends: [],
+      collectedAt: "2026-12-10T00:00:00.000Z",
     };
-    const base = "/v1/host-enrollments";
+    const setup = "/v1/host-enrollments/setup";
+    const inventory = `/v1/machines/${id}/device-inventory`;
     const client = new HitchletClient("https://controller.test", {
       auth: { kind: "bearer", token: "test" },
       fetch: async (input, init): Promise<Response> => {
         const url = new URL(String(input));
         calls.push(`${init?.method ?? "GET"} ${url.pathname}`);
         return Response.json(
-          url.pathname === base
+          url.pathname === setup
             ? {
-                ...status,
-                scripts: {
-                  sh: `${url.origin}/enroll/register.sh`,
-                  cmd: `${url.origin}/enroll/register.cmd`,
+                deviceOrigin: url.origin,
+                cleanup: {
+                  sh: `${url.origin}/join/CleanMachine.sh`,
+                  cmd: `${url.origin}/join/CleanMachine.cmd`,
                 },
               }
-            : status,
+            : { snapshot, lastSeenAtMs: 123 },
         );
       },
     });
-    const enrollment = client.admin.inventory;
-    expect(await enrollment.startHostEnrollment({ id })).toMatchObject({
-      id,
-      scripts: { sh: "https://controller.test/enroll/register.sh" },
+    const admin = client.admin.inventory;
+    expect(await admin.hostEnrollmentSetup()).toMatchObject({
+      deviceOrigin: "https://controller.test",
     });
-    await expect(enrollment.hostEnrollment(id)).resolves.toEqual(status);
+    await expect(admin.deviceInventory(id)).resolves.toEqual({
+      snapshot,
+      lastSeenAtMs: 123,
+    });
+    expect(calls).toEqual(["GET " + setup, "GET " + inventory]);
+  });
+  it("validates aliases with the rename contract without restricting OS hostnames", () => {
+    expect(parseMachineDisplayName("  Ubuntu 测试机  ")).toBe("Ubuntu 测试机");
+    expect(parseMachineDisplayName("机".repeat(120))).toBe("机".repeat(120));
+    for (const name of ["  ", "x".repeat(121), "A\tB", "test\x7f"]) {
+      expect(parseMachineDisplayName(name)).toBeUndefined();
+    }
+  });
+  it("changes a display name by machine UUID with the standard write key", async () => {
+    const client = new HitchletClient("https://controller.test", {
+      auth: { kind: "bearer", token: "test" },
+      fetch: async (input, init) => {
+        expect(new URL(String(input)).pathname).toBe(
+          `/v1/machines/${id}/display-name`,
+        );
+        expect(init?.method).toBe("PUT");
+        expect(new Headers(init?.headers).get("Idempotency-Key")).toBeTruthy();
+        expect(JSON.parse(String(init?.body))).toEqual({ name: "Studio" });
+        return Response.json({ machineId: id, name: "Studio" });
+      },
+    });
     await expect(
-      enrollment.runHostEnrollment(id, {
-        host: "192.0.2.10",
-        username: "fixture",
-        fingerprint: `SHA256:${"a".repeat(43)}`,
-        authentication: { kind: "password", password: "fixture" },
-      }),
-    ).resolves.toEqual(status);
-    await expect(enrollment.verifyHostEnrollment(id)).resolves.toEqual(status);
-    expect(calls).toEqual([
-      `POST ${base}`,
-      `GET ${base}/${id}`,
-      `POST ${base}/${id}/run`,
-      `POST ${base}/${id}/verify`,
-    ]);
+      client.admin.inventory.renameMachine(id, " Studio "),
+    ).resolves.toEqual({
+      machineId: id,
+      name: "Studio",
+    });
   });
   it("uses the admin version, validation, alias, and cache receipt routes with shared response schemas", async () => {
     const calls: Array<{ url: string; method: string }> = [];

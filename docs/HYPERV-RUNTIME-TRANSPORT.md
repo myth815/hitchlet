@@ -6,10 +6,20 @@
 
 - `createHyperVRuntimeServer` 将现有内核接到 `/v1/hyperv/actions` 和 `/v1/hyperv/facts`。动作是 reconcile、inspect、stop、destroy及固定公钥输入的bootstrap.apply；不暴露任意 PowerShell/native command 或租客管理接口。初始化与内部provider见[接续批次](HYPERV-PROVIDER.md)。
 - `HyperVRuntimeHttpClient` 使用已有 `RuntimeAgentHttpTransport`；继续由它加载版本化认证、验证 HTTPS/mTLS、传 Bearer 并限制响应/超时。没有新增网络、身份或证书体系。
-- Tart 和 Hyper-V 共用原 Tart server 的有限 HTTP 实现：证书和令牌检查、256 KiB 请求体、最长 240 秒动作 deadline、每 allocation 排队、短暂持久 epoch 更新。慢创建不占全局原生动作锁；排队后再次检查 deadline/epoch。
+- Tart 和 Hyper-V 共用原 Tart server 的有限 HTTP 实现：证书和令牌检查、256 KiB 请求体、沿用账本为各动作确定的截止时间、每 allocation 排队、短暂持久 epoch 更新。慢创建不占全局原生动作锁；排队后再次检查 deadline/epoch。
 - 内部合同在 `contracts/internal`，驱动原有导出保留为同一 schema 的别名。guest OS 与 amd64 独立，宿主本地模板/switch 只在内部请求中；公开消费者不增加后端、宿主或 Windows 路径参数。
 - 回执绑定 nonce、installation/runtime 和完整 allocation 命令身份（含 generation/operation/controlVersion）。nonce 是请求响应关联，**不是持久重放缓存**；动作幂等仍由内核冻结规格、intent、owner/版本及 released tombstone 提供。未知动作结果继续查询同一 allocation，不新建替代资源。
 - epoch 用现有 FileJournal；Windows 跳过该平台不支持的目录 open/fsync，文件 fsync 和 rename 保留。未验证 NTFS/掉电持久性、多个 Runtime 写进程；本批不作这类保证。
+
+## 当前 VM 各阶段的超时
+
+| 阶段       | 期限和到期行为                                                                                                                                                             |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 排队、预配 | Ticket 分别冻结两段期限。默认排队 30 分钟、预配 20 分钟，调用方可在现有业务策略范围内指定。模板克隆、导入和来宾初始化沿用预配的剩余时间，HTTP 和 Go 通道传递同一截止时间。 |
+| 镜像验证   | 管理员可指定验证期限，默认 30 分钟。验证截止后按原分配记录进入回收。模板制备和从 Registry 预拉完整模板发生在创建租约之前。                                                 |
+| 探测       | Facts、原生盘点和单次 SSH 探测各有请求时限。失联或状态未确认时，预配沿原操作和原实例查证至业务截止时间。只在取得独立的原生归属证据后继续。                                 |
+| 租用、续租 | 就绪后使用独立租期。续租须写入确认结果才延长租期。预配和探测预算不改变已经交付的租期。                                                                                     |
+| 回收       | 每次执行受账本所有权窗口约束。超时或盘点不全时保留原操作与占用，重新查证后继续回收。                                                                                       |
 
 ## 尚未接入，不能据本批称为可租
 

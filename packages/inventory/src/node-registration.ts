@@ -167,14 +167,20 @@ export class InventoryNodeRegistration
         const target: NodeRegistrationTarget | undefined = await this.store.registrationTarget(request);
         if (!target)
         {
-            throw new RangeError("Node requires an existing disabled manual machine and verified connection revision");
+            throw new RangeError("Node requires a registered machine and verified connection revision");
         }
         if (request.expectedNativeId !== undefined && request.expectedNativeId !== target.nativeId)
         {
             throw new RangeError("Verified connection does not belong to the Engine on the selected host");
         }
         const hardware: RegistrationHardware | null = target.hardware;
-        if (!hardware || !this.supportsTarget(target, hardware) || !this.fitsBudget(target.capacity, hardware))
+        // Registration reserves no capacity. For device-bound engines, the
+        // machine and the runtime may report different amounts of usable
+        // memory. Capacity is checked when the new node is qualified.
+        const budget: ResourceAmounts = target.provider === "docker" || request.expectedHostIdentity !== undefined
+            ? { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 }
+            : target.capacity;
+        if (!hardware || !this.supportsTarget(target, hardware) || !this.fitsBudget(budget, hardware))
         {
             throw new RangeError(this.hardwareFailure(target.provider));
         }
@@ -191,7 +197,7 @@ export class InventoryNodeRegistration
             operatorVersion: operator.version,
             nodeAuthorization: this.grantAccess(operator.authorization, id),
             holdReason: hardware.unmanagedWorkloads > 0
-                ? `${hardware.unmanagedWorkloads} unowned Docker containers observed; manual inventory required`
+                ? `${hardware.unmanagedWorkloads} unowned Docker containers observed`
                 : null,
             config: {
                 providerEndpointId: target.providerEndpointId,
@@ -268,7 +274,7 @@ export class InventoryNodeRegistration
             case "hyperv":
                 return "Hyper-V machine budget must fit authenticated Windows amd64 host facts";
             case "docker":
-                return "Machine budget or Engine platform exceeds verified Linux runtime hardware evidence";
+                return "Docker Engine platform or capacity evidence is invalid";
         }
     }
 }

@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import { HitchletClient, ResourceNodeState } from "@hitchlet/sdk";
+import { DevicePowerControls } from "./DevicePowerControls.js";
+
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+it("confirms shutdown, requests restart independently, and offers external wake without claiming offline is off", async () => {
+  const client = new HitchletClient("https://controller.test");
+  const machine = { machineId: "qa-machine", name: "Ubuntu QA" };
+  const read = vi
+    .spyOn(client.admin.inventory, "devicePower")
+    .mockResolvedValue({
+      connected: true,
+      shutdown: true,
+      restart: true,
+      wake: false,
+      forceShutdown: false,
+      forceRestart: false,
+      restorePower: false,
+      policyStatus: "disabled",
+      protection: null,
+      affectedAllocations: 0,
+      graceUntilMs: null,
+      idleSinceMs: null,
+    });
+  const request = vi
+    .spyOn(client.admin.inventory, "requestDevicePower")
+    .mockImplementation(async (_, action) => ({ action, state: "accepted" }));
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  const onRefresh = vi.fn().mockResolvedValue(undefined);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const button = (label: string) =>
+    [...host.querySelectorAll("button")].find(
+      (entry) => entry.textContent === label,
+    )!;
+  const render = (running: boolean, key = "online") =>
+    act(async () =>
+      root.render(
+        <DevicePowerControls
+          key={key}
+          client={client}
+          machine={machine}
+          status={
+            running
+              ? {
+                  kind: "host",
+                  phase: "running",
+                  state: ResourceNodeState.Running,
+                }
+              : { kind: "host", phase: "device_unreachable", state: null }
+          }
+          connected
+          registered
+          allocation={key === "partial"}
+          onRefresh={onRefresh}
+        />,
+      ),
+    );
+  try {
+    await render(true);
+    expect(button("关机").getAttribute("aria-checked")).toBe("true");
+    await act(async () => button("关机").click());
+    expect(confirm).toHaveBeenCalledExactlyOnceWith("确认关闭「Ubuntu QA」？");
+    expect(request).not.toHaveBeenCalled();
+    confirm.mockReturnValueOnce(true);
+    await act(async () => button("关机").click());
+    expect(request).toHaveBeenLastCalledWith(machine.machineId, "shutdown");
+    expect(button("关机").getAttribute("aria-checked")).toBe("true");
+    await act(async () => button("重启").click());
+    expect(request).toHaveBeenLastCalledWith(machine.machineId, "restart");
+    expect(confirm).toHaveBeenCalledTimes(2);
+
+    read.mockResolvedValue({
+      bindingId: "test-binding",
+      connected: false,
+      shutdown: false,
+      restart: false,
+      wake: true,
+      forceShutdown: false,
+      forceRestart: false,
+      restorePower: true,
+      policyStatus: "disabled",
+      protection: null,
+      affectedAllocations: 0,
+      graceUntilMs: null,
+      idleSinceMs: null,
+    });
+    await render(true, "offline");
+    expect(button("关机")).toBeUndefined();
+    expect(button("重启").disabled).toBe(true);
+    expect(button("唤醒").getAttribute("aria-checked")).toBeNull();
+    expect(button("唤醒").getAttribute("aria-label")).toContain(
+      "设备服务未连接",
+    );
+    await act(async () => button("唤醒").click());
+    expect(request).toHaveBeenLastCalledWith(
+      machine.machineId,
+      "wake",
+      "machines",
+      "test-binding",
+    );
+    await act(async () => button("恢复供电").click());
+    expect(request).toHaveBeenLastCalledWith(
+      machine.machineId,
+      "restorePower",
+      "machines",
+      "test-binding",
+    );
+    expect(confirm).toHaveBeenCalledTimes(2);
+    read.mockResolvedValue({
+      connected: true,
+      shutdown: true,
+      restart: false,
+      wake: true,
+      forceShutdown: true,
+      forceRestart: false,
+      restorePower: false,
+      policyStatus: "partial",
+      protection: null,
+      affectedAllocations: 1,
+      graceUntilMs: null,
+      idleSinceMs: null,
+    });
+    await render(false, "partial");
+    expect(button("重启")).toBeUndefined();
+    expect(button("恢复供电")).toBeUndefined();
+    expect(host.querySelector('[role="switch"]')).toBeNull();
+    await act(async () => button("启动已停止的容器").click());
+    expect(request).toHaveBeenLastCalledWith(
+      machine.machineId,
+      "wake",
+      "environments",
+    );
+    confirm.mockReturnValueOnce(true);
+    await act(async () => button("停止运行中的容器").click());
+    expect(request).toHaveBeenLastCalledWith(
+      machine.machineId,
+      "shutdown",
+      "environments",
+    );
+  } finally {
+    await act(async () => root.unmount());
+    vi.restoreAllMocks();
+  }
+});

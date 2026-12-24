@@ -25,7 +25,7 @@ export class FixedCommandFailureError extends Error {
 export class FixedCommandTimeoutError extends Error {
   readonly code = "FIXED_COMMAND_TIMEOUT";
 
-  constructor() {
+  constructor(readonly stdout = "") {
     super("Fixed command timed out");
     this.name = "FixedCommandTimeoutError";
   }
@@ -111,6 +111,8 @@ export async function runFixedCommand(
   options: Readonly<{
     env?: NodeJS.ProcessEnv;
     maxBuffer?: number;
+    timeoutMs?: number;
+    captureStdoutOnTimeout?: boolean;
   }> = {},
 ): Promise<{ stdout: string; stderr: string }> {
   assertCommandActive();
@@ -123,9 +125,14 @@ export async function runFixedCommand(
   if (timeout !== undefined && timeout <= 0)
     throw new FixedCommandTimeoutError();
 
+  const {
+    timeoutMs: _timeoutMs,
+    captureStdoutOnTimeout,
+    ...processOptions
+  } = options;
   try {
     return await execute(binary, [...args], {
-      ...options,
+      ...processOptions,
       maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
       ...(timeout !== undefined && { timeout }),
       killSignal: "SIGKILL",
@@ -145,7 +152,9 @@ export async function runFixedCommand(
         commandError.killed &&
         commandError.signal === "SIGKILL")
     )
-      throw new FixedCommandTimeoutError();
+      throw new FixedCommandTimeoutError(
+        captureStdoutOnTimeout ? String(commandError.stdout ?? "") : "",
+      );
     throw new FixedCommandFailureError(
       typeof commandError.code === "number" ||
       typeof commandError.code === "string"

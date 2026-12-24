@@ -1,3 +1,17 @@
+export { DesktopPackSchema } from "@hitchlet/contracts";
+import { RemoteClient } from "./remote.js";
+export type {
+  DockerInspection,
+  DockerContainerInspection,
+} from "@hitchlet/contracts";
+export type {
+  DesktopPack,
+  LeaseDesktopProtocol,
+  RemoteProtocol,
+  RemoteTarget,
+  RemoteSession,
+} from "@hitchlet/contracts";
+export type { RemoteClient } from "./remote.js";
 import { ArtifactSourceCommands } from "./artifact-sources.js";
 export type {
   ArtifactSource,
@@ -14,6 +28,8 @@ export { defaultArtifactSourceId } from "@hitchlet/contracts";
 import { parseResponse } from "./response.js";
 import {
   HealthResponseSchema,
+  DockerInspectionSchema,
+  type DockerInspection,
   EnvironmentListQuerySchema,
   EnvironmentPageSchema,
   EnvironmentViewSchema,
@@ -44,6 +60,18 @@ import {
 } from "./transport.js";
 import { TicketCapabilities } from "./tickets.js";
 import { ConsumerTickets } from "./consumer-tickets.js";
+import { SystemProfilesClient } from "./system-profiles.js";
+import { LeaseMonitoringClient } from "./lease-monitoring.js";
+export { supportsSystemProfile } from "@hitchlet/contracts/lease-monitoring";
+export type {
+  LeaseMonitoring,
+  LeaseMonitoringHistory,
+  LeaseMonitoringSettings,
+  ProfileFrame,
+  SystemProfileScope,
+  SystemProfileStatus,
+  SystemProfileSettings,
+} from "@hitchlet/contracts/lease-monitoring";
 import { TicketDelegations } from "./ticket-delegations.js";
 import { SessionCommands } from "./session.js";
 import { AdminCommands } from "./admin.js";
@@ -135,6 +163,9 @@ function validateRequest<T>(
 
 /** Consumer SDK entry point. Authentication is injected and never persisted by the SDK. */
 export class HitchletClient implements ComputeClient {
+  readonly leaseMonitoring: LeaseMonitoringClient;
+  readonly remote: RemoteClient;
+  readonly systemProfiles: SystemProfilesClient;
   readonly admin: AdminCommands;
   readonly artifactSources: ArtifactSourceCommands;
   readonly session: Pick<SessionCommands, "create" | "me" | "logout">;
@@ -148,6 +179,7 @@ export class HitchletClient implements ComputeClient {
   readonly environments: {
     list(query?: EnvironmentListQuery): Promise<CursorPage<EnvironmentView>>;
     get(environmentId: Id): Promise<EnvironmentView>;
+    inspectDocker(environmentId: Id): Promise<DockerInspection>;
   };
   readonly images: {
     list(query?: PageQuery): Promise<{
@@ -174,6 +206,9 @@ export class HitchletClient implements ComputeClient {
         : optionsOrFetch;
     this.options = options;
     this.http = new HttpTransport(baseUrl, options);
+    this.leaseMonitoring = new LeaseMonitoringClient(this.http);
+    this.remote = new RemoteClient(this.http);
+    this.systemProfiles = new SystemProfilesClient(this.http);
     this.admin = new AdminCommands(this.http);
     this.artifactSources = new ArtifactSourceCommands(this.http);
     this.session = new SessionCommands(this.http);
@@ -226,6 +261,13 @@ export class HitchletClient implements ComputeClient {
           "GET",
           undefined,
           (value) => parseResponse(EnvironmentViewSchema, value),
+        ),
+      inspectDocker: (environmentId) =>
+        this.http.request(
+          `/v1/environments/${encodeURIComponent(environmentId)}/docker`,
+          "GET",
+          undefined,
+          (value) => parseResponse(DockerInspectionSchema, value),
         ),
     };
     this.images = {
@@ -302,3 +344,15 @@ export class HitchletClient implements ComputeClient {
 }
 export { ResourceNodeState } from "@hitchlet/contracts";
 export type { ResourceNodeStatus } from "@hitchlet/contracts";
+export type {
+  EngineRetirement,
+  EngineRetirementAction,
+  MachineEngineInstance,
+  MachineEngines,
+} from "@hitchlet/contracts/admin";
+
+export {
+  parseHostEnrollmentOrigin,
+  parseMachineDisplayName,
+  parsePlugScanSubnets,
+} from "./inventory.js";

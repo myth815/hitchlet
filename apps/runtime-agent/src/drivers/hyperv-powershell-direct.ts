@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 import { isAbsolute } from "node:path";
 import {
   hyperVGuestInteractiveRequestSchema,
@@ -56,7 +56,7 @@ export function createPowerShellDirectBootstrap(options: {
       request.clientPublicKeyFingerprint
     )
       throw Error("Guest bootstrap client key mismatch");
-    const budgetMs = Math.min(30_000, Math.floor(deadlineMs - now()));
+    const budgetMs = Math.floor(deadlineMs - now());
     if (!Number.isSafeInteger(budgetMs) || budgetMs < 1)
       throw Error("Guest bootstrap deadline expired");
     const result = hyperVGuestBootstrapObservationSchema.parse(
@@ -94,18 +94,12 @@ export function createPowerShellDirectBootstrap(options: {
 /** Fixed asset, bounded output and process lifetime. Native errors are deliberately
  * not returned: PowerShell may include protected credential paths in diagnostics. */
 export const runPowerShellDirectGuest: HyperVGuestRunner = (command) => {
-  const file = fileURLToPath(
-    new URL("./hyperv-powershell-direct.ps1", import.meta.url),
-  );
+  const file = new URL("./hyperv-powershell-direct.ps1", import.meta.url);
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-File", file],
-      {
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
+    const child = spawn("powershell.exe", hyperVPowerShellProgram(file), {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
     let output = Buffer.alloc(0),
       settled = false;
     const finish = (error?: Error, value?: unknown) => {

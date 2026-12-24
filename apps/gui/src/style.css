@@ -204,6 +204,7 @@ button:disabled {
 }
 .secondary-button,
 .quiet-button,
+.warning-button,
 .danger-button,
 .primary-button {
   border: 1px solid #dfe3d9;

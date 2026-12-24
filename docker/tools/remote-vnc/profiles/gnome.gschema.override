@@ -1,0 +1,6 @@
+[org.gnome.desktop.lockdown]
+disable-lock-screen=true
+
+[org.gnome.desktop.background]
+picture-uri='file:///opt/hitchlet-tools/remote-vnc/share/backgrounds/gnome/adwaita-l.jpg'
+picture-uri-dark='file:///opt/hitchlet-tools/remote-vnc/share/backgrounds/gnome/adwaita-d.jpg'

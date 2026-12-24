@@ -1,3 +1,4 @@
+import { qualifyMachineSql } from "./host-power.js";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
 import type { InventoryHyperVQualification } from "@hitchlet/inventory";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
@@ -121,7 +122,6 @@ export class SQLiteHyperVAdminStore {
       ...parseJson(String(node.config_json)),
       executionMode: "hyperv",
       runtimeProfile: input.config,
-      admissionMode: "constant_online_manual_inventory",
     };
     await this.db.batchTransaction([
       {
@@ -263,10 +263,8 @@ export class SQLiteHyperVAdminStore {
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `UPDATE machines SET admission='enabled',desired_power='on',observed_power='on',power_lifecycle='idle',version=version+1,updated_at_ms=?
-          WHERE id=? AND version=? AND admission IN('disabled','enabled')
-            AND max(?,${sqliteCurrentTimeMs})<?
-            AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.machine_id=machines.id AND o.kind='power.execution' AND o.state IN ('planned','running','unknown'))`,
+        sql: `${qualifyMachineSql} AND version=?
+            AND max(?,${sqliteCurrentTimeMs})<?`,
         params: [
           time,
           String(node.machine_id),
@@ -278,7 +276,7 @@ export class SQLiteHyperVAdminStore {
       },
       {
         kind: "run",
-        sql: "UPDATE nodes SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='hyperv' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='hyperv') AND EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.id=nodes.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=nodes.runtime_identity_id AND pc.current_revision_id=?) AND EXISTS(SELECT 1 FROM capacity_pools p WHERE p.id=nodes.pool_id AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?)",
+        sql: "UPDATE nodes SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='hyperv' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='hyperv') AND EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.id=nodes.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=nodes.runtime_identity_id AND pc.current_revision_id=?) AND EXISTS(SELECT 1 FROM capacity_pools p WHERE p.id=nodes.pool_id AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||nodes.id)",
         params: [
           JSON.stringify(capability),
           decision.checkedAtMs,
@@ -319,7 +317,6 @@ export class SQLiteHyperVAdminStore {
       observedHealth: "healthy",
       capabilityFingerprint,
       offline: false,
-      powerEnabled: false,
       version: input.expectedVersion + 1,
     };
   }

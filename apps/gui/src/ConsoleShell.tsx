@@ -8,7 +8,7 @@ import {
 import "./console-theme.css";
 
 /** Hitchlet's primary navigation destinations. */
-export type ConsolePage = "environments" | "tickets" | "sources";
+export type ConsolePage = "environments" | "tickets" | "sources" | "remote";
 
 /** Console palette selection. */
 type Theme = "light" | "dark";
@@ -169,6 +169,19 @@ export function ConsoleShell({
                 <path d="M14 8.5h.01m0 3.5h.01m0 3.5h.01" />
               </svg>
               <span>{ticketLabel}</span>
+            </a>
+            <a
+              className="hitchlet-rail-action"
+              href="/remote"
+              onClick={navigate}
+              aria-current={active === "remote" ? "page" : undefined}
+              title="远程"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="13" rx="2" />
+                <path d="m8 8 2.5 2.5L8 13m5.5 0H16m-4 4v3m-4 0h8" />
+              </svg>
+              <span>远程</span>
             </a>
             {showSources ? (
               <a

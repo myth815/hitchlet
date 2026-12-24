@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import https from "node:https";
+import { isIP } from "node:net";
+import { checkServerIdentity } from "node:tls";
 import {
+  MAX_RUNTIME_TIMER_MS,
   RuntimeConflictSchema,
   type RuntimeFailure,
 } from "@hitchlet/contracts/internal";
@@ -66,6 +69,7 @@ export type RuntimeAgentJsonPath =
   | "/v1/workload-facts"
   | "/v1/storage-facts"
   | "/v1/tool-pack-actions"
+  | "/v1/system-profile"
   | "/v1/tart/actions"
   | "/v1/tart/facts"
   | "/v1/hyperv/actions"
@@ -149,11 +153,13 @@ export function buildRuntimeNetworkCommand(
 
 export type RuntimeNetworkClientConfig = Readonly<{
   baseUrl: string;
+  dialHost?: string;
   loadCredentials: () => Promise<RuntimeNetworkCredentials>;
   timeoutMs?: number;
 }>;
 export type RuntimeAgentHttpTransportConfig = Readonly<{
   baseUrl: string;
+  dialHost?: string;
   loadCredentials: () => Promise<RuntimeNetworkCredentials>;
   timeoutMs?: number | undefined;
 }>;
@@ -214,6 +220,7 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         "/v1/storage-facts",
         "/v1/workload-facts",
         "/v1/tool-pack-actions",
+        "/v1/system-profile",
         "/v1/tart/actions",
         "/v1/tart/facts",
         "/v1/hyperv/actions",
@@ -240,15 +247,20 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
     )
       throw new RangeError("Invalid Runtime action deadline");
     if (signal?.aborted) throw new RuntimeAgentTransportError(true);
-    const credentials = await this.config.loadCredentials();
-    const remainingMs =
-      exchangeDeadline === undefined
-        ? undefined
-        : exchangeDeadline - Date.now();
-    if (signal?.aborted || (remainingMs !== undefined && remainingMs < 1))
+    const budget = exchangeDeadline === undefined ? undefined : exchangeDeadline - Date.now();
+    if (budget !== undefined && budget < 1)
       throw new RuntimeAgentTransportError(true);
+    const credentials =
+      budget !== undefined && budget <= MAX_RUNTIME_TIMER_MS
+        ? await this.loadCredentials(budget)
+        : await this.config.loadCredentials();
+    if (signal?.aborted) throw new RuntimeAgentTransportError(true);
     const body = Buffer.from(JSON.stringify(payload));
     const target = new URL(path, this.baseUrl);
+    const dialHost = this.config.dialHost;
+    const authority = target.hostname.replace(/^\[|\]$/g, "");
+    const remainingMs = exchangeDeadline === undefined ? undefined : exchangeDeadline - Date.now();
+    if (remainingMs !== undefined && remainingMs < 1) throw new RuntimeAgentTransportError(true);
     const response = await new Promise<{ status: number; body: Buffer }>(
       (resolve, reject) => {
         const fail = (error: NodeJS.ErrnoException) =>
@@ -264,11 +276,21 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
           target,
           {
             method: "POST",
+            ...(dialHost === undefined
+              ? {}
+              : {
+                  hostname: dialHost,
+                  servername: isIP(authority) === 0 ? authority : "",
+                  checkServerIdentity: (_host, cert) =>
+                    checkServerIdentity(authority, cert),
+                  agent: false,
+                }),
             ca: credentials.ca,
             cert: credentials.cert,
             key: credentials.key,
             headers: {
               authorization: `Bearer ${credentials.token}`,
+              ...(dialHost === undefined ? {} : { host: target.host }),
               "content-type": "application/json",
               "content-length": body.byteLength,
             },
@@ -350,13 +372,36 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
       throw new Error("Runtime Agent returned invalid JSON");
     }
   }
+
+  /** Uses the exchange budget for credential reads as well as the HTTPS socket. */
+  private async loadCredentials(
+    timeoutMs: number,
+  ): Promise<RuntimeNetworkCredentials> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.config.loadCredentials(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new RuntimeAgentTransportError(true)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function assertTimeout(timeoutMs: number): void {
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 240_000)
-    throw new RangeError(
-      "Runtime Agent timeout must be between 1 and 240000ms",
-    );
+  // Node timers truncate durations above their signed 32-bit limit.
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > MAX_RUNTIME_TIMER_MS
+  )
+    throw new RangeError("Runtime Agent timeout is outside the timer range");
 }
 
 /** HTTPS/mTLS adapter. Credentials are read from mounted files and never placed in URLs or logs. */

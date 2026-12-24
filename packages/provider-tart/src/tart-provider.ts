@@ -13,6 +13,8 @@ import {
   tartNetworkObservationSchema,
   tartNetworkPlanSchema,
   tartAllocationOwnerTuple,
+  sameVmAllocationOwner,
+  matchesVmAllocationObservation,
   tartAllocationIdentitySchema,
   type EffectiveResources,
   type TartAllocationIdentity,
@@ -909,7 +911,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     resolved: TartResolvedIdentity,
   ): boolean {
     return (
-      sameOwner(observed.identity, tartIdentity(plan)) &&
+      sameVmAllocationOwner(observed.identity, tartIdentity(plan)) &&
       observed.vmName === tartVmName(tartIdentity(plan)) &&
       resolved.artifactDigest === plan.artifact.digest
     );
@@ -1066,26 +1068,12 @@ function runtimeBinding(plan: ProvisionPlan) {
   };
 }
 
-function sameOwner(
-  observed: TartAllocationIdentity,
-  expected: TartAllocationIdentity,
-): boolean {
-  return (
-    observed.installationId === expected.installationId &&
-    observed.runtimeIdentityId === expected.runtimeIdentityId &&
-    observed.connectionRevisionId === expected.connectionRevisionId &&
-    observed.allocationId === expected.allocationId &&
-    observed.generation === expected.generation &&
-    observed.purpose === expected.purpose
-  );
-}
-
 function sameProvisionIdentity(
   left: TartAllocationIdentity,
   right: TartAllocationIdentity,
 ): boolean {
   return (
-    sameOwner(left, right) &&
+    sameVmAllocationOwner(left, right) &&
     left.operationId === right.operationId &&
     left.controlVersion === right.controlVersion
   );
@@ -1095,12 +1083,7 @@ function inspectionOwnerMatches(
   inspection: TartInspection,
   expected: TartAllocationIdentity,
 ): boolean {
-  return (
-    sameOwner(inspection.identity, expected) &&
-    inspection.identity.controlVersion <= expected.controlVersion &&
-    (inspection.identity.controlVersion < expected.controlVersion ||
-      inspection.identity.operationId === expected.operationId)
-  );
+  return matchesVmAllocationObservation(inspection.identity, expected);
 }
 
 function assertInspectionOwner(
@@ -1116,7 +1099,7 @@ function assertOwnedVmShape(
   plan: ProvisionPlan,
 ): void {
   if (
-    !sameOwner(observed.identity, tartIdentity(plan)) ||
+    !sameVmAllocationOwner(observed.identity, tartIdentity(plan)) ||
     observed.vmName !== tartVmName(tartIdentity(plan))
   )
     throw new Error("Tart VM ownership does not match the frozen plan");
@@ -1128,7 +1111,7 @@ function assertVmObservation(
   resolved: TartResolvedIdentity,
 ): void {
   if (
-    !sameOwner(observed.identity, tartIdentity(plan)) ||
+    !sameVmAllocationOwner(observed.identity, tartIdentity(plan)) ||
     observed.identity.controlVersion > plan.identity.controlVersion ||
     (observed.identity.controlVersion === plan.identity.controlVersion &&
       observed.identity.operationId !== plan.identity.operationId) ||

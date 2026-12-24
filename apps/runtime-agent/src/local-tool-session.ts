@@ -121,7 +121,7 @@ type Scope = Pick<
   | "generation"
 > & { containerId: string };
 
-class ToolRequestError extends Error {
+export class ToolRequestError extends Error {
   constructor(
     readonly code: string,
     readonly status: number,
@@ -853,7 +853,8 @@ export function createLocalToolServer(
         body += String(bytes);
         if (body.length > 8192) throw new Error("Request too large");
       }
-      input = invocation.parse(JSON.parse(body));
+      const parsed: unknown = JSON.parse(body);
+      input = invocation.parse(parsed);
     } catch {
       send(400, { error: "invalid_tool_request" });
       return;

@@ -1,9 +1,3 @@
-import {
-  PowerExecutionStartSchema,
-  PowerExecutionCommandSchema,
-  PowerExecutionSchema,
-  MachinePowerExecutionStatusSchema,
-} from "./power-execution.js";
 import { z } from "zod";
 import { ResourceNodeStatusSchema } from "./resource-node-status.js";
 import { DockerFailureSchema } from "./execution-diagnostic.js";
@@ -24,6 +18,8 @@ import { tartRuntimeFactsSchema } from "./tart-transport.js";
 import { hyperVRuntimeFactsSchema } from "./hyperv-runtime.js";
 import { StartupToolsSchema } from "./tool-pack.js";
 import { dockerToolSessionSchema } from "./runtime-tool-pack.js";
+import { MachineDisplayNameSchema } from "./host-enrollment.js";
+import { MAX_RUNTIME_TIMER_MS } from "./vm-device-runtime.js";
 
 const id = z.string().uuid();
 const admissionState = z.enum(["enabled", "draining", "disabled"]);
@@ -60,7 +56,7 @@ const requirements = z
   .strict();
 const access = z
   .object({
-    accessProtocols: z.array(z.enum(["ssh", "rdp"])),
+    accessProtocols: z.array(z.enum(["ssh", "rdp", "vnc"])),
     ports: z.array(z.number().int().min(1).max(65535)),
     account: z.string().min(1),
     allowedSourceCidrs: z.array(z.string()),
@@ -236,64 +232,53 @@ export const ProviderOperationReceiptSchema = z
 export const MachineInputSchema = z
   .object({
     /** Standalone physical Host qualification, with no implied external Docker infrastructure. */
-    powerOnly: z.boolean().optional(),
     name: z.string().min(1).max(120),
     hostOs: z.enum(["linux", "windows", "macos"]),
     architecture: z.enum(["amd64", "arm64"]),
     capacity: minimumResources,
   })
   .strict();
-export const HumanUsePolicySchema = z
-  .object({
-    blockShutdownForAnyInteractiveSession: z.literal(true),
-    blockShutdownOnUnknownPresence: z.literal(true),
-    maximumObservationAgeSeconds: z.number().int().min(1).max(3600),
-    admissionDuringInteraction: z.enum(["block_new", "within_reserved_budget"]),
-    /** Explicit, time-bounded compute consent only; never permits power or attests idle work. */
-    unmanagedComputeConsentUntilMs: z
-      .number()
-      .int()
-      .positive()
-      .safe()
-      .optional(),
-    /** humanReserved is included in systemReserve; it must never be subtracted twice. */
-    humanReserved: MachineResourcesSchema,
-    systemReserve: MachineResourcesSchema,
-    /** Physical root claim envelope, including infrastructure backing. Child claims are not charged twice. */
-    unattendedMaximum: MachineResourcesSchema,
-    attendedMaximum: MachineResourcesSchema,
-    cpuPressureLimitPercent: z.number().finite().min(1).max(100),
-    memoryPressureLimitPercent: z.number().finite().min(1).max(100),
-  })
-  .strict()
-  .superRefine((policy, ctx) => {
-    for (const resource of ["cpuMillis", "memoryMiB", "scratchMiB"] as const) {
-      if (policy.attendedMaximum[resource] > policy.unattendedMaximum[resource])
-        ctx.addIssue({
-          code: "custom",
-          path: ["attendedMaximum", resource],
-          message: "attended ceiling cannot exceed unattended ceiling",
-        });
-      if (policy.humanReserved[resource] > policy.systemReserve[resource])
-        ctx.addIssue({
-          code: "custom",
-          path: ["humanReserved", resource],
-          message:
-            "human reserve is included in system reserve and cannot exceed it",
-        });
-      if (
-        policy.unattendedMaximum[resource] + policy.systemReserve[resource] >
-          Number.MAX_SAFE_INTEGER ||
-        policy.attendedMaximum[resource] + policy.systemReserve[resource] >
-          Number.MAX_SAFE_INTEGER
-      )
-        ctx.addIssue({
-          code: "custom",
-          path: ["systemReserve", resource],
-          message: "resource budget exceeds safe integer range",
-        });
-    }
+export const MachineDisplayNameUpdateSchema = z
+  .object({ name: MachineDisplayNameSchema })
+  .strict();
+export const MachineDisplayNameReceiptSchema =
+  MachineDisplayNameUpdateSchema.extend({
+    machineId: id,
   });
+export const MachineUsageModeSchema = z.enum(["shared", "dedicated"]);
+export const MachineUsageModeUpdateSchema = z
+  .object({ usageMode: MachineUsageModeSchema })
+  .strict();
+export const MachineUsageModeReceiptSchema =
+  MachineUsageModeUpdateSchema.extend({
+    machineId: id,
+  });
+export type MachineUsageMode = z.infer<typeof MachineUsageModeSchema>;
+export const MachineBudgetSchema = z
+  .object({
+    maximum: MachineResourcesSchema.optional(),
+    attendedMaximum: MachineResourcesSchema.optional(),
+    blockWhileInUse: z.boolean().optional(),
+  })
+  .strict();
+export type MachineBudget = z.infer<typeof MachineBudgetSchema>;
+export const MachineBudgetUpdateSchema = z
+  .object({
+    expectedVersion: z.number().int().positive(),
+    systemReserve: MachineResourcesSchema,
+    budget: MachineBudgetSchema,
+  })
+  .strict();
+export type MachineBudgetUpdate = z.infer<typeof MachineBudgetUpdateSchema>;
+export const MachineBudgetReceiptSchema = MachineBudgetUpdateSchema.omit({
+  expectedVersion: true,
+}).extend({ machineId: id, version: z.number().int().positive() });
+export const MachineDeviceBindingSchema = z
+  .object({
+    enrollmentId: id,
+  })
+  .strict();
+
 /** An engine's verified connection is independent of placement eligibility. */
 const engineConnection = z.enum(["unverified", "verified"]);
 const runtimeReleaseLabel = z.string().trim().min(1).max(160);
@@ -341,45 +326,17 @@ export const MachineDependencyViewSchema = z
     name: z.string(),
     source: z.enum(["local", "cloud"]),
     cloudAccountId: id.nullable(),
-    usageMode: z.enum(["shared", "dedicated"]),
+    usageMode: MachineUsageModeSchema,
     admission: admissionState,
-    hostObservation: z
-      .object({
-        state: z.enum(["fresh", "stale", "missing", "revoked"]),
-        humanPresence: z.enum(["present", "absent", "unknown"]),
-        cpuPercent: z.number().nullable(),
-        /** Legacy raw used ratio, retained for diagnostics only; never an admission/power signal. */
-        memoryPercent: z.number().nullable(),
-        /** Available-derived estimate (100 - OS available percentage), not raw used RAM. */
-        memoryPressurePercent: z.number().nullable().default(null),
-        memoryPressureSource: z
-          .enum([
-            "linux_memavailable",
-            "macos_memory_pressure_free",
-            "windows_global_memory_status_ex",
-          ])
-          .nullable()
-          .default(null),
-        unmanagedActivityHold: z.boolean().nullable(),
-        receivedAtMs: z.number().int().nonnegative().nullable(),
-        probeStatus: z.enum(["complete", "partial", "failed"]).nullable(),
-        sessionsComplete: z.boolean().nullable(),
-        interactiveSessionCount: z.number().int().nonnegative().nullable(),
-      })
-      .strict(),
     capacity: minimumResources,
     systemReserve: MachineResourcesSchema,
-    humanUsePolicy: HumanUsePolicySchema.nullable(),
-    policySource: z.enum([
-      "configured",
-      "manual_inventory_frozen_budget",
-      "missing",
-    ]),
+    budget: MachineBudgetSchema,
+    deviceBindingRequired: z.boolean(),
+    deviceEnrollmentId: id.nullable(),
+    humanPresence: z.enum(["present", "absent", "unknown"]),
+    available: MachineResourcesSchema,
     physicalUsage: MachineResourcesSchema,
     workloadUsage: MachineResourcesSchema,
-    shutdownDisabledReasons: z.array(z.string()),
-    /** Present when the application has read the trusted native executor state. */
-    powerExecution: MachinePowerExecutionStatusSchema.optional(),
     holds: z.array(
       z.object({ id, kind: z.string(), reason: z.string() }).strict(),
     ),
@@ -411,44 +368,13 @@ export const MachineDependencyViewSchema = z
           parentAllocationId: id.nullable(),
           dependencies: z.array(z.string()),
           version: z.number().int().positive(),
-          admissionMode: z.enum([
-            "observed_host",
-            "constant_online_manual_inventory",
-          ]),
           canAdmit: z.boolean(),
           disabledReasons: z.array(z.string()),
           available: MachineResourcesSchema,
-          admissionAssurance: z.enum([
-            "manual_inventory_trial",
-            "bounded_partial_host",
-            "complete_host",
-            "unavailable_host",
-          ]),
-          limitations: z.array(z.string()),
         })
         .strict(),
     ),
     version: z.number().int().positive(),
-  })
-  .strict();
-export const MachinePolicyUpdateSchema = z
-  .object({
-    expectedVersion: z.number().int().positive(),
-    policy: HumanUsePolicySchema,
-  })
-  .strict();
-export const MachinePolicyReceiptSchema = z
-  .object({
-    machineId: id,
-    version: z.number().int().positive(),
-    policy: HumanUsePolicySchema,
-  })
-  .strict();
-export const MachinePolicyDryRunSchema = z
-  .object({
-    machine: MachineDependencyViewSchema,
-    canApply: z.boolean(),
-    updateDisabledReasons: z.array(z.string()),
   })
   .strict();
 /** Collaborator maintenance usage is a power hold, not a tenant-admission veto. */
@@ -471,23 +397,7 @@ export const MaintenanceHoldReceiptSchema = z
 export type MaintenanceHoldReceipt = z.infer<
   typeof MaintenanceHoldReceiptSchema
 >;
-export type HumanUsePolicy = z.infer<typeof HumanUsePolicySchema>;
 export type MachineDependencyView = z.infer<typeof MachineDependencyViewSchema>;
-export const NodeAdmissionModeSchema = z
-  .object({
-    expectedVersion: z.number().int().positive(),
-    mode: z.enum(["observed_host", "constant_online_manual_inventory"]),
-    reason: z.string().trim().min(1).max(1000),
-  })
-  .strict();
-export type NodeAdmissionModeUpdate = z.input<typeof NodeAdmissionModeSchema>;
-export const NodeAdmissionModeReceiptSchema = z
-  .object({
-    nodeId: id,
-    version: z.number().int().positive(),
-    mode: z.enum(["observed_host", "constant_online_manual_inventory"]),
-  })
-  .strict();
 export const NodeInputSchema = z
   .object({ name: z.string().min(1).max(120), machineId: id, connectionId: id })
   .strict();
@@ -609,6 +519,45 @@ export const ProviderConnectionInputSchema = z.union([
   TartConnectionInputSchema,
   HyperVConnectionInputSchema,
 ]);
+export const VmDeviceTransportInputSchema = z
+  .object({ machineId: id, adoptEnrollmentId: id.optional() })
+  .strict();
+export type VmDeviceTransportInput = z.input<
+  typeof VmDeviceTransportInputSchema
+>;
+const VmDeviceChannelSchema = z.enum([
+  "ready",
+  "offline",
+  "driver_unavailable",
+]);
+export const VmDeviceTransportReceiptSchema = z
+  .object({ connectionRevisionId: id })
+  .strict();
+export const VmDeviceTransportsSchema = z.array(
+  z
+    .object({
+      connectionId: id,
+      name: z.string().min(1),
+      backendKind: z.enum(["tart", "hyperv"]),
+      transport: z.enum(["http", "device", "pending"]),
+      channel: VmDeviceChannelSchema,
+      cleanupOnly: z.literal(true).optional(),
+      retired: z.literal(true).optional(),
+      adoptableDevices: z
+        .array(
+          z
+            .object({
+              enrollmentId: id,
+              machineId: id,
+              name: z.string().min(1),
+              channel: VmDeviceChannelSchema,
+            })
+            .strict(),
+        )
+        .optional(),
+    })
+    .strict(),
+);
 const dockerQualificationScope = z
   .object({
     status: z.literal("passed"),
@@ -638,6 +587,7 @@ const capabilityReport = z
             firewallForward: dockerQualificationScope.optional(),
             ipv6: dockerQualificationScope.optional(),
             sshBootstrap: dockerQualificationScope.optional(),
+            vncBootstrap: dockerQualificationScope.optional(),
             cleanupRecovery: dockerQualificationScope.optional(),
           })
           .strict(),
@@ -791,7 +741,6 @@ export const NodeCapabilityAttestationReceiptSchema = z
     /** Existing canonical capability-document SHA-256 is bare hex, not an OCI content digest. */
     capabilityFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
     offline: z.literal(false),
-    powerEnabled: z.literal(false),
     version: z.number().int().positive(),
   })
   .strict();
@@ -885,7 +834,12 @@ export const ImageValidationRequestSchema = z
     storage: z.array(StorageRequestSchema),
     resources: ResourceContractSchema,
     startupTools: StartupToolsSchema.optional(),
-    deadlineSeconds: z.number().int().positive().max(1800).default(1800),
+    deadlineSeconds: z
+      .number()
+      .int()
+      .positive()
+      .max(Math.floor(MAX_RUNTIME_TIMER_MS / 1000))
+      .default(1800),
   })
   .strict();
 export const ImagePublishRequestSchema = z
@@ -921,7 +875,6 @@ export const MachineReceiptSchema = z
     admission: z.literal("disabled"),
     observedPower: z.literal("unknown"),
     offline: z.literal(false),
-    powerEnabled: z.literal(false),
     capacity: minimumResources,
   })
   .strict();
@@ -1037,11 +990,11 @@ export const DockerEngineEvidenceSchema = z
     unmanagedContainerCount: z.number().int().nonnegative(),
   })
   .strict();
-/** Native Docker evidence obtained through the SSH enrollment. */
+/** Native Docker evidence obtained through a verified Engine connection. */
 export const DirectDockerEvidenceSchema = DockerEngineEvidenceSchema.extend({
-  transport: z.literal("ssh"),
+  transport: z.enum(["ssh", "device"]),
 });
-/** Evidence for an SSH-managed Docker Engine. */
+/** Evidence for a directly managed Docker Engine. */
 export type DirectDockerEvidence = z.infer<typeof DirectDockerEvidenceSchema>;
 export const ProviderConnectionViewSchema = z
   .object({
@@ -1087,7 +1040,7 @@ export const NodeViewSchema = z
         architectures: z.array(z.enum(["amd64", "arm64"])),
         guestOs: z.array(z.enum(["linux", "windows", "macos"])),
         resourceKinds: z.array(z.enum(["container", "vm"])),
-        supportedAccess: z.array(z.enum(["ssh", "rdp"])),
+        supportedAccess: z.array(z.enum(["ssh", "rdp", "vnc"])),
       })
       .strict(),
     observedAtMs: z.number().int().nonnegative().nullable(),
@@ -1334,19 +1287,23 @@ export const AdminSchemas = {
   TartConnectionInputSchema,
   ProviderConnectionInputSchema,
   ProviderOperationReceiptSchema,
+  VmDeviceTransportInputSchema,
+  VmDeviceTransportReceiptSchema,
+  VmDeviceTransportsSchema,
   ImageVersionDraftSchema,
   MachineInputSchema,
-  HumanUsePolicySchema,
+  MachineDisplayNameUpdateSchema,
+  MachineDisplayNameReceiptSchema,
+  MachineUsageModeUpdateSchema,
+  MachineUsageModeReceiptSchema,
   MachineDependencyViewSchema,
-  MachinePolicyDryRunSchema,
-  MachinePolicyUpdateSchema,
-  MachinePolicyReceiptSchema,
+  MachineBudgetUpdateSchema,
+  MachineBudgetReceiptSchema,
+  MachineDeviceBindingSchema,
   MaintenanceHoldInputSchema,
   MaintenanceHoldReleaseSchema,
   MaintenanceHoldReceiptSchema,
   NodeInputSchema,
-  NodeAdmissionModeSchema,
-  NodeAdmissionModeReceiptSchema,
   NodeRuntimeConfigSchema,
   TartNodeRuntimeConfigSchema,
   NodeCapabilityAttestationSchema,
@@ -1379,8 +1336,6 @@ export const AdminSchemas = {
   AdminImageAliasViewSchema,
   AdminCacheOperationReceiptSchema,
 };
-
-export * from "./power.js";
 
 export * from "./maintenance.js";
 export * from "./management.js";
@@ -1425,18 +1380,6 @@ export function managementRequestContract(
       return {
         request: MaintenanceHoldReleaseSchema,
         response: MaintenanceHoldReceiptSchema,
-        cas: false,
-      };
-    if (route("/v1/machines/:id/power-executions"))
-      return {
-        request: PowerExecutionStartSchema,
-        response: PowerExecutionSchema,
-        cas: false,
-      };
-    if (route("/v1/machines/:id/power-executions/:id/command"))
-      return {
-        request: PowerExecutionCommandSchema,
-        response: PowerExecutionSchema,
         cas: false,
       };
     if (path === "/v1/admin/profile-grants/revoke")
@@ -1573,22 +1516,34 @@ export function managementRequestContract(
       };
   }
   if (method === "PUT") {
+    if (route("/v1/machines/:id/display-name"))
+      return {
+        request: MachineDisplayNameUpdateSchema,
+        response: MachineDisplayNameReceiptSchema,
+        cas: false,
+      };
+    if (route("/v1/machines/:id/usage-mode"))
+      return {
+        request: MachineUsageModeUpdateSchema,
+        response: MachineUsageModeReceiptSchema,
+        cas: false,
+      };
     if (route("/v1/machines/:id/maintenance-holds/:id"))
       return {
         request: MaintenanceHoldInputSchema,
         response: MaintenanceHoldReceiptSchema,
         cas: false,
       };
-    if (route("/v1/machines/:id/human-use-policy"))
+    if (route("/v1/machines/:id/budget"))
       return {
-        request: MachinePolicyUpdateSchema,
-        response: MachinePolicyReceiptSchema,
+        request: MachineBudgetUpdateSchema,
+        response: MachineBudgetReceiptSchema,
         cas: false,
       };
-    if (route("/v1/nodes/:id/admission-mode"))
+    if (route("/v1/machines/:id/device-binding"))
       return {
-        request: NodeAdmissionModeSchema,
-        response: NodeAdmissionModeReceiptSchema,
+        request: MachineDeviceBindingSchema,
+        response: z.null(),
         cas: false,
       };
     if (path === "/v1/admin/network-deny")
@@ -1667,7 +1622,6 @@ export const PreparedManagementRequestSchema = z
 export type PreparedManagementRequest = z.infer<
   typeof PreparedManagementRequestSchema
 >;
-export * from "./power-execution.js";
 
 export type HyperVConnectionInput = z.input<typeof HyperVConnectionInputSchema>;
 export type HyperVNodeRuntimeConfigInput = z.input<
@@ -1684,8 +1638,20 @@ export {
   EngineDeploymentViewSchema,
   type EngineDeploymentReceipt,
   type EngineDeploymentView,
+  EngineDeploymentDeferred,
+  DockerEngineInstallConflict,
+  engineDeploymentHostIdentity,
   type EngineDeploymentTarget,
+  type SshEngineDeploymentTarget,
+  type DeviceEngineDeploymentTarget,
   type IDockerEngineDeploymentProvider,
   type InstalledDockerEngine,
   UnsupportedEnginePlatform,
 } from "./engine-deployment.js";
+export * from "./engine-environment.js";
+export * from "./engine-retirement.js";
+export * from "./machine-engines.js";
+export * from "./vm-engine-setup.js";
+
+export * from "./energy.js";
+export * from "./smart-plugs.js";

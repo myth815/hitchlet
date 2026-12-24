@@ -1,3 +1,7 @@
+import { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
+import { DeviceChannels } from "./device-channels.js";
+import { DeviceDockerChannels } from "./providers/runtime/device-docker-channels.js";
+import { createDockerExecution } from "./providers/runtime/docker-runtime.js";
 import { DockerSshConnections } from "./providers/runtime/docker-connections.js";
 import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import {
@@ -15,12 +19,11 @@ import { hyperVRuntimeFactsForRevision } from "./providers/runtime/runtime-crede
 import { configuredExecutionModes } from "./providers/execution-registry.js";
 import { MaintenanceService } from "../workflows/maintain-controller/maintenance.js";
 import {
-  runtimeAgentTransport,
   runtimeClient,
   tartRuntimeFactsForRevision,
 } from "./providers/runtime/runtime-credentials.js";
-import { performProvisionToolPackAction } from "./providers/runtime/runtime-tool-packs.js";
 import { backgroundFailureLogFields } from "./logging/background-failures.js";
+import { ObservationWorkers } from "../entrypoints/background/observation-workers.js";
 import { RotatingLog } from "./logging/rotating-log.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -42,8 +45,6 @@ import { createTicketService } from "./tickets/tickets.js";
 import { createTartRecoveryTick } from "../workflows/recover-execution/tart-recovery.js";
 import { PersistentSimulator } from "./providers/simulator.js";
 import { LocalSecretStore } from "./local-secret-store.js";
-import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
-import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
 import {
   attachDockerToolPack,
   detachDockerToolPack,
@@ -58,10 +59,7 @@ import { AdminService } from "../workflows/manage-platform/inventory-admin.js";
 import { ImageCacheWorker } from "@hitchlet/images";
 import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
 import { DockerImageCacheProvider } from "@hitchlet/provider-docker/cache";
-import type {
-  ExecutionPort,
-  ProvisionPlan,
-} from "@hitchlet/execution-contract";
+import type { ExecutionPort } from "@hitchlet/execution-contract";
 import {
   ControllerBackgroundLoops,
   reconcileLeaseAndExpiryIntents,
@@ -70,6 +68,7 @@ import {
 } from "../entrypoints/background/controller-lanes.js";
 
 const closeHyperVTransports: Array<() => Promise<void>> = [];
+const closeNativeObservations: Array<() => Promise<void>> = [];
 function composeHyperV(
   options: Parameters<typeof createHyperVExecutionComposition>[0],
 ) {
@@ -145,8 +144,17 @@ const secrets = config.HITCHLET_SECRET_KEY_FILE
       config.HITCHLET_SECRET_KEY_FILE,
     )
   : undefined;
+const deviceChannels = new DeviceChannels();
+const deviceVmRuntime = new DeviceVmRuntime(storage, deviceChannels);
+const deviceDockerChannels = new DeviceDockerChannels(deviceChannels);
 const directDocker = secrets
-  ? new DockerSshConnections(storage, secrets)
+  ? new DockerSshConnections(
+      storage,
+      secrets,
+      undefined,
+      deviceDockerChannels,
+      { devices: deviceVmRuntime },
+    )
   : undefined;
 consoleCredentials = secrets
   ? new ConsoleCredentialService(
@@ -154,7 +162,7 @@ consoleCredentials = secrets
       new SQLiteConsoleCredentialIdempotencyStore(storage),
       new SQLiteLeaseAccessReadStore(storage),
       secrets,
-      createHyperVCredentialExecutor(storage, secrets),
+      createHyperVCredentialExecutor(storage, secrets, deviceVmRuntime),
       new LeaseTiming(),
       config.HITCHLET_CONSOLE_PASSWORDS,
     )
@@ -196,17 +204,18 @@ try {
         simulator: new PersistentSimulator(config.SIMULATOR_DATA_DIR!),
       };
     if (secrets) {
-      configuredExecutions.docker = new DockerEngineProvider(
-        (plan) =>
-          resolveDockerRuntime(
-            storage,
-            secrets,
-            plan,
-            Number(installation.controllerEpoch),
-          ),
-        new SQLiteAccessMaterialStore(storage, secrets),
+      configuredExecutions.docker = createDockerExecution(
+        storage,
+        secrets,
+        Number(installation.controllerEpoch),
+        requireDockerSsh(),
+        {
+          lowWaterMiB: config.DISK_LOW_WATER_MIB,
+          reserveMiB: config.DISK_RESERVE_MIB,
+        },
       );
       configuredExecutions.tart = createTartExecutionComposition({
+        devices: deviceVmRuntime,
         storage,
         secrets,
         installationId: installation.installationId,
@@ -214,6 +223,7 @@ try {
         enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       }).execution;
       configuredExecutions.hyperv = composeHyperV({
+        devices: deviceVmRuntime,
         storage,
         secrets,
         installationId: installation.installationId,
@@ -308,20 +318,26 @@ try {
       storage,
       Date.now,
       (versionRef) => secrets.get(versionRef),
-      (input) => tartRuntimeFactsForRevision(input, secrets),
+      (input) => tartRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
       configuredExecutionModes(config.EXECUTION_MODE),
-      (input) => hyperVRuntimeFactsForRevision(input, secrets),
+      (input) => hyperVRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
       directDocker ? (revisionId) => directDocker.probe(revisionId) : undefined,
     );
-    const accessMaterials = new SQLiteAccessMaterialStore(storage, secrets);
-    const execution = new DockerEngineProvider(
-      (plan) => resolveDockerRuntime(storage, secrets, plan, epoch),
-      accessMaterials,
+    const execution = createDockerExecution(
+      storage,
+      secrets,
+      epoch,
+      requireDockerSsh(),
+      {
+        lowWaterMiB: config.DISK_LOW_WATER_MIB,
+        reserveMiB: config.DISK_RESERVE_MIB,
+      },
     );
     const configuredExecutions: Partial<Record<ExecutionMode, ExecutionPort>> =
       {
         docker: execution,
         tart: createTartExecutionComposition({
+          devices: deviceVmRuntime,
           storage,
           secrets,
           installationId: installation.installationId,
@@ -329,6 +345,7 @@ try {
           enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
         }).execution,
         hyperv: composeHyperV({
+          devices: deviceVmRuntime,
           storage,
           secrets,
           installationId: installation.installationId,
@@ -344,11 +361,18 @@ try {
       configuredExecutions,
       configuredExecutionModes(config.EXECUTION_MODE),
     );
+    const imageObservations = new ObservationWorkers(4);
+    const integrityObservations = new ObservationWorkers(4);
+    closeNativeObservations.push(
+      () => imageObservations.close(),
+      () => integrityObservations.close(),
+    );
     const imageCache = new ImageCacheWorker(
       imageCacheStore,
       new DockerImageCacheProvider((operation) =>
         requireDockerSsh().forImageCacheOperation(operation),
       ),
+      imageObservations,
       cleanupLane.signal,
     );
     const worker = createOperationWorker({
@@ -358,6 +382,7 @@ try {
       events: ticketEvents,
       storage,
       execution: dispatchedExecution,
+      observations: integrityObservations,
       installationId: installation.installationId,
       controllerEpoch: epoch,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
@@ -445,8 +470,8 @@ try {
           reportValidationRetryFailure,
         ),
       reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
-      reconcileCache: () => imageCache.reconcile(),
       reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
+      reconcileCache: () => imageCache.reconcile(),
       reconcileLeaseIntents: () =>
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
       onReconcileSuccess: () => {
@@ -501,6 +526,7 @@ try {
         ? composeHyperV
         : createTartExecutionComposition
     )({
+      devices: deviceVmRuntime,
       storage,
       secrets,
       integrityLane: cleanupLane.signal,
@@ -509,9 +535,15 @@ try {
       controllerEpoch: epoch,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       otherExecutionProviders: {
-        docker: new DockerEngineProvider(
-          (plan) => resolveDockerRuntime(storage, secrets, plan, epoch),
-          new SQLiteAccessMaterialStore(storage, secrets),
+        docker: createDockerExecution(
+          storage,
+          secrets,
+          epoch,
+          requireDockerSsh(),
+          {
+            lowWaterMiB: config.DISK_LOW_WATER_MIB,
+            reserveMiB: config.DISK_RESERVE_MIB,
+          },
         ),
         ...(config.SIMULATOR_DATA_DIR
           ? {
@@ -526,9 +558,9 @@ try {
       storage,
       Date.now,
       (versionRef) => secrets.get(versionRef),
-      (input) => tartRuntimeFactsForRevision(input, secrets),
+      (input) => tartRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
       configuredExecutionModes(config.EXECUTION_MODE),
-      (input) => hyperVRuntimeFactsForRevision(input, secrets),
+      (input) => hyperVRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
       directDocker ? (revisionId) => directDocker.probe(revisionId) : undefined,
     );
     const tick = createTartRecoveryTick({
@@ -596,6 +628,8 @@ try {
   ticketEvents.subscribe(TicketLifecycleEvent.Closing, wakeTicketCleanup);
   app = await buildApp(config, {
     storage,
+    deviceChannels,
+    deviceVmRuntime,
     ticketEvents,
     maintenance,
     logStream,
@@ -603,12 +637,16 @@ try {
     ...(secrets
       ? {
           secrets,
-          console: createHyperVConsoleExecutor(storage, secrets),
+          console: createHyperVConsoleExecutor(
+            storage,
+            secrets,
+            deviceVmRuntime,
+          ),
           ...(consoleCredentials ? { consoleCredentials } : {}),
           tartFactsForRevision: (input) =>
-            tartRuntimeFactsForRevision(input, secrets),
+            tartRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
           hyperVFactsForRevision: (input) =>
-            hyperVRuntimeFactsForRevision(input, secrets),
+            hyperVRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
           mountToolPack: mountToolPackOnDocker,
           unmountToolPack: unmountToolPackOnDocker,
           resolveToolPack: resolveToolPackOnDocker,
@@ -620,6 +658,7 @@ try {
     clearInterval(maintenanceTimer);
     await maintenanceRunning;
     await backgroundLoops?.close();
+    await Promise.all(closeNativeObservations.map((close) => close()));
     ticketEvents.dispose();
     await Promise.all(closeHyperVTransports.map((close) => close()));
     logStream.end();
@@ -630,6 +669,7 @@ try {
 } catch (error) {
   cleanupLane.abort();
   await backgroundLoops?.close();
+  await Promise.all(closeNativeObservations.map((close) => close()));
   ticketEvents.dispose();
   await Promise.all(closeHyperVTransports.map((close) => close()));
   await storage.close().catch(() => undefined);
@@ -669,80 +709,6 @@ function requireDockerSsh(): DockerSshConnections {
   if (!directDocker)
     throw new Error("Docker SSH credential store is unavailable");
   return directDocker;
-}
-
-async function resolveDockerRuntime(
-  storage: Awaited<ReturnType<typeof openStorage>>,
-  secrets: LocalSecretStore,
-  plan: ProvisionPlan,
-  controllerEpoch: number,
-) {
-  // Resource identity and network/storage meaning stay frozen. Transport keys
-  // follow the current activated connection and Agent credentials on the exact
-  // Node, so revoking an old key does not strand an accepted cleanup obligation.
-  const binding = new SQLiteRuntimeBindings(storage);
-  const row = await binding.dockerAllocation(plan.identity);
-  if (!row)
-    throw new Error(
-      "The operation's frozen Docker connection revision or exact Node is unavailable",
-    );
-  const nodeConfig = plan.runtimeConfig;
-  if (!nodeConfig)
-    throw new Error(
-      "The Docker operation has no frozen Runtime Agent configuration",
-    );
-  const runtimeProfile = NodeRuntimeConfigSchema.parse({
-    ...NodeRuntimeConfigSchema.parse(nodeConfig.runtimeProfile),
-    runtimeAgent: NodeRuntimeConfigSchema.parse(row.runtimeProfile)
-      .runtimeAgent,
-  });
-  if (!row.protection)
-    throw new Error("Current platform management protection is unavailable");
-  const effectiveProtection = NodeRuntimeConfigSchema.parse({
-    ...runtimeProfile,
-    managementDenyRevisionId: row.protection.revisionId,
-    managementDenyRules: row.protection.rules,
-  });
-  if (plan.executionPhase !== "cleanup")
-    for (const mount of plan.resolved.mounts)
-      if (mount.secretVersionRef) await secrets.get(mount.secretVersionRef);
-  if (new URL(row.endpointRef).protocol !== "ssh:")
-    throw new Error(
-      "Docker execution requires an active native SSH connection",
-    );
-  const connection = {
-    transport: await requireDockerSsh().forRevision(row.revisionId),
-  };
-  const agent = runtimeProfile.runtimeAgent;
-  const network = runtimeClient(runtimeProfile, secrets);
-  await binding.recordTransportRevision(
-    plan.identity.operationId,
-    row.revisionId,
-  );
-  return {
-    ...connection,
-    engineId: row.nativeEngineId,
-    providerEvidence: row.providerEvidence,
-    agentId: agent.id,
-    controllerEpoch,
-    networkCidrBase: runtimeProfile.networkCidrBase,
-    ingressSourceCidrs: plan.resolved.network.allowedIngressSourceCidrs,
-    effectiveDenyRevisionId: effectiveProtection.managementDenyRevisionId,
-    accessHost: runtimeProfile.accessHost,
-    userlandProxy: runtimeProfile.userlandProxy,
-    managementDenyRules: [
-      ...runtimeProfile.managementDenyRules,
-      ...effectiveProtection.managementDenyRules,
-    ],
-    runtimeNetwork: network,
-    storageFacts: (
-      request: import("@hitchlet/contracts/internal").RuntimeStorageRequest,
-      signal?:AbortSignal,
-    ) => network.storageFacts(request,signal),
-    toolPackAction: (
-      action: import("@hitchlet/contracts/internal").RuntimeToolPackAction,
-    ) => performProvisionToolPackAction(runtimeAgentTransport(runtimeProfile, secrets), action, plan),
-  };
 }
 
 /**
@@ -825,6 +791,7 @@ try {
 } catch (error) {
   cleanupLane.abort();
   await backgroundLoops?.close();
+  await Promise.all(closeNativeObservations.map((close) => close()));
   await Promise.all(closeHyperVTransports.map((close) => close()));
   await storage.close().catch(() => undefined);
   throw error;

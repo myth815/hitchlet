@@ -40,7 +40,7 @@ export function supportsPlacementArtifactAccess(
     {
         return supportsDockerImageAccess(protocol, requirements, accessRecipe);
     }
-    return protocol !== "none" && protocols.includes(protocol);
+    return protocol !== "none" && protocol !== "vnc" && protocols.includes(protocol);
 }
 
 /**

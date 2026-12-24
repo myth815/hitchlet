@@ -482,21 +482,10 @@ export interface PlacementArtifactFacts {
   readonly accessRecipe: Record<string, unknown>;
 }
 
-/** Current machine power, its wake policy and any accepted shutdown evidence. */
+/** Inventory and Maintenance decisions consumed by Scheduling. */
 export interface PlacementPowerFacts {
-  readonly observedPower: string;
-  readonly desiredPower: string;
-  readonly updatedAtMs: number | undefined;
-  readonly lifecycle: string;
-  readonly attempts: number | undefined;
-  readonly capabilities: unknown;
-  readonly policy: unknown;
-  readonly shutdown: {
-    readonly outOfBandConfirmed: boolean;
-    readonly accepted: boolean;
-    readonly wakeNotBeforeMs: number | undefined;
-    readonly transitionDeadlineMs: number | undefined;
-  };
+  readonly standby: boolean;
+  readonly wakeForDemand: boolean;
 }
 
 /** Runtime implementations permitted by the installed providers. */
@@ -596,7 +585,6 @@ export interface PlacementCapabilityChecks {
    * @param now - Time of the placement assessment.
    * @returns Whether the Node is currently open to admission.
    */
-  isAdmissionOpen(nodeId: string, now: number): Promise<boolean>;
 }
 
 /** Candidate operations shared by previews and queued placement. */
@@ -631,6 +619,7 @@ export interface TicketPlacementMatcher {
 
 /** Frozen queue entry examined by placement. */
 export interface QueuedTicketPlacement {
+  readonly queueDeadlineMs: number;
   readonly ticketId: string;
   readonly consumerId: string;
   readonly version: number;
@@ -704,6 +693,14 @@ export interface TicketPlacementAssessment {
 
 /** Persistence and transaction operations needed by the scheduling composition. */
 export interface TicketPlacementPersistence {
+  /** Join one bounded wake operation without creating a lease or reserving resources. */
+  requestWake(
+    ticket: QueuedTicketPlacement,
+    candidate: PlacementCandidateFacts,
+    check: PlacementReservationCheck,
+    quota: PlacementQuota,
+    now: number,
+  ): Promise<boolean>;
   /**
    * Reads queued Tickets that remain within their admission window.
    * @param now - Time shared across the placement pass.

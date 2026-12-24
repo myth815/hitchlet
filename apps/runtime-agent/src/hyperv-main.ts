@@ -15,48 +15,54 @@ import {
   createPowerShellDirectBootstrap,
   createPowerShellDirectInteractiveAccess,
 } from "./drivers/hyperv-powershell-direct.js";
-import { createHyperVRuntimeServer } from "./hyperv-server.js";
+import {
+  createHyperVRuntimeOperations,
+  createHyperVRuntimeServer,
+} from "./hyperv-server.js";
 import { listenRuntimeServer } from "./server.js";
+import { serveVmRuntimeStdio } from "./vm-stdio.js";
 
 const localPath = z
   .string()
   .min(1)
   .refine(isAbsolute, "Absolute local state/credential path required");
-const configSchema = z
-  .object({
+const driverConfig = z.object({
+  installationId: z.string().min(1).max(200),
+  runtimeIdentityId: z.string().min(1).max(200),
+  stateDirectory: localPath,
+  workRoot: hyperVAbsolutePathSchema,
+  guestBootstrap: z
+    .object({
+      kind: z.literal("powershell_direct_windows_v1"),
+      credentialFile: localPath,
+    })
+    .strict()
+    .optional(),
+});
+const nativeConfig = driverConfig.superRefine((c, ctx) => {
+  if (win32.normalize(c.workRoot) === win32.parse(c.workRoot).root)
+    ctx.addIssue({
+      code: "custom",
+      message: "Hyper-V work root must be a dedicated directory",
+      path: ["workRoot"],
+    });
+  if (resolve(c.stateDirectory) === resolve(c.stateDirectory, ".."))
+    ctx.addIssue({
+      code: "custom",
+      message: "Runtime state must have a dedicated directory",
+      path: ["stateDirectory"],
+    });
+});
+const configSchema = nativeConfig
+  .safeExtend({
     host: z.string().min(1).default("127.0.0.1"),
     port: z.number().int().min(1).max(65535),
-    installationId: z.string().min(1).max(200),
-    runtimeIdentityId: z.string().min(1).max(200),
-    stateDirectory: localPath,
-    workRoot: hyperVAbsolutePathSchema,
     tokenFile: localPath,
     caFile: localPath,
     certFile: localPath,
     keyFile: localPath,
-    guestBootstrap: z
-      .object({
-        kind: z.literal("powershell_direct_windows_v1"),
-        credentialFile: localPath,
-      })
-      .strict()
-      .optional(),
   })
-  .strict()
-  .superRefine((c, ctx) => {
-    if (win32.normalize(c.workRoot) === win32.parse(c.workRoot).root)
-      ctx.addIssue({
-        code: "custom",
-        message: "Hyper-V work root must be a dedicated directory",
-        path: ["workRoot"],
-      });
-    if (resolve(c.stateDirectory) === resolve(c.stateDirectory, ".."))
-      ctx.addIssue({
-        code: "custom",
-        message: "Runtime state must have a dedicated directory",
-        path: ["stateDirectory"],
-      });
-  });
+  .strict();
 export const parseHyperVRuntimeConfig = (value: unknown) =>
   configSchema.parse(value);
 export type HyperVRuntimeConfig = z.infer<typeof configSchema>;
@@ -101,7 +107,7 @@ export async function initializeHyperVNamespace(
   raw: unknown,
   inspectRoot: InspectWorkRoot = inspectWorkRoot,
 ): Promise<string> {
-  const c = parseHyperVRuntimeConfig(raw);
+  const c = nativeConfig.parse(raw);
   const root = rootSchema.parse(await inspectRoot(c.workRoot, true));
   await mkdir(c.stateDirectory, { recursive: true, mode: 0o700 });
   const file = await open(
@@ -129,7 +135,7 @@ export async function readHyperVNamespace(
   raw: unknown,
   inspectRoot: InspectWorkRoot = inspectWorkRoot,
 ): Promise<string> {
-  const c = parseHyperVRuntimeConfig(raw);
+  const c = nativeConfig.parse(raw);
   const marker = namespaceSchema.parse(
     JSON.parse(
       await readFile(join(c.stateDirectory, "namespace.json"), "utf8"),
@@ -147,7 +153,7 @@ export async function readHyperVNamespace(
     throw Error("hyperv_namespace_binding_mismatch");
   return marker.nativeRuntimeNamespaceId;
 }
-export async function createHyperVRuntimeApplication(
+async function createHyperVLocalRuntime(
   raw: unknown,
   dependencies: {
     inspectRoot?: InspectWorkRoot;
@@ -156,7 +162,7 @@ export async function createHyperVRuntimeApplication(
     guestInteractive?: import("./drivers/hyperv-interactive.js").HyperVGuestInteractivePort;
   } = {},
 ) {
-  const config = parseHyperVRuntimeConfig(raw);
+  const config = nativeConfig.parse(raw);
   const namespaceId = await readHyperVNamespace(
     config,
     dependencies.inspectRoot,
@@ -181,17 +187,27 @@ export async function createHyperVRuntimeApplication(
   });
   const journal = new FileJournal(join(config.stateDirectory, "journal.json"));
   await journal.initialize();
+  const templates = () =>
+    new HyperVTemplateRegistry(
+      join(config.stateDirectory, "templates"),
+      namespaceId,
+    ).facts();
+  return { config, driver, journal, namespaceId, templates };
+}
+
+export async function createHyperVRuntimeApplication(
+  raw: unknown,
+  dependencies: Parameters<typeof createHyperVLocalRuntime>[1] = {},
+) {
+  const config = parseHyperVRuntimeConfig(raw);
+  const runtime = await createHyperVLocalRuntime(config, dependencies);
   const server = await createHyperVRuntimeServer(
-    { ...config, nativeRuntimeNamespaceId: namespaceId },
-    driver,
-    journal,
-    () =>
-      new HyperVTemplateRegistry(
-        join(config.stateDirectory, "templates"),
-        namespaceId,
-      ).facts(),
+    { ...config, nativeRuntimeNamespaceId: runtime.namespaceId },
+    runtime.driver,
+    runtime.journal,
+    runtime.templates,
   );
-  return { server, driver, journal, config, namespaceId };
+  return { ...runtime, config, server };
 }
 async function start() {
   const file = process.env.HITCHLET_HYPERV_RUNTIME_CONFIG;
@@ -203,7 +219,7 @@ async function start() {
     return;
   }
   if (process.argv[2] === "--seal-template") {
-    const c = parseHyperVRuntimeConfig(raw),
+    const c = nativeConfig.parse(raw),
       namespace = await readHyperVNamespace(c);
     const proof = await new HyperVTemplateRegistry(
       join(c.stateDirectory, "templates"),
@@ -211,6 +227,18 @@ async function start() {
     ).seal(JSON.parse(await readFile(process.argv[3]!, "utf8")));
     process.stdout.write(JSON.stringify(proof) + "\n");
     return;
+  }
+  if (process.argv[2] === "--stdio") {
+    const runtime = await createHyperVLocalRuntime(raw);
+    return serveVmRuntimeStdio(
+      createHyperVRuntimeOperations(
+        { ...runtime.config, nativeRuntimeNamespaceId: runtime.namespaceId },
+        runtime.driver,
+        runtime.journal,
+        runtime.templates,
+      ),
+      runtime.namespaceId,
+    );
   }
   const app = await createHyperVRuntimeApplication(raw);
   const address = await listenRuntimeServer(
@@ -238,11 +266,12 @@ if (
 ) {
   if (
     process.argv.length > 4 ||
-    (process.argv.length === 3 && process.argv[2] !== "--init") ||
+    (process.argv.length === 3 &&
+      !["--stdio", "--init"].includes(process.argv[2]!)) ||
     (process.argv.length === 4 && process.argv[2] !== "--seal-template")
   ) {
     process.stderr.write(
-      "Usage: hyperv-main [--init | --seal-template descriptor.json]\n",
+      "Usage: hyperv-main [--stdio | --init | --seal-template descriptor.json]\n",
     );
     process.exitCode = 1;
   } else

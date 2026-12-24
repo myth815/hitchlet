@@ -1,3 +1,4 @@
+import { DevicePowerControls } from "./DevicePowerControls.js";
 import React from "react";
 import type {
   ComputeClientError,
@@ -20,17 +21,26 @@ import {
   rethrowUnauthorized,
   useManagementRead,
 } from "./ManagementUI.js";
-import { EnrolledHostInventory } from "./HostEnrollmentPanel.js";
-import { EngineDeploymentPanel } from "./EngineDeploymentPanel.js";
-import { MachinePanel } from "./MachinePanel.js";
+import { HostConfiguration } from "./HostConfiguration.js";
+import { AllocationInformation } from "./AllocationInformation.js";
+import { HostInformation } from "./HostInformation.js";
+import {
+  DeviceRemoteSessions,
+  LeaseRemoteSessions,
+} from "./DeviceRemoteDesktop.js";
+import { EngineRetirementPanel } from "./EngineRetirementPanel.js";
+import { SystemPerformance } from "./SystemPerformance.js";
+import { LeasePerformance } from "./LeasePerformance.js";
 import { InspectorSections, ResourceInspector } from "./ResourceInspector.js";
 import {
   HostedResourceTickets,
   ResourceTicketTimeline,
 } from "./ResourceTicketRecords.js";
-import type {
-  TopologyEntry,
-  TopologyMachine,
+import {
+  isInVmTree,
+  type HostRetirement,
+  type TopologyEntry,
+  type TopologyMachine,
 } from "./resource-topology-model.js";
 import {
   followWorkspaceLink,
@@ -46,9 +56,12 @@ interface TopologyResourceInspectorProps {
   readonly selection: ResourceSelection;
   readonly navigate: Navigate;
   readonly canWrite: boolean;
+  readonly consumerId?: string | undefined;
   readonly connected: boolean;
   readonly refreshRevision: number;
   readonly refreshTopology: () => Promise<void>;
+  readonly retirement?: HostRetirement | undefined;
+  readonly refreshRetirements: () => Promise<void>;
   readonly onUnauthorized: (error: ComputeClientError) => void;
   readonly onClose: () => void;
   readonly onEngineRegistered: () => void;
@@ -72,9 +85,12 @@ export function TopologyResourceInspector({
   selection,
   navigate,
   canWrite,
+  consumerId,
   connected,
   refreshRevision,
   refreshTopology,
+  retirement,
+  refreshRetirements,
   onUnauthorized,
   onClose,
   onEngineRegistered,
@@ -109,6 +125,7 @@ export function TopologyResourceInspector({
             (selection?.kind === "allocation" ? selection.id : null),
         )
       : [];
+  const insideVm = isInVmTree(machine.dependencyTree, selection.key);
   const allocationId = selection.kind === "allocation" ? selection.id : null;
   const sourceId =
     selection?.kind === "node" ? (node?.parentAllocationId ?? null) : null;
@@ -135,8 +152,83 @@ export function TopologyResourceInspector({
       ? sourceRead.data
       : null;
   const isSelectedEngine = selection?.kind === "node";
+  const containerTicketId =
+    allocation?.provider === "docker" &&
+    allocation.environmentType === "container"
+      ? allocation.ticketId
+      : null;
+  const canConfigureLeaseProfile =
+    canWrite &&
+    consumerId !== undefined &&
+    consumerId === allocation?.ticketConsumerId;
   const isSelectedHost =
     selection?.kind === "machine" || selection?.kind === "cloud-vm";
+  const nativeProfileScope =
+    isSelectedEngine && engine?.kind === "docker-engine"
+      ? "engine"
+      : runtime?.kind === "os" &&
+          (isSelectedHost ||
+            (runtime.os === "linux" &&
+              selection.kind === "allocation" &&
+              allocation?.kind === "infrastructure"))
+        ? "host"
+        : null;
+  const [profileWindowMs, setProfileWindowMs] = React.useState(300_000);
+  const profileTimeRange = {
+    value: profileWindowMs,
+    onChange: setProfileWindowMs,
+  };
+  const nativeProfile: React.ComponentProps<typeof SystemPerformance> | null =
+    nativeProfileScope
+      ? {
+          client,
+          scope: nativeProfileScope,
+          id: selection.id,
+          architecture: selection.nativeArchitecture,
+          canWrite,
+          timeRange: profileTimeRange,
+          onUnauthorized,
+        }
+      : null;
+  function engineEnvironmentLinks() {
+    if (!canWrite) return null;
+    const destinations = localEngineNodes.flatMap((target) => {
+      const candidate = machine.dependencyTree.find(
+        (entry) => entry.id === target.id,
+      )?.runtime;
+      if (
+        !candidate ||
+        candidate.kind === "os" ||
+        candidate.connection !== "verified"
+      )
+        return [];
+      const kind = candidate.kind === "docker-engine" ? "container" : "vm";
+      return kind === "vm" && insideVm ? [] : [{ target, kind }];
+    });
+    const links = destinations.map(({ target, kind }) => {
+      const href = workspaceHref("environments", null, {
+        view: "acquire",
+        nodeId: target.id,
+        kind,
+      });
+      const distinguish =
+        destinations.filter((entry) => entry.kind === kind).length > 1;
+      return (
+        <a
+          key={target.id}
+          className="workbench-link"
+          href={href}
+          onClick={(event) => followWorkspaceLink(event, navigate)}
+        >
+          {kind === "container" ? "创建 Docker 容器" : "创建虚拟机"}
+          {distinguish ? " · " + target.name : ""}
+        </a>
+      );
+    });
+    return links.length ? (
+      <div className="workbench-link-group">{links}</div>
+    ) : null;
+  }
   return (
     <ResourceInspector
       title={
@@ -153,116 +245,90 @@ export function TopologyResourceInspector({
             id: "info",
             content: (
               <>
-                <dl className="workbench-facts">
-                  <div>
-                    <dt>资源 ID</dt>
-                    <dd>{selection.id}</dd>
-                  </div>
-                  <div>
-                    <dt>节点状态</dt>
-                    <dd data-resource-status>
-                      {resourceNodeStatusLabel(selection.status, connected)}
-                    </dd>
-                  </div>
-                  {selection.nativeArchitecture ? (
+                {isSelectedHost ? (
+                  <HostInformation
+                    client={client}
+                    machine={machine}
+                    selection={selection}
+                    connected={connected}
+                  />
+                ) : allocation ? (
+                  <AllocationInformation
+                    key={allocation.id}
+                    client={client}
+                    allocation={allocation}
+                    selection={selection}
+                    connected={connected}
+                    refreshRevision={refreshRevision}
+                  />
+                ) : (
+                  <dl className="workbench-facts">
+                    {!isSelectedEngine ? (
+                      <div>
+                        <dt>资源 ID</dt>
+                        <dd>{selection.id}</dd>
+                      </div>
+                    ) : null}
                     <div>
-                      <dt>架构</dt>
-                      <dd>
-                        {selection.nativeArchitecture === "amd64"
-                          ? "x86-64"
-                          : "ARM64"}
+                      <dt>节点状态</dt>
+                      <dd data-resource-status>
+                        {resourceNodeStatusLabel(selection.status, connected)}
                       </dd>
                     </div>
-                  ) : null}
-                  {runtime?.kind === "os" ? (
-                    <div>
-                      <dt>操作系统</dt>
-                      <dd>
-                        {resourceNodeRuntimeLabel(runtime) ??
-                          osFamilyLabels[runtime.os]}
-                      </dd>
-                    </div>
-                  ) : null}
-                  {isSelectedHost ? (
-                    <>
+                    {selection.nativeArchitecture ? (
                       <div>
-                        <dt>使用方式</dt>
+                        <dt>架构</dt>
                         <dd>
-                          {machine.usageMode === "shared" ? "人机共用" : "专用"}
+                          {selection.nativeArchitecture === "amd64"
+                            ? "x86-64"
+                            : "ARM64"}
                         </dd>
                       </div>
+                    ) : null}
+                    {runtime?.kind === "os" ? (
                       <div>
-                        <dt>现场使用</dt>
+                        <dt>操作系统</dt>
                         <dd>
-                          {
-                            {
-                              present: "有人使用",
-                              absent: "无人",
-                              unknown: "未知",
-                            }[machine.hostObservation.humanPresence]
-                          }
+                          {resourceNodeRuntimeLabel(runtime) ??
+                            osFamilyLabels[runtime.os]}
                         </dd>
                       </div>
-                      <div>
-                        <dt>接单状态</dt>
-                        <dd>
-                          {machine.canAdmitTenants ? "可接单" : "暂停接单"}
-                        </dd>
-                      </div>
-                    </>
-                  ) : null}
-                  {isSelectedEngine && node ? (
-                    <>
-                      <div>
-                        <dt>引擎</dt>
-                        <dd>
-                          {resourceNodeRuntimeLabel(engine) ??
-                            (engine?.kind === "docker-engine"
-                              ? "Docker Engine"
-                              : node.name)}
-                        </dd>
-                      </div>
-                      {engine?.kind === "docker-engine" &&
-                      engine.distribution &&
-                      engine.version ? (
+                    ) : null}
+                    {isSelectedEngine && node ? (
+                      <>
                         <div>
-                          <dt>Docker 版本</dt>
-                          <dd>{engine.version}</dd>
+                          <dt>引擎</dt>
+                          <dd>
+                            {resourceNodeRuntimeLabel(engine) ??
+                              (engine?.kind === "docker-engine"
+                                ? "Docker Engine"
+                                : node.name)}
+                          </dd>
                         </div>
-                      ) : null}
-                      <div>
-                        <dt>管理连接</dt>
-                        <dd>
-                          {engine?.connection === "verified"
-                            ? "身份已验真"
-                            : "待验真"}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>接单状态</dt>
-                        <dd>{node.canAdmit ? "可接单" : "暂停接单"}</dd>
-                      </div>
-                    </>
-                  ) : null}
-                  {allocation ? (
-                    <>
-                      {allocation.lease?.expiresAt ? (
+                        {engine?.kind === "docker-engine" &&
+                        engine.distribution &&
+                        engine.version ? (
+                          <div>
+                            <dt>Docker 版本</dt>
+                            <dd>{engine.version}</dd>
+                          </div>
+                        ) : null}
                         <div>
-                          <dt>租期截止</dt>
-                          <dd>{dateLabel(allocation.lease.expiresAt)}</dd>
+                          <dt>管理连接</dt>
+                          <dd>
+                            {engine?.connection === "verified"
+                              ? "身份已验真"
+                              : "待验真"}
+                          </dd>
                         </div>
-                      ) : null}
-                      {allocation.lease?.claimBy &&
-                      !allocation.lease.claimedAt &&
-                      allocation.ticketPhase === "ready" ? (
                         <div>
-                          <dt>首次接用截止</dt>
-                          <dd>{dateLabel(allocation.lease.claimBy)}</dd>
+                          <dt>接单状态</dt>
+                          <dd>{node.canAdmit ? "可接单" : "暂停接单"}</dd>
                         </div>
-                      ) : null}
-                    </>
-                  ) : null}
-                </dl>
+                      </>
+                    ) : null}
+                  </dl>
+                )}
                 {allocationId && allocationRead.error ? (
                   <Observation
                     at={allocationRead.at}
@@ -300,13 +366,47 @@ export function TopologyResourceInspector({
                     所属环境 · {sourceEnvironment.name}
                   </a>
                 ) : null}
-                {selection.kind === "machine" ? (
-                  <EnrolledHostInventory
+                {isSelectedHost ? (
+                  <DeviceRemoteSessions
                     key={machine.machineId}
-                    client={client}
-                    id={machine.machineId}
-                    canWrite={false}
+                    client={client.remote}
+                    machineId={machine.machineId}
+                    navigate={navigate}
+                    sshAvailable={retirement?.remoteSsh === true}
+                    canOpen={
+                      selection.kind === "machine" &&
+                      retirement?.state === "registered" &&
+                      (retirement.remoteSsh === true ||
+                        retirement.deviceService === true) &&
+                      canWrite &&
+                      connected
+                    }
                   />
+                ) : allocation ? (
+                  <LeaseRemoteSessions
+                    client={client.remote}
+                    ticketId={allocation.ticketId}
+                    navigate={navigate}
+                    connected={connected}
+                  />
+                ) : null}
+                {containerTicketId ? (
+                  <LeasePerformance
+                    key={containerTicketId}
+                    client={client}
+                    ticketId={containerTicketId}
+                    readOnly={!canConfigureLeaseProfile}
+                    inResourceInspector
+                    display="overview"
+                    timeRange={profileTimeRange}
+                  />
+                ) : nativeProfile ? (
+                  <SystemPerformance {...nativeProfile} overview />
+                ) : isSelectedHost || allocation ? (
+                  <section className="workbench-section" aria-label="Profile">
+                    <h3>Profile 总览</h3>
+                    <p className="muted">暂无 Profile 数据。</p>
+                  </section>
                 ) : null}
               </>
             ),
@@ -316,40 +416,41 @@ export function TopologyResourceInspector({
             content: (
               <>
                 {isSelectedHost ? (
-                  <>
-                    {selection.kind === "machine" && canWrite ? (
-                      <EnrolledHostInventory
-                        key={machine.machineId}
-                        client={client}
-                        id={machine.machineId}
-                        canWrite
-                      />
-                    ) : null}
-                    {canWrite &&
-                    machine.source === "local" &&
-                    selection.kind === "machine" &&
-                    runtime?.kind === "os" &&
-                    runtime.os === "linux" ? (
-                      <EngineDeploymentPanel
-                        key={machine.machineId}
-                        client={client}
-                        machineId={machine.machineId}
-                        connected={connected}
-                        onRegistered={onEngineRegistered}
-                      />
-                    ) : null}
-                    <MachinePanel
-                      key={machine.machineId}
-                      client={client}
-                      machines={[machine]}
-                      onRefresh={refreshTopology}
-                      canWrite={canWrite}
-                      connected={connected}
-                      showDependencyTree={false}
-                    />
-                  </>
+                  <HostConfiguration
+                    client={client}
+                    machine={machine}
+                    inventoryMachine={selection.kind === "machine"}
+                    status={selection.status}
+                    os={runtime?.kind === "os" ? runtime.os : undefined}
+                    insideVm={insideVm}
+                    retirement={retirement}
+                    canWrite={canWrite}
+                    connected={connected}
+                    navigate={navigate}
+                    onRefresh={refreshTopology}
+                    onRetired={refreshRetirements}
+                    onUnauthorized={onUnauthorized}
+                    onEngineRegistered={onEngineRegistered}
+                  />
                 ) : null}
-                {allocation ? (
+                {allocation && canWrite ? (
+                  <div className="workbench-toolbar">
+                    <DevicePowerControls
+                      key={allocation.id}
+                      client={client}
+                      allocation
+                      registered
+                      connected={connected}
+                      status={selection.status}
+                      machine={{
+                        machineId: allocation.id,
+                        name: allocation.name,
+                      }}
+                      onRefresh={refreshTopology}
+                    />
+                  </div>
+                ) : null}
+                {allocation && allocation.environmentType === "vm" ? (
                   <dl className="workbench-facts">
                     <div>
                       <dt>交付类型</dt>
@@ -401,46 +502,24 @@ export function TopologyResourceInspector({
                     </div>
                   </dl>
                 ) : null}
-                {canWrite && localEngineNodes.length ? (
-                  <div className="workbench-link-group">
-                    {localEngineNodes.map((target) => {
-                      const candidate = machine.dependencyTree.find(
-                        (entry) => entry.id === target.id,
-                      )?.runtime;
-                      if (
-                        !candidate ||
-                        candidate.kind === "os" ||
-                        candidate.connection !== "verified"
-                      )
-                        return null;
-                      const kind =
-                        candidate.kind === "docker-engine" ? "container" : "vm";
-                      const href = workspaceHref("environments", null, {
-                        view: "acquire",
-                        nodeId: target.id,
-                        kind,
-                      });
-                      return (
-                        <a
-                          key={target.id}
-                          className="workbench-link"
-                          href={href}
-                          onClick={(event) =>
-                            followWorkspaceLink(event, navigate)
-                          }
-                        >
-                          {kind === "container"
-                            ? "创建 Docker 容器"
-                            : "创建虚拟机"}{" "}
-                          · {target.name}
-                        </a>
-                      );
-                    })}
-                  </div>
-                ) : null}
+                {!isSelectedHost ? engineEnvironmentLinks() : null}
                 {isSelectedEngine && node
                   ? nodeActions?.(node.id, refreshTopology, connected)
                   : null}
+                {canWrite &&
+                isSelectedEngine &&
+                node &&
+                machine.source === "local" &&
+                engine ? (
+                  <EngineRetirementPanel
+                    key={node.id}
+                    client={client}
+                    nodeId={node.id}
+                    connected={connected}
+                    verified={engine.connection === "verified"}
+                    onChange={refreshTopology}
+                  />
+                ) : null}
                 {selection.kind === "allocation" && !allocation ? (
                   allocationRead.error ? (
                     <Observation
@@ -640,6 +719,30 @@ export function TopologyResourceInspector({
               </>
             ),
           },
+          ...(containerTicketId
+            ? [
+                {
+                  id: "profile" as const,
+                  content: (
+                    <LeasePerformance
+                      key={containerTicketId}
+                      client={client}
+                      ticketId={containerTicketId}
+                      readOnly={!canConfigureLeaseProfile}
+                      inResourceInspector
+                      timeRange={profileTimeRange}
+                    />
+                  ),
+                },
+              ]
+            : nativeProfile
+              ? [
+                  {
+                    id: "profile" as const,
+                    content: <SystemPerformance {...nativeProfile} />,
+                  },
+                ]
+              : []),
         ]}
       />
     </ResourceInspector>

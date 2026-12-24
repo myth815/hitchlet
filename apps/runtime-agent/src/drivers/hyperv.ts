@@ -2,7 +2,6 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename } from "node:fs/promises";
 import { join, win32 } from "node:path";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   hyperVInteractiveRequestSchema,
@@ -30,6 +29,7 @@ import {
   type HyperVGuestBootstrapReceipt,
 } from "@hitchlet/contracts/internal";
 import { canonical } from "../canonical.js";
+import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 import { currentCommandDeadlineMs } from "../command-exec.js";
 
 import {
@@ -99,12 +99,15 @@ export type HyperVNativeCommand = Readonly<{
     | "import"
     | "configure"
     | "start"
+    | "shutdown"
     | "stop"
     | "remove";
   directory: string;
   owner: string;
   specHash: string;
   vmId: string | null;
+  verifyOwnedAbsence?: true;
+  orphanedFilesOnly?: true;
   readGuestIdentity?: true;
   console?: HyperVConsoleRequest["action"];
   spec?: Spec;
@@ -146,19 +149,83 @@ export class HyperVLocalDriver {
     const request = hyperVRequestSchema.parse(input);
     return this.lock(request.identity, () => this.reconcileOwned(request));
   }
-  inspect(input: unknown): Promise<HyperVInspection> {
+  inspect(input: unknown, expectedVmId?: string): Promise<HyperVInspection> {
     const identity = vmAllocationIdentitySchema.parse(input);
     return this.lock(identity, async () => {
       const m = await this.load(identity);
-      const o = await this.observe(identity, m);
-      return this.inspection(identity, o, m);
+      if (expectedVmId && m?.vmId && m.vmId !== expectedVmId)
+        return this.unknown(identity, "native_vm_id_changed");
+      const o = await this.observe(identity, m, expectedVmId);
+      const result = this.inspection(identity, o, m);
+      return expectedVmId && result.presence === "absent"
+        ? { ...result, absentVmId: expectedVmId }
+        : result;
     });
   }
+  // Power control keeps the original manifest and all disks. Never call the cleanup path.
+  power(
+    input: unknown,
+    vmId: string,
+    action: import("@hitchlet/contracts/admin").InstancePowerAction,
+  ): Promise<HyperVInspection> {
+    const identity = vmAllocationIdentitySchema.parse(input);
+    return this.lock(identity, async () => {
+      const m = await this.load(identity);
+      if (
+        !m ||
+        m.phase !== "owned" ||
+        m.vmId !== vmId ||
+        canonical(m.identity) !== canonical(identity)
+      )
+        return this.unknown(identity, "power_target_changed");
+      this.fence(m, identity);
+      const read = async () => {
+        const o = await this.observe(identity, m);
+        if (
+          o.presence !== "present" ||
+          !o.inventoryComplete ||
+          !o.vm ||
+          o.vm.id !== vmId ||
+          !this.owns(identity, m, o.vm) ||
+          !this.matches(o.vm, m.spec)
+        )
+          throw Error("Hyper-V power target unavailable");
+        return o;
+      };
+      let current = await read();
+      if (action !== "wake") {
+        if (current.vm?.state !== "running")
+          return this.unknown(identity, "vm_not_running");
+        await this.command(
+          this.native(
+            identity,
+            m,
+            action === "shutdown" || action === "restart" ? "shutdown" : "stop",
+          ),
+        );
+        current = await read();
+        if (current.vm?.state !== "stopped")
+          return this.unknown(identity, "stop_not_observed");
+      }
+      if (
+        action === "restart" ||
+        action === "forceRestart" ||
+        action === "wake"
+      ) {
+        if (current.vm?.state !== "stopped")
+          return this.unknown(identity, "vm_not_stopped");
+        await this.command(this.native(identity, m, "start"));
+        current = await read();
+      }
+      return this.inspection(identity, current, m);
+    });
+  }
+
   stop(input: unknown): Promise<HyperVInspection> {
     return this.cleanup(input, false);
   }
-  destroy(input: unknown): Promise<HyperVInspection> {
-    return this.cleanup(input, true);
+  destroy(input: unknown, orphanedVmId?: string): Promise<HyperVInspection> {
+    return this.cleanup(input, true, orphanedVmId);
   }
 
   console(input: unknown): Promise<HyperVConsoleResult> {
@@ -416,10 +483,7 @@ export class HyperVLocalDriver {
       if (m.bootstrapReceipt) return this.inspection(identity, observed, m);
       if (!this.options.guestBootstrap)
         return this.inspection(identity, observed, m);
-      const deadlineMs = Math.min(
-        currentCommandDeadlineMs() ?? Infinity,
-        Date.now() + 30_000,
-      );
+      const deadlineMs = currentCommandDeadlineMs() ?? Date.now() + 30_000;
       if (deadlineMs <= Date.now())
         throw Error("Hyper-V bootstrap deadline expired");
       m.identity = identity;
@@ -589,11 +653,19 @@ export class HyperVLocalDriver {
     return this.inspection(identity, observed, m);
   }
 
-  private cleanup(input: unknown, remove: boolean): Promise<HyperVInspection> {
+  private cleanup(
+    input: unknown,
+    remove: boolean,
+    orphanedVmId?: string,
+  ): Promise<HyperVInspection> {
     const identity = vmAllocationIdentitySchema.parse(input);
     return this.lock(identity, async () => {
       const m = await this.load(identity);
-      const before = await this.observe(identity, m);
+      if (orphanedVmId && m?.vmId !== orphanedVmId)
+        return this.unknown(identity, "native_vm_id_changed");
+      const before = await this.observe(identity, m, orphanedVmId);
+      if (orphanedVmId && before.presence === "present")
+        return this.unknown(identity, "native_vm_still_present");
       if (!m)
         return before.presence === "absent" &&
           !before.directoryPresent &&
@@ -629,13 +701,14 @@ export class HyperVLocalDriver {
       if (remove) m.phase = "deleting";
       await this.store(m);
       try {
-        await this.command(
-          this.native(identity, m, remove ? "remove" : "stop"),
-        );
+        await this.command({
+          ...this.native(identity, m, remove ? "remove" : "stop", orphanedVmId),
+          ...(orphanedVmId ? { orphanedFilesOnly: true } : {}),
+        });
       } catch {
         return this.unknown(identity, "cleanup_outcome_unknown");
       }
-      const after = await this.observe(identity, m);
+      const after = await this.observe(identity, m, orphanedVmId);
       if (remove) {
         if (
           after.presence !== "absent" ||
@@ -740,6 +813,7 @@ export class HyperVLocalDriver {
     identity: VmAllocationIdentity,
     m: Manifest | null,
     action: HyperVNativeCommand["action"],
+    expectedVmId?: string,
   ): HyperVNativeCommand {
     return {
       action,
@@ -747,7 +821,8 @@ export class HyperVLocalDriver {
       owner:
         "hitchlet/v1/" + this.owner(identity) + (m ? "/" + m.specHash : ""),
       specHash: m?.specHash ?? "",
-      vmId: m?.vmId ?? null,
+      vmId: expectedVmId ?? m?.vmId ?? null,
+      ...(expectedVmId ? { verifyOwnedAbsence: true } : {}),
       ...(m?.spec.template.guestOs === "linux"
         ? { readGuestIdentity: true }
         : {}),
@@ -757,10 +832,11 @@ export class HyperVLocalDriver {
   private async observe(
     identity: VmAllocationIdentity,
     m: Manifest | null,
+    expectedVmId?: string,
   ): Promise<Observation> {
     try {
       const o = observationSchema.parse(
-        await this.command(this.native(identity, m, "inspect")),
+        await this.command(this.native(identity, m, "inspect", expectedVmId)),
       );
       return o.inventoryComplete
         ? o
@@ -839,14 +915,20 @@ export class HyperVLocalDriver {
     await rename(tmp, path);
   }
   private async command(command: HyperVNativeCommand) {
+    const actionBudgetMs =
+      command.action === "import" ||
+      command.action === "remove" ||
+      command.action === "shutdown"
+        ? Infinity
+        : 15_000;
     const timeout = Math.floor(
       Math.min(
-        command.action === "import" ? 120000 : 15000,
+        actionBudgetMs,
         (currentCommandDeadlineMs() ?? Infinity) - Date.now(),
       ),
     );
     if (timeout <= 0) throw Error("Hyper-V command deadline reached");
-    return this.run(command, timeout);
+    return this.run(command, Number.isFinite(timeout) ? timeout : 0);
   }
   private lock<T>(
     identity: VmAllocationIdentity,
@@ -895,13 +977,7 @@ export const runHyperVNative: HyperVNativeRunner = (request, timeoutMs) => {
   return new Promise((resolve, reject) => {
     const child = execFile(
       "powershell.exe",
-      [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-File",
-        fileURLToPath(new URL("./hyperv-local.ps1", import.meta.url)),
-      ],
+      hyperVPowerShellProgram(new URL("./hyperv-local.ps1", import.meta.url)),
       {
         timeout: timeoutMs,
         maxBuffer: request.action === "console" ? 3 * 1024 * 1024 : 1024 * 1024,

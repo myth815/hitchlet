@@ -22,9 +22,11 @@ export function migrateDockerExecution(db: Database.Database): void {
         .prepare(
           "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='allocation_runtime_disk_gate'",
         )
-        .get() as { sql: string };
-      db.exec("DROP TRIGGER allocation_runtime_disk_gate");
-      db.exec(diskGate.sql.replaceAll("'portainer'", "'docker'"));
+        .get() as { sql: string } | undefined;
+      if (diskGate) {
+        db.exec("DROP TRIGGER allocation_runtime_disk_gate");
+        db.exec(diskGate.sql.replaceAll("'portainer'", "'docker'"));
+      }
       db.exec(`UPDATE image_versions SET manifest_json=json_replace(manifest_json,'$.platform.provider','docker')
         WHERE json_extract(manifest_json,'$.platform.provider')='portainer';
         CREATE TABLE retired_provider_credentials (

@@ -8,6 +8,7 @@ import https from "node:https";
 import {
   RuntimeAgentHttpTransport,
   RuntimeAgentTransportError,
+  type RuntimeNetworkCredentials,
   RuntimeNetworkHttpClient,
 } from "@hitchlet/runtime-client";
 import {
@@ -51,7 +52,7 @@ beforeAll(async () => {
       "-subj",
       "/CN=localhost",
       "-addext",
-      "subjectAltName=IP:127.0.0.1",
+      "subjectAltName=IP:127.0.0.1,IP:127.0.0.2",
     ],
     { stdio: "ignore" },
   );
@@ -177,6 +178,72 @@ it("uses the cleanup claim instead of the global HTTPS socket timeout", async ()
     ).rejects.toMatchObject({ retryable: true });
   } finally {
     https.globalAgent.options.timeout = original;
+  }
+});
+
+it("dials the current address and verifies the certificate against the configured authority", async () => {
+  const storageAt = (authority: string) =>
+    new RuntimeNetworkHttpClient({
+      baseUrl: baseUrl.replace("127.0.0.1", authority),
+      dialHost: "127.0.0.1",
+      loadCredentials: async () => ({
+        token: "fixture-token",
+        ca: cert,
+        cert,
+        key,
+      }),
+    });
+  const input = request();
+  await expect(
+    storageAt("127.0.0.2").storageFacts(input),
+  ).resolves.toMatchObject({
+    requestId: input.requestId,
+  });
+  await expect(
+    storageAt("127.0.0.3").storageFacts(input),
+  ).rejects.toMatchObject({ retryable: false });
+});
+
+it("bounds credential loading before the HTTPS request and can read over TLS on retry", async () => {
+  const deferred = Promise.withResolvers<RuntimeNetworkCredentials>();
+  const credentials = { token: "fixture-token", ca: cert, cert, key };
+  let nextLoad = false;
+  let requests = 0;
+  const count = () => {
+    requests++;
+  };
+  server.on("request", count);
+  const transport = new RuntimeAgentHttpTransport({
+    baseUrl,
+    timeoutMs: 40,
+    loadCredentials: async () => (nextLoad ? credentials : deferred.promise),
+  });
+  const watchdog = setTimeout(
+    () =>
+      deferred.reject(new Error("The credential reader outlasted the request")),
+    400,
+  );
+  try {
+    await expect(
+      transport.exchangeJson("/v1/storage-facts", request()),
+    ).rejects.toMatchObject({
+      name: RuntimeAgentTransportError.name,
+      retryable: true,
+    });
+    expect(requests).toBe(0);
+    deferred.resolve(credentials);
+    nextLoad = true;
+    const retried = request();
+    await expect(
+      transport.exchangeJson("/v1/storage-facts", retried, 1000),
+    ).resolves.toMatchObject({
+      requestId: retried.requestId,
+    });
+    expect(requests).toBe(1);
+  } finally {
+    clearTimeout(watchdog);
+    deferred.resolve(credentials);
+    server.off("request", count);
   }
 });
 

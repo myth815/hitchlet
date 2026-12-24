@@ -2,8 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   evaluateMachineAdmission,
   isNodeObservationFresh,
-  hasValidUnmanagedComputeConsent,
-  machinePolicyUpdateReasons,
   type MachineAdmissionContext,
 } from "@hitchlet/capacity";
 
@@ -25,18 +23,9 @@ function sharedMachine(): MachineAdmissionContext {
     source: "local",
     admission: "enabled",
     power: "on",
-    policy: {
-      blockShutdownForAnyInteractiveSession: true,
-      blockShutdownOnUnknownPresence: true,
-      maximumObservationAgeSeconds: 30,
-      admissionDuringInteraction: "within_reserved_budget",
-      humanReserved: { cpuMillis: 1500, memoryMiB: 3072, scratchMiB: 0 },
-      systemReserve: reserve,
-      unattendedMaximum: unattended,
-      attendedMaximum: attended,
-      cpuPressureLimitPercent: 80,
-      memoryPressureLimitPercent: 80,
-    },
+    usageMode: "shared",
+    devicePresence: "absent",
+    budget: { maximum: unattended, attendedMaximum: attended },
     pools: [{ id: "root", parentAllocationId: null, capacity, reserve }],
     allocations: [],
     claims: [],
@@ -48,39 +37,10 @@ function sharedMachine(): MachineAdmissionContext {
         admission: "enabled",
         observedHealth: "healthy",
         observedAtMs: now,
-        manualInventory: false,
         capabilityExpiresAtMs: now + 600_000,
       },
     ],
     holds: [],
-    observation: {
-      authenticated: true,
-      revoked: false,
-      receivedAtMs: now,
-      snapshot: {
-        machineId: "m",
-        agentId: "agent",
-        bootId: "boot",
-        sequence: 1,
-        observedAt: new Date(now).toISOString(),
-        probeStatus: "complete",
-        sessionsComplete: true,
-        sessions: [],
-        activeInteraction: false,
-        resources: {
-          cpuPercent: 20,
-          memoryUsedBytes: 500,
-          memoryTotalBytes: 1000,
-          memoryAvailableBytes: 800,
-          memoryAvailableTotalBytes: 1000,
-          memoryAvailablePercent: 80,
-          memoryPressurePercent: 20,
-          memoryPressureSource: "linux_memavailable",
-        },
-        unmanagedActivityHold: false,
-        errorCodes: [],
-      },
-    },
   };
 }
 
@@ -155,6 +115,43 @@ describe("Node and shared Machine admission", () => {
       evaluateMachineAdmission(state, now + 5000, child.id, workload)
         .reasonCodes,
     ).toContain("infrastructure_lease_unavailable");
+    const engineRetiring: MachineAdmissionContext = {
+      ...state,
+      allocations: [{ ...parent, engineRetiring: true }, state.allocations[1]!],
+    };
+    expect(
+      evaluateMachineAdmission(engineRetiring, now, child.id, workload)
+        .reasonCodes,
+    ).toContain("infrastructure_unavailable");
+    expect(
+      evaluateMachineAdmission(engineRetiring, now, parent.nodeId, workload)
+        .allowed,
+    ).toBe(true);
+    const quarantined: MachineAdmissionContext = {
+      ...state,
+      allocations: [
+        {
+          ...parent,
+          desiredState: "absent",
+          observedState: "unknown",
+          cleanupStatus: "pending",
+        },
+        state.allocations[1]!,
+      ],
+      claims: state.claims.map((claim) => ({ ...claim, state: "quarantined" })),
+    };
+    expect(
+      evaluateMachineAdmission(quarantined, now, child.id, workload)
+        .reasonCodes,
+    ).toContain("infrastructure_unavailable");
+    expect(
+      evaluateMachineAdmission(quarantined, now, parent.nodeId, workload),
+    ).toMatchObject({
+      allowed: true,
+      physicalUsage: backing,
+      workloadUsage: workload,
+    });
+
     const returned: MachineAdmissionContext = {
       ...state,
       allocations: [
@@ -184,63 +181,6 @@ describe("Node and shared Machine admission", () => {
     ).toContain("infrastructure_unavailable");
   });
 
-  it("keeps physical-root and unreleased-claim policy in Capacity", () => {
-    const policy = {
-      blockShutdownForAnyInteractiveSession: true,
-      blockShutdownOnUnknownPresence: true,
-      maximumObservationAgeSeconds: 30,
-      admissionDuringInteraction: "within_reserved_budget" as const,
-      humanReserved: { cpuMillis: 250, memoryMiB: 256, scratchMiB: 0 },
-      systemReserve: reserve,
-      unattendedMaximum: unattended,
-      attendedMaximum: attended,
-      cpuPressureLimitPercent: 80,
-      memoryPressureLimitPercent: 80,
-      unmanagedComputeConsentUntilMs: now + 30_000,
-    };
-    expect(
-      machinePolicyUpdateReasons({
-        pools: [{ id: "root", parentAllocationId: null, capacity, reserve }],
-        claims: [],
-        policy,
-      }),
-    ).toEqual([]);
-    expect(
-      machinePolicyUpdateReasons({
-        pools: [
-          { id: "root", parentAllocationId: null, capacity, reserve },
-          { id: "second-root", parentAllocationId: null, capacity, reserve },
-        ],
-        claims: [],
-        policy,
-      }),
-    ).toContain("One physical root pool and valid policy are required");
-    expect(
-      machinePolicyUpdateReasons({
-        pools: [{ id: "root", parentAllocationId: null, capacity, reserve }],
-        claims: [
-          {
-            poolId: "root",
-            state: "held",
-            resources: { cpuMillis: 3600, memoryMiB: 7000, scratchMiB: 4000 },
-          },
-        ],
-        policy,
-      }),
-    ).toContain("Reserve cpuMillis conflicts with unreleased physical claims");
-  });
-
-  it("accepts unmanaged-compute consent only when absent or within one hour", () => {
-    const policy = sharedMachine().policy!;
-    expect(hasValidUnmanagedComputeConsent(policy, now)).toBe(true);
-    expect(
-      hasValidUnmanagedComputeConsent(
-        { ...policy, unmanagedComputeConsentUntilMs: now + 3_600_001 },
-        now,
-      ),
-    ).toBe(false);
-  });
-
   it("expires the Node observation at exactly two minutes and rejects future or invalid timestamps", () => {
     expect(isNodeObservationFresh(now - 119_999, now)).toBe(true);
     expect(isNodeObservationFresh(now - 120_000, now)).toBe(false);
@@ -249,41 +189,48 @@ describe("Node and shared Machine admission", () => {
     expect(isNodeObservationFresh(null, now)).toBe(false);
   });
 
-  it("withdraws the unattended budget when Host evidence expires ahead of the Node", () => {
+  it("uses the attended ceiling only for shared hosts", () => {
     const machine = sharedMachine();
-    const whileFresh = evaluateMachineAdmission(
-      machine,
-      now + 30_000,
-      "n",
-      request,
+    expect(evaluateMachineAdmission(machine, now, "n", request).allowed).toBe(
+      true,
     );
-    expect(whileFresh.allowed).toBe(true);
-    expect(whileFresh.hostObservation.humanPresence).toBe("absent");
-    expect(whileFresh.ceiling).toEqual(unattended);
-
-    const whileStale = evaluateMachineAdmission(
-      machine,
-      now + 30_001,
-      "n",
-      request,
+    machine.devicePresence = "unknown";
+    expect(
+      evaluateMachineAdmission(machine, now, "n", request).reasonCodes,
+    ).toContain("human_presence_limited_capacity");
+    expect(
+      evaluateMachineAdmission(machine, now, "n", {
+        ...request,
+        cpuMillis: 4000,
+      }).reasonCodes,
+    ).toContain("machine_capacity_exhausted");
+    machine.usageMode = "dedicated";
+    expect(evaluateMachineAdmission(machine, now, "n", request).allowed).toBe(
+      true,
     );
-    expect(whileStale.allowed).toBe(false);
-    expect(whileStale.hostObservation.state).toBe("stale");
-    expect(whileStale.hostObservation.humanPresence).toBe("unknown");
-    expect(whileStale.reasonCodes).toContain("host_observation_stale");
-    expect(whileStale.ceiling).toEqual(attended);
   });
 
-  it("blocks observed-host admission when fresh evidence leaves human presence unknown", () => {
+  it("restores capacity up to the attested and configured limits without changing proof", () => {
     const machine = sharedMachine();
-    const snapshot = machine.observation!.snapshot;
-    snapshot.sessionsComplete = false;
-    snapshot.activeInteraction = "unknown";
+    machine.nodes[0]!.capacityLimit = { ...capacity, memoryMiB: 7000 };
+    machine.budget = { maximum: { ...capacity, memoryMiB: 6144 } };
+    machine.pools[0]!.capacity = { ...capacity, memoryMiB: 4096 };
+    expect(
+      evaluateMachineAdmission(machine, now, "n").available.memoryMiB,
+    ).toBe(3072);
+    machine.pools[0]!.capacity = capacity;
+    expect(
+      evaluateMachineAdmission(machine, now, "n").available.memoryMiB,
+    ).toBe(5976);
+  });
 
-    const result = evaluateMachineAdmission(machine, now, "n");
-    expect(result.allowed).toBe(false);
-    expect(result.hostObservation.state).toBe("fresh");
-    expect(result.hostObservation.humanPresence).toBe("unknown");
-    expect(result.reasonCodes).toContain("human_presence_unknown");
+  it("does not require a policy or recognize power-only holds as admission blockers", () => {
+    const machine = sharedMachine();
+    machine.budget = {};
+    machine.devicePresence = "unknown";
+    machine.holds = [{ id: "hold", kind: "manual", reason: "Keep awake" }];
+    expect(evaluateMachineAdmission(machine, now, "n", request).allowed).toBe(
+      true,
+    );
   });
 });

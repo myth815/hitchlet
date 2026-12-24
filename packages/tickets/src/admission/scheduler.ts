@@ -96,6 +96,7 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
     {
         return {
             ticketId: ticket.ticketId,
+            queueDeadlineMs: ticket.queueDeadlineMs,
             candidates: this.candidates.bind(this, ticket),
             recordAssessment: this.recordAssessment.bind(this, ticket),
         };
@@ -136,6 +137,8 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
     {
         return {
             nodeId: candidate.nodeId,
+            standby: candidate.power.standby,
+            wakeForDemand: candidate.power.wakeForDemand,
             assess: this.matching.decide.bind(
                 this.matching,
                 candidate,
@@ -177,6 +180,11 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
             return { kind: "blocked", reasons: blockers };
         }
 
+        if (candidate.power.wakeForDemand)
+        {
+            const waiting: boolean = await this.store.requestWake(ticket, candidate, check, quota, now);
+            return waiting ? { kind: "waking" } : { kind: "blocked", reasons: ["wake_unavailable"] };
+        }
         return {
             kind: "eligible",
             reservation: { commit: this.commit.bind(this, ticket, candidate, check, quota, now) },

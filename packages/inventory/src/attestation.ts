@@ -24,6 +24,17 @@ export const DOCKER_FILTERED_SCOPES: readonly [
 ] as const;
 
 /**
+  * Verifies filtered networking with a proved interactive transport.
+  * @param scopes - Verification outcomes indexed by scope.
+  * @returns Whether networking and an interactive transport passed.
+  */
+export function passedDockerFilteredScopes(scopes: unknown): boolean
+{
+    return passedCapabilityScopes(scopes, DOCKER_FILTERED_SCOPES.filter((scope: string): boolean => scope !== "sshBootstrap")) &&
+        (passedCapabilityScopes(scopes, ["sshBootstrap"]) || passedCapabilityScopes(scopes, ["vncBootstrap"]));
+}
+
+/**
   * Checks that every requested capability scope passed its validation.
   * @param scopes - Verification outcomes indexed by scope.
   * @param names - Required scope names.
@@ -74,11 +85,7 @@ export function validAttestedCapability(
     }
     // A durable Docker qualification is invalidated by changed facts, not elapsed time.
     if (
-        !["constant_online_manual_inventory", "observed_host"].includes(
-            String(value.admissionMode),
-        ) ||
         value.offline !== false ||
-        value.powerEnabled !== false ||
         typeof value.connectionRevisionId !== "string" ||
         value.cpuHardLimit !== "verified" ||
         value.memoryHardLimit !== "verified" ||
@@ -100,10 +107,12 @@ export function validAttestedCapability(
     return (
         passedCapabilityScopes(report.scopes, ["resourceLimits"]) &&
         (value.networkPolicyEnforcement !== "verified" ||
-            passedCapabilityScopes(report.scopes, DOCKER_FILTERED_SCOPES)) &&
+            passedDockerFilteredScopes(report.scopes)) &&
         (!Array.isArray(value.supportedAccess) ||
             !value.supportedAccess.includes("ssh") ||
-            passedCapabilityScopes(report.scopes, ["sshBootstrap"]))
+            passedCapabilityScopes(report.scopes, ["sshBootstrap"])) &&
+        (!Array.isArray(value.supportedAccess) || !value.supportedAccess.includes("vnc") ||
+            passedCapabilityScopes(report.scopes, ["vncBootstrap"]))
     );
 }
 
@@ -128,12 +137,10 @@ interface DockerCapabilityBinding
     readonly architecture: unknown;
     /** Provider and Docker version evidence. */
     readonly providerEvidence: unknown;
-    /** Expected CPU, memory, and scratch budget. */
-    readonly capacity: unknown;
 }
 
 /**
-  * Verifies the attested capability against the exact provider and budget binding.
+  * Verifies the attested capability against the current provider identity.
   * @param value - Reported Docker capability.
   * @param binding - Expected installation and resource facts.
   * @returns Whether the capability is valid for the current Engine and resource envelope.
@@ -146,14 +153,11 @@ export function dockerCapabilityMatches(
     if (
         !validAttestedCapability(value) ||
         !isRecord(binding.providerEvidence) ||
-        !isRecord(binding.capacity) ||
         !isRecord(value.capacity)
     )
     {
         return false;
     }
-    const expectedCapacity: Record<string, unknown> = binding.capacity;
-    const attestedCapacity: Record<string, unknown> = value.capacity;
     return (
         typeof binding.engineId === "string" &&
         typeof binding.connectionRevisionId === "string" &&
@@ -163,13 +167,8 @@ export function dockerCapabilityMatches(
         Array.isArray(value.architectures) &&
         value.architectures.includes(binding.architecture) &&
         typeof binding.providerEvidence.dockerVersion === "string" &&
-        binding.providerEvidence.transport === "ssh" &&
-        value.providerVersion === dockerCapabilityVersion(binding.providerEvidence.dockerVersion) &&
-        ["cpuMillis", "memoryMiB", "scratchMiB"].every(
-            (key: string): boolean =>
-                typeof expectedCapacity[key] === "number" &&
-                attestedCapacity[key] === expectedCapacity[key],
-        )
+        (binding.providerEvidence.transport === "ssh" || binding.providerEvidence.transport === "device") &&
+        value.providerVersion === dockerCapabilityVersion(binding.providerEvidence.dockerVersion)
     );
 }
 
@@ -199,9 +198,7 @@ export function validTartAttestedCapability(
     return (
         Number.isFinite(expiry) &&
         expiry > now &&
-        value.admissionMode === "constant_online_manual_inventory" &&
         value.offline === false &&
-        value.powerEnabled === false &&
         value.cpuHardLimit === "verified" &&
         value.memoryHardLimit === "verified" &&
         (value.networkMode === "trusted_nat"
@@ -259,9 +256,7 @@ export function validHyperVAttestedCapability(
     return (
         Number.isFinite(expiry) &&
         expiry > now &&
-        value.admissionMode === "constant_online_manual_inventory" &&
         value.offline === false &&
-        value.powerEnabled === false &&
         value.cpuHardLimit === "verified" &&
         value.memoryHardLimit === "verified" &&
         value.networkMode === "trusted_nat" &&

@@ -9,6 +9,8 @@ export interface CleanupCompletion
 {
     /** Final native cleanup evidence for all owned resources. */
     readonly cleanupEvidence: Readonly<Record<string, unknown>>;
+    /** Exact allocation secret removed after confirming native absence. */
+    readonly retiredAccessSecretRef?: string;
     /** Original cleanup operation. */
     readonly operationId: string;
     /** Allocation whose resources were removed. */

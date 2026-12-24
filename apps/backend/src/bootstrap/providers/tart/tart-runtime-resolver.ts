@@ -18,6 +18,7 @@ import { probeTartSsh } from "@hitchlet/provider-tart/ssh-readiness";
 import type { LocalSecretStore } from "../../local-secret-store.js";
 import type { Storage } from "@hitchlet/sqlite";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
+import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 
 const TART_FACTS_TIMEOUT_MS = 30_000;
 
@@ -45,6 +46,7 @@ export async function resolveTartExecutionRuntime(
   plan: ProvisionPlan,
   controllerEpoch: number,
   now = Date.now(),
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): Promise<ResolvedTartRuntime> {
   const row = await new SQLiteRuntimeBindings(storage).vmProvision(
     "tart",
@@ -70,6 +72,7 @@ export async function resolveTartExecutionRuntime(
       controllerEpoch,
     },
     now,
+    await devices?.forRevision(row.connectionRevisionId, "tart"),
   );
 }
 
@@ -82,6 +85,7 @@ export async function resolveTartCleanupRuntime(
   controllerEpoch: number,
   now = Date.now(),
   transport?: RuntimeAgentJsonTransport,
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): Promise<ResolvedTartCleanupRuntime> {
   if (
     plan.executionPhase !== "cleanup" ||
@@ -100,6 +104,9 @@ export async function resolveTartCleanupRuntime(
     throw new Error(
       "Exact Tart cleanup operation or current revision is unavailable",
     );
+  const selectedTransport =
+    transport ??
+    (await devices?.forRevision(row.connectionRevisionId, "tart", true));
   const nodeConfig = row.config;
   if (nodeConfig.executionMode !== "tart")
     throw new Error("Exact Tart Node is not configured for Tart cleanup");
@@ -114,7 +121,7 @@ export async function resolveTartCleanupRuntime(
       runtimeIdentityId: row.runtimeIdentityId,
     },
     Math.min(TART_FACTS_TIMEOUT_MS, remainingMs),
-    transport,
+    selectedTransport,
   );
   if (
     facts.nativeRuntimeNamespaceId !== row.nativeRuntimeNamespaceId ||
@@ -131,7 +138,7 @@ export async function resolveTartCleanupRuntime(
       controllerEpoch,
       deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
     },
-    transport,
+    selectedTransport,
   );
   const boundIdentity: TartAllocationIdentity = {
     installationId: plan.identity.installationId,
@@ -188,6 +195,7 @@ export async function resolveTartRuntimeFromAgent(
   plan: ProvisionPlan,
   binding: TartRuntimeBinding,
   now = Date.now(),
+  transport?: RuntimeAgentJsonTransport,
 ): Promise<ResolvedTartRuntime> {
   const profile = TartNodeRuntimeConfigSchema.parse(binding.profile);
   if (
@@ -208,6 +216,7 @@ export async function resolveTartRuntimeFromAgent(
       runtimeIdentityId: binding.runtimeIdentityId,
     },
     Math.min(TART_FACTS_TIMEOUT_MS, remainingMs),
+    transport,
   );
   const template = assertFactsMatchPlan(facts, binding, plan, now);
 
@@ -216,14 +225,17 @@ export async function resolveTartRuntimeFromAgent(
     connectionRevisionId: binding.connectionRevisionId,
     artifactDigest: plan.artifact.digest,
     template,
-    runtime: createTartRuntimeClient({
-      profile,
-      secrets: binding.secrets,
-      installationId: binding.installationId,
-      runtimeIdentityId: binding.runtimeIdentityId,
-      controllerEpoch: binding.controllerEpoch,
-      deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
-    }),
+    runtime: createTartRuntimeClient(
+      {
+        profile,
+        secrets: binding.secrets,
+        installationId: binding.installationId,
+        runtimeIdentityId: binding.runtimeIdentityId,
+        controllerEpoch: binding.controllerEpoch,
+        deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
+      },
+      transport,
+    ),
   };
 }
 

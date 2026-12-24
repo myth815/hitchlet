@@ -483,58 +483,196 @@ describe("independent D05 protocol and lease review", () => {
     ).toMatchObject({ state: "planned" });
   });
 
-  it("does not let a stale lost-resource observation overwrite a concurrent release", async () => {
-    const f = await fixture();
-    await addPortainerAuditIntent(f);
-    const external = new PersistentSimulator(join(f.dir, "external"));
-    let released = false;
-    const execution = {
-      create: external.create.bind(external),
-      ready: external.ready.bind(external),
-      revokeStop: external.revokeStop.bind(external),
-      destroy: external.destroy.bind(external),
-      inspect: async (plan: Parameters<typeof external.inspect>[0]) => {
-        if (plan.executionPhase === "observe") {
-          if (!released) {
-            released = true;
-            await f.tickets.cancel(f.ready.id, f.consumerId);
-          }
-          return {
-            presence: "absent" as const,
-            evidence: {
+  it.each([
+    ["planned shutdown", "succeeded", 0, false, "ready"],
+    ["restart in flight", "running", 0, false, "ready"],
+    ["wake completing during the audit", "succeeded", 0, false, "ready"],
+    ["different control version shutdown", "succeeded", 1, false, "releasing"],
+    ["VM missing after a planned shutdown", "succeeded", 0, true, "releasing"],
+  ] as const)(
+    "uses the current power intent to decide resource loss for %s",
+    async (label, powerState, controlVersionOffset, missing, phase) => {
+      const f = await fixture();
+      const { allocationId, provisionId } = await addPortainerAuditIntent(f);
+      const powerId = randomUUID();
+      await f.storage.run(
+        `INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,
+                                generation,control_version,controller_epoch,kind,step_key,dedup_key,state,
+                                request_hash,intent_json,result_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
+         SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,
+                generation,control_version+?,controller_epoch,'environment.power',?, ?,?,
+                request_hash,'{}',json_object('observed','stopped'),?,?,?,?
+         FROM operations WHERE id=?`,
+        [
+          powerId,
+          controlVersionOffset,
+          powerState === "running" ? "restart" : "shutdown",
+          powerId,
+          powerState,
+          f.now(),
+          f.now() + 120_000,
+          f.now(),
+          f.now(),
+          provisionId,
+        ],
+      );
+      if (powerState === "succeeded")
+        await f.storage.run(
+          "UPDATE allocations SET observed_state='stopped' WHERE id=?",
+          [allocationId],
+        );
+      const external = new PersistentSimulator(join(f.dir, "external"));
+      const installation = await f.storage.get<{
+        installation_id: string;
+        controller_epoch: bigint;
+      }>(
+        "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
+      );
+      const worker = createOperationWorker({
+        storage: f.storage,
+        installationId: installation!.installation_id,
+        controllerEpoch: Number(installation!.controller_epoch),
+        now: f.now,
+        execution: {
+          create: external.create.bind(external),
+          ready: external.ready.bind(external),
+          revokeStop: external.revokeStop.bind(external),
+          destroy: external.destroy.bind(external),
+          inspect: async (plan) => {
+            if (label === "wake completing during the audit") {
+              await f.storage.run(
+                "UPDATE operations SET step_key='wake',result_json=json_object('observed','running'),updated_at_ms=? WHERE id=?",
+                [Date.now() + 1, powerId],
+              );
+              await f.storage.run(
+                "UPDATE allocations SET observed_state='running' WHERE id=?",
+                [allocationId],
+              );
+            }
+            const evidence = {
               completeness: "complete" as const,
               runtime: {
                 runtimeIdentityId: plan.identity.runtimeIdentityId,
                 connectionRevisionId: plan.identity.connectionRevisionId,
               },
               identity: plan.identity,
-            },
-          };
-        }
-        return external.inspect(plan);
-      },
-    };
-    const installation = await f.storage.get<{
-      installation_id: string;
-      controller_epoch: bigint;
-    }>(
-      "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
-    );
-    await createOperationWorker({
-      storage: f.storage,
-      execution,
-      installationId: installation!.installation_id,
-      controllerEpoch: Number(installation!.controller_epoch),
-      now: f.now,
-    }).reconcile();
-    expect(released).toBe(true);
-    expect(
-      await f.storage.get<{ phase: string; terminal_reason: string }>(
-        "SELECT phase,terminal_reason FROM tickets WHERE id=?",
-        [f.ready.id],
-      ),
-    ).toMatchObject({ phase: "releasing", terminal_reason: "consumer_cancel" });
-  });
+            };
+            return missing
+              ? { presence: "absent", evidence }
+              : {
+                  presence: "present",
+                  evidence: { ...evidence, objects: [] },
+                  integrity: { state: "lost", reason: "native_vm_not_running" },
+                };
+          },
+        },
+      });
+      await worker.reconcileIntegrityAudits();
+      expect(
+        await f.storage.get("SELECT phase FROM tickets WHERE id=?", [
+          f.ready.id,
+        ]),
+      ).toEqual({ phase });
+      expect(
+        await f.storage.get(
+          "SELECT state FROM capacity_claims WHERE allocation_id=?",
+          [allocationId],
+        ),
+      ).toEqual({ state: "committed" });
+      if (phase === "ready")
+        expect(
+          await f.storage.get(
+            "SELECT owner_token,json_extract(result_json,'$.integrity.reason') AS reason FROM operations WHERE id=?",
+            [provisionId],
+          ),
+        ).toEqual({ owner_token: null, reason: "native_vm_not_running" });
+    },
+  );
+
+  it.each(["release wins", "write rejected"])(
+    "distinguishes a stale loss from a failed loss write (%s)",
+    async (scenario) => {
+      const f = await fixture();
+      await addPortainerAuditIntent(f);
+      if (scenario === "write rejected") {
+        await f.storage.run(
+          `CREATE TRIGGER reject_fixture_resource_loss BEFORE UPDATE ON tickets
+            WHEN NEW.terminal_reason='resource_lost' BEGIN SELECT RAISE(IGNORE); END`,
+        );
+      }
+      const external = new PersistentSimulator(join(f.dir, "external"));
+      let released = false;
+      const execution = {
+        create: external.create.bind(external),
+        ready: external.ready.bind(external),
+        revokeStop: external.revokeStop.bind(external),
+        destroy: external.destroy.bind(external),
+        inspect: async (plan: Parameters<typeof external.inspect>[0]) => {
+          if (plan.executionPhase === "observe") {
+            if (scenario === "release wins" && !released) {
+              released = true;
+              await f.tickets.cancel(f.ready.id, f.consumerId);
+            }
+            return {
+              presence: "absent" as const,
+              evidence: {
+                completeness: "complete" as const,
+                runtime: {
+                  runtimeIdentityId: plan.identity.runtimeIdentityId,
+                  connectionRevisionId: plan.identity.connectionRevisionId,
+                },
+                identity: plan.identity,
+              },
+            };
+          }
+          return external.inspect(plan);
+        },
+      };
+      const installation = await f.storage.get<{
+        installation_id: string;
+        controller_epoch: bigint;
+      }>(
+        "SELECT installation_id,controller_epoch FROM installations WHERE singleton=1",
+      );
+      const pass = createOperationWorker({
+        storage: f.storage,
+        execution,
+        installationId: installation!.installation_id,
+        controllerEpoch: Number(installation!.controller_epoch),
+        now: f.now,
+      }).reconcile();
+      if (scenario === "write rejected") {
+        await expect(pass).rejects.toMatchObject({
+          code: "STORAGE_CAS_FAILED",
+        });
+      } else {
+        await pass;
+      }
+      expect(released).toBe(scenario === "release wins");
+      expect(
+        await f.storage.get<{ phase: string; terminal_reason: string }>(
+          "SELECT phase,terminal_reason FROM tickets WHERE id=?",
+          [f.ready.id],
+        ),
+      ).toMatchObject(
+        scenario === "release wins"
+          ? { phase: "releasing", terminal_reason: "consumer_cancel" }
+          : { phase: "ready", terminal_reason: null },
+      );
+      expect(
+        await f.storage.get(
+          `SELECT
+            (SELECT count(*) FROM events WHERE aggregate_id=? AND event_type='allocation.observation_unknown') AS false_unknown,
+            (SELECT count(*) FROM operations o JOIN allocations a ON a.id=o.allocation_id
+              WHERE a.ticket_id=? AND o.kind='allocation.cleanup') AS cleanup_count`,
+          [f.ready.id, f.ready.id],
+        ),
+      ).toEqual({
+        false_unknown: 0n,
+        cleanup_count: scenario === "release wins" ? 1n : 0n,
+      });
+    },
+  );
 
   it("confirms Portainer claim and renewal across a storage restart before serving private access", async () => {
     const f = await fixture();

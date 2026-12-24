@@ -97,7 +97,8 @@ function projectArtifact(row: ReadRow) {
   const accessProtocols =
     isRecord(recipe) && Array.isArray(recipe.accessProtocols)
       ? recipe.accessProtocols.filter(
-          (item): item is "ssh" | "rdp" => item === "ssh" || item === "rdp",
+          (item): item is "ssh" | "rdp" | "vnc" =>
+            item === "ssh" || item === "rdp" || item === "vnc",
         )
       : [];
   return {

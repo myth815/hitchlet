@@ -4,6 +4,7 @@ import {
     reconcileRuntimeIntegrity,
     type IntegrityAuditCandidate,
     type IntegrityAuditClaim,
+    type IntegrityAuditWrite,
     type RuntimeRecoveryEffects,
 } from "../src/runtime-recovery.js";
 
@@ -145,6 +146,109 @@ it("keeps a slow Docker audit under its original owner while other audits comple
     }
 });
 
+it("finishes later batches before surfacing an earlier claim failure", async () =>
+{
+    const candidates: IntegrityAuditCandidate[] = Array.from({ length: 8 }, (_value, index: number) =>
+        ({ operationId: `due-${index}`, operationVersion: index }));
+    const failure: Error = new Error("the first independent claim failed");
+    const f: RecoveryFixture = fixture({
+        dueCandidates: async () => candidates,
+        claim: vi.fn(async (item: IntegrityAuditCandidate) =>
+        {
+            if (item === candidates[0])
+            {
+                throw failure;
+            }
+            return { ...claim, operationId: item.operationId };
+        }),
+    });
+    await expect(reconcileRuntimeIntegrity(f.effects, {
+        capacity: 4,
+        run: <T>(observe: () => Promise<T>): Promise<T> => observe(),
+    })).rejects.toBe(failure);
+    expect(f.effects.claim).toHaveBeenCalledTimes(8);
+    expect(f.effects.recordTicketAudit).toHaveBeenCalledTimes(7);
+});
+
+it("does not hold back another audit while a native observation is unresolved", async () =>
+{
+    const second: IntegrityAuditCandidate = { operationId: "operation-2", operationVersion: 8 };
+    const other: IntegrityAuditClaim = { ...claim, operationId: second.operationId, allocationId: "allocation-2", token: "audit-other", generation: 2, integritySnapshot: "other-receipt" };
+    const slow: PromiseWithResolvers<Inspection> = Promise.withResolvers<Inspection>();
+    const fast: PromiseWithResolvers<void> = Promise.withResolvers<void>();
+    const pending: Inspection = { presence: "unknown", reason: "runtime_unavailable" };
+    const f: RecoveryFixture = fixture({
+        dueCandidates: async () => [candidate, second],
+        claim: async (item: IntegrityAuditCandidate) => item === candidate ? claim : other,
+        inspect: async (observationPlan: ProvisionPlan) => observationPlan.integritySnapshot === claim.integritySnapshot
+            ? slow.promise : pending,
+        recordTicketAudit: vi.fn(async (audit: IntegrityAuditClaim) =>
+        {
+            if (audit === other)
+            {
+                fast.resolve();
+            }
+        }),
+    });
+    const run: Promise<number> = reconcileRuntimeIntegrity(f.effects, {
+        capacity: 2,
+        run: <T>(observe: () => Promise<T>): Promise<T> => observe(),
+    });
+    try
+    {
+        await fast.promise;
+        expect(f.effects.recordTicketAudit).toHaveBeenCalledTimes(1);
+        expect(f.effects.reportResourceLost).not.toHaveBeenCalled();
+        slow.resolve(pending);
+        await expect(run).resolves.toBe(2);
+    }
+    finally
+    {
+        slow.resolve(pending);
+    }
+});
+
+it("fills a freed integrity slot before an earlier observation finishes", async () =>
+{
+    const items: IntegrityAuditCandidate[] = [candidate, { operationId: "operation-2", operationVersion: 8 }, { operationId: "operation-3", operationVersion: 8 }];
+    const slow: PromiseWithResolvers<Inspection> = Promise.withResolvers<Inspection>();
+    const third: PromiseWithResolvers<void> = Promise.withResolvers<void>();
+    const unknown: Inspection = { presence: "unknown", reason: "runtime_unavailable" };
+    const f: RecoveryFixture = fixture({
+        dueCandidates: async () => items,
+        claim: async (item: IntegrityAuditCandidate) => ({ ...claim, operationId: item.operationId, integritySnapshot: item.operationId }),
+        inspect: async (observationPlan: ProvisionPlan) => observationPlan.integritySnapshot === candidate.operationId
+            ? slow.promise : unknown,
+        recordTicketAudit: vi.fn(async (audit: IntegrityAuditClaim) =>
+        {
+            if (audit.operationId === items[2]!.operationId)
+            {
+                third.resolve();
+            }
+        }),
+    });
+    const run: Promise<number> = reconcileRuntimeIntegrity(f.effects, {
+        capacity: 2,
+        run: <T>(observe: () => Promise<T>): Promise<T> => observe(),
+    });
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try
+    {
+        const timeout: Promise<never> = new Promise<never>((_resolve: (value: PromiseLike<never>) => void, reject: (reason?: unknown) => void) =>
+        {
+            deadline = setTimeout(() => reject(new Error("free audit slot did not advance the next claim")), 1000);
+        });
+        await Promise.race([third.promise, timeout]);
+        expect(f.effects.recordTicketAudit).toHaveBeenCalledTimes(2);
+    }
+    finally
+    {
+        clearTimeout(deadline);
+        slow.resolve(unknown);
+        await expect(run).resolves.toBe(3);
+    }
+});
+
 it("uses a bounded observation plan and records provider uncertainty", async () =>
 {
     const unknown: Inspection = { presence: "unknown", reason: "runtime_identity_mismatch" };
@@ -201,6 +305,44 @@ it("sends confirmed manifest drift to the existing resource-loss path once", asy
         "RESOURCE_MANIFEST_DRIFT; ownedOrphans=vm:orphan",
     );
     expect(f.effects.recordTicketAudit).not.toHaveBeenCalled();
+});
+
+it.each(["healthy audit", "lost-resource decision"])("surfaces a failed %s write without recording false uncertainty", async (scenario: string) =>
+{
+    const second: IntegrityAuditCandidate = { operationId: "operation-2", operationVersion: 8 };
+    const other: IntegrityAuditClaim = { ...claim, operationId: second.operationId, integritySnapshot: "other" };
+    const failure: Error = new Error("integrity decision failed to commit");
+    const failedWrite: RuntimeRecoveryEffects["recordTicketAudit"] = async (audit: IntegrityAuditClaim, result: IntegrityAuditWrite) =>
+    {
+        if (audit === claim && result.state === "healthy")
+        {
+            throw failure;
+        }
+    };
+    const f: RecoveryFixture = fixture({
+        dueCandidates: async () => [candidate, second],
+        claim: async (item: IntegrityAuditCandidate) => item === candidate ? claim : other,
+        inspect: async (check: ProvisionPlan): Promise<Inspection> => scenario === "lost-resource decision" && check.integritySnapshot === claim.integritySnapshot
+            ? { presence: "absent", evidence: present.evidence }
+            : present,
+        recordTicketAudit: vi.fn(failedWrite),
+        reportResourceLost: vi.fn(async (): Promise<void> =>
+        {
+            throw failure;
+        }),
+    });
+    await expect(reconcileRuntimeIntegrity(f.effects)).rejects.toBe(failure);
+    expect(f.effects.recordTicketAudit).toHaveBeenCalledWith(other, { state: "healthy" });
+    if (scenario === "healthy audit")
+    {
+        expect(f.effects.recordTicketAudit).toHaveBeenCalledTimes(2);
+        expect(f.effects.reportResourceLost).not.toHaveBeenCalled();
+    }
+    else
+    {
+        expect(f.effects.recordTicketAudit).toHaveBeenCalledOnce();
+        expect(f.effects.reportResourceLost).toHaveBeenCalledOnce();
+    }
 });
 
 it("records the exact infrastructure guest observation from its saved identity", async () =>

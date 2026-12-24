@@ -2,10 +2,10 @@ import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import ssh2 from "ssh2";
 import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
 import {
   hyperVInspectionSchema,
+  sameVmAllocationOwner,
   hyperVGuestBootstrapRequestSchema,
   hyperVGuestBootstrapReceiptSchema,
   type HyperVInspection,
@@ -15,7 +15,10 @@ import {
 } from "@hitchlet/contracts/internal";
 
 import { VirtualMachine, resourceManifest } from "@hitchlet/environments";
-import { probeHyperVInfrastructure } from "./hyperv-ssh-readiness.js";
+import {
+  hyperVSshKeyFingerprint as fingerprint,
+  probeHyperVInfrastructure,
+} from "./hyperv-ssh-readiness.js";
 import type {
   ProvisionPlan,
   ResourceJournal,
@@ -28,13 +31,19 @@ import type {
 } from "@hitchlet/execution-contract";
 
 export type HyperVRuntimePort = Readonly<{
-  inspect(identity: VmAllocationIdentity): Promise<HyperVInspection>;
+  inspect(
+    identity: VmAllocationIdentity,
+    expectedVmId?: string,
+  ): Promise<HyperVInspection>;
   reconcile(request: HyperVRequest): Promise<HyperVInspection>;
   bootstrapApply(
     request: HyperVGuestBootstrapRequest,
   ): Promise<HyperVInspection>;
   stop(identity: VmAllocationIdentity): Promise<HyperVInspection>;
-  destroy(identity: VmAllocationIdentity): Promise<HyperVInspection>;
+  destroy(
+    identity: VmAllocationIdentity,
+    orphanedVmId?: string,
+  ): Promise<HyperVInspection>;
 }>;
 export type HyperVSshRelayProfile =
   import("@hitchlet/contracts/admin").HyperVNodeRuntimeConfigInput["sshRelay"];
@@ -185,7 +194,21 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           : await this.runtime(plan);
       const resolved = provisionRuntime ?? (await this.cleanupRuntime(plan));
       failureReason = "native_inventory_failed";
-      const got = await inspect(resolved.runtime, plan);
+      const journaled =
+        plan.executionPhase === "cleanup"
+          ? journaledCleanupVm(plan)
+          : undefined;
+      const got = await inspect(resolved.runtime, plan, journaled?.id);
+      if (journaled && ownedFilesRemain(got))
+        return {
+          presence: "present",
+          evidence: {
+            completeness: "complete",
+            identity: plan.identity,
+            runtime: binding(plan),
+            objects: [journaled],
+          },
+        };
       if (got.presence === "unknown")
         return unknown("native_inventory_incomplete");
       if (got.presence === "absent") {
@@ -370,7 +393,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       objects.length !== 1 ||
       objects[0]!.id !== vmId ||
       objects[0]!.contractHash !== plan.resolved.contractHash ||
-      !sameOwner(objects[0]!.identity, plan.identity) ||
+      !sameVmAllocationOwner(objects[0]!.identity, plan.identity) ||
       !equal(objects[0]!.evidence, this.resource(plan, got).evidence)
     )
       throw Error("Hyper-V ready inventory changed");
@@ -496,7 +519,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       this.options.verifyInfrastructure ?? probeHyperVInfrastructure;
     const expires =
       performance.now() +
-      (waitForBoot ? Math.min(75_000, (plan.deadlineMs ?? Infinity) - this.now()) : 0);
+      (waitForBoot ? Math.max(0, (await provisionCommandDeadline(plan)) - this.now()) : 0);
     let current = initial;
     for (;;) {
       plan.provisionClaim?.signal.throwIfAborted();
@@ -601,16 +624,17 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
   }
   async revokeStop(plan: ProvisionPlan): Promise<void> {
     const resolved = await this.cleanupRuntime(plan);
+    const journaled = journaledCleanupVm(plan);
     await this.options.endpoints?.close(plan.identity);
     const got = hyperVInspectionSchema.parse(
       await resolved.runtime.stop(plan.identity),
     );
     assertIdentity(got.identity, plan.identity);
-    const readback = await inspect(resolved.runtime, plan);
+    const readback = await inspect(resolved.runtime, plan, journaled?.id);
     if (
       [got, readback].some(
         (o) =>
-          o.presence === "unknown" ||
+          (o.presence === "unknown" && !(journaled && ownedFilesRemain(o))) ||
           (o.presence === "present" && o.vm?.state !== "stopped"),
       )
     )
@@ -620,23 +644,22 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     plan: ProvisionPlan,
     resource: OwnedResource,
   ): Promise<CleanupReceipt> {
-    const vm: VirtualMachine = new VirtualMachine(resource, plan);
-    if (
-      vm.identity.operationId !==
-        plan.cleanupAuthorization?.createOperationId ||
-      vm.identity.controlVersion > plan.identity.controlVersion
-    )
-      throw Error("Hyper-V cleanup resource owner mismatch");
+    const vm = cleanupVm(plan, resource);
     const resolved = await this.cleanupRuntime(plan);
-    const before = await inspect(resolved.runtime, plan);
-    if (before.presence === "present" && before.vm?.id !== vm.nativeId)
+    const before = await inspect(resolved.runtime, plan, vm.nativeId);
+    if (
+      (before.presence === "present" && before.vm?.id !== vm.nativeId) ||
+      (before.presence === "unknown" && !ownedFilesRemain(before))
+    )
       throw Error("Hyper-V cleanup native identity unknown");
     await this.options.endpoints?.close(plan.identity);
     const got = hyperVInspectionSchema.parse(
-      await resolved.runtime.destroy(plan.identity),
+      ownedFilesRemain(before)
+        ? await resolved.runtime.destroy(plan.identity, vm.nativeId)
+        : await resolved.runtime.destroy(plan.identity),
     );
     assertIdentity(got.identity, plan.identity);
-    const after = await inspect(resolved.runtime, plan);
+    const after = await inspect(resolved.runtime, plan, vm.nativeId);
     if (got.presence !== "absent" || after.presence !== "absent")
       throw Error("Hyper-V cleanup absence not confirmed");
     return {
@@ -784,10 +807,40 @@ function assertBinding(r: Binding, p: ProvisionPlan) {
 async function inspect(
   r: Pick<HyperVRuntimePort, "inspect">,
   p: ProvisionPlan,
+  expectedVmId?: string,
 ) {
-  const o = hyperVInspectionSchema.parse(await r.inspect(p.identity));
+  const o = hyperVInspectionSchema.parse(
+    await r.inspect(p.identity, expectedVmId),
+  );
   assertIdentity(o.identity, p.identity);
   return o;
+}
+function cleanupVm(
+  plan: ProvisionPlan,
+  resource: OwnedResource,
+): VirtualMachine {
+  const vm = new VirtualMachine(resource, plan);
+  if (
+    vm.identity.operationId !== plan.cleanupAuthorization?.createOperationId ||
+    vm.identity.controlVersion > plan.identity.controlVersion
+  )
+    throw Error("Hyper-V cleanup resource owner mismatch");
+  return vm;
+}
+function journaledCleanupVm(plan: ProvisionPlan): OwnedResource | undefined {
+  const resource = plan.cleanupResources?.find(
+    (item) => item.kind === "vm" && item.ownership === "owned",
+  );
+  if (resource) cleanupVm(plan, resource);
+  return resource;
+}
+// Native inventory proved the VM absent, but the exact owned directory remains.
+function ownedFilesRemain(observation: HyperVInspection): boolean {
+  return (
+    observation.presence === "unknown" &&
+    observation.inventoryComplete &&
+    observation.reason === "owned_files_remain"
+  );
 }
 type RunningHyperVInspection = HyperVInspection & {
   vm: NonNullable<HyperVInspection["vm"]>;
@@ -809,12 +862,9 @@ function assertVm(
   )
     throw Error("Hyper-V native resources/environment are not verified");
 }
-function owner(i: VmAllocationIdentity) {
-  const { operationId: _, controlVersion: __, ...value } = i;
+function owner(identity: VmAllocationIdentity) {
+  const { operationId: _, controlVersion: __, ...value } = identity;
   return value;
-}
-function sameOwner(a: VmAllocationIdentity, b: VmAllocationIdentity) {
-  return equal(owner(a), owner(b));
 }
 function assertIdentity(a: VmAllocationIdentity, b: VmAllocationIdentity) {
   if (!equal(a, b)) throw new RuntimeIdentityMismatch();
@@ -852,18 +902,4 @@ function equal(a: unknown, b: unknown) {
 }
 function hash(v: unknown) {
   return createHash("sha256").update(JSON.stringify(v)).digest("hex");
-}
-function fingerprint(key: string, privateKey = false) {
-  const parsed = ssh2.utils.parseKey(key);
-  if (parsed instanceof Error || parsed.isPrivateKey() !== privateKey)
-    throw Error(
-      privateKey ? "Hyper-V private key invalid" : "Hyper-V public key invalid",
-    );
-  return (
-    "SHA256:" +
-    createHash("sha256")
-      .update(parsed.getPublicSSH())
-      .digest("base64")
-      .replace(/=+$/, "")
-  );
 }

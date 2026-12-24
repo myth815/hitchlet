@@ -31,7 +31,7 @@ function environmentReason(
 /** The capabilities used to place and safely recover hyperv execution. */
 export const hypervExecutionPolicy: ProviderExecutionPolicy = {
   requiresCreateJournal: true,
-  createAttemptLimit: 5,
+  createAttemptLimit: null,
   environmentReason,
 };
 

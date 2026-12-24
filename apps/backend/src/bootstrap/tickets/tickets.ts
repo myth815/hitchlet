@@ -13,7 +13,6 @@ import {
   SQLiteTicketStore,
   SQLiteTicketTerminationStore,
 } from "@hitchlet/sqlite/tickets";
-import { admissionOpen } from "../../workflows/maintain-controller/maintenance.js";
 import {
   executionEnabled,
   type ExecutionSelection,
@@ -88,7 +87,6 @@ export function createTicketService(
     environmentContractReason,
     supportsPlacementArtifactAccess,
     validAttestedCapability,
-    isAdmissionOpen: admissionOpen.bind(undefined, options.storage),
   });
   const requests: TicketApplication = RequestAdmission.from(store, matching, {
     now,

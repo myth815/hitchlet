@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { App } from "./App.js";
 import { LoginPanel } from "./Panels.js";
-import { HitchletClient } from "@hitchlet/sdk";
+import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import type {
   AuthenticatedPrincipal,
   EnvironmentView,
@@ -742,7 +742,7 @@ describe("consumer console", () => {
     const active = () => nav.querySelector("[aria-current=page]")?.textContent;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["我的 Ticket"]);
+    ).toEqual(["我的 Ticket", "远程"]);
     expect(active()).toBe("我的 Ticket");
     expect(location.pathname).toBe("/tickets");
     expect(element.querySelector("[aria-label='Ticket 列表']")).not.toBeNull();
@@ -859,7 +859,7 @@ describe("consumer console", () => {
     const nav = element.querySelector("nav[aria-label='主导航']")!;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["环境", "Ticket", "源管理"]);
+    ).toEqual(["环境", "Ticket", "远程", "源管理"]);
     expect(element.querySelector('[aria-label="资源拓扑画布"]')).not.toBeNull();
     await click(element, "环境列表");
     expect(
@@ -1073,13 +1073,13 @@ describe("consumer console", () => {
     const nav = element.querySelector('nav[aria-label="主导航"]')!;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["我的 Ticket"]);
+    ).toEqual(["我的 Ticket", "远程"]);
     expect(
       h.calls.slice(switchStart).some(({ method }) => method === "DELETE"),
     ).toBe(false);
   });
 
-  it("leaves the event subscription active in source management without showing connection status", async () => {
+  it("keeps registry settings at the installation root and opens the catalogue from the sidebar", async () => {
     const h = harness({
       initiallyAuthenticated: true,
       authPrincipal: {
@@ -1094,14 +1094,330 @@ describe("consumer console", () => {
         ],
       },
     });
-    vi.spyOn(h.client.artifactSources, "listForDisplay").mockResolvedValue({
-      sources: [],
-      artifacts: [],
-    });
-    const element = await mount(h.client, "/sources");
-    expect(element.querySelector("h1")?.textContent).toBe("源管理");
-    expect(element.textContent).not.toContain("最后事件/连接");
+    const source = {
+      id: "registry",
+      name: "Registry",
+      origin: "https://registry.example",
+      cacheOrigin: null,
+      version: 1,
+      hasCredential: false,
+    };
+    const catalogue = vi
+      .spyOn(h.client.artifactSources, "listForDisplay")
+      .mockResolvedValue({
+        sources: [source],
+        artifacts: [],
+      });
+    const settings = vi
+      .spyOn(h.client.artifactSources, "settings")
+      .mockResolvedValue(source);
+    const element = await mount(
+      h.client,
+      "/environments?view=artifact-sources",
+    );
+    const inspector = element.querySelector(".resource-inspector")!;
+    expect(inspector.querySelector("h2")?.textContent).toBe("Hitchlet");
+    expect(
+      inspector.querySelector('[role="tab"][aria-selected="true"]')
+        ?.textContent,
+    ).toBe("配置");
+    expect(
+      inspector.querySelector(
+        'nav[aria-label="管理页面"] [aria-pressed="true"]',
+      )?.textContent,
+    ).toBe("制品源");
+    expect(inspector.querySelector('[aria-label="制品源设置"]')).not.toBeNull();
+    expect(inspector.querySelector('[aria-label="制品目录"]')).toBeNull();
+    expect(catalogue).not.toHaveBeenCalled();
+    const link = element.querySelector<HTMLAnchorElement>(
+      'nav[aria-label="主导航"] a[href="/sources"]',
+    )!;
+    expect(link.textContent).toBe("源管理");
+
+    await act(async () => link.click());
+
+    expect(location.pathname).toBe("/sources");
+    expect(link.getAttribute("aria-current")).toBe("page");
+    expect(element.querySelector('[aria-label="已发布制品"]')).not.toBeNull();
+    expect(element.querySelector('[aria-label="制品源设置"]')).toBeNull();
+    expect(catalogue).toHaveBeenCalledOnce();
+    expect(settings).toHaveBeenCalledOnce();
     expect(h.streams.filter((stream) => !stream.closed)).toHaveLength(1);
+  });
+
+  it("preserves the selected device and manually expanded branches when leaving Remote", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      authPrincipal: {
+        ...principal,
+        role: "admin",
+        scopes: [
+          "tickets:read",
+          "tickets:write",
+          "tickets:revoke",
+          "images:read",
+          "events:read",
+        ],
+      },
+    });
+    const machineKey = "machine:" + ids.machine;
+    const deviceName = "Ubuntu 测试机";
+    vi.spyOn(h.client.admin, "machines").mockResolvedValue([
+      {
+        machineId: ids.machine,
+        name: deviceName,
+        source: "local",
+        cloudAccountId: null,
+        usageMode: "dedicated",
+        admission: "enabled",
+        version: 1,
+        humanPresence: "unknown",
+        deviceBindingRequired: false,
+        deviceEnrollmentId: null,
+        budget: {},
+        available: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
+        capacity: amounts,
+        systemReserve: amounts,
+        physicalUsage: amounts,
+        workloadUsage: amounts,
+        holds: [],
+        dependencyTree: [
+          {
+            key: machineKey,
+            parentKey: null,
+            kind: "machine",
+            id: ids.machine,
+            name: deviceName,
+            purpose: null,
+            claimed: amounts,
+          },
+        ],
+        canAdmitTenants: true,
+        disabledReasons: [],
+        nodes: [],
+      },
+    ]);
+    vi.spyOn(h.client.admin.inventory, "cloudAccounts").mockResolvedValue({
+      credentialsAvailable: true,
+      accounts: [],
+      providers: [],
+    });
+    vi.spyOn(h.client.admin.inventory, "hostRetirements").mockResolvedValue([
+      {
+        machineId: ids.machine,
+        name: deviceName,
+        mode: null,
+        state: "registered",
+        deviceService: true,
+        remoteSsh: true,
+        affectedTickets: [],
+        pendingAllocations: 0,
+      },
+      {
+        machineId: ids.node,
+        name: "已归档测试机",
+        mode: "normal",
+        state: "retired",
+        affectedTickets: [],
+        pendingAllocations: 0,
+      },
+    ]);
+    vi.spyOn(h.client.remote, "desktopProtocol").mockResolvedValue(null);
+    vi.spyOn(h.client.remote, "targets").mockResolvedValue([
+      { id: ids.machine, kind: "device", name: deviceName, protocols: ["ssh"] },
+    ]);
+    const openSession = vi
+      .spyOn(h.client.remote, "open")
+      .mockRejectedValue(new Error("terminal transport is tested separately"));
+    const href =
+      "/environments?view=topology&resource=" + encodeURIComponent(machineKey);
+    const element = await mount(h.client, href);
+    const topology = element.querySelector<HTMLElement>(".resource-workspace")!;
+    const inspector = topology.querySelector(".resource-inspector")!;
+    expect(inspector.querySelector("h2")?.textContent).toBe(deviceName);
+    const retiredBranch = topology.querySelector<HTMLButtonElement>(
+      '[aria-label="展开 已反注册设备 的下一级"]',
+    )!;
+    await act(async () => retiredBranch.click());
+    expect(retiredBranch.getAttribute("aria-expanded")).toBe("true");
+    expect(topology.textContent).toContain("已归档测试机");
+
+    const nav = element.querySelector('nav[aria-label="主导航"]')!;
+    const protocols = inspector.querySelector('[aria-label="远程入口"]')!;
+    await click(protocols, "SSH");
+    expect(openSession).toHaveBeenCalledOnce();
+    expect(location.pathname + location.search).toBe("/remote");
+    expect(topology.hidden).toBe(true);
+    expect(nav.querySelector('a[title="环境"]')?.getAttribute("href")).toBe(
+      href,
+    );
+    await click(nav, "环境");
+    expect(location.pathname + location.search).toBe(href);
+    expect(element.querySelector(".resource-workspace")).toBe(topology);
+    expect(topology.hidden).toBe(false);
+    expect(topology.querySelector(".resource-inspector")).toBe(inspector);
+    expect(retiredBranch.getAttribute("aria-expanded")).toBe("true");
+
+    await click(protocols, "SSH");
+    expect(openSession).toHaveBeenCalledTimes(2);
+    expect(topology.hidden).toBe(true);
+    await act(async () => {
+      const returned = new Promise<void>((resolve) =>
+        window.addEventListener("popstate", () => resolve(), { once: true }),
+      );
+      window.history.back();
+      await returned;
+    });
+    expect(location.pathname + location.search).toBe(href);
+    expect(topology.hidden).toBe(false);
+    expect(topology.querySelector(".resource-inspector")).toBe(inspector);
+    expect(retiredBranch.getAttribute("aria-expanded")).toBe("true");
+    expect(topology.textContent).toContain("已归档测试机");
+  });
+
+  it("opens host enrollment only from private cloud and ignores the retired add-device action", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      authPrincipal: {
+        ...principal,
+        role: "admin",
+        scopes: [
+          "tickets:read",
+          "tickets:write",
+          "tickets:revoke",
+          "images:read",
+          "events:read",
+        ],
+      },
+    });
+    const readSetup = vi
+      .spyOn(h.client.admin.inventory, "hostEnrollmentSetup")
+      .mockRejectedValueOnce(
+        new ComputeClientError({
+          code: "host_enrollment_not_configured",
+          message: "host_enrollment_not_configured",
+          statusCode: 503,
+        }),
+      )
+      .mockResolvedValue({
+        deviceOrigin: "https://hitchlet.example",
+        cleanup: {
+          sh: "https://hitchlet.example/join/CleanMachine.sh",
+          cmd: "https://hitchlet.example/join/CleanMachine.cmd",
+        },
+      });
+    vi.spyOn(h.client.admin.inventory, "hostRetirements").mockResolvedValue([]);
+    const element = await mount(h.client, "/");
+    expect(
+      element.querySelector('[aria-label="资源拓扑画布"]')!.textContent,
+    ).not.toContain("添加设备");
+
+    await click(element, "私有云");
+
+    const inspector = element.querySelector(".resource-inspector")!;
+    expect(inspector.querySelector("h2")?.textContent).toBe("私有云");
+    expect(
+      inspector.querySelector('[role="tab"][aria-selected="true"]')
+        ?.textContent,
+    ).toBe("信息");
+    await click(inspector, "登记");
+    expect(
+      inspector.querySelector('[role="tab"][aria-selected="true"]')
+        ?.textContent,
+    ).toBe("登记");
+    expect(inspector.querySelector('[aria-label="主机接入方式"]')).toBeNull();
+    expect(inspector.querySelector(".host-enrollment-name")?.textContent).toBe(
+      "机器名",
+    );
+    expect(inspector.textContent).not.toContain("生成加入命令");
+    expect(readSetup).toHaveBeenCalledOnce();
+    expect(inspector.textContent).toContain("可在「Hitchlet → 配置」中设置");
+    expect(
+      Array.from(
+        inspector.querySelectorAll<HTMLTextAreaElement>(
+          ".host-enrollment textarea",
+        ),
+        (input) => input.value,
+      ),
+    ).toEqual(["", "", ""]);
+
+    await click(inspector, "重试");
+    expect(readSetup).toHaveBeenCalledTimes(2);
+    const commands = Array.from(
+      inspector.querySelectorAll<HTMLTextAreaElement>(
+        ".host-enrollment textarea",
+      ),
+    );
+    expect(
+      Array.from(
+        inspector.querySelectorAll(".host-enrollment [data-platform-icon]"),
+        (icon) => icon.getAttribute("data-platform-icon"),
+      ),
+    ).toEqual(["linux", "macos", "windows"]);
+    expect(commands.map((command) => command.readOnly)).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect(commands[0]?.value).toMatch(/wget .*\/join\/device\/linux\//);
+    expect(commands[1]?.value).toMatch(
+      /\/usr\/bin\/curl .*\/join\/device\/macos\//,
+    );
+    expect(commands[2]?.value).toMatch(/irm .*\/join\/device\/windows\//);
+    expect(inspector.textContent).not.toContain("等待首次连接");
+    expect(
+      Array.from(
+        inspector.querySelectorAll(
+          ".host-enrollment .host-enrollment-command > label",
+        ),
+        (label) => label.textContent,
+      ),
+    ).toEqual(["", "", "PowerShell"]);
+    const original = commands.map((command) => command.value);
+    for (const command of original)
+      expect(command).toContain(
+        "install --controller 'https://hitchlet.example'",
+      );
+
+    await enter(inspector, "默认使用目标机主机名", "Studio's Mac");
+    expect(commands[0]?.value).toContain("--name 'Studio'\\''s Mac'");
+    expect(commands[1]?.value).toContain("--name 'Studio'\\''s Mac'");
+    expect(commands[2]?.value).toContain("'Studio''s Mac'");
+    expect(readSetup).toHaveBeenCalledTimes(2);
+    expect(inspector.textContent).not.toContain("清理");
+
+    const copyButton = inspector.querySelector<HTMLButtonElement>(
+      '[aria-label="复制 Windows 加入命令"]',
+    )!;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      await act(async () => copyButton.click());
+      expect(writeText).toHaveBeenCalledWith(commands[2]?.value);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+    await enter(inspector, "默认使用目标机主机名", "");
+    expect(commands.map((command) => command.value)).toEqual(original);
+
+    await act(async () => {
+      history.pushState(
+        null,
+        "",
+        "/environments?view=topology&resource=hitchlet&action=add-machine",
+      );
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+
+    const restored = element.querySelector(".resource-inspector")!;
+    expect(restored.querySelector("h2")?.textContent).toBe("Hitchlet");
+    expect(restored.querySelector(".host-enrollment")).toBeNull();
+    expect(readSetup).toHaveBeenCalledTimes(2);
   });
 
   it("keeps one App event subscription through admin polling, events and tab changes, then aborts it before a consumer session", async () => {
@@ -1132,6 +1448,12 @@ describe("consumer console", () => {
     };
     singleSubscription();
     await click(element, "管理工作台");
+    const configInspector = element.querySelector(".resource-inspector")!;
+    expect(
+      configInspector.querySelector('[aria-label="制品源设置"]'),
+    ).toBeNull();
+    expect(configInspector.textContent).not.toContain("总览");
+    expect(configInspector.querySelector('[aria-label="资源概况"]')).toBeNull();
     const original = h.streams[0]!;
     for (let i = 1; i <= 4; i++) {
       await act(async () => {
@@ -1142,7 +1464,24 @@ describe("consumer console", () => {
         );
         await vi.advanceTimersByTimeAsync(15000);
       });
-      await click(element, i % 2 ? "Ticket 与操作" : "总览");
+      const inspector = element.querySelector(".resource-inspector")!;
+      await click(inspector, "信息");
+      const overview = inspector.querySelector('[aria-label="资源概况"]')!;
+      expect(overview.textContent).not.toContain("最近服务端快照");
+      expect(
+        [...overview.querySelectorAll("dt")].map((field) => field.textContent),
+      ).toEqual([
+        "连接",
+        "已登记设备",
+        "运行节点",
+        "后端连接",
+        "已发布镜像版本",
+      ]);
+      await click(overview, "刷新状态");
+      if (i % 2) {
+        await click(inspector, "配置");
+        await click(inspector, "Ticket 与操作");
+      }
       await click(element, "我的环境");
       await click(element, "刷新列表");
       await click(element, "管理工作台");
@@ -1713,7 +2052,7 @@ describe("consumer console", () => {
     expect(location.pathname).toBe("/tickets");
     expect(
       replacementConsole.querySelector('nav[aria-label="主导航"]')?.textContent,
-    ).toBe("我的 Ticket");
+    ).toBe("我的 Ticket远程");
   });
 
   it("logs out the session without cancelling or releasing any Ticket", async () => {
@@ -1768,5 +2107,38 @@ it.each([false, true])(
     )!;
     expect(section.querySelector("fieldset")!.disabled).toBe(failed);
     expect(element.querySelector('[aria-label="控制面状态"]')).toBeNull();
+  },
+);
+
+it.each([
+  ["device", false],
+  ["device", true],
+  ["lease", false],
+  ["lease", true],
+] as const)(
+  "opens the selected VNC desktop from the App for %s (already open: %s)",
+  async (kind, alreadyOpen) => {
+    const h = harness({ initiallyAuthenticated: true });
+    vi.spyOn(h.client.remote, "targets").mockResolvedValue([
+      {
+        id: ids.machine,
+        kind,
+        name: "Desktop fixture",
+        protocols: alreadyOpen ? ["ssh", "vnc"] : ["ssh"],
+      },
+    ]);
+    const open = vi
+      .spyOn(h.client.remote, "open")
+      .mockRejectedValue(new Error("socket outside this test"));
+    await mount(
+      h.client,
+      `/remote?target=${kind}%3A${ids.machine}&protocol=vnc&desktop=xfce&connect=new`,
+    );
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      kind,
+      id: ids.machine,
+      protocol: "vnc",
+      desktop: "xfce",
+    });
   },
 );

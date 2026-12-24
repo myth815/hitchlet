@@ -2,13 +2,16 @@ import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
 // Synthetic Portainer/SSH/Runtime transports; real ordinary Ticket, Provider,
 // OperationWorker, migrated SQLite journal and proof readers. No host operations.
 import { afterEach, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
+import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
+import { leaseProfileReplayWindowMs } from "@hitchlet/contracts/lease-monitoring";
+import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
 import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
 import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
 import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
@@ -16,10 +19,14 @@ import { createOperationWorker } from "../src/bootstrap/providers/operation-work
 import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
 import { createConsumerTicketLifecycle } from "../src/bootstrap/tickets/consumer-ticket-lifecycle.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
-import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
+import {
+  SQLiteAccessMaterialStore,
+  SQLiteLeaseAccessReadStore,
+} from "@hitchlet/sqlite/access";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { HitchletClient } from "../../../packages/sdk/dist/index.js";
 import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
 import { ImagePublicationService } from "@hitchlet/images";
@@ -457,7 +464,7 @@ function dockerTransport(
 
 async function fixture(
   referenceCount: number,
-  accessMode: "ssh" | "none" = "ssh",
+  accessMode: "ssh" | "vnc" | "none" = "ssh",
   starts = true,
   networkEgress: readonly NetworkDestination[] = [],
   containerGroup?: ContainerGroup,
@@ -631,7 +638,7 @@ async function fixture(
                 "firewallInput",
                 "firewallForward",
                 "ipv6",
-                "sshBootstrap",
+                accessMode === "vnc" ? "vncBootstrap" : "sshBootstrap",
                 "cleanupRecovery",
               ]
           ).map((name) => [
@@ -659,7 +666,9 @@ async function fixture(
     });
     expect((await admin.listNodes())[0]!.capabilities).toMatchObject({
       verified: true,
-      supportedAccess: faults.dockerBridge ? [] : ["ssh"],
+      supportedAccess: faults.dockerBridge
+        ? []
+        : [accessMode === "vnc" ? "vnc" : "ssh"],
     });
     const capability = JSON.parse(
       (await storage.get<{ capabilities_json: string }>(
@@ -698,22 +707,26 @@ async function fixture(
             ? "hitchlet-container-group-entrypoint-v1"
             : accessMode === "none"
               ? "hitchlet-container-entrypoint-v1"
-              : "hitchlet-node-ssh-v1",
+              : accessMode === "vnc"
+                ? "hitchlet-node-vnc-v1"
+                : "hitchlet-node-ssh-v1",
           contractVersion: "1",
           identityReset: true,
         },
         ...(containerGroup === undefined ? {} : { containerGroup }),
       }),
       JSON.stringify({
-        accessProtocols: accessMode === "none" ? [] : ["ssh"],
-        ports: accessMode === "none" ? [] : [22],
+        accessProtocols: accessMode === "none" ? [] : [accessMode],
+        ports: accessMode === "none" ? [] : [accessMode === "vnc" ? 5900 : 22],
         account: "workspace",
         allowedSourceCidrs: [],
         discovery: accessMode === "none" ? "none" : "docker-published-port",
         readiness:
           accessMode === "none"
             ? "container-running"
-            : "ssh-public-key-authenticated-fingerprint",
+            : accessMode === "vnc"
+              ? "rfb-password-authenticated"
+              : "ssh-public-key-authenticated-fingerprint",
       }),
     ],
   );
@@ -794,6 +807,20 @@ async function fixture(
     }
     throw new Error("Unexpected Runtime tool action");
   });
+  const keyFile = join(dir, "vnc-fixture.key");
+  let vncSecrets: LocalSecretStore | undefined;
+  if (accessMode === "vnc") {
+    await writeFile(keyFile, randomBytes(32), { mode: 0o600 });
+    vncSecrets = await LocalSecretStore.open(dir, keyFile);
+  }
+  const vncMaterials = vncSecrets
+    ? new SQLiteAccessMaterialStore(storage, vncSecrets, clock)
+    : undefined;
+  const probeVnc = vi.fn(
+    async (_host: string, _port: number, password: string) => {
+      expect(password).toMatch(/^[A-Za-z0-9_-]{8}$/);
+    },
+  );
   const execution = new DockerEngineProvider(
     async () => ({
       transport: {
@@ -844,9 +871,19 @@ async function fixture(
         };
       },
     }),
-    { getOrCreate },
+    {
+      getOrCreate,
+      ...(vncMaterials
+        ? {
+            getOrCreateVnc: vncMaterials.getOrCreateVnc.bind(vncMaterials),
+            retireVnc: vncMaterials.retireVnc.bind(vncMaterials),
+          }
+        : {}),
+    },
     clock,
     probeSsh,
+    undefined,
+    probeVnc,
   );
   const tickets = createTicketService({
     storage,
@@ -869,6 +906,7 @@ async function fixture(
     lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600,
       ...(faults.provisioningTimeoutSeconds !== undefined && {provisioningTimeoutSeconds:faults.provisioningTimeoutSeconds}) },
     ...(accessMode === "none" ? { access: { protocol: "none" as const } } : {}),
+    ...(accessMode === "ssh" ? {} : { access: { protocol: accessMode } }),
     storage: Array.from({ length: referenceCount }, (_, n) => ({
       storageProfileId: profile.id,
       authorizedSubpath:
@@ -934,12 +972,1043 @@ async function fixture(
     consumerId,
     transport,
     getOrCreate,
+    vncSecrets,
+    probeVnc,
     networkResult,
     networkId,
     networkProfile,
     toolPackAction,
   };
 }
+
+it("fences profile rows by the live Lease and keeps its last committed samples for history", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const lease = f.ready.lease!;
+  await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+    f.clock(),
+    lease.id,
+  ]);
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  const target = await new SQLiteToolActivationStore(f.storage).readTarget({
+    ticketId: f.ready.id,
+    consumerId: f.consumerId,
+    leaseId: lease.id,
+    generation: lease.generation,
+  });
+  const settings = { enabled: true, intervalSeconds: 2, retentionDays: 7 };
+  await expect(
+    monitoring.view(f.ready.id, f.consumerId),
+  ).resolves.toMatchObject({
+    available: true,
+    enabled: false,
+    intervalSeconds: 5,
+  });
+  await expect(monitoring.view(f.ready.id, randomUUID())).rejects.toMatchObject(
+    { code: "not_found" },
+  );
+  await monitoring.configure(
+    f.ready.id,
+    f.consumerId,
+    lease.id,
+    target,
+    settings,
+    f.clock(),
+  );
+  const first = (await monitoring.dueProfiles(lease.id))[0]!;
+  const openedAt = f.clock();
+  f.advance(3_000);
+  const skew = 7_500;
+  const streamId = randomUUID();
+  const one = {
+    streamId,
+    sequence: 0,
+    sample: { observedAtMs: openedAt + 1_000, memoryBytes: 650_000_000 },
+  };
+  const two = {
+    ...one,
+    sequence: 1,
+    sample: { ...one.sample, observedAtMs: openedAt + 2_000 },
+  };
+  const childOom = { kind: "oom" as const, observedAtMs: openedAt + 1_500 };
+  const exitOom = {
+    kind: "oom" as const,
+    observedAtMs: openedAt + 2_500,
+    exitCode: 137,
+  };
+  const nodeTime = (sample: { observedAtMs: number }) =>
+    sample.observedAtMs + skew;
+  const batch = {
+    state: "running" as const,
+    samples: [one, two].map((frame) => ({
+      ...frame,
+      sample: { ...frame.sample, observedAtMs: nodeTime(frame.sample) },
+    })),
+    ooms: [
+      { observedAtMs: nodeTime(childOom) },
+      { observedAtMs: nodeTime(exitOom), exitCode: exitOom.exitCode },
+    ],
+    runtimeNowMs: f.clock() + skew,
+    eventsReadThroughMs: f.clock() + skew,
+    cursor: { streamId, sequence: 1 },
+  };
+  await monitoring.recordResult(first, batch, f.clock());
+  await monitoring.recordResult(first, batch, f.clock());
+  const committed = (await monitoring.dueProfiles(lease.id))[0]!;
+  expect(committed).toMatchObject({
+    cursorStream: streamId,
+    cursorSequence: 1,
+    cursorClockOffset: -skew,
+    eventsReadThroughMs: f.clock() + skew,
+  });
+  await monitoring.configure(
+    f.ready.id,
+    f.consumerId,
+    lease.id,
+    target,
+    { enabled: false, intervalSeconds: 1, retentionDays: 1 },
+    f.clock(),
+  );
+  await monitoring.recordResult(
+    first,
+    { ...batch, samples: [{ ...two, sequence: 2 }] },
+    f.clock(),
+  );
+  await expect(monitoring.view(f.ready.id, undefined)).resolves.toMatchObject({
+    enabled: false,
+    state: "stopping",
+    intervalSeconds: 2,
+    retentionDays: 7,
+  });
+  expect((await monitoring.dueProfiles(lease.id))[0]?.cursorSequence).toBe(1);
+  await monitoring.configure(
+    f.ready.id,
+    f.consumerId,
+    lease.id,
+    target,
+    settings,
+    f.clock(),
+  );
+  expect((await monitoring.dueProfiles())[0]?.sessionId).toBe(first.sessionId);
+  await monitoring.recordResult(
+    first,
+    { state: "off", samples: [] },
+    f.clock(),
+  );
+  const reopened = (await monitoring.dueProfiles())[0]!;
+  expect(reopened.sessionId).not.toBe(first.sessionId);
+  expect(reopened.eventsReadThroughMs).toBeNull();
+  await monitoring.recordResult(
+    first,
+    { state: "off", samples: [] },
+    f.clock(),
+  );
+  await expect(
+    monitoring.view(f.ready.id, f.consumerId),
+  ).resolves.toMatchObject({ enabled: true });
+  await expect(
+    monitoring.history(
+      f.ready.id,
+      f.consumerId,
+      openedAt - 1000,
+      f.clock() + 1000,
+    ),
+  ).resolves.toEqual({ samples: [one, two], events: [childOom, exitOom] });
+  const oldSample = {
+    ...one,
+    sequence: 4,
+    sample: { ...one.sample, observedAtMs: f.clock() - 6 * 86_400_000 },
+  };
+  await f.storage.run(
+    `INSERT INTO lease_profile_samples(lease_id,stream_id,sequence,observed_at_ms,sample_json)
+     VALUES (?,?,?,?,?)`,
+    [
+      lease.id,
+      oldSample.streamId,
+      oldSample.sequence,
+      oldSample.sample.observedAtMs,
+      JSON.stringify(oldSample.sample),
+    ],
+  );
+  await expect(
+    monitoring.history(
+      f.ready.id,
+      f.consumerId,
+      f.clock() - 7 * 86_400_000,
+      f.clock() + 1000,
+    ),
+  ).resolves.toEqual({
+    samples: [oldSample, one, two],
+    events: [childOom, exitOom],
+  });
+  await monitoring.prune(f.clock() + 8 * 86_400_000);
+  await expect(
+    monitoring.history(
+      f.ready.id,
+      f.consumerId,
+      openedAt - 1000,
+      f.clock() + 1000,
+    ),
+  ).resolves.toEqual({ samples: [], events: [] });
+});
+
+it("preserves backlog intervals through forward and backward Runtime clock changes and rejects pruned OOM replays", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const lease = f.ready.lease!;
+  const opened = f.clock();
+  await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+    opened,
+    lease.id,
+  ]);
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  const target = await monitoring.profileTarget(f.ready.id, f.consumerId);
+  await monitoring.configure(
+    f.ready.id,
+    f.consumerId,
+    lease.id,
+    target,
+    {
+      enabled: true,
+      intervalSeconds: 1,
+      retentionDays: 1,
+    },
+    opened,
+  );
+  const streamId = randomUUID();
+  const oom = { observedAtMs: opened + 500 };
+  const frame = (sequence: number, timestamp: number) => ({
+    streamId,
+    sequence,
+    sample: { observedAtMs: timestamp, cpuUsageMicros: sequence * 500_000 },
+  });
+
+  let [row] = await monitoring.dueProfiles(lease.id);
+  await monitoring.recordResult(
+    row!,
+    {
+      state: "running",
+      runtimeNowMs: opened + 1_000,
+      samples: [frame(0, opened + 1_000)],
+      ooms: [oom],
+    },
+    opened + 1_000,
+  );
+  [row] = await monitoring.dueProfiles(lease.id);
+  await monitoring.recordResult(
+    row!,
+    {
+      state: "running",
+      runtimeNowMs: opened + 11_000,
+      sampleClockMs: opened + 4_000,
+      samples: [
+        frame(1, opened + 2_000),
+        frame(2, opened + 3_000),
+        frame(3, opened + 4_000),
+      ],
+    },
+    opened + 4_000,
+  );
+  [row] = await monitoring.dueProfiles(lease.id);
+  expect(row).toMatchObject({ cursorSequence: 3, cursorClockOffset: 0 });
+  await monitoring.recordResult(
+    row!,
+    {
+      state: "stopping",
+      runtimeNowMs: opened + 3_000,
+      sampleClockMs: opened + 6_000,
+      samples: [frame(4, opened + 5_000), frame(5, opened + 6_000)],
+    },
+    opened + 6_000,
+  );
+  [row] = await monitoring.dueProfiles(lease.id);
+  expect(row).toMatchObject({
+    cursorSequence: 5,
+    cursorClockOffset: 0,
+    state: "stopping",
+    enabled: 1,
+  });
+  const history = await monitoring.history(
+    f.ready.id,
+    f.consumerId,
+    opened,
+    opened + 6_000,
+  );
+  expect(
+    history.samples.map(({ sample }) => sample.observedAtMs - opened),
+  ).toEqual([1_000, 2_000, 3_000, 4_000, 5_000, 6_000]);
+  expect(history.events).toEqual([{ kind: "oom", ...oom }]);
+  const nextDay = opened + 86_400_000 + 1_000;
+  await monitoring.prune(nextDay);
+  expect(
+    await f.storage.get(
+      "SELECT count(*) AS remaining FROM lease_profile_retired_events",
+    ),
+  ).toEqual({ remaining: 1n });
+  await monitoring.recordResult(
+    row!,
+    { state: "off", runtimeNowMs: nextDay - 7_000, samples: [], ooms: [oom] },
+    nextDay,
+  );
+  expect(
+    await f.storage.get(
+      "SELECT count(*) AS remaining FROM lease_profile_events",
+    ),
+  ).toEqual({ remaining: 0n });
+  expect(await monitoring.dueProfiles(lease.id)).toEqual([]);
+});
+
+it.each([true, false])(
+  "settles telemetry independently from verified return (Runtime reachable=%s)",
+  async (reachable) => {
+    const f = await fixture(0, "none", true, [], undefined, {
+      loseGatewayCreateResponse: false,
+      dockerBridge: true,
+      toolSession: { required: [] },
+    });
+    const lease = f.ready.lease!;
+    await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+      f.clock(),
+      lease.id,
+    ]);
+    const monitoring = new SQLiteLeaseMonitoring(f.storage);
+    const target = await monitoring.profileTarget(f.ready.id, f.consumerId);
+    await monitoring.configure(
+      f.ready.id,
+      f.consumerId,
+      lease.id,
+      target,
+      {
+        enabled: true,
+        intervalSeconds: 1,
+        retentionDays: 7,
+      },
+      f.clock(),
+    );
+    const [initial] = await monitoring.dueProfiles(lease.id);
+    await monitoring.recordResult(
+      initial!,
+      { state: "running", samples: [] },
+      f.clock(),
+    );
+    f.advance(1_500);
+    const stoppedAt = f.clock();
+    await f.tickets.cancel(f.ready.id, f.consumerId, "consumer_release", {
+      expectedGeneration: lease.generation,
+    });
+    const [releasing] = await monitoring.dueProfiles(lease.id);
+    expect(releasing?.stopAtMs).toBe(stoppedAt);
+    const offline = { state: "stopping" as const, samples: [] };
+    await monitoring.recordResult(releasing!, offline, f.clock(), true);
+    await expect(
+      monitoring.view(f.ready.id, f.consumerId),
+    ).resolves.toMatchObject({
+      enabled: false,
+      state: "stopping",
+    });
+    expect(await monitoring.dueProfiles(lease.id)).toHaveLength(1);
+
+    await f.worker.reconcileCleanupLane();
+    expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe(
+      "released",
+    );
+    const [returned] = await monitoring.dueProfiles(lease.id);
+    if (reachable) {
+      await monitoring.recordResult(returned!, offline, f.clock(), true);
+      expect(await monitoring.dueProfiles(lease.id)).toHaveLength(1);
+      f.advance(1_000);
+      const streamId = randomUUID();
+      const admitted = {
+        streamId,
+        sequence: 0,
+        sample: { observedAtMs: stoppedAt - 500, memoryBytes: 770_000_000 },
+      };
+      const tooLate = {
+        ...admitted,
+        sequence: 1,
+        sample: { observedAtMs: stoppedAt + 500, memoryBytes: 780_000_000 },
+      };
+      // A response captured before return was applied only after cleanup had completed.
+      await monitoring.recordResult(
+        initial!,
+        {
+          state: "stopping",
+          samples: [admitted, tooLate],
+          sampleClockMs: f.clock(),
+        },
+        f.clock(),
+      );
+      const [draining] = await monitoring.dueProfiles(lease.id);
+      expect(draining).toMatchObject({
+        cursorStream: streamId,
+        cursorSequence: 0,
+        state: "stopping",
+      });
+      await monitoring.recordResult(
+        draining!,
+        { state: "off", samples: [] },
+        f.clock(),
+      );
+      await expect(
+        monitoring.history(
+          f.ready.id,
+          f.consumerId,
+          stoppedAt - 1500,
+          f.clock(),
+        ),
+      ).resolves.toEqual({ samples: [admitted], events: [] });
+    } else {
+      await monitoring.recordResult(returned!, offline, f.clock(), true);
+      expect(await monitoring.dueProfiles(lease.id)).toHaveLength(1);
+      f.advance(leaseProfileReplayWindowMs + 1);
+      await monitoring.recordResult(returned!, offline, f.clock(), true);
+    }
+    await expect(
+      monitoring.view(f.ready.id, f.consumerId),
+    ).resolves.toMatchObject({
+      enabled: false,
+      state: "off",
+    });
+    expect(await monitoring.dueProfiles(lease.id)).toEqual([]);
+  },
+);
+
+it("acknowledges pre-expiry samples with the shared v2 clock even before Ticket reconciliation", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const lease = f.ready.lease!;
+  const cutoff = Date.now() - 500;
+  const opened = cutoff - 5_000;
+  await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+    opened,
+    lease.id,
+  ]);
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  await monitoring.configure(
+    f.ready.id,
+    f.consumerId,
+    lease.id,
+    await monitoring.profileTarget(f.ready.id, f.consumerId),
+    { enabled: true, intervalSeconds: 1, retentionDays: 7 },
+    opened,
+  );
+  await f.storage.run("UPDATE leases SET expires_at_ms=? WHERE id=?", [
+    cutoff,
+    lease.id,
+  ]);
+  const [expired] = await monitoring.dueProfiles(lease.id);
+  expect(expired).toMatchObject({ live: 0, stopAtMs: cutoff });
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe("ready");
+  const streamId = randomUUID();
+  const firmwareOffset = 4_000;
+  const sample = {
+    streamId,
+    sequence: 0,
+    sample: { observedAtMs: cutoff - 50 + firmwareOffset, memoryBytes: 42 },
+  };
+  const tooLate = {
+    ...sample,
+    sequence: 1,
+    sample: { ...sample.sample, observedAtMs: cutoff + 50 + firmwareOffset },
+  };
+  const received = cutoff + 2_200;
+  const receipt = {
+    state: "stopping" as const,
+    samples: [sample, tooLate],
+    sampleClockMs: received - 800 + firmwareOffset,
+    sampleCenterOffsetMs: -firmwareOffset,
+  };
+  await monitoring.recordResult(expired!, receipt, received);
+  const [saved] = await monitoring.dueProfiles(lease.id);
+  expect(saved).toMatchObject({
+    cursorSequence: 0,
+    cursorStream: streamId,
+    state: "stopping",
+  });
+  await expect(
+    monitoring.history(f.ready.id, f.consumerId, opened, received),
+  ).resolves.toEqual({
+    samples: [
+      { ...sample, sample: { ...sample.sample, observedAtMs: cutoff - 50 } },
+    ],
+    events: [],
+  });
+});
+
+it.each(["v2", "v3"])(
+  "consumes expired %s backlog without persisting it or reviving it after retention grows",
+  async (version) => {
+    const f = await fixture(0, "none", true, [], undefined, {
+      loseGatewayCreateResponse: false,
+      dockerBridge: true,
+      toolSession: { required: [] },
+    });
+    const lease = f.ready.lease!;
+    const ticket = f.ready.id;
+    const owner = f.consumerId;
+    const now = Date.now();
+    const opened = now - 2 * 86_400_000;
+    await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+      opened,
+      lease.id,
+    ]);
+    const monitoring = new SQLiteLeaseMonitoring(f.storage);
+    const target = await monitoring.profileTarget(ticket, owner);
+    const settings = { enabled: true, intervalSeconds: 1, retentionDays: 1 };
+    await monitoring.configure(
+      ticket,
+      owner,
+      lease.id,
+      target,
+      settings,
+      opened,
+    );
+    const streamId = randomUUID();
+    const expired = {
+      streamId,
+      sequence: 0,
+      sample: { observedAtMs: opened + 2000, memoryBytes: 42 },
+    };
+    const current = {
+      streamId,
+      sequence: 1,
+      sample: { observedAtMs: now - 1000, memoryBytes: 43 },
+    };
+    const clock =
+      version === "v3"
+        ? { sampleCenterOffsetMs: 0, sampleClockUpperOffsetMs: 1 }
+        : { sampleCenterOffsetMs: 0 };
+    const due = async () => (await monitoring.dueProfiles(lease.id))[0]!;
+    const receipt = { state: "running" as const, ...clock };
+    await monitoring.recordResult(
+      await due(),
+      { ...receipt, samples: [expired] },
+      now,
+    );
+    const physical = () =>
+      f.storage.all(
+        "SELECT sequence FROM lease_profile_samples WHERE lease_id=? ORDER BY sequence",
+        [lease.id],
+      );
+    expect(await physical()).toEqual([]);
+    expect(await due()).toMatchObject({
+      cursorStream: streamId,
+      cursorSequence: 0,
+      lastSampleAtMs: null,
+    });
+    await monitoring.configure(
+      ticket,
+      owner,
+      lease.id,
+      target,
+      { ...settings, retentionDays: 7 },
+      now + 100,
+    );
+    await monitoring.recordResult(
+      await due(),
+      { ...receipt, samples: [expired, current] },
+      now + 100,
+    );
+    expect(await physical()).toEqual([{ sequence: 1n }]);
+    expect(await due()).toMatchObject({
+      cursorSequence: 1,
+      lastSampleAtMs: current.sample.observedAtMs,
+    });
+    expect(
+      (await monitoring.history(ticket, owner, opened, now + 100)).samples,
+    ).toEqual([current]);
+  },
+);
+
+it("does not restore an OOM first seen after its retention period", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const lease = f.ready.lease!;
+  const ticket = f.ready.id;
+  const owner = f.consumerId;
+  const now = Date.now();
+  const opened = now - 2 * 86_400_000;
+  await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+    opened,
+    lease.id,
+  ]);
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  const target = await monitoring.profileTarget(ticket, owner);
+  const settings = { enabled: true, intervalSeconds: 1, retentionDays: 1 };
+  await monitoring.configure(ticket, owner, lease.id, target, settings, opened);
+  const old = { observedAtMs: opened + 5_000, nanoRemainder: 100 };
+  const current = { observedAtMs: now - 1_000, nanoRemainder: 200 };
+  const receipt = {
+    state: "running" as const,
+    samples: [],
+    runtimeNowMs: now,
+  };
+  const physical = () =>
+    f.storage.all(
+      "SELECT runtime_at_ms AS at FROM lease_profile_events WHERE lease_id=? ORDER BY at",
+      [lease.id],
+    );
+  const [original] = await monitoring.dueProfiles(lease.id);
+  await monitoring.recordResult(original!, { ...receipt, ooms: [old] }, now);
+  expect(await physical()).toEqual([]);
+  await monitoring.configure(
+    ticket,
+    owner,
+    lease.id,
+    target,
+    { ...settings, retentionDays: 7 },
+    now,
+  );
+  const [expanded] = await monitoring.dueProfiles(lease.id);
+  await monitoring.recordResult(
+    expanded!,
+    { ...receipt, ooms: [old, current] },
+    now,
+  );
+  expect(await physical()).toEqual([{ at: BigInt(current.observedAtMs) }]);
+  expect((await monitoring.history(ticket, owner, opened, now)).events).toEqual(
+    [{ kind: "oom", observedAtMs: current.observedAtMs }],
+  );
+});
+
+it("holds the sampling stream display clock across separate verified exchanges", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const lease = f.ready.lease!;
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  const owner = f.consumerId;
+  const now = Date.now();
+  await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+    now - 5000,
+    lease.id,
+  ]);
+  await monitoring.configure(
+    f.ready.id,
+    owner,
+    lease.id,
+    await monitoring.profileTarget(f.ready.id, owner),
+    { enabled: true, intervalSeconds: 1, retentionDays: 7 },
+    now - 5000,
+  );
+  const streamId = randomUUID();
+  const first = {
+    streamId,
+    sequence: 0,
+    sample: { observedAtMs: now - 4000, cpuUsageMicros: 1_000_000 },
+  };
+  const second = {
+    streamId,
+    sequence: 1,
+    sample: { observedAtMs: now - 3000, cpuUsageMicros: 2_000_000 },
+  };
+  const [starting] = await monitoring.dueProfiles(lease.id);
+  await monitoring.recordResult(
+    starting!,
+    {
+      state: "running",
+      samples: [first],
+      sampleCenterOffsetMs: 2000,
+      sampleClockUpperOffsetMs: 4001,
+    },
+    now,
+  );
+  const [running] = await monitoring.dueProfiles(lease.id);
+  await monitoring.recordResult(
+    running!,
+    {
+      state: "running",
+      samples: [second],
+      sampleCenterOffsetMs: 0,
+      sampleClockUpperOffsetMs: 1,
+    },
+    now,
+  );
+  const history = await monitoring.history(f.ready.id, owner, now - 6000, now);
+  expect(history.samples.map((frame) => frame.sequence)).toEqual([0, 1]);
+  expect(
+    history.samples[1]!.sample.observedAtMs -
+      history.samples[0]!.sample.observedAtMs,
+  ).toBe(1000);
+});
+
+it("preserves the pending OOM session across close and reopen in one lease", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const lease = f.ready.lease!;
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  const owner = f.consumerId;
+  const now = Date.now();
+  await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+    now - 5000,
+    lease.id,
+  ]);
+  const target = await monitoring.profileTarget(f.ready.id, owner);
+  const settings = { enabled: true, intervalSeconds: 1, retentionDays: 7 };
+  await monitoring.configure(
+    f.ready.id,
+    owner,
+    lease.id,
+    target,
+    settings,
+    now - 5000,
+  );
+  const [first] = await monitoring.dueProfiles(lease.id);
+  await monitoring.configure(
+    f.ready.id,
+    owner,
+    lease.id,
+    undefined,
+    { ...settings, enabled: false },
+    now,
+  );
+  await expect(
+    monitoring.configure(
+      f.ready.id,
+      owner,
+      lease.id,
+      target,
+      { ...settings, intervalSeconds: 2 },
+      now,
+    ),
+  ).resolves.toMatchObject({
+    enabled: true,
+    state: "stopping",
+    intervalSeconds: 2,
+  });
+  const [pending] = await monitoring.dueProfiles(lease.id);
+  expect(pending).toMatchObject({ sessionId: first!.sessionId, enabled: 0 });
+  const event = {
+    observedAtMs: now - 1000,
+    sampleClockMs: now - 1000,
+    exitCode: 137,
+  };
+  await monitoring.recordResult(
+    pending!,
+    {
+      state: "off",
+      samples: [],
+      ooms: [event],
+      sampleCenterOffsetMs: 0,
+      sampleClockUpperOffsetMs: 1,
+    },
+    now,
+  );
+  const [newSession] = await monitoring.dueProfiles(lease.id);
+  expect(newSession).toMatchObject({
+    enabled: 1,
+    state: "starting",
+    intervalSeconds: 2,
+  });
+  expect(newSession!.sessionId).not.toBe(first!.sessionId);
+  await monitoring.recordResult(
+    pending!,
+    {
+      state: "off",
+      samples: [],
+      ooms: [{ observedAtMs: now - 750 }],
+      sampleCenterOffsetMs: 0,
+      sampleClockUpperOffsetMs: 1,
+    },
+    now + 500,
+  );
+  expect((await monitoring.dueProfiles(lease.id))[0]).toMatchObject({
+    sessionId: newSession!.sessionId,
+    enabled: 1,
+    state: "starting",
+  });
+  await monitoring.recordResult(
+    newSession!,
+    {
+      state: "running",
+      samples: [],
+      ooms: [event],
+      sampleCenterOffsetMs: 3000,
+      sampleClockUpperOffsetMs: 10000,
+    },
+    now + 5000,
+  );
+  await expect(
+    monitoring.history(f.ready.id, owner, now - 5000, now + 5000),
+  ).resolves.toMatchObject({
+    events: [{ kind: "oom", observedAtMs: event.observedAtMs, exitCode: 137 }],
+  });
+});
+
+it.each(["lease-expiry", "explicit-close"] as const)(
+  "keeps OOM history inside the monitoring window across replay and %s",
+  async (termination) => {
+    const f = await fixture(0, "none", true, [], undefined, {
+      loseGatewayCreateResponse: false,
+      dockerBridge: true,
+      toolSession: { required: [] },
+    });
+    const lease = f.ready.lease!;
+    const owner = f.consumerId;
+    const opened = Date.now() - 10_000;
+    await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+      opened,
+      lease.id,
+    ]);
+    const monitoring = new SQLiteLeaseMonitoring(f.storage);
+    const settings = { enabled: true, intervalSeconds: 1, retentionDays: 7 };
+    await monitoring.configure(
+      f.ready.id,
+      owner,
+      lease.id,
+      await monitoring.profileTarget(f.ready.id, owner),
+      settings,
+      opened,
+    );
+    const preConsent = {
+      observedAtMs: opened - 200,
+      sampleClockMs: opened - 200,
+      exitCode: 137,
+    };
+    const initial = (await monitoring.dueProfiles(lease.id))[0]!;
+    const receipt = {
+      state: "running" as const,
+      samples: [],
+      ooms: [preConsent],
+      sampleCenterOffsetMs: 0,
+      sampleClockUpperOffsetMs: 1,
+    };
+    await monitoring.recordResult(initial, receipt, opened);
+    await monitoring.recordResult(
+      initial,
+      {
+        ...receipt,
+        sampleCenterOffsetMs: 2_000,
+        sampleClockUpperOffsetMs: 4_001,
+      },
+      opened + 5_000,
+    );
+    const history = () =>
+      monitoring.history(
+        f.ready.id,
+        owner,
+        opened - 1_000,
+        Date.now() + 10_000,
+      );
+    expect.soft((await history()).events).toEqual([]);
+
+    let cutoff: number;
+    if (termination === "explicit-close") {
+      await monitoring.configure(
+        f.ready.id,
+        owner,
+        lease.id,
+        undefined,
+        { ...settings, enabled: false },
+        opened + 2_000,
+      );
+      cutoff = Number(
+        (await f.storage.get<{ disabledAt: bigint }>(
+          "SELECT disabled_at_ms AS disabledAt FROM lease_profiles WHERE lease_id=?",
+          [lease.id],
+        ))!.disabledAt,
+      );
+      await monitoring.configure(
+        f.ready.id,
+        owner,
+        lease.id,
+        undefined,
+        { ...settings, enabled: false },
+        cutoff + 2_000,
+      );
+    } else {
+      cutoff = opened + 3_000;
+      await f.storage.run("UPDATE leases SET expires_at_ms=? WHERE id=?", [
+        cutoff,
+        lease.id,
+      ]);
+    }
+    const allowed = cutoff - 500;
+    const ambiguous = cutoff - 1;
+    const late = cutoff + 1_000;
+    const events = [allowed, ambiguous, late].map((at) => ({
+      observedAtMs: at,
+      sampleClockMs: at,
+      exitCode: 137,
+    }));
+    await monitoring.recordResult(
+      (await monitoring.dueProfiles(lease.id))[0]!,
+      {
+        ...receipt,
+        state: "off",
+        sampleClockUpperOffsetMs: 2,
+        ooms: [preConsent, ...events],
+      },
+      cutoff + 3_000,
+    );
+    const retained = [{ kind: "oom", observedAtMs: allowed, exitCode: 137 }];
+    expect((await history()).events).toEqual(retained);
+
+    if (termination === "explicit-close") {
+      await monitoring.prune(cutoff + 4_000);
+      await monitoring.configure(
+        f.ready.id,
+        owner,
+        lease.id,
+        await monitoring.profileTarget(f.ready.id, owner),
+        settings,
+        cutoff + 5_000,
+      );
+      const [reopened] = await monitoring.dueProfiles(lease.id);
+      expect(reopened?.sessionId).not.toBe(initial.sessionId);
+      await monitoring.recordResult(
+        reopened!,
+        {
+          ...receipt,
+          sampleCenterOffsetMs: 17_000,
+          sampleClockUpperOffsetMs: 25_000,
+        },
+        cutoff + 25_000,
+      );
+      expect((await history()).events).toEqual(retained);
+    }
+  },
+);
+
+it("keeps precise same-millisecond OOMs distinct across legacy and repeated receipts", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const lease = f.ready.lease!;
+  const ticket = f.ready.id;
+  const owner = f.consumerId;
+  const now = Date.now();
+  await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+    now - 5000,
+    lease.id,
+  ]);
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  await monitoring.configure(
+    ticket,
+    owner,
+    lease.id,
+    await monitoring.profileTarget(ticket, owner),
+    { enabled: true, intervalSeconds: 1, retentionDays: 7 },
+    now - 5000,
+  );
+  const [row] = await monitoring.dueProfiles(lease.id);
+  const at = now - 1000;
+  const legacy = { observedAtMs: at, exitCode: 137 };
+  const first = { observedAtMs: at, sampleClockMs: at, nanoRemainder: 123 };
+  const second = { ...first, nanoRemainder: 124, exitCode: 137 };
+  const outside = { ...first, nanoRemainder: 125, sampleClockMs: now - 10_000 };
+  const reading = {
+    state: "running" as const,
+    samples: [],
+    sampleCenterOffsetMs: 0,
+    sampleClockUpperOffsetMs: 1,
+  };
+  const history = () => monitoring.history(ticket, owner, now - 6000, now);
+  await monitoring.recordResult(row!, { ...reading, ooms: [legacy] }, now);
+  expect((await history()).events).toEqual([{ kind: "oom", ...legacy }]);
+  await monitoring.recordResult(
+    row!,
+    { ...reading, ooms: [first, second, outside] },
+    now,
+  );
+  await monitoring.recordResult(
+    row!,
+    {
+      ...reading,
+      ooms: [second, first, { ...outside, sampleClockMs: at }, legacy],
+    },
+    now,
+  );
+  expect((await history()).events).toEqual([
+    { kind: "oom", observedAtMs: at },
+    { kind: "oom", ...legacy },
+  ]);
+  await monitoring.prune(now + 8 * 86_400_000);
+  await monitoring.recordResult(
+    row!,
+    { ...reading, ooms: [second, first, legacy] },
+    now,
+  );
+  expect((await history()).events).toEqual([]);
+});
+
+it("persists only provably pre-cutoff samples and consumes late or uncertain frames", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const lease = f.ready.lease!;
+  const cutoff = Date.now() - 500;
+  const opened = cutoff - 5_000;
+  await f.storage.run("UPDATE leases SET claimed_at_ms=? WHERE id=?", [
+    opened,
+    lease.id,
+  ]);
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  await monitoring.configure(
+    f.ready.id,
+    f.consumerId,
+    lease.id,
+    await monitoring.profileTarget(f.ready.id, f.consumerId),
+    { enabled: true, intervalSeconds: 1, retentionDays: 7 },
+    opened,
+  );
+  const [originalPoll] = await monitoring.dueProfiles(lease.id);
+  await f.storage.run("UPDATE leases SET expires_at_ms=? WHERE id=?", [
+    cutoff,
+    lease.id,
+  ]);
+  const streamId = randomUUID();
+  const sample = (sequence: number, delta: number) => ({
+    streamId,
+    sequence,
+    sample: { observedAtMs: cutoff + delta, memoryBytes: 42 },
+  });
+  const first = sample(0, -1_000);
+  // First outbound transit was 400 ms. The third sample was actually captured
+  // after expiry. Even a falsely early nominal projection cannot write it.
+  const batch = [first, sample(1, -50), sample(2, 200)];
+  await monitoring.recordResult(
+    originalPoll!,
+    {
+      state: "running",
+      samples: batch,
+      sampleCenterOffsetMs: -400,
+      sampleClockUpperOffsetMs: 100,
+    },
+    Date.now(),
+  );
+  const [saved] = await monitoring.dueProfiles(lease.id);
+  expect(saved).toMatchObject({ cursorSequence: 2, cursorStream: streamId });
+  await expect(
+    monitoring.history(f.ready.id, f.consumerId, opened, Date.now()),
+  ).resolves.toEqual({
+    samples: [
+      { ...first, sample: { ...first.sample, observedAtMs: cutoff - 1_400 } },
+    ],
+    events: [],
+  });
+});
 
 it.each([
   [0, "ssh", false],
@@ -1110,6 +2179,20 @@ const groupRecipe: ContainerGroup = {
     { from: "workload", to: "gateway", protocol: "tcp", ports: [18080] },
   ],
 };
+it("reports the workload member's verified CPU limit on a Docker group", async () => {
+  const f = await fixture(3, "none", true, [], groupRecipe, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    toolSession: { required: [] },
+  });
+  const monitoring = new SQLiteLeaseMonitoring(f.storage);
+  await expect(
+    monitoring.view(f.ready.id, f.consumerId),
+  ).resolves.toMatchObject({
+    cpuLimitMillis: 400,
+  });
+});
+
 it.each([false, true])(
   "delivers a two-member lease before claim and proves complete group cleanup without deleting persistent references (bridge=%s)",
   async (dockerBridge) => {
@@ -2341,6 +3424,54 @@ it("recovers ordinary Docker provisioning after five transient manifest failures
       })
     ).providerCleanup,
   ).toBe("complete");
+});
+
+it("clears the VNC secret and releases a returned lease only after confirmed Docker absence", async () => {
+  const f = await fixture(0, "vnc");
+  const lease = f.ready.lease!;
+  const allocation = f.ready.environmentId!;
+  const accessRef = () =>
+    f.storage.get<{ access_secret_ref: string | null }>(
+      "SELECT access_secret_ref FROM allocations WHERE id=?",
+      [allocation],
+    );
+  const ref = (await accessRef())!.access_secret_ref!;
+  const secrets = f.vncSecrets!;
+  const password = await secrets.get(ref);
+  expect(f.probeVnc).toHaveBeenCalledWith(
+    "192.0.2.1",
+    expect.any(Number),
+    password,
+  );
+  expect(
+    [...f.transport.containers.values()][0]?.NetworkSettings.Ports,
+  ).toHaveProperty("5900/tcp");
+
+  await f.tickets.cancel(f.ready.id, f.consumerId, "consumer_release", {
+    expectedGeneration: lease.generation,
+  });
+  vi.spyOn(secrets, "remove").mockRejectedValueOnce(
+    new Error("fixture credential store failure"),
+  );
+  await f.worker.reconcileCleanupLane();
+  expect(f.transport.containers.size).toBe(0);
+  expect(await secrets.get(ref)).toBe(password);
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe(
+    "releasing",
+  );
+  f.advance(60_000);
+  await f.worker.reconcileCleanupLane();
+  expect((await f.queries.get(f.consumerId, f.ready.id))?.phase).toBe(
+    "released",
+  );
+  expect(await accessRef()).toEqual({ access_secret_ref: null });
+  await expect(secrets.get(ref)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(
+    new SQLiteAccessMaterialStore(f.storage, secrets, f.clock).getOrCreateVnc(
+      allocation,
+    ),
+  ).rejects.toThrow("allocation is not active");
+  expect(await accessRef()).toEqual({ access_secret_ref: null });
 });
 
 it("keeps claim, renew and cleanup independent of historical Docker report dates", async () => {

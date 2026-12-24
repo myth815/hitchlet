@@ -1,5 +1,6 @@
 import type { Inspection, OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
 import { withOperationClaim } from "./operation-attempt.js";
+import type { ObservationExecution } from "@hitchlet/contracts/observation-execution";
 import {
     classifyInfrastructureAudit,
     classifyIntegrityAudit,
@@ -154,38 +155,97 @@ export interface RuntimeRecoveryEffects
 }
 
 /**
- * Scans and reconciles independently claimed integrity audits.
+ * Scans and reconciles due integrity audits with bounded independent slots.
  * @param effects - Due-scan, claim, provider-inspection, and persistence ports.
+ * @param observations - Optional executor that bounds simultaneous native reads.
  * @returns Number of audit claims acquired during this pass.
  */
 export async function reconcileRuntimeIntegrity(
     effects: RuntimeRecoveryEffects,
+    observations?: ObservationExecution,
 ): Promise<number>
 {
     const candidates: readonly IntegrityAuditCandidate[] = await effects.dueCandidates();
-    const handled=await Promise.allSettled(candidates.map(reconcile));
-    const errors=handled.flatMap(result=>result.status==="rejected"?[result.reason]:[]);
-    if (errors.length) throw new AggregateError(errors,"Integrity audit reconciliation failed");
-    return handled.filter(result=>result.status==="fulfilled" && result.value).length;
+    const slots: number = Math.min(observations?.capacity ?? 4, candidates.length);
+    const pending: IterableIterator<[number, IntegrityAuditCandidate]> = candidates.entries();
+    const results: PromiseSettledResult<number>[] = [];
+    await Promise.all(Array.from({ length: slots }, () => drainIntegritySlot(pending, effects, results)));
 
-    async function reconcile(candidate:IntegrityAuditCandidate):Promise<boolean>
+    let worked: number = 0;
+    const failures: unknown[] = [];
+    for (const result of results)
     {
-        if (effects.stop?.aborted) return false;
-        const claim: IntegrityAuditClaim | undefined = await effects.claim(candidate);
-        if (!claim)
+        if (result.status === "fulfilled")
         {
-            return false;
-        }
-        if (claim.kind === "infrastructure")
-        {
-            await reconcileInfrastructure(claim, effects);
+            worked += result.value;
         }
         else
         {
-            await reconcileAllocation(claim, effects);
+            failures.push(result.reason);
         }
-        return true;
     }
+    if (failures.length === 1)
+    {
+        throw failures[0];
+    }
+    if (failures.length > 1)
+    {
+        throw new AggregateError(failures, "Allocation integrity reconciliation failed");
+    }
+    return worked;
+}
+
+/**
+ * Advances queued audits while this slot is free and stores each result in scan order.
+ * @param pending - Shared iterator of due audits for the current pass.
+ * @param effects - Ports for acquiring and completing a claim.
+ * @param results - Per-candidate results in the order of the persistent due scan.
+ */
+async function drainIntegritySlot(
+    pending: IterableIterator<[number, IntegrityAuditCandidate]>,
+    effects: RuntimeRecoveryEffects,
+    results: PromiseSettledResult<number>[],
+): Promise<void>
+{
+    for (const [index, candidate] of pending)
+    {
+        try
+        {
+            results[index] = { status: "fulfilled", value: await reconcileIntegrityCandidate(candidate, effects) };
+        }
+        catch (reason: unknown)
+        {
+            results[index] = { status: "rejected", reason };
+        }
+    }
+}
+
+/**
+ * Claims an individual audit when a worker slot can advance it.
+ * @param candidate - Due audit from persistent storage.
+ * @param effects - Ports for current claim and native evidence.
+ * @returns One when this pass acquired the audit.
+ */
+async function reconcileIntegrityCandidate(candidate: IntegrityAuditCandidate, effects: RuntimeRecoveryEffects): Promise<number>
+{
+    if (effects.stop?.aborted)
+    {
+        return 0;
+    }
+    const claim: IntegrityAuditClaim | undefined = await effects.claim(candidate);
+    if (!claim)
+    {
+        return 0;
+    }
+    if (claim.kind === "infrastructure")
+    {
+        await reconcileInfrastructure(claim, effects);
+    }
+    else
+    {
+        await reconcileAllocation(claim, effects);
+    }
+    return 1;
 }
 
 /**
@@ -198,6 +258,11 @@ async function reconcileAllocation(
     effects: RuntimeRecoveryEffects,
 ): Promise<void>
 {
+    let write: IntegrityAuditWrite = {
+        state: "unknown",
+        reason: "integrity_observation_failed",
+    };
+    let lostReason: string | undefined;
     try
     {
         const basePlan: ProvisionPlan = await effects.plan(claim);
@@ -229,32 +294,38 @@ async function reconcileAllocation(
         });
         if (decision.state === "lost")
         {
-            await effects.reportResourceLost(claim, decision.reason);
-            return;
+            lostReason = decision.reason;
         }
-        if (decision.state === "unknown")
+        else if (decision.state === "unknown")
         {
-            await effects.recordTicketAudit(claim, { state: "unknown", reason: decision.reason });
-            return;
+            write = { state: "unknown", reason: decision.reason };
         }
-        await effects.recordTicketAudit(claim, {
-            state: "healthy",
-            ...(inspection.presence === "present" && inspection.accessEndpointUpdate
-                ? {
-                    endpointHost: inspection.accessEndpointUpdate.host,
-                    ...(inspection.accessEndpointUpdate.port !== undefined
-                        ? { endpointPort: inspection.accessEndpointUpdate.port }
-                        : {}),
-                }
-                : {}),
-        });
+        else
+        {
+            write = {
+                state: "healthy",
+                ...(inspection.presence === "present" && inspection.accessEndpointUpdate
+                    ? {
+                        endpointHost: inspection.accessEndpointUpdate.host,
+                        ...(inspection.accessEndpointUpdate.port !== undefined
+                            ? { endpointPort: inspection.accessEndpointUpdate.port }
+                            : {}),
+                    }
+                    : {}),
+            };
+        }
     }
     catch
     {
-        await effects.recordTicketAudit(claim, {
-            state: "unknown",
-            reason: "integrity_observation_failed",
-        });
+        // Provider or journal read failures leave the observation uncertain.
+    }
+    if (lostReason !== undefined)
+    {
+        await effects.reportResourceLost(claim, lostReason);
+    }
+    else
+    {
+        await effects.recordTicketAudit(claim, write);
     }
 }
 

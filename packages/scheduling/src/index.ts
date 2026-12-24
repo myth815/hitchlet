@@ -7,9 +7,3 @@ export {
     type CandidateDecision,
     type PlacementRequirements,
 } from "./placement.js";
-export {
-    canScheduleWake,
-    wakeObservationEligible,
-    type MachineWakeEvidence,
-    type WakeObservation,
-} from "./machine-wake.js";

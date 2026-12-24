@@ -80,9 +80,6 @@ export interface ManagementReadStore {
   networkProfiles(): Promise<readonly AuthorizedCatalog["networks"][number][]>;
   storageProfiles(): Promise<readonly AuthorizedCatalog["storage"][number][]>;
   nodes(): Promise<readonly CatalogNodeFacts[]>;
-  machinePower(): Promise<
-    readonly { readonly id: string; readonly observedPower: string }[]
-  >;
   visibleTicket(ticketId: string, scope: ManagementReadScope): Promise<boolean>;
   ticketIds(
     scope: ManagementReadScope,

@@ -139,6 +139,16 @@ export function useManagementRead<T>(load: () => Promise<T>) {
       window.clearInterval(timer);
     };
   }, [refresh]);
+  const acceptSnapshot = React.useCallback(
+    (data: T) => {
+      if (!mounted.current || activeLoad.current !== load) return;
+      // A successful write supersedes any observation started before its response.
+      generation.current++;
+      running.current = null;
+      setSnapshot({ load, data, at: Date.now(), failure: null });
+    },
+    [load],
+  );
   const current = snapshot?.load === load ? snapshot : null;
   return {
     data: current?.data ?? null,
@@ -146,6 +156,7 @@ export function useManagementRead<T>(load: () => Promise<T>) {
     at: current?.at ?? null,
     failure: current?.failure ?? null,
     refresh,
+    acceptSnapshot,
   };
 }
 export function Observation({

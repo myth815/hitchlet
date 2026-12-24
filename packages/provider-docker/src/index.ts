@@ -26,8 +26,14 @@ export {
 export { UbuntuDockerEngine } from "./ubuntu-docker-engine.js";
 
 export {
+  DockerSocketTransport,
   SshDockerTransport,
   type DockerEngineTransport,
 } from "./docker-transport.js";
 
 export { DockerLeaseMemoryRuntime } from "./lease-memory.js";
+
+export {
+  DockerAllocationRuntime,
+  type DockerAllocationTarget,
+} from "./docker-allocation-runtime.js";

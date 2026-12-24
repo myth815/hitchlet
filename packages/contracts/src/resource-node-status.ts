@@ -41,6 +41,7 @@ const hostPhases = [
   "shutdown_unconfirmed",
   "powered_off",
   "sleeping",
+  "device_unreachable",
   "awaiting_confirmation",
 ] as const;
 const commonStatus = { state: z.enum(ResourceNodeState).nullable() };
@@ -129,6 +130,7 @@ const stateByPhase: Readonly<
   reclaiming: null,
   owner_draining: null,
   owner_reclaiming: null,
+  device_unreachable: null,
   awaiting_confirmation: null,
 };
 

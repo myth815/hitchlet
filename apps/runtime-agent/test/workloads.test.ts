@@ -268,6 +268,11 @@ it("serves only authenticated read-only facts over the existing mTLS transport",
     { execute } as unknown as NetworkWorker,
     storage as unknown as RuntimeStorageFacts,
     f.subject,
+    {
+      execute: async () => {
+        throw new Error("Unexpected tool command");
+      },
+    },
   );
   const address = await listenRuntimeServer(server, "127.0.0.1", 0);
   clean.push(

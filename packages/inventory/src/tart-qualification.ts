@@ -191,10 +191,10 @@ export class InventoryTartQualification
                 providerVersion: `Tart/${request.expectedTartVersion}`,
                 expiresAt: new Date(checkedAtMs + validForSeconds * 1000).toISOString(),
                 observedAt: new Date(checkedAtMs).toISOString(), evidenceValidForSeconds: validForSeconds,
-                capabilityFingerprint, admissionMode: "constant_online_manual_inventory",
+                capabilityFingerprint,
                 connectionRevisionId: target.connectionRevisionId, nativeNamespaceId: request.expectedNamespaceId,
                 tartVersion: request.expectedTartVersion, templateRef: request.templateRef,
-                templateDigest: request.templateDigest, architecture: "arm64", offline: false, powerEnabled: false, manualReport: request.report,
+                templateDigest: request.templateDigest, architecture: "arm64", offline: false, manualReport: request.report,
             },
         };
     }
@@ -233,14 +233,12 @@ export class InventoryTartQualification
             capability.nativeNamespaceId === target.namespaceId &&
             capability.connectionRevisionId === target.connectionRevisionId &&
             isRecord(attestedBudget) &&
-            attestedBudget.cpuMillis === target.capacity.cpuMillis &&
-            attestedBudget.memoryMiB === target.capacity.memoryMiB &&
             (guestOs === "linux" || guestOs === "macos") &&
             this.matchesRuntime(facts, capability.tartVersion, {
                 nativeRuntimeNamespaceId: target.namespaceId, artifactRef: String(capability.templateRef),
                 digest: String(capability.templateDigest), architecture: String(capability.architecture), guestOs,
             }) &&
-            this.fitsRuntimeBudget(target.capacity, facts)
+            this.fitsRuntimeBudget({ ...target.capacity, cpuMillis: Number(attestedBudget.cpuMillis), memoryMiB: Number(attestedBudget.memoryMiB) }, facts)
         );
     }
 

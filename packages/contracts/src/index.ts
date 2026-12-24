@@ -1,3 +1,6 @@
+export * from "./consumer-remote.js";
+export * from "./docker-inspection.js";
+
 export {
   ReadyInventoryQuerySchema,
   ReadyInventoryHttpQuerySchema,
@@ -128,3 +131,4 @@ export {
   ExactToolPackUnmountRequestSchema,
   ExactToolPackUnmountReceiptSchema,
 } from "./tool-pack.js";
+export * from "./remote.js";

@@ -1,3 +1,4 @@
+import { beforeEnergy } from "./ledger-before-energy.js";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,7 +31,33 @@ test("upgrades an existing catalogue to Registry settings only and fences connec
       "example/probe",
       "{}",
     ]);
-    await db.run("DELETE FROM schema_migrations WHERE version >= 22");
+    await db.batchTransaction([
+      { kind: "run", sql: "DROP TRIGGER retiring_machine_cannot_admit" },
+      { kind: "run", sql: "DROP TRIGGER retiring_machine_cannot_add_node" },
+      { kind: "run", sql: "DROP TRIGGER active_native_runtime_unique" },
+      { kind: "run", sql: "DROP INDEX nodes_runtime_membership" },
+      { kind: "run", sql: "DROP TABLE host_retirements" },
+      { kind: "run", sql: "DROP TABLE system_profile_samples" },
+      { kind: "run", sql: "DROP TABLE system_profiles" },
+      { kind: "run", sql: "DROP TABLE lease_profile_retired_events" },
+      { kind: "run", sql: "DROP TABLE lease_profile_events" },
+      { kind: "run", sql: "DROP TABLE lease_profile_samples" },
+      {
+        kind: "run",
+        sql: "ALTER TABLE host_enrollments ADD COLUMN error TEXT CHECK (error IN ('bootstrap_failed','ssh_unreachable'))",
+      },
+      {
+        kind: "run",
+        sql: "ALTER TABLE host_enrollments ADD COLUMN display_name TEXT",
+      },
+      {
+        kind: "run",
+        sql: "ALTER TABLE installations DROP COLUMN controller_origin",
+      },
+      ...beforeEnergy.map((sql) => ({ kind: "run" as const, sql })),
+      { kind: "run", sql: "DROP TABLE lease_profiles" },
+      { kind: "run", sql: "DELETE FROM schema_migrations WHERE version >= 22" },
+    ]);
     await db.close();
 
     db = await openStorage(temporary);

@@ -36,6 +36,25 @@ export class SQLiteInstallationStore {
     );
   }
 
+  /** Reads the saved device-facing address of this installation. */
+  public async controllerOrigin(): Promise<string | null | undefined> {
+    const row = await this.database.get<{ controller_origin: string | null }>(
+      "SELECT controller_origin FROM installations WHERE singleton=1",
+    );
+    return row?.controller_origin;
+  }
+
+  /** Replaces the saved address. A null value restores the deployment default. */
+  public async setControllerOrigin(
+    origin: string | null,
+  ): Promise<string | null | undefined> {
+    const row = await this.database.get<{ controller_origin: string | null }>(
+      "UPDATE installations SET controller_origin=? WHERE singleton=1 RETURNING controller_origin",
+      [origin],
+    );
+    return row?.controller_origin;
+  }
+
   /**
    * Claims a new execution epoch for a serving process.
    * @returns Resolves when the epoch has advanced.

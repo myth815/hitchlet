@@ -40,6 +40,7 @@ const context: AcquireNormalizationContext = {
     maximumTtlSeconds: 300,
     maximumLifetimeSeconds: 180,
     queueTimeoutSeconds: 60,
+    defaultQueueTimeoutSeconds: 60,
     defaultExpiryPolicyId: "return",
 };
 

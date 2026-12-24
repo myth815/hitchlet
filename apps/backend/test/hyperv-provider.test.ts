@@ -575,20 +575,45 @@ it("returns healthy after all read-only native, access, SSH, and final checks pa
   });
 });
 
-it("continues exact owned-file cleanup after native inventory is unknown, without claiming absence early", async () => {
+it("recovers the exact journaled VM's disks when native inventory proves the VM is gone", async () => {
   const f = fixture();
   const objects = await f.execution.create(f.plan, f.journal);
-  f.setObservation({
+  const [vm] = objects;
+  if (!vm) throw Error("Expected an owned VM");
+  const cleanup = { ...f.cleanup, cleanupResources: [vm] };
+  const orphaned = {
     identity: f.plan.identity,
     presence: "unknown",
     inventoryComplete: true,
     bootstrapStatus: "not_implemented",
     reason: "owned_files_remain",
+  } satisfies HyperVInspection;
+  f.setObservation({ ...orphaned, inventoryComplete: false });
+  expect(await f.execution.inspect(cleanup)).toMatchObject({
+    presence: "unknown",
   });
-  expect((await f.execution.destroy(f.cleanup, objects[0]!)).presence).toBe(
-    "absent",
+  await expect(f.execution.revokeStop(cleanup)).rejects.toThrow(
+    "Hyper-V stop is not confirmed",
   );
+  await expect(f.execution.destroy(cleanup, vm)).rejects.toThrow(
+    "Hyper-V cleanup native identity unknown",
+  );
+  expect(f.runtime.destroy).not.toHaveBeenCalled();
+
+  f.setObservation(orphaned);
+  expect(await f.execution.inspect(f.cleanup)).toMatchObject({
+    presence: "unknown",
+  });
+  expect(await f.execution.inspect(cleanup)).toMatchObject({
+    presence: "present",
+    evidence: { objects: [vm] },
+  });
+  expect(f.runtime.inspect).toHaveBeenLastCalledWith(cleanup.identity, vm.id);
+  await expect(f.execution.revokeStop(cleanup)).resolves.toBeUndefined();
+  expect(f.runtime.destroy).not.toHaveBeenCalled();
+  expect((await f.execution.destroy(cleanup, vm)).presence).toBe("absent");
   expect(f.runtime.destroy).toHaveBeenCalledOnce();
+  expect(f.runtime.destroy).toHaveBeenCalledWith(cleanup.identity, vm.id);
 });
 it("refreshes explicit ready integrity over existing SSH material and does not mint keys", async () => {
   const f = fixture();

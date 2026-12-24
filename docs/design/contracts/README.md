@@ -11,7 +11,7 @@
 | 控制端应用用例 | [services.ts](services.ts) | 认证、幂等、版本前提和事务编排 |
 | 控制端持久模型 | [domain.ts](domain.ts) | Machine、Node、Ticket、Allocation、Lease、镜像与授权记录 |
 | 后端适配器 | [provider.ts](provider.ts) | 精确创建、技术就绪、观测、撤权、停止与清理 |
-| 执行端代理 | [agent.ts](agent.ts) | 命令与结果映射、截止守卫、网络规则、电源协议 |
+| 执行端代理 | [agent.ts](agent.ts) | 命令与结果映射、截止守卫、网络规则 |
 | 共享值和单位 | [common.ts](common.ts) | 时间、资源数量、状态、分页和错误信封 |
 
 [../contracts.ts](../contracts.ts) 保留为内部总索引。新消费者只从 `public.ts` 导入，避免误用包含管理地址、真实路径和秘密定位符的类型。所有模块依赖均为 `import type`；公开模块只依赖共享值类型，不反向依赖持久模型。
@@ -114,7 +114,7 @@ Agent 的 `accepted/running` 回执必须没有 output。`succeeded` 表示受�
 
 v1.3没有增加表或常驻服务。首发工程只需contracts和sdk两个共享包，纯领域、数据库和Provider代码先放在control内；接口文件分层不要求拆成更多npm包。Docker仍先实现，VM只保留后置合同，现有Docker专属网络执行协议也不视为VM已实现。接口文件的存在不代表运行能力已经交付。
 
-D22a 电源管理协议的唯一运行时权威为 `packages/contracts/src/power.ts`，仅从 admin 子入口导出；`domain.ts` 的 PowerPolicy/FaultRecoveryPolicy/SmartPlugBinding/PowerCapabilities 为同一来源的 type-only re-export。D22a 固定 dryRun=true，能力/绑定管理不能写 verified，合成回执不进入真实 Agent 账本。本文的 ShutdownPermit/ShutdownAcceptedReceipt 与 MachinePowerStatus 仍为 D22b 的真实执行设计，不是 D22a API。实际边界、路由和恢复语义见设计第13节的 D22a说明。
+当前的 [Environment 电源合同](../../../packages/contracts/src/energy.ts) 与 [执行端口](../../../packages/environments/src/environment-power.ts) 分别定义管理面协议和执行动作。
 
 ## 检查方式
 

@@ -46,7 +46,6 @@ export type HyperVRuntimeHttpClientOptions = Readonly<{
   now?: () => number;
 }>;
 
-const MAX_ACTION_HTTP_TIMEOUT_MS = 240_000;
 const FACTS_HTTP_TIMEOUT_MS = 30_000;
 
 /** Authenticated HyperV Runtime Agent adapter; transport owns HTTPS, mTLS, secrets and bounds. */
@@ -66,8 +65,23 @@ export class HyperVRuntimeHttpClient {
     this.now = options.now ?? Date.now;
   }
 
-  inspect(identity: HyperVAllocationIdentity): Promise<HyperVInspection> {
-    return this.action({ kind: "inspect", identity });
+  power(
+    identity: HyperVAllocationIdentity,
+    target: string,
+    action: Extract<HyperVRuntimeAction, { kind: "power" }>["action"],
+  ): Promise<HyperVInspection> {
+    return this.action({ kind: "power", identity, target, action });
+  }
+
+  inspect(
+    identity: HyperVAllocationIdentity,
+    expectedVmId?: string,
+  ): Promise<HyperVInspection> {
+    return this.action({
+      kind: "inspect",
+      identity,
+      ...(expectedVmId ? { expectedVmId } : {}),
+    });
   }
 
   reconcile(request: HyperVRequest): Promise<HyperVInspection> {
@@ -84,8 +98,15 @@ export class HyperVRuntimeHttpClient {
     return this.action({ kind: "stop", identity });
   }
 
-  destroy(identity: HyperVAllocationIdentity): Promise<HyperVInspection> {
-    return this.action({ kind: "destroy", identity });
+  destroy(
+    identity: HyperVAllocationIdentity,
+    orphanedVmId?: string,
+  ): Promise<HyperVInspection> {
+    return this.action({
+      kind: "destroy",
+      identity,
+      ...(orphanedVmId ? { orphanedVmId } : {}),
+    });
   }
 
   async consoleCredentials(request: HyperVInteractiveRequest) {
@@ -122,11 +143,6 @@ export class HyperVRuntimeHttpClient {
     const operationRemainingMs = deadlineMs - now;
     if (operationRemainingMs < 1)
       throw new Error("HyperV Runtime Agent action deadline has expired");
-    const actionDeadlineMs = Math.min(
-      deadlineMs,
-      now + MAX_ACTION_HTTP_TIMEOUT_MS,
-    );
-    const actionBudgetMs = actionDeadlineMs - now;
     const identity =
       action.kind === "reconcile" ||
       action.kind === "bootstrap.apply" ||
@@ -136,7 +152,7 @@ export class HyperVRuntimeHttpClient {
         : action.identity;
     const request = hyperVRuntimeActionRequestSchema.parse({
       requestNonce: randomUUID(),
-      deadline: new Date(actionDeadlineMs).toISOString(),
+      deadline: new Date(deadlineMs).toISOString(),
       controllerEpoch: this.options.controllerEpoch,
       installationId: this.options.installationId,
       runtimeIdentityId: this.options.runtimeIdentityId,
@@ -157,7 +173,7 @@ export class HyperVRuntimeHttpClient {
       await this.options.transport.exchangeJson(
         "/v1/hyperv/actions",
         request,
-        actionBudgetMs,
+        operationRemainingMs,
       ),
     );
     if (

@@ -92,6 +92,8 @@ export class FrozenProvisionPlanner
     const entrypointOnly: boolean =
       executionMode === "docker" &&
       supportsContainerEntrypoint(inputs.requirements, inputs.access);
+    const vncImage: boolean = executionMode === "docker" &&
+      Array.isArray(inputs.access.accessProtocols) && inputs.access.accessProtocols.includes("vnc");
     const platformUbuntu: boolean =
       executionMode === "hyperv" &&
       objectValue(inputs.requirements.bootstrap ?? {}).mechanism ===
@@ -109,7 +111,7 @@ export class FrozenProvisionPlanner
               protocol:
                 entrypointOnly || platformUbuntu
                   ? ("none" as const)
-                  : ("ssh" as const),
+                  : vncImage ? "vnc" : "ssh",
             },
           };
     let runtimeProfile: unknown = frozenConfig.runtimeProfile;
@@ -194,10 +196,10 @@ export class FrozenProvisionPlanner
         access: {
           accessProtocols: stringList(
             accessRecipe.accessProtocols ?? [accepted.access.protocol],
-          ) as ("ssh" | "rdp")[],
+          ) as ("ssh" | "rdp" | "vnc")[],
           ports: numberList(
             accessRecipe.ports ?? [
-              accepted.access.protocol === "ssh" ? 22 : 3389,
+              accepted.access.protocol === "ssh" ? 22 : accepted.access.protocol === "vnc" ? 5900 : 3389,
             ],
           ),
           account:

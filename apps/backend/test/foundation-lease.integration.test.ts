@@ -1,5 +1,6 @@
 import type { ToolPackUnmountRequest, ToolPackUnmountReceipt } from "@hitchlet/contracts";
 import { SQLiteLeaseMemory } from "@hitchlet/sqlite/execution";
+import { beforeEnergy } from "./ledger-before-energy.js";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -1752,7 +1753,7 @@ it("applies Ticket deadlines after image validation errors without scheduling at
     {
         controller = await openController(fixture, "none", readWorkerClock);
         const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const queued: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "validation-error-ticket-expiry" });
+        const queued: AcquireReceipt = await sdk.legacyTickets.acquire({ ...fixture.request, lease: { ...fixture.request.lease, queueTimeoutSeconds: 60 } }, { idempotencyKey: "validation-error-ticket-expiry" });
         const deadline: Readonly<Record<"queue_deadline_ms", bigint>> | undefined = await controller.storage.get(
             "SELECT queue_deadline_ms FROM tickets WHERE id=?", [queued.ticket.id],
         );
@@ -1932,11 +1933,17 @@ it.each([
             historical.exec(`CREATE TABLE ticket_vscode_mounts AS
                     SELECT allocation_id,generation,operation_id,digest,created_at_ms,mounted_at_ms
                     FROM ticket_tool_mounts WHERE tool_id='vscode';
-                DROP TABLE ticket_tool_mounts;
+                DROP TABLE system_profile_samples; DROP TABLE system_profiles; DROP TABLE lease_profile_retired_events; DROP TABLE lease_profile_events; DROP TABLE lease_profile_samples; DROP TABLE ticket_tool_mounts;
                 DROP TABLE artifact_sources; DROP TABLE retired_provider_credentials; DROP TABLE public_cloud_machine_accounts;
                 DROP TABLE public_cloud_accounts;
-                DROP TABLE host_enrollments;
-                DELETE FROM schema_migrations WHERE version>=13;
+                DROP TRIGGER retiring_machine_cannot_admit;
+       DROP TRIGGER retiring_machine_cannot_add_node;
+       DROP TRIGGER active_native_runtime_unique;
+       DROP INDEX nodes_runtime_membership;
+       DROP TABLE host_retirements;
+       ${beforeEnergy.join(";")}; DROP TABLE lease_profiles;
+       DROP TABLE host_enrollments;
+                ALTER TABLE installations DROP COLUMN controller_origin; DELETE FROM schema_migrations WHERE version>=13;
                 PRAGMA user_version=12;`);
         }
         finally

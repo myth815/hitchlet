@@ -1,3 +1,4 @@
+import type { DeviceVmRuntime } from "./device-vm-runtime.js";
 import type { z } from "zod";
 import {
   NodeRuntimeConfigSchema,
@@ -15,7 +16,6 @@ import {
 } from "@hitchlet/provider-tart/runtime-client";
 
 type SecretReader = { get(ref: string): Promise<string> };
-const TART_ACTION_TIMEOUT_MS = 240_000;
 const TART_FACTS_TIMEOUT_MS = 30_000;
 type RuntimeAgentProfile = Readonly<{
   runtimeAgent: z.infer<typeof NodeRuntimeConfigSchema>["runtimeAgent"];
@@ -32,7 +32,7 @@ export type TartFactsForRevision = (
   input: TartFactsForRevisionInput,
 ) => ReturnType<typeof tartRuntimeFactsForNode>;
 
-function credentialLoader(
+export function credentialLoader(
   profile: RuntimeAgentProfile,
   secrets: SecretReader,
   revalidateAccess?: () => Promise<void>,
@@ -59,10 +59,12 @@ function credentialLoader(
 export function runtimeClient(
   profile: z.infer<typeof NodeRuntimeConfigSchema>,
   secrets: SecretReader,
+  dialHost?: string,
 ) {
   const agent = profile.runtimeAgent;
   return new RuntimeNetworkHttpClient({
     baseUrl: agent.baseUrl,
+    ...(dialHost === undefined ? {} : { dialHost }),
     loadCredentials: credentialLoader(profile, secrets),
   });
 }
@@ -73,9 +75,11 @@ export function runtimeAgentTransport(
   secrets: SecretReader,
   timeoutMs?: number,
   revalidateAccess?: () => Promise<void>,
+  dialHost?: string,
 ) {
   return new RuntimeAgentHttpTransport({
     baseUrl: profile.runtimeAgent.baseUrl,
+    ...(dialHost === undefined ? {} : { dialHost }),
     loadCredentials: credentialLoader(profile, secrets, revalidateAccess),
     timeoutMs,
   });
@@ -95,17 +99,12 @@ export function createTartRuntimeClient(
   transport?: RuntimeAgentJsonTransport,
 ): TartRuntimeHttpClient {
   const now = input.now ?? Date.now;
-  const remainingMs = typeof input.deadlineMs === "number" ? input.deadlineMs - now() : TART_ACTION_TIMEOUT_MS;
-  if (remainingMs < 1)
+  if (typeof input.deadlineMs === "number" && input.deadlineMs <= now())
     throw new Error("Tart Runtime Agent action deadline has expired");
   return new TartRuntimeHttpClient({
     transport:
       transport ??
-      runtimeAgentTransport(
-        input.profile,
-        input.secrets,
-        Math.min(TART_ACTION_TIMEOUT_MS, remainingMs),
-      ),
+      runtimeAgentTransport(input.profile, input.secrets),
     installationId: input.installationId,
     runtimeIdentityId: input.runtimeIdentityId,
     controllerEpoch: input.controllerEpoch,
@@ -136,9 +135,10 @@ export function tartRuntimeFactsForNode(
   );
 }
 
-export function tartRuntimeFactsForRevision(
+export async function tartRuntimeFactsForRevision(
   input: TartFactsForRevisionInput,
   secrets: SecretReader,
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
 ) {
   if (
     !input.installationId ||
@@ -149,12 +149,16 @@ export function tartRuntimeFactsForRevision(
     throw new Error("Tart facts revision binding is required");
   const profileValue = input.config.runtimeProfile ?? input.config;
   const profile = TartNodeRuntimeConfigSchema.parse(profileValue);
-  return tartRuntimeFactsForNode({
-    profile,
-    secrets,
-    installationId: input.installationId,
-    runtimeIdentityId: input.runtimeIdentityId,
-  });
+  return tartRuntimeFactsForNode(
+    {
+      profile,
+      secrets,
+      installationId: input.installationId,
+      runtimeIdentityId: input.runtimeIdentityId,
+    },
+    undefined,
+    await devices?.forRevision(input.connectionRevisionId, "tart"),
+  );
 }
 
 export type HyperVFactsForRevisionInput = TartFactsForRevisionInput;
@@ -184,6 +188,7 @@ export async function hyperVRuntimeFactsForNode(
 export async function hyperVRuntimeFactsForRevision(
   input: HyperVFactsForRevisionInput,
   secrets: SecretReader,
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
 ) {
   const { HyperVNodeRuntimeConfigSchema } = await import(
     "@hitchlet/contracts/admin"
@@ -191,12 +196,16 @@ export async function hyperVRuntimeFactsForRevision(
   const profile = HyperVNodeRuntimeConfigSchema.parse(
     input.config.runtimeProfile ?? input.config,
   );
-  return hyperVRuntimeFactsForNode({
-    profile,
-    secrets,
-    installationId: input.installationId,
-    runtimeIdentityId: input.runtimeIdentityId,
-  });
+  return hyperVRuntimeFactsForNode(
+    {
+      profile,
+      secrets,
+      installationId: input.installationId,
+      runtimeIdentityId: input.runtimeIdentityId,
+    },
+    undefined,
+    await devices?.forRevision(input.connectionRevisionId, "hyperv"),
+  );
 }
 export async function createHyperVRuntimeClient(
   input: {
@@ -221,7 +230,7 @@ export async function createHyperVRuntimeClient(
       runtimeAgentTransport(
         input.profile,
         input.secrets,
-        Math.min(240000, remaining),
+        remaining,
         input.revalidateAccess,
       ),
     installationId: input.installationId,

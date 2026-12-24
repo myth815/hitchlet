@@ -1,6 +1,3 @@
-export {
-  InventoryNodeAdmission,
-} from "./node-admission.js";
 export { InventoryHyperVQualification } from "./hyperv-qualification.js";
 export {
   InventoryTartQualification,
@@ -11,11 +8,6 @@ export {
   type TartQualificationTarget,
 } from "./tart-qualification.js";
 export {
-  HostAgents,
-  HostAgentAuthenticationError,
-  type HostAgentRepository,
-} from "./host-agents.js";
-export {
   DOCKER_FILTERED_SCOPES,
   passedCapabilityScopes,
   dockerCapabilityMatches,
@@ -24,11 +16,6 @@ export {
   validTartAttestedCapability,
   vmAttestationValidBefore,
 } from "./attestation.js";
-export {
-  classifyFreshHumanPresence,
-  classifyHumanPresence,
-  type HumanPresence,
-} from "./host-presence.js";
 export {
   DockerCapabilityQualification,
   type ManualCapabilityReport,
@@ -52,8 +39,8 @@ export * from "./host-enrollment.js";
 
 export * from "./public-cloud-accounts.js";
 
-export { HostEngine, type EngineConnectionFacts } from "./host-engine.js";
-export { HostResourceNode, VirtualMachineEngineResourceNode, DockerEngineResourceNode } from "./resource-node-status.js";
+export { HostEngine, engineDisplayName, type EngineConnectionFacts } from "./host-engine.js";
+export { acceptsDeviceReport, currentDeviceSync, hostPowerPermitsDelivery, devicePresence, loginProtection, deviceSyncTimeoutMs, HostResourceNode, VirtualMachineEngineResourceNode, DockerEngineResourceNode } from "./resource-node-status.js";
 
 export {
   EngineDeployment,
@@ -61,3 +48,5 @@ export {
   type EngineDeploymentStore,
   type InterruptedEngineDeployment,
 } from "./engine-deployment.js";
+export * from "./smart-plugs.js";
+export { projectMachineEngines, type EngineInventoryNode } from "./machine-engines.js";

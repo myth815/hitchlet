@@ -11,9 +11,7 @@ const binding = {
 function evidence() {
   return {
     ...binding,
-    admissionMode: "constant_online_manual_inventory",
     offline: false,
-    powerEnabled: false,
     cpuHardLimit: "verified",
     memoryHardLimit: "verified",
     capabilityFingerprint: "a".repeat(64),
@@ -49,7 +47,6 @@ it.each([
     "transport",
     { providerEvidence: { ...binding.providerEvidence, transport: "http" } },
   ],
-  ["capacity", { capacity: { ...binding.capacity, memoryMiB: 4096 } }],
 ] as const)(
   "rejects changed %s even though old evidence passed",
   (_name, changed) => {

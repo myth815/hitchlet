@@ -1,8 +1,10 @@
+import { supportsSystemProfile, type SystemProfileRelease } from "@hitchlet/contracts/lease-monitoring";
 import {
     ArtifactRegistryCredentialSchema,
     defaultArtifactSourceId,
     ghcrOrigin,
     type ArtifactDisplayMetadata,
+    type ToolPackOciSource,
     type ArtifactRegistryCredential,
     type ArtifactSource,
     type ArtifactSourceCatalogue,
@@ -78,6 +80,8 @@ export interface ArtifactManifest
     readonly sizeBytes: number;
     /** Verified category. */
     readonly kind: SourceArtifact["kind"];
+    /** Read-only disk descriptor of a tool pack, when published. */
+    readonly toolDiskDigest?: string;
     /** Details declared by the verified OCI manifest or one of its small metadata blobs. */
     readonly metadata?: ArtifactDisplayMetadata;
 }
@@ -150,6 +154,13 @@ export interface ArtifactCredentialStore
     remove(ref: string): Promise<void>;
 }
 
+/** Authenticated Registry access scoped to an approved collector origin. */
+interface SystemProfileRegistryConnection
+{
+    /** Optional read credential for the configured Registry origin. */
+    readonly credential?: ArtifactRegistryCredential;
+}
+
 /** Owns the release registry connection and forwards catalogue reads and publications. */
 export class ArtifactSources
 {
@@ -205,6 +216,45 @@ export class ArtifactSources
             ...(includeDisplay && manifest.metadata ? { metadata: manifest.metadata } : {}),
         }));
         return { sources: [record.source], artifacts };
+    }
+
+    /**
+     * Pins the published profile disk from the configured Registry.
+     * @param selection - The selected repository and immutable OCI manifest.
+     * @returns Origin and both digests for the selected collector.
+     */
+    public async pinSystemProfile(selection: ToolPackOciSource): Promise<SystemProfileRelease>
+    {
+        const record: ArtifactSourceRecord = await this.requireSource(defaultArtifactSourceId);
+        const artifacts: readonly RegistryArtifact[] = await this.registry.catalogue(
+            record.source.origin, true, await this.credential(record),
+        );
+        const release: ArtifactManifest | undefined = artifacts.find(
+            (candidate: RegistryArtifact): boolean => candidate.repository === selection.repository
+                && candidate.manifest.digest === selection.manifestDigest && candidate.manifest.kind === "tool-pack"
+                && supportsSystemProfile(candidate.manifest.metadata),
+        )?.manifest;
+        if (!release?.toolDiskDigest)
+        {
+            throw new ApplicationError("not_found");
+        }
+        return { ...selection, origin: record.source.origin, diskDigest: release.toolDiskDigest };
+    }
+
+    /**
+     * Gives an authenticated Runtime the current read credential for the exact pinned origin.
+     * @param origin - Registry origin pinned when the administrator enabled this collector.
+     * @returns Current optional credential, or null after the origin was replaced.
+     */
+    public async systemProfileConnection(origin: string): Promise<SystemProfileRegistryConnection | null>
+    {
+        const record: ArtifactSourceRecord | undefined = await this.store.find(defaultArtifactSourceId);
+        if (record?.source.origin !== origin)
+        {
+            return null;
+        }
+        const credential: ArtifactRegistryCredential | undefined = await this.credential(record);
+        return credential ? { credential } : {};
     }
 
     /**

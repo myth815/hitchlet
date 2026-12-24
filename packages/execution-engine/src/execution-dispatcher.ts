@@ -3,6 +3,7 @@ import type {
     ExecutionPort,
     Inspection,
     InventoryEvidence,
+    MissingParentCleanup,
     OwnedResource,
     ProvisionPlan,
     ReadyReceipt,
@@ -122,6 +123,26 @@ export class ExecutionProviderDispatcher implements ExecutionPort
     public revokeStop(plan: ProvisionPlan): Promise<void>
     {
         return this.provider(plan).revokeStop(plan);
+    }
+
+    /**
+     * Retires access material for a provider whose allocation is confirmed absent.
+     * @param plan - Original allocation and cleanup fence.
+     * @returns Cleared secret reference, when the provider had one.
+     */
+    public async retireAccessMaterial(plan: ProvisionPlan): Promise<string | undefined>
+    {
+        return this.provider(plan).retireAccessMaterial?.(plan);
+    }
+
+    /**
+     * Checks the frozen provider's native parent and independent cleanup effects.
+     * @param plan - Original cleanup plan with its persisted resource journal.
+     * @returns Native containment and independent cleanup evidence, when applicable.
+     */
+    public async reconcileMissingParent(plan: ProvisionPlan): Promise<MissingParentCleanup | undefined>
+    {
+        return this.provider(plan).reconcileMissingParent?.(plan);
     }
 
     /**

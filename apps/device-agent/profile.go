@@ -1,0 +1,35 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+)
+
+type profileCounters struct {
+	CPUUsageMicros   uint64 `json:"cpuUsageMicros,omitempty"`
+	MemoryLimitBytes uint64 `json:"memoryLimitBytes,omitempty"`
+	MemoryBytes      uint64 `json:"memoryBytes,omitempty"`
+	DiskReadBytes    uint64 `json:"diskReadBytes,omitempty"`
+	DiskWriteBytes   uint64 `json:"diskWriteBytes,omitempty"`
+	NetworkRxBytes   uint64 `json:"networkRxBytes,omitempty"`
+	NetworkTxBytes   uint64 `json:"networkTxBytes,omitempty"`
+}
+
+type deviceProfileSample struct {
+	Revision int             `json:"revision"`
+	BootID   string          `json:"bootId"`
+	UptimeMS uint64          `json:"uptimeMs"`
+	Metrics  profileCounters `json:"metrics"`
+}
+
+func profileCommand(out io.Writer, args []string) error {
+	if len(args) != 1 || args[0] != "--once" {
+		return errors.New("usage: hitchlet profile --once")
+	}
+	sample := sampleDeviceProfile(1)
+	if sample == nil {
+		return errors.New("host counters unavailable")
+	}
+	return json.NewEncoder(out).Encode(sample.Metrics)
+}

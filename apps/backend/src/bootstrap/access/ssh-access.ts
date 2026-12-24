@@ -34,7 +34,10 @@ export class AccessService {
             this.leases,
           ),
           ...(this.secrets
-            ? { readPrivateKey: (ref: string) => this.secrets!.get(ref) }
+            ? {
+                readPrivateKey: (ref: string) => this.secrets!.get(ref),
+                readVncPassword: (ref: string) => this.secrets!.get(ref),
+              }
             : {}),
         },
         { consumerId, ticketId, key, generation, now: this.now },

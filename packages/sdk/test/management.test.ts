@@ -25,7 +25,6 @@ describe("D24 SDK management boundaries", () => {
           admission: "disabled",
           observedPower: "unknown",
           offline: false,
-          powerEnabled: false,
           capacity: { cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 0 },
         });
       },

@@ -13,7 +13,7 @@ it("starts lease and cleanup lanes while slow startup replay holds scheduling", 
       return 0;
     }),
     reconcileScheduledWork: vi.fn(async () => 0),
-    reconcile: vi.fn(async () => 0),
+    reconcileOperations: vi.fn(async () => 0),
     reconcileCleanupLane: vi.fn(async () => 0),
     reconcileExpiries: vi.fn(async () => 0),
   };

@@ -12,6 +12,7 @@ import { conflict, notFound } from "@hitchlet/contracts/application-errors";
 import type { Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
+import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
 import { SQLiteIdempotencyStore } from "../tickets/index.js";
 import { activeLeaseUseSql } from "../lease-access-read-store.js";
 
@@ -51,6 +52,12 @@ interface StoredToolUnmount
     /** Verified native completion timestamp, when available. */
     readonly unmountedAt: number | bigint | null;
 }
+export const activeToolLease: string = `t.phase='ready' AND l.state='active' AND a.desired_state='present' AND a.observed_state='running'
+    AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms > (${sqliteCurrentTimeMs})
+    AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807) > (${sqliteCurrentTimeMs})
+    AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id)
+    AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r
+        ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)`;
 
 /** Keeps tool mount authority and confirmation in the customer's serving ledger. */
 export class SQLiteToolActivationStore implements ToolActivationStore

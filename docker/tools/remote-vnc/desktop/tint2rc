@@ -1,0 +1,33 @@
+rounded = 0
+border_width = 0
+background_color = #17232c 100
+
+panel_items = LTC
+panel_size = 100% 39
+panel_position = bottom center horizontal
+panel_padding = 8 3 10
+panel_background_id = 1
+panel_layer = bottom
+strut_policy = follow_size
+
+launcher_background_id = 1
+launcher_padding = 3 3 7
+launcher_icon_size = 24
+launcher_tooltip = 1
+launcher_item_app = /opt/hitchlet-tools/remote-vnc/share/applications/hitchlet-files.desktop
+launcher_item_app = /opt/hitchlet-tools/remote-vnc/share/applications/hitchlet-terminal.desktop
+
+taskbar_mode = single_desktop
+taskbar_padding = 6 2 5
+taskbar_background_id = 1
+task_text = 1
+task_icon = 1
+task_icon_size = 20
+task_font = Sans 10
+task_font_color = #eff5f8 100
+task_active_font_color = #b6e5ff 100
+
+time1_format = %H:%M
+time1_font = Sans 11
+clock_font_color = #eff5f8 100
+clock_padding = 8 0

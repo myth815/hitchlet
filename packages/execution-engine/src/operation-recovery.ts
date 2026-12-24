@@ -27,16 +27,24 @@ export class OperationRecovery
      * @param now - Current epoch time in milliseconds.
      * @param diagnostic - Explanation attached to this attempt.
      * @param readinessDeadline - End of the native readiness wait, if active.
+     * @param provisionDeadline - Existing deadline for journal-driven VM provisioning.
      * @returns The decision to commit under the existing operation fence.
      */
-    public static defer(attempt: number, now: number, diagnostic: string, readinessDeadline?: number | null): OperationDeferral
+    public static defer(
+        attempt: number,
+        now: number,
+        diagnostic: string,
+        readinessDeadline?: number | null,
+        provisionDeadline?: number,
+    ): OperationDeferral
     {
+        const pendingUntil: number | undefined = readinessDeadline ?? provisionDeadline;
         const delay: number = attempt >= 5
             ? 300_000
             : Math.min(300_000, 2_000 * 2 ** Math.min(attempt - 1, 8));
         return {
-            state: readinessDeadline === undefined && attempt >= 5 ? "failed" : "unknown",
-            nextCheckAtMs: readinessDeadline === undefined ? now + delay : readinessDeadline === null ? now + 2_000 : Math.min(readinessDeadline, now + 2_000),
+            state: pendingUntil === undefined && readinessDeadline !== null && attempt >= 5 ? "failed" : "unknown",
+            nextCheckAtMs: pendingUntil === undefined ? now + (readinessDeadline === null ? 2_000 : delay) : Math.min(pendingUntil, now + 2_000),
             diagnostic: diagnostic.slice(0, 160),
             readinessPending: readinessDeadline !== undefined,
         };

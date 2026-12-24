@@ -26,13 +26,13 @@ Store 从这些 revision 的真实 policy 判断：全部为 `dockerMode:"bridge
 
 能力文档只根据已交证据产生标记：只有完整六项报告才标 `networkPolicyEnforcement:"verified"`，且 `verifiedNetworkProfileRevisionIds` 仅列实际登记的 filtered revision；否则该能力为 unsupported、列表为空。`supportedAccess:["ssh"]` 仅在有 sshBootstrap 证据时产生。CPU/内存与保守 capacity、连接、原报告摘要继续绑定同一个 fingerprint。普通 bridge 不制造强过滤、SSH 或清理恢复的人工通过记录。
 
-Docker 既有 `expiresAt/evidenceValidForSeconds` 留作历史审计元数据，不续期、不伪造新报告。Node DTO 对 Docker 的 `expiresAt` 返回 null，避免客户端把它当租用截止。配置未变时后台照常探测，超期不会先把 Node 打成 unknown。Engine、连接 revision、版本、架构或容量不符仍拒绝；保存不同 Runtime profile 会撤掉原报告的可用性并设健康 unknown，保留 observed_host 模式，需按原入口取得匹配证据。没有新审批。Tart/Hyper-V 的时间语义未在此改动。
+Docker 既有 `expiresAt/evidenceValidForSeconds` 留作历史审计元数据，不续期、不伪造新报告。Node DTO 对 Docker 的 `expiresAt` 返回 null，避免客户端把它当租用截止。配置未变时后台照常探测，超期不会先把 Node 打成 unknown。Engine、连接 revision、版本与架构须匹配原报告，验真额度限制新分配。查实回收后增加当前可用量，仍受验真和出租额度约束。保存不同 Runtime profile 会撤掉原报告的可用性并设健康 unknown，按原入口取得新证据。Tart 与 Hyper-V 继续使用各自的证据期限。
 
 ## 健康与使用
 
 通用 Docker Node 健康检查使用资源报告、CPU/内存标记、当前 Engine/连接/版本/架构/容量身份等已有事实；不因为未声明的 filtered/SSH 能力缺失而将普通 Node 降级。若能力文档已经声称 filtered 或 SSH，则对应报告仍须存在，不能靠部分报告续健康。管理投影的 `verified` 表示具备已登记的基础交付能力，不代表该 Node 支持每种网络或 SSH 交付；所选请求仍检查具体能力。
 
-普通镜像验证与 Ticket matching 继续使用所选/冻结 profile：检查 CPU/内存、容量、架构、OS、Node/Host 的新鲜健康观察及实际存储资格。显式 filtered 要有过滤能力和精确 revision 资格；SSH 要有支持该协议的能力。VM 分支没有修改。
+普通镜像验证与 Ticket matching 继续使用所选/冻结 profile：检查 CPU/内存、容量、架构、OS、Go 设备与已绑定引擎的当前健康观察及实际存储资格。显式 filtered 要有过滤能力和精确 revision 资格；SSH 要有支持该协议的能力。VM 分支没有修改。
 
 真实 Docker bridge 不是靠一行人工报告冒称已验：正式 Provider 创建本 allocation 的 bridge，核对 Engine、owner、驱动、网络模式/附件与成员实际地址，检查 CPU/内存限额、镜像、挂载和运行状态。双成员 gateway 的 TUN 映射、NET_ADMIN/NET_RAW、容器命名空间内 forwarding 和固定配方继续读回；缺失仍失败。不测试无关宿主防火墙或 SSH，不把网关业务报到变成 Hitchlet ready 门。
 

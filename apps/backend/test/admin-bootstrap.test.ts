@@ -168,7 +168,7 @@ describe("real empty-install administrator bootstrap", () => {
       capacity: { cpuMillis: 2000, memoryMiB: 2048, scratchMiB: 0 },
       operatorId: adminId,
     });
-    await seedDockerHost(db, connection.identity, machine.id, adminId);
+    await seedDockerHost(db, connection.identity, machine.id);
     const nodeResponse = await app.inject({
       method: "POST",
       url: "/v1/nodes",

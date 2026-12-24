@@ -28,6 +28,8 @@ import {
 } from "@hitchlet/contracts";
 import {
   RuntimeToolPackKind,
+  remoteVncToolId,
+  remoteDesktopReleasesSchema,
   runtimeToolPackActionSchema,
   runtimeToolPackResultSchema,
   runtimeToolRoot,
@@ -49,7 +51,12 @@ import {
   runFixedCommand,
   withCommandDeadline,
 } from "./command-exec.js";
-import type { LocalEngine } from "./engine.js";
+import { SystemProfileLocationError, type LocalEngine } from "./engine.js";
+import {
+  RuntimeSystemProfileSampleSchema,
+  type RuntimeSystemProfileRequest,
+  type RuntimeSystemProfileSample,
+} from "@hitchlet/contracts/lease-monitoring";
 import { parseMountInfo } from "./storage.js";
 import {
   clearStagedToolEntries,
@@ -58,7 +65,7 @@ import {
   validateLocalToolLaunchPlan,
   type RegistryToolRelease,
 } from "./local-tool-session.js";
-import type { ToolRegistry } from "./tool-registry.js";
+import { ToolRegistry } from "./tool-registry.js";
 import {
   attachedToolDiskPaths,
   lockToolDirectory,
@@ -78,7 +85,7 @@ type ToolEngine = Pick<
   LocalEngine,
   "assertEngine" | "inspectToolPackContainer" | "toolPackAllocationContainers"
 > &
-  Partial<Pick<LocalEngine, "probeTool">>;
+  Partial<Pick<LocalEngine, "probeTool" | "readSystemProfile">>;
 type ManagedFile = Readonly<{ path: string; digest: string }>;
 type SessionPrepare = ToolAction<RuntimeToolPackKind.Prepare> & {
   session: NonNullable<ToolAction<RuntimeToolPackKind.Prepare>["session"]>;
@@ -127,8 +134,8 @@ function sessionRequest(spec: StoredSession) {
 type Mount = ReturnType<typeof parseMountInfo>[number];
 const containerFacts = z.object({
   id: z.string(),
-  pid: z.number().int().positive(),
-  running: z.literal(true),
+  pid: z.number().int().nonnegative(),
+  running: z.boolean(),
   startedAt: z.string().min(1),
   labels: z.record(z.string(), z.string()),
   mounts: z.array(
@@ -377,6 +384,7 @@ export class RuntimeToolPacks {
     private readonly config: Readonly<{
       directory: string;
       packs: Readonly<Record<string, readonly string[]>>;
+      desktops?: z.infer<typeof remoteDesktopReleasesSchema> | undefined;
       registry?: ToolRegistry | undefined;
       cache?: ToolCachePolicy | undefined;
       session?:
@@ -511,6 +519,66 @@ export class RuntimeToolPacks {
     return this.enqueue(action);
   }
 
+  /** Resolves the source-managed profile disk and runs its fixed native sampling command. */
+  public sampleSystem(
+    input: RuntimeSystemProfileRequest,
+  ): Promise<RuntimeSystemProfileSample> {
+    return this.serialize(async () => {
+      this.assertRuntimeIdentity(input);
+      if (process.platform !== "linux" || !this.engine.readSystemProfile)
+        throw new SystemProfileLocationError();
+      try {
+        await this.assertNativeMountContext();
+      } catch {
+        throw new SystemProfileLocationError();
+      }
+      const release = input.release;
+      const source = {
+        repository: release.repository,
+        manifestDigest: release.manifestDigest,
+      };
+      const registry = new ToolRegistry(
+        { origin: release.origin, releases: {} },
+        fetch,
+        input.credential,
+      );
+      const cache = join(this.config.directory, "cache");
+      await mkdir(cache, { mode: 0o700, recursive: true });
+      await assertProtectedDirectory(cache);
+      const directory = await this.prepareDownloadDirectory(release.diskDigest);
+      const declaration = await registry.declaration(
+        release.diskDigest,
+        source,
+        directory,
+      );
+      if (
+        declaration.name !== "system-profile" ||
+        declaration.activation?.commands["hitchlet-system-profile"]?.path !==
+          "bin/hitchlet-system-profile"
+      )
+        throw new Error(
+          "The selected release does not provide the Hitchlet profile command",
+        );
+      const pack = await this.cachePack(
+        "system-profile",
+        release.diskDigest,
+        true,
+        source,
+        registry,
+      );
+      const binary = join(pack.point, "bin", "hitchlet-system-profile");
+      const file = await lstat(binary);
+      if (!file.isFile() || (await realpath(binary)) !== binary)
+        throw new Error("The profile command leaves the verified tool disk");
+      const sample = RuntimeSystemProfileSampleSchema.parse(
+        JSON.parse(await this.engine.readSystemProfile(binary, input.scope)),
+      );
+      if ((sample.pid !== undefined) !== (input.scope === "engine"))
+        throw new Error("Native sample does not match the selected resource");
+      return sample;
+    });
+  }
+
   private enqueue(
     action: RuntimeToolPackAction,
   ): Promise<RuntimeToolPackResult> {
@@ -541,6 +609,11 @@ export class RuntimeToolPacks {
   private async sessionAction(
     action: SessionAction,
   ): Promise<RuntimeToolPackResult> {
+    if (
+      action.kind !== RuntimeToolPackKind.Ready &&
+      action.toolId === remoteVncToolId
+    )
+      return this.enqueue(action);
     await this.assertIdentity(action);
     const source = join(
       this.config.directory,
@@ -610,18 +683,26 @@ export class RuntimeToolPacks {
   }
 
   /**
-   * Executes in the host mount namespace, using only fixed storage and mount paths.
-   * @param action - Validated request from the tool operation.
-   * @returns The exact verified state after applying the action.
+   * Checks the configured owner before reading a local profile receipt.
    */
-  private async assertIdentity(action: ToolIdentity): Promise<void> {
+  private assertRuntimeIdentity(action: ToolIdentity): void {
     if (
       action.installationId !== this.identity.installationId ||
       action.runtimeIdentityId !== this.identity.runtimeIdentityId ||
-      action.nativeEngineId !== this.identity.nativeEngineId ||
-      (await this.engine.assertEngine()) !== action.nativeEngineId
+      action.nativeEngineId !== this.identity.nativeEngineId
     )
       throw new Error("Tool Runtime identity mismatch");
+  }
+
+  /** Confirms the local engine and mount namespace before native operations. */
+  private async assertIdentity(action: ToolIdentity): Promise<void> {
+    this.assertRuntimeIdentity(action);
+    if ((await this.engine.assertEngine()) !== action.nativeEngineId)
+      throw new Error("Tool Runtime identity mismatch");
+    await this.assertNativeMountContext();
+  }
+
+  private async assertNativeMountContext(): Promise<void> {
     if (
       process.platform !== "linux" ||
       process.geteuid?.() !== 0 ||
@@ -671,10 +752,19 @@ export class RuntimeToolPacks {
       return runtimeToolPackResultSchema.parse({ ...action, ready: false });
     if (action.kind === RuntimeToolPackKind.Resolve) {
       await this.owner(action, source);
+      const digest =
+        action.toolId === remoteVncToolId
+          ? this.config.packs[remoteVncToolId]?.[0]
+          : undefined;
+      const desktopReleases =
+        action.toolId === remoteVncToolId
+          ? { ...(digest ? { basic: digest } : {}), ...this.config.desktops }
+          : undefined;
       return runtimeToolPackResultSchema.parse({
         ...action,
-        managed: false,
-        release: null,
+        managed: action.toolId === remoteVncToolId,
+        release: digest ? { version: "1", digest } : null,
+        ...(desktopReleases ? { desktopReleases } : {}),
       });
     }
     const toolId: string = action.toolId;
@@ -689,17 +779,20 @@ export class RuntimeToolPacks {
       spec && "purpose" in spec && spec.purpose === "validation"
         ? "validation"
         : "tenant";
-    const before = await this.owner(action, source, purpose);
+    const desktopDetach =
+      action.kind === RuntimeToolPackKind.Detach && toolId === remoteVncToolId;
+    const before = await this.owner(action, source, purpose, desktopDetach);
     const manifest = frozenSessionSchema.safeParse(spec);
     const frozen =
       manifest.success && Object.hasOwn(manifest.data.packages, toolId)
         ? manifest.data.packages[toolId]
         : undefined;
     const verifyGuestUnmount = async () => {
-      const after = await this.owner(action, source, purpose);
+      const after = await this.owner(action, source, purpose, desktopDetach);
+      if (!after.running) return;
       if (
-        before.pid !== after.pid ||
-        before.startedAt !== after.startedAt ||
+        (before.running &&
+          (before.pid !== after.pid || before.startedAt !== after.startedAt)) ||
         exactMount(await this.mounts(after.pid), mountPath)
       )
         throw new Error(
@@ -722,7 +815,7 @@ export class RuntimeToolPacks {
               version === action.version && digest === action.digest,
           )
         : undefined;
-    if (spec && !release)
+    if (spec && !release && toolId !== remoteVncToolId)
       throw new Error("Tool digest is outside the frozen allocation");
     const sourceRef =
       release && "source" in release ? release.source : undefined;
@@ -1251,6 +1344,7 @@ export class RuntimeToolPacks {
   private async ensureImage(
     digest: string,
     source?: ToolPackOciSource,
+    registry: ToolRegistry | undefined = this.config.registry,
   ): Promise<string> {
     const images = join(this.config.directory, "images");
     await mkdir(images, { mode: 0o700, recursive: true });
@@ -1268,9 +1362,9 @@ export class RuntimeToolPacks {
       await assertProtectedDirectory(directory);
       await verifyImage(download, digest);
     } catch (error) {
-      if (!isAbsent(error) || !this.config.registry) throw error;
+      if (!isAbsent(error) || !registry) throw error;
       await this.prepareDownloadDirectory(digest);
-      await this.config.registry.download(digest, download, source, directory);
+      await registry.download(digest, download, source, directory);
       await verifyImage(download, digest);
     }
     const now = new Date();
@@ -1365,6 +1459,7 @@ export class RuntimeToolPacks {
     > & { containerId: string },
     source: string,
     purpose: ToolPurpose = "tenant",
+    allowStopped = false,
   ): Promise<z.infer<typeof containerFacts>> {
     const selected: z.infer<typeof containerFacts> = containerFacts.parse(
       await this.engine.inspectToolPackContainer(action.containerId),
@@ -1374,6 +1469,9 @@ export class RuntimeToolPacks {
     );
     const bind = mounts[0];
     if (
+      (selected.running
+        ? selected.pid === 0
+        : !allowStopped || selected.pid !== 0) ||
       selected.id !== action.containerId ||
       selected.labels["io.hitchlet.installation"] !== action.installationId ||
       selected.labels["io.hitchlet.runtime"] !== action.runtimeIdentityId ||
@@ -1404,12 +1502,16 @@ export class RuntimeToolPacks {
     digest: string,
     pinned = false,
     source?: ToolPackOciSource,
+    sourceRegistry?: ToolRegistry,
   ): Promise<Mount> {
     const registry = this.config.packs;
     const digests = Object.hasOwn(registry, toolId)
       ? registry[toolId]
       : undefined;
-    if (!pinned && !digests?.includes(digest))
+    const desktopRegistered =
+      toolId === remoteVncToolId &&
+      Object.values(this.config.desktops ?? {}).includes(digest);
+    if (!pinned && !digests?.includes(digest) && !desktopRegistered)
       throw new Error("Tool digest is not registered on this Runtime");
     const point: string = join(this.config.directory, "cache", digest.slice(7));
     let loopAttempted = false;
@@ -1417,7 +1519,7 @@ export class RuntimeToolPacks {
       const existing = exactMount(await this.mounts(), point);
       const image = existing
         ? await this.assertLoopMount(existing)
-        : await this.ensureImage(digest, source);
+        : await this.ensureImage(digest, source, sourceRegistry);
       if (existing) {
         await verifyImage(image, digest);
         if (
@@ -1627,7 +1729,7 @@ export class RuntimeToolPacks {
       packages && Object.hasOwn(packages, toolId)
         ? packages[toolId]
         : undefined;
-    const approved =
+    const registered =
       family && "releases" in family
         ? family.releases
             .filter((release) => release.version === version)
@@ -1635,6 +1737,10 @@ export class RuntimeToolPacks {
         : Object.hasOwn(this.config.packs, toolId)
           ? (this.config.packs[toolId] ?? [])
           : [];
+    const approved =
+      toolId === remoteVncToolId
+        ? [...registered, ...Object.values(this.config.desktops ?? {})]
+        : registered;
     if (approved.length)
       await this.releaseUnusedPacks(
         new Set(

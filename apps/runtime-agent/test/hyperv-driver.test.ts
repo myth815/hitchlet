@@ -1,7 +1,9 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
 import {
   HyperVLocalDriver,
@@ -133,7 +135,11 @@ class Native {
       entry.vm.state = "running";
       entry.vm.ipv4 = ["192.0.2.10"];
     }
-    if (command.action === "stop" && entry?.vm) entry.vm.state = "stopped";
+    if (
+      (command.action === "stop" || command.action === "shutdown") &&
+      entry?.vm
+    )
+      entry.vm.state = "stopped";
     if (command.action === "remove" && entry) {
       entry.vm = null;
       entry.files = this.leaveFiles;
@@ -249,16 +255,37 @@ it("keeps an unobserved timed-out import unknown through retry and cleanup", asy
 it("requires removal of both the exact VM and owned disk tree before returning absent", async () => {
   const f = await fixture();
   await f.driver.reconcile(request());
+  const originalId = vm(f.native).id;
+  expect(await f.driver.destroy(cleanup, originalId)).toMatchObject({
+    presence: "unknown",
+    reason: "native_vm_still_present",
+  });
+  expect(count(f.native, "stop")).toBe(0);
+  expect(count(f.native, "remove")).toBe(0);
   f.native.leaveFiles = true;
   expect(await f.driver.destroy(cleanup)).toMatchObject({
     presence: "unknown",
     reason: "owned_resource_or_files_remain",
   });
+  expect(await f.driver.inspect(cleanup, originalId)).toMatchObject({
+    presence: "unknown",
+  });
   f.native.leaveFiles = false;
   const restarted = new HyperVLocalDriver(f.options);
-  expect(await restarted.destroy(cleanup)).toMatchObject({
+  expect(await restarted.destroy(cleanup, originalId)).toMatchObject({
     presence: "absent",
     inventoryComplete: true,
+  });
+  expect(await restarted.inspect(cleanup, originalId)).toMatchObject({
+    presence: "absent",
+    absentVmId: originalId,
+    inventoryComplete: true,
+  });
+  expect(
+    await restarted.inspect(cleanup, "33333333-3333-4333-8333-333333333333"),
+  ).toMatchObject({
+    presence: "unknown",
+    reason: "native_vm_id_changed",
   });
   const before = count(f.native, "remove");
   expect(await restarted.destroy(cleanup)).toMatchObject({
@@ -351,6 +378,23 @@ it("caps native calls by the existing command deadline", async () => {
   expect(f.native.calls.every((c) => c.timeout > 0 && c.timeout <= 500)).toBe(
     true,
   );
+});
+it("gives a large template import the remaining provisioning budget", async () => {
+  const f = await fixture();
+  const provisionBudget = 300_000;
+  await withCommandDeadline(Date.now() + provisionBudget, () =>
+    f.driver.reconcile(request()),
+  );
+  const imported = f.native.calls.find(
+    ({ command }) => command.action === "import",
+  );
+  expect(imported?.timeout).toBeGreaterThan(240_000);
+  expect(imported?.timeout).toBeLessThanOrEqual(provisionBudget);
+  const probes = f.native.calls.filter(
+    ({ command }) => command.action === "inspect",
+  );
+  expect(probes.length).toBeGreaterThan(0);
+  expect(probes.every(({ timeout }) => timeout <= 15_000)).toBe(true);
 });
 it("rejects unsupported guest architecture or non-dedicated host roots before any native command", async () => {
   const f = await fixture();
@@ -704,6 +748,20 @@ it("the shipped PowerShell native dispatcher admits console before any VM lookup
   );
 });
 
+it("normalizes native RGB565 thumbnails with an optional verified length prefix", (context) => {
+  const fixture = fileURLToPath(
+    new URL("./fixtures/hyperv-thumbnail.ps1", import.meta.url),
+  );
+  const result = spawnSync(
+    process.platform === "win32" ? "powershell.exe" : "pwsh",
+    ["-NoProfile", "-NonInteractive", "-File", fixture],
+    { encoding: "utf8", timeout: 10000 },
+  );
+  if (result.error?.code === "ENOENT") context.skip();
+  expect(result.error).toBeUndefined();
+  expect(result.status, result.stderr).toBe(0);
+});
+
 async function interactiveFixture() {
   const f = await bootstrapFixture();
   await f.driver.bootstrapApply(f.input);
@@ -813,4 +871,52 @@ it("interactive inspection is non-mutating and expired, foreign, changed or dest
   await f.driver.destroy(cleanup);
   await expect(f.driver.consoleCredentials(f.input)).rejects.toThrow();
   expect(f.applies).toBe(0);
+});
+
+it("distinguishes graceful shutdown and power-off and restarts only the original Hyper-V VM", async () => {
+  const f = await fixture();
+  await f.driver.reconcile(request());
+  const target = vm(f.native).id;
+  expect(
+    await f.driver.power(identity, "unrelated", "forceShutdown"),
+  ).toMatchObject({ presence: "unknown" });
+  expect(count(f.native, "stop")).toBe(0);
+  for (const action of [
+    "shutdown",
+    "wake",
+    "restart",
+    "forceRestart",
+    "forceShutdown",
+    "wake",
+  ] as const) {
+    const state =
+      action === "shutdown" || action === "forceShutdown"
+        ? "stopped"
+        : "running";
+    expect(
+      await withCommandDeadline(Date.now() + 60_000, () =>
+        f.driver.power(identity, target, action),
+      ),
+    ).toMatchObject({
+      presence: "present",
+      vm: { id: target, state },
+    });
+  }
+  expect(count(f.native, "shutdown")).toBe(2);
+  expect(count(f.native, "stop")).toBe(2);
+  const shutdownCalls = f.native.calls.filter(
+    ({ command }) => command.action === "shutdown",
+  );
+  expect(shutdownCalls).toHaveLength(2);
+  for (const { timeout } of shutdownCalls) {
+    expect(timeout).toBeGreaterThan(40_000);
+    expect(timeout).toBeLessThanOrEqual(60_000);
+  }
+  expect(
+    f.native.calls
+      .filter(({ command }) => command.action === "stop")
+      .map(({ timeout }) => timeout),
+  ).toEqual([15_000, 15_000]);
+  expect(count(f.native, "import")).toBe(1);
+  expect(count(f.native, "remove")).toBe(0);
 });

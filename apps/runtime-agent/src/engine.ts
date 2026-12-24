@@ -1,4 +1,8 @@
-import { isFixedCommandTimeout, runFixedCommand } from "./command-exec.js";
+import {
+  FixedCommandFailureError,
+  isFixedCommandTimeout,
+  runFixedCommand,
+} from "./command-exec.js";
 import { isIPv4 } from "node:net";
 import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -32,6 +36,14 @@ export type EngineConfig = Readonly<{
   ipv6SysctlRoot: string;
 }>;
 
+/** The enrolled Runtime cannot see the Linux daemon that owns this socket. */
+export class SystemProfileLocationError extends Error {
+  public constructor() {
+    super("Profile sampling requires the Linux environment that owns dockerd");
+    this.name = "SystemProfileLocationError";
+  }
+}
+
 /** Talks only to the configured local daemon through fixed Docker subcommands; never invokes a shell. */
 export class LocalEngine {
   /** Fixed diagnostic only; actual Engine and firewall checks determine eligibility. */
@@ -42,13 +54,21 @@ export class LocalEngine {
       throw new Error("Runtime Agent requires a local Unix Docker socket");
   }
 
-  private async docker(args: readonly string[]): Promise<string> {
+  private async docker(
+    args: readonly string[],
+    timeoutMs?: number,
+  ): Promise<string> {
     const { DOCKER_CONTEXT: inheritedContext, ...environment } = process.env;
     void inheritedContext;
     const { stdout } = await runFixedCommand(
       "docker",
       ["--host", this.config.dockerHost, ...args],
-      { env: { ...environment, DOCKER_HOST: this.config.dockerHost } },
+      {
+        env: { ...environment, DOCKER_HOST: this.config.dockerHost },
+        ...(timeoutMs === undefined
+          ? {}
+          : { timeoutMs, captureStdoutOnTimeout: true }),
+      },
     );
     return stdout.trim();
   }
@@ -141,6 +161,23 @@ export class LocalEngine {
     return root;
   }
 
+  async consumerContainer(containerId: string): Promise<unknown> {
+    if (!/^[a-f0-9]{64}$/u.test(containerId))
+      throw new Error("Invalid container identity");
+    await this.assertEngineIdentity();
+    const format =
+      '{"id":{{json .Id}},"running":{{json .State.Running}},"labels":{{json .Config.Labels}},"networks":{{json .NetworkSettings.Networks}}}';
+    return JSON.parse(
+      await this.docker([
+        "container",
+        "inspect",
+        "--format",
+        format,
+        containerId,
+      ]),
+    );
+  }
+
   /**
    * Reads only the name, lifecycle, ownership and mount facts for a known Docker ID.
    * @param containerId - Full Engine container ID, never a mutable name.
@@ -180,6 +217,28 @@ export class LocalEngine {
       throw new Error("Invalid tool execution probe");
     await this.assertEngineIdentity();
     await this.docker(["container", "exec", containerId, program, ...args]);
+  }
+
+  /** Reads a single host or daemon sample from the Runtime's native mount namespace. */
+  public async readSystemProfile(
+    program: string,
+    scope: "host" | "engine",
+  ): Promise<string> {
+    if (process.platform !== "linux") throw new SystemProfileLocationError();
+    await this.assertEngineIdentity();
+    const socket = this.config.dockerHost.slice("unix://".length);
+    const command = scope === "host" ? "--host-once" : "--dockerd-once";
+    try {
+      const result = await runFixedCommand(program, [command, socket], {
+        timeoutMs: 3_000,
+        maxBuffer: 8192,
+      });
+      return result.stdout;
+    } catch (error) {
+      if (error instanceof FixedCommandFailureError && error.exitCode === 78)
+        throw new SystemProfileLocationError();
+      throw error;
+    }
   }
 
   /**

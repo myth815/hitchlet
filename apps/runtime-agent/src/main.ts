@@ -1,5 +1,6 @@
 import {
   runtimeToolDigestSchema,
+  remoteDesktopReleasesSchema,
   storageRootSchema,
 } from "@hitchlet/contracts/internal";
 import { RuntimeStorageFacts } from "./storage.js";
@@ -42,6 +43,7 @@ const configSchema = z
             "A tool registry is required",
           ),
         registry: toolRegistrySchema.optional(),
+        desktops: remoteDesktopReleasesSchema.optional(),
         cache: toolCachePolicySchema.prefault({}),
         session: z
           .object({
@@ -130,6 +132,7 @@ async function start(): Promise<void> {
     ),
     undefined,
     toolPacks,
+    { ...identity, engine },
   );
   const address = await listenRuntimeServer(server, parsed.host, parsed.port);
   await toolPacks?.restoreSessions();
@@ -139,6 +142,7 @@ async function start(): Promise<void> {
   );
   const close = (): void => {
     stopToolCache?.();
+    server.closeConsumerTunnels?.();
     server.close(() => process.exit(0));
   };
   process.once("SIGTERM", close);

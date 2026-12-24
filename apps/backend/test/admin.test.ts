@@ -112,7 +112,7 @@ describe("Native Docker administration and image validation", () => {
       capacity: { cpuMillis: 3500, memoryMiB: 3500, scratchMiB: 3500 },
       operatorId: adminId,
     });
-    await seedDockerHost(db, connection.identity, machine.id, adminId);
+    await seedDockerHost(db, connection.identity, machine.id);
     const node = await service.registerNode({
       name: "Docker experiment",
       machineId: machine.id,
@@ -189,7 +189,6 @@ describe("Native Docker administration and image validation", () => {
           cpuHardLimit: "verified",
           memoryHardLimit: "verified",
           networkPolicyEnforcement: "verified",
-          admissionMode: "constant_online_manual_inventory",
           capacity: { cpuMillis: 3500, memoryMiB: 3500, scratchMiB: 3500 },
           verifiedNetworkProfileRevisionIds: [blockedProfile.revisionId],
           architectures: ["amd64"],

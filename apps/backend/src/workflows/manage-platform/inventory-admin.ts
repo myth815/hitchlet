@@ -34,9 +34,10 @@ import {
 } from "@hitchlet/inventory";
 import type { TartFactsForRevision } from "../../bootstrap/providers/runtime/runtime-credentials.js";
 import type { ExecutionSelection } from "@hitchlet/execution-engine";
-import type {
-  NodeCapabilityAttestationInput,
-  TartNodeRuntimeConfigInput,
+import {
+  MachineResourcesSchema,
+  type NodeCapabilityAttestationInput,
+  type TartNodeRuntimeConfigInput,
 } from "@hitchlet/contracts/admin";
 import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 
@@ -184,6 +185,14 @@ export class AdminService {
   createMachine(input: Parameters<SQLiteMachineNodeStore["createMachine"]>[0]) {
     return this.inventory.createMachine(input);
   }
+  renameMachine(machineId: string, name: string) {
+    return this.inventory.renameMachine(machineId, name);
+  }
+  setMachineUsageMode(
+    ...args: Parameters<SQLiteMachineNodeStore["setMachineUsageMode"]>
+  ) {
+    return this.inventory.setMachineUsageMode(...args);
+  }
   registerNode(input: RegisterInventoryNode) {
     return this.nodeRegistration.register(input);
   }
@@ -315,10 +324,12 @@ export class AdminService {
         let phase: "credential" | "probe" | "match" = "credential";
         try {
           if (
-            new URL(snapshot.endpointUrl).protocol !== "ssh:" ||
+            !["ssh:", "device:"].includes(
+              new URL(snapshot.endpointUrl).protocol,
+            ) ||
             !this.dockerFactsForRevision
           )
-            throw new Error("Docker SSH resolver is unavailable");
+            throw new Error("Docker connection resolver is unavailable");
           phase = "probe";
           const evidence = await this.dockerFactsForRevision(
             snapshot.revisionId,
@@ -527,26 +538,11 @@ export class AdminService {
   listNodes() {
     return this.inventory.listNodes();
   }
-  updateNodeAdmissionMode(
-    input: Parameters<SQLiteMachineNodeStore["updateNodeAdmissionMode"]>[0],
-  ) {
-    return this.inventory.updateNodeAdmissionMode(input);
-  }
-  machineDryRun(machineId: string) {
-    return this.inventory.machineDryRun(machineId);
-  }
-  machinePolicyDryRun(
-    input: Parameters<SQLiteMachineNodeStore["machinePolicyDryRun"]>[0],
-  ) {
-    return this.inventory.machinePolicyDryRun(input);
-  }
   machineDependencies() {
     return this.inventory.listMachineDependencies();
   }
-  updateHumanUsePolicy(
-    input: Parameters<SQLiteMachineNodeStore["updateHumanUsePolicy"]>[0],
-  ) {
-    return this.inventory.updateHumanUsePolicy(input);
+  updateBudget(input: Parameters<SQLiteMachineNodeStore["updateBudget"]>[0]) {
+    return this.inventory.updateBudget(input);
   }
   getInstallation() {
     return this.inventory.getInstallation();
@@ -652,23 +648,19 @@ function assertObservationMatches(
   capability: Record<string, unknown>,
   evidence: import("@hitchlet/contracts/admin").DirectDockerEvidence,
 ) {
+  const capacity = MachineResourcesSchema.safeParse(capability.capacity);
   if (
+    !capacity.success ||
     !dockerCapabilityMatches(capability, {
       connectionRevisionId: snapshot.revisionId,
       engineId: snapshot.engineId,
       architecture: snapshot.architecture,
       providerEvidence: evidence,
-      capacity: {
-        cpuMillis: snapshot.cpuMillis,
-        memoryMiB: snapshot.memoryMiB,
-        scratchMiB: snapshot.scratchMiB,
-      },
     }) ||
     evidence.engineId !== snapshot.engineId ||
     evidence.os !== "linux" ||
     evidence.architecture !== snapshot.architecture ||
-    snapshot.cpuMillis > evidence.cpuCount * 1000 ||
-    snapshot.memoryMiB > Math.floor(evidence.memoryBytes / 1024 ** 2)
+    !fitsObservedHostBudget(capacity.data, evidence)
   )
     throw new Error("Live Docker observation does not match attested Node");
 }
@@ -695,10 +687,9 @@ function assertHyperVObservationMatches(
     capability.providerVersion !== `Hyper-V/${facts.hyperVVersion}` ||
     capability.connectionRevisionId !== snapshot.revisionId ||
     !isRecord(capacity) ||
-    capacity.cpuMillis !== snapshot.cpuMillis ||
-    capacity.memoryMiB !== snapshot.memoryMiB ||
-    snapshot.cpuMillis > (facts.hostCpuCount ?? 0) * 1000 ||
-    snapshot.memoryMiB > Math.floor((facts.hostMemoryBytes ?? 0) / 1024 ** 2) ||
+    Number(capacity.cpuMillis) > (facts.hostCpuCount ?? 0) * 1000 ||
+    Number(capacity.memoryMiB) >
+      Math.floor((facts.hostMemoryBytes ?? 0) / 1024 ** 2) ||
     (guestOs !== "linux" && guestOs !== "windows") ||
     !hyperVTemplateProofMatches(facts, {
       nativeRuntimeNamespaceId: snapshot.nativeNamespaceId,

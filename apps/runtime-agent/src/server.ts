@@ -1,6 +1,11 @@
+import {
+  registerConsumerTunnel,
+  type ConsumerTunnel,
+} from "./consumer-tunnel.js";
 import type { RuntimeStorageFacts } from "./storage.js";
 import type { RuntimeWorkloadFacts } from "./workloads.js";
 import type { RuntimeToolPacks } from "./tool-packs.js";
+import { RuntimeSystemProfileRequestSchema } from "@hitchlet/contracts/lease-monitoring";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -12,6 +17,7 @@ import {
   runtimeToolPackActionSchema,
 } from "@hitchlet/contracts/internal";
 import { equalSecret } from "./canonical.js";
+import { SystemProfileLocationError } from "./engine.js";
 import type { NetworkWorker } from "./worker.js";
 import { runtimeFailure } from "./diagnostic.js";
 import { withToolRequestLifetime } from "./command-exec.js";
@@ -30,8 +36,10 @@ export async function createRuntimeServer(
   worker: NetworkWorker,
   storage?: RuntimeStorageFacts,
   workloads?: RuntimeWorkloadFacts,
-  toolPacks?: RuntimeToolPacks,
-): Promise<https.Server> {
+  toolPacks?: Pick<RuntimeToolPacks, "execute"> &
+    Partial<Pick<RuntimeToolPacks, "sampleSystem">>,
+  consumerTunnel?: ConsumerTunnel,
+): Promise<https.Server & { closeConsumerTunnels?: () => void }> {
   const [tokenText, ca, cert, key] = await Promise.all([
     readFile(config.tokenFile, "utf8"),
     readFile(config.caFile),
@@ -50,7 +58,8 @@ export async function createRuntimeServer(
           (request.url !== "/v1/network-actions" &&
             request.url !== "/v1/storage-facts" &&
             request.url !== "/v1/workload-facts" &&
-            request.url !== "/v1/tool-pack-actions")
+            request.url !== "/v1/tool-pack-actions" &&
+            request.url !== "/v1/system-profile")
         ) {
           response.writeHead(404).end();
           return;
@@ -76,6 +85,34 @@ export async function createRuntimeServer(
           json = JSON.parse(raw);
         } catch {
           response.writeHead(400).end();
+          return;
+        }
+        if (request.url === "/v1/system-profile") {
+          const input = RuntimeSystemProfileRequestSchema.safeParse(json);
+          const collect = toolPacks?.sampleSystem?.bind(toolPacks);
+          if (!input.success || !collect) {
+            response.writeHead(input.success ? 404 : 400).end();
+            return;
+          }
+          try {
+            const value = await withToolRequestLifetime(response, () =>
+              collect(input.data),
+            );
+            if (!response.destroyed)
+              response
+                .writeHead(200, {
+                  "content-type": "application/json",
+                  "cache-control": "no-store",
+                })
+                .end(JSON.stringify(value));
+          } catch (error) {
+            if (!response.destroyed)
+              response
+                .writeHead(
+                  error instanceof SystemProfileLocationError ? 404 : 503,
+                )
+                .end();
+          }
           return;
         }
         if (request.url === "/v1/tool-pack-actions") {
@@ -223,7 +260,15 @@ export async function createRuntimeServer(
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
-  return server;
+  return consumerTunnel
+    ? Object.assign(server, {
+        closeConsumerTunnels: registerConsumerTunnel(
+          server,
+          token,
+          consumerTunnel,
+        ),
+      })
+    : server;
 }
 
 export async function listenRuntimeServer(

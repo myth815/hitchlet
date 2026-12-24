@@ -31,6 +31,7 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
       "amd64",
     ),
     [artifactRef, setArtifact] = React.useState(""),
+    [protocol, setProtocol] = React.useState<"ssh" | "vnc">("ssh"),
     [minimumResources, setResources] = React.useState({
       cpuMillis: 1000,
       memoryMiB: 1024,
@@ -55,20 +56,24 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
   const selected = snapshot.data?.versions.find((v) => v.id === versionId),
     blocked = disabled || !!snapshot.error;
   const bootstrap = {
-      mechanism: "hitchlet-node-ssh-v1",
+      mechanism:
+        protocol === "vnc" ? "hitchlet-node-vnc-v1" : "hitchlet-node-ssh-v1",
       contractVersion: "1",
       identityReset: true as const,
     },
     access = {
-      accessProtocols: ["ssh" as const],
-      ports: [22],
+      accessProtocols: [protocol],
+      ports: [protocol === "vnc" ? 5900 : 22],
       account: "workspace",
       allowedSourceCidrs: sources
         .split(/[\n,]/)
         .map((s) => s.trim())
         .filter(Boolean),
       discovery: "docker-published-port",
-      readiness: "ssh-public-key-authenticated-fingerprint",
+      readiness:
+        protocol === "vnc"
+          ? "rfb-password-authenticated"
+          : "ssh-public-key-authenticated-fingerprint",
     };
   const digest = artifactRef.slice(artifactRef.lastIndexOf("@") + 1);
   const save = async (key: string) => {
@@ -110,10 +115,7 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
       <Observation at={snapshot.at} error={snapshot.error} />
       <button onClick={() => void snapshot.refresh()}>刷新版本与原操作</button>
       <p>
-        仅支持实际实现的 Linux Docker SSH recipe。镜像使用 digest 固定，须包含
-        Node24/sshd 和仓库
-        bootstrap；声明本身不代表验证通过。后续去「验证、机器与系统维护」执行验证、查看清理与报告、发布并移动
-        alias。
+        选择镜像支持的交付协议。登记后到「验证、机器与系统维护」验证并发布。
       </p>
       <form
         onSubmit={(e) => {
@@ -227,23 +229,31 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
               pattern=".+@sha256:[a-f0-9]{64}"
             />
           </label>
+          <label>
+            访问协议
+            <select
+              value={protocol}
+              onChange={(event) =>
+                setProtocol(event.target.value === "vnc" ? "vnc" : "ssh")
+              }
+            >
+              <option value="ssh">SSH</option>
+              <option value="vnc">VNC</option>
+            </select>
+          </label>
           <ResourceFields
             label="镜像最低资源"
             value={minimumResources}
             onChange={setResources}
           />
           <label>
-            允许 SSH 来源 CIDR（每行一项）
+            允许访问的来源 CIDR（每行一项）
             <textarea
               value={sources}
               onChange={(e) => setSources(e.target.value)}
               placeholder="192.0.2.0/24"
             />
           </label>
-          <p>
-            固定初始化 hitchlet-node-ssh-v1 / contract1 / identityReset；SSH
-            workspace:22，独立凭据和指纹认证；不开放宿主路径/socket。变更制品后旧报告指纹失效，验证清理失败仍保留容量。
-          </p>
           <button disabled={mode === "image" && !consumerIds.length}>
             登记草稿/不可变制品
           </button>

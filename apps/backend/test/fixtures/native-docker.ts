@@ -59,23 +59,14 @@ export async function seedDockerConnection(
  * @param db - Test installation ledger.
  * @param identity - Identity in the verified SSH connection.
  * @param machineId - Machine accepting the connection.
- * @param operatorId - Registering administrator.
  */
 export async function seedDockerHost(
   db: Storage,
   identity: string,
   machineId: string,
-  operatorId: string,
 ): Promise<void> {
   await db.run(
-    "INSERT INTO host_enrollments(id,operator_id,token_hash,expires_at_ms,host_identity,machine_id) VALUES(?,?,?, ?,?,?)",
-    [
-      identity,
-      operatorId,
-      randomUUID(),
-      Date.now() + 60_000,
-      identity,
-      machineId,
-    ],
+    "INSERT INTO host_enrollments(id,host_identity,machine_id) VALUES(?,?,?)",
+    [identity, identity, machineId],
   );
 }

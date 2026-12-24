@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Icon=/opt/hitchlet-tools/remote-vnc/share/icons/hitchlet/system-file-manager.png
+Exec=/opt/hitchlet-tools/remote-vnc/bin/pcmanfm --profile hitchlet

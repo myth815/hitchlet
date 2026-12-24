@@ -5,6 +5,7 @@ import {
     type ContainerGroup,
 } from "@hitchlet/contracts/internal";
 import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
+import { supportsDockerImageAccess } from "./docker-recipe.js";
 import { dockerImageReferencePath } from "./docker-image-reference.js";
 import type { ImageMinimumResources } from "../qualification/types.js";
 
@@ -241,6 +242,14 @@ function validateBootstrapAndAccess(requirements: DraftManifestRequirements, acc
     }
     const bootstrap: Record<string, unknown> = record(requirements.bootstrap);
     const recipe: Record<string, unknown> = record(access);
+    if (Array.isArray(recipe.accessProtocols) && recipe.accessProtocols.includes("vnc"))
+    {
+        if (!supportsDockerImageAccess("vnc", requirements, access))
+        {
+            throw new RangeError("VNC requires the fixed Docker desktop recipe");
+        }
+        return;
+    }
     if (
         !isRecord(requirements.bootstrap) ||
         !isRecord(access)

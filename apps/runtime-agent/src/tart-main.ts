@@ -9,36 +9,40 @@ import { TartLocalDriver } from "./drivers/tart.js";
 import { TartSoftnetNetworkAdapter } from "./drivers/tart-network.js";
 import {
   createTartRuntimeServer,
+  createTartRuntimeOperations,
   type TartRuntimeServerConfig,
 } from "./tart-server.js";
 import { listenRuntimeServer } from "./server.js";
+import { serveVmRuntimeStdio } from "./vm-stdio.js";
 
-const configSchema = z
-  .object({
-    enabled: z.literal(true),
+const driverConfig = z.object({
+  enabled: z.literal(true),
+  installationId: z.string().min(1).max(200),
+  runtimeIdentityId: z.string().min(1).max(200),
+  executable: z.string().startsWith("/"),
+  networkEnabled: z.boolean().default(false),
+  softnetExecutable: z.string().startsWith("/").optional(),
+  tartHome: z.string().startsWith("/"),
+  manifestDirectory: z.string().startsWith("/"),
+  templateRegistryDirectory: z.string().startsWith("/"),
+  journalFile: z.string().startsWith("/"),
+  namespaceFile: z.string().startsWith("/"),
+});
+const nativeConfig = driverConfig.refine(
+  (config) => !config.networkEnabled || config.softnetExecutable !== undefined,
+  "networkEnabled requires a fixed Softnet executable",
+);
+
+const configSchema = nativeConfig
+  .safeExtend({
     host: z.string().min(1),
     port: z.number().int().min(1).max(65535),
-    installationId: z.string().min(1).max(200),
-    runtimeIdentityId: z.string().min(1).max(200),
-    executable: z.string().startsWith("/"),
-    networkEnabled: z.boolean().default(false),
-    softnetExecutable: z.string().startsWith("/").optional(),
-    tartHome: z.string().startsWith("/"),
-    manifestDirectory: z.string().startsWith("/"),
-    templateRegistryDirectory: z.string().startsWith("/"),
-    journalFile: z.string().startsWith("/"),
-    namespaceFile: z.string().startsWith("/"),
     tokenFile: z.string().startsWith("/"),
     caFile: z.string().startsWith("/"),
     certFile: z.string().startsWith("/"),
     keyFile: z.string().startsWith("/"),
   })
-  .strict()
-  .refine(
-    (config) =>
-      !config.networkEnabled || config.softnetExecutable !== undefined,
-    "networkEnabled requires a fixed Softnet executable",
-  );
+  .strict();
 
 const namespaceSchema = z
   .object({
@@ -55,7 +59,7 @@ const namespaceSchema = z
 export async function initializeTartNamespace(
   rawConfig: unknown,
 ): Promise<string> {
-  const config = configSchema.parse(rawConfig);
+  const config = nativeConfig.parse(rawConfig);
   assertDedicatedTartHome(config.tartHome);
   await mkdir(config.tartHome, { recursive: true, mode: 0o700 });
   const home = await stat(config.tartHome);
@@ -96,7 +100,7 @@ export async function initializeTartNamespace(
 }
 
 export async function readTartNamespace(rawConfig: unknown): Promise<string> {
-  const config = configSchema.parse(rawConfig);
+  const config = nativeConfig.parse(rawConfig);
   assertDedicatedTartHome(config.tartHome);
   const marker = namespaceSchema.parse(
     JSON.parse(await readFile(config.namespaceFile, "utf8")),
@@ -116,19 +120,18 @@ export async function readTartNamespace(rawConfig: unknown): Promise<string> {
 }
 
 export function networkAdapterFromConfig(rawConfig: unknown) {
-  const config = configSchema.parse(rawConfig);
+  const config = nativeConfig.parse(rawConfig);
   if (!config.networkEnabled) return undefined;
   if (!config.softnetExecutable)
     throw new Error("tart_softnet_executable_required");
   return new TartSoftnetNetworkAdapter(config.softnetExecutable);
 }
 
-async function start(): Promise<void> {
+async function start(viaStdio: boolean): Promise<void> {
   const configPath = process.env.HITCHLET_TART_RUNTIME_CONFIG;
   if (!configPath) throw new Error("tart_runtime_config_required");
-  const config = configSchema.parse(
-    JSON.parse(await readFile(configPath, "utf8")),
-  );
+  const raw: unknown = JSON.parse(await readFile(configPath, "utf8"));
+  const config = nativeConfig.parse(raw);
   const namespaceId = await readTartNamespace(config);
   const networkAdapter = networkAdapterFromConfig(config);
   const driver = new TartLocalDriver({
@@ -137,16 +140,32 @@ async function start(): Promise<void> {
   });
   const journal = new FileJournal(config.journalFile);
   await journal.initialize();
+  if (viaStdio) {
+    try {
+      return await serveVmRuntimeStdio(
+        createTartRuntimeOperations(
+          { ...config, nativeRuntimeNamespaceId: namespaceId },
+          driver,
+          journal,
+          () => driver.facts(namespaceId),
+        ),
+        namespaceId,
+      );
+    } finally {
+      await driver.close();
+    }
+  }
+  const http = configSchema.parse(raw);
   const serverConfig: TartRuntimeServerConfig = {
-    host: config.host,
-    port: config.port,
+    host: http.host,
+    port: http.port,
     installationId: config.installationId,
     runtimeIdentityId: config.runtimeIdentityId,
     nativeRuntimeNamespaceId: namespaceId,
-    tokenFile: config.tokenFile,
-    caFile: config.caFile,
-    certFile: config.certFile,
-    keyFile: config.keyFile,
+    tokenFile: http.tokenFile,
+    caFile: http.caFile,
+    certFile: http.certFile,
+    keyFile: http.keyFile,
   };
   const server = await createTartRuntimeServer(
     serverConfig,
@@ -154,7 +173,7 @@ async function start(): Promise<void> {
     journal,
     () => driver.facts(namespaceId),
   );
-  const address = await listenRuntimeServer(server, config.host, config.port);
+  const address = await listenRuntimeServer(server, http.host, http.port);
   process.stdout.write(
     `Hitchlet Tart Runtime Agent listening on ${address.address}:${address.port}\n`,
   );
@@ -193,17 +212,18 @@ if (
 ) {
   const initialize = process.argv[2] === "--init";
   const sealTemplate = process.argv[2] === "--seal-template";
-  const expectedArgCount = initialize ? 3 : sealTemplate ? 4 : 2;
+  const viaStdio = process.argv[2] === "--stdio";
+  const expectedArgCount = initialize || viaStdio ? 3 : sealTemplate ? 4 : 2;
   if (process.argv.length !== expectedArgCount) {
     process.stderr.write(
-      "Usage: tart-main [--init | --seal-template <localName>]\n",
+      "Usage: tart-main [--stdio | --init | --seal-template <localName>]\n",
     );
     process.exitCode = 2;
   } else if (initialize) {
     void (async () => {
       const configPath = process.env.HITCHLET_TART_RUNTIME_CONFIG;
       if (!configPath) throw new Error("tart_runtime_config_required");
-      const config = configSchema.parse(
+      const config = nativeConfig.parse(
         JSON.parse(await readFile(configPath, "utf8")),
       );
       const namespaceId = await initializeTartNamespace(config);
@@ -216,7 +236,7 @@ if (
     void (async () => {
       const configPath = process.env.HITCHLET_TART_RUNTIME_CONFIG;
       if (!configPath) throw new Error("tart_runtime_config_required");
-      const config = configSchema.parse(
+      const config = nativeConfig.parse(
         JSON.parse(await readFile(configPath, "utf8")),
       );
       const namespaceId = await readTartNamespace(config);
@@ -234,7 +254,7 @@ if (
       process.exitCode = 1;
     });
   } else {
-    void start().catch(() => {
+    void start(viaStdio).catch(() => {
       process.stderr.write("Hitchlet Tart Runtime Agent startup failed\n");
       process.exitCode = 1;
     });

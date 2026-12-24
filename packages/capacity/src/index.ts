@@ -1,8 +1,6 @@
 export {
   addResources,
   evaluateMachineAdmission,
-  evaluateObservedHostAdmission,
-  manualInventoryPolicy,
   resourceKeys,
   zeroResources,
   type AdmissionState,
@@ -31,8 +29,3 @@ export {
   isNodeObservationFresh,
   NODE_OBSERVATION_MAX_AGE_MS,
 } from "./observation.js";
-export {
-  hasValidUnmanagedComputeConsent,
-  machinePolicyUpdateReasons,
-  type MachinePolicyUpdateContext,
-} from "./policy-update.js";

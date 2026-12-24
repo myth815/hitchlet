@@ -7,7 +7,9 @@ import { reconcileTicketScheduling } from "../../entrypoints/background/controll
 export function createTartRecoveryTick(input: {
   worker: Pick<
     OperationWorker,
-    "reconcileBeforeScheduling" | "reconcileScheduledWork" | "reconcile"
+    | "reconcileBeforeScheduling"
+    | "reconcileScheduledWork"
+    | "reconcileOperations"
   >;
   tickets: Pick<TicketService, "reserveNext">;
   leases: Pick<LeaseService, "reconcilePending">;

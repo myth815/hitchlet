@@ -546,7 +546,10 @@ class RegistrySession
             throw new ArtifactRegistryError("artifact_invalid");
         }
         const metadata: ArtifactDisplayMetadata | undefined = includeMetadata ? await this.metadata(value, kind) : undefined;
-        return { digest, kind, mediaType, sizeBytes, ...(metadata ? { metadata } : {}) };
+        const toolDiskDigest: string | undefined = kind === "tool-pack"
+            ? value.layers?.find((layer: RegistryDescriptor) => layer.mediaType === "application/vnd.hitchlet.disk.ext4")?.digest
+            : undefined;
+        return { digest, kind, mediaType, sizeBytes, ...(metadata ? { metadata } : {}), ...(toolDiskDigest ? { toolDiskDigest } : {}) };
     }
 
     /**

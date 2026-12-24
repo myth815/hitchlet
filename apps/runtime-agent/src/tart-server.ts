@@ -8,22 +8,30 @@ import {
 import type { FileJournal } from "./journal.js";
 import type { TartLocalDriver } from "./drivers/tart.js";
 import {
+  createVmRuntimeOperations,
   createVmRuntimeServer,
   type VmRuntimeServerConfig,
 } from "./vm-server.js";
 export type TartRuntimeServerConfig = VmRuntimeServerConfig;
 type TartActions = Pick<
   TartLocalDriver,
-  "inspect" | "reconcile" | "bootstrapApply" | "destroy" | "revokeNetwork"
+  | "power"
+  | "inspect"
+  | "reconcile"
+  | "bootstrapApply"
+  | "destroy"
+  | "revokeNetwork"
 >;
-export function createTartRuntimeServer(
-  config: TartRuntimeServerConfig,
+export function createTartRuntimeOperations(
+  config: Pick<
+    VmRuntimeServerConfig,
+    "installationId" | "runtimeIdentityId" | "nativeRuntimeNamespaceId"
+  >,
   driver: TartActions,
   journal: FileJournal,
   facts: () => Promise<TartRuntimeFacts>,
 ) {
-  return createVmRuntimeServer(config, journal, {
-    backend: "tart",
+  return createVmRuntimeOperations(config, journal, {
     actionRequest: tartRuntimeActionRequestSchema,
     actionResponse: tartRuntimeActionResponseSchema,
     factsRequest: tartRuntimeFactsRequestSchema,
@@ -33,6 +41,8 @@ export function createTartRuntimeServer(
       action.kind === "reconcile" ? action.request.identity : action.identity,
     execute: async (action) => {
       switch (action.kind) {
+        case "power":
+          return driver.power(action.identity, action.target, action.action);
         case "inspect":
           return driver.inspect(action.identity);
         case "reconcile":
@@ -46,4 +56,17 @@ export function createTartRuntimeServer(
       }
     },
   });
+}
+
+export function createTartRuntimeServer(
+  config: TartRuntimeServerConfig,
+  driver: TartActions,
+  journal: FileJournal,
+  facts: () => Promise<TartRuntimeFacts>,
+) {
+  return createVmRuntimeServer(
+    config,
+    "tart",
+    createTartRuntimeOperations(config, driver, journal, facts),
+  );
 }

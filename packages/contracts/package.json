@@ -59,6 +59,14 @@
       "types": "./dist/lease-access.d.ts",
       "import": "./dist/lease-access.js"
     },
+    "./lease-monitoring": {
+      "types": "./dist/lease-monitoring.d.ts",
+      "import": "./dist/lease-monitoring.js"
+    },
+    "./observation-execution": {
+      "types": "./dist/observation-execution.d.ts",
+      "import": "./dist/observation-execution.js"
+    },
     "./environment-query": {
       "types": "./dist/environment-query.d.ts",
       "import": "./dist/environment-query.js"

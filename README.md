@@ -22,12 +22,13 @@ Hitchlet 将闲置计算资源变成可申请、可归还的临时环境。Agent
 
 Docker、Tart macOS / Ubuntu ARM、Hyper-V Windows x64 已分别有真实租用与回收证据；Ubuntu Docker 模板还完成了 Vesta / Prism 服务生命周期验收。Windows 默认开发模板已重建为 guest 管理员。各临时验收栈已关闭，这些事实不代表已经提供常驻统一服务。当前正式上线冲刺重点是新 Mac / Windows 的全自动接入、默认模板准备和跨机分配，现存缺口及验收边界见 [正式交付核查](docs/RELEASE-READINESS-2026-11-05.md)。家庭受信任 VM 默认 NAT，Softnet 为可选能力；Docker 既有隔离行为不变。
 
-D22b Windows 原生正常关机与 WOL 已通过软件主审，失联、执行者崩溃及登录撤销已实测；完整逐机关机/唤醒资格尚未通过。默认关闭自动电源；安装、守卫与启用条件见[原生电源说明](docs/POWER-NATIVE.md)。
+设备配置里的[电源与策略](docs/ENVIRONMENT-POWER.md)支持备用调度、空闲关机、按需唤醒和可选的独占智能插座。节能托管默认关闭。
 
 StudioARM / Colima Docker 与 Runtime 镜像的发布候选准备和后续验收边界见[Studio ARM 发布候选](docs/STUDIO-ARM-RELEASE-CANDIDATE.md)。
 
 ## 能力
 
+- **租约性能**：租客可在原 Ticket 开关 Linux Docker 监控，调整采样频率并查看携带 Docker OOM 事件的历史。见[租约性能监控](docs/LEASE-PERFORMANCE.md)。
 - **凭票使用**：申请、排队、资源预留、准备、接用、续租和归还，异常状态可恢复。
 - **独立环境**：每次申请独立的容器或已支持的虚拟机；回收完成才释放资源额度。
 - **镜像目录**：管理不可变镜像版本、兼容能力、验证与发布状态。
@@ -120,6 +121,14 @@ node docs/design/verify-schema.cjs
 ## 本地运行
 
 需要 Node.js 24 LTS 与 pnpm 10；不依赖 OpenClaw 或其他宿主项目。按 [运行手册](docs/runbook.md)从空目录安装依赖、显式初始化 Simulator 并领取测试凭据，再启动 API 与 GUI。开发 GUI 使用 `http://localhost:5173`；构建后可由控制器同源发布。Compose 默认禁用执行器并要求 HTTPS 代理以使用安全会话；真实 Docker 使用已配置密钥的 `compose.docker.yaml` 覆盖，详细顺序见手册。管理工作台提供总览、授权 Ticket/操作、后端/Node、profiles、消费者/配额、镜像登记/缓存和既有维护入口。每台新机器仍需按 D25 逐节点取证；本轮未给人的电脑安装开机服务或开启实际电源自动化。
+
+### Go 设备服务和租客 CLI
+
+[apps/device-agent](apps/device-agent) 是 `hitchlet` 二进制的源码。设备登记和运行在租约内的 CLI 共用这里的命令与构建。toolpacks 仓库用 `HITCHLET_DEVICE_BINARIES` 指向以下构建的输出目录。
+
+```sh
+docker build --target device-artifacts --output type=local,dest=./dist/device-binaries .
+```
 
 ## 参与开发
 

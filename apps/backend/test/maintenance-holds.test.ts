@@ -13,8 +13,7 @@ import { MaintenanceHoldService } from "@hitchlet/maintenance";
 import { SQLiteMaintenanceHoldStore } from "@hitchlet/sqlite/maintenance";
 import { loadMachineAdmission } from "@hitchlet/sqlite/tickets";
 import { evaluateMachineAdmission } from "@hitchlet/capacity";
-import { SQLitePowerStore } from "@hitchlet/sqlite/maintenance";
-import { shutdownReasons } from "@hitchlet/maintenance";
+import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
 
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -89,67 +88,6 @@ async function fixture() {
     holder: client(holderToken),
     other: client(adminToken),
   };
-}
-
-async function insertPowerOperation(
-  db: Storage,
-  machineId: string,
-  phase: "idle" | "draining" | "committing",
-  now: number,
-  epoch = 1,
-) {
-  const id = randomUUID(),
-    agentId = randomUUID(),
-    row = {
-      id,
-      machineId,
-      agentId,
-      version: 1,
-      qualification: false,
-      bindingHash: "binding-hash",
-      guardHash: "guard-hash",
-      executorHash: "a".repeat(64),
-      phase,
-      machineEpoch: epoch,
-      controllerEpoch: 1,
-      machineVersion: epoch,
-      bootId: randomUUID(),
-      conditionKey: "old-condition-key",
-      idleSinceMs: phase === "idle" ? now - 60_000 : null,
-      lastEvaluationAtMs: now - 30_000,
-      token: null,
-      tokenExpiresAtMs: null,
-      cancelRequestedAtMs: null,
-      resumeWakeOnDemand: false,
-      acceptedAtMs: null,
-      acceptedReceiptId: null,
-      observedPower: "on",
-      onlineWolAtMs: null,
-      recoveredBootId: null,
-      wakeAttempts: 0,
-      nextWakeAtMs: null,
-      deadlineMs: null,
-      reasons: [],
-      createdAtMs: now - 60_000,
-      updatedAtMs: now - 30_000,
-    };
-  await db.run(
-    "INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,next_check_at_ms,created_at_ms,updated_at_ms) VALUES(?,?,?,1,'power.execution',?,?,'running',?,?,?,?,?,?)",
-    [
-      id,
-      machineId,
-      epoch,
-      id,
-      `power.execution:${id}`,
-      "0".repeat(64),
-      JSON.stringify({}),
-      JSON.stringify(row),
-      now,
-      now - 60_000,
-      now - 30_000,
-    ],
-  );
-  return { id, agentId, row };
 }
 
 describe("collaborator maintenance Holds", () => {
@@ -237,13 +175,10 @@ describe("collaborator maintenance Holds", () => {
         Date.now(),
         f.nodeId,
       ),
-      power = await new SQLitePowerStore(f.db).load(f.machineId, Date.now());
+      power = await new SQLiteEnergyStore(f.db).read(f.machineId, Date.now());
     expect(admission.reasonCodes).not.toContain("machine_hold");
     expect(admission.reasonCodes).toEqual(withoutNewHold.reasonCodes);
-    expect(shutdownReasons(power.context, Date.now())).toContain(
-      `Hold: ${holdId}: Collaborator maintenance`,
-    );
-
+    expect(power.hold).toBe(1);
     const grant = await f.db.get<{ authorization_json: string }>(
       "SELECT authorization_json FROM consumers WHERE id=?",
       [f.holderId],
@@ -298,22 +233,16 @@ describe("collaborator maintenance Holds", () => {
       new SQLiteMaintenanceHoldStore(f.db),
       () => now,
     );
-    await f.db.run("UPDATE machines SET power_lifecycle='unknown' WHERE id=?", [
-      f.machineId,
-    ]);
-    await expect(
-      service.acquire({
-        machineId: f.machineId,
-        holdId: randomUUID(),
-        body: { reason: "Unknown power state" },
-        actor: { consumerId: f.holderId, scopes: ["tickets:write"] },
-        requestId: randomUUID(),
-      }),
-    ).rejects.toMatchObject({ code: "conflict" });
-    await f.db.run("UPDATE machines SET power_lifecycle='idle' WHERE id=?", [
-      f.machineId,
-    ]);
-    await insertPowerOperation(f.db, f.machineId, "committing", now);
+    const energy = new SQLiteEnergyStore(f.db);
+    const id = await energy.begin(
+      await energy.read(f.machineId, now),
+      "shutdown",
+      "manual",
+    );
+    const op = await energy.operation(id, now);
+    expect(
+      await energy.dispatch(await energy.read(f.machineId, now), op!),
+    ).toBe(true);
     await expect(
       service.acquire({
         machineId: f.machineId,
@@ -335,55 +264,15 @@ describe("collaborator maintenance Holds", () => {
     ).toBe(0);
   });
 
-  it("cancels a pre-commit drain before confirming a new Hold", async () => {
-    const f = await fixture(),
-      now = Date.now(),
-      holdId = randomUUID();
-    await f.db.run(
-      "UPDATE machines SET admission='draining',power_lifecycle='draining',machine_epoch=2,version=2 WHERE id=?",
-      [f.machineId],
-    );
-    const operation = await insertPowerOperation(
-      f.db,
-      f.machineId,
-      "draining",
-      now,
-      2,
-    );
-    const receipt = await f.holder.admin.acquireMaintenanceHold(
-      f.machineId,
-      holdId,
-      { reason: "Stop before commit" },
-      randomUUID(),
-    );
-    expect(receipt.state).toBe("active");
-    const result = await f.db.get<{ result_json: string; state: string }>(
-      "SELECT result_json,state FROM operations WHERE id=?",
-      [operation.id],
-    );
-    expect(result!.state).toBe("cancelled");
-    expect(JSON.parse(result!.result_json)).toMatchObject({
-      phase: "cancelled",
-    });
-    expect(
-      await f.db.get<{ admission: string; power_lifecycle: string }>(
-        "SELECT admission,power_lifecycle FROM machines WHERE id=?",
-        [f.machineId],
-      ),
-    ).toMatchObject({ admission: "enabled", power_lifecycle: "idle" });
-  });
-
   it("resets an unobserved idle timer in the same release transaction", async () => {
     const f = await fixture(),
       now = Date.now(),
       holdId = randomUUID();
-    const operation = await insertPowerOperation(
-        f.db,
-        f.machineId,
-        "idle",
-        now,
-      ),
-      service = new MaintenanceHoldService(
+    await f.db.run("UPDATE machines SET energy_idle_since_ms=? WHERE id=?", [
+      now - 10000,
+      f.machineId,
+    ]);
+    const service = new MaintenanceHoldService(
         new SQLiteMaintenanceHoldStore(f.db),
         () => now,
       ),
@@ -407,26 +296,12 @@ describe("collaborator maintenance Holds", () => {
     );
     expect(receipts[0]).toEqual(receipts[1]);
     expect(receipts[0]?.state).toBe("released");
-    const updated = await f.db.get<{
-      version: bigint;
-      result_json: string;
-    }>("SELECT version,result_json FROM operations WHERE id=?", [operation.id]);
-    const result = JSON.parse(updated!.result_json) as Record<string, unknown>;
-    expect(Number(updated!.version)).toBe(2);
-    expect(result).toMatchObject({
-      version: 2,
-      idleSinceMs: null,
-      conditionKey: `maintenance-hold-release:${holdId}`,
-    });
     expect(
-      Number(
-        (
-          await f.db.get<{ count: bigint }>(
-            "SELECT count(*) AS count FROM events WHERE aggregate_type='power_execution' AND aggregate_id=? AND event_type='power.execution_updated'",
-            [operation.id],
-          )
-        )?.count,
-      ),
-    ).toBe(1);
+      (
+        await f.db.get("SELECT energy_idle_since_ms FROM machines WHERE id=?", [
+          f.machineId,
+        ])
+      )?.energy_idle_since_ms,
+    ).toBeNull();
   });
 });

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  matchesVmAllocationObservation,
   tartAllocationIdentitySchema,
   tartInspectionSchema,
   tartRuntimeActionSchema,
@@ -42,7 +43,6 @@ export type TartRuntimeHttpClientOptions = Readonly<{
   now?: () => number;
 }>;
 
-const MAX_ACTION_HTTP_TIMEOUT_MS = 240_000;
 const FACTS_HTTP_TIMEOUT_MS = 30_000;
 
 /** Authenticated Tart Runtime Agent adapter; transport owns HTTPS, mTLS, secrets and bounds. */
@@ -60,6 +60,14 @@ export class TartRuntimeHttpClient {
     if (typeof options.deadlineMs === "number" && (!Number.isSafeInteger(options.deadlineMs) || options.deadlineMs < 1))
       throw new Error("Tart Runtime Agent operation deadline is invalid");
     this.now = options.now ?? Date.now;
+  }
+
+  power(
+    identity: TartAllocationIdentity,
+    target: string,
+    action: Extract<TartRuntimeAction, { kind: "power" }>["action"],
+  ): Promise<TartInspection> {
+    return this.action({ kind: "power", identity, target, action });
   }
 
   inspect(identity: TartAllocationIdentity): Promise<TartInspection> {
@@ -108,11 +116,6 @@ export class TartRuntimeHttpClient {
     const operationRemainingMs = deadlineMs - now;
     if (operationRemainingMs < 1)
       throw new Error("Tart Runtime Agent action deadline has expired");
-    const actionDeadlineMs = Math.min(
-      deadlineMs,
-      now + MAX_ACTION_HTTP_TIMEOUT_MS,
-    );
-    const actionBudgetMs = actionDeadlineMs - now;
     const identity =
       action.kind === "reconcile" ? action.request.identity : action.identity;
     if (
@@ -122,7 +125,7 @@ export class TartRuntimeHttpClient {
       throw new Error("Tart bootstrap identity does not match the action");
     const request = tartRuntimeActionRequestSchema.parse({
       requestNonce: randomUUID(),
-      deadline: new Date(actionDeadlineMs).toISOString(),
+      deadline: new Date(deadlineMs).toISOString(),
       controllerEpoch: this.options.controllerEpoch,
       installationId: this.options.installationId,
       runtimeIdentityId: this.options.runtimeIdentityId,
@@ -137,7 +140,7 @@ export class TartRuntimeHttpClient {
       await this.options.transport.exchangeJson(
         "/v1/tart/actions",
         request,
-        actionBudgetMs,
+        operationRemainingMs,
       ),
     );
     if (
@@ -147,7 +150,11 @@ export class TartRuntimeHttpClient {
     )
       throw new Error("Tart Runtime Agent action identity mismatch");
     const result = tartInspectionSchema.parse(response.result);
-    if (!sameIdentity(result.identity, identity))
+    const matches =
+      action.kind === "inspect"
+        ? matchesVmAllocationObservation(result.identity, identity)
+        : sameIdentity(result.identity, identity);
+    if (!matches)
       throw new Error("Tart Runtime Agent result does not match the action");
     return result;
   }

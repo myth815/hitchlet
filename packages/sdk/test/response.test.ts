@@ -5,7 +5,6 @@ import {
   ImageSelectorSchema,
   TicketPlacementViewSchema,
 } from "@hitchlet/contracts";
-import { PowerSchemas } from "@hitchlet/contracts/admin";
 import { parseResponse } from "../src/response.js";
 import { z } from "../../contracts/node_modules/zod/index.js";
 
@@ -122,7 +121,21 @@ describe("compatible response decoding", () => {
 
   it("accepts extensions in nested discriminated union members and arrays", () => {
     const advances = parseResponse(
-      PowerSchemas.PowerPreviewAdvanceSchema.array(),
+      z
+        .object({
+          expectedVersion: z.number(),
+          event: z.discriminatedUnion("kind", [
+            z
+              .object({
+                kind: z.literal("wake"),
+                provisionDeadlineMs: z.number(),
+              })
+              .strict(),
+            z.object({ kind: z.literal("stop") }).strict(),
+          ]),
+        })
+        .strict()
+        .array(),
       [
         {
           expectedVersion: 1,

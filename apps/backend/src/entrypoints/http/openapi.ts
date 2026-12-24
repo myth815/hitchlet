@@ -1,20 +1,54 @@
 import {
   EngineDeploymentReceiptSchema,
   EngineDeploymentViewSchema,
+  EngineRetirementSchema,
+  EngineRetirementRequestSchema,
+  MachineEnginesSchema,
+  EngineInstallRequestSchema,
+  EngineInstallAcceptedSchema,
+  VmEngineSetupViewSchema,
+  VmEngineSetupReceiptSchema,
+  EngineEnvironmentRequestSchema,
+  EngineEnvironmentReceiptSchema,
+  EngineEnvironmentReceiptsSchema,
 } from "@hitchlet/contracts/admin";
 import {
-  HostEnrollmentStartSchema,
-  HostEnrollmentInvitationSchema,
-  HostEnrollmentStatusSchema,
-  HostEnrollmentSshSchema,
+  LeaseMonitoringHistorySchema,
+  LeaseMonitoringSchema,
+  LeaseMonitoringSettingsSchema,
+  SystemProfileSettingsSchema,
+  SystemProfileStatusSchema,
+} from "@hitchlet/contracts/lease-monitoring";
+import {
+  DeviceInventorySchema,
+  PowerSamplesSchema,
+  PlugInputSchema,
+  PlugEditSchema,
+  PlugBindingSchema,
+  PlugAbandonSchema,
+  PlugRemovalSchema,
+  PlugListSchema,
+  PlugDiscoverySchema,
+  PlugScanSchema,
+  PlugScanSettingsSchema,
+  PlugScanSettingsViewSchema,
+  PowerSettingsViewSchema,
+  PowerSettingsUpdateSchema,
+  DevicePowerRequestSchema,
+  InstancePowerRequestSchema,
+  DevicePowerReceiptSchema,
+  InstancePowerReceiptSchema,
+  DevicePowerViewSchema,
+  DeviceDockerAttachSchema,
+  DeviceDockerBindingSchema,
+  HostEnrollmentSetupSchema,
+  ControllerAddressInputSchema,
+  ControllerAddressSettingsSchema,
+  HostRetirementRequestSchema,
+  HostRetirementSchema,
+  HostRetirementsSchema,
 } from "@hitchlet/contracts/admin";
 import {
-  PowerExecutionStartSchema,
-  PowerExecutionCommandSchema,
-  PowerExecutionSchema,
-  PowerExecutionViewSchema,
-  HostPowerEventSchema,
-  HostPowerDirectiveSchema,
   HyperVUbuntuDockerRequestSchema,
   HyperVUbuntuRequestSchema,
   HyperVUbuntuViewSchema,
@@ -33,6 +67,9 @@ import {
 } from "@hitchlet/contracts/admin";
 import {
   ConsoleCredentialRequestSchema,
+  DockerInspectionSchema,
+  LeaseRemoteChangeSchema,
+  LeaseRemoteStatusSchema,
   ConsoleCredentialViewSchema,
   ConsoleCommandSchema,
   ConsoleResultSchema,
@@ -50,21 +87,6 @@ import {
 } from "@hitchlet/contracts";
 import { toPublicJsonSchema } from "@hitchlet/contracts";
 import { z } from "zod";
-import {
-  hostPairingRequestSchema,
-  hostPairingReceiptSchema,
-  hostEnrollRequestSchema,
-  hostEnrollReceiptSchema,
-  hostBootRequestSchema,
-  hostBootReceiptSchema,
-  hostHeartbeatSchema,
-  hostHeartbeatReceiptSchema,
-  hostSessionViewSchema,
-  hostAgentViewSchema,
-  hostRevokeRequestSchema,
-  hostSnapshotViewSchema,
-} from "@hitchlet/contracts/internal";
-import { PowerSchemas } from "@hitchlet/contracts/admin";
 import { AdminSchemas } from "@hitchlet/contracts/admin";
 import { managementApiPaths } from "../management-http/management-openapi.js";
 
@@ -91,6 +113,9 @@ export function openApiDocument() {
     ...(converted.$defs ?? {}),
     ...converted.properties,
   }) as Record<string, unknown>;
+  schemas.LeaseRemoteChange = z.toJSONSchema(LeaseRemoteChangeSchema);
+  schemas.LeaseRemoteStatus = z.toJSONSchema(LeaseRemoteStatusSchema);
+  schemas.DockerInspection = z.toJSONSchema(DockerInspectionSchema);
   schemas.ConsoleCredentialRequest = z.toJSONSchema(
     ConsoleCredentialRequestSchema,
   );
@@ -110,6 +135,15 @@ export function openApiDocument() {
     TicketDelegationRequestSchema,
   );
   schemas.ToolPackMountRequest = z.toJSONSchema(ToolPackMountRequestSchema);
+  schemas.LeaseMonitoring = z.toJSONSchema(LeaseMonitoringSchema);
+  schemas.LeaseMonitoringSettings = z.toJSONSchema(
+    LeaseMonitoringSettingsSchema,
+  );
+  schemas.LeaseMonitoringHistory = z.toJSONSchema(LeaseMonitoringHistorySchema);
+  schemas.SystemProfileSettings = z.toJSONSchema(SystemProfileSettingsSchema);
+  schemas.SystemProfileStatus = z.toJSONSchema(SystemProfileStatusSchema, {
+    io: "input",
+  });
   schemas.ToolPackMountReceipt = z.toJSONSchema(ToolPackMountReceiptSchema);
   schemas.ToolPackUnmountRequest = z.toJSONSchema(ToolPackUnmountRequestSchema);
   schemas.ToolPackUnmountReceipt = z.toJSONSchema(ToolPackUnmountReceiptSchema);
@@ -124,6 +158,7 @@ export function openApiDocument() {
   );
   const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
   const json = (schema: unknown) => ({ "application/json": { schema } });
+  const text = (schema: unknown) => ({ "text/plain": { schema } });
   const response = (description: string, schema?: unknown) => ({
     description,
     ...(schema ? { content: json(schema) } : {}),
@@ -213,122 +248,6 @@ export function openApiDocument() {
     info: { title: "Hitchlet API", version: "1.0.0" },
     paths: {
       ...managementApiPaths(),
-      "/v1/machines/{machineId}/power-executions": {
-        get: adminOperation(
-          "Read independent native power qualification and execution history",
-          "200",
-          undefined,
-          PowerExecutionViewSchema,
-          [pathId("machineId")],
-        ),
-        post: adminOperation(
-          "Start guarded native normal shutdown; explicit qualification is installation opt-in",
-          "200",
-          PowerExecutionStartSchema,
-          PowerExecutionSchema,
-          [pathId("machineId")],
-        ),
-      },
-      "/v1/machines/{machineId}/power-executions/{cycleId}/command": {
-        post: adminOperation(
-          "CAS cancel or bounded WOL request",
-          "200",
-          PowerExecutionCommandSchema,
-          PowerExecutionSchema,
-          [pathId("machineId"), pathId("cycleId")],
-        ),
-      },
-      "/v1/agents/{agentId}/power": {
-        post: {
-          ...adminOperation(
-            "Authenticated native Host prepare/commit/accepted exchange",
-            "200",
-            HostPowerEventSchema,
-            HostPowerDirectiveSchema,
-            [pathId("agentId")],
-          ),
-          security: [{ hostCredential: [] }],
-        },
-      },
-      "/v1/machines/{machineId}/power": {
-        get: adminOperation(
-          "Read power configuration and real-execution blockers",
-          "200",
-          undefined,
-          PowerSchemas.PowerConfigurationSchema,
-          [pathId("machineId")],
-        ),
-      },
-      "/v1/machines/{machineId}/power-policy/dry-run": {
-        post: adminOperation(
-          "Preview isolated power policy without saving",
-          "200",
-          PowerSchemas.PowerConfigurationUpdateSchema,
-          PowerSchemas.PowerPolicyPreviewSchema,
-          [pathId("machineId")],
-        ),
-      },
-      "/v1/machines/{machineId}/power-policy": {
-        put: adminOperation(
-          "CAS save dry-run power policy",
-          "200",
-          PowerSchemas.PowerConfigurationUpdateSchema,
-          PowerSchemas.PowerConfigurationSchema,
-          [pathId("machineId")],
-        ),
-      },
-      "/v1/machines/{machineId}/power-capabilities": {
-        put: adminOperation(
-          "CAS save unsupported/unverified capability conclusions; cannot verify hardware",
-          "200",
-          PowerSchemas.PowerCapabilityUpdateSchema,
-          PowerSchemas.PowerConfigurationSchema,
-          [pathId("machineId")],
-        ),
-      },
-      "/v1/machines/{machineId}/smart-plug-binding": {
-        put: adminOperation(
-          "CAS bind exclusive plug identity and fixed secret reference",
-          "200",
-          PowerSchemas.SmartPlugBindingUpdateSchema,
-          PowerSchemas.PowerConfigurationSchema,
-          [pathId("machineId")],
-        ),
-      },
-      "/v1/machines/{machineId}/power-previews": {
-        get: adminOperation(
-          "List isolated persistent simulations",
-          "200",
-          undefined,
-          PowerSchemas.PowerPreviewStateSchema.array(),
-          [pathId("machineId")],
-        ),
-        post: adminOperation(
-          "Start isolated persistent simulation; never executes power",
-          "201",
-          PowerSchemas.PowerPreviewStartSchema,
-          PowerSchemas.PowerPreviewStateSchema,
-          [pathId("machineId")],
-        ),
-      },
-      "/v1/machines/{machineId}/power-previews/{previewId}": {
-        get: adminOperation(
-          "Read isolated simulation",
-          "200",
-          undefined,
-          PowerSchemas.PowerPreviewStateSchema,
-          [pathId("machineId"), pathId("previewId")],
-        ),
-      },
-      "/v1/machines/{machineId}/power-previews/{previewId}/advance": {
-        post: adminOperation(
-          "CAS advance synthetic power event; never a real receipt",
-          "200",
-          PowerSchemas.PowerPreviewAdvanceSchema,
-          PowerSchemas.PowerPreviewStateSchema,
-          [pathId("machineId"), pathId("previewId")],
-        ),
-      },
       "/v1/admin/artifact-sources": {
         get: {
           summary:
@@ -415,132 +334,252 @@ export function openApiDocument() {
           },
         },
       },
-      "/v1/host-enrollments": {
-        post: adminOperation(
-          "Start or resume dedicated SSH management enrollment when configured",
-          "200",
-          HostEnrollmentStartSchema,
-          HostEnrollmentInvitationSchema,
-        ),
-      },
-      "/v1/host-enrollments/{id}": {
+      "/v1/host-enrollments/setup": {
         get: adminOperation(
-          "Read durable SSH enrollment and inventory status",
+          "Read the Controller origin for device service registration",
           "200",
           undefined,
-          HostEnrollmentStatusSchema,
-          [pathId("id")],
+          HostEnrollmentSetupSchema,
         ),
       },
-      "/v1/host-enrollments/{id}/run": {
-        post: adminOperation(
-          "Run the join command over an existing pinned SSH administrator connection",
-          "200",
-          HostEnrollmentSshSchema,
-          HostEnrollmentStatusSchema,
-          [pathId("id")],
-        ),
-      },
-      "/v1/host-enrollments/{id}/verify": {
-        post: adminOperation(
-          "Verify dedicated SSH management and refresh hardware inventory",
-          "200",
-          z.object({}).strict(),
-          HostEnrollmentStatusSchema,
-          [pathId("id")],
-        ),
-      },
-      "/v1/agents/pairings": {
-        post: adminOperation(
-          "Create or replace a disabled Host single-use pairing",
-          "201",
-          hostPairingRequestSchema,
-          hostPairingReceiptSchema,
-        ),
-      },
-      "/v1/agents/enroll": {
-        post: {
-          ...adminOperation(
-            "Consume a five-minute Machine-bound pairing",
-            "201",
-            hostEnrollRequestSchema,
-            hostEnrollReceiptSchema,
-          ),
-          security: [],
-          description:
-            "Single-use pairing credential. The returned Host credential is shown once; no-store.",
-        },
-      },
-      "/v1/agents/{agentId}/session": {
+      "/join/{script}": {
         get: {
-          ...adminOperation(
-            "Read current Host control and sender epochs",
-            "200",
-            undefined,
-            hostSessionViewSchema,
-            [pathId("agentId")],
-          ),
-          security: [{ hostCredential: [] }],
-          description:
-            "Host bearer only; consumer and Runtime credentials are rejected.",
+          summary: "Download a host cleanup script",
+          security: [],
+          parameters: [
+            parameter("script", "path", {
+              type: "string",
+              enum: ["CleanMachine.sh", "CleanMachine.cmd"],
+            }),
+            parameter("machineId", "query", { type: "string", format: "uuid" }),
+          ],
+          responses: {
+            "200": {
+              description: "Cleanup script",
+              content: text({ type: "string" }),
+            },
+            "404": errors["404"],
+          },
         },
       },
-      "/v1/agents/{agentId}/boot": {
-        post: {
-          ...adminOperation(
-            "Fence a new Host process with session epoch CAS",
-            "200",
-            hostBootRequestSchema,
-            hostBootReceiptSchema,
-            [pathId("agentId")],
-          ),
-          security: [{ hostCredential: [] }],
-          description:
-            "Host bearer only. Historical boot IDs cannot be revived.",
-        },
-      },
-      "/v1/agents/{agentId}/heartbeat": {
-        post: {
-          ...adminOperation(
-            "Persist an authenticated physical Host observation",
-            "200",
-            hostHeartbeatSchema,
-            hostHeartbeatReceiptSchema,
-            [pathId("agentId")],
-          ),
-          security: [{ hostCredential: [] }],
-          description:
-            "Host bearer only; binds installation, Machine, boot, epoch, sequence and time. Duplicate receipt does not refresh observation age.",
-        },
-      },
-      "/v1/agents/{agentId}": {
+      "/v1/host-retirements": {
         get: adminOperation(
-          "Read non-secret Host registration",
+          "List registered, draining and retired hosts",
           "200",
           undefined,
-          hostAgentViewSchema,
-          [pathId("agentId")],
+          HostRetirementsSchema,
         ),
       },
-      "/v1/agents/{agentId}/revoke": {
+      "/v1/machines/{id}/retire": {
+        post: adminOperation(
+          "Stop admission and drain or force-retire a managed machine",
+          "200",
+          HostRetirementRequestSchema,
+          HostRetirementSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/host-enrollments/retired-grants": {
         post: {
-          ...adminOperation(
-            "Revoke Host credentials with session CAS and reason audit",
-            "204",
-            hostRevokeRequestSchema,
-            z.null(),
-            [pathId("agentId")],
-          ),
-          responses: { "204": response("Host credential revoked"), ...errors },
+          summary:
+            "Read retired public SSH grants for an installed device identity",
+          security: [],
+          requestBody: {
+            required: true,
+            content: text({ type: "string", format: "uuid" }),
+          },
+          responses: {
+            "200": {
+              description: "Retired public grants",
+              content: text({ type: "string" }),
+            },
+          },
         },
       },
-      "/v1/machines/{machineId}/snapshot": {
+      "/v1/machines/{id}/device-docker": {
+        post: adminOperation(
+          "Attach the observed Docker Engine through its enrolled device",
+          "200",
+          DeviceDockerAttachSchema,
+          DeviceDockerBindingSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/private-cloud/smart-plugs": {
         get: adminOperation(
-          "Read latest Host evidence; stale or revoked observations are unknown",
+          "List private smart plugs and binding choices",
           "200",
           undefined,
-          hostSnapshotViewSchema.nullable(),
-          [pathId("machineId")],
+          PlugListSchema,
+          [
+            parameter(
+              "machineId",
+              "query",
+              { type: "string", format: "uuid" },
+              false,
+            ),
+          ],
+        ),
+        post: adminOperation(
+          "Register by Xiaomi device ID",
+          "200",
+          PlugInputSchema,
+          PlugListSchema,
+        ),
+      },
+      "/v1/private-cloud/smart-plugs/scan-settings": {
+        get: adminOperation(
+          "Read detected and selected discovery subnets",
+          "200",
+          undefined,
+          PlugScanSettingsViewSchema,
+          [parameter("siteId", "query", { type: "string" }, false)],
+        ),
+        put: adminOperation(
+          "Select discovery subnets or restore automatic interface detection",
+          "200",
+          PlugScanSettingsSchema,
+          PlugScanSettingsViewSchema,
+        ),
+      },
+      "/v1/private-cloud/smart-plugs/discover": {
+        post: adminOperation(
+          "Discover miIO devices",
+          "200",
+          PlugScanSchema,
+          PlugDiscoverySchema,
+        ),
+      },
+      "/v1/private-cloud/smart-plugs/{id}": {
+        put: adminOperation(
+          "Edit a smart plug",
+          "200",
+          PlugEditSchema,
+          PlugListSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/private-cloud/smart-plugs/{id}/refresh": {
+        post: adminOperation(
+          "Read a smart plug",
+          "200",
+          z.object({}),
+          PlugListSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/private-cloud/smart-plugs/{id}/remove": {
+        post: adminOperation(
+          "Remove a smart plug",
+          "200",
+          PlugRemovalSchema,
+          PlugListSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/private-cloud/smart-plugs/{id}/abandon": {
+        post: adminOperation(
+          "End an unresolved plug operation and detach",
+          "200",
+          PlugAbandonSchema,
+          PlugListSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/machines/{id}/smart-plug": {
+        put: adminOperation(
+          "Select a dedicated smart plug",
+          "200",
+          PlugBindingSchema,
+          PlugListSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/machines/{id}/power-settings": {
+        get: adminOperation(
+          "Read scheduling and power settings",
+          "200",
+          undefined,
+          PowerSettingsViewSchema,
+          [pathId("id")],
+        ),
+        put: adminOperation(
+          "Set scheduling, energy and accessory preferences",
+          "200",
+          PowerSettingsUpdateSchema,
+          PowerSettingsViewSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/machines/{id}/power-samples": {
+        get: adminOperation(
+          "Read measured system power in watts",
+          "200",
+          undefined,
+          PowerSamplesSchema,
+          [
+            pathId("id"),
+            parameter("minutes", "query", {
+              type: "integer",
+              minimum: 1,
+              maximum: 10080,
+            }),
+          ],
+        ),
+      },
+      "/v1/environments/{id}/device-power": {
+        get: adminOperation(
+          "Read bound instance power commands",
+          "200",
+          undefined,
+          DevicePowerViewSchema,
+          [pathId("id")],
+        ),
+        post: adminOperation(
+          "Request normal or forced shutdown, restart, or wake",
+          "200",
+          InstancePowerRequestSchema,
+          InstancePowerReceiptSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/machines/{id}/device-power": {
+        get: adminOperation(
+          "Read available OS power commands",
+          "200",
+          undefined,
+          DevicePowerViewSchema,
+          [pathId("id")],
+        ),
+        post: adminOperation(
+          "Request shutdown, restart, wake, or restore outlet power",
+          "200",
+          DevicePowerRequestSchema,
+          DevicePowerReceiptSchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/machines/{id}/device-inventory": {
+        get: adminOperation(
+          "Read the last inventory and synchronization time for a connected device",
+          "200",
+          undefined,
+          DeviceInventorySchema,
+          [pathId("id")],
+        ),
+      },
+      "/v1/admin/controller-address": {
+        get: adminOperation(
+          "Read the Controller address for device enrollment",
+          "200",
+          undefined,
+          ControllerAddressSettingsSchema,
+        ),
+        put: adminOperation(
+          "Save the Controller address for device enrollment",
+          "200",
+          ControllerAddressInputSchema,
+          ControllerAddressSettingsSchema,
         ),
       },
       "/v1/admin/installation": {
@@ -626,6 +665,18 @@ export function openApiDocument() {
           },
         ),
       },
+      "/v1/environments/{environmentId}/docker": {
+        get: operation(
+          "Inspect the Docker containers of an accessible environment",
+          "200",
+          "DockerInspection",
+          {
+            parameters: [pathId("environmentId")],
+            description:
+              "Uses environment read permissions. Returns null when runtime facts are unavailable.",
+          },
+        ),
+      },
       "/v1/tickets": {
         get: operation("List own tickets", "200", "ConsumerTicketSummaryPage", {
           parameters: [
@@ -676,6 +727,25 @@ export function openApiDocument() {
               parameter("Idempotency-Key", "header", { type: "string" }),
             ],
             requestBody: body("AcquireRequest"),
+          },
+        ),
+      },
+      "/v1/tickets/{ticketId}/remote-services": {
+        get: operation(
+          "Read Docker remote controls for the consumer's live lease",
+          "200",
+          "LeaseRemoteStatus",
+          {
+            parameters: [pathId("ticketId")],
+          },
+        ),
+        put: operation(
+          "Open or close a Docker remote service on the consumer's live lease",
+          "200",
+          "LeaseRemoteStatus",
+          {
+            parameters: [pathId("ticketId")],
+            requestBody: body("LeaseRemoteChange"),
           },
         ),
       },
@@ -962,6 +1032,99 @@ export function openApiDocument() {
           },
         ),
       },
+      "/v1/admin/system-profiles/{scope}/{id}": {
+        get: operation(
+          "Read a Linux system or Docker daemon Profile",
+          "200",
+          "SystemProfileStatus",
+          {
+            parameters: [
+              parameter("scope", "path", {
+                type: "string",
+                enum: ["host", "engine"],
+              }),
+              pathId("id"),
+            ],
+          },
+        ),
+        put: operation(
+          "Configure a Linux system or Docker daemon Profile",
+          "200",
+          "SystemProfileStatus",
+          {
+            parameters: [
+              parameter("scope", "path", {
+                type: "string",
+                enum: ["host", "engine"],
+              }),
+              pathId("id"),
+              parameter("Idempotency-Key", "header", { type: "string" }),
+            ],
+            requestBody: body("SystemProfileSettings"),
+          },
+        ),
+      },
+      "/v1/admin/system-profiles/{scope}/{id}/samples": {
+        get: operation(
+          "Read history for one Linux system or Docker daemon",
+          "200",
+          "LeaseMonitoringHistory",
+          {
+            parameters: [
+              parameter("scope", "path", {
+                type: "string",
+                enum: ["host", "engine"],
+              }),
+              pathId("id"),
+              parameter("since", "query", { type: "integer", minimum: 0 }),
+              parameter("until", "query", { type: "integer", minimum: 0 }),
+            ],
+          },
+        ),
+      },
+      "/v1/tickets/{ticketId}/monitoring": {
+        get: operation(
+          "Read Lease performance settings and current collection state",
+          "200",
+          "LeaseMonitoring",
+          {
+            parameters: [pathId("ticketId")],
+          },
+        ),
+        put: operation(
+          "Set the owner's Lease monitoring preference",
+          "200",
+          "LeaseMonitoring",
+          {
+            parameters: [pathId("ticketId")],
+            requestBody: body("LeaseMonitoringSettings"),
+          },
+        ),
+      },
+      "/v1/tickets/{ticketId}/monitoring/samples": {
+        get: operation(
+          "Read the Lease performance history and OOM evidence",
+          "200",
+          "LeaseMonitoringHistory",
+          {
+            parameters: [
+              pathId("ticketId"),
+              parameter(
+                "since",
+                "query",
+                { type: "integer", minimum: 0 },
+                false,
+              ),
+              parameter(
+                "until",
+                "query",
+                { type: "integer", minimum: 0 },
+                false,
+              ),
+            ],
+          },
+        ),
+      },
       "/v1/tickets/{ticketId}/events": {
         get: operation("List own ticket events", "200", "ResourceEventPage", {
           parameters: [
@@ -1127,7 +1290,7 @@ export function openApiDocument() {
       },
       "/v1/provider-connections": {
         get: adminOperation(
-          "List verified Docker SSH and native VM runtime connections",
+          "List verified Docker Engine and native VM runtime connections",
           "200",
           undefined,
           z.array(AdminSchemas.ProviderConnectionViewSchema),
@@ -1137,6 +1300,24 @@ export function openApiDocument() {
           "202",
           AdminSchemas.ProviderConnectionInputSchema,
           AdminSchemas.ProviderOperationReceiptSchema,
+        ),
+      },
+      "/v1/machines/{machineId}/vm-device-transports": {
+        get: adminOperation(
+          "List VM device transports and available recovery bindings for a machine",
+          "200",
+          undefined,
+          AdminSchemas.VmDeviceTransportsSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/provider-connections/{connectionId}/device-transport": {
+        post: adminOperation(
+          "Switch a native VM runtime transport or bind a replacement device for cleanup",
+          "200",
+          AdminSchemas.VmDeviceTransportInputSchema,
+          AdminSchemas.VmDeviceTransportReceiptSchema,
+          [pathId("connectionId")],
         ),
       },
       "/v1/provider-discovery/{operationId}/retry": {
@@ -1159,7 +1340,7 @@ export function openApiDocument() {
       },
       "/v1/machines": {
         get: adminOperation(
-          "List machine, Node, pool dependencies and human-use dry-run explanations",
+          "List machines, resource pools and engine eligibility",
           "200",
           undefined,
           z.array(AdminSchemas.MachineDependencyViewSchema),
@@ -1169,6 +1350,24 @@ export function openApiDocument() {
           "201",
           AdminSchemas.MachineInputSchema,
           AdminSchemas.MachineReceiptSchema,
+        ),
+      },
+      "/v1/machines/{machineId}/display-name": {
+        put: adminOperation(
+          "Set a machine's display name",
+          "200",
+          AdminSchemas.MachineDisplayNameUpdateSchema,
+          AdminSchemas.MachineDisplayNameReceiptSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/machines/{machineId}/usage-mode": {
+        put: adminOperation(
+          "Set a local machine's usage mode",
+          "200",
+          AdminSchemas.MachineUsageModeUpdateSchema,
+          AdminSchemas.MachineUsageModeReceiptSchema,
+          [pathId("machineId")],
         ),
       },
       "/v1/admin/profile-grants/revoke/preview": {
@@ -1194,30 +1393,21 @@ export function openApiDocument() {
           ],
         ),
       },
-      "/v1/machines/{machineId}/dry-run": {
-        get: adminOperation(
-          "Evaluate current machine admission policy without side effects",
-          "200",
-          undefined,
-          AdminSchemas.MachineDependencyViewSchema,
-          [pathId("machineId")],
-        ),
-      },
-      "/v1/machines/{machineId}/human-use-policy/dry-run": {
-        post: adminOperation(
-          "Preview proposed human-use policy and current dependencies without mutation",
-          "200",
-          AdminSchemas.MachinePolicyUpdateSchema,
-          AdminSchemas.MachinePolicyDryRunSchema,
-          [pathId("machineId")],
-        ),
-      },
-      "/v1/machines/{machineId}/human-use-policy": {
+      "/v1/machines/{machineId}/budget": {
         put: adminOperation(
-          "CAS-update human-use thresholds and root pool reserves",
+          "Set the machine rental budget and system reserve",
           "200",
-          AdminSchemas.MachinePolicyUpdateSchema,
-          AdminSchemas.MachinePolicyReceiptSchema,
+          AdminSchemas.MachineBudgetUpdateSchema,
+          AdminSchemas.MachineBudgetReceiptSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/machines/{machineId}/device-binding": {
+        put: adminOperation(
+          "Bind a newly enrolled device to an existing machine",
+          "204",
+          AdminSchemas.MachineDeviceBindingSchema,
+          z.null(),
           [pathId("machineId")],
         ),
       },
@@ -1255,12 +1445,53 @@ export function openApiDocument() {
           [pathId("machineId"), pathId("holdId")],
         ),
       },
-      "/v1/nodes/{nodeId}/admission-mode": {
-        put: adminOperation(
-          "CAS-select observed Host admission only when current authenticated Host/policy, live Node, unexpired capability evidence and current Engine revision all pass a SQLite-fenced check; otherwise select the explicitly approved static trial; never attests capabilities",
+      "/v1/machines/{machineId}/engines": {
+        get: adminOperation(
+          "List discovered engine instances, verified runtime scopes and installation options",
           "200",
-          AdminSchemas.NodeAdmissionModeSchema,
-          AdminSchemas.NodeAdmissionModeReceiptSchema,
+          undefined,
+          MachineEnginesSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/machines/{machineId}/engines/install": {
+        post: adminOperation(
+          "Start the selected installation option and return its durable operation",
+          "202",
+          EngineInstallRequestSchema,
+          EngineInstallAcceptedSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/machines/{machineId}/vm-engine-setup": {
+        get: adminOperation(
+          "Read the native virtualization engine setup",
+          "200",
+          undefined,
+          VmEngineSetupViewSchema,
+          [pathId("machineId")],
+        ),
+        post: adminOperation(
+          "Prepare the native virtualization engine on the enrolled host",
+          "202",
+          undefined,
+          VmEngineSetupReceiptSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/nodes/{nodeId}/engine-retirement": {
+        get: adminOperation(
+          "Read the independent Engine retirement",
+          "200",
+          undefined,
+          EngineRetirementSchema.nullable(),
+          [pathId("nodeId")],
+        ),
+        post: adminOperation(
+          "Drain this Engine before detaching it or uninstalling its verified native installation",
+          "202",
+          EngineRetirementRequestSchema,
+          EngineRetirementSchema,
           [pathId("nodeId")],
         ),
       },
@@ -1278,6 +1509,33 @@ export function openApiDocument() {
           undefined,
           EngineDeploymentReceiptSchema,
           [pathId("machineId")],
+        ),
+      },
+      "/v1/machines/{machineId}/engine-environments": {
+        get: adminOperation(
+          "List the administrator's saved environment requests for this host",
+          "200",
+          undefined,
+          EngineEnvironmentReceiptsSchema,
+          [pathId("machineId")],
+        ),
+      },
+      "/v1/machines/{machineId}/engine-environments/{operationId}": {
+        put: adminOperation(
+          "Deploy or adopt this host's Engine and submit the saved environment request",
+          "202",
+          EngineEnvironmentRequestSchema,
+          EngineEnvironmentReceiptSchema,
+          [pathId("machineId"), pathId("operationId")],
+        ),
+      },
+      "/v1/machines/{machineId}/engine-environments/{operationId}/retry": {
+        post: adminOperation(
+          "Retry the original environment request",
+          "202",
+          undefined,
+          EngineEnvironmentReceiptSchema,
+          [pathId("machineId"), pathId("operationId")],
         ),
       },
       "/v1/infrastructure/hyperv-ubuntu/{allocationId}": {
@@ -1584,11 +1842,6 @@ export function openApiDocument() {
     components: {
       schemas,
       securitySchemes: {
-        hostCredential: {
-          type: "http",
-          scheme: "bearer",
-          description: "Independent physical Host credential, hch_ prefix",
-        },
         bearerAuth: { type: "http", scheme: "bearer" },
         sessionCookie: {
           type: "apiKey",
