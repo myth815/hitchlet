@@ -68,6 +68,9 @@ importers:
       '@hitchlet/inventory':
         specifier: workspace:*
         version: link:../../packages/inventory
+      '@hitchlet/lease-remote':
+        specifier: workspace:*
+        version: link:../../packages/lease-remote
       '@hitchlet/leases':
         specifier: workspace:*
         version: link:../../packages/leases
@@ -481,6 +484,34 @@ importers:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
 
+  packages/lease-remote:
+    dependencies:
+      '@hitchlet/access':
+        specifier: workspace:*
+        version: link:../access
+      '@hitchlet/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@hitchlet/identity':
+        specifier: workspace:*
+        version: link:../identity
+      '@hitchlet/leases':
+        specifier: workspace:*
+        version: link:../leases
+      zod:
+        specifier: 4.1.12
+        version: 4.1.12
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+
   packages/leases:
     dependencies:
       '@hitchlet/contracts':
@@ -749,6 +780,9 @@ importers:
       '@hitchlet/inventory':
         specifier: workspace:*
         version: link:../inventory
+      '@hitchlet/lease-remote':
+        specifier: workspace:*
+        version: link:../lease-remote
       '@hitchlet/leases':
         specifier: workspace:*
         version: link:../leases
