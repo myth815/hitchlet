@@ -6,17 +6,19 @@
       "src/bootstrap/remote/device-desktop.ts",
       "src/bootstrap/remote/routes.ts",
       "src/bootstrap/remote/network.ts",
-      "src/bootstrap/remote/transports.ts"
+      "src/bootstrap/remote/transports.ts",
+      "src/bootstrap/remote/{lease-remote,consumer-tunnel,docker-desktop}.ts"
     ],
     "tests": [
       "test/browser-remote.test.ts",
-      "test/device-desktop-binding.test.ts"
+      "test/device-desktop-binding.test.ts",
+      "test/lease-remote-desktop.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend exec vitest run test/browser-remote.test.ts test/device-desktop-binding.test.ts"
+      "command": "pnpm --filter @hitchlet/backend exec vitest run test/browser-remote.test.ts test/device-desktop-binding.test.ts test/lease-remote-desktop.test.ts"
     }
   ]
 }

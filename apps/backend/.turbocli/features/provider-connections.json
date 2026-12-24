@@ -1,13 +1,19 @@
 {
   "id": "provider-connections",
   "writeSet": {
-    "implementation": ["src/workflows/manage-platform/provider-connections.ts"],
-    "tests": ["test/connection-revision-race.test.ts"],
+    "implementation": [
+      "src/workflows/manage-platform/provider-connections.ts",
+      "src/bootstrap/providers/runtime/{device-vm-runtime,docker-connections}.ts"
+    ],
+    "tests": [
+      "test/connection-revision-race.test.ts",
+      "test/vm-device-runtime.test.ts"
+    ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/connection-revision-race.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/connection-revision-race.test.ts test/vm-device-runtime.test.ts"
     }
   ]
 }

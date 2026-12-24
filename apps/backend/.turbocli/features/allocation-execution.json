@@ -4,17 +4,19 @@
     "implementation": [
       "src/workflows/provision-environment/operation-coordination.ts",
       "src/bootstrap/providers/operation-worker.ts",
-      "src/bootstrap/providers/simulator.ts"
+      "src/bootstrap/providers/simulator.ts",
+      "src/bootstrap/sqlite/operation-worker.ts"
     ],
     "tests": [
       "test/execution-dispatcher.test.ts",
-      "test/operation-store-integrity.test.ts"
+      "test/operation-store-integrity.test.ts",
+      "test/ticket-proof-provider-integration.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/execution-dispatcher.test.ts test/operation-store-integrity.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/execution-dispatcher.test.ts test/operation-store-integrity.test.ts test/ticket-proof-provider-integration.test.ts"
     }
   ]
 }

@@ -1,16 +1,22 @@
 {
   "id": "host-capacity",
   "writeSet": {
-    "implementation": ["src/workflows/manage-platform/inventory-admin.ts"],
+    "implementation": [
+      "src/workflows/manage-platform/inventory-admin.ts",
+      "src/bootstrap/sqlite/inventory.ts"
+    ],
     "tests": [
       "test/device-admission.test.ts",
-      "test/maintenance-holds.test.ts"
+      "test/maintenance-holds.test.ts",
+      "test/host-enrollment.test.ts",
+      "test/vm-engine-setup.test.ts",
+      "test/engine-environments.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/device-admission.test.ts test/maintenance-holds.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/device-admission.test.ts test/maintenance-holds.test.ts test/host-enrollment.test.ts test/vm-engine-setup.test.ts test/engine-environments.test.ts"
     }
   ]
 }

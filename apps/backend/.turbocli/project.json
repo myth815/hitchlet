@@ -23,7 +23,14 @@
       "tsconfig.json",
       "test/app.test.ts",
       "test/config.test.ts",
-      "test/sdk-example.test.ts"
+      "test/sdk-example.test.ts",
+      "src/bootstrap/storage.ts",
+      "src/bootstrap/controller-services.ts",
+      "src/bootstrap/controller-options.ts",
+      "src/bootstrap/sqlite/serving.ts",
+      "src/bootstrap/sqlite/application.ts",
+      "src/entrypoints/http/app.ts",
+      "src/cli/init-admin.ts"
     ],
     "exclude": []
   }

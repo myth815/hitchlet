@@ -3,19 +3,21 @@
   "writeSet": {
     "implementation": [
       "src/bootstrap/access/ssh-access.ts",
-      "src/bootstrap/providers/hyperv/hyperv-console.ts"
+      "src/bootstrap/providers/hyperv/hyperv-console.ts",
+      "src/bootstrap/access/tool-packs.ts",
+      "src/bootstrap/sqlite/access.ts",
+      "src/workflows/manage-environment/lease-memory.ts"
     ],
     "tests": [
       "test/access-material-store.test.ts",
       "test/console-credentials.test.ts",
-      "test/console.test.ts",
-      "test/ssh-readiness.test.ts"
+      "test/console.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/access-material-store.test.ts test/console-credentials.test.ts test/console.test.ts test/ssh-readiness.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/access-material-store.test.ts test/console-credentials.test.ts test/console.test.ts"
     }
   ]
 }

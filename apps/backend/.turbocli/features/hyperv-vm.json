@@ -1,7 +1,10 @@
 {
   "id": "hyperv-vm",
   "writeSet": {
-    "implementation": ["src/bootstrap/providers/hyperv/hyperv-*.ts"],
+    "implementation": [
+      "src/bootstrap/providers/hyperv/hyperv-*.ts",
+      "src/bootstrap/sqlite/hyperv-runtime-composition.ts"
+    ],
     "tests": ["test/hyperv-*.test.ts"],
     "assets": []
   },

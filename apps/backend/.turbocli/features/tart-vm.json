@@ -3,7 +3,8 @@
   "writeSet": {
     "implementation": [
       "src/bootstrap/providers/tart/*.ts",
-      "src/workflows/recover-execution/tart-recovery.ts"
+      "src/workflows/recover-execution/tart-recovery.ts",
+      "src/bootstrap/sqlite/tart-runtime-composition.ts"
     ],
     "tests": ["test/tart-*.test.ts"],
     "assets": []
