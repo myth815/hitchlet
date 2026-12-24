@@ -10,10 +10,8 @@ import { wakeDemandSql } from "../tickets/placement-conditions.js";
 import { randomUUID } from "node:crypto";
 import {
   AcRecoverySchema,
-  type AcRecovery,
   PowerSettingsSchema,
   WolInterfacesSchema,
-  type WolInterface,
   type DevicePowerAction,
   type PowerSettings,
 } from "@hitchlet/contracts/admin";
@@ -29,6 +27,14 @@ import {
 import { hash } from "../admin-row-values.js";
 import { StorageError, type Storage } from "../index.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
+import type {
+  EnergyOperation,
+  EnergySnapshot,
+  HostPowerStore,
+  PlugRecord,
+  PowerIntent,
+  PowerMaterial,
+} from "@hitchlet/power-control";
 
 // The same projection is compared under the write lock before interruption. It covers
 // children even where their pool belongs to another machine.
@@ -59,65 +65,7 @@ const material = `WITH RECURSIVE
  'retired',EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id)
  ) AS material FROM machines m LEFT JOIN host_enrollments e ON e.machine_id=m.id AND e.device_credential_hash IS NOT NULL WHERE m.id IN root`;
 
-interface PowerMaterial {
-  id: string;
-  version: number;
-  epoch: number;
-  admission: string;
-  usage: string;
-  enrollment: string | null;
-  seen: number | null;
-  boot: string | null;
-  bootSeen: number | null;
-  cutPending: number;
-  idle: number | null;
-  reason: "energy" | "manual" | null;
-  lifecycle: string;
-  review: string | null;
-  reportedAcRecovery: AcRecovery | null;
-  wolInterfaces: WolInterface[] | null;
-  settings: PowerSettings;
-  binding: { id: string; peripheralId: string; deviceId: string } | null;
-  hosts: { mode: string; seen: number | null; presence: string }[];
-  allocations: number;
-  work: number;
-  hold: number;
-  transition: string | null;
-  retired: number;
-}
-
-export interface EnergySnapshot extends PowerMaterial {
-  plug: import("../inventory/smart-plug-store.js").PlugRecord | null;
-  wakePlan: ReturnType<typeof planWakeRoutes>;
-  acPlan: ReturnType<typeof planAcRecovery>;
-  material: string;
-  now: number;
-  online: boolean;
-  protection: "occupied" | "unknown" | null;
-}
-export interface PowerIntent {
-  action: DevicePowerAction;
-  origin: "manual" | "energy" | "demand";
-  boot?: string | null;
-  bindingId?: string | null;
-  ticketId?: string;
-  nodeId?: string;
-}
-export interface EnergyOperation {
-  id: string;
-  machineId: string;
-  state: string;
-  intent: PowerIntent;
-  deadline: number;
-  created: number;
-  accepted: boolean;
-  wanted: boolean;
-  stage: string | null;
-  plugBindingId: string | null;
-  plugDid: string | null;
-}
-
-export class SQLiteEnergyStore {
+export class SQLiteEnergyStore implements HostPowerStore {
   readonly plugs: SQLiteSmartPlugStore;
   constructor(private readonly db: Storage) {
     this.plugs = new SQLiteSmartPlugStore(db);
@@ -189,13 +137,14 @@ export class SQLiteEnergyStore {
         interfaces: WolInterfacesSchema.parse(JSON.parse(row.interfaces)),
       }));
   }
-  async targets() {
-    return this.db.all<{ id: string }>(`SELECT m.id FROM machines m
+  async targets(): Promise<{ id: string }[]> {
+    const rows = await this.db.all<{ id: string }>(`SELECT m.id FROM machines m
    WHERE EXISTS(SELECT 1 FROM machine_plug_bindings b WHERE b.machine_id=m.id) OR
     (NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id) AND json_extract(m.energy_settings_json,'$.energySaving')=1)
     OR EXISTS(SELECT 1 FROM operations o WHERE o.kind='environment.power' AND o.machine_id=m.id AND o.state IN('planned','running','unknown'))`);
+    return rows.map((row) => ({ id: String(row.id) }));
   }
-  async save(s: EnergySnapshot, settings: PowerSettings) {
+  async save(s: EnergySnapshot, settings: PowerSettings): Promise<void> {
     const row = await this.db.run(
       `UPDATE machines SET energy_settings_json=?,energy_idle_since_ms=CASE WHEN json_extract(energy_settings_json,'$.energySaving')=1 AND ? THEN energy_idle_since_ms ELSE NULL END,
      updated_at_ms=max(updated_at_ms,?),version=version+1 WHERE id=? AND version=? AND power_review_id IS NULL
@@ -217,7 +166,7 @@ export class SQLiteEnergyStore {
     operationId: string,
     actor: string,
     now: number,
-  ) {
+  ): Promise<void> {
     try {
       await this.db.batchTransaction([
         {
@@ -260,7 +209,7 @@ export class SQLiteEnergyStore {
       throw error;
     }
   }
-  async idle(s: EnergySnapshot, since: number | null) {
+  async idle(s: EnergySnapshot, since: number | null): Promise<void> {
     if (s.idle === since) return;
     await this.db.run(
       `UPDATE machines SET energy_idle_since_ms=? WHERE id=? AND (${material})=?`,
@@ -271,7 +220,7 @@ export class SQLiteEnergyStore {
     s: EnergySnapshot,
     action: DevicePowerAction,
     origin: "manual" | "energy",
-  ) {
+  ): Promise<string> {
     const id = randomUUID();
     const intent: PowerIntent = {
       action,
@@ -357,12 +306,12 @@ export class SQLiteEnergyStore {
       plugDid: row.plugDid,
     };
   }
-  async dispatch(s: EnergySnapshot, op: EnergyOperation) {
+  async dispatch(s: EnergySnapshot, op: EnergyOperation): Promise<boolean> {
     return this.commitDispatch(s, op, "planned");
   }
   // A relay read or power-on can take seconds. Reuse the dispatch decision
   // after that I/O if a separate WOL packet is still needed.
-  async recheckWake(s: EnergySnapshot, op: EnergyOperation) {
+  async recheckWake(s: EnergySnapshot, op: EnergyOperation): Promise<boolean> {
     return this.commitDispatch(s, op, "running");
   }
   private async commitDispatch(
@@ -434,7 +383,7 @@ export class SQLiteEnergyStore {
   }
   // This must commit before switching AC back on. A lost ON response can then
   // be resolved by reading the original relay, without ever repeating the cut.
-  async recordCut(op: EnergyOperation, now: number) {
+  async recordCut(op: EnergyOperation, now: number): Promise<void> {
     await this.db.batchTransaction([
       {
         kind: "run",
@@ -446,7 +395,11 @@ export class SQLiteEnergyStore {
       this.invalidateBoot(op.machineId, now),
     ]);
   }
-  async receipt(op: EnergyOperation, now: number, accepted: boolean) {
+  async receipt(
+    op: EnergyOperation,
+    now: number,
+    accepted: boolean,
+  ): Promise<void> {
     const wake = op.intent.action === "wake";
     const statements: import("../protocol.js").Statement[] = [
       {
@@ -479,7 +432,7 @@ export class SQLiteEnergyStore {
     state: "failed" | "succeeded" | "cancelled",
     now: number,
     observation?: "online" | "off" | "expected" | "unknown",
-  ) {
+  ): Promise<void> {
     const statements: import("../protocol.js").Statement[] = [
       {
         kind: "run",
@@ -535,7 +488,7 @@ export class SQLiteEnergyStore {
     bindingId: string,
     now: number,
     watts: number | null,
-  ) {
+  ): Promise<void> {
     await this.db.batchTransaction([
       {
         kind: "run",
@@ -550,11 +503,20 @@ export class SQLiteEnergyStore {
       },
     ]);
   }
-  async samples(id: string, since: number) {
+  async samples(
+    id: string,
+    since: number,
+  ): Promise<{ atMs: number; watts: number | null }[]> {
     const rows = await this.db.all<{ at_ms: bigint; watts: number | null }>(
       `SELECT at_ms,watts FROM power_samples p JOIN machine_plug_bindings b ON b.machine_id=p.machine_id AND b.binding_id=p.binding_id WHERE p.machine_id=? AND at_ms>=? ORDER BY at_ms`,
       [id, since],
     );
     return rows.map((r) => ({ atMs: Number(r.at_ms), watts: r.watts }));
+  }
+  async getPlug(peripheralId: string): Promise<PlugRecord> {
+    return this.plugs.get(peripheralId);
+  }
+  async releaseRetiredPlug(machineId: string): Promise<void> {
+    await this.plugs.releaseRetired(machineId);
   }
 }

@@ -1,0 +1,686 @@
+import {
+    acquireClosedFacts,
+    acquireRequestHash,
+    AcquireRequestSchema,
+    type AcquireDecision,
+    type AcquireRejectionCode,
+    type AcquireRequest,
+} from "@hitchlet/contracts";
+import {
+    AcquireClosedError,
+    AcquireRejectedError,
+    AdmissionLimitError,
+    type AdmissionLimit,
+    ApplicationError,
+} from "@hitchlet/contracts/application-errors";
+import { availability } from "@hitchlet/scheduling";
+import type {
+    AcquireOptions,
+    AcquirePreview,
+    AcquireReceipt,
+    AcquireResult,
+    AdmissionCandidate,
+    AdmissionCommitOutcome,
+    AdmissionPersistence,
+    PlacementCandidateFacts,
+    PreparedAdmission,
+    RequestAdmissionPort,
+    TicketApplication,
+    TicketPlacementMatcher,
+} from "@hitchlet/contracts/ticket-admission";
+import type { IssuedTicket } from "@hitchlet/contracts/ticket-lifecycle";
+import {
+    delegationAdmissionKeyPrefix,
+    leaseDeadline,
+    TicketLifecycle,
+} from "@hitchlet/tickets";
+import {
+    prepareAdmission,
+    type AdmissionPreparationOptions,
+} from "./prepare.js";
+export {
+    prepareAdmission,
+    type AdmissionPreparationOptions,
+} from "./prepare.js";
+export type {
+    AcquireOptions,
+    AcquirePreview,
+    AcquireReceipt,
+    AcquireResult,
+    AdmissionCandidate,
+    AdmissionCommitCommand,
+    AdmissionCommitFacts,
+    AdmissionCommitOutcome,
+    AdmissionFactsPort,
+    ConsumerAdmissionFacts,
+    DirectoryAdmissionFact,
+    ImageAdmissionFacts,
+    NetworkAdmissionFacts,
+    PreparedAdmission,
+    RequestAdmissionPort,
+    StorageAdmissionFacts,
+} from "@hitchlet/contracts/ticket-admission";
+
+/** Admission defaults and post-commit notification for an installed Ticket application. */
+export interface TicketApplicationOptions extends AdmissionPreparationOptions
+{
+    /**
+     * Publishes a newly queued Ticket eligible for automatic use.
+     * @param ticketId - Identity of the accepted Ticket.
+     */
+    readonly onQueued: (ticketId: string) => void;
+}
+
+/** Application handling and advisory placement preview, independent of storage technology. */
+export class RequestAdmission implements TicketApplication
+{
+    /**
+     * Uses a prepared request and receipt port for this application.
+     * @param port - Authorization, candidate and transaction operations.
+     */
+    public constructor(private readonly port: RequestAdmissionPort)
+    {
+    }
+
+    /**
+     * Composes admission policy with the installed business ports.
+     * @param store - Current authorization facts and atomic application persistence.
+     * @param matching - Candidate assessment shared with scheduling.
+     * @param options - Clock, IDs, admission defaults and queued notification.
+     * @returns The application and advisory preview operations.
+     */
+    public static from(
+        store: AdmissionPersistence,
+        matching: TicketPlacementMatcher,
+        options: TicketApplicationOptions,
+    ): RequestAdmission
+    {
+        return new RequestAdmission({
+            now: options.now,
+            id: options.id,
+            prepare: (
+                consumerId: string,
+                request: AcquireRequest,
+            ): Promise<PreparedAdmission> =>
+                prepareAdmission(consumerId, request, store, options),
+            receipt: store.admissionReceipt.bind(store),
+            reject: store.rejectApplication.bind(store),
+            withdrawAcquire: store.withdrawAcquire.bind(store),
+            candidates: assessApplication.bind(undefined, matching),
+            commit: (
+                input: Parameters<RequestAdmissionPort["commit"]>[0],
+            ): Promise<AdmissionCommitOutcome> =>
+                store.admit(input.command),
+            queued: options.onQueued,
+        });
+    }
+
+    /**
+     * Records or replays an application under the original consumer key.
+     * @param consumerId - Authenticated consumer making the application.
+     * @param key - Consumer idempotency key.
+     * @param input - Submitted resource requirements and preferences.
+     * @param options - Controls for accepting a new application or replaying an existing one.
+     * @returns Receipt for the accepted Ticket.
+     */
+    public async acquire(
+        consumerId: string,
+        key: string,
+        input: unknown,
+        options: AcquireOptions = {},
+    ): Promise<AcquireResult>
+    {
+        validateAcquireKey(key, options.delegation !== undefined);
+        const request: AcquireRequest = AcquireRequestSchema.parse(
+            input,
+        ) as unknown as AcquireRequest;
+        const automaticLease: boolean = options.automaticLease === true;
+        const receiptOwnerId: string = options.delegation?.issuerId ?? consumerId;
+        const mayReportQuota: boolean = receiptOwnerId === consumerId;
+        const requestHash: string =
+            options.delegation?.requestHash ??
+            acquireRequestHash(request, automaticLease);
+        if (options.replayOnly)
+        {
+            const prior: AcquireReceipt | undefined = await this.port.receipt(
+                receiptOwnerId,
+                key,
+            );
+            if (!prior)
+            {
+                throw new ApplicationError("not_found");
+            }
+            return replay(prior, requestHash);
+        }
+
+        let prepared: PreparedAdmission;
+        try
+        {
+            const prior: AcquireReceipt | undefined = await this.port.receipt(
+                receiptOwnerId,
+                key,
+            );
+            if (prior)
+            {
+                return replay(prior, requestHash);
+            }
+            if ((request.resources.accelerators?.length ?? 0) > 0)
+            {
+                throw new RangeError("Accelerator requests are not supported");
+            }
+            prepared = await this.port.prepare(consumerId, request);
+            const candidates: readonly AdmissionCandidate[] =
+                await this.port.candidates(prepared);
+            if (!candidates.some(candidateEnvironmentMatches))
+            {
+                throw new ApplicationError("environment_unsupported");
+            }
+        }
+        catch (error: unknown)
+        {
+            return this.rejectError(
+                receiptOwnerId,
+                key,
+                requestHash,
+                error,
+                mayReportQuota,
+            );
+        }
+
+        const issued: IssuedTicket = TicketLifecycle.issue(this.port.id());
+        const frozenSelection: Record<string, unknown> = automaticLease
+            ? {
+                ...prepared.frozen,
+                automaticLease,
+                ...(prepared.commitFacts.automaticLeaseHorizonSeconds === undefined
+                    ? {}
+                    : {
+                        automaticLeaseHorizonSeconds:
+                            prepared.commitFacts.automaticLeaseHorizonSeconds,
+                    }),
+            }
+            : prepared.frozen;
+        const queueTimeoutSeconds: number | null =
+            prepared.contract.lease.queueTimeoutSeconds;
+        const maxQueued: number | null = prepared.commitFacts.maxQueued;
+        let committed: AdmissionCommitOutcome;
+        try
+        {
+            committed = await this.port.commit({
+                command: {
+                    consumerId,
+                    receiptOwnerId,
+                    key,
+                    requestHash,
+                    issued,
+                    prepared,
+                    frozenSelection,
+                    ...(request.delegable === true ? { delegable: true } : {}),
+                    ...(options.delegation ? { delegation: options.delegation } : {}),
+                    queueDeadlineMs:
+                        queueTimeoutSeconds === null
+                            ? null
+                            : leaseDeadline(prepared.observedAtMs, queueTimeoutSeconds),
+                },
+            });
+        }
+        catch (error: unknown)
+        {
+            return this.rejectError(
+                receiptOwnerId,
+                key,
+                requestHash,
+                error,
+                mayReportQuota,
+            );
+        }
+        if (committed.kind === "receipt")
+        {
+            return replay(committed.receipt, requestHash);
+        }
+        if (committed.kind === "write_failed")
+        {
+            if (committed.consumerActive === false)
+            {
+                return this.rejectCode(
+                    receiptOwnerId,
+                    key,
+                    requestHash,
+                    "not_found",
+                );
+            }
+            if (
+                maxQueued !== null &&
+                committed.queuedCount !== undefined &&
+                committed.queuedCount >= maxQueued
+            )
+            {
+                return this.rejectCode(
+                    receiptOwnerId,
+                    key,
+                    requestHash,
+                    "queue_limit_exceeded",
+                );
+            }
+            return this.rejectError(
+                receiptOwnerId,
+                key,
+                requestHash,
+                committed.error,
+                mayReportQuota,
+            );
+        }
+        if (automaticLease)
+        {
+            this.port.queued(committed.ticketId);
+        }
+        return {
+            ticketId: committed.ticketId,
+            phase: issued.phase,
+            replayed: false,
+        };
+    }
+
+    /**
+     * Reads the durable decision for an original consumer acquisition key without changing state.
+     * @param consumerId - Authenticated consumer owning the original key.
+     * @param key - Original acquisition idempotency key.
+     * @param requestHash - Canonical original request fingerprint computed by the shared helper.
+     * @returns The original decision, or unknown when no receipt exists for this consumer.
+     */
+    public async lookupAcquire(
+        consumerId: string,
+        key: string,
+        requestHash: string,
+    ): Promise<AcquireDecision>
+    {
+        validateAcquireKey(key, false);
+        const hash: string = validateRequestHash(requestHash);
+        const prior: AcquireReceipt | undefined = await this.port.receipt(
+            consumerId,
+            key,
+        );
+        return prior
+            ? decisionFromReceipt(prior, hash)
+            : { outcome: "unknown", requestHash: hash };
+    }
+
+    /**
+     * Seals an undecided consumer acquisition key as closed, or returns its original decision.
+     * @param consumerId - Authenticated consumer owning the original intent.
+     * @param key - Original acquisition idempotency key.
+     * @param input - Original acquisition request used to recompute its canonical fingerprint.
+     * @returns The accepted, rejected or closed decision; never unknown.
+     */
+    public async withdrawAcquire(
+        consumerId: string,
+        key: string,
+        input: unknown,
+    ): Promise<AcquireDecision>
+    {
+        validateAcquireKey(key, false);
+        const request: AcquireRequest = AcquireRequestSchema.parse(
+            input,
+        ) as unknown as AcquireRequest;
+        const requestHash: string = acquireRequestHash(request, true);
+        const prior: AcquireReceipt | undefined = await this.port.receipt(
+            consumerId,
+            key,
+        );
+        if (prior)
+        {
+            return decisionFromReceipt(prior, requestHash);
+        }
+        const sealed: AcquireReceipt = await this.port.withdrawAcquire(
+            consumerId,
+            key,
+            requestHash,
+            this.port.now(),
+        );
+        return decisionFromReceipt(sealed, requestHash);
+    }
+
+    /**
+     * Evaluates an application without reserving capacity.
+     * @param consumerId - Authenticated consumer making the inquiry.
+     * @param input - Submitted resource requirements and preferences.
+     * @returns An advisory eligibility snapshot.
+     */
+    public async preview(
+        consumerId: string,
+        input: unknown,
+    ): Promise<AcquirePreview>
+    {
+        const request: AcquireRequest = AcquireRequestSchema.parse(
+            input,
+        ) as unknown as AcquireRequest;
+        if ((request.resources.accelerators?.length ?? 0) > 0)
+        {
+            throw new RangeError("Accelerator requests are not supported");
+        }
+        const prepared: PreparedAdmission = await this.port.prepare(
+            consumerId,
+            request,
+        );
+        const candidates: readonly AdmissionCandidate[] =
+            await this.port.candidates(prepared);
+        const eligibleNodeIds: string[] = candidates
+            .filter(hasNoReasonCodes)
+            .map(candidateNodeId);
+        const reasons: Set<string> = new Set<string>();
+        for (const { decision } of candidates)
+        {
+            for (const code of decision.reasonCodes)
+            {
+                reasons.add(code);
+            }
+        }
+        const hasEnvironmentMatch: boolean = candidates.some(candidateEnvironmentMatches);
+        return {
+            observedAtMs: prepared.observedAtMs,
+            capacityGuaranteed: false,
+            availability: availability(
+                hasEnvironmentMatch,
+                eligibleNodeIds.length > 0,
+            ),
+            eligibleNodeIds: [...new Set<string>(eligibleNodeIds)],
+            reasons: [
+                ...(eligibleNodeIds.length
+                    ? []
+                    : reasons.size
+                        ? [...reasons]
+                        : ["no_matching_nodes"]),
+                "Eligibility snapshot only; live aggregate quota and capacity are checked atomically when reserving. No capacity is reserved.",
+            ],
+        };
+    }
+
+    /**
+     * Converts a failed preparation or commit into a recorded rejection.
+     * @param consumerId - Receipt owner for this key.
+     * @param key - Consumer idempotency key.
+     * @param requestHash - Canonical request fingerprint.
+     * @param error - Failure observed during admission.
+     * @param mayReportQuota - Whether limit details may be returned to the applicant.
+     * @returns The replayed rejection result.
+     */
+    private rejectError(
+        consumerId: string,
+        key: string,
+        requestHash: string,
+        error: unknown,
+        mayReportQuota: boolean,
+    ): Promise<AcquireResult>
+    {
+        if (error instanceof AcquireRejectedError)
+        {
+            throw error;
+        }
+        const code: AcquireRejectionCode | undefined = rejectionCode(error);
+        if (!code)
+        {
+            throw error;
+        }
+        return this.rejectCode(
+            consumerId,
+            key,
+            requestHash,
+            code,
+            error instanceof RangeError ? error.message : undefined,
+            mayReportQuota && error instanceof AdmissionLimitError
+                ? error.limit
+                : undefined,
+        );
+    }
+
+    /**
+     * Persists a classified rejection and replays its durable decision.
+     * @param consumerId - Receipt owner for this key.
+     * @param key - Consumer idempotency key.
+     * @param requestHash - Canonical request fingerprint.
+     * @param code - Public rejection code.
+     * @param message - Optional validation message for the replay.
+     * @param admissionLimit - Safe limit feedback to retain with the decision.
+     * @returns The replayed rejection result.
+     */
+    private async rejectCode(
+        consumerId: string,
+        key: string,
+        requestHash: string,
+        code: AcquireRejectionCode,
+        message?: string,
+        admissionLimit?: AdmissionLimit,
+    ): Promise<AcquireResult>
+    {
+        const receipt: AcquireReceipt = await this.port.reject(
+            consumerId,
+            key,
+            requestHash,
+            code,
+            this.port.now(),
+            admissionLimit,
+        );
+        return replay(receipt, requestHash, message);
+    }
+}
+
+/**
+ * Assesses inventory using the same exact accepted selection used later by placement.
+ * @param matching - Candidate discovery and matching operations.
+ * @param application - Original prepared request and frozen authorizations.
+ * @returns Current admission decisions in inventory order.
+ */
+async function assessApplication(
+    matching: TicketPlacementMatcher,
+    application: PreparedAdmission,
+): Promise<readonly AdmissionCandidate[]>
+{
+    const candidates: readonly PlacementCandidateFacts[] =
+        await matching.findCandidates(application.contract, application.versionId);
+    return Promise.all(
+        candidates.map(
+            assessApplicationCandidate.bind(undefined, matching, application),
+        ),
+    );
+}
+
+/**
+ * Applies the shared matching decision to one admission candidate.
+ * @param matching - Candidate assessment operations.
+ * @param application - Original prepared request and frozen authorizations.
+ * @param candidate - One candidate from the authorized inventory.
+ * @returns The current decision for this Node.
+ */
+async function assessApplicationCandidate(
+    matching: TicketPlacementMatcher,
+    application: PreparedAdmission,
+    candidate: PlacementCandidateFacts,
+): Promise<AdmissionCandidate>
+{
+    return {
+        nodeId: candidate.nodeId,
+        decision: await matching.decide(
+            candidate,
+            application.contract,
+            application.networkRevisionId,
+            application.frozen,
+            application.observedAtMs,
+        ),
+    };
+}
+
+/**
+ * Checks whether a candidate environment matches the frozen application.
+ * @param candidate - Prepared candidate decision.
+ * @returns Whether the environment matches.
+ */
+function candidateEnvironmentMatches(candidate: AdmissionCandidate): boolean
+{
+    return candidate.decision.environmentMatches;
+}
+
+/**
+ * Checks whether a candidate has no current eligibility blockers.
+ * @param candidate - Prepared candidate decision.
+ * @returns Whether the candidate has no reason codes.
+ */
+function hasNoReasonCodes(candidate: AdmissionCandidate): boolean
+{
+    return candidate.decision.reasonCodes.length === 0;
+}
+
+/**
+ * Reads the Node identity from a prepared candidate.
+ * @param candidate - Prepared candidate decision.
+ * @returns The candidate Node identifier.
+ */
+function candidateNodeId(candidate: AdmissionCandidate): string
+{
+    return candidate.nodeId;
+}
+
+/**
+ * Validates a consumer acquisition key before any read or seal.
+ * @param key - Original idempotency key.
+ * @param delegated - Whether this call is the delegated-child application path.
+ */
+function validateAcquireKey(key: string, delegated: boolean): void
+{
+    if (
+        !key ||
+        key.length > 200 ||
+        (!delegated && key.startsWith(delegationAdmissionKeyPrefix))
+    )
+    {
+        throw new RangeError("Invalid idempotency key");
+    }
+}
+
+/**
+ * Validates the canonical request fingerprint supplied to a lookup.
+ * @param requestHash - Lowercase SHA-256 hex digest.
+ * @returns The validated digest.
+ */
+function validateRequestHash(requestHash: string): string
+{
+    if (!/^[a-f0-9]{64}$/.test(requestHash))
+    {
+        throw new RangeError("Invalid request hash");
+    }
+    return requestHash;
+}
+
+/**
+ * Projects one durable receipt into the public acquisition decision.
+ * @param row - Receipt stored under the original consumer key.
+ * @param requestHash - Canonical fingerprint recomputed for this query.
+ * @returns Accepted, rejected or closed decision after fingerprint validation.
+ */
+function decisionFromReceipt(
+    row: AcquireReceipt,
+    requestHash: string,
+): AcquireDecision
+{
+    if (row.requestHash !== requestHash)
+    {
+        throw new ApplicationError("idempotency_key_reused");
+    }
+    if (row.closed)
+    {
+        return {
+            outcome: "closed",
+            requestHash,
+            ...acquireClosedFacts(row.closed),
+        };
+    }
+    if (row.ticketId)
+    {
+        return { outcome: "accepted", requestHash, ticketId: row.ticketId };
+    }
+    if (
+        row.rejectedCode &&
+        rejectionCodes.includes(row.rejectedCode as AcquireRejectionCode)
+    )
+    {
+        return {
+            outcome: "rejected",
+            requestHash,
+            code: row.rejectedCode as AcquireRejectionCode,
+            ...(row.admissionLimit === undefined
+                ? {}
+                : { admissionLimit: row.admissionLimit }),
+        };
+    }
+    throw new Error("Idempotent response is incomplete");
+}
+
+/**
+ * Replays a durable receipt as the original accepted or rejected outcome.
+ * @param row - Receipt stored under the original consumer key.
+ * @param requestHash - Canonical fingerprint recomputed for this call.
+ * @param message - Optional validation message for a rejected replay.
+ * @returns The accepted result for a previously recorded Ticket.
+ */
+function replay(
+    row: AcquireReceipt,
+    requestHash: string,
+    message?: string,
+): AcquireResult
+{
+    if (row.requestHash !== requestHash)
+    {
+        throw new ApplicationError("idempotency_key_reused");
+    }
+    if (row.closed)
+    {
+        throw new AcquireClosedError(acquireClosedFacts(row.closed));
+    }
+    if (row.ticketId)
+    {
+        return { ticketId: row.ticketId, phase: "queued", replayed: true };
+    }
+    if (
+        row.rejectedCode &&
+        rejectionCodes.includes(row.rejectedCode as AcquireRejectionCode)
+    )
+    {
+        throw new AcquireRejectedError(
+            row.rejectedCode as AcquireRejectionCode,
+            message,
+            row.admissionLimit,
+        );
+    }
+    if (message)
+    {
+        throw new RangeError(message);
+    }
+    throw new Error("Idempotent response is incomplete");
+}
+
+const rejectionCodes: readonly AcquireRejectionCode[] = [
+    "invalid_request",
+    "environment_unsupported",
+    "not_found",
+    "queue_limit_exceeded",
+];
+
+/**
+ * Classifies an admission failure into a public rejection code.
+ * @param error - Failure observed during preparation or commit.
+ * @returns The matching rejection code, if the failure is classified.
+ */
+function rejectionCode(error: unknown): AcquireRejectionCode | undefined
+{
+    if (error instanceof RangeError)
+    {
+        return "invalid_request";
+    }
+    if (
+        error instanceof ApplicationError &&
+        rejectionCodes.includes(error.code as AcquireRejectionCode)
+    )
+    {
+        return error.code as AcquireRejectionCode;
+    }
+    return undefined;
+}

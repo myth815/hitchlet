@@ -30,6 +30,67 @@ const empty = (): JournalData => ({
   allocations: {},
 });
 
+const DAY_MS = 86400000;
+const COMMAND_RECEIPT_RETENTION_MS = 7 * DAY_MS;
+const ALLOCATION_RETENTION_MS = 8 * DAY_MS;
+
+function parseJournal(raw: unknown): JournalData {
+  if (!raw || typeof raw !== "object") throw new Error("invalid journal");
+  const value = raw as Partial<JournalData>;
+  if (
+    !Number.isSafeInteger(value.controllerEpoch) ||
+    !value.commands ||
+    !value.allocations ||
+    typeof value.commands !== "object" ||
+    typeof value.allocations !== "object"
+  )
+    throw new Error("invalid journal");
+  return value as JournalData;
+}
+
+function pruneJournal(data: JournalData, now: number): void {
+  for (const [id, entry] of Object.entries(data.commands))
+    if (
+      entry.result &&
+      entry.result.status !== "unknown" &&
+      entry.notAfterMs !== undefined &&
+      entry.notAfterMs + COMMAND_RECEIPT_RETENTION_MS < now
+    )
+      delete data.commands[id];
+  for (const [id, allocation] of Object.entries(data.allocations))
+    if (
+      allocation.state === "removed" &&
+      allocation.retainUntilMs !== undefined &&
+      allocation.retainUntilMs < now &&
+      !Object.values(data.commands).some(
+        (c) =>
+          c.allocationId === id && (!c.result || c.result.status === "unknown"),
+      )
+    )
+      delete data.allocations[id];
+}
+
+async function writeJournal(path: string, data: JournalData): Promise<void> {
+  const temp = `${path}.tmp`;
+  const file = await open(temp, "w", 0o600);
+  try {
+    await file.writeFile(JSON.stringify(data));
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  await rename(temp, path);
+  // Windows does not support opening a directory handle with this fs API.
+  // File fsync + rename still run; NTFS/power-loss durability is not qualified.
+  if (process.platform === "win32") return;
+  const directory = await open(dirname(path), "r");
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
+}
+
 /** A small fsync + rename journal, protected by the process-wide serial queue. */
 export class FileJournal {
   private data: JournalData = empty();
@@ -66,24 +127,7 @@ export class FileJournal {
   async save(): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     this.prune(Date.now());
-    const temp = `${this.path}.tmp`;
-    const file = await open(temp, "w", 0o600);
-    try {
-      await file.writeFile(JSON.stringify(this.data));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temp, this.path);
-    // Windows does not support opening a directory handle with this fs API.
-    // File fsync + rename still run; NTFS/power-loss durability is not qualified.
-    if (process.platform === "win32") return;
-    const directory = await open(dirname(this.path), "r");
-    try {
-      await directory.sync();
-    } finally {
-      await directory.close();
-    }
+    await writeJournal(this.path, this.data);
   }
 
   setEpoch(epoch: number): void {
@@ -98,49 +142,21 @@ export class FileJournal {
   setAllocation(id: string, value: Allocation): void {
     this.data.allocations[id] = {
       ...value,
-      retainUntilMs: Date.now() + 8 * 86400000,
+      retainUntilMs: Date.now() + ALLOCATION_RETENTION_MS,
     };
   }
 
   /** Completed command receipts outlive their deadlines by seven days.
    * Unknown commands and active/revoked allocation fences are never aged out. */
   prune(now: number): void {
-    for (const [id, entry] of Object.entries(this.data.commands))
-      if (
-        entry.result &&
-        entry.result.status !== "unknown" &&
-        entry.notAfterMs !== undefined &&
-        entry.notAfterMs + 7 * 86400000 < now
-      )
-        delete this.data.commands[id];
-    for (const [id, allocation] of Object.entries(this.data.allocations))
-      if (
-        allocation.state === "removed" &&
-        allocation.retainUntilMs !== undefined &&
-        allocation.retainUntilMs < now &&
-        !Object.values(this.data.commands).some(
-          (c) =>
-            c.allocationId === id &&
-            (!c.result || c.result.status === "unknown"),
-        )
-      )
-        delete this.data.allocations[id];
+    pruneJournal(this.data, now);
   }
 
   private async load(): Promise<void> {
     try {
-      const raw: unknown = JSON.parse(await readFile(this.path, "utf8"));
-      if (!raw || typeof raw !== "object") throw new Error("invalid journal");
-      const value = raw as Partial<JournalData>;
-      if (
-        !Number.isSafeInteger(value.controllerEpoch) ||
-        !value.commands ||
-        !value.allocations ||
-        typeof value.commands !== "object" ||
-        typeof value.allocations !== "object"
-      )
-        throw new Error("invalid journal");
-      this.data = value as JournalData;
+      this.data = parseJournal(
+        JSON.parse(await readFile(this.path, "utf8")) as unknown,
+      );
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw new Error("Runtime Agent journal is invalid; refusing to start");

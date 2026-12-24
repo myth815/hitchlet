@@ -3,16 +3,14 @@ import {
   isFixedCommandTimeout,
   runFixedCommand,
 } from "./command-exec.js";
-import { createHash } from "node:crypto";
 import type { RuntimeNetworkPlan } from "@hitchlet/contracts/internal";
 import {
   runtimeNetworkRulesMaterial,
   type RuntimeNetworkRuleSet,
 } from "@hitchlet/runtime-client/iptables-rules";
 import { canonicalRuntimeNetworkValue } from "@hitchlet/contracts/internal";
+import { runtimeNetworkRulesetHash } from "./network.js";
 
-const digest = (value: unknown): string =>
-  `sha256:${createHash("sha256").update(canonicalRuntimeNetworkValue(value)).digest("hex")}`;
 export type Rule = readonly string[];
 export type RuleSet = RuntimeNetworkRuleSet;
 
@@ -59,7 +57,7 @@ export class IptablesFirewall implements Firewall {
     bridge: string,
     gateway: string,
   ): Promise<string> {
-    const expected = this.expectedHash(plan);
+    const expected = runtimeNetworkRulesetHash(plan);
     if (expected !== plan.expectedRulesetHash)
       throw new Error("Ruleset hash does not match normalized policy material");
     const rules = compileRules(plan, bridge, gateway);
@@ -80,7 +78,7 @@ export class IptablesFirewall implements Firewall {
     bridge: string,
     gateway: string,
   ): Promise<string | null> {
-    const expected = this.expectedHash(plan);
+    const expected = runtimeNetworkRulesetHash(plan);
     if (expected !== plan.expectedRulesetHash) return null;
     const rules = compileRules(plan, bridge, gateway);
     try {
@@ -110,7 +108,7 @@ export class IptablesFirewall implements Firewall {
       canonicalRuntimeNetworkValue(normalizeRuleSet(rules.rules))
     )
       throw new Error("Revocation rules readback mismatch");
-    return digest(runtimeNetworkRulesMaterial(plan, true));
+    return runtimeNetworkRulesetHash(plan, true);
   }
 
   async remove(
@@ -120,10 +118,6 @@ export class IptablesFirewall implements Firewall {
   ): Promise<void> {
     const rules = compileRules(plan, bridge, gateway, true);
     await this.runner.removeOwned(rules);
-  }
-
-  private expectedHash(plan: RuntimeNetworkPlan): string {
-    return digest(runtimeNetworkRulesMaterial(plan));
   }
 
   private async install(set: RuleSet): Promise<void> {

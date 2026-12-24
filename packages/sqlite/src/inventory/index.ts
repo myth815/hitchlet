@@ -9,4 +9,4 @@ export { SQLiteEngineDeploymentStore } from "./engine-deployment-store.js";
 export { SQLiteEngineEnvironmentStore } from "./engine-environment-store.js";
 export { SQLiteEngineRetirementStore } from "./engine-retirement-store.js";
 export { SQLiteVmEngineSetupStore } from "./vm-engine-setup-store.js";
-export * from "./smart-plug-store.js";
+export { SQLiteSmartPlugStore } from "./smart-plug-store.js";

@@ -64,7 +64,7 @@ import {
 const imageCacheAvailable =
   "NOT EXISTS(SELECT 1 FROM image_caches ev JOIN image_artifacts ea ON ea.id=ev.image_artifact_id JOIN image_artifacts target ON target.id=? AND target.content_digest=ea.content_digest WHERE ev.node_id=? AND ev.observed_state='evicting')";
 
-export interface ReservationWrite {
+interface ReservationWrite {
   readonly allocationId: string;
   readonly claimId: string;
   readonly leaseId: string;

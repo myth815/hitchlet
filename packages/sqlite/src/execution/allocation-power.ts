@@ -1,10 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { vmAllocationIdentitySchema } from "@hitchlet/contracts/internal";
-import type { InstancePowerAction } from "@hitchlet/contracts/admin";
+import {
+  InstancePowerActionSchema,
+  type InstancePowerAction,
+} from "@hitchlet/contracts/admin";
 import {
   ApplicationError,
   notFound,
 } from "@hitchlet/contracts/application-errors";
+import type { InstancePowerState } from "@hitchlet/environments";
+import type {
+  AllocationPowerTarget,
+  InstancePowerStore,
+  PendingInstancePower,
+} from "@hitchlet/power-control";
 import { hash } from "../admin-row-values.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import type { Storage } from "../index.js";
@@ -34,15 +43,12 @@ SELECT a.id,a.machine_id,a.node_id,a.generation,a.control_version,a.purpose,a.ru
  JOIN provider_connection_revisions frozen ON frozen.id=o.connection_revision_id AND frozen.connection_id=pc.id AND frozen.verified_runtime_identity_id=r.id
  JOIN installations i ON i.singleton=1
  JOIN resolved_provision_contracts res ON res.id=a.resolved_provision_contract_id AND res.node_id=n.id
- WHERE a.id=? AND a.desired_state='present' AND a.cleanup_status='running' AND a.purpose<>'validation'
- AND json_extract(n.config_json,'$.executionMode')=n.backend_kind
- AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=a.machine_id AND retired_at_ms IS NOT NULL)`;
-export type AllocationPowerTarget = Awaited<
-  ReturnType<SQLiteAllocationPower["target"]>
->;
-export class SQLiteAllocationPower {
+  WHERE a.id=? AND a.desired_state='present' AND a.cleanup_status='running' AND a.purpose<>'validation'
+  AND json_extract(n.config_json,'$.executionMode')=n.backend_kind
+  AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=a.machine_id AND retired_at_ms IS NOT NULL)`;
+export class SQLiteAllocationPower implements InstancePowerStore {
   constructor(private readonly db: Storage) {}
-  async target(id: string) {
+  async target(id: string): Promise<AllocationPowerTarget> {
     const r = await this.db.get(targetSql, [id, id]);
     if (!r) throw notFound();
     const identity = vmAllocationIdentitySchema.parse({
@@ -91,7 +97,10 @@ export class SQLiteAllocationPower {
           : null,
     };
   }
-  async revalidate(target: AllocationPowerTarget, action: InstancePowerAction) {
+  async revalidate(
+    target: AllocationPowerTarget,
+    action: InstancePowerAction,
+  ): Promise<void> {
     const current = await this.target(target.identity.allocationId);
     if (
       JSON.stringify(current) !== JSON.stringify(target) ||
@@ -99,7 +108,10 @@ export class SQLiteAllocationPower {
     )
       throw new ApplicationError("conflict");
   }
-  async begin(t: AllocationPowerTarget, action: InstancePowerAction) {
+  async begin(
+    t: AllocationPowerTarget,
+    action: InstancePowerAction,
+  ): Promise<string> {
     const id = randomUUID(),
       now = Date.now();
     const intent = JSON.stringify({
@@ -132,7 +144,7 @@ export class SQLiteAllocationPower {
     if (!result.changes) throw new ApplicationError("conflict");
     return id;
   }
-  async finish(id: string, state: "running" | "stopped" | "partial" | null) {
+  async finish(id: string, state: InstancePowerState | null): Promise<void> {
     const now = Date.now();
     await this.db.batchTransaction([
       {
@@ -158,8 +170,8 @@ export class SQLiteAllocationPower {
         : []),
     ]);
   }
-  async unresolved() {
-    return this.db.all<{
+  async unresolved(): Promise<PendingInstancePower[]> {
+    const rows = await this.db.all<{
       id: string;
       allocation_id: string;
       step_key: string;
@@ -168,8 +180,57 @@ export class SQLiteAllocationPower {
     }>(
       `SELECT id,allocation_id,step_key,deadline_ms,intent_json FROM operations WHERE allocation_id IS NOT NULL AND kind='environment.power' AND state IN ('running','unknown')`,
     );
+    return rows.map((row): PendingInstancePower => {
+      if (
+        typeof row.id !== "string" ||
+        !row.id.length ||
+        typeof row.allocation_id !== "string" ||
+        !row.allocation_id.length
+      )
+        throw new Error("Invalid pending power operation");
+      const rawDeadline: unknown = row.deadline_ms;
+      const deadlineMs =
+        typeof rawDeadline === "bigint" || typeof rawDeadline === "number"
+          ? Number(rawDeadline)
+          : Number.NaN;
+      if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 0)
+        throw new Error("Invalid pending power deadline");
+      let intent: unknown;
+      try {
+        intent = JSON.parse(row.intent_json);
+      } catch {
+        throw new Error("Invalid pending power intent");
+      }
+      if (
+        typeof intent !== "object" ||
+        intent === null ||
+        Array.isArray(intent)
+      )
+        throw new Error("Invalid pending power intent");
+      const stored = intent as Record<string, unknown>;
+      const action = InstancePowerActionSchema.parse(stored.action);
+      const identity = vmAllocationIdentitySchema.parse(stored.identity);
+      const nativeIds = stored.nativeIds;
+      if (
+        !Array.isArray(nativeIds) ||
+        !nativeIds.length ||
+        !nativeIds.every(
+          (nativeId): nativeId is string =>
+            typeof nativeId === "string" && nativeId.length > 0,
+        )
+      )
+        throw new Error("Invalid pending power native identities");
+      return {
+        id: row.id,
+        allocationId: row.allocation_id,
+        action,
+        deadlineMs,
+        identity,
+        nativeIds,
+      };
+    });
   }
-  async fail(id: string) {
+  async fail(id: string): Promise<void> {
     await this.db.run(
       `UPDATE operations SET state='failed',updated_at_ms=${sqliteCurrentTimeMs},version=version+1 WHERE id=? AND state IN('running','unknown')`,
       [id],

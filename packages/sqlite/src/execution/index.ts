@@ -14,7 +14,4 @@ export {
 } from "./runtime-bindings.js";
 
 export { SQLiteLeaseMemory } from "./lease-memory.js";
-export {
-  SQLiteAllocationPower,
-  type AllocationPowerTarget,
-} from "./allocation-power.js";
+export { SQLiteAllocationPower } from "./allocation-power.js";

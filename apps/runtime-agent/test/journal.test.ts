@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, it } from "vitest";
@@ -55,6 +55,23 @@ it("expires completed receipts but preserves unknown effects and active/revoked 
     const reopened = new FileJournal(join(dir, "journal.json"));
     await reopened.initialize();
     expect(reopened.commandMap.unknown).toBeDefined();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("refuses to start from an invalid journal", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hitchlet-journal-invalid-"));
+  try {
+    const path = join(dir, "journal.json");
+    await writeFile(path, JSON.stringify({ controllerEpoch: 1 }));
+    await expect(new FileJournal(path).initialize()).rejects.toThrow(
+      "Runtime Agent journal is invalid; refusing to start",
+    );
+    await writeFile(path, "{not-json");
+    await expect(new FileJournal(path).initialize()).rejects.toThrow(
+      "Runtime Agent journal is invalid; refusing to start",
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

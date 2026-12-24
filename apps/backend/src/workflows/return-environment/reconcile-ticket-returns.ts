@@ -1,45 +1,75 @@
-import type { TicketReturnOperations } from "@hitchlet/contracts/ticket-return";
-import {
-  SQLiteHitchletTicketLedger,
-  SQLiteTicketReturnEvidenceSource,
-} from "@hitchlet/sqlite/tickets";
+import type { TicketCommand } from "@differentiableai/foundation/tickets";
+import type {
+  TicketBranchReturnStore,
+  TicketReturnEvidenceSource,
+  TicketReturnLedger,
+  TicketReturnOperations,
+} from "@hitchlet/contracts/ticket-return";
 import {
   FoundationTicketReturnReconciler,
+  TicketDeadlineService,
   TicketReturns,
+  type TicketDeadlineConflict,
+  type TicketDeadlineStore,
+  type TicketLifecycleEvents,
 } from "@hitchlet/tickets";
-import type { Storage } from "@hitchlet/sqlite";
-import { TicketDeadlines } from "../../bootstrap/tickets/ticket-deadlines.js";
-import { type TicketLifecycleEvents } from "@hitchlet/tickets";
+import type {
+  HitchletLeaseContract,
+  LeaseContractEvidence,
+  LeaseContractScope,
+} from "@hitchlet/tickets/contract";
+
+/** Command for a committed Hitchlet Ticket, validated by Foundation. */
+type TicketReturnCommand = TicketCommand<
+  LeaseContractScope,
+  LeaseContractEvidence
+>;
+
+/** Inputs and adapter ports needed to assemble the Ticket return workflow. */
+export interface TicketReturnsDependencies {
+  /** Controller clock returning Unix milliseconds. */
+  readonly now: () => number;
+  /** Cleanup operation identifier source. */
+  readonly id: () => string;
+  /** Optional wake-up for durable termination. */
+  readonly events: TicketLifecycleEvents | undefined;
+  /** Durable deadline operations for due Tickets and terminal cleanup intents. */
+  readonly deadlineStore: TicketDeadlineStore;
+  /** Classifies expected lost compare-and-set races from the deadline store. */
+  readonly isDeadlineConflict: TicketDeadlineConflict;
+  /** Original Foundation ledger used to recall and settle contracts. */
+  readonly ledger: TicketReturnLedger<
+    HitchletLeaseContract,
+    TicketReturnCommand
+  >;
+  /** Durable terminations and verified cleanup evidence. */
+  readonly evidence: TicketReturnEvidenceSource;
+  /** Delegated branch closures and operational termination writes. */
+  readonly branches: TicketBranchReturnStore;
+}
 
 /**
- * Composes the Ticket return workflow with its durable evidence and ledger.
- * @param storage - Controller ledger shared by the two services.
- * @param now - Controller clock.
- * @param id - Cleanup operation identifier source.
- * @param events - Optional wake-up for durable termination.
+ * Composes the Ticket return workflow with its injected deadline, ledger, evidence and branch ports.
+ * @param dependencies - Controller clock, identifiers, notifications and durable adapters.
  * @returns The assembled return workflow.
  */
 export function createTicketReturns(
-  storage: Storage,
-  now: () => number,
-  id: () => string,
-  events: TicketLifecycleEvents | undefined,
+  dependencies: TicketReturnsDependencies,
 ): TicketReturnOperations {
-  const deadlines: TicketDeadlines = new TicketDeadlines(
-    storage,
-    now,
-    id,
-    events,
+  const deadlines: TicketDeadlineService = new TicketDeadlineService(
+    dependencies.deadlineStore,
+    dependencies.now,
+    dependencies.id,
+    dependencies.events,
+    dependencies.isDeadlineConflict,
   );
-  const returnEvidence: SQLiteTicketReturnEvidenceSource =
-    new SQLiteTicketReturnEvidenceSource(storage);
   const reconciliation: FoundationTicketReturnReconciler =
     new FoundationTicketReturnReconciler(
-      new SQLiteHitchletTicketLedger(storage, now),
-      returnEvidence,
-      returnEvidence,
-      now,
-      id,
+      dependencies.ledger,
+      dependencies.evidence,
+      dependencies.branches,
+      dependencies.now,
+      dependencies.id,
     );
   return new TicketReturns(
     {
@@ -50,7 +80,7 @@ export function createTicketReturns(
       reconcileTerminations:
         reconciliation.reconcileTerminations.bind(reconciliation),
     },
-    now,
-    id,
+    dependencies.now,
+    dependencies.id,
   );
 }

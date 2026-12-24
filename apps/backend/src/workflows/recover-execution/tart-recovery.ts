@@ -1,20 +1,31 @@
-import type { BackendOperationWorker as OperationWorker } from "../provision-environment/operation-coordination.js";
-import type { LeaseService } from "../../bootstrap/tickets/leases.js";
-import type { TicketService } from "../../bootstrap/tickets/tickets.js";
-import { reconcileTicketScheduling } from "../../entrypoints/background/controller-lanes.js";
+/** Durable execution operations used by the recovery scheduling pass. */
+interface RecoveryWorkerPort {
+  reconcileBeforeScheduling(
+    onValidationFailure?: (error: unknown) => void,
+  ): Promise<number>;
+  reconcileScheduledWork(
+    onValidationFailure?: (error: unknown) => void,
+  ): Promise<number>;
+  reconcileOperations(): Promise<number>;
+}
+
+/** Ticket placement operation used while starting a scheduling pass. */
+interface TicketReservationPort {
+  reserveNext(): Promise<unknown>;
+}
+
+/** Pending lease decisions reconciled once during startup recovery. */
+interface LeaseReconciliationPort {
+  reconcilePending(): Promise<unknown>;
+}
 
 /** Keeps startup replay on the main lane and delays new reservations until it settles. */
 export function createTartRecoveryTick(input: {
-  worker: Pick<
-    OperationWorker,
-    | "reconcileBeforeScheduling"
-    | "reconcileScheduledWork"
-    | "reconcileOperations"
-  >;
-  tickets: Pick<TicketService, "reserveNext">;
-  leases: Pick<LeaseService, "reconcilePending">;
+  worker: RecoveryWorkerPort;
+  tickets: TicketReservationPort;
+  leases: LeaseReconciliationPort;
   onValidationFailure?: (error: unknown) => void;
-}) {
+}): () => Promise<void> {
   let initialRecoveryComplete = false;
   let running = false;
   return async () => {
@@ -26,11 +37,11 @@ export function createTartRecoveryTick(input: {
         await input.leases.reconcilePending();
         initialRecoveryComplete = true;
       }
-      await reconcileTicketScheduling(
-        input.worker,
-        input.tickets,
-        input.onValidationFailure,
-      );
+      await input.worker.reconcileScheduledWork(input.onValidationFailure);
+      for (let index = 0; index < 32; index += 1) {
+        if (!(await input.tickets.reserveNext())) break;
+      }
+      await input.worker.reconcileOperations();
     } finally {
       running = false;
     }

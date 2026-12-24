@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { acquireRequestHash, type AcquireRequest } from "@hitchlet/contracts";
 import { AcquireClosedError } from "@hitchlet/contracts/application-errors";
-import { RequestAdmission } from "@hitchlet/tickets";
+import { RequestAdmission } from "@hitchlet/ticket-admission";
 import { openStorage, type Storage } from "@hitchlet/sqlite";
 import type { SqlValue } from "@hitchlet/sqlite/protocol";
 import { pruneHistory } from "../src/maintenance/history-retention.js";

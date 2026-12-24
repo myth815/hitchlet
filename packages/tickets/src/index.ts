@@ -1,18 +1,4 @@
 export {
-  RequestAdmission,
-  type TicketApplicationOptions,
-} from "./admission/index.js";
-export { TicketCandidateMatcher } from "./admission/matching.js";
-export {
-  TicketScheduler,
-  type TicketSchedulerOptions,
-} from "./admission/scheduler.js";
-export {
-  NoMatchingEnvironmentError,
-  normalizeAcquireRequest,
-  type AcquireNormalizationContext,
-} from "./policy/admission.js";
-export {
   leaseDeadline,
   terminalReasonFor,
   type TerminalDecision,
@@ -36,4 +22,3 @@ export {
   type TicketLifecycleEventSource,
 } from "./lifecycle/events.js";
 export { TicketDelegations } from "./lifecycle/delegations.js";
-export { PlatformTicketAdmission } from "./admission/placed-platform-ticket.js";

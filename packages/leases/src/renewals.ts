@@ -150,10 +150,6 @@ export class LeaseService implements LeaseOperations
         }
 
         const decisionDeadline: number = Math.min(expiresAt, renewalLimit, now + 10_000, initial && claimBy !== null ? claimBy : Infinity);
-        if (now >= decisionDeadline)
-        {
-            throw conflict("renewal_deadline_expired");
-        }
 
         const renewalId: string = this.id();
         const outcome: RenewalSubmission = await this.store.propose({

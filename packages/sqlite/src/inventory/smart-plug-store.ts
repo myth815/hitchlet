@@ -7,18 +7,14 @@ import {
 import {
   PlugListSchema,
   PlugScanSettingsSchema,
+  WolInterfacesSchema,
   type PlugScanSettings,
   type PlugBinding,
-  type SmartPlug,
 } from "@hitchlet/contracts/admin";
+import type { PlugRecord } from "@hitchlet/power-control";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
 
-export type PlugRecord = Omit<SmartPlug, "credential" | "selectable"> & {
-  secretRef: string | null;
-  fingerprint: string | null;
-  revision: number;
-};
 const pending = `SELECT o.id FROM operations o WHERE o.machine_id=b.machine_id AND o.kind='environment.power'
  AND o.state IN ('running','unknown')
  AND (o.step_key<>'wake' OR o.state='running')
@@ -281,7 +277,7 @@ export class SQLiteSmartPlugStore {
     await this.commit(steps);
   }
   async peers(site: string, exclude: string | null) {
-    return this.db.all<{
+    const rows = await this.db.all<{
       id: string;
       name: string;
       interfaces: string;
@@ -297,5 +293,11 @@ export class SQLiteSmartPlugStore {
  AND NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id)`,
       [exclude, site],
     );
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      seenAtMs: Number(row.seen),
+      interfaces: WolInterfacesSchema.parse(JSON.parse(row.interfaces)),
+    }));
   }
 }

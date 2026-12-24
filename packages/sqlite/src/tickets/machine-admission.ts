@@ -211,7 +211,10 @@ export async function loadMachineAdmission(
         const rootLimit = MachineResourcesSchema.safeParse(
           node.config?.rootCapacityLimit,
         );
-        const disk = node.config.executionMode === "docker" ? undefined : maintenance?.runtimeDisks[node.id];
+        const disk =
+          node.config.executionMode === "docker"
+            ? undefined
+            : maintenance?.runtimeDisks[node.id];
         const diskFresh =
           disk && disk.observedAtMs <= now && disk.observedAtMs + 30_000 >= now;
         const diskIssue =
@@ -276,9 +279,10 @@ export async function loadMachineAdmission(
   };
 }
 
-export function machineAdmissionFence(
-  snapshot: MachineAdmissionSnapshot,
-): Statement {
+export function machineAdmissionFence(snapshot: {
+  readonly material: string;
+  readonly context: MachineAdmissionContext;
+}): Statement {
   return {
     kind: "run",
     sql: `UPDATE machines SET version=version WHERE id=? AND (${materialSql})=?`,
