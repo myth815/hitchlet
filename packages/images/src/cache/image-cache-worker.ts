@@ -429,13 +429,14 @@ export class ImageCacheWorker
             );
             return "deferred";
         }
-        await withOperationClaim(async (): Promise<void> =>
+        const renewPull: () => Promise<void> = async (): Promise<void> =>
         {
             if (!(await this.store.assertCurrent(operation)))
             {
                 throw new ImageCachePortError("engine_unavailable", "Image pull owner was superseded");
             }
-        }, (signal: AbortSignal) => this.provider.pullPinned(operation, signal), this.stop);
+        };
+        await withOperationClaim(renewPull, (signal: AbortSignal) => this.provider.pullPinned(operation, signal), this.stop);
         if (!(await this.store.assertCurrent(operation)))
         {
             return "deferred";

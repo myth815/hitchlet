@@ -52,6 +52,7 @@ export interface AllocationAttempt
     readonly attemptCount: number;
     /** Whether this claim requires a durable create ownership journal. */
     readonly requiresCreateJournal: boolean;
+    /** Keeps the original claim live during a long-running native provision. */
     readonly renewWhileProvisioning?: boolean;
     /** Number of attempts after which to inspect, or null for journal-driven recovery. */
     readonly createAttemptLimit: number | null;
@@ -83,16 +84,19 @@ export interface AllocationAttemptEffects
 
     /**
      * Revalidates and renews the existing ownership fence without extending the original deadline.
+     * @returns The current ownership receipt.
      */
     renew(): Promise<unknown>;
 
     /**
      * Performs or reconciles the original provision operation.
+     * @param signal - Cancellation of the active native operation.
      */
     provision(signal?: AbortSignal): Promise<void>;
 
     /**
      * Inspects actual resources after reaching the provider attempt budget.
+     * @param signal - Cancellation of the active inspection.
      */
     inspectExhaustedProvision(signal?: AbortSignal): Promise<void>;
 
@@ -271,6 +275,7 @@ export async function recoverExhaustedProvision(
  * Selects another provision attempt or an inspection of the exhausted attempt.
  * @param effects - Current attempt's actual provider work.
  * @param attempt - Frozen capabilities and attempt count recorded by the durable claim.
+ * @param signal - Cancellation of the active native operation.
  */
 async function provisionOrInspect(effects: AllocationAttemptEffects, attempt: AllocationAttempt, signal?: AbortSignal): Promise<void>
 {

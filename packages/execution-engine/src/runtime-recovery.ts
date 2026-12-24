@@ -107,7 +107,11 @@ export interface RuntimeRecoveryEffects
      * @returns Semantic claim facts, or undefined when another worker owns it.
      */
     claim(candidate: IntegrityAuditCandidate): Promise<IntegrityAuditClaim | undefined>;
-    /** Revalidates the exact Docker audit, independently of the original create. */
+    /**
+     * Revalidates the exact Docker audit, independently of the original create.
+     * @param claim - Current audit owner and revision.
+     * @returns The renewed claim expiry in epoch milliseconds.
+     */
     renewDockerAudit?(claim: IntegrityAuditClaim): Promise<number>;
     /**
      * Builds the frozen plan from the claimed allocation facts.
@@ -398,15 +402,29 @@ function inspectAllocation(plan: ProvisionPlan, claim: IntegrityAuditClaim, effe
     const observation: ProvisionPlan = { ...plan, executionPhase: "observe", integritySnapshot: claim.integritySnapshot };
     if (claim.docker)
     {
-        const renew = effects.renewDockerAudit;
-        if (!renew) throw new Error("Docker observation requires the current audit claim");
-        const renewObservation=()=>renew(claim);
-        return withOperationClaim(renewObservation, async signal =>
+        const renew: RuntimeRecoveryEffects["renewDockerAudit"] = effects.renewDockerAudit;
+        if (!renew)
         {
-            const result = await effects.inspect({ ...observation, deadlineMs: null, observationClaim:{renew:renewObservation,signal} });
+            throw new Error("Docker observation requires the current audit claim");
+        }
+        const renewObservation: () => Promise<number> = renew.bind(undefined, claim);
+        return withOperationClaim(renewObservation, inspectClaimed, effects.stop);
+
+        /**
+         * Reads native evidence only while the original claim remains current.
+         * @param signal - Cancellation of this observation.
+         * @returns The original provider evidence.
+         */
+        async function inspectClaimed(signal: AbortSignal): Promise<Inspection>
+        {
+            const result: Inspection = await effects.inspect({
+                ...observation,
+                deadlineMs: null,
+                observationClaim: { renew: renewObservation, signal },
+            });
             signal.throwIfAborted();
             return result;
-        }, effects.stop);
+        }
     }
     return effects.inspect({ ...observation, deadlineMs: effects.now() + 15_000 });
 }

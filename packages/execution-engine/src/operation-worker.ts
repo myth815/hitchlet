@@ -208,7 +208,10 @@ export class OperationWorker
         worked++;
       }
     }
-    if (!this.options.integrityLane) worked += await this.reconcileIntegrityAudits();
+    if (!this.options.integrityLane)
+    {
+      worked += await this.reconcileIntegrityAudits();
+    }
     return worked;
   }
   /**
@@ -346,6 +349,7 @@ export class OperationWorker
    * @param op - Claimed operation.
    * @param operationId - Original provision identity.
    * @param token - Current owner token.
+   * @param signal - Cancellation of the original provision.
    */
   private async provisionClaimed(
     op: ClaimedOperation,
@@ -357,7 +361,14 @@ export class OperationWorker
     await this.provision(op, await this.provisionPlan(op, operationId, token, signal), token);
   }
 
-  /** Resolves the frozen plan and, when installed, its current renewable ownership. */
+  /**
+   * Resolves the frozen plan and, when installed, its current renewable ownership.
+   * @param op - Claimed operation.
+   * @param operationId - Original provision identity.
+   * @param token - Current owner token.
+   * @param signal - Cancellation of the original provision.
+   * @returns Plan with the current provision claim when available.
+   */
   private async provisionPlan(op: ClaimedOperation, operationId: string, token: string, signal?: AbortSignal): Promise<ProvisionPlan>
   {
     const plan: ProvisionPlan = await this.planner.resolve(op, operationId);
@@ -421,6 +432,7 @@ export class OperationWorker
    * Reconciles a provision that reached its normal attempt limit by observing native resources.
    * @param op - Claimed operation.
    * @param token - Current owner token.
+   * @param signal - Cancellation of the original inspection.
    */
   private async inspectExhaustedProvision(
     op: ClaimedOperation,

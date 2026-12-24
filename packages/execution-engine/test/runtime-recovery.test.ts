@@ -109,26 +109,30 @@ it("keeps a slow Docker audit under its original owner while other audits comple
     vi.useFakeTimers();
     const dockerClaim: IntegrityAuditClaim={...claim,docker:true};
     const other: IntegrityAuditClaim={...claim,operationId:"other"};
-    const controller=new AbortController();
-    const entered=Promise.withResolvers<AbortSignal>();
-    const f=fixture({
+    const controller: AbortController = new AbortController();
+    const entered: PromiseWithResolvers<AbortSignal> = Promise.withResolvers<AbortSignal>();
+    const f: ReturnType<typeof fixture> = fixture({
         stop:controller.signal,
         dueCandidates:vi.fn(async()=>[candidate,{operationId:other.operationId,operationVersion:4}]),
         claim:vi.fn(async item=>item.operationId===candidate.operationId?dockerClaim:other),
         renewDockerAudit:vi.fn(async()=>Date.now()+30_000),
-        inspect:vi.fn(async current=>
+        inspect: vi.fn(async (current: ProvisionPlan): Promise<Inspection> =>
         {
-            if (!current.observationClaim) return present;
+            if (!current.observationClaim)
+            {
+                return present;
+            }
             expect(current.deadlineMs).toBeNull();
-            const {signal}=current.observationClaim;
+            const signal: AbortSignal = current.observationClaim.signal;
             entered.resolve(signal);
-            return new Promise<Inspection>((_,reject)=>signal.addEventListener("abort",()=>reject(signal.reason),{once:true}));
+            return new Promise<Inspection>((_resolve: (value: Inspection) => void, reject: (reason: unknown) => void) =>
+                signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
         }),
     });
     try
     {
-        const work=reconcileRuntimeIntegrity(f.effects);
-        const signal=await entered.promise;
+        const work: Promise<number> = reconcileRuntimeIntegrity(f.effects);
+        const signal: AbortSignal = await entered.promise;
         await vi.advanceTimersByTimeAsync(21_000);
         expect(signal.aborted).toBe(false);
         expect(f.effects.renewDockerAudit).toHaveBeenCalledTimes(3);

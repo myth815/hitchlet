@@ -194,7 +194,14 @@ export interface OperationWorkerStore extends OperationRetryStore
    */
   claimIntegrityAudit(input: AuditClaim): Promise<ClaimedIntegrityAudit | undefined>;
 
-  /** Renews the current Docker read-only audit on its original allocation. */
+  /**
+   * Renews the current Docker read-only audit on its original allocation.
+   * @param operationId - Audited operation.
+   * @param token - Original audit owner.
+   * @param version - Claimed revision.
+   * @param now - Controller clock in epoch milliseconds.
+   * @returns The renewed claim expiry in epoch milliseconds.
+   */
   renewDockerIntegrityAudit(operationId: string, token: string, version: number, now: number): Promise<number>;
 
   /**
@@ -238,6 +245,7 @@ export interface OperationWorkerStore extends OperationRetryStore
    * @param token - Current owner token.
    * @param version - Claimed operation version.
    * @param now - Current controller time in epoch milliseconds.
+   * @returns The renewed claim expiry in epoch milliseconds.
    */
   assertProvisionActive(operationId: string, token: string, version: number, now: number): Promise<number>;
 

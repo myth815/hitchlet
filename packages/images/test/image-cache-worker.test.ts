@@ -38,11 +38,15 @@ async function reconcilesAnAdmittedPinnedImagePull(): Promise<void>
         deleteImageId: null,
     };
     let pulled: boolean = false;
-    let renewals = 0;
+    let renewals: number = 0;
     let readyRecorded: boolean = false;
     const store: ImageCacheOperationStore = {
         claimDue: async (): Promise<readonly ClaimedImageCacheOperation[]> => [operation],
-        assertCurrent: async (): Promise<boolean> => { renewals++; return true; },
+        assertCurrent: async (): Promise<boolean> =>
+        {
+            renewals++;
+            return true;
+        },
         pullAllowed: async (): Promise<boolean> => true,
         evictionBlock: async (): Promise<undefined> => undefined,
         recordReady: async (): Promise<boolean> =>
@@ -68,9 +72,9 @@ async function reconcilesAnAdmittedPinnedImagePull(): Promise<void>
             }
             : { presence: "absent" },
         verifyRegistryManifest: async (): Promise<void> => undefined,
-        pullPinned: async (_, signal): Promise<void> =>
+        pullPinned: async (_operation: ClaimedImageCacheOperation, signal: AbortSignal): Promise<void> =>
         {
-            await new Promise<void>((resolve) => setTimeout(resolve,305_000));
+            await new Promise<void>((resolve: () => void) => setTimeout(resolve, 305_000));
             signal.throwIfAborted();
             pulled = true;
         },
@@ -85,14 +89,14 @@ async function reconcilesAnAdmittedPinnedImagePull(): Promise<void>
     vi.useFakeTimers();
     try
     {
-        const work=worker.reconcile();
+        const work: ReturnType<ImageCacheWorker["reconcile"]> = worker.reconcile();
         await vi.advanceTimersByTimeAsync(305_000);
         await expect(work).resolves.toEqual({
-        claimed: 1,
-        succeeded: 1,
-        deferred: 0,
-    });
-    expect(pulled).toBe(true);
+            claimed: 1,
+            succeeded: 1,
+            deferred: 0,
+        });
+        expect(pulled).toBe(true);
         expect(readyRecorded).toBe(true);
         expect(renewals).toBeGreaterThan(30);
     }
