@@ -1,7 +1,16 @@
 {
   "id": "session-transport",
   "writeSet": {
-    "implementation": ["src/session.ts", "src/transport.ts", "src/response.ts"],
+    "implementation": [
+      "src/session.ts",
+      "src/transport.ts",
+      "src/response.ts",
+      "src/request.ts",
+      "src/recovery.ts",
+      "src/timeout.ts",
+      "src/auth.ts",
+      "src/event-stream.ts"
+    ],
     "tests": [
       "test/session.test.ts",
       "test/response.test.ts",

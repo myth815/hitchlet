@@ -4,17 +4,23 @@
     "implementation": [
       "src/ImageSetup.tsx",
       "src/AdminPanel.tsx",
-      "src/ValidationEvidence.tsx"
+      "src/ValidationEvidence.tsx",
+      "src/ArtifactSourcesWorkspace.tsx",
+      "src/ArtifactSourceSettings.tsx",
+      "src/artifact-source-errors.ts"
     ],
-    "tests": ["src/AdminPanel.test.tsx"],
+    "tests": [
+      "src/AdminPanel.test.tsx",
+      "src/ArtifactSourcesWorkspace.test.tsx",
+      "src/Management.test.tsx",
+      "src/ImageSetup.test.tsx",
+      "src/ValidationEvidence.test.tsx"
+    ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/gui test src/AdminPanel.test.tsx src/Management.test.tsx"
-    },
-    {
-      "command": "pnpm --filter @hitchlet/backend test test/admin.test.ts test/image-cache-worker.test.ts"
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/AdminPanel.test.tsx src/ArtifactSourcesWorkspace.test.tsx src/Management.test.tsx src/ImageSetup.test.tsx src/ValidationEvidence.test.tsx"
     }
   ]
 }

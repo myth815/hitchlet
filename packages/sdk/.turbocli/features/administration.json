@@ -1,7 +1,7 @@
 {
   "id": "administration",
   "writeSet": {
-    "implementation": ["src/admin.ts"],
+    "implementation": ["src/admin.ts", "src/admin-*.ts"],
     "tests": ["test/admin.test.ts", "test/power.test.ts"],
     "assets": []
   },

@@ -3,12 +3,17 @@
   "writeSet": {
     "implementation": [
       "src/ManagementConsole.tsx",
-      "src/management-prepared.ts"
+      "src/management-prepared.ts",
+      "src/ControllerAddressSettings.tsx",
+      "src/PublicCloudPanel.tsx",
+      "src/EventUpdates.tsx"
     ],
-    "tests": [],
+    "tests": ["src/Management.test.tsx"],
     "assets": []
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/gui test src/Management.test.tsx" }
+    {
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/Management.test.tsx"
+    }
   ]
 }

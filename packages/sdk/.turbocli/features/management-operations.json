@@ -1,11 +1,19 @@
 {
   "id": "management-operations",
   "writeSet": {
-    "implementation": ["src/management.ts"],
+    "implementation": [
+      "src/management.ts",
+      "src/artifact-sources.ts",
+      "src/lease-monitoring.ts",
+      "src/system-profiles.ts",
+      "src/remote.ts"
+    ],
     "tests": [],
     "assets": []
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/sdk test test/management.test.ts" }
+    {
+      "command": "pnpm --filter @hitchlet/sdk test test/management.test.ts"
+    }
   ]
 }

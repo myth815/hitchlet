@@ -1,11 +1,13 @@
 {
   "id": "resource-inventory",
   "writeSet": {
-    "implementation": ["src/inventory.ts"],
+    "implementation": ["src/inventory.ts", "src/inventory-*.ts"],
     "tests": [],
     "assets": []
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/sdk test test/management.test.ts" }
+    {
+      "command": "pnpm --filter @hitchlet/sdk test test/management.test.ts"
+    }
   ]
 }

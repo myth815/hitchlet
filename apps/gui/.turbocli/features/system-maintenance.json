@@ -1,11 +1,23 @@
 {
   "id": "system-maintenance",
   "writeSet": {
-    "implementation": ["src/SystemPanel.tsx"],
-    "tests": ["src/SystemPanel.test.tsx"],
-    "assets": []
+    "implementation": [
+      "src/SystemPanel.tsx",
+      "src/LeasePerformance.tsx",
+      "src/SystemPerformance.tsx",
+      "src/ProfileHeading.tsx",
+      "src/ProfileTimeRange.tsx"
+    ],
+    "tests": [
+      "src/SystemPanel.test.tsx",
+      "src/LeasePerformance.test.tsx",
+      "src/SystemPerformance.test.tsx"
+    ],
+    "assets": ["src/lease-monitoring.css"]
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/gui test src/SystemPanel.test.tsx" }
+    {
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/SystemPanel.test.tsx src/LeasePerformance.test.tsx src/SystemPerformance.test.tsx"
+    }
   ]
 }

@@ -1,0 +1,19 @@
+{
+  "id": "remote-sessions",
+  "writeSet": {
+    "tests": ["src/RemoteWorkspace.test.tsx"],
+    "assets": ["src/remote-workspace.css"],
+    "implementation": [
+      "src/RemoteWorkspace.tsx",
+      "src/DeviceRemoteDesktop.tsx",
+      "src/RemoteSessionLabel.tsx",
+      "src/remote-clients.ts",
+      "src/remote-session-tabs.ts"
+    ]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/RemoteWorkspace.test.tsx"
+    }
+  ]
+}

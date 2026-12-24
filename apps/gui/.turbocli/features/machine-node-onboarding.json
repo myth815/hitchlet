@@ -1,11 +1,30 @@
 {
   "id": "machine-node-onboarding",
   "writeSet": {
-    "implementation": ["src/InventorySetup.tsx"],
-    "tests": [],
+    "implementation": [
+      "src/InventorySetup.tsx",
+      "src/HostEnrollmentPanel.tsx",
+      "src/MachineEnginesPanel.tsx",
+      "src/EngineRetirementPanel.tsx",
+      "src/EngineEnvironmentPanel.tsx",
+      "src/HostConfiguration.tsx",
+      "src/HostSettingTabs.tsx",
+      "src/VmDeviceTransportPanel.tsx",
+      "src/engine-deployment-issues.ts",
+      "src/HostInformation.tsx",
+      "src/OsInformationSection.tsx"
+    ],
+    "tests": [
+      "src/HostEnrollmentPanel.test.tsx",
+      "src/MachineEnginesPanel.test.tsx",
+      "src/VmDeviceTransportPanel.test.tsx",
+      "src/Management.test.tsx"
+    ],
     "assets": []
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/gui test src/Management.test.tsx" }
+    {
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/HostEnrollmentPanel.test.tsx src/MachineEnginesPanel.test.tsx src/VmDeviceTransportPanel.test.tsx src/Management.test.tsx"
+    }
   ]
 }

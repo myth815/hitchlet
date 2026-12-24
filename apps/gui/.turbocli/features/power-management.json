@@ -1,13 +1,24 @@
 {
   "id": "power-management",
   "writeSet": {
-    "implementation": ["src/PowerPanel.tsx", "src/PowerExecutionPanel.tsx"],
-    "tests": ["src/PowerPanel.test.tsx", "src/PowerExecutionPanel.test.tsx"],
-    "assets": []
+    "implementation": [
+      "src/DevicePowerControls.tsx",
+      "src/PowerSettings.tsx",
+      "src/DeviceBudgetSettings.tsx",
+      "src/WolSettings.tsx",
+      "src/SmartPlugs.tsx"
+    ],
+    "tests": [
+      "src/DevicePowerControls.test.tsx",
+      "src/SmartPlugs.test.tsx",
+      "src/DeviceBudgetSettings.test.tsx",
+      "src/PowerSettings.test.tsx"
+    ],
+    "assets": ["src/smart-plugs.css"]
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/gui test src/PowerPanel.test.tsx src/PowerExecutionPanel.test.tsx"
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/DevicePowerControls.test.tsx src/SmartPlugs.test.tsx src/DeviceBudgetSettings.test.tsx src/PowerSettings.test.tsx"
     }
   ]
 }

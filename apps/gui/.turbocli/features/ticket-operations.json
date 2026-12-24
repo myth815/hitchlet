@@ -1,11 +1,17 @@
 {
   "id": "ticket-operations",
   "writeSet": {
-    "implementation": ["src/ManagementTickets.tsx", "src/DailyNodeActions.tsx"],
-    "tests": [],
+    "implementation": [
+      "src/ManagementTickets.tsx",
+      "src/ResourceTicketRecords.tsx",
+      "src/DailyNodeActions.tsx"
+    ],
+    "tests": ["src/ManagementTickets.test.tsx", "src/Management.test.tsx"],
     "assets": []
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/gui test src/Management.test.tsx" }
+    {
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/ManagementTickets.test.tsx src/Management.test.tsx"
+    }
   ]
 }

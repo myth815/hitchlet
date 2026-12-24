@@ -1,0 +1,22 @@
+{
+  "id": "resource-topology",
+  "writeSet": {
+    "tests": ["src/resource-topology.test.tsx", "src/Management.test.tsx"],
+    "assets": ["src/resource-topology.css", "src/architecture-badge.css"],
+    "implementation": [
+      "src/ResourceTopologyCanvas.tsx",
+      "src/TopologyResourceInspector.tsx",
+      "src/ResourceInspector.tsx",
+      "src/resource-topology-model.ts",
+      "src/resource-node-display.ts",
+      "src/AllocationInformation.tsx",
+      "src/ResourcePlatformIcon.tsx",
+      "src/ArchitectureBadge.tsx"
+    ]
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/resource-topology.test.tsx src/Management.test.tsx"
+    }
+  ]
+}

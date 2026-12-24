@@ -1,9 +1,14 @@
 {
   "id": "ticket-lifecycle",
   "writeSet": {
-    "implementation": ["src/tickets.ts", "examples/resumable-tenant.mjs"],
+    "implementation": [
+      "src/tickets.ts",
+      "src/ticket-*.ts",
+      "src/consumer-tickets.ts",
+      "src/consumer-ticket-*.ts"
+    ],
     "tests": ["test/client.test.ts", "test/console.test.ts"],
-    "assets": []
+    "assets": ["examples/resumable-tenant.mjs"]
   },
   "testEntries": [
     {
