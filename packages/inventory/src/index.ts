@@ -50,3 +50,4 @@ export {
 } from "./engine-deployment.js";
 export * from "./smart-plugs.js";
 export { projectMachineEngines, type EngineInventoryNode } from "./machine-engines.js";
+export type { VmBindingWitness, VmDeviceAdoption, VmDeviceBindings } from "./vm-device-bindings.js";
