@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
-import { buildApp } from "../src/bootstrap/app.js";
+import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import {
   SQLiteHyperVAdminStore,

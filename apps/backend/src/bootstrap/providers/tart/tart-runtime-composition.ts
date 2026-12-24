@@ -2,7 +2,7 @@ import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 import {
   AllocationCreateCalls,
   createOperationWorker,
-} from "../operation-worker.js";
+} from "../../sqlite/operation-worker.js";
 import { createLeaseService } from "../../sqlite/leases.js";
 import { createTicketService } from "../../sqlite/tickets.js";
 import { type TicketLifecycleEvents } from "@hitchlet/tickets";

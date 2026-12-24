@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { buildApp, type AppRuntime } from "../../src/bootstrap/app.js";
+import { buildApp } from "../../src/bootstrap/storage.js";
 import type { Config } from "../../src/bootstrap/config.js";
 import { createLegacyTicketProtocolFixture } from "./legacy-ticket-fixture-routes.js";
 
@@ -11,16 +11,10 @@ import { createLegacyTicketProtocolFixture } from "./legacy-ticket-fixture-route
  */
 export function buildLegacyTicketFixtureApp(
   config: Config,
-  runtime: AppRuntime = {},
+  runtime: Parameters<typeof buildApp>[1],
 ): Promise<FastifyInstance> {
   return buildApp(config, {
     ...runtime,
-    ...(runtime.storage
-      ? {
-          ticketProtocolFixture: createLegacyTicketProtocolFixture(
-            runtime.storage,
-          ),
-        }
-      : {}),
+    ticketProtocolFixture: createLegacyTicketProtocolFixture(runtime.storage),
   });
 }

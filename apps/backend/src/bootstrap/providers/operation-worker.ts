@@ -1,20 +1,12 @@
 import { HyperVUbuntuReclamation } from "@hitchlet/environments";
 import { DeliverEnvironment } from "@hitchlet/environment-lifecycle";
-import { randomUUID } from "node:crypto";
 import { ImageValidationService } from "@hitchlet/images";
-import {
-  SQLiteHyperVUbuntuStore,
-  SQLiteOperationStore,
-} from "@hitchlet/sqlite/execution";
-import { SQLiteValidationStore } from "@hitchlet/sqlite/images";
-import { admissionOpen } from "../../workflows/maintain-controller/maintenance.js";
-import type { Storage } from "@hitchlet/sqlite";
-import { createTicketReturns } from "../sqlite/ticket-returns.js";
+import type { TicketReturnOperations } from "@hitchlet/contracts/ticket-return";
+import type { ImageValidationStore } from "@hitchlet/images";
+import type { HyperVUbuntuReclamationStore } from "@hitchlet/environments";
+import type { OperationWorkerDependencies } from "@hitchlet/execution-engine";
 import type { ExecutionSelection } from "@hitchlet/execution-engine";
-import {
-  createAttemptLimit,
-  executionCreateJournalPolicy,
-} from "./execution-registry.js";
+import { createAttemptLimit } from "./execution-registry.js";
 import {
   OperationWorker,
   type OperationWorkerOptions,
@@ -32,51 +24,46 @@ import {
   OperationLifecycleCoordinator,
 } from "../../workflows/provision-environment/operation-coordination.js";
 
-export { AllocationCreateCalls } from "@hitchlet/execution-engine";
-
-interface BackendOperationWorkerOptions extends OperationWorkerOptions {
-  readonly storage: Storage;
+export interface BackendOperationWorkerOptions extends OperationWorkerOptions {
   readonly events?: TicketLifecycleEvents;
   readonly enabledExecutionMode?: ExecutionSelection;
 }
 
 /**
  * Wires the backend's execution and lifecycle adapters to the operation worker.
- * @param options - Composition settings and the active storage adapter.
+ * @param options - Execution and lifecycle options.
+ * @param ports - The current installation's durable operations and evidence.
  * @returns The worker used by the backend's execution and recovery lanes.
  */
-export function createOperationWorker(
+export function composeOperationWorker(
   options: BackendOperationWorkerOptions,
+  ports: {
+    store: OperationWorkerDependencies["store"] &
+      ConstructorParameters<typeof OperationLifecycleCoordinator>[0];
+    validations: ImageValidationStore &
+      OperationWorkerDependencies["validations"] & {
+        prepareVerifiedCleanup: ConstructorParameters<
+          typeof OperationLifecycleCoordinator
+        >[1];
+      };
+    ubuntu: HyperVUbuntuReclamationStore;
+    ticketReturns: TicketReturnOperations;
+    canAdmit: OperationWorkerDependencies["canAdmit"];
+  },
 ): BackendOperationWorker {
   const {
-    storage,
     enabledExecutionMode,
     events,
     ...workerOptions
   }: BackendOperationWorkerOptions = options;
   const clock: () => number = options.now ?? Date.now;
-  const store: SQLiteOperationStore = new SQLiteOperationStore(
-    storage,
-    executionCreateJournalPolicy,
-  );
-  const ubuntu: HyperVUbuntuReclamation = new HyperVUbuntuReclamation(
-    new SQLiteHyperVUbuntuStore(storage),
-  );
-  const validations: SQLiteValidationStore = new SQLiteValidationStore(
-    storage,
-    clock,
-  );
+  const { store, validations, ticketReturns, canAdmit } = ports;
+  const ubuntu = new HyperVUbuntuReclamation(ports.ubuntu);
   const validationService: ImageValidationService = new ImageValidationService(
     validations,
     clock,
     undefined,
     enabledExecutionMode,
-  );
-  const ticketReturns = createTicketReturns(
-    storage,
-    clock,
-    options.id ?? randomUUID,
-    events,
   );
   const lifecycle = new OperationLifecycleCoordinator(
     store,
@@ -98,8 +85,7 @@ export function createOperationWorker(
         lifecycle.finishEnvironmentCleanup.bind(lifecycle),
       reportResourceLost: ticketReturns.reportResourceLost.bind(ticketReturns),
     },
-    canAdmit: (nodeId: string): Promise<boolean> =>
-      admissionOpen(storage, nodeId),
+    canAdmit,
     createAttemptLimit,
     providerFailure,
   });

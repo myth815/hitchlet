@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { buildApp } from "../src/bootstrap/app.js";
+import { createHttpApp as buildApp } from "../src/entrypoints/http/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 let temporaryDirectory: string | undefined;
 afterEach(async () => {

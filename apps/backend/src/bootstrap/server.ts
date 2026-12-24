@@ -1,63 +1,21 @@
-import { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
-import { DeviceChannels } from "./device-channels.js";
-import { DeviceDockerChannels } from "./providers/runtime/device-docker-channels.js";
-import { createDockerExecution } from "./providers/runtime/docker-runtime.js";
-import { DockerSshConnections } from "./providers/runtime/docker-connections.js";
-import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
-import {
-  recoveryControlsReady,
-  replaceRuntimeDiskObservations,
-} from "@hitchlet/sqlite/maintenance";
-import { SQLiteInstallationStore } from "@hitchlet/sqlite";
-import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
-import {
-  ConsoleCredentialStore,
-  SQLiteConsoleCredentialIdempotencyStore,
-} from "@hitchlet/sqlite/access";
-import { createHyperVExecutionComposition } from "./providers/hyperv/hyperv-runtime-composition.js";
-import { hyperVRuntimeFactsForRevision } from "./providers/runtime/runtime-credentials.js";
+import { openController } from "./storage.js";
+import type { DockerSshConnections } from "./providers/runtime/docker-connections.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
-import { MaintenanceService } from "../workflows/maintain-controller/maintenance.js";
-import {
-  runtimeClient,
-  tartRuntimeFactsForRevision,
-} from "./providers/runtime/runtime-credentials.js";
+import { runtimeClient } from "./providers/runtime/runtime-credentials.js";
 import { backgroundFailureLogFields } from "./logging/background-failures.js";
 import { ObservationWorkers } from "../entrypoints/background/observation-workers.js";
 import { RotatingLog } from "./logging/rotating-log.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { ConsoleCredentialService } from "@hitchlet/access";
-import { LeaseTiming } from "@hitchlet/leases";
-import {
-  createHyperVCredentialExecutor,
-  createHyperVConsoleExecutor,
-} from "./providers/hyperv/hyperv-console.js";
-import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
-import { openStorage } from "@hitchlet/sqlite";
-import { createOperationWorker } from "./providers/operation-worker.js";
 import { AllocationCreateCalls } from "@hitchlet/execution-engine";
-import { createConsumerTicketLifecycle } from "./sqlite/consumer-ticket-lifecycle.js";
-import { createLeaseService } from "./sqlite/leases.js";
 import { TicketLifecycleEvent, TicketLifecycleEvents } from "@hitchlet/tickets";
-import { createTicketService } from "./sqlite/tickets.js";
 import { createTartRecoveryTick } from "../workflows/recover-execution/tart-recovery.js";
 import { PersistentSimulator } from "./providers/simulator.js";
-import { LocalSecretStore } from "./local-secret-store.js";
-import {
-  attachDockerToolPack,
-  detachDockerToolPack,
-  resolveDockerToolPack,
-} from "./providers/runtime/runtime-tool-packs.js";
-import type { ToolPackRuntimeTarget } from "@hitchlet/tooling";
-import { createTartExecutionComposition } from "./providers/tart/tart-runtime-composition.js";
 import { ExecutionProviderDispatcher } from "@hitchlet/execution-engine";
 import type { ExecutionMode } from "@hitchlet/execution-engine";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
-import { AdminService } from "../workflows/manage-platform/inventory-admin.js";
 import { ImageCacheWorker } from "@hitchlet/images";
-import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
 import { DockerImageCacheProvider } from "@hitchlet/provider-docker/cache";
 import type { ExecutionPort } from "@hitchlet/execution-contract";
 import { ControllerBackgroundLoops } from "../entrypoints/background/controller-lanes.js";
@@ -69,33 +27,38 @@ import {
 
 const closeHyperVTransports: Array<() => Promise<void>> = [];
 const closeNativeObservations: Array<() => Promise<void>> = [];
+const config = loadConfig(process.env);
+const ticketEvents = new TicketLifecycleEvents();
+const controller = await openController(config, ticketEvents);
+const {
+  installations,
+  maintenance,
+  devices,
+  tenant,
+  execution,
+  observations,
+  secrets,
+} = controller;
+const { admin, directDocker } = devices;
+const { imageCacheStore, runtimeBindings } = observations;
+const {
+  createOperationWorker,
+  createDockerExecution,
+  createTartExecutionComposition,
+} = execution;
+const {
+  createTicketService,
+  createLeaseService,
+  createConsumerTicketLifecycle,
+} = tenant;
+
 function composeHyperV(
-  options: Parameters<typeof createHyperVExecutionComposition>[0],
+  options: Parameters<typeof execution.createHyperVExecutionComposition>[0],
 ) {
-  const composition = createHyperVExecutionComposition(options);
+  const composition = execution.createHyperVExecutionComposition(options);
   closeHyperVTransports.push(composition.close);
   return composition;
 }
-const config = loadConfig(process.env);
-const storage = await openStorage(config.DATA_DIR);
-const installations = new SQLiteInstallationStore(storage);
-const runtimeBindings = new SQLiteRuntimeBindings(storage);
-const imageCacheStore = new SQLiteImageCacheStore(storage);
-const ticketEvents: TicketLifecycleEvents = new TicketLifecycleEvents();
-const maintenance = new MaintenanceService(
-  storage,
-  config.DATA_DIR,
-  {
-    lowWaterMiB: config.DISK_LOW_WATER_MIB,
-    reserveMiB: config.DISK_RESERVE_MIB,
-  },
-  Date.now,
-  undefined,
-  {
-    dailyCopies: config.BACKUP_DAILY_COPIES,
-    weeklyCopies: config.BACKUP_WEEKLY_COPIES,
-  },
-);
 await maintenance.sampleDisk();
 const logStream = new RotatingLog(
   join(config.DATA_DIR, "logs"),
@@ -107,7 +70,7 @@ logStream.on("error", () => {
 });
 let maintenanceRunning: Promise<unknown> | undefined;
 let lastRetentionAt = 0;
-let consoleCredentials: ConsoleCredentialService | undefined;
+const consoleCredentials = controller.consoleCredentials;
 const maintenanceTick = () => {
   if (!maintenanceRunning)
     maintenanceRunning = (async () => {
@@ -137,42 +100,13 @@ const maintenanceTick = () => {
 };
 const maintenanceTimer = setInterval(maintenanceTick, 5_000);
 maintenanceTimer.unref();
-const controlsReady = await recoveryControlsReady(storage);
-const secrets = config.HITCHLET_SECRET_KEY_FILE
-  ? await LocalSecretStore.open(
-      config.DATA_DIR,
-      config.HITCHLET_SECRET_KEY_FILE,
-    )
-  : undefined;
-const deviceChannels = new DeviceChannels();
-const deviceVmRuntime = new DeviceVmRuntime(storage, deviceChannels);
-const deviceDockerChannels = new DeviceDockerChannels(deviceChannels);
-const directDocker = secrets
-  ? new DockerSshConnections(
-      storage,
-      secrets,
-      undefined,
-      deviceDockerChannels,
-      { devices: deviceVmRuntime },
-    )
-  : undefined;
-consoleCredentials = secrets
-  ? new ConsoleCredentialService(
-      new ConsoleCredentialStore(storage),
-      new SQLiteConsoleCredentialIdempotencyStore(storage),
-      new SQLiteLeaseAccessReadStore(storage),
-      secrets,
-      createHyperVCredentialExecutor(storage, secrets, deviceVmRuntime),
-      new LeaseTiming(),
-      config.HITCHLET_CONSOLE_PASSWORDS,
-    )
-  : undefined;
+const controlsReady = await controller.recoveryControlsReady();
 let recoveryState: "ready" | "recovering" | "unavailable" = controlsReady
   ? "ready"
   : "recovering";
 const cleanupLane = new AbortController();
 let backgroundLoops: ControllerBackgroundLoops | undefined;
-let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+let app: Awaited<ReturnType<typeof controller.http>> | undefined;
 
 /**
  * Reports an image retry failure without changing the health of Ticket scheduling.
@@ -205,7 +139,6 @@ try {
       };
     if (secrets) {
       configuredExecutions.docker = createDockerExecution(
-        storage,
         secrets,
         Number(installation.controllerEpoch),
         requireDockerSsh(),
@@ -215,16 +148,14 @@ try {
         },
       );
       configuredExecutions.tart = createTartExecutionComposition({
-        devices: deviceVmRuntime,
-        storage,
+        devices: devices.deviceVmRuntime,
         secrets,
         installationId: installation.installationId,
         controllerEpoch: Number(installation.controllerEpoch),
         enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       }).execution;
       configuredExecutions.hyperv = composeHyperV({
-        devices: deviceVmRuntime,
-        storage,
+        devices: devices.deviceVmRuntime,
         secrets,
         installationId: installation.installationId,
         controllerEpoch: Number(installation.controllerEpoch),
@@ -234,7 +165,6 @@ try {
     const worker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
       events: ticketEvents,
-      storage,
       execution: new ExecutionProviderDispatcher(
         configuredExecutions,
         configuredExecutionModes(config.EXECUTION_MODE),
@@ -244,13 +174,12 @@ try {
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     });
     const tickets = createTicketService({
-      storage,
       installationId: installation.installationId,
       controllerEpoch: Number(installation.controllerEpoch),
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     });
-    const leases = createLeaseService(storage);
-    const consumerLifecycle = createConsumerTicketLifecycle(storage, leases);
+    const leases = createLeaseService();
+    const consumerLifecycle = createConsumerTicketLifecycle(leases);
     await tickets.refreshSimulatorFixtureObservation();
     await worker.reconcileBeforeScheduling(reportValidationRetryFailure);
     await leases.reconcilePending();
@@ -314,17 +243,7 @@ try {
         "Installation is not initialized. Initialize the control ledger before starting Docker mode.",
       );
     const epoch = Number(installation.controllerEpoch);
-    const admin = new AdminService(
-      storage,
-      Date.now,
-      (versionRef) => secrets.get(versionRef),
-      (input) => tartRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
-      configuredExecutionModes(config.EXECUTION_MODE),
-      (input) => hyperVRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
-      directDocker ? (revisionId) => directDocker.probe(revisionId) : undefined,
-    );
-    const execution = createDockerExecution(
-      storage,
+    const dockerExecution = createDockerExecution(
       secrets,
       epoch,
       requireDockerSsh(),
@@ -335,18 +254,16 @@ try {
     );
     const configuredExecutions: Partial<Record<ExecutionMode, ExecutionPort>> =
       {
-        docker: execution,
+        docker: dockerExecution,
         tart: createTartExecutionComposition({
-          devices: deviceVmRuntime,
-          storage,
+          devices: devices.deviceVmRuntime,
           secrets,
           installationId: installation.installationId,
           controllerEpoch: epoch,
           enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
         }).execution,
         hyperv: composeHyperV({
-          devices: deviceVmRuntime,
-          storage,
+          devices: devices.deviceVmRuntime,
           secrets,
           installationId: installation.installationId,
           controllerEpoch: epoch,
@@ -380,7 +297,6 @@ try {
       cleanupLane: cleanupLane.signal,
       integrityLane: cleanupLane.signal,
       events: ticketEvents,
-      storage,
       execution: dispatchedExecution,
       observations: integrityObservations,
       installationId: installation.installationId,
@@ -388,13 +304,12 @@ try {
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     });
     const tickets = createTicketService({
-      storage,
       installationId: installation.installationId,
       controllerEpoch: epoch,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     });
-    const leases = createLeaseService(storage);
-    const consumerLifecycle = createConsumerTicketLifecycle(storage, leases);
+    const leases = createLeaseService();
+    const consumerLifecycle = createConsumerTicketLifecycle(leases);
     let mainWorkHealthy = false;
     let cleanupWorkHealthy = false;
     let intentWorkHealthy = false;
@@ -454,7 +369,7 @@ try {
           };
         }
       }
-      await replaceRuntimeDiskObservations(storage, disks);
+      await observations.replaceDisks(disks);
     };
     backgroundLoops = new ControllerBackgroundLoops({
       refreshObservations: () =>
@@ -502,8 +417,8 @@ try {
                 : kind === "integrity"
                   ? "Native allocation integrity observation failed"
                   : kind === "cleanup"
-                  ? "Docker allocation cleanup reconciliation failed"
-                  : "Docker reconciliation failed",
+                    ? "Docker allocation cleanup reconciliation failed"
+                    : "Docker reconciliation failed",
         );
       },
     });
@@ -526,8 +441,7 @@ try {
         ? composeHyperV
         : createTartExecutionComposition
     )({
-      devices: deviceVmRuntime,
-      storage,
+      devices: devices.deviceVmRuntime,
       secrets,
       integrityLane: cleanupLane.signal,
       events: ticketEvents,
@@ -535,16 +449,10 @@ try {
       controllerEpoch: epoch,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       otherExecutionProviders: {
-        docker: createDockerExecution(
-          storage,
-          secrets,
-          epoch,
-          requireDockerSsh(),
-          {
-            lowWaterMiB: config.DISK_LOW_WATER_MIB,
-            reserveMiB: config.DISK_RESERVE_MIB,
-          },
-        ),
+        docker: createDockerExecution(secrets, epoch, requireDockerSsh(), {
+          lowWaterMiB: config.DISK_LOW_WATER_MIB,
+          reserveMiB: config.DISK_RESERVE_MIB,
+        }),
         ...(config.SIMULATOR_DATA_DIR
           ? {
               simulator: new PersistentSimulator(config.SIMULATOR_DATA_DIR),
@@ -553,16 +461,7 @@ try {
       },
     });
     const { worker, tickets, leases } = composition;
-    const consumerLifecycle = createConsumerTicketLifecycle(storage, leases);
-    const admin = new AdminService(
-      storage,
-      Date.now,
-      (versionRef) => secrets.get(versionRef),
-      (input) => tartRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
-      configuredExecutionModes(config.EXECUTION_MODE),
-      (input) => hyperVRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
-      directDocker ? (revisionId) => directDocker.probe(revisionId) : undefined,
-    );
+    const consumerLifecycle = createConsumerTicketLifecycle(leases);
     const tick = createTartRecoveryTick({
       worker,
       tickets,
@@ -617,8 +516,8 @@ try {
             : kind === "integrity"
               ? "Native allocation integrity observation failed"
               : kind === "cleanup"
-              ? "Tart allocation cleanup reconciliation failed"
-              : "Tart operation reconciliation failed",
+                ? "Tart allocation cleanup reconciliation failed"
+                : "Tart operation reconciliation failed",
         );
       },
     });
@@ -626,32 +525,9 @@ try {
   ticketEvents.subscribe(TicketLifecycleEvent.Queued, wakeTicketScheduling);
   ticketEvents.subscribe(TicketLifecycleEvent.Provisioned, wakeTicketLease);
   ticketEvents.subscribe(TicketLifecycleEvent.Closing, wakeTicketCleanup);
-  app = await buildApp(config, {
-    storage,
-    deviceChannels,
-    deviceVmRuntime,
-    ticketEvents,
-    maintenance,
+  app = await controller.http({
     logStream,
     recoveryState: () => recoveryState,
-    ...(secrets
-      ? {
-          secrets,
-          console: createHyperVConsoleExecutor(
-            storage,
-            secrets,
-            deviceVmRuntime,
-          ),
-          ...(consoleCredentials ? { consoleCredentials } : {}),
-          tartFactsForRevision: (input) =>
-            tartRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
-          hyperVFactsForRevision: (input) =>
-            hyperVRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
-          mountToolPack: mountToolPackOnDocker,
-          unmountToolPack: unmountToolPackOnDocker,
-          resolveToolPack: resolveToolPackOnDocker,
-        }
-      : {}),
   });
   app.addHook("onClose", async () => {
     cleanupLane.abort();
@@ -662,7 +538,7 @@ try {
     ticketEvents.dispose();
     await Promise.all(closeHyperVTransports.map((close) => close()));
     logStream.end();
-    await storage.close();
+    await controller.close();
   });
   backgroundLoops?.start();
   maintenanceTick();
@@ -672,7 +548,7 @@ try {
   await Promise.all(closeNativeObservations.map((close) => close()));
   ticketEvents.dispose();
   await Promise.all(closeHyperVTransports.map((close) => close()));
-  await storage.close().catch(() => undefined);
+  await controller.close().catch(() => undefined);
   throw error;
 }
 
@@ -711,74 +587,6 @@ function requireDockerSsh(): DockerSshConnections {
   return directDocker;
 }
 
-/**
- * Sends a mount command under the current Controller installation identity.
- * @param target - Frozen original container subject.
- * @param digest - Registered immutable package.
- * @param operationId - Approved durable mount action identity.
- * @param toolId - Configured package key.
- * @param revalidate - Confirms the same Lease and workload after loading Runtime credentials.
- */
-async function mountToolPackOnDocker(
-  target: ToolPackRuntimeTarget,
-  digest: string,
-  operationId: string,
-  toolId: string,
-  revalidate: () => Promise<void>,
-): Promise<void> {
-  const installation = await installations.read();
-  if (!secrets || !installation)
-    throw new Error("Controller tool Runtime is unavailable");
-  await attachDockerToolPack(
-    storage,
-    secrets,
-    installation.installationId,
-    target,
-    digest,
-    operationId,
-    toolId,
-    revalidate,
-  );
-}
-
-async function unmountToolPackOnDocker(
-  target: ToolPackRuntimeTarget,
-  operationId: string,
-  toolId: string,
-  revalidate: () => Promise<void>,
-): Promise<void> {
-  const installation = await installations.read();
-  if (!secrets || !installation)
-    throw new Error("Controller tool Runtime is unavailable");
-  await detachDockerToolPack(
-    storage,
-    secrets,
-    installation.installationId,
-    target,
-    toolId,
-    operationId,
-    revalidate,
-  );
-}
-
-async function resolveToolPackOnDocker(
-  target: ToolPackRuntimeTarget,
-  toolId: string,
-  revalidate: () => Promise<void>,
-) {
-  const installation = await installations.read();
-  if (!secrets || !installation)
-    throw new Error("Controller tool Runtime is unavailable");
-  return resolveDockerToolPack(
-    storage,
-    secrets,
-    installation.installationId,
-    target,
-    toolId,
-    revalidate,
-  );
-}
-
 const close = async () => app?.close();
 process.once("SIGINT", () => {
   void close().then(() => process.exit(0));
@@ -793,6 +601,6 @@ try {
   await backgroundLoops?.close();
   await Promise.all(closeNativeObservations.map((close) => close()));
   await Promise.all(closeHyperVTransports.map((close) => close()));
-  await storage.close().catch(() => undefined);
+  await controller.close().catch(() => undefined);
   throw error;
 }

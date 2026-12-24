@@ -6,9 +6,9 @@ import { SQLiteManagementStore } from "@hitchlet/sqlite/administration";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
 import type { Storage } from "@hitchlet/sqlite";
-import { ManagementService } from "../workflows/manage-platform/management.js";
-import { executionCreateJournalPolicy } from "./providers/execution-registry.js";
-import type { TicketService } from "./tickets/tickets.js";
+import { ManagementService } from "../../workflows/manage-platform/management.js";
+import { executionCreateJournalPolicy } from "../providers/execution-registry.js";
+import type { TicketService } from "../tickets/tickets.js";
 
 /**
  * Connects management reads and versioned writes to the local Controller adapters.

@@ -22,7 +22,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
 import { createTicketService } from "../dist/bootstrap/sqlite/tickets.js";
-import { createOperationWorker } from "../dist/bootstrap/providers/operation-worker.js";
+import { createOperationWorker } from "../dist/bootstrap/sqlite/operation-worker.js";
 import { PersistentSimulator } from "../dist/bootstrap/providers/simulator.js";
 import { LeaseService } from "../src/bootstrap/sqlite/leases.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
@@ -45,7 +45,7 @@ import { createTartExecutionComposition } from "../src/bootstrap/providers/tart/
 import { resolveTartCleanupRuntime } from "../src/bootstrap/providers/tart/tart-runtime-resolver.js";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
 import { createTicketService as createSourceTicketService } from "../src/bootstrap/sqlite/tickets.js";
-import { createManagementService } from "../src/bootstrap/management.js";
+import { createManagementService } from "../src/bootstrap/sqlite/management.js";
 
 function tartNetworkObservation(
   identity: TartAllocationIdentity,
@@ -1254,40 +1254,51 @@ describe("SQLite Ticket admission", () => {
       ),
     ).toMatchObject({ n: 1n });
   });
-  it("applies consumer resource quota atomically across concurrent reservations", async () => {
-    const { service, storage } = await fixture();
-    await storage.run(
-      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxResources.cpuMillis',2500) WHERE id='10000000-0000-4000-8000-000000000001'",
-    );
-    const [left, right] = await Promise.all([
-      service.acquire(
-        "10000000-0000-4000-8000-000000000001",
-        "resource-left",
-        heavierRequest(2000),
-      ),
-      service.acquire(
-        "10000000-0000-4000-8000-000000000001",
-        "resource-right",
-        heavierRequest(2000),
-      ),
-    ]);
-    const outcomes = await Promise.all([
-      service.reserveNext(),
-      service.reserveNext(),
-    ]);
-    expect(outcomes.filter(Boolean)).toHaveLength(1);
-    expect(
-      await storage.get(
-        "SELECT sum(cpu_millis) AS n FROM capacity_claims c JOIN allocations a ON a.id=c.allocation_id JOIN tickets t ON t.id=a.ticket_id WHERE t.consumer_id='10000000-0000-4000-8000-000000000001' AND c.state<>'released'",
-      ),
-    ).toMatchObject({ n: 2000n });
-    expect(
-      await storage.get(
-        "SELECT count(*) AS n FROM tickets WHERE phase='queued' AND id IN (?,?)",
-        [left.ticketId, right.ticketId],
-      ),
-    ).toMatchObject({ n: 1n });
-  });
+  it.each([
+    { quota: 2500, reserved: 1 },
+    { quota: 4000, reserved: 2 },
+  ])(
+    "applies a $quota mCPU consumer quota atomically across concurrent reservations",
+    async ({ quota, reserved }) => {
+      const { service, storage } = await fixture();
+      // Both requests fit the pool after its 1000m system reserve. Only the consumer quota varies.
+      await storage.run(
+        "UPDATE capacity_pools SET total_cpu_millis=6000,version=version+1",
+      );
+      await storage.run(
+        "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxResources.cpuMillis',CAST(? AS INTEGER)) WHERE id='10000000-0000-4000-8000-000000000001'",
+        [quota],
+      );
+      const [left, right] = await Promise.all([
+        service.acquire(
+          "10000000-0000-4000-8000-000000000001",
+          "resource-left",
+          heavierRequest(2000),
+        ),
+        service.acquire(
+          "10000000-0000-4000-8000-000000000001",
+          "resource-right",
+          heavierRequest(2000),
+        ),
+      ]);
+      const outcomes = await Promise.all([
+        service.reserveNext(),
+        service.reserveNext(),
+      ]);
+      expect(outcomes.filter(Boolean)).toHaveLength(reserved);
+      expect(
+        await storage.get(
+          "SELECT sum(cpu_millis) AS n FROM capacity_claims c JOIN allocations a ON a.id=c.allocation_id JOIN tickets t ON t.id=a.ticket_id WHERE t.consumer_id='10000000-0000-4000-8000-000000000001' AND c.state<>'released'",
+        ),
+      ).toMatchObject({ n: BigInt(2000 * reserved) });
+      expect(
+        await storage.get(
+          "SELECT count(*) AS n FROM tickets WHERE phase='queued' AND id IN (?,?)",
+          [left.ticketId, right.ticketId],
+        ),
+      ).toMatchObject({ n: BigInt(2 - reserved) });
+    },
+  );
   it("rolls the full reservation back when a later event write fails", async () => {
     const { service, storage } = await fixture();
     const ticket = await service.acquire(

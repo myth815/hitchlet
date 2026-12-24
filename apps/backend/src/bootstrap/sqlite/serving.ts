@@ -1,0 +1,201 @@
+import type { Storage } from "@hitchlet/sqlite";
+import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
+import {
+  recoveryControlsReady,
+  replaceRuntimeDiskObservations,
+} from "@hitchlet/sqlite/maintenance";
+import { SQLiteInstallationStore } from "@hitchlet/sqlite";
+import {
+  SQLiteLeaseAccessReadStore,
+  ConsoleCredentialStore,
+  SQLiteConsoleCredentialIdempotencyStore,
+} from "@hitchlet/sqlite/access";
+import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
+import { ConsoleCredentialService } from "@hitchlet/access";
+import { LeaseTiming } from "@hitchlet/leases";
+import type { TicketLifecycleEvents } from "@hitchlet/tickets";
+import type { Config } from "../config.js";
+import type { buildApp } from "../storage.js";
+import type { ControllerOptions } from "../controller-options.js";
+import { LocalSecretStore } from "../local-secret-store.js";
+import { DeviceChannels } from "../device-channels.js";
+import { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
+import {
+  createHyperVCredentialExecutor,
+  createHyperVConsoleExecutor,
+} from "../providers/hyperv/hyperv-console.js";
+import { createDockerExecution } from "../providers/runtime/docker-runtime.js";
+import { createTartExecutionComposition } from "../providers/tart/tart-runtime-composition.js";
+import { createHyperVExecutionComposition } from "../providers/hyperv/hyperv-runtime-composition.js";
+import {
+  hyperVRuntimeFactsForRevision,
+  tartRuntimeFactsForRevision,
+} from "../providers/runtime/runtime-credentials.js";
+import {
+  attachDockerToolPack,
+  detachDockerToolPack,
+  resolveDockerToolPack,
+} from "../providers/runtime/runtime-tool-packs.js";
+import { createDeviceActions, createMaintenance } from "./application.js";
+import { createOperationWorker } from "./operation-worker.js";
+import { createConsumerTicketLifecycle } from "./consumer-ticket-lifecycle.js";
+import { createTicketService } from "./tickets.js";
+import { createLeaseService } from "./leases.js";
+
+/** Runtime effects bound to the original installation and current credential store. */
+function toolEffects(
+  storage: Storage,
+  secrets: LocalSecretStore,
+  installationId: () => Promise<string>,
+): Pick<
+  ControllerOptions,
+  "mountToolPack" | "unmountToolPack" | "resolveToolPack"
+> {
+  return {
+    async mountToolPack(target, digest, operationId, toolId, revalidate) {
+      await attachDockerToolPack(
+        storage,
+        secrets,
+        await installationId(),
+        target,
+        digest,
+        operationId,
+        toolId,
+        revalidate,
+      );
+    },
+    async unmountToolPack(target, operationId, toolId, revalidate) {
+      await detachDockerToolPack(
+        storage,
+        secrets,
+        await installationId(),
+        target,
+        toolId,
+        operationId,
+        revalidate,
+      );
+    },
+    async resolveToolPack(target, toolId, revalidate) {
+      return resolveDockerToolPack(
+        storage,
+        secrets,
+        await installationId(),
+        target,
+        toolId,
+        revalidate,
+      );
+    },
+  };
+}
+
+/**
+ * Opens application capabilities for the serving process, sharing one native channel and ledger.
+ * @param storage - Selected ledger.
+ * @param config - Controller configuration.
+ * @param ticketEvents - Durable operation wake-up notifications.
+ * @param http - Route assembly for this installation.
+ * @returns Available controls and their single close operation.
+ */
+export async function sqliteController(
+  storage: Storage,
+  config: Config,
+  ticketEvents: TicketLifecycleEvents,
+  http: typeof buildApp,
+) {
+  const installations = new SQLiteInstallationStore(storage);
+  const maintenance = createMaintenance(storage, config);
+  const secrets = config.HITCHLET_SECRET_KEY_FILE
+    ? await LocalSecretStore.open(
+        config.DATA_DIR,
+        config.HITCHLET_SECRET_KEY_FILE,
+      )
+    : undefined;
+  const deviceChannels = new DeviceChannels();
+  const deviceVmRuntime = new DeviceVmRuntime(storage, deviceChannels);
+  const options: ControllerOptions = {
+    deviceChannels,
+    deviceVmRuntime,
+    maintenance,
+    ticketEvents,
+    ...(secrets
+      ? {
+          secrets,
+          tartFactsForRevision: (input) =>
+            tartRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
+          hyperVFactsForRevision: (input) =>
+            hyperVRuntimeFactsForRevision(input, secrets, deviceVmRuntime),
+        }
+      : {}),
+  };
+  const devices = createDeviceActions(storage, config, options);
+  const consoleCredentials = secrets
+    ? new ConsoleCredentialService(
+        new ConsoleCredentialStore(storage),
+        new SQLiteConsoleCredentialIdempotencyStore(storage),
+        new SQLiteLeaseAccessReadStore(storage),
+        secrets,
+        createHyperVCredentialExecutor(
+          storage,
+          secrets,
+          devices.deviceVmRuntime,
+        ),
+        new LeaseTiming(),
+        config.HITCHLET_CONSOLE_PASSWORDS,
+      )
+    : undefined;
+  const native: ControllerOptions = secrets
+    ? {
+        console: createHyperVConsoleExecutor(
+          storage,
+          secrets,
+          devices.deviceVmRuntime,
+        ),
+        ...(consoleCredentials ? { consoleCredentials } : {}),
+        ...toolEffects(storage, secrets, devices.installationId),
+      }
+    : {};
+  return {
+    installations,
+    devices,
+    maintenance,
+    secrets,
+    consoleCredentials,
+    recoveryControlsReady: () => recoveryControlsReady(storage),
+    close: () => storage.close(),
+    observations: {
+      imageCacheStore: new SQLiteImageCacheStore(storage),
+      runtimeBindings: new SQLiteRuntimeBindings(storage),
+      replaceDisks: replaceRuntimeDiskObservations.bind(undefined, storage),
+    },
+    execution: {
+      createDockerExecution: createDockerExecution.bind(undefined, storage),
+      createOperationWorker: (
+        input: Omit<Parameters<typeof createOperationWorker>[0], "storage">,
+      ) => createOperationWorker({ ...input, storage }),
+      createTartExecutionComposition: (
+        input: Omit<
+          Parameters<typeof createTartExecutionComposition>[0],
+          "storage"
+        >,
+      ) => createTartExecutionComposition({ ...input, storage }),
+      createHyperVExecutionComposition: (
+        input: Omit<
+          Parameters<typeof createHyperVExecutionComposition>[0],
+          "storage"
+        >,
+      ) => createHyperVExecutionComposition({ ...input, storage }),
+    },
+    tenant: {
+      createTicketService: (
+        input: Omit<Parameters<typeof createTicketService>[0], "storage">,
+      ) => createTicketService({ ...input, storage }),
+      createLeaseService: createLeaseService.bind(undefined, storage),
+      createConsumerTicketLifecycle: createConsumerTicketLifecycle.bind(
+        undefined,
+        storage,
+      ),
+    },
+    http: (effects: Pick<ControllerOptions, "logStream" | "recoveryState">) =>
+      http(config, { ...options, ...native, ...effects, storage, devices }),
+  };
+}

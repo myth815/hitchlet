@@ -10,7 +10,7 @@ import {
   SQLiteMachineNodeStore,
 } from "@hitchlet/sqlite/inventory";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
-import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
+import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.js";
 import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 
 const cleanups: (() => Promise<void>)[] = [];

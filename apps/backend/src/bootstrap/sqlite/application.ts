@@ -1,0 +1,256 @@
+import type { Storage } from "@hitchlet/sqlite";
+import { SQLiteInstallationStore } from "@hitchlet/sqlite";
+import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
+import {
+  SQLiteHostEnrollmentStore,
+  SQLiteHostRetirementStore,
+  SQLiteEngineDeploymentStore,
+  SQLiteEngineRetirementStore,
+  SQLiteEngineEnvironmentStore,
+  SQLiteVmEngineSetupStore,
+  SQLitePublicCloudAccountStore,
+} from "@hitchlet/sqlite/inventory";
+import {
+  SQLiteAllocationPower,
+  SQLiteHyperVUbuntuStore,
+  SQLiteProviderConnectionStore,
+  SQLiteRuntimeBindings,
+  SQLiteLeaseRemoteStore,
+  SQLiteLeaseMemory,
+} from "@hitchlet/sqlite/execution";
+import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
+import {
+  SQLiteImageReadStore,
+  SQLiteArtifactSourceStore,
+} from "@hitchlet/sqlite/images";
+import { SQLiteResourceEventSource } from "@hitchlet/sqlite/resource-events";
+import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
+import {
+  SQLiteLeaseMonitoring,
+  SQLiteSystemProfiles,
+} from "@hitchlet/sqlite/lease-monitoring";
+import {
+  SQLiteMaintenanceHoldStore,
+  SQLiteEnergyStore,
+} from "@hitchlet/sqlite/maintenance";
+import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
+import { EnvironmentQueries } from "@hitchlet/environments";
+import { ImageQueries } from "@hitchlet/images";
+import { ResourceEventHistory } from "@hitchlet/audit";
+import { ConsoleService } from "@hitchlet/access";
+import { LeaseTiming } from "@hitchlet/leases";
+import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
+import { Authenticator } from "../../entrypoints/http/http-authenticator.js";
+import { AdminService } from "../../workflows/manage-platform/inventory-admin.js";
+import { approveRecovery } from "../../workflows/maintain-controller/controller-recovery.js";
+import { MaintenanceService } from "../../workflows/maintain-controller/maintenance.js";
+import { AdminCommandJournal } from "../admin-command-journal.js";
+import { DeviceChannels } from "../device-channels.js";
+import { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
+import { DeviceDockerChannels } from "../providers/runtime/device-docker-channels.js";
+import { DockerSshConnections } from "../providers/runtime/docker-connections.js";
+import { DockerVncTools } from "../providers/runtime/runtime-tool-packs.js";
+import { AccessService } from "../access/ssh-access.js";
+import { createToolPackActivations } from "../access/tool-packs.js";
+import { configuredExecutionModes } from "../providers/execution-registry.js";
+import { createManagementService } from "./management.js";
+import { createTicketService } from "./tickets.js";
+import { deviceSessionPorts } from "./device-session.js";
+import type { Config } from "../config.js";
+import type { ControllerServices } from "../controller-services.js";
+import type { ControllerOptions } from "../controller-options.js";
+
+/** Bind operator identity, maintenance and management to the same ledger. */
+function management(
+  storage: Storage,
+  config: Config,
+  options: ControllerOptions,
+  tickets: ControllerServices["tenant"]["ticketOperations"],
+): ControllerServices["management"] {
+  const identities = new SQLiteIdentityStore(storage);
+  const maintenance = options.maintenance ?? createMaintenance(storage, config);
+  return {
+    auth: new Authenticator(identities),
+    identities,
+    maintenance,
+    managementJournal: new AdminCommandJournal(storage),
+    managementAuthorization: createManagementService(storage, {
+      preview: tickets.catalogPreview,
+      queries: tickets.queries,
+    }),
+    holds: new SQLiteMaintenanceHoldStore(storage),
+    approveRecovery: approveRecovery.bind(undefined, storage),
+  };
+}
+
+/** Use one device channel and one enrolled runtime for all native operations. */
+export function createDeviceActions(
+  storage: Storage,
+  config: Config,
+  options: ControllerOptions,
+): ControllerServices["devices"] {
+  const enrollmentSsh = new HostEnrollmentSshConnection();
+  const deviceChannels = options.deviceChannels ?? new DeviceChannels();
+  const deviceDockerChannels = new DeviceDockerChannels(deviceChannels);
+  const deviceVmRuntime =
+    options.deviceVmRuntime ?? new DeviceVmRuntime(storage, deviceChannels);
+  const directDocker = options.secrets
+    ? new DockerSshConnections(
+        storage,
+        options.secrets,
+        enrollmentSsh,
+        deviceDockerChannels,
+        { devices: deviceVmRuntime },
+      )
+    : undefined;
+  const admin = new AdminService(
+    storage,
+    Date.now,
+    options.secrets?.get.bind(options.secrets),
+    options.tartFactsForRevision,
+    configuredExecutionModes(config.EXECUTION_MODE),
+    options.hyperVFactsForRevision,
+    directDocker?.probe.bind(directDocker),
+  );
+  const address = new SQLiteInstallationStore(storage);
+  const enrollments = new SQLiteHostEnrollmentStore(storage);
+  const profiles = new SQLiteSystemProfiles(storage);
+  return {
+    enrollmentSsh,
+    deviceChannels,
+    deviceDockerChannels,
+    deviceVmRuntime,
+    directDocker,
+    admin,
+    enrollments,
+    profiles,
+    address,
+    async installationId() {
+      const installation = await address.read();
+      if (!installation)
+        throw new Error("Controller installation not initialized");
+      return installation.installationId;
+    },
+    session: deviceSessionPorts(enrollments, profiles),
+    artifactSources: new SQLiteArtifactSourceStore(storage),
+    publicAccounts: new SQLitePublicCloudAccountStore(storage),
+    retirements: new SQLiteHostRetirementStore(storage),
+    connections: new SQLiteProviderConnectionStore(storage),
+    deployments: new SQLiteEngineDeploymentStore(storage),
+    vmSetup: new SQLiteVmEngineSetupStore(storage),
+    engineDirectory: new SQLiteEngineRetirementStore(storage),
+    engineEnvironments: new SQLiteEngineEnvironmentStore(storage),
+    hypervUbuntu: new SQLiteHyperVUbuntuStore(storage),
+  };
+}
+
+/** Compose the original ticket operations, authorization and delivery reads. */
+function tenant(
+  storage: Storage,
+  config: Config,
+  options: ControllerOptions,
+  installationId: () => Promise<string>,
+): ControllerServices["tenant"] {
+  const ticketOperations = createTicketService({
+    storage,
+    enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
+    ...(options.ticketEvents ? { events: options.ticketEvents } : {}),
+  });
+  const leaseAccess = new SQLiteLeaseAccessReadStore(storage);
+  const registry = config.HITCHLET_TOOL_PACKS_JSON ?? {};
+  return {
+    ticketOperations,
+    leaseAccess,
+    environmentQueries: new EnvironmentQueries(
+      new SQLiteEnvironmentReadStore(storage),
+    ),
+    imageQueries: new ImageQueries(new SQLiteImageReadStore(storage)),
+    eventReader: new ResourceEventHistory(
+      new SQLiteResourceEventSource(storage),
+    ),
+    access: new AccessService(storage, leaseAccess, Date.now, options.secrets),
+    consoleService: options.console
+      ? new ConsoleService(leaseAccess, options.console, new LeaseTiming())
+      : undefined,
+    tools:
+      options.mountToolPack &&
+      (options.resolveToolPack || Object.keys(registry).length > 0)
+        ? createToolPackActivations(
+            storage,
+            leaseAccess,
+            registry,
+            options.mountToolPack,
+            options.resolveToolPack,
+            options.unmountToolPack,
+          )
+        : undefined,
+    proofs: new SQLiteTicketProofStore(storage),
+    remote: new SQLiteLeaseRemoteStore(storage),
+    desktopTools: options.secrets
+      ? new DockerVncTools(storage, options.secrets, installationId)
+      : undefined,
+    memory: new SQLiteLeaseMemory(storage),
+    bindings: new SQLiteRuntimeBindings(storage),
+    monitoring: new SQLiteLeaseMonitoring(storage),
+  };
+}
+
+/**
+ * Binds a serving ledger to the Controller's application capabilities.
+ * @param storage - Single selected worker for the current installation.
+ * @param config - Controller configuration.
+ * @param options - Native effects and shared lifecycle signals.
+ * @returns The application groups used by route registration.
+ */
+export function sqliteApplication(
+  storage: Storage,
+  config: Config,
+  options: ControllerOptions & { devices?: ControllerServices["devices"] },
+): ControllerServices {
+  const device =
+    options.devices ?? createDeviceActions(storage, config, options);
+  const consumer = tenant(storage, config, options, device.installationId);
+  const energy = new SQLiteEnergyStore(storage);
+  return {
+    ...(options.recoveryState ? { recoveryState: options.recoveryState } : {}),
+    ...(options.secrets ? { secrets: options.secrets } : {}),
+    ...(options.dockerEngineDeployment
+      ? { dockerEngineDeployment: options.dockerEngineDeployment }
+      : {}),
+    ...(options.ticketProtocolFixture
+      ? { ticketProtocolFixture: options.ticketProtocolFixture }
+      : {}),
+    ...(options.consoleCredentials
+      ? { consoleCredentials: options.consoleCredentials }
+      : {}),
+    devices: device,
+    tenant: consumer,
+    management: management(storage, config, options, consumer.ticketOperations),
+    energy: {
+      store: energy,
+      plugs: energy.plugs,
+      allocations: new SQLiteAllocationPower(storage),
+    },
+  };
+}
+
+/** Binds the serving maintenance coordinator before the initial disk sample. */
+export function createMaintenance(
+  storage: Storage,
+  config: Config,
+): MaintenanceService {
+  return new MaintenanceService(
+    storage,
+    config.DATA_DIR,
+    {
+      lowWaterMiB: config.DISK_LOW_WATER_MIB,
+      reserveMiB: config.DISK_RESERVE_MIB,
+    },
+    Date.now,
+    undefined,
+    {
+      dailyCopies: config.BACKUP_DAILY_COPIES,
+      weeklyCopies: config.BACKUP_WEEKLY_COPIES,
+    },
+  );
+}

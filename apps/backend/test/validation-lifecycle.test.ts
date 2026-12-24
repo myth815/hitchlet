@@ -18,13 +18,13 @@ import { AdminService } from "../src/workflows/manage-platform/inventory-admin.j
 import {
   createOperationWorker,
   AllocationCreateCalls,
-} from "../src/bootstrap/providers/operation-worker.js";
-import { buildApp } from "../src/bootstrap/app.js";
+} from "../src/bootstrap/sqlite/operation-worker.js";
+import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import { TartExecutionProvider } from "@hitchlet/provider-tart/provider";
 import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
-import { createManagementService } from "../src/bootstrap/management.js";
+import { createManagementService } from "../src/bootstrap/sqlite/management.js";
 import { NodeCapabilityAttestationSchema } from "@hitchlet/contracts/admin";
 import type {
   TartAllocationIdentity,

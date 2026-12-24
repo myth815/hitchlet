@@ -3,7 +3,7 @@ import { HyperVSshRelay } from "@hitchlet/provider-hyperv/ssh-relay";
 import {
   AllocationCreateCalls,
   createOperationWorker,
-} from "../operation-worker.js";
+} from "../../sqlite/operation-worker.js";
 import { createLeaseService } from "../../sqlite/leases.js";
 import { createTicketService } from "../../sqlite/tickets.js";
 import { type TicketLifecycleEvents } from "@hitchlet/tickets";

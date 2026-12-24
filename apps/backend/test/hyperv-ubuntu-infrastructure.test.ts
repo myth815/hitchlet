@@ -35,12 +35,12 @@ import {
 import { TicketLifecycleAction } from "@hitchlet/contracts/ticket-lifecycle";
 import { expect, it, vi } from "vitest";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
-import { buildApp } from "../dist/bootstrap/app.js";
+import { buildApp } from "../dist/bootstrap/storage.js";
 import { DockerSshConnections } from "../dist/bootstrap/providers/runtime/docker-connections.js";
 import { LocalSecretStore } from "../dist/bootstrap/local-secret-store.js";
 import { createLeaseService } from "../dist/bootstrap/sqlite/leases.js";
 import { createConsumerTicketLifecycle } from "../dist/bootstrap/sqlite/consumer-ticket-lifecycle.js";
-import { createOperationWorker } from "../dist/bootstrap/providers/operation-worker.js";
+import { createOperationWorker } from "../dist/bootstrap/sqlite/operation-worker.js";
 import { loadConfig } from "../dist/bootstrap/config.js";
 import { recoverCleanup } from "@hitchlet/environment-lifecycle";
 import { createDockerExecution } from "../dist/bootstrap/providers/runtime/docker-runtime.js";

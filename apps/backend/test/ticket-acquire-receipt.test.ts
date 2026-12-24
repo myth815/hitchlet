@@ -12,9 +12,9 @@ import type {
 import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import { openStorage, type Storage } from "@hitchlet/sqlite";
 import { pruneHistory } from "@hitchlet/sqlite/maintenance";
-import { buildApp } from "../src/bootstrap/app.js";
+import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
+import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.js";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 

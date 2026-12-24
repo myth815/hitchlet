@@ -15,7 +15,7 @@ import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
 import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
 import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
-import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
+import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.js";
 import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
 import { createConsumerTicketLifecycle } from "../src/bootstrap/sqlite/consumer-ticket-lifecycle.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
@@ -24,7 +24,7 @@ import {
   SQLiteLeaseAccessReadStore,
 } from "@hitchlet/sqlite/access";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
-import { buildApp } from "../src/bootstrap/app.js";
+import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { HitchletClient } from "../../../packages/sdk/dist/index.js";

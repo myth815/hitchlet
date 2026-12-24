@@ -13,7 +13,7 @@ import {
 } from "@hitchlet/contracts/admin";
 import { openStorage } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
-import { buildApp } from "../src/bootstrap/app.js";
+import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 
 import { DeviceDockerChannels } from "../src/bootstrap/providers/runtime/device-docker-channels.js";

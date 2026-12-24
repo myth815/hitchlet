@@ -17,7 +17,7 @@ import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
 import {
   AllocationCreateCalls,
   createOperationWorker,
-} from "../src/bootstrap/providers/operation-worker.js";
+} from "../src/bootstrap/sqlite/operation-worker.js";
 import { ImageCacheWorker } from "@hitchlet/images";
 import { ImageValidationService } from "@hitchlet/images";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";

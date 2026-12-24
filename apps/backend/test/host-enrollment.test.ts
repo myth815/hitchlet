@@ -24,7 +24,7 @@ import {
   SQLiteHostEnrollmentStore,
   SQLiteHostRetirementStore,
 } from "@hitchlet/sqlite/inventory";
-import { buildApp } from "../src/bootstrap/app.js";
+import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 

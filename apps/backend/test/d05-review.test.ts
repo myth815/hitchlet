@@ -12,7 +12,7 @@ import { TicketLifecycle } from "@hitchlet/tickets";
 import { createTicketService } from "../dist/bootstrap/sqlite/tickets.js";
 import { createTicketQueries } from "../dist/bootstrap/sqlite/queries.js";
 import { createLeaseService } from "../dist/bootstrap/sqlite/leases.js";
-import { createOperationWorker } from "../dist/bootstrap/providers/operation-worker.js";
+import { createOperationWorker } from "../dist/bootstrap/sqlite/operation-worker.js";
 import { PersistentSimulator } from "../dist/bootstrap/providers/simulator.js";
 import { buildLegacyTicketFixtureApp as buildApp } from "./fixtures/legacy-ticket-app.js";
 import { loadConfig } from "../dist/bootstrap/config.js";

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { openStorage } from "@hitchlet/sqlite";
-import { buildApp } from "../src/bootstrap/app.js";
+import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { roleScopes } from "@hitchlet/access";
 import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
