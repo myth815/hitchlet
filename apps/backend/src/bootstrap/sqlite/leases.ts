@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { ExpiredFirstUseProposal } from "@hitchlet/contracts/lease-environment";
-import { LeaseService } from "@hitchlet/leases";
+import type { LeaseService } from "@hitchlet/leases";
 import { SQLiteRenewalStore } from "@hitchlet/sqlite/tickets";
-import { TicketLifecycle } from "@hitchlet/tickets";
 import type { Storage } from "@hitchlet/sqlite";
+import { composeLeaseService } from "../../workflows/return-environment/first-use.js";
 
 export type { LeaseService } from "@hitchlet/leases";
 
 /**
- * Connects lease decisions to SQLite and first-use Foundation acceptance.
+ * Binds the lease use case to the selected ledger.
  * @param storage - Controller storage for the shared transaction.
  * @param now - Clock for the lease service and contract adapter.
  * @param id - Generator of original proposal and operation identities.
@@ -19,20 +18,5 @@ export function createLeaseService(
   now: () => number = Date.now,
   id: () => string = randomUUID,
 ): LeaseService {
-  const store = new SQLiteRenewalStore(storage, now);
-  return new LeaseService(store, { expireFirstUse }, now, id);
-
-  /**
-   * Connects a Lease decision to the Ticket return and their shared transaction.
-   * @param proposal - The expired first-use decision.
-   * @returns Whether the transaction recorded the rejection.
-   */
-  async function expireFirstUse(
-    proposal: ExpiredFirstUseProposal,
-  ): Promise<boolean> {
-    const target = await store.expiredFirstUseTarget(proposal);
-    if (!target) return false;
-    const transition = new TicketLifecycle(target.ticket).firstUseTimedOut();
-    return store.commitExpiredFirstUse(proposal, target, transition);
-  }
+  return composeLeaseService(new SQLiteRenewalStore(storage, now), now, id);
 }
