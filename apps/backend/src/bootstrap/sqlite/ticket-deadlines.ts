@@ -3,6 +3,11 @@ import { SQLiteTicketDeadlineStore } from "@hitchlet/sqlite/tickets";
 import type { TicketLifecycleEvents } from "@hitchlet/tickets";
 import { StorageError, type Storage } from "@hitchlet/sqlite";
 
+/** Classifies a lost conditional deadline write for the current adapter. */
+export function isDeadlineConflict(error: unknown): boolean {
+  return error instanceof StorageError && error.code === "STORAGE_CAS_FAILED";
+}
+
 /** Connects portable Ticket deadline rules to the backend's atomic SQLite operations. */
 export class TicketDeadlines extends TicketDeadlineService {
   /**
@@ -23,8 +28,7 @@ export class TicketDeadlines extends TicketDeadlineService {
       now,
       id,
       events,
-      (error: unknown): boolean =>
-        error instanceof StorageError && error.code === "STORAGE_CAS_FAILED",
+      isDeadlineConflict,
     );
   }
 }

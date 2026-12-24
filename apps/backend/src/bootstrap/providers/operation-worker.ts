@@ -9,7 +9,7 @@ import {
 import { SQLiteValidationStore } from "@hitchlet/sqlite/images";
 import { admissionOpen } from "../../workflows/maintain-controller/maintenance.js";
 import type { Storage } from "@hitchlet/sqlite";
-import { createTicketReturns } from "../../workflows/return-environment/reconcile-ticket-returns.js";
+import { createTicketReturns } from "../sqlite/ticket-returns.js";
 import type { ExecutionSelection } from "@hitchlet/execution-engine";
 import {
   createAttemptLimit,

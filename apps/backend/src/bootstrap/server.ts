@@ -60,12 +60,12 @@ import { ImageCacheWorker } from "@hitchlet/images";
 import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
 import { DockerImageCacheProvider } from "@hitchlet/provider-docker/cache";
 import type { ExecutionPort } from "@hitchlet/execution-contract";
+import { ControllerBackgroundLoops } from "../entrypoints/background/controller-lanes.js";
 import {
-  ControllerBackgroundLoops,
   reconcileLeaseAndExpiryIntents,
   reconcileTicketScheduling,
   refreshProviderObservations,
-} from "../entrypoints/background/controller-lanes.js";
+} from "../workflows/provision-environment/scheduling.js";
 
 const closeHyperVTransports: Array<() => Promise<void>> = [];
 const closeNativeObservations: Array<() => Promise<void>> = [];

@@ -25,11 +25,11 @@ import type { ImageCacheExecutionPort } from "@hitchlet/images";
 import { SQLiteImageValidationStore } from "@hitchlet/sqlite/images";
 import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
+import { ControllerBackgroundLoops } from "../src/entrypoints/background/controller-lanes.js";
 import {
-  ControllerBackgroundLoops,
   reconcileLeaseAndExpiryIntents,
   reconcileTicketScheduling,
-} from "../src/entrypoints/background/controller-lanes.js";
+} from "../src/workflows/provision-environment/scheduling.js";
 
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
