@@ -26,38 +26,19 @@ export type {
 } from "@hitchlet/contracts";
 export { defaultArtifactSourceId } from "@hitchlet/contracts";
 import { parseResponse } from "./response.js";
-import {
-  HealthResponseSchema,
-  DockerInspectionSchema,
-  type DockerInspection,
-  EnvironmentListQuerySchema,
-  EnvironmentPageSchema,
-  EnvironmentViewSchema,
-  ImageSummaryPageSchema,
-  ImageVersionViewSchema,
-  PageQuerySchema,
-} from "@hitchlet/contracts";
+import { HealthResponseSchema } from "@hitchlet/contracts";
+import { environmentQueries, type EnvironmentQueries } from "./environments.js";
+import { imageQueries } from "./images.js";
 import type {
   ComputeClient,
-  CursorPage,
-  EnvironmentListQuery,
-  EnvironmentView,
-  ImageSummary,
-  ImageVersionView,
-  Id,
-  PageQuery,
+  ImageCatalogClient,
   TicketCapabilityClient,
   TicketClient,
   TicketDelegationClient,
   TicketEvidenceClient,
 } from "@hitchlet/contracts/public";
 import type { HealthResponse } from "@hitchlet/contracts/health";
-import {
-  ComputeClientError,
-  HttpTransport,
-  queryString,
-  type SdkOptions,
-} from "./transport.js";
+import { HttpTransport, type SdkOptions } from "./transport.js";
 import { TicketCapabilities } from "./tickets.js";
 import { ConsumerTickets } from "./consumer-tickets.js";
 import { SystemProfilesClient } from "./system-profiles.js";
@@ -136,8 +117,6 @@ export type {
   AdminImageVersionSummary,
   AdminValidationHistoryItem,
 } from "@hitchlet/contracts/admin";
-/** @deprecated Use ComputeClientError; retained as an alias for the original health-only SDK. */
-export { ComputeClientError as HitchletApiError } from "./transport.js";
 export type {
   RecoveryReference,
   SdkAuth,
@@ -145,21 +124,6 @@ export type {
   SdkRuntime,
 } from "./transport.js";
 export type * from "@hitchlet/contracts/public";
-
-function validateRequest<T>(
-  schema: { parse(value: unknown): T },
-  value: unknown,
-): T {
-  try {
-    return schema.parse(value);
-  } catch (error) {
-    throw new ComputeClientError({
-      code: "INVALID_REQUEST",
-      message: "The request does not match the public contract.",
-      cause: error,
-    });
-  }
-}
 
 /** Consumer SDK entry point. Authentication is injected and never persisted by the SDK. */
 export class HitchletClient implements ComputeClient {
@@ -176,34 +140,16 @@ export class HitchletClient implements ComputeClient {
   readonly ticketEvidence: TicketEvidenceClient;
   /** Child grants issued by a Ticket holder. */
   readonly ticketDelegations: TicketDelegationClient;
-  readonly environments: {
-    list(query?: EnvironmentListQuery): Promise<CursorPage<EnvironmentView>>;
-    get(environmentId: Id): Promise<EnvironmentView>;
-    inspectDocker(environmentId: Id): Promise<DockerInspection>;
-  };
-  readonly images: {
-    list(query?: PageQuery): Promise<{
-      readonly items: readonly ImageSummary[];
-      readonly nextCursor: string | null;
-    }>;
-    getVersion(versionId: Id): Promise<ImageVersionView>;
-  };
+  readonly environments: EnvironmentQueries;
+  readonly images: ImageCatalogClient;
   private readonly http: HttpTransport;
   private readonly options: SdkOptions;
 
   /**
-   * Construct against an API base URL. Passing a fetch function in the second position
-   * preserves the original health-client constructor; pass SdkOptions for auth/runtime hooks.
+   * @param baseUrl - Origin of the Controller.
+   * @param options - Authentication and request preparation callbacks.
    */
-  constructor(
-    baseUrl: string,
-    optionsOrFetch: SdkOptions | typeof fetch = {},
-    legacyOptions: Omit<SdkOptions, "fetch"> = {},
-  ) {
-    const options: SdkOptions =
-      typeof optionsOrFetch === "function"
-        ? { ...legacyOptions, fetch: optionsOrFetch }
-        : optionsOrFetch;
+  constructor(baseUrl: string, options: SdkOptions = {}) {
     this.options = options;
     this.http = new HttpTransport(baseUrl, options);
     this.leaseMonitoring = new LeaseMonitoringClient(this.http);
@@ -247,52 +193,8 @@ export class HitchletClient implements ComputeClient {
       list: delegations.list.bind(delegations),
       recall: delegations.recall.bind(delegations),
     };
-    this.environments = {
-      list: async (query = {}) =>
-        this.http.request(
-          `/v1/environments${queryString(validateRequest(EnvironmentListQuerySchema, query))}`,
-          "GET",
-          undefined,
-          (value) => parseResponse(EnvironmentPageSchema, value),
-        ),
-      get: async (environmentId) =>
-        this.http.request(
-          `/v1/environments/${encodeURIComponent(environmentId)}`,
-          "GET",
-          undefined,
-          (value) => parseResponse(EnvironmentViewSchema, value),
-        ),
-      inspectDocker: (environmentId) =>
-        this.http.request(
-          `/v1/environments/${encodeURIComponent(environmentId)}/docker`,
-          "GET",
-          undefined,
-          (value) => parseResponse(DockerInspectionSchema, value),
-        ),
-    };
-    this.images = {
-      list: async (query = {}) => {
-        const parsed = validateRequest(PageQuerySchema, query);
-        const params = new URLSearchParams();
-        if (parsed.cursor !== undefined) params.set("cursor", parsed.cursor);
-        if (parsed.limit !== undefined)
-          params.set("limit", String(parsed.limit));
-        const suffix = params.size ? `?${params.toString()}` : "";
-        return this.http.request(
-          `/v1/images${suffix}`,
-          "GET",
-          undefined,
-          (value) => parseResponse(ImageSummaryPageSchema, value),
-        );
-      },
-      getVersion: (versionId) =>
-        this.http.request(
-          `/v1/image-versions/${encodeURIComponent(versionId)}`,
-          "GET",
-          undefined,
-          (value) => parseResponse(ImageVersionViewSchema, value),
-        ),
-    };
+    this.environments = environmentQueries(this.http);
+    this.images = imageQueries(this.http);
   }
 
   /** Read the shared health contract; this does not authenticate or expose lease data. */

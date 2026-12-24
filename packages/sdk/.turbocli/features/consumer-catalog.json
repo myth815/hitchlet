@@ -1,8 +1,13 @@
 {
   "id": "consumer-catalog",
   "writeSet": {
-    "implementation": ["src/index.ts", "examples/consumer-import.mjs"],
-    "tests": [],
+    "implementation": [
+      "src/index.ts",
+      "src/environments.ts",
+      "src/images.ts",
+      "examples/consumer-import.mjs"
+    ],
+    "tests": ["test/client.test.ts"],
     "assets": []
   },
   "testEntries": [
