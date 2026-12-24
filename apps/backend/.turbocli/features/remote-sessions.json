@@ -1,0 +1,22 @@
+{
+  "id": "remote-sessions",
+  "writeSet": {
+    "implementation": [
+      "src/workflows/manage-remote/*.ts",
+      "src/bootstrap/remote/device-desktop.ts",
+      "src/bootstrap/remote/routes.ts",
+      "src/bootstrap/remote/network.ts",
+      "src/bootstrap/remote/transports.ts"
+    ],
+    "tests": [
+      "test/browser-remote.test.ts",
+      "test/device-desktop-binding.test.ts"
+    ],
+    "assets": []
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend exec vitest run test/browser-remote.test.ts test/device-desktop-binding.test.ts"
+    }
+  ]
+}

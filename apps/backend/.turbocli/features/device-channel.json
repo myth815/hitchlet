@@ -1,0 +1,17 @@
+{
+  "id": "device-channel",
+  "writeSet": {
+    "implementation": [
+      "src/bootstrap/device-channels.ts",
+      "src/bootstrap/sqlite/device-session.ts",
+      "src/entrypoints/http/device-channel-routes.ts"
+    ],
+    "tests": ["test/device-channel.test.ts"],
+    "assets": []
+  },
+  "testEntries": [
+    {
+      "command": "pnpm --filter @hitchlet/backend exec vitest run test/device-channel.test.ts"
+    }
+  ]
+}

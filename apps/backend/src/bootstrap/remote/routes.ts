@@ -262,11 +262,11 @@ export function registerRemoteRoutes(
 
       const operation =
         session.input.protocol === "ssh"
-          ? sshTerminal(socket, session.endpoint, abort.signal, async () =>
+          ? sshTerminal(socket, session.endpoint, abort.signal, () =>
               sessions.terminalCredentials(
-                browserActor(await identify(request)),
                 session,
                 abort.signal,
+                async () => browserActor(await identify(request)),
               ),
             )
           : remoteDesktop(
