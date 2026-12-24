@@ -36,8 +36,6 @@
   "dependencies": {
     "@differentiableai/foundation": "file:../../vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz",
     "@hitchlet/contracts": "workspace:*",
-    "@hitchlet/resources": "workspace:*",
-    "@hitchlet/scheduling": "workspace:*",
     "zod": "4.1.12"
   },
   "devDependencies": {

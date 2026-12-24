@@ -74,6 +74,9 @@ importers:
       '@hitchlet/maintenance':
         specifier: workspace:*
         version: link:../../packages/maintenance
+      '@hitchlet/power-control':
+        specifier: workspace:*
+        version: link:../../packages/power-control
       '@hitchlet/provider-docker':
         specifier: workspace:*
         version: link:../../packages/provider-docker
@@ -95,6 +98,9 @@ importers:
       '@hitchlet/sqlite':
         specifier: workspace:*
         version: link:../../packages/sqlite
+      '@hitchlet/ticket-admission':
+        specifier: workspace:*
+        version: link:../../packages/ticket-admission
       '@hitchlet/tickets':
         specifier: workspace:*
         version: link:../../packages/tickets
@@ -749,6 +755,9 @@ importers:
       '@hitchlet/maintenance':
         specifier: workspace:*
         version: link:../maintenance
+      '@hitchlet/power-control':
+        specifier: workspace:*
+        version: link:../power-control
       '@hitchlet/provider-docker':
         specifier: workspace:*
         version: link:../provider-docker
@@ -758,6 +767,9 @@ importers:
       '@hitchlet/scheduling':
         specifier: workspace:*
         version: link:../scheduling
+      '@hitchlet/ticket-admission':
+        specifier: workspace:*
+        version: link:../ticket-admission
       '@hitchlet/tickets':
         specifier: workspace:*
         version: link:../tickets
@@ -804,6 +816,9 @@ importers:
       '@hitchlet/tickets':
         specifier: workspace:*
         version: link:../tickets
+      zod:
+        specifier: 4.1.12
+        version: 4.1.12
     devDependencies:
       '@types/node':
         specifier: 24.10.0
@@ -823,12 +838,6 @@ importers:
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
-      '@hitchlet/resources':
-        specifier: workspace:*
-        version: link:../resources
-      '@hitchlet/scheduling':
-        specifier: workspace:*
-        version: link:../scheduling
       zod:
         specifier: 4.1.12
         version: 4.1.12

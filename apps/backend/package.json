@@ -32,6 +32,8 @@
     "@hitchlet/inventory": "workspace:*",
     "@hitchlet/leases": "workspace:*",
     "@hitchlet/tickets": "workspace:*",
+    "@hitchlet/ticket-admission": "workspace:*",
+    "@hitchlet/power-control": "workspace:*",
     "@hitchlet/maintenance": "workspace:*",
     "@hitchlet/provider-hyperv": "workspace:*",
     "@hitchlet/provider-docker": "workspace:*",

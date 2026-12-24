@@ -22,7 +22,8 @@
     "@hitchlet/contracts": "workspace:*",
     "@hitchlet/scheduling": "workspace:*",
     "@hitchlet/resources": "workspace:*",
-    "@hitchlet/tickets": "workspace:*"
+    "@hitchlet/tickets": "workspace:*",
+    "zod": "4.1.12"
   },
   "devDependencies": {
     "@types/node": "24.10.0",

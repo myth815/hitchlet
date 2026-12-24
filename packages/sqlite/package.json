@@ -100,6 +100,8 @@
     "@hitchlet/resources": "workspace:*",
     "@hitchlet/scheduling": "workspace:*",
     "@hitchlet/tickets": "workspace:*",
+    "@hitchlet/ticket-admission": "workspace:*",
+    "@hitchlet/power-control": "workspace:*",
     "@hitchlet/tooling": "workspace:*",
     "better-sqlite3": "13.0.3",
     "ssh2": "1.17.0",
