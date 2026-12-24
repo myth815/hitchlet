@@ -63,7 +63,7 @@ import {
   type AdmissionLimit,
 } from "@hitchlet/contracts/application-errors";
 
-export { ComputeClientError } from "./transport.js";
+export { ComputeClientError } from "./recovery.js";
 export {
   TicketCleanupProofSchema,
   ReadyTicketCleanupProofSchema,
@@ -117,12 +117,9 @@ export type {
   AdminImageVersionSummary,
   AdminValidationHistoryItem,
 } from "@hitchlet/contracts/admin";
-export type {
-  RecoveryReference,
-  SdkAuth,
-  SdkOptions,
-  SdkRuntime,
-} from "./transport.js";
+export type { RecoveryReference } from "./recovery.js";
+export type { SdkAuth } from "./auth.js";
+export type { SdkOptions, SdkRuntime } from "./transport.js";
 export type * from "@hitchlet/contracts/public";
 
 /** Consumer SDK entry point. Authentication is injected and never persisted by the SDK. */

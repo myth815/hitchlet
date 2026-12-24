@@ -443,7 +443,6 @@ export function TopologyResourceInspector({
                       key={allocation.id}
                       client={client}
                       allocation
-                      registered
                       connected={connected}
                       status={selection.status}
                       machine={{

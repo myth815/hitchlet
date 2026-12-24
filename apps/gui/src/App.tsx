@@ -299,6 +299,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               client={client}
               showStatus={view !== "sources" && !remoteWorkbench}
               onRefresh={workspace.refreshWorkspace}
+              onUnauthorized={safeError}
             />
           </div>
         ) : null}

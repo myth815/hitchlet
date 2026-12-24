@@ -29,7 +29,6 @@ export function DevicePowerControls({
   readonly machine: Pick<TopologyMachine, "machineId" | "name">;
   readonly status: TreeEntry["status"];
   readonly connected: boolean;
-  readonly registered: boolean;
   readonly allocation?: boolean;
   readonly onRefresh: () => Promise<void>;
 }) {

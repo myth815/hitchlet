@@ -56,7 +56,6 @@ it("confirms shutdown, requests restart independently, and offers external wake 
               : { kind: "host", phase: "device_unreachable", state: null }
           }
           connected
-          registered
           allocation={key === "partial"}
           onRefresh={onRefresh}
         />,
@@ -190,7 +189,6 @@ it("relies on server capabilities instead of host registration and explains unre
             state: ResourceNodeState.Stopped,
           }}
           connected
-          registered={false}
           onRefresh={vi.fn().mockResolvedValue(undefined)}
         />,
       ),
@@ -237,7 +235,6 @@ it("relies on server capabilities instead of host registration and explains unre
             state: ResourceNodeState.Running,
           }}
           connected
-          registered
           onRefresh={vi.fn().mockResolvedValue(undefined)}
         />,
       ),
@@ -286,7 +283,6 @@ it("shows a stopped allocation as an off switch ready to wake", async () => {
             state: ResourceNodeState.Stopped,
           }}
           connected
-          registered
           allocation
           onRefresh={vi.fn().mockResolvedValue(undefined)}
         />,

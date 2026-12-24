@@ -63,7 +63,6 @@ export function HostConfiguration({
           <div className="workbench-toolbar">
             <DevicePowerControls
               {...{ client, machine, status, connected, onRefresh }}
-              registered={registered && retirement.deviceService === true}
             />
             {operational ? (
               <MachineAdmissionToggle
