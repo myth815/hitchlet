@@ -18,9 +18,9 @@ import { pathToFileURL } from "node:url";
 import { openStorage } from "@hitchlet/sqlite";
 import { buildLegacyTicketFixtureApp as buildApp } from "./fixtures/legacy-ticket-app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
-import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
+import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 
 const runNode = promisify(execFile);

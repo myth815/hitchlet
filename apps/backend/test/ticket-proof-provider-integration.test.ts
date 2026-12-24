@@ -13,11 +13,11 @@ import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
 import { leaseProfileReplayWindowMs } from "@hitchlet/contracts/lease-monitoring";
 import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
 import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
-import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
-import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
+import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
+import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
 import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
-import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
-import { createConsumerTicketLifecycle } from "../src/bootstrap/tickets/consumer-ticket-lifecycle.js";
+import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
+import { createConsumerTicketLifecycle } from "../src/bootstrap/sqlite/consumer-ticket-lifecycle.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import {
   SQLiteAccessMaterialStore,

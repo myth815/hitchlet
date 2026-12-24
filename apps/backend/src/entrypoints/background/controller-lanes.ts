@@ -1,7 +1,7 @@
 import type { BackendOperationWorker } from "../../workflows/provision-environment/operation-coordination.js";
-import type { ConsumerTicketLifecycle } from "../../bootstrap/tickets/consumer-ticket-lifecycle.js";
-import type { LeaseService } from "../../bootstrap/tickets/leases.js";
-import type { TicketService } from "../../bootstrap/tickets/tickets.js";
+import type { ConsumerTicketLifecycle } from "@hitchlet/leases";
+import type { LeaseService } from "@hitchlet/leases";
+import type { TicketPlacement } from "@hitchlet/contracts/ticket-admission";
 import type { AdminService } from "../../workflows/manage-platform/inventory-admin.js";
 
 type BackgroundKind =
@@ -10,7 +10,6 @@ type BackgroundKind =
   | "cleanup"
   | "integrity"
   | "lease"
-  | "integrity"
   | "cache";
 
 type ControllerBackgroundOptions = Readonly<{
@@ -23,7 +22,6 @@ type ControllerBackgroundOptions = Readonly<{
   reconcileLeaseIntents(): Promise<unknown>;
   /** Docker independent lane. Simulator controllers omit it. */
   reconcileCache?(): Promise<unknown>;
-  reconcileIntegrity?(): Promise<unknown>;
   onLeaseSuccess(): void;
   onReconcileSuccess(): void;
   onCleanupSuccess?(): void;
@@ -47,7 +45,7 @@ export async function reconcileTicketScheduling(
     BackendOperationWorker,
     "reconcileScheduledWork" | "reconcileOperations"
   >,
-  tickets: Pick<TicketService, "reserveNext">,
+  tickets: Pick<TicketPlacement, "reserveNext">,
   onValidationFailure?: (error: unknown) => void,
 ): Promise<void> {
   await worker.reconcileScheduledWork(onValidationFailure);

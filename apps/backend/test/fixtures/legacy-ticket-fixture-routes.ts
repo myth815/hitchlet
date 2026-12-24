@@ -15,8 +15,8 @@ import { apiError, parseInput } from "../../src/entrypoints/http/requests.js";
 import type { Principal } from "../../src/entrypoints/http/http-authenticator.js";
 import type { TicketProtocolFixture } from "../../src/bootstrap/app.js";
 import type { Storage } from "@hitchlet/sqlite";
-import { createLeaseService } from "../../src/bootstrap/tickets/leases.js";
-import { createTicketService } from "../../src/bootstrap/tickets/tickets.js";
+import { createLeaseService } from "../../src/bootstrap/sqlite/leases.js";
+import { createTicketService } from "../../src/bootstrap/sqlite/tickets.js";
 import { SQLiteRenewalStore } from "@hitchlet/sqlite/tickets";
 
 const legacyTicketFixtureRoutes: ReadonlySet<string> = new Set([

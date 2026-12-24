@@ -8,12 +8,12 @@ import { openStorage } from "@hitchlet/sqlite";
 import {
   createTicketService,
   type TicketService,
-} from "../src/bootstrap/tickets/tickets.js";
+} from "../src/bootstrap/sqlite/tickets.js";
 import {
   createTicketQueries,
   type TicketQueries,
-} from "../src/bootstrap/tickets/queries.js";
-import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
+} from "../src/bootstrap/sqlite/queries.js";
+import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
 import {
   AllocationCreateCalls,
   createOperationWorker,

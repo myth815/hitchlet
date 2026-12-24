@@ -19,18 +19,18 @@ import { FoundationTicketReturnReconciler } from "@hitchlet/tickets";
 import { expect, it, vi, type MockInstance } from "vitest";
 import { openStorage, type Storage } from "@hitchlet/sqlite";
 import { buildApp } from "../src/bootstrap/app.js";
-import { createConsumerTicketLifecycle, type ConsumerTicketLifecycle } from "../src/bootstrap/tickets/consumer-ticket-lifecycle.js";
+import { createConsumerTicketLifecycle, type ConsumerTicketLifecycle } from "../src/bootstrap/sqlite/consumer-ticket-lifecycle.js";
 import { TicketLifecycleEvent, TicketLifecycleEvents } from "@hitchlet/tickets";
 import { LeaseContractEvidenceKind } from "@hitchlet/contracts/ticket-return";
 import type { HitchletLeaseContract } from "@hitchlet/tickets/contract";
 import { conflict } from "@hitchlet/contracts/application-errors";
 import type { AttachToolPackAtRuntime, DetachToolPackAtRuntime, ToolPackRuntimeTarget } from "@hitchlet/tooling";
-import { createLeaseService, type LeaseService } from "../src/bootstrap/tickets/leases.js";
-import { TicketDeadlines } from "../src/bootstrap/tickets/ticket-deadlines.js";
+import { createLeaseService, type LeaseService } from "../src/bootstrap/sqlite/leases.js";
+import { TicketDeadlines } from "../src/bootstrap/sqlite/ticket-deadlines.js";
 import { createManagementService } from "../src/bootstrap/management.js";
 import type { BackendOperationWorker as OperationWorker } from "../src/workflows/provision-environment/operation-coordination.js";
 import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
-import { createTicketService, type TicketService, type AcquireResult } from "../src/bootstrap/tickets/tickets.js";
+import { createTicketService, type TicketService, type AcquireResult } from "../src/bootstrap/sqlite/tickets.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { PersistentSimulator, type SimulatorFault } from "../src/bootstrap/providers/simulator.js";
 import type { SqlValue, Statement } from "@hitchlet/sqlite/protocol";
@@ -1552,6 +1552,7 @@ it("preserves the original contract and public SDK commands across claim, creden
         });
         const rotated: Awaited<ReturnType<ReturnType<typeof createManagementService>["issueCredential"]>> = await createManagementService(
             controller.storage,
+            createTicketService({ storage: controller.storage }),
         ).issueCredential(fixture.consumerId, fixture.adminId, randomUUID());
         await controller.storage.run(
             "UPDATE consumer_credentials SET revoked_at_ms=? WHERE token_hash=?",

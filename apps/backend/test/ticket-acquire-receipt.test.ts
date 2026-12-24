@@ -16,7 +16,7 @@ import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
-import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 
 /** Durable identities of one initialized Simulator installation. */
 interface SeededInstallation {

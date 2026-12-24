@@ -1,18 +1,20 @@
 import { randomUUID } from "node:crypto";
 import type {
+  AdmissionPersistence,
+  PlacementDirectory,
+  TicketPlacementPersistence,
   TicketApplication,
   TicketPlacement,
 } from "@hitchlet/contracts/ticket-admission";
 import type { TicketEndOperations } from "@hitchlet/contracts/ticket-operations";
-import { TicketCommandService } from "@hitchlet/tickets/commands";
-import { ReturnEnvironment } from "@hitchlet/tickets/termination";
 import {
-  SQLiteHitchletTicketLedger,
-  SQLiteTicketCommandJournal,
-  SQLiteTicketDelegationDirectory,
-  SQLiteTicketStore,
-  SQLiteTicketTerminationStore,
-} from "@hitchlet/sqlite/tickets";
+  TicketCommandService,
+  type TicketCommandJournal,
+} from "@hitchlet/tickets/commands";
+import {
+  ReturnEnvironment,
+  type TicketTerminationStore,
+} from "@hitchlet/tickets/termination";
 import {
   executionEnabled,
   type ExecutionSelection,
@@ -22,24 +24,36 @@ import { supportsPlacementArtifactAccess } from "@hitchlet/images";
 import { validAttestedCapability } from "@hitchlet/inventory";
 import {
   leaseDeadline,
+  TicketDelegations,
+  type TicketQueries,
+} from "@hitchlet/tickets";
+import type { TicketDelegationDirectory } from "@hitchlet/contracts";
+import {
   RequestAdmission,
   TicketCandidateMatcher,
-  TicketDelegations,
   TicketScheduler,
-} from "@hitchlet/tickets";
-import type { Storage } from "@hitchlet/sqlite";
+} from "@hitchlet/ticket-admission";
 import {
   TicketLifecycleEvent,
   type TicketLifecycleEvents,
 } from "@hitchlet/tickets";
-import { createTicketQueries } from "./queries.js";
 
 export type { AcquireResult } from "@hitchlet/contracts/ticket-admission";
 
 /** Dependencies supplying one controller's Ticket workflows. */
 export interface TicketServiceOptions {
-  /** Shared persistence used by the operation and contract transactions. */
-  readonly storage: Storage;
+  /** Admission, matching and reservation share the same committed placement facts. */
+  readonly placement: AdmissionPersistence &
+    PlacementDirectory &
+    TicketPlacementPersistence;
+  readonly journal: TicketCommandJournal;
+  readonly queries: TicketQueries;
+  readonly termination: TicketTerminationStore;
+  readonly delegation: TicketDelegationDirectory;
+  readonly refreshSimulatorObservation: (
+    installationId: string,
+    at: number,
+  ) => Promise<unknown>;
   /** Source installation used by Simulator observations and placement. */
   readonly installationId?: string;
   /** Controller generation recorded with newly reserved operations. */
@@ -64,21 +78,21 @@ export interface TicketService
     TicketPlacement,
     TicketEndOperations {
   readonly delegations: TicketDelegations;
+  readonly queries: TicketQueries;
   refreshSimulatorFixtureObservation(): Promise<void>;
 }
 
 /**
- * Assembles the Ticket operations with the Controller's concrete adapters.
- * @param options - Controller storage, scheduling policy, clock and notifications.
+ * Composes application, placement and termination over their business ports.
+ * @param options - Controller ports, scheduling policy, clock and notifications.
  * @returns The composed operations for the Controller.
  */
-export function createTicketService(
+export function composeTicketService(
   options: TicketServiceOptions,
 ): TicketService {
   const now: () => number = options.now ?? Date.now;
   const id: () => string = options.id ?? randomUUID;
-  const contracts = new SQLiteHitchletTicketLedger(options.storage, now);
-  const store = new SQLiteTicketStore(options.storage, contracts);
+  const store = options.placement;
   const matching = new TicketCandidateMatcher(store, {
     executionEnabled: executionEnabled.bind(
       undefined,
@@ -108,32 +122,31 @@ export function createTicketService(
     provisioningDeadline: leaseDeadline,
   });
   const ownerCommands = new TicketCommandService(
-    new SQLiteTicketCommandJournal(options.storage),
-    createTicketQueries(options.storage),
+    options.journal,
+    options.queries,
     now,
   );
-  const returns = new ReturnEnvironment(
-    new SQLiteTicketTerminationStore(options.storage),
-    ownerCommands,
-    { now, id, events: options.events },
-  );
+  const returns = new ReturnEnvironment(options.termination, ownerCommands, {
+    now,
+    id,
+    events: options.events,
+  });
   return {
-    delegations: new TicketDelegations(
-      new SQLiteTicketDelegationDirectory(options.storage),
-      requests,
-      returns,
-    ),
+    queries: options.queries,
+    delegations: new TicketDelegations(options.delegation, requests, returns),
     acquire: requests.acquire.bind(requests),
     lookupAcquire: requests.lookupAcquire.bind(requests),
     withdrawAcquire: requests.withdrawAcquire.bind(requests),
     preview: requests.preview.bind(requests),
     reserveNext: scheduler.reserveNext.bind(scheduler),
-    refreshSimulatorFixtureObservation: refreshSimulatorFixtureObservation.bind(
-      undefined,
-      store,
-      options.installationId,
-      now,
-    ),
+    async refreshSimulatorFixtureObservation(): Promise<void> {
+      if (options.installationId) {
+        await options.refreshSimulatorObservation(
+          options.installationId,
+          now(),
+        );
+      }
+    },
     cancel: returns.cancel.bind(returns),
     requestConsumerEnd: returns.requestConsumerEnd.bind(returns),
     requestRelease: returns.requestRelease.bind(returns),
@@ -143,19 +156,4 @@ export function createTicketService(
     revoke: returns.revoke.bind(returns),
     authorizeRevoke: returns.authorizeRevoke.bind(returns),
   };
-}
-
-/**
- * Refreshes the explicitly seeded Simulator observation on this installation.
- * @param store - SQLite fixture persistence.
- * @param installationId - Current Controller installation.
- * @param now - Controller clock used for freshness.
- */
-async function refreshSimulatorFixtureObservation(
-  store: SQLiteTicketStore,
-  installationId: string | undefined,
-  now: () => number,
-): Promise<void> {
-  if (!installationId) return;
-  await store.refreshSimulatorFixtureObservation(installationId, now());
 }

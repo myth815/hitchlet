@@ -136,8 +136,7 @@ import {
   AuthenticatedPrincipalSchema,
 } from "@hitchlet/contracts";
 import type { Storage } from "@hitchlet/sqlite";
-import { createTicketQueries } from "./tickets/queries.js";
-import { createTicketService } from "./tickets/tickets.js";
+import { createTicketService } from "./sqlite/tickets.js";
 import {
   isExistingTicketRoute,
   registerTicketRoutes,
@@ -861,7 +860,12 @@ export async function buildApp(
       await engineRecovery;
     });
     const managementJournal = new AdminCommandJournal(runtime.storage);
-    const managementAuthorization = createManagementService(runtime.storage);
+    const ticketOperations = createTicketService({
+      storage: runtime.storage,
+      enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
+      ...(runtime.ticketEvents ? { events: runtime.ticketEvents } : {}),
+    });
+    const managementAuthorization = createManagementService(runtime.storage, ticketOperations);
     const journalRequests = new Map<
       string,
       { consumerId: string; key: string; path: string }
@@ -1758,7 +1762,7 @@ export async function buildApp(
       identify,
       new RemoteTargets(
         deviceTargets,
-        createTicketQueries(runtime.storage),
+        ticketOperations.queries,
         leaseAccess,
         !!runtime.secrets,
         leaseRemote,
@@ -1768,11 +1772,6 @@ export async function buildApp(
       runtime.consoleCredentials,
       leaseRemote,
     );
-    const ticketOperations = createTicketService({
-      storage: runtime.storage,
-      enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
-      ...(runtime.ticketEvents ? { events: runtime.ticketEvents } : {}),
-    });
     const logEngineEnvironmentFailure = (error: unknown) =>
       app.log.warn(
         backgroundFailureLogFields("engine-environment-recovery", error),
@@ -1833,7 +1832,7 @@ export async function buildApp(
       applications: ticketOperations,
       delegations: ticketOperations.delegations,
       endings: ticketOperations,
-      queries: createTicketQueries(runtime.storage),
+      queries: ticketOperations.queries,
       ...(runtime.ticketProtocolFixture ? { fixturePresentation: true } : {}),
       readyInventory: new TicketReadyInventoryReader(
         ticketProofStore,

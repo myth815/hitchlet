@@ -15,10 +15,10 @@ import {
   acceptRecoveryControls,
   approveRecovery,
 } from "../dist/workflows/maintain-controller/controller-recovery.js";
-import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
-import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
+import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
 import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
 import { pruneHistory } from "@hitchlet/sqlite/maintenance";
 import { buildApp } from "../src/bootstrap/app.js";

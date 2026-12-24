@@ -7,7 +7,7 @@ import { createEd25519Fixture } from "./fixtures/ed25519.js";
 import { openStorage } from "@hitchlet/sqlite";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
-import { createTicketQueries } from "../src/bootstrap/tickets/queries.js";
+import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { createHyperVExecutionComposition } from "../src/bootstrap/providers/hyperv/hyperv-runtime-composition.js";

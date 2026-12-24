@@ -1,5 +1,5 @@
 import { hitchletPlatformConsumer } from "@hitchlet/identity";
-import { PlatformTicketAdmission } from "@hitchlet/tickets";
+import { PlatformTicketAdmission } from "@hitchlet/ticket-admission";
 import { LeaseTiming } from "@hitchlet/leases";
 import { createHash, randomUUID } from "node:crypto";
 import {

@@ -18,13 +18,13 @@ import { openStorage } from "@hitchlet/sqlite";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { createManagementService } from "../src/bootstrap/management.js";
-import { createTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
 import { AdminCommandJournal } from "../src/bootstrap/admin-command-journal.js";
 import type { ConsumerInput } from "@hitchlet/contracts/admin";
 import { createOperationWorker } from "../src/bootstrap/providers/operation-worker.js";
-import { createLeaseService } from "../src/bootstrap/tickets/leases.js";
-import { createConsumerTicketLifecycle } from "../src/bootstrap/tickets/consumer-ticket-lifecycle.js";
+import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
+import { createConsumerTicketLifecycle } from "../src/bootstrap/sqlite/consumer-ticket-lifecycle.js";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import { HitchletClient } from "../../../packages/sdk/src/index.js";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
@@ -66,8 +66,8 @@ async function fixture(withSecrets = false) {
     await writeFile(keyFile, randomBytes(32), { mode: 0o600 });
     secrets = await LocalSecretStore.open(dir, keyFile);
   }
-  const service = createManagementService(db),
-    tickets = createTicketService({ storage: db });
+  const tickets = createTicketService({ storage: db }),
+    service = createManagementService(db, tickets);
   const app = await buildApp(
     loadConfig({
       DATA_DIR: dir,

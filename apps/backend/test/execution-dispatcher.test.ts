@@ -3,7 +3,7 @@ import {
   environmentContractReason,
 } from "../src/bootstrap/providers/execution-registry.js";
 import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
-import { normalizeAcquireRequest } from "@hitchlet/tickets";
+import { normalizeAcquireRequest } from "@hitchlet/ticket-admission";
 import { describe, expect, it, vi } from "vitest";
 import type {
   ExecutionPort,

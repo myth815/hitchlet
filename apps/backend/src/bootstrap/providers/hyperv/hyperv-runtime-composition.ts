@@ -4,8 +4,8 @@ import {
   AllocationCreateCalls,
   createOperationWorker,
 } from "../operation-worker.js";
-import { createLeaseService } from "../../tickets/leases.js";
-import { createTicketService } from "../../tickets/tickets.js";
+import { createLeaseService } from "../../sqlite/leases.js";
+import { createTicketService } from "../../sqlite/tickets.js";
 import { type TicketLifecycleEvents } from "@hitchlet/tickets";
 import {
   ExecutionProviderDispatcher,

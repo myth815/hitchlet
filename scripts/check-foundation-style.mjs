@@ -20,7 +20,6 @@ const alignedPackages = [
   "packages/leases/",
   "packages/tickets/src/fulfillment/",
   "packages/tickets/src/lifecycle/",
-  "packages/tickets/test/admission/",
   "packages/tickets/test/lifecycle/",
   "packages/resources/",
   "packages/scheduling/",
@@ -34,7 +33,6 @@ const roots = [
   "apps/backend/test",
   "packages/environments/src",
   "packages/environments/test",
-  "packages/tickets/src/admission",
   "packages/sqlite/src",
   "packages/sqlite/test",
   ...alignedPackages,
@@ -47,9 +45,6 @@ const alignedFiles = new Set([
   "packages/environments/src/virtual-machine.ts",
   "packages/environments/src/provision-contract.ts",
   "packages/environments/test/lifecycle.test.ts",
-  "packages/tickets/src/admission/matching.ts",
-  "packages/tickets/src/admission/placed-platform-ticket.ts",
-  "packages/tickets/src/admission/scheduler.ts",
 ]);
 const excludedDirectories = new Set([
   "node_modules",

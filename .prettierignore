@@ -26,14 +26,10 @@ packages/sqlite/test/foundation-ticket-store.test.ts
 packages/sqlite/src/tooling/tool-activation-store.ts
 packages/resources/**/*.ts
 packages/scheduling/**/*.ts
-packages/tickets/src/admission/matching.ts
-packages/tickets/src/admission/placed-platform-ticket.ts
-packages/tickets/src/admission/scheduler.ts
 packages/tickets/src/fulfillment/**/*.ts
 packages/tickets/src/contract/**/*.ts
 packages/tickets/src/policy/**/*.ts
 packages/tickets/test/policy/**/*.ts
-packages/tickets/test/admission/**/*.ts
 packages/tooling/**/*.ts
 packages/environments/src/environment.ts
 packages/environments/src/virtual-machine.ts

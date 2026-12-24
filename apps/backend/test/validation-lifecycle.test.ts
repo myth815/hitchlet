@@ -1,3 +1,4 @@
+import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
 import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
 import { ImagePublicationService } from "@hitchlet/images";
@@ -581,7 +582,11 @@ describe("Tart artifact draft persistence", () => {
   tartModes("Tart publication: %s", async (networkMode) => {
     const f = await fixture({ tartMode: networkMode });
     const adminId = f.request.requestedBy;
-    const management = createManagementService(f.db, f.now);
+    const management = createManagementService(
+      f.db,
+      createTicketService({ storage: f.db, now: f.now }),
+      f.now,
+    );
     const lifecyclePolicy = await management.savePolicy(
       "Synthetic catalog lifecycle",
       adminId,

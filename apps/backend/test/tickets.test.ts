@@ -5,7 +5,7 @@ import { PowerSettingsSchema } from "@hitchlet/contracts/admin";
 import { loadMachineAdmission } from "@hitchlet/sqlite/tickets";
 import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
 import Database from "better-sqlite3";
-import { createTicketQueries } from "../dist/bootstrap/tickets/queries.js";
+import { createTicketQueries } from "../dist/bootstrap/sqlite/queries.js";
 import { EnvironmentQueries } from "@hitchlet/environments";
 import { SQLiteEnvironmentReadStore } from "@hitchlet/sqlite/environments";
 import {
@@ -21,10 +21,10 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
-import { createTicketService } from "../dist/bootstrap/tickets/tickets.js";
+import { createTicketService } from "../dist/bootstrap/sqlite/tickets.js";
 import { createOperationWorker } from "../dist/bootstrap/providers/operation-worker.js";
 import { PersistentSimulator } from "../dist/bootstrap/providers/simulator.js";
-import { LeaseService } from "../src/bootstrap/tickets/leases.js";
+import { LeaseService } from "../src/bootstrap/sqlite/leases.js";
 import { AccessService } from "../src/bootstrap/access/ssh-access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
@@ -44,7 +44,7 @@ import type {
 import { createTartExecutionComposition } from "../src/bootstrap/providers/tart/tart-runtime-composition.js";
 import { resolveTartCleanupRuntime } from "../src/bootstrap/providers/tart/tart-runtime-resolver.js";
 import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
-import { createTicketService as createSourceTicketService } from "../src/bootstrap/tickets/tickets.js";
+import { createTicketService as createSourceTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { createManagementService } from "../src/bootstrap/management.js";
 
 function tartNetworkObservation(
@@ -593,8 +593,12 @@ describe("queued ticket fairness", () => {
     expect(await closed.reserveNext()).toBeNull();
     const preview = await createManagementService(
       unsupported.storage,
+      createTicketService({
+        storage: unsupported.storage,
+        now: () => unsupported.now,
+        enabledExecutionMode: "docker",
+      }),
       () => unsupported.now,
-      "docker",
     ).feasibility("10000000-0000-4000-8000-000000000001", request());
     expect(preview.reasons).toContain("execution_mode_disabled");
     expect(

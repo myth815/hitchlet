@@ -3,6 +3,11 @@
   "writeSet": {
     "implementation": [
       "src/bootstrap/tickets/*.ts",
+      "src/bootstrap/sqlite/tickets.ts",
+      "src/bootstrap/sqlite/queries.ts",
+      "src/bootstrap/sqlite/leases.ts",
+      "src/bootstrap/sqlite/consumer-ticket-lifecycle.ts",
+      "src/bootstrap/sqlite/ticket-deadlines.ts",
       "src/entrypoints/http/tickets/*.ts",
       "src/workflows/return-environment/reconcile-ticket-returns.ts"
     ],

@@ -108,6 +108,7 @@
     "zod": "4.1.12"
   },
   "devDependencies": {
+    "@hitchlet/ticket-admission": "workspace:*",
     "@types/better-sqlite3": "9.6.0",
     "@types/node": "24.10.0",
     "@types/ssh2": "1.15.6",
