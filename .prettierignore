@@ -45,6 +45,7 @@ packages/images/**/*.ts
 packages/inventory/**/*.ts
 packages/device-session/**/*.ts
 packages/device-remote/**/*.ts
+packages/lease-remote/**/*.ts
 packages/power-control/**/*.ts
 packages/ticket-admission/**/*.ts
 packages/maintenance/**/*.ts

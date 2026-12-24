@@ -10,6 +10,7 @@ const buildDirectories = {
   "@hitchlet/inventory": "packages/inventory",
   "@hitchlet/device-session": "packages/device-session",
   "@hitchlet/device-remote": "packages/device-remote",
+  "@hitchlet/lease-remote": "packages/lease-remote",
   "@hitchlet/power-control": "packages/power-control",
   "@hitchlet/ticket-admission": "packages/ticket-admission",
   "@hitchlet/capacity": "packages/capacity",

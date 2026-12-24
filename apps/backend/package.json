@@ -28,6 +28,7 @@
     "@hitchlet/identity": "workspace:*",
     "@hitchlet/images": "workspace:*",
     "@hitchlet/device-remote": "workspace:*",
+    "@hitchlet/lease-remote": "workspace:*",
     "@hitchlet/device-session": "workspace:*",
     "@hitchlet/inventory": "workspace:*",
     "@hitchlet/leases": "workspace:*",

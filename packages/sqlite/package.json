@@ -95,6 +95,7 @@
     "@hitchlet/images": "workspace:*",
     "@hitchlet/inventory": "workspace:*",
     "@hitchlet/leases": "workspace:*",
+    "@hitchlet/lease-remote": "workspace:*",
     "@hitchlet/maintenance": "workspace:*",
     "@hitchlet/provider-docker": "workspace:*",
     "@hitchlet/resources": "workspace:*",

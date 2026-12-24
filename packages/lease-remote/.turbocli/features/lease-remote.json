@@ -1,0 +1,13 @@
+{
+  "id": "lease-remote",
+  "writeSet": {
+    "implementation": ["src/**/*.ts"],
+    "tests": ["test/**"],
+    "assets": ["package.json", "tsconfig.json", "README.md"]
+  },
+  "testEntries": [
+    {
+      "command": "node scripts/agent-worktree.mjs package-test @hitchlet/lease-remote"
+    }
+  ]
+}
