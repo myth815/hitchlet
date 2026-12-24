@@ -3,15 +3,16 @@ user=$1
 principal=$2
 marker=$3
 disk=$4
+root=$5
+unit=$6
+test -n "$root" && test "${root#/}" != "$root" || exit 42
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 command -v systemctl >/dev/null && test -d /run/systemd/system || exit 42
 # Use the enrolled local account for the desktop service.
 awk -F: -v u="$user" -v p="$principal" -v m="Hitchlet-managed-$marker" '$1==u && $3==p && $5==m {ok=1} END {exit !ok}' /etc/passwd || exit 42
 umask 077
-root=/var/lib/hitchlet/remote-desktop
 dir="$root/$marker"
-unit="hitchlet-vnc-$marker"
 install -d -m 0700 "$root" "$dir"
 exec 9>"$root/setup.lock"
 flock 9
@@ -34,10 +35,12 @@ if grep -Fqx "$desktop" "/etc/systemd/system/$unit.service" && grep -Fqx "$mount
   exit 0
 fi
 cleanup() {
+  rm -f "$dir/passwd" "$dir/passwd.new"
   if systemctl disable --now "$unit"; then
-    rm -f "/etc/systemd/system/$unit.service" "$dir/passwd" "$dir/passwd.new"
+    rm -f "/etc/systemd/system/$unit.service"
     systemctl daemon-reload
   fi
+  rmdir "$dir" 2>/dev/null || true
 }
 trap cleanup EXIT
 mv -f "$dir/passwd.new" "$dir/passwd"

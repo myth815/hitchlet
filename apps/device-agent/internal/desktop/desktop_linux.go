@@ -6,6 +6,7 @@ import (
 	"crypto/des"
 	_ "embed"
 	"errors"
+	"fmt"
 	"io"
 	"math/bits"
 	"os"
@@ -21,9 +22,18 @@ import (
 const Platform = "linux"
 const linuxDesktopAddress = "127.0.0.1:5900"
 const linuxDesktopTools = "/var/lib/hitchlet/tools/remote-vnc"
+const linuxDesktopRoot = "/var/lib/hitchlet/remote-desktop"
 
 //go:embed desktop/tigervnc.sh
 var linuxDesktopSetup string
+
+func linuxDesktopUnit(marker string) string {
+	return "hitchlet-vnc-" + marker
+}
+
+func linuxDesktopSetupArgs(account desktopAccount, disk string) []string {
+	return []string{"-c", linuxDesktopSetup, "hitchlet-vnc", account.Username, account.Principal, account.Marker, disk, linuxDesktopRoot, linuxDesktopUnit(account.Marker)}
+}
 
 func linuxDesktopDisk(desktop string) string {
 	if desktop == "basic" {
@@ -50,7 +60,7 @@ func inspectDesktop(ctx context.Context, account desktopAccount) desktopReceipt 
 	}
 	check, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	unit := "hitchlet-vnc-" + account.Marker
+	unit := linuxDesktopUnit(account.Marker)
 	if exec.CommandContext(check, "systemctl", "is-active", "--quiet", unit).Run() == nil {
 		images, err := exec.CommandContext(check, "systemctl", "show", "--property=MountImages", "--value", unit).Output()
 		var selected string
@@ -87,7 +97,7 @@ func enableDesktop(ctx context.Context, request desktopRequest) desktopReceipt {
 		return desktopReceipt{State: "unavailable", Reason: "desktop_tool_unavailable"}
 	}
 	account := request.Account
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", linuxDesktopSetup, "hitchlet-vnc", account.Username, account.Principal, account.Marker, linuxDesktopDisk(desktop))
+	cmd := exec.CommandContext(ctx, "/bin/sh", linuxDesktopSetupArgs(account, linuxDesktopDisk(desktop))...)
 	password := vncPasswordFile(request.Password)
 	cmd.Stdin = bytes.NewReader(password[:])
 	if err := cmd.Run(); err != nil {
@@ -109,7 +119,7 @@ func enableDesktop(ctx context.Context, request desktopRequest) desktopReceipt {
 	}); err != nil {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		_ = removeLinuxDesktop(cleanup, filepath.Join(service.StateDirectory(), "remote-desktop"), account.Marker)
+		_ = removeLinuxDesktop(cleanup, linuxDesktopRoot, account.Marker)
 		return desktopReceipt{State: "unavailable"}
 	}
 	return desktopReceipt{State: "ready", Port: 5900, Desktop: desktop, Desktops: status.Desktops}
@@ -121,7 +131,7 @@ func disableDesktop(ctx context.Context, request desktopRequest) desktopReceipt 
 	if err != nil || !ownsDesktopAccount(string(passwd), account) {
 		return desktopReceipt{State: "unavailable", Reason: "account_unavailable"}
 	}
-	unit := "hitchlet-vnc-" + account.Marker
+	unit := linuxDesktopUnit(account.Marker)
 	unitDefinition, err := os.ReadFile(filepath.Join("/etc/systemd/system", unit+".service"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return desktopReceipt{State: "unavailable"}
@@ -140,7 +150,7 @@ func disableDesktop(ctx context.Context, request desktopRequest) desktopReceipt 
 			return desktopReceipt{State: "unavailable"}
 		}
 	}
-	if err := removeLinuxDesktop(ctx, filepath.Join(service.StateDirectory(), "remote-desktop"), account.Marker); err != nil {
+	if err := removeLinuxDesktop(ctx, linuxDesktopRoot, account.Marker); err != nil {
 		return desktopReceipt{State: "unavailable"}
 	}
 	status := inspectDesktop(ctx, account)
@@ -158,29 +168,59 @@ func ownsDesktopAccount(passwd string, account desktopAccount) bool {
 	return false
 }
 
-// Retire removes all retained Linux desktop units for the state directory.
-func Retire(ctx context.Context, directory string) error {
-	root := filepath.Join(directory, "remote-desktop")
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
+// Retire removes the current device's Linux desktop unit and retained marker.
+func Retire(ctx context.Context, directory, identity string) error {
+	return retireLinuxDesktop(ctx, directory, identity, linuxDesktopRoot)
+}
+
+func retireLinuxDesktop(ctx context.Context, directory, identity, root string) error {
+	if !relayID.MatchString(identity) {
 		return nil
 	}
+	state, err := readDesktopAccount(directory)
+	found := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	users, err := localDesktopAccounts(ctx)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if !entry.IsDir() || !relayID.MatchString(entry.Name()) {
-			continue
+	marker, err := linuxDesktopRetireMarker(identity, state, found, users)
+	if err != nil || marker == "" {
+		return err
+	}
+	return removeLinuxDesktop(ctx, root, marker)
+}
+
+func linuxDesktopRetireMarker(identity string, state desktopAccountState, stateFound bool, users map[string]desktopAccount) (string, error) {
+	if !relayID.MatchString(identity) {
+		return "", nil
+	}
+	if stateFound {
+		if state.Account.Marker != identity {
+			return "", errors.New("desktop account belongs to another device")
 		}
-		if err := removeLinuxDesktop(ctx, root, entry.Name()); err != nil {
-			return err
+		if actual, exists := users[state.Account.Username]; exists {
+			if actual.Marker != identity || (state.Account.Principal != "" && !sameDesktopAccount(actual, state.Account)) {
+				return "", fmt.Errorf("desktop account %s changed", state.Account.Username)
+			}
+		}
+		return identity, nil
+	}
+	for _, account := range users {
+		if account.Marker == identity {
+			return identity, nil
 		}
 	}
-	return nil
+	return "", nil
 }
 
 func removeLinuxDesktop(ctx context.Context, root, marker string) error {
-	unit := "hitchlet-vnc-" + marker
+	if !relayID.MatchString(marker) {
+		return errors.New("invalid desktop marker")
+	}
+	unit := linuxDesktopUnit(marker)
 	unitPath := filepath.Join("/etc/systemd/system", unit+".service")
 	if _, err := os.Stat(unitPath); err == nil {
 		if err := exec.CommandContext(ctx, "systemctl", "disable", "--now", unit+".service").Run(); err != nil {
@@ -198,7 +238,26 @@ func removeLinuxDesktop(ctx context.Context, root, marker string) error {
 	if err := service.RemoveFile(filepath.Join("/usr/local/lib/hitchlet", unit)); err != nil {
 		return err
 	}
-	return os.RemoveAll(filepath.Join(root, marker))
+	return removeLinuxDesktopState(root, marker)
+}
+
+func removeLinuxDesktopState(root, marker string) error {
+	if !relayID.MatchString(marker) {
+		return errors.New("invalid desktop marker")
+	}
+	dir := filepath.Join(root, marker)
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	for _, path := range []string{filepath.Join(dir, "passwd"), filepath.Join(dir, "passwd.new"), dir} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			if err == nil {
+				return fmt.Errorf("desktop state remained at %s", path)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func vncPasswordFile(password string) [8]byte {

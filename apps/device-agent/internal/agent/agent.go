@@ -127,7 +127,7 @@ func Run(ctx context.Context, directory string, options Options) error {
 				}
 			}
 			desktopSetup.Lock()
-			desktopErr := desktop.Retire(ctx, directory)
+			desktopErr := desktop.Retire(ctx, directory, cfg.Identity)
 			if desktopErr == nil {
 				desktopErr = desktop.RemoveManagedDesktopAccount(ctx, directory, cfg.Identity)
 			}
