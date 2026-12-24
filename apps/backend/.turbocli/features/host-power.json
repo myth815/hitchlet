@@ -1,13 +1,21 @@
 {
   "id": "host-power",
   "writeSet": {
-    "implementation": ["src/workflows/maintain-controller/power*.ts"],
-    "tests": ["test/power*.test.ts"],
+    "implementation": [
+      "src/bootstrap/device-power.ts",
+      "src/bootstrap/allocation-power.ts",
+      "src/bootstrap/smart-plugs.ts",
+      "src/bootstrap/miio-network.ts",
+      "src/bootstrap/power-accessories.ts",
+      "src/bootstrap/xiaomi-plug.ts",
+      "src/entrypoints/http/power-routes.ts"
+    ],
+    "tests": ["test/device-power.test.ts", "test/allocation-power.test.ts"],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/power-domain.test.ts test/power-execution.test.ts test/power.test.ts"
+      "command": "pnpm --filter @hitchlet/backend exec vitest run test/device-power.test.ts test/allocation-power.test.ts"
     }
   ]
 }

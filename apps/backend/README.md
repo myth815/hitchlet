@@ -4,7 +4,8 @@
 
 | 查找内容 | 源码 |
 | --- | --- |
-| Ticket、Lease 和 Environment | [Tickets](../../packages/tickets)、[Leases](../../packages/leases)、[Environments](../../packages/environments)、[Environment Lifecycle](../../packages/environment-lifecycle) |
+| Ticket、Lease 和 Environment | [受理与放置](../../packages/ticket-admission)、[Tickets](../../packages/tickets)、[Leases](../../packages/leases)、[Environments](../../packages/environments)、[Environment Lifecycle](../../packages/environment-lifecycle) |
+| 电源 | [主机与实例策略](../../packages/power-control)、[主机接线](src/bootstrap/device-power.ts)、[原生实例驱动](src/bootstrap/allocation-power.ts) |
 | 容量、节点、调度和资源计划 | [Capacity](../../packages/capacity)、[Inventory](../../packages/inventory)、[Scheduling](../../packages/scheduling)、[Resources](../../packages/resources) |
 | 执行与持久化 | [Execution Engine](../../packages/execution-engine)、[Execution Contract](../../packages/execution-contract)、[SQLite](../../packages/sqlite) |
 | API 契约和客户端 | [Contracts](../../packages/contracts)、[SDK](../../packages/sdk) |

@@ -8,21 +8,24 @@
       "src/bootstrap/sqlite/leases.ts",
       "src/bootstrap/sqlite/consumer-ticket-lifecycle.ts",
       "src/bootstrap/sqlite/ticket-deadlines.ts",
+      "src/bootstrap/sqlite/ticket-returns.ts",
+      "src/workflows/provision-environment/scheduling.ts",
+      "src/workflows/return-environment/first-use.ts",
       "src/entrypoints/http/tickets/*.ts",
       "src/workflows/return-environment/reconcile-ticket-returns.ts"
     ],
     "tests": [
-      "test/admission.test.ts",
+      "test/ticket-acquire-receipt.test.ts",
+      "test/foundation-lease.integration.test.ts",
       "test/d05-review.test.ts",
       "test/lease-background.test.ts",
-      "test/ticket-domain.test.ts",
       "test/tickets.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/admission.test.ts test/d05-review.test.ts test/lease-background.test.ts test/ticket-domain.test.ts test/tickets.test.ts"
+      "command": "pnpm --filter @hitchlet/backend exec vitest run test/ticket-acquire-receipt.test.ts test/foundation-lease.integration.test.ts test/d05-review.test.ts test/lease-background.test.ts test/tickets.test.ts"
     }
   ]
 }

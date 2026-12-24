@@ -5,7 +5,7 @@ Ticket 是消费者获得使用环境的契约。Foundation 负责通用契约�
 | 调用范围 | 入口 |
 | --- | --- |
 | 消费者 | SDK 的申请、单票查询、我的 Ticket、提前结束；对获准的票可另外申请子票或使用分配能力。 |
-| 其他模块 | `@hitchlet/tickets` 的受理、调度、生命周期与订阅接口；`@hitchlet/tickets/termination` 支持生成版本化终止意图；`@hitchlet/tickets/fulfillment` 读取和核对履约证明。 |
+| 其他模块 | `@hitchlet/ticket-admission` 负责受理与放置。 `@hitchlet/tickets` 提供单票生命周期、委派和订阅接口。 `@hitchlet/tickets/termination` 生成版本化终止意图。 `@hitchlet/tickets/fulfillment` 读取和核对履约证明。 |
 | 契约与内部实现 | `@hitchlet/tickets/contract` 暴露单票契约操作。包内策略解释合法动作，把终止事实转成领域命令和预期版本。 |
 
 | Hitchlet 的事实 | 提交关系 |
