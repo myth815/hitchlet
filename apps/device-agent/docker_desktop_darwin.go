@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,11 +33,11 @@ func installPlatformDockerDesktop(ctx context.Context, artifact string) error {
 		return err
 	}
 	defer os.Remove(mount)
-	if err := runDeviceCommand(ctx, "/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, artifact); err != nil {
+	if err := service.RunCommand(ctx, "/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, artifact); err != nil {
 		return err
 	}
 	defer func() {
-		_ = runDeviceCommand(context.WithoutCancel(ctx), "/usr/bin/hdiutil", "detach", mount)
+		_ = service.RunCommand(context.WithoutCancel(ctx), "/usr/bin/hdiutil", "detach", mount)
 	}()
 	stage, err := os.MkdirTemp("/Applications", ".hitchlet-docker-")
 	if err != nil {
@@ -44,10 +45,10 @@ func installPlatformDockerDesktop(ctx context.Context, artifact string) error {
 	}
 	defer os.RemoveAll(stage)
 	app := filepath.Join(stage, "Docker.app")
-	if err := runDeviceCommand(ctx, "/usr/bin/ditto", filepath.Join(mount, "Docker.app"), app); err != nil {
+	if err := service.RunCommand(ctx, "/usr/bin/ditto", filepath.Join(mount, "Docker.app"), app); err != nil {
 		return err
 	}
-	if err := runDeviceCommand(ctx, "/usr/bin/codesign", "--verify", "--deep", "--strict", app); err != nil {
+	if err := service.RunCommand(ctx, "/usr/bin/codesign", "--verify", "--deep", "--strict", app); err != nil {
 		return err
 	}
 	// Rename exclusively so another installation cannot be replaced between
@@ -60,7 +61,7 @@ func installPlatformDockerDesktop(ctx context.Context, artifact string) error {
 }
 
 func dockerDesktopVirtualizationUnavailable(ctx context.Context) bool {
-	fact, err := deviceCommandOutput(ctx, "/usr/sbin/sysctl", "-n", "kern.hv_support")
+	fact, err := service.CommandOutput(ctx, "/usr/sbin/sysctl", "-n", "kern.hv_support")
 	return err == nil && strings.TrimSpace(fact) == "0"
 }
 
@@ -75,7 +76,7 @@ func platformDockerDesktopAbsent() bool {
 }
 
 func removePlatformDockerDesktop(ctx context.Context) error {
-	if err := runDeviceCommand(ctx, platformDockerDesktopUninstaller()); err != nil {
+	if err := service.RunCommand(ctx, platformDockerDesktopUninstaller()); err != nil {
 		return err
 	}
 	return os.RemoveAll(dockerDesktopApp)

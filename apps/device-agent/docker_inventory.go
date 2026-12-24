@@ -5,36 +5,30 @@ import (
 	"slices"
 	"strings"
 	"time"
-)
 
-type observedDockerEngine struct {
-	ContainerOS   string `json:"containerOS,omitempty"`
-	SystemPackage bool   `json:"systemPackage,omitempty"`
-	NativeID      string `json:"nativeId"`
-	Version       string `json:"version"`
-	Source        string `json:"source"`
-}
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
+)
 
 type dockerEndpoint struct {
 	address string
 	source  string
 }
 
-func observeDockerEngines(ctx context.Context) []observedDockerEngine {
+func observeDockerEngines(ctx context.Context) []host.DockerEngine {
 	endpoints := dockerEndpoints()
 	if len(endpoints) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	observations := make(chan observedDockerEngine, len(endpoints))
+	observations := make(chan host.DockerEngine, len(endpoints))
 	for _, endpoint := range endpoints {
 		go func() {
 			engine, _ := observeDockerEndpoint(ctx, endpoint)
 			observations <- engine
 		}()
 	}
-	engines := make(map[string]observedDockerEngine)
+	engines := make(map[string]host.DockerEngine)
 	for range endpoints {
 		select {
 		case result := <-observations:
@@ -57,12 +51,12 @@ func observeDockerEngines(ctx context.Context) []observedDockerEngine {
 	return orderedDockerEngines(engines)
 }
 
-func orderedDockerEngines(engines map[string]observedDockerEngine) []observedDockerEngine {
-	result := make([]observedDockerEngine, 0, len(engines))
+func orderedDockerEngines(engines map[string]host.DockerEngine) []host.DockerEngine {
+	result := make([]host.DockerEngine, 0, len(engines))
 	for _, record := range engines {
 		result = append(result, record)
 	}
-	slices.SortFunc(result, func(a, b observedDockerEngine) int {
+	slices.SortFunc(result, func(a, b host.DockerEngine) int {
 		return strings.Compare(a.NativeID, b.NativeID)
 	})
 	return result

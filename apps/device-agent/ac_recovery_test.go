@@ -3,10 +3,12 @@ package main
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
 )
 
 func TestFirmwareACRecovery(t *testing.T) {
-	for data, expected := range map[string]acRecoveryMode{
+	for data, expected := range map[string]host.ACRecoveryMode{
 		`{"asus":{"success":true,"error":0,"value":0},"rows":[]}`:                                          "always",
 		`{"asus":{"success":true,"error":0,"value":1}}`:                                                    "off",
 		`{"asus":{"success":true,"error":0,"value":2}}`:                                                    "lastState",

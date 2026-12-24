@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 const systemContainerdSocket = "/run/containerd/containerd.sock"
@@ -137,7 +139,7 @@ func inspectDockerContainerd(ctx context.Context) (bool, error) {
 	systemSocketLive := conn != nil
 	if systemSocketLive {
 		conn.Close()
-		pid, err := deviceCommandOutput(ctx, "systemctl", "show", "-p", "MainPID", "--value", "containerd.service")
+		pid, err := service.CommandOutput(ctx, "systemctl", "show", "-p", "MainPID", "--value", "containerd.service")
 		if err != nil || !ownsLocalSocket(pid, systemContainerdSocket, "/var/run/containerd/containerd.sock") {
 			return false, containerdSocketConflict
 		}
@@ -146,7 +148,7 @@ func inspectDockerContainerd(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	systemPID, _ := deviceCommandOutput(ctx, "systemctl", "show", "-p", "MainPID", "--value", "docker.service")
+	systemPID, _ := service.CommandOutput(ctx, "systemctl", "show", "-p", "MainPID", "--value", "docker.service")
 	processes, err := os.ReadDir("/proc")
 	if err != nil {
 		return false, err

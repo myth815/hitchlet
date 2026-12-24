@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"time"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 func dockerDesktopProgramDirectory() string {
@@ -41,7 +43,7 @@ func installPlatformDockerDesktop(ctx context.Context, artifact string) error {
 		conn.Close()
 		return errDesktopDockerConflict
 	}
-	err = runDeviceCommand(ctx, artifact, "install", "--quiet", "--backend=wsl-2", "--no-windows-containers")
+	err = service.RunCommand(ctx, artifact, "install", "--quiet", "--backend=wsl-2", "--no-windows-containers")
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 3010 && !platformDockerDesktopAbsent() {
 		return nil // Windows reports a successful install that needs a reboot.
@@ -64,5 +66,5 @@ func platformDockerDesktopAbsent() bool {
 }
 
 func removePlatformDockerDesktop(ctx context.Context) error {
-	return runDeviceCommand(ctx, platformDockerDesktopUninstaller(), "uninstall", "--quiet", "--keep-data")
+	return service.RunCommand(ctx, platformDockerDesktopUninstaller(), "uninstall", "--quiet", "--keep-data")
 }

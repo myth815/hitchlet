@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 type vmEngineRuntimeIdentity struct {
@@ -83,7 +85,7 @@ func prepareEngineRuntime(ctx context.Context, directory string, request vmEngin
 		settings["journalFile"] = filepath.Join(root, "journal.json")
 		settings["namespaceFile"] = filepath.Join(root, "namespace.json")
 	}
-	if err := writeInstalledFile(loader.Config, 0600, func(file io.Writer) error {
+	if err := service.WriteInstalledFile(loader.Config, 0600, func(file io.Writer) error {
 		return json.NewEncoder(file).Encode(settings)
 	}); err != nil {
 		return nil, false, err
@@ -103,7 +105,7 @@ func prepareEngineRuntime(ctx context.Context, directory string, request vmEngin
 	if identity == nil || identity.RuntimeIdentityID != request.RuntimeIdentityID {
 		return nil, false, errors.New("VM namespace belongs to a different setup")
 	}
-	if err := writeInstalledFile(file, 0600, func(file io.Writer) error {
+	if err := service.WriteInstalledFile(file, 0600, func(file io.Writer) error {
 		return json.NewEncoder(file).Encode(loader)
 	}); err != nil {
 		return nil, false, err
@@ -156,7 +158,7 @@ func configuredVMIdentity(configFile, installationID string) (*vmEngineRuntimeId
 
 func locateTartForRuntime(ctx context.Context, directory string) string {
 	for _, name := range []string{managedTartBundleBinary(directory), filepath.Join(directory, "engines", "tart"), "/opt/homebrew/bin/tart", "/usr/local/bin/tart"} {
-		if _, err := deviceCommandOutput(ctx, name, "--version"); err == nil {
+		if _, err := service.CommandOutput(ctx, name, "--version"); err == nil {
 			return name
 		}
 	}

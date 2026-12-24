@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 // Providers are optional. Keep the raw ASUS reply separate from named values.
@@ -35,11 +38,11 @@ $ac = @($rows | Where-Object { $_.name -match 'power|pwr|AC|G3' -and $_.value -i
 [pscustomobject]@{asus=$g3;rows=$ac} | ConvertTo-Json -Depth 3 -Compress
 `
 
-func nativeACRecovery(ctx context.Context) acRecoveryMode {
-	data, err := deviceCommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsACQuery)
+func nativeACRecovery(ctx context.Context) host.ACRecoveryMode {
+	data, err := service.CommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsACQuery)
 	var probe windowsACSettings
 	if err != nil || json.Unmarshal([]byte(data), &probe) != nil {
-		return acUnknown
+		return host.ACRecoveryUnknown
 	}
 	return probe.recovery()
 }

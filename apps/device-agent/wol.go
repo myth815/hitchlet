@@ -3,26 +3,14 @@ package main
 import (
 	"context"
 	"net"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
 )
 
-// A row describes one IPv4 subnet. A single physical NIC can have several.
-// Missing driver evidence stays unknown; local OS settings are never changed.
-type wolInterface struct {
-	Name        string `json:"name"`
-	MAC         string `json:"macAddress"`
-	Address     string `json:"address"`
-	Prefix      int    `json:"prefix"`
-	ControlPath bool   `json:"controlPath,omitempty"`
-	Wireless    bool   `json:"wireless,omitempty"`
-	Magic       *bool  `json:"magic,omitempty"`
-	Shutdown    *bool  `json:"shutdown,omitempty"`
-}
-
-func collectWolInterfaces(parent context.Context) []wolInterface {
+func collectWolInterfaces(parent context.Context) []host.WolInterface {
 	cards, err := net.Interfaces()
 	if err != nil {
 		return nil
@@ -30,7 +18,7 @@ func collectWolInterfaces(parent context.Context) []wolInterface {
 	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 	defer cancel()
 	candidates := nativeWol(ctx, cards)
-	var rows []wolInterface
+	var rows []host.WolInterface
 	for _, card := range cards {
 		info, ok := candidates[card.Index]
 		if !ok || card.Flags&(net.FlagUp|net.FlagBroadcast|net.FlagLoopback|net.FlagPointToPoint) != net.FlagUp|net.FlagBroadcast ||
@@ -59,16 +47,4 @@ func collectWolInterfaces(parent context.Context) []wolInterface {
 		}
 	}
 	return rows
-}
-
-func (inv *deviceInventory) markControlPath(ip net.IP) {
-	rows := inv.WolInterfaces
-	for i := range rows {
-		rows[i].ControlPath = ip.Equal(net.ParseIP(rows[i].Address))
-	}
-	// Keep the connected interface in the bounded registration frame.
-	sort.SliceStable(rows, func(i, j int) bool { return rows[i].ControlPath && !rows[j].ControlPath })
-	if len(rows) > 16 {
-		inv.WolInterfaces = rows[:16]
-	}
 }

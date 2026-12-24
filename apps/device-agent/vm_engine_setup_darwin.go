@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 	"golang.org/x/sys/unix"
 )
 
@@ -27,7 +28,7 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 		if err != nil || !owned {
 			return vmEngineSetupReceipt{}, errors.New("managed Tart path has no ownership record")
 		}
-		if _, err := deviceCommandOutput(ctx, managed, "--version"); err != nil {
+		if _, err := service.CommandOutput(ctx, managed, "--version"); err != nil {
 			return vmEngineSetupReceipt{}, err
 		}
 		return vmEngineSetupReceipt{Phase: "ready", Ownership: "managed"}, nil
@@ -35,7 +36,7 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 		return vmEngineSetupReceipt{}, err
 	}
 	for _, executable := range []string{"/opt/homebrew/bin/tart", "/usr/local/bin/tart"} {
-		if _, err := deviceCommandOutput(ctx, executable, "--version"); err == nil {
+		if _, err := service.CommandOutput(ctx, executable, "--version"); err == nil {
 			return vmEngineSetupReceipt{Phase: "ready", Ownership: "attached"}, nil
 		}
 	}
@@ -71,14 +72,14 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 	if err := os.MkdirAll(filepath.Dir(managed), 0700); err != nil {
 		return vmEngineSetupReceipt{}, err
 	}
-	if err := writeInstalledFile(managed, 0700, func(destination io.Writer) error {
+	if err := service.WriteInstalledFile(managed, 0700, func(destination io.Writer) error {
 		_, err := io.Copy(destination, source)
 		return err
 	}); err != nil {
 		return vmEngineSetupReceipt{}, err
 	}
-	if _, err := deviceCommandOutput(ctx, managed, "--version"); err != nil {
-		_ = removeDeviceFile(managed)
+	if _, err := service.CommandOutput(ctx, managed, "--version"); err != nil {
+		_ = service.RemoveFile(managed)
 		return vmEngineSetupReceipt{}, err
 	}
 	return vmEngineSetupReceipt{Phase: "ready", Ownership: "managed"}, nil
@@ -134,13 +135,13 @@ func retirePlatformVMEngine(ctx context.Context, directory, configFile string) (
 	}
 	if executable == managedTartBundleBinary(directory) {
 		bundle := filepath.Join(directory, "engines", "tart.app")
-		if err := runDeviceCommand(ctx, "/usr/bin/codesign", "--verify", "--strict", "--deep", bundle); err != nil {
+		if err := service.RunCommand(ctx, "/usr/bin/codesign", "--verify", "--strict", "--deep", bundle); err != nil {
 			return "retained", nil
 		}
 		if err := os.RemoveAll(bundle); err != nil {
 			return "", err
 		}
-	} else if err := removeDeviceFile(executable); err != nil {
+	} else if err := service.RemoveFile(executable); err != nil {
 		return "", err
 	}
 	return "removed", nil
@@ -172,11 +173,11 @@ func installTartBundle(ctx context.Context, directory, operationID, archive stri
 		return failed, err
 	}
 	bundle := filepath.Join(stage, "tart.app")
-	if err := runDeviceCommand(ctx, "/usr/bin/codesign", "--verify", "--strict", "--deep", bundle); err != nil {
+	if err := service.RunCommand(ctx, "/usr/bin/codesign", "--verify", "--strict", "--deep", bundle); err != nil {
 		return failed, err
 	}
 	binary := filepath.Join(bundle, "Contents", "MacOS", "tart")
-	if _, err := deviceCommandOutput(ctx, binary, "--version"); err != nil {
+	if _, err := service.CommandOutput(ctx, binary, "--version"); err != nil {
 		return failed, err
 	}
 	digest, err := tartExecutableDigest(binary)

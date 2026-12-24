@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net"
 	"strings"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 // Use the physical adapter's MAC to associate the IP on a Hyper-V external
@@ -26,10 +29,10 @@ $rows = @(Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | ForEach-Obje
 ConvertTo-Json -InputObject $rows -Compress
 `
 
-func nativeWol(ctx context.Context, cards []net.Interface) map[int]wolInterface {
-	out := map[int]wolInterface{}
-	data, err := deviceCommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsWolQuery)
-	var rows []wolInterface
+func nativeWol(ctx context.Context, cards []net.Interface) map[int]host.WolInterface {
+	out := map[int]host.WolInterface{}
+	data, err := service.CommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsWolQuery)
+	var rows []host.WolInterface
 	if err != nil || json.Unmarshal([]byte(data), &rows) != nil {
 		return out
 	}

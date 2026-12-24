@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 var (
@@ -27,17 +29,17 @@ func toolInstallPath(name, digest string) (string, error) {
 	if !toolPackName.MatchString(name) || len(match) != 2 {
 		return "", errors.New("provide the tool-pack name and a sha256 digest")
 	}
-	return filepath.Join(deviceStateDirectory(), "tools", "pack-"+name, match[1]), nil
+	return filepath.Join(service.StateDirectory(), "tools", "pack-"+name, match[1]), nil
 }
 
 func installDeviceTool(out io.Writer, arguments []string) error {
 	if len(arguments) != 3 {
 		return errors.New("usage: hitchlet tool install <name> <sha256:digest> <image-or-url>")
 	}
-	if err := checkInstallPrivilege(); err != nil {
+	if err := service.CheckInstallPrivilege(); err != nil {
 		return err
 	}
-	if _, err := readDeviceConfig(deviceStateDirectory()); err != nil {
+	if _, err := service.ReadConfig(service.StateDirectory()); err != nil {
 		return fmt.Errorf("read device registration: %w", err)
 	}
 	path, err := toolInstallPath(arguments[0], arguments[1])
@@ -57,7 +59,7 @@ func removeDeviceTool(arguments []string) error {
 	if len(arguments) != 2 {
 		return errors.New("usage: hitchlet tool remove-installed <name> <sha256:digest>")
 	}
-	if err := checkInstallPrivilege(); err != nil {
+	if err := service.CheckInstallPrivilege(); err != nil {
 		return err
 	}
 	path, err := toolInstallPath(arguments[0], arguments[1])
@@ -138,7 +140,7 @@ func downloadDeviceImage(ctx context.Context, source, path, digest string) error
 		return err
 	}
 	defer reader.Close()
-	return writeInstalledFile(path, 0600, func(file io.Writer) error {
+	return service.WriteInstalledFile(path, 0600, func(file io.Writer) error {
 		checksum := sha256.New()
 		if _, err := io.Copy(io.MultiWriter(file, checksum), reader); err != nil {
 			return err
@@ -215,7 +217,7 @@ func copyDeviceTool(ctx context.Context, source, destination string) error {
 				return err
 			}
 			defer file.Close()
-			return writeInstalledFile(target, info.Mode().Perm()&0755, func(output io.Writer) error {
+			return service.WriteInstalledFile(target, info.Mode().Perm()&0755, func(output io.Writer) error {
 				_, err := io.Copy(output, file)
 				return err
 			})

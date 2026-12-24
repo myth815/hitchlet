@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 var dockerDesktopLifecycle sync.Mutex
@@ -102,7 +103,7 @@ func readDesktopDockerState(directory string) (*desktopDockerState, error) {
 }
 
 func saveDesktopDockerState(directory string, state *desktopDockerState) error {
-	return writeInstalledFile(desktopDockerStatePath(directory), 0600, func(file io.Writer) error {
+	return service.WriteInstalledFile(desktopDockerStatePath(directory), 0600, func(file io.Writer) error {
 		return json.NewEncoder(file).Encode(state)
 	})
 }
@@ -144,7 +145,7 @@ func desktopDockerObservations(ctx context.Context) []desktopDockerObservation {
 	return observations
 }
 
-func ensureDesktopDocker(ctx, service context.Context, open openVMAsset, directory string, request desktopDockerInstall) dockerInstallReceipt {
+func ensureDesktopDocker(ctx, serviceContext context.Context, open openVMAsset, directory string, request desktopDockerInstall) dockerInstallReceipt {
 	if !dockerDesktopLifecycle.TryLock() {
 		return dockerInstallReceipt{Type: "pending"}
 	}
@@ -168,7 +169,7 @@ func ensureDesktopDocker(ctx, service context.Context, open openVMAsset, directo
 	}
 	if state != nil && state.Issue != "" {
 		issue := state.Issue
-		if err := removeDeviceFile(desktopDockerStatePath(directory)); err != nil {
+		if err := service.RemoveFile(desktopDockerStatePath(directory)); err != nil {
 			return dockerInstallReceipt{Type: "failed", Issue: "docker_desktop_package_conflict"}
 		}
 		if issue == "installation_failed" {
@@ -219,11 +220,11 @@ func ensureDesktopDocker(ctx, service context.Context, open openVMAsset, directo
 	background = true
 	go func() {
 		defer dockerDesktopLifecycle.Unlock()
-		artifact, issue, err := stageDesktopDocker(service, open, directory, state.Artifact)
+		artifact, issue, err := stageDesktopDocker(serviceContext, open, directory, state.Artifact)
 		if err == nil {
 			defer os.Remove(artifact)
 			issue = ""
-			if err = installPlatformDockerDesktop(service, artifact); err == nil {
+			if err = installPlatformDockerDesktop(serviceContext, artifact); err == nil {
 				state.Fingerprint, err = desktopDockerFingerprint()
 				if err == nil && state.Fingerprint == "" {
 					err = errors.New("installed Docker Desktop package is missing")
@@ -231,7 +232,7 @@ func ensureDesktopDocker(ctx, service context.Context, open openVMAsset, directo
 			}
 		}
 		if err != nil {
-			if service.Err() != nil {
+			if serviceContext.Err() != nil {
 				return
 			}
 			log.Printf("Docker Desktop installation: %v", err)
@@ -428,5 +429,5 @@ func retireManagedDocker(ctx context.Context, directory string) error {
 			return err
 		}
 	}
-	return removeDeviceFile(desktopDockerStatePath(directory))
+	return service.RemoveFile(desktopDockerStatePath(directory))
 }

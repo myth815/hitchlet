@@ -4,18 +4,20 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
 )
 
-func nativeACRecovery(ctx context.Context) acRecoveryMode {
+func nativeACRecovery(ctx context.Context) host.ACRecoveryMode {
 	return linuxACRecovery(ctx, "/sys/class/firmware-attributes")
 }
 
-func linuxACRecovery(ctx context.Context, root string) acRecoveryMode {
+func linuxACRecovery(ctx context.Context, root string) host.ACRecoveryMode {
 	dirs, _ := filepath.Glob(filepath.Join(root, "*", "attributes", "*"))
 	var rows []firmwareSetting
 	for _, dir := range dirs {
 		if ctx.Err() != nil {
-			return acUnknown
+			return host.ACRecoveryUnknown
 		}
 		name := filepath.Base(dir)
 		if !isACSetting(name) {
@@ -30,5 +32,5 @@ func linuxACRecovery(ctx context.Context, root string) acRecoveryMode {
 			rows = append(rows, firmwareSetting{Name: name, Value: string(value)})
 		}
 	}
-	return firmwareACRecovery(rows, acUnknown)
+	return firmwareACRecovery(rows, host.ACRecoveryUnknown)
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Microsoft/go-winio"
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
 )
 
 const systemDockerPipe = `\\.\pipe\docker_engine`
@@ -22,12 +23,12 @@ func dialLocalDocker(ctx context.Context, address string) (net.Conn, error) {
 	return winio.DialPipeContext(ctx, address)
 }
 
-func observeDockerEndpoint(ctx context.Context, endpoint dockerEndpoint) (observedDockerEngine, error) {
+func observeDockerEndpoint(ctx context.Context, endpoint dockerEndpoint) (host.DockerEngine, error) {
 	info, err := readLocalDockerInfo(ctx, endpoint.address)
 	if err != nil {
-		return observedDockerEngine{}, err
+		return host.DockerEngine{}, err
 	}
-	return observedDockerEngine{
+	return host.DockerEngine{
 		NativeID: strings.TrimSpace(info.ID), Version: strings.TrimSpace(info.ServerVersion),
 		ContainerOS: dockerContainerOS(info.OSType), Source: endpoint.source,
 	}, nil

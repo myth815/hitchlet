@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 const platformVMEngine = "hyperv"
@@ -14,7 +16,7 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 		return vmEngineSetupReceipt{Phase: "failed", Issue: "unsupported_platform"}, nil
 	}
 	powershell := func(script string) (string, error) {
-		return deviceCommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+		return service.CommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
 	}
 	feature := `$ErrorActionPreference = 'Stop'; (Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All).State.ToString()`
 	state, err := powershell(feature)
@@ -67,7 +69,7 @@ func preparePlatformVMEngine(ctx context.Context, directory string, request vmEn
 }
 
 func retirePlatformVMEngine(ctx context.Context, _, _ string) (string, error) {
-	result, err := deviceCommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `
+	result, err := service.CommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `
 $ErrorActionPreference = 'Stop'
 $feature = 'Microsoft-Hyper-V-All'
 $state = (Get-WindowsOptionalFeature -Online -FeatureName $feature).State.ToString()

@@ -4,28 +4,21 @@ import (
 	"context"
 	"strings"
 	"time"
-)
 
-type acRecoveryMode string
-
-const (
-	acUnknown   acRecoveryMode = ""
-	acAlways    acRecoveryMode = "always"
-	acLastState acRecoveryMode = "lastState"
-	acOff       acRecoveryMode = "off"
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
 )
 
 // The two optional probes share an inventory cycle but not a failure mode.
 // Run in parallel so Windows CIM queries don't add their two timeouts together.
-func (inv *deviceInventory) collectPowerInventory(ctx context.Context) {
-	results := make(chan acRecoveryMode, 1)
+func collectPowerInventory(ctx context.Context) (host.ACRecoveryMode, []host.WolInterface) {
+	results := make(chan host.ACRecoveryMode, 1)
 	go func() {
 		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		results <- nativeACRecovery(probe)
 	}()
-	inv.WolInterfaces = collectWolInterfaces(ctx)
-	inv.ACRecovery = <-results
+	interfaces := collectWolInterfaces(ctx)
+	return <-results, interfaces
 }
 
 // Match complete names and named values only. Raw firmware numbers vary by
@@ -52,24 +45,24 @@ func isACSetting(name string) bool {
 	return false
 }
 
-func firmwareACRecovery(rows []firmwareSetting, mode acRecoveryMode) acRecoveryMode {
+func firmwareACRecovery(rows []firmwareSetting, mode host.ACRecoveryMode) host.ACRecoveryMode {
 	for _, row := range rows {
 		if !isACSetting(row.Name) {
 			continue
 		}
-		var value acRecoveryMode
+		var value host.ACRecoveryMode
 		switch firmwareKey(row.Value) {
 		case "on", "poweron", "alwayson", "s0":
-			value = acAlways
+			value = host.ACRecoveryAlways
 		case "last", "laststate", "lastpowerstate", "previousstate", "previouspowerstate", "restorepreviousstate", "memorystate":
-			value = acLastState
+			value = host.ACRecoveryLastState
 		case "off", "poweroff", "alwaysoff", "stayoff", "s5":
-			value = acOff
+			value = host.ACRecoveryOff
 		default:
-			return acUnknown
+			return host.ACRecoveryUnknown
 		}
-		if mode != acUnknown && mode != value {
-			return acUnknown
+		if mode != host.ACRecoveryUnknown && mode != value {
+			return host.ACRecoveryUnknown
 		}
 		mode = value
 	}

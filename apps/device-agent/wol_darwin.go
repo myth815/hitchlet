@@ -4,16 +4,19 @@ import (
 	"context"
 	"net"
 	"strings"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
-func nativeWol(ctx context.Context, cards []net.Interface) map[int]wolInterface {
-	ports, _ := deviceCommandOutput(ctx, "/usr/sbin/networksetup", "-listallhardwareports")
-	settings, _ := deviceCommandOutput(ctx, "/usr/bin/pmset", "-g")
+func nativeWol(ctx context.Context, cards []net.Interface) map[int]host.WolInterface {
+	ports, _ := service.CommandOutput(ctx, "/usr/sbin/networksetup", "-listallhardwareports")
+	settings, _ := service.CommandOutput(ctx, "/usr/bin/pmset", "-g")
 	return macWol(cards, ports, settings)
 }
 
-func macWol(cards []net.Interface, ports, settings string) map[int]wolInterface {
-	out := map[int]wolInterface{}
+func macWol(cards []net.Interface, ports, settings string) map[int]host.WolInterface {
+	out := map[int]host.WolInterface{}
 	var magic *bool
 	for _, line := range strings.Split(settings, "\n") {
 		f := strings.Fields(line)
@@ -35,7 +38,7 @@ func macWol(cards []net.Interface, ports, settings string) map[int]wolInterface 
 				continue
 			}
 			wifi := name == "Wi-Fi" || name == "AirPort"
-			info := wolInterface{Name: name + " (" + card.Name + ")", Wireless: wifi}
+			info := host.WolInterface{Name: name + " (" + card.Name + ")", Wireless: wifi}
 			if !wifi {
 				info.Magic = magic
 			} // womp reports Ethernet wake from sleep, not S5

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 var vmEngineInstaller sync.Mutex
@@ -117,7 +118,7 @@ type vmEngineInstallRecord struct {
 }
 
 func recordVMEngineInstall(directory, operationID, artifactDigest string) error {
-	return writeInstalledFile(vmEngineInstallMarker(directory), 0600, func(file io.Writer) error {
+	return service.WriteInstalledFile(vmEngineInstallMarker(directory), 0600, func(file io.Writer) error {
 		return json.NewEncoder(file).Encode(vmEngineInstallRecord{
 			OperationID: operationID, Provider: platformVMEngine, ArtifactDigest: artifactDigest,
 		})

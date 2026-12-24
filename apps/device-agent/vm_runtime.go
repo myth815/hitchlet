@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hitchlet/hitchlet/device-agent/internal/agent"
 	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
 )
 
@@ -84,6 +85,34 @@ func loadDeviceVMRuntime(ctx context.Context, directory string) (*deviceVMRuntim
 		return nil, errors.New("VM runtime requires absolute paths for node, entrypoint and config")
 	}
 	return &deviceVMRuntime{serviceContext: ctx, backend: backend, config: config}, nil
+}
+
+type vmAgentRuntime struct {
+	vm *deviceVMRuntime
+}
+
+func (adapter vmAgentRuntime) RegisterHandlers(client devicechannel.Client, commands map[string]devicechannel.CommandHandler) {
+	adapter.vm.handlers(client, commands)
+}
+
+func (adapter vmAgentRuntime) Wait() {
+	adapter.vm.waitForWorker()
+}
+
+// One cancellation function owns exactly one loaded VM worker, including failed reloads.
+func startAgentRuntime(ctx context.Context, directory string) (agent.Runtime, func(), error) {
+	vmContext, stopVM := context.WithCancel(ctx)
+	vm, err := loadDeviceVMRuntime(vmContext, directory)
+	closeVM := func() {
+		stopVM()
+		if vm != nil {
+			vm.waitForWorker()
+		}
+	}
+	if vm == nil {
+		return nil, closeVM, err
+	}
+	return vmAgentRuntime{vm: vm}, closeVM, err
 }
 
 func (vm *deviceVMRuntime) handlers(client devicechannel.Client, commands map[string]devicechannel.CommandHandler) {

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 const ubuntuDockerPackage = "docker.io"
@@ -87,15 +89,15 @@ func readDockerInstall(path string) (*managedDockerInstall, error) {
 }
 
 func writeDockerInstall(path string, record *managedDockerInstall) error {
-	return writeInstalledFile(path, 0600, func(file io.Writer) error {
+	return service.WriteInstalledFile(path, 0600, func(file io.Writer) error {
 		return json.NewEncoder(file).Encode(record)
 	})
 }
 
-func ensureUbuntuDocker(ctx context.Context, directory, operationID string) (observedDockerEngine, bool, error) {
+func ensureUbuntuDocker(ctx context.Context, directory, operationID string) (host.DockerEngine, bool, error) {
 	dockerInstaller.Lock()
 	defer dockerInstaller.Unlock()
-	var empty observedDockerEngine
+	var empty host.DockerEngine
 	release, err := os.ReadFile("/etc/os-release")
 	if err != nil {
 		return empty, false, err
@@ -144,12 +146,12 @@ func ensureUbuntuDocker(ctx context.Context, directory, operationID string) (obs
 	}
 	start := []string{"start", "docker.service"}
 	if record != nil {
-		if err := runDeviceCommand(ctx, "systemctl", "daemon-reload"); err != nil {
+		if err := service.RunCommand(ctx, "systemctl", "daemon-reload"); err != nil {
 			return empty, false, err
 		}
 		start = []string{"enable", "--now", "docker.socket", "docker.service"}
 	}
-	if err := runDeviceCommand(ctx, "systemctl", start...); err != nil {
+	if err := service.RunCommand(ctx, "systemctl", start...); err != nil {
 		return empty, false, err
 	}
 	observed, err := waitForDockerEndpoint(ctx, endpoint)
@@ -161,7 +163,7 @@ func ensureUbuntuDocker(ctx context.Context, directory, operationID string) (obs
 
 func ubuntuDockerPackageInstalled(ctx context.Context) bool {
 	for _, name := range []string{ubuntuDockerPackage, "docker-ce"} {
-		status, err := deviceCommandOutput(ctx, "dpkg-query", "-W", "-f=${db:Status-Status}", name)
+		status, err := service.CommandOutput(ctx, "dpkg-query", "-W", "-f=${db:Status-Status}", name)
 		if err == nil && status == "installed" {
 			return true
 		}
@@ -176,7 +178,7 @@ func checkUbuntuDockerPackagePaths(ctx context.Context) error {
 		} else if err != nil {
 			return err
 		}
-		owner, err := deviceCommandOutput(ctx, "dpkg-query", "-S", path)
+		owner, err := service.CommandOutput(ctx, "dpkg-query", "-S", path)
 		name, _, _ := strings.Cut(owner, ":")
 		if err != nil || name != ubuntuDockerPackage {
 			return dockerPackageConflict
@@ -185,7 +187,7 @@ func checkUbuntuDockerPackagePaths(ctx context.Context) error {
 	return nil
 }
 
-func waitForDockerEndpoint(parent context.Context, endpoint dockerEndpoint) (observedDockerEngine, error) {
+func waitForDockerEndpoint(parent context.Context, endpoint dockerEndpoint) (host.DockerEngine, error) {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	for {
@@ -197,20 +199,20 @@ func waitForDockerEndpoint(parent context.Context, endpoint dockerEndpoint) (obs
 		}
 		select {
 		case <-ctx.Done():
-			return observedDockerEngine{}, ctx.Err()
+			return host.DockerEngine{}, ctx.Err()
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
 }
 
-func commitObservedDocker(path string, record *managedDockerInstall, observed observedDockerEngine) (observedDockerEngine, bool, error) {
+func commitObservedDocker(path string, record *managedDockerInstall, observed host.DockerEngine) (host.DockerEngine, bool, error) {
 	if record == nil || (record.EngineID != "" && record.EngineID != observed.NativeID) {
 		return observed, false, nil
 	}
 	if record.EngineID == "" {
 		record.EngineID = observed.NativeID
 		if err := writeDockerInstall(path, record); err != nil {
-			return observedDockerEngine{}, false, err
+			return host.DockerEngine{}, false, err
 		}
 	}
 	return observed, true, nil
@@ -286,7 +288,7 @@ func retireDockerForController(serviceContext context.Context, client devicechan
 }
 
 func saveDockerRetirement(path string, receipt dockerRetirement) error {
-	return writeInstalledFile(path, 0600, func(file io.Writer) error {
+	return service.WriteInstalledFile(path, 0600, func(file io.Writer) error {
 		return json.NewEncoder(file).Encode(receipt)
 	})
 }
@@ -339,7 +341,7 @@ func retireManagedDocker(parent context.Context, directory string) error {
 	if err := forgetDockerInstall(directory, ""); err != nil {
 		return err
 	}
-	return removeDeviceFile(receiptPath)
+	return service.RemoveFile(receiptPath)
 }
 
 func pendingManagedDockerRemoval(directory string, record *managedDockerInstall) *dockerRetirement {
@@ -361,12 +363,12 @@ func forgetDockerInstall(directory, engineID string) error {
 	if engineID != "" && record.EngineID != engineID {
 		return nil
 	}
-	return removeDeviceFile(path)
+	return service.RemoveFile(path)
 }
 
 func dockerIsUnused(ctx context.Context) bool {
 	run := func(args ...string) (string, error) {
-		return deviceCommandOutput(ctx, "/usr/bin/docker", append([]string{"--host", "unix://" + systemDockerSocket}, args...)...)
+		return service.CommandOutput(ctx, "/usr/bin/docker", append([]string{"--host", "unix://" + systemDockerSocket}, args...)...)
 	}
 	for _, command := range [][]string{{"container", "ls", "-aq"}, {"volume", "ls", "-q"}} {
 		if output, err := run(command...); err != nil || output != "" {

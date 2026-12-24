@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
 )
 
 const devicePowerCommand = "device.power"
@@ -85,7 +86,7 @@ func submitPower(ctx context.Context, data []byte) (any, error) {
 		Action powerAction `json:"action"`
 		State  string      `json:"state"`
 	}{action, "accepted"}
-	if err := executeDevicePower(ctx, request, interactivePresence, scheduleDevicePower); err != nil {
+	if err := executeDevicePower(ctx, request, host.InteractivePresence, scheduleDevicePower); err != nil {
 		log.Printf("Device power %s rejected by OS: %v", action, err)
 		receipt.State = "rejected"
 	} else {

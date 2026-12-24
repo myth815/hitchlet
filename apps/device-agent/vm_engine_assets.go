@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 const vmAssetLimit = 512 * 1024 * 1024
@@ -144,7 +146,7 @@ func downloadEngineArtifact(ctx context.Context, open openVMAsset, route string,
 		return err
 	}
 	defer reader.Close()
-	return writeInstalledFile(target, mode, func(file io.Writer) error {
+	return service.WriteInstalledFile(target, mode, func(file io.Writer) error {
 		digest := sha256.New()
 		size, err := io.Copy(io.MultiWriter(file, digest), io.LimitReader(reader, asset.Bytes+1))
 		if err != nil {

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
 )
 
 func dockerEndpoints() []dockerEndpoint {
@@ -44,13 +46,13 @@ func dockerEndpoints() []dockerEndpoint {
 	return endpoints
 }
 
-func observeDockerEndpoint(ctx context.Context, endpoint dockerEndpoint) (observedDockerEngine, error) {
+func observeDockerEndpoint(ctx context.Context, endpoint dockerEndpoint) (host.DockerEngine, error) {
 	info, err := readLocalDockerInfo(ctx, endpoint.address)
 	if err != nil {
-		return observedDockerEngine{}, err
+		return host.DockerEngine{}, err
 	}
 	pkg, _, _ := dockerSystemPackage(ctx, endpoint.address)
-	return observedDockerEngine{
+	return host.DockerEngine{
 		NativeID: strings.TrimSpace(info.ID), Version: strings.TrimSpace(info.ServerVersion),
 		ContainerOS: dockerContainerOS(info.OSType), Source: endpoint.source, SystemPackage: pkg != "",
 	}, nil

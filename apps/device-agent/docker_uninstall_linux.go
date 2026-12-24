@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 // A socket alias is not evidence that removing the OS package removes that daemon.
@@ -20,7 +22,7 @@ func dockerSystemPackage(ctx context.Context, address string) (string, string, s
 	if err != nil || socket != "/run/docker.sock" {
 		return "", "", ""
 	}
-	pid, err := deviceCommandOutput(ctx, "systemctl", "show", "-p", "MainPID", "--value", "docker.service")
+	pid, err := service.CommandOutput(ctx, "systemctl", "show", "-p", "MainPID", "--value", "docker.service")
 	if number, parseErr := strconv.Atoi(pid); err != nil || parseErr != nil || number <= 1 {
 		return "", "", ""
 	}
@@ -31,7 +33,7 @@ func dockerSystemPackage(ctx context.Context, address string) (string, string, s
 	if !ownsLocalSocket(pid, socket, systemDockerSocket) {
 		return "", "", ""
 	}
-	owner, err := deviceCommandOutput(ctx, "dpkg-query", "-S", executable)
+	owner, err := service.CommandOutput(ctx, "dpkg-query", "-S", executable)
 	if err != nil {
 		return "", "", ""
 	}
@@ -139,7 +141,7 @@ func removeSelectedDocker(ctx context.Context, path string, request *dockerRetir
 				return "", err
 			}
 		}
-		if err := runDeviceCommand(ctx, "systemctl", "stop", "docker.socket", "docker.service"); err != nil {
+		if err := service.RunCommand(ctx, "systemctl", "stop", "docker.socket", "docker.service"); err != nil {
 			return "", err
 		}
 	}

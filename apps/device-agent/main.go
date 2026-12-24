@@ -1,18 +1,65 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/agent"
+	"github.com/hitchlet/hitchlet/device-agent/internal/desktop"
+	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 const version = "0.2.1"
+
+const windowsPowerShell = "powershell.exe"
+
+var relayID = regexp.MustCompile(`^[a-f0-9-]{36}$`)
+
+func hostDependencies() host.Dependencies {
+	return host.Dependencies{
+		DockerEngines:  observeDockerEngines,
+		VMEngine:       observeVMEngine,
+		PowerInventory: collectPowerInventory,
+	}
+}
+
+func registerDeviceForInstall(ctx context.Context, cfg service.Config) (string, error) {
+	return agent.Register(ctx, cfg, hostDependencies())
+}
+
+func reconcileDesktopAfterMissingConfig(ctx context.Context, directory string) error {
+	if desktop.Platform != "macos" {
+		return nil
+	}
+	return desktop.ReconcileRetiredDesktopAccount(ctx, directory)
+}
+
+func agentOptions() agent.Options {
+	return agent.Options{
+		Host: hostDependencies(),
+		RegisterCommands: func(ctx context.Context, client devicechannel.Client, directory string, commands map[string]devicechannel.CommandHandler, runtimePrepared func()) {
+			registerDevicePower(client, commands)
+			maps.Copy(commands, dockerChannelHandlers(ctx, client, directory))
+			registerVMEngineSetup(ctx, client, directory, commands, runtimePrepared)
+		},
+		StartRuntime:        startAgentRuntime,
+		RetireHostVMEngine:  retireHostVMEngine,
+		VMRestartRequired:   func(err error) bool { return errors.Is(err, errVMEngineRestartRequired) },
+		RetireManagedDocker: retireManagedDocker,
+	}
+}
 
 type commandExit int
 
@@ -104,9 +151,18 @@ func commands(out io.Writer) command {
 		name: "hitchlet", description: "Hitchlet device and workload command line.",
 		children: []command{
 			{name: "install", description: "Register this device and install its management service.",
-				arguments: "--controller <url> [--name <name>]", run: installDevice},
+				arguments: "--controller <url> [--name <name>]", run: func(args []string) error {
+					return service.Install(args, service.InstallCallbacks{
+						Prepare:  reconcileDesktopAfterMissingConfig,
+						Register: registerDeviceForInstall,
+					})
+				}},
 			{name: "agent", description: "Run the device management service.",
-				arguments: "[--state <directory>]", run: runDeviceService},
+				arguments: "[--state <directory>]", run: func(args []string) error {
+					return service.RunAsService(args, func(ctx context.Context, directory string) error {
+						return agent.Run(ctx, directory, agentOptions())
+					})
+				}},
 			{name: "init", description: "Mount required tools and start a workload.",
 				arguments: "[--tool <tool[@version]>] -- <command> [args...]", run: startWorkload},
 			{name: "tool", description: "Manage tools in the current lease.", children: []command{
@@ -140,7 +196,7 @@ func commands(out io.Writer) command {
 				toolAction(out, "unmount", "Detach the tool from this lease."),
 			}},
 			{name: "profile", description: "Sample host or lease performance.",
-				arguments: "[--once]", run: func(args []string) error { return profileCommand(out, args) }},
+				arguments: "[--once]", run: func(args []string) error { return host.ProfileCommand(out, args) }},
 			{name: "version", description: "Print the Hitchlet CLI version.",
 				run: func(args []string) error {
 					if len(args) != 0 {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 var errVMEngineRestartRequired = errors.New("a reboot is required to finish VM engine removal")
@@ -113,7 +114,7 @@ func retireVMEngine(ctx context.Context, directory string, request vmEngineRetir
 }
 
 func saveVMEngineRetirement(path string, receipt vmEngineRetirement) error {
-	return writeInstalledFile(path, 0600, func(file io.Writer) error {
+	return service.WriteInstalledFile(path, 0600, func(file io.Writer) error {
 		return json.NewEncoder(file).Encode(receipt)
 	})
 }
@@ -149,7 +150,7 @@ func finishInterruptedVMEngineRetirement(directory string) (bool, error) {
 
 func completeLocalVMRemoval(directory, provider, outcome string, managedRuntime bool) (bool, error) {
 	if outcome == "removed" {
-		if err := removeDeviceFile(vmEngineInstallMarker(directory)); err != nil {
+		if err := service.RemoveFile(vmEngineInstallMarker(directory)); err != nil {
 			return false, err
 		}
 	}
@@ -167,13 +168,13 @@ func completeLocalVMRemoval(directory, provider, outcome string, managedRuntime 
 		if !ownsVMRuntime(loader, directory, provider) {
 			return false, errors.New("managed VM Runtime configuration changed during removal")
 		}
-		if err := removeDeviceFile(loaderPath); err != nil {
+		if err := service.RemoveFile(loaderPath); err != nil {
 			return false, err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if err := removeDeviceFile(managedVMRuntimeConfig(directory, provider)); err != nil {
+	if err := service.RemoveFile(managedVMRuntimeConfig(directory, provider)); err != nil {
 		return changed, err
 	}
 	return changed, os.RemoveAll(vmEngineReleaseDirectory(directory))

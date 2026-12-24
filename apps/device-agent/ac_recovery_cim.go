@@ -1,5 +1,7 @@
 package main
 
+import "github.com/hitchlet/hitchlet/device-agent/internal/host"
+
 // The query returns labeled settings separately from vendor-specific encodings.
 // Keep decoding independent of PowerShell so real CIM replies can be replayed.
 type windowsACSettings struct {
@@ -7,7 +9,7 @@ type windowsACSettings struct {
 	Rows []firmwareSetting `json:"rows"`
 }
 
-func (p windowsACSettings) recovery() acRecoveryMode {
+func (p windowsACSettings) recovery() host.ACRecoveryMode {
 	return firmwareACRecovery(p.Rows, p.ASUS.recovery())
 }
 
@@ -20,18 +22,18 @@ type asusStateAfterG3 struct {
 	Value   *uint32 `json:"value"`
 }
 
-func (r *asusStateAfterG3) recovery() acRecoveryMode {
+func (r *asusStateAfterG3) recovery() host.ACRecoveryMode {
 	if r == nil || !r.Success || r.Error == nil || *r.Error != 0 || r.Value == nil {
-		return acUnknown
+		return host.ACRecoveryUnknown
 	}
 	switch *r.Value {
 	case 0:
-		return acAlways
+		return host.ACRecoveryAlways
 	case 1:
-		return acOff
+		return host.ACRecoveryOff
 	case 2:
-		return acLastState
+		return host.ACRecoveryLastState
 	default:
-		return acUnknown
+		return host.ACRecoveryUnknown
 	}
 }

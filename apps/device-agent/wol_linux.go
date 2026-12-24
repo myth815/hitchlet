@@ -6,11 +6,12 @@ import (
 	"os"
 	"unsafe"
 
+	"github.com/hitchlet/hitchlet/device-agent/internal/host"
 	"golang.org/x/sys/unix"
 )
 
-func nativeWol(_ context.Context, cards []net.Interface) map[int]wolInterface {
-	out := map[int]wolInterface{}
+func nativeWol(_ context.Context, cards []net.Interface) map[int]host.WolInterface {
+	out := map[int]host.WolInterface{}
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err == nil {
 		defer unix.Close(fd)
@@ -21,7 +22,7 @@ func nativeWol(_ context.Context, cards []net.Interface) map[int]wolInterface {
 			continue
 		} // excludes bridges, veth and tunnels
 		_, wifi := os.Stat(base + "/wireless")
-		out[card.Index] = wolInterface{Name: card.Name, Wireless: wifi == nil, Magic: linuxMagicPacket(fd, card.Name)}
+		out[card.Index] = host.WolInterface{Name: card.Name, Wireless: wifi == nil, Magic: linuxMagicPacket(fd, card.Name)}
 	}
 	return out
 }
