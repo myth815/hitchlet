@@ -24,6 +24,9 @@
     ],
     "projectLevel": [
       "src/App.tsx",
+      "src/browser-session.ts",
+      "src/workspace-navigation.ts",
+      "src/workspace-route.ts",
       "src/main.tsx",
       "src/style.css",
       "index.html",

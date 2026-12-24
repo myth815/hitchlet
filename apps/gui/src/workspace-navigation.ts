@@ -1,0 +1,171 @@
+import React from "react";
+import type { AuthenticatedPrincipal } from "@hitchlet/sdk";
+import {
+  workspaceRoute,
+  type WorkspaceRoute,
+  workspaceHref,
+} from "./workspace-route.js";
+
+const inventoryScopes = [
+  "tickets:read",
+  "tickets:write",
+  "tickets:revoke",
+  "images:read",
+  "events:read",
+] as const;
+
+/** Synchronize links and back/forward navigation with the active browser entry. */
+export function useWorkspaceNavigation() {
+  const [route, setRoute] = React.useState(() =>
+    workspaceRoute(window.location),
+  );
+  const [lastTopologyRoute, setLastTopologyRoute] =
+    React.useState<WorkspaceRoute | null>(null);
+  const navigate = React.useCallback((href: string) => {
+    if (window.location.pathname + window.location.search !== href)
+      window.history.pushState(null, "", href);
+    setRoute(workspaceRoute(window.location));
+  }, []);
+  const replaceRoute = React.useCallback((href: string) => {
+    window.history.replaceState(null, "", href);
+    setRoute(workspaceRoute(window.location));
+  }, []);
+  const finishNewRemoteShortcut = React.useCallback(
+    () => replaceRoute(workspaceHref("remote")),
+    [replaceRoute],
+  );
+  React.useEffect(() => {
+    const readRoute = () => setRoute(workspaceRoute(window.location));
+    window.addEventListener("popstate", readRoute);
+    return () => window.removeEventListener("popstate", readRoute);
+  }, []);
+  return {
+    route,
+    navigate,
+    replaceRoute,
+    finishNewRemoteShortcut,
+    lastTopologyRoute,
+    setLastTopologyRoute,
+  };
+}
+
+/**
+ * Select the visible workspace from the current principal and requested route.
+ * @param principal - Signed-in user, if available.
+ * @param navigation - Current browser entry and the remembered topology view.
+ * @returns Visible workspace and the links appropriate to the active account.
+ */
+export function useWorkspaceView(
+  principal: AuthenticatedPrincipal | null,
+  navigation: ReturnType<typeof useWorkspaceNavigation>,
+) {
+  const { route, replaceRoute, lastTopologyRoute, setLastTopologyRoute } =
+    navigation;
+  const canManage =
+    !!principal && ["admin", "operator", "viewer"].includes(principal.role);
+  const fullAdmin =
+    principal?.role === "admin" &&
+    inventoryScopes.every((scope) => principal.scopes.includes(scope));
+  const canReadManagedTickets =
+    canManage && principal.scopes.includes("tickets:read");
+  const managedTickets =
+    route.page === "tickets" && route.managed && canReadManagedTickets;
+  const tenantOnly = principal?.role === "consumer";
+  const environmentHome = workspaceHref("environments", null, {
+    scope: fullAdmin ? "managed" : null,
+  });
+  const activePage: WorkspaceRoute["page"] =
+    route.page === "remote"
+      ? "remote"
+      : tenantOnly
+        ? "tickets"
+        : route.page === "sources" && !fullAdmin
+          ? "environments"
+          : route.page;
+  const legacyEnvironmentId =
+    tenantOnly && route.page === "environments" && route.view !== "acquire"
+      ? route.id
+      : null;
+  const view =
+    (principal && route.isHome) || legacyEnvironmentId
+      ? "landing"
+      : activePage === "sources" || activePage === "remote"
+        ? activePage
+        : route.view === "acquire" &&
+            (tenantOnly || route.page === "environments")
+          ? "acquire"
+          : activePage === "tickets"
+            ? managedTickets
+              ? "managed-tickets"
+              : "tickets"
+            : fullAdmin &&
+                (route.view === "topology" ||
+                  route.view === "maintenance" ||
+                  route.view === "artifact-sources" ||
+                  (route.managed &&
+                    !route.view &&
+                    !route.id &&
+                    route.environmentFilter === "active"))
+              ? "topology"
+              : route.view === "maintenance" && canManage
+                ? "management"
+                : "environments";
+  const remoteReturn =
+    view === "remote" && fullAdmin ? lastTopologyRoute : null;
+  const topologyRoute = view === "topology" ? route : remoteReturn;
+  React.useLayoutEffect(() => {
+    if (view === "topology") setLastTopologyRoute(route);
+    else if (view !== "remote" || !fullAdmin) setLastTopologyRoute(null);
+  }, [view, route, fullAdmin, setLastTopologyRoute]);
+  const acquireHref = workspaceHref(
+    tenantOnly ? "tickets" : "environments",
+    null,
+    {
+      view: "acquire",
+    },
+  );
+  React.useEffect(() => {
+    if (!principal) return;
+    const ticketsHome = workspaceHref("tickets");
+    if (route.isHome) {
+      replaceRoute(tenantOnly ? ticketsHome : environmentHome);
+      return;
+    }
+    if (!tenantOnly || route.page === "remote") return;
+    if (route.page === "tickets") {
+      if (route.managed)
+        replaceRoute(
+          workspaceHref("tickets", route.id, {
+            view: route.view,
+            phase: route.phase,
+          }),
+        );
+      return;
+    }
+    if (!legacyEnvironmentId)
+      replaceRoute(route.view === "acquire" ? acquireHref : ticketsHome);
+  }, [
+    principal,
+    route,
+    tenantOnly,
+    legacyEnvironmentId,
+    environmentHome,
+    acquireHref,
+    replaceRoute,
+  ]);
+
+  return {
+    canManage,
+    fullAdmin,
+    canReadManagedTickets,
+    managedTickets,
+    tenantOnly,
+    environmentHome,
+    activePage,
+    legacyEnvironmentId,
+    view,
+    remoteReturn,
+    topologyRoute,
+    acquireHref,
+  };
+}
