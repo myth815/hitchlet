@@ -16,16 +16,14 @@ import type {
 import { parseInput } from "../../entrypoints/http/requests.js";
 import type { AccessService } from "../access/ssh-access.js";
 import type { DeviceDesktopAccess } from "@hitchlet/device-remote";
-import {
-  canUseConsumerRemote,
-  type RemoteTargets,
-} from "../../workflows/manage-remote/targets.js";
+import { canUseConsumerRemote } from "@hitchlet/lease-remote";
+import type { RemoteTargets } from "../../workflows/manage-remote/targets.js";
 import {
   RemoteSessions,
   REMOTE_SESSION_RECHECK_INTERVAL_MS,
   type RemoteSession,
 } from "../../workflows/manage-remote/sessions.js";
-import type { LeaseRemoteServices } from "./lease-remote.js";
+import type { LeaseRemoteServices } from "@hitchlet/lease-remote";
 import { uuidParam } from "../../entrypoints/http/requests.js";
 import { remoteDesktop, sshTerminal } from "./transports.js";
 
@@ -263,10 +261,8 @@ export function registerRemoteRoutes(
       const operation =
         session.input.protocol === "ssh"
           ? sshTerminal(socket, session.endpoint, abort.signal, () =>
-              sessions.terminalCredentials(
-                session,
-                abort.signal,
-                async () => browserActor(await identify(request)),
+              sessions.terminalCredentials(session, abort.signal, async () =>
+                browserActor(await identify(request)),
               ),
             )
           : remoteDesktop(

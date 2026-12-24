@@ -41,7 +41,7 @@ import { ConsoleService } from "@hitchlet/access";
 import { LeaseTiming } from "@hitchlet/leases";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import { Authenticator } from "../../entrypoints/http/http-authenticator.js";
-import { AdminService } from "../../workflows/manage-platform/inventory-admin.js";
+import { createInventoryAdmin } from "./inventory.js";
 import { approveRecovery } from "../../workflows/maintain-controller/controller-recovery.js";
 import { createMaintenanceService } from "./maintenance.js";
 import type { MaintenanceService } from "../../workflows/maintain-controller/maintenance.js";
@@ -117,15 +117,13 @@ export function createDeviceActions(
         { devices: deviceVmRuntime },
       )
     : undefined;
-  const admin = new AdminService(
-    storage,
-    Date.now,
-    options.secrets?.get.bind(options.secrets),
-    options.tartFactsForRevision,
-    configuredExecutionModes(config.EXECUTION_MODE),
-    options.hyperVFactsForRevision,
-    directDocker?.probe.bind(directDocker),
-  );
+  const admin = createInventoryAdmin(storage, {
+    readSecret: options.secrets?.get.bind(options.secrets),
+    tartFactsForRevision: options.tartFactsForRevision,
+    hyperVFactsForRevision: options.hyperVFactsForRevision,
+    enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
+    dockerFactsForRevision: directDocker?.probe.bind(directDocker),
+  });
   const address = new SQLiteInstallationStore(storage);
   const enrollments = new SQLiteHostEnrollmentStore(storage);
   const profiles = new SQLiteSystemProfiles(storage);

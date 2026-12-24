@@ -12,6 +12,7 @@ import {
   type ExecutionSelection,
 } from "@hitchlet/execution-engine";
 import type { Storage } from "@hitchlet/sqlite";
+import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import type { LocalSecretStore } from "../../local-secret-store.js";
 import type { ExecutionPort } from "@hitchlet/execution-contract";
@@ -56,7 +57,7 @@ export function createTartExecutionComposition(
       options.resolveRuntime ??
       ((plan) =>
         resolveTartExecutionRuntime(
-          options.storage,
+          new SQLiteRuntimeBindings(options.storage),
           options.secrets,
           plan,
           options.controllerEpoch,
@@ -67,7 +68,7 @@ export function createTartExecutionComposition(
       options.resolveCleanupRuntime ??
       ((plan, authorization) =>
         resolveTartCleanupRuntime(
-          options.storage,
+          new SQLiteRuntimeBindings(options.storage),
           options.secrets,
           plan,
           authorization,
@@ -87,7 +88,7 @@ export function createTartExecutionComposition(
   const worker = createOperationWorker({
     createCalls: new AllocationCreateCalls(),
     ...(options.events ? { events: options.events } : {}),
-    ...(options.integrityLane && {integrityLane:options.integrityLane}),
+    ...(options.integrityLane && { integrityLane: options.integrityLane }),
     storage: options.storage,
     execution: new ExecutionProviderDispatcher(
       { ...options.otherExecutionProviders, tart: execution },

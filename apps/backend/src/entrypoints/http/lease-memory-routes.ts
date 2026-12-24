@@ -4,7 +4,7 @@ import {
 } from "@hitchlet/contracts";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import type { LeaseMemory } from "../../bootstrap/lease-memory.js";
+import type { LeaseMemory } from "../../workflows/manage-environment/lease-memory.js";
 import { AuthFailure, type IdentifyRequest } from "./http-authenticator.js";
 import { apiError, parseInput } from "./requests.js";
 

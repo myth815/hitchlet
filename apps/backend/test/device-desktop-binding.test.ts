@@ -1,3 +1,4 @@
+import { LeaseTargets } from "@hitchlet/lease-remote";
 import { PassThrough } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
@@ -95,9 +96,11 @@ it("opens a fresh Go device's desktop and reconnects without an SSH attachment",
         },
       ],
     }),
-    { list: vi.fn() },
-    { readLeaseAccessContext: vi.fn() },
-    false,
+    new LeaseTargets({
+      tickets: { list: vi.fn() },
+      leases: { readLeaseAccessContext: vi.fn() },
+      hasLeaseSecrets: false,
+    }),
   );
 
   expect(await remote.desktopSetupProtocol(actor, id)).toBe("vnc");

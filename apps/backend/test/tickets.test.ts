@@ -1,3 +1,4 @@
+import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { SmartPlugs } from "../src/bootstrap/smart-plugs.js";
 import { testPlug } from "./fixtures/test-plug.js";
 import { DevicePower } from "../src/bootstrap/device-power.js";
@@ -3661,7 +3662,7 @@ describe("Tart VM ticket ledger integration", () => {
           ])
             await expect(
               resolveTartCleanupRuntime(
-                storage,
+                new SQLiteRuntimeBindings(storage),
                 secrets,
                 plan,
                 badAuthorization,
@@ -3690,7 +3691,7 @@ describe("Tart VM ticket ledger integration", () => {
           ])
             await expect(
               resolveTartCleanupRuntime(
-                storage,
+                new SQLiteRuntimeBindings(storage),
                 secrets,
                 { ...plan, identity: wrongIdentity },
                 authorization,
@@ -3703,7 +3704,7 @@ describe("Tart VM ticket ledger integration", () => {
             );
           await expect(
             resolveTartCleanupRuntime(
-              storage,
+              new SQLiteRuntimeBindings(storage),
               secrets,
               plan,
               authorization,
@@ -3718,7 +3719,7 @@ describe("Tart VM ticket ledger integration", () => {
           };
           await expect(
             resolveTartCleanupRuntime(
-              storage,
+              new SQLiteRuntimeBindings(storage),
               secrets,
               plan,
               authorization,
@@ -3730,7 +3731,7 @@ describe("Tart VM ticket ledger integration", () => {
           wrongNativeNamespace = true;
           await expect(
             resolveTartCleanupRuntime(
-              storage,
+              new SQLiteRuntimeBindings(storage),
               secrets,
               plan,
               authorization,
@@ -3743,7 +3744,7 @@ describe("Tart VM ticket ledger integration", () => {
           cleanupAuthorizationChecksPassed = true;
         }
         const resolved = await resolveTartCleanupRuntime(
-          storage,
+          new SQLiteRuntimeBindings(storage),
           secrets,
           plan,
           authorization,

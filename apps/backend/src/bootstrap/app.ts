@@ -1,4 +1,5 @@
-import { LeaseRemoteServices } from "./remote/lease-remote.js";
+import { createLeaseRemoteServices } from "./remote/lease-remote.js";
+import { LeaseTargets } from "@hitchlet/lease-remote";
 import {
   AllocationPower,
   dockerAllocationRuntime,
@@ -41,7 +42,8 @@ import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-u
 import { registerHyperVUbuntuRoutes } from "../entrypoints/http/hyperv-ubuntu-routes.js";
 import { registerToolPackRoutes } from "../entrypoints/http/tool-pack-routes.js";
 import { registerLeaseMemoryRoutes } from "../entrypoints/http/lease-memory-routes.js";
-import { LeaseMemory } from "./lease-memory.js";
+import { LeaseMemory } from "../workflows/manage-environment/lease-memory.js";
+import { DockerLeaseMemoryRuntime } from "@hitchlet/provider-docker";
 import { registerSystemProfileRoutes } from "../entrypoints/http/system-profile-routes.js";
 import { SystemProfileMonitor } from "../workflows/manage-environment/system-profile-monitor.js";
 import { registerLeaseMonitoringRoutes } from "../entrypoints/http/lease-monitoring-routes.js";
@@ -1419,24 +1421,26 @@ export function registerControllerRoutes(
   });
   const leaseRemote =
     directDocker && runtime.secrets
-      ? new LeaseRemoteServices(
-          runtime.tenant.remote,
-          leaseAccess,
-          allocationTargets,
-          directDocker,
-          runtime.secrets,
-          runtime.tenant.desktopTools!,
-        )
+      ? createLeaseRemoteServices({
+          store: runtime.tenant.remote,
+          access: leaseAccess,
+          allocations: allocationTargets,
+          docker: directDocker,
+          secrets: runtime.secrets,
+          tools: runtime.tenant.desktopTools!,
+        })
       : undefined;
   registerRemoteRoutes(
     app,
     identify,
     new RemoteTargets(
       deviceTargets,
-      ticketOperations.queries,
-      leaseAccess,
-      !!runtime.secrets,
-      leaseRemote,
+      new LeaseTargets({
+        tickets: ticketOperations.queries,
+        leases: leaseAccess,
+        hasLeaseSecrets: !!runtime.secrets,
+        ...(leaseRemote ? { remote: leaseRemote } : {}),
+      }),
     ),
     access,
     desktop,
@@ -1618,11 +1622,14 @@ export function registerControllerRoutes(
     registerLeaseMemoryRoutes(
       app,
       identify,
-      new LeaseMemory(
-        runtime.tenant.memory,
-        runtime.tenant.bindings,
-        directDocker,
-      ),
+      new LeaseMemory(runtime.tenant.memory, runtime.tenant.bindings, {
+        async open(target, binding) {
+          return new DockerLeaseMemoryRuntime(
+            await directDocker.forRevision(binding.revisionId),
+            { ...target, engineId: binding.nativeEngineId },
+          );
+        },
+      }),
       runtime.recoveryState,
     );
   if (directDocker) {

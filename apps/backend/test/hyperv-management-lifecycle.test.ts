@@ -8,7 +8,7 @@ import { openStorage } from "@hitchlet/sqlite";
 import { createLeaseAccess } from "../src/bootstrap/sqlite/access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
-import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
+import { createInventoryAdmin } from "../src/bootstrap/sqlite/inventory.js";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { createHyperVExecutionComposition } from "../src/bootstrap/providers/hyperv/hyperv-runtime-composition.js";
 import type {
@@ -95,15 +95,13 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
   const probe = vi.fn(async () => {
     throw Error("Hyper-V must never use Docker probe");
   });
-  const admin = new AdminService(
-    db,
-    now,
-    (ref) => secrets.get(ref),
-    undefined,
-    "hyperv",
-    async () => structuredClone(facts),
-    probe,
-  );
+  const admin = createInventoryAdmin(db, {
+    now: now,
+    readSecret: (ref) => secrets.get(ref),
+    enabledExecutionMode: "hyperv",
+    hyperVFactsForRevision: async () => structuredClone(facts),
+    dockerFactsForRevision: probe,
+  });
   const profile = {
     switchName: "Default Switch",
     runtimeAgent: {

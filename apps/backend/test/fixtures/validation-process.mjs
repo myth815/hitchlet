@@ -4,8 +4,8 @@ import { openStorage } from "@hitchlet/sqlite";
 import {
   createOperationWorker,
   AllocationCreateCalls,
-} from "../../dist/bootstrap/providers/operation-worker.js";
-import { AdminService } from "../../dist/workflows/manage-platform/inventory-admin.js";
+} from "../../dist/bootstrap/sqlite/operation-worker.js";
+import { createInventoryAdmin } from "../../dist/bootstrap/sqlite/inventory.js";
 import { SQLiteValidationStore } from "@hitchlet/sqlite/images";
 import { PersistentSimulator } from "../../dist/bootstrap/providers/simulator.js";
 
@@ -105,7 +105,7 @@ try {
   let lateReadyCode = null;
   let claimed = null;
   if (input.mode === "before-expiry" || input.mode === "unknown-empty") {
-    const admin = new AdminService(db, now);
+    const admin = createInventoryAdmin(db, { now });
     await admin.cancelValidation(input.validationId);
     if (input.snapshot)
       try {

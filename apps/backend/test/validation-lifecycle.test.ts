@@ -14,7 +14,8 @@ import { join } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import type { TartFactsForRevision } from "../src/bootstrap/providers/runtime/runtime-credentials.js";
-import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
+import type { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
+import { createInventoryAdmin } from "../src/bootstrap/sqlite/inventory.js";
 import {
   createOperationWorker,
   AllocationCreateCalls,
@@ -270,15 +271,12 @@ async function fixture(
     containerCount: 0,
     unmanagedContainerCount: 0,
   };
-  const admin = new AdminService(
-    db,
-    now,
-    async () => "test secret",
-    undefined,
-    options.enabledExecutionMode,
-    undefined,
-    async () => providerEvidence,
-  );
+  const admin = createInventoryAdmin(db, {
+    now: now,
+    readSecret: async () => "test secret",
+    enabledExecutionMode: options.enabledExecutionMode,
+    dockerFactsForRevision: async () => providerEvidence,
+  });
   const connectionId = randomUUID();
   const runtimeId = randomUUID();
   const revisionId = randomUUID();
@@ -665,15 +663,12 @@ describe("Tart artifact draft persistence", () => {
         ],
       };
     };
-    const admin = new AdminService(
-      f.db,
-      f.now,
-      async () => "synthetic-runtime-secret",
-      facts,
-      undefined,
-      undefined,
-      async () => f.providerEvidence,
-    );
+    const admin = createInventoryAdmin(f.db, {
+      now: f.now,
+      readSecret: async () => "synthetic-runtime-secret",
+      tartFactsForRevision: facts,
+      dockerFactsForRevision: async () => f.providerEvidence,
+    });
     const platformDeny = await f.db.get<{ id: string }>(
       "SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1",
     );

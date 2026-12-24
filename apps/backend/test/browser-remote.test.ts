@@ -1,3 +1,4 @@
+import { LeaseTargets } from "@hitchlet/lease-remote";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import fastifyWebsocket from "@fastify/websocket";
@@ -430,65 +431,67 @@ it("only resolves the tenant's own live delivery and keeps devices in the admini
       listDevices: async () => [],
       isAdmin: (actor) => actor.role === "admin",
     }),
-    { list: async () => ({ items: [], nextCursor: null }) },
-    {
-      readLeaseAccessContext: async (ticketId, consumerId) => {
-        if (ticketId !== id || consumerId !== tenant.consumerId) return;
-        return {
-          leaseId: id,
-          leaseVersion: 1,
-          executionMode: "docker",
-          accessSecretRef: "private-key",
-          facts: {
-            phase: "ready",
-            leaseState: "active",
-            desiredState: "present",
-            observedState: "running",
-            claimedAtMs: now,
-            generation: 2,
-            expiresAtMs: now + 60000,
-            networkRevoked: revoked,
-            storageRevoked: false,
-          },
-          readDeliveryAccess: () => ({
-            host: "127.0.0.1",
-            port: 2022,
-            username: "tenant",
-            hostKeyFingerprint: "SHA256:example",
-          }),
-          readAcceptedRequest: () => ({
-            image: { versionId: id },
-            resources: {
-              request: amounts,
-              limit: amounts,
-              scratchEnforcement: "best_effort",
-              isolation: "shared_kernel",
-              accelerators: [],
+    new LeaseTargets({
+      tickets: { list: async () => ({ items: [], nextCursor: null }) },
+      leases: {
+        readLeaseAccessContext: async (ticketId, consumerId) => {
+          if (ticketId !== id || consumerId !== tenant.consumerId) return;
+          return {
+            leaseId: id,
+            leaseVersion: 1,
+            executionMode: "docker",
+            accessSecretRef: "private-key",
+            facts: {
+              phase: "ready",
+              leaseState: "active",
+              desiredState: "present",
+              observedState: "running",
+              claimedAtMs: now,
+              generation: 2,
+              expiresAtMs: now + 60000,
+              networkRevoked: revoked,
+              storageRevoked: false,
             },
-            networkProfileId: id,
-            kind: "container",
-            allowedArchitectures: ["amd64"],
-            allowedProviders: ["docker"],
-            locality: "local_only",
-            siteIds: ["lab"],
-            requiredLabels: {},
-            requiredCapabilities: [],
-            storage: [],
-            access: { protocol: "ssh" },
-            lease: {
-              requestedSeconds: 900,
-              maximumLifetimeSeconds: 86400,
-              queueTimeoutSeconds: 1800,
-              provisioningTimeoutSeconds: 1200,
-              expiryPolicyId: id,
-              maximumTtlSeconds: 900,
-            },
-            labels: {},
-          }),
-        };
+            readDeliveryAccess: () => ({
+              host: "127.0.0.1",
+              port: 2022,
+              username: "tenant",
+              hostKeyFingerprint: "SHA256:example",
+            }),
+            readAcceptedRequest: () => ({
+              image: { versionId: id },
+              resources: {
+                request: amounts,
+                limit: amounts,
+                scratchEnforcement: "best_effort",
+                isolation: "shared_kernel",
+                accelerators: [],
+              },
+              networkProfileId: id,
+              kind: "container",
+              allowedArchitectures: ["amd64"],
+              allowedProviders: ["docker"],
+              locality: "local_only",
+              siteIds: ["lab"],
+              requiredLabels: {},
+              requiredCapabilities: [],
+              storage: [],
+              access: { protocol: "ssh" },
+              lease: {
+                requestedSeconds: 900,
+                maximumLifetimeSeconds: 86400,
+                queueTimeoutSeconds: 1800,
+                provisioningTimeoutSeconds: 1200,
+                expiryPolicyId: id,
+                maximumTtlSeconds: 900,
+              },
+              labels: {},
+            }),
+          };
+        },
       },
-    },
-    true,
+      hasLeaseSecrets: true,
+    }),
   );
   const lease = { kind: "lease", id, protocol: "ssh" } as const;
   const device = { kind: "device", id, protocol: "ssh" } as const;
@@ -549,9 +552,11 @@ it.each([
         listDevices: async () => [],
         isAdmin: (actor) => actor.role === "admin",
       }),
-      { list: async () => ({ items: [], nextCursor: null }) },
-      { readLeaseAccessContext: async () => undefined },
-      false,
+      new LeaseTargets({
+        tickets: { list: async () => ({ items: [], nextCursor: null }) },
+        leases: { readLeaseAccessContext: async () => undefined },
+        hasLeaseSecrets: false,
+      }),
     );
     expect(await targets.desktopSetupProtocol(actor, id)).toBe(protocol);
     expect(

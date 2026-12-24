@@ -143,7 +143,7 @@ export async function sqliteController(
         new SQLiteLeaseAccessReadStore(storage),
         secrets,
         createHyperVCredentialExecutor(
-          storage,
+          new SQLiteLeaseAccessReadStore(storage),
           secrets,
           devices.deviceVmRuntime,
         ),
@@ -154,7 +154,7 @@ export async function sqliteController(
   const native: ControllerOptions = secrets
     ? {
         console: createHyperVConsoleExecutor(
-          storage,
+          new SQLiteLeaseAccessReadStore(storage),
           secrets,
           devices.deviceVmRuntime,
         ),

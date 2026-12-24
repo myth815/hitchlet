@@ -23,7 +23,8 @@ import {
   SQLiteAccessMaterialStore,
   SQLiteLeaseAccessReadStore,
 } from "@hitchlet/sqlite/access";
-import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
+import type { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
+import { createInventoryAdmin } from "../src/bootstrap/sqlite/inventory.js";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
@@ -601,15 +602,11 @@ async function fixture(
         ),
       ],
     );
-    const admin = new AdminService(
-      storage,
-      clock,
-      async () => "synthetic-only",
-      undefined,
-      undefined,
-      undefined,
-      async () => evidence,
-    );
+    const admin = createInventoryAdmin(storage, {
+      now: clock,
+      readSecret: async () => "synthetic-only",
+      dockerFactsForRevision: async () => evidence,
+    });
     await admin.attestNodeCapabilities({
       nodeId: node.id,
       expectedVersion: Number(node.version),
@@ -2463,17 +2460,12 @@ it.each([
       "SELECT id FROM nodes",
     ))!.id;
 
-    const admin = new AdminService(
-      f.storage,
-      f.clock,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      async () => {
+    const admin = createInventoryAdmin(f.storage, {
+      now: f.clock,
+      dockerFactsForRevision: async () => {
         throw new Error("Unexpected external discovery");
       },
-    );
+    });
     if (group) {
       const companion = await admin.createDraft({
         name: "synthetic gateway source",
@@ -4227,17 +4219,12 @@ it.each(["healthy", "unhealthy", "exited", "deadline", "disabled"] as const)(
     const nodeId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM nodes",
     ))!.id;
-    const admin = new AdminService(
-      f.storage,
-      f.clock,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      async () => {
+    const admin = createInventoryAdmin(f.storage, {
+      now: f.clock,
+      dockerFactsForRevision: async () => {
         throw new Error("Unexpected discovery");
       },
-    );
+    });
     const draft = await admin.createDraft({
       name: "synthetic native healthcheck",
       version: "1",
@@ -4377,17 +4364,12 @@ it.each(["recover", "deadline"] as const)(
     const nodeId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM nodes",
     ))!.id;
-    const admin = new AdminService(
-      f.storage,
-      f.clock,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      async () => {
+    const admin = createInventoryAdmin(f.storage, {
+      now: f.clock,
+      dockerFactsForRevision: async () => {
         throw new Error("Unexpected discovery");
       },
-    );
+    });
     const draft = await admin.createDraft({
       name: "synthetic manifest retry",
       version: "1",
@@ -4579,17 +4561,12 @@ it.each([
     const nodeId = (await f.storage.get<{ id: string }>(
       "SELECT id FROM nodes",
     ))!.id;
-    const admin = new AdminService(
-      f.storage,
-      f.clock,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      async () => {
+    const admin = createInventoryAdmin(f.storage, {
+      now: f.clock,
+      dockerFactsForRevision: async () => {
         throw new Error("Unexpected discovery");
       },
-    );
+    });
     const draft = await admin.createDraft({
       name: "synthetic process exit",
       version: "1",

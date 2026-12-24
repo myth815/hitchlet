@@ -6,13 +6,13 @@ import { conflict, notFound } from "@hitchlet/contracts/application-errors";
 import type { DeviceDesktopAccess } from "@hitchlet/device-remote";
 import type { Principal } from "@hitchlet/identity";
 import type { AccessService } from "../../bootstrap/access/ssh-access.js";
-import type { LeaseRemoteServices } from "../../bootstrap/remote/lease-remote.js";
+import type { LeaseRemoteServices } from "@hitchlet/lease-remote";
 import { address } from "../../bootstrap/remote/network.js";
 import {
   canUseConsumerRemote,
   type RemoteEndpoint,
-  type RemoteTargets,
-} from "./targets.js";
+} from "@hitchlet/lease-remote";
+import type { RemoteTargets } from "./targets.js";
 
 /** Lifetime of a pending session before a browser socket attaches. */
 export const REMOTE_SESSION_TIMEOUT_MS = 45_000;

@@ -44,8 +44,11 @@ import type { DeviceDockerChannels } from "./providers/runtime/device-docker-cha
 import type { DockerSshConnections } from "./providers/runtime/docker-connections.js";
 import type { DockerVncTools } from "./providers/runtime/runtime-tool-packs.js";
 import type { AccessService } from "./access/ssh-access.js";
-import type { LeaseMemory } from "./lease-memory.js";
-import type { LeaseRemoteServices } from "./remote/lease-remote.js";
+import type {
+  LeaseMemoryStore,
+  LeaseMemoryBindings,
+} from "../workflows/manage-environment/lease-memory.js";
+import type { LeaseRemoteStore } from "@hitchlet/lease-remote";
 import type { SmartPlugStore } from "./smart-plugs.js";
 import type { TicketService } from "./tickets/tickets.js";
 
@@ -137,10 +140,10 @@ interface TenantActions {
   eventReader: ResourceEventHistory;
   proofs: ConstructorParameters<typeof TicketReadyInventoryReader>[0] &
     ConstructorParameters<typeof TicketCleanupProofReader>[0];
-  remote: ConstructorParameters<typeof LeaseRemoteServices>[0];
+  remote: LeaseRemoteStore;
   desktopTools: DockerVncTools | undefined;
-  memory: ConstructorParameters<typeof LeaseMemory>[0];
-  bindings: ConstructorParameters<typeof LeaseMemory>[1];
+  memory: LeaseMemoryStore;
+  bindings: LeaseMemoryBindings;
   monitoring: ConstructorParameters<typeof LeaseMonitoringService>[0];
 }
 
