@@ -1,73 +1,69 @@
-import { statfs } from "node:fs/promises";
+import type { BackupView, SystemHealth } from "@hitchlet/contracts/admin";
 import {
-  LocalMaintenanceStore,
-  type FilesystemSpaceProbe,
-} from "@hitchlet/sqlite/maintenance";
-import { pruneHistory } from "@hitchlet/sqlite/maintenance";
-import { StorageError } from "@hitchlet/sqlite";
-import type { Storage } from "@hitchlet/sqlite";
-import { MaintenanceCoordinator } from "@hitchlet/maintenance";
-export { admissionOpen } from "@hitchlet/sqlite/maintenance";
+  MaintenanceAdmissionError,
+  MaintenanceCoordinator,
+  type MaintenanceDiagnostics,
+  type MaintenanceStore,
+  type PruneMaintenanceHistory,
+} from "@hitchlet/maintenance";
 
-/** Schedules operational work through the local SQLite/filesystem adapter. */
+/** Schedules operational work through injected maintenance persistence ports. */
 export class MaintenanceService {
-  private readonly store: LocalMaintenanceStore;
   private readonly coordinator: MaintenanceCoordinator;
   constructor(
-    private readonly db: Storage,
-    dataDir: string,
-    limits = { lowWaterMiB: 0, reserveMiB: 0 },
-    private readonly now = Date.now,
-    space: FilesystemSpaceProbe = statfs,
-    retention = { dailyCopies: 7, weeklyCopies: 4 },
+    private readonly store: MaintenanceStore,
+    pruneHistory: PruneMaintenanceHistory,
+    now: () => number = Date.now,
+    rejectBackup: () => Error = () =>
+      new MaintenanceAdmissionError("Backup requires healthy local storage"),
   ) {
-    this.store = new LocalMaintenanceStore(
-      db,
-      dataDir,
-      limits,
-      now,
-      space,
-      retention,
-    );
     this.coordinator = new MaintenanceCoordinator(
       this.store,
-      (now) => pruneHistory(this.db, now),
-      this.now,
-      () =>
-        new StorageError(
-          "STORAGE_MAINTENANCE",
-          "Backup requires healthy local storage",
-        ),
+      pruneHistory,
+      now,
+      rejectBackup,
     );
   }
-  diagnostics() {
+  diagnostics(): Promise<MaintenanceDiagnostics> {
     return this.store.diagnostics();
   }
-  health() {
+  health(): Promise<SystemHealth> {
     return this.store.health();
   }
-  sampleDisk() {
+  sampleDisk(): Promise<SystemHealth> {
     return this.store.sampleDisk();
   }
-  noteWriteFailure() {
+  noteWriteFailure(): Promise<void> {
     return this.store.noteWriteFailure();
   }
-  pause(reason: string, actor?: string, requestId?: string) {
+  pause(
+    reason: string,
+    actor?: string,
+    requestId?: string,
+  ): Promise<SystemHealth> {
     return this.store.pause(reason, actor, requestId);
   }
-  resume(reason: string, actor?: string, requestId?: string) {
+  resume(
+    reason: string,
+    actor?: string,
+    requestId?: string,
+  ): Promise<SystemHealth> {
     return this.store.resume(reason, actor, requestId);
   }
-  backups() {
+  backups(): Promise<readonly BackupView[]> {
     return this.store.backups();
   }
-  async backup(key?: string, actor?: string, requestId?: string) {
+  backup(
+    key?: string,
+    actor?: string,
+    requestId?: string,
+  ): Promise<BackupView> {
     return this.coordinator.backup(key, actor, requestId);
   }
-  retainBackups() {
+  retainBackups(): Promise<unknown> {
     return this.store.retainBackups();
   }
-  async maintain() {
+  maintain(): Promise<void> {
     return this.coordinator.maintain();
   }
 }

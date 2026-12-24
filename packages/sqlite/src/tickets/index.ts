@@ -2,7 +2,10 @@ import type { Storage } from "../index.js";
 import type { MachineAdmissionContext } from "@hitchlet/capacity";
 import { loadMachineAdmission as loadMachineAdmissionSnapshot } from "./machine-admission.js";
 
-export { SQLiteIdempotencyStore } from "../idempotency-store.js";
+export {
+  SQLiteIdempotencyStore,
+  type IdempotencyRecord,
+} from "../idempotency-store.js";
 export { SQLiteTicketCommandJournal } from "./command-journal.js";
 export { SQLiteTicketDeadlineStore } from "./deadline-store.js";
 export { SQLiteTicketTerminationStore } from "./termination-store.js";

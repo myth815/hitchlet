@@ -14,7 +14,8 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { RuntimeStorageFacts, parseMountInfo } from "../src/storage.js";
+import { RuntimeStorageFacts } from "../src/storage.js";
+import { parseMountInfo } from "../src/mount-info.js";
 import {
   runtimeStorageRequestSchema,
   type StorageRoot,

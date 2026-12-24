@@ -1,18 +1,30 @@
 import { qualifyMachineSql } from "./host-power.js";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
-import type { InventoryHyperVQualification } from "@hitchlet/inventory";
+import type {
+  HyperVAdministrationStore,
+  HyperVAttestationTarget,
+  HyperVCapabilityAttestationCommand,
+  HyperVNodeRuntimeConfigCommand,
+  HyperVObservationSnapshot,
+  InventoryHyperVQualification,
+  NodeCapabilityAttestationReceipt,
+  NodeRuntimeConfigReceipt,
+} from "@hitchlet/inventory";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import { StorageError, type Storage } from "../index.js";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { integer, parseJson, type Row } from "../admin-row-values.js";
-import type { HyperVRuntimeFacts } from "@hitchlet/contracts/internal";
-export class SQLiteHyperVAdminStore {
+export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
   constructor(
     private readonly db: Storage,
     private readonly now: () => number,
     private readonly qualification: InventoryHyperVQualification,
   ) {}
-  async dueObservations(now: number, minimumAgeMs = 45_000, limit = 16) {
+  async dueObservations(
+    now: number,
+    minimumAgeMs = 45_000,
+    limit = 16,
+  ): Promise<readonly HyperVObservationSnapshot[]> {
     const rows = await this.db.all<Row>(
       `SELECT n.id AS node_id,n.version AS node_version,n.config_json,n.capabilities_json,n.observed_at_ms,
         n.provider_connection_id,n.runtime_identity_id,ri.native_id AS native_namespace_id,m.architecture,m.host_os,
@@ -54,12 +66,10 @@ export class SQLiteHyperVAdminStore {
     }));
   }
   async recordObservation(
-    snapshot: Awaited<
-      ReturnType<SQLiteHyperVAdminStore["dueObservations"]>
-    >[number],
+    snapshot: HyperVObservationSnapshot,
     result: "healthy" | "degraded" | "unknown",
     observedAtMs?: number,
-  ) {
+  ): Promise<boolean> {
     const time = this.now();
     const changes = await this.db.run(
       `UPDATE nodes SET observed_health=?,observed_at_ms=CASE WHEN ?='healthy' THEN ? ELSE observed_at_ms END,updated_at_ms=?
@@ -103,13 +113,9 @@ export class SQLiteHyperVAdminStore {
     return changes.changes === 1n;
   }
 
-  async configureRuntime(input: {
-    nodeId: string;
-    expectedVersion: number;
-    config: Readonly<Record<string, unknown>>;
-    operatorId: string;
-    requestId: string;
-  }) {
+  async configureRuntime(
+    input: HyperVNodeRuntimeConfigCommand,
+  ): Promise<NodeRuntimeConfigReceipt> {
     const node = await this.db.get<Row>(
       "SELECT n.config_json,n.version,r.native_id FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='disabled'",
       [input.nodeId],
@@ -146,9 +152,7 @@ export class SQLiteHyperVAdminStore {
           time,
           JSON.stringify({
             backendKind: "hyperv",
-            runtimeAgentId: (
-              input.config.runtimeAgent as Record<string, unknown>
-            ).id,
+            runtimeAgentId: input.config.runtimeAgent.id,
             managementDenyRevisionId: input.config.managementDenyRevisionId,
           }),
         ],
@@ -162,41 +166,34 @@ export class SQLiteHyperVAdminStore {
     };
   }
 
-  attestationTarget(nodeId: string) {
-    return this.db.get<Row>(
+  async attestationTarget(
+    nodeId: string,
+  ): Promise<HyperVAttestationTarget | undefined> {
+    const row = await this.db.get<Row>(
       "SELECT n.runtime_identity_id,n.config_json,n.version,pc.current_revision_id,ri.native_id,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv' WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='disabled'",
       [nodeId],
     );
+    if (
+      !row ||
+      typeof row.runtime_identity_id !== "string" ||
+      typeof row.current_revision_id !== "string" ||
+      typeof row.installation_id !== "string" ||
+      typeof row.config_json !== "string"
+    ) {
+      return undefined;
+    }
+    return {
+      installationId: row.installation_id,
+      runtimeIdentityId: row.runtime_identity_id,
+      connectionRevisionId: row.current_revision_id,
+      nodeVersion: integer(row.version),
+      config: parseJson(row.config_json),
+    };
   }
 
-  async attestCapabilities(input: {
-    nodeId: string;
-    expectedVersion: number;
-    expectedConnectionRevisionId: string;
-    expectedNamespaceId: string;
-    expectedHyperVVersion: string;
-    templateRef: string;
-    templateDigest: string;
-    guestOs: "linux" | "windows";
-    architecture: "amd64";
-    checkedAt: string;
-    validForSeconds?: number | undefined;
-    report: Readonly<{
-      runId: string;
-      sha256: string;
-      scopes: Readonly<
-        Record<
-          string,
-          | Readonly<{ status: "passed"; summary: string; evidenceRef: string }>
-          | undefined
-        >
-      >;
-    }>;
-    networkProfileRevisionIds: readonly string[];
-    operatorId: string;
-    requestId: string;
-    facts: HyperVRuntimeFacts;
-  }) {
+  async attestCapabilities(
+    input: HyperVCapabilityAttestationCommand,
+  ): Promise<NodeCapabilityAttestationReceipt> {
     const node = await this.db.get<Row>(
       "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.version,n.backend_kind,m.version AS machine_version,m.architecture,m.host_os,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id AND pc.enabled=1 JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv' JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='disabled'",
       [input.nodeId],

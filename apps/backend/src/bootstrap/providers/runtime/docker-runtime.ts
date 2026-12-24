@@ -2,27 +2,30 @@ import type { z } from "zod";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import type { SecretStore } from "@hitchlet/identity/secrets";
-import type { Storage } from "@hitchlet/sqlite";
-import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import {
   DockerEngineProvider,
+  type DockerAccessMaterialStore,
   type DockerPolicyRuntime,
   type MissingDockerParent,
 } from "@hitchlet/provider-docker/provider";
-import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
+import type {
+  DockerAllocationBinding,
+  DockerAllocationBindings,
+  SecretReader,
+} from "@hitchlet/runtime-client";
 import type { DockerSshConnections } from "./docker-connections.js";
 import { runtimeAgentTransport, runtimeClient } from "./runtime-credentials.js";
 import { performProvisionToolPackAction } from "./runtime-tool-packs.js";
 
-type DockerBinding = NonNullable<
-  Awaited<ReturnType<SQLiteRuntimeBindings["dockerAllocation"]>>
->;
+type DockerBinding = DockerAllocationBinding;
 type DockerProfile = z.infer<typeof NodeRuntimeConfigSchema>;
 type StorageLimits = { lowWaterMiB: number; reserveMiB: number };
+type DockerRuntimeSecrets = Pick<SecretStore, "get" | "remove">;
 
 export function createDockerExecution(
-  storage: Storage,
-  secrets: SecretStore,
+  bindings: DockerAllocationBindings,
+  accessMaterials: DockerAccessMaterialStore,
+  secrets: DockerRuntimeSecrets,
   controllerEpoch: number,
   ssh: DockerSshConnections,
   limits: StorageLimits,
@@ -30,24 +33,24 @@ export function createDockerExecution(
   return new DockerEngineProvider(
     (plan) =>
       resolveDockerRuntime(
-        storage,
+        bindings,
         secrets,
         plan,
         controllerEpoch,
         ssh,
         limits,
       ),
-    new SQLiteAccessMaterialStore(storage, secrets),
+    accessMaterials,
     undefined,
     undefined,
     (plan) =>
-      resolveMissingDockerGuest(storage, secrets, plan, controllerEpoch, ssh),
+      resolveMissingDockerGuest(bindings, secrets, plan, controllerEpoch, ssh),
   );
 }
 
 export async function resolveDockerRuntime(
-  storage: Storage,
-  secrets: SecretStore,
+  bindings: DockerAllocationBindings,
+  secrets: DockerRuntimeSecrets,
   plan: ProvisionPlan,
   controllerEpoch: number,
   ssh: DockerSshConnections,
@@ -56,10 +59,9 @@ export async function resolveDockerRuntime(
   // Resource identity and network/storage meaning stay frozen. Transport keys
   // follow the current verified SSH revision, including a recovered binding
   // for an authorized cleanup on the same native Engine.
-  const binding = new SQLiteRuntimeBindings(storage);
   const cleanup =
     plan.executionPhase === "cleanup" ? plan.cleanupAuthorization : undefined;
-  const row = await binding.dockerAllocation(plan.identity, cleanup);
+  const row = await bindings.dockerAllocation(plan.identity, cleanup);
   if (!row)
     throw new Error(
       "The operation's frozen Docker connection revision or exact Node is unavailable",
@@ -96,7 +98,7 @@ export async function resolveDockerRuntime(
     controllerEpoch,
     dialHost,
   );
-  await binding.recordTransportRevision(
+  await bindings.recordTransportRevision(
     cleanup?.cleanupOperationId ?? plan.identity.operationId,
     row.revisionId,
   );
@@ -132,7 +134,7 @@ function dockerPolicyRuntime(
   plan: ProvisionPlan,
   row: DockerBinding,
   profile: DockerProfile,
-  secrets: SecretStore,
+  secrets: SecretReader,
   controllerEpoch: number,
   dialHost?: string,
 ) {
@@ -167,14 +169,13 @@ function dockerPolicyRuntime(
 }
 
 async function resolveMissingDockerGuest(
-  storage: Storage,
-  secrets: SecretStore,
+  bindings: DockerAllocationBindings,
+  secrets: DockerRuntimeSecrets,
   plan: ProvisionPlan,
   epoch: number,
   ssh: DockerSshConnections,
 ): Promise<MissingDockerParent | undefined> {
   if (plan.executionPhase !== "cleanup" || !plan.cleanupAuthorization) return;
-  const bindings = new SQLiteRuntimeBindings(storage);
   const row = await bindings.dockerAllocation(
     plan.identity,
     plan.cleanupAuthorization,

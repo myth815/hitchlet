@@ -1,9 +1,17 @@
 import { PassThrough } from "node:stream";
 import { expect, it, vi } from "vitest";
-import type { LeaseRemoteRow } from "@hitchlet/sqlite/execution";
 import type { DesktopPack, LeaseDesktopProtocol } from "@hitchlet/contracts";
+import type { LeaseAccessContext } from "@hitchlet/contracts/lease-access";
+import {
+  LeaseRemoteServices,
+  type LeaseRemoteBinding,
+  type LeaseRemoteCleanupPage,
+  type LeaseRemoteRuntime,
+  type LeaseRemoteStore,
+  type LeaseRemoteWorkload,
+} from "@hitchlet/lease-remote";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
-import { LeaseRemoteServices } from "../src/bootstrap/remote/lease-remote.js";
+import { verifyConsumerTunnelBanner } from "../src/bootstrap/remote/consumer-tunnel.js";
 import { DockerDesktop } from "../src/bootstrap/remote/docker-desktop.js";
 import { DeviceDesktop } from "@hitchlet/device-remote";
 import { NativeDesktopTransport } from "../src/bootstrap/remote/device-desktop.js";
@@ -13,15 +21,15 @@ function leaseDesktop(options?: {
   banner: string;
 }) {
   const protocol = options?.protocol ?? "vnc";
-  let current: LeaseRemoteRow | undefined = options
+  let current: LeaseRemoteBinding | undefined = options
     ? undefined
     : {
-        lease_id: "lease",
-        generation: 1n,
+        leaseId: "lease",
+        generation: 1,
         protocol: "vnc",
-        allocation_id: "ubuntu",
+        allocationId: "ubuntu",
         state: "ready",
-        secret_ref: "xfce-secret",
+        secretRef: "xfce-secret",
         username: "ubuntu",
         fingerprint: null,
         issue: null,
@@ -30,17 +38,19 @@ function leaseDesktop(options?: {
   let mounted: DesktopPack | undefined = options ? undefined : "xfce";
   let revision = 0;
   let workloadState: "running" | "stopped" = "running";
-  const result = { changes: 1n, lastInsertRowid: 1n };
-  const store: ConstructorParameters<typeof LeaseRemoteServices>[0] = {
+  const released = vi.fn(
+    async (): Promise<LeaseRemoteCleanupPage> => ({ items: [] }),
+  );
+  const store: LeaseRemoteStore = {
     allocation: async () => "ubuntu",
     list: async () => (current ? [{ ...current }] : []),
     add: async (lease, generation, protocol, allocation, secret, desktop) => {
       current = {
-        lease_id: lease,
-        generation: BigInt(generation),
+        leaseId: lease,
+        generation,
         protocol,
-        allocation_id: allocation,
-        secret_ref: secret,
+        allocationId: allocation,
+        secretRef: secret,
         desktop,
         state: "opening",
         username: null,
@@ -50,34 +60,69 @@ function leaseDesktop(options?: {
       return true;
     },
     update: async (
-      row,
+      binding,
       state,
       issue,
-      username = row.username,
-      fingerprint = row.fingerprint,
+      username = binding.username,
+      fingerprint = binding.fingerprint,
     ) => {
-      if (current?.secret_ref === row.secret_ref)
+      if (current?.secretRef === binding.secretRef)
         current = { ...current, state, issue, username, fingerprint };
-      return result;
     },
-    remove: async (row) => {
-      if (current?.secret_ref === row.secret_ref) current = undefined;
-      return result;
+    remove: async (binding) => {
+      if (current?.secretRef === binding.secretRef) current = undefined;
     },
-    released: vi.fn(async () => []),
+    released,
   };
   const now = Date.now();
-  const attach = vi.fn(async (_target, desktop: DesktopPack) => {
-    if (desktop === "lxqt") throw new Error("Missing image");
-    expect(mounted).toBeUndefined();
-    mounted = desktop;
-    return "/opt/hitchlet-tools/remote-vnc";
-  });
+  const attach = vi.fn(
+    async (_desktop: DesktopPack, _revalidate: () => Promise<void>) => {
+      if (_desktop === "lxqt") throw new Error("Missing image");
+      expect(mounted).toBeUndefined();
+      mounted = _desktop;
+      return "/opt/hitchlet-tools/remote-vnc";
+    },
+  );
   const close = vi.fn(async (_protocol: LeaseDesktopProtocol) => {});
-  const service = new LeaseRemoteServices(
+  let starts = 0;
+  const open = vi.fn(async () => ({
+    username: "ubuntu",
+    fingerprint: options?.protocol === "ssh" ? "SHA256:host" + ++starts : null,
+  }));
+  const dial = vi.fn(
+    async (
+      _protocol: LeaseDesktopProtocol,
+      _expiresAtMs: number,
+      _signal: AbortSignal,
+    ) => {
+      const stream = new PassThrough();
+      const banner = options?.banner ?? "RFB 003.008\n";
+      setImmediate(() => {
+        stream.write(Buffer.from(banner.slice(0, 2)));
+        setImmediate(() => stream.write(Buffer.from(banner.slice(2))));
+      });
+      return stream;
+    },
+  );
+  const runtime: LeaseRemoteRuntime = {
+    workload: async (): Promise<LeaseRemoteWorkload> => ({
+      desktops: async () => ["xfce", "lxqt", "basic"],
+      attach,
+      detach: async () => {
+        mounted = undefined;
+      },
+      open,
+      close,
+      dial,
+    }),
+    verifyBanner: async (socket, selected, signal) => {
+      await verifyConsumerTunnelBanner(socket, selected, signal);
+    },
+  };
+  const service = new LeaseRemoteServices({
     store,
-    {
-      readLeaseAccessContext: async () => ({
+    access: {
+      readLeaseAccessContext: async (): Promise<LeaseAccessContext> => ({
         leaseId: "lease",
         leaseVersion: 1,
         executionMode: "docker",
@@ -97,9 +142,8 @@ function leaseDesktop(options?: {
         readDeliveryAccess: () => null,
       }),
     },
-    { target: vi.fn() },
-    { forDeviceRevision: vi.fn() },
-    {
+    runtime,
+    secrets: {
       put: async () => "secret-" + ++revision,
       get: async () =>
         JSON.stringify(
@@ -109,34 +153,6 @@ function leaseDesktop(options?: {
         ),
       remove: async () => {},
     },
-    {
-      available: async () => ["xfce", "lxqt", "basic"],
-      attach,
-      detach: async () => {
-        mounted = undefined;
-      },
-    },
-  );
-  let starts = 0;
-  const open = vi.fn(async () => ({
-    username: "ubuntu",
-    fingerprint: options?.protocol === "ssh" ? "SHA256:host" + ++starts : null,
-  }));
-  const dial = vi.fn(async () => {
-    const stream = new PassThrough();
-    const banner = options?.banner ?? "RFB 003.008\n";
-    setImmediate(() => {
-      stream.write(Buffer.from(banner.slice(0, 2)));
-      setImmediate(() => stream.write(Buffer.from(banner.slice(2))));
-    });
-    return stream;
-  });
-  Object.assign(service, {
-    target: async () => ({
-      toolTarget: {},
-      desktop: { close, open },
-    }),
-    dial,
   });
   return {
     service,
@@ -177,7 +193,7 @@ it("ignores a closing snapshot from an earlier desktop instance", async () => {
   const { service, store, close, mounted } = leaseDesktop();
   const [old] = await store.list("lease", 1);
   const snapshot =
-    Promise.withResolvers<Awaited<ReturnType<typeof store.released>>>();
+    Promise.withResolvers<Awaited<ReturnType<LeaseRemoteStore["released"]>>>();
   vi.mocked(store.released).mockReturnValue(snapshot.promise);
   const pending = service.reconcile();
   const replacement = await service.openManaged(
@@ -187,15 +203,15 @@ it("ignores a closing snapshot from an earlier desktop instance", async () => {
     "basic",
   );
   close.mockClear();
-  snapshot.resolve([
-    {
-      ...old!,
-      state: "closing",
-      cleanup_status: "pending",
-      cleanup_cursor: 1n,
-      cleanup_end: 1n,
-    },
-  ]);
+  snapshot.resolve({
+    items: [
+      {
+        ...old!,
+        state: "closing",
+        allocationCleaned: false,
+      },
+    ],
+  });
   await pending;
   expect(close).not.toHaveBeenCalled();
   expect(mounted()).toBe("basic");
@@ -301,33 +317,29 @@ it("keeps scanning beyond an unreachable batch and starts the next sweep from th
   const closing = { ...entry!, state: "closing" as const };
   const blocked = Array.from({ length: 24 }, (_, index) => ({
     ...closing,
-    lease_id: "blocked-lease-" + index,
-    allocation_id: "blocked-allocation-" + index,
-    cleanup_status: "running",
-    cleanup_cursor: BigInt(index + 1),
-    cleanup_end: 25n,
+    leaseId: "blocked-lease-" + index,
+    allocationId: "blocked-allocation-" + index,
+    allocationCleaned: false,
   }));
   const completed = {
     ...closing,
-    cleanup_status: "complete",
-    cleanup_cursor: 25n,
-    cleanup_end: 25n,
+    allocationCleaned: true,
   };
   vi.spyOn(store, "list").mockImplementation(async () => [{ ...closing }]);
   const remove = vi.spyOn(store, "remove");
   close.mockRejectedValue(new Error("device offline"));
   vi.mocked(store.released)
-    .mockResolvedValueOnce(blocked)
-    .mockResolvedValueOnce([completed]);
+    .mockResolvedValueOnce({ items: blocked, next: "page-2" })
+    .mockResolvedValueOnce({ items: [completed] });
 
   await service.reconcile();
   expect(remove).not.toHaveBeenCalled();
   await service.reconcile();
   expect(remove).toHaveBeenCalledExactlyOnceWith(closing);
   await service.reconcile();
-  expect(store.released).toHaveBeenNthCalledWith(1, 0n, null);
-  expect(store.released).toHaveBeenNthCalledWith(2, 24n, 25n);
-  expect(store.released).toHaveBeenNthCalledWith(3, 0n, null);
+  expect(store.released).toHaveBeenNthCalledWith(1);
+  expect(store.released).toHaveBeenNthCalledWith(2, "page-2");
+  expect(store.released).toHaveBeenNthCalledWith(3);
 });
 
 it("keeps the SSH close control available after the leased container stops", async () => {

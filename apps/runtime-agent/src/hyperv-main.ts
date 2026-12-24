@@ -19,7 +19,7 @@ import {
   createHyperVRuntimeOperations,
   createHyperVRuntimeServer,
 } from "./hyperv-server.js";
-import { listenRuntimeServer } from "./server.js";
+import { listenRuntimeServer } from "./http-transport.js";
 import { serveVmRuntimeStdio } from "./vm-stdio.js";
 
 const localPath = z

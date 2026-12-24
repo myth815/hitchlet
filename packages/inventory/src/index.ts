@@ -51,3 +51,106 @@ export {
 export * from "./smart-plugs.js";
 export { projectMachineEngines, type EngineInventoryNode } from "./machine-engines.js";
 export type { VmBindingWitness, VmDeviceAdoption, VmDeviceBindings } from "./vm-device-bindings.js";
+export type {
+    DockerFactsForRevision,
+    HyperVFactsForRevision,
+    RuntimeFactsRequest,
+    TartFactsForRevision,
+} from "./runtime-facts.js";
+export type {
+    AdminInstallationView,
+    CreateMachineCommand,
+    MachineBudgetCommand,
+    MachineBudgetReceipt,
+    MachineInventoryStore,
+    MachineReceipt,
+    MachineRenameReceipt,
+    MachineUsageModeReceipt,
+    PlatformNetworkDenyView,
+} from "./machine-inventory.js";
+export type {
+    AdminNodeView,
+    DockerNodeAttestationCommand,
+    DockerObservationSnapshot,
+    NodeCapabilityAttestationReceipt,
+    NodeInventoryStore,
+    NodeRuntimeConfigCommand,
+    NodeRuntimeConfigReceipt,
+    TartAttestationTarget,
+    TartNodeRuntimeConfigCommand,
+    TartObservationSnapshot,
+    TartQualificationCommit,
+} from "./node-inventory.js";
+export type {
+    HyperVAdministrationStore,
+    HyperVAttestationTarget,
+    HyperVCapabilityAttestationCommand,
+    HyperVCapabilityReport,
+    HyperVCapabilityScopeEvidence,
+    HyperVNodeRuntimeConfigCommand,
+    HyperVObservationSnapshot,
+} from "./hyperv-admin.js";
+export type {
+    AdminProfileView,
+    CreateProfileInput,
+    NewProfileRevisionInput,
+    ProfileRevocationJournal,
+    ProfileRevisionView,
+    ProfileRevocationStore,
+    ProfileStore,
+    ProfileWriteReceipt,
+} from "./profile-administration.js";
+export type {
+    ProviderConnectionStore,
+    ProviderConnectionView,
+    ProviderDiscoveryOperation,
+    ProviderDiscoveryStart,
+    ProviderDiscoveryTarget,
+} from "./provider-connections.js";
+export type {
+    CreateImageVersionInput,
+    DraftArtifactReceipt,
+    DraftCreationReceipt,
+    ImageAliasReceipt,
+    ImageAdministrationReadStore,
+    ImageCacheDiagnostic,
+    ImageCacheOperationCache,
+    ImageCacheOperationKind,
+    ImageCacheOperationReceipt,
+    ImageCachePlan,
+    ImageCacheReadStore,
+    ImageCacheTarget,
+    ImageDraftAdministrationStore,
+    ImagePublicationReceipt,
+    ImagePublishingActions,
+    ImageValidationActions,
+    ImageValidationScheduleReceipt,
+    ImageValidationScheduleRequest,
+    ImageVersionTarget,
+} from "./image-administration.js";
+export type {
+    DockerEngineRetirementPort,
+    EngineRetirementDue,
+    EngineRetirementIntent,
+    EngineRetirementStore,
+    EngineRetirementTask,
+    EngineRetirementVmRequest,
+    VmEngineRetirementPort,
+} from "./engine-retirement.js";
+export type {
+    HostEnrollmentFinder,
+    HostRetirementStartInput,
+    HostRetirementStore,
+} from "./host-retirement.js";
+export type {
+    VmEngineBinding,
+    VmEngineSetupClaim,
+    VmEngineSetupDue,
+    VmEngineSetupStore,
+} from "./vm-engine-setup.js";
+export type {
+    EngineEnvironmentEntry,
+    EngineEnvironmentIntent,
+    EngineEnvironmentStore,
+    EngineEnvironmentTarget,
+} from "./engine-environment.js";

@@ -8,15 +8,15 @@ import {
   RuntimeAgentTransportError,
 } from "@hitchlet/runtime-client";
 import type {
-  LeaseProfileRow,
-  ProfileTarget,
-} from "@hitchlet/sqlite/lease-monitoring";
+  LeaseMonitoringProfile,
+  LeaseMonitoringTarget,
+} from "@hitchlet/maintenance";
 import type { AllocationPowerTarget } from "@hitchlet/power-control";
 import { expect, it, vi } from "vitest";
 import { DockerLeaseProfile } from "../src/bootstrap/providers/runtime/docker-profile.js";
 import { LeaseMonitoringService } from "../src/workflows/manage-environment/lease-monitoring.js";
 
-const target: ProfileTarget = {
+const target: LeaseMonitoringTarget = {
   allocationId: "allocation",
   generation: 1,
   containerId: "a".repeat(64),
@@ -37,7 +37,7 @@ const preference: LeaseMonitoring = {
 function row(
   leaseId: string,
   runtimeIdentityId = target.runtimeIdentityId,
-): LeaseProfileRow {
+): LeaseMonitoringProfile {
   return {
     ...target,
     runtimeIdentityId,
@@ -45,8 +45,9 @@ function row(
     ticketId: leaseId,
     sessionId: "session",
     openedAtMs: 10,
-    enabled: 1,
-    live: 1,
+    enabled: true,
+    live: true,
+    restartPending: false,
     stopAtMs: null,
     intervalSeconds: 1,
     retentionDays: 7,
@@ -59,7 +60,7 @@ function row(
   };
 }
 
-function fixture(rows: LeaseProfileRow[] = []) {
+function fixture(rows: LeaseMonitoringProfile[] = []) {
   const lease: LeaseAccessContext = {
     leaseId: "lease",
     leaseVersion: 1,
@@ -89,7 +90,7 @@ function fixture(rows: LeaseProfileRow[] = []) {
       dueProfiles: vi.fn(async (id?: string) =>
         id === undefined ? rows : rows.filter((entry) => entry.leaseId === id),
       ),
-      recordResult: vi.fn(async (_row: LeaseProfileRow) => {}),
+      recordResult: vi.fn(async (_row: LeaseMonitoringProfile) => {}),
       prune: vi.fn(async () => {}),
     },
     failed: vi.fn(),
@@ -221,7 +222,7 @@ it("keeps healthy leases polling while another lease on the same Runtime is hung
     if (++healthChecks === 1) firstHealthy.resolve();
     if (healthChecks === 2) secondHealthy.resolve();
   });
-  const exchange = vi.fn(async (entry: LeaseProfileRow) => {
+  const exchange = vi.fn(async (entry: LeaseMonitoringProfile) => {
     if (entry.leaseId === "slow") {
       hungEntered.resolve();
       await blocked.promise;
@@ -265,16 +266,18 @@ it("honors the Worker limit and refreshes a queued preference before sending the
     queued,
   ]);
   let active = 0;
-  const exchange = vi.fn(async (entry: LeaseProfileRow, enabled: boolean) => {
-    if (entry.leaseId === "queued") {
-      processed.resolve();
-      return { state: "off" as const, samples: [] };
-    }
-    if (++active === 4) occupied.resolve();
-    await release.promise;
-    active--;
-    return { state: "running" as const, samples: [] };
-  });
+  const exchange = vi.fn(
+    async (entry: LeaseMonitoringProfile, enabled: boolean) => {
+      if (entry.leaseId === "queued") {
+        processed.resolve();
+        return { state: "off" as const, samples: [] };
+      }
+      if (++active === 4) occupied.resolve();
+      await release.promise;
+      active--;
+      return { state: "running" as const, samples: [] };
+    },
+  );
   const service = new LeaseMonitoringService(
     f.store,
     async () => false,
@@ -285,7 +288,7 @@ it("honors the Worker limit and refreshes a queued preference before sending the
   try {
     await occupied.promise;
     expect(exchange).toHaveBeenCalledTimes(4);
-    queued.enabled = 0;
+    queued.enabled = false;
     queued.state = "stopping";
     release.resolve();
     await processed.promise;
@@ -299,7 +302,7 @@ it("honors the Worker limit and refreshes a queued preference before sending the
 it("uses the current collector capability to advertise and enable monitoring", async () => {
   const f = fixture();
   const resolve = vi
-    .fn<(target: ProfileTarget) => Promise<boolean>>()
+    .fn<(target: LeaseMonitoringTarget) => Promise<boolean>>()
     .mockResolvedValueOnce(false)
     .mockResolvedValueOnce(false)
     .mockResolvedValue(true);
@@ -557,7 +560,7 @@ it.each([
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const first = Promise.withResolvers<void>();
     const second = Promise.withResolvers<void>();
-    const f = fixture([{ ...row("returning"), live: 0, stopAtMs: 10 }]);
+    const f = fixture([{ ...row("returning"), live: false, stopAtMs: 10 }]);
     const exchange = vi
       .fn()
       .mockRejectedValueOnce(error)
@@ -595,7 +598,7 @@ it("reserves space for an established collector while lifecycle calls hang on tw
   const paused = Promise.withResolvers<void>();
   const occupied = Promise.withResolvers<void>();
   const renewed = Promise.withResolvers<void>();
-  const delayed: LeaseProfileRow[] = [
+  const delayed: LeaseMonitoringProfile[] = [
     row("a1", "a"),
     row("a2", "a"),
     row("b1", "b"),
@@ -633,8 +636,14 @@ it("keeps an established collector polling on the Runtime shared with hung cold 
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const paused = Promise.withResolvers<void>();
   const firstCold = Promise.withResolvers<void>();
-  const coldA: LeaseProfileRow = { ...row("cold-a"), state: "starting" };
-  const coldB: LeaseProfileRow = { ...row("cold-b"), state: "starting" };
+  const coldA: LeaseMonitoringProfile = {
+    ...row("cold-a"),
+    state: "starting",
+  };
+  const coldB: LeaseMonitoringProfile = {
+    ...row("cold-b"),
+    state: "starting",
+  };
   const healthy = row("established");
   const calls: string[] = [];
   const f = fixture([coldA, coldB, healthy]);

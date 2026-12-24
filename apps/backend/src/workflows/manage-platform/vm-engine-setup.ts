@@ -16,20 +16,17 @@ import type {
   EngineInventoryNode,
   RegisterInventoryNode,
   RegisteredInventoryNode,
+  VmEngineSetupClaim,
+  VmEngineSetupStore,
 } from "@hitchlet/inventory";
-import type { SQLiteVmEngineSetupStore } from "@hitchlet/sqlite/inventory";
 import type { DeviceChannels } from "../../bootstrap/device-channels.js";
 import type { VmEngineAssets } from "../../bootstrap/providers/runtime/vm-engine-assets.js";
 import type { DeviceVmRuntime } from "../../bootstrap/providers/runtime/device-vm-runtime.js";
 
-type Claim = NonNullable<
-  Awaited<ReturnType<SQLiteVmEngineSetupStore["claim"]>>
->;
-
 /** Runs native setup and registers a verified VM Runtime through Inventory. */
 export class VmEngineSetup {
   constructor(
-    private readonly store: SQLiteVmEngineSetupStore,
+    private readonly store: VmEngineSetupStore,
     private readonly channels: Pick<DeviceChannels, "call">,
     private readonly runtime: Pick<DeviceVmRuntime, "preparedFacts">,
     private readonly register: (
@@ -124,8 +121,9 @@ export class VmEngineSetup {
     const results = await Promise.allSettled(
       due.map(async ({ id }) => {
         const owner = randomUUID();
-        const task = await this.store.claim(id, owner, this.now());
-        if (!task) return;
+        const claimed = await this.store.claim(id, owner, this.now());
+        if (!claimed) return;
+        let task = claimed;
         const { enrollmentId, receipt } = task;
         if (enrollmentId && !task.assets && this.assets) {
           const release = await this.assets
@@ -133,7 +131,7 @@ export class VmEngineSetup {
             .catch(() => undefined);
           if (release) {
             if (!(await this.store.pinAssets(id, owner, release))) return;
-            task.assets = release;
+            task = { ...task, assets: release };
           }
         }
         const result: VmEngineSetupReceipt = enrollmentId
@@ -153,7 +151,7 @@ export class VmEngineSetup {
   }
 
   private async prepare(
-    task: Claim,
+    task: VmEngineSetupClaim,
     enrollmentId: string,
     owner: string,
   ): Promise<VmEngineSetupReceipt> {
@@ -219,7 +217,7 @@ export class VmEngineSetup {
   }
 
   private async bind(
-    task: Claim,
+    task: VmEngineSetupClaim,
     enrollmentId: string,
     identity: PreparedVmRuntime,
   ): Promise<string | null> {
@@ -238,7 +236,7 @@ export class VmEngineSetup {
     if (
       binding &&
       (binding.endpoint !== endpoint ||
-        (binding.enabled === 0n && binding.retired === 0n) ||
+        (!binding.enabled && !binding.retired) ||
         binding.runtimeIdentityId !== identity.runtimeIdentityId)
     )
       throw new ApplicationError("conflict");
@@ -247,7 +245,7 @@ export class VmEngineSetup {
       provider,
       identity,
     );
-    if (!binding || binding.enabled === 0n)
+    if (!binding || !binding.enabled)
       binding = await this.store.bindRuntime(
         task.machineId,
         enrollmentId,
@@ -260,7 +258,7 @@ export class VmEngineSetup {
       !binding ||
       binding.runtimeIdentityId !== identity.runtimeIdentityId ||
       binding.endpoint !== endpoint ||
-      binding.enabled === 0n ||
+      !binding.enabled ||
       (binding.machineId !== null && binding.machineId !== task.machineId)
     )
       throw new ApplicationError("conflict");

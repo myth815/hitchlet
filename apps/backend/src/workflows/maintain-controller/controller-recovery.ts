@@ -1,82 +1,67 @@
 import {
-  SQLiteRecoveryStore,
-  restoreLedger,
-} from "@hitchlet/sqlite/maintenance";
-import { LocalSecretStore } from "../../bootstrap/local-secret-store.js";
-import {
   RecoveryControlPlanSchema,
   RecoveryStateSchema,
   type RecoveryControlPlan,
 } from "@hitchlet/contracts/internal";
+import {
+  RecoveryApprovalPolicy,
+  type NodeRuntimeProfile,
+  type OpenRestoreSecrets,
+  type QuarantinedNodeFacts,
+  type RecoveryConnectionTransport,
+  type RecoveryIsolationFacts,
+  type RecoveryState,
+  type RecoveryStore,
+  type RestoredAllocationApproval,
+  type RestoredAllocationFacts,
+  type RestoreBackupInput,
+  type RestoreBackupResult,
+  type RestoreLedger,
+} from "@hitchlet/maintenance";
+
+export { RecoveryControlPlanSchema } from "@hitchlet/contracts/internal";
+
 /**
- * Restores the local ledger and verifies copied, encrypted secrets through the configured store.
+ * Restores the local ledger and verifies copied, encrypted secrets through injected adapters.
  * @param input - The isolated restore destination and backup sources.
+ * @param restore - Verified offline restore adapter.
+ * @param openSecrets - Encrypted secret store opener supplied by the deployment.
  * @param now - Controller clock used to date the new recovery operation.
  * @returns The new recovery identity and administrator token.
  */
 export function restoreBackup(
-  input: Parameters<typeof restoreLedger>[0],
+  input: RestoreBackupInput,
+  restore: RestoreLedger,
+  openSecrets: OpenRestoreSecrets,
   now = Date.now,
-): ReturnType<typeof restoreLedger> {
-  return restoreLedger(input, LocalSecretStore.open, now);
+): Promise<RestoreBackupResult> {
+  return restore(input, openSecrets, now);
 }
-export { RecoveryControlPlanSchema } from "@hitchlet/contracts/internal";
-import { z } from "zod";
-import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
-import type { Storage } from "@hitchlet/sqlite";
-import {
-  RecoveryApprovalPolicy,
-  type QuarantinedNodeFacts,
-  type RecoveryIsolationFacts,
-  type RestoredAllocationApproval,
-  type RestoredAllocationFacts,
-} from "@hitchlet/maintenance";
-const recoveryApproval = new RecoveryApprovalPolicy();
 
-function integrityFacts(raw: string | null) {
-  if (!raw) return null;
-  const value: unknown = JSON.parse(raw);
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    !("observedAtMs" in value) ||
-    !("state" in value)
-  )
-    return null;
-  if (typeof value.observedAtMs !== "number" || typeof value.state !== "string")
-    return null;
-  return { observedAtMs: value.observedAtMs, state: value.state };
-}
+const recoveryApproval = new RecoveryApprovalPolicy();
 
 /** External verification must prove old credentials are rejected, not merely
  * timed out, and new credentials still address the same immutable Engine. */
 export async function acceptRecoveryControls(
-  db: Storage,
+  store: RecoveryStore,
   raw: RecoveryControlPlan,
   verify: {
     provider: (oldRevisionId: string, newRevisionId: string) => Promise<void>;
     runtime: (
-      oldProfile: z.infer<typeof NodeRuntimeConfigSchema>,
-      newProfile: z.infer<typeof NodeRuntimeConfigSchema>,
+      oldProfile: NodeRuntimeProfile,
+      newProfile: NodeRuntimeProfile,
       nodeId: string,
     ) => Promise<{ controllerEpoch: number; unknownResources: number }>;
   },
   now = Date.now,
 ) {
-  const store = new SQLiteRecoveryStore(db);
   const plan = RecoveryControlPlanSchema.parse(raw),
-    row = await store.context();
-  if (!row?.recovery_json) throw new Error("No isolated recovery pending");
-  const state = RecoveryStateSchema.parse(JSON.parse(row.recovery_json));
+    context = await store.context();
+  if (!context?.recovery) throw new Error("No isolated recovery pending");
+  const state = RecoveryStateSchema.parse(context.recovery);
   if (state.stage !== "controls_required")
     throw new Error("Control takeover already recorded");
-  const transports: Record<
-    string,
-    {
-      connectionRevisionId: string;
-      runtimeProfile: z.infer<typeof NodeRuntimeConfigSchema>;
-    }
-  > = {};
+  const transports: Record<string, RecoveryConnectionTransport> = {};
   let epochFloor = 0;
   const quarantinedNodes: string[] = [];
   // A Runtime identity has exactly one Node (schema UNIQUE); several logical
@@ -96,8 +81,8 @@ export async function acceptRecoveryControls(
     );
     if (
       !revision ||
-      revision.runtime_identity_id !== old.runtimeIdentityId ||
-      revision.secret_version_ref === old.secretVersionRef
+      revision.runtimeIdentityId !== old.runtimeIdentityId ||
+      revision.secretVersionRef === old.secretVersionRef
     )
       throw new Error(
         "Provider credential must be rotated and activated on the same Engine",
@@ -131,33 +116,46 @@ export async function acceptRecoveryControls(
       runtimeProfile: runtime[0]!.runtimeProfile,
     };
   }
-  await store.acceptControls(
-    row,
-    state,
+  const nextState: RecoveryState = {
+    ...state,
+    stage: "reconciling",
+    quarantinedNodes,
+  };
+  await store.acceptControls({
+    expectedVersion: context.version,
+    expectedState: state,
+    nextState,
     transports,
     epochFloor,
-    quarantinedNodes,
-    now(),
-  );
+    acceptedAtMs: now(),
+  });
 }
+
+/**
+ * Approves reconciled restored allocations after authenticated control takeover.
+ * @param store - Recovery persistence and audit port.
+ * @param actor - Administrator approving recovery.
+ * @param requestId - Audit request identity.
+ * @param reason - Explicit administrator approval reason.
+ * @param now - Controller clock for approval fences and audit time.
+ */
 export async function approveRecovery(
-  db: Storage,
+  store: RecoveryStore,
   actor: string,
   requestId: string,
   reason: string,
   now = Date.now,
 ) {
-  const store = new SQLiteRecoveryStore(db);
-  const row = await store.context();
-  if (!row?.recovery_json) throw new Error("No recovery pending");
-  const state = RecoveryStateSchema.parse(JSON.parse(row.recovery_json));
+  const context = await store.context();
+  if (!context?.recovery) throw new Error("No recovery pending");
+  const state = RecoveryStateSchema.parse(context.recovery);
   if (state.stage !== "reconciling")
     throw new Error("External control has not been reacquired");
   // The ordinary integrity reconciler proves the full persisted manifest under
   // the newly authenticated transport. Keep valid ready leases and Claims;
   // uncertainty consumes capacity and requires a disabled Node.
   const active = await store.activeAllocations();
-  const installation = await store.epoch();
+  const controllerEpoch = await store.epoch();
   const time = now();
   const isolation: RecoveryIsolationFacts = {
     restoredAllocationIds: state.restoredAllocationIds,
@@ -170,25 +168,16 @@ export async function approveRecovery(
     const facts: RestoredAllocationFacts = {
       id: allocation.id,
       purpose: allocation.purpose,
-      nodeId: allocation.node_id,
-      observedState: allocation.observed_state,
+      nodeId: allocation.nodeId,
+      observedState: allocation.observedState,
       phase: allocation.phase,
-      leaseState: allocation.lease_state,
-      expiresAtMs:
-        allocation.expires_at_ms === null
-          ? null
-          : Number(allocation.expires_at_ms),
-      integrity: integrityFacts(allocation.integrity),
-      controllerEpoch:
-        allocation.controller_epoch === null
-          ? null
-          : Number(allocation.controller_epoch),
+      leaseState: allocation.leaseState,
+      expiresAtMs: allocation.expiresAtMs,
+      integrity: allocation.integrity,
+      controllerEpoch: allocation.controllerEpoch,
       admission: allocation.admission,
-      controlVersion: Number(allocation.control_version),
-      operationControlVersion:
-        allocation.operation_control === null
-          ? null
-          : Number(allocation.operation_control),
+      controlVersion: allocation.controlVersion,
+      operationControlVersion: allocation.operationControlVersion,
     };
     // Validation has no tenant Lease. Its authenticated takeover inventory is
     // sufficient to keep it isolated, never to publish it or release its Claim.
@@ -196,10 +185,7 @@ export async function approveRecovery(
       recoveryApproval.approveAllocation(facts, {
         restoredAtMs: state.restoredAtMs,
         now: time,
-        controllerEpoch:
-          installation === undefined
-            ? undefined
-            : Number(installation.controller_epoch),
+        controllerEpoch,
         isolation,
       });
     if (approval === undefined)
@@ -220,8 +206,15 @@ export async function approveRecovery(
   );
   if (!recoveryApproval.keepsQuarantinedNodesDisabled(quarantinedNodes))
     throw new Error("Unknown resources require their Node to remain disabled");
-  await store.approve(row, state, active, actor, requestId, reason, time, {
-    controllerEpoch: installation?.controller_epoch ?? null,
+  await store.approve({
+    expectedVersion: context.version,
+    state,
+    allocations: active,
+    actor,
+    requestId,
+    reason,
+    approvedAtMs: time,
+    controllerEpoch: controllerEpoch ?? null,
     validBeforeMs,
   });
 }

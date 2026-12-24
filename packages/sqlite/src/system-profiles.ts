@@ -7,18 +7,19 @@ import {
   type SystemProfileScope,
   type SystemProfileStatus,
 } from "@hitchlet/contracts/lease-monitoring";
-import type { DeviceProfileSample } from "@hitchlet/contracts/admin";
+import {
+  NodeRuntimeConfigSchema,
+  type DeviceProfileSample,
+} from "@hitchlet/contracts/admin";
+import type {
+  SystemProfileRevision,
+  SystemProfileSchedule,
+  SystemProfileStore,
+  SystemProfileTarget,
+} from "@hitchlet/maintenance";
 import type { Storage } from "./index.js";
 
-export type SystemProfileRow = Readonly<{
-  scope: SystemProfileScope;
-  resourceId: string;
-  intervalSeconds: number;
-  release: SystemProfileRelease;
-  revision: number;
-}>;
-
-export type SystemProfileTarget = Readonly<{
+type TargetRow = Readonly<{
   runtimeIdentityId: string;
   nativeEngineId: string;
   installationId: string;
@@ -45,15 +46,15 @@ function optionalNumber(value: bigint | undefined | null): number | null {
 }
 
 /** Persists and finds the two independent Inventory profiles. */
-export class SQLiteSystemProfiles {
+export class SQLiteSystemProfiles implements SystemProfileStore {
   public constructor(private readonly storage: Storage) {}
 
   /** Resolves the exact Docker Runtime for the Engine or for its Ubuntu system. */
-  public target(
+  public async target(
     scope: SystemProfileScope,
     resourceId: string,
   ): Promise<SystemProfileTarget | undefined> {
-    return this.storage.get<SystemProfileTarget>(
+    const row = await this.storage.get<TargetRow>(
       `SELECT n.runtime_identity_id AS runtimeIdentityId, r.native_id AS nativeEngineId,
         i.installation_id AS installationId, n.config_json AS config
         FROM nodes n JOIN runtime_identities r ON n.runtime_identity_id=r.id AND r.backend_kind='docker'
@@ -69,6 +70,19 @@ export class SQLiteSystemProfiles {
         ORDER BY n.id LIMIT 1`,
       [scope, resourceId, resourceId, resourceId],
     );
+    if (row === undefined) return undefined;
+    const config: unknown = JSON.parse(row.config);
+    if (typeof config !== "object" || config === null) {
+      throw new TypeError("Node configuration unavailable");
+    }
+    return {
+      runtimeIdentityId: row.runtimeIdentityId,
+      nativeEngineId: row.nativeEngineId,
+      installationId: row.installationId,
+      runtimeProfile: NodeRuntimeConfigSchema.parse(
+        (config as Record<string, unknown>).runtimeProfile,
+      ),
+    };
   }
 
   public async onDevice(
@@ -86,8 +100,8 @@ export class SQLiteSystemProfiles {
     );
   }
 
-  public saveDevice(id: string, intervalSeconds: number) {
-    return this.storage.run(
+  public async saveDevice(id: string, intervalSeconds: number): Promise<void> {
+    await this.storage.run(
       `INSERT INTO system_profiles(scope,resource_id,enabled,interval_seconds,release_json,revision)
        VALUES ('host',?,1,?,'null',1) ON CONFLICT(scope,resource_id) DO UPDATE
        SET enabled=1,interval_seconds=excluded.interval_seconds,release_json='null',
@@ -155,13 +169,13 @@ export class SQLiteSystemProfiles {
     };
   }
 
-  public save(
+  public async save(
     scope: SystemProfileScope,
     resourceId: string,
     release: SystemProfileRelease,
     intervalSeconds: number,
-  ) {
-    return this.storage.run(
+  ): Promise<void> {
+    await this.storage.run(
       `INSERT INTO system_profiles(scope,resource_id,enabled,interval_seconds,release_json,revision)
        VALUES (?,?,1,?,?,1) ON CONFLICT(scope,resource_id) DO UPDATE
        SET enabled=1,interval_seconds=excluded.interval_seconds,release_json=excluded.release_json,
@@ -170,19 +184,22 @@ export class SQLiteSystemProfiles {
     );
   }
 
-  public stop(scope: SystemProfileScope, resourceId: string) {
-    return this.storage.run(
+  public async stop(
+    scope: SystemProfileScope,
+    resourceId: string,
+  ): Promise<void> {
+    await this.storage.run(
       "UPDATE system_profiles SET enabled=0,revision=revision+1,failure=NULL WHERE scope=? AND resource_id=? AND enabled=1",
       [scope, resourceId],
     );
   }
 
-  public async enabled(): Promise<SystemProfileRow[]> {
+  public async enabled(): Promise<SystemProfileSchedule[]> {
     const rows = await this.storage.all<StoredProfile>(
       "SELECT * FROM system_profiles WHERE enabled=1 AND release_json<>'null' ORDER BY scope,resource_id",
     );
     return rows.map(
-      (row): SystemProfileRow => ({
+      (row): SystemProfileSchedule => ({
         scope: row.scope,
         resourceId: row.resource_id,
         intervalSeconds: Number(row.interval_seconds),
@@ -194,7 +211,7 @@ export class SQLiteSystemProfiles {
 
   /** Commits a sample only while the persisted configuration matches its caller. */
   public async record(
-    row: Pick<SystemProfileRow, "scope" | "resourceId" | "revision">,
+    row: SystemProfileRevision,
     frame: ProfileFrame,
     pid: number | undefined,
   ): Promise<void> {
@@ -230,21 +247,20 @@ export class SQLiteSystemProfiles {
     ]);
   }
 
-  public fail(
-    row: SystemProfileRow,
+  public async fail(
+    row: SystemProfileRevision,
     reason: NonNullable<SystemProfileStatus["failure"]>,
-  ) {
-    return this.storage.run(
+  ): Promise<void> {
+    await this.storage.run(
       "UPDATE system_profiles SET failure=? WHERE scope=? AND resource_id=? AND enabled=1 AND revision=? AND failure IS NOT ?",
       [reason, row.scope, row.resourceId, row.revision, reason],
     );
   }
 
-  public prune(now: number) {
-    return this.storage.run(
-      "DELETE FROM system_profile_samples WHERE at_ms<?",
-      [now - historyLifetimeMs],
-    );
+  public async prune(now: number): Promise<void> {
+    await this.storage.run("DELETE FROM system_profile_samples WHERE at_ms<?", [
+      now - historyLifetimeMs,
+    ]);
   }
 
   public async history(

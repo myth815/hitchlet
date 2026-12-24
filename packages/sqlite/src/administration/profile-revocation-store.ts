@@ -5,6 +5,11 @@ import type {
   ProfileGrantRevocation,
 } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import type {
+  ProfileRevocationJournal,
+  ProfileRevocationStore,
+  ProfileRevisionView,
+} from "@hitchlet/inventory";
 import type { TicketPhase } from "@hitchlet/tickets";
 import { ReturnEnvironment } from "@hitchlet/tickets/termination";
 import { ProfileGrantRevocationPolicy } from "@hitchlet/resources/profile-revocation";
@@ -15,14 +20,17 @@ import { SQLiteTicketTerminationStore } from "../tickets/termination-store.js";
 import { SQLiteValidationStore } from "../images/validation-store.js";
 
 /** The immutable grant is the fence. Existing termination builders retain ownership and capacity until verified cleanup. */
-export class SQLiteProfileRevocationStore {
+export class SQLiteProfileRevocationStore implements ProfileRevocationStore {
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
     private readonly policy: ProfileGrantRevocationPolicy = new ProfileGrantRevocationPolicy(),
   ) {}
 
-  async revisions(kind: "network" | "storage", profileId: string) {
+  async revisions(
+    kind: "network" | "storage",
+    profileId: string,
+  ): Promise<readonly ProfileRevisionView[]> {
     const rows = await this.db.all<Row>(
       `SELECT r.id,r.profile_id,r.revision,p.current_revision_id,rev.created_at_ms AS revoked_at FROM ${kind}_profile_revisions r JOIN ${kind}_profiles p ON p.id=r.profile_id LEFT JOIN profile_grant_revocations rev ON rev.${kind}_profile_revision_id=r.id WHERE p.id=? ORDER BY r.revision DESC`,
       [profileId],
@@ -100,7 +108,7 @@ export class SQLiteProfileRevocationStore {
     return { query, profile, tickets, validations, impact };
   }
 
-  async preview(input: ProfileGrantRevokeRequest) {
+  async preview(input: ProfileGrantRevokeRequest): Promise<RevocationImpact> {
     return (await this.snapshot(input)).impact;
   }
 
@@ -108,8 +116,8 @@ export class SQLiteProfileRevocationStore {
     input: ProfileGrantRevokeRequest,
     actorId: string,
     requestId: string,
-    journal?: { key: string; path: string },
-  ) {
+    journal?: ProfileRevocationJournal,
+  ): Promise<ProfileGrantRevocation> {
     const { query, profile, tickets, validations, impact } =
       await this.snapshot(input);
     if (!impact.canRevoke)

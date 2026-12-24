@@ -1,21 +1,24 @@
-import { SQLiteAdminCommandStore } from "@hitchlet/sqlite/audit";
-import type { Storage } from "@hitchlet/sqlite";
-/** Management recovery boundary. The store excludes one-time secret endpoints. */
+import type { AdminCommandStore } from "@hitchlet/audit";
+
+/**
+ * Management recovery boundary. Only commands admitted by the management
+ * contract are journaled; one-time secret endpoints are excluded before this port.
+ */
 export class AdminCommandJournal {
-  private readonly store: SQLiteAdminCommandStore;
-  constructor(db: Storage, now = Date.now) {
-    this.store = new SQLiteAdminCommandStore(db, now);
+  private readonly store: AdminCommandStore;
+  constructor(store: AdminCommandStore) {
+    this.store = store;
   }
-  prepare(...args: Parameters<SQLiteAdminCommandStore["prepare"]>) {
+  prepare(...args: Parameters<AdminCommandStore["prepare"]>) {
     return this.store.prepare(...args);
   }
-  complete(...args: Parameters<SQLiteAdminCommandStore["complete"]>) {
+  complete(...args: Parameters<AdminCommandStore["complete"]>) {
     return this.store.complete(...args);
   }
   receipts(consumerId: string) {
     return this.store.receipts(consumerId);
   }
-  review(...args: Parameters<SQLiteAdminCommandStore["review"]>) {
+  review(...args: Parameters<AdminCommandStore["review"]>) {
     return this.store.review(...args);
   }
 }

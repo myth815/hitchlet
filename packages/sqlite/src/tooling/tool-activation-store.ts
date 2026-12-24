@@ -130,11 +130,11 @@ export class SQLiteToolActivationStore implements ToolActivationStore
         const scope: string = mountScope(toolId);
         const hash: string = requestHash(request);
         const reservation: Awaited<ReturnType<SQLiteIdempotencyStore["reserve"]>> = await this.idempotency.reserve({ consumerId, scope, key, hash, ticketId, now: Date.now() });
-        if (reservation.row.request_hash !== hash)
+        if (reservation.record.requestHash !== hash)
         {
             throw conflict("idempotency_key_reused");
         }
-        const saved: ToolMountOperation | undefined = mountBinding(reservation.row.safe_response_json);
+        const saved: ToolMountOperation | undefined = mountBinding(reservation.record.safeResponseJson);
         if (saved?.confirmed)
         {
             return saved;
@@ -153,7 +153,7 @@ export class SQLiteToolActivationStore implements ToolActivationStore
             }
             return Number(row.retired) === 1 ? { ...saved, confirmed: true } : saved;
         }
-        if (reservation.row.safe_response_json !== null)
+        if (reservation.record.safeResponseJson !== null)
         {
             // Legacy successful keys had only a ticket reference. The first activation predates migration.
             const original: ToolMountOperation | undefined = await this.storage.get<ToolMountOperation>(`
@@ -183,7 +183,7 @@ export class SQLiteToolActivationStore implements ToolActivationStore
                 params: [target.allocationId, target.generation, toolId, consumerId, scope, key, hash] },
         ]);
         const row: Awaited<ReturnType<SQLiteIdempotencyStore["get"]>> = await this.idempotency.get(consumerId, scope, key);
-        const operation: ToolMountOperation | undefined = mountBinding(row?.safe_response_json);
+        const operation: ToolMountOperation | undefined = mountBinding(row?.safeResponseJson);
         if (!operation)
         {
             throw conflict("tool_pack_transition_pending");
@@ -246,7 +246,7 @@ export class SQLiteToolActivationStore implements ToolActivationStore
         {
             const hash: string = unmountHash(request);
             const reservation: Awaited<ReturnType<SQLiteIdempotencyStore["reserve"]>> = await this.idempotency.reserve({ consumerId, scope: unmountScope(toolId), key, hash, ticketId, now: Date.now() });
-            if (reservation.row.request_hash !== hash)
+            if (reservation.record.requestHash !== hash)
             {
                 throw conflict("idempotency_key_reused");
             }

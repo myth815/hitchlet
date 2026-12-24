@@ -8,6 +8,11 @@ import {
 } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { canonicalJson } from "@hitchlet/contracts/internal";
+import type {
+  EngineEnvironmentEntry,
+  EngineEnvironmentStore,
+  EngineEnvironmentTarget,
+} from "@hitchlet/inventory";
 import type { Storage } from "../index.js";
 
 const intentSchema = z.object({
@@ -18,18 +23,13 @@ const intentSchema = z.object({
   provider: z.enum(["docker", "hyperv", "tart"]).optional(),
 });
 
-interface Entry {
-  readonly intent: z.output<typeof intentSchema>;
-  readonly receipt: EngineEnvironmentReceipt;
-}
-
 interface Row {
   readonly intent_json: string;
   readonly result_json: string;
   readonly request_hash: string;
 }
 
-function entry(row: Row): Entry {
+function entry(row: Row): EngineEnvironmentEntry {
   return {
     intent: intentSchema.parse(JSON.parse(row.intent_json)),
     receipt: EngineEnvironmentReceiptSchema.parse(JSON.parse(row.result_json)),
@@ -43,10 +43,14 @@ function ticketKey(): string {
 const operation = "kind IN('host_container_create','host_vm_create')";
 
 /** Stores the host-scoped operation and its original Ticket submission in the common ledger. */
-export class SQLiteEngineEnvironmentStore {
+export class SQLiteEngineEnvironmentStore implements EngineEnvironmentStore {
   constructor(private readonly db: Storage) {}
 
-  async get(actor: string, machineId: string, id: string) {
+  async get(
+    actor: string,
+    machineId: string,
+    id: string,
+  ): Promise<EngineEnvironmentReceipt | undefined> {
     const row = await this.row(id);
     if (!row) return undefined;
     const saved = entry(row);
@@ -55,7 +59,10 @@ export class SQLiteEngineEnvironmentStore {
     return saved.receipt;
   }
 
-  async list(actor: string, machineId: string) {
+  async list(
+    actor: string,
+    machineId: string,
+  ): Promise<readonly EngineEnvironmentReceipt[]> {
     const rows = await this.db.all<{ result_json: string }>(
       `SELECT result_json FROM operations WHERE ${operation} AND machine_id=?
        AND json_extract(intent_json,'$.actor')=? ORDER BY created_at_ms DESC,id DESC LIMIT 20`,
@@ -85,7 +92,7 @@ export class SQLiteEngineEnvironmentStore {
     const hash = createHash("sha256")
       .update(canonicalJson({ actor, machineId, request }))
       .digest("hex");
-    const intent: Entry["intent"] = {
+    const intent: EngineEnvironmentEntry["intent"] = {
       actor,
       request,
       ticketKey: ticketKey(),
@@ -122,7 +129,12 @@ export class SQLiteEngineEnvironmentStore {
     return saved.receipt;
   }
 
-  async retry(actor: string, machineId: string, id: string, now: number) {
+  async retry(
+    actor: string,
+    machineId: string,
+    id: string,
+    now: number,
+  ): Promise<EngineEnvironmentReceipt> {
     const row = await this.row(id);
     if (!row) throw new ApplicationError("not_found");
     const saved = entry(row);
@@ -154,7 +166,7 @@ export class SQLiteEngineEnvironmentStore {
     return (await this.get(actor, machineId, id)) ?? next;
   }
 
-  async due(now: number) {
+  async due(now: number): Promise<readonly string[]> {
     const ids = await this.db.all<{ id: string }>(
       `SELECT o.id FROM operations o JOIN installations i ON i.singleton=1
        WHERE o.${operation} AND o.next_check_at_ms<=? AND
@@ -166,7 +178,11 @@ export class SQLiteEngineEnvironmentStore {
     return ids.map(({ id }) => id);
   }
 
-  async claim(id: string, owner: string, now: number) {
+  async claim(
+    id: string,
+    owner: string,
+    now: number,
+  ): Promise<EngineEnvironmentEntry | undefined> {
     const row = await this.db.get<Row>(
       `UPDATE operations SET state='running',owner_token=?,locked_until_ms=?,
         controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
@@ -184,12 +200,13 @@ export class SQLiteEngineEnvironmentStore {
     machineId: string,
     nodeId: string | null,
     provider: "docker" | "tart" | "hyperv",
-  ) {
-    return this.db.get<{
-      machineAdmission: string;
-      nodeAdmission: string | null;
-    }>(
-      `SELECT m.admission AS machineAdmission,n.admission AS nodeAdmission
+  ): Promise<EngineEnvironmentTarget | undefined> {
+    return this.db
+      .get<{
+        machineAdmission: string;
+        nodeAdmission: string | null;
+      }>(
+        `SELECT m.admission AS machineAdmission,n.admission AS nodeAdmission
        FROM host_enrollments e JOIN machines m ON m.id=e.machine_id
        JOIN consumers a ON a.id=?
        LEFT JOIN nodes n ON n.id=? AND n.machine_id=m.id AND n.backend_kind=?
@@ -197,11 +214,27 @@ export class SQLiteEngineEnvironmentStore {
         AND NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id)
         AND (? IS NULL OR (n.id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM operations o
           WHERE o.dedup_key='engine-retirement:'||n.id)))`,
-      [actor, nodeId, provider, machineId, nodeId],
-    );
+        [actor, nodeId, provider, machineId, nodeId],
+      )
+      .then((row) =>
+        row
+          ? {
+              machineAdmission: targetAdmission(row.machineAdmission),
+              nodeAdmission:
+                row.nodeAdmission === null
+                  ? null
+                  : targetAdmission(row.nodeAdmission),
+            }
+          : undefined,
+      );
   }
 
-  async finish(saved: Entry, owner: string, now: number, delay: number) {
+  async finish(
+    saved: EngineEnvironmentEntry,
+    owner: string,
+    now: number,
+    delay: number,
+  ): Promise<void> {
     const { intent, receipt } = saved;
     const state =
       receipt.phase === "ticket_submitted"
@@ -232,4 +265,13 @@ export class SQLiteEngineEnvironmentStore {
       [id],
     );
   }
+}
+
+function targetAdmission(
+  value: unknown,
+): EngineEnvironmentTarget["machineAdmission"] {
+  if (value === "enabled" || value === "draining" || value === "disabled") {
+    return value;
+  }
+  throw new TypeError("Invalid engine environment admission state");
 }

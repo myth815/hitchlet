@@ -1,6 +1,6 @@
 import { HyperVRuntimeHttpClient } from "@hitchlet/provider-hyperv/runtime-client";
 import type { probeHyperVInfrastructure } from "@hitchlet/provider-hyperv/ssh-readiness";
-import type { HyperVGuestDockerTarget } from "@hitchlet/sqlite/execution";
+import type { HyperVGuestDockerTarget } from "@hitchlet/runtime-client";
 import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 
 type GuestEvidence = Awaited<ReturnType<typeof probeHyperVInfrastructure>>;

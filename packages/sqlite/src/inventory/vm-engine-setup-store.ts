@@ -13,6 +13,12 @@ import type {
   HyperVRuntimeFacts,
   TartRuntimeFacts,
 } from "@hitchlet/contracts/internal";
+import type {
+  VmEngineBinding,
+  VmEngineSetupClaim,
+  VmEngineSetupDue,
+  VmEngineSetupStore,
+} from "@hitchlet/inventory";
 import type { Storage } from "../index.js";
 
 const kind = "host_vm_engine_setup";
@@ -25,7 +31,7 @@ const provider = `CASE
   END`;
 
 /** Owns durable installation attempts for VM engines on registered physical hosts. */
-export class SQLiteVmEngineSetupStore {
+export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
   constructor(private readonly db: Storage) {}
 
   async read(machineId: string): Promise<VmEngineSetupView> {
@@ -54,7 +60,7 @@ export class SQLiteVmEngineSetupStore {
     now: number,
     selected: NonNullable<VmEngineSetupView["provider"]>,
     assets?: VmEngineAssets,
-  ) {
+  ): Promise<VmEngineSetupReceipt | null> {
     const receipt: VmEngineSetupReceipt = {
       id: randomUUID(),
       provider: selected,
@@ -105,17 +111,22 @@ export class SQLiteVmEngineSetupStore {
     return saved;
   }
 
-  async due(now: number) {
-    return this.db.all<{ id: string }>(
+  async due(now: number): Promise<readonly VmEngineSetupDue[]> {
+    const rows = await this.db.all<{ id: string }>(
       `SELECT o.id FROM operations o JOIN installations i ON i.singleton=1 WHERE o.kind=?
        AND o.next_check_at_ms<=? AND (o.state='planned' OR (o.state='running' AND
          (o.locked_until_ms<=? OR o.controller_epoch<i.controller_epoch)))
        ORDER BY o.next_check_at_ms,o.id LIMIT 15`,
       [kind, now, now],
     );
+    return rows.map(({ id }) => ({ id }));
   }
 
-  async claim(id: string, owner: string, now: number) {
+  async claim(
+    id: string,
+    owner: string,
+    now: number,
+  ): Promise<VmEngineSetupClaim | undefined> {
     const row = await this.db.get<{
       receipt: string;
       enrollmentId: string | null;
@@ -142,16 +153,27 @@ export class SQLiteVmEngineSetupStore {
       [owner, now + 300_000, id, kind, now, now],
     );
     if (!row) return;
+    const receipt = VmEngineSetupReceiptSchema.parse(JSON.parse(row.receipt));
+    const assets = row.assets
+      ? VmEngineAssetsSchema.parse(JSON.parse(row.assets))
+      : undefined;
     return {
-      ...row,
-      assets: row.assets
-        ? VmEngineAssetsSchema.parse(JSON.parse(row.assets))
-        : undefined,
-      receipt: VmEngineSetupReceiptSchema.parse(JSON.parse(row.receipt)),
+      receipt,
+      enrollmentId: row.enrollmentId,
+      machineId: row.machineId,
+      hostIdentity: row.hostIdentity,
+      actor: row.actor,
+      installationId: row.installationId,
+      runtimeIdentityId: row.runtimeIdentityId,
+      assets,
     };
   }
 
-  async pinAssets(id: string, owner: string, assets: VmEngineAssets) {
+  async pinAssets(
+    id: string,
+    owner: string,
+    assets: VmEngineAssets,
+  ): Promise<boolean> {
     const saved = await this.db.run(
       `UPDATE operations SET intent_json=json_set(intent_json,'$.assets',json(?))
         WHERE id=? AND kind=? AND state='running' AND owner_token=?
@@ -166,7 +188,7 @@ export class SQLiteVmEngineSetupStore {
     id: string,
     owner: string,
     runtimeId: string | null,
-  ) {
+  ): Promise<boolean> {
     const saved = await this.db.run(
       `UPDATE operations SET intent_json=json_set(intent_json,'$.managedRuntimeId',?)
         WHERE id=? AND kind=? AND state='running' AND owner_token=?
@@ -179,17 +201,18 @@ export class SQLiteVmEngineSetupStore {
   readBinding(
     backend: VmEngineSetupReceipt["provider"],
     runtime: PreparedVmRuntime,
-  ) {
-    return this.db.get<{
-      runtimeIdentityId: string;
-      nodeId: string | null;
-      machineId: string | null;
-      connectionId: string;
-      enabled: bigint;
-      retired: bigint;
-      endpoint: string;
-    }>(
-      `SELECT ri.id AS runtimeIdentityId,n.id AS nodeId,n.machine_id AS machineId,
+  ): Promise<VmEngineBinding | undefined> {
+    return this.db
+      .get<{
+        runtimeIdentityId: string;
+        nodeId: string | null;
+        machineId: string | null;
+        connectionId: string;
+        enabled: bigint;
+        retired: bigint;
+        endpoint: string;
+      }>(
+        `SELECT ri.id AS runtimeIdentityId,n.id AS nodeId,n.machine_id AS machineId,
          c.id AS connectionId,c.enabled,r.endpoint_ref AS endpoint,
          EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||n.id AND o.state='succeeded') AS retired
        FROM runtime_identities ri JOIN provider_connections c ON c.runtime_identity_id=ri.id
@@ -197,8 +220,21 @@ export class SQLiteVmEngineSetupStore {
        LEFT JOIN nodes n ON n.provider_connection_id=c.id AND n.runtime_identity_id=ri.id
        WHERE ri.backend_kind=? AND ri.native_id=?
        ORDER BY c.enabled DESC,c.id LIMIT 1`,
-      [backend, runtime.nativeRuntimeNamespaceId],
-    );
+        [backend, runtime.nativeRuntimeNamespaceId],
+      )
+      .then((row) =>
+        row
+          ? {
+              runtimeIdentityId: row.runtimeIdentityId,
+              nodeId: row.nodeId,
+              machineId: row.machineId,
+              connectionId: row.connectionId,
+              enabled: Number(row.enabled) === 1,
+              retired: Number(row.retired) === 1,
+              endpoint: row.endpoint,
+            }
+          : undefined,
+      );
   }
 
   async bindRuntime(
@@ -208,7 +244,7 @@ export class SQLiteVmEngineSetupStore {
     runtime: PreparedVmRuntime,
     facts: HyperVRuntimeFacts | TartRuntimeFacts,
     now: number,
-  ) {
+  ): Promise<VmEngineBinding | undefined> {
     const connectionId = randomUUID(),
       revisionId = randomUUID();
     const endpoint = "device://" + enrollmentId;
@@ -314,7 +350,11 @@ export class SQLiteVmEngineSetupStore {
     return this.readBinding(backend, runtime);
   }
 
-  async markManaged(nodeId: string, enrollmentId: string, now: number) {
+  async markManaged(
+    nodeId: string,
+    enrollmentId: string,
+    now: number,
+  ): Promise<void> {
     await this.db.run(
       `INSERT INTO engine_installations(runtime_identity_id,enrollment_id,installed_at_ms)
         SELECT n.runtime_identity_id,e.id,? FROM nodes n JOIN host_enrollments e ON e.machine_id=n.machine_id
@@ -326,7 +366,11 @@ export class SQLiteVmEngineSetupStore {
     );
   }
 
-  async finish(receipt: VmEngineSetupReceipt, owner: string, now: number) {
+  async finish(
+    receipt: VmEngineSetupReceipt,
+    owner: string,
+    now: number,
+  ): Promise<void> {
     const status =
       receipt.phase === "ready"
         ? "succeeded"

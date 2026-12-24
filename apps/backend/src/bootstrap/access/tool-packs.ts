@@ -4,23 +4,23 @@ import {
   type AttachToolPackAtRuntime,
   type DetachToolPackAtRuntime,
   type ResolveToolPackAtRuntime,
+  type ToolActivationStore,
   type ToolPackRegistry,
 } from "@hitchlet/tooling";
-import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
 import type { LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
-import type { Storage } from "@hitchlet/sqlite";
 
 /**
  * Connects tool-pack commands to the existing Lease authority and Runtime.
- * @param storage - Controller database holding package mount and replay records.
+ * @param store - Durable package activation, replay and lease-check port.
  * @param leases - Current owner-scoped Lease facts shared with access issuance.
  * @param registry - Controller-approved package names and digests.
  * @param attach - Runtime callback that verifies the read-only attachment.
  * @param resolve - Platform-specific release frozen for the allocation.
+ * @param detach - Runtime callback that verifies removal from the workload.
  * @returns The package mount use case exposed at the HTTP boundary.
  */
 export function createToolPackActivations(
-  storage: Storage,
+  store: ToolActivationStore,
   leases: LeaseAccessReadPort,
   registry: ToolPackRegistry,
   attach: AttachToolPackAtRuntime,
@@ -28,7 +28,7 @@ export function createToolPackActivations(
   detach?: DetachToolPackAtRuntime,
 ): ToolPackActivations {
   return new ToolPackActivations(
-    new SQLiteToolActivationStore(storage),
+    store,
     leases,
     new LeaseTiming(),
     registry,

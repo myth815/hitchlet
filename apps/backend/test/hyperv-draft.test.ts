@@ -116,9 +116,12 @@ it.each(["windows", "linux"] as const)(
         "SELECT count(*) AS n FROM allocations",
       );
       expect(Number(count?.n)).toBe(0);
-      const publish = await new ImagePublishingService(f.db, async () => {
-        throw Error("must not probe Docker");
-      })
+      const publish = await new ImagePublishingService(
+        new SQLiteImagePublicationStore(f.db, Date.now),
+        async () => {
+          throw Error("must not probe Docker");
+        },
+      )
         .publish(ids.versionId, 1)
         .catch(() => undefined);
       expect(publish).toBeUndefined();
@@ -185,7 +188,7 @@ it("does not route a native publication verification into a Docker probe", async
     });
     await expect(
       new ImagePublishingService(
-        f.db,
+        new SQLiteImagePublicationStore(f.db, Date.now),
         Date.now,
         undefined,
         native,

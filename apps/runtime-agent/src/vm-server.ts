@@ -1,15 +1,18 @@
 import https from "node:https";
-import { readFile } from "node:fs/promises";
 import type { z } from "zod";
 import {
   VM_RUNTIME_REQUEST_BYTES,
   type VmAllocationIdentity,
   type VmRuntimeExchangeResult,
 } from "@hitchlet/contracts/internal";
-import { equalSecret } from "./canonical.js";
+import {
+  createRuntimeHttpsServer,
+  loadRuntimeServerCredentials,
+  requestHasBearerToken,
+  type ServerConfig,
+} from "./http-transport.js";
 import { withCommandDeadline } from "./command-exec.js";
 import type { FileJournal } from "./journal.js";
-import type { ServerConfig } from "./server.js";
 
 const HTTP_REQUEST_TIMEOUT_MS = 15_000;
 
@@ -154,61 +157,47 @@ export async function createVmRuntimeServer(
     action(input: unknown): Promise<VmRuntimeExchangeResult>;
   },
 ): Promise<https.Server> {
-  const [tokenText, ca, cert, key] = await Promise.all([
-    readFile(config.tokenFile, "utf8"),
-    readFile(config.caFile),
-    readFile(config.certFile),
-    readFile(config.keyFile),
-  ]);
-  const token = tokenText.trim();
-  if (!token || token.includes("\n"))
-    throw new Error("Runtime Agent token file is empty or invalid");
+  const credentials = await loadRuntimeServerCredentials(config);
+  const token = credentials.token;
   const paths = {
     actions: `/v1/${backend}/actions`,
     facts: `/v1/${backend}/facts`,
   };
 
-  const server = https.createServer(
-    { key, cert, ca, requestCert: true, rejectUnauthorized: true },
-    (request, response) => {
-      void (async () => {
-        const action = request.url === paths.actions;
-        if (
-          request.method !== "POST" ||
-          (!action && request.url !== paths.facts)
-        ) {
-          reply(response, 404);
-          return;
-        }
-        const authorization = request.headers.authorization ?? "";
-        const received = authorization.startsWith("Bearer ")
-          ? authorization.slice(7)
-          : "";
-        if (!equalSecret(received, token)) {
-          reply(response, 401);
-          return;
-        }
-        const raw = await readBoundedBody(request);
-        if (raw === "too_large") {
-          reply(response, 413);
-          return;
-        }
-        let json: unknown;
-        try {
-          json = JSON.parse(raw);
-        } catch {
-          reply(response, 400);
-          return;
-        }
-        const result = action
-          ? await operations.action(json)
-          : await operations.facts(json);
-        reply(response, result.status, result.body);
-      })().catch(() => {
-        if (!response.headersSent) reply(response, 500);
-      });
-    },
-  );
+  const server = createRuntimeHttpsServer(credentials, (request, response) => {
+    void (async () => {
+      const action = request.url === paths.actions;
+      if (
+        request.method !== "POST" ||
+        (!action && request.url !== paths.facts)
+      ) {
+        reply(response, 404);
+        return;
+      }
+      if (!requestHasBearerToken(request, token)) {
+        reply(response, 401);
+        return;
+      }
+      const raw = await readBoundedBody(request);
+      if (raw === "too_large") {
+        reply(response, 413);
+        return;
+      }
+      let json: unknown;
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        reply(response, 400);
+        return;
+      }
+      const result = action
+        ? await operations.action(json)
+        : await operations.facts(json);
+      reply(response, result.status, result.body);
+    })().catch(() => {
+      if (!response.headersSent) reply(response, 500);
+    });
+  });
   server.requestTimeout = HTTP_REQUEST_TIMEOUT_MS;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;

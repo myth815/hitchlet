@@ -20,13 +20,30 @@ import {
   VirtualMachineEngineResourceNode,
   validAttestedCapability,
   type TartQualificationDecision,
-  type TartQualificationRequest,
+  type TartQualificationCommit,
   type TartQualificationTarget,
+  type AdminInstallationView,
+  type AdminNodeView,
+  type CreateMachineCommand,
+  type DockerNodeAttestationCommand,
+  type DockerObservationSnapshot,
+  type MachineBudgetCommand,
+  type MachineBudgetReceipt,
+  type MachineInventoryStore,
+  type MachineReceipt,
+  type MachineRenameReceipt,
+  type MachineUsageModeReceipt,
+  type NodeCapabilityAttestationReceipt,
+  type NodeInventoryStore,
   type NodeRegistrationDecision,
   type NodeRegistrationOperator,
-  type NodeRegistrationStore,
   type NodeRegistrationTarget,
+  type NodeRuntimeConfigCommand,
+  type NodeRuntimeConfigReceipt,
   type RegisterInventoryNode,
+  type TartAttestationTarget,
+  type TartNodeRuntimeConfigCommand,
+  type TartObservationSnapshot,
 } from "@hitchlet/inventory";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import { registrationHardware } from "@hitchlet/inventory";
@@ -43,7 +60,7 @@ import {
 import {
   type EngineDeploymentReceipt,
   type MachineDependencyView,
-  type MachineBudgetUpdate,
+  type MachineUsageMode,
 } from "@hitchlet/contracts/admin";
 import type { DockerFailure } from "@hitchlet/contracts/internal";
 import {
@@ -147,27 +164,31 @@ const selectAllocationInventory = `SELECT a.id,a.node_id,a.generation,a.control_
   LEFT JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
   WHERE a.machine_id=? AND a.id IN (SELECT value FROM json_each(?))`;
 
-export class SQLiteMachineNodeStore implements NodeRegistrationStore {
+export class SQLiteMachineNodeStore
+  implements MachineInventoryStore, NodeInventoryStore
+{
   private readonly dockerQualification = new DockerCapabilityQualification();
 
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
   ) {}
-  async getInstallation() {
+  async getInstallation(): Promise<AdminInstallationView | undefined> {
     const row = await this.db.get<Row>(
       "SELECT i.installation_id,i.controller_epoch,r.id AS revision_id,r.revision,r.management_deny_rules_json,r.reason FROM installations i LEFT JOIN platform_network_deny_revisions r ON r.id=i.current_network_deny_revision_id WHERE i.singleton=1",
     );
     if (!row) return undefined;
+    const rules: unknown = JSON.parse(String(row.management_deny_rules_json));
+    if (!Array.isArray(rules)) {
+      throw new TypeError("Stored management deny rules must be an array");
+    }
     const revision =
       row.revision_id === null
         ? null
         : {
             revisionId: String(row.revision_id),
             revision: integer(row.revision),
-            managementDenyRules: JSON.parse(
-              String(row.management_deny_rules_json),
-            ) as unknown,
+            managementDenyRules: rules,
             reason: String(row.reason),
           };
     return {
@@ -176,37 +197,51 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       platformNetworkDeny: revision,
     };
   }
-  async listNodes() {
+  async listNodes(): Promise<readonly AdminNodeView[]> {
     const rows = await this.db.all<Row>(
       "SELECT id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,observed_at_ms,version,(SELECT json_set(safe_details_json,'$.observedAtMs',occurred_at_ms) FROM audit_entries WHERE action='node.docker_observation' AND target_id=nodes.id ORDER BY id DESC LIMIT 1) AS observation_failure FROM nodes ORDER BY created_at_ms",
     );
     const now = this.now();
-    return rows.map((r) => ({
-      id: String(r.id),
-      machineId: String(r.machine_id),
-      name: String(r.name),
-      backendKind: String(r.backend_kind),
-      providerConnectionId: String(r.provider_connection_id),
-      runtimeIdentityId: String(r.runtime_identity_id),
-      poolId: String(r.pool_id),
-      admission: String(r.admission),
-      observedHealth: isNodeObservationFresh(
-        r.observed_at_ms === null ? null : integer(r.observed_at_ms),
-        now,
-      )
-        ? String(r.observed_health)
-        : "unknown",
-      observationFailure:
+    return rows.map((r): AdminNodeView => {
+      const observationFailure: unknown =
         r.observed_health === "healthy" || !r.observation_failure
           ? null
-          : JSON.parse(String(r.observation_failure)),
-      capabilities: projectCapabilities(String(r.capabilities_json), now),
-      observedAtMs:
-        r.observed_at_ms === null ? null : integer(r.observed_at_ms),
-      version: integer(r.version),
-    }));
+          : JSON.parse(String(r.observation_failure));
+      if (
+        observationFailure !== null &&
+        (typeof observationFailure !== "object" ||
+          Array.isArray(observationFailure))
+      ) {
+        throw new TypeError(
+          "Stored node observation failure must be an object",
+        );
+      }
+      return {
+        id: String(r.id),
+        machineId: String(r.machine_id),
+        name: String(r.name),
+        backendKind: nodeBackendKind(r.backend_kind),
+        providerConnectionId: String(r.provider_connection_id),
+        runtimeIdentityId: String(r.runtime_identity_id),
+        poolId: String(r.pool_id),
+        admission: admissionState(r.admission),
+        observedHealth: isNodeObservationFresh(
+          r.observed_at_ms === null ? null : integer(r.observed_at_ms),
+          now,
+        )
+          ? nodeHealth(r.observed_health)
+          : "unknown",
+        observationFailure: observationFailure as Readonly<
+          Record<string, unknown>
+        > | null,
+        capabilities: projectCapabilities(String(r.capabilities_json), now),
+        observedAtMs:
+          r.observed_at_ms === null ? null : integer(r.observed_at_ms),
+        version: integer(r.version),
+      };
+    });
   }
-  async listMachineDependencies() {
+  async listMachineDependencies(): Promise<readonly MachineDependencyView[]> {
     const rows = await this.db.all<MachineInventoryPlatform>(
       `${selectInventoryPlatform} WHERE NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id AND r.retired_at_ms IS NOT NULL)
         ORDER BY m.created_at_ms,m.id`,
@@ -267,12 +302,8 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
   }
 
   async updateBudget(
-    input: MachineBudgetUpdate & {
-      machineId: string;
-      operatorId: string;
-      requestId: string;
-    },
-  ) {
+    input: MachineBudgetCommand,
+  ): Promise<MachineBudgetReceipt> {
     const now = this.now();
     const snapshot = await loadMachineAdmission(this.db, input.machineId, now);
     const machine = snapshot.data.machine!;
@@ -373,7 +404,11 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     };
   }
 
-  async dueDockerObservations(now: number, minimumAgeMs = 45_000, limit = 16) {
+  async dueDockerObservations(
+    now: number,
+    minimumAgeMs = 45_000,
+    limit = 16,
+  ): Promise<readonly DockerObservationSnapshot[]> {
     const rows = await this.db.all<Row>(
       `SELECT n.id AS node_id,n.version AS node_version,n.admission,n.config_json,n.capabilities_json,n.observed_at_ms,
         n.provider_connection_id,n.runtime_identity_id,ri.native_id AS engine_id,m.architecture,
@@ -417,7 +452,11 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       scratchMiB: integer(row.total_scratch_mib),
     }));
   }
-  async dueTartObservations(now: number, minimumAgeMs = 45_000, limit = 16) {
+  async dueTartObservations(
+    now: number,
+    minimumAgeMs = 45_000,
+    limit = 16,
+  ): Promise<readonly TartObservationSnapshot[]> {
     const rows = await this.db.all<Row>(
       `SELECT n.id AS node_id,n.version AS node_version,n.config_json,n.capabilities_json,n.observed_at_ms,
         n.provider_connection_id,n.runtime_identity_id,ri.native_id AS native_namespace_id,m.architecture,m.host_os,
@@ -469,12 +508,10 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     });
   }
   async recordTartObservation(
-    snapshot: Awaited<
-      ReturnType<SQLiteMachineNodeStore["dueTartObservations"]>
-    >[number],
+    snapshot: TartObservationSnapshot,
     result: "healthy" | "degraded" | "unknown",
     observedAtMs?: number,
-  ) {
+  ): Promise<boolean> {
     const time = this.now();
     const changes = await this.db.run(
       `UPDATE nodes SET observed_health=?,observed_at_ms=CASE WHEN ?='healthy' THEN ? ELSE observed_at_ms END,updated_at_ms=?
@@ -518,13 +555,11 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     return changes.changes === 1n;
   }
   async recordDockerObservation(
-    snapshot: Awaited<
-      ReturnType<SQLiteMachineNodeStore["dueDockerObservations"]>
-    >[number],
+    snapshot: DockerObservationSnapshot,
     result: "healthy" | "degraded" | "unknown",
     observedAtMs?: number,
     failure?: DockerFailure,
-  ) {
+  ): Promise<boolean> {
     const time = this.now();
     const changes = await this.db.run(
       `UPDATE nodes SET observed_health=?,observed_at_ms=CASE WHEN ?='healthy' THEN ? ELSE observed_at_ms END,updated_at_ms=?
@@ -577,14 +612,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     }
     return true;
   }
-  async createMachine(input: {
-    id?: string;
-    name: string;
-    hostOs: "linux" | "windows" | "macos";
-    architecture: "amd64" | "arm64";
-    capacity: { cpuMillis: number; memoryMiB: number; scratchMiB: number };
-    operatorId: string;
-  }) {
+  async createMachine(input: CreateMachineCommand): Promise<MachineReceipt> {
     const id = input.id ?? randomUUID(),
       poolId = randomUUID(),
       time = this.now();
@@ -630,7 +658,10 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
       capacity: input.capacity,
     };
   }
-  async renameMachine(machineId: string, name: string) {
+  async renameMachine(
+    machineId: string,
+    name: string,
+  ): Promise<MachineRenameReceipt | undefined> {
     // The display alias is outside the operational version and observation timestamps.
     return this.db.get<{ machineId: string; name: string }>(
       "UPDATE machines SET name=? WHERE id=? RETURNING id AS machineId,name",
@@ -639,12 +670,9 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
   }
   async setMachineUsageMode(
     machineId: string,
-    usageMode: MachineDependencyView["usageMode"],
-  ) {
-    return this.db.get<{
-      machineId: string;
-      usageMode: MachineDependencyView["usageMode"];
-    }>(
+    usageMode: MachineUsageMode,
+  ): Promise<MachineUsageModeReceipt | undefined> {
+    return this.db.get<MachineUsageModeReceipt>(
       `UPDATE machines SET version=version+(usage_mode<>?),
          updated_at_ms=CASE WHEN usage_mode<>? THEN ? ELSE updated_at_ms END,usage_mode=?
        WHERE id=? AND source='local'
@@ -816,13 +844,9 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     await this.db.batchTransaction(statements);
   }
 
-  async configureRuntime(input: {
-    nodeId: string;
-    expectedVersion: number;
-    config: Readonly<Record<string, unknown>>;
-    operatorId: string;
-    requestId: string;
-  }) {
+  async configureRuntime(
+    input: NodeRuntimeConfigCommand,
+  ): Promise<NodeRuntimeConfigReceipt> {
     const node = await this.db.get<Row>(
       "SELECT n.machine_id,n.runtime_identity_id,n.backend_kind,n.config_json,n.version,r.native_id FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='docker' AND n.admission='disabled'",
       [input.nodeId],
@@ -883,13 +907,9 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     };
   }
 
-  async configureTartRuntime(input: {
-    nodeId: string;
-    expectedVersion: number;
-    config: Readonly<Record<string, unknown>>;
-    operatorId: string;
-    requestId: string;
-  }) {
+  async configureTartRuntime(
+    input: TartNodeRuntimeConfigCommand,
+  ): Promise<NodeRuntimeConfigReceipt> {
     const node = await this.db.get<Row>(
       "SELECT n.config_json,n.version,r.native_id FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='tart' AND n.admission='disabled'",
       [input.nodeId],
@@ -926,9 +946,7 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
           time,
           JSON.stringify({
             backendKind: "tart",
-            runtimeAgentId: (
-              input.config.runtimeAgent as Record<string, unknown>
-            ).id,
+            runtimeAgentId: input.config.runtimeAgent.id,
             managementDenyRevisionId: input.config.managementDenyRevisionId,
           }),
         ],
@@ -942,7 +960,9 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     };
   }
 
-  async tartAttestationTarget(nodeId: string) {
+  async tartAttestationTarget(
+    nodeId: string,
+  ): Promise<TartAttestationTarget | undefined> {
     const row = await this.db.get<Row>(
       "SELECT n.runtime_identity_id,n.config_json,n.version,pc.current_revision_id,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='tart' WHERE n.id=? AND n.backend_kind='tart' AND n.admission='disabled'",
       [nodeId],
@@ -965,31 +985,9 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
     };
   }
 
-  async attestCapabilities(input: {
-    nodeId: string;
-    expectedVersion: number;
-    engineId: string;
-    dockerVersion: string;
-    architecture: "amd64" | "arm64";
-    checkedAt: string;
-    validForSeconds?: number;
-    report: Readonly<{
-      runId: string;
-      sha256: string;
-      storageScopes?: Readonly<Record<string, "passed">> | undefined;
-      scopes: Readonly<
-        Record<
-          string,
-          | Readonly<{ status: "passed"; summary: string; evidenceRef: string }>
-          | undefined
-        >
-      >;
-    }>;
-    networkProfileRevisionIds: readonly string[];
-    storageProfileRevisionIds?: readonly string[];
-    operatorId: string;
-    requestId: string;
-  }) {
+  async attestCapabilities(
+    input: DockerNodeAttestationCommand,
+  ): Promise<NodeCapabilityAttestationReceipt> {
     const node = await this.db.get<Row>(
       "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.capabilities_json,n.version,m.architecture,m.admission AS machine_admission,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='docker' AND n.admission='disabled'",
       [input.nodeId],
@@ -1179,17 +1177,10 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
 
   /** Commits Inventory's qualification with the original Node, Machine and pool fences. */
   async commitTartQualification(
-    input: Pick<
-      TartQualificationRequest,
-      "expectedNamespaceId" | "expectedTartVersion" | "templateDigest"
-    > & {
-      nodeId: string;
-      operatorId: string;
-      requestId: string;
-    },
+    input: TartQualificationCommit,
     target: TartQualificationTarget,
     decision: TartQualificationDecision,
-  ) {
+  ): Promise<NodeCapabilityAttestationReceipt> {
     const { capability, reportValidBeforeMs, checkedAtMs } = decision;
     const { capabilityFingerprint } = capability;
     const time = this.now();
@@ -1263,6 +1254,32 @@ export class SQLiteMachineNodeStore implements NodeRegistrationStore {
 function topologyRelease(value: unknown): string | undefined {
   const release = typeof value === "string" ? value.trim() : undefined;
   return release && release.length <= 160 ? release : undefined;
+}
+
+function nodeBackendKind(value: unknown): AdminNodeView["backendKind"] {
+  if (value === "docker" || value === "hyperv" || value === "tart") {
+    return value;
+  }
+  throw new TypeError("Invalid node backend kind");
+}
+
+function admissionState(value: unknown): AdminNodeView["admission"] {
+  if (value === "enabled" || value === "draining" || value === "disabled") {
+    return value;
+  }
+  throw new TypeError("Invalid node admission state");
+}
+
+function nodeHealth(value: unknown): AdminNodeView["observedHealth"] {
+  if (
+    value === "healthy" ||
+    value === "degraded" ||
+    value === "unknown" ||
+    value === "lost"
+  ) {
+    return value;
+  }
+  throw new TypeError("Invalid node observation health");
 }
 
 function projectMachine(

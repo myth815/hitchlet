@@ -21,7 +21,7 @@ it("opens a new database through the standalone SQLite adapter", async () => {
       await installations.advanceControllerEpoch();
       expect(await installations.read()).toEqual({
         installationId: "fixture-installation",
-        controllerEpoch: 2n,
+        controllerEpoch: 2,
       });
     } finally {
       await storage.close();

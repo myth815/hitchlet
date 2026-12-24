@@ -470,13 +470,13 @@ export class SQLiteTicketStore
           ),
         };
   }
-  refreshSimulatorFixtureObservation(
+  async refreshSimulatorFixtureObservation(
     installationId: string,
     now: number,
-  ): Promise<unknown> {
+  ): Promise<void> {
     const observedAt = new Date(now).toISOString();
     const expiresAt = new Date(now + 3600000).toISOString();
-    return this.storage.run(
+    await this.storage.run(
       `UPDATE nodes SET observed_at_ms=?,capabilities_json=json_set(capabilities_json,'$.observedAt',?,'$.expiresAt',?),version=version+1,updated_at_ms=?
       WHERE id IN (
         SELECT n.id FROM nodes n

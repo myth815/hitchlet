@@ -20,6 +20,31 @@ type Command = LeaseMemoryExpansionRequest & {
   ticketId: string;
 };
 
+type LeaseMemoryState = Readonly<{
+  allocation: string;
+  controlVersion: number;
+  confirmedMiB: number;
+  pendingMiB: number | null;
+  ceiling: number;
+  gatewayMemoryMiB: number;
+}>;
+
+type LeaseMemoryTarget = Readonly<{
+  identity: ReturnType<typeof vmAllocationIdentitySchema.parse>;
+  contractHash: string;
+  nativeIds: readonly string[];
+}>;
+
+type StoredLeaseMemory = Readonly<{
+  state: LeaseMemoryState;
+  machine: string;
+  node: string;
+  claim: string;
+  claimVersion: bigint;
+  rawControlVersion: bigint;
+  initialMiB: number;
+}>;
+
 const leaseFacts = `FROM tickets t JOIN leases l ON l.ticket_id=t.id
   JOIN allocations a ON a.id=l.allocation_id AND a.generation=l.generation
   JOIN nodes n ON n.id=a.node_id
@@ -44,17 +69,21 @@ function leaseParameters(command: Command) {
 export class SQLiteLeaseMemory {
   constructor(private readonly db: Storage) {}
 
-  async read(command: Command) {
+  async read(command: Command): Promise<LeaseMemoryState> {
+    return (await this.readStored(command)).state;
+  }
+
+  private async readStored(command: Command): Promise<StoredLeaseMemory> {
     const row = await this.db.get<{
       allocation: string;
       machine: string;
       node: string;
       claim: string;
-      claimVersion: bigint;
-      charged: bigint;
-      controlVersion: bigint;
-      initial: bigint;
-      ceiling: bigint | null;
+      claimVersion: bigint | number;
+      charged: bigint | number;
+      controlVersion: bigint | number;
+      initial: bigint | number;
+      ceiling: bigint | number | null;
       evidence: string | null;
       requirements: string;
     }>(
@@ -84,15 +113,28 @@ export class SQLiteLeaseMemory {
       throw conflict();
     const group = containerGroupFromRequirements(JSON.parse(row.requirements));
     return {
-      ...row,
-      ...evidence,
-      ceiling,
-      gatewayMemoryMiB: group?.gateway.resources.memoryMiB ?? 0,
+      state: {
+        allocation: row.allocation,
+        controlVersion: Number(row.controlVersion),
+        confirmedMiB: evidence.confirmedMiB,
+        pendingMiB: evidence.pendingMiB,
+        ceiling,
+        gatewayMemoryMiB: group?.gateway.resources.memoryMiB ?? 0,
+      },
+      machine: row.machine,
+      node: row.node,
+      claim: row.claim,
+      claimVersion: toBigInt(row.claimVersion),
+      rawControlVersion: toBigInt(row.controlVersion),
+      initialMiB,
     };
   }
 
   /** Resolves the completed create operation and its original native ownership. */
-  async target(allocationId: string, controlVersion: bigint) {
+  async target(
+    allocationId: string,
+    controlVersion: number,
+  ): Promise<LeaseMemoryTarget> {
     const row = await this.db.get<{
       identity: string;
       contractHash: string;
@@ -132,22 +174,22 @@ export class SQLiteLeaseMemory {
     };
   }
 
-  async reserve(command: Command) {
-    const current = await this.read(command);
-    if (command.memoryMiB <= current.confirmedMiB) return current;
-    if (current.pendingMiB !== null) {
-      if (current.pendingMiB !== command.memoryMiB)
+  async reserve(command: Command): Promise<LeaseMemoryState> {
+    const current = await this.readStored(command);
+    if (command.memoryMiB <= current.state.confirmedMiB) return current.state;
+    if (current.state.pendingMiB !== null) {
+      if (current.state.pendingMiB !== command.memoryMiB)
         throw conflict("memory_expansion_in_progress");
-      return current;
+      return current.state;
     }
-    if (command.memoryMiB > current.ceiling)
+    if (command.memoryMiB > current.state.ceiling)
       throw conflict("memory_ceiling_exceeded");
 
-    const delta = command.memoryMiB - current.confirmedMiB;
+    const delta = command.memoryMiB - current.state.confirmedMiB;
     const now = Date.now();
     const evidence = memoryExpansionEvidenceSchema.parse({
       initialMiB: current.initialMiB,
-      confirmedMiB: current.confirmedMiB,
+      confirmedMiB: current.state.confirmedMiB,
       pendingMiB: command.memoryMiB,
     });
     try {
@@ -179,7 +221,7 @@ export class SQLiteLeaseMemory {
             current.claimVersion,
             ...leaseParameters(command),
             current.claim,
-            current.controlVersion,
+            current.rawControlVersion,
             command.consumerId,
             delta,
           ],
@@ -192,8 +234,8 @@ export class SQLiteLeaseMemory {
           params: [
             JSON.stringify(evidence),
             now,
-            current.allocation,
-            current.controlVersion,
+            current.state.allocation,
+            current.rawControlVersion,
           ],
           expectChanges: 1,
         },
@@ -203,10 +245,10 @@ export class SQLiteLeaseMemory {
         throw new ApplicationError("memory_capacity_unavailable");
       throw error;
     }
-    return { ...current, ...evidence, charged: BigInt(command.memoryMiB) };
+    return { ...current.state, pendingMiB: command.memoryMiB };
   }
 
-  async confirm(command: Command, allocation: string) {
+  async confirm(command: Command, allocation: string): Promise<void> {
     const result = await this.db.run(
       `UPDATE allocations
         SET actual_resources_json=json_set(actual_resources_json,
@@ -223,4 +265,8 @@ export class SQLiteLeaseMemory {
     );
     if (result.changes !== 1n) throw conflict();
   }
+}
+
+function toBigInt(value: bigint | number): bigint {
+  return typeof value === "bigint" ? value : BigInt(value);
 }

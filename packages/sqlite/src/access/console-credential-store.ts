@@ -35,10 +35,7 @@ export class SQLiteConsoleCredentialIdempotencyStore
   }): Promise<{ requestHash: string }> {
     const result = await this.store.reserve(input);
     return {
-      requestHash:
-        typeof result.row.request_hash === "string"
-          ? result.row.request_hash
-          : "",
+      requestHash: result.record.requestHash,
     };
   }
 }

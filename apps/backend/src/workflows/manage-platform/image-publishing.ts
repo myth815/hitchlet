@@ -1,27 +1,28 @@
 import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
-import type { Storage } from "@hitchlet/sqlite";
-import type { TartFactsForRevision } from "../../bootstrap/providers/runtime/runtime-credentials.js";
+import type { DirectDockerEvidence } from "@hitchlet/contracts/admin";
+import type {
+  HyperVFactsForRevision,
+  TartFactsForRevision,
+} from "../../bootstrap/providers/runtime/runtime-credentials.js";
 import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 import {
   ImagePublicationService as ImagePublicationUseCase,
   type ImagePublicationProofTarget,
+  type ImagePublicationStore,
 } from "@hitchlet/images";
-import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
 
 export class ImagePublishingService {
-  private readonly store: SQLiteImagePublicationStore;
   private readonly publication: ImagePublicationUseCase<unknown>;
   constructor(
-    db: Storage,
-    now = Date.now,
+    private readonly store: ImagePublicationStore,
+    now: () => number = Date.now,
     private readonly tartFactsForRevision?: TartFactsForRevision,
-    private readonly hyperVFactsForRevision?: import("../../bootstrap/providers/runtime/runtime-credentials.js").HyperVFactsForRevision,
+    private readonly hyperVFactsForRevision?: HyperVFactsForRevision,
     private readonly dockerFactsForRevision?: (
       revisionId: string,
-    ) => Promise<import("@hitchlet/contracts/admin").DirectDockerEvidence>,
+    ) => Promise<DirectDockerEvidence>,
   ) {
-    this.store = new SQLiteImagePublicationStore(db, now);
     this.publication = new ImagePublicationUseCase(
       this.store,
       this.verifyRuntime.bind(this),

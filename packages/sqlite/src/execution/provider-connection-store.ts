@@ -6,19 +6,34 @@ import {
   vmAdoptionWitnessesSql,
   vmDeviceAdoptionCandidateSql,
   vmWitnessesStillCurrent,
-  type VmBindingWitness,
-  type VmDeviceAdoption,
 } from "./vm-device-adoption.js";
 import { vmRecoveryTargetSql, vmRecoveryWitnessesSql } from "./recovered-vm.js";
-import type {
-  DirectDockerEvidence,
-  SshEngineDeploymentTarget,
+import {
+  ProviderConnectionViewSchema,
+  type DirectDockerEvidence,
+  type SshEngineDeploymentTarget,
 } from "@hitchlet/contracts/admin";
+import type {
+  ProviderConnectionStore,
+  ProviderConnectionView,
+  ProviderDiscoveryOperation,
+  ProviderDiscoveryStart,
+  ProviderDiscoveryTarget,
+  VmDeviceAdoption,
+  VmDeviceBindings,
+} from "@hitchlet/inventory";
+import type {
+  DockerConnectionActivations,
+  DockerConnectionRevision,
+} from "@hitchlet/runtime-client";
 import { SQLiteInstallationStore } from "../index.js";
 import { randomUUID } from "node:crypto";
 import type { Storage } from "../index.js";
 import { StorageError } from "../index.js";
-import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
+import type {
+  HyperVRuntimeFacts,
+  TartRuntimeFacts,
+} from "@hitchlet/contracts/internal";
 import {
   hash,
   integer,
@@ -49,56 +64,104 @@ const vmDeviceTargetSql = `
     AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.provider_connection_id=c.id AND n.machine_id<>m.id)
 `;
 
-export class SQLiteProviderConnectionStore {
+type VmDeviceConnectionView = Awaited<
+  ReturnType<VmDeviceBindings["listVmDeviceConnections"]>
+>[number];
+type VmRecoveryConnectionView = Awaited<
+  ReturnType<VmDeviceBindings["vmRecoveryConnections"]>
+>[number];
+type VmAdoptionDeviceView = Awaited<
+  ReturnType<VmDeviceBindings["listVmAdoptionDevices"]>
+>[number];
+type VmDeviceCandidateView = NonNullable<
+  Awaited<ReturnType<VmDeviceBindings["vmDeviceCandidate"]>>
+>;
+type VmDeviceAdoptionCandidateView = NonNullable<
+  Awaited<ReturnType<VmDeviceBindings["vmDeviceAdoptionCandidate"]>>
+>;
+type VmRecoveryCandidateView = NonNullable<
+  Awaited<ReturnType<VmDeviceBindings["vmRecoveryCandidate"]>>
+>;
+type VmDeviceRevisionView = NonNullable<
+  Awaited<ReturnType<VmDeviceBindings["vmDeviceRevision"]>>
+>;
+type VmBindingWitnessView = Awaited<
+  ReturnType<VmDeviceBindings["vmBindingWitnesses"]>
+>[number];
+
+export class SQLiteProviderConnectionStore
+  implements
+    ProviderConnectionStore,
+    DockerConnectionActivations,
+    VmDeviceBindings
+{
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
   ) {}
-  async listConnections() {
+  async listConnections(): Promise<readonly ProviderConnectionView[]> {
     // The M0 seed is a synthetic execution binding, not Docker identity evidence.
     // Exclude only that exact marker; malformed real connections still fail the strict public schema.
     const rows = await this.db.all<Row>(
       "SELECT c.id,c.backend_kind,c.runtime_identity_id,c.current_revision_id,c.enabled,c.version,r.revision,r.endpoint_ref,r.provider_endpoint_id,r.verified_at_ms,r.evidence_json FROM provider_connections c LEFT JOIN provider_connection_revisions r ON r.id=c.current_revision_id WHERE NOT COALESCE(r.endpoint_ref='simulator://local' AND r.provider_endpoint_id='simulator' AND json_extract(r.evidence_json,'$.executionMode')='simulator',0) AND (c.backend_kind<>'docker' OR json_extract(r.config_json,'$.transport') IN ('ssh','device')) ORDER BY c.created_at_ms",
     );
-    return rows.map((r) => ({
-      id: String(r.id),
-      backendKind: String(r.backend_kind),
-      runtimeIdentityId: String(r.runtime_identity_id),
-      currentRevisionId: nullableString(r.current_revision_id),
-      enabled: Number(r.enabled) === 1,
-      version: integer(r.version),
-      revision: r.revision === null ? null : integer(r.revision),
-      endpointUrl: nullableString(r.endpoint_ref),
-      environmentId: nullableString(r.provider_endpoint_id),
-      verifiedAtMs:
-        r.verified_at_ms === null ? null : integer(r.verified_at_ms),
-      evidence:
-        r.evidence_json === null
-          ? null
-          : String(r.backend_kind) === "tart"
-            ? projectTartEvidence(String(r.evidence_json))
-            : String(r.backend_kind) === "hyperv"
-              ? projectHyperVEvidence(String(r.evidence_json))
-              : projectEvidence(String(r.evidence_json)),
-    }));
+    return rows.map((r) =>
+      ProviderConnectionViewSchema.parse({
+        id: String(r.id),
+        backendKind: String(r.backend_kind),
+        runtimeIdentityId: String(r.runtime_identity_id),
+        currentRevisionId: nullableString(r.current_revision_id),
+        enabled: Number(r.enabled) === 1,
+        version: integer(r.version),
+        revision: r.revision === null ? null : integer(r.revision),
+        endpointUrl: nullableString(r.endpoint_ref),
+        environmentId: nullableString(r.provider_endpoint_id),
+        verifiedAtMs:
+          r.verified_at_ms === null ? null : integer(r.verified_at_ms),
+        evidence:
+          r.evidence_json === null
+            ? null
+            : String(r.backend_kind) === "tart"
+              ? projectTartEvidence(String(r.evidence_json))
+              : String(r.backend_kind) === "hyperv"
+                ? projectHyperVEvidence(String(r.evidence_json))
+                : projectEvidence(String(r.evidence_json)),
+      }),
+    );
   }
-  discoveryOperation(operationId: string) {
+  private discoveryRow(operationId: string) {
     return this.db.get<Row>(
       "SELECT id,state,intent_json,result_json,created_at_ms,updated_at_ms FROM operations WHERE id=? AND kind='provider.discover' AND json_extract(intent_json,'$.type') IN ('tart.discovery','hyperv.discovery')",
       [operationId],
     );
   }
-  async beginTartDiscovery(
+
+  async findDiscovery(
     operationId: string,
-    target: {
-      runtimeIdentityId: string;
-      runtimeProfile: Record<string, unknown>;
-    },
-    backend: "tart" | "hyperv" = "tart",
-  ) {
+  ): Promise<ProviderDiscoveryOperation | undefined> {
+    const row = await this.discoveryRow(operationId);
+    if (!row) return undefined;
+    return {
+      operationId: String(row.id),
+      state: discoveryState(row.state),
+      intent: JSON.parse(String(row.intent_json)) as unknown,
+      result:
+        row.result_json === null
+          ? null
+          : (JSON.parse(String(row.result_json)) as unknown),
+      createdAtMs: integer(row.created_at_ms),
+      updatedAtMs: integer(row.updated_at_ms),
+    };
+  }
+
+  async beginDiscovery(
+    operationId: string,
+    target: ProviderDiscoveryTarget,
+    backend: "tart" | "hyperv",
+  ): Promise<ProviderDiscoveryStart> {
     const installation = await new SQLiteInstallationStore(this.db).read();
     if (!installation) throw new Error("Installation is not initialized");
-    const existing = await this.discoveryOperation(operationId);
+    const existing = await this.discoveryRow(operationId);
     const saved = existing?.intent_json
       ? parseJson(String(existing.intent_json))
       : undefined;
@@ -132,7 +195,7 @@ export class SQLiteProviderConnectionStore {
         time,
       ],
     );
-    const op = await this.discoveryOperation(operationId);
+    const op = await this.discoveryRow(operationId);
     if (!op || typeof op.intent_json !== "string")
       throw new RangeError("Tart discovery operation not found");
     const persisted = parseJson(String(op.intent_json));
@@ -145,7 +208,7 @@ export class SQLiteProviderConnectionStore {
       throw new RangeError("Tart discovery retry must use its stored target");
     if (op.state === "succeeded" && typeof op.result_json === "string")
       return {
-        complete: parseJson(String(op.result_json)),
+        complete: true,
         installationId: String(installation.installationId),
         connectionId: String(persisted.connectionId),
         revisionId: String(persisted.revisionId),
@@ -155,26 +218,21 @@ export class SQLiteProviderConnectionStore {
       [this.now(), operationId],
     );
     return {
-      complete: null,
+      complete: false,
       installationId: String(installation.installationId),
       connectionId: String(persisted.connectionId),
       revisionId: String(persisted.revisionId),
     };
   }
 
-  async completeTartDiscovery(
+  async completeDiscovery(
     operationId: string,
-    target: {
-      runtimeIdentityId: string;
-      runtimeProfile: Record<string, unknown>;
-    },
+    target: ProviderDiscoveryTarget,
     connectionId: string,
     revisionId: string,
-    facts:
-      | TartRuntimeFacts
-      | import("@hitchlet/contracts/internal").HyperVRuntimeFacts,
-    backend: "tart" | "hyperv" = "tart",
-  ) {
+    facts: TartRuntimeFacts | HyperVRuntimeFacts,
+    backend: "tart" | "hyperv",
+  ): Promise<void> {
     const runtime = await this.db.get<Row>(
       "SELECT id FROM runtime_identities WHERE backend_kind=? AND native_kind=? AND native_id=?",
       [backend, backend + "_host", facts.nativeRuntimeNamespaceId],
@@ -193,7 +251,7 @@ export class SQLiteProviderConnectionStore {
         "UPDATE operations SET state='succeeded',result_json=?,version=version+1,updated_at_ms=? WHERE id=? AND state='running'",
         [JSON.stringify(result), this.now(), operationId],
       );
-      return { operationId, ...result };
+      return;
     }
     const time = this.now(),
       profile = target.runtimeProfile,
@@ -255,11 +313,12 @@ export class SQLiteProviderConnectionStore {
         expectChanges: 1,
       },
     ]);
-    return { operationId, ...result };
   }
   /** Lists existing VM connections that belong to the selected enrolled machine. */
-  public async listVmDeviceConnections(machineId: string) {
-    return this.db.all<{
+  public async listVmDeviceConnections(
+    machineId: string,
+  ): Promise<readonly VmDeviceConnectionView[]> {
+    const rows = await this.db.all<{
       connectionId: string;
       name: string;
       backendKind: "tart" | "hyperv";
@@ -276,11 +335,23 @@ export class SQLiteProviderConnectionStore {
         ORDER BY n.name,c.id`,
       [machineId],
     );
+    return rows.map((row) => ({
+      connectionId: row.connectionId,
+      name: row.name,
+      backendKind: row.backendKind,
+      activeEndpoint: row.activeEndpoint,
+      enrollmentId: row.enrollmentId,
+      retired: Number(row.retired) === 1,
+      adoptable: Number(row.adoptable) === 1,
+    }));
   }
 
   /** Resolve the native VM Runtime and the enrolled device proposed for its transport. */
-  public async vmDeviceCandidate(connectionId: string, machineId: string) {
-    return this.db.get<{
+  public async vmDeviceCandidate(
+    connectionId: string,
+    machineId: string,
+  ): Promise<VmDeviceCandidateView | undefined> {
+    const row = await this.db.get<{
       backend: "tart" | "hyperv";
       enrollmentId: string;
       installationId: string;
@@ -296,10 +367,24 @@ export class SQLiteProviderConnectionStore {
         ${vmDeviceTargetSql} AND c.id=? AND e.host_identity IS NOT NULL AND e.device_credential_hash IS NOT NULL`,
       [machineId, connectionId],
     );
+    return (
+      row && {
+        backend: row.backend,
+        enrollmentId: row.enrollmentId,
+        installationId: row.installationId,
+        runtimeIdentityId: row.runtimeIdentityId,
+        namespaceId: row.namespaceId,
+        revisionId: row.revisionId,
+        activeEndpoint: row.activeEndpoint,
+        retired: Number(row.retired) === 1,
+      }
+    );
   }
 
   /** Lists devices that can be bound without moving an existing workload or retiring an authorization. */
-  public listVmAdoptionDevices(machineId: string) {
+  public listVmAdoptionDevices(
+    machineId: string,
+  ): Promise<readonly VmAdoptionDeviceView[]> {
     return this.db.all<{
       enrollmentId: string;
       name: string;
@@ -318,7 +403,7 @@ export class SQLiteProviderConnectionStore {
     connectionId: string,
     machineId: string,
     enrollmentId: string,
-  ) {
+  ): Promise<VmDeviceAdoptionCandidateView | undefined> {
     return this.db.get<{
       backend: "tart" | "hyperv";
       enrollmentId: string;
@@ -338,7 +423,9 @@ export class SQLiteProviderConnectionStore {
   }
 
   /** Lists force-retired runtimes that the newly enrolled machine can recover. */
-  public vmRecoveryConnections(machineId: string) {
+  public vmRecoveryConnections(
+    machineId: string,
+  ): Promise<readonly VmRecoveryConnectionView[]> {
     return this.db.all<{
       connectionId: string;
       name: string;
@@ -353,7 +440,10 @@ export class SQLiteProviderConnectionStore {
     );
   }
 
-  public vmRecoveryCandidate(connectionId: string, machineId: string) {
+  public vmRecoveryCandidate(
+    connectionId: string,
+    machineId: string,
+  ): Promise<VmRecoveryCandidateView | undefined> {
     return this.db.get<{
       backend: "tart" | "hyperv";
       enrollmentId: string;
@@ -372,16 +462,9 @@ export class SQLiteProviderConnectionStore {
   }
 
   /** Appends a cleanup transport without reopening the original connection or moving its allocations. */
-  public async activateVmRecoveryRevision(input: {
-    connectionId: string;
-    machineId: string;
-    originalRevision: string;
-    enrollmentId: string;
-    facts: { nativeRuntimeNamespaceId: string };
-    witnesses: readonly VmBindingWitness[];
-    consumerId: string;
-    requestId: string;
-  }): Promise<string> {
+  public async activateVmRecoveryRevision(
+    input: Parameters<VmDeviceBindings["activateVmRecoveryRevision"]>[0],
+  ): Promise<string> {
     const {
       connectionId,
       machineId,
@@ -447,8 +530,11 @@ export class SQLiteProviderConnectionStore {
   }
 
   /** The frozen identities used to verify adoption or recovery on the new channel. */
-  public vmBindingWitnesses(connectionId: string, recovery = false) {
-    return this.db.all<{
+  public async vmBindingWitnesses(
+    connectionId: string,
+    recovery = false,
+  ): Promise<readonly VmBindingWitnessView[]> {
+    const rows = await this.db.all<{
       allocationId: string;
       operationId: string | null;
       connectionRevisionId: string | null;
@@ -460,6 +546,16 @@ export class SQLiteProviderConnectionStore {
     }>(recovery ? vmRecoveryWitnessesSql : vmAdoptionWitnessesSql, [
       connectionId,
     ]);
+    return rows.map((row) => ({
+      allocationId: row.allocationId,
+      operationId: row.operationId,
+      connectionRevisionId: row.connectionRevisionId,
+      nativeId: row.nativeId,
+      purpose: row.purpose,
+      generation: Number(row.generation),
+      controlVersion: Number(row.controlVersion),
+      controllerEpoch: Number(row.controllerEpoch),
+    }));
   }
 
   /** Switch transports by appending a revision to the same verified VM connection. */
@@ -534,8 +630,8 @@ export class SQLiteProviderConnectionStore {
   public async vmDeviceRevision(
     revisionId: string,
     backend: "tart" | "hyperv",
-  ) {
-    return this.db.get<{
+  ): Promise<VmDeviceRevisionView | undefined> {
+    const row = await this.db.get<{
       enrollmentId: string;
       namespaceId: string;
       cleanupOnly: bigint;
@@ -551,6 +647,14 @@ export class SQLiteProviderConnectionStore {
           AND active.connection_id=c.id AND active.verified_runtime_identity_id=c.runtime_identity_id
         WHERE frozen.id=? AND active.endpoint_ref='device://'||active.provider_endpoint_id`,
       [backend, revisionId],
+    );
+    return (
+      row && {
+        enrollmentId: row.enrollmentId,
+        namespaceId: row.namespaceId,
+        cleanupOnly: Number(row.cleanupOnly) === 1,
+        revisionId: row.revisionId,
+      }
     );
   }
 
@@ -798,7 +902,7 @@ export class SQLiteProviderConnectionStore {
     previousRevisionId: string,
     secretRef: string,
     evidence: DirectDockerEvidence,
-  ): Promise<{ connectionId: string; revisionId: string }> {
+  ): Promise<DockerConnectionRevision> {
     const revisionId = randomUUID();
     const time = this.now();
     const current = await this.db.get<{ connectionId: string }>(
@@ -841,7 +945,10 @@ export class SQLiteProviderConnectionStore {
     return { connectionId: current.connectionId, revisionId };
   }
 
-  async markUnknown(operationId: string, reasonCode: string) {
+  async markDiscoveryUnknown(
+    operationId: string,
+    reasonCode: string,
+  ): Promise<void> {
     await this.db.run(
       "UPDATE operations SET state='unknown',result_json=?,next_check_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND state='running'",
       [
@@ -852,4 +959,16 @@ export class SQLiteProviderConnectionStore {
       ],
     );
   }
+}
+
+function discoveryState(value: unknown): ProviderDiscoveryOperation["state"] {
+  if (
+    value === "planned" ||
+    value === "running" ||
+    value === "unknown" ||
+    value === "succeeded"
+  ) {
+    return value;
+  }
+  throw new TypeError("Invalid provider discovery state");
 }

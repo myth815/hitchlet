@@ -1,21 +1,16 @@
 import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 import { HyperVNodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
-import {
-  SQLiteLeaseAccessReadStore,
-  type HyperVConsoleTarget,
-} from "@hitchlet/sqlite/access";
 import type { VmAllocationIdentity } from "@hitchlet/contracts/internal";
-import type { Storage } from "@hitchlet/sqlite";
-import type { LocalSecretStore } from "../../local-secret-store.js";
 import type {
   ConsoleCredentialExecutor,
   ConsoleExecutor,
 } from "@hitchlet/access";
+import type {
+  HyperVConsoleTarget,
+  HyperVConsoleTargets,
+  SecretReader,
+} from "@hitchlet/runtime-client";
 import { createHyperVRuntimeClient } from "../runtime/runtime-credentials.js";
-type ConsoleTargetReader = Pick<
-  SQLiteLeaseAccessReadStore,
-  "readHyperVConsoleTarget"
->;
 
 /**
  * Rechecks authorization after credentials are loaded and before native dispatch.
@@ -25,7 +20,7 @@ type ConsoleTargetReader = Pick<
  * @param expires - Authorization deadline sent with the action.
  */
 async function revalidateConsoleTarget(
-  targets: ConsoleTargetReader,
+  targets: HyperVConsoleTargets,
   identity: VmAllocationIdentity,
   original: HyperVConsoleTarget,
   expires: number,
@@ -36,7 +31,8 @@ async function revalidateConsoleTarget(
     !current ||
     current.controllerEpoch !== original.controllerEpoch ||
     current.connectionRevisionId !== original.connectionRevisionId ||
-    current.configJson !== original.configJson ||
+    JSON.stringify(current.nodeConfig) !==
+      JSON.stringify(original.nodeConfig) ||
     current.authorizedUntilMs < expires
   )
     throw Error("Console exact active allocation unavailable");
@@ -44,8 +40,8 @@ async function revalidateConsoleTarget(
 
 /** Current authenticated transport, bound to the original provision operation and exact Node. */
 function executor(
-  targets: ConsoleTargetReader,
-  secrets: LocalSecretStore,
+  targets: HyperVConsoleTargets,
+  secrets: SecretReader,
   interactive: boolean,
   devices?: Pick<DeviceVmRuntime, "forRevision">,
 ) {
@@ -59,7 +55,7 @@ function executor(
       await targets.readHyperVConsoleTarget(i);
     if (!target) throw Error("Console exact active allocation unavailable");
     const profile = HyperVNodeRuntimeConfigSchema.parse(
-      JSON.parse(target.configJson).runtimeProfile,
+      target.nodeConfig.runtimeProfile,
     );
     const requestExpiry: number = Date.parse(request.expiresAt);
     const expires: number = Math.min(requestExpiry, target.authorizedUntilMs);
@@ -102,26 +98,16 @@ function executor(
 }
 
 export function createHyperVConsoleExecutor(
-  storage: Storage,
-  secrets: LocalSecretStore,
+  targets: HyperVConsoleTargets,
+  secrets: SecretReader,
   devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): ConsoleExecutor {
-  return executor(
-    new SQLiteLeaseAccessReadStore(storage),
-    secrets,
-    false,
-    devices,
-  );
+  return executor(targets, secrets, false, devices);
 }
 export function createHyperVCredentialExecutor(
-  storage: Storage,
-  secrets: LocalSecretStore,
+  targets: HyperVConsoleTargets,
+  secrets: SecretReader,
   devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): ConsoleCredentialExecutor {
-  return executor(
-    new SQLiteLeaseAccessReadStore(storage),
-    secrets,
-    true,
-    devices,
-  );
+  return executor(targets, secrets, true, devices);
 }

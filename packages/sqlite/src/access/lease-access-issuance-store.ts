@@ -28,9 +28,9 @@ export class SQLiteLeaseAccessIssuanceStore implements LeaseAccessIdempotency {
   public async reserve(
     input: Parameters<LeaseAccessIdempotency["reserve"]>[0],
   ) {
-    const { row } = await this.journal.reserve(input);
+    const { record } = await this.journal.reserve(input);
     return {
-      requestHash: typeof row.request_hash === "string" ? row.request_hash : "",
+      requestHash: record.requestHash,
     };
   }
 

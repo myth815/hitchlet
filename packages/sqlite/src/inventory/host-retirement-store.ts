@@ -11,6 +11,10 @@ import {
   type HostRetirement,
   type HostRetirementMode,
 } from "@hitchlet/contracts/admin";
+import type {
+  HostRetirementStartInput,
+  HostRetirementStore,
+} from "@hitchlet/inventory";
 
 const pending = "a.machine_id=m.id AND a.cleanup_status<>'complete'";
 const view = `SELECT m.id,m.name,r.mode,r.retired_at_ms,(e.device_credential_hash IS NOT NULL) AS device_service, (e.attachment_json IS NOT NULL) AS remote_ssh,
@@ -48,7 +52,7 @@ function project(row: RetirementRow): HostRetirement {
   };
 }
 
-export class SQLiteHostRetirementStore {
+export class SQLiteHostRetirementStore implements HostRetirementStore {
   constructor(private readonly db: Storage) {}
 
   async list(): Promise<HostRetirement[]> {
@@ -64,7 +68,7 @@ export class SQLiteHostRetirementStore {
     return result && project(result);
   }
 
-  async credentials(enrollmentId: string): Promise<string[]> {
+  async credentials(enrollmentId: string): Promise<readonly string[]> {
     return (
       await this.db.all<{ ref: string }>(
         `SELECT DISTINCT r.secret_version_ref AS ref
@@ -78,15 +82,7 @@ export class SQLiteHostRetirementStore {
     ).map(({ ref }) => ref);
   }
 
-  async start(input: {
-    machineId: string;
-    mode: HostRetirementMode;
-    publicKeys: readonly string[];
-    secretRefs: readonly string[];
-    actor: string;
-    requestId: string;
-    now: number;
-  }): Promise<void> {
+  async start(input: HostRetirementStartInput): Promise<void> {
     const { machineId, mode, now } = input;
     await this.db.batchTransaction([
       {
@@ -124,7 +120,7 @@ export class SQLiteHostRetirementStore {
     ]);
   }
 
-  async pending(): Promise<string[]> {
+  async pending(): Promise<readonly string[]> {
     return (
       await this.db.all<{ machine_id: string }>(
         "SELECT machine_id FROM host_retirements WHERE retired_at_ms IS NULL OR credentials_removed_at_ms IS NULL",
@@ -324,7 +320,9 @@ export class SQLiteHostRetirementStore {
     ]);
   }
 
-  async retiredCredentials(machineId: string): Promise<string[] | undefined> {
+  async retiredCredentials(
+    machineId: string,
+  ): Promise<readonly string[] | undefined> {
     const row = await this.db.get<{ secret_refs_json: string }>(
       "SELECT secret_refs_json FROM host_retirements WHERE machine_id=? AND retired_at_ms IS NOT NULL AND credentials_removed_at_ms IS NULL",
       [machineId],
@@ -351,7 +349,9 @@ export class SQLiteHostRetirementStore {
     return row && HostCleanupTargetSchema.parse(JSON.parse(row.target));
   }
 
-  async cleanupHistory(identity: string): Promise<HostCleanupTarget[]> {
+  async cleanupHistory(
+    identity: string,
+  ): Promise<readonly HostCleanupTarget[]> {
     const rows = await this.db.all<{ target: string }>(
       `SELECT json_object('identity',r.host_identity,'publicKeys',json(r.public_keys_json),
           'account',json_extract(e.attachment_json,'$.account')) AS target,r.retired_at_ms AS archivedAt

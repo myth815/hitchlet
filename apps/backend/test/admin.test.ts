@@ -9,14 +9,30 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
-import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
+import {
+  SQLiteHyperVAdminStore,
+  SQLiteMachineNodeStore,
+} from "@hitchlet/sqlite/inventory";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
-import { ImageCacheWorker } from "@hitchlet/images";
+import { ImageCacheWorker, ImageValidationService } from "@hitchlet/images";
 import {
+  SQLiteAdminReadStore,
   SQLiteImageCacheStore,
+  SQLiteImagePublicationStore,
+  SQLiteImageValidationStore,
+  SQLiteValidationStore,
   type ImageCacheOperationReceipt,
 } from "@hitchlet/sqlite/images";
+import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
+import {
+  SQLiteProfileRevocationStore,
+  SQLiteProfileStore,
+} from "@hitchlet/sqlite/administration";
+import { InventoryHyperVQualification } from "@hitchlet/inventory";
+import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
+import { ProfileGrantRevocationPolicy } from "@hitchlet/resources/profile-revocation";
+import { ImagePublishingService } from "../src/workflows/manage-platform/image-publishing.js";
 
 const dirs: string[] = [];
 const dbs: Awaited<ReturnType<typeof openStorage>>[] = [];
@@ -84,22 +100,64 @@ const evidence = (engineId: string) => ({
 });
 const secret = `secret:${"a".repeat(32)}`;
 
+function createAdminService(
+  db: Awaited<ReturnType<typeof openStorage>>,
+  dockerFactsForRevision?: () => Promise<{
+    engineId: string;
+    dockerVersion: string;
+    apiVersion: string;
+    minimumApiVersion: string;
+    os: "linux";
+    architecture: "amd64";
+    transport: "ssh";
+    cpuCount: number;
+    memoryBytes: number;
+    containerCount: number;
+    unmanagedContainerCount: number;
+  }>,
+) {
+  const now = Date.now;
+  const machineNodes = new SQLiteMachineNodeStore(db, now);
+  const images = new SQLiteImageValidationStore(db, now);
+  return new AdminService({
+    machines: machineNodes,
+    nodes: machineNodes,
+    hyperV: new SQLiteHyperVAdminStore(
+      db,
+      now,
+      new InventoryHyperVQualification(hyperVTemplateProofMatches),
+    ),
+    profiles: new SQLiteProfileStore(db, now),
+    profileRevocations: new SQLiteProfileRevocationStore(
+      db,
+      now,
+      new ProfileGrantRevocationPolicy(),
+    ),
+    connections: new SQLiteProviderConnectionStore(db, now),
+    images,
+    imageReads: new SQLiteAdminReadStore(db),
+    imageCacheReads: new SQLiteImageCacheStore(db, now),
+    validations: new ImageValidationService(
+      new SQLiteValidationStore(db, now),
+      now,
+    ),
+    publishing: new ImagePublishingService(
+      new SQLiteImagePublicationStore(db, now),
+      now,
+    ),
+    now,
+    dockerFactsForRevision,
+  });
+}
+
 describe("Native Docker administration and image validation", () => {
   it("keeps validation unavailable without verified capabilities and prevents concurrent over-reservation", async () => {
     const { dir, db, adminId } = await fixture();
-    const service = new AdminService(
-      db,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      async () => ({
-        ...evidence("engine-validation"),
-        containerCount: 0,
-        unmanagedContainerCount: 0,
-      }),
-    );
+    const service = createAdminService(db, async () => ({
+      ...evidence("engine-validation"),
+      containerCount: 0,
+      unmanagedContainerCount: 0,
+    }));
     const connection = await seedDockerConnection(
       db,
       evidence("engine-validation"),
@@ -591,19 +649,11 @@ describe("Native Docker administration and image validation", () => {
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    const racingAdmin = new AdminService(
-      raceDb,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      async () => ({
-        ...evidence("engine-validation"),
-        containerCount: 0,
-        unmanagedContainerCount: 0,
-      }),
-    );
+    const racingAdmin = createAdminService(raceDb, async () => ({
+      ...evidence("engine-validation"),
+      containerCount: 0,
+      unmanagedContainerCount: 0,
+    }));
     const racingEviction = await racingAdmin.planCacheEviction({
       nodeId: node.id,
       artifactId: raceVersion.artifactId,

@@ -3,12 +3,12 @@ import type { Storage } from "./index.js";
 /** Installed controller identity and current durable execution epoch. */
 export interface InstallationIdentity {
   readonly installationId: string;
-  readonly controllerEpoch: bigint;
+  readonly controllerEpoch: number;
 }
 
 interface InstallationRow {
   readonly installation_id: string;
-  readonly controller_epoch: bigint;
+  readonly controller_epoch: bigint | number;
 }
 
 /** SQLite implementation for controller identity and startup fencing. */
@@ -31,7 +31,7 @@ export class SQLiteInstallationStore {
     return (
       row && {
         installationId: row.installation_id,
-        controllerEpoch: row.controller_epoch,
+        controllerEpoch: Number(row.controller_epoch),
       }
     );
   }

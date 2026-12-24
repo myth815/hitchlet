@@ -12,7 +12,7 @@ import {
   createTartRuntimeOperations,
   type TartRuntimeServerConfig,
 } from "./tart-server.js";
-import { listenRuntimeServer } from "./server.js";
+import { listenRuntimeServer } from "./http-transport.js";
 import { serveVmRuntimeStdio } from "./vm-stdio.js";
 
 const driverConfig = z.object({

@@ -17,8 +17,7 @@ import {
   TartRuntimeHttpClient,
   readTartRuntimeFacts,
 } from "@hitchlet/provider-tart/runtime-client";
-import type { Storage } from "@hitchlet/sqlite";
-import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
+import type { VmDeviceBindings } from "@hitchlet/inventory";
 import {
   RuntimeAgentResponseError,
   RuntimeAgentTransportError,
@@ -37,22 +36,18 @@ const cleanupKinds: Record<Backend, ReadonlySet<string>> = {
 
 /** Sends the existing native VM protocol over the registered device's channel. */
 export class DeviceVmRuntime {
-  private readonly store: SQLiteProviderConnectionStore;
-
   public constructor(
-    storage: Storage,
+    private readonly bindings: VmDeviceBindings,
     private readonly channels: DeviceChannels,
-  ) {
-    this.store = new SQLiteProviderConnectionStore(storage);
-  }
+  ) {}
 
   public async listTransports(machineId: string) {
     const [connections, recoveryConnections] = await Promise.all([
-      this.store.listVmDeviceConnections(machineId),
-      this.store.vmRecoveryConnections(machineId),
+      this.bindings.listVmDeviceConnections(machineId),
+      this.bindings.vmRecoveryConnections(machineId),
     ]);
-    const candidates = connections.some(({ adoptable }) => adoptable === 1n)
-      ? await this.store.listVmAdoptionDevices(machineId)
+    const candidates = connections.some(({ adoptable }) => adoptable)
+      ? await this.bindings.listVmAdoptionDevices(machineId)
       : [];
     return [
       ...connections.map(
@@ -76,7 +71,7 @@ export class DeviceVmRuntime {
           channel: enrollmentId
             ? this.channelState(enrollmentId, backendKind)
             : "offline",
-          ...(adoptable === 1n
+          ...(adoptable
             ? {
                 adoptableDevices: candidates.map((candidate) => ({
                   ...candidate,
@@ -168,14 +163,14 @@ export class DeviceVmRuntime {
     const adoption =
       adoptEnrollmentId === undefined
         ? undefined
-        : await this.store.vmDeviceAdoptionCandidate(
+        : await this.bindings.vmDeviceAdoptionCandidate(
             connectionId,
             machineId,
             adoptEnrollmentId,
           );
     const target =
       adoptEnrollmentId === undefined
-        ? await this.store.vmDeviceCandidate(connectionId, machineId)
+        ? await this.bindings.vmDeviceCandidate(connectionId, machineId)
         : adoption;
     if (!target) {
       if (adoptEnrollmentId !== undefined)
@@ -199,7 +194,7 @@ export class DeviceVmRuntime {
       throw new ApplicationError("conflict");
     if (
       target.activeEndpoint === endpoint &&
-      (!("retired" in target) || target.retired === 0n)
+      !("retired" in target && target.retired)
     )
       return { connectionRevisionId: target.revisionId };
     if (adoption && "available" in facts && !facts.available)
@@ -207,7 +202,7 @@ export class DeviceVmRuntime {
     const witnesses = adoption
       ? await this.verifyExistingVms(connectionId, target, transport)
       : [];
-    const connectionRevisionId = await this.store.activateVmDeviceRevision(
+    const connectionRevisionId = await this.bindings.activateVmDeviceRevision(
       connectionId,
       target.revisionId,
       target.enrollmentId,
@@ -229,7 +224,7 @@ export class DeviceVmRuntime {
     machineId: string,
     actor: AdoptionContext,
   ) {
-    const target = await this.store.vmRecoveryCandidate(
+    const target = await this.bindings.vmRecoveryCandidate(
       connectionId,
       machineId,
     );
@@ -256,15 +251,17 @@ export class DeviceVmRuntime {
       transport,
       true,
     );
-    const connectionRevisionId = await this.store.activateVmRecoveryRevision({
-      ...actor,
-      connectionId,
-      machineId,
-      originalRevision: target.revisionId,
-      enrollmentId: target.enrollmentId,
-      facts,
-      witnesses,
-    });
+    const connectionRevisionId = await this.bindings.activateVmRecoveryRevision(
+      {
+        ...actor,
+        connectionId,
+        machineId,
+        originalRevision: target.revisionId,
+        enrollmentId: target.enrollmentId,
+        facts,
+        witnesses,
+      },
+    );
     return { connectionRevisionId };
   }
 
@@ -279,7 +276,7 @@ export class DeviceVmRuntime {
     recovery = false,
   ) {
     const deadlineMs = Date.now() + 30_000;
-    const witnesses = await this.store.vmBindingWitnesses(
+    const witnesses = await this.bindings.vmBindingWitnesses(
       connectionId,
       recovery,
     );
@@ -298,14 +295,14 @@ export class DeviceVmRuntime {
         operationId: witness.operationId,
         connectionRevisionId: witness.connectionRevisionId,
         purpose: witness.purpose,
-        generation: Number(witness.generation),
-        controlVersion: Number(witness.controlVersion),
+        generation: witness.generation,
+        controlVersion: witness.controlVersion,
       };
       const options = {
         transport,
         installationId: identity.installationId,
         runtimeIdentityId: identity.runtimeIdentityId,
-        controllerEpoch: Number(witness.controllerEpoch),
+        controllerEpoch: witness.controllerEpoch,
         deadlineMs,
       };
       const observed =
@@ -345,13 +342,13 @@ export class DeviceVmRuntime {
     cleanup = false,
     revalidateAccess?: () => Promise<void>,
   ): Promise<RuntimeAgentJsonTransport | undefined> {
-    const binding = await this.store.vmDeviceRevision(revisionId, backend);
+    const binding = await this.bindings.vmDeviceRevision(revisionId, backend);
     if (!binding) return;
     if (!cleanup && binding.cleanupOnly)
       throw new Error("Retired VM transport is available for cleanup only");
     const revalidate = binding.cleanupOnly
       ? async () => {
-          const current = await this.store.vmDeviceRevision(
+          const current = await this.bindings.vmDeviceRevision(
             revisionId,
             backend,
           );
@@ -402,7 +399,9 @@ export class DeviceVmRuntime {
               ? AbortSignal.timeout(timeoutMs)
               : "signal" in timeoutMs
                 ? timeoutMs.signal
-                : AbortSignal.timeout(Math.max(0, timeoutMs.deadlineMs - Date.now())),
+                : AbortSignal.timeout(
+                    Math.max(0, timeoutMs.deadlineMs - Date.now()),
+                  ),
             {
               request,
               maxBytes: VM_RUNTIME_RESPONSE_BYTES,

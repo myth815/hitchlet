@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
 import {
   TartConnectionInputSchema,
   HyperVConnectionInputSchema,
   type HyperVConnectionInput,
   type TartConnectionInput,
 } from "@hitchlet/contracts/admin";
-import type { TartFactsForRevision } from "../../bootstrap/providers/runtime/runtime-credentials.js";
+import type {
+  HyperVFactsForRevision,
+  ProviderConnectionStore,
+  TartFactsForRevision,
+} from "@hitchlet/inventory";
 
 const TartDiscoveryIntentSchema = z
   .object({
@@ -22,17 +25,21 @@ const TartDiscoveryIntentSchema = z
 /** Authenticates native VM runtimes and reads their durable discovery receipts. */
 export class NativeConnectionService {
   constructor(
-    private readonly store: SQLiteProviderConnectionStore,
+    private readonly store: ProviderConnectionStore,
     private readonly tartFactsForRevision?: TartFactsForRevision,
-    private readonly hyperVFactsForRevision?: import("../../bootstrap/providers/runtime/runtime-credentials.js").HyperVFactsForRevision,
+    private readonly hyperVFactsForRevision?: HyperVFactsForRevision,
   ) {}
   async discoverTart(input: TartConnectionInput & { operationId?: string }) {
     const operationId = input.operationId ?? randomUUID();
     const target = {
       runtimeIdentityId: input.runtimeIdentityId,
-      runtimeProfile: input.runtimeProfile,
+      runtimeProfile: input.runtimeProfile as Readonly<Record<string, unknown>>,
     };
-    const started = await this.store.beginTartDiscovery(operationId, target);
+    const started = await this.store.beginDiscovery(
+      operationId,
+      target,
+      "tart",
+    );
     if (started.complete) return this.discoveryReceipt(operationId);
     try {
       if (!this.tartFactsForRevision)
@@ -48,16 +55,17 @@ export class NativeConnectionService {
         throw new Error(
           "Tart Runtime facts do not match the requested namespace or host platform",
         );
-      await this.store.completeTartDiscovery(
+      await this.store.completeDiscovery(
         operationId,
         target,
         started.connectionId,
         started.revisionId,
         facts,
+        "tart",
       );
       return this.discoveryReceipt(operationId);
     } catch {
-      await this.store.markUnknown(
+      await this.store.markDiscoveryUnknown(
         operationId,
         "tart_facts_unavailable_or_mismatched",
       );
@@ -70,9 +78,9 @@ export class NativeConnectionService {
     const operationId = input.operationId ?? randomUUID();
     const target = {
       runtimeIdentityId: input.runtimeIdentityId,
-      runtimeProfile: input.runtimeProfile,
+      runtimeProfile: input.runtimeProfile as Readonly<Record<string, unknown>>,
     };
-    const started = await this.store.beginTartDiscovery(
+    const started = await this.store.beginDiscovery(
       operationId,
       target,
       "hyperv",
@@ -97,7 +105,7 @@ export class NativeConnectionService {
         !facts.hyperVVersion
       )
         throw Error("Hyper-V host facts incomplete");
-      await this.store.completeTartDiscovery(
+      await this.store.completeDiscovery(
         operationId,
         target,
         started.connectionId,
@@ -106,7 +114,7 @@ export class NativeConnectionService {
         "hyperv",
       );
     } catch {
-      await this.store.markUnknown(
+      await this.store.markDiscoveryUnknown(
         operationId,
         "hyperv_facts_unavailable_or_mismatched",
       );
@@ -114,9 +122,9 @@ export class NativeConnectionService {
     return this.discoveryReceipt(operationId);
   }
   async retryDiscovery(operationId: string) {
-    const operation = await this.store.discoveryOperation(operationId);
-    if (!operation || typeof operation.intent_json !== "string") return null;
-    const rawIntent: unknown = JSON.parse(String(operation.intent_json));
+    const operation = await this.store.findDiscovery(operationId);
+    if (!operation) return null;
+    const rawIntent: unknown = operation.intent;
     if (
       rawIntent &&
       typeof rawIntent === "object" &&
@@ -151,44 +159,50 @@ export class NativeConnectionService {
     return null;
   }
   async discoveryReceipt(operationId: string) {
-    const operation = await this.store.discoveryOperation(operationId);
+    const operation = await this.store.findDiscovery(operationId);
     if (!operation) return null;
     return {
-      operationId: String(operation.id),
-      state: String(operation.state),
-      createdAtMs: Number(operation.created_at_ms),
-      updatedAtMs: Number(operation.updated_at_ms),
+      operationId: operation.operationId,
+      state: operation.state,
+      createdAtMs: operation.createdAtMs,
+      updatedAtMs: operation.updatedAtMs,
       retryable: operation.state === "unknown",
-      result: safeDiscoveryResult(operation.result_json),
+      result: safeDiscoveryResult(operation.result),
     };
   }
 }
 function safeDiscoveryResult(value: unknown) {
-  if (typeof value !== "string") return null;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+  let candidate = value;
+  if (typeof candidate === "string") {
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
       return null;
-    const result = parsed as Record<string, unknown>;
-    return {
-      ...(typeof result.connectionId === "string"
-        ? { connectionId: result.connectionId }
-        : {}),
-      ...(typeof result.engineId === "string"
-        ? { engineId: result.engineId }
-        : {}),
-      ...(typeof result.connectionRevisionId === "string"
-        ? { connectionRevisionId: result.connectionRevisionId }
-        : {}),
-      ...(typeof result.revision === "number"
-        ? { revision: result.revision }
-        : {}),
-      ...(typeof result.duplicateRuntime === "boolean"
-        ? { duplicateRuntime: result.duplicateRuntime }
-        : {}),
-      ...(typeof result.code === "string" ? { errorCode: result.code } : {}),
-    };
-  } catch {
-    return null;
+    }
   }
+  if (
+    typeof candidate !== "object" ||
+    candidate === null ||
+    Array.isArray(candidate)
+  )
+    return null;
+  const result = candidate as Record<string, unknown>;
+  return {
+    ...(typeof result.connectionId === "string"
+      ? { connectionId: result.connectionId }
+      : {}),
+    ...(typeof result.engineId === "string"
+      ? { engineId: result.engineId }
+      : {}),
+    ...(typeof result.connectionRevisionId === "string"
+      ? { connectionRevisionId: result.connectionRevisionId }
+      : {}),
+    ...(typeof result.revision === "number"
+      ? { revision: result.revision }
+      : {}),
+    ...(typeof result.duplicateRuntime === "boolean"
+      ? { duplicateRuntime: result.duplicateRuntime }
+      : {}),
+    ...(typeof result.code === "string" ? { errorCode: result.code } : {}),
+  };
 }

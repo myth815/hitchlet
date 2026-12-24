@@ -12,10 +12,63 @@ import { openStorage } from "@hitchlet/sqlite";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { buildApp } from "../src/bootstrap/app.js";
 import { loadConfig } from "../src/bootstrap/config.js";
+import {
+  SQLiteHyperVAdminStore,
+  SQLiteMachineNodeStore,
+} from "@hitchlet/sqlite/inventory";
+import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
+import {
+  SQLiteProfileRevocationStore,
+  SQLiteProfileStore,
+} from "@hitchlet/sqlite/administration";
+import {
+  SQLiteAdminReadStore,
+  SQLiteImageCacheStore,
+  SQLiteImagePublicationStore,
+  SQLiteImageValidationStore,
+  SQLiteValidationStore,
+} from "@hitchlet/sqlite/images";
+import { ImageValidationService } from "@hitchlet/images";
+import { InventoryHyperVQualification } from "@hitchlet/inventory";
+import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
+import { ProfileGrantRevocationPolicy } from "@hitchlet/resources/profile-revocation";
+import { ImagePublishingService } from "../src/workflows/manage-platform/image-publishing.js";
 
 const dirs: string[] = [];
 const dbs: Awaited<ReturnType<typeof openStorage>>[] = [];
 const apps: Awaited<ReturnType<typeof buildApp>>[] = [];
+function createAdminService(db: Awaited<ReturnType<typeof openStorage>>) {
+  const now = Date.now;
+  const machineNodes = new SQLiteMachineNodeStore(db, now);
+  return new AdminService({
+    machines: machineNodes,
+    nodes: machineNodes,
+    hyperV: new SQLiteHyperVAdminStore(
+      db,
+      now,
+      new InventoryHyperVQualification(hyperVTemplateProofMatches),
+    ),
+    profiles: new SQLiteProfileStore(db, now),
+    profileRevocations: new SQLiteProfileRevocationStore(
+      db,
+      now,
+      new ProfileGrantRevocationPolicy(),
+    ),
+    connections: new SQLiteProviderConnectionStore(db, now),
+    images: new SQLiteImageValidationStore(db, now),
+    imageReads: new SQLiteAdminReadStore(db),
+    imageCacheReads: new SQLiteImageCacheStore(db, now),
+    validations: new ImageValidationService(
+      new SQLiteValidationStore(db, now),
+      now,
+    ),
+    publishing: new ImagePublishingService(
+      new SQLiteImagePublicationStore(db, now),
+      now,
+    ),
+    now,
+  });
+}
 afterEach(async () => {
   await Promise.all(
     apps.splice(0).map((app) => app.close().catch(() => undefined)),
@@ -142,7 +195,7 @@ describe("real empty-install administrator bootstrap", () => {
     });
     expect(viewerResponse.statusCode).toBe(403);
 
-    const service = new AdminService(db);
+    const service = createAdminService(db);
     const connection = await seedDockerConnection(
       db,
       {

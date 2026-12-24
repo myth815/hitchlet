@@ -18,7 +18,12 @@ import {
   BackupViewSchema,
   SystemHealthSchema,
   type BackupView,
+  type SystemHealth,
 } from "@hitchlet/contracts/admin";
+import type {
+  MaintenanceDiagnostics,
+  MaintenanceStore,
+} from "@hitchlet/maintenance";
 import type { Storage } from "../index.js";
 import { pruneHistory } from "./history-retention.js";
 
@@ -80,7 +85,7 @@ export interface FilesystemSpace {
 export type FilesystemSpaceProbe = (path: string) => Promise<FilesystemSpace>;
 
 /** Operational state gates new work only. Cleanup and accepted lease handling keep their existing paths. */
-export class LocalMaintenanceStore {
+export class LocalMaintenanceStore implements MaintenanceStore {
   private readonly activeBackups = new Map<string, Promise<BackupView>>();
   constructor(
     private readonly db: Storage,
@@ -90,7 +95,7 @@ export class LocalMaintenanceStore {
     private readonly space: FilesystemSpaceProbe = statfs,
     private readonly retention = { dailyCopies: 7, weeklyCopies: 4 },
   ) {}
-  async sampleDisk() {
+  async sampleDisk(): Promise<SystemHealth> {
     const observedAtMs = this.now();
     let availableMiB: number | null = null;
     try {
@@ -126,7 +131,7 @@ export class LocalMaintenanceStore {
     if (state === "healthy") this.db.clearWriteFailure?.();
     return this.health();
   }
-  async noteWriteFailure() {
+  async noteWriteFailure(): Promise<void> {
     await this.db
       .run(
         "UPDATE system_maintenance SET disk_state='full',reason='SQLite write failed; new work requires a successful disk probe',version=version+1,updated_at_ms=? WHERE singleton=1",
@@ -134,7 +139,7 @@ export class LocalMaintenanceStore {
       )
       .catch(() => undefined);
   }
-  async health() {
+  async health(): Promise<SystemHealth> {
     const row = await this.db.get<{
       paused: bigint;
       disk_state: string;
@@ -183,7 +188,7 @@ export class LocalMaintenanceStore {
     reason: string,
     actor = "controller",
     requestId: string = randomUUID(),
-  ) {
+  ): Promise<SystemHealth> {
     await this.db.batchTransaction([
       {
         kind: "run",
@@ -198,7 +203,7 @@ export class LocalMaintenanceStore {
     reason: string,
     actor = "controller",
     requestId: string = randomUUID(),
-  ) {
+  ): Promise<SystemHealth> {
     await this.db.batchTransaction([
       {
         kind: "run",
@@ -374,7 +379,7 @@ export class LocalMaintenanceStore {
       throw error;
     }
   }
-  async retainBackups() {
+  async retainBackups(): Promise<void> {
     // Seven daily buckets and four additional weekly buckets. Failed/partial files never count as backups.
     const items = await this.backups(),
       keep = new Set<string>(),
@@ -400,7 +405,7 @@ export class LocalMaintenanceStore {
         await unlink(join(this.dataDir, "backups", `${item.id}.json`));
       }
   }
-  async diagnostics() {
+  async diagnostics(): Promise<MaintenanceDiagnostics> {
     const row = await this.db.get<{
       schema_version: bigint;
       pending: bigint;

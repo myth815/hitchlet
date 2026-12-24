@@ -1,3 +1,5 @@
+import type { AdminCommandReview } from "@hitchlet/contracts/admin";
+
 export { ResourceEventHistory } from "./resource-events.js";
 
 /** Receipt returned to a management client reviewing a prior command. */
@@ -144,4 +146,75 @@ export function managementReviewDetails<T extends Record<string, unknown>>(
         ...input,
         conclusion: "human_investigated; original outcome remains unchanged",
     };
+}
+
+/** Result of reserving one idempotent administrator command. */
+export type AdminCommandPreparation =
+    | Readonly<{
+        /** A new command reservation must execute once. */
+        fresh: true;
+    }>
+    | Readonly<{
+        /** The command was completed earlier and its response may replay. */
+        fresh: false;
+        /** Original recorded response status. */
+        status: number;
+        /** Original recorded response body. */
+        body: unknown;
+    }>;
+
+/** Persistence and audit port for idempotent administrator commands. */
+export interface AdminCommandStore
+{
+    /**
+     * Reserves the original command key or returns its recorded replay decision.
+     * @param consumerId - Authenticated administrator owning the key.
+     * @param key - Client idempotency key.
+     * @param path - Management command route path without the storage prefix.
+     * @param body - Request body hashed with the path for conflict detection.
+     * @returns Fresh execution marker or the completed original response.
+     */
+    prepare(
+        consumerId: string,
+        key: string,
+        path: string,
+        body: unknown,
+    ): Promise<AdminCommandPreparation>;
+
+    /**
+     * Records a completed response unless a server failure left the outcome unknown.
+     * @param consumerId - Authenticated administrator owning the key.
+     * @param key - Client idempotency key.
+     * @param path - Management command route path without the storage prefix.
+     * @param status - Recorded response status.
+     * @param body - Safe response body to replay.
+     * @returns Resolves when completion recording has been attempted.
+     */
+    complete(
+        consumerId: string,
+        key: string,
+        path: string,
+        status: number,
+        body: unknown,
+    ): Promise<unknown>;
+
+    /**
+     * Lists recent administrator command receipts without revealing secret responses.
+     * @param consumerId - Authenticated administrator owning the commands.
+     * @returns Recent receipts in reservation order, newest first.
+     */
+    receipts(consumerId: string): Promise<readonly ManagementCommandReceipt[]>;
+
+    /**
+     * Records an operator investigation without changing the original unknown outcome.
+     * @param consumerId - Authenticated administrator performing the review.
+     * @param input - Validated investigation fields and evidence target.
+     * @param requestId - Audit request identity.
+     * @returns Receipt for the reviewed command, even outside the recent-list window.
+     */
+    review(
+        consumerId: string,
+        input: AdminCommandReview,
+        requestId: string,
+    ): Promise<ManagementCommandReceipt>;
 }

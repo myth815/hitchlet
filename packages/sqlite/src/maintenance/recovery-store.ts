@@ -1,4 +1,3 @@
-import type { z } from "zod";
 import {
   chmod,
   copyFile,
@@ -10,34 +9,36 @@ import {
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import {
-  RecoveryStateSchema,
-  type RecoveryControlPlan,
-} from "@hitchlet/contracts/internal";
+import { RecoveryStateSchema } from "@hitchlet/contracts/internal";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
+import type {
+  ActivatedProviderRevision,
+  OpenRestoreSecrets,
+  RecoveryAllocationFacts,
+  RecoveryApprovalCommand,
+  RecoveryContext,
+  RecoveryControlAcceptance,
+  RecoveryState,
+  RecoveryStore,
+  RestoreBackupInput,
+  RestoreBackupResult,
+  RestoredAllocationIntegrity,
+} from "@hitchlet/maintenance";
 import { sqliteCurrentTimeMs } from "../execution/index.js";
 import {
   openStorageForRestore,
   restoreVerifiedBackup,
+  StorageError,
   type Storage,
 } from "../index.js";
-import type { SecretStore } from "@hitchlet/identity/secrets";
+import { canonicalJson } from "../admin-row-values.js";
 /** Offline only: the destination must be empty. A fault ledger is preserved by
  * leaving its original directory untouched; the injected key is never copied. */
 export async function restoreLedger(
-  input: {
-    backupFile: string;
-    destination: string;
-    encryptedSecretsDir?: string;
-    masterKeyFile?: string;
-    oldControllerStopped: true;
-  },
-  openSecrets: (
-    destination: string,
-    masterKeyFile: string,
-  ) => Promise<Pick<SecretStore, "get">>,
+  input: RestoreBackupInput,
+  openSecrets: OpenRestoreSecrets,
   now = Date.now,
-): Promise<{ adminToken: string; recoveryId: string }> {
+): Promise<RestoreBackupResult> {
   const destination = resolve(input.destination);
   await mkdir(destination, { recursive: true, mode: 0o700 });
   if ((await readdir(destination)).length)
@@ -270,31 +271,43 @@ function audit(
   };
 }
 
-export type RecoveryTransportMap = Record<
-  string,
-  {
-    connectionRevisionId: string;
-    runtimeProfile: z.infer<typeof NodeRuntimeConfigSchema>;
-  }
->;
-export class SQLiteRecoveryStore {
+export class SQLiteRecoveryStore implements RecoveryStore {
   constructor(private readonly db: Storage) {}
-  context() {
-    return this.db.get<{ recovery_json: string | null; version: bigint }>(
+  async context(): Promise<RecoveryContext | undefined> {
+    const row = await this.db.get<{
+      recovery_json: string | null;
+      version: bigint | number;
+    }>(
       "SELECT recovery_json,version FROM system_maintenance WHERE singleton=1",
     );
+    if (row === undefined) return undefined;
+    return {
+      version: Number(row.version),
+      recovery:
+        row.recovery_json === null
+          ? null
+          : RecoveryStateSchema.parse(JSON.parse(row.recovery_json)),
+    };
   }
-  activatedRevision(revisionId: string, connectionId: string) {
-    return this.db.get<{
+  async activatedRevision(
+    revisionId: string,
+    connectionId: string,
+  ): Promise<ActivatedProviderRevision | undefined> {
+    const row = await this.db.get<{
       secret_version_ref: string | null;
       runtime_identity_id: string;
     }>(
       "SELECT r.secret_version_ref,c.runtime_identity_id FROM provider_connection_revisions r JOIN provider_connections c ON c.id=r.connection_id AND c.current_revision_id=r.id WHERE r.id=? AND c.id=?",
       [revisionId, connectionId],
     );
+    if (row === undefined) return undefined;
+    return {
+      runtimeIdentityId: row.runtime_identity_id,
+      secretVersionRef: row.secret_version_ref,
+    };
   }
-  activeAllocations() {
-    return this.db.all<{
+  async activeAllocations(): Promise<readonly RecoveryAllocationFacts[]> {
+    const rows = await this.db.all<{
       id: string;
       purpose: string;
       node_id: string;
@@ -315,73 +328,111 @@ export class SQLiteRecoveryStore {
     }>(
       "SELECT a.id,a.purpose,a.node_id,a.version,n.version node_version,t.version ticket_version,o.version operation_version,l.version lease_version,a.observed_state,a.control_version,o.control_version operation_control,t.phase,l.state lease_state,l.expires_at_ms,json_extract(o.result_json,'$.integrity') integrity,o.controller_epoch,n.admission FROM allocations a JOIN nodes n ON n.id=a.node_id LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN leases l ON l.allocation_id=a.id LEFT JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.cleanup_status<>'complete'",
     );
-  }
-  epoch() {
-    return this.db.get<{ controller_epoch: bigint }>(
-      "SELECT controller_epoch FROM installations WHERE singleton=1",
+    return rows.map(
+      (row): RecoveryAllocationFacts => ({
+        id: row.id,
+        purpose: row.purpose,
+        nodeId: row.node_id,
+        version: Number(row.version),
+        nodeVersion: Number(row.node_version),
+        ticketVersion: nullableNumber(row.ticket_version),
+        operationVersion: nullableNumber(row.operation_version),
+        leaseVersion: nullableNumber(row.lease_version),
+        observedState: row.observed_state,
+        phase: row.phase,
+        leaseState: row.lease_state,
+        expiresAtMs: nullableNumber(row.expires_at_ms),
+        integrity: integrityFacts(row.integrity),
+        controllerEpoch: nullableNumber(row.controller_epoch),
+        admission: row.admission,
+        controlVersion: Number(row.control_version),
+        operationControlVersion: nullableNumber(row.operation_control),
+      }),
     );
   }
-  nodeAdmission(nodeId: string) {
+  async epoch(): Promise<number | undefined> {
+    const row = await this.db.get<{ controller_epoch: bigint | number }>(
+      "SELECT controller_epoch FROM installations WHERE singleton=1",
+    );
+    return row === undefined ? undefined : Number(row.controller_epoch);
+  }
+  nodeAdmission(nodeId: string): Promise<string | null> {
     return this.db
       .get<{
         admission: string;
       }>("SELECT admission FROM nodes WHERE id=?", [nodeId])
       .then((row) => row?.admission ?? null);
   }
-  async acceptControls(
-    row: NonNullable<Awaited<ReturnType<SQLiteRecoveryStore["context"]>>>,
-    state: z.infer<typeof RecoveryStateSchema>,
-    transports: RecoveryTransportMap,
-    epochFloor: number,
-    quarantinedNodes: string[],
-    time: number,
-  ) {
+  async acceptControls(command: RecoveryControlAcceptance): Promise<void> {
+    const expectedState = RecoveryStateSchema.parse(command.expectedState);
+    const nextState = RecoveryStateSchema.parse(command.nextState);
+    const current = await this.readCurrentRecovery();
+    if (
+      current === undefined ||
+      current.version !== command.expectedVersion ||
+      current.recovery === null ||
+      canonicalJson(current.recovery) !== canonicalJson(expectedState)
+    ) {
+      throw new StorageError(
+        "STORAGE_CAS_FAILED",
+        "Recovery state changed before control acceptance",
+      );
+    }
+    const nodeUpdates = expectedState.oldRuntimeProfiles.map((old) => {
+      const transport = command.transports[old.runtimeIdentityId];
+      if (transport === undefined) {
+        throw new Error("Recovery transport missing for Runtime identity");
+      }
+      return {
+        kind: "run" as const,
+        sql: "UPDATE nodes SET config_json=json_set(config_json,'$.runtimeProfile',json(?)),version=version+1 WHERE id=?",
+        params: [JSON.stringify(transport.runtimeProfile), old.nodeId],
+      };
+    });
     await this.db.batchTransaction([
       {
         kind: "run",
         sql: "UPDATE system_maintenance SET recovery_json=?,transports_json=?,version=version+1,updated_at_ms=? WHERE singleton=1 AND version=? AND recovery_json=?",
         params: [
-          JSON.stringify({ ...state, stage: "reconciling", quarantinedNodes }),
-          JSON.stringify(transports),
-          time,
-          row.version,
-          row.recovery_json,
+          JSON.stringify(nextState),
+          JSON.stringify(command.transports),
+          command.acceptedAtMs,
+          command.expectedVersion,
+          current.rawRecovery,
         ],
         expectChanges: 1,
       },
       {
         kind: "run",
         sql: "UPDATE installations SET controller_epoch=MAX(controller_epoch,?)+1 WHERE singleton=1",
-        params: [epochFloor],
+        params: [command.epochFloor],
       },
-      ...state.oldRuntimeProfiles.map((old) => ({
-        kind: "run" as const,
-        sql: "UPDATE nodes SET config_json=json_set(config_json,'$.runtimeProfile',json(?)),version=version+1 WHERE id=?",
-        params: [
-          JSON.stringify(transports[old.runtimeIdentityId]!.runtimeProfile),
-          old.nodeId,
-        ],
-      })),
-      audit("offline-takeover", state.id, "system.control_reacquired", time, {
-        oldCredentialsRejected: true,
-      }),
+      ...nodeUpdates,
+      audit(
+        "offline-takeover",
+        expectedState.id,
+        "system.control_reacquired",
+        command.acceptedAtMs,
+        { oldCredentialsRejected: true },
+      ),
     ]);
   }
-  async approve(
-    row: NonNullable<Awaited<ReturnType<SQLiteRecoveryStore["context"]>>>,
-    state: z.infer<typeof RecoveryStateSchema>,
-    active: Awaited<ReturnType<SQLiteRecoveryStore["activeAllocations"]>>,
-    actor: string,
-    requestId: string,
-    reason: string,
-    time: number,
-    fence: {
-      readonly controllerEpoch: bigint | null;
-      readonly validBeforeMs: number | null;
-    },
-  ) {
+  async approve(command: RecoveryApprovalCommand): Promise<void> {
+    const state = RecoveryStateSchema.parse(command.state);
+    const current = await this.readCurrentRecovery();
+    if (
+      current === undefined ||
+      current.version !== command.expectedVersion ||
+      current.recovery === null ||
+      canonicalJson(current.recovery) !== canonicalJson(state)
+    ) {
+      throw new StorageError(
+        "STORAGE_CAS_FAILED",
+        "Recovery state changed before explicit approval",
+      );
+    }
     await this.db.batchTransaction([
-      ...active.map((a) => ({
+      ...command.allocations.map((a) => ({
         kind: "run" as const,
         sql: `UPDATE allocations SET version=version
           WHERE id=? AND version=? AND control_version=? AND observed_state=?
@@ -392,19 +443,19 @@ export class SQLiteRecoveryStore {
         params: [
           a.id,
           a.version,
-          a.control_version,
-          a.observed_state,
-          a.node_version,
-          a.ticket_version,
-          a.operation_version,
-          a.lease_version,
+          a.controlVersion,
+          a.observedState,
+          a.nodeVersion,
+          a.ticketVersion,
+          a.operationVersion,
+          a.leaseVersion,
         ],
         expectChanges: 1,
       })),
       {
         kind: "run",
         sql: "UPDATE capacity_claims SET state='quarantined',version=version+1,updated_at_ms=? WHERE state<>'released' AND allocation_id IN(SELECT id FROM allocations WHERE observed_state='unknown' AND cleanup_status<>'complete')",
-        params: [time],
+        params: [command.approvedAtMs],
       },
       ...state.quarantinedNodes.map((nodeId) => ({
         kind: "run" as const,
@@ -415,29 +466,75 @@ export class SQLiteRecoveryStore {
       {
         kind: "run",
         sql: `UPDATE system_maintenance SET recovery_json=NULL,reason=?,version=version+1,updated_at_ms=?
-          WHERE singleton=1 AND version=?
+          WHERE singleton=1 AND version=? AND recovery_json=?
             AND (SELECT controller_epoch FROM installations WHERE singleton=1) IS ?
             AND (? IS NULL OR max(?,${sqliteCurrentTimeMs})<?)`,
         params: [
-          reason,
-          time,
-          row.version,
-          fence.controllerEpoch,
-          fence.validBeforeMs,
-          time,
-          fence.validBeforeMs,
+          command.reason,
+          command.approvedAtMs,
+          command.expectedVersion,
+          current.rawRecovery,
+          command.controllerEpoch,
+          command.validBeforeMs,
+          command.approvedAtMs,
+          command.validBeforeMs,
         ],
         expectChanges: 1,
       },
       audit(
-        actor,
+        command.actor,
         state.id,
         "system.recovery_approved",
-        time,
-        { reason },
-        requestId,
+        command.approvedAtMs,
+        { reason: command.reason },
+        command.requestId,
         "consumer",
       ),
     ]);
   }
+  private async readCurrentRecovery(): Promise<
+    | {
+        readonly version: number;
+        readonly recovery: RecoveryState | null;
+        readonly rawRecovery: string | null;
+      }
+    | undefined
+  > {
+    const row = await this.db.get<{
+      version: bigint | number;
+      recovery_json: string | null;
+    }>(
+      "SELECT version,recovery_json FROM system_maintenance WHERE singleton=1",
+    );
+    if (row === undefined) return undefined;
+    return {
+      version: Number(row.version),
+      recovery:
+        row.recovery_json === null
+          ? null
+          : RecoveryStateSchema.parse(JSON.parse(row.recovery_json)),
+      rawRecovery: row.recovery_json,
+    };
+  }
+}
+
+function nullableNumber(value: bigint | number | null): number | null {
+  return value === null ? null : Number(value);
+}
+
+function integrityFacts(
+  raw: string | null,
+): RestoredAllocationIntegrity | null {
+  if (raw === null || raw === "") return null;
+  const value: unknown = JSON.parse(raw);
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("observedAtMs" in value) ||
+    !("state" in value)
+  )
+    return null;
+  if (typeof value.observedAtMs !== "number" || typeof value.state !== "string")
+    return null;
+  return { observedAtMs: value.observedAtMs, state: value.state };
 }

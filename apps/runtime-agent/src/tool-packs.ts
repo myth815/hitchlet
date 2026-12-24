@@ -57,7 +57,7 @@ import {
   type RuntimeSystemProfileRequest,
   type RuntimeSystemProfileSample,
 } from "@hitchlet/contracts/lease-monitoring";
-import { parseMountInfo } from "./storage.js";
+import { parseMountInfo, type MountInfoEntry } from "./mount-info.js";
 import {
   clearStagedToolEntries,
   createLocalToolServer,
@@ -131,7 +131,7 @@ function sessionRequest(spec: StoredSession) {
   const { required, musl, startupDigests, startupManifestDigests } = spec;
   return { required, musl, startupDigests, startupManifestDigests };
 }
-type Mount = ReturnType<typeof parseMountInfo>[number];
+type Mount = MountInfoEntry;
 const containerFacts = z.object({
   id: z.string(),
   pid: z.number().int().nonnegative(),

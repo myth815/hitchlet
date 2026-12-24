@@ -1,22 +1,23 @@
-import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
-import type { Storage } from "@hitchlet/sqlite";
-import { DockerSshConnections } from "./docker-connections.js";
+import type {
+  DockerRecoveryBindings,
+  DockerRecoveryProbes,
+  SecretReader,
+} from "@hitchlet/runtime-client";
 import { runtimeClient } from "./runtime-credentials.js";
 
 /** Read-only proof of credential revocation and immutable runtime ownership. */
 export function recoveryControlVerifier(
-  db: Storage,
-  secrets: { get(ref: string): Promise<string> },
+  bindings: DockerRecoveryBindings,
+  secrets: SecretReader,
+  probes: DockerRecoveryProbes,
   client: (
     profile: z.infer<typeof NodeRuntimeConfigSchema>,
-    secrets: { get(ref: string): Promise<string> },
+    secrets: SecretReader,
   ) => Pick<ReturnType<typeof runtimeClient>, "storageFacts"> = runtimeClient,
 ) {
-  const bindings = new SQLiteRuntimeBindings(db);
-  const dockerSsh = new DockerSshConnections(db, secrets);
   const revision = async (id: string) => {
     const r = await bindings.recoveryRevision(id);
     if (!r) throw new Error("Recovery connection missing");
@@ -28,8 +29,8 @@ export function recoveryControlVerifier(
         next = await revision(newId);
       if (old.transport !== "ssh" || next.transport !== "ssh")
         throw new Error("Docker recovery requires native SSH revisions");
-      await dockerSsh.assertCredentialRevoked(oldId);
-      const evidence = await dockerSsh.probe(newId);
+      await probes.assertCredentialRevoked(oldId);
+      const evidence = await probes.probe(newId);
       if (
         evidence.engineId !== old.nativeEngineId ||
         evidence.engineId !== next.nativeEngineId

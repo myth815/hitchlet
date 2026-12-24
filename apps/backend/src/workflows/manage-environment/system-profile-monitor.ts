@@ -11,15 +11,12 @@ import {
 } from "@hitchlet/contracts/lease-monitoring";
 import type { ArtifactSources } from "@hitchlet/images";
 import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
-import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type {
-  SQLiteSystemProfiles,
-  SystemProfileRow,
-} from "@hitchlet/sqlite/lease-monitoring";
-import { runtimeAgentTransport } from "../../bootstrap/providers/runtime/runtime-credentials.js";
+  SystemProfileNativeTransport,
+  SystemProfileSchedule,
+  SystemProfileStore,
+} from "@hitchlet/maintenance";
 import { ObservationWorkers } from "../../entrypoints/background/observation-workers.js";
-
-type ProfileSecrets = { get(ref: string): Promise<string> };
 
 function streamId(runtime: string, identity: string): string {
   const bytes = createHash("sha256")
@@ -49,12 +46,12 @@ export class SystemProfileMonitor {
   private prunedAt = 0;
 
   public constructor(
-    private readonly store: SQLiteSystemProfiles,
+    private readonly store: SystemProfileStore,
     private readonly sources: Pick<
       ArtifactSources,
       "pinSystemProfile" | "systemProfileConnection"
     >,
-    private readonly secrets: ProfileSecrets,
+    private readonly transport: SystemProfileNativeTransport,
     private readonly report: (error: unknown) => void,
     private readonly now: () => number = Date.now,
   ) {
@@ -151,7 +148,7 @@ export class SystemProfileMonitor {
     }
   }
 
-  private async collect(row: SystemProfileRow): Promise<void> {
+  private async collect(row: SystemProfileSchedule): Promise<void> {
     try {
       const source = await this.sources.systemProfileConnection(
         row.release.origin,
@@ -165,9 +162,6 @@ export class SystemProfileMonitor {
         await this.store.fail(row, "runtime_unavailable");
         return;
       }
-      const profile = NodeRuntimeConfigSchema.parse(
-        JSON.parse(bound.config).runtimeProfile,
-      );
       const request: RuntimeSystemProfileRequest = {
         scope: row.scope,
         release: row.release,
@@ -176,9 +170,8 @@ export class SystemProfileMonitor {
         runtimeIdentityId: bound.runtimeIdentityId,
         ...source,
       };
-      const transport = runtimeAgentTransport(profile, this.secrets, 30_000);
       const sample = RuntimeSystemProfileSampleSchema.parse(
-        await transport.exchangeJson("/v1/system-profile", request),
+        await this.transport(bound.runtimeProfile, request),
       );
       if ((sample.pid !== undefined) !== (row.scope === "engine"))
         throw new Error("Profile Runtime returned a different scope");

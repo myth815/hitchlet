@@ -8,20 +8,19 @@ import {
   ApplicationError,
 } from "@hitchlet/contracts/application-errors";
 import type { TicketApplication } from "@hitchlet/contracts/ticket-admission";
-import type { EngineDeployment } from "@hitchlet/inventory";
+import type {
+  EngineDeployment,
+  EngineEnvironmentEntry,
+  EngineEnvironmentStore,
+} from "@hitchlet/inventory";
 import type { VmEngineSetup } from "../manage-platform/vm-engine-setup.js";
-import type { SQLiteEngineEnvironmentStore } from "@hitchlet/sqlite/inventory";
-
-type Claimed = NonNullable<
-  Awaited<ReturnType<SQLiteEngineEnvironmentStore["claim"]>>
->;
 
 const pollMs = 5_000;
 
 /** Continues a frozen environment request through Inventory and normal Ticket admission. */
 export class EngineEnvironments {
   constructor(
-    private readonly store: SQLiteEngineEnvironmentStore,
+    private readonly store: EngineEnvironmentStore,
     private readonly engines: Pick<EngineDeployment, "view" | "start">,
     private readonly tickets: Pick<TicketApplication, "acquire">,
     private readonly onFailure: (error: unknown) => void,
@@ -66,7 +65,10 @@ export class EngineEnvironments {
     }
   }
 
-  private async advance(saved: Claimed, owner: string): Promise<void> {
+  private async advance(
+    saved: EngineEnvironmentEntry,
+    owner: string,
+  ): Promise<void> {
     const { intent, receipt } = saved;
     const { machineId, nodeId } = receipt;
     const kind = intent.request.kind ?? "container";
@@ -219,7 +221,7 @@ export class EngineEnvironments {
   }
 
   private record(
-    saved: Claimed,
+    saved: EngineEnvironmentEntry,
     owner: string,
     updates: Partial<EngineEnvironmentReceipt>,
     delay = pollMs,

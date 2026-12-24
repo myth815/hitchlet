@@ -8,7 +8,9 @@ import type {
   ImageCacheDiagnostic,
   ImageCacheOperationKind,
   ImageCacheOperationReceipt,
+  ImageCacheOperationStore,
 } from "@hitchlet/images";
+import type { ImageCacheReadStore } from "@hitchlet/inventory";
 export type {
   ClaimedImageCacheOperation,
   ImageCacheDiagnostic,
@@ -78,7 +80,9 @@ function diagnostic(value: unknown): ImageCacheDiagnostic | null {
 }
 
 /** Durable, narrow SQL boundary for image-cache operations and their receipts. */
-export class SQLiteImageCacheStore {
+export class SQLiteImageCacheStore
+  implements ImageCacheOperationStore, ImageCacheReadStore
+{
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,

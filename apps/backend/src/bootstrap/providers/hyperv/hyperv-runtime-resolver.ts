@@ -1,5 +1,4 @@
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
-import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
 import {
   HyperVNodeRuntimeConfigSchema,
@@ -18,9 +17,11 @@ import type {
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import type { HyperVExecutionProviderOptions } from "@hitchlet/provider-hyperv/provider";
 import { probeHyperVSsh } from "@hitchlet/provider-hyperv/ssh-readiness";
-import type { LocalSecretStore } from "../../local-secret-store.js";
-import type { Storage } from "@hitchlet/sqlite";
-import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
+import type {
+  HyperVRuntimeBindings,
+  RuntimeAgentJsonTransport,
+  SecretReader,
+} from "@hitchlet/runtime-client";
 import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 
 const HYPERV_FACTS_TIMEOUT_MS = 30_000;
@@ -34,7 +35,7 @@ export function createHyperVReadinessPorts(): Pick<
 
 export type HyperVRuntimeBinding = Readonly<{
   profile: unknown;
-  secrets: { get(ref: string): Promise<string> };
+  secrets: SecretReader;
   installationId: string;
   runtimeIdentityId: string;
   connectionRevisionId: string;
@@ -44,26 +45,22 @@ export type HyperVRuntimeBinding = Readonly<{
 
 /** Resolve the current authenticated transport from the exact frozen operation and its HyperV Node. */
 export async function resolveHyperVExecutionRuntime(
-  storage: Storage,
-  secrets: LocalSecretStore,
+  bindings: HyperVRuntimeBindings,
+  secrets: SecretReader,
   plan: ProvisionPlan,
   controllerEpoch: number,
   now = Date.now(),
   devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): Promise<ResolvedHyperVRuntime> {
-  const bindings = new SQLiteRuntimeBindings(storage);
-  const row = await bindings.vmProvision("hyperv", plan.identity);
+  const row = await bindings.vmProvision(plan.identity);
   if (!row)
     throw new Error(
       "Frozen HyperV operation, revision, or exact Node is unavailable",
     );
 
-  const nodeConfig = row.config;
-  if (nodeConfig.executionMode !== "hyperv")
+  if (row.executionMode !== "hyperv")
     throw new Error("Exact HyperV Node is not configured for HyperV execution");
-  const profile = HyperVNodeRuntimeConfigSchema.parse(
-    nodeConfig.runtimeProfile,
-  );
+  const profile = HyperVNodeRuntimeConfigSchema.parse(row.runtimeProfile);
   const activatedGuestKey =
     profile.infrastructureGuest && plan.executionPhase === "observe"
       ? await bindings.hyperVGuestDockerCredential(
@@ -92,8 +89,8 @@ export async function resolveHyperVExecutionRuntime(
 
 /** Resolve only read/stop/delete methods from an active, exact cleanup operation. */
 export async function resolveHyperVCleanupRuntime(
-  storage: Storage,
-  secrets: LocalSecretStore,
+  bindings: HyperVRuntimeBindings,
+  secrets: SecretReader,
   plan: ProvisionPlan,
   authorization: NonNullable<ProvisionPlan["cleanupAuthorization"]>,
   controllerEpoch: number,
@@ -107,8 +104,7 @@ export async function resolveHyperVCleanupRuntime(
     !authorization.ownerToken
   )
     throw new Error("HyperV cleanup authorization is invalid");
-  const row = await new SQLiteRuntimeBindings(storage).vmCleanup(
-    "hyperv",
+  const row = await bindings.vmCleanup(
     plan.identity,
     authorization,
     controllerEpoch,
@@ -121,12 +117,9 @@ export async function resolveHyperVCleanupRuntime(
   const selectedTransport =
     transport ??
     (await devices?.forRevision(row.connectionRevisionId, "hyperv", true));
-  const nodeConfig = row.config;
-  if (nodeConfig.executionMode !== "hyperv")
+  if (row.executionMode !== "hyperv")
     throw new Error("Exact HyperV Node is not configured for HyperV cleanup");
-  const profile = HyperVNodeRuntimeConfigSchema.parse(
-    nodeConfig.runtimeProfile,
-  );
+  const profile = HyperVNodeRuntimeConfigSchema.parse(row.runtimeProfile);
   const remainingMs = (await provisionCommandDeadline(plan)) - now;
   if (remainingMs < 1) throw new Error("HyperV cleanup deadline has expired");
   const facts = await hyperVRuntimeFactsForNode(

@@ -29,7 +29,6 @@ import {
   type RuntimeToolPackResult,
 } from "@hitchlet/contracts/internal";
 import { z } from "zod";
-import type { RuntimeToolPacks } from "./tool-packs.js";
 import {
   assertCommandActive,
   finishCommandCleanup,
@@ -37,6 +36,11 @@ import {
   runFixedCommand,
   withToolRequestLifetime,
 } from "./command-exec.js";
+
+/** Narrow port from a local tool session to the executor that owns native attachment. */
+export type ToolPackExecutor = {
+  execute(action: RuntimeToolPackAction): Promise<RuntimeToolPackResult>;
+};
 
 const invocation = z
   .object({
@@ -226,7 +230,7 @@ export function validateLocalToolLaunchPlan(
 
 /** Serves a private Unix socket for one prepared Linux Docker allocation. */
 export function createLocalToolServer(
-  runtime: Pick<RuntimeToolPacks, "execute">,
+  runtime: ToolPackExecutor,
   config: {
     readonly scope: Scope | (() => Promise<Scope>);
     readonly packages: z.input<typeof localToolLaunchPlanSchema>;

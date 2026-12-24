@@ -17,6 +17,7 @@ import {
 import {
   acceptsDeviceReport,
   deviceSyncTimeoutMs,
+  type HostEnrollmentFinder,
   type HostEnrollmentRecord,
 } from "@hitchlet/inventory";
 import type { Storage } from "../index.js";
@@ -32,7 +33,7 @@ interface EnrollmentRow {
 }
 
 /** Stores device channel registrations and host inventory. */
-export class SQLiteHostEnrollmentStore {
+export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
   public constructor(private readonly db: Storage) {}
 
   public async find(

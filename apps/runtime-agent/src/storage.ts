@@ -11,6 +11,7 @@ import {
   type StorageRoot,
 } from "@hitchlet/contracts/internal";
 import { hash } from "./canonical.js";
+import { parseMountInfo, type MountInfoEntry } from "./mount-info.js";
 
 /** Read-only host facts. Deployment roots and mount credentials are administrator
  * controlled; requests cannot mount/unmount, create directories, or run commands. */
@@ -181,9 +182,7 @@ export class RuntimeStorageFacts {
     });
   }
 
-  private async readWorkspaceMountFact(
-    mount: ReturnType<typeof parseMountInfo>[number],
-  ) {
+  private async readWorkspaceMountFact(mount: MountInfoEntry) {
     const directory = this.workspaceMountFactsDirectory;
     if (!directory || (await realpath(directory)) !== directory)
       throw new Error(
@@ -255,45 +254,15 @@ function inside(root: string, path: string) {
     (!rel.startsWith("../") && rel !== ".." && !rel.startsWith("/"))
   );
 }
-export function parseMountInfo(text: string) {
-  return text
-    .trim()
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => {
-      const [left, right] = line.split(" - ");
-      if (!left || !right) throw new Error("Invalid mountinfo");
-      const fields = left.split(" "),
-        tail = right.split(" ");
-      const decode = (s: string) =>
-        s.replace(/\\(040|011|012|134)/g, (_, v: string) =>
-          String.fromCharCode(parseInt(v, 8)),
-        );
-      if (!fields[0] || !fields[4] || !tail[0] || !tail[1])
-        throw new Error("Invalid mountinfo");
-      return {
-        id: fields[0],
-        parentId: fields[1]!,
-        device: fields[2]!,
-        root: decode(fields[3]!),
-        point: decode(fields[4]),
-        options: fields[5]?.split(",") ?? [],
-        optional: fields.slice(6),
-        fs: tail[0],
-        source: decode(tail[1]),
-      };
-    });
-}
-
-function selectMount(rows: ReturnType<typeof parseMountInfo>, path: string) {
+function selectMount(rows: MountInfoEntry[], path: string) {
   return rows
     .filter((m) => inside(m.point, path))
     .sort((a, b) => b.point.length - a.point.length)[0];
 }
 
 function assertHostMapping(
-  self: ReturnType<typeof parseMountInfo>,
-  host: ReturnType<typeof parseMountInfo>,
+  self: MountInfoEntry[],
+  host: MountInfoEntry[],
   path: string,
 ) {
   const a = selectMount(self, path),

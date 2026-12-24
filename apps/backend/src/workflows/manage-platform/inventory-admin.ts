@@ -1,121 +1,113 @@
 import { randomUUID } from "node:crypto";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
-  InventoryHyperVQualification,
-  InventoryTartQualification,
   InventoryNodeRegistration,
+  InventoryTartQualification,
+  validAttestedCapability,
+  dockerCapabilityMatches,
+  validHyperVAttestedCapability,
+  type CreateImageVersionInput,
+  type CreateMachineCommand,
+  type CreateProfileInput,
+  type DockerFactsForRevision,
+  type DockerNodeAttestationCommand,
+  type DockerObservationSnapshot,
+  type HyperVAdministrationStore,
+  type HyperVFactsForRevision,
+  type HyperVNodeRuntimeConfigCommand,
+  type HyperVObservationSnapshot,
+  type ImageAdministrationReadStore,
+  type ImageCacheReadStore,
+  type ImageCacheTarget,
+  type ImageDraftAdministrationStore,
+  type ImagePublishingActions,
+  type ImageValidationActions,
+  type ImageValidationScheduleReceipt,
+  type MachineBudgetCommand,
+  type MachineInventoryStore,
+  type NewProfileRevisionInput,
+  type NodeInventoryStore,
+  type NodeRuntimeConfigCommand,
+  type ProfileRevocationJournal,
+  type ProfileRevocationStore,
+  type ProfileStore,
+  type ProviderConnectionStore,
   type RegisterInventoryNode,
+  type TartFactsForRevision,
+  type TartNodeRuntimeConfigCommand,
+  type TartObservationSnapshot,
 } from "@hitchlet/inventory";
 import {
   DockerRequestError,
   failureCategory,
 } from "@hitchlet/provider-docker/errors";
-import { SQLiteHyperVAdminStore } from "@hitchlet/sqlite/inventory";
 import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
-import { SQLiteProfileRevocationStore } from "@hitchlet/sqlite/administration";
-import { ProfileGrantRevocationPolicy } from "@hitchlet/resources/profile-revocation";
-import { ImagePublishingService } from "./image-publishing.js";
-import type { Storage } from "@hitchlet/sqlite";
-import { SQLiteImageValidationStore } from "@hitchlet/sqlite/images";
-import { SQLiteMachineNodeStore } from "@hitchlet/sqlite/inventory";
-import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
-import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
-import { NativeConnectionService } from "./provider-connections.js";
-import { ImageValidationService } from "@hitchlet/images";
-import type { ImageValidationReceipt } from "@hitchlet/images";
-import { SQLiteValidationStore } from "@hitchlet/sqlite/images";
-import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
-import { SQLiteAdminReadStore } from "@hitchlet/sqlite/images";
-import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
-import {
-  validAttestedCapability,
-  dockerCapabilityMatches,
-  validHyperVAttestedCapability,
-} from "@hitchlet/inventory";
-import type { TartFactsForRevision } from "../../bootstrap/providers/runtime/runtime-credentials.js";
-import type { ExecutionSelection } from "@hitchlet/execution-engine";
+import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 import {
   MachineResourcesSchema,
+  type DirectDockerEvidence,
+  type ImageDraftInput,
+  type DraftArtifactInput,
+  type MachineUsageMode,
   type NodeCapabilityAttestationInput,
-  type TartNodeRuntimeConfigInput,
+  type ProfileGrantRevokeRequest,
 } from "@hitchlet/contracts/admin";
-import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
+import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
+import { NativeConnectionService } from "./provider-connections.js";
 
-type ObservationSnapshot = Awaited<
-  ReturnType<SQLiteMachineNodeStore["dueDockerObservations"]>
->[number];
+/** Cohesive business dependencies used by the administrator workflow. */
+export interface AdminServiceDependencies {
+  readonly machines: MachineInventoryStore;
+  readonly nodes: NodeInventoryStore;
+  readonly hyperV: HyperVAdministrationStore;
+  readonly profiles: ProfileStore;
+  readonly profileRevocations: ProfileRevocationStore;
+  readonly connections: ProviderConnectionStore;
+  readonly images: ImageDraftAdministrationStore;
+  readonly imageReads: ImageAdministrationReadStore;
+  readonly imageCacheReads: ImageCacheReadStore;
+  readonly validations: ImageValidationActions;
+  readonly publishing: ImagePublishingActions;
+  readonly now?: (() => number) | undefined;
+  readonly readSecret?: ((versionRef: string) => Promise<string>) | undefined;
+  readonly tartFactsForRevision?: TartFactsForRevision | undefined;
+  readonly hyperVFactsForRevision?: HyperVFactsForRevision | undefined;
+  readonly dockerFactsForRevision?: DockerFactsForRevision | undefined;
+}
 
 /** Admin use-case facade: transport handlers call these cohesive persistence workflows. */
 export class AdminService {
-  private readonly connections: SQLiteProviderConnectionStore;
-  private readonly hyperv: SQLiteHyperVAdminStore;
-  private readonly connectionUseCases: NativeConnectionService;
-  private readonly inventory: SQLiteMachineNodeStore;
+  private readonly now: () => number;
+  private readonly readSecret:
+    | ((versionRef: string) => Promise<string>)
+    | undefined;
+  private readonly tartFactsForRevision: TartFactsForRevision | undefined;
+  private readonly hyperVFactsForRevision: HyperVFactsForRevision | undefined;
+  private readonly dockerFactsForRevision: DockerFactsForRevision | undefined;
   private readonly tartQualification = new InventoryTartQualification(
     tartTemplateProofMatches,
     fitsObservedHostBudget,
   );
   private readonly nodeRegistration: InventoryNodeRegistration;
-  private readonly revocations: SQLiteProfileRevocationStore;
-  private readonly profiles: SQLiteProfileStore;
-  private readonly images: SQLiteImageValidationStore;
-  private readonly validations: ImageValidationService;
-  private readonly publishing: ImagePublishingService;
-  private readonly reads: SQLiteAdminReadStore;
-  private readonly cacheReads: SQLiteImageCacheStore;
+  private readonly connectionUseCases: NativeConnectionService;
 
-  constructor(
-    db: Storage,
-    private readonly now = Date.now,
-    private readonly readSecret?: (versionRef: string) => Promise<string>,
-    private readonly tartFactsForRevision?: TartFactsForRevision,
-    enabledExecutionMode?: ExecutionSelection,
-    private readonly hyperVFactsForRevision?: import("../../bootstrap/providers/runtime/runtime-credentials.js").HyperVFactsForRevision,
-    private readonly dockerFactsForRevision?: (
-      revisionId: string,
-    ) => Promise<import("@hitchlet/contracts/admin").DirectDockerEvidence>,
-  ) {
-    this.hyperv = new SQLiteHyperVAdminStore(
-      db,
-      now,
-      new InventoryHyperVQualification(hyperVTemplateProofMatches),
-    );
-    this.reads = new SQLiteAdminReadStore(db);
-    this.cacheReads = new SQLiteImageCacheStore(db, now);
-    this.publishing = new ImagePublishingService(
-      db,
-      now,
-      tartFactsForRevision,
-      hyperVFactsForRevision,
-      dockerFactsForRevision,
-    );
-    this.connections = new SQLiteProviderConnectionStore(db, now);
-    this.connectionUseCases = new NativeConnectionService(
-      this.connections,
-      tartFactsForRevision,
-      hyperVFactsForRevision,
-    );
-    this.inventory = new SQLiteMachineNodeStore(db, now);
+  constructor(private readonly dependencies: AdminServiceDependencies) {
+    this.now = dependencies.now ?? Date.now;
+    this.readSecret = dependencies.readSecret;
+    this.tartFactsForRevision = dependencies.tartFactsForRevision;
+    this.hyperVFactsForRevision = dependencies.hyperVFactsForRevision;
+    this.dockerFactsForRevision = dependencies.dockerFactsForRevision;
     this.nodeRegistration = new InventoryNodeRegistration(
-      this.inventory,
+      dependencies.nodes,
       fitsObservedHostBudget,
-      now,
+      this.now,
       randomUUID,
     );
-    this.revocations = new SQLiteProfileRevocationStore(
-      db,
-      now,
-      new ProfileGrantRevocationPolicy(),
-    );
-    this.profiles = new SQLiteProfileStore(db, now);
-    this.images = new SQLiteImageValidationStore(db, now);
-    this.validations = new ImageValidationService(
-      new SQLiteValidationStore(db, now),
-      now,
-      tartFactsForRevision,
-      enabledExecutionMode,
-      hyperVFactsForRevision,
-      { tart: tartTemplateProofMatches, hyperV: hyperVTemplateProofMatches },
+    this.connectionUseCases = new NativeConnectionService(
+      dependencies.connections,
+      dependencies.tartFactsForRevision,
+      dependencies.hyperVFactsForRevision,
     );
   }
   discoverTart(input: Parameters<NativeConnectionService["discoverTart"]>[0]) {
@@ -126,14 +118,7 @@ export class AdminService {
   ) {
     return this.connectionUseCases.discoverHyperV(input);
   }
-  async configureHyperVNodeRuntime(
-    input: Omit<
-      Parameters<SQLiteHyperVAdminStore["configureRuntime"]>[0],
-      "config"
-    > & {
-      config: import("@hitchlet/contracts/admin").HyperVNodeRuntimeConfigInput;
-    },
-  ) {
+  async configureHyperVNodeRuntime(input: HyperVNodeRuntimeConfigCommand) {
     if (!this.readSecret) throw Error("Encrypted secret store required");
     for (const key of [
       "tokenSecretRef",
@@ -142,7 +127,7 @@ export class AdminService {
       "clientKeySecretRef",
     ] as const)
       await this.readSecret(input.config.runtimeAgent[key]);
-    return this.hyperv.configureRuntime(input);
+    return this.dependencies.hyperV.configureRuntime(input);
   }
   async attestHyperVNodeCapabilities(
     input: {
@@ -152,29 +137,31 @@ export class AdminService {
       requestId: string;
     } & Extract<NodeCapabilityAttestationInput, { backendKind: "hyperv" }>,
   ) {
-    const target = await this.hyperv.attestationTarget(input.nodeId);
+    const target = await this.dependencies.hyperV.attestationTarget(
+      input.nodeId,
+    );
     if (
       !target ||
-      Number(target.version) !== input.expectedVersion ||
+      target.nodeVersion !== input.expectedVersion ||
       !this.hyperVFactsForRevision
     )
       throw Error("Hyper-V attestation target unavailable");
     const facts = await this.hyperVFactsForRevision({
-      installationId: String(target.installation_id),
-      runtimeIdentityId: String(target.runtime_identity_id),
-      connectionRevisionId: String(target.current_revision_id),
+      installationId: target.installationId,
+      runtimeIdentityId: target.runtimeIdentityId,
+      connectionRevisionId: target.connectionRevisionId,
       nodeId: input.nodeId,
-      config: JSON.parse(String(target.config_json)),
+      config: target.config,
     });
-    return this.hyperv.attestCapabilities({
+    return this.dependencies.hyperV.attestCapabilities({
       ...input,
       networkProfileRevisionIds: input.networkProfileRevisionIds ?? [],
       facts,
-      expectedConnectionRevisionId: String(target.current_revision_id),
+      expectedConnectionRevisionId: target.connectionRevisionId,
     });
   }
   listConnections() {
-    return this.connections.listConnections();
+    return this.dependencies.connections.listConnections();
   }
   retryDiscovery(operationId: string) {
     return this.connectionUseCases.retryDiscovery(operationId);
@@ -182,23 +169,19 @@ export class AdminService {
   discoveryReceipt(operationId: string) {
     return this.connectionUseCases.discoveryReceipt(operationId);
   }
-  createMachine(input: Parameters<SQLiteMachineNodeStore["createMachine"]>[0]) {
-    return this.inventory.createMachine(input);
+  createMachine(input: CreateMachineCommand) {
+    return this.dependencies.machines.createMachine(input);
   }
   renameMachine(machineId: string, name: string) {
-    return this.inventory.renameMachine(machineId, name);
+    return this.dependencies.machines.renameMachine(machineId, name);
   }
-  setMachineUsageMode(
-    ...args: Parameters<SQLiteMachineNodeStore["setMachineUsageMode"]>
-  ) {
-    return this.inventory.setMachineUsageMode(...args);
+  setMachineUsageMode(machineId: string, usageMode: MachineUsageMode) {
+    return this.dependencies.machines.setMachineUsageMode(machineId, usageMode);
   }
   registerNode(input: RegisterInventoryNode) {
     return this.nodeRegistration.register(input);
   }
-  async configureNodeRuntime(
-    input: Parameters<SQLiteMachineNodeStore["configureRuntime"]>[0],
-  ) {
+  async configureNodeRuntime(input: NodeRuntimeConfigCommand) {
     const refs = input.config.runtimeAgent as Record<string, unknown>;
     if (!this.connectionUseCases || typeof refs !== "object")
       throw new Error("Runtime Agent configuration unavailable");
@@ -218,15 +201,9 @@ export class AdminService {
       throw new Error(
         "Encrypted secret store is required for Runtime Agent registration",
       );
-    return this.inventory.configureRuntime(input);
+    return this.dependencies.nodes.configureRuntime(input);
   }
-  async configureTartNodeRuntime(input: {
-    nodeId: string;
-    expectedVersion: number;
-    config: TartNodeRuntimeConfigInput;
-    operatorId: string;
-    requestId: string;
-  }) {
+  async configureTartNodeRuntime(input: TartNodeRuntimeConfigCommand) {
     if (!this.readSecret)
       throw new Error(
         "Encrypted secret store is required for Runtime Agent registration",
@@ -240,12 +217,10 @@ export class AdminService {
       const ref = input.config.runtimeAgent[key];
       await this.readSecret(ref);
     }
-    return this.inventory.configureTartRuntime(input);
+    return this.dependencies.nodes.configureTartRuntime(input);
   }
-  attestNodeCapabilities(
-    input: Parameters<SQLiteMachineNodeStore["attestCapabilities"]>[0],
-  ) {
-    return this.inventory.attestCapabilities(input);
+  attestNodeCapabilities(input: DockerNodeAttestationCommand) {
+    return this.dependencies.nodes.attestCapabilities(input);
   }
   async attestTartNodeCapabilities(
     input: {
@@ -255,7 +230,9 @@ export class AdminService {
       requestId: string;
     } & Extract<NodeCapabilityAttestationInput, { backendKind: "tart" }>,
   ) {
-    const target = await this.inventory.tartAttestationTarget(input.nodeId);
+    const target = await this.dependencies.nodes.tartAttestationTarget(
+      input.nodeId,
+    );
     if (!target || target.nodeVersion !== input.expectedVersion)
       throw new Error("Tart node registration or connection revision changed");
     if (!this.tartFactsForRevision)
@@ -267,7 +244,7 @@ export class AdminService {
       nodeId: input.nodeId,
       config: target.config,
     });
-    const current = await this.inventory.readTartQualificationTarget(
+    const current = await this.dependencies.nodes.readTartQualificationTarget(
       input.nodeId,
       input.networkProfileRevisionIds ?? [],
     );
@@ -283,7 +260,11 @@ export class AdminService {
       facts,
       this.now(),
     );
-    return this.inventory.commitTartQualification(input, current, decision);
+    return this.dependencies.nodes.commitTartQualification(
+      input,
+      current,
+      decision,
+    );
   }
   async refreshDockerObservations() {
     const checkedAt = this.now();
@@ -291,7 +272,7 @@ export class AdminService {
     // parallel. The Docker probe has a 10-second network bound, so an
     // independent scheduler can refresh a bounded set without being held
     // behind a long-running allocation operation.
-    const snapshots = await this.inventory.dueDockerObservations(
+    const snapshots = await this.dependencies.nodes.dueDockerObservations(
       checkedAt,
       45_000,
       16,
@@ -307,7 +288,7 @@ export class AdminService {
         }
         if (!capabilities || !validAttestedCapability(capabilities)) {
           if (
-            await this.inventory.recordDockerObservation(
+            await this.dependencies.nodes.recordDockerObservation(
               snapshot,
               "degraded",
               undefined,
@@ -338,7 +319,7 @@ export class AdminService {
           assertObservationMatches(snapshot, capabilities, evidence);
         } catch (error) {
           if (
-            await this.inventory.recordDockerObservation(
+            await this.dependencies.nodes.recordDockerObservation(
               snapshot,
               "degraded",
               undefined,
@@ -359,7 +340,7 @@ export class AdminService {
             return "unhealthy" as const;
           return "unchanged" as const;
         }
-        return (await this.inventory.recordDockerObservation(
+        return (await this.dependencies.nodes.recordDockerObservation(
           snapshot,
           "healthy",
           checkedAt,
@@ -386,7 +367,7 @@ export class AdminService {
   }
   async refreshTartObservations() {
     const checkedAt = this.now();
-    const snapshots = await this.inventory.dueTartObservations(
+    const snapshots = await this.dependencies.nodes.dueTartObservations(
       checkedAt,
       45_000,
       16,
@@ -400,7 +381,12 @@ export class AdminService {
         if (eligibility.outcome !== "eligible") {
           const health =
             eligibility.outcome === "expired" ? "unknown" : "degraded";
-          if (await this.inventory.recordTartObservation(snapshot, health))
+          if (
+            await this.dependencies.nodes.recordTartObservation(
+              snapshot,
+              health,
+            )
+          )
             return eligibility.outcome;
           return "unchanged" as const;
         }
@@ -437,11 +423,12 @@ export class AdminService {
         } catch {
           healthy = false;
         }
-        const recorded: boolean = await this.inventory.recordTartObservation(
-          snapshot,
-          healthy ? "healthy" : "degraded",
-          healthy ? checkedAt : undefined,
-        );
+        const recorded: boolean =
+          await this.dependencies.nodes.recordTartObservation(
+            snapshot,
+            healthy ? "healthy" : "degraded",
+            healthy ? checkedAt : undefined,
+          );
         if (!recorded) return "unchanged" as const;
         return healthy ? ("refreshed" as const) : ("unhealthy" as const);
       }),
@@ -464,7 +451,11 @@ export class AdminService {
   }
   async refreshHyperVObservations() {
     const checkedAt = this.now();
-    const snapshots = await this.hyperv.dueObservations(checkedAt, 45_000, 16);
+    const snapshots = await this.dependencies.hyperV.dueObservations(
+      checkedAt,
+      45_000,
+      16,
+    );
     const settled = await Promise.allSettled(
       snapshots.map(async (snapshot) => {
         let capabilities: Record<string, unknown> | undefined;
@@ -481,7 +472,7 @@ export class AdminService {
           const expired =
             !capabilities || capabilityExpired(capabilities, checkedAt);
           if (
-            await this.hyperv.recordObservation(
+            await this.dependencies.hyperV.recordObservation(
               snapshot,
               expired ? "unknown" : "degraded",
             )
@@ -506,11 +497,16 @@ export class AdminService {
           });
           assertHyperVObservationMatches(snapshot, capabilities, facts);
         } catch {
-          if (await this.hyperv.recordObservation(snapshot, "degraded"))
+          if (
+            await this.dependencies.hyperV.recordObservation(
+              snapshot,
+              "degraded",
+            )
+          )
             return "unhealthy" as const;
           return "unchanged" as const;
         }
-        return (await this.hyperv.recordObservation(
+        return (await this.dependencies.hyperV.recordObservation(
           snapshot,
           "healthy",
           checkedAt,
@@ -536,61 +532,73 @@ export class AdminService {
     };
   }
   listNodes() {
-    return this.inventory.listNodes();
+    return this.dependencies.nodes.listNodes();
   }
   machineDependencies() {
-    return this.inventory.listMachineDependencies();
+    return this.dependencies.machines.listMachineDependencies();
   }
-  updateBudget(input: Parameters<SQLiteMachineNodeStore["updateBudget"]>[0]) {
-    return this.inventory.updateBudget(input);
+  updateBudget(input: MachineBudgetCommand) {
+    return this.dependencies.machines.updateBudget(input);
   }
   getInstallation() {
-    return this.inventory.getInstallation();
+    return this.dependencies.machines.getInstallation();
   }
-  profileRevisions(
-    ...args: Parameters<SQLiteProfileRevocationStore["revisions"]>
+  profileRevisions(kind: "network" | "storage", profileId: string) {
+    return this.dependencies.profileRevocations.revisions(kind, profileId);
+  }
+  previewGrantRevocation(input: ProfileGrantRevokeRequest) {
+    return this.dependencies.profileRevocations.preview(input);
+  }
+  revokeGrants(
+    input: ProfileGrantRevokeRequest,
+    actorId: string,
+    requestId: string,
+    journal?: ProfileRevocationJournal | undefined,
   ) {
-    return this.revocations.revisions(...args);
+    return this.dependencies.profileRevocations.revoke(
+      input,
+      actorId,
+      requestId,
+      journal,
+    );
   }
-  previewGrantRevocation(
-    ...args: Parameters<SQLiteProfileRevocationStore["preview"]>
-  ) {
-    return this.revocations.preview(...args);
-  }
-  revokeGrants(...args: Parameters<SQLiteProfileRevocationStore["revoke"]>) {
-    return this.revocations.revoke(...args);
-  }
-  createProfile(...args: Parameters<SQLiteProfileStore["createProfile"]>) {
-    return this.profiles.createProfile(...args);
+  createProfile(kind: "network" | "storage", input: CreateProfileInput) {
+    return this.dependencies.profiles.createProfile(kind, input);
   }
   newProfileRevision(
-    ...args: Parameters<SQLiteProfileStore["newProfileRevision"]>
+    kind: "network" | "storage",
+    id: string,
+    expectedVersion: number,
+    input: NewProfileRevisionInput,
   ) {
-    return this.profiles.newProfileRevision(...args);
+    return this.dependencies.profiles.newProfileRevision(
+      kind,
+      id,
+      expectedVersion,
+      input,
+    );
   }
-  listProfiles(...args: Parameters<SQLiteProfileStore["listProfiles"]>) {
-    return this.profiles.listProfiles(...args);
+  listProfiles(kind: "network" | "storage") {
+    return this.dependencies.profiles.listProfiles(kind);
   }
-  createDraft(input: Parameters<SQLiteImageValidationStore["createDraft"]>[0]) {
-    return this.images.createDraft(input);
+  createDraft(input: ImageDraftInput) {
+    return this.dependencies.images.createDraft(input);
   }
-  createVersion(
-    input: Parameters<SQLiteImageValidationStore["createVersion"]>[0],
-  ) {
-    return this.images.createVersion(input);
+  createVersion(input: CreateImageVersionInput) {
+    return this.dependencies.images.createVersion(input);
   }
-  addDraftArtifact(
-    ...args: Parameters<SQLiteImageValidationStore["addDraftArtifact"]>
-  ) {
-    return this.images.addDraftArtifact(...args);
+  addDraftArtifact(versionId: string, input: DraftArtifactInput) {
+    return this.dependencies.images.addDraftArtifact(versionId, input);
   }
   scheduleValidation(
     input: ImageValidationRequest & { versionId: string; requestedBy: string },
-  ): Promise<ImageValidationReceipt> {
-    return this.validations.schedule(input);
+  ): Promise<ImageValidationScheduleReceipt> {
+    return this.dependencies.validations.schedule(input);
   }
-  publishVersion(id: string, expected: number) {
-    return this.publishing.publish(id, expected);
+  async publishVersion(id: string, expected: number) {
+    const result = await this.dependencies.publishing.publish(id, expected);
+    if (!result) throw new ApplicationError("conflict");
+    return result;
   }
   moveImageAlias(
     imageId: string,
@@ -598,38 +606,42 @@ export class AdminService {
     versionId: string,
     expected: number,
   ) {
-    return this.publishing.moveAlias(imageId, alias, versionId, expected);
+    return this.dependencies.publishing.moveAlias(
+      imageId,
+      alias,
+      versionId,
+      expected,
+    );
   }
   cancelValidation(id: string) {
-    return this.validations.cancel(id);
+    return this.dependencies.validations.cancel(id);
   }
   getValidation(id: string) {
-    return this.validations.get(id);
+    return this.dependencies.validations.get(id);
   }
   getDraftVersion(id: string) {
-    return this.images.getDraftVersion(id);
+    return this.dependencies.images.getDraftVersion(id);
   }
   listImageVersions() {
-    return this.reads.listImageVersions();
+    return this.dependencies.imageReads.listImageVersions();
   }
   listValidationHistory(versionId: string) {
-    return this.reads.listValidationHistory(versionId);
+    return this.dependencies.imageReads.listValidationHistory(versionId);
   }
   listImageAliases(imageId: string) {
-    return this.reads.listImageAliases(imageId);
+    return this.dependencies.imageReads.listImageAliases(imageId);
   }
   cacheOperationReceipt(nodeId: string, operationId: string) {
-    return this.cacheReads.operationReceipt(nodeId, operationId);
+    return this.dependencies.imageCacheReads.operationReceipt(
+      nodeId,
+      operationId,
+    );
   }
-  prewarmImageCache(
-    input: Parameters<SQLiteImageValidationStore["prewarmImageCache"]>[0],
-  ) {
-    return this.images.prewarmImageCache(input);
+  prewarmImageCache(input: ImageCacheTarget) {
+    return this.dependencies.images.prewarmImageCache(input);
   }
-  planCacheEviction(
-    input: Parameters<SQLiteImageValidationStore["planCacheEviction"]>[0],
-  ) {
-    return this.images.planCacheEviction(input);
+  planCacheEviction(input: ImageCacheTarget) {
+    return this.dependencies.images.planCacheEviction(input);
   }
 }
 
@@ -644,9 +656,9 @@ function capabilityExpired(capability: Record<string, unknown>, now: number) {
 }
 
 function assertObservationMatches(
-  snapshot: ObservationSnapshot,
+  snapshot: DockerObservationSnapshot,
   capability: Record<string, unknown>,
-  evidence: import("@hitchlet/contracts/admin").DirectDockerEvidence,
+  evidence: DirectDockerEvidence,
 ) {
   const capacity = MachineResourcesSchema.safeParse(capability.capacity);
   if (
@@ -666,9 +678,7 @@ function assertObservationMatches(
 }
 
 function assertHyperVObservationMatches(
-  snapshot: Awaited<
-    ReturnType<SQLiteHyperVAdminStore["dueObservations"]>
-  >[number],
+  snapshot: HyperVObservationSnapshot,
   capability: Record<string, unknown>,
   facts: import("@hitchlet/contracts/internal").HyperVRuntimeFacts,
 ) {

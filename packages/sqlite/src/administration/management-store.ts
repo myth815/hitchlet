@@ -344,11 +344,13 @@ export class SQLiteManagementStore
     );
     const initialization =
       scope === null
-        ? (await this.initialization())!
-        : (await this.db.get<Row>(
-            `${scopeCte} SELECT (SELECT count(DISTINCT n.provider_connection_id) FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' AND ${nodeVisible("n.id")}) AS connections,(SELECT count(DISTINCT n.machine_id) FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' AND ${nodeVisible("n.id")}) AS machines,(SELECT count(*) FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' AND ${nodeVisible("n.id")}) AS nodes,(SELECT count(DISTINCT v.id) FROM image_versions v JOIN images i ON i.id=v.image_id JOIN image_artifacts artifact ON artifact.image_version_id=v.id WHERE v.status='published' AND i.status='active' AND (i.owner_consumer_id IS NULL OR i.owner_consumer_id=?) AND ${imageVisible}) AS publishedVersions FROM scope s`,
-            [...parameters, consumerId],
-          ))!;
+        ? await this.initialization()
+        : initializationFacts(
+            await this.db.get<Row>(
+              `${scopeCte} SELECT (SELECT count(DISTINCT n.provider_connection_id) FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' AND ${nodeVisible("n.id")}) AS connections,(SELECT count(DISTINCT n.machine_id) FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' AND ${nodeVisible("n.id")}) AS machines,(SELECT count(*) FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' AND ${nodeVisible("n.id")}) AS nodes,(SELECT count(DISTINCT v.id) FROM image_versions v JOIN images i ON i.id=v.image_id JOIN image_artifacts artifact ON artifact.image_version_id=v.id WHERE v.status='published' AND i.status='active' AND (i.owner_consumer_id IS NULL OR i.owner_consumer_id=?) AND ${imageVisible}) AS publishedVersions FROM scope s`,
+              [...parameters, consumerId],
+            ),
+          );
     return {
       phases: phases.map((row) => ({
         phase: String(row.phase),
@@ -356,12 +358,7 @@ export class SQLiteManagementStore
         cleanupBlocked: integer(row.cleanup_blocked),
       })),
       unknownOperations: integer(unknown!.count),
-      initialization: {
-        connections: integer(initialization.connections),
-        machines: integer(initialization.machines),
-        nodes: integer(initialization.nodes),
-        publishedVersions: integer(initialization.publishedVersions),
-      },
+      initialization,
     };
   }
   async artifactImageId(id: string): Promise<string | undefined> {
@@ -429,9 +426,11 @@ export class SQLiteManagementStore
       ),
     ]);
   }
-  initialization() {
-    return this.db.get<Row>(
-      "SELECT (SELECT count(*) FROM provider_connections) AS connections,(SELECT count(*) FROM machines) AS machines,(SELECT count(*) FROM nodes) AS nodes,(SELECT count(*) FROM image_versions WHERE status='published') AS publishedVersions",
+  async initialization(): Promise<ManagementOverviewFacts["initialization"]> {
+    return initializationFacts(
+      await this.db.get<Row>(
+        "SELECT (SELECT count(*) FROM provider_connections) AS connections,(SELECT count(*) FROM machines) AS machines,(SELECT count(*) FROM nodes) AS nodes,(SELECT count(*) FROM image_versions WHERE status='published') AS publishedVersions",
+      ),
     );
   }
   async versions(): Promise<readonly CatalogArtifactFacts[]> {
@@ -655,6 +654,17 @@ function mapProfile(row: Row) {
     name: String(row.name),
     revisionId: String(row.revision_id),
     revision: integer(row.revision),
+  };
+}
+
+function initializationFacts(
+  row: Row | undefined,
+): ManagementOverviewFacts["initialization"] {
+  return {
+    connections: integer(row?.connections ?? 0),
+    machines: integer(row?.machines ?? 0),
+    nodes: integer(row?.nodes ?? 0),
+    publishedVersions: integer(row?.publishedVersions ?? 0),
   };
 }
 

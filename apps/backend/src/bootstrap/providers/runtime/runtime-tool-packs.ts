@@ -1,5 +1,4 @@
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
-import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { randomUUID } from "node:crypto";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import {
@@ -10,24 +9,19 @@ import {
   type RuntimeToolPackAction,
   type RuntimeToolPackResult,
 } from "@hitchlet/contracts/internal";
-import type { Storage } from "@hitchlet/sqlite";
 import {
   RuntimeAgentResponseError,
+  type DockerToolPackBindings,
+  type DockerToolPackRuntimeTarget,
   type RuntimeAgentJsonTransport,
+  type SecretReader,
 } from "@hitchlet/runtime-client";
 import { DesktopPackSchema, type DesktopPack } from "@hitchlet/contracts";
 import { runtimeAgentTransport } from "./runtime-credentials.js";
 import { conflict } from "@hitchlet/contracts/application-errors";
 import type { ResolveToolPackAtRuntime } from "@hitchlet/tooling";
 /** Immutable Controller binding of a current owned Docker workload. */
-export type DockerToolPackTarget = Readonly<{
-  allocationId: string;
-  generation: number;
-  containerId: string;
-  connectionRevisionId: string;
-  runtimeIdentityId: string;
-  nodeId: string;
-}>;
+export type DockerToolPackTarget = DockerToolPackRuntimeTarget;
 
 /**
  * Calls the authenticated fixed Runtime tool route and binds the response to the command.
@@ -71,21 +65,25 @@ export async function performRuntimeToolPackAction(
 export function performProvisionToolPackAction(
   transport: RuntimeAgentJsonTransport,
   action: RuntimeToolPackAction,
-  plan: Pick<ProvisionPlan, "cleanupAuthorization" | "provisionClaim" | "deadlineMs">,
+  plan: Pick<
+    ProvisionPlan,
+    "cleanupAuthorization" | "provisionClaim" | "deadlineMs"
+  >,
 ): Promise<RuntimeToolPackResult> {
   const claim = plan.cleanupAuthorization?.liveClaim;
   const provision = plan.deadlineMs === null ? plan.provisionClaim : undefined;
   const owner = claim ?? provision;
   const authority = owner ? { signal: owner.signal } : plan.deadlineMs;
-  if (authority === null) throw new Error("Runtime tool activation requires current provision ownership");
+  if (authority === null)
+    throw new Error(
+      "Runtime tool activation requires current provision ownership",
+    );
   return performRuntimeToolPackAction(transport, action, authority);
 }
 
-type SecretReader = Readonly<{ get(ref: string): Promise<string> }>;
-
 /**
  * Resolves the frozen tenant workload through the currently approved Runtime credentials.
- * @param storage - Controller SQLite storage.
+ * @param bindings - Durable Docker tool Runtime bindings.
  * @param secrets - Current versioned Runtime credentials.
  * @param installationId - This Controller's confirmed installation ID.
  * @param target - Original allocation and Docker workload from the lease ledger.
@@ -93,17 +91,14 @@ type SecretReader = Readonly<{ get(ref: string): Promise<string> }>;
  * @returns Current Runtime transport with a request bound to the exact Engine.
  */
 async function resolveToolRuntime(
-  storage: Storage,
+  bindings: DockerToolPackBindings,
   secrets: SecretReader,
   installationId: string,
   target: DockerToolPackTarget,
   revalidate?: () => Promise<void>,
   includeReturned = false,
 ) {
-  const runtime = await new SQLiteRuntimeBindings(storage).toolRuntime(
-    target,
-    includeReturned,
-  );
+  const runtime = await bindings.toolRuntime(target, includeReturned);
   if (!runtime) return;
   const profile = NodeRuntimeConfigSchema.parse(runtime.runtimeProfile);
   return {
@@ -136,7 +131,7 @@ async function requireToolRuntime(
 /** Mounts the selected desktop package using the allocation's existing tool binding. */
 export class DockerVncTools {
   constructor(
-    private readonly storage: Storage,
+    private readonly bindings: DockerToolPackBindings,
     private readonly secrets: SecretReader,
     private readonly installationId: () => Promise<string>,
   ) {}
@@ -146,7 +141,7 @@ export class DockerVncTools {
     revalidate?: () => Promise<void>,
   ) {
     const runtime = await resolveToolRuntime(
-      this.storage,
+      this.bindings,
       this.secrets,
       await this.installationId(),
       target,
@@ -154,11 +149,15 @@ export class DockerVncTools {
     );
     if (!runtime) return;
     const { transport, request, deadlineMs } = runtime;
-    const release = await performRuntimeToolPackAction(transport, {
-      ...request,
-      kind: RuntimeToolPackKind.Resolve,
-      toolId: remoteVncToolId,
-    }, deadlineMs);
+    const release = await performRuntimeToolPackAction(
+      transport,
+      {
+        ...request,
+        kind: RuntimeToolPackKind.Resolve,
+        toolId: remoteVncToolId,
+      },
+      deadlineMs,
+    );
     if (release.kind !== RuntimeToolPackKind.Resolve) return;
     const desktops: Partial<Record<DesktopPack, string>> =
       release.desktopReleases ??
@@ -182,13 +181,17 @@ export class DockerVncTools {
     const digest = catalog?.desktops[desktop];
     if (!catalog || !digest) return;
     const { transport, request, deadlineMs } = catalog;
-    const result = await performRuntimeToolPackAction(transport, {
-      ...request,
-      requestId: randomUUID(),
-      kind: RuntimeToolPackKind.Attach,
-      toolId: remoteVncToolId,
-      digest,
-    }, deadlineMs);
+    const result = await performRuntimeToolPackAction(
+      transport,
+      {
+        ...request,
+        requestId: randomUUID(),
+        kind: RuntimeToolPackKind.Attach,
+        toolId: remoteVncToolId,
+        digest,
+      },
+      deadlineMs,
+    );
     if (result.kind !== RuntimeToolPackKind.Attach)
       throw new Error("Unexpected desktop mount response");
     return result.mount.target;
@@ -196,7 +199,7 @@ export class DockerVncTools {
 
   async detach(target: DockerToolPackTarget) {
     const runtime = await resolveToolRuntime(
-      this.storage,
+      this.bindings,
       this.secrets,
       await this.installationId(),
       target,
@@ -204,11 +207,15 @@ export class DockerVncTools {
       true,
     );
     if (!runtime) return;
-    const result = await performRuntimeToolPackAction(runtime.transport, {
-      ...runtime.request,
-      kind: RuntimeToolPackKind.Detach,
-      toolId: remoteVncToolId,
-    }, Date.now() + 30_000);
+    const result = await performRuntimeToolPackAction(
+      runtime.transport,
+      {
+        ...runtime.request,
+        kind: RuntimeToolPackKind.Detach,
+        toolId: remoteVncToolId,
+      },
+      Date.now() + 30_000,
+    );
     if (result.kind !== RuntimeToolPackKind.Detach)
       throw new Error("Unexpected desktop detach response");
   }
@@ -216,7 +223,7 @@ export class DockerVncTools {
 
 /** Reads the default release from the original workload before the Controller pins it. */
 export async function resolveDockerToolPack(
-  storage: Storage,
+  bindings: DockerToolPackBindings,
   secrets: SecretReader,
   installationId: string,
   ...[target, toolId, revalidate]: Parameters<ResolveToolPackAtRuntime>
@@ -224,7 +231,7 @@ export async function resolveDockerToolPack(
   if (toolId === remoteVncToolId) return { managed: true, digest: null };
   const { managedToolSession, transport, request, deadlineMs } =
     await requireToolRuntime(
-      storage,
+      bindings,
       secrets,
       installationId,
       target,
@@ -247,7 +254,7 @@ export async function resolveDockerToolPack(
 
 /**
  * Attaches one pinned package inside the exact live workload through its Linux Runtime.
- * @param storage - Controller SQLite storage.
+ * @param bindings - Durable Docker tool Runtime bindings.
  * @param secrets - Current versioned Runtime credentials.
  * @param installationId - Confirmed Controller installation ID.
  * @param target - Original owned Docker workload from the active lease.
@@ -258,7 +265,7 @@ export async function resolveDockerToolPack(
  * @returns Read-only mount evidence from the original container namespace.
  */
 export async function attachDockerToolPack(
-  storage: Storage,
+  bindings: DockerToolPackBindings,
   secrets: SecretReader,
   installationId: string,
   target: DockerToolPackTarget,
@@ -274,7 +281,7 @@ export async function attachDockerToolPack(
       "The remote desktop package is managed by the desktop service",
     );
   const { transport, request, deadlineMs } = await requireToolRuntime(
-    storage,
+    bindings,
     secrets,
     installationId,
     target,
@@ -298,7 +305,7 @@ export async function attachDockerToolPack(
 
 /**
  * Removes the tool binding while preserving the original running Docker workload.
- * @param storage - Controller SQLite storage.
+ * @param bindings - Durable Docker tool Runtime bindings.
  * @param secrets - Current versioned Runtime credentials.
  * @param installationId - Confirmed Controller installation ID.
  * @param target - Original owned Docker workload from the active lease.
@@ -306,7 +313,7 @@ export async function attachDockerToolPack(
  * @returns Confirmation that the original workload no longer sees the binding.
  */
 export async function detachDockerToolPack(
-  storage: Storage,
+  bindings: DockerToolPackBindings,
   secrets: SecretReader,
   installationId: string,
   target: DockerToolPackTarget,
@@ -317,7 +324,7 @@ export async function detachDockerToolPack(
   Extract<RuntimeToolPackResult, { kind: RuntimeToolPackKind.Detach }>
 > {
   const { transport, request, deadlineMs } = await requireToolRuntime(
-    storage,
+    bindings,
     secrets,
     installationId,
     target,

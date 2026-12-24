@@ -6,15 +6,32 @@ import { isIPv4 } from "node:net";
 import {
   HostEnrollmentAttachmentSchema,
   HyperVNodeRuntimeConfigSchema,
-  type HostEnrollmentAttachment,
 } from "@hitchlet/contracts/admin";
 import {
   vmAllocationIdentitySchema,
   type VmAllocationIdentity,
 } from "@hitchlet/contracts/internal";
-import type { z } from "zod";
-import type { ProvisionPlan } from "@hitchlet/execution-contract";
-import type { ClaimedImageCacheOperation } from "@hitchlet/images";
+import type {
+  DockerAllocationBinding,
+  DockerAllocationBindings,
+  DockerConnectionBindings,
+  DockerDeviceRevisionBinding,
+  DockerImageCacheTarget,
+  DockerRecoveryAllocation,
+  DockerRecoveryBindings,
+  DockerRecoveryNode,
+  DockerRecoveryRevision,
+  DockerSshRevision,
+  DockerToolPackBindings,
+  DockerToolPackRuntimeTarget,
+  DockerToolRuntimeBinding,
+  HyperVGuestDockerTarget,
+  HyperVRuntimeBindings,
+  RetiredGuestDependencies,
+  RuntimeCleanupOwnership,
+  TartRuntimeBindings,
+  VmNodeRuntimeBinding,
+} from "@hitchlet/runtime-client";
 import type { Storage } from "../index.js";
 import { parseJson } from "../admin-row-values.js";
 import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
@@ -27,52 +44,16 @@ type VmRuntimeRow = Readonly<{
   config_json: string;
 }>;
 
-/** Immutable VM runtime binding decoded from a matching operation and Node. */
-export type VmRuntimeFacts = Readonly<{
-  installationId: string;
-  runtimeIdentityId: string;
-  nativeRuntimeNamespaceId: string;
-  connectionRevisionId: string;
-  config: Record<string, unknown>;
-}>;
-
-/** Workload identity that authorizes access to a native tool binding. */
-export type WorkloadRuntimeTarget = Readonly<{
-  allocationId: string;
-  generation: number;
-  containerId: string;
-  connectionRevisionId: string;
-  runtimeIdentityId: string;
-  nodeId: string;
-}>;
-
-/** SSH and socket identity from a committed Hyper-V guest delivery. */
-export interface HyperVGuestDockerTarget {
-  readonly identity: VmAllocationIdentity;
-  readonly vmId: string;
-  readonly controlVersion: number;
-  readonly guestSystemUuid: string | null;
-  readonly guestHost: string;
-  readonly engineId: string;
-  readonly ssh: NonNullable<
-    z.infer<typeof HyperVNodeRuntimeConfigSchema>["infrastructureGuest"]
-  >;
-  readonly relay: z.infer<typeof HyperVNodeRuntimeConfigSchema>["sshRelay"];
-}
-
-/** The authenticated source of one durable SSH connection revision. */
-export type DockerSshRevision =
-  | {
-      readonly attachment: HostEnrollmentAttachment;
-      readonly secretVersionRef: string;
-    }
-  | {
-      readonly guest: HyperVGuestDockerTarget;
-      readonly secretVersionRef: string;
-    };
-
 /** Reads and records Runtime bindings for the original allocation and operation. */
-export class SQLiteRuntimeBindings {
+export class SQLiteRuntimeBindings
+  implements
+    DockerConnectionBindings,
+    DockerAllocationBindings,
+    DockerRecoveryBindings,
+    DockerToolPackBindings,
+    TartRuntimeBindings,
+    HyperVRuntimeBindings
+{
   /**
    * Opens a view of Runtime bindings in the installation ledger.
    * @param db - Active SQLite storage.
@@ -204,7 +185,7 @@ export class SQLiteRuntimeBindings {
   }
 
   public async dockerDeviceRevision(revisionId: string) {
-    return this.db.get<{ enrollmentId: string; engineId: string }>(
+    return this.db.get<DockerDeviceRevisionBinding>(
       `SELECT e.id AS enrollmentId,i.native_id AS engineId FROM provider_connection_revisions r
        JOIN runtime_identities i ON i.id=r.verified_runtime_identity_id AND i.native_kind='docker_engine'
        JOIN host_enrollments e ON e.id=r.provider_endpoint_id
@@ -221,14 +202,7 @@ export class SQLiteRuntimeBindings {
    * @returns The active revision from the same connection and endpoint, when usable.
    */
   public async dockerImageCacheRevision(
-    operation: Pick<
-      ClaimedImageCacheOperation,
-      | "nodeId"
-      | "runtimeIdentityId"
-      | "nativeEngineId"
-      | "connectionRevisionId"
-      | "providerEndpointId"
-    >,
+    operation: DockerImageCacheTarget,
   ): Promise<string | undefined> {
     const row = await this.db.get<{ revisionId: string }>(
       `SELECT active.id AS revisionId
@@ -371,21 +345,9 @@ export class SQLiteRuntimeBindings {
    * @returns The verified transport and the original Node's runtime configuration.
    */
   async dockerAllocation(
-    identity: ProvisionPlan["identity"],
-    cleanup: ProvisionPlan["cleanupAuthorization"],
-  ): Promise<
-    | {
-        revisionId: string;
-        endpointRef: string;
-        providerEndpointId: string;
-        nativeEngineId: string;
-        recoveredGuest: boolean;
-        runtimeProfile: unknown;
-        providerEvidence: { dockerVersion: string };
-        protection: { revisionId: string; rules: unknown } | undefined;
-      }
-    | undefined
-  > {
+    identity: VmAllocationIdentity,
+    cleanup?: RuntimeCleanupOwnership | undefined,
+  ): Promise<DockerAllocationBinding | undefined> {
     const row = await this.db.get<
       Record<string, string | number | bigint | null>
     >(
@@ -465,7 +427,9 @@ export class SQLiteRuntimeBindings {
   }
 
   /** Reads separate storage and authorization records for a retired guest allocation. */
-  async retiredGuestDependencies(identity: ProvisionPlan["identity"]) {
+  async retiredGuestDependencies(
+    identity: VmAllocationIdentity,
+  ): Promise<RetiredGuestDependencies | undefined> {
     const allocation = await this.db.get<{ accessSecretRef: string | null }>(
       `SELECT a.access_secret_ref AS accessSecretRef FROM allocations a
         WHERE a.id=? AND a.generation=? AND a.control_version=? AND a.desired_state='absent'
@@ -501,7 +465,24 @@ export class SQLiteRuntimeBindings {
         [identity.allocationId, identity.generation],
       ),
     ]);
-    return { ...allocation, storageGrants, references };
+    return {
+      accessSecretRef: allocation.accessSecretRef,
+      storageGrants: storageGrants.map((grant) => ({
+        id: grant.id,
+        revisionId: grant.revisionId,
+        target: grant.target,
+        mode: grant.mode,
+        authorizedSubpath: grant.authorizedSubpath,
+      })),
+      references: references.map((reference) => ({
+        kind: reference.kind,
+        id: reference.id,
+        source: reference.source,
+        target: reference.target,
+        mode: reference.mode,
+        persistent: Number(reference.persistent) === 1,
+      })),
+    };
   }
 
   /**
@@ -525,17 +506,9 @@ export class SQLiteRuntimeBindings {
    * @returns The Engine identity and Runtime profile, or undefined after the binding expires.
    */
   async toolRuntime(
-    target: WorkloadRuntimeTarget,
+    target: DockerToolPackRuntimeTarget,
     includeReturned = false,
-  ): Promise<
-    | {
-        nativeEngineId: string;
-        runtimeProfile: unknown;
-        managedToolSession: boolean;
-        authorizedUntilMs: number;
-      }
-    | undefined
-  > {
+  ): Promise<DockerToolRuntimeBinding | undefined> {
     const row = await this.db.get<{
       native_id: string;
       config_json: string;
@@ -589,16 +562,9 @@ export class SQLiteRuntimeBindings {
    * @param revisionId - Previously recorded connection revision.
    * @returns Connection facts bound to the native Engine, when present.
    */
-  async recoveryRevision(revisionId: string): Promise<
-    | {
-        endpointRef: string;
-        providerEndpointId: string;
-        secretVersionRef: string;
-        nativeEngineId: string;
-        transport: "ssh";
-      }
-    | undefined
-  > {
+  async recoveryRevision(
+    revisionId: string,
+  ): Promise<DockerRecoveryRevision | undefined> {
     const row = await this.db.get<{
       endpoint_ref: string;
       provider_endpoint_id: string;
@@ -625,14 +591,7 @@ export class SQLiteRuntimeBindings {
    * @param nodeId - Hitchlet Node selected for recovery.
    * @returns Runtime request identity when the Node still exists.
    */
-  async recoveryNode(nodeId: string): Promise<
-    | {
-        installationId: string;
-        runtimeIdentityId: string;
-        nativeEngineId: string;
-      }
-    | undefined
-  > {
+  async recoveryNode(nodeId: string): Promise<DockerRecoveryNode | undefined> {
     const row = await this.db.get<{
       installation_id: string;
       runtime_identity_id: string;
@@ -655,14 +614,9 @@ export class SQLiteRuntimeBindings {
    * @param nodeId - Hitchlet Node being reconciled.
    * @returns Recorded claims for resources whose cleanup has not completed.
    */
-  async recoveryAllocations(nodeId: string): Promise<
-    ReadonlyArray<{
-      allocationId: string;
-      generation: string;
-      contractHash: string | null;
-      operationId: string | null;
-    }>
-  > {
+  async recoveryAllocations(
+    nodeId: string,
+  ): Promise<readonly DockerRecoveryAllocation[]> {
     const rows = await this.db.all<{
       id: string;
       generation: bigint;
@@ -687,19 +641,18 @@ export class SQLiteRuntimeBindings {
    * @returns The decoded VM configuration and immutable runtime identities when present.
    */
   async vmProvision(
-    backend: "hyperv" | "tart",
-    identity: ProvisionPlan["identity"],
-  ): Promise<VmRuntimeFacts | undefined> {
-    const provider = backend === "hyperv" ? "hyperv" : "tart";
-    const nativeKind = backend === "hyperv" ? "hyperv_host" : "tart_host";
+    identity: VmAllocationIdentity,
+  ): Promise<VmNodeRuntimeBinding | undefined> {
     const row = await this.db.get<VmRuntimeRow>(
       `SELECT i.installation_id,a.runtime_identity_id,ri.native_id AS native_runtime_namespace_id,
             operation.connection_revision_id,n.config_json
        FROM allocations a
        JOIN operations operation ON operation.id=? AND operation.allocation_id=a.id
-       JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id AND n.backend_kind='${provider}'
-       JOIN runtime_identities ri ON ri.id=a.runtime_identity_id AND ri.backend_kind='${provider}' AND ri.native_kind='${nativeKind}'
-       JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=ri.id AND pc.backend_kind='${provider}' AND pc.enabled=1
+       JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id
+         AND n.backend_kind IN ('tart','hyperv')
+       JOIN runtime_identities ri ON ri.id=a.runtime_identity_id AND ri.backend_kind=n.backend_kind
+         AND ri.native_kind=CASE n.backend_kind WHEN 'hyperv' THEN 'hyperv_host' ELSE 'tart_host' END
+       JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=ri.id AND pc.backend_kind=n.backend_kind AND pc.enabled=1
        JOIN provider_connection_revisions current_revision ON current_revision.id=pc.current_revision_id AND current_revision.connection_id=pc.id AND current_revision.verified_runtime_identity_id=ri.id
        JOIN provider_connection_revisions frozen_revision ON frozen_revision.id=operation.connection_revision_id AND frozen_revision.connection_id=pc.id AND frozen_revision.verified_runtime_identity_id=ri.id
        JOIN installations i ON i.singleton=1
@@ -716,11 +669,10 @@ export class SQLiteRuntimeBindings {
         identity.installationId,
       ],
     );
-    return row && vmRuntimeFacts(row, provider);
+    return row && vmRuntimeBinding(row);
   }
   /**
    * Reads the exact runtime binding for an authorized VM cleanup operation.
-   * @param backend - Native VM runtime family.
    * @param identity - Frozen identity tuple from the provision plan.
    * @param authorization - Credentials and version of the claimed cleanup operation.
    * @param controllerEpoch - Current controller epoch used to fence cleanup.
@@ -728,23 +680,22 @@ export class SQLiteRuntimeBindings {
    * @returns The decoded VM configuration and immutable runtime identities when present.
    */
   async vmCleanup(
-    backend: "hyperv" | "tart",
-    identity: ProvisionPlan["identity"],
-    authorization: NonNullable<ProvisionPlan["cleanupAuthorization"]>,
+    identity: VmAllocationIdentity,
+    authorization: RuntimeCleanupOwnership,
     controllerEpoch: number,
     now: number,
-  ): Promise<VmRuntimeFacts | undefined> {
-    const provider = backend === "hyperv" ? "hyperv" : "tart";
-    const nativeKind = backend === "hyperv" ? "hyperv_host" : "tart_host";
+  ): Promise<VmNodeRuntimeBinding | undefined> {
     const row = await this.db.get<VmRuntimeRow>(
       `SELECT i.installation_id,a.runtime_identity_id,ri.native_id AS native_runtime_namespace_id,
             cleanup.connection_revision_id,n.config_json
        FROM operations cleanup
        JOIN allocations a ON a.id=cleanup.allocation_id
        JOIN operations created ON created.id=? AND created.allocation_id=a.id AND created.kind='allocation.provision'
-       JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id AND n.backend_kind='${provider}'
-       JOIN runtime_identities ri ON ri.id=a.runtime_identity_id AND ri.backend_kind='${provider}' AND ri.native_kind='${nativeKind}'
-       JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=ri.id AND pc.backend_kind='${provider}'
+       JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id
+         AND n.backend_kind IN ('tart','hyperv')
+       JOIN runtime_identities ri ON ri.id=a.runtime_identity_id AND ri.backend_kind=n.backend_kind
+         AND ri.native_kind=CASE n.backend_kind WHEN 'hyperv' THEN 'hyperv_host' ELSE 'tart_host' END
+       JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=ri.id AND pc.backend_kind=n.backend_kind
        JOIN provider_connection_revisions current_revision ON current_revision.id=pc.current_revision_id AND current_revision.connection_id=pc.id AND current_revision.verified_runtime_identity_id=ri.id
        JOIN provider_connection_revisions frozen_revision ON frozen_revision.id=cleanup.connection_revision_id AND frozen_revision.connection_id=pc.id AND frozen_revision.verified_runtime_identity_id=ri.id
        JOIN installations i ON i.singleton=1
@@ -755,7 +706,7 @@ export class SQLiteRuntimeBindings {
         AND created.generation=a.generation AND created.runtime_identity_id=a.runtime_identity_id
         AND created.connection_revision_id=cleanup.connection_revision_id AND created.control_version<=a.control_version
         AND json_extract(cleanup.intent_json,'$.purpose')=? AND json_extract(created.intent_json,'$.purpose')=?
-        AND json_extract(cleanup.intent_json,'$.executionMode')='${provider}' AND json_extract(created.intent_json,'$.executionMode')='${provider}'
+        AND json_extract(cleanup.intent_json,'$.executionMode')=n.backend_kind AND json_extract(created.intent_json,'$.executionMode')=n.backend_kind
         AND a.purpose=? AND cleanup.controller_epoch=?
         AND cleanup.installation_id IS NULL AND created.installation_id IS NULL
         AND i.controller_epoch=?
@@ -784,34 +735,30 @@ export class SQLiteRuntimeBindings {
         identity.runtimeIdentityId,
       ],
     );
-    return row && vmRuntimeFacts(row, provider);
+    return row && vmRuntimeBinding(row);
   }
 }
 
 /**
  * Maps a persisted VM binding to the identity and configuration the Runtime expects.
  * @param row - Row verified against the original allocation and operation.
- * @param provider - Native backend selected by the caller.
  * @returns A decoded runtime binding.
  * @throws Error when the exact Node configuration is invalid.
  */
-function vmRuntimeFacts(
-  row: VmRuntimeRow,
-  provider: "hyperv" | "tart",
-): VmRuntimeFacts {
+function vmRuntimeBinding(row: VmRuntimeRow): VmNodeRuntimeBinding {
   let config: Record<string, unknown>;
   try {
     config = parseJson(row.config_json);
   } catch {
-    throw new Error(
-      `Exact ${provider === "hyperv" ? "HyperV" : "Tart"} Node configuration is invalid`,
-    );
+    throw new Error("Exact VM Node configuration is invalid");
   }
   return {
-    config,
     installationId: row.installation_id,
     runtimeIdentityId: row.runtime_identity_id,
     nativeRuntimeNamespaceId: row.native_runtime_namespace_id,
     connectionRevisionId: row.connection_revision_id,
+    executionMode:
+      typeof config.executionMode === "string" ? config.executionMode : "",
+    runtimeProfile: config.runtimeProfile,
   };
 }

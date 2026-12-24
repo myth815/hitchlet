@@ -9,14 +9,14 @@ import {
   type DockerEngineTransport,
 } from "@hitchlet/provider-docker";
 import type {
-  LeaseProfileRow,
-  ProfileTarget,
-} from "@hitchlet/sqlite/lease-monitoring";
-import type { SQLiteAllocationPower } from "@hitchlet/sqlite/execution";
+  LeaseMonitoringProfile,
+  LeaseMonitoringTarget,
+} from "@hitchlet/maintenance";
+import type { DockerLeaseProfileAllocations } from "@hitchlet/runtime-client";
 
 export class DockerLeaseProfile {
   constructor(
-    private readonly allocations: Pick<SQLiteAllocationPower, "target">,
+    private readonly allocations: DockerLeaseProfileAllocations,
     private readonly docker: {
       forDeviceRevision(
         revisionId: string,
@@ -25,12 +25,12 @@ export class DockerLeaseProfile {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async supports(profile: ProfileTarget) {
+  async supports(profile: LeaseMonitoringTarget) {
     return Boolean(await this.runtime(profile));
   }
 
   async sample(
-    row: LeaseProfileRow,
+    row: LeaseMonitoringProfile,
     enabled: boolean,
   ): Promise<RuntimeLeaseProfileReceipt> {
     if (!enabled) return { state: "off", samples: [] };
@@ -96,7 +96,7 @@ export class DockerLeaseProfile {
     };
   }
 
-  private async runtime(profile: ProfileTarget) {
+  private async runtime(profile: LeaseMonitoringTarget) {
     const target = await this.allocations
       .target(profile.allocationId)
       .catch(() => undefined);

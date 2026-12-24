@@ -2,6 +2,13 @@ import { randomUUID } from "node:crypto";
 import type { Storage } from "../index.js";
 import { StorageError } from "../index.js";
 import { validateNetworkProfile } from "@hitchlet/resources/network";
+import type {
+  AdminProfileView,
+  CreateProfileInput,
+  NewProfileRevisionInput,
+  ProfileStore,
+  ProfileWriteReceipt,
+} from "@hitchlet/inventory";
 import {
   integer,
   nullableString,
@@ -9,12 +16,14 @@ import {
   type Row,
 } from "../admin-row-values.js";
 
-export class SQLiteProfileStore {
+export class SQLiteProfileStore implements ProfileStore {
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
   ) {}
-  async listProfiles(kind: "network" | "storage") {
+  async listProfiles(
+    kind: "network" | "storage",
+  ): Promise<readonly AdminProfileView[]> {
     const rows =
       kind === "network"
         ? await this.db.all<Row>(
@@ -39,15 +48,8 @@ export class SQLiteProfileStore {
   }
   async createProfile(
     kind: "network" | "storage",
-    input: {
-      id?: string;
-      name: string;
-      config: unknown;
-      protocol?: "local" | "nfs" | "smb";
-      secretVersionRef?: string | null;
-      authorizedConsumerIds: readonly string[];
-    },
-  ) {
+    input: CreateProfileInput,
+  ): Promise<ProfileWriteReceipt> {
     const id = input.id ?? randomUUID(),
       revisionId = randomUUID(),
       time = this.now();
@@ -148,12 +150,8 @@ export class SQLiteProfileStore {
     kind: "network" | "storage",
     id: string,
     expectedVersion: number,
-    input: {
-      config: unknown;
-      protocol?: "local" | "nfs" | "smb";
-      secretVersionRef?: string | null;
-    },
-  ) {
+    input: NewProfileRevisionInput,
+  ): Promise<ProfileWriteReceipt> {
     const table = kind === "network" ? "network_profiles" : "storage_profiles",
       revisions =
         kind === "network"

@@ -1,3 +1,4 @@
+import type { VmBindingWitness, VmDeviceAdoption } from "@hitchlet/inventory";
 import type { Statement } from "../protocol.js";
 
 export const availableVmAdoptionDevice = `
@@ -73,24 +74,6 @@ export function vmWitnessesStillCurrent(witnessesSql: string): string {
           )
         )`;
 }
-
-export type VmBindingWitness = {
-  allocationId: string;
-  operationId: string;
-  connectionRevisionId: string;
-  nativeId: string;
-  generation: number;
-  controlVersion: number;
-  controllerEpoch: number;
-};
-
-export type VmDeviceAdoption = {
-  machineId: string;
-  sourceMachineId: string;
-  consumerId: string;
-  requestId: string;
-  witnesses: readonly VmBindingWitness[];
-};
 
 /** Keeps the verified device identity and consolidates only an unused provisional machine. */
 export function adoptVmDeviceStatements(

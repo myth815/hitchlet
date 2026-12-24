@@ -180,6 +180,37 @@ class RecordingPublicationStore implements ImagePublicationStore<string>
     this.selectedToken = selected[0];
     return { versionId, status: "published", entityVersion: 4 };
   }
+
+  /** Records an alias move request on the fake publication adapter.
+   * @param imageId - Image owning the alias.
+   * @param alias - Alias name to move.
+   * @param requestedVersionId - Published image version bound to the alias.
+   * @param expectedVersion - Current alias version observed by the caller.
+   * @returns The deterministic alias receipt.
+   */
+  public async moveAlias(
+    imageId: string,
+    alias: string,
+    requestedVersionId: string,
+    expectedVersion: number,
+  ): Promise<{
+    /** Image owning the alias. */
+    readonly imageId: string;
+    /** Alias name that was created or moved. */
+    readonly alias: string;
+    /** Published version now bound to the alias. */
+    readonly versionId: string;
+    /** New alias optimistic version. */
+    readonly version: number;
+  }>
+  {
+    return {
+      imageId,
+      alias,
+      versionId: requestedVersionId,
+      version: expectedVersion + 1,
+    };
+  }
 }
 
 describe("image publication qualification", () =>

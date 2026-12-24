@@ -9,20 +9,36 @@ import {
   assertDraftGatewayProvenance,
   draftGatewayReference,
   prepareDraftManifest,
-  type AdditionalDraftRequirementsInput,
   type DraftArtifactPlatformInput,
   type DraftManifestRequirements,
-  type InitialDraftRequirementsInput,
   type PreparedDraftManifest,
 } from "@hitchlet/images";
+import type {
+  CreateImageVersionInput,
+  DraftArtifactReceipt,
+  DraftCreationReceipt,
+  ImageCachePlan,
+  ImageCacheTarget,
+  ImageDraftAdministrationStore,
+} from "@hitchlet/inventory";
+import {
+  DraftVersionViewSchema,
+  type AdminDraftVersionView,
+  type DraftArtifactInput,
+  type ImageDraftInput,
+} from "@hitchlet/contracts/admin";
 import { hash, integer, parseJson, type Row } from "../admin-row-values.js";
 
-export class SQLiteImageValidationStore {
+export class SQLiteImageValidationStore
+  implements ImageDraftAdministrationStore
+{
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
   ) {}
-  async getDraftVersion(id: string) {
+  async getDraftVersion(
+    id: string,
+  ): Promise<AdminDraftVersionView | undefined> {
     const version = await this.db.get<Row>(
       "SELECT v.*,i.name,i.description FROM image_versions v JOIN images i ON i.id=v.image_id WHERE v.id=? AND v.status IN ('draft','validating')",
       [id],
@@ -32,7 +48,7 @@ export class SQLiteImageValidationStore {
       "SELECT id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json FROM image_artifacts WHERE image_version_id=?",
       [id],
     );
-    return {
+    return DraftVersionViewSchema.parse({
       version: {
         id: String(version.id),
         imageId: String(version.image_id),
@@ -61,18 +77,25 @@ export class SQLiteImageValidationStore {
         requirements: parseJson(String(a.requirements_json)),
         access: parseJson(String(a.access_recipe_json)),
       })),
-    };
+    });
   }
-  async createDraft(
-    input: DraftArtifactPlatformInput &
-      InitialDraftRequirementsInput & {
-        name: string;
-        description?: string;
-        version: string;
-        authorizedConsumerIds: readonly string[];
-      },
-  ) {
-    const manifest: PreparedDraftManifest = prepareDraftManifest(input);
+  async createDraft(input: ImageDraftInput): Promise<DraftCreationReceipt> {
+    const manifest: PreparedDraftManifest = prepareDraftManifest({
+      architecture: input.architecture,
+      artifactRef: input.artifactRef,
+      digest: input.digest,
+      minimumResources: input.minimumResources,
+      access: input.access,
+      bootstrap: input.bootstrap,
+      ...(input.backendKind === undefined
+        ? {}
+        : { backendKind: input.backendKind }),
+      ...(input.kind === undefined ? {} : { kind: input.kind }),
+      ...(input.guestOs === undefined ? {} : { guestOs: input.guestOs }),
+      ...(input.containerGroup === undefined
+        ? {}
+        : { containerGroup: input.containerGroup }),
+    });
     const { platform, requirements }: PreparedDraftManifest = manifest;
     await verifyGatewaySource(this.db, requirements, platform.architecture);
     const imageId = randomUUID(),
@@ -156,13 +179,21 @@ export class SQLiteImageValidationStore {
     };
   }
   async createVersion(
-    input: DraftArtifactPlatformInput &
-      AdditionalDraftRequirementsInput & {
-        imageId: string;
-        version: string;
-      },
-  ) {
-    const manifest: PreparedDraftManifest = prepareDraftManifest(input);
+    input: CreateImageVersionInput,
+  ): Promise<DraftCreationReceipt> {
+    const manifest: PreparedDraftManifest = prepareDraftManifest({
+      architecture: input.architecture,
+      artifactRef: input.artifactRef,
+      digest: input.digest,
+      minimumResources: input.minimumResources,
+      access: input.access,
+      requirements: input.requirements,
+      ...(input.backendKind === undefined
+        ? {}
+        : { backendKind: input.backendKind }),
+      ...(input.kind === undefined ? {} : { kind: input.kind }),
+      ...(input.guestOs === undefined ? {} : { guestOs: input.guestOs }),
+    });
     const { platform, requirements }: PreparedDraftManifest = manifest;
     await verifyGatewaySource(this.db, requirements, platform.architecture);
     const image = await this.db.get<Row>(
@@ -218,9 +249,21 @@ export class SQLiteImageValidationStore {
   }
   async addDraftArtifact(
     versionId: string,
-    input: DraftArtifactPlatformInput & AdditionalDraftRequirementsInput,
-  ) {
-    const manifest: PreparedDraftManifest = prepareDraftManifest(input);
+    input: DraftArtifactInput,
+  ): Promise<DraftArtifactReceipt> {
+    const manifest: PreparedDraftManifest = prepareDraftManifest({
+      architecture: input.architecture,
+      artifactRef: input.artifactRef,
+      digest: input.digest,
+      minimumResources: input.minimumResources,
+      access: input.access,
+      requirements: input.requirements,
+      ...(input.backendKind === undefined
+        ? {}
+        : { backendKind: input.backendKind }),
+      ...(input.kind === undefined ? {} : { kind: input.kind }),
+      ...(input.guestOs === undefined ? {} : { guestOs: input.guestOs }),
+    });
     const { platform, requirements }: PreparedDraftManifest = manifest;
     await verifyGatewaySource(this.db, requirements, platform.architecture);
     const version = await this.db.get<Row>(
@@ -266,7 +309,7 @@ export class SQLiteImageValidationStore {
       architecture: input.architecture,
     };
   }
-  async prewarmImageCache(input: { nodeId: string; artifactId: string }) {
+  async prewarmImageCache(input: ImageCacheTarget): Promise<ImageCachePlan> {
     const target = await this.db.get<Row>(
       "SELECT n.runtime_identity_id,n.id AS node_id,n.admission,m.admission AS machine_admission,pc.current_revision_id,r.id AS revision_id,a.content_digest,a.backend_kind,c.node_id AS cached_node,c.observed_state,c.local_ref,c.digest_verified_at_ms FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id AND pc.enabled=1 JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id JOIN image_artifacts a ON a.id=? LEFT JOIN image_caches c ON c.node_id=n.id AND c.image_artifact_id=a.id WHERE n.id=? AND a.backend_kind=n.backend_kind",
       [input.artifactId, input.nodeId],
@@ -351,7 +394,11 @@ export class SQLiteImageValidationStore {
           expectChanges: 1,
         },
       ]);
-      return { state: "queued", operationId, digest: target.content_digest };
+      return {
+        state: "queued",
+        operationId,
+        digest: String(target.content_digest),
+      };
     } catch (error) {
       if (
         !error ||
@@ -371,11 +418,11 @@ export class SQLiteImageValidationStore {
     return {
       state: "queued",
       operationId: String(active.id),
-      digest: active.digest,
+      digest: String(active.digest),
     };
   }
 
-  async planCacheEviction(input: { nodeId: string; artifactId: string }) {
+  async planCacheEviction(input: ImageCacheTarget): Promise<ImageCachePlan> {
     const scope = {
       nodeId: "c.node_id",
       artifactId: "c.image_artifact_id",
@@ -404,8 +451,8 @@ export class SQLiteImageValidationStore {
     if (current)
       return {
         state: "queued",
-        operationId: current.id,
-        digest: cached.content_digest,
+        operationId: String(current.id),
+        digest: String(cached.content_digest),
       };
     const conflict = await this.db.get<Row>(
       "SELECT id FROM operations WHERE node_id=? AND image_artifact_id=? AND kind='image-cache.pull' AND state IN ('planned','running','unknown') ORDER BY created_at_ms DESC LIMIT 1",
@@ -488,7 +535,7 @@ export class SQLiteImageValidationStore {
     return {
       state: "queued",
       operationId: String(active.id),
-      digest: cached.content_digest,
+      digest: String(cached.content_digest),
     };
   }
 }

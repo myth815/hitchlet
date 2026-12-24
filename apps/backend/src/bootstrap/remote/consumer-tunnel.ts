@@ -3,11 +3,30 @@ import type { Duplex } from "node:stream";
 import {
   DockerConsumerTunnelSchema,
   type DockerConsumerTunnel,
+  type LeaseDesktopProtocol,
 } from "@hitchlet/contracts/internal";
 import type { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type { z } from "zod";
 import type { SecretStore } from "@hitchlet/identity/secrets";
 import { credentialLoader } from "../providers/runtime/runtime-credentials.js";
+import { readBytes } from "./network.js";
+
+/**
+ * Verifies the protocol banner on an already established consumer tunnel.
+ * @param socket - Connected tenant stream.
+ * @param protocol - Service protocol expected on the stream.
+ * @param signal - Cancellation of the native probe.
+ */
+export async function verifyConsumerTunnelBanner(
+  socket: Duplex,
+  protocol: LeaseDesktopProtocol,
+  signal: AbortSignal,
+): Promise<void> {
+  const prefix = protocol === "ssh" ? "SSH-" : "RFB ";
+  const banner = await readBytes(socket, prefix.length, signal);
+  if (banner.toString("ascii") !== prefix)
+    throw new Error("Protocol did not respond");
+}
 
 export async function dialConsumerTunnel(
   profile: z.infer<typeof NodeRuntimeConfigSchema>,

@@ -3,17 +3,20 @@ import type {
   EngineRetirement,
   EngineRetirementAction,
 } from "@hitchlet/contracts/admin";
-import type { SQLiteEngineRetirementStore } from "@hitchlet/sqlite/inventory";
-import type { VmEngineSetup } from "./vm-engine-setup.js";
-import type { DeviceDockerChannels } from "../../bootstrap/providers/runtime/device-docker-channels.js";
+import type {
+  DockerEngineRetirementPort,
+  EngineRetirementStore,
+  EngineRetirementTask,
+  VmEngineRetirementPort,
+} from "@hitchlet/inventory";
 
 /** Retires one engine after existing allocations complete their normal return. */
 export class EngineRetirementService {
   constructor(
-    private readonly store: SQLiteEngineRetirementStore,
-    private readonly docker: Pick<DeviceDockerChannels, "retire">,
+    private readonly store: EngineRetirementStore,
+    private readonly docker: DockerEngineRetirementPort,
     private readonly now: () => number = Date.now,
-    private readonly vm?: Pick<VmEngineSetup, "retire">,
+    private readonly vm?: VmEngineRetirementPort,
   ) {}
 
   read(nodeId: string) {
@@ -34,8 +37,8 @@ export class EngineRetirementService {
       const owner = randomUUID();
       const task = await this.store.claim(id, owner, this.now());
       if (!task) continue;
-      const { receipt, intent } = task;
-      const action = intent.action ?? "detach";
+      const { receipt, intent }: EngineRetirementTask = task;
+      const action: EngineRetirementAction = intent.action ?? "detach";
       try {
         let disposition: EngineRetirement["disposition"] = "detached";
         if (await this.store.archivedHost(receipt.nodeId)) {

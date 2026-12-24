@@ -8,40 +8,51 @@ import {
   type LeaseMonitoringSettings,
   type RuntimeLeaseProfileReceipt,
 } from "@hitchlet/contracts/lease-monitoring";
+import type {
+  LeaseMonitoringProfile,
+  LeaseMonitoringSelection,
+  LeaseMonitoringStore,
+  LeaseMonitoringTarget,
+} from "@hitchlet/maintenance";
 import type { Storage } from "./index.js";
 import { sqliteCurrentTimeMs } from "./transaction-clock.js";
 import { activeToolLease } from "./tooling/tool-activation-store.js";
 
-export type ProfileTarget = Readonly<{
+type ProfileWindow = Readonly<{ since: number; until: number }>;
+type SampleRow = Readonly<{ stream: string; seq: bigint; json: string }>;
+type SelectionRow = Readonly<{
   allocationId: string;
-  generation: number;
+  generation: bigint | number;
+  runtimeIdentityId: string;
+  nodeId: string;
+  leaseId: string;
+  containerId: string;
+  connectionRevisionId: string | null;
+}>;
+type DueProfileRow = Readonly<{
+  leaseId: string;
+  ticketId: string;
+  allocationId: string;
+  generation: bigint | number;
   containerId: string;
   connectionRevisionId: string;
   runtimeIdentityId: string;
   nodeId: string;
-}>;
-
-export type LeaseProfileRow = ProfileTarget & {
-  leaseId: string;
-  ticketId: string;
   sessionId: string;
-  openedAtMs: number;
-  enabled: number;
-  intervalSeconds: number;
-  retentionDays: number;
+  openedAtMs: bigint | number;
+  enabled: bigint | number;
+  intervalSeconds: bigint | number;
+  retentionDays: bigint | number;
   state: LeaseMonitoring["state"];
   cursorStream: string | null;
-  cursorSequence: number | null;
-  cursorClockOffset: number | null;
-  restartPending?: number;
-  lastSampleAtMs: number | null;
-  eventsReadThroughMs: number | null;
-  live: number;
-  stopAtMs: number | null;
-};
-
-type ProfileWindow = Readonly<{ since: number; until: number }>;
-type SampleRow = Readonly<{ stream: string; seq: bigint; json: string }>;
+  cursorSequence: bigint | number | null;
+  cursorClockOffset: bigint | number | null;
+  restartPending: bigint | number | null;
+  lastSampleAtMs: bigint | number | null;
+  eventsReadThroughMs: bigint | number | null;
+  live: bigint | number;
+  stopAtMs: bigint | number | null;
+}>;
 
 const live = `${activeToolLease} AND l.generation=a.generation`;
 const stopAt = `CASE
@@ -78,7 +89,7 @@ const reopenAfterDrain = `lease_profiles.enabled=0 AND lease_profiles.state='sto
 const preserveSession = `(${reopenAfterDrain}) OR (lease_profiles.enabled=1 AND ${sameSessionTarget})`;
 
 /** Stores the lease preference and workload samples beside the serving ledger. */
-export class SQLiteLeaseMonitoring {
+export class SQLiteLeaseMonitoring implements LeaseMonitoringStore {
   public constructor(private readonly storage: Storage) {}
 
   public async view(
@@ -107,7 +118,7 @@ export class SQLiteLeaseMonitoring {
       [ticketId, owner ?? null, owner ?? null],
     );
     if (!ticket) throw notFound();
-    const row = await this.storage.get<LeaseProfileRow>(
+    const row = await this.storage.get<DueProfileRow>(
       `SELECT ${selection},(${live} AND p.generation=a.generation) AS live
         FROM lease_profiles p ${matchedLease} WHERE p.ticket_id=? ORDER BY p.opened_at_ms DESC LIMIT 1`,
       [ticketId],
@@ -134,8 +145,8 @@ export class SQLiteLeaseMonitoring {
   public async profileTarget(
     ticketId: string,
     owner: string | undefined,
-  ): Promise<(ProfileTarget & { leaseId: string }) | undefined> {
-    const target = await this.storage.get<ProfileTarget & { leaseId: string }>(
+  ): Promise<LeaseMonitoringSelection | undefined> {
+    const target = await this.storage.get<SelectionRow>(
       `SELECT a.id AS allocationId,a.generation,a.runtime_identity_id AS runtimeIdentityId,
           a.node_id AS nodeId,l.id AS leaseId,m.provider_id AS containerId,o.connection_revision_id AS connectionRevisionId
         FROM tickets t ${lease}
@@ -154,14 +165,22 @@ export class SQLiteLeaseMonitoring {
       !/^[a-f0-9]{64}$/u.test(target.containerId)
     )
       return undefined;
-    return { ...target, generation: Number(target.generation) };
+    return {
+      allocationId: target.allocationId,
+      generation: Number(target.generation),
+      containerId: target.containerId,
+      connectionRevisionId: target.connectionRevisionId,
+      runtimeIdentityId: target.runtimeIdentityId,
+      nodeId: target.nodeId,
+      leaseId: target.leaseId,
+    };
   }
 
   public async configure(
     ticketId: string,
     owner: string,
     leaseId: string,
-    target: ProfileTarget | undefined,
+    target: LeaseMonitoringTarget | undefined,
     settings: LeaseMonitoringSettings,
     now: number,
   ): Promise<LeaseMonitoring> {
@@ -218,38 +237,51 @@ export class SQLiteLeaseMonitoring {
     return this.view(ticketId, owner);
   }
 
-  public async dueProfiles(leaseId?: string): Promise<LeaseProfileRow[]> {
-    const rows = await this.storage.all<LeaseProfileRow>(
+  public async dueProfiles(
+    leaseId?: string,
+  ): Promise<LeaseMonitoringProfile[]> {
+    const rows = await this.storage.all<DueProfileRow>(
       `SELECT ${selection},
       (${live} AND p.generation=a.generation) AS live FROM lease_profiles p ${matchedLease}
       WHERE (p.enabled=1 OR p.state='stopping') ${leaseId === undefined ? "" : "AND p.lease_id=?"} ORDER BY p.lease_id`,
       leaseId === undefined ? [] : [leaseId],
     );
-    return rows.map((row) => ({
-      ...row,
-      generation: Number(row.generation),
-      openedAtMs: Number(row.openedAtMs),
-      enabled: Number(row.enabled),
-      live: Number(row.live),
-      stopAtMs: row.stopAtMs === null ? null : Number(row.stopAtMs),
-      intervalSeconds: Number(row.intervalSeconds),
-      restartPending: Number(row.restartPending ?? 0),
-      retentionDays: Number(row.retentionDays),
-      cursorClockOffset:
-        row.cursorClockOffset === null ? null : Number(row.cursorClockOffset),
-      cursorSequence:
-        row.cursorSequence === null ? null : Number(row.cursorSequence),
-      lastSampleAtMs:
-        row.lastSampleAtMs === null ? null : Number(row.lastSampleAtMs),
-      eventsReadThroughMs:
-        row.eventsReadThroughMs === null
-          ? null
-          : Number(row.eventsReadThroughMs),
-    }));
+    return rows.map(
+      (row): LeaseMonitoringProfile => ({
+        leaseId: row.leaseId,
+        ticketId: row.ticketId,
+        allocationId: row.allocationId,
+        generation: Number(row.generation),
+        containerId: row.containerId,
+        connectionRevisionId: row.connectionRevisionId,
+        runtimeIdentityId: row.runtimeIdentityId,
+        nodeId: row.nodeId,
+        sessionId: row.sessionId,
+        openedAtMs: Number(row.openedAtMs),
+        enabled: Number(row.enabled) === 1,
+        intervalSeconds: Number(row.intervalSeconds),
+        retentionDays: Number(row.retentionDays),
+        state: row.state,
+        cursorStream: row.cursorStream,
+        cursorSequence:
+          row.cursorSequence === null ? null : Number(row.cursorSequence),
+        cursorClockOffset:
+          row.cursorClockOffset === null ? null : Number(row.cursorClockOffset),
+        restartPending: Number(row.restartPending ?? 0) === 1,
+        lastSampleAtMs:
+          row.lastSampleAtMs === null ? null : Number(row.lastSampleAtMs),
+        eventsReadThroughMs:
+          row.eventsReadThroughMs === null
+            ? null
+            : Number(row.eventsReadThroughMs),
+        live: Number(row.live) === 1,
+        stopAtMs: row.stopAtMs === null ? null : Number(row.stopAtMs),
+      }),
+    );
   }
 
   public async recordResult(
-    row: LeaseProfileRow,
+    row: LeaseMonitoringProfile,
     receipt: RuntimeLeaseProfileReceipt,
     now: number,
     exchangeFailed = false,
@@ -532,7 +564,7 @@ export class SQLiteLeaseMonitoring {
           WHERE ${current} AND
             (?='off' OR (p.state<>'off' AND
               ((?='stopping' AND NOT ${liveWrite}) OR
-                (${row.enabled === 1 ? liveWrite : "p.enabled=0"}))))`,
+                (${row.enabled ? liveWrite : "p.enabled=0"}))))`,
         params: [
           receipt.state,
           receipt.state,
@@ -718,6 +750,8 @@ export class SQLiteLeaseMonitoring {
 
 export { SQLiteSystemProfiles } from "./system-profiles.js";
 export type {
-  SystemProfileRow,
+  SystemProfileRevision,
+  SystemProfileSchedule,
+  SystemProfileStore,
   SystemProfileTarget,
-} from "./system-profiles.js";
+} from "@hitchlet/maintenance";

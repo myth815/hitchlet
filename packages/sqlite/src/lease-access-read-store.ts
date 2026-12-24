@@ -19,18 +19,6 @@ export const activeLeaseUseSql: string = `t.phase='ready' AND l.state='active' A
     AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r
         ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)`;
 
-/** Current authenticated Runtime transport and lease cutoff for a native console action. */
-export interface HyperVConsoleTarget {
-  /** Node configuration carrying the approved Runtime profile. */
-  readonly configJson: string;
-  /** Current verified Provider connection revision. */
-  readonly connectionRevisionId: string;
-  /** Active Controller epoch. */
-  readonly controllerEpoch: number;
-  /** Latest time authorized by the native allocation and its ancestors. */
-  readonly authorizedUntilMs: number;
-}
-
 /** Reads the owner-scoped Lease and native console target from SQLite. */
 export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
   /**
@@ -98,9 +86,19 @@ export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
    * @param identity - Native allocation identity from the persisted delivery.
    * @returns The current transport and expiry, if the original operation still authorizes access.
    */
-  public async readHyperVConsoleTarget(
-    identity: VmAllocationIdentity,
-  ): Promise<HyperVConsoleTarget | undefined> {
+  public async readHyperVConsoleTarget(identity: VmAllocationIdentity): Promise<
+    | {
+        /** Decoded Node configuration carrying the approved Runtime profile. */
+        readonly nodeConfig: Readonly<Record<string, unknown>>;
+        /** Current verified Provider connection revision. */
+        readonly connectionRevisionId: string;
+        /** Active Controller epoch. */
+        readonly controllerEpoch: number;
+        /** Latest time authorized by the native allocation and its ancestors. */
+        readonly authorizedUntilMs: number;
+      }
+    | undefined
+  > {
     const row = await this.storage.get<{
       config_json: string;
       connection_revision_id: string;
@@ -139,8 +137,12 @@ export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
       ],
     );
     if (row === undefined) return undefined;
+    const nodeConfig: unknown = JSON.parse(row.config_json);
+    if (!isRecord(nodeConfig)) {
+      throw new TypeError("Node configuration unavailable");
+    }
     return {
-      configJson: row.config_json,
+      nodeConfig,
       connectionRevisionId: row.connection_revision_id,
       controllerEpoch: Number(row.controller_epoch),
       authorizedUntilMs: Number(row.authorized_until_ms),

@@ -1,5 +1,4 @@
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
-import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { TartNodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
 import type { TartAllocationIdentity } from "@hitchlet/contracts/internal";
@@ -15,9 +14,11 @@ import type {
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import type { TartExecutionProviderOptions } from "@hitchlet/provider-tart/provider";
 import { probeTartSsh } from "@hitchlet/provider-tart/ssh-readiness";
-import type { LocalSecretStore } from "../../local-secret-store.js";
-import type { Storage } from "@hitchlet/sqlite";
-import type { RuntimeAgentJsonTransport } from "@hitchlet/runtime-client";
+import type {
+  RuntimeAgentJsonTransport,
+  SecretReader,
+  TartRuntimeBindings,
+} from "@hitchlet/runtime-client";
 import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 
 const TART_FACTS_TIMEOUT_MS = 30_000;
@@ -31,7 +32,7 @@ export function createTartReadinessPorts(): Pick<
 
 export type TartRuntimeBinding = Readonly<{
   profile: unknown;
-  secrets: { get(ref: string): Promise<string> };
+  secrets: SecretReader;
   installationId: string;
   runtimeIdentityId: string;
   connectionRevisionId: string;
@@ -41,29 +42,25 @@ export type TartRuntimeBinding = Readonly<{
 
 /** Resolve the current authenticated transport from the exact frozen operation and its Tart Node. */
 export async function resolveTartExecutionRuntime(
-  storage: Storage,
-  secrets: LocalSecretStore,
+  bindings: TartRuntimeBindings,
+  secrets: SecretReader,
   plan: ProvisionPlan,
   controllerEpoch: number,
   now = Date.now(),
   devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): Promise<ResolvedTartRuntime> {
-  const row = await new SQLiteRuntimeBindings(storage).vmProvision(
-    "tart",
-    plan.identity,
-  );
+  const row = await bindings.vmProvision(plan.identity);
   if (!row)
     throw new Error(
       "Frozen Tart operation, revision, or exact Node is unavailable",
     );
 
-  const nodeConfig = row.config;
-  if (nodeConfig.executionMode !== "tart")
+  if (row.executionMode !== "tart")
     throw new Error("Exact Tart Node is not configured for Tart execution");
   return resolveTartRuntimeFromAgent(
     plan,
     {
-      profile: TartNodeRuntimeConfigSchema.parse(nodeConfig.runtimeProfile),
+      profile: TartNodeRuntimeConfigSchema.parse(row.runtimeProfile),
       secrets,
       installationId: row.installationId,
       runtimeIdentityId: row.runtimeIdentityId,
@@ -78,8 +75,8 @@ export async function resolveTartExecutionRuntime(
 
 /** Resolve only read/stop/delete methods from an active, exact cleanup operation. */
 export async function resolveTartCleanupRuntime(
-  storage: Storage,
-  secrets: LocalSecretStore,
+  bindings: TartRuntimeBindings,
+  secrets: SecretReader,
   plan: ProvisionPlan,
   authorization: NonNullable<ProvisionPlan["cleanupAuthorization"]>,
   controllerEpoch: number,
@@ -93,8 +90,7 @@ export async function resolveTartCleanupRuntime(
     !authorization.ownerToken
   )
     throw new Error("Tart cleanup authorization is invalid");
-  const row = await new SQLiteRuntimeBindings(storage).vmCleanup(
-    "tart",
+  const row = await bindings.vmCleanup(
     plan.identity,
     authorization,
     controllerEpoch,
@@ -107,10 +103,9 @@ export async function resolveTartCleanupRuntime(
   const selectedTransport =
     transport ??
     (await devices?.forRevision(row.connectionRevisionId, "tart", true));
-  const nodeConfig = row.config;
-  if (nodeConfig.executionMode !== "tart")
+  if (row.executionMode !== "tart")
     throw new Error("Exact Tart Node is not configured for Tart cleanup");
-  const profile = TartNodeRuntimeConfigSchema.parse(nodeConfig.runtimeProfile);
+  const profile = TartNodeRuntimeConfigSchema.parse(row.runtimeProfile);
   const remainingMs = (await provisionCommandDeadline(plan)) - now;
   if (remainingMs < 1) throw new Error("Tart cleanup deadline has expired");
   const facts = await tartRuntimeFactsForNode(

@@ -6,7 +6,10 @@ import type {
   ReservedTicketCommand,
 } from "@hitchlet/tickets/commands";
 import type { Storage } from "../index.js";
-import { SQLiteIdempotencyStore } from "../idempotency-store.js";
+import {
+  SQLiteIdempotencyStore,
+  type IdempotencyRecord,
+} from "../idempotency-store.js";
 
 export class SQLiteTicketCommandJournal implements TicketCommandJournal {
   private readonly receipts: SQLiteIdempotencyStore;
@@ -20,15 +23,15 @@ export class SQLiteTicketCommandJournal implements TicketCommandJournal {
     scope: string,
     key: string,
   ): Promise<TicketCommandJournalEntry | undefined> {
-    const row = await this.receipts.get(consumerId, scope, key);
-    return row === undefined ? undefined : toEntry(row);
+    const record = await this.receipts.get(consumerId, scope, key);
+    return record === undefined ? undefined : toEntry(record);
   }
 
   public async reserve(
     input: ReserveTicketCommand,
   ): Promise<ReservedTicketCommand> {
-    const { created, row } = await this.receipts.reserve(input);
-    return { created, entry: toEntry(row) };
+    const { created, record } = await this.receipts.reserve(input);
+    return { created, entry: toEntry(record) };
   }
 
   public async finish(input: FinishTicketCommand): Promise<void> {
@@ -39,12 +42,10 @@ export class SQLiteTicketCommandJournal implements TicketCommandJournal {
   }
 }
 
-function toEntry(
-  row: Record<string, string | number | bigint | null>,
-): TicketCommandJournalEntry {
+function toEntry(record: IdempotencyRecord): TicketCommandJournalEntry {
   return {
-    requestHash: String(row.request_hash),
-    ticketId: typeof row.ticket_id === "string" ? row.ticket_id : null,
-    completed: row.safe_response_json !== null,
+    requestHash: record.requestHash,
+    ticketId: record.ticketId,
+    completed: record.safeResponseJson !== null,
   };
 }

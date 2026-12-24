@@ -115,7 +115,7 @@ export type ImagePublicationReceipt = Readonly<{
 }>;
 
 /** Read and atomic publication operations required from the persistence adapter. */
-export interface ImagePublicationStore<Token>
+export interface ImagePublicationStore<Token = unknown>
 {
   /** Reads facts and adapter-owned commit tokens for every required artifact.
    * @param versionId - Image version to prepare.
@@ -135,6 +135,29 @@ export interface ImagePublicationStore<Token>
     token: Token,
     selected: readonly Token[],
   ): Promise<ImagePublicationReceipt | undefined>;
+
+  /** Moves a published image alias after an optimistic version check.
+   * @param imageId - Image that owns the alias.
+   * @param alias - Alias name to create or move.
+   * @param versionId - Published image version bound to the alias.
+   * @param expectedVersion - Current alias version, or zero when creating it.
+   * @returns The alias receipt at its new version.
+   */
+  moveAlias(
+    imageId: string,
+    alias: string,
+    versionId: string,
+    expectedVersion: number,
+  ): Promise<{
+    /** Image owning the alias. */
+    readonly imageId: string;
+    /** Alias name that was created or moved. */
+    readonly alias: string;
+    /** Published version now bound to the alias. */
+    readonly versionId: string;
+    /** New alias optimistic version. */
+    readonly version: number;
+  }>;
 }
 
 /** Decides whether stored validation evidence is eligible for image publication. */

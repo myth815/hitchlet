@@ -14,6 +14,7 @@ import type {
   InstancePowerStore,
   PendingInstancePower,
 } from "@hitchlet/power-control";
+import type { DockerLeaseProfileAllocations } from "@hitchlet/runtime-client";
 import { hash } from "../admin-row-values.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import type { Storage } from "../index.js";
@@ -46,7 +47,9 @@ SELECT a.id,a.machine_id,a.node_id,a.generation,a.control_version,a.purpose,a.ru
   WHERE a.id=? AND a.desired_state='present' AND a.cleanup_status='running' AND a.purpose<>'validation'
   AND json_extract(n.config_json,'$.executionMode')=n.backend_kind
   AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=a.machine_id AND retired_at_ms IS NOT NULL)`;
-export class SQLiteAllocationPower implements InstancePowerStore {
+export class SQLiteAllocationPower
+  implements InstancePowerStore, DockerLeaseProfileAllocations
+{
   constructor(private readonly db: Storage) {}
   async target(id: string): Promise<AllocationPowerTarget> {
     const r = await this.db.get(targetSql, [id, id]);

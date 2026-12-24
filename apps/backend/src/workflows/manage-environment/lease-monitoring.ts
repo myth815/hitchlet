@@ -5,10 +5,10 @@ import type {
   RuntimeLeaseProfileReceipt,
 } from "@hitchlet/contracts/lease-monitoring";
 import type {
-  SQLiteLeaseMonitoring,
-  LeaseProfileRow,
-  ProfileTarget,
-} from "@hitchlet/sqlite/lease-monitoring";
+  LeaseMonitoringProfile,
+  LeaseMonitoringSelection,
+  LeaseMonitoringStore,
+} from "@hitchlet/maintenance";
 import { ObservationWorkers } from "../../entrypoints/background/observation-workers.js";
 
 /** Coordinates persisted Lease preferences and workload samples. */
@@ -20,7 +20,7 @@ export class LeaseMonitoringService {
     string,
     { runtime: string; renewal: boolean; done: Promise<void> }
   >();
-  private queued: LeaseProfileRow[] = [];
+  private queued: LeaseMonitoringProfile[] = [];
   private establishedRuntimes = new Set<string>();
   private readonly dispatchOrder = new Map<string, number>();
   private nextDispatch = 0;
@@ -28,22 +28,13 @@ export class LeaseMonitoringService {
   private lastPrunedAt = 0;
 
   public constructor(
-    private readonly store: Pick<
-      SQLiteLeaseMonitoring,
-      | "view"
-      | "history"
-      | "profileTarget"
-      | "configure"
-      | "dueProfiles"
-      | "recordResult"
-      | "prune"
-    >,
+    private readonly store: LeaseMonitoringStore,
     private readonly supports: (
-      target: ProfileTarget & { leaseId: string },
+      target: LeaseMonitoringSelection,
     ) => Promise<boolean>,
     private readonly access: LeaseAccessReadPort,
     private readonly exchange: (
-      row: LeaseProfileRow,
+      row: LeaseMonitoringProfile,
       enabled: boolean,
       terminalAck?: string,
     ) => Promise<RuntimeLeaseProfileReceipt>,
@@ -64,7 +55,10 @@ export class LeaseMonitoringService {
     };
   }
 
-  private async supportedTarget(ticketId: string, owner: string | undefined) {
+  private async supportedTarget(
+    ticketId: string,
+    owner: string | undefined,
+  ): Promise<LeaseMonitoringSelection | undefined> {
     const target = await this.store.profileTarget(ticketId, owner);
     return target && (await this.supports(target).catch(() => false))
       ? target
@@ -211,8 +205,8 @@ export class LeaseMonitoringService {
     }
   }
 
-  private isRenewal(row: LeaseProfileRow): boolean {
-    return row.enabled === 1 && row.live === 1 && row.state === "running";
+  private isRenewal(row: LeaseMonitoringProfile): boolean {
+    return row.enabled && row.live && row.state === "running";
   }
 
   private async pollLease(
@@ -230,8 +224,8 @@ export class LeaseMonitoringService {
       await this.refresh(current);
   }
 
-  private async refresh(row: LeaseProfileRow): Promise<void> {
-    const enabled = row.enabled === 1 && row.live === 1;
+  private async refresh(row: LeaseMonitoringProfile): Promise<void> {
+    const enabled = row.enabled && row.live;
     let receipt: RuntimeLeaseProfileReceipt;
     try {
       receipt = await this.exchange(row, enabled);

@@ -1,10 +1,21 @@
 import {
   leaseRemotePorts,
   toolPackMountPath,
+  type DesktopPack,
   type LeaseDesktopProtocol,
 } from "@hitchlet/contracts";
-import { remoteVncToolId } from "@hitchlet/contracts/internal";
+import {
+  remoteVncToolId,
+  type DockerConsumerTunnel,
+} from "@hitchlet/contracts/internal";
+import type { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
+import type { SecretStore } from "@hitchlet/identity/secrets";
+import type { LeaseRemoteWorkload } from "@hitchlet/lease-remote";
 import type { DockerAllocationRuntime } from "@hitchlet/provider-docker";
+import type { z } from "zod";
+import type { Duplex } from "node:stream";
+import type { DockerToolPackTarget } from "../providers/runtime/runtime-tool-packs.js";
+import { dialConsumerTunnel } from "./consumer-tunnel.js";
 
 const legacySshDirectory = "/run/hitchlet-consumer-remote";
 const vncPack = toolPackMountPath(remoteVncToolId);
@@ -223,6 +234,153 @@ export class DockerDesktop {
         vncPack,
       ],
       30_000,
+    );
+  }
+}
+
+/** Narrow tool adapter operations needed by one verified workload. */
+export interface DockerDesktopTools {
+  /**
+   * Lists desktop packs available to the workload.
+   * @param target - Original workload identity.
+   * @returns Available desktop packs.
+   */
+  available(target: DockerToolPackTarget): Promise<readonly DesktopPack[]>;
+  /**
+   * Mounts the selected pack in the original workload.
+   * @param target - Original workload identity.
+   * @param desktop - Selected desktop pack.
+   * @param revalidate - Checks the lease before the native write.
+   * @returns Verified mount path when mounted.
+   */
+  attach(
+    target: DockerToolPackTarget,
+    desktop: DesktopPack,
+    revalidate: () => Promise<void>,
+  ): Promise<string | undefined>;
+  /**
+   * Unmounts the selected pack from the original workload.
+   * @param target - Original workload identity.
+   */
+  detach(target: DockerToolPackTarget): Promise<void>;
+}
+
+/** Verified workload facts and adapters for one original Docker allocation. */
+export interface DockerDesktopWorkloadInput {
+  /** Native desktop service operations. */
+  readonly desktop: Pick<DockerDesktop, "open" | "close">;
+  /** Verified VNC tool operations for the original workload. */
+  readonly tools: DockerDesktopTools;
+  /** Original workload identity supplied to tool operations. */
+  readonly toolTarget: DockerToolPackTarget;
+  /** Frozen Runtime profile for the original Node. */
+  readonly profile: z.infer<typeof NodeRuntimeConfigSchema>;
+  /** Encrypted Runtime credentials used by the consumer tunnel. */
+  readonly secrets: Pick<SecretStore, "get">;
+  /** Original installation identity. */
+  readonly installationId: string;
+  /** Original runtime identity. */
+  readonly runtimeIdentityId: string;
+  /** Original Docker engine identity. */
+  readonly engineId: string;
+  /** Original allocation identity. */
+  readonly allocationId: string;
+  /** Original provision operation identity. */
+  readonly operationId: string;
+  /** Original lease generation. */
+  readonly generation: number;
+  /** Original workload container identity. */
+  readonly containerId: string;
+  /** Frozen provision contract hash. */
+  readonly contractHash: string;
+}
+
+/** Native Docker workload adapter for the frozen lease remote workload port. */
+export class DockerDesktopWorkload implements LeaseRemoteWorkload {
+  constructor(private readonly input: DockerDesktopWorkloadInput) {}
+
+  /**
+   * Lists desktop packs available to the verified workload.
+   * @returns Available desktop packs.
+   */
+  async desktops(): Promise<readonly DesktopPack[]> {
+    return await this.input.tools.available(this.input.toolTarget);
+  }
+
+  /**
+   * Mounts the selected desktop pack in the verified workload.
+   * @param desktop - Requested desktop pack.
+   * @param revalidate - Lease and workload check before the native write.
+   * @returns Verified mount path when mounted.
+   */
+  async attach(
+    desktop: DesktopPack,
+    revalidate: () => Promise<void>,
+  ): Promise<string | undefined> {
+    return await this.input.tools.attach(
+      this.input.toolTarget,
+      desktop,
+      revalidate,
+    );
+  }
+
+  /** Removes the desktop pack from the verified workload. */
+  async detach(): Promise<void> {
+    await this.input.tools.detach(this.input.toolTarget);
+  }
+
+  /**
+   * Opens the selected native service with the original binding credentials.
+   * @param protocol - Service protocol to open.
+   * @param credential - Public key or VNC password for the original binding.
+   * @param pack - Verified desktop pack mount.
+   * @returns Observed native identity, or undefined for an unsupported image.
+   */
+  async open(
+    protocol: LeaseDesktopProtocol,
+    credential: string,
+    pack?: string,
+  ): Promise<{ username: string; fingerprint: string | null } | undefined> {
+    return await this.input.desktop.open(protocol, credential, pack);
+  }
+
+  /**
+   * Stops only the named native service.
+   * @param protocol - Service protocol to stop.
+   */
+  async close(protocol: LeaseDesktopProtocol): Promise<void> {
+    await this.input.desktop.close(protocol);
+  }
+
+  /**
+   * Dials the consumer tunnel for the current effective expiry.
+   * @param protocol - Service protocol to connect.
+   * @param expiresAtMs - Current effective expiry in epoch milliseconds.
+   * @param signal - Cancellation of the connection attempt.
+   * @returns Connected consumer stream.
+   */
+  async dial(
+    protocol: LeaseDesktopProtocol,
+    expiresAtMs: number,
+    signal: AbortSignal,
+  ): Promise<Duplex> {
+    const input: DockerConsumerTunnel = {
+      installationId: this.input.installationId,
+      runtimeIdentityId: this.input.runtimeIdentityId,
+      allocationId: this.input.allocationId,
+      operationId: this.input.operationId,
+      generation: this.input.generation,
+      engineId: this.input.engineId,
+      containerId: this.input.containerId,
+      contractHash: this.input.contractHash,
+      protocol,
+      expiresAtMs,
+    };
+    return await dialConsumerTunnel(
+      this.input.profile,
+      this.input.secrets,
+      input,
+      signal,
     );
   }
 }

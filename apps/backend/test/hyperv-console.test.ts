@@ -1,15 +1,15 @@
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
-import type { Storage } from "@hitchlet/sqlite";
-import type { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
+import type {
+  HyperVConsoleTarget,
+  HyperVConsoleTargets,
+  SecretReader,
+} from "@hitchlet/runtime-client";
 const runtime = vi.hoisted(() => ({ create: vi.fn(), console: vi.fn() }));
 vi.mock("../src/bootstrap/providers/runtime/runtime-credentials.js", () => ({
   createHyperVRuntimeClient: runtime.create,
 }));
 import { createHyperVConsoleExecutor } from "../src/bootstrap/providers/hyperv/hyperv-console.js";
-const roots: DatabaseSync[] = [];
 afterEach(() => {
-  roots.splice(0).forEach((d) => d.close());
   vi.clearAllMocks();
 });
 const identity = {
@@ -23,29 +23,7 @@ const identity = {
   purpose: "tenant" as const,
 };
 function fixture() {
-  const db = new DatabaseSync(":memory:");
-  roots.push(db);
   const expiresAtMs = Date.now() + 60000;
-  db.exec(`CREATE TABLE allocations(id TEXT,node_id TEXT,runtime_identity_id TEXT,generation INTEGER,control_version INTEGER,desired_state TEXT,observed_state TEXT);
- CREATE TABLE operations(id TEXT,allocation_id TEXT,kind TEXT,state TEXT,control_version INTEGER,generation INTEGER,connection_revision_id TEXT);
- CREATE TABLE nodes(id TEXT,runtime_identity_id TEXT,backend_kind TEXT,provider_connection_id TEXT,config_json TEXT);
- CREATE TABLE runtime_identities(id TEXT,backend_kind TEXT);
- CREATE TABLE provider_connections(id TEXT,enabled INTEGER,runtime_identity_id TEXT,current_revision_id TEXT,backend_kind TEXT);
- CREATE TABLE provider_connection_revisions(id TEXT,connection_id TEXT,verified_runtime_identity_id TEXT);
- CREATE TABLE installations(singleton INTEGER,installation_id TEXT,controller_epoch INTEGER);
- CREATE TABLE leases(allocation_id TEXT,state TEXT,claimed_at_ms INTEGER,ticket_id TEXT,expires_at_ms INTEGER);
- CREATE TABLE tickets(id TEXT,phase TEXT,network_profile_revision_id TEXT);
- CREATE TABLE hitchlet_ticket_relations(ticket_id TEXT,parent_ticket_id TEXT,authority_until_ms INTEGER);
- CREATE TABLE profile_grant_revocations(network_profile_revision_id TEXT,storage_profile_revision_id TEXT);
- CREATE TABLE ticket_storage_grants(ticket_id TEXT,storage_profile_revision_id TEXT);
- INSERT INTO allocations VALUES('a','node','r',1,1,'present','running');
- INSERT INTO operations VALUES('o','a','allocation.provision','succeeded',1,1,'c');
- INSERT INTO runtime_identities VALUES('r','hyperv');
- INSERT INTO provider_connections VALUES('connection',1,'r','current','hyperv');
- INSERT INTO provider_connection_revisions VALUES('current','connection','r'),('c','connection','r');
- INSERT INTO installations VALUES(1,'i',3);
- INSERT INTO leases VALUES('a','active',1,'ticket',${expiresAtMs});
- INSERT INTO tickets VALUES('ticket','ready','network');`);
   const ref = "secret:" + "a".repeat(32);
   const profile = {
     switchName: "Default Switch",
@@ -60,14 +38,29 @@ function fixture() {
     managementDenyRevisionId: "d5b2e7fa-48e5-452d-8f2c-c59e31cf67f2",
     managementDenyRules: [],
   };
-  db.prepare(
-    "INSERT INTO nodes VALUES('node','r','hyperv','connection',?)",
-  ).run(JSON.stringify({ runtimeProfile: profile }));
-  const storage = {
-    get: async (sql: string, params: unknown[]) =>
-      db.prepare(sql).get(...(params as any[])),
-  } as unknown as Storage;
-  runtime.create.mockResolvedValue({ console: runtime.console });
+  let target: HyperVConsoleTarget | undefined = {
+    nodeConfig: { runtimeProfile: profile },
+    connectionRevisionId: "current",
+    controllerEpoch: 3,
+    authorizedUntilMs: expiresAtMs,
+  };
+  const targets: HyperVConsoleTargets = {
+    readHyperVConsoleTarget: vi.fn(async (requested: typeof identity) =>
+      requested.installationId === identity.installationId &&
+      requested.runtimeIdentityId === identity.runtimeIdentityId &&
+      requested.allocationId === identity.allocationId &&
+      requested.generation === identity.generation &&
+      requested.operationId === identity.operationId &&
+      requested.controlVersion === identity.controlVersion &&
+      requested.connectionRevisionId === identity.connectionRevisionId
+        ? target
+        : undefined,
+    ),
+  };
+  runtime.create.mockResolvedValue({
+    console: runtime.console,
+    consoleCredentials: runtime.console,
+  });
   runtime.console.mockResolvedValue({ sent: true });
   const request = {
     identity,
@@ -76,9 +69,14 @@ function fixture() {
     action: { kind: "access" as const },
   };
   return {
-    db,
+    expiresAtMs,
+    profile,
     request,
-    execute: createHyperVConsoleExecutor(storage, {} as LocalSecretStore),
+    targets,
+    mutateTarget(next: HyperVConsoleTarget | undefined): void {
+      target = next;
+    },
+    execute: createHyperVConsoleExecutor(targets, {} as SecretReader),
   };
 }
 it("console resolves only the exact original operation over its current authenticated Node transport", async () => {
@@ -92,57 +90,95 @@ it("console resolves only the exact original operation over its current authenti
   });
   expect(runtime.console).toHaveBeenCalledWith(f.request);
 });
+it("bounds the native request deadline to the authorized lease expiry", async () => {
+  const f = fixture();
+  const authorizedUntilMs = Date.now() + 5000;
+  f.mutateTarget({
+    nodeConfig: { runtimeProfile: f.profile },
+    connectionRevisionId: "current",
+    controllerEpoch: 3,
+    authorizedUntilMs,
+  });
+  await expect(f.execute(f.request)).resolves.toEqual({ sent: true });
+  expect(runtime.create.mock.calls[0]![0]).toMatchObject({
+    deadlineMs: authorizedUntilMs,
+  });
+  expect(runtime.console).toHaveBeenCalledWith({
+    ...f.request,
+    expiresAt: new Date(authorizedUntilMs).toISOString(),
+  });
+});
+it("refuses a missing target without resolving credentials or touching native state", async () => {
+  const f = fixture();
+  f.mutateTarget(undefined);
+  await expect(f.execute(f.request)).rejects.toThrow(
+    "Console exact active allocation unavailable",
+  );
+  expect(runtime.create).not.toHaveBeenCalled();
+  expect(runtime.console).not.toHaveBeenCalled();
+});
+it("refuses an invalid node profile without resolving credentials or touching native state", async () => {
+  const f = fixture();
+  f.mutateTarget({
+    nodeConfig: { runtimeProfile: { switchName: "" } },
+    connectionRevisionId: "current",
+    controllerEpoch: 3,
+    authorizedUntilMs: f.expiresAtMs,
+  });
+  await expect(f.execute(f.request)).rejects.toThrow();
+  expect(runtime.create).not.toHaveBeenCalled();
+  expect(runtime.console).not.toHaveBeenCalled();
+});
 it.each([
   [
-    "cleanup fence",
-    "UPDATE allocations SET control_version=2,desired_state='absent'",
+    "changed controller epoch",
+    (f: ReturnType<typeof fixture>, target: HyperVConsoleTarget) => ({
+      ...target,
+      controllerEpoch: target.controllerEpoch + 1,
+    }),
   ],
-  ["released lease", "UPDATE leases SET state='released'"],
-  ["replaced runtime", "UPDATE nodes SET runtime_identity_id='other'"],
-  ["revoked connection", "UPDATE provider_connections SET enabled=0"],
   [
-    "foreign current revision",
-    "UPDATE provider_connection_revisions SET connection_id='foreign' WHERE id='current'",
+    "changed connection revision",
+    (_f: ReturnType<typeof fixture>, target: HyperVConsoleTarget) => ({
+      ...target,
+      connectionRevisionId: "replaced",
+    }),
   ],
-  ["expired lease", "UPDATE leases SET expires_at_ms=0"],
+  [
+    "changed runtime profile",
+    (f: ReturnType<typeof fixture>, target: HyperVConsoleTarget) => ({
+      ...target,
+      nodeConfig: {
+        runtimeProfile: { ...f.profile, switchName: "Other Switch" },
+      },
+    }),
+  ],
+  [
+    "shortened authorization",
+    (f: ReturnType<typeof fixture>, target: HyperVConsoleTarget) => ({
+      ...target,
+      authorizedUntilMs: f.expiresAtMs - 1,
+    }),
+  ],
 ])(
-  "console refuses %s without resolving credentials or touching native state",
-  async (_name, sql) => {
+  "rechecks the original target after credentials when the target has %s",
+  async (_name, change) => {
     const f = fixture();
-    f.db.exec(sql);
+    const original = (await f.targets.readHyperVConsoleTarget(
+      identity,
+    )) as HyperVConsoleTarget;
+    runtime.create.mockImplementationOnce(
+      async (options: { revalidateAccess(): Promise<void> }) => ({
+        console: async (request: typeof f.request) => {
+          f.mutateTarget(change(f, original));
+          await options.revalidateAccess();
+          return runtime.console(request);
+        },
+      }),
+    );
     await expect(f.execute(f.request)).rejects.toThrow(
       "active allocation unavailable",
     );
-    expect(runtime.create).not.toHaveBeenCalled();
     expect(runtime.console).not.toHaveBeenCalled();
   },
 );
-
-it("rechecks the original Lease when preparing native credentials races an ancestor return", async () => {
-  const f = fixture();
-  f.db.prepare("INSERT INTO tickets VALUES('parent','ready','network')").run();
-  const expiresAtMs = Date.parse(f.request.expiresAt);
-  f.db
-    .prepare(
-      "INSERT INTO leases VALUES('parent-allocation','active',1,'parent',?)",
-    )
-    .run(expiresAtMs);
-  f.db
-    .prepare(
-      "INSERT INTO hitchlet_ticket_relations VALUES('ticket','parent',?)",
-    )
-    .run(expiresAtMs);
-  runtime.create.mockImplementationOnce(
-    async (options: { revalidateAccess(): Promise<void> }) => ({
-      console: async (request: typeof f.request) => {
-        f.db.exec("UPDATE tickets SET phase='releasing' WHERE id='parent'");
-        await options.revalidateAccess();
-        return runtime.console(request);
-      },
-    }),
-  );
-  await expect(f.execute(f.request)).rejects.toThrow(
-    "active allocation unavailable",
-  );
-  expect(runtime.console).not.toHaveBeenCalled();
-});

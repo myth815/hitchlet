@@ -4,8 +4,10 @@ import {
   type ImagePublicationGroup,
   type ImagePublicationOption,
   type ImagePublicationProofTarget,
+  type ImagePublicationReceipt,
   type ImagePublicationStore,
 } from "@hitchlet/images";
+import type { ImageAliasReceipt } from "@hitchlet/inventory";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
 import { parseJson, type Row } from "../admin-row-values.js";
@@ -248,7 +250,7 @@ export class SQLiteImagePublicationStore
   async commitPublication(
     contextTokenValue: unknown,
     candidateTokenValues: readonly unknown[],
-  ) {
+  ): Promise<ImagePublicationReceipt | undefined> {
     if (!isContextToken(contextTokenValue))
       throw new TypeError("Invalid image publication context token");
     const contextToken = contextTokenValue;
@@ -329,7 +331,7 @@ export class SQLiteImagePublicationStore
     alias: string,
     versionId: string,
     expectedVersion: number,
-  ) {
+  ): Promise<ImageAliasReceipt> {
     const statement: Statement =
       expectedVersion === 0
         ? {

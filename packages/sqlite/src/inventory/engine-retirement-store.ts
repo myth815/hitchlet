@@ -1,4 +1,9 @@
-import { engineDisplayName } from "@hitchlet/inventory";
+import {
+  engineDisplayName,
+  type EngineRetirementDue,
+  type EngineRetirementStore,
+  type EngineRetirementTask,
+} from "@hitchlet/inventory";
 import { createHash, randomUUID } from "node:crypto";
 import {
   EngineRetirementSchema,
@@ -70,7 +75,7 @@ const safeUninstallScope = `
 const pendingCount = `(SELECT count(*) FROM allocations a WHERE ${unreturned})`;
 
 /** Uses the node-owned operation to fence new reservations before native retirement. */
-export class SQLiteEngineRetirementStore {
+export class SQLiteEngineRetirementStore implements EngineRetirementStore {
   constructor(private readonly db: Storage) {}
 
   async engines(machineId: string) {
@@ -135,7 +140,7 @@ export class SQLiteEngineRetirementStore {
     nodeId: string,
     engineId: string,
     enrollmentId: string,
-  ) {
+  ): Promise<boolean> {
     return Boolean(
       await this.db.get(
         `SELECT 1 FROM nodes n JOIN runtime_identities ri ON ri.id=n.runtime_identity_id
@@ -229,8 +234,8 @@ export class SQLiteEngineRetirementStore {
     return result;
   }
 
-  async due(now: number) {
-    return this.db.all<{ id: string }>(
+  async due(now: number): Promise<readonly EngineRetirementDue[]> {
+    const rows = await this.db.all<{ id: string }>(
       `SELECT o.id FROM operations o JOIN installations i ON i.singleton=1
         WHERE o.kind=? AND o.next_check_at_ms<=? AND
           (o.state='planned' OR (o.state='running' AND (o.locked_until_ms<=? OR o.controller_epoch<i.controller_epoch)))
@@ -239,9 +244,14 @@ export class SQLiteEngineRetirementStore {
         ORDER BY o.next_check_at_ms,o.id LIMIT 25`,
       [engineRetirementKind, now, now],
     );
+    return rows.map(({ id }) => ({ id }));
   }
 
-  async claim(id: string, owner: string, now: number) {
+  async claim(
+    id: string,
+    owner: string,
+    now: number,
+  ): Promise<EngineRetirementTask | undefined> {
     const row = await this.db.get<{ intent: string; result: string }>(
       `UPDATE operations AS o SET state='running',owner_token=?,locked_until_ms=?,
         controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
@@ -259,7 +269,7 @@ export class SQLiteEngineRetirementStore {
     };
   }
 
-  async archivedHost(nodeId: string) {
+  async archivedHost(nodeId: string): Promise<boolean> {
     return Boolean(
       await this.db.get(
         "SELECT 1 FROM nodes n JOIN host_retirements h ON h.machine_id=n.machine_id WHERE n.id=? AND h.retired_at_ms IS NOT NULL",
@@ -276,7 +286,7 @@ export class SQLiteEngineRetirementStore {
       | "waiting_for_device"
       | "waiting_for_restart"
       | "waiting_for_dependencies",
-  ) {
+  ): Promise<void> {
     await this.db.run(
       `UPDATE operations SET state='planned',owner_token=NULL,locked_until_ms=NULL,result_json=?,
        updated_at_ms=?,next_check_at_ms=?,version=version+1 WHERE id=? AND owner_token=?`,
@@ -296,7 +306,7 @@ export class SQLiteEngineRetirementStore {
     owner: string,
     disposition: NonNullable<EngineRetirement["disposition"]>,
     now: number,
-  ) {
+  ): Promise<void> {
     const finished = { ...receipt, phase: "retired", disposition };
     const fenced = `EXISTS(SELECT 1 FROM operations o WHERE id=? AND node_id=? AND state='running'
       AND owner_token=? AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1))`;

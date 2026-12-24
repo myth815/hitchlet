@@ -26,12 +26,12 @@ import type { ClaimedImageCacheOperation } from "@hitchlet/images";
 import type { DockerCacheRuntime } from "@hitchlet/provider-docker/cache";
 import { HyperVSshRelay } from "@hitchlet/provider-hyperv/ssh-relay";
 import { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
-import type { Storage } from "@hitchlet/sqlite";
-import {
-  SQLiteProviderConnectionStore,
-  SQLiteRuntimeBindings,
-  type DockerSshRevision,
-} from "@hitchlet/sqlite/execution";
+import type {
+  DockerConnectionActivations,
+  DockerConnectionBindings,
+  DockerSshRevision,
+  SecretReader,
+} from "@hitchlet/runtime-client";
 
 type PinnedGuestSocket = {
   readonly host: string;
@@ -42,28 +42,24 @@ type PinnedGuestSocket = {
 
 /** Assembles the direct Docker socket and existing enrollment credentials. */
 export class DockerSshConnections {
-  private readonly bindings: SQLiteRuntimeBindings;
-  private readonly connections: SQLiteProviderConnectionStore;
-
   /**
-   * Wires persistence, credential storage, and the existing enrollment SSH adapter.
-   * @param storage - Active Controller ledger.
+   * Wires durable Docker connection ports, credential storage, and the existing enrollment SSH adapter.
+   * @param activations - Durable verified connection activations.
+   * @param bindings - Durable Docker connection revision lookup.
    * @param secrets - Encrypted management credentials.
    * @param ssh - SSH implementation used for pinned host management.
    */
   public constructor(
-    storage: Storage,
-    private readonly secrets: { get(ref: string): Promise<string> },
+    private readonly activations: DockerConnectionActivations,
+    private readonly bindings: DockerConnectionBindings,
+    private readonly secrets: SecretReader,
     private readonly ssh: HostEnrollmentSshConnection = new HostEnrollmentSshConnection(),
     private readonly devices?: DeviceDockerChannels,
     private readonly hyperVRecovery?: {
       devices: Pick<DeviceVmRuntime, "forRevision">;
       probeGuest?: typeof probeHyperVInfrastructure;
     },
-  ) {
-    this.bindings = new SQLiteRuntimeBindings(storage);
-    this.connections = new SQLiteProviderConnectionStore(storage);
-  }
+  ) {}
 
   /**
    * Records a verified direct connection to the exact daemon installed on the OS.
@@ -83,7 +79,7 @@ export class DockerSshConnections {
       transport,
       expectedEngineId,
     );
-    await this.connections.connectDockerOverSsh(target, reference, evidence);
+    await this.activations.connectDockerOverSsh(target, reference, evidence);
   }
 
   /**
@@ -322,7 +318,7 @@ export class DockerSshConnections {
       this.transport({ ...binding, secretVersionRef: secretRef }),
       current.nativeEngineId,
     );
-    return this.connections.activateDockerSshRevision(
+    return this.activations.activateDockerSshRevision(
       revisionId,
       secretRef,
       evidence,

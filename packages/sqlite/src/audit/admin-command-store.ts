@@ -7,6 +7,9 @@ import {
   decideCommandReplay,
   managementCommandReceipt,
   managementReviewDetails,
+  type AdminCommandPreparation,
+  type AdminCommandStore,
+  type ManagementCommandReceipt,
 } from "@hitchlet/audit";
 type Row = Record<string, string | number | bigint | null>;
 const receiptProjection =
@@ -23,12 +26,17 @@ const receipt = (row: Row) =>
       row.reviewed_at_ms === null ? null : Number(row.reviewed_at_ms),
   });
 /** Optional journal for management clients using Idempotency-Key. A crash before completion remains unknown and can never execute twice. */
-export class SQLiteAdminCommandStore {
+export class SQLiteAdminCommandStore implements AdminCommandStore {
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
   ) {}
-  async prepare(consumerId: string, key: string, path: string, body: unknown) {
+  async prepare(
+    consumerId: string,
+    key: string,
+    path: string,
+    body: unknown,
+  ): Promise<AdminCommandPreparation> {
     if (!key || key.length > 200)
       throw new RangeError("Invalid Idempotency-Key");
     const hash = createHash("sha256")
@@ -62,21 +70,23 @@ export class SQLiteAdminCommandStore {
       body: JSON.parse(response) as unknown,
     };
   }
-  complete(
+  async complete(
     consumerId: string,
     key: string,
     path: string,
     status: number,
     body: unknown,
-  ) {
+  ): Promise<void> {
     // A server/storage failure cannot certify absence of effects. Leave it unknown.
-    if (status >= 500) return Promise.resolve();
-    return this.db.run(
+    if (status >= 500) return;
+    await this.db.run(
       "UPDATE idempotency_keys SET safe_response_json=?,response_status=? WHERE consumer_id=? AND route_scope=? AND idempotency_key=? AND safe_response_json IS NULL",
       [JSON.stringify(body), status, consumerId, `admin:${path}`, key],
     );
   }
-  async receipts(consumerId: string) {
+  async receipts(
+    consumerId: string,
+  ): Promise<readonly ManagementCommandReceipt[]> {
     const rows = await this.db.all<Row>(
       `SELECT ${receiptProjection} FROM idempotency_keys i WHERE i.consumer_id=? AND i.route_scope LIKE 'admin:%' ORDER BY i.created_at_ms DESC LIMIT 100`,
       [consumerId],
@@ -95,7 +105,7 @@ export class SQLiteAdminCommandStore {
     consumerId: string,
     input: AdminCommandReview,
     requestId: string,
-  ) {
+  ): Promise<ManagementCommandReceipt> {
     const row = await this.db.get<Row>(
       "SELECT 1 FROM idempotency_keys WHERE consumer_id=? AND route_scope=? AND idempotency_key=?",
       [consumerId, `admin:${input.path}`, input.key],
