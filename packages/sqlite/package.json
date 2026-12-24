@@ -99,6 +99,7 @@
     "@hitchlet/maintenance": "workspace:*",
     "@hitchlet/provider-docker": "workspace:*",
     "@hitchlet/resources": "workspace:*",
+    "@hitchlet/runtime-client": "workspace:*",
     "@hitchlet/scheduling": "workspace:*",
     "@hitchlet/tickets": "workspace:*",
     "@hitchlet/ticket-admission": "workspace:*",

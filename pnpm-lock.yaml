@@ -798,6 +798,9 @@ importers:
       '@hitchlet/resources':
         specifier: workspace:*
         version: link:../resources
+      '@hitchlet/runtime-client':
+        specifier: workspace:*
+        version: link:../runtime-client
       '@hitchlet/scheduling':
         specifier: workspace:*
         version: link:../scheduling
