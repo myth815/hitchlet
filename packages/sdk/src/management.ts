@@ -1,4 +1,5 @@
 import { parseResponse } from "./response.js";
+import { randomKey, readRequest } from "./request.js";
 import {
   ManagementSchemas as S,
   type ConsumerInput,
@@ -24,7 +25,7 @@ export class ManagementCommands {
     );
   }
   tickets(query: ManagementTicketQuery = {}) {
-    const q = S.ManagementTicketQuerySchema.parse(query);
+    const q = readRequest(S.ManagementTicketQuerySchema, query);
     return this.http.request(
       `/v1/admin/tickets${queryString(q)}`,
       "GET",
@@ -57,7 +58,7 @@ export class ManagementCommands {
     return this.http.request(
       `/v1/admin/operations/${path(id)}/retry`,
       "POST",
-      S.OperationRetrySchema.parse(body),
+      readRequest(S.OperationRetrySchema, body),
       (v) => parseResponse(S.ManagementOperationSchema, v),
       { key, retry: false },
     );
@@ -66,7 +67,7 @@ export class ManagementCommands {
     return this.http.request(
       `/v1/tickets/${path(id)}/revoke`,
       "POST",
-      RevokeRequestSchema.parse(body),
+      readRequest(RevokeRequestSchema, body),
       (v) => parseResponse(TicketViewSchema, v),
       { key, retry: false },
     );
@@ -80,7 +81,7 @@ export class ManagementCommands {
     return this.http.request(
       `/v1/${kind}/${path(id)}/admission`,
       "PUT",
-      S.AdmissionUpdateSchema.parse(body),
+      readRequest(S.AdmissionUpdateSchema, body),
       (v) => parseResponse(S.VersionReceiptSchema, v),
       { key, retry: false },
     );
@@ -94,7 +95,7 @@ export class ManagementCommands {
     return this.http.request(
       "/v1/admin/consumers",
       "POST",
-      S.ConsumerInputSchema.parse(body),
+      readRequest(S.ConsumerInputSchema, body),
       (v) => parseResponse(S.ConsumerViewSchema, v),
       { key, retry: false },
     );
@@ -103,17 +104,17 @@ export class ManagementCommands {
     return this.http.request(
       `/v1/admin/consumers/${path(id)}`,
       "PUT",
-      S.ConsumerUpdateSchema.parse(body),
+      readRequest(S.ConsumerUpdateSchema, body),
       (v) => parseResponse(S.ConsumerViewSchema, v),
       { key, retry: false },
     );
   }
   /** One-time bearer: never retried, journalled or persisted by the SDK. Read metadata before issuing a replacement after an unknown response. */
-  issueCredential(consumerId: string, key: string = crypto.randomUUID()) {
+  issueCredential(consumerId: string, key: string = randomKey()) {
     return this.http.request(
       "/v1/admin/credentials",
       "POST",
-      S.IssueCredentialSchema.parse({ consumerId }),
+      readRequest(S.IssueCredentialSchema, { consumerId }),
       (v) => parseResponse(S.IssuedCredentialSchema, v),
       { key, retry: false },
     );
@@ -127,7 +128,7 @@ export class ManagementCommands {
     return this.http.request(
       "/v1/admin/policies",
       "POST",
-      S.LifecyclePolicyInputSchema.parse({ name }),
+      readRequest(S.LifecyclePolicyInputSchema, { name }),
       (v) => parseResponse(S.LifecyclePolicyViewSchema, v),
       { key, retry: false },
     );
@@ -136,7 +137,7 @@ export class ManagementCommands {
     return this.http.request(
       `/v1/admin/policies/${path(id)}`,
       "PUT",
-      S.LifecyclePolicyUpdateSchema.parse({ name, expectedVersion }),
+      readRequest(S.LifecyclePolicyUpdateSchema, { name, expectedVersion }),
       (v) => parseResponse(S.LifecyclePolicyViewSchema, v),
       { key, retry: false },
     );
@@ -150,7 +151,7 @@ export class ManagementCommands {
     return this.http.request(
       `/v1/admin/image-versions/${path(id)}/retire`,
       "POST",
-      S.ImageRetireSchema.parse({ expectedEntityVersion, reason }),
+      readRequest(S.ImageRetireSchema, { expectedEntityVersion, reason }),
       (v) => parseResponse(S.VersionReceiptSchema, v),
       { key, retry: false },
     );
@@ -165,9 +166,9 @@ export class ManagementCommands {
     return this.http.request(
       "/v1/admin/commands/review",
       "POST",
-      S.AdminCommandReviewSchema.parse(body),
+      readRequest(S.AdminCommandReviewSchema, body),
       (v) => parseResponse(S.AdminCommandReceiptSchema, v),
-      { key: crypto.randomUUID(), retry: false },
+      { key: randomKey(), retry: false },
     );
   }
 }

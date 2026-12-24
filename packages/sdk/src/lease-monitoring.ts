@@ -4,8 +4,9 @@ import {
   LeaseMonitoringHistorySchema,
   type LeaseMonitoringSettings,
 } from "@hitchlet/contracts/lease-monitoring";
-import { randomKey } from "./request.js";
-import type { HttpTransport } from "./transport.js";
+import { parseResponse } from "./response.js";
+import { randomKey, readRequest } from "./request.js";
+import { queryString, type HttpTransport } from "./transport.js";
 
 /** Reads and updates a Ticket's Lease monitoring through the public API. */
 export class LeaseMonitoringClient {
@@ -13,7 +14,7 @@ export class LeaseMonitoringClient {
 
   public read(ticketId: string) {
     return this.http.request(this.path(ticketId), "GET", undefined, (value) =>
-      LeaseMonitoringSchema.parse(value),
+      parseResponse(LeaseMonitoringSchema, value),
     );
   }
 
@@ -21,22 +22,18 @@ export class LeaseMonitoringClient {
     return this.http.request(
       this.path(ticketId),
       "PUT",
-      LeaseMonitoringSettingsSchema.parse(settings),
-      (value) => LeaseMonitoringSchema.parse(value),
+      readRequest(LeaseMonitoringSettingsSchema, settings),
+      (value) => parseResponse(LeaseMonitoringSchema, value),
       { key: randomKey(), ticketId, retry: false },
     );
   }
 
   public history(ticketId: string, since: number, until: number) {
-    const query = new URLSearchParams({
-      since: String(since),
-      until: String(until),
-    });
     return this.http.request(
-      this.path(ticketId) + "/samples?" + query,
+      this.path(ticketId) + "/samples" + queryString({ since, until }),
       "GET",
       undefined,
-      (value) => LeaseMonitoringHistorySchema.parse(value),
+      (value) => parseResponse(LeaseMonitoringHistorySchema, value),
     );
   }
 

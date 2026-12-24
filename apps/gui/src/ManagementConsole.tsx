@@ -25,6 +25,8 @@ import { ImageSetup } from "./ImageSetup.js";
 import {
   Observation,
   managementError,
+  managementOutcomeUnknown,
+  managementReplayResolved,
   useManagementRead,
   type ManagementUI,
 } from "./ManagementUI.js";
@@ -141,6 +143,35 @@ export function ManagementConsole({
       ),
     [updatePending],
   );
+  const discard = React.useCallback(
+    (key: string) => {
+      try {
+        forgetManagementPrepared(principal.consumerId, key);
+      } catch {
+        // Preserve an unreadable fail-closed store; the pending hint still clears.
+      }
+      try {
+        removePending(key);
+      } catch {
+        // Storage failures must not hide the original command failure.
+      }
+    },
+    [principal.consumerId, removePending],
+  );
+  const reportFailure = React.useCallback(
+    (e: unknown) => {
+      if (e instanceof ComputeClientError && e.statusCode === 401)
+        onUnauthorized?.(e);
+      setMessage(managementError(e));
+    },
+    [onUnauthorized],
+  );
+  const commandFailed = React.useCallback(
+    (key: string, error: unknown) => {
+      if (!managementOutcomeUnknown(error)) discard(key);
+    },
+    [discard],
+  );
   const lock = React.useRef(new Set<string>()),
     mounted = React.useRef(true);
   React.useEffect(() => {
@@ -174,11 +205,10 @@ export function ManagementConsole({
           );
         },
         (key) => {
-          forgetManagementPrepared(principal.consumerId, key);
-          removePending(key);
+          discard(key);
         },
       ),
-    [sourceClient, principal.consumerId, updatePending, removePending],
+    [sourceClient, principal.consumerId, updatePending, discard],
   );
   const showOverview =
     !resourceInspector && !ticketWorkspace && !nodeOperationsFor;
@@ -222,30 +252,22 @@ export function ManagementConsole({
     try {
       updatePending((records) => [...records, record]);
       await work(record.key);
-      removePending(record.key);
+      discard(record.key);
       if (mounted.current) {
         setMessage("请求已由服务端确认；以刷新后的状态和清理证据为准。");
         void overview.refresh();
       }
       return true;
     } catch (e) {
-      const unknown =
-        e instanceof ComputeClientError &&
-        (e.code === "NETWORK_RESULT_UNKNOWN" ||
-          e.code === "INVALID_RESPONSE" ||
-          e.code === "WAIT_CANCELLED" ||
-          e.code === "management_result_unknown" ||
-          (e.statusCode ?? 0) >= 500);
-      if (!unknown) {
-        forgetManagementPrepared(principal.consumerId, record.key);
-        removePending(record.key);
+      const unknown = managementOutcomeUnknown(e);
+      if (!unknown) discard(record.key);
+      if (mounted.current) {
+        if (unknown)
+          setMessage(
+            "结果未知。保存原命令键，仅阻止重复该意图；无关回收与维护仍可操作。",
+          );
+        else reportFailure(e);
       }
-      if (mounted.current)
-        setMessage(
-          unknown
-            ? "结果未知。保存原命令键，仅阻止重复该意图；无关回收与维护仍可操作。"
-            : managementError(e),
-        );
       return false;
     } finally {
       lock.current.delete(label);
@@ -272,8 +294,7 @@ export function ManagementConsole({
         (r) => r.key === record.key,
       );
       if (receipt?.state === "completed") {
-        forgetManagementPrepared(principal.consumerId, record.key);
-        removePending(record.key);
+        discard(record.key);
         setMessage(
           `原命令返回 HTTP ${receipt.status}。刷新对应目录核对结果；受理不等于实际清理完成。`,
         );
@@ -290,7 +311,7 @@ export function ManagementConsole({
         );
       }
     } catch (e) {
-      setMessage(managementError(e));
+      reportFailure(e);
     }
   };
   const review = async (record: Pending) => {
@@ -314,13 +335,12 @@ export function ManagementConsole({
         evidenceTargetId,
         reason,
       });
-      forgetManagementPrepared(principal.consumerId, record.key);
-      removePending(record.key);
+      discard(record.key);
       setMessage(
         "人工调查已审计。原命令真实状态未被改写，原键仍不能重复执行；请继续使用已查实的资源/Operation处理后续工作。",
       );
     } catch (e) {
-      setMessage(managementError(e));
+      reportFailure(e);
     }
   };
   return (
@@ -394,13 +414,15 @@ export function ManagementConsole({
                 void client.admin
                   .resumeManagement(command)
                   .then(() => {
-                    forgetManagementPrepared(principal.consumerId, record.key);
-                    removePending(record.key);
+                    discard(record.key);
                     setMessage(
                       "已按原方法、原body、原CAS和原key恢复。请刷新实际状态。",
                     );
                   })
-                  .catch((e) => setMessage(managementError(e)));
+                  .catch((e) => {
+                    if (managementReplayResolved(e)) discard(record.key);
+                    reportFailure(e);
+                  });
             }}
           >
             按保存的原请求恢复
@@ -437,10 +459,13 @@ export function ManagementConsole({
                     record.key,
                   )
                   .then(() => {
-                    removePending(record.key);
+                    discard(record.key);
                     setMessage("已用原key恢复撤销；请刷新Ticket与清理状态。");
                   })
-                  .catch((e) => setMessage(managementError(e)));
+                  .catch((e) => {
+                    if (managementReplayResolved(e)) discard(record.key);
+                    reportFailure(e);
+                  });
             }}
           >
             按原键恢复Ticket撤销
@@ -534,7 +559,11 @@ export function ManagementConsole({
       {tab === "inventory" ? <InventorySetup {...ui} /> : null}
       {tab === "profiles" ? <ProfileSetup {...ui} /> : null}
       {tab === "consumers" ? (
-        <ConsumerSetup {...ui} onCredentialIssued={onCredentialIssued} />
+        <ConsumerSetup
+          {...ui}
+          onCredentialIssued={onCredentialIssued}
+          onUnauthorized={onUnauthorized}
+        />
       ) : null}
       {tab === "images" ? <ImageSetup {...ui} /> : null}
       {showArtifactSource && tab === "sources" ? (
@@ -550,6 +579,8 @@ export function ManagementConsole({
           principal={principal}
           onCredentialIssued={onCredentialIssued}
           connected={connected}
+          onUnauthorized={onUnauthorized}
+          onCommandFailed={commandFailed}
         />
       ) : null}
     </section>

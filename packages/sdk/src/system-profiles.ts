@@ -5,8 +5,9 @@ import {
   type SystemProfileScope,
   type SystemProfileSettings,
 } from "@hitchlet/contracts/lease-monitoring";
-import { randomKey } from "./request.js";
-import type { HttpTransport } from "./transport.js";
+import { parseResponse } from "./response.js";
+import { randomKey, readRequest } from "./request.js";
+import { queryString, type HttpTransport } from "./transport.js";
 
 /** Administrator access to the Ubuntu system or to its registered Docker daemon. */
 export class SystemProfilesClient {
@@ -14,7 +15,7 @@ export class SystemProfilesClient {
 
   public status(scope: SystemProfileScope, id: string) {
     return this.http.request(this.path(scope, id), "GET", undefined, (value) =>
-      SystemProfileStatusSchema.parse(value),
+      parseResponse(SystemProfileStatusSchema, value),
     );
   }
 
@@ -26,8 +27,8 @@ export class SystemProfilesClient {
     return this.http.request(
       this.path(scope, id),
       "PUT",
-      SystemProfileSettingsSchema.parse(settings),
-      (value) => SystemProfileStatusSchema.parse(value),
+      readRequest(SystemProfileSettingsSchema, settings),
+      (value) => parseResponse(SystemProfileStatusSchema, value),
       { key: randomKey(), retry: false },
     );
   }
@@ -38,15 +39,11 @@ export class SystemProfilesClient {
     since: number,
     until: number,
   ) {
-    const query = new URLSearchParams({
-      since: String(since),
-      until: String(until),
-    });
     return this.http.request(
-      this.path(scope, id) + "/samples?" + query.toString(),
+      this.path(scope, id) + "/samples" + queryString({ since, until }),
       "GET",
       undefined,
-      (value) => LeaseMonitoringHistorySchema.parse(value),
+      (value) => parseResponse(LeaseMonitoringHistorySchema, value),
     );
   }
 

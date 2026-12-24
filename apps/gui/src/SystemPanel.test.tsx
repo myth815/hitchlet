@@ -98,3 +98,105 @@ it("delivers a rotated credential once in memory and stops writes while its old 
     [...element.querySelectorAll("button")].every((button) => button.disabled),
   ).toBe(true);
 });
+
+type AdminHealth = Awaited<ReturnType<HitchletClient["admin"]["systemHealth"]>>;
+type AdminCredential = Awaited<
+  ReturnType<HitchletClient["admin"]["credentials"]>
+>[number];
+
+const adminHealth = (): AdminHealth => ({
+  admission: "paused",
+  reason: "review",
+  version: 1,
+  disk: {
+    availableMiB: 5000,
+    lowWaterMiB: 1024,
+    reserveMiB: 128,
+    observedAtMs: 1,
+  },
+  recoveryRequired: false,
+  recovery: null,
+  runtimeDisks: [],
+  offlineLeaseEnforcement: "unsupported",
+});
+
+const adminCredential = (tokenPrefix: string): AdminCredential => ({
+  credentialId: "credential",
+  consumerId: "admin",
+  consumerName: "Administrator",
+  tokenPrefix,
+  status: "active",
+  createdAtMs: 1,
+  expiresAtMs: null,
+  lastUsedAtMs: null,
+});
+
+async function openDetails(element: HTMLElement) {
+  await act(async () => {
+    const details = element.querySelector("details")!;
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+  });
+}
+
+it("clears previous session metadata when the client changes", async () => {
+  const first = new HitchletClient("https://controller.test");
+  vi.spyOn(first.admin, "systemHealth").mockResolvedValue(adminHealth());
+  vi.spyOn(first.admin, "backups").mockResolvedValue([]);
+  vi.spyOn(first.admin, "credentials").mockResolvedValue([
+    adminCredential("old-prefix"),
+  ]);
+  const second = new HitchletClient("https://controller.test");
+  let resolveHealth!: (value: AdminHealth) => void;
+  const healthRead = new Promise<AdminHealth>((resolve) => {
+    resolveHealth = resolve;
+  });
+  vi.spyOn(second.admin, "systemHealth").mockImplementation(() => healthRead);
+  vi.spyOn(second.admin, "backups").mockResolvedValue([]);
+  vi.spyOn(second.admin, "credentials").mockResolvedValue([
+    adminCredential("new-prefix"),
+  ]);
+  const element = document.createElement("div");
+  document.body.append(element);
+  const root = createRoot(element);
+  roots.push(root);
+  await act(async () => root.render(<SystemPanel client={first} canWrite />));
+  await openDetails(element);
+  expect(element.textContent).toContain("old-prefix");
+  await act(async () => root.render(<SystemPanel client={second} canWrite />));
+  expect(element.textContent).not.toContain("old-prefix");
+  expect(element.textContent).toContain("尚未读取");
+  await act(async () => resolveHealth(adminHealth()));
+  expect(element.textContent).toContain("new-prefix");
+  expect(element.textContent).not.toContain("old-prefix");
+});
+
+it("ignores a previous session's in-flight refresh after the client changes", async () => {
+  const first = new HitchletClient("https://controller.test");
+  let resolveHealth!: (value: AdminHealth) => void;
+  const healthRead = new Promise<AdminHealth>((resolve) => {
+    resolveHealth = resolve;
+  });
+  vi.spyOn(first.admin, "systemHealth").mockImplementation(() => healthRead);
+  vi.spyOn(first.admin, "backups").mockResolvedValue([]);
+  vi.spyOn(first.admin, "credentials").mockResolvedValue([
+    adminCredential("old-prefix"),
+  ]);
+  const second = new HitchletClient("https://controller.test");
+  vi.spyOn(second.admin, "systemHealth").mockResolvedValue(adminHealth());
+  vi.spyOn(second.admin, "backups").mockResolvedValue([]);
+  vi.spyOn(second.admin, "credentials").mockResolvedValue([
+    adminCredential("new-prefix"),
+  ]);
+  const element = document.createElement("div");
+  document.body.append(element);
+  const root = createRoot(element);
+  roots.push(root);
+  await act(async () => root.render(<SystemPanel client={first} canWrite />));
+  await openDetails(element);
+  await act(async () => root.render(<SystemPanel client={second} canWrite />));
+  expect(element.textContent).toContain("new-prefix");
+  await act(async () => resolveHealth(adminHealth()));
+  expect(element.textContent).toContain("new-prefix");
+  expect(element.textContent).not.toContain("old-prefix");
+});

@@ -12,7 +12,8 @@ import {
   RemoteTargetsSchema,
   type OpenRemoteSession,
 } from "@hitchlet/contracts";
-import { randomKey } from "./request.js";
+import { parseResponse } from "./response.js";
+import { randomKey, readRequest } from "./request.js";
 import type { HttpTransport } from "./transport.js";
 
 const path = "/v1/remote/sessions";
@@ -22,22 +23,23 @@ export class RemoteClient {
 
   targets() {
     return this.http.request("/v1/remote/targets", "GET", undefined, (body) =>
-      RemoteTargetsSchema.parse(body),
+      parseResponse(RemoteTargetsSchema, body),
     );
   }
 
   open(input: OpenRemoteSession) {
+    const request = readRequest(OpenRemoteSessionSchema, input);
     return this.http.request(
       path,
       "POST",
-      OpenRemoteSessionSchema.parse(input),
-      (body) => RemoteSessionSchema.parse(body),
+      request,
+      (body) => parseResponse(RemoteSessionSchema, body),
       {
         key: randomKey(),
         retry: false,
-        ...(input.desktop
+        ...(request.desktop
           ? { timeoutMilliseconds: 540000 }
-          : input.kind === "lease" && input.protocol === "ssh"
+          : request.kind === "lease" && request.protocol === "ssh"
             ? { timeoutMilliseconds: 270000 }
             : {}),
       },
@@ -49,46 +51,40 @@ export class RemoteClient {
   }
 
   desktopConfiguration(machineId: string) {
-    return this.http.request(
-      "/v1/admin/devices/" + encodeURIComponent(machineId) + "/remote-desktop",
-      "GET",
-      undefined,
-      (body) => ConfiguredDesktopSchema.parse(body),
+    return this.http.request(desktopPath(machineId), "GET", undefined, (body) =>
+      parseResponse(ConfiguredDesktopSchema, body),
     );
   }
 
   enableDesktop(machineId: string, desktop?: DesktopPack) {
     return this.http.request(
-      "/v1/admin/devices/" + encodeURIComponent(machineId) + "/remote-desktop",
+      desktopPath(machineId),
       "POST",
-      EnableRemoteDesktopSchema.parse({ desktop }),
-      (body) => RemoteDesktopStatusSchema.parse(body),
+      readRequest(EnableRemoteDesktopSchema, { desktop }),
+      (body) => parseResponse(RemoteDesktopStatusSchema, body),
       { key: randomKey(), retry: false, timeoutMilliseconds: 250000 },
     );
   }
 
   disableDesktop(machineId: string, desktop: DesktopPack) {
     const query = new URLSearchParams(
-      DisableRemoteDesktopSchema.parse({ desktop }),
+      readRequest(DisableRemoteDesktopSchema, { desktop }),
     );
     return this.http.request(
-      "/v1/admin/devices/" +
-        encodeURIComponent(machineId) +
-        "/remote-desktop?" +
-        query,
+      desktopPath(machineId) + "?" + query,
       "DELETE",
       undefined,
-      (body) => ConfiguredDesktopSchema.parse(body),
+      (body) => parseResponse(ConfiguredDesktopSchema, body),
       { retry: false },
     );
   }
 
   leaseServices(ticketId: string) {
     return this.http.request(
-      "/v1/tickets/" + encodeURIComponent(ticketId) + "/remote-services",
+      leaseServicesPath(ticketId),
       "GET",
       undefined,
-      (body) => LeaseRemoteStatusSchema.parse(body),
+      (body) => parseResponse(LeaseRemoteStatusSchema, body),
     );
   }
 
@@ -99,10 +95,10 @@ export class RemoteClient {
     desktop?: DesktopPack,
   ) {
     return this.http.request(
-      "/v1/tickets/" + encodeURIComponent(ticketId) + "/remote-services",
+      leaseServicesPath(ticketId),
       "PUT",
-      LeaseRemoteChangeSchema.parse({ protocol, enabled, desktop }),
-      (body) => LeaseRemoteStatusSchema.parse(body),
+      readRequest(LeaseRemoteChangeSchema, { protocol, enabled, desktop }),
+      (body) => parseResponse(LeaseRemoteStatusSchema, body),
       { key: randomKey(), retry: false, timeoutMilliseconds: 270000 },
     );
   }
@@ -116,4 +112,14 @@ export class RemoteClient {
       { retry: false, allowEmptyResponse: true },
     );
   }
+}
+
+function desktopPath(machineId: string): string {
+  return (
+    "/v1/admin/devices/" + encodeURIComponent(machineId) + "/remote-desktop"
+  );
+}
+
+function leaseServicesPath(ticketId: string): string {
+  return "/v1/tickets/" + encodeURIComponent(ticketId) + "/remote-services";
 }

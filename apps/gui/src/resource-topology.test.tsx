@@ -53,6 +53,76 @@ function resource(
   };
 }
 
+/** Builds one inventory machine view for topology workspace tests. */
+function machineView(
+  dependencyTree: TreeEntry[],
+  overrides: Partial<Machine> = {},
+): Machine {
+  const host = dependencyTree.find((entry) => entry.kind === "machine");
+  return {
+    machineId: host?.id ?? machineId,
+    name: host?.name ?? "Host",
+    source: "local",
+    cloudAccountId: null,
+    usageMode: "dedicated",
+    admission: "enabled",
+    version: 1,
+    humanPresence: "unknown",
+    deviceBindingRequired: false,
+    deviceEnrollmentId: null,
+    budget: {},
+    available: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
+    capacity: resources,
+    systemReserve: resources,
+    physicalUsage: resources,
+    workloadUsage: resources,
+    holds: [],
+    dependencyTree,
+    canAdmitTenants: true,
+    disabledReasons: [],
+    nodes: [],
+    ...overrides,
+  };
+}
+
+/** Builds one authoritative environment view scoped to the requested target. */
+function environmentView(
+  id: string,
+  machineId: string,
+  nodeId: string,
+): EnvironmentView {
+  const at = "2026-12-06T12:00:00.000Z";
+  return {
+    id,
+    name: "Environment",
+    kind: "tenant",
+    environmentType: "container",
+    ticketId: "62b33d2d-f7f0-4bdf-9363-399a699b2e93",
+    ticketConsumerId: tenantA,
+    ticketPhase: "ready",
+    parentEnvironmentId: null,
+    machineId,
+    nodeId,
+    poolId: childPoolId,
+    runtimeId: null,
+    provider: "docker",
+    architecture: "amd64",
+    guestOs: "linux",
+    generation: 1,
+    desiredState: "present",
+    observedState: "running",
+    cleanupStatus: "pending",
+    drainRequested: false,
+    createdAt: at,
+    updatedAt: at,
+    lease: null,
+    resources: null,
+    networkMode: null,
+    latestOperation: null,
+    storage: [],
+  };
+}
+
 /** Mounts a console component and flushes its initial requests. */
 async function mount(element: ReactNode): Promise<HTMLDivElement> {
   const host = document.createElement("div");
@@ -1861,4 +1931,256 @@ it("retires the open device and scopes offline fallback to that archived device"
       '[data-resource-id="' + machineId + '"][data-resource-kind]',
     ),
   ).toHaveLength(1);
+});
+
+it("links host environment creation to each verified engine node by identity", async () => {
+  const host: TreeEntry = {
+    ...resource("machine", machineId, "Ubuntu host", null),
+    runtime: {
+      kind: "os",
+      os: "linux",
+      architecture: "amd64",
+      release: "Ubuntu 24.04 LTS",
+    },
+  };
+  const pool = resource("pool", childPoolId, "Root pool", host.key);
+  const docker: TreeEntry = {
+    ...resource("node", runtimeId, "Docker", pool.key),
+    runtime: {
+      kind: "docker-engine",
+      provider: "docker",
+      connection: "verified",
+      distribution: "Colima",
+    },
+  };
+  const vmNodeId = "d2f4a9c8-3d7e-4a36-9b1c-2f9b4f4f7a10";
+  const hyperv: TreeEntry = {
+    ...resource("node", vmNodeId, "Hyper-V", pool.key),
+    runtime: {
+      kind: "virtual-machine-engine",
+      provider: "hyperv",
+      connection: "verified",
+    },
+  };
+  // Another resource kind reusing an engine ID must not hide that engine.
+  const decoy = resource(
+    "allocation",
+    runtimeId,
+    "Same-id allocation row",
+    pool.key,
+    "tenant",
+  );
+  const dependencyTree = [host, pool, decoy, docker, hyperv];
+  const machine = machineView(dependencyTree, {
+    nodes: [
+      {
+        id: runtimeId,
+        name: docker.name,
+        admission: "enabled",
+        observedHealth: "healthy",
+        poolId: childPoolId,
+        parentAllocationId: null,
+        dependencies: [host.key, pool.key],
+        version: 1,
+        canAdmit: true,
+        disabledReasons: [],
+        available: resources,
+      },
+      {
+        id: vmNodeId,
+        name: hyperv.name,
+        admission: "enabled",
+        observedHealth: "healthy",
+        poolId: childPoolId,
+        parentAllocationId: null,
+        dependencies: [host.key, pool.key],
+        version: 1,
+        canAdmit: true,
+        disabledReasons: [],
+        available: resources,
+      },
+    ],
+  });
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+    fetch: async (): Promise<Response> => new Response(null, { status: 503 }),
+  });
+  vi.spyOn(client.admin, "machines").mockResolvedValue([machine]);
+  vi.spyOn(client.admin.inventory, "cloudAccounts").mockResolvedValue({
+    credentialsAvailable: true,
+    accounts: [],
+    providers: [],
+  });
+  vi.spyOn(client.admin.inventory, "hostRetirements").mockResolvedValue([]);
+  window.history.replaceState(
+    null,
+    "",
+    "/environments?resource=machine:" + machineId,
+  );
+  const view = await mount(
+    <TopologyWorkspace
+      client={client}
+      route={workspaceRoute(window.location)}
+      navigate={vi.fn()}
+      connection="connected"
+      canWrite
+      refreshRevision={0}
+      onUnauthorized={vi.fn()}
+    />,
+  );
+  const config = [
+    ...view.querySelectorAll<HTMLButtonElement>(
+      '.resource-inspector [role="tab"]',
+    ),
+  ].find((button) => button.textContent === "配置")!;
+  await act(async () => config.click());
+  const links = Array.from(
+    view.querySelectorAll<HTMLAnchorElement>(".resource-inspector a"),
+  ).filter((link) => link.textContent?.startsWith("创建"));
+  expect(links.map((link) => link.textContent)).toEqual([
+    "创建 Docker 容器",
+    "创建虚拟机",
+  ]);
+  expect(links.map((link) => link.getAttribute("href"))).toEqual([
+    `/environments?view=acquire&nodeId=${runtimeId}&kind=container`,
+    `/environments?view=acquire&nodeId=${vmNodeId}&kind=vm`,
+  ]);
+});
+
+it("inspects a validation allocation without reading an environment identity", async () => {
+  const host: TreeEntry = {
+    ...resource("machine", machineId, "Ubuntu host", null),
+    runtime: {
+      kind: "os",
+      os: "linux",
+      architecture: "amd64",
+      release: "Ubuntu 24.04 LTS",
+    },
+  };
+  const pool = resource("pool", childPoolId, "Root pool", host.key);
+  const docker = resource("node", runtimeId, "Docker", pool.key);
+  const validationId = "8f6f2f4a-6e1c-4d3e-9f7e-5b8f0a1c2d3e";
+  const validation: TreeEntry = {
+    ...resource(
+      "allocation",
+      validationId,
+      "Image validation",
+      docker.key,
+      "validation",
+    ),
+    status: {
+      kind: "container",
+      phase: "running",
+      state: ResourceNodeState.Running,
+    },
+  };
+  const machine = machineView([host, pool, docker, validation]);
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+    fetch: async (): Promise<Response> => new Response(null, { status: 503 }),
+  });
+  vi.spyOn(client.admin, "machines").mockResolvedValue([machine]);
+  vi.spyOn(client.admin.inventory, "cloudAccounts").mockResolvedValue({
+    credentialsAvailable: true,
+    accounts: [],
+    providers: [],
+  });
+  const environmentRead = vi.spyOn(client.environments, "get");
+  window.history.replaceState(
+    null,
+    "",
+    `/environments?resource=allocation:${validationId}`,
+  );
+  const view = await mount(
+    <TopologyWorkspace
+      client={client}
+      route={workspaceRoute(window.location)}
+      navigate={vi.fn()}
+      connection="connected"
+      canWrite={false}
+      refreshRevision={0}
+      onUnauthorized={vi.fn()}
+    />,
+  );
+  expect(environmentRead).not.toHaveBeenCalled();
+  expect(view.querySelector(".workbench-detail h2")?.textContent).toBe("容器");
+  expect(view.textContent).toContain(validationId);
+  expect(view.textContent).not.toContain("正在读取环境状态");
+  expect(view.textContent).not.toContain("打开环境详情");
+  const tickets = [
+    ...view.querySelectorAll<HTMLButtonElement>(
+      '.resource-inspector [role="tab"]',
+    ),
+  ].find((button) => button.textContent === "Ticket")!;
+  await act(async () => tickets.click());
+  expect(view.textContent).toContain("这个资源没有可查看的关联 Ticket。");
+});
+
+it("rejects environment details addressed to another node", async () => {
+  const host: TreeEntry = {
+    ...resource("machine", machineId, "Ubuntu host", null),
+    runtime: {
+      kind: "os",
+      os: "linux",
+      architecture: "amd64",
+      release: "Ubuntu 24.04 LTS",
+    },
+  };
+  const pool = resource("pool", childPoolId, "Root pool", host.key);
+  const docker: TreeEntry = {
+    ...resource("node", runtimeId, "Docker", pool.key),
+    runtime: {
+      kind: "docker-engine",
+      provider: "docker",
+      connection: "verified",
+    },
+  };
+  const allocationId = "f4a7e6b0-2f0d-4d6e-9a8b-7c9d0e1f2a3b";
+  const allocation = resource(
+    "allocation",
+    allocationId,
+    "Tenant container",
+    docker.key,
+    "tenant",
+  );
+  const machine = machineView([host, pool, docker, allocation]);
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+    fetch: async (): Promise<Response> => new Response(null, { status: 503 }),
+  });
+  vi.spyOn(client.admin, "machines").mockResolvedValue([machine]);
+  vi.spyOn(client.admin.inventory, "cloudAccounts").mockResolvedValue({
+    credentialsAvailable: true,
+    accounts: [],
+    providers: [],
+  });
+  const environmentRead = vi
+    .spyOn(client.environments, "get")
+    .mockResolvedValue(
+      environmentView(
+        allocationId,
+        machineId,
+        "0d1f2e3a-4b5c-4d6e-8f7a-9b0c1d2e3f40",
+      ),
+    );
+  window.history.replaceState(
+    null,
+    "",
+    `/environments?resource=allocation:${allocationId}`,
+  );
+  const view = await mount(
+    <TopologyWorkspace
+      client={client}
+      route={workspaceRoute(window.location)}
+      navigate={vi.fn()}
+      connection="connected"
+      canWrite={false}
+      refreshRevision={0}
+      onUnauthorized={vi.fn()}
+    />,
+  );
+  expect(environmentRead).toHaveBeenCalledWith(allocationId);
+  expect(view.textContent).toContain("无法确认该环境与所选节点的关联。");
+  expect(view.textContent).not.toContain("打开环境详情");
+  expect(view.querySelector(".workbench-detail h2")?.textContent).toBe("容器");
 });

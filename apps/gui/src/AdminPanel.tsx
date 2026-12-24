@@ -10,6 +10,7 @@ import {
   type AdminValidationHistoryItem,
   type StorageRequest,
 } from "@hitchlet/sdk";
+import { managementOutcomeUnknown } from "./ManagementUI.js";
 
 type AdminClient = HitchletClient["admin"];
 type NodeView = Awaited<ReturnType<AdminClient["nodes"]>>[number];
@@ -54,11 +55,15 @@ export function AdminPanel({
   principal,
   onCredentialIssued,
   connected = true,
+  onUnauthorized,
+  onCommandFailed,
 }: {
   client: HitchletClient;
   principal: AuthenticatedPrincipal;
   onCredentialIssued?: (token: string) => void;
   connected?: boolean;
+  onUnauthorized?: ((error: ComputeClientError) => void) | undefined;
+  onCommandFailed?: ((key: string, error: unknown) => void) | undefined;
 }) {
   const canRead =
     principal.role === "admin" &&
@@ -106,6 +111,14 @@ export function AdminPanel({
   const [busy, setBusy] = React.useState(false);
   const actionInFlight = React.useRef(false);
   const lifecycle = React.useRef(0);
+  const reportError = React.useCallback(
+    (cause: unknown) => {
+      if (cause instanceof ComputeClientError && cause.statusCode === 401)
+        onUnauthorized?.(cause);
+      setError(errorMessage(cause));
+    },
+    [onUnauthorized],
+  );
   const previousConsumerId = React.useRef(principal.consumerId);
   const selectedRunVersionId = React.useRef("");
   const selectedSummary = versions.find(
@@ -235,13 +248,13 @@ export function AdminPanel({
         setError("");
       })
       .catch((cause: unknown) => {
-        if (!cancelled()) setError(errorMessage(cause));
+        if (!cancelled()) reportError(cause);
       });
     return () => {
       active = false;
       lifecycle.current += 1;
     };
-  }, [canRead, client, principal.consumerId]);
+  }, [canRead, client, principal.consumerId, reportError]);
 
   React.useEffect(() => {
     if (!selectedSummary) {
@@ -280,7 +293,7 @@ export function AdminPanel({
         }
       })
       .catch((cause: unknown) => {
-        if (!cancelled()) setError(errorMessage(cause));
+        if (!cancelled()) reportError(cause);
       });
     return () => {
       active = false;
@@ -288,6 +301,7 @@ export function AdminPanel({
   }, [
     client,
     refreshRuns,
+    reportError,
     selectedSummary?.entityVersion,
     selectedSummary?.id,
     selectedSummary?.status,
@@ -305,7 +319,7 @@ export function AdminPanel({
     const cancelled = () => !active || epoch !== lifecycle.current;
     void refreshAliases(selectedSummary.imageId, cancelled).catch(
       (cause: unknown) => {
-        if (!cancelled()) setError(errorMessage(cause));
+        if (!cancelled()) reportError(cause);
       },
     );
     return () => {
@@ -313,6 +327,7 @@ export function AdminPanel({
     };
   }, [
     refreshAliases,
+    reportError,
     selectedSummary?.imageId,
     selectedSummary?.status,
     targetRefresh,
@@ -347,7 +362,7 @@ export function AdminPanel({
       } catch (cause) {
         if (!cancelled()) {
           setRunsLoaded(false);
-          setError(errorMessage(cause));
+          reportError(cause);
         }
       } finally {
         running = false;
@@ -359,12 +374,19 @@ export function AdminPanel({
       active = false;
       window.clearInterval(timer);
     };
-  }, [client, selectedRunId, selectedRunIsActive, selectedSummary?.id]);
+  }, [
+    client,
+    reportError,
+    selectedRunId,
+    selectedRunIsActive,
+    selectedSummary?.id,
+  ]);
 
   async function runAction(
-    action: (isCancelled: () => boolean) => Promise<void>,
+    action: (isCancelled: () => boolean, key: string) => Promise<void>,
   ) {
     if (!canWrite || actionInFlight.current) return;
+    const key = crypto.randomUUID();
     actionInFlight.current = true;
     setBusy(true);
     setError("");
@@ -372,18 +394,19 @@ export function AdminPanel({
     const epoch = lifecycle.current;
     const cancelled = () => epoch !== lifecycle.current;
     try {
-      await action(cancelled);
+      await action(cancelled, key);
     } catch (cause) {
-      if (!cancelled()) setError(errorMessage(cause));
+      onCommandFailed?.(key, cause);
+      if (!cancelled()) reportError(cause);
     } finally {
       actionInFlight.current = false;
-      if (!cancelled()) setBusy(false);
+      setBusy(false);
     }
   }
 
   async function schedule() {
     if (!canValidate || !selectedSummary || !detailArtifacts[0]) return;
-    await runAction(async (isCancelled) => {
+    await runAction(async (isCancelled, key) => {
       let receipt;
       try {
         receipt = await client.admin.scheduleValidation(
@@ -410,24 +433,33 @@ export function AdminPanel({
             },
             deadlineSeconds: Number(deadline),
           },
-          crypto.randomUUID(),
+          key,
           isCancelled,
         );
       } catch (cause) {
-        if (
-          cause instanceof ComputeClientError &&
-          cause.code === "NETWORK_RESULT_UNKNOWN"
-        ) {
-          const history = await client.admin.validationHistory(
-            selectedSummary.id,
-            isCancelled,
-          );
+        if (managementOutcomeUnknown(cause)) {
           if (!isCancelled()) {
-            setRuns(history);
-            setSelectedRunId("");
-            setStatus(
-              "验证请求结果未知，已刷新validationHistory。请先从历史中检查原run；本页面不会自动重发或新建验证。",
-            );
+            try {
+              const history = await client.admin.validationHistory(
+                selectedSummary.id,
+                isCancelled,
+              );
+              if (!isCancelled()) {
+                setRuns(history);
+                setRunsLoaded(true);
+                setSelectedRunId("");
+                setStatus(
+                  "验证请求结果未知，已刷新validationHistory。请先从历史中检查原run；本页面不会自动重发或新建验证。",
+                );
+              }
+            } catch (refreshCause) {
+              if (!isCancelled()) {
+                setStatus(
+                  "验证请求结果未知；刷新validationHistory失败。请先检查原回执或原验证记录，本页面不会自动重发或新建验证。",
+                );
+                reportError(refreshCause);
+              }
+            }
           }
           return;
         }
@@ -447,21 +479,27 @@ export function AdminPanel({
 
   async function publish() {
     if (!selectedSummary || !selectedRun || !canPublish) return;
-    await runAction(async (isCancelled) => {
+    await runAction(async (isCancelled, key) => {
       let receipt;
       try {
         receipt = await client.admin.publish(
           selectedSummary.id,
           selectedSummary.entityVersion,
-          crypto.randomUUID(),
+          key,
           isCancelled,
         );
       } catch (cause) {
         if (
           cause instanceof ComputeClientError &&
           [409, 412].includes(cause.statusCode ?? 0)
-        )
-          await refreshVersions(isCancelled);
+        ) {
+          try {
+            await refreshVersions(isCancelled);
+          } catch (refreshCause) {
+            onCommandFailed?.(key, cause);
+            throw refreshCause;
+          }
+        }
         throw cause;
       }
       if (isCancelled()) return;
@@ -482,7 +520,7 @@ export function AdminPanel({
       return;
     const current = aliases.find((alias) => alias.alias === aliasName.trim());
     if (!aliasesLoaded) return;
-    await runAction(async (isCancelled) => {
+    await runAction(async (isCancelled, key) => {
       let receipt;
       try {
         receipt = await client.admin.setAlias(
@@ -490,15 +528,21 @@ export function AdminPanel({
           aliasName.trim(),
           selectedSummary.id,
           current?.version ?? 0,
-          crypto.randomUUID(),
+          key,
           isCancelled,
         );
       } catch (cause) {
         if (
           cause instanceof ComputeClientError &&
           [409, 412].includes(cause.statusCode ?? 0)
-        )
-          await refreshAliases(selectedSummary.imageId, isCancelled);
+        ) {
+          try {
+            await refreshAliases(selectedSummary.imageId, isCancelled);
+          } catch (refreshCause) {
+            onCommandFailed?.(key, cause);
+            throw refreshCause;
+          }
+        }
         throw cause;
       }
       if (isCancelled()) return;
@@ -527,7 +571,7 @@ export function AdminPanel({
           onClick={() =>
             void refreshVersions(() => false)
               .then(() => setTargetRefresh((value) => value + 1))
-              .catch((cause) => setError(errorMessage(cause)))
+              .catch((cause) => reportError(cause))
           }
         >
           刷新管理数据 ↻

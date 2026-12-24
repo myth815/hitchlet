@@ -49,12 +49,12 @@ export function DeviceBudgetSettings({
   const [devices, setDevices] = React.useState<TopologyMachine[]>([]);
   const [selected, setSelected] = React.useState("");
   const shared = machine.usageMode === "shared";
-  const run = async (action: () => Promise<unknown>) => {
+  const run = async (action: () => Promise<unknown>, refresh = true) => {
     setBusy(true);
     setError("");
     try {
       await action();
-      await onRefresh();
+      if (refresh) await onRefresh();
     } catch (error) {
       setError(managementError(error));
     } finally {
@@ -91,24 +91,30 @@ export function DeviceBudgetSettings({
           onSubmit={(event) => {
             event.preventDefault();
             const data = new FormData(event.currentTarget);
-            void run(async () => {
+            try {
               const maximum = readAmounts(data, "maximum");
               const attendedMaximum = shared
                 ? readAmounts(data, "attendedMaximum")
                 : machine.budget.attendedMaximum;
               const systemReserve = readAmounts(data, "systemReserve")!;
-              await client.admin.updateMachineBudget(machine.machineId, {
-                expectedVersion: machine.version,
-                budget: {
-                  ...(maximum ? { maximum } : {}),
-                  ...(attendedMaximum ? { attendedMaximum } : {}),
-                  blockWhileInUse: shared
-                    ? data.has("blockWhileInUse")
-                    : (machine.budget.blockWhileInUse ?? false),
-                },
-                systemReserve,
+              void run(async () => {
+                await client.admin.updateMachineBudget(machine.machineId, {
+                  expectedVersion: machine.version,
+                  budget: {
+                    ...(maximum ? { maximum } : {}),
+                    ...(attendedMaximum ? { attendedMaximum } : {}),
+                    blockWhileInUse: shared
+                      ? data.has("blockWhileInUse")
+                      : (machine.budget.blockWhileInUse ?? false),
+                  },
+                  systemReserve,
+                });
               });
-            });
+            } catch (error) {
+              setError(
+                error instanceof Error ? error.message : managementError(error),
+              );
+            }
           }}
         >
           {group("systemReserve", "系统保留", machine.systemReserve)}
@@ -151,7 +157,7 @@ export function DeviceBudgetSettings({
                       item.machineId !== machine.machineId,
                   ),
                 );
-              })
+              }, false)
             }
           >
             选择已登记的 Go 设备

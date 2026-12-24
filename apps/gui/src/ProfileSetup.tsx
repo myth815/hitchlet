@@ -39,26 +39,76 @@ export function ProfileSetup({
       "trusted_nat",
     ),
     [egress, setEgress] = React.useState<
-      { cidr: string; protocol: "tcp" | "udp"; ports: string }[]
+      {
+        cidr: string;
+        protocol: "tcp" | "udp";
+        ports: string;
+        destinationScope?: "forward" | "host";
+      }[]
     >([]),
     [protocol, setProtocol] = React.useState<"local" | "nfs" | "smb">("local"),
     [sourceRef, setSource] = React.useState(""),
     [subpaths, setSubpaths] = React.useState("workspace"),
     [readWrite, setReadWrite] = React.useState(false),
-    [secretRef, setSecret] = React.useState("");
+    [secretRef, setSecret] = React.useState(""),
+    [ipv6, setIpv6] = React.useState<"disabled" | "verified_equivalent">(
+      "disabled",
+    ),
+    [dockerMode, setDockerMode] = React.useState<
+      "bridge" | "filtered" | undefined
+    >(undefined);
   const profiles =
       kind === "network" ? snapshot.data?.networks : snapshot.data?.storage,
     profile = profiles?.find((p) => p.id === selected);
+  const resetNetworkFields = () => {
+    setTartMode("trusted_nat");
+    setIngress("");
+    setEgress([]);
+    setIpv6("disabled");
+    setDockerMode(undefined);
+  };
+  const resetStorageFields = () => {
+    setProtocol("local");
+    setSource("");
+    setSubpaths("workspace");
+    setReadWrite(false);
+    setSecret("");
+  };
+  const resetFields = () => {
+    setName("");
+    setConsumers([]);
+    resetNetworkFields();
+    resetStorageFields();
+  };
   const select = (id: string) => {
     setSelected(id);
     const p = profiles?.find((p) => p.id === id);
     setEditVersion(p?.version ?? null);
+    setName(p?.name ?? "");
+    setConsumers([]);
+    resetNetworkFields();
+    resetStorageFields();
     if (!p) return;
-    setName(p.name);
+    if (kind === "storage") {
+      setProtocol(
+        p.protocol === "nfs" || p.protocol === "smb" ? p.protocol : "local",
+      );
+      setSecret(p.secretVersionRef ?? "");
+    }
     const config = p.config;
     if (!config) return;
     if (kind === "network") {
       setTartMode(config.tartMode === "isolated" ? "isolated" : "trusted_nat");
+      setDockerMode(
+        config.dockerMode === "bridge" || config.dockerMode === "filtered"
+          ? config.dockerMode
+          : undefined,
+      );
+      setIpv6(
+        config.ipv6 === "verified_equivalent"
+          ? "verified_equivalent"
+          : "disabled",
+      );
       const sources = config.allowedIngressSourceCidrs;
       if (Array.isArray(sources))
         setIngress(
@@ -81,15 +131,17 @@ export function ProfileSetup({
                     cidr: r.cidr,
                     protocol: r.protocol,
                     ports: r.ports.join(","),
+                    ...("destinationScope" in r &&
+                    (r.destinationScope === "forward" ||
+                      r.destinationScope === "host")
+                      ? { destinationScope: r.destinationScope }
+                      : {}),
                   },
                 ]
               : [],
           ),
         );
     } else {
-      setProtocol(
-        p.protocol === "nfs" || p.protocol === "smb" ? p.protocol : "local",
-      );
       setSource(typeof config.sourceRef === "string" ? config.sourceRef : "");
       setSubpaths(
         Array.isArray(config.allowedSubpaths)
@@ -100,19 +152,22 @@ export function ProfileSetup({
         Array.isArray(config.allowedModes) &&
           config.allowedModes.includes("read_write"),
       );
-      setSecret(p.secretVersionRef ?? "");
     }
   };
   const save = async (key: string) => {
     const policy = {
         tartMode,
+        ...(dockerMode ? { dockerMode } : {}),
         allowedEgress: egress.map((r) => ({
           cidr: r.cidr,
           protocol: r.protocol,
           ports: lines(r.ports).map(Number),
+          ...(r.destinationScope
+            ? { destinationScope: r.destinationScope }
+            : {}),
         })),
         allowedIngressSourceCidrs: lines(ingress),
-        ipv6: "disabled" as const,
+        ipv6,
       },
       config = {
         sourceRef,
@@ -121,35 +176,40 @@ export function ProfileSetup({
           ? ["read_only" as const, "read_write" as const]
           : ["read_only" as const],
       };
-    if (kind === "network")
-      return profile
-        ? client.admin.inventory.reviseNetwork(
-            profile.id,
-            { policy },
-            editVersion ?? profile.version,
-            key,
-          )
-        : client.admin.inventory.createNetwork(
-            { name, policy, authorizedConsumerIds: consumers },
-            key,
-          );
-    return profile
-      ? client.admin.inventory.reviseStorage(
-          profile.id,
-          { protocol, config, secretVersionRef: secretRef || null },
-          editVersion ?? profile.version,
-          key,
-        )
-      : client.admin.inventory.createStorage(
-          {
-            name,
-            protocol,
-            config,
-            secretVersionRef: secretRef || null,
-            authorizedConsumerIds: consumers,
-          },
+    if (kind === "network") {
+      if (!profile)
+        return client.admin.inventory.createNetwork(
+          { name, policy, authorizedConsumerIds: consumers },
           key,
         );
+      const receipt = await client.admin.inventory.reviseNetwork(
+        profile.id,
+        { policy },
+        editVersion ?? profile.version,
+        key,
+      );
+      setEditVersion(receipt.version);
+      return receipt;
+    }
+    if (!profile)
+      return client.admin.inventory.createStorage(
+        {
+          name,
+          protocol,
+          config,
+          secretVersionRef: secretRef || null,
+          authorizedConsumerIds: consumers,
+        },
+        key,
+      );
+    const receipt = await client.admin.inventory.reviseStorage(
+      profile.id,
+      { protocol, config, secretVersionRef: secretRef || null },
+      editVersion ?? profile.version,
+      key,
+    );
+    setEditVersion(receipt.version);
+    return receipt;
   };
   return (
     <section aria-label="配置授权Profile">
@@ -184,6 +244,8 @@ export function ProfileSetup({
             onChange={(e) => {
               setKind(e.target.value as typeof kind);
               setSelected("");
+              setEditVersion(null);
+              resetFields();
             }}
           >
             <option value="network">网络</option>
@@ -270,8 +332,7 @@ export function ProfileSetup({
                 />
               </label>
               <p>
-                IPv6 使用
-                disabled；规则默认拒绝，明确列出需要的出站目的地址和数据端口，平台管理保护基线始终优先。
+                {`IPv6 使用 ${ipv6}；规则默认拒绝，明确列出需要的出站目的地址和数据端口，平台管理保护基线始终优先。`}
               </p>
               {egress.map((r, i) => (
                 <div className="admin-grid" key={i}>

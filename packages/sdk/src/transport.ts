@@ -1,9 +1,8 @@
 import {
   ApiErrorResponseSchema,
-  ResourceEventSchema,
   consumerTicketContractHeader,
-  type ResourceEvent,
   type ApiErrorResponse,
+  type ResourceEvent,
 } from "@hitchlet/contracts";
 import type {
   RecoverableTicketCommand,
@@ -15,14 +14,31 @@ import {
   PreparedManagementRequestSchema,
   type PreparedManagementRequest,
 } from "@hitchlet/contracts/admin";
+import {
+  applyAuthorization,
+  applyCsrfProtection,
+  requestCredentials,
+  type SdkAuth,
+} from "./auth.js";
+import {
+  eventStreamCredentials,
+  eventStreamHeaders,
+  readEventStream,
+  validateEventCursor,
+} from "./event-stream.js";
+import { ComputeClientError, createRecoveryReference } from "./recovery.js";
+import { freezeDeep } from "./request.js";
+import {
+  createRequestDeadline,
+  maxRequestAttempts,
+  shouldRetryServerResponse,
+  startRequestAttemptGuard,
+  type RequestAttemptGuard,
+} from "./timeout.js";
 
-export type SdkAuth =
-  | { readonly kind: "bearer"; readonly token: string }
-  | {
-      readonly kind: "cookie";
-      /** CSRF token supplied by the host application; never placed in a URL. */
-      readonly csrfToken?: string | (() => string | Promise<string>);
-    };
+export type { SdkAuth } from "./auth.js";
+export { ComputeClientError } from "./recovery.js";
+export type { RecoveryReference } from "./recovery.js";
 
 export interface SdkRuntime {
   readonly fetch?: typeof fetch;
@@ -38,68 +54,12 @@ export interface SdkOptions extends SdkRuntime {
   ) => void | Promise<void>;
   readonly onManagementSettled?: (key: string) => void | Promise<void>;
 }
-function freezePrepared<T>(value: T): T {
-  if (value && typeof value === "object" && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const nested of Object.values(value)) freezePrepared(nested);
-  }
-  return value;
-}
-
-export interface RecoveryReference {
-  readonly command: RecoverableTicketCommand | null;
-  /** Original grant, including its key and target, when recovering a delegation. */
-  readonly preparedDelegation?: PreparedTicketDelegation;
-  readonly ticketId: string | null;
-  readonly renewalId: string | null;
-  readonly idempotencyKey: string | null;
-}
-
-export class ComputeClientError extends Error {
-  readonly code: string;
-  readonly requestId: string | null;
-  readonly retryable: boolean;
-  readonly statusCode: number | null;
-  readonly operationOutcome: "rejected" | "closed" | null;
-  readonly details: ApiErrorResponse["error"]["details"];
-  readonly recovery: RecoveryReference;
-
-  constructor(args: {
-    code: string;
-    message: string;
-    requestId?: string | null;
-    statusCode?: number | null;
-    operationOutcome?: "rejected" | "closed" | null;
-    details?: ApiErrorResponse["error"]["details"];
-    retryable?: boolean;
-    recovery?: Partial<RecoveryReference>;
-    cause?: unknown;
-  }) {
-    super(args.message, { cause: args.cause });
-    this.name = "ComputeClientError";
-    this.code = args.code;
-    this.requestId = args.requestId ?? null;
-    this.statusCode = args.statusCode ?? null;
-    this.operationOutcome = args.operationOutcome ?? null;
-    this.details = Object.freeze({ ...args.details });
-    this.retryable = args.retryable ?? false;
-    this.recovery = Object.freeze({
-      command: args.recovery?.command ?? null,
-      ...(args.recovery?.preparedDelegation === undefined
-        ? {}
-        : { preparedDelegation: args.recovery.preparedDelegation }),
-      ticketId: args.recovery?.ticketId ?? null,
-      renewalId: args.recovery?.renewalId ?? null,
-      idempotencyKey: args.recovery?.idempotencyKey ?? null,
-    });
-  }
-}
 
 export interface RequestContext {
   /** Binary source publication with metadata separated from the streamed body. */
   readonly artifactUpload?: { readonly file: Blob; readonly metadata: string };
-  /** Selects the Ticket representation during the consumer contract migration. */
-  readonly ticketContract?: "consumer" | "legacy";
+  /** Selects the consumer Ticket representation; the isolated legacy fixture defaults to legacy when omitted. */
+  readonly ticketContract?: "consumer";
   /** Quoted numeric version required by the controller for immutable-revision activation. */
   readonly expectedVersion?: number;
   readonly command?: RecoverableTicketCommand;
@@ -118,35 +78,11 @@ export interface RequestContext {
   readonly allowEmptyResponse?: boolean;
   /** Disable retry for credential-sensitive endpoints. */
   readonly retry?: boolean;
+  /** Permit parsing a contractually defined non-success body, such as the isolated renewal outcome. */
   readonly acceptedStatuses?: readonly number[];
   /** Bounds local network waiting; abort does not undo a write already accepted by the server. */
   readonly timeoutMilliseconds?: number;
   readonly isCancelled?: () => boolean;
-}
-
-function setCredentialHeader(
-  headers: Headers,
-  name: string,
-  value: unknown,
-  recovery: RecoveryReference,
-): void {
-  if (typeof value !== "string")
-    throw new ComputeClientError({
-      code: "AUTH_CONFIGURATION_ERROR",
-      message: "Authentication material must be a valid HTTP header value.",
-      recovery,
-    });
-  try {
-    headers.set(name, value);
-  } catch {
-    // Headers implementations include the rejected value in TypeError messages.
-    // Do not attach that exception as cause because it may contain a credential.
-    throw new ComputeClientError({
-      code: "AUTH_CONFIGURATION_ERROR",
-      message: "Authentication material must be a valid HTTP header value.",
-      recovery,
-    });
-  }
 }
 
 export class HttpTransport {
@@ -174,23 +110,15 @@ export class HttpTransport {
     parse: (value: unknown, response: Response) => T,
     context: RequestContext = {},
   ): Promise<T> {
-    const timeoutMilliseconds = context.timeoutMilliseconds ?? 30_000;
-    if (!Number.isSafeInteger(timeoutMilliseconds) || timeoutMilliseconds < 1)
-      throw new ComputeClientError({
-        code: "INVALID_REQUEST_TIMEOUT",
-        message: "The request timeout must be a positive integer.",
-      });
-    const requestDeadline = Date.now() + timeoutMilliseconds;
+    const requestDeadline = createRequestDeadline(context.timeoutMilliseconds);
     const url = new URL(path.replace(/^\//, ""), this.baseUrl);
-    const recovery: RecoveryReference = {
-      command: context.command ?? null,
-      ...(context.preparedDelegation === undefined
-        ? {}
-        : { preparedDelegation: context.preparedDelegation }),
-      ticketId: context.ticketId ?? null,
-      renewalId: context.renewalId ?? null,
-      idempotencyKey: context.key ?? null,
-    };
+    const recovery = createRecoveryReference({
+      command: context.command,
+      preparedDelegation: context.preparedDelegation,
+      ticketId: context.ticketId,
+      renewalId: context.renewalId,
+      idempotencyKey: context.key,
+    });
     const headers = new Headers({ Accept: "application/json" });
     if (context.ticketContract !== undefined) {
       headers.set(consumerTicketContractHeader, context.ticketContract);
@@ -207,25 +135,7 @@ export class HttpTransport {
       headers.set("If-Match", `"${context.expectedVersion}"`);
     }
     const auth = this.options.auth;
-    if (context.authExchangeToken !== undefined) {
-      if (!context.authExchangeToken.trim())
-        throw new ComputeClientError({
-          code: "INVALID_REQUEST",
-          message: "A non-empty bearer token is required for session exchange.",
-        });
-      setCredentialHeader(
-        headers,
-        "Authorization",
-        `Bearer ${context.authExchangeToken}`,
-        recovery,
-      );
-    } else if (auth?.kind === "bearer")
-      setCredentialHeader(
-        headers,
-        "Authorization",
-        `Bearer ${auth.token}`,
-        recovery,
-      );
+    applyAuthorization(headers, auth, context.authExchangeToken, recovery);
     const sendsJson =
       (method === "POST" ||
         method === "PUT" ||
@@ -253,47 +163,20 @@ export class HttpTransport {
     ) {
       headers.set("Idempotency-Key", context.key);
     }
-    if (
-      (sendsJson || method === "DELETE") &&
-      context.authExchangeToken === undefined &&
-      (context.cookieCsrf || auth?.kind === "cookie")
-    ) {
-      if (auth?.kind !== "cookie" || auth.csrfToken === undefined) {
-        if (context.cookieCsrf || method === "DELETE")
-          throw new ComputeClientError({
-            code: "AUTH_CONFIGURATION_ERROR",
-            message:
-              "Cookie session writes require a configured CSRF token provider.",
-            recovery,
-          });
-      } else {
-        let token: string;
-        try {
-          token =
-            typeof auth.csrfToken === "function"
-              ? await auth.csrfToken()
-              : auth.csrfToken;
-        } catch {
-          throw new ComputeClientError({
-            code: "AUTH_CONFIGURATION_ERROR",
-            message:
-              "The CSRF token provider failed before the write was sent.",
-            recovery,
-          });
-        }
-        setCredentialHeader(headers, "X-CSRF-Token", token, recovery);
-      }
-    }
+    await applyCsrfProtection(headers, auth, {
+      method,
+      sendsJson,
+      authExchangeToken: context.authExchangeToken,
+      cookieCsrf: context.cookieCsrf,
+      recovery,
+    });
     const init: RequestInit = {
       method,
       headers,
       ...(sendsJson
         ? { body: context.artifactUpload?.file ?? JSON.stringify(body) }
         : {}),
-      credentials:
-        context.authExchangeToken !== undefined || auth?.kind === "cookie"
-          ? "include"
-          : "omit",
+      credentials: requestCredentials(auth, context.authExchangeToken),
     };
     let managementPrepared: PreparedManagementRequest | undefined;
     if (
@@ -302,7 +185,7 @@ export class HttpTransport {
       context.key &&
       managementRequestContract(method, path)
     ) {
-      const prepared = freezePrepared(
+      const prepared = freezeDeep(
         PreparedManagementRequestSchema.parse({
           kind: "management",
           method,
@@ -339,35 +222,27 @@ export class HttpTransport {
     let responseTimedOut = false;
     let responseCancelled = false;
     // Retry writes with the same body and idempotency key.
-    const maxAttempts =
-      context.retry === false || context.authExchangeToken !== undefined
-        ? 1
-        : 2;
+    const maxAttempts = maxRequestAttempts(
+      context.retry,
+      context.authExchangeToken,
+    );
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      let controller: AbortController | undefined;
-      let cancelTimer: ReturnType<typeof setInterval> | undefined;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let guard: RequestAttemptGuard | undefined;
       try {
-        const remaining = requestDeadline - Date.now();
-        if (remaining <= 0)
-          throw new DOMException("Request deadline exceeded", "TimeoutError");
-        controller = new AbortController();
-        timer = setTimeout(() => controller?.abort(), remaining);
-        cancelTimer =
-          context.isCancelled === undefined
-            ? undefined
-            : setInterval(() => {
-                if (context.isCancelled?.()) {
-                  responseCancelled = true;
-                  controller?.abort();
-                }
-              }, 50);
+        guard = startRequestAttemptGuard({
+          deadline: requestDeadline,
+          isCancelled: context.isCancelled,
+          onCancelled: () => {
+            responseCancelled = true;
+          },
+        });
         response = await this.fetcher(url, {
           ...init,
-          signal: controller.signal,
+          signal: guard.signal,
         });
         networkError = undefined;
-        if (response.status >= 500 && attempt + 1 < maxAttempts) continue;
+        if (shouldRetryServerResponse(response.status, attempt, maxAttempts))
+          continue;
         if (response.status === 204 && context.allowEmptyResponse) {
           json = undefined;
           break;
@@ -377,7 +252,7 @@ export class HttpTransport {
         } catch (error) {
           bodyReadFailed = true;
           bodyReadError = error;
-          responseTimedOut = controller.signal.aborted && !responseCancelled;
+          responseTimedOut = guard.signal.aborted && !responseCancelled;
         }
         break;
       } catch (error) {
@@ -403,8 +278,7 @@ export class HttpTransport {
           });
         }
       } finally {
-        if (timer !== undefined) clearTimeout(timer);
-        if (cancelTimer !== undefined) clearInterval(cancelTimer);
+        guard?.dispose();
       }
     }
     if (networkError !== undefined || response === undefined) {
@@ -512,76 +386,17 @@ export class HttpTransport {
     onEvent: (event: ResourceEvent) => void,
     onConnected: () => void,
   ): Promise<void> {
-    if (!/^(0|[1-9][0-9]{0,18})$/.test(after))
-      throw new ComputeClientError({
-        code: "INVALID_REQUEST",
-        message: "Invalid event cursor",
-      });
-    const headers = new Headers({
-      Accept: "text/event-stream",
-      "Last-Event-ID": after,
-    });
-    if (this.options.auth?.kind === "bearer")
-      setCredentialHeader(
-        headers,
-        "Authorization",
-        `Bearer ${this.options.auth.token}`,
-        {
-          command: null,
-          ticketId: null,
-          renewalId: null,
-          idempotencyKey: null,
-        },
-      );
+    validateEventCursor(after);
+    const headers = eventStreamHeaders(after, this.options.auth);
     const response = await this.fetcher(
       new URL("v1/events/stream", this.baseUrl),
       {
         headers,
         signal,
-        credentials: this.options.auth?.kind === "cookie" ? "include" : "omit",
+        credentials: eventStreamCredentials(this.options.auth),
       },
     );
-    if (
-      !response.ok ||
-      !response.body ||
-      !response.headers.get("content-type")?.includes("text/event-stream")
-    )
-      throw new ComputeClientError({
-        code: "EVENT_STREAM_DISCONNECTED",
-        message: "Event stream unavailable",
-        statusCode: response.status,
-      });
-    onConnected();
-    const reader = response.body.getReader(),
-      decoder = new TextDecoder();
-    let buffer = "";
-    try {
-      while (!signal.aborted) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        buffer += decoder
-          .decode(chunk.value, { stream: true })
-          .replace(/\r\n/g, "\n");
-        if (buffer.length > 1048576) throw new Error("SSE frame too large");
-        let boundary;
-        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
-          const frame = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          const data = frame
-            .split("\n")
-            .filter((line) => line.startsWith("data:"))
-            .map((line) => line.slice(5).trimStart())
-            .join("\n");
-          if (data)
-            onEvent(
-              parseResponse(ResourceEventSchema, JSON.parse(data) as unknown),
-            );
-        }
-      }
-    } finally {
-      await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
-    }
+    await readEventStream(response, signal, onEvent, onConnected);
   }
 }
 

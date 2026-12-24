@@ -35,7 +35,12 @@ export function ProfileRevocation({
     } | null>(null),
     [error, setError] = React.useState(""),
     [busy, setBusy] = React.useState(false);
-  React.useEffect(() => setPreview(null), [revision, reason, profile.version]);
+  const previewEpoch = React.useRef(0);
+  React.useEffect(() => {
+    previewEpoch.current += 1;
+    setPreview(null);
+    setError("");
+  }, [revision, reason, profile.version]);
   const current = history.data?.find((r) => r.id === revision);
   return (
     <section aria-label="紧急吊销固定修订">
@@ -87,6 +92,7 @@ export function ProfileRevocation({
           setBusy(true);
           setError("");
           setPreview(null);
+          const token = (previewEpoch.current += 1);
           const request: ProfileGrantRevokeRequest = {
             profileKind: kind,
             profileRevisionId: revision,
@@ -95,8 +101,13 @@ export function ProfileRevocation({
           };
           void client.admin
             .previewGrantRevocation(request)
-            .then((impact) => setPreview({ request, impact }))
-            .catch((e) => setError(managementError(e)))
+            .then((impact) => {
+              if (token === previewEpoch.current)
+                setPreview({ request, impact });
+            })
+            .catch((e) => {
+              if (token === previewEpoch.current) setError(managementError(e));
+            })
             .finally(() => setBusy(false));
         }}
       >

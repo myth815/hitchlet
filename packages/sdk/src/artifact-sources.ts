@@ -14,6 +14,8 @@ import {
   type SaveArtifactSource,
   type SourceArtifact,
 } from "@hitchlet/contracts";
+import { parseResponse } from "./response.js";
+import { randomKey, readRequest } from "./request.js";
 import type { HttpTransport } from "./transport.js";
 
 const root = "/v1/admin/artifact-sources";
@@ -26,7 +28,7 @@ export class ArtifactSourceCommands {
   /** @returns Source configuration and currently advertised artifact versions. */
   public async list(): Promise<ArtifactSourceCatalogue> {
     return this.transport.request(root, "GET", undefined, (value: unknown) =>
-      ArtifactSourceCatalogueSchema.parse(value),
+      parseResponse(ArtifactSourceCatalogueSchema, value),
     );
   }
 
@@ -36,7 +38,8 @@ export class ArtifactSourceCommands {
       root + "?display=1",
       "GET",
       undefined,
-      (value: unknown) => ArtifactSourceDisplayCatalogueSchema.parse(value),
+      (value: unknown) =>
+        parseResponse(ArtifactSourceDisplayCatalogueSchema, value),
     );
   }
 
@@ -46,7 +49,7 @@ export class ArtifactSourceCommands {
       sourcePath(id),
       "GET",
       undefined,
-      (value: unknown) => ArtifactSourceSchema.nullable().parse(value),
+      (value: unknown) => parseResponse(ArtifactSourceSchema.nullable(), value),
     );
   }
 
@@ -63,9 +66,9 @@ export class ArtifactSourceCommands {
     return this.transport.request(
       sourcePath(id),
       "PUT",
-      SaveArtifactSourceSchema.parse(input),
-      (value: unknown) => ArtifactSourceSchema.parse(value),
-      { key: crypto.randomUUID(), retry: false },
+      readRequest(SaveArtifactSourceSchema, input),
+      (value: unknown) => parseResponse(ArtifactSourceSchema, value),
+      { key: randomKey(), retry: false },
     );
   }
 
@@ -81,7 +84,7 @@ export class ArtifactSourceCommands {
       sourcePath(id) + "/check",
       "GET",
       undefined,
-      (value: unknown) => ArtifactSourceCheckSchema.parse(value),
+      (value: unknown) => parseResponse(ArtifactSourceCheckSchema, value),
     );
   }
 
@@ -99,7 +102,9 @@ export class ArtifactSourceCommands {
     file: Blob,
     expectedVersion: number,
   ): Promise<SourceArtifact> {
-    const metadata: string = JSON.stringify(PublishArtifactSchema.parse(input));
+    const metadata: string = JSON.stringify(
+      readRequest(PublishArtifactSchema, input),
+    );
     const bytes: Uint8Array = new TextEncoder().encode(metadata);
     const encoded: string = btoa(
       Array.from(bytes, (byte: number): string =>
@@ -113,9 +118,9 @@ export class ArtifactSourceCommands {
       sourcePath(id) + "/publications",
       "POST",
       undefined,
-      (value: unknown) => SourceArtifactSchema.parse(value),
+      (value: unknown) => parseResponse(SourceArtifactSchema, value),
       {
-        key: crypto.randomUUID(),
+        key: randomKey(),
         expectedVersion,
         retry: false,
         timeoutMilliseconds: 900_000,
@@ -131,5 +136,5 @@ export class ArtifactSourceCommands {
  * @returns API path for administrator operations.
  */
 function sourcePath(id: string): string {
-  return root + "/" + ArtifactSourceIdSchema.parse(id);
+  return root + "/" + readRequest(ArtifactSourceIdSchema, id);
 }

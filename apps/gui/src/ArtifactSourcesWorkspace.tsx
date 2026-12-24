@@ -334,7 +334,7 @@ export function ArtifactSourcesWorkspace({
             >
               发布制品
             </button>
-            {source ? (
+            {catalogue ? (
               <button
                 className="secondary-button"
                 type="button"

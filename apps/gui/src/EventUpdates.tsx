@@ -1,20 +1,24 @@
 import React from "react";
-import type { HitchletClient } from "@hitchlet/sdk";
+import { ComputeClientError, type HitchletClient } from "@hitchlet/sdk";
 
 /** SDK-only event transport. Snapshot polling remains a bounded compensation path after disconnect/retention gaps. */
 export function EventUpdates({
   client,
   onRefresh,
   showStatus = true,
+  onUnauthorized,
 }: {
   client: HitchletClient;
   onRefresh: () => void;
   showStatus?: boolean;
+  onUnauthorized?: ((error: ComputeClientError) => void) | undefined;
 }) {
   const [connected, setConnected] = React.useState(false),
     [at, setAt] = React.useState<number | null>(null);
   const refresh = React.useRef(onRefresh);
   refresh.current = onRefresh;
+  const unauthorized = React.useRef(onUnauthorized);
+  unauthorized.current = onUnauthorized;
   React.useEffect(() => {
     let active = true,
       cursor = "0",
@@ -46,7 +50,13 @@ export function EventUpdates({
             }
           },
         );
-      } catch {
+      } catch (error) {
+        if (
+          active &&
+          error instanceof ComputeClientError &&
+          error.statusCode === 401
+        )
+          unauthorized.current?.(error);
         /* Snapshot polling carries availability; no user command is retried here. */
       } finally {
         if (active) {

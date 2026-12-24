@@ -37,6 +37,9 @@ export function SystemPanel({
     [newToken, setNewToken] = React.useState("");
   const permission = React.useRef(canWrite);
   permission.current = canWrite;
+  const session = React.useRef({ client, generation: 0 });
+  if (session.current.client !== client)
+    session.current = { client, generation: session.current.generation + 1 };
   React.useEffect(() => {
     if (!canWrite) {
       setNewToken("");
@@ -45,16 +48,29 @@ export function SystemPanel({
   }, [canWrite]);
   const mounted = React.useRef(true),
     inflight = React.useRef(false);
+  React.useEffect(() => {
+    setHealth(null);
+    setBackups([]);
+    setCredentials([]);
+    setConnected(false);
+    setError("");
+    setNewToken("");
+    setReason("");
+    setConfirmed(false);
+    setBusy(false);
+    inflight.current = false;
+  }, [client]);
   const refresh = React.useCallback(async () => {
     if (inflight.current) return;
     inflight.current = true;
+    const activeSession = session.current;
     try {
       const [health, backups, credentials] = await Promise.all([
         client.admin.systemHealth(),
         client.admin.backups(),
         client.admin.credentials(),
       ]);
-      if (mounted.current) {
+      if (mounted.current && session.current === activeSession) {
         setHealth(health);
         setBackups(backups);
         setCredentials(credentials);
@@ -62,12 +78,12 @@ export function SystemPanel({
         setError("");
       }
     } catch {
-      if (mounted.current) {
+      if (mounted.current && session.current === activeSession) {
         setConnected(false);
         setError("连接中断：下方为历史状态，当前状态未知。");
       }
     } finally {
-      inflight.current = false;
+      if (session.current === activeSession) inflight.current = false;
     }
   }, [client]);
   React.useEffect(() => {
@@ -84,16 +100,17 @@ export function SystemPanel({
   }, [open, newToken, refresh]);
   const act = async (work: () => Promise<unknown>) => {
     if (busy || !canWrite || !connected) return;
+    const activeSession = session.current;
     setBusy(true);
     setError("");
     try {
       await work();
-      await refresh();
+      if (mounted.current && session.current === activeSession) await refresh();
     } catch (error) {
-      if (mounted.current)
+      if (mounted.current && session.current === activeSession)
         setError(error instanceof Error ? error.message : "维护操作失败");
     } finally {
-      if (mounted.current) setBusy(false);
+      if (mounted.current && session.current === activeSession) setBusy(false);
     }
   };
   return (
@@ -220,6 +237,7 @@ export function SystemPanel({
             }
             onClick={() => {
               if (busy) return;
+              const activeSession = session.current;
               setBusy(true);
               void client.admin
                 .rotateCredential({
@@ -227,18 +245,23 @@ export function SystemPanel({
                   credentialId: c.credentialId,
                 })
                 .then((r) => {
-                  if (mounted.current && permission.current) {
+                  if (
+                    mounted.current &&
+                    permission.current &&
+                    session.current === activeSession
+                  ) {
                     setNewToken(r.token);
                     onCredentialIssued?.(r.token);
                     setConnected(false);
                   }
                 })
                 .catch((e) => {
-                  if (mounted.current)
+                  if (mounted.current && session.current === activeSession)
                     setError(e instanceof Error ? e.message : "轮换失败");
                 })
                 .finally(() => {
-                  if (mounted.current) setBusy(false);
+                  if (mounted.current && session.current === activeSession)
+                    setBusy(false);
                 });
             }}
           >

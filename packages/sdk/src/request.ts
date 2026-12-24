@@ -1,4 +1,4 @@
-import { ComputeClientError } from "./transport.js";
+import { ComputeClientError } from "./recovery.js";
 
 /**
  * Freezes a request and nested values before it is persisted or sent.

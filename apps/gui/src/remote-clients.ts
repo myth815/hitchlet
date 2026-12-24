@@ -42,15 +42,22 @@ async function connectSsh({
   terminal.loadAddon(fit);
   terminal.open(host);
   fit.fit();
-  const socket = new WebSocket(url);
+  const observer = new ResizeObserver(() => fit.fit());
+  observer.observe(host);
+  let socket: WebSocket;
+  try {
+    socket = new WebSocket(url);
+  } catch (error) {
+    observer.disconnect();
+    terminal.dispose();
+    throw error;
+  }
   socket.binaryType = "arraybuffer";
   const dimensions = () => ({
     cols: Math.max(2, Math.min(500, terminal.cols)),
     rows: Math.max(2, Math.min(300, terminal.rows)),
   });
   let ready = false;
-  const observer = new ResizeObserver(() => fit.fit());
-  observer.observe(host);
   socket.addEventListener(
     "open",
     () => {
@@ -59,6 +66,7 @@ async function connectSsh({
     { once: true },
   );
   socket.addEventListener("message", ({ data }) => {
+    if (signal.aborted) return;
     if (data instanceof ArrayBuffer) terminal.write(new Uint8Array(data));
     else if (data === "ready") {
       ready = true;
@@ -118,6 +126,7 @@ async function connectVnc({
   };
   signal.addEventListener("abort", dispose, { once: true });
   rfb.addEventListener("connect", () => {
+    if (signal.aborted) return;
     resize.observe(host);
     fitRemote();
     rfb.focus();
@@ -173,12 +182,20 @@ async function connectRdp({
     ui?.setVisibility(host.getClientRects().length > 0);
   };
   const visibility = new ResizeObserver(syncVisibility);
+  let removed = false;
+  let shut: UserInteraction | undefined;
   const dispose = () => {
     visibility.disconnect();
     try {
-      ui?.shutdown();
+      if (ui && shut !== ui) {
+        shut = ui;
+        ui.shutdown();
+      }
     } finally {
-      element.remove();
+      if (!removed) {
+        removed = true;
+        element.remove();
+      }
     }
   };
   signal.addEventListener("abort", dispose, { once: true });
@@ -221,7 +238,7 @@ async function connectRdp({
     signal.throwIfAborted();
     visibility.observe(host);
     syncVisibility();
-    connected();
+    if (!signal.aborted) connected();
     await connection.run();
     if (!signal.aborted) closed(false);
   } finally {

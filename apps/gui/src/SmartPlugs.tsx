@@ -417,7 +417,7 @@ export function SmartPlugs({
                 address = value("address"),
                 token = value("token");
               const update = {
-                ...(name ? { name } : {}),
+                ...(name && (!form.id || name !== form.name) ? { name } : {}),
                 ...(address && (!form.id || address !== form.address)
                   ? { address }
                   : {}),
@@ -550,7 +550,7 @@ export function PlugSelector({
   }, [manage]);
   const bound = list.data?.plugs.find((p) => p.machineId === machineId);
   async function select(peripheralId: string) {
-    if (!list.data || busy) return;
+    if (!list.data || busy || disabled) return;
     setBusy(true);
     setError("");
     try {

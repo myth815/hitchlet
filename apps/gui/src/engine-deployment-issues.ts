@@ -23,3 +23,23 @@ export const engineDeploymentIssues = {
   docker_package_conflict:
     "安装会覆盖已有的 Docker 系统文件，或要求移除其他软件包。",
 };
+
+/** Messages for durable VM engine setup failures on the selected host. */
+export const vmEngineSetupIssues = {
+  unsupported_platform: engineDeploymentIssues.unsupported_platform,
+  native_setup_failed: "本机引擎安装或核验失败。",
+  installer_unavailable: "设备尚未准备 Tart 安装文件。",
+  artifact_unavailable: "设备未能下载或校验 Controller 发布的制品。",
+  runtime_setup_failed: "运行时归属或设备配置未通过核验。",
+} as const;
+
+/** Messages for every issue carried by a durable engine environment receipt. */
+export const engineEnvironmentIssues = {
+  ...engineDeploymentIssues,
+  ...vmEngineSetupIssues,
+  target_unavailable: "原设备或运行节点已不可用。",
+  invalid_request: "请检查镜像、配额和申请参数。",
+  environment_unsupported: "该引擎无法提供这项环境。",
+  not_found: "此申请引用的镜像、网络、存储或权限已不可用。",
+  queue_limit_exceeded: "当前排队数已达到配额。",
+} as const;

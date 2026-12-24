@@ -72,6 +72,8 @@ export function PublicCloudPanel({
     [client],
   );
   const snapshot = useManagementRead(load);
+  const snapshotRef = React.useRef(snapshot);
+  snapshotRef.current = snapshot;
   const [draft, setDraft] = React.useState<PublicCloudAccount | null>(
     initialAccount ?? null,
   );
@@ -154,6 +156,17 @@ export function PublicCloudPanel({
         input.data,
       );
       select(account);
+      const latest = snapshotRef.current.data;
+      if (latest) {
+        snapshot.acceptSnapshot({
+          ...latest,
+          accounts: latest.accounts.some((item) => item.id === account.id)
+            ? latest.accounts.map((item) =>
+                item.id === account.id ? account : item,
+              )
+            : [...latest.accounts, account],
+        });
+      }
       setMessage("公有云配置已保存");
       onAccountsChanged?.();
       await snapshot.refresh();

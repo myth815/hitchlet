@@ -55,6 +55,7 @@ export function RemoteWorkspace({
   children?: ReactNode;
 }) {
   const [targets, setTargets] = useState<RemoteTarget[]>([]);
+  const [targetsClient, setTargetsClient] = useState<RemoteClient | null>(null);
   const [selected, setSelected] = useState("");
   const [protocol, setProtocol] = useState<RemoteProtocol>("ssh");
   const [loading, setLoading] = useState(true);
@@ -65,6 +66,23 @@ export function RemoteWorkspace({
   const active = useRef(new Map<number, Connection>());
   const sequence = useRef(0);
   const lastShortcut = useRef<string | null>(null);
+  const lastClient = useRef(client);
+
+  useEffect(() => {
+    if (lastClient.current === client) return;
+    lastClient.current = client;
+    for (const item of active.current.values()) item.abort.abort();
+    active.current.clear();
+    setConnections([]);
+    setFocused(null);
+    setTargets([]);
+    setTargetsClient(null);
+    setSelected("");
+    setProtocol("ssh");
+    setLoadError(false);
+    setLoading(true);
+    lastShortcut.current = null;
+  }, [client]);
 
   useEffect(() => {
     if (!visible) return;
@@ -82,7 +100,10 @@ export function RemoteWorkspace({
         },
       )
       .finally(() => {
-        if (current) setLoading(false);
+        if (current) {
+          setTargetsClient(client);
+          setLoading(false);
+        }
       });
     return () => {
       current = false;
@@ -100,7 +121,7 @@ export function RemoteWorkspace({
       setProtocol(initialProtocol);
     }
     setFocused(null);
-  }, [visible, initialTarget, initialProtocol]);
+  }, [visible, initialTarget, initialProtocol, client]);
 
   useEffect(() => {
     const items = active.current;
@@ -108,9 +129,11 @@ export function RemoteWorkspace({
       for (const item of items.values()) item.abort.abort();
     };
   }, []);
+  const loadedTargets = targetsClient === client ? targets : [];
+  const isLoading = loading || targetsClient !== client;
   const target = selected
-    ? targets.find((item) => key(item) === selected)
-    : targets[0];
+    ? loadedTargets.find((item) => key(item) === selected)
+    : loadedTargets[0];
   const currentProtocol = target?.protocols.includes(protocol)
     ? protocol
     : target?.protocols[0];
@@ -171,6 +194,7 @@ export function RemoteWorkspace({
       const close = (failed: boolean) => {
         if (attempt.signal.aborted) return;
         attempt.abort();
+        active.current.delete(item.id);
         update(failed ? "failed" : "closed");
       };
       try {
@@ -217,7 +241,7 @@ export function RemoteWorkspace({
       lastShortcut.current = null;
       return;
     }
-    if (loading) return;
+    if (isLoading) return;
     const [kind, id] = initialTarget.split(":");
     const reference: RemoteTarget | undefined =
       (initialDesktop || initialProtocol === "ssh") &&
@@ -265,8 +289,10 @@ export function RemoteWorkspace({
     initialProtocol,
     initialDesktop,
     onNewShortcutConsumed,
-    loading,
+    isLoading,
     targets,
+    targetsClient,
+    client,
     start,
   ]);
 
@@ -376,7 +402,7 @@ export function RemoteWorkspace({
           <label>
             连接目标
             <select
-              disabled={loading || !targets.length}
+              disabled={isLoading || !loadedTargets.length}
               value={target ? key(target) : ""}
               onChange={(event) => {
                 setSelected(event.target.value);
@@ -384,14 +410,14 @@ export function RemoteWorkspace({
             >
               {!target ? (
                 <option value="">
-                  {loading
+                  {isLoading
                     ? "正在读取…"
-                    : targets.length
+                    : loadedTargets.length
                       ? "选择连接目标"
                       : "暂无可连接目标"}
                 </option>
               ) : null}
-              {targets.map((item) => (
+              {loadedTargets.map((item) => (
                 <option key={key(item)} value={key(item)}>
                   {item.kind === "device" ? "设备 · " : ""}
                   {item.name}
@@ -401,7 +427,7 @@ export function RemoteWorkspace({
           </label>
           <button
             type="button"
-            disabled={loading}
+            disabled={isLoading}
             onClick={() => refresh((n) => n + 1)}
           >
             刷新
@@ -431,7 +457,7 @@ export function RemoteWorkspace({
         <div className="hitchlet-remote-row">
           <button
             type="submit"
-            disabled={loading || !target || !currentProtocol}
+            disabled={isLoading || !target || !currentProtocol}
           >
             连接
           </button>

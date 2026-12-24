@@ -2,7 +2,11 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
-import { HitchletClient, type LeaseMonitoring } from "@hitchlet/sdk";
+import {
+  HitchletClient,
+  type LeaseMonitoring,
+  type LeaseMonitoringHistory,
+} from "@hitchlet/sdk";
 import { LeasePerformance } from "./LeasePerformance.js";
 
 const reactTestGlobal = globalThis as typeof globalThis & {
@@ -430,3 +434,228 @@ it.each(["overview", "details"] as const)(
     }
   },
 );
+
+it("clears cached monitoring state and defers history until the new Ticket status is known", async () => {
+  const nextStatus = deferred<LeaseMonitoring>();
+  const statusA: LeaseMonitoring = {
+    available: true,
+    enabled: true,
+    intervalSeconds: 5,
+    retentionDays: 7,
+    latestAtMs: null,
+    state: "running",
+    cpuLimitMillis: 750,
+  };
+  const statusB: LeaseMonitoring = {
+    available: true,
+    enabled: false,
+    intervalSeconds: 5,
+    retentionDays: 7,
+    latestAtMs: null,
+    state: "off",
+    cpuLimitMillis: 750,
+  };
+  const client = new HitchletClient("http://fixture.invalid", {
+    auth: { kind: "bearer", token: "test" },
+  });
+  vi.spyOn(client.leaseMonitoring, "read").mockImplementation(
+    async (ticketId) => (ticketId === "first" ? statusA : nextStatus.promise),
+  );
+  const history = vi
+    .spyOn(client.leaseMonitoring, "history")
+    .mockImplementation(
+      async (ticketId): Promise<LeaseMonitoringHistory> => ({
+        samples: [],
+        events:
+          ticketId === "first"
+            ? [{ kind: "oom", observedAtMs: Date.now() - 60_000 }]
+            : [],
+      }),
+    );
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <LeasePerformance
+          client={client}
+          ticketId="first"
+          display="details"
+          inResourceInspector
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("内存达到容器上限（OOM）");
+    expect(host.querySelector("figure")).not.toBeNull();
+    expect(host.querySelector('[aria-label="租约性能"]')).not.toBeNull();
+    await act(async () =>
+      root.render(
+        <LeasePerformance
+          client={client}
+          ticketId="second"
+          display="details"
+          inResourceInspector
+        />,
+      ),
+    );
+    expect(host.querySelector('[aria-label="租约性能"]')).toBeNull();
+    expect(host.textContent).not.toContain("内存达到容器上限（OOM）");
+    expect(history.mock.calls.filter(([id]) => id === "second")).toHaveLength(
+      0,
+    );
+    await act(async () => nextStatus.resolve(statusB));
+    expect(host.querySelector('[aria-label="租约性能"]')).not.toBeNull();
+    expect(
+      host.querySelector(".profile-heading [role=status]")?.textContent,
+    ).toBe("已关闭");
+    expect(
+      host
+        .querySelector('.profile-heading [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("false");
+    expect(host.querySelector("figure")).toBeNull();
+    expect(host.textContent).not.toContain("内存达到容器上限（OOM）");
+    expect(history.mock.calls.filter(([id]) => id === "second")).toHaveLength(
+      0,
+    );
+  } finally {
+    nextStatus.resolve(statusB);
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+it("keeps the new Ticket status when a save from the previous Ticket finishes later", async () => {
+  const statusA: LeaseMonitoring = {
+    available: true,
+    enabled: true,
+    intervalSeconds: 5,
+    retentionDays: 7,
+    latestAtMs: null,
+    state: "running",
+    cpuLimitMillis: 750,
+  };
+  const statusB: LeaseMonitoring = {
+    ...statusA,
+    latestAtMs: 1_700_000_000_000,
+  };
+  const closing = deferred<LeaseMonitoring>();
+  const client = new HitchletClient("http://fixture.invalid", {
+    auth: { kind: "bearer", token: "test" },
+  });
+  vi.spyOn(client.leaseMonitoring, "read").mockImplementation(
+    async (ticketId) => (ticketId === "first" ? statusA : statusB),
+  );
+  vi.spyOn(client.leaseMonitoring, "history").mockResolvedValue({
+    samples: [],
+    events: [],
+  });
+  const configure = vi
+    .spyOn(client.leaseMonitoring, "configure")
+    .mockImplementation(() => closing.promise);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(<LeasePerformance client={client} ticketId="first" />),
+    );
+    const close = [...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "关闭监控",
+    )!;
+    await act(async () => close.click());
+    expect(configure).toHaveBeenCalledOnce();
+    await act(async () =>
+      root.render(<LeasePerformance client={client} ticketId="second" />),
+    );
+    expect(
+      host.querySelector(".profile-heading [role=status]")?.textContent,
+    ).toBe("采样中");
+    await act(async () =>
+      closing.resolve({ ...statusA, enabled: false, state: "off" }),
+    );
+    expect(
+      host.querySelector(".profile-heading [role=status]")?.textContent,
+    ).toBe("采样中");
+    expect(
+      [...host.querySelectorAll("button")].some(
+        (button) => button.textContent === "关闭监控",
+      ),
+    ).toBe(true);
+    expect(host.textContent).not.toContain("无法保存监控设置");
+  } finally {
+    closing.resolve(statusA);
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+it("drops cached monitoring data when the authenticated client changes", async () => {
+  const secondStatus = deferred<LeaseMonitoring>();
+  const status: LeaseMonitoring = {
+    available: true,
+    enabled: true,
+    intervalSeconds: 5,
+    retentionDays: 7,
+    latestAtMs: null,
+    state: "running",
+    cpuLimitMillis: 750,
+  };
+  const first = new HitchletClient("http://fixture.invalid", {
+    auth: { kind: "bearer", token: "first" },
+  });
+  vi.spyOn(first.leaseMonitoring, "read").mockResolvedValue(status);
+  vi.spyOn(first.leaseMonitoring, "history").mockResolvedValue({
+    samples: [],
+    events: [{ kind: "oom", observedAtMs: Date.now() - 60_000 }],
+  });
+  const second = new HitchletClient("http://fixture.invalid", {
+    auth: { kind: "bearer", token: "second" },
+  });
+  vi.spyOn(second.leaseMonitoring, "read").mockImplementation(
+    () => secondStatus.promise,
+  );
+  const secondHistory = vi
+    .spyOn(second.leaseMonitoring, "history")
+    .mockResolvedValue({ samples: [], events: [] });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <LeasePerformance
+          client={first}
+          ticketId="fixture"
+          inResourceInspector
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("内存达到容器上限（OOM）");
+    await act(async () =>
+      root.render(
+        <LeasePerformance
+          client={second}
+          ticketId="fixture"
+          inResourceInspector
+        />,
+      ),
+    );
+    expect(host.querySelector('[aria-label="租约性能"]')).toBeNull();
+    expect(host.textContent).not.toContain("内存达到容器上限（OOM）");
+    expect(secondHistory).not.toHaveBeenCalled();
+    await act(async () =>
+      secondStatus.resolve({ ...status, enabled: false, state: "off" }),
+    );
+    expect(host.querySelector('[aria-label="租约性能"]')).not.toBeNull();
+    expect(
+      host.querySelector(".profile-heading [role=status]")?.textContent,
+    ).toBe("已关闭");
+    expect(secondHistory).not.toHaveBeenCalled();
+  } finally {
+    secondStatus.resolve({ ...status, enabled: false, state: "off" });
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});

@@ -22,7 +22,6 @@ export function DevicePowerControls({
   machine,
   status,
   connected,
-  registered,
   allocation = false,
   onRefresh,
 }: {
@@ -39,26 +38,24 @@ export function DevicePowerControls({
   const [error, setError] = React.useState("");
   const load = React.useCallback(
     async () =>
-      registered && connected
+      connected
         ? client.admin.inventory.devicePower(
             machine.machineId,
             allocation ? "environments" : "machines",
           )
         : null,
-    [client, machine.machineId, registered, connected, allocation],
+    [client, machine.machineId, connected, allocation],
   );
   const power = useManagementRead(load);
   const can = (action: Action) =>
-    connected &&
-    registered &&
-    !busy &&
-    !power.error &&
-    power.data?.[action] === true;
+    connected && !busy && !power.error && power.data?.[action] === true;
   const channelOffline = power.data?.connected === false;
   const running = connected && !channelOffline && status?.phase === "running";
   const off =
     connected &&
-    (status?.phase === "powered_off" || status?.phase === "sleeping");
+    (status?.phase === "powered_off" ||
+      status?.phase === "sleeping" ||
+      status?.phase === "stopped");
   // The existing host projection owns observed power; a lost socket is only evidence
   // that the guest command cannot be delivered, never proof that the device is off.
   const powerAction =
@@ -224,13 +221,21 @@ export function DevicePowerControls({
             ? "有用户尚未注销，暂不支持中断操作。"
             : "无法确认共享设备的登录状态，暂不支持中断操作。"}
         </p>
+      ) : power.data?.policyStatus === "review" ? (
+        <p className="muted host-action-feedback">先前的电源动作尚未查实。</p>
       ) : power.data?.policyStatus === "transition" ? (
         <p className="muted host-action-feedback">正在确认电源操作结果。</p>
       ) : channelOffline && !power.data?.wake ? (
         <p className="muted host-action-feedback">
           设备服务未连接，尚未配置外部唤醒方式。
         </p>
-      ) : power.data?.connected && !power.data.shutdown ? (
+      ) : power.data?.connected &&
+        !power.data.shutdown &&
+        !power.data.restart &&
+        !power.data.wake &&
+        !power.data.forceShutdown &&
+        !power.data.forceRestart &&
+        !power.data.restorePower ? (
         <p className="muted host-action-feedback">
           当前设备服务不支持电源指令。
         </p>

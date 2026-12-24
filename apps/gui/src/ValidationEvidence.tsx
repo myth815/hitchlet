@@ -28,15 +28,16 @@ export function ValidationStorage({
       <h4>验证用授权挂载（可选）</h4>
       <button
         type="button"
-        onClick={() =>
+        onClick={() => {
+          setError("");
           void client
             .catalog()
             .then((c) => {
               setProfiles(c.storage);
               setError("");
             })
-            .catch((e) => setError(managementError(e)))
-        }
+            .catch((e) => setError(managementError(e)));
+        }}
       >
         读取安全存储目录
       </button>
@@ -122,7 +123,7 @@ export function ValidationStorage({
                   storageProfileId: p.id,
                   authorizedSubpath: p.allowedSubpaths[0] ?? "",
                   mode: p.allowedModes[0] ?? "read_only",
-                  mountPath: `/workspace/validation${value.length + 1}`,
+                  mountPath: nextValidationMountPath(value),
                 },
               ]);
           }}
@@ -137,6 +138,22 @@ export function ValidationStorage({
     </div>
   );
 }
+function nextValidationMountPath(value: readonly StorageRequest[]): string {
+  let index = value.length + 1;
+  for (;;) {
+    const candidate = `/workspace/validation${index}`;
+    if (
+      !value.some(
+        (mount) =>
+          candidate === mount.mountPath ||
+          candidate.startsWith(`${mount.mountPath}/`) ||
+          mount.mountPath.startsWith(`${candidate}/`),
+      )
+    )
+      return candidate;
+    index += 1;
+  }
+}
 export function ValidationEvidence({
   client,
   id,
@@ -148,7 +165,9 @@ export function ValidationEvidence({
       ReturnType<HitchletClient["admin"]["validation"]>
     > | null>(null),
     [error, setError] = React.useState("");
+  const requestEpoch = React.useRef(0);
   React.useEffect(() => {
+    requestEpoch.current += 1;
     setView(null);
     setError("");
   }, [id]);
@@ -162,12 +181,18 @@ export function ValidationEvidence({
   return (
     <div>
       <button
-        onClick={() =>
+        onClick={() => {
+          const token = (requestEpoch.current += 1);
+          setError("");
           void client.admin
             .validation(id)
-            .then(setView)
-            .catch((e) => setError(managementError(e)))
-        }
+            .then((value) => {
+              if (token === requestEpoch.current) setView(value);
+            })
+            .catch((e) => {
+              if (token === requestEpoch.current) setError(managementError(e));
+            });
+        }}
       >
         检查原验证报告与截止
       </button>

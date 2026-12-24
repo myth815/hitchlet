@@ -259,7 +259,7 @@ export class TicketCommands {
           "POST",
           command.request,
           (v) => readResponse(AcquireReceiptSchema, v),
-          { ...context, ticketContract: "legacy" },
+          context,
         );
         if (receipt.idempotencyKey !== command.idempotencyKey)
           throw new ComputeClientError({
@@ -506,7 +506,7 @@ export class TicketCommands {
       "GET",
       undefined,
       (v) => readResponse(TicketViewSchema, v),
-      { ticketId, ticketContract: "legacy" },
+      { ticketId },
     );
   }
 
@@ -536,7 +536,7 @@ export class TicketCommands {
       "GET",
       undefined,
       (v) => readResponse(TicketSummaryPageSchema, v),
-      { ticketContract: "legacy" },
+      {},
     );
   }
 
@@ -595,7 +595,6 @@ export class TicketCommands {
           (value) => readResponse(TicketViewSchema, value),
           {
             ticketId,
-            ticketContract: "legacy",
             timeoutMilliseconds: Math.max(
               1,
               Math.min(30_000, deadline - this.http.now()),
@@ -705,7 +704,7 @@ export class TicketCommands {
       "GET",
       undefined,
       (value) => readResponse(TicketViewSchema, value),
-      { ticketId, ticketContract: "legacy" },
+      { ticketId },
     );
     if (!ticket.lease)
       throw new ComputeClientError({

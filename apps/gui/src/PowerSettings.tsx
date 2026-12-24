@@ -330,7 +330,9 @@ export function PowerSettingsPanel({
           ) : null}
         </>
       ) : null}
-      {error || saved.error ? <p role="alert">{error || saved.error}</p> : null}
+      {error || saved.error || power.error ? (
+        <p role="alert">{error || saved.error || power.error}</p>
+      ) : null}
     </section>
   );
 }
@@ -354,14 +356,14 @@ export function PowerHistory({
   if (!data?.length) return null;
   const now = Date.now();
   const peak = data.reduce((peak, p) => Math.max(peak, p.watts ?? 0), 1);
-  let previous = 0;
+  let previous: number | null = null;
   const path = data
     .map((p) => {
       if (p.watts === null) {
-        previous = 0;
+        previous = null;
         return "";
       }
-      const move = p.atMs - previous > 30000;
+      const move = previous === null || p.atMs - previous > 30000;
       previous = p.atMs;
       return `${move ? "M" : "L"}${(500 * (1 - (now - p.atMs) / windowMs)).toFixed(2)} ${(96 - (90 * p.watts) / peak).toFixed(2)}`;
     })

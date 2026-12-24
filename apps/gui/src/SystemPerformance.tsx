@@ -61,6 +61,19 @@ export function SystemPerformance({
   const [interval, setIntervalSeconds] = React.useState(5);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
+  const target = React.useRef({ client, scope, id });
+  target.current = { client, scope, id };
+  const writeVersion = React.useRef(0);
+  React.useEffect(() => {
+    setShowSources(false);
+    setSelected("");
+    setIntervalSeconds(5);
+    setBusy(false);
+    setError("");
+    return () => {
+      writeVersion.current += 1;
+    };
+  }, [client, scope, id]);
 
   const loadStatus = React.useCallback(async () => {
     try {
@@ -117,17 +130,24 @@ export function SystemPerformance({
 
   async function save(settings: SystemProfileSettings): Promise<void> {
     if (busy || !canWrite) return;
+    const version = writeVersion.current;
+    const current = () =>
+      writeVersion.current === version &&
+      target.current.client === client &&
+      target.current.scope === scope &&
+      target.current.id === id;
     setBusy(true);
     setError("");
     try {
-      acceptSnapshot(
-        await client.systemProfiles.configure(scope, id, settings),
-      );
-      setShowSources(false);
+      const next = await client.systemProfiles.configure(scope, id, settings);
+      if (current()) {
+        acceptSnapshot(next);
+        setShowSources(false);
+      }
     } catch {
-      setError("无法保存 Profile 设置。");
+      if (current()) setError("无法保存 Profile 设置。");
     } finally {
-      setBusy(false);
+      if (current()) setBusy(false);
     }
   }
 

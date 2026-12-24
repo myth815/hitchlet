@@ -111,7 +111,7 @@ export function TopologyResourceInspector({
   const enginePool =
     selection?.kind === "node" && node
       ? machine?.dependencyTree.find(
-          (item) => item.kind === "pool" && item.id === node.poolId,
+          (item) => item.kind === "pool" && item.key === `pool:${node.poolId}`,
         )
       : undefined;
   const runtime =
@@ -126,7 +126,11 @@ export function TopologyResourceInspector({
         )
       : [];
   const insideVm = isInVmTree(machine.dependencyTree, selection.key);
-  const allocationId = selection.kind === "allocation" ? selection.id : null;
+  // Validation allocations have no EnvironmentView or Ticket identity.
+  const allocationId =
+    selection.kind === "allocation" && selection.purpose !== "validation"
+      ? selection.id
+      : null;
   const sourceId =
     selection?.kind === "node" ? (node?.parentAllocationId ?? null) : null;
   const allocationRead = useTopologyEnvironment(
@@ -194,7 +198,7 @@ export function TopologyResourceInspector({
     if (!canWrite) return null;
     const destinations = localEngineNodes.flatMap((target) => {
       const candidate = machine.dependencyTree.find(
-        (entry) => entry.id === target.id,
+        (entry) => entry.key === `node:${target.id}`,
       )?.runtime;
       if (
         !candidate ||
@@ -502,7 +506,7 @@ export function TopologyResourceInspector({
                     </div>
                   </dl>
                 ) : null}
-                {!isSelectedHost ? engineEnvironmentLinks() : null}
+                {engineEnvironmentLinks()}
                 {isSelectedEngine && node
                   ? nodeActions?.(node.id, refreshTopology, connected)
                   : null}
@@ -520,7 +524,7 @@ export function TopologyResourceInspector({
                     onChange={refreshTopology}
                   />
                 ) : null}
-                {selection.kind === "allocation" && !allocation ? (
+                {allocationId && !allocation ? (
                   allocationRead.error ? (
                     <Observation
                       at={allocationRead.at}

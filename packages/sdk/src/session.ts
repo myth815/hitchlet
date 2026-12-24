@@ -1,7 +1,8 @@
 import { parseResponse } from "./response.js";
 import { AuthenticatedPrincipalSchema } from "@hitchlet/contracts";
 import type { AuthenticatedPrincipal } from "@hitchlet/contracts/public";
-import { ComputeClientError, HttpTransport } from "./transport.js";
+import { requireBearerToken } from "./auth.js";
+import type { HttpTransport } from "./transport.js";
 
 /** Browser session operations. The caller owns credential storage and cookie lifecycle. */
 export class SessionCommands {
@@ -12,11 +13,10 @@ export class SessionCommands {
    * this request; the SDK never stores it or includes it in recovery information.
    */
   async create(token: string): Promise<AuthenticatedPrincipal> {
-    if (typeof token !== "string" || token.trim().length === 0)
-      throw new ComputeClientError({
-        code: "INVALID_REQUEST",
-        message: "A non-empty bearer token is required to create a session.",
-      });
+    const exchangeToken = requireBearerToken(
+      token,
+      "A non-empty bearer token is required to create a session.",
+    );
     return this.http.request(
       "/v1/auth/session",
       "POST",
@@ -33,7 +33,7 @@ export class SessionCommands {
           );
         return principal;
       },
-      { authExchangeToken: token, retry: false },
+      { authExchangeToken: exchangeToken, retry: false },
     );
   }
 

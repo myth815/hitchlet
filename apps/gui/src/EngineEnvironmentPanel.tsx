@@ -1,7 +1,7 @@
 import React from "react";
 import type { AcquireRequest, HitchletClient } from "@hitchlet/sdk";
 import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
-import { engineDeploymentIssues } from "./engine-deployment-issues.js";
+import { engineEnvironmentIssues } from "./engine-deployment-issues.js";
 import { managementError, useManagementRead } from "./ManagementUI.js";
 import {
   followWorkspaceLink,
@@ -14,19 +14,6 @@ const phases = {
   submitting_ticket: "正在提交环境申请",
   ticket_submitted: "环境申请已提交",
   failed: "环境申请未提交",
-};
-
-const issues = {
-  ...engineDeploymentIssues,
-  native_setup_failed: "本机引擎安装或核验失败。",
-  installer_unavailable: "设备尚未准备 Tart 安装文件。",
-  artifact_unavailable: "设备未能下载或校验 Controller 发布的制品。",
-  runtime_setup_failed: "运行时归属或设备配置未通过核验。",
-  target_unavailable: "原设备或运行节点已不可用。",
-  invalid_request: "请检查镜像、配额和申请参数。",
-  environment_unsupported: "该引擎无法提供这项环境。",
-  not_found: "此申请引用的镜像、网络、存储或权限已不可用。",
-  queue_limit_exceeded: "当前排队数已达到配额。",
 };
 
 function operationId(): string {
@@ -167,7 +154,9 @@ export function EngineEnvironmentPanel({
                 : "正在安装或接入 Docker Engine"
               : phases[request.phase]}
           </span>
-          {request.issue ? <span>{issues[request.issue]}</span> : null}
+          {request.issue ? (
+            <span>{engineEnvironmentIssues[request.issue]}</span>
+          ) : null}
           {request.ticketId ? (
             <a
               className="workbench-link"

@@ -1,10 +1,17 @@
 import { ValidationEvidence } from "./ValidationEvidence.js";
 import { ProfileRevocation } from "./ProfileRevocation.js";
+import { ConsumerSetup } from "./ConsumerSetup.js";
+import { ControllerAddressSettings } from "./ControllerAddressSettings.js";
+import { EventUpdates } from "./EventUpdates.js";
 // @vitest-environment jsdom
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HitchletClient, type AuthenticatedPrincipal } from "@hitchlet/sdk";
+import {
+  ComputeClientError,
+  HitchletClient,
+  type AuthenticatedPrincipal,
+} from "@hitchlet/sdk";
 import { EngineEnvironmentPanel } from "./EngineEnvironmentPanel.js";
 import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
 import { ManagementConsole } from "./ManagementConsole.js";
@@ -1168,6 +1175,416 @@ it("keeps unknown revoke intent on its original key without blocking another Tic
     client.admin.management.revoke(version, body, "original-revoke-key"),
   ).rejects.toMatchObject({ code: "NETWORK_RESULT_UNKNOWN" });
   expect(writes.at(-1)).toBe(`/v1/tickets/${version}/revoke`);
+});
+
+it("clears a rejected management command so the same intent can be retried without a stale pending barrier", async () => {
+  let attempts = 0;
+  const client = new HitchletClient("https://controller.test", {
+    auth: { kind: "cookie", csrfToken: "csrf" },
+    fetch: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/v1/admin/overview")
+        return Response.json({
+          observedAtMs: 1,
+          phases: {},
+          cleanupBlocked: 0,
+          unknownOperations: 0,
+          machines: [],
+          initialization: {
+            connections: 0,
+            machines: 0,
+            nodes: 0,
+            publishedVersions: 0,
+          },
+        });
+      if (path === "/v1/admin/consumers") return Response.json([consumer]);
+      if (path === "/v1/admin/policies" && init?.method === "POST") {
+        attempts += 1;
+        if (attempts === 1)
+          return Response.json(
+            {
+              error: {
+                code: "conflict",
+                message: "policy name exists",
+                requestId: id,
+                details: {},
+                retryable: false,
+              },
+            },
+            { status: 409 },
+          );
+        return Response.json({
+          id,
+          name: "New destroy policy",
+          version: 1,
+          updatedAtMs: 2,
+        });
+      }
+      return Response.json([]);
+    },
+  });
+  const { element } = await mount(
+    <ManagementConsole
+      client={client}
+      principal={principal}
+      onCredentialIssued={() => {}}
+    />,
+  );
+  await click(element, "消费者与配额");
+  const policyForm = element.querySelectorAll("form")[1]!;
+  await change(policyForm.querySelector("input")!, "New destroy policy");
+  await submit(policyForm);
+  expect(attempts).toBe(1);
+  expect(element.textContent).toContain("policy name exists");
+  expect(sessionStorage.getItem(`hitchlet.management.requests.${id}`)).toBe(
+    "[]",
+  );
+  expect(sessionStorage.getItem(`hitchlet.management.pending.${id}`)).toBe(
+    "[]",
+  );
+  await submit(policyForm);
+  expect(attempts).toBe(2);
+  expect(element.textContent).toContain("已由服务端确认");
+});
+
+it("clears a deterministic recovery rejection instead of leaving the original command pending", async () => {
+  const key = "resume-rejected";
+  sessionStorage.setItem(
+    `hitchlet.management.pending.${id}`,
+    JSON.stringify([
+      {
+        key,
+        label: "Rejected policy",
+        page: "consumers",
+        path: "POST /v1/admin/policies",
+      },
+    ]),
+  );
+  sessionStorage.setItem(
+    `hitchlet.management.requests.${id}`,
+    JSON.stringify([
+      {
+        kind: "management",
+        idempotencyKey: key,
+        method: "POST",
+        path: "/v1/admin/policies",
+        body: { name: "Rejected policy" },
+      },
+    ]),
+  );
+  const client = new HitchletClient("https://controller.test", {
+    auth: { kind: "cookie", csrfToken: "csrf" },
+    fetch: async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/v1/admin/overview")
+        return Response.json({
+          observedAtMs: 1,
+          phases: {},
+          cleanupBlocked: 0,
+          unknownOperations: 0,
+          machines: [],
+          initialization: {
+            connections: 0,
+            machines: 0,
+            nodes: 0,
+            publishedVersions: 0,
+          },
+        });
+      if (path === "/v1/admin/policies")
+        return Response.json(
+          {
+            error: {
+              code: "conflict",
+              message: "rejected original policy",
+              requestId: id,
+              details: {},
+              retryable: false,
+            },
+          },
+          { status: 409 },
+        );
+      return Response.json([]);
+    },
+  });
+  const { element } = await mount(
+    <ManagementConsole
+      client={client}
+      principal={principal}
+      onCredentialIssued={() => {}}
+    />,
+  );
+  await click(element, "按保存的原请求恢复");
+  expect(element.textContent).toContain("rejected original policy");
+  expect(sessionStorage.getItem(`hitchlet.management.requests.${id}`)).toBe(
+    "[]",
+  );
+  expect(sessionStorage.getItem(`hitchlet.management.pending.${id}`)).toBe(
+    "[]",
+  );
+});
+
+it("keeps an unconfirmed recovery command pending when its replay is unauthorized", async () => {
+  const key = "resume-unauthorized";
+  const saved = [
+    {
+      kind: "management",
+      idempotencyKey: key,
+      method: "POST",
+      path: "/v1/admin/policies",
+      body: { name: "Unauthorized policy" },
+    },
+  ];
+  sessionStorage.setItem(
+    `hitchlet.management.pending.${id}`,
+    JSON.stringify([
+      {
+        key,
+        label: "Unauthorized policy",
+        page: "consumers",
+        path: "POST /v1/admin/policies",
+      },
+    ]),
+  );
+  sessionStorage.setItem(
+    `hitchlet.management.requests.${id}`,
+    JSON.stringify(saved),
+  );
+  const client = new HitchletClient("https://controller.test", {
+    auth: { kind: "cookie", csrfToken: "csrf" },
+    fetch: async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/v1/admin/overview")
+        return Response.json({
+          observedAtMs: 1,
+          phases: {},
+          cleanupBlocked: 0,
+          unknownOperations: 0,
+          machines: [],
+          initialization: {
+            connections: 0,
+            machines: 0,
+            nodes: 0,
+            publishedVersions: 0,
+          },
+        });
+      if (path === "/v1/admin/policies")
+        return Response.json(
+          {
+            error: {
+              code: "unauthenticated",
+              message: "expired",
+              requestId: id,
+              details: {},
+              retryable: false,
+            },
+          },
+          { status: 401 },
+        );
+      return Response.json([]);
+    },
+  });
+  const onUnauthorized = vi.fn();
+  const { element } = await mount(
+    <ManagementConsole
+      client={client}
+      principal={principal}
+      onCredentialIssued={() => {}}
+      onUnauthorized={onUnauthorized}
+    />,
+  );
+  await click(element, "按保存的原请求恢复");
+  expect(onUnauthorized).toHaveBeenCalledOnce();
+  expect(
+    JSON.parse(
+      sessionStorage.getItem(`hitchlet.management.requests.${id}`) ?? "[]",
+    ),
+  ).toEqual(saved);
+  expect(
+    JSON.parse(
+      sessionStorage.getItem(`hitchlet.management.pending.${id}`) ?? "[]",
+    ),
+  ).toHaveLength(1);
+});
+
+it("reports an expired session when consumer setup or its writes receive 401", async () => {
+  const onUnauthorized = vi.fn();
+  const read = new HitchletClient("https://controller.test", {
+    fetch: async () =>
+      Response.json(
+        {
+          error: {
+            code: "unauthenticated",
+            message: "expired",
+            requestId: id,
+            details: {},
+            retryable: false,
+          },
+        },
+        { status: 401 },
+      ),
+  });
+  await mount(
+    <ConsumerSetup
+      client={read}
+      principal={principal}
+      disabled={false}
+      action={async (_label, work) => {
+        await work(id);
+        return true;
+      }}
+      onCredentialIssued={() => {}}
+      onUnauthorized={onUnauthorized}
+    />,
+  );
+  expect(onUnauthorized).toHaveBeenCalledOnce();
+  expect(onUnauthorized.mock.calls[0]?.[0]).toMatchObject({ statusCode: 401 });
+
+  const writeUnauthorized = vi.fn();
+  const client = new HitchletClient("https://controller.test", {
+    auth: { kind: "cookie", csrfToken: "csrf" },
+    fetch: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/v1/admin/overview")
+        return Response.json({
+          observedAtMs: 1,
+          phases: {},
+          cleanupBlocked: 0,
+          unknownOperations: 0,
+          machines: [],
+          initialization: {
+            connections: 0,
+            machines: 0,
+            nodes: 0,
+            publishedVersions: 0,
+          },
+        });
+      if (path === "/v1/admin/consumers") return Response.json([consumer]);
+      if (path === "/v1/admin/policies" && init?.method === "POST")
+        return Response.json(
+          {
+            error: {
+              code: "unauthenticated",
+              message: "expired",
+              requestId: id,
+              details: {},
+              retryable: false,
+            },
+          },
+          { status: 401 },
+        );
+      return Response.json([]);
+    },
+  });
+  const { element } = await mount(
+    <ManagementConsole
+      client={client}
+      principal={principal}
+      onCredentialIssued={() => {}}
+      onUnauthorized={writeUnauthorized}
+    />,
+  );
+  await click(element, "消费者与配额");
+  const policyForm = element.querySelectorAll("form")[1]!;
+  await change(policyForm.querySelector("input")!, "Expired policy");
+  await submit(policyForm);
+  expect(writeUnauthorized).toHaveBeenCalledOnce();
+});
+
+it("keeps the saved controller address visible without depending on a follow-up read", async () => {
+  const client = new HitchletClient("https://controller.test");
+  const read = vi
+    .spyOn(client.admin.inventory, "controllerAddress")
+    .mockResolvedValue({
+      origin: "https://old.example.com",
+      deploymentOrigin: "https://deploy.example.com",
+    });
+  const save = vi
+    .spyOn(client.admin.inventory, "saveControllerAddress")
+    .mockResolvedValue({
+      origin: "https://new.example.com",
+      deploymentOrigin: "https://deploy.example.com",
+    });
+  const { element } = await mount(
+    <ControllerAddressSettings
+      client={client}
+      disabled={false}
+      onUnauthorized={vi.fn()}
+    />,
+  );
+  const field = element.querySelector<HTMLInputElement>(
+    'input[name="controller-origin"]',
+  )!;
+  await change(field, "new.example.com");
+  await submit(element.querySelector("form")!);
+  expect(save).toHaveBeenCalledWith("https://new.example.com");
+  expect(field.value).toBe("https://new.example.com");
+  expect(element.textContent).toContain("已保存");
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it("reconnects events with the last event cursor and reports an expired event stream", async () => {
+  vi.useFakeTimers();
+  const client = new HitchletClient("https://events.test");
+  const cursors: string[] = [];
+  let call = 0;
+  let finishFirst!: () => void;
+  const firstStream = new Promise<void>((resolve) => {
+    finishFirst = resolve;
+  });
+  const watch = vi
+    .spyOn(client, "watchEvents")
+    .mockImplementation(async (after, _signal, onEvent, onConnected) => {
+      cursors.push(after);
+      call += 1;
+      if (call === 1) {
+        onConnected?.();
+        onEvent({
+          id: "7",
+        } as unknown as Parameters<
+          Parameters<HitchletClient["watchEvents"]>[2]
+        >[0]);
+        await firstStream;
+        return;
+      }
+      throw new ComputeClientError({
+        code: "unauthenticated",
+        message: "expired",
+        statusCode: 401,
+      });
+    });
+  const refresh = vi.fn();
+  const onUnauthorized = vi.fn();
+  const element = document.createElement("div");
+  const root = createRoot(element);
+  roots.push(root);
+  await act(async () => {
+    root.render(
+      <EventUpdates
+        client={client}
+        onRefresh={refresh}
+        onUnauthorized={onUnauthorized}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(cursors).toEqual(["0"]);
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(element.textContent).toContain("事件通知已连接");
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(250);
+  });
+  expect(refresh).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    finishFirst();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2000);
+  });
+  expect(watch).toHaveBeenCalledTimes(2);
+  expect(cursors).toEqual(["0", "7"]);
+  expect(onUnauthorized).toHaveBeenCalledOnce();
+  expect(onUnauthorized.mock.calls[0]?.[0]).toMatchObject({ statusCode: 401 });
 });
 
 it.each(["network mismatch", "process exit", "no failure"])(

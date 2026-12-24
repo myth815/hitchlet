@@ -42,6 +42,7 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
     [reason, setReason] = React.useState(""),
     [nodeId, setNode] = React.useState(""),
     [artifactId, setArtifactId] = React.useState(""),
+    [retireVersionId, setRetireVersionId] = React.useState(""),
     [cacheOperationId, setCacheOperation] = React.useState(""),
     [cache, setCache] = React.useState<Awaited<
       ReturnType<typeof client.admin.cacheOperationReceipt>
@@ -54,6 +55,9 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
     setCacheError("");
   };
   const selected = snapshot.data?.versions.find((v) => v.id === versionId),
+    retireSelected = snapshot.data?.versions.find(
+      (v) => v.id === retireVersionId,
+    ),
     blocked = disabled || !!snapshot.error;
   const bootstrap = {
       mechanism:
@@ -101,6 +105,8 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
       return client.admin.inventory.createDraft(body, key);
     }
     if (!selected) throw new Error("Select an existing image/version");
+    if (mode === "artifact" && selected.status !== "draft")
+      throw new Error("Select an editable draft version");
     return mode === "version"
       ? client.admin.inventory.createVersion(
           selected.imageId,
@@ -132,7 +138,17 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
           登记操作
           <select
             value={mode}
-            onChange={(e) => setMode(e.target.value as typeof mode)}
+            onChange={(e) => {
+              const next = e.target.value as typeof mode;
+              setMode(next);
+              if (
+                next === "artifact" &&
+                versionId &&
+                snapshot.data?.versions.find((v) => v.id === versionId)
+                  ?.status !== "draft"
+              )
+                setVersionId("");
+            }}
           >
             <option value="image">新镜像与首个草稿</option>
             <option value="version">已有镜像的新草稿版本</option>
@@ -149,11 +165,7 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
             >
               <option value="">从目录选择</option>
               {snapshot.data?.versions
-                .filter(
-                  (v) =>
-                    mode !== "artifact" ||
-                    ["draft", "validating"].includes(v.status),
-                )
+                .filter((v) => mode !== "artifact" || v.status === "draft")
                 .map((v) => (
                   <option value={v.id} key={v.id}>
                     {v.imageName} / {v.version} · {v.status} · v
@@ -264,8 +276,8 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
         <label>
           版本
           <select
-            value={versionId}
-            onChange={(e) => setVersionId(e.target.value)}
+            value={retireVersionId}
+            onChange={(e) => setRetireVersionId(e.target.value)}
           >
             <option value="">选择版本</option>
             {snapshot.data?.versions.map((v) => (
@@ -285,14 +297,14 @@ export function ImageSetup({ client, disabled, action }: ManagementUI) {
         </label>
         <button
           disabled={
-            blocked || selected?.status !== "published" || !reason.trim()
+            blocked || retireSelected?.status !== "published" || !reason.trim()
           }
           onClick={() => {
-            if (selected)
-              void action(`退役版本 ${selected.id}`, (key) =>
+            if (retireSelected)
+              void action(`退役版本 ${retireSelected.id}`, (key) =>
                 client.admin.management.retire(
-                  selected.id,
-                  selected.entityVersion,
+                  retireSelected.id,
+                  retireSelected.entityVersion,
                   reason,
                   key,
                 ),

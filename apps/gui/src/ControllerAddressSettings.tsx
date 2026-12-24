@@ -26,7 +26,7 @@ export function ControllerAddressSettings({
         .catch((error: unknown) => rethrowUnauthorized(error, onUnauthorized)),
     [client, onUnauthorized],
   );
-  const { data, error, refresh } = useManagementRead(load);
+  const { data, error, acceptSnapshot } = useManagementRead(load);
   const [draft, setDraft] = React.useState<string>();
   const [saving, setSaving] = React.useState(false);
   const [notice, setNotice] = React.useState("");
@@ -58,8 +58,7 @@ export function ControllerAddressSettings({
         .catch((failure: unknown) =>
           rethrowUnauthorized(failure, onUnauthorized),
         );
-      setDraft(saved.origin ?? "");
-      await refresh();
+      acceptSnapshot(saved);
       setDraft(undefined);
       setNotice("已保存");
     } catch (failure) {

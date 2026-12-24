@@ -487,9 +487,18 @@ export function LeasePerformance({
   timeRange?: ProfileTimeRange;
   inResourceInspector?: boolean;
 }) {
-  const [state, setState] = React.useState<LeaseMonitoring>();
+  const [monitoring, setMonitoring] = React.useState<{
+    client: HitchletClient;
+    ticketId: string;
+    value: LeaseMonitoring;
+  }>();
+  const state =
+    monitoring?.client === client && monitoring.ticketId === ticketId
+      ? monitoring.value
+      : undefined;
   const showCharts = state?.enabled === true;
   const [historySnapshot, setHistory] = React.useState<{
+    client: HitchletClient;
     ticketId: string;
     windowMs: number;
     until: number;
@@ -501,7 +510,8 @@ export function LeasePerformance({
   const windowMs = timeRange?.value ?? ownWindowMs;
   const setWindowMs = timeRange?.onChange ?? setOwnWindowMs;
   const selectedHistory =
-    historySnapshot?.ticketId === ticketId &&
+    historySnapshot?.client === client &&
+    historySnapshot.ticketId === ticketId &&
     historySnapshot.windowMs === windowMs
       ? historySnapshot
       : undefined;
@@ -516,6 +526,17 @@ export function LeasePerformance({
   const [historyError, setHistoryError] = React.useState("");
 
   React.useEffect(() => {
+    setMonitoring((previous) =>
+      previous && (previous.client !== client || previous.ticketId !== ticketId)
+        ? undefined
+        : previous,
+    );
+    setHistory(undefined);
+    setStatusError("");
+    setHistoryError("");
+    setError("");
+    setBusy(false);
+    loaded.current = false;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
@@ -524,7 +545,7 @@ export function LeasePerformance({
         const next = await client.leaseMonitoring.read(ticketId);
         if (!active || saving || preferenceWrite.current.revision !== revision)
           return;
-        setState(next);
+        setMonitoring({ client, ticketId, value: next });
         setStatusError("");
         if (!loaded.current) {
           setIntervalSeconds(next.intervalSeconds);
@@ -538,7 +559,7 @@ export function LeasePerformance({
           preferenceWrite.current.revision === revision
         ) {
           if (monitoringReadDenied(reason)) {
-            setState(undefined);
+            setMonitoring(undefined);
             setHistory(undefined);
             loaded.current = false;
           }
@@ -556,6 +577,10 @@ export function LeasePerformance({
     return () => {
       active = false;
       clearTimeout(timer);
+      preferenceWrite.current = {
+        revision: preferenceWrite.current.revision + 1,
+        saving: false,
+      };
     };
   }, [client, ticketId]);
 
@@ -572,7 +597,7 @@ export function LeasePerformance({
           until,
         );
         if (!active) return;
-        setHistory({ ticketId, windowMs, until, data: series });
+        setHistory({ client, ticketId, windowMs, until, data: series });
         setHistoryError("");
       } catch (reason) {
         if (active) {
@@ -596,10 +621,8 @@ export function LeasePerformance({
 
   async function configure(enabled: boolean) {
     if (!state) return;
-    preferenceWrite.current = {
-      revision: preferenceWrite.current.revision + 1,
-      saving: true,
-    };
+    const revision = preferenceWrite.current.revision + 1;
+    preferenceWrite.current = { revision, saving: true };
     setBusy(true);
     setError("");
     const settings: LeaseMonitoringSettings = {
@@ -608,12 +631,17 @@ export function LeasePerformance({
       retentionDays: enabled ? retention : state.retentionDays,
     };
     try {
-      setState(await client.leaseMonitoring.configure(ticketId, settings));
+      const next = await client.leaseMonitoring.configure(ticketId, settings);
+      if (preferenceWrite.current.revision === revision)
+        setMonitoring({ client, ticketId, value: next });
     } catch {
-      setError("无法保存监控设置");
+      if (preferenceWrite.current.revision === revision)
+        setError("无法保存监控设置");
     } finally {
-      preferenceWrite.current.saving = false;
-      setBusy(false);
+      if (preferenceWrite.current.revision === revision) {
+        preferenceWrite.current.saving = false;
+        setBusy(false);
+      }
     }
   }
 

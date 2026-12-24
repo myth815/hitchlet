@@ -336,3 +336,44 @@ it("publishes the selected file and refreshes the remote catalogue", async () =>
     host.remove();
   }
 });
+
+it("allows reloading the catalogue after the Registry source is configured", async () => {
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  }).artifactSources;
+  vi.spyOn(client, "listForDisplay")
+    .mockResolvedValueOnce({ sources: [], artifacts: [] })
+    .mockResolvedValueOnce({ sources: [source], artifacts: [] });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <ArtifactSourcesWorkspace client={client} onUnauthorized={vi.fn()} />,
+      ),
+    );
+    expect(host.textContent).toContain(
+      "请在 Hitchlet 根节点的配置中设置制品 Registry。",
+    );
+    const publish = host.querySelector<HTMLButtonElement>(
+      ".artifact-actions .primary-button",
+    )!;
+    expect(publish.disabled).toBe(true);
+    const refresh = host.querySelector<HTMLButtonElement>(
+      ".artifact-actions .secondary-button",
+    )!;
+    expect(refresh.textContent).toBe("刷新制品");
+    await act(async () => {
+      refresh.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(host.textContent).not.toContain(
+      "请在 Hitchlet 根节点的配置中设置制品 Registry。",
+    );
+    expect(publish.disabled).toBe(false);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});

@@ -1,4 +1,11 @@
-import { useCallback, useContext, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import type {
   DesktopPack,
   LeaseDesktopProtocol,
@@ -36,6 +43,13 @@ const desktopGroups: ReadonlyArray<{
 type Result = Awaited<ReturnType<RemoteClient["enableDesktop"]>>;
 type Reason = NonNullable<Result["reason"]>;
 
+interface DesktopAttempt {
+  readonly client: RemoteClient;
+  readonly machineId: string;
+  readonly observedAt: number;
+  readonly result: Result;
+}
+
 const setupReason: Record<Reason, string> = {
   offline: "设备离线",
   device_service_required: "需登记 Go 设备服务",
@@ -71,19 +85,35 @@ export function DeviceRemoteDesktop({
   disabled: boolean;
 }) {
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<Result>();
+  const [result, setResult] = useState<DesktopAttempt>();
+  const submitSequence = useRef(0);
+  const owner = useRef({ client, machineId });
+  owner.current = { client, machineId };
   const load = useCallback(
     () => client.desktopConfiguration(machineId),
     [client, machineId],
   );
   const configuration = useManagementRead(load);
+  useEffect(() => {
+    submitSequence.current += 1;
+    setBusy(false);
+    setResult(undefined);
+  }, [client, machineId]);
+  const fresh =
+    result &&
+    result.client === client &&
+    result.machineId === machineId &&
+    configuration.at !== null &&
+    result.observedAt >= configuration.at
+      ? result.result
+      : undefined;
   const active = configuration.data?.protocol;
   const desktops = configuration.data?.desktops ?? [];
   const current = configuration.data?.desktop;
   const setup = configuration.data?.setupProtocol;
   const desired = os === "windows" ? "rdp" : "vnc";
   const protocol = active ?? setup ?? desired;
-  const reason = result?.reason ?? configuration.data?.reason;
+  const reason = fresh?.reason ?? configuration.data?.reason;
   const cannotSubmit =
     reason === "offline" ||
     reason === "device_service_required" ||
@@ -105,11 +135,24 @@ export function DeviceRemoteDesktop({
       configuration.error
     )
       return;
+    const requestClient = client;
+    const requestMachineId = machineId;
+    const request = ++submitSequence.current;
+    const currentRequest = () =>
+      request === submitSequence.current &&
+      owner.current.client === requestClient &&
+      owner.current.machineId === requestMachineId;
     setBusy(true);
     setResult(undefined);
     try {
       const receipt = await client.enableDesktop(machineId);
-      setResult(receipt);
+      if (!currentRequest()) return;
+      setResult({
+        client: requestClient,
+        machineId: requestMachineId,
+        observedAt: Date.now(),
+        result: receipt,
+      });
       if (receipt.state === "ready") {
         configuration.acceptSnapshot({
           protocol: receipt.protocol,
@@ -119,9 +162,15 @@ export function DeviceRemoteDesktop({
         });
       }
     } catch {
-      setResult({ protocol: setup, state: "unavailable" });
+      if (!currentRequest()) return;
+      setResult({
+        client: requestClient,
+        machineId: requestMachineId,
+        observedAt: Date.now(),
+        result: { protocol: setup, state: "unavailable" },
+      });
     } finally {
-      setBusy(false);
+      if (currentRequest()) setBusy(false);
     }
   }
 
@@ -174,10 +223,10 @@ export function DeviceRemoteDesktop({
           ) : null}
         </div>
         {!active && macHint ? <p className="muted">{macHint}</p> : null}
-        {result &&
-        !result.reason &&
-        (result.state === "unsupported" || result.state === "unavailable") ? (
-          <p role="status">{feedback[result.state]}</p>
+        {fresh &&
+        !fresh.reason &&
+        (fresh.state === "unsupported" || fresh.state === "unavailable") ? (
+          <p role="status">{feedback[fresh.state]}</p>
         ) : null}
       </form>
     </section>
@@ -197,6 +246,7 @@ export function DeviceRemoteSessions({
   canOpen: boolean;
   sshAvailable?: boolean;
 }) {
+  const target = "device:" + machineId;
   const load = useCallback(
     () =>
       canOpen ? client.desktopConfiguration(machineId) : Promise.resolve(null),
@@ -206,7 +256,8 @@ export function DeviceRemoteSessions({
   const data = state.data;
   return (
     <RemoteSessions
-      target={"device:" + machineId}
+      key={target + (canOpen ? "" : ":closed")}
+      target={target}
       navigate={navigate}
       protocols={
         canOpen
@@ -258,7 +309,7 @@ export function LeaseRemoteSessions({
   const protocols = data?.protocols ?? [];
   return (
     <RemoteSessions
-      key={target}
+      key={target + (connected ? "" : ":disconnected")}
       target={target}
       navigate={navigate}
       protocols={
@@ -358,6 +409,7 @@ function RemoteSessions({
     );
 
   async function unload(protocol: LeaseDesktopProtocol, desktop?: DesktopPack) {
+    if (unloading) return;
     setUnloading(true);
     setUnloadError("");
     try {

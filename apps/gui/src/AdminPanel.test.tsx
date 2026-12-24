@@ -164,10 +164,47 @@ afterEach(async () => {
   await reactAct(async () => {
     for (const root of roots.splice(0)) root.unmount();
   });
+  sessionStorage.clear();
   vi.restoreAllMocks();
 });
 
 describe("administrator validation workflow", () => {
+  it("reports an expired admin session from its read projections", async () => {
+    const client = new HitchletClient("https://controller.test", {
+      fetch: async () =>
+        Response.json(
+          {
+            error: {
+              code: "unauthenticated",
+              message: "expired",
+              requestId: "00000000-0000-4000-8000-000000000099",
+              details: {},
+              retryable: false,
+            },
+          },
+          { status: 401 },
+        ),
+    });
+    const onUnauthorized = vi.fn();
+    const element = document.createElement("div");
+    const root = createRoot(element);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <AdminPanel
+          client={client}
+          principal={principal}
+          onUnauthorized={onUnauthorized}
+        />,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(onUnauthorized).toHaveBeenCalledOnce();
+    expect(onUnauthorized.mock.calls[0]?.[0]).toMatchObject({
+      statusCode: 401,
+    });
+  });
+
   it("keeps publish disabled when a passed test still has blocked cleanup", async () => {
     const client = new HitchletClient("https://controller.test");
     vi.spyOn(client.admin, "imageVersions").mockResolvedValue([
@@ -641,6 +678,168 @@ describe("administrator validation workflow", () => {
     );
     expect(element.textContent).toContain("不会自动重发或新建验证");
   });
+});
+
+it("clears a rejected publish intent from management recovery storage", async () => {
+  const publishKeys: string[] = [];
+  const versions = [
+    {
+      id: versionId,
+      imageId,
+      imageName: "Linux runtime",
+      description: "fixture",
+      version: "v1",
+      status: "validating" as const,
+      entityVersion: 7,
+      createdAtMs: 1,
+      updatedAtMs: 2,
+      publishedAtMs: null,
+      artifacts: [
+        {
+          id: artifactId,
+          architecture: "amd64",
+          digest: `sha256:${"a".repeat(64)}`,
+          minimumResources: { cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 0 },
+        },
+      ],
+    },
+  ];
+  const client = new HitchletClient("https://controller.test", {
+    auth: { kind: "cookie", csrfToken: "csrf" },
+    fetch: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/v1/admin/overview")
+        return Response.json({
+          observedAtMs: 1,
+          phases: {},
+          cleanupBlocked: 0,
+          unknownOperations: 0,
+          machines: [],
+          initialization: {
+            connections: 0,
+            machines: 0,
+            nodes: 0,
+            publishedVersions: 0,
+          },
+        });
+      if (path === "/v1/admin/image-versions") return Response.json(versions);
+      if (path === "/v1/admin/nodes" || path === "/v1/network-profiles")
+        return Response.json([]);
+      if (path === `/v1/admin/image-versions/${versionId}`)
+        return Response.json({
+          version: {
+            id: versionId,
+            imageId,
+            imageName: "Linux runtime",
+            description: "fixture",
+            version: "v1",
+            status: "validating",
+            entityVersion: 7,
+            manifest: {},
+            createdAtMs: 1,
+            updatedAtMs: 2,
+          },
+          artifacts: [
+            {
+              id: artifactId,
+              provider: "docker",
+              kind: "container",
+              architecture: "amd64",
+              guestOs: "linux",
+              artifactRef: `registry.test/image@sha256:${"a".repeat(64)}`,
+              digest: `sha256:${"a".repeat(64)}`,
+              minimumResources: {
+                cpuMillis: 1000,
+                memoryMiB: 1024,
+                scratchMiB: 0,
+              },
+              requirements: {
+                bootstrap: {
+                  mechanism: "cloud-init",
+                  contractVersion: "1",
+                  identityReset: true,
+                },
+                requiredCapabilities: [],
+              },
+              access: {
+                accessProtocols: ["ssh"],
+                ports: [22],
+                account: "worker",
+                allowedSourceCidrs: [],
+                discovery: "test",
+                readiness: "test",
+              },
+            },
+          ],
+        });
+      if (path === `/v1/admin/image-versions/${versionId}/validations`)
+        return Response.json([
+          {
+            id: runId,
+            imageArtifactId: artifactId,
+            nodeId: "00000000-0000-4000-8000-000000000006",
+            state: "succeeded",
+            testOutcome: "passed",
+            cleanupStatus: "complete",
+            reportId: runId,
+            deadlineMs: 9999,
+            finishedAtMs: 2,
+            version: 3,
+            createdAtMs: 1,
+            updatedAtMs: 2,
+          },
+        ]);
+      if (
+        path === `/v1/image-versions/${versionId}/publish` &&
+        init?.method === "POST"
+      ) {
+        publishKeys.push(
+          new Headers(init.headers).get("Idempotency-Key") ?? "",
+        );
+        return Response.json(
+          {
+            error: {
+              code: "STORAGE_CAS_FAILED",
+              message: "entity changed",
+              requestId: principal.consumerId,
+              details: {},
+              retryable: false,
+            },
+          },
+          { status: 412 },
+        );
+      }
+      return Response.json([]);
+    },
+  });
+  const element = document.createElement("div");
+  const root = createRoot(element);
+  roots.push(root);
+  await act(async () => {
+    root.render(
+      <ManagementConsole
+        client={client}
+        principal={principal}
+        onCredentialIssued={() => {}}
+      />,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await maintenanceClick(element, "验证、机器与系统维护");
+  await selectMaintenanceRun(element);
+  await clickPublish(element);
+  expect(publishKeys).toHaveLength(1);
+  expect(element.textContent).toContain("entity changed");
+  expect(
+    sessionStorage.getItem(
+      `hitchlet.management.requests.${principal.consumerId}`,
+    ),
+  ).toBe("[]");
+  expect(
+    sessionStorage.getItem(
+      `hitchlet.management.pending.${principal.consumerId}`,
+    ),
+  ).toBe("[]");
 });
 
 async function maintenanceFixture(connected = true) {

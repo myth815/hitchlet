@@ -78,16 +78,20 @@ export function NetworkProtection({ client, disabled, action }: ManagementUI) {
         <button
           disabled={!cidr.trim()}
           onClick={() => {
+            const address = cidr.trim();
+            const requestedPorts = ports.trim();
             const rule: Update["rules"][number] =
               protocol === "any"
-                ? { cidr, protocol, ports: "any" }
+                ? { cidr: address, protocol, ports: "any" }
                 : {
-                    cidr,
+                    cidr: address,
                     protocol,
                     ports:
-                      ports === "any"
+                      requestedPorts === "any"
                         ? "any"
-                        : ports.split(",").map((s) => Number(s.trim())),
+                        : requestedPorts
+                            .split(",")
+                            .map((s) => Number(s.trim())),
                   };
             edit([...rules, rule]);
             setCidr("");

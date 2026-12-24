@@ -119,11 +119,14 @@ export function MachineEnginesPanel({
   }
 
   function adopt(row: MachineEngineInstance) {
-    return run(row.id, () =>
-      row.provider === "docker" && row.nativeId
-        ? inventory.attachDeviceDocker(machineId, row.nativeId)
-        : inventory.prepareVmEngine(machineId),
-    );
+    if (row.provider === "docker") {
+      const nativeId = row.nativeId;
+      if (!nativeId) return;
+      return run(row.id, () =>
+        inventory.attachDeviceDocker(machineId, nativeId),
+      );
+    }
+    return run(row.id, () => inventory.prepareVmEngine(machineId));
   }
 
   function retire(
@@ -249,7 +252,9 @@ export function MachineEnginesPanel({
                     {row.scope === "runtime" ? (
                       <span className="muted">运行作用域</span>
                     ) : null}
-                    {row.canAdopt && (family === "docker" || allowVmSetup) ? (
+                    {row.canAdopt &&
+                    (row.provider !== "docker" || row.nativeId) &&
+                    (family === "docker" || allowVmSetup) ? (
                       <button
                         type="button"
                         className="secondary-button"

@@ -173,3 +173,257 @@ describe("D24 SDK management boundaries", () => {
     expect(headers.get("Authorization")).toBe("Bearer hcl_fixture_token");
   });
 });
+
+describe("independent SDK module boundaries", () => {
+  it("accepts additive response fields on artifact, profile, monitoring and remote clients", async () => {
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname === `/v1/admin/system-profiles/host/${id}`)
+        return Response.json({
+          available: true,
+          enabled: false,
+          intervalSeconds: 5,
+          release: null,
+          latestAtMs: null,
+          processId: null,
+          failure: null,
+          extension: true,
+        });
+      if (pathname === `/v1/tickets/${id}/monitoring`)
+        return Response.json({
+          enabled: false,
+          intervalSeconds: 5,
+          retentionDays: 7,
+          available: false,
+          state: "off",
+          latestAtMs: null,
+          cpuLimitMillis: null,
+          extension: true,
+        });
+      if (pathname === "/v1/admin/artifact-sources/registry/check")
+        return Response.json({ origin: true, cache: null, extension: true });
+      if (pathname === `/v1/tickets/${id}/remote-services`)
+        return Response.json([
+          { protocol: "ssh", state: "closed", issue: null, extension: true },
+        ]);
+      throw new Error(`Unexpected route ${pathname}`);
+    });
+    const client = new HitchletClient("https://controller.test", {
+      fetch: fetcher,
+    });
+    await expect(client.systemProfiles.status("host", id)).resolves.toEqual({
+      available: true,
+      enabled: false,
+      intervalSeconds: 5,
+      release: null,
+      latestAtMs: null,
+      processId: null,
+      failure: null,
+    });
+    await expect(client.leaseMonitoring.read(id)).resolves.toEqual({
+      enabled: false,
+      intervalSeconds: 5,
+      retentionDays: 7,
+      available: false,
+      state: "off",
+      latestAtMs: null,
+      cpuLimitMillis: null,
+    });
+    await expect(client.artifactSources.check("registry")).resolves.toEqual({
+      origin: true,
+      cache: null,
+    });
+    await expect(client.remote.leaseServices(id)).resolves.toEqual([
+      { protocol: "ssh", state: "closed", issue: null },
+    ]);
+  });
+
+  it("maps invalid own requests to INVALID_REQUEST before sending", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    const client = new HitchletClient("https://controller.test", {
+      fetch: fetcher,
+    });
+    const captured: unknown[] = [];
+    const capture = async (work: () => unknown) => {
+      try {
+        await work();
+      } catch (error) {
+        captured.push(error);
+      }
+    };
+    await capture(() => client.admin.management.tickets({ limit: 0 }));
+    await capture(() =>
+      client.remote.open({
+        kind: "device",
+        id: "not-a-uuid",
+        protocol: "ssh",
+      }),
+    );
+    await capture(() =>
+      client.systemProfiles.configure("engine", id, {
+        enabled: true,
+        intervalSeconds: 0,
+      }),
+    );
+    await capture(() =>
+      client.leaseMonitoring.configure(id, {
+        enabled: true,
+        intervalSeconds: 2,
+        retentionDays: 7,
+        unexpected: true,
+      } as never),
+    );
+    await capture(() =>
+      client.artifactSources.save("Invalid Id", {
+        origin: "https://ghcr.io",
+        version: 1,
+      }),
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(captured).toHaveLength(5);
+    for (const failure of captured) {
+      expect(failure).toMatchObject({ code: "INVALID_REQUEST" });
+      expect((failure as ComputeClientError).cause).toHaveProperty("issues");
+    }
+  });
+
+  it("streams artifact upload metadata and bytes with quoted version and no retry", async () => {
+    const input = {
+      kind: "tool-pack" as const,
+      repository: "samples/tools",
+      tag: "v1",
+      fileName: "tool.ext4",
+      declaration: {
+        name: "sample",
+        version: "1.0.0",
+        architecture: "arm64" as const,
+        os: "linux" as const,
+      },
+    };
+    const artifact = {
+      sourceId: "registry",
+      repository: "samples/tools",
+      kind: "tool-pack",
+      reference: "v1",
+      digest: `sha256:${"a".repeat(64)}`,
+      mediaType: "application/octet-stream",
+      sizeBytes: 5,
+    };
+    const file = new Blob(["layer"]);
+    const fetcher = vi.fn<typeof fetch>(async (_input, init) => {
+      expect(init?.method).toBe("POST");
+      expect(init?.body).toBe(file);
+      return Response.json({ ...artifact, extension: true });
+    });
+    const client = new HitchletClient("https://controller.test", {
+      fetch: fetcher,
+    });
+    await expect(
+      client.artifactSources.publish("registry", input, file, 3),
+    ).resolves.toEqual(artifact);
+    expect(String(fetcher.mock.calls[0]![0])).toBe(
+      "https://controller.test/v1/admin/artifact-sources/registry/publications",
+    );
+    const init = fetcher.mock.calls[0]![1]!;
+    const headers = new Headers(init.headers);
+    expect(headers.get("If-Match")).toBe('"3"');
+    expect(headers.get("Idempotency-Key")).toBeTruthy();
+    expect(headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(
+      JSON.parse(
+        Buffer.from(
+          headers.get("X-Hitchlet-Artifact") ?? "",
+          "base64url",
+        ).toString("utf8"),
+      ),
+    ).toEqual(input);
+
+    const lost = vi.fn<typeof fetch>(async () => {
+      throw new TypeError("lost upload response");
+    });
+    await expect(
+      new HitchletClient("https://controller.test", {
+        fetch: lost,
+      }).artifactSources.publish("registry", input, file, 3),
+    ).rejects.toMatchObject({ code: "NETWORK_RESULT_UNKNOWN" });
+    expect(lost).toHaveBeenCalledTimes(1);
+  });
+
+  it("routes remote target, session, service and desktop calls with validated bodies", async () => {
+    const calls: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      const route = `${init?.method} ${url.pathname}${url.search}`;
+      calls.push(route);
+      if (route.startsWith("DELETE /v1/remote/sessions/"))
+        return new Response(null, { status: 204 });
+      if (route.startsWith("DELETE /v1/admin/devices/"))
+        return Response.json({
+          protocol: null,
+          setupProtocol: null,
+          reason: "account_unavailable",
+        });
+      if (route.startsWith("GET /v1/admin/devices/"))
+        return Response.json({ protocol: "vnc", setupProtocol: "vnc" });
+      if (route.startsWith("POST /v1/admin/devices/"))
+        return Response.json({ protocol: "vnc", state: "ready" });
+      if (route.startsWith("PUT /v1/tickets/"))
+        return Response.json([
+          { protocol: "vnc", state: "ready", issue: null, extension: true },
+        ]);
+      if (route.startsWith("GET /v1/tickets/"))
+        return Response.json([
+          { protocol: "ssh", state: "closed", issue: null, extension: true },
+        ]);
+      if (route === "GET /v1/remote/targets")
+        return Response.json([
+          { kind: "device", id, name: "Studio", protocols: ["ssh"] },
+        ]);
+      if (route === "POST /v1/remote/sessions")
+        return Response.json({ id, destination: "ssh://studio" });
+      throw new Error(`Unexpected route ${route}`);
+    });
+    const client = new HitchletClient("https://controller.test", {
+      fetch: fetcher,
+      auth: { kind: "cookie", csrfToken: "csrf" },
+    });
+    await expect(client.remote.targets()).resolves.toEqual([
+      { kind: "device", id, name: "Studio", protocols: ["ssh"] },
+    ]);
+    await expect(
+      client.remote.open({ kind: "device", id, protocol: "ssh" }),
+    ).resolves.toEqual({ id, destination: "ssh://studio" });
+    await expect(client.remote.desktopConfiguration(id)).resolves.toEqual({
+      protocol: "vnc",
+      setupProtocol: "vnc",
+    });
+    await expect(client.remote.desktopProtocol(id)).resolves.toBe("vnc");
+    await expect(client.remote.enableDesktop(id, "gnome")).resolves.toEqual({
+      protocol: "vnc",
+      state: "ready",
+    });
+    await expect(client.remote.disableDesktop(id, "gnome")).resolves.toEqual({
+      protocol: null,
+      setupProtocol: null,
+      reason: "account_unavailable",
+    });
+    await expect(client.remote.leaseServices(id)).resolves.toEqual([
+      { protocol: "ssh", state: "closed", issue: null },
+    ]);
+    await expect(
+      client.remote.changeLeaseService(id, "vnc", true, "gnome"),
+    ).resolves.toEqual([{ protocol: "vnc", state: "ready", issue: null }]);
+    await expect(client.remote.close(id)).resolves.toBeUndefined();
+    expect(calls).toEqual([
+      "GET /v1/remote/targets",
+      "POST /v1/remote/sessions",
+      `GET /v1/admin/devices/${id}/remote-desktop`,
+      `GET /v1/admin/devices/${id}/remote-desktop`,
+      `POST /v1/admin/devices/${id}/remote-desktop`,
+      `DELETE /v1/admin/devices/${id}/remote-desktop?desktop=gnome`,
+      `GET /v1/tickets/${id}/remote-services`,
+      `PUT /v1/tickets/${id}/remote-services`,
+      `DELETE /v1/remote/sessions/${id}`,
+    ]);
+  });
+});

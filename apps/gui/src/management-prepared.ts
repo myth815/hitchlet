@@ -11,7 +11,12 @@ export function managementPrepared(
 ): PreparedManagementRequest[] {
   const raw = sessionStorage.getItem(storageKey(consumerId));
   if (!raw) return [];
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Invalid management recovery store");
+  }
   if (!Array.isArray(parsed))
     throw new Error("Invalid management recovery store");
   return parsed.map((value) => PreparedManagementRequestSchema.parse(value));
@@ -45,12 +50,16 @@ export function saveManagementPrepared(
   );
 }
 export function forgetManagementPrepared(consumerId: string, key: string) {
-  sessionStorage.setItem(
-    storageKey(consumerId),
-    JSON.stringify(
-      managementPrepared(consumerId).filter((c) => c.idempotencyKey !== key),
-    ),
-  );
+  let existing: PreparedManagementRequest[];
+  try {
+    existing = managementPrepared(consumerId);
+  } catch {
+    // Keep an unreadable fail-closed store intact; it still blocks new commands.
+    return;
+  }
+  const next = existing.filter((c) => c.idempotencyKey !== key);
+  if (next.length === existing.length) return;
+  sessionStorage.setItem(storageKey(consumerId), JSON.stringify(next));
 }
 
 function canonical(value: unknown): string {

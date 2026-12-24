@@ -40,13 +40,16 @@ function fixture() {
     host,
     timeRange,
     switch: () => host.querySelector<HTMLButtonElement>('[role="switch"]')!,
-    render: (canWrite = true) =>
+    render: (
+      canWrite = true,
+      target: { scope?: "host" | "engine"; id?: string } = {},
+    ) =>
       act(async () =>
         root.render(
           <SystemPerformance
             client={client}
-            scope="host"
-            id={machineId}
+            scope={target.scope ?? "host"}
+            id={target.id ?? machineId}
             architecture="amd64"
             canWrite={canWrite}
             overview
@@ -189,3 +192,81 @@ it.each([true, false])(
     }
   },
 );
+
+it("closes an open source picker when the selected resource changes", async () => {
+  const view = fixture();
+  const off: SystemProfileStatus = {
+    ...initial,
+    enabled: false,
+    release: null,
+    latestAtMs: null,
+  };
+  vi.spyOn(view.client.systemProfiles, "status").mockResolvedValue(off);
+  vi.spyOn(view.client.systemProfiles, "history").mockResolvedValue({
+    samples: [],
+    events: [],
+  });
+  const catalogue = vi
+    .spyOn(view.client.artifactSources, "listForDisplay")
+    .mockResolvedValue({ sources: [], artifacts: [] });
+  try {
+    await view.render();
+    await act(async () => view.switch().click());
+    expect(catalogue).toHaveBeenCalled();
+    expect(view.host.querySelector("select")).not.toBeNull();
+    await view.render(true, {
+      id: "b1d486bf-4432-490b-94d8-e38b4fd1658c",
+    });
+    expect(view.host.querySelector("select")).toBeNull();
+    expect(view.switch().getAttribute("aria-checked")).toBe("false");
+    expect(view.switch().disabled).toBe(false);
+  } finally {
+    await view.close();
+  }
+});
+
+it("ignores a previous resource's failed save after the selection changes", async () => {
+  const view = fixture();
+  const release: SystemProfileStatus["release"] = {
+    repository: "tools/system-profile",
+    origin: "https://registry.example",
+    manifestDigest: "sha256:" + "a".repeat(64),
+    diskDigest: "sha256:" + "b".repeat(64),
+  };
+  const off: SystemProfileStatus = {
+    ...initial,
+    enabled: false,
+    release,
+    latestAtMs: null,
+  };
+  let rejectSave!: (reason: unknown) => void;
+  const failing = new Promise<SystemProfileStatus>((_, reject) => {
+    rejectSave = reject;
+  });
+  vi.spyOn(view.client.systemProfiles, "status").mockResolvedValue(off);
+  vi.spyOn(view.client.systemProfiles, "history").mockResolvedValue({
+    samples: [],
+    events: [],
+  });
+  const write = vi
+    .spyOn(view.client.systemProfiles, "configure")
+    .mockImplementationOnce(() => failing);
+  try {
+    await view.render();
+    await act(async () => view.switch().click());
+    expect(write).toHaveBeenCalledOnce();
+    expect(view.switch().disabled).toBe(true);
+    await view.render(true, {
+      id: "b1d486bf-4432-490b-94d8-e38b4fd1658c",
+    });
+    expect(view.switch().disabled).toBe(false);
+    expect(view.switch().getAttribute("aria-checked")).toBe("false");
+    await act(async () => rejectSave(new Error("save failed")));
+    expect(view.switch().disabled).toBe(false);
+    expect(view.switch().getAttribute("aria-checked")).toBe("false");
+    expect(view.host.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    rejectSave(new Error("cleanup"));
+    await view.close();
+  }
+});

@@ -68,16 +68,43 @@ export const managementError = (e: unknown, readOnly = false) => {
       : e.statusCode === 503
         ? "；查看控制器维护与恢复状态，恢复后重试。"
         : "";
-  return `${e.code} · ${e.message}${action}${e.requestId ? `；请求编号 ${e.requestId}` : ""}`;
+  const cause =
+    e.code === "PREPARED_MANAGEMENT_SAVE_FAILED" && e.cause instanceof Error
+      ? `；${e.cause.message}`
+      : "";
+  return `${e.code} · ${e.message}${cause}${action}${e.requestId ? `；请求编号 ${e.requestId}` : ""}`;
 };
+
+/** Classifies write failures whose server-side outcome cannot be proven from the response. */
+export function managementOutcomeUnknown(error: unknown): boolean {
+  return (
+    error instanceof ComputeClientError &&
+    (error.code === "NETWORK_RESULT_UNKNOWN" ||
+      error.code === "INVALID_RESPONSE" ||
+      error.code === "WAIT_CANCELLED" ||
+      error.code === "management_result_unknown" ||
+      (error.statusCode ?? 0) >= 500)
+  );
+}
+
+/** Recognizes a replay response that proves the original key is rejected or already known. */
+export function managementReplayResolved(error: unknown): boolean {
+  return (
+    error instanceof ComputeClientError &&
+    !managementOutcomeUnknown(error) &&
+    error.code !== "PREPARED_MANAGEMENT_SAVE_FAILED" &&
+    error.code !== "MANAGEMENT_INTENT_PENDING" &&
+    ![401, 403].includes(error.statusCode ?? 0)
+  );
+}
 
 /** Reports an expired management session before forwarding a read failure. */
 export function rethrowUnauthorized(
   error: unknown,
-  onUnauthorized: (error: ComputeClientError) => void,
+  onUnauthorized: ((error: ComputeClientError) => void) | undefined,
 ): never {
   if (error instanceof ComputeClientError && error.statusCode === 401)
-    onUnauthorized(error);
+    onUnauthorized?.(error);
   throw error;
 }
 

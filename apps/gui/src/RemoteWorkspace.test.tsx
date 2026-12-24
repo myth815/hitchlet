@@ -478,3 +478,372 @@ it("unloads the active desktop from its row while keeping all the desktop choice
     vi.restoreAllMocks();
   }
 });
+
+it("drops desktop setup feedback from the previous device and ignores its late response", async () => {
+  const { remote } = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  const firstId = "00000000-0000-4000-8000-000000000001";
+  const secondId = "00000000-0000-4000-8000-000000000002";
+  vi.spyOn(remote, "desktopConfiguration").mockResolvedValue({
+    protocol: null,
+    setupProtocol: "vnc",
+  });
+  let finishSecond:
+    | ((value: Awaited<ReturnType<typeof remote.enableDesktop>>) => void)
+    | undefined;
+  const enable = vi.spyOn(remote, "enableDesktop").mockImplementation((id) => {
+    if (id === firstId)
+      return Promise.resolve({ protocol: "vnc", state: "unsupported" });
+    return new Promise((resolve) => {
+      finishSecond = resolve;
+    });
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const render = (machineId: string) =>
+    act(async () =>
+      root.render(
+        <DeviceRemoteDesktop
+          client={remote}
+          machineId={machineId}
+          os="linux"
+          navigate={vi.fn()}
+          disabled={false}
+        />,
+      ),
+    );
+  try {
+    await render(firstId);
+    expect(host.textContent).toContain("未开通");
+    await act(async () => host.querySelector("button")!.click());
+    expect(host.textContent).toContain(
+      "此设备的系统、版本或现有配置不支持自动开通。",
+    );
+
+    await render(secondId);
+    expect(host.textContent).not.toContain(
+      "此设备的系统、版本或现有配置不支持自动开通。",
+    );
+    const setup = host.querySelector<HTMLButtonElement>("button")!;
+    expect(setup.textContent).toBe("开通 VNC");
+    expect(setup.disabled).toBe(false);
+    await act(async () => setup.click());
+    expect(host.textContent).toContain("正在配置…");
+
+    await render(firstId);
+    expect(host.textContent).not.toContain("正在配置…");
+    expect(host.querySelector<HTMLButtonElement>("button")?.disabled).toBe(
+      false,
+    );
+    await act(async () => {
+      finishSecond!({ protocol: "vnc", state: "unavailable" });
+    });
+    expect(host.textContent).not.toContain("远程桌面未能开通");
+    expect(enable).toHaveBeenCalledTimes(2);
+    expect(enable).toHaveBeenNthCalledWith(1, firstId);
+    expect(enable).toHaveBeenNthCalledWith(2, secondId);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+  }
+});
+
+it("clears stale desktop setup feedback when a newer configuration observation arrives", async () => {
+  vi.useFakeTimers();
+  const { remote } = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  const id = "00000000-0000-4000-8000-000000000001";
+  const load = vi
+    .spyOn(remote, "desktopConfiguration")
+    .mockResolvedValueOnce({ protocol: null, setupProtocol: "vnc" })
+    .mockResolvedValue({ protocol: "vnc", setupProtocol: "vnc" });
+  vi.spyOn(remote, "enableDesktop").mockResolvedValue({
+    protocol: "vnc",
+    state: "unavailable",
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <DeviceRemoteDesktop
+          client={remote}
+          machineId={id}
+          os="linux"
+          navigate={vi.fn()}
+          disabled={false}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("未开通");
+    await act(async () => host.querySelector("button")!.click());
+    expect(host.textContent).toContain("远程桌面未能开通");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("已开通");
+    expect(host.textContent).not.toContain("远程桌面未能开通");
+    expect(host.querySelector("a")?.textContent).toBe("打开 VNC");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+it("reconnects a failed session from its original target after refresh removes that target", async () => {
+  const device: RemoteTarget = {
+    id: "a1d486bf-4432-490b-94d8-e38b4fd1658c",
+    kind: "device",
+    name: "Ubuntu",
+    protocols: ["ssh"],
+  };
+  const { remote } = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  const targets = vi.spyOn(remote, "targets").mockResolvedValue([device]);
+  vi.spyOn(remote, "desktopConfiguration").mockResolvedValue({
+    protocol: null,
+    setupProtocol: "vnc",
+  });
+  const close = vi.spyOn(remote, "close").mockResolvedValue(undefined);
+  let seq = 0;
+  const open = vi.spyOn(remote, "open").mockImplementation(async () => ({
+    id: String(++seq),
+  }));
+  type Connect = Parameters<typeof connectRemote>[1];
+  const channels = new Map<string, Connect>();
+  vi.mocked(connectRemote).mockImplementation(async (_protocol, options) => {
+    channels.set(options.session.id, options);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <RemoteWorkspace
+          client={remote}
+          visible
+          initialTarget={"device:" + device.id}
+          initialProtocol={null}
+          autoConnect="reuse"
+          onNewShortcutConsumed={vi.fn()}
+        />,
+      ),
+    );
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      kind: "device",
+      id: device.id,
+      protocol: "ssh",
+    });
+    await act(async () => channels.get("1")!.connected());
+
+    targets.mockResolvedValue([]);
+    const newConnection = [
+      ...host.querySelectorAll<HTMLButtonElement>("button"),
+    ].find((button) => button.textContent?.trim() === "新建连接")!;
+    await act(async () => newConnection.click());
+    const refreshButton = [
+      ...host.querySelectorAll<HTMLButtonElement>("button"),
+    ].find(
+      (button) =>
+        button.textContent?.trim() === "刷新" && !button.closest("[hidden]"),
+    )!;
+    await act(async () => refreshButton.click());
+    expect(host.querySelector("select")?.textContent).toContain(
+      "暂无可连接目标",
+    );
+
+    await act(async () => channels.get("1")!.closed(true));
+    expect(close).toHaveBeenCalledExactlyOnceWith("1");
+    const tab = host.querySelector<HTMLButtonElement>(
+      ".hitchlet-remote-tab > button:first-child",
+    )!;
+    await act(async () => tab.click());
+    const retry = [...host.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) =>
+        button.textContent?.trim() === "重试" && !button.closest("[hidden]"),
+    )!;
+    await act(async () => retry.click());
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenLastCalledWith({
+      kind: "device",
+      id: device.id,
+      protocol: "ssh",
+    });
+    expect(channels.has("2")).toBe(true);
+    await act(async () => channels.get("2")!.connected());
+    expect(
+      host.querySelector('.hitchlet-remote-session[data-status="connected"]'),
+    ).not.toBeNull();
+    await act(async () =>
+      host
+        .querySelector<HTMLButtonElement>(".hitchlet-remote-tab-close")
+        ?.click(),
+    );
+    expect(close.mock.calls.map(([id]) => id)).toEqual(["1", "2"]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+  }
+});
+
+it("aborts old sessions and waits for the new client's targets when the remote client changes", async () => {
+  const device: RemoteTarget = {
+    id: "a1d486bf-4432-490b-94d8-e38b4fd1658c",
+    kind: "device",
+    name: "Ubuntu",
+    protocols: ["ssh"],
+  };
+  const { remote: firstClient } = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  const { remote: secondClient } = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  vi.spyOn(firstClient, "targets").mockResolvedValue([device]);
+  const close = vi.spyOn(firstClient, "close").mockResolvedValue(undefined);
+  let seq = 0;
+  const open = vi
+    .spyOn(firstClient, "open")
+    .mockImplementation(async () => ({ id: String(++seq) }));
+  let finishTargets: ((items: RemoteTarget[]) => void) | undefined;
+  const secondTargets = vi.spyOn(secondClient, "targets").mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finishTargets = resolve;
+      }),
+  );
+  const secondOpen = vi.spyOn(secondClient, "open");
+  type Connect = Parameters<typeof connectRemote>[1];
+  const channels = new Map<string, Connect>();
+  vi.mocked(connectRemote).mockImplementation(async (_protocol, options) => {
+    channels.set(options.session.id, options);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const render = (client: typeof firstClient) =>
+    act(async () =>
+      root.render(
+        <RemoteWorkspace
+          client={client}
+          visible
+          initialTarget={"device:" + device.id}
+          initialProtocol={null}
+          autoConnect="reuse"
+          onNewShortcutConsumed={vi.fn()}
+        />,
+      ),
+    );
+  try {
+    await render(firstClient);
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      kind: "device",
+      id: device.id,
+      protocol: "ssh",
+    });
+    await act(async () => channels.get("1")!.connected());
+    expect(host.querySelector(".hitchlet-remote-tab")).not.toBeNull();
+
+    await render(secondClient);
+    expect(host.querySelector(".hitchlet-remote-tab")).toBeNull();
+    expect(close).toHaveBeenCalledExactlyOnceWith("1");
+    expect(secondOpen).not.toHaveBeenCalled();
+    await act(async () => finishTargets!([]));
+    expect(secondTargets).toHaveBeenCalledTimes(1);
+    expect(secondOpen).not.toHaveBeenCalled();
+    expect(host.querySelector("select")?.textContent).toContain(
+      "暂无可连接目标",
+    );
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+  }
+});
+
+it("clears a lease unload error when the selected ticket changes", async () => {
+  const { remote } = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  });
+  const firstTicket = "a1d486bf-4432-490b-94d8-e38b4fd1658c";
+  const secondTicket = "9b2a1289-ddb9-4ec3-8e64-1c7d9d7b72dc";
+  vi.spyOn(remote, "targets").mockResolvedValue([]);
+  vi.spyOn(remote, "leaseServices").mockImplementation(async (ticketId) =>
+    ticketId === firstTicket
+      ? [
+          {
+            protocol: "vnc",
+            state: "ready",
+            issue: null,
+            desktop: "xfce",
+            desktops: ["basic", "xfce"],
+          },
+        ]
+      : [
+          {
+            protocol: "vnc",
+            state: "closed",
+            issue: null,
+            desktops: ["basic"],
+          },
+        ],
+  );
+  vi.spyOn(remote, "changeLeaseService").mockRejectedValue(
+    new Error("closing"),
+  );
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const navigate = vi.fn();
+  try {
+    await act(async () =>
+      root.render(
+        <LeaseRemoteSessions
+          client={remote}
+          ticketId={firstTicket}
+          navigate={navigate}
+          connected
+        />,
+      ),
+    );
+    const active = host.querySelector<HTMLButtonElement>(
+      '[aria-label="卸载 Xfce"]',
+    )!;
+    await act(async () => active.click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      "桌面卸载未完成，请重试。",
+    );
+
+    await act(async () =>
+      root.render(
+        <LeaseRemoteSessions
+          client={remote}
+          ticketId={secondTicket}
+          navigate={navigate}
+          connected
+        />,
+      ),
+    );
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(
+      [...host.querySelectorAll(".device-remote-entry-name")].map(
+        (item) => item.textContent,
+      ),
+    ).toEqual(["Openbox"]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+  }
+});

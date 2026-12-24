@@ -1,9 +1,14 @@
 import React from "react";
-import type { ConsumerInput, ConsumerView } from "@hitchlet/sdk";
+import type {
+  ComputeClientError,
+  ConsumerInput,
+  ConsumerView,
+} from "@hitchlet/sdk";
 import {
   ChoiceList,
   ResourceFields,
   Observation,
+  rethrowUnauthorized,
   useManagementRead,
   type ManagementUI,
 } from "./ManagementUI.js";
@@ -34,19 +39,27 @@ export function ConsumerSetup({
   disabled,
   action,
   onCredentialIssued,
-}: ManagementUI & { onCredentialIssued: (token: string) => void }) {
+  onUnauthorized,
+}: ManagementUI & {
+  onCredentialIssued: (token: string) => void;
+  onUnauthorized?: ((error: ComputeClientError) => void) | undefined;
+}) {
   const load = React.useCallback(async () => {
-      const [consumers, policies, nodes, versions, networks, storage] =
-        await Promise.all([
-          client.admin.management.consumers(),
-          client.admin.management.policies(),
-          client.admin.nodes(),
-          client.admin.imageVersions(),
-          client.admin.networkProfiles(),
-          client.admin.inventory.storageProfiles(),
-        ]);
-      return { consumers, policies, nodes, versions, networks, storage };
-    }, [client]),
+      try {
+        const [consumers, policies, nodes, versions, networks, storage] =
+          await Promise.all([
+            client.admin.management.consumers(),
+            client.admin.management.policies(),
+            client.admin.nodes(),
+            client.admin.imageVersions(),
+            client.admin.networkProfiles(),
+            client.admin.inventory.storageProfiles(),
+          ]);
+        return { consumers, policies, nodes, versions, networks, storage };
+      } catch (error) {
+        rethrowUnauthorized(error, onUnauthorized);
+      }
+    }, [client, onUnauthorized]),
     snapshot = useManagementRead(load);
   const [selected, setSelected] = React.useState<ConsumerView | null>(null),
     [form, setForm] = React.useState<ConsumerInput>(empty),
@@ -262,11 +275,7 @@ export function ConsumerSetup({
                   max={max}
                   step="1"
                   placeholder="不限"
-                  value={
-                    form.quota[key] === undefined
-                      ? 1800
-                      : (form.quota[key] ?? "")
-                  }
+                  value={form.quota[key] ?? ""}
                   onChange={(e) =>
                     setForm({
                       ...form,
