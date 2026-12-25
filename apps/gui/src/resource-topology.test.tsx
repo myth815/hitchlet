@@ -142,7 +142,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it("keeps installation choices independent of the selected tab and other installed engines", async () => {
+it("shows only the selected engine family's installation options", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },
   });
@@ -202,14 +202,23 @@ it("keeps installation choices independent of the selected tab and other install
   await act(async () => open.click());
   const options = host.querySelector('[aria-label="支持的引擎安装方案"]')!;
   expect(options.textContent).toContain("Docker Engine已安装");
-  expect(options.textContent).toContain("如需重启，Windows 将自动重启");
+  expect(options.textContent).not.toContain("Hyper-V");
   expect(options.querySelector('[aria-label="安装 Docker Engine"]')).toBeNull();
+  await act(async () =>
+    host.querySelector<HTMLInputElement>('input[value="vm"]')!.click(),
+  );
+  expect(options.textContent).not.toContain("Docker Engine");
+  expect(options.textContent).toContain("如需重启，Windows 将自动重启");
   const hyperv = options.querySelector<HTMLButtonElement>(
     '[aria-label="安装 Hyper-V"]',
   )!;
   expect(hyperv.disabled).toBe(false);
   await act(async () => hyperv.click());
   expect(install).toHaveBeenCalledExactlyOnceWith(machineId, "hyperv:native");
+  await act(async () =>
+    host.querySelector<HTMLInputElement>('input[value="docker"]')!.click(),
+  );
+  expect(options.textContent).not.toContain("Hyper-V");
   const engine = host.querySelector('[aria-label="Docker Engine"] li')!;
   expect(engine.querySelector('a[aria-label="定位节点"] svg')).toBeTruthy();
   expect(engine.textContent).not.toContain("查看节点");

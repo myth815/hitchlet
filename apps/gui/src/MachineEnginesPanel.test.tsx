@@ -57,6 +57,14 @@ it("requires the administrator to choose when to restart a shared Hyper-V host",
       ),
     );
     expect(host.textContent).toContain("等待重启可用");
+    await act(async () =>
+      host.querySelector<HTMLInputElement>('input[value="docker"]')!.click(),
+    );
+    expect(host.textContent).not.toContain("Hyper-V");
+    expect(host.textContent).not.toContain("安装引擎");
+    await act(async () =>
+      host.querySelector<HTMLInputElement>('input[value="vm"]')!.click(),
+    );
     const button = [...host.querySelectorAll("button")].find(
       (item) => item.textContent === "重启",
     )!;
