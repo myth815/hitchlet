@@ -11,7 +11,7 @@ import {
 import {
     normalizeAcquireRequest,
     type AcquireNormalizationContext,
-} from "../src/index.js";
+} from "@hitchlet/ticket-admission";
 
 /** Mutable labels fixture used to prove caller data is detached. */
 interface MutableLabels extends Record<string, string>
@@ -292,7 +292,7 @@ describe("pure admission normalization", () =>
     });
 });
 
-it("treats guest OS independently of architecture and keeps legacy contracts readable", () =>
+it("distinguishes an explicit guest OS from image-selected placement", () =>
 {
     const parsed: AcquireRequest = AcquireRequestSchema.parse({
         ...request,
@@ -310,16 +310,16 @@ it("treats guest OS independently of architecture and keeps legacy contracts rea
             normalizeAcquireRequest(request, context),
         ).guestOs,
     ).toBeUndefined();
-    const oldPlacement: Record<string, string> = {
+    const imagePlacement: Record<string, string> = {
         machineId: id,
         nodeId: id,
         provider: "docker",
         architecture: "arm64",
         imageArtifactId: id,
     };
-    expect(TicketPlacementViewSchema.parse(oldPlacement).guestOs).toBeUndefined();
+    expect(TicketPlacementViewSchema.parse(imagePlacement).guestOs).toBeUndefined();
     expect(
-        TicketPlacementViewSchema.parse({ ...oldPlacement, guestOs: "linux" })
+        TicketPlacementViewSchema.parse({ ...imagePlacement, guestOs: "linux" })
             .guestOs,
     ).toBe("linux");
 });

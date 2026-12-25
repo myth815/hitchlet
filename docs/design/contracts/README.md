@@ -1,6 +1,6 @@
 # TypeScript 接口使用与设计审阅
 
-版本：1.3。Docker M2 的HTTP客户端、控制器、Portainer Provider和GUI已实现。此目录保留行为设计与编译期示例；当前部署限制和责任索引见[仓库README](../../../README.md#当前架构与权威索引)。VM与实际电源执行仍属后置设计。
+此目录保留行为设计与编译期示例。当前 Docker、VM 和电源控制的实现范围、部署限制和责任索引见[仓库 README](../../../README.md#当前架构与权威索引)。
 
 ## 从哪个入口开始
 
@@ -16,7 +16,7 @@
 
 [../contracts.ts](../contracts.ts) 保留为内部总索引。新消费者只从 `public.ts` 导入，避免误用包含管理地址、真实路径和秘密定位符的类型。所有模块依赖均为 `import type`；公开模块只依赖共享值类型，不反向依赖持久模型。
 
-运行时公开 DTO 的权威定义位于 `@hitchlet/contracts`：其 `public.ts` 维护包导出白名单，`schemas.ts` 提供 Zod 校验和 Draft 2020-12 JSON Schema 生成。本文的 `common.ts`、`consumer.ts` 与 `public.ts` 是指向该包源码的 type-only re-export；领域、Provider 和 Agent 设计仍留在本文档，且不进入运行包导出。管理授权吊销请求、影响与回执从 `packages/contracts/src/admin.ts` 的运行时schema推导并在设计类型中re-export，不维护第二套手写字段。实际SQLite以控制器migrations为准，内部设计实体不是JSON合同/证据列的逐列映射。
+运行时公开 DTO 由 `@hitchlet/contracts` 定义，`public.ts` 维护包导出白名单，`schemas.ts` 提供 Zod 校验和 Draft 2020-12 JSON Schema 生成。本文的 `common.ts`、`consumer.ts` 与 `public.ts` 只在设计文档的类型检查中引用该包源码。管理授权吊销请求、影响与回执由 `packages/contracts/src/admin.ts` 的运行时 schema 推导。SQLite 新库结构以 [schema.sql](../../../packages/sqlite/src/schema.sql) 为准。
 
 管理GUI的Machine/Node/Consumer等视图由对应管理路由的response schema生成，按角色投影；不能直接把services返回的内部对象当HTTP响应。这里列核心用例端口，不为每个管理列表手工维护第二套字段定义。
 
@@ -59,17 +59,9 @@ AcceptedAcquireRequest.allowedNodeIds保存原请求与消费者节点范围的�
 
 消费者使用 `ComputeClient.tickets` 和 `ComputeClient.images`，认证在创建客户端时注入。接口中不出现 Actor、controllerEpoch、Provider 或数据库对象。完整使用顺序见 [usage.examples.ts](usage.examples.ts)。
 
-`acquire` 返回 Ticket 与实际使用的幂等键，便于保存后恢复。`waitUntilReady` 返回保证具有有效租约字段和放置结果的 `ReadyTicketView`。`claim` 是首次接用；`renew` 是后续续租，两者只有确认成功才返回 `RenewReceipt`。`release` 仍必须显式传入 `{ reclaimable: true }`，不由 SDK 替消费者决定临时数据是否可删除。
+`tickets.acquire` 返回原票及幂等键。用 `tickets.get` 跟踪交付，Controller 自动确认首次接用和续期。确认可用后通过 `ticketCapabilities.getAccess` 领取访问材料。归还前由消费者保存需要保留的数据，再调用 `tickets.end` 并按原票查询回收状态。
 
-SDK 的 claim/renew 在发起动作前读取当前 generation 和 Lease.version，随后只提交一次逻辑写入。遇到 202 只查询原续租记录；遇到版本冲突不能自动改用新版本再提案。网络重试沿用同一个幂等键。响应不确定时抛带 `recovery` 引用的 `ComputeClientError`，调用方可查询原记录或同键恢复。SDK 不会因为等待超时、浏览器关闭或取消本地轮询而自动取消 Ticket。
-
-同一个幂等键不能配上重读后的不同版本。SDK 先生成不可变 `PreparedTicketCommand`，之后的自动重试复用它。需要跨进程恢复的调用方通过 `ClientWriteOptions.onPrepared` 在首次网络发送前保存该对象；保存失败则不发送。恢复时调用 `tickets.resume(savedCommand)`，原样使用已保存的请求体、generation、版本与幂等键，不重新查默认值或重算续租参数。未知结果错误也附带该对象；其中没有认证 Token，恢复仍须当前身份通过服务端授权。
-
-只保存一个幂等键不足以在新进程中重建被 SDK 隐藏的续租版本。普通调用无需使用此恢复接口；要求进程崩溃后准确续接的 Agent 应持久化准备请求。SDK 可保存当前进程内的准备请求缓存，但不能把它当作跨进程保证。同键已完成请求先返回历史结果，再由调用方读取当前 Ticket 判断环境是否仍有效。
-
-控制端 `TicketService` 保留低层 `RenewOutcome`，可以表达 200/202/409。所有应用用例统一使用 `QueryContext` 或 `CommandContext`：前者包含可信身份与请求追踪，后者再包含幂等键。由 HTTP 层构造上下文，不从 JSON 请求体接收 Actor。函数只剩“上下文、目标 ID、业务输入”三个角色，避免重复传入 Actor 与元信息。
-
-等待默认值明确区分用途：waitUntilReady 为60分钟，waitUntilReleased为5分钟，可由timeoutMilliseconds覆盖；取消函数只停止当前等待。claim/renew默认最多等待15秒获取原提案的最终结果，超过则抛带准备请求和renewal引用的未知结果错误，不新提案、不承诺延期。
+申请、归还和访问通过 `onPrepared` 在首次发送前保存各自的准备命令。持久化失败时不发送。调用方用 `tickets.lookupAcquire` 查询申请决定，用原请求和原键恢复写入。访问恢复用 `ticketCapabilities.resumeAccess`，保留原票和代次。准备命令不包含认证 token。详见 [SDK 接入说明](../../api-sdk.md)。
 
 实体 CAS 条件只在对应请求字段中出现一次。PATCH/PUT 的 If-Match 由路由转换为 `expectedVersion`；如果兼容路由同时接受 body 版本与 Header，必须要求一致，不得任取其一。`expectedLeaseVersion`、`expectedTicketVersion` 和 `expectedProfileVersion`保留具体名称，避免误用另一个对象的版本。
 
@@ -101,18 +93,6 @@ SQLite中“不可变”约束保护保留期间的历史，不阻止合法到�
 Agent 的 `accepted/running` 回执必须没有 output。`succeeded` 表示受控动作执行结束，真正的外部结果仍由 output 中的 `outcome/presence/state` 裁决，其中可以是 unknown，不能凭回执 phase 释放资源。失败/拒绝回执带脱敏错误与可能副作用。传输层从 commandId 找回原命令后，才按对应映射解析结果。分配级 VM 命令与网络计划也必须携带分配级身份，不能仅凭通用上下文发危险动作。
 
 所有未知状态、跨表约束、授权、真实资源身份、时间大小与数值范围仍由运行时 schema、数据库事务及真实执行端验证。这里保留普通字符串 ID，而没有为每种 ID 增加一套品牌类型和强制转换工具；公开 JSON 仍然易用，重要的关联由服务和 FK 检查。类型层主要拦截结构错误，不伪装成已经验证了外部事实。
-
-## 从 v1.1 迁移
-
-这仍是实现前的设计修订，尚无已部署客户端需要在线兼容。后续实现应直接以v1.3合同编写运行时schema并生成OpenAPI/SDK，不能将新旧输入同时宽松接受。
-
-1. 消费者把资源的 `request/limit` 合并成一组 `resources`；精确版本选择删除重复 imageId。
-2. 公开响应按 TicketSummary/TicketView、LeaseView、ConsumerAccessEndpoint 显式组装。
-3. 服务实现用 QueryContext/CommandContext 替代分散的 Actor/WriteRequestMetadata；只保留一个 CAS 条件源。
-4. Provider 和 VM Agent 的就绪动作从 getAccess 更名为 checkReady；HTTP 领取接口路径不变。
-5. 状态枚举和表数量不变；Consumer补齐updatedAt对应的updated_at_ms列，ImageVersion的entityVersion映射既有entity_version。repo增加明确投影，request_json按上述完整接受请求固定；序列化映射不是直接JSON.stringify内部对象。
-
-v1.3没有增加表或常驻服务。首发工程只需contracts和sdk两个共享包，纯领域、数据库和Provider代码先放在control内；接口文件分层不要求拆成更多npm包。Docker仍先实现，VM只保留后置合同，现有Docker专属网络执行协议也不视为VM已实现。接口文件的存在不代表运行能力已经交付。
 
 当前的 [Environment 电源合同](../../../packages/contracts/src/energy.ts) 与 [执行端口](../../../packages/environments/src/environment-power.ts) 分别定义管理面协议和执行动作。
 

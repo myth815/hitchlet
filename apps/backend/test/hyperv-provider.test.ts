@@ -7,8 +7,11 @@ import {
   type HyperVInspection,
   type HyperVGuestBootstrapRequest,
 } from "@hitchlet/contracts/internal";
-import { registerHyperVExecutionProvider } from "../src/bootstrap/providers/hyperv/hyperv-provider.js";
-import type { HyperVExecutionProviderOptions } from "@hitchlet/provider-hyperv/provider";
+import { ExecutionProviderDispatcher } from "@hitchlet/execution-engine";
+import {
+  HyperVExecutionProvider,
+  type HyperVExecutionProviderOptions,
+} from "@hitchlet/provider-hyperv/provider";
 import { encodeEd25519OpenSshKey } from "@hitchlet/sqlite/access";
 import type {
   ProvisionPlan,
@@ -227,7 +230,10 @@ function fixture(
       })),
     },
   };
-  const { execution, dispatcher } = registerHyperVExecutionProvider(options);
+  const execution = new HyperVExecutionProvider(options);
+  const dispatcher = new ExecutionProviderDispatcher({ hyperv: execution }, [
+    "hyperv",
+  ]);
   const recorded: OwnedResource[] = [];
   const journal: ResourceJournal = {
     beforeCreate: vi.fn(async () => undefined),
@@ -325,7 +331,7 @@ it("qualifies and provisions platform Ubuntu only after native VM and Docker ide
     engineId: "native-docker-fixture",
   };
   const verify = vi.fn().mockResolvedValue(evidence);
-  const { execution } = registerHyperVExecutionProvider({
+  const execution = new HyperVExecutionProvider({
     ...f.options,
     verifyInfrastructure: verify,
   });
@@ -380,7 +386,7 @@ it("keeps endpoint close failures distinct when cleanup inventory confirms absen
     ensure: vi.fn(async () => ({ host: "127.0.0.1", port: 22 })),
     close: vi.fn().mockRejectedValue(Error("private relay detail")),
   };
-  const { execution } = registerHyperVExecutionProvider(f.options);
+  const execution = new HyperVExecutionProvider(f.options);
   expect(await execution.inspect(f.cleanup)).toEqual({
     presence: "unknown",
     reason: "ssh_endpoint_failed",
@@ -671,7 +677,7 @@ it("probes and delivers the relay endpoint, refreshes it after recovery, then cl
     ensure: vi.fn(async () => ({ host: "127.0.0.1", port: 41001 })),
     close: vi.fn(async () => undefined),
   };
-  const { execution } = registerHyperVExecutionProvider({
+  const execution = new HyperVExecutionProvider({
     ...f.options,
     endpoints,
   });

@@ -36,7 +36,7 @@ import { DevicePower } from "./device-power.js";
 import { MaintenanceHoldService } from "@hitchlet/maintenance";
 import { roleScopes } from "@hitchlet/access";
 import { registerPowerRoutes } from "../entrypoints/http/power-routes.js";
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance } from "fastify";
 import type { Config } from "./config.js";
 import { registerTicketAccessRoutes } from "../entrypoints/http/ticket-access-routes.js";
 import {
@@ -49,10 +49,7 @@ import {
 } from "@hitchlet/tickets/fulfillment";
 import { resourceManifest } from "@hitchlet/environments";
 import { registerEnvironmentRoutes } from "../entrypoints/http/environment-routes.js";
-import {
-  AuthFailure,
-  type Principal,
-} from "../entrypoints/http/http-authenticator.js";
+import { AuthFailure } from "../entrypoints/http/http-authenticator.js";
 import { registerManagementRoutes } from "../entrypoints/management-http/management-routes.js";
 import type { ControllerServices } from "./controller-services.js";
 import { configuredExecutionModes } from "./providers/execution-registry.js";
@@ -65,26 +62,6 @@ import { registerProfileRoutes } from "../entrypoints/http/profile-routes.js";
 import { registerImageCommands } from "../entrypoints/http/image-commands.js";
 import { registerImageQueries } from "../entrypoints/http/image-queries.js";
 import { registerEngineServices } from "./engine-services.js";
-/** Optional protocol wiring used by isolated application regression fixtures. */
-export interface TicketProtocolFixture {
-  /**
-   * Checks whether a registered fixture path allows existing owner access.
-   * @param method - HTTP request method.
-   * @param route - Router's canonical route template.
-   * @returns Whether the fixture accepts owner access on the path.
-   */
-  isExistingRoute(method: string, route: string | undefined): boolean;
-  /**
-   * Attaches the regression transport to the in-process application.
-   * @param app - Isolated controller.
-   * @param identify - Current request authenticator.
-   */
-  register(
-    app: FastifyInstance,
-    identify: (request: FastifyRequest, write?: boolean) => Promise<Principal>,
-  ): void;
-}
-
 /**
  * Installs the application routes for a single Controller. HTTP receives
  * only actions, observations and session effects selected by the composition.
@@ -136,12 +113,7 @@ export function registerControllerRoutes(
       write,
       existingApplicationRoutes.has(
         `${request.method} ${request.routeOptions.url}`,
-      ) ||
-        isExistingTicketRoute(request.method, request.routeOptions.url) ||
-        runtime.ticketProtocolFixture?.isExistingRoute(
-          request.method,
-          request.routeOptions.url,
-        ) === true,
+      ) || isExistingTicketRoute(request.method, request.routeOptions.url),
     );
   const fullAdminScopes = roleScopes("admin");
   const hasFullAdminAccess = (
@@ -438,7 +410,6 @@ export function registerControllerRoutes(
     delegations: ticketOperations.delegations,
     endings: ticketOperations,
     queries: ticketOperations.queries,
-    ...(runtime.ticketProtocolFixture ? { fixturePresentation: true } : {}),
     readyInventory: new TicketReadyInventoryReader(
       ticketProofStore,
       resourceManifest,
@@ -451,7 +422,6 @@ export function registerControllerRoutes(
     eventReader,
     ...(runtime.recoveryState ? { recoveryState: runtime.recoveryState } : {}),
   });
-  runtime.ticketProtocolFixture?.register(app, identify);
   registerSessionRoutes(app, identify, auth, config.COOKIE_SECURE);
   registerEnvironmentRoutes(app, {
     identify,

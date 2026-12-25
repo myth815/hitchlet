@@ -26,7 +26,7 @@ import { loadConfig } from "../src/bootstrap/config.js";
 import { recoveryControlVerifier } from "../src/bootstrap/providers/runtime/recovery-control.js";
 import { SQLiteImageCacheStore } from "@hitchlet/sqlite/images";
 import { SQLiteImageValidationStore } from "@hitchlet/sqlite/images";
-import { HitchletClient } from "../../../packages/sdk/src/index.js";
+import { HitchletClient } from "@hitchlet/sdk";
 import { RotatingLog } from "../src/bootstrap/logging/rotating-log.js";
 import { SQLiteRuntimeBindings as RecoveryBindings } from "@hitchlet/sqlite/execution";
 import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";

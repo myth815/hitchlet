@@ -6,9 +6,11 @@
     "assets": []
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/gui typecheck" },
     {
-      "command": "pnpm --filter @hitchlet/backend test test/management.test.ts"
+      "command": "pnpm --filter @hitchlet/gui typecheck"
+    },
+    {
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/Management.test.tsx"
     }
   ]
 }

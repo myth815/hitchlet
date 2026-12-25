@@ -3,15 +3,34 @@
   "writeSet": {
     "implementation": [
       "src/consumer.ts",
+      "src/consumer-ticket.ts",
+      "src/ticket-acquisition.ts",
       "src/schemas.ts",
-      "src/ready-inventory.ts"
+      "src/ready-inventory.ts",
+      "src/consumer-remote.ts",
+      "src/desktop-packs.ts",
+      "src/environment-lifecycle.ts",
+      "src/environment-query.ts",
+      "src/lease-access.ts",
+      "src/lease-environment.ts",
+      "src/lease-memory.ts",
+      "src/lease-monitoring.ts",
+      "src/remote.ts",
+      "src/resource-events.ts",
+      "src/ticket-admission.ts",
+      "src/ticket-delegation.ts",
+      "src/ticket-lifecycle.ts",
+      "src/ticket-operations.ts",
+      "src/ticket-return.ts",
+      "src/tool-pack-activation.ts",
+      "src/tool-pack.ts"
     ],
-    "tests": ["test/schemas.test.ts"],
+    "tests": ["test/schemas.test.ts", "test/ticket-acquisition.test.ts"],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/contracts test test/schemas.test.ts"
+      "command": "pnpm --filter @hitchlet/contracts test test/schemas.test.ts test/ticket-acquisition.test.ts"
     },
     {
       "command": "pnpm --filter @hitchlet/backend test test/ticket-ready-inventory.test.ts"

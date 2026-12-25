@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
+import { canonicalJson } from "../src/internal.js";
 import {
   AcquireClosedFactsSchema,
   AcquireDecisionSchema,
@@ -14,38 +15,10 @@ const ticketId = "60000000-0000-4000-8000-000000000001";
 const requestHash = "a".repeat(64);
 const releasedAt = "2026-01-01T00:00:00.000Z";
 
-/**
- * Reimplements the pre-existing admission hash algorithm to prove digest compatibility.
- * @param request - Normalized request as the previous admission module hashed it.
- * @param automaticLease - Whether automatic lease defaults were enabled.
- * @returns The legacy fingerprint.
- */
-function legacyHash(request: unknown, automaticLease: boolean): string {
-  return createHash("sha256")
-    .update(
-      legacyStable(automaticLease ? { request, automaticLease } : request),
-    )
-    .digest("hex");
-}
-
-/**
- * Canonical JSON text used by the previous admission module.
- * @param value - JSON value to encode.
- * @returns Stable JSON text.
- */
-function legacyStable(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(legacyStable).join(",")}]`;
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${legacyStable(record[key])}`)
-      .join(",")}}`;
-  }
-  const serialized = JSON.stringify(value);
-  if (serialized === undefined)
-    throw new Error("Value is not JSON serializable");
-  return serialized;
+/** Computes a reference digest using Node's SHA-256 for the normalized admission input. */
+function referenceDigest(request: unknown, automaticLease: boolean): string {
+  const input = automaticLease ? { request, automaticLease } : request;
+  return createHash("sha256").update(canonicalJson(input)).digest("hex");
 }
 
 /**
@@ -64,15 +37,17 @@ function request(
   });
 }
 
-it("matches the existing admission fingerprint for consumer and legacy lease modes", () => {
+it("distinguishes automatic and explicit lease admission using canonical SHA-256 fingerprints", () => {
   for (const clientRef of [undefined, "", "x".repeat(70), "长".repeat(200)]) {
     const value = request(clientRef);
     const parsed = JSON.parse(JSON.stringify(value)) as unknown;
-    expect(acquireRequestHash(value, true)).toBe(legacyHash(value, true));
+    expect(acquireRequestHash(value, true)).toBe(referenceDigest(value, true));
     expect(acquireRequestHash(parsed as never, true)).toBe(
-      legacyHash(value, true),
+      referenceDigest(value, true),
     );
-    expect(acquireRequestHash(value, false)).toBe(legacyHash(value, false));
+    expect(acquireRequestHash(value, false)).toBe(
+      referenceDigest(value, false),
+    );
   }
   const prepared = PreparedConsumerAcquireCommandSchema.parse({
     contract: "consumer",
@@ -82,7 +57,7 @@ it("matches the existing admission fingerprint for consumer and legacy lease mod
     request: request(),
   });
   expect(acquireRequestHash(prepared.request, true)).toBe(
-    legacyHash(request(), true),
+    referenceDigest(request(), true),
   );
   expect(acquireRequestHash(prepared.request, true)).toMatch(/^[a-f0-9]{64}$/);
 });

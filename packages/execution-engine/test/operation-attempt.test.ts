@@ -3,10 +3,12 @@ import {
     AllocationCreateCalls,
     OperationRecovery,
     executeAllocationAttempt,
+    recoverExhaustedProvision,
+    withOperationClaim,
+    type ExhaustedProvisionEffects,
 } from "@hitchlet/execution-engine";
-import { recoverExhaustedProvision, withOperationClaim } from "../src/operation-attempt.js";
 import type { Inspection, OwnedResource } from "@hitchlet/execution-contract";
-import type { AllocationAttempt, AllocationAttemptEffects, ExhaustedProvisionEffects } from "../src/operation-attempt.js";
+import type { AllocationAttempt, AllocationAttemptEffects } from "../src/operation-attempt.js";
 
 const attempt: AllocationAttempt = {
     allocationKey: "installation:allocation",

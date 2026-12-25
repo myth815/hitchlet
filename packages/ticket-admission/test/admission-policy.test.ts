@@ -5,7 +5,7 @@ import {
     NoMatchingEnvironmentError,
     normalizeAcquireRequest,
     type AcquireNormalizationContext,
-} from "../src/index.js";
+} from "@hitchlet/ticket-admission";
 
 /** An authorized directory supplied by any application implementing admission. */
 const context: AcquireNormalizationContext = {

@@ -17,7 +17,6 @@ import type { Duplex } from "node:stream";
 import type { DockerToolPackTarget } from "../providers/runtime/runtime-tool-packs.js";
 import { dialConsumerTunnel } from "./consumer-tunnel.js";
 
-const legacySshDirectory = "/run/hitchlet-consumer-remote";
 const vncPack = toolPackMountPath(remoteVncToolId);
 const sshSetup = String.raw`
 set -eu
@@ -46,7 +45,6 @@ stop_service() (
   rm -f "$directory/authorized_keys" "$directory/sshd_config" "$directory/host-key" \
     "$directory/host-key.pub" "$directory/ssh.log" "$directory/packages.log"
 )
-stop_service "${legacySshDirectory}"
 if [ "$action" = stop ]; then
   stop_service "$base"
   exit 0
@@ -169,7 +167,7 @@ export class DockerDesktop {
   constructor(
     private readonly runtime: Pick<
       DockerAllocationRuntime,
-      "command" | "isRunning" | "hasArchiveEntry"
+      "command" | "isRunning"
     >,
     private readonly containerId: string,
   ) {}
@@ -203,25 +201,8 @@ export class DockerDesktop {
     return { username, fingerprint: fingerprint ?? null };
   }
   async close(protocol: LeaseDesktopProtocol) {
-    if (!(await this.runtime.isRunning(this.containerId))) {
-      // The stopped container has discarded its tmpfs. Older SSH state can still
-      // be present in the writable layer and must be removed once it runs again.
-      if (
-        protocol === "ssh" &&
-        (
-          await Promise.all(
-            ["authorized_keys", "host-key", "sshd_config"].map((file) =>
-              this.runtime.hasArchiveEntry(
-                this.containerId,
-                legacySshDirectory + "/" + file,
-              ),
-            ),
-          )
-        ).some(Boolean)
-      )
-        throw new Error("Stopped container still has SSH files to remove");
-      return;
-    }
+    // Docker discards the tmpfs that holds the desktop credentials when the workload stops.
+    if (!(await this.runtime.isRunning(this.containerId))) return;
     await this.runtime.command(
       this.containerId,
       [

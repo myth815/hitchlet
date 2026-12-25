@@ -6,7 +6,7 @@ import {
     type IntegrityAuditClaim,
     type IntegrityAuditWrite,
     type RuntimeRecoveryEffects,
-} from "../src/runtime-recovery.js";
+} from "@hitchlet/execution-engine";
 
 const candidate: IntegrityAuditCandidate = {
     operationId: "operation-1",

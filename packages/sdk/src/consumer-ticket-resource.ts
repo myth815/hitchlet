@@ -72,7 +72,7 @@ export function consumerTicketResource(
         "GET",
         undefined,
         (value: unknown): ConsumerTicketView => readTicket(value, ticketId),
-        { ticketId, ticketContract: "consumer" },
+        { ticketId },
       ),
     end: async (
       ticketId: Id,
@@ -99,7 +99,6 @@ export function consumerTicketResource(
           command,
           ticketId,
           key: command.idempotencyKey,
-          ticketContract: "consumer",
         },
       );
     },
@@ -115,7 +114,6 @@ export function consumerTicketResource(
         undefined,
         (value: unknown): CursorPage<ConsumerTicketSummary> =>
           parseResponse(ConsumerTicketSummaryPageSchema, value),
-        { ticketContract: "consumer" },
       );
     },
   };

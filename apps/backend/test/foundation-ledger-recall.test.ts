@@ -20,7 +20,7 @@ import { openStorage, type Storage } from "@hitchlet/sqlite";
 import type { Statement } from "@hitchlet/sqlite/protocol";
 
 it("rejects a ledger stored under the wrong Ticket before applying companion writes", checkLedgerIdentity);
-it("allows the historic no-ledger acceptance path and blocks a recalled contract from companion writes", checkRecalledAcceptance);
+it("blocks companion writes when the contract is missing or recalled", checkRecalledAcceptance);
 it("rejects a different command under an already used recall key", checkRecallReplay);
 
 /**
@@ -51,7 +51,7 @@ async function checkLedgerIdentity(): Promise<void>
 }
 
 /**
- * Writes a marker only if the original compatibility path is applicable.
+ * Verifies that only a live contract can authorize acceptance and its companion writes.
  */
 async function checkRecalledAcceptance(): Promise<void>
 {
@@ -64,9 +64,9 @@ async function checkRecalledAcceptance(): Promise<void>
         const contracts: SQLiteHitchletTicketLedger = new SQLiteHitchletTicketLedger(storage);
         const ledger: SQLiteHitchletTicketLedger = new SQLiteHitchletTicketLedger(storage);
         await storage.run("CREATE TABLE companion_writes (id TEXT PRIMARY KEY) STRICT");
-        await ledger.acceptFirstUse("legacy", "tenant", "legacy-proposal", [
-            { kind: "run", sql: "INSERT INTO companion_writes VALUES ('legacy')" },
-        ]);
+        await expect(ledger.acceptFirstUse("missing", "tenant", "missing-proposal", [
+            { kind: "run", sql: "INSERT INTO companion_writes VALUES ('missing')" },
+        ])).rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
         await contracts.issue({ ticketId: "ticket", cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 }, "tenant", []);
         const evidence: LeaseContractEvidence = {
             ticketId: "ticket", kind: LeaseContractEvidenceKind.Provision, allocationId: "allocation", leaseId: "lease",
@@ -81,7 +81,7 @@ async function checkRecalledAcceptance(): Promise<void>
         await expect(ledger.acceptFirstUse("ticket", "tenant", "recalled-proposal", [
             { kind: "run", sql: "INSERT INTO companion_writes VALUES ('recalled')" },
         ])).rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
-        expect(await storage.all("SELECT id FROM companion_writes")).toEqual([{ id: "legacy" }]);
+        expect(await storage.all("SELECT id FROM companion_writes")).toEqual([]);
 
         // This fixture has a Foundation contract but no physical Ticket, lease or allocation rows.
         const candidate: TicketReturnCandidate = {

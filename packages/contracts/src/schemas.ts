@@ -26,11 +26,9 @@ import type {
   AuthenticatedPrincipal,
   AcquireRequest,
   AccessRequest,
-  CancelRequest,
   EventQuery,
   ImageSelector,
   LeaseRequest,
-  ReleaseRequest,
   AcceptedLeaseRequest,
   ResourceEvent,
   StorageRequest,
@@ -56,7 +54,6 @@ import type {
   RenewOutcome,
   ReadyTicketView,
   ReleasedTicketView,
-  PreparedTicketCommand,
 } from "./consumer.js";
 import type {
   ConsumerAcquireReceipt,
@@ -65,6 +62,7 @@ import type {
   ConsumerTicketView,
   PreparedConsumerAcquireCommand,
   PreparedConsumerEndCommand,
+  PreparedTicketAccess,
 } from "./consumer-ticket.js";
 import type {
   AcquireClosedFacts,
@@ -248,12 +246,6 @@ export const RenewRequestSchema = z
   .strict();
 export const AccessCommandRequestSchema = z
   .object({ generation: positiveInt })
-  .strict();
-export const ReleaseRequestSchema: z.ZodType<ReleaseRequest> = z
-  .object({ generation: positiveInt, reclaimable: z.literal(true) })
-  .strict();
-export const CancelRequestSchema = z
-  .object({ reason: z.string().trim().min(1).max(1024).optional() })
   .strict();
 export const RevokeRequestSchema = z
   .object({
@@ -963,43 +955,6 @@ export const PreparedTicketAccessSchema = z
   })
   .strict();
 
-const preparedTicketCommandUnion = z.discriminatedUnion("kind", [
-  z
-    .object({
-      schemaVersion: z.literal(1),
-      kind: z.literal("acquire"),
-      idempotencyKey: z.string().min(1).max(200),
-      request: AcquireRequestSchema,
-    })
-    .strict(),
-  z
-    .object({
-      ...preparedCommon,
-      kind: z.literal("renew"),
-      request: RenewRequestSchema,
-    })
-    .strict(),
-  z
-    .object({
-      ...preparedCommon,
-      kind: z.literal("release"),
-      request: ReleaseRequestSchema,
-    })
-    .strict(),
-  z
-    .object({
-      ...preparedCommon,
-      kind: z.literal("cancel"),
-      request: CancelRequestSchema,
-    })
-    .strict(),
-  PreparedTicketAccessSchema,
-]);
-// The raw union above is the runtime/OpenAPI authority and is compared with the DTO below.
-// This public bridge only removes Zod's optional-property `undefined` output widening under exactOptionalPropertyTypes.
-export const PreparedTicketCommandSchema: z.ZodType<PreparedTicketCommand> =
-  preparedTicketCommandUnion as z.ZodType<PreparedTicketCommand>;
-
 // Zod 4 exposes native JSON Schema conversion for the registered public schemas.
 export const PublicSchemas = {
   ReadyInventoryQuery: ReadyInventoryQuerySchema,
@@ -1019,8 +974,6 @@ export const PublicSchemas = {
   LeaseRequest: LeaseRequestSchema,
   RenewRequest: RenewRequestSchema,
   AccessCommandRequest: AccessCommandRequestSchema,
-  ReleaseRequest: ReleaseRequestSchema,
-  CancelRequest: CancelRequestSchema,
   RevokeRequest: RevokeRequestSchema,
   PageQuery: PageQuerySchema,
   TicketListQuery: TicketListQuerySchema,
@@ -1057,7 +1010,7 @@ export const PublicSchemas = {
   ImageArtifactView: ImageArtifactViewSchema,
   ImageVersionView: ImageVersionViewSchema,
   ImageSummaryPage: ImageSummaryPageSchema,
-  PreparedTicketCommand: PreparedTicketCommandSchema,
+  PreparedTicketAccess: PreparedTicketAccessSchema,
   ApiErrorResponse: ApiErrorResponseSchema,
 } as const;
 export function toPublicJsonSchema() {
@@ -1099,9 +1052,7 @@ export type SchemaContractChecks = [
   Assert<Fits<AcquireRequest, typeof AcquireRequestSchema>>,
   Assert<Fits<LeaseRequest, typeof LeaseRequestSchema>>,
   Assert<Fits<AccessRequest, typeof AccessRequestSchema>>,
-  Assert<Fits<CancelRequest, typeof CancelRequestSchema>>,
   Assert<Fits<RenewRequest, typeof RenewRequestSchema>>,
-  Assert<Fits<ReleaseRequest, typeof ReleaseRequestSchema>>,
   Assert<Fits<RevokeRequest, typeof RevokeRequestSchema>>,
   Assert<Fits<PageQuery, typeof PageQuerySchema>>,
   Assert<Fits<TicketListQuery, typeof TicketListQuerySchema>>,
@@ -1130,12 +1081,10 @@ export type SchemaContractChecks = [
   Assert<Fits<RenewOutcome, typeof RenewOutcomeSchema>>,
   Assert<Fits<ReadyTicketView, typeof ReadyTicketViewSchema>>,
   Assert<Fits<ReleasedTicketView, typeof ReleasedTicketViewSchema>>,
-  Assert<Fits<PreparedTicketCommand, typeof preparedTicketCommandUnion>>,
+  Assert<Fits<PreparedTicketAccess, typeof PreparedTicketAccessSchema>>,
   Assert<Fits<AcquireDecision, typeof AcquireDecisionSchema>>,
 ];
 export const schemaContractChecks: SchemaContractChecks = [
-  true,
-  true,
   true,
   true,
   true,

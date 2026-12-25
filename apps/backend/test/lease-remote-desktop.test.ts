@@ -288,26 +288,13 @@ it("returns the new SSH host key on the first open after a restart", async () =>
   expect(reopened.hostKeyFingerprint).not.toBe(original.hostKeyFingerprint);
 });
 
-it("closes a stopped SSH service only after older on-disk authorization is absent", async () => {
+it("does not execute commands in a stopped container after its SSH tmpfs is gone", async () => {
   const command = vi.fn();
-  const hasArchiveEntry = vi.fn(async () => false);
   const desktop = new DockerDesktop(
-    {
-      command,
-      isRunning: async () => false,
-      hasArchiveEntry,
-    },
+    { command, isRunning: async () => false },
     "container",
   );
   await desktop.close("ssh");
-  expect(command).not.toHaveBeenCalled();
-  expect(hasArchiveEntry).toHaveBeenCalledWith(
-    "container",
-    "/run/hitchlet-consumer-remote/authorized_keys",
-  );
-
-  hasArchiveEntry.mockResolvedValueOnce(true);
-  await expect(desktop.close("ssh")).rejects.toThrow("still has SSH files");
   expect(command).not.toHaveBeenCalled();
 });
 

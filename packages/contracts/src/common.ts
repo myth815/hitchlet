@@ -211,7 +211,7 @@ export interface RequestedResources extends ResourceAmounts {
   readonly cpuLimitMillis?: number;
   /** Docker 内存扩额上限，单位 MiB。默认等于 memoryMiB。 */
   readonly memoryLimitMiB?: number;
-  /** Legacy Docker execution caps preserved for existing clients and replayed requests. */
+  /** Docker execution ceilings for CPU, memory and scratch space. */
   readonly limits?: ResourceAmounts;
   /** 省略默认 best_effort；required 只匹配真实硬配额能力。 */
   readonly scratchEnforcement?: ResourceContract["scratchEnforcement"];

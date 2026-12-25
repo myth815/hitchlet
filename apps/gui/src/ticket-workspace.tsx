@@ -640,26 +640,6 @@ export function useTicketWorkspace({
       );
     });
 
-  const followLegacyEnvironment = React.useCallback(
-    (ticketId: string | null) => {
-      if (
-        renderEpoch !== sessionEpoch.current ||
-        principalRef.current?.consumerId !== principal?.consumerId
-      )
-        return;
-      if (!ticketId) setNotice("当前账户下找不到此环境对应的 Ticket。");
-      replaceRoute(workspaceHref("tickets", ticketId));
-    },
-    [
-      principal,
-      renderEpoch,
-      replaceRoute,
-      sessionEpoch,
-      principalRef,
-      setNotice,
-    ],
-  );
-
   const goToPhase = (next: string) => {
     navigate(workspaceHref("tickets", selectedId, { phase: next }));
   };
@@ -752,7 +732,6 @@ export function useTicketWorkspace({
     hideGrant,
     resumeCommand,
     resetWorkspace,
-    followLegacyEnvironment,
   };
 }
 

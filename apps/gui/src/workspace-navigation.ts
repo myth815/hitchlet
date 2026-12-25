@@ -82,12 +82,8 @@ export function useWorkspaceView(
         : route.page === "sources" && !fullAdmin
           ? "environments"
           : route.page;
-  const legacyEnvironmentId =
-    tenantOnly && route.page === "environments" && route.view !== "acquire"
-      ? route.id
-      : null;
   const view =
-    (principal && route.isHome) || legacyEnvironmentId
+    principal && route.isHome
       ? "landing"
       : activePage === "sources" || activePage === "remote"
         ? activePage
@@ -142,13 +138,11 @@ export function useWorkspaceView(
         );
       return;
     }
-    if (!legacyEnvironmentId)
-      replaceRoute(route.view === "acquire" ? acquireHref : ticketsHome);
+    replaceRoute(route.view === "acquire" ? acquireHref : ticketsHome);
   }, [
     principal,
     route,
     tenantOnly,
-    legacyEnvironmentId,
     environmentHome,
     acquireHref,
     replaceRoute,
@@ -162,7 +156,6 @@ export function useWorkspaceView(
     tenantOnly,
     environmentHome,
     activePage,
-    legacyEnvironmentId,
     view,
     remoteReturn,
     topologyRoute,

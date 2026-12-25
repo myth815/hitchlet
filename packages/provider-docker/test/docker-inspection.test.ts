@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DockerAllocationRuntime,
   type DockerAllocationTarget,
-} from "../src/docker-allocation-runtime.js";
-import { containerOwnership } from "../src/docker-provider.js";
+} from "@hitchlet/provider-docker";
+import { containerOwnership } from "@hitchlet/provider-docker/provider";
 
 const id = "a".repeat(64);
 const target: DockerAllocationTarget = {

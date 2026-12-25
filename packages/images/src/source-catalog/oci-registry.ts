@@ -570,7 +570,7 @@ class RegistrySession
             if (parsed.success)
             {
                 const description: string | undefined = parsed.data.description?.trim();
-                const os: string | undefined = parsed.data.os ?? await this.legacyArtifactOs(value, kind);
+                const os: string | undefined = parsed.data.os ?? await this.inferDiskArtifactOs(value, kind);
                 return {
                     name: parsed.data.name, version: parsed.data.version, architectures: [parsed.data.architecture],
                     ...(os ? { platforms: [{ os, architecture: parsed.data.architecture }] } : {}),
@@ -603,7 +603,7 @@ class RegistrySession
      * @param kind - Hitchlet artifact kind.
      * @returns A recognized OCI OS identifier when available.
      */
-    private async legacyArtifactOs(value: RegistryManifestDocument, kind: ArtifactManifest["kind"]): Promise<string | undefined>
+    private async inferDiskArtifactOs(value: RegistryManifestDocument, kind: ArtifactManifest["kind"]): Promise<string | undefined>
     {
         if (kind === "tool-pack")
         {

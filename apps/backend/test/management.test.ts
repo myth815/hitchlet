@@ -12,7 +12,6 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm, readFile, access, writeFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openStorage } from "@hitchlet/sqlite";
@@ -26,7 +25,7 @@ import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.
 import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
 import { createConsumerTicketLifecycle } from "../src/bootstrap/sqlite/consumer-ticket-lifecycle.js";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
-import { HitchletClient } from "../../../packages/sdk/src/index.js";
+import { HitchletClient } from "@hitchlet/sdk";
 import { AdminService } from "../src/workflows/manage-platform/inventory-admin.js";
 import { NodeCapabilityAttestationReceiptSchema } from "@hitchlet/contracts/admin";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
@@ -831,11 +830,15 @@ describe("D24 management and safe consumer directory", () => {
       block = blocks
         .map((match) => match[1]!)
         .find((code) => code.includes("HITCHLET_COMMAND_FILE"))!;
+    // A data URL has no package scope. Resolve the public entry with the Node ESM loader.
+    const { stdout: sdkUrl } = await promisify(execFile)(process.execPath, [
+      "--input-type=module",
+      "-e",
+      'console.log(import.meta.resolve("@hitchlet/sdk"))',
+    ]);
     const source = block.replace(
-      '"./packages/sdk/dist/index.js"',
-      JSON.stringify(
-        pathToFileURL(resolve("../../packages/sdk/dist/index.js")).href,
-      ),
+      '"@hitchlet/sdk"',
+      JSON.stringify(sdkUrl.trim()),
     );
     await import(
       `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
@@ -1695,9 +1698,7 @@ async function acquireSdk(
     init?: RequestInit,
   ) => Promise<Response>,
 ) {
-  const { HitchletClient: BuiltClient } = await import(
-    "../../../packages/sdk/dist/index.js"
-  );
+  const { HitchletClient: BuiltClient } = await import("@hitchlet/sdk");
   const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     const r = await f.app.inject({

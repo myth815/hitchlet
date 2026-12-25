@@ -48,7 +48,7 @@ that actually routes off-host therefore does not gain access from a host grant.
 
 Management denies remain first, including before established traffic. Active
 host grants then allow only their explicit tuples. Revoke replaces these with
-tuple-specific DROP before the legacy gateway reply allowance, so an established
+tuple-specific DROP before the gateway reply allowance, so an established
 connection to a granted gateway service is also refused. Existing quarantine,
 conntrack flushing, exact rule/hash readback, durable revoke tombstone and owned
 hook/chain removal remain in force. No global INPUT/OUTPUT policy is changed.

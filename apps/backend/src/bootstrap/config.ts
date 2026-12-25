@@ -141,17 +141,3 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   }
   return result.data;
 }
-export function redact(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        key,
-        /authorization|token|secret|password|credential|cookie/i.test(key)
-          ? "[REDACTED]"
-          : redact(item),
-      ]),
-    );
-  }
-  return value;
-}

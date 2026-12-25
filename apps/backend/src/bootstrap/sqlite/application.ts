@@ -230,9 +230,6 @@ export function sqliteApplication(
     ...(options.dockerEngineDeployment
       ? { dockerEngineDeployment: options.dockerEngineDeployment }
       : {}),
-    ...(options.ticketProtocolFixture
-      ? { ticketProtocolFixture: options.ticketProtocolFixture }
-      : {}),
     ...(options.consoleCredentials
       ? { consoleCredentials: options.consoleCredentials }
       : {}),

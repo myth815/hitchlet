@@ -158,13 +158,11 @@ function frozenStorageBinding(grant: StorageGrantSelection): FrozenStorageBindin
 /**
  * Builds initial mount inputs from the environment's frozen grant selection.
  * @param storage - Persisted grant objects in reservation order.
- * @param alreadyBound - Whether the operation is replaying a resolved contract.
- * @returns Mount inputs to use for provider observation or bound-contract replay.
+ * @returns Mount inputs to use for the initial provider observation.
  */
-export function decodeProvisionMounts(storage: readonly Readonly<Record<string, unknown>>[], alreadyBound: boolean): ResolvedStorageMount[]
+export function decodeProvisionMounts(storage: readonly Readonly<Record<string, unknown>>[]): ResolvedStorageMount[]
 {
-    const mounts: ResolvedStorageMount[] = storage.map(decodeProvisionMount);
-    return alreadyBound ? mounts : validateProvisionMounts(mounts);
+    return validateProvisionMounts(storage.map(decodeProvisionMount));
 }
 
 /**
@@ -210,37 +208,16 @@ function decodeProvisionMount(entry: Readonly<Record<string, unknown>>): Resolve
 
 /**
  * Restores mount observations from an already bound provision contract.
- * @param initial - Provisional bindings read from the accepted grant selection.
- * @param storedBindings - Decoded mount observations from the resolved contract.
- * @param allowLegacyUnobserved - Whether replay may retain explicit provisional sources from older simulated allocations.
+ * @param storedBindings - Mount observations from the resolved contract, including Simulator references.
  * @returns The observed mount bindings for replay.
- * @remarks Older Simulator allocations may retain their original simulated references.
  */
-export function restoreProvisionMounts(initial: ResolvedStorageMount[], storedBindings: unknown, allowLegacyUnobserved: boolean): ResolvedStorageMount[]
+export function restoreProvisionMounts(storedBindings: unknown): ResolvedStorageMount[]
 {
     if (!Array.isArray(storedBindings))
     {
         throw new Error("Bound mount facts missing");
     }
-    if (storedBindings.every(hasResolvedSource))
-    {
-        return validateProvisionMounts(storedBindings);
-    }
-    if (!allowLegacyUnobserved)
-    {
-        throw new Error("Real runtime mount evidence missing");
-    }
-    return initial;
-}
-
-/**
- * Distinguishes a persisted observation from a pre-observation Simulator grant.
- * @param value - Entry from a bound storage snapshot.
- * @returns Whether the record contains an observed source reference.
- */
-function hasResolvedSource(value: unknown): boolean
-{
-    return typeof (value as Readonly<Record<string, unknown>>).resolvedSourceRef === "string";
+    return validateProvisionMounts(storedBindings);
 }
 
 /**

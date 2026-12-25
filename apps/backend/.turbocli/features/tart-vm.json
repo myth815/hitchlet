@@ -6,12 +6,15 @@
       "src/workflows/recover-execution/tart-recovery.ts",
       "src/bootstrap/sqlite/tart-runtime-composition.ts"
     ],
-    "tests": ["test/tart-*.test.ts"],
+    "tests": ["test/tart-*.test.ts", "test/topology-guest-release.test.ts"],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/tart-admin-publication.test.ts test/tart-nat-qualification.test.ts test/tart-provider.test.ts test/tart-recovery.test.ts test/tart-runtime-client.test.ts test/tart-ssh-readiness.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/tart-admin-publication.test.ts test/tart-nat-qualification.test.ts test/tart-provider.test.ts test/tart-recovery.test.ts test/tart-ssh-readiness.test.ts test/topology-guest-release.test.ts"
+    },
+    {
+      "command": "pnpm --filter @hitchlet/provider-tart exec vitest run test/tart-runtime-client.test.ts"
     }
   ]
 }

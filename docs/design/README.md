@@ -241,7 +241,7 @@ stateDiagram-v2
 | heartbeat / stale | 15 秒 / 45 秒 | 过期停止新增分配和自动电源操作 |
 | inventory / reconcile | 60 秒 / 30 秒 | 事件可提前触发，周期对账兜底 |
 
-首次 renew 是“上车确认”，随后才允许领取访问材料；单纯打开 GUI 不续租。`release` 要求 `{generation, reclaimable:true}`，表示消费者确认可立即删除本次临时环境；`cancel` 在任意非终态终止申请，ready 后依照申请时约定的到期保留策略处理。queue 中取消没有 Lease；其他阶段不能省略资源回收。
+Controller 自动确认首次接用并续租，租客通过票据查询已确认的使用期限。消费者主动结束使用前先保存数据，调用 `tickets.end` 后按原票查询回收状态。
 
 AcceptedLeaseRequest在受理时额外固定maximumTtlSeconds，后续renew使用该上限和原renewUntil，不重读新配额改写旧合同。显式请求超出授权上限返回422；省略的默认值可按当时授权收紧，最终值在acceptedRequest中返回。降低Consumer配额只影响新准入；需要缩短存量使用权应显式撤销。
 
@@ -292,7 +292,7 @@ Agent 持久化已接受命令、最高控制代次、有效租约版本及撤�
 
 reserve时的Lease为pending/version1。初次ready候选持久化expectedLeaseVersion=1和proposedLeaseVersion=2，守卫确认的是候选version2；最终事务以pending/version1为CAS条件，写入active/version2及同一组期限。不能先让守卫确认version1，再把数据库单独升级到2；所有后续候选也明确携带预期版本与拟提交版本。
 
-`decisionDeadline = min(原expiresAt, 请求受理时间+10秒, 首次接用时的claimBy)`。请求受理和最终确认均必须严格早于该期限。确认前返回202、renewalId与Location；消费者通过`GET /tickets/{ticketId}/renewals/{renewalId}`读取脱敏状态，或以相同幂等键重试。返回pending不表示已经获得延期；confirmed返回不可变回执，后续重复请求不重新计算截止。超过decisionDeadline则rejected并通过更高controlVersion终止和查实该分配；可能已在执行端生效的未知延期仍保留容量，不因拒绝回执就假定资源已停。
+`decisionDeadline = min(原expiresAt, 请求受理时间+10秒, 首次接用时的claimBy)`。Controller 在期限内确认提案，租客通过原票读取确认后的使用窗口。
 
 LeaseRenewal的state为pending/confirmed/rejected/cancelled；具体未知结果由关联Operation记录。release/revoke到来时在同一事务取消pending续租并提高controlVersion，迟到ACK不能复活环境。守卫记录updateId、候选版本、decisionDeadline及参数摘要；同updateId重放只返回原接受结果，不得再次延长。首次接用ACK若越过claimBy，即使旧Lease仍未过期，也不能确认接用。确认的历史回执不覆盖Ticket后续被撤销的事实，SDK仍以当前Ticket状态决定是否继续工作。
 
@@ -320,7 +320,7 @@ TypeScript合同按用途划分：消费者及租客GUI只导入contracts/public
 | Capacity：可靠占用账本 | checkPlan、reserveClaims、releaseClaims、snapshot | 非负整数、层级和聚合约束；短事务原子写；不依据低使用率退款 | 并发抢最后额度仅一票成功；底座不重复扣 |
 | Image：可发布的环境模板 | createVersion、addArtifact、validate、getValidation、publish、moveAlias、deprecate、block | 专用验证运行及限时Allocation；绑定制品/合同指纹；清理结束才可发布 | 草稿不能被普通消费者租用；测试通过但未清理不能发布 |
 | Catalog Cache：受控镜像缓存 | ensureCached、prewarm、planGc、gc | 分 Node 状态和引用；Operation 执行下载/校验/清理 | 活跃 clone/基盘引用永不清理 |
-| Ticket / Lease：消费者合同 | acquire、get、renew、getRenewal、release、cancel、revoke、getAccess | owner查询续租；operator按范围撤销；CAS/截止检查；统一终止事务 | 迟到接用拒绝；撤销与续租竞态不能重新授权 |
+| Ticket / Lease：消费者合同 | acquire、get、list、end；专项访问 getAccess | Controller 自动接用、续租和到期回收；operator 按范围撤销 | 迟到接用拒绝；撤销与续租竞态不能重新授权 |
 | Scheduler：选择与原子预留 | explain、plan、reserve、scanQueue | 硬过滤、公平排序、配额与父池复核；输出候选/拒绝原因 | explain 不预留；reserve 重读防竞态 |
 | Allocation：实例生命周期 | provision、observe、beginReclaim、finishReclaim | 一票一实例、manifest、期望/实际状态；产生持久步骤 | 没有完整技术证据不 ready；残留不 released |
 | Operation / Reconciler：可恢复副作用 | enqueue、claim、dispatch、acceptResult、inspectUnknown | 幂等步骤、执行权、回执摘要、重试；网络在事务外 | 每个崩溃边界重启不重复创建 |
@@ -345,10 +345,7 @@ TypeScript合同按用途划分：消费者及租客GUI只导入contracts/public
 | POST /tickets | 镜像版本或别名、资源合同、架构/硬约束、网络/存储引用、生命周期、clientRef | 202 Ticket；受理时固定版本；同键重试不重复申请 |
 | GET /tickets | phase/cursor/limit | CursorPage<TicketSummary>，只返回授权范围内的轻量摘要 |
 | GET /tickets/{id} | Ticket ID | TicketView详情；固定合同、健康、等待/清理原因、ETag；不含秘密 |
-| POST /tickets/{id}/renew | generation、expectedLeaseVersion、requestedTtlSec? | 200 confirmed回执；202 pending续租及Location；首次确认才记录claimedAt；过期/终止/续租竞争409，携带稳定错误码 |
-| GET /tickets/{id}/renewals/{renewalId} | owner身份；renewal必须属于该Ticket | 200脱敏的pending/confirmed/rejected/cancelled结果及已确认期限；无权统一404；不授予读取管理Operation的权限 |
-| POST /tickets/{id}/release | generation、reclaimable:true | 202 回收中；已 released 返回 200；立即回收临时环境 |
-| POST /tickets/{id}/cancel | 理由可选；不依赖已存在 Lease | 未预留可直接 released，否则生成回收意图；重复幂等 |
+| PATCH /tickets/{id} | `{ "desiredState": "closed" }` | 排队中可直接结束；已有分配则进入回收，按同一票据查询最终状态 |
 | POST /tickets/{id}/access | generation | 仅 owner+已接用有效租约；短期端点/凭据、过期时间与指纹；no-store |
 | GET /tickets/{id}/events | EventCursor after、limit | CursorPage<ResourceEvent>；按id排序的脱敏时间线，读取不续租 |
 | GET /events | after、limit、可选ticketId | 200 CursorPage<ResourceEvent> JSON；仅返回调用者可见事件，按十进制字符串ID稳定排序 |
@@ -881,15 +878,11 @@ v1.3最小输入只需image、resources和networkProfileId，其余字段可按[
 | 步骤 | SDK行为 | 不成功时如何继续 |
 | --- | --- | --- |
 | acquire | 创建并保存幂等键、Ticket ID；网络超时重用同键 | 不新造键盲目重试；先status或重放同请求 |
-| awaitReady | SSE触发刷新+有界poll兜底；默认poll由2秒退避到15秒 | waiting reason提供给业务；released返回明确终止原因 |
-| claim | SDK读取TicketView中的generation与Lease.version，提交一次续租并等待confirmed；对外返回RenewReceipt | 202仅查询原renewal；版本冲突不自动换版本重提；不确定结果抛带恢复引用的错误；不能在claimBy后接用 |
-| access | 领取当前代次短期材料；校验主机指纹 | 材料过期可重新领取，不能延长已经过期Lease |
-| keepAlive | 在环境外显式调用SDK renew，保存确认回执；SDK等待原提案，pending期间保持原截止 | 未确认则停止派新工作；终态拒绝/撤销停止使用；历史成功回执不覆盖当前Ticket终止 |
-| release | 消费者自行保存/校验数据后提交reclaimable:true | 202表示受理回收；需要确认额度释放时继续等released |
+| get | 查询原票，读取就绪状态与已确认的使用窗口 | 等待时查看原因，已结束时读取最终状态 |
+| getAccess | 领取当前代次访问材料，校验主机指纹 | 使用 `resumeAccess` 恢复原访问请求 |
+| end | 保存业务数据后结束使用 | 原键重试，继续查询回收状态 |
 
-续租例：`{ "generation": 1, "expectedLeaseVersion": 1, "requestedTtlSec": 900 }`。归还例：`{ "generation": 1, "reclaimable": true }`。每次新续租使用新的幂等键，同一次网络重试沿用原键；首次版本值必须读取服务器，不能硬编码1。
-
-SDK不自动把任意业务回调包装在“finally无条件销毁数据”中。`ComputeClient.tickets`提供acquire/get/list/waitUntilReady/claim/renew/getRenewal/getAccess/release/cancel/waitUntilReleased及resume；等待内部可利用事件提示并以轮询兜底。业务决定何时保存成功并归还，租约截止始终由已接受合同控制。HTTP低层RenewRequest仍含generation与expectedLeaseVersion；SDK读取并封装这些字段。重试复用完整PreparedTicketCommand，跨进程恢复通过onPrepared先持久化、再resume原样重放，不能只保存幂等键后重读版本生成不同请求。租客内部程序不持有消费者管理token；v1控制SDK在租客环境外运行。
+申请、访问和归还的跨进程恢复使用 `onPrepared` 持久化完整命令。Controller 负责自动续租，消费者遵守已确认的期限。具体调用见 [SDK 接入说明](../api-sdk.md)。
 
 ## 21. 待验证项、验收证据与变更规则
 

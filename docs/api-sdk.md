@@ -7,7 +7,7 @@
 在独立 Hitchlet checkout 运行 Node 24、pnpm 10 和 `pnpm install --frozen-lockfile && pnpm build`。仓库脚本从根目录可这样导入已构建 SDK：
 
 ```js
-import { HitchletClient } from "./packages/sdk/dist/index.js";
+import { HitchletClient } from "@hitchlet/sdk";
 const client = new HitchletClient(process.env.HITCHLET_ORIGIN, {
   auth: { kind: "bearer", token: process.env.HITCHLET_TOKEN },
 });
@@ -44,10 +44,10 @@ await browser.session.logout();
 
 `client.catalog()` / `GET /v1/catalog` 返回安全授权选择：已发布不可变版本、各架构制品及真实资源下限、网络/profile 固定修订、允许存储子路径/模式、授权本地 Node。没有 NAS source、secret ref、后端地址或个人会话信息。授权目录为空时联系管理员登记/发布/授权，不猜 UUID。
 
-在已经设置 `HITCHLET_ORIGIN`、`HITCHLET_TOKEN` 的根目录 Node ESM 脚本中：
+在已安装 `@hitchlet/sdk` 且已设置 `HITCHLET_ORIGIN`、`HITCHLET_TOKEN` 的 Node ESM 项目中：
 
 ```js
-import { HitchletClient } from "./packages/sdk/dist/index.js";
+import { HitchletClient } from "@hitchlet/sdk";
 import { writeFile, rename, rm } from "node:fs/promises";
 
 const client = new HitchletClient(process.env.HITCHLET_ORIGIN, {

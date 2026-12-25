@@ -10,12 +10,16 @@
       "src/bootstrap/xiaomi-plug.ts",
       "src/entrypoints/http/power-routes.ts"
     ],
-    "tests": ["test/device-power.test.ts", "test/allocation-power.test.ts"],
+    "tests": [
+      "test/device-power.test.ts",
+      "test/allocation-power.test.ts",
+      "test/plug.test.ts"
+    ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend exec vitest run test/device-power.test.ts test/allocation-power.test.ts"
+      "command": "pnpm --filter @hitchlet/backend exec vitest run test/device-power.test.ts test/allocation-power.test.ts test/plug.test.ts"
     }
   ]
 }

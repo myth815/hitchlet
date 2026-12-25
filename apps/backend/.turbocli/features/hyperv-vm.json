@@ -3,14 +3,22 @@
   "writeSet": {
     "implementation": [
       "src/bootstrap/providers/hyperv/hyperv-*.ts",
-      "src/bootstrap/sqlite/hyperv-runtime-composition.ts"
+      "src/bootstrap/sqlite/hyperv-runtime-composition.ts",
+      "src/workflows/manage-infrastructure/hyperv-ubuntu.ts",
+      "src/entrypoints/http/hyperv-ubuntu-routes.ts"
     ],
-    "tests": ["test/hyperv-*.test.ts"],
+    "tests": [
+      "test/hyperv-*.test.ts",
+      "test/hyperv-ubuntu-infrastructure.test.ts"
+    ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/hyperv-console.test.ts test/hyperv-draft.test.ts test/hyperv-management-lifecycle.test.ts test/hyperv-provider.test.ts test/hyperv-runtime-client.test.ts test/hyperv-ssh-readiness.test.ts test/hyperv-ssh-relay.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/hyperv-console.test.ts test/hyperv-draft.test.ts test/hyperv-management-lifecycle.test.ts test/hyperv-provider.test.ts test/hyperv-ssh-readiness.test.ts test/hyperv-ubuntu-infrastructure.test.ts"
+    },
+    {
+      "command": "pnpm --filter @hitchlet/provider-hyperv exec vitest run test/hyperv-runtime-client.test.ts test/hyperv-ssh-relay.test.ts"
     }
   ]
 }

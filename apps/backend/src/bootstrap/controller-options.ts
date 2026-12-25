@@ -13,7 +13,6 @@ import type { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
 import type { DeviceChannels } from "./device-channels.js";
 import type { TicketLifecycleEvents } from "@hitchlet/tickets";
 import type { TartFactsForRevision } from "./providers/runtime/runtime-credentials.js";
-import type { TicketProtocolFixture } from "./app.js";
 
 export interface ControllerOptions {
   /** Runtime callback for verified in-place tool attachment. */
@@ -32,8 +31,6 @@ export interface ControllerOptions {
   readonly dockerEngineDeployment?: import("@hitchlet/contracts/admin").IDockerEngineDeploymentProvider;
   /** Shares durable lifecycle wake signals with the controller workers. */
   readonly ticketEvents?: TicketLifecycleEvents;
-  /** Explicit transport fixture supplied by an in-process regression test. */
-  readonly ticketProtocolFixture?: TicketProtocolFixture;
   readonly tartFactsForRevision?: TartFactsForRevision;
   readonly hyperVFactsForRevision?: import("./providers/runtime/runtime-credentials.js").HyperVFactsForRevision;
 }

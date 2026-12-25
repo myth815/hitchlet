@@ -4,20 +4,22 @@
     "implementation": [
       "src/workflows/manage-platform/image-publishing.ts",
       "src/entrypoints/http/image-commands.ts",
-      "src/entrypoints/http/image-queries.ts"
+      "src/entrypoints/http/image-queries.ts",
+      "src/entrypoints/http/artifact-source-routes.ts"
     ],
     "tests": [
       "test/capability-validity.test.ts",
       "test/docker-image-reference.test.ts",
       "test/image-cache-worker.test.ts",
       "test/validation-lifecycle.test.ts",
-      "test/fixtures/validation-process.mjs"
+      "test/fixtures/validation-process.mjs",
+      "test/artifact-source-store.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/capability-validity.test.ts test/docker-image-reference.test.ts test/image-cache-worker.test.ts test/validation-lifecycle.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/capability-validity.test.ts test/docker-image-reference.test.ts test/image-cache-worker.test.ts test/validation-lifecycle.test.ts test/artifact-source-store.test.ts"
     }
   ]
 }

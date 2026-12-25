@@ -28,7 +28,7 @@ import { createInventoryAdmin } from "../src/bootstrap/sqlite/inventory.js";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
-import { HitchletClient } from "../../../packages/sdk/dist/index.js";
+import { HitchletClient } from "@hitchlet/sdk";
 import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
 import { ImagePublicationService } from "@hitchlet/images";
 import {
@@ -1892,7 +1892,7 @@ it.each(["lease-expiry", "explicit-close"] as const)(
   },
 );
 
-it("keeps precise same-millisecond OOMs distinct across legacy and repeated receipts", async () => {
+it("keeps precise same-millisecond OOMs distinct across millisecond-only and repeated receipts", async () => {
   const f = await fixture(0, "none", true, [], undefined, {
     loseGatewayCreateResponse: false,
     dockerBridge: true,
@@ -1917,7 +1917,7 @@ it("keeps precise same-millisecond OOMs distinct across legacy and repeated rece
   );
   const [row] = await monitoring.dueProfiles(lease.id);
   const at = now - 1000;
-  const legacy = { observedAtMs: at, exitCode: 137 };
+  const millisecondOnly = { observedAtMs: at, exitCode: 137 };
   const first = { observedAtMs: at, sampleClockMs: at, nanoRemainder: 123 };
   const second = { ...first, nanoRemainder: 124, exitCode: 137 };
   const outside = { ...first, nanoRemainder: 125, sampleClockMs: now - 10_000 };
@@ -1928,8 +1928,14 @@ it("keeps precise same-millisecond OOMs distinct across legacy and repeated rece
     sampleClockUpperOffsetMs: 1,
   };
   const history = () => monitoring.history(ticket, owner, now - 6000, now);
-  await monitoring.recordResult(row!, { ...reading, ooms: [legacy] }, now);
-  expect((await history()).events).toEqual([{ kind: "oom", ...legacy }]);
+  await monitoring.recordResult(
+    row!,
+    { ...reading, ooms: [millisecondOnly] },
+    now,
+  );
+  expect((await history()).events).toEqual([
+    { kind: "oom", ...millisecondOnly },
+  ]);
   await monitoring.recordResult(
     row!,
     { ...reading, ooms: [first, second, outside] },
@@ -1939,18 +1945,18 @@ it("keeps precise same-millisecond OOMs distinct across legacy and repeated rece
     row!,
     {
       ...reading,
-      ooms: [second, first, { ...outside, sampleClockMs: at }, legacy],
+      ooms: [second, first, { ...outside, sampleClockMs: at }, millisecondOnly],
     },
     now,
   );
   expect((await history()).events).toEqual([
     { kind: "oom", observedAtMs: at },
-    { kind: "oom", ...legacy },
+    { kind: "oom", ...millisecondOnly },
   ]);
   await monitoring.prune(now + 8 * 86_400_000);
   await monitoring.recordResult(
     row!,
-    { ...reading, ooms: [second, first, legacy] },
+    { ...reading, ooms: [second, first, millisecondOnly] },
     now,
   );
   expect((await history()).events).toEqual([]);

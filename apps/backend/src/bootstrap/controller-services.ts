@@ -1,6 +1,4 @@
 import type {
-  CredentialListSchema,
-  CredentialReceiptSchema,
   DirectDockerEvidence,
   DeviceInventorySchema,
 } from "@hitchlet/contracts/admin";
@@ -23,6 +21,11 @@ import type { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import type { ConsoleService } from "@hitchlet/access";
 import type { ToolPackActivations } from "@hitchlet/tooling";
 import type { Authenticator } from "../entrypoints/http/http-authenticator.js";
+import type { CredentialActions } from "../entrypoints/http/system-routes.js";
+import type {
+  ControllerAddressActions,
+  DeviceBindingActions,
+} from "../entrypoints/http/inventory-routes.js";
 import type { AdminService } from "../workflows/manage-platform/inventory-admin.js";
 import type { ManagementService } from "../workflows/manage-platform/management.js";
 import type { HostRetirementService } from "../workflows/manage-platform/host-retirement.js";
@@ -56,17 +59,7 @@ import type { TicketService } from "./tickets/tickets.js";
 /** Identity and management actions shared by the HTTP and operator workflows. */
 interface ManagementActions {
   auth: Authenticator;
-  identities: {
-    credentials(
-      consumerId?: string,
-    ): Promise<ReturnType<typeof CredentialListSchema.parse>>;
-    rotateCredential(
-      consumerId: string,
-      credentialId: string,
-      actor: string,
-      requestId: string,
-    ): Promise<ReturnType<typeof CredentialReceiptSchema.parse>>;
-  };
+  identities: CredentialActions;
   maintenance: NonNullable<ControllerOptions["maintenance"]>;
   managementJournal: AdminCommandStore;
   managementAuthorization: ManagementService;
@@ -88,13 +81,8 @@ export interface DeviceActions {
   admin: AdminService;
   session: DeviceSessionPorts;
   installationId(): Promise<string>;
-  address: {
-    controllerOrigin(): Promise<string | null | undefined>;
-    setControllerOrigin(
-      origin: string | null,
-    ): Promise<string | null | undefined>;
-  };
-  enrollments: {
+  address: ControllerAddressActions;
+  enrollments: DeviceBindingActions & {
     find(
       id: string,
       kind: "machine",
@@ -102,13 +90,6 @@ export interface DeviceActions {
     deviceInventory(
       id: string,
     ): Promise<ReturnType<typeof DeviceInventorySchema.parse> | undefined>;
-    bindExistingDevice(
-      machineId: string,
-      enrollmentId: string,
-      actor: string,
-      requestId: string,
-      now: number,
-    ): Promise<void>;
   };
   retirements: ConstructorParameters<typeof HostRetirementService>[0];
   deployments: EngineDeploymentStore;
@@ -157,7 +138,6 @@ export interface ControllerServices
     | "recoveryState"
     | "secrets"
     | "dockerEngineDeployment"
-    | "ticketProtocolFixture"
     | "consoleCredentials"
   > {
   management: ManagementActions;

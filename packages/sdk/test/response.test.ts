@@ -6,7 +6,7 @@ import {
   TicketPlacementViewSchema,
 } from "@hitchlet/contracts";
 import { parseResponse } from "../src/response.js";
-import { z } from "../../contracts/node_modules/zod/index.js";
+import { z } from "zod";
 
 describe("compatible response decoding", () => {
   it("accepts additive fields at the root and inside known objects", () => {

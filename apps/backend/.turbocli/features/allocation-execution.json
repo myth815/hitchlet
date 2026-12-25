@@ -5,7 +5,8 @@
       "src/workflows/provision-environment/operation-coordination.ts",
       "src/bootstrap/providers/operation-worker.ts",
       "src/bootstrap/providers/simulator.ts",
-      "src/bootstrap/sqlite/operation-worker.ts"
+      "src/bootstrap/sqlite/operation-worker.ts",
+      "src/bootstrap/providers/execution-registry.ts"
     ],
     "tests": [
       "test/execution-dispatcher.test.ts",

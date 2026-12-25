@@ -38,10 +38,6 @@ import {
     prepareAdmission,
     type AdmissionPreparationOptions,
 } from "./prepare.js";
-export {
-    prepareAdmission,
-    type AdmissionPreparationOptions,
-} from "./prepare.js";
 export type {
     AcquireOptions,
     AcquirePreview,

@@ -8,7 +8,8 @@
       "src/DeviceRemoteDesktop.tsx",
       "src/RemoteSessionLabel.tsx",
       "src/remote-clients.ts",
-      "src/remote-session-tabs.ts"
+      "src/remote-session-tabs.ts",
+      "src/novnc.d.ts"
     ]
   },
   "testEntries": [

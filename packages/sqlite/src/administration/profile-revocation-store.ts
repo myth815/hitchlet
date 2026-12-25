@@ -61,7 +61,7 @@ export class SQLiteProfileRevocationStore implements ProfileRevocationStore {
     const infrastructureMatch =
       input.profileKind === "network"
         ? "c.network_profile_revision_id=?"
-        : "EXISTS(SELECT 1 FROM json_each(c.storage_bindings_json) b WHERE COALESCE(json_extract(b.value,'$.storageProfileRevisionId'),json_extract(b.value,'$.revisionId'))=?)";
+        : "EXISTS(SELECT 1 FROM json_each(c.storage_bindings_json) b WHERE json_extract(b.value,'$.revisionId')=?)";
     return {
       revision,
       tickets: `SELECT t.id,t.consumer_id,t.phase,t.version,a.generation,a.control_version,(l.claimed_at_ms IS NOT NULL) AS first_use_confirmed FROM tickets t LEFT JOIN allocations a ON a.ticket_id=t.id LEFT JOIN leases l ON l.ticket_id=t.id WHERE t.phase<>'released' AND ${ticketMatch} ORDER BY t.id`,

@@ -14,13 +14,37 @@ import {
 import type { FastifyInstance } from "fastify";
 import { parseInput } from "./requests.js";
 import type { IdentifyRequest } from "./http-authenticator.js";
-import type { ControllerServices } from "../../bootstrap/controller-services.js";
+import type { MaintenanceService } from "../../workflows/maintain-controller/maintenance.js";
+
+/** Credential operations used by the administrator-facing system routes. */
+export interface CredentialActions {
+  credentials(
+    consumerId?: string,
+  ): Promise<ReturnType<typeof CredentialListSchema.parse>>;
+  rotateCredential(
+    consumerId: string,
+    credentialId: string,
+    actor: string,
+    requestId: string,
+  ): Promise<ReturnType<typeof CredentialReceiptSchema.parse>>;
+}
 
 /** Exposes operational maintenance and credential commands to administrators. */
 export function registerSystemRoutes(
   app: FastifyInstance,
   requireAdmin: IdentifyRequest,
-  management: ControllerServices["management"],
+  management: {
+    maintenance: Pick<
+      MaintenanceService,
+      "diagnostics" | "health" | "backups" | "backup" | "pause" | "resume"
+    >;
+    identities: CredentialActions;
+    approveRecovery(
+      actor: string,
+      requestId: string,
+      reason: string,
+    ): Promise<unknown>;
+  },
 ) {
   const { maintenance, identities } = management;
   app.get("/v1/system/diagnostics", async (request, reply) => {

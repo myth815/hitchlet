@@ -18,7 +18,7 @@ import {
     type AdmissionCommitOutcome,
     type PreparedAdmission,
     type RequestAdmissionPort,
-} from "../src/index.js";
+} from "@hitchlet/ticket-admission";
 
 const consumerA: string = "10000000-0000-4000-8000-000000000001";
 const consumerB: string = "10000000-0000-4000-8000-000000000002";
@@ -558,7 +558,7 @@ it("uses the shared consumer automatic-lease fingerprint for lookup and withdraw
 {
     const fixture: AdmissionFixture = createPort();
     const admission: RequestAdmission = new RequestAdmission(fixture.port);
-    const legacyHash: string = acquireRequestHash(request, false);
+    const manualHash: string = acquireRequestHash(request, false);
     const accepted: AcquireResult = await admission.acquire(
         consumerA,
         "auto-key",
@@ -567,9 +567,9 @@ it("uses the shared consumer automatic-lease fingerprint for lookup and withdraw
             automaticLease: true,
         },
     );
-    expect(legacyHash).not.toBe(consumerHash);
+    expect(manualHash).not.toBe(consumerHash);
     await expect(
-        admission.lookupAcquire(consumerA, "auto-key", legacyHash),
+        admission.lookupAcquire(consumerA, "auto-key", manualHash),
     ).rejects.toMatchObject({ code: "idempotency_key_reused" });
     await expect(
         admission.lookupAcquire(consumerA, "auto-key", consumerHash),
@@ -585,20 +585,20 @@ it("uses the shared consumer automatic-lease fingerprint for lookup and withdraw
         ticketId: accepted.ticketId,
     });
 
-    const legacy: AcquireResult = await admission.acquire(
+    const manual: AcquireResult = await admission.acquire(
         consumerA,
-        "legacy-key",
+        "manual-key",
         request,
     );
     await expect(
-        admission.lookupAcquire(consumerA, "legacy-key", consumerHash),
+        admission.lookupAcquire(consumerA, "manual-key", consumerHash),
     ).rejects.toMatchObject({ code: "idempotency_key_reused" });
     await expect(
-        admission.lookupAcquire(consumerA, "legacy-key", legacyHash),
+        admission.lookupAcquire(consumerA, "manual-key", manualHash),
     ).resolves.toEqual({
         outcome: "accepted",
-        requestHash: legacyHash,
-        ticketId: legacy.ticketId,
+        requestHash: manualHash,
+        ticketId: manual.ticketId,
     });
 });
 

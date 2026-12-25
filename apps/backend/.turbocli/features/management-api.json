@@ -2,25 +2,25 @@
   "id": "management-api",
   "writeSet": {
     "implementation": [
-      "src/bootstrap/admin-command-journal.ts",
-      "src/workflows/manage-platform/*.ts",
       "src/entrypoints/management-http/*.ts",
       "src/bootstrap/sqlite/management.ts",
       "src/entrypoints/http/management-journal.ts",
-      "src/entrypoints/http/profile-routes.ts"
+      "src/entrypoints/http/profile-routes.ts",
+      "src/workflows/manage-platform/management.ts",
+      "src/entrypoints/http/public-cloud-routes.ts"
     ],
     "tests": [
       "test/admin-read-api.test.ts",
       "test/admin.test.ts",
       "test/management-preview-openapi.test.ts",
       "test/management.test.ts",
-      "test/admin-bootstrap.test.ts"
+      "test/public-cloud.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/admin-read-api.test.ts test/admin.test.ts test/management-preview-openapi.test.ts test/management.test.ts test/admin-bootstrap.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/admin-read-api.test.ts test/admin.test.ts test/management-preview-openapi.test.ts test/management.test.ts test/public-cloud.test.ts"
     }
   ]
 }

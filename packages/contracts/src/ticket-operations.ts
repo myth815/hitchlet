@@ -1,12 +1,7 @@
 import type { CursorPage, TerminalReason } from "./common.js";
+import type { RevokeRequest, TicketSummary, TicketView } from "./consumer.js";
 import type {
-  CancelRequest,
-  ReleaseRequest,
-  RevokeRequest,
-  TicketSummary,
-  TicketView,
-} from "./consumer.js";
-import type {
+  ConsumerTicketEndRequest,
   ConsumerTicketSummary,
   ConsumerTicketView,
 } from "./consumer-ticket.js";
@@ -126,7 +121,7 @@ export interface TerminationContext {
 }
 
 /** Original authenticated command and target for a Ticket operation. */
-export interface ConsumerEndCommand<Body = unknown> {
+export interface ConsumerEndCommand<Body = ConsumerTicketEndRequest> {
   readonly consumerId: string;
   readonly ticketId: string;
   readonly key: string;
@@ -150,10 +145,6 @@ export interface TicketRevokeCommand extends ConsumerEndCommand<RevokeRequest> {
 /** Ticket termination commands used by callers after authentication. */
 export interface TicketEndOperations {
   requestConsumerEnd(input: ConsumerEndCommand): Promise<TicketView>;
-  requestRelease(
-    input: ConsumerEndCommand<ReleaseRequest>,
-  ): Promise<TicketView>;
-  requestCancel(input: ConsumerEndCommand<CancelRequest>): Promise<TicketView>;
   requestRevoke(input: TicketRevokeCommand): Promise<TicketView>;
   cancel(
     ticketId: string,

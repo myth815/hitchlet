@@ -1,11 +1,11 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
-import { ImageValidationService } from "../src/qualification.js";
-import type {
-    BlockedImageValidation,
-    ImageValidationContext,
-    ImageValidationStore,
-    ScheduleImageValidation,
-} from "../src/qualification/types.js";
+import {
+    ImageValidationService,
+    type BlockedImageValidation,
+    type ImageValidationContext,
+    type ImageValidationStore,
+    type ScheduleImageValidation,
+} from "@hitchlet/images";
 
 const request: ScheduleImageValidation = {
     versionId: "version-1",

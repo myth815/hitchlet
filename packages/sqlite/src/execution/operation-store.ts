@@ -65,12 +65,12 @@ import {
   textOrNull,
 } from "./operation-facts.js";
 
-/** The old readiness loop observed the exit but never scheduled a restart. */
-function legacyDockerExitDue(now: string): string {
+/** A Docker exit observed while waiting for readiness needs one immediate recovery check. */
+function dockerExitNeedsRecovery(now: string): string {
   return `(kind='allocation.provision' AND (deadline_ms IS NULL OR deadline_ms>${now})
     AND json_extract(result_json,'$.awaitedDockerReadiness')=1
     AND json_extract(result_json,'$.dockerRestartAttempts') IS NULL
-    AND json_extract(result_json,'$.legacyDockerExitObserved') IS NULL
+    AND json_extract(result_json,'$.readinessExitHandled') IS NULL
     AND json_extract(result_json,'$.firstExecutionFailure.provider')='docker'
     AND json_extract(result_json,'$.firstExecutionFailure.category')='process_exited'
     AND EXISTS(SELECT 1 FROM allocations a JOIN tickets t ON t.id=a.ticket_id
@@ -154,7 +154,7 @@ export class SQLiteOperationStore
     includeCleanup = true,
   ): Promise<string[]> {
     const rows: Row[] = await this.db.all<Row>(
-      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND (kind<>'allocation.provision' OR ${provisionTopologyAllowedSql}) AND kind IN ('allocation.provision','allocation.cleanup') AND (? OR kind='allocation.provision') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=? OR ${legacyDockerExitDue("?")})) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
+      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND (kind<>'allocation.provision' OR ${provisionTopologyAllowedSql}) AND kind IN ('allocation.provision','allocation.cleanup') AND (? OR kind='allocation.provision') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=? OR ${dockerExitNeedsRecovery("?")})) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
       [
         includeCleanup ? 1 : 0,
         this.executionPolicyJson,
@@ -514,8 +514,8 @@ export class SQLiteOperationStore
         sql: `${operationWriteClock}
           UPDATE operations SET result_json=CASE
               WHEN kind<>'allocation.provision' THEN result_json
-              WHEN ${legacyDockerExitDue("(SELECT now_ms FROM operation_clock)")}
-                THEN json_set(result_json,'$.legacyDockerExitObserved',1)
+              WHEN ${dockerExitNeedsRecovery("(SELECT now_ms FROM operation_clock)")}
+                THEN json_set(result_json,'$.readinessExitHandled',1)
               WHEN ${requiresCreateJournalSql("intent_json", "result_json")} AND attempt_count=0
                 THEN json_set(COALESCE(result_json,'{}'),'$.requiresCreateJournal',1,'$.createJournalVersion',1)
               ELSE json_set(COALESCE(result_json,'{}'),'$.requiresCreateJournal',${requiresCreateJournalSql("intent_json", "result_json")})
@@ -528,7 +528,7 @@ export class SQLiteOperationStore
              AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=?
              AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1)
                OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))
-             AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=(SELECT now_ms FROM operation_clock) OR ${legacyDockerExitDue("(SELECT now_ms FROM operation_clock)")}))
+             AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=(SELECT now_ms FROM operation_clock) OR ${dockerExitNeedsRecovery("(SELECT now_ms FROM operation_clock)")}))
                OR (state='running' AND locked_until_ms<=(SELECT now_ms FROM operation_clock)))`,
         params: [
           now,

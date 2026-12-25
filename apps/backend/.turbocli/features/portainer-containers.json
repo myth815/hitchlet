@@ -2,12 +2,15 @@
   "id": "portainer-containers",
   "writeSet": {
     "implementation": ["src/entrypoints/background/controller-lanes.ts"],
-    "tests": ["test/portainer-*.test.ts", "test/provider-probe.test.ts"],
+    "tests": ["test/portainer-*.test.ts"],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/portainer-background.test.ts test/portainer-cache.test.ts test/portainer-capability.test.ts test/portainer-cleanup.test.ts test/portainer-request-error.test.ts test/provider-probe.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/portainer-background.test.ts test/portainer-capability.test.ts"
+    },
+    {
+      "command": "pnpm --filter @hitchlet/provider-docker exec vitest run test/docker-cache.test.ts test/docker-cleanup.test.ts test/docker-request-error.test.ts test/provider-probe.test.ts"
     }
   ]
 }

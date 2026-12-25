@@ -48,5 +48,5 @@ never use it to bless existing stale output.
 See the [Studio ARM release candidate guide](../../../docs/STUDIO-ARM-RELEASE-CANDIDATE.md)
 for the paired Docker image and consumer workflow.
 
-Legacy `dist` files without a current provenance manifest are rejected by the
+Build outputs without a current provenance manifest are rejected by the
 pairing command until a fresh build succeeds.

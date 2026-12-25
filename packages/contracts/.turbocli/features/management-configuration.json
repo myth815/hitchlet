@@ -1,7 +1,7 @@
 {
   "id": "management-configuration",
   "writeSet": {
-    "implementation": ["src/management.ts"],
+    "implementation": ["src/management.ts", "src/artifact-sources.ts"],
     "tests": ["test/management.test.ts"],
     "assets": []
   },

@@ -12,7 +12,6 @@ import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
 import { ConsoleShell } from "./ConsoleShell.js";
 import { ArtifactSourcesWorkspace } from "./ArtifactSourcesWorkspace.js";
-import { LegacyEnvironmentLink } from "./LegacyEnvironmentLink.js";
 import { EnvironmentWorkspace, TopologyWorkspace } from "./Environments.js";
 import { followWorkspaceLink, workspaceHref } from "./workspace-route.js";
 
@@ -63,7 +62,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     tenantOnly,
     environmentHome,
     activePage,
-    legacyEnvironmentId,
     view,
     remoteReturn,
     topologyRoute,
@@ -376,15 +374,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                 commands={workspace.commands}
                 busy={!!workspace.busy}
                 onResume={(command) => void workspace.resumeCommand(command)}
-              />
-            ) : null}
-            {view === "landing" && legacyEnvironmentId ? (
-              <LegacyEnvironmentLink
-                client={client}
-                environmentId={legacyEnvironmentId}
-                consumerId={principal.consumerId}
-                onResolved={workspace.followLegacyEnvironment}
-                onUnauthorized={safeError}
               />
             ) : null}
             {view === "sources" ? (

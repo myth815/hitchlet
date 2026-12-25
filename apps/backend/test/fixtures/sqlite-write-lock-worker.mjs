@@ -1,8 +1,8 @@
 import { registerHooks } from "node:module";
 
 const workerUrl = new URL(
-  "../../../../packages/sqlite/dist/worker.js",
-  import.meta.url,
+  "./worker.js",
+  import.meta.resolve("@hitchlet/sqlite"),
 );
 const hook = registerHooks({
   load(url, context, nextLoad) {

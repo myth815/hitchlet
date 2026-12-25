@@ -1,4 +1,4 @@
-import type { CancelRequest, ReleaseRequest, TerminalReason, TicketView } from "@hitchlet/contracts";
+import type { TerminalReason, TicketView } from "@hitchlet/contracts";
 import type {
     ConsumerEndCommand,
     IdempotencyCompletionRef,
@@ -80,32 +80,6 @@ export class ReturnEnvironment implements TicketEndOperations
     }
 
     /**
-     * Returns a particular generation through the original command journal.
-     * @param input - The authenticated owner's request and idempotency key.
-     * @returns The current Ticket after return or replay.
-     */
-    public requestRelease(input: ConsumerEndCommand<ReleaseRequest>): Promise<TicketView>
-    {
-        return this.commands.idempotent(
-            { ...input, scope: "tickets.release" },
-            this.releasePreparedTicket.bind(this, input.body.generation),
-        );
-    }
-
-    /**
-     * Cancels the owner's original Ticket through the command journal.
-     * @param input - Authenticated owner and original cancellation intent.
-     * @returns The current Ticket after cancellation or replay.
-     */
-    public requestCancel(input: ConsumerEndCommand<CancelRequest>): Promise<TicketView>
-    {
-        return this.commands.idempotent(
-            { ...input, scope: "tickets.cancel" },
-            this.cancelPreparedTicket.bind(this),
-        );
-    }
-
-    /**
      * Checks the operator's authority and replays or records an audited revocation.
      * @param input - Authenticated operator and original administrative intent.
      * @returns The current Ticket after revocation or replay.
@@ -119,31 +93,6 @@ export class ReturnEnvironment implements TicketEndOperations
             { consumerId: request.consumerId, ticketId: request.ticketId, key: request.key, body: request.body, scope: "tickets.revoke", anyOwner: true },
             this.revokePreparedTicket.bind(this, request),
         );
-    }
-
-    /**
-     * Commits a return only for the generation visible to the original command.
-     * @param generation - The lease generation supplied by the owner.
-     * @param current - Ticket snapshot read by the command journal.
-     * @param completion - Original receipt identity for the termination transaction.
-     */
-    private async releasePreparedTicket(generation: number, current: TicketView, completion: IdempotencyCompletionRef): Promise<void>
-    {
-        if (current.lease?.generation !== generation)
-        {
-            throw preconditionFailed("generation_conflict");
-        }
-        await this.cancel(completion.ticketId, completion.consumerId, "consumer_release", { expectedGeneration: generation, completion });
-    }
-
-    /**
-     * Commits the owner's cancellation with the original receipt identity.
-     * @param _current - Ticket snapshot read by the command journal.
-     * @param completion - Original receipt identity for the termination transaction.
-     */
-    private cancelPreparedTicket(_current: TicketView, completion: IdempotencyCompletionRef): Promise<void>
-    {
-        return this.cancel(completion.ticketId, completion.consumerId, "consumer_cancel", { completion });
     }
 
     /**

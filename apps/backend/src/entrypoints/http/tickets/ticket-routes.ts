@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
-  AcquireReceiptSchema,
   AcquireRequestSchema,
   AcquireDecisionSchema,
   AcquireReceiptQuerySchema,
@@ -13,8 +12,6 @@ import {
   TicketDelegationEntrySchema,
   TicketDelegationReceiptSchema,
   TicketDelegationRequestSchema,
-  consumerTicketContractHeader,
-  consumerTicketContractValue,
 } from "@hitchlet/contracts";
 import type { TicketDelegations } from "@hitchlet/tickets";
 import type { Principal } from "../http-authenticator.js";
@@ -75,8 +72,6 @@ interface TicketRouteOptions {
   readonly endings: TicketOwnerEnd & TicketOperatorEnd;
   /** Owner-scoped Ticket projections. */
   readonly queries: TicketReadOperations;
-  /** Isolated protocol fixture for lifecycle regressions. */
-  readonly fixturePresentation?: true;
   /** Committed handoff and cleanup evidence. */
   readonly readyInventory: TicketReadyInventoryPort;
   readonly cleanupProof: TicketCleanupProofPort;
@@ -100,28 +95,8 @@ export function registerTicketRoutes(
   app: FastifyInstance,
   options: TicketRouteOptions,
 ): void {
-  const {
-    applications,
-    delegations,
-    endings,
-    queries,
-    fixturePresentation,
-    identify,
-    eventReader,
-  } = options;
-
-  /**
-   * Selects a Ticket representation from the request's contract preference.
-   * @param request - The current HTTP request.
-   * @returns Whether the consumer contract applies to the request.
-   */
-  function consumerContract(request: FastifyRequest): boolean {
-    const contract = request.headers[consumerTicketContractHeader];
-    if (contract === undefined) return fixturePresentation === undefined;
-    if (contract === consumerTicketContractValue) return true;
-    if (contract === "legacy" && fixturePresentation) return false;
-    throw new RangeError("Invalid Ticket contract");
-  }
+  const { applications, delegations, endings, queries, identify, eventReader } =
+    options;
 
   registerReadyInventoryRoute(app, identify, options.readyInventory);
   registerCleanupProofRoute(app, identify, options.cleanupProof);
@@ -132,10 +107,7 @@ export function registerTicketRoutes(
         TicketListQuerySchema,
         normalizeLimitQuery(request.query),
       );
-      reply.header("Vary", consumerTicketContractHeader);
-      return consumerContract(request)
-        ? queries.listConsumer(actor.consumerId, query)
-        : queries.list(actor.consumerId, query);
+      return queries.listConsumer(actor.consumerId, query);
     }
     return reply.code(403).send(apiError(request.id, "forbidden", false));
   });
@@ -153,23 +125,19 @@ export function registerTicketRoutes(
         .code(422)
         .send(apiError(request.id, "invalid_idempotency_key", false));
     const body = parseInput(AcquireRequestSchema, request.body);
-    const automaticLease = consumerContract(request);
     const result = await applications.acquire(actor.consumerId, key, body, {
-      automaticLease,
+      automaticLease: true,
     });
     const ticket = await queries.get(actor.consumerId, result.ticketId);
     if (!ticket) throw new Error("Accepted ticket is unavailable");
     return reply
       .code(202)
       .header("location", `/v1/tickets/${ticket.id}`)
-      .header("Vary", consumerTicketContractHeader)
       .send(
-        automaticLease
-          ? ConsumerAcquireReceiptSchema.parse({
-              ticket: queries.forConsumer(ticket),
-              idempotencyKey: key,
-            })
-          : AcquireReceiptSchema.parse({ ticket, idempotencyKey: key }),
+        ConsumerAcquireReceiptSchema.parse({
+          ticket: queries.forConsumer(ticket),
+          idempotencyKey: key,
+        }),
       );
   });
   app.get("/v1/ticket-acquisitions/receipt", async (request, reply) => {
@@ -222,11 +190,9 @@ export function registerTicketRoutes(
       );
       if (!ticket)
         return reply.code(404).send(apiError(request.id, "not_found", false));
-      const view = consumerContract(request)
-        ? queries.forConsumer(ticket)
-        : ticket;
+      const view = queries.forConsumer(ticket);
       const etag = `"${createHash("sha256").update(JSON.stringify(view)).digest("hex")}"`;
-      reply.header("ETag", etag).header("Vary", consumerTicketContractHeader);
+      reply.header("ETag", etag);
       if (request.headers["if-none-match"] === etag)
         return reply.code(304).send();
       return view;

@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { LocalEngine } from "../src/engine.js";
 const state = vi.hoisted(() => ({
   changed: false,
-  legacyBackend: false,
+  unverifiedFirewallBackend: false,
   lists: 0,
   calls: [] as string[][],
   background: false,
@@ -17,7 +17,7 @@ vi.mock("../src/command-exec.js", () => ({
       stdout = JSON.stringify({
         ID: "engine",
         SecurityOptions: ["name=rootless"],
-        FirewallBackend: state.legacyBackend
+        FirewallBackend: state.unverifiedFirewallBackend
           ? { Driver: "iptables" }
           : {
               Driver: "iptables",
@@ -90,9 +90,9 @@ it("does not call a changing container inventory complete", async () => {
   expect((await engine().workloadInventory()).complete).toBe(false);
 });
 
-it("reads a legacy Engine without using network mutation qualification as an observation gate", async () => {
+it("reads an Engine with an unverified firewall backend without using network mutation qualification as an observation gate", async () => {
   state.changed = false;
-  state.legacyBackend = true;
+  state.unverifiedFirewallBackend = true;
   state.calls = [];
   state.lists = 0;
   expect((await engine().workloadInventory()).complete).toBe(true);
@@ -100,5 +100,5 @@ it("reads a legacy Engine without using network mutation qualification as an obs
   await expect(engine().assertEngine(true)).rejects.toThrow(
     "Cannot verify Docker firewall capabilities",
   );
-  state.legacyBackend = false;
+  state.unverifiedFirewallBackend = false;
 });

@@ -3,7 +3,67 @@
   "compilerOptions": {
     "rootDir": "src",
     "outDir": "dist",
-    "types": ["node"]
+    "types": ["node"],
+    "composite": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  "references": [
+    {
+      "path": "../access"
+    },
+    {
+      "path": "../audit"
+    },
+    {
+      "path": "../capacity"
+    },
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../environment-lifecycle"
+    },
+    {
+      "path": "../environments"
+    },
+    {
+      "path": "../execution-contract"
+    },
+    {
+      "path": "../identity"
+    },
+    {
+      "path": "../images"
+    },
+    {
+      "path": "../inventory"
+    },
+    {
+      "path": "../lease-remote"
+    },
+    {
+      "path": "../leases"
+    },
+    {
+      "path": "../maintenance"
+    },
+    {
+      "path": "../power-control"
+    },
+    {
+      "path": "../resources"
+    },
+    {
+      "path": "../runtime-client"
+    },
+    {
+      "path": "../scheduling"
+    },
+    {
+      "path": "../tickets"
+    },
+    {
+      "path": "../tooling"
+    }
+  ]
 }

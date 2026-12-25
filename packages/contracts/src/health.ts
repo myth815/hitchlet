@@ -3,7 +3,7 @@ import { z } from "zod";
 export const HealthResponseSchema = z
   .object({
     status: z.literal("ok"),
-    // Legacy protocol marker retained for wire compatibility; deployment acceptance is tracked separately.
+    // Health protocol stage reported by the controller.
     stage: z.literal("D05"),
     executionMode: z.enum([
       "disabled",

@@ -146,16 +146,10 @@ export class FrozenProvisionPlanner
     const accessRecipe: Readonly<Record<string, unknown>> = inputs.access;
     const selectionHash: string = stringField(frozen.selectionHash);
     const boundId: string | null = inputs.resolvedContractId;
-    let mounts: ResolvedStorageMount[] = decodeProvisionMounts(storage, boundId !== null);
     const bound: BoundProvisionContract | undefined = boundId === null ? undefined : await this.store.resolvedContract(boundId);
-    if (boundId !== null && mounts.length)
-    {
-      mounts = restoreProvisionMounts(
-        mounts,
-        bound?.storageBindings,
-        executionMode === "simulator",
-      );
-    }
+    let mounts: ResolvedStorageMount[] = boundId === null
+      ? decodeProvisionMounts(storage)
+      : restoreProvisionMounts(bound?.storageBindings);
     const networkContract: ProvisionNetwork = decodeProvisionNetwork(network, executionMode === "hyperv" ? "hyperv_nat" : undefined);
     const binding: string = stringField(op.connectionRevisionId);
     let plan: ProvisionPlan = buildProvisionPlan({
@@ -264,7 +258,7 @@ export class FrozenProvisionPlanner
       networkRevisionId: networkContract.revisionId,
       denyRevisionId: stringField(network.platformDenyRevisionId),
       contractHash,
-      storageBindings: mounts.length ? mounts : storage,
+      storageBindings: mounts,
       networkBinding: network,
       allocationId: op.allocationId,
       generation: op.generation,

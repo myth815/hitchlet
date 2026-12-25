@@ -1,6 +1,6 @@
 # 租客按需求选择环境：可重复的 VM CLI 测试配方
 
-本配方复用公开 SDK。消费者负责源码、命令、结果质量和重跑，平台负责环境、Ticket、租约和真实回收。旧手动租约 CLI 作为 [Simulator 回归夹具](../packages/sdk/test/fixtures/resumable-tenant.md) 保留。
+本配方复用公开 SDK。消费者负责源码、命令、结果质量和重跑，平台负责环境、Ticket、租约和真实回收。配套示例见 [SDK 接入说明](api-sdk.md)。
 
 ## 当前可复用的证据与运行条件
 

@@ -6,20 +6,18 @@
       "src/AuthorizedAcquire.tsx",
       "src/prepared.ts",
       "src/ticket-workspace.tsx",
-      "src/Environments.tsx",
-      "src/LegacyEnvironmentLink.tsx"
+      "src/Environments.tsx"
     ],
     "tests": [
       "src/TicketWorkspace.test.tsx",
       "src/TicketEnvironmentSection.test.tsx",
-      "src/LegacyEnvironmentLink.test.tsx",
       "src/main.test.tsx"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/gui exec vitest run src/TicketWorkspace.test.tsx src/TicketEnvironmentSection.test.tsx src/LegacyEnvironmentLink.test.tsx src/main.test.tsx"
+      "command": "pnpm --filter @hitchlet/gui exec vitest run src/TicketWorkspace.test.tsx src/TicketEnvironmentSection.test.tsx src/main.test.tsx"
     }
   ]
 }

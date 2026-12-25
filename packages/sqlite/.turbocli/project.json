@@ -2,7 +2,7 @@
   "protocolVersion": "1.0",
   "featureRoom": {
     "scope": {
-      "implementation": ["src/**/*.ts"],
+      "implementation": ["src/**/*.ts", "scripts/copy-schema.mjs"],
       "tests": ["test/**"],
       "assets": ["package.json", "tsconfig.json", "README.md", "src/schema.sql"]
     },

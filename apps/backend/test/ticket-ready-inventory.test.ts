@@ -6,7 +6,7 @@ import { TicketReadyInventoryReader } from "@hitchlet/tickets/fulfillment";
 import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
 import { registerReadyInventoryRoute } from "../src/entrypoints/http/tickets/ready-inventory-route.js";
 import { resourceManifest } from "@hitchlet/environments";
-import { HitchletClient } from "../../../packages/sdk/dist/index.js";
+import { HitchletClient } from "@hitchlet/sdk";
 import { openApiDocument } from "../src/entrypoints/http/openapi.js";
 import type { Principal } from "../src/entrypoints/http/http-authenticator.js";
 const id = (n: number) =>

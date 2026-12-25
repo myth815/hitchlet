@@ -7,20 +7,27 @@
       "src/workflows/manage-infrastructure/engine-environments.ts",
       "src/bootstrap/sqlite/inventory.ts",
       "src/entrypoints/http/inventory-routes.ts",
-      "src/bootstrap/engine-services.ts"
+      "src/bootstrap/engine-services.ts",
+      "src/bootstrap/discovery-subnets.ts",
+      "src/entrypoints/http/host-enrollment-routes.ts",
+      "src/entrypoints/http/engine-deployment-routes.ts",
+      "src/entrypoints/http/engine-environment-routes.ts",
+      "src/entrypoints/http/engine-retirement-routes.ts",
+      "src/entrypoints/http/vm-engine-setup-routes.ts"
     ],
     "tests": [
       "test/device-admission.test.ts",
       "test/maintenance-holds.test.ts",
       "test/host-enrollment.test.ts",
       "test/vm-engine-setup.test.ts",
-      "test/engine-environments.test.ts"
+      "test/engine-environments.test.ts",
+      "test/discovery-subnets.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/device-admission.test.ts test/maintenance-holds.test.ts test/host-enrollment.test.ts test/vm-engine-setup.test.ts test/engine-environments.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/device-admission.test.ts test/maintenance-holds.test.ts test/host-enrollment.test.ts test/vm-engine-setup.test.ts test/engine-environments.test.ts test/discovery-subnets.test.ts"
     }
   ]
 }

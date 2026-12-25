@@ -4,7 +4,7 @@
     "scope": {
       "implementation": ["src/**/*.ts"],
       "tests": ["test/**"],
-      "assets": ["package.json", "tsconfig.json", "README.md"]
+      "assets": ["package.json", "tsconfig.json"]
     },
     "shared": [],
     "projectLevel": ["package.json", "tsconfig.json"],

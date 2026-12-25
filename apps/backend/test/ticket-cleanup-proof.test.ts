@@ -7,7 +7,7 @@ import { TicketCleanupProofReader } from "@hitchlet/tickets/fulfillment";
 import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
 import { registerCleanupProofRoute } from "../src/entrypoints/http/tickets/cleanup-proof-route.js";
 import { resourceManifest } from "@hitchlet/environments";
-import { HitchletClient } from "../../../packages/sdk/src/index.js";
+import { HitchletClient } from "@hitchlet/sdk";
 import { openApiDocument } from "../src/entrypoints/http/openapi.js";
 import { TicketCleanupProofSchema } from "@hitchlet/contracts";
 import type { Principal } from "../src/entrypoints/http/http-authenticator.js";

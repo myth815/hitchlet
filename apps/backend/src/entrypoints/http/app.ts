@@ -5,7 +5,10 @@ import Fastify, { type FastifyInstance } from "fastify";
 import fastifyWebsocket from "@fastify/websocket";
 import fastifyStatic from "@fastify/static";
 import type { AcquireClosedFacts } from "@hitchlet/contracts";
-import { HealthResponseSchema } from "@hitchlet/contracts/health";
+import {
+  HealthResponseSchema,
+  type HealthResponse,
+} from "@hitchlet/contracts/health";
 import {
   AcquireClosedError,
   AcquireRejectedError,
@@ -14,9 +17,24 @@ import {
   AuthFailure,
 } from "@hitchlet/contracts/application-errors";
 import { TicketWriteConflict } from "@hitchlet/tickets/termination";
-import { redact, type Config } from "../../bootstrap/config.js";
 import { openApiDocument } from "./openapi.js";
 import { apiError } from "./requests.js";
+
+/** Removes credentials from nested request metadata before logging. */
+export function redact(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redact);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        /authorization|token|secret|password|credential|cookie/i.test(key)
+          ? "[REDACTED]"
+          : redact(item),
+      ]),
+    );
+  }
+  return value;
+}
 
 /** Infrastructure failures visible to the HTTP boundary. */
 export type PersistenceFailure =
@@ -24,6 +42,13 @@ export type PersistenceFailure =
   | "unavailable"
   | "stale"
   | "constraint";
+
+/** HTTP settings chosen by the Controller composition root. */
+interface HttpSettings {
+  readonly LOG_LEVEL: string;
+  readonly GUI_DIR: string;
+  readonly EXECUTION_MODE: HealthResponse["executionMode"];
+}
 
 /** The HTTP shell accepts registered actions and health observations only. */
 export interface AppRuntime {
@@ -42,7 +67,7 @@ export interface AppRuntime {
  * @returns The configured server, ready for the caller to start.
  */
 export async function createHttpApp(
-  config: Config,
+  config: HttpSettings,
   runtime: AppRuntime = {},
 ): Promise<FastifyInstance> {
   const app = Fastify({

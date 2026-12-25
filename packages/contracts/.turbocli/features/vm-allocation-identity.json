@@ -1,7 +1,10 @@
 {
   "id": "vm-allocation-identity",
   "writeSet": {
-    "implementation": ["src/vm-runtime-identity.ts"],
+    "implementation": [
+      "src/vm-runtime-identity.ts",
+      "src/vm-device-runtime.ts"
+    ],
     "tests": ["test/vm-runtime-identity.test.ts"],
     "assets": []
   },

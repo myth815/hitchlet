@@ -2,12 +2,17 @@
   "id": "storage-ledger",
   "writeSet": {
     "implementation": [],
-    "tests": ["test/storage.test.ts", "test/fixtures/crash-worker.mjs"],
+    "tests": [
+      "test/storage.test.ts",
+      "test/fixtures/crash-worker.mjs",
+      "test/foundation-ledger-recall.test.ts",
+      "test/fixtures/sqlite-write-lock-worker.mjs"
+    ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/storage.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/storage.test.ts test/foundation-ledger-recall.test.ts"
     }
   ]
 }

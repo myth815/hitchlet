@@ -167,8 +167,6 @@ export function composeTicketService(
     },
     cancel: returns.cancel.bind(returns),
     requestConsumerEnd: returns.requestConsumerEnd.bind(returns),
-    requestRelease: returns.requestRelease.bind(returns),
-    requestCancel: returns.requestCancel.bind(returns),
     requestRevoke: returns.requestRevoke.bind(returns),
     endConsumerTicket: returns.endConsumerTicket.bind(returns),
     revoke: returns.revoke.bind(returns),

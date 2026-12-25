@@ -1007,7 +1007,7 @@ export function openApiDocument() {
               parameter("Idempotency-Key", "header", { type: "string" }, false),
             ],
             description:
-              "Use leaseId, generation and the mount operationId in the query, or send the legacy request body with Idempotency-Key.",
+              "Use leaseId, generation and the mount operationId in the query, or send the keyed unmount request body with Idempotency-Key.",
             requestBody: { ...body("ToolPackUnmountRequest"), required: false },
             responses: {
               "200": response("Verified unmount", {

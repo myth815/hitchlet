@@ -471,10 +471,10 @@ export class SQLiteLeaseMonitoring implements LeaseMonitoringStore {
           : [
               {
                 kind: "run" as const,
-                sql: `DELETE FROM lease_profile_events AS legacy
-            WHERE legacy.lease_id=? AND legacy.runtime_at_ms=? AND legacy.nano_remainder=-1
+                sql: `DELETE FROM lease_profile_events AS coarse
+            WHERE coarse.lease_id=? AND coarse.runtime_at_ms=? AND coarse.nano_remainder=-1
             AND EXISTS(SELECT 1 FROM lease_profile_events exact
-              WHERE exact.lease_id=legacy.lease_id AND exact.runtime_at_ms=legacy.runtime_at_ms
+              WHERE exact.lease_id=coarse.lease_id AND exact.runtime_at_ms=coarse.runtime_at_ms
                 AND exact.nano_remainder=?)`,
                 params: [row.leaseId, event.observedAtMs, nanos],
               },

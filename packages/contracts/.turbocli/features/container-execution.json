@@ -1,7 +1,12 @@
 {
   "id": "container-execution",
   "writeSet": {
-    "implementation": ["src/container-entrypoint.ts", "src/container-group.ts"],
+    "implementation": [
+      "src/container-entrypoint.ts",
+      "src/container-group.ts",
+      "src/docker-inspection.ts",
+      "src/runtime-tool-pack.ts"
+    ],
     "tests": [
       "test/container-entrypoint.test.ts",
       "test/container-group.test.ts"

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
     dockerImageReferencePath,
     supportsDockerDistributionPlatform,
-    supportsNodeSshRecipe,
+    supportsDockerImageAccess,
     supportsPlacementArtifactAccess,
 } from "@hitchlet/images";
 
@@ -55,9 +55,9 @@ describe("Docker catalog rules", () =>
             discovery: "docker-published-port",
             readiness: "ssh-public-key-authenticated-fingerprint",
         };
-        expect(supportsNodeSshRecipe(requirements, recipe)).toBe(true);
+        expect(supportsDockerImageAccess("ssh", requirements, recipe)).toBe(true);
         expect(
-            supportsNodeSshRecipe(requirements, { ...recipe, ports: [22, 80] }),
+            supportsDockerImageAccess("ssh", requirements, { ...recipe, ports: [22, 80] }),
         ).toBe(false);
     });
 });

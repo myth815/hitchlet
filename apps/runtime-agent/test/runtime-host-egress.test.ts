@@ -20,10 +20,11 @@ import {
   compileRules,
   IptablesFirewall,
   IptablesRunner,
-} from "../../runtime-agent/src/firewall.js";
-import { NetworkWorker } from "../../runtime-agent/src/worker.js";
-import { FileJournal } from "../../runtime-agent/src/journal.js";
-import type { LocalEngine } from "../../runtime-agent/src/engine.js";
+} from "../src/firewall.js";
+import { NetworkWorker } from "../src/worker.js";
+import { FileJournal } from "../src/journal.js";
+import type { LocalEngine } from "../src/engine.js";
+import { runtimeNetworkRulesetHash } from "../src/network.js";
 
 const endpoints = [
   { cidr: "203.0.113.10/32", protocol: "tcp" as const, ports: [8443] },
@@ -163,30 +164,30 @@ function verdict(rules: readonly (readonly string[])[], p: Packet) {
   return "NO_MATCH";
 }
 
-it("preserves legacy and empty-profile rule hashes exactly", () => {
-  const legacy = plan(),
+it("agrees on the installed and revoked rule hashes across the client and Runtime", () => {
+  const defaultPlan = plan(),
     empty = plan([]);
-  // Captured from unchanged 9d6d4d60 before implementing host scope.
-  expect(legacy.expectedRulesetHash).toBe(
-    "sha256:8ea353c8c08f48603def8a30e924a5358dd33b0155570d5146b65cb583e3145c",
-  );
-  expect(hashRuntimeNetworkRules(legacy, true)).toBe(
-    "sha256:61e4d8a815832c0c1349c426de36533c14521a1c2598945f4ab6add22b734c12",
-  );
-  expect(empty.expectedRulesetHash).toBe(
-    "sha256:9fd65a2da0ced5cee49060ea005b6f5751dba468dec9a05d649f02d9617610fc",
-  );
+  for (const policy of [defaultPlan, empty, hostPlan()]) {
+    expect(runtimeNetworkRulesetHash(policy)).toBe(policy.expectedRulesetHash);
+    expect(runtimeNetworkRulesetHash(policy, true)).toBe(
+      hashRuntimeNetworkRules(policy, true),
+    );
+    expect(runtimeNetworkRulesetHash(policy, true)).not.toBe(
+      policy.expectedRulesetHash,
+    );
+  }
+  expect(empty.expectedRulesetHash).not.toBe(defaultPlan.expectedRulesetHash);
   expect(hashRuntimeNetworkRules(empty, true)).toBe(
-    hashRuntimeNetworkRules(legacy, true),
+    hashRuntimeNetworkRules(defaultPlan, true),
   );
   expect(
     plan(endpoints.map((e) => ({ ...e, destinationScope: "forward" })))
       .expectedRulesetHash,
-  ).toBe(legacy.expectedRulesetHash);
+  ).toBe(defaultPlan.expectedRulesetHash);
   const set = compileRules(
-    legacy,
-    legacy.bridgeInterface,
-    legacy.bridgeGateway,
+    defaultPlan,
+    defaultPlan.bridgeInterface,
+    defaultPlan.bridgeGateway,
   );
   expect(verdict(set.rules[set.inputHost]!, packet())).toBe("DROP");
   expect(verdict(set.rules[set.forward]!, packet())).toBe("RETURN");

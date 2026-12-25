@@ -1,12 +1,14 @@
 {
   "id": "console-access",
   "writeSet": {
-    "implementation": ["src/console.ts"],
+    "implementation": ["src/console.ts", "src/ssh-endpoint.ts"],
     "tests": [],
     "assets": []
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/sdk test test/console.test.ts" },
+    {
+      "command": "pnpm --filter @hitchlet/sdk test test/console.test.ts"
+    },
     {
       "command": "pnpm --filter @hitchlet/backend test test/console.test.ts"
     }

@@ -9,11 +9,10 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { TicketSettlementKind, TicketStatus } from "@differentiableai/foundation/tickets";
-import { RenewOutcomeSchema, ResourceEventPageSchema, type AcquireReceipt, type CursorPage, type AcquireRequest, type ConsumerAcquireReceipt, type EnvironmentView, type LeaseRenewalView, type PreparedTicketCommand, type ReadyTicketView, type ResourceEvent, type RenewOutcome, type RenewReceipt, type RenewRequest, type TicketView, type TicketDelegationReceipt, type ToolPackMountRequest } from "@hitchlet/contracts";
+import { ReadyTicketViewSchema, ResourceEventPageSchema, type CursorPage, type AcquireRequest, type ConsumerAcquireReceipt, type EnvironmentView, type LeaseRenewalView, type RecoverableTicketCommand, type ReadyTicketView, type ResourceEvent, type RenewReceipt, type RenewRequest, type TicketView, type TicketDelegationReceipt, type ToolPackMountRequest } from "@hitchlet/contracts";
 import type { ConfirmLeaseDecision, LeaseRenewalResult } from "@hitchlet/contracts/lease-environment";
-import { HitchletClient as PublicHitchletClient } from "@hitchlet/sdk";
-import { ComputeClientError } from "../../../packages/sdk/src/transport.js";
-import { LegacyFixtureClient as HitchletClient } from "../../../packages/sdk/test/fixtures/legacy-client.js";
+import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
+import { createTicketQueries, type TicketQueries } from "../src/bootstrap/sqlite/queries.js";
 import { SQLiteHitchletTicketLedger, SQLiteRenewalStore, SQLiteTicketReturnEvidenceSource } from "@hitchlet/sqlite/tickets";
 import { FoundationTicketReturnReconciler } from "@hitchlet/tickets";
 import { expect, it, vi, type MockInstance } from "vitest";
@@ -35,7 +34,6 @@ import { loadConfig } from "../src/bootstrap/config.js";
 import { PersistentSimulator, type SimulatorFault } from "../src/bootstrap/providers/simulator.js";
 import type { SqlValue, Statement } from "@hitchlet/sqlite/protocol";
 import { openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
-import { createLegacyTicketProtocolFixture } from "./fixtures/legacy-ticket-fixture-routes.js";
 
 /** Disposable Simulator inputs. Both the SQLite file and Provider state survive Controller reopen. */
 type LeaseFixture = {
@@ -67,6 +65,8 @@ type LeaseController = {
     readonly contracts: SQLiteHitchletTicketLedger;
     /** Scheduler service bound to this installation. */
     readonly tickets: TicketService;
+    /** The owner projection used to check Lease facts after a worker pass. */
+    readonly queries: TicketQueries;
     /** Lease confirmation service for advancing the test deterministically. */
     readonly leases: LeaseService;
     /** Worker that executes pending Simulator work. */
@@ -94,7 +94,7 @@ interface MutableConsumerEndCommand
     /** Idempotency identity for the end request. */
     key: string;
     /** Original normalized end request. */
-    body: unknown;
+    body: Parameters<TicketService["requestConsumerEnd"]>[0]["body"];
 }
 
 /** Selected fields from the durable cleanup operation. */
@@ -176,7 +176,6 @@ function seedField(output: string, field: RegExp): string
  * @param fault - Optional Simulator-side fault, scoped to this worker.
  * @param now - Clock for the worker's deadline lane.
  * @param attachToolPack - Optional controlled runtime call for the web integration fixture.
- * @param consumerTicketsByDefault - Whether to use only the production Ticket contract.
  * @param ticketEvents - Optional process-local lifecycle source supplied to the routes.
  * @param detachToolPack - Optional scoped Runtime detach callback.
  * @returns Controller components and their disposer.
@@ -186,7 +185,6 @@ async function openController(
     fault: SimulatorFault = "none",
     now: () => number = Date.now,
     attachToolPack?: AttachToolPackAtRuntime,
-    consumerTicketsByDefault: boolean = false,
     ticketEvents?: TicketLifecycleEvents,
     detachToolPack?: DetachToolPackAtRuntime,
 ): Promise<LeaseController>
@@ -212,13 +210,14 @@ async function openController(
             ...(attachToolPack ? {
                 HITCHLET_TOOL_PACKS_JSON: JSON.stringify({ vscode: `sha256:${"a".repeat(64)}`, git: `sha256:${"b".repeat(64)}` }),
             } : {}),
-        }), { storage, ...(!consumerTicketsByDefault ? { ticketProtocolFixture: createLegacyTicketProtocolFixture(storage) } : {}), ...(attachToolPack ? { mountToolPack: attachToolPack } : {}), ...(ticketEvents ? { ticketEvents } : {}), ...(detachToolPack ? { unmountToolPack: detachToolPack } : {}) });
+        }), { storage, ...(attachToolPack ? { mountToolPack: attachToolPack } : {}), ...(ticketEvents ? { ticketEvents } : {}), ...(detachToolPack ? { unmountToolPack: detachToolPack } : {}) });
         application = app;
         const origin: string = await app.listen({ host: "127.0.0.1", port: 0 });
         return {
             origin,
             storage,
             contracts: new SQLiteHitchletTicketLedger(storage),
+            queries: createTicketQueries(storage),
             tickets: createTicketService({ storage, installationId: installation.installation_id }),
             leases: createLeaseService(storage),
             worker: createOperationWorker({
@@ -272,7 +271,7 @@ function dropAcceptedWrite(target: string): typeof fetch
     {
         const request: Request = new Request(input, init);
         const response: Response = await fetch(request);
-        if (request.method === "POST" && new URL(request.url).pathname === target && response.ok)
+        if ((request.method === "POST" || request.method === "PATCH") && new URL(request.url).pathname === target && response.ok)
         {
             await response.arrayBuffer();
             throw new TypeError("fixture lost the accepted response");
@@ -286,7 +285,7 @@ function dropAcceptedWrite(target: string): typeof fetch
  * @param request - An SDK write with response-loss injection enabled.
  * @returns Prepared request recorded before transmission.
  */
-async function lostCommand(request: Promise<unknown>): Promise<PreparedTicketCommand>
+async function lostCommand(request: Promise<unknown>): Promise<RecoverableTicketCommand>
 {
     try
     {
@@ -301,6 +300,18 @@ async function lostCommand(request: Promise<unknown>): Promise<PreparedTicketCom
         throw error;
     }
     throw new Error("Fixture expected an unknown result for the accepted write");
+}
+
+/**
+ * Reads the committed Lease from the application's owner projection.
+ * @param controller - Controller whose worker completed provisioning.
+ * @param consumerId - Ticket owner.
+ * @param ticketId - Original Ticket.
+ * @returns The delivered Ticket and Lease.
+ */
+async function readReady(controller: LeaseController, consumerId: string, ticketId: string): Promise<ReadyTicketView>
+{
+    return ReadyTicketViewSchema.parse(await controller.queries.get(consumerId, ticketId));
 }
 
 /**
@@ -322,32 +333,13 @@ async function outstanding(storage: Storage, ticketId: string): Promise<bigint>
     return result.n;
 }
 
-it("serves the consumer contract by default and keeps explicit legacy commands in the fixture", async function testConsumerContractDefault(): Promise<void>
+it("serves the consumer contract and exposes only current operations", async function testConsumerContractDefault(): Promise<void>
 {
     const fixture: LeaseFixture = await seedFixture();
-    const controller: LeaseController = await openController(fixture, "none", Date.now, undefined, true);
+    const controller: LeaseController = await openController(fixture, "none", Date.now);
     try
     {
-        const originalKey: string = randomUUID();
-        const original: AcquireResult = await controller.tickets.acquire(fixture.consumerId, originalKey, fixture.request);
-        const client: PublicHitchletClient = new PublicHitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        expect(client).not.toHaveProperty("legacyTickets");
-        expect((await client.tickets.get(original.ticketId)).id).toBe(original.ticketId);
-        for (const key of [originalKey, randomUUID()])
-        {
-            const legacy: Response = await fetch(`${controller.origin}/v1/tickets`, {
-                method: "POST",
-                headers: {
-                    authorization: `Bearer ${fixture.token}`,
-                    "content-type": "application/json",
-                    "hitchlet-ticket-contract": "legacy",
-                    "idempotency-key": key,
-                },
-                body: JSON.stringify(fixture.request),
-            });
-            expect(legacy.status).toBe(422);
-        }
-
+        const client: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
         const response: Response = await fetch(`${controller.origin}/v1/tickets`, {
             method: "POST",
             headers: { authorization: `Bearer ${fixture.token}`, "content-type": "application/json", "idempotency-key": randomUUID() },
@@ -359,6 +351,7 @@ it("serves the consumer contract by default and keeps explicit legacy commands i
         const result: unknown = await response.json();
         expect(result).toMatchObject({ ticket: { status: "pending", expiresAt: null } });
 
+        expect((await client.tickets.get(location!.split("/").at(-1)!)).status).toBe("pending");
         const oldRoute: Response = await fetch(`${controller.origin}${location}/renew`, {
             method: "POST",
             headers: { authorization: `Bearer ${fixture.token}`, "content-type": "application/json", "idempotency-key": randomUUID() },
@@ -390,7 +383,7 @@ it("accepts only enrolled Tickets after restart and preserves their approved dur
         controller = await openController(fixture);
         const oneTerm: AcquireRequest = { ...fixture.request, lease: { requestedSeconds: 900 } };
         const automatic: AcquireResult = await controller.tickets.acquire(fixture.consumerId, "automatic-consumer", oneTerm, { automaticLease: true });
-        const legacy: AcquireResult = await controller.tickets.acquire(fixture.consumerId, "manual-consumer", fixture.request);
+        const unenrolled: AcquireResult = await controller.tickets.acquire(fixture.consumerId, "manual-consumer", fixture.request);
         expect(await controller.tickets.acquire(fixture.consumerId, "automatic-consumer", oneTerm, { automaticLease: true }))
             .toMatchObject({ ticketId: automatic.ticketId, replayed: true });
         await expect(controller.tickets.acquire(fixture.consumerId, "automatic-consumer", oneTerm))
@@ -418,10 +411,10 @@ it("accepts only enrolled Tickets after restart and preserves their approved dur
         await lifecycle.reconcile();
         expect(await controller.leases.reconcilePending()).toBe(1);
         expect(await controller.contracts.read(automatic.ticketId)).toMatchObject({ status: TicketStatus.Active });
-        expect(await controller.contracts.read(legacy.ticketId)).toMatchObject({ status: TicketStatus.Offered });
+        expect(await controller.contracts.read(unenrolled.ticketId)).toMatchObject({ status: TicketStatus.Offered });
         expect(await controller.storage.get("SELECT state,expires_at_ms,claimed_at_ms FROM leases WHERE ticket_id=?", [automatic.ticketId]))
             .toEqual({ state: "active", expires_at_ms: before.expires_at_ms, claimed_at_ms: expect.any(BigInt) });
-        expect(await controller.storage.get("SELECT state,claimed_at_ms FROM leases WHERE ticket_id=?", [legacy.ticketId]))
+        expect(await controller.storage.get("SELECT state,claimed_at_ms FROM leases WHERE ticket_id=?", [unenrolled.ticketId]))
             .toEqual({ state: "active", claimed_at_ms: null });
         const nearExpiry: number = Number(before.expires_at_ms) - 2_000;
         const lateLeases: LeaseService = createLeaseService(controller.storage, atNearExpiry);
@@ -453,7 +446,7 @@ interface DelegationHolder
     /** Identity referenced by the parent grant. */
     readonly id: string;
     /** Public client authenticated as this holder. */
-    readonly client: PublicHitchletClient;
+    readonly client: HitchletClient;
 }
 
 /**
@@ -488,7 +481,7 @@ async function createDelegationHolder(
             expectChanges: 1,
         },
     ]);
-    return { id, client: new PublicHitchletClient(controller.origin, { auth: { kind: "bearer", token } }) };
+    return { id, client: new HitchletClient(controller.origin, { auth: { kind: "bearer", token } }) };
 }
 
 /**
@@ -517,16 +510,16 @@ async function checkDelegationBranch(): Promise<void>
     let controller: LeaseController | undefined;
     try
     {
-        controller = await openController(fixture, "none", Date.now, undefined, true);
-        const root: PublicHitchletClient = new PublicHitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
+        controller = await openController(fixture, "none", Date.now);
+        const root: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
         const middle: DelegationHolder = await createDelegationHolder(controller, fixture.consumerId);
         const leaf: DelegationHolder = await createDelegationHolder(controller, fixture.consumerId);
         const rootId: string = (await root.tickets.acquire({ ...fixture.request, delegable: true })).ticket.id;
         await provisionDelegationFixture(controller, rootId);
 
-        const grant: Parameters<PublicHitchletClient["ticketDelegations"]["grant"]>[1] = { recipientId: middle.id, request: { ...fixture.request, delegable: true } };
+        const grant: Parameters<HitchletClient["ticketDelegations"]["grant"]>[1] = { recipientId: middle.id, request: { ...fixture.request, delegable: true } };
         await expect(root.ticketDelegations.grant(rootId, { ...grant, recipientId: randomUUID() })).rejects.toMatchObject({ statusCode: 404 });
-        const rejectedGrant: Parameters<PublicHitchletClient["ticketDelegations"]["grant"]>[1] = {
+        const rejectedGrant: Parameters<HitchletClient["ticketDelegations"]["grant"]>[1] = {
             ...grant,
             request: { ...grant.request, image: { versionId: randomUUID() } },
         };
@@ -563,7 +556,7 @@ async function checkDelegationBranch(): Promise<void>
         const leafId: string = leafReceipt.ticketId;
         await provisionDelegationFixture(controller, leafId);
         const leafAccessKey: string = "delegated-access";
-        const leafAccess: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["getAccess"]>> = await leaf.client.ticketCapabilities.getAccess(leafId, { idempotencyKey: leafAccessKey });
+        const leafAccess: Awaited<ReturnType<HitchletClient["ticketCapabilities"]["getAccess"]>> = await leaf.client.ticketCapabilities.getAccess(leafId, { idempotencyKey: leafAccessKey });
         expect(await leaf.client.ticketCapabilities.getAccess(leafId, { idempotencyKey: leafAccessKey })).toEqual(leafAccess);
         expect(await controller.storage.get("SELECT response_status,safe_response_json FROM idempotency_keys WHERE consumer_id=? AND route_scope='tickets.access' AND idempotency_key=?", [leaf.id, leafAccessKey]))
             .toEqual({ response_status: 200n, safe_response_json: JSON.stringify({ ticketId: leafId }) });
@@ -614,7 +607,7 @@ it("recovers original provisioning and cleanup when committed Ticket wakes are n
     let controller: LeaseController | undefined;
     try
     {
-        controller = await openController(fixture, "none", Date.now, undefined, true, events);
+        controller = await openController(fixture, "none", Date.now, undefined, events);
         const client: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
         const original: ConsumerAcquireReceipt = await client.tickets.acquire(fixture.request, { idempotencyKey: "missing-wake-acquire" });
         const ticketId: string = original.ticket.id;
@@ -624,7 +617,7 @@ it("recovers original provisioning and cleanup when committed Ticket wakes are n
         expect((await client.tickets.get(ticketId)).status).toBe("pending");
 
         await controller.close();
-        controller = await openController(fixture, "none", Date.now, undefined, true, events);
+        controller = await openController(fixture, "none", Date.now, undefined, events);
         const resumedClient: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
         await controller.tickets.refreshSimulatorFixtureObservation();
         const reserved: Awaited<ReturnType<TicketService["reserveNext"]>> = await controller.tickets.reserveNext();
@@ -981,13 +974,13 @@ it("records an access receipt only if the original Lease remains usable under th
         controller = await openController({ ...fixture, openStorage: openStorageForWriteLockTest });
         const current: LeaseController = controller;
         const { storage, origin }: LeaseController = current;
-        const sdk: PublicHitchletClient = new PublicHitchletClient(origin, { auth: { kind: "bearer", token: fixture.token } });
+        const sdk: HitchletClient = new HitchletClient(origin, { auth: { kind: "bearer", token: fixture.token } });
         const acquired: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "locked-access-fixture" });
         const ticketId: string = acquired.ticket.id;
         await provisionDelegationFixture(current, ticketId);
         const goodKey: string = "original-access-receipt";
         const expiryKey: string = "expired-before-receipt";
-        const grant: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["getAccess"]>> = await sdk.ticketCapabilities.getAccess(ticketId, { idempotencyKey: goodKey });
+        const grant: Awaited<ReturnType<HitchletClient["ticketCapabilities"]["getAccess"]>> = await sdk.ticketCapabilities.getAccess(ticketId, { idempotencyKey: goodKey });
         expect(await sdk.ticketCapabilities.getAccess(ticketId, { idempotencyKey: goodKey })).toEqual(grant);
         expect(await readAccessReceipt(goodKey)).toEqual({ response_status: 200n, safe_response_json: JSON.stringify({ ticketId }) });
 
@@ -1399,11 +1392,11 @@ it("keeps the original Ticket active when renewal wins after the expiry scan", a
         const running: LeaseController = await openController(fixture);
         controller = running;
         const sdk: HitchletClient = new HitchletClient(running.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const ticketId: string = (await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "expiry-renewal-race" })).ticket.id;
+        const { ticketId }: AcquireResult = await running.tickets.acquire(fixture.consumerId, "expiry-renewal-race", fixture.request);
         await running.tickets.refreshSimulatorFixtureObservation();
         expect(await running.tickets.reserveNext()).toMatchObject({ ticketId });
         await running.worker.reconcileBeforeScheduling();
-        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(ticketId, { timeoutMilliseconds: 2_000 });
+        const ready: ReadyTicketView = await readReady(running, fixture.consumerId, ticketId);
         const initial: LeaseRenewalResult = await running.leases.renew(fixture.consumerId, ticketId, "expiry-renewal-first-use", {
             generation: ready.lease.generation, expectedLeaseVersion: ready.lease.version, requestedTtlSec: 600,
         });
@@ -1429,7 +1422,7 @@ it("keeps the original Ticket active when renewal wins after the expiry scan", a
         const deadlines: TicketDeadlines = new TicketDeadlines(scanned, () => deadline, randomUUID, undefined);
         expect(await deadlines.expireDue()).toBe(0);
         expect(renewalWon).toBe(true);
-        expect(await sdk.legacyTickets.get(ticketId)).toMatchObject({ phase: "ready", lease: { state: "active" } });
+        expect(await sdk.tickets.get(ticketId)).toMatchObject({ phase: "ready", lease: { state: "active" } });
         expect(await outstanding(running.storage, ticketId)).toBe(1n);
         expect(await running.storage.get(
             "SELECT id FROM events WHERE aggregate_id=? AND event_type='ticket.terminated'", [ticketId],
@@ -1472,8 +1465,8 @@ it("continues reserving queued work when a selected ticket is withdrawn concurre
         const running: LeaseController = await openController(fixture);
         controller = running;
         const sdk: HitchletClient = new HitchletClient(running.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const first: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "concurrent-cancel-first" });
-        const second: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "concurrent-cancel-second" });
+        const first: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "concurrent-cancel-first" });
+        const second: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "concurrent-cancel-second" });
         const originalGet: Storage["get"] = running.storage.get;
         let cancelledTicketId: string | undefined;
         await running.tickets.refreshSimulatorFixtureObservation();
@@ -1488,7 +1481,7 @@ it("continues reserving queued work when a selected ticket is withdrawn concurre
         expect([first.ticket.id, second.ticket.id]).toContain(cancelled);
         const remainingTicketId: string = cancelled === first.ticket.id ? second.ticket.id : first.ticket.id;
         expect(reservation).toMatchObject({ ticketId: remainingTicketId });
-        expect(await sdk.legacyTickets.get(cancelled)).toMatchObject({ phase: "released" });
+        expect(await sdk.tickets.get(cancelled)).toMatchObject({ phase: "released" });
         expect(await running.contracts.read(cancelled)).toMatchObject({
             status: TicketStatus.Settled, settlement: { kind: TicketSettlementKind.Withdrawn },
         });
@@ -1508,7 +1501,7 @@ it("continues reserving queued work when a selected ticket is withdrawn concurre
                 && sql.startsWith("SELECT revision, snapshot_json FROM foundation_ticket_ledgers"))
             {
                 cancelledTicketId = ticketId;
-                await sdk.legacyTickets.cancel(ticketId, {}, { idempotencyKey: "cancel-during-reservation" });
+                await sdk.tickets.end(ticketId, { idempotencyKey: "cancel-during-reservation" });
                 await running.worker.reconcileExpiries();
             }
             return originalGet<TRow>(sql, params);
@@ -1532,7 +1525,7 @@ it("preserves the original contract and public SDK commands across claim, creden
             auth: { kind: "bearer", token: fixture.token },
             fetch: dropAcceptedWrite("/v1/tickets"),
         });
-        const acquire: PreparedTicketCommand = await lostCommand(lossy.legacyTickets.acquire(
+        const acquire: RecoverableTicketCommand = await lostCommand(lossy.tickets.acquire(
             fixture.request, { idempotencyKey: "original-acquire" },
         ));
         if (acquire.kind !== "acquire")
@@ -1562,11 +1555,11 @@ it("preserves the original contract and public SDK commands across claim, creden
         controller = undefined;
         controller = await openController(fixture);
         const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: rotated.token } });
-        expect((await sdk.legacyTickets.resume(acquire)).ticket.id).toBe(ticketId);
+        expect((await sdk.tickets.acquire(acquire.request, { idempotencyKey: acquire.idempotencyKey })).ticket.id).toBe(ticketId);
         expect(await controller.storage.get("SELECT count(*) n FROM tickets WHERE consumer_id=?", [fixture.consumerId]))
             .toEqual({ n: 1n });
         const retired: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        await expect(retired.legacyTickets.resume(acquire)).rejects.toMatchObject({ statusCode: 401 });
+        await expect(retired.tickets.acquire(acquire.request, { idempotencyKey: acquire.idempotencyKey })).rejects.toMatchObject({ statusCode: 401 });
 
         await controller.tickets.refreshSimulatorFixtureObservation();
         const reservation: Awaited<ReturnType<TicketService["reserveNext"]>> = await controller.tickets.reserveNext();
@@ -1577,57 +1570,33 @@ it("preserves the original contract and public SDK commands across claim, creden
             fulfillment: { evidence: { kind: LeaseContractEvidenceKind.Provision, allocationId: reservation?.allocationId } },
         });
         await controller.worker.reconcileBeforeScheduling();
-        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(ticketId, { timeoutMilliseconds: 2_000 });
-        await expect(sdk.legacyTickets.getAccess(ticketId, { idempotencyKey: "before-claim" })).rejects.toMatchObject({
+        const ready: ReadyTicketView = await readReady(controller, fixture.consumerId, ticketId);
+        await expect(sdk.ticketCapabilities.getAccess(ticketId, { idempotencyKey: "before-claim" })).rejects.toMatchObject({
             code: "lease_not_accessible",
         });
-        const renewPath: string = `/v1/tickets/${ticketId}/renew`;
-        const lostRenewal: HitchletClient = new HitchletClient(controller.origin, {
-            auth: { kind: "bearer", token: rotated.token },
-            fetch: dropAcceptedWrite(renewPath),
-        });
-        const claim: PreparedTicketCommand = await lostCommand(lostRenewal.legacyTickets.claim(ticketId, {
-            idempotencyKey: "original-claim",
-        }));
-        if (claim.kind !== "renew")
-        {
-            throw new Error("Expected the prepared claim renewal");
-        }
-        expect((await sdk.legacyTickets.get(ticketId)).lease).toMatchObject({ claimedAt: null, expiresAt: ready.lease.expiresAt });
+        await createConsumerTicketLifecycle(controller.storage, controller.leases).reconcile();
+        expect((await sdk.tickets.get(ticketId)).lease).toMatchObject({ claimedAt: null, expiresAt: ready.lease.expiresAt });
         expect(await controller.contracts.read(ticketId)).toEqual(underway);
         expect(await controller.leases.reconcilePending()).toBe(1);
-        const confirmed: RenewReceipt = await sdk.legacyTickets.resume(claim);
+        const confirmed: NonNullable<TicketView["lease"]> = (await sdk.tickets.get(ticketId)).lease!;
         expect(confirmed).toMatchObject({
-            leaseId: ready.lease.id, offlineEnforcement: "not_guaranteed", guardAcknowledgementId: null,
+            id: ready.lease.id, claimedAt: expect.any(String),
         });
         expect(await controller.contracts.read(ticketId)).toMatchObject({
             status: TicketStatus.Active, fulfillerId: underway?.fulfillerId,
         });
-        expect(await sdk.legacyTickets.getAccess(ticketId, { idempotencyKey: "after-claim" })).toMatchObject({
-            leaseId: confirmed.leaseId, leaseVersion: confirmed.leaseVersion, access: { expiresAt: confirmed.expiresAt },
+        expect(await sdk.ticketCapabilities.getAccess(ticketId, { idempotencyKey: "after-claim" })).toMatchObject({
+            leaseId: confirmed.id, leaseVersion: confirmed.version, access: { expiresAt: confirmed.expiresAt },
         });
-
-        const renew: PreparedTicketCommand = await lostCommand(lostRenewal.legacyTickets.renew(
-            ticketId, { requestedTtlSec: 600 }, { idempotencyKey: "shorter-confirmed-window" },
-        ));
-        if (renew.kind !== "renew")
-        {
-            throw new Error("Expected the prepared shorter renewal");
-        }
-        expect((await sdk.legacyTickets.get(ticketId)).lease?.expiresAt).toBe(confirmed.expiresAt);
-        await controller.leases.reconcilePending();
-        const shortened: RenewReceipt = await sdk.legacyTickets.resume(renew);
-        expect(shortened.leaseVersion).toBe(confirmed.leaseVersion + 1);
-        expect(Date.parse(shortened.expiresAt)).toBeLessThan(Date.parse(confirmed.expiresAt));
 
         const lostRelease: HitchletClient = new HitchletClient(controller.origin, {
             auth: { kind: "bearer", token: rotated.token },
-            fetch: dropAcceptedWrite(`/v1/tickets/${ticketId}/release`),
+            fetch: dropAcceptedWrite(`/v1/tickets/${ticketId}`),
         });
-        const release: PreparedTicketCommand = await lostCommand(lostRelease.legacyTickets.release(
-            ticketId, { reclaimable: true }, { idempotencyKey: "original-release" },
+        const release: RecoverableTicketCommand = await lostCommand(lostRelease.tickets.end(
+            ticketId, { idempotencyKey: "original-release" },
         ));
-        if (release.kind !== "release")
+        if (release.kind !== "end")
         {
             throw new Error("Expected the prepared release command");
         }
@@ -1636,18 +1605,18 @@ it("preserves the original contract and public SDK commands across claim, creden
         controller = undefined;
         controller = await openController(fixture);
         const reopened: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: rotated.token } });
-        expect(await reopened.legacyTickets.resume(release)).toMatchObject({ id: ticketId, phase: "releasing" });
+        expect(await reopened.tickets.end(release.ticketId, { idempotencyKey: release.idempotencyKey })).toMatchObject({ id: ticketId, phase: "releasing" });
         await controller.worker.reconcileExpiries();
         expect(await controller.contracts.read(ticketId)).toMatchObject({
             status: TicketStatus.Recalling, recall: { confirmation: null }, settlement: null,
         });
-        await expect(reopened.legacyTickets.getAccess(ticketId, { idempotencyKey: "during-return" })).rejects.toMatchObject({
+        await expect(reopened.ticketCapabilities.getAccess(ticketId, { idempotencyKey: "during-return" })).rejects.toMatchObject({
             code: "lease_not_accessible",
         });
         expect(await outstanding(controller.storage, ticketId)).toBe(1n);
         await controller.worker.reconcileBeforeScheduling();
         await controller.worker.reconcileExpiries();
-        expect(await reopened.legacyTickets.waitUntilReleased(ticketId, { timeoutMilliseconds: 2_000 })).toMatchObject({
+        expect(await reopened.tickets.get(ticketId)).toMatchObject({
             id: ticketId, cleanupStatus: "complete",
         });
         expect(await outstanding(controller.storage, ticketId)).toBe(0n);
@@ -1665,13 +1634,13 @@ it("preserves the original contract and public SDK commands across claim, creden
         expect(settled).toMatchObject({
             status: TicketStatus.Settled,
             recall: { confirmation: { evidence: {
-                kind: LeaseContractEvidenceKind.Cleanup, ticketId, leaseId: confirmed.leaseId,
+                kind: LeaseContractEvidenceKind.Cleanup, ticketId, leaseId: confirmed.id,
                 allocationId: reservation?.allocationId, operationId: cleanup.id, generation: confirmed.generation,
                 controlVersion: Number(cleanup.control_version),
             } } },
             settlement: { kind: TicketSettlementKind.Recalled },
         });
-        expect(await reopened.legacyTickets.resume(release)).toMatchObject({ id: ticketId, phase: "released" });
+        expect(await reopened.tickets.end(release.ticketId, { idempotencyKey: release.idempotencyKey })).toMatchObject({ id: ticketId, phase: "released" });
         await controller.worker.reconcileExpiries();
         expect(await controller.contracts.read(ticketId)).toEqual(settled);
         expect(await controller.storage.get(
@@ -1694,8 +1663,8 @@ it("withdraws a queued contract and retains the claim when an unclaimed environm
     {
         controller = await openController(fixture);
         const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const queued: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "withdraw-queued" });
-        expect(await sdk.legacyTickets.cancel(queued.ticket.id, {}, { idempotencyKey: "ordinary-cancel" })).toMatchObject({
+        const queued: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "withdraw-queued" });
+        expect(await sdk.tickets.end(queued.ticket.id, { idempotencyKey: "ordinary-cancel" })).toMatchObject({
             phase: "released",
         });
         await controller.worker.reconcileExpiries();
@@ -1704,12 +1673,11 @@ it("withdraws a queued contract and retains the claim when an unclaimed environm
         });
         expect(await controller.storage.get("SELECT id FROM allocations WHERE ticket_id=?", [queued.ticket.id])).toBeUndefined();
 
-        const created: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "turn-back-unclaimed-created" });
-        const ticketId: string = created.ticket.id;
+        const { ticketId }: AcquireResult = await controller.tickets.acquire(fixture.consumerId, "turn-back-unclaimed-created", fixture.request);
         await controller.tickets.refreshSimulatorFixtureObservation();
         expect(await controller.tickets.reserveNext()).toMatchObject({ ticketId });
         await controller.worker.reconcileBeforeScheduling();
-        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(ticketId, { timeoutMilliseconds: 2_000 });
+        const ready: ReadyTicketView = await readReady(controller, fixture.consumerId, ticketId);
         expect(ready.lease.claimedAt).toBeNull();
         const claimDeadline: number = Date.parse(ready.lease.claimBy);
         await controller.close();
@@ -1717,7 +1685,7 @@ it("withdraws a queued contract and retains the claim when an unclaimed environm
         controller = await openController(fixture, "wrong_runtime", atClaimDeadline);
         expect(await controller.worker.reconcileExpiries()).toBe(1);
         const reopened: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        expect(await reopened.legacyTickets.get(ticketId)).toMatchObject({ phase: "releasing", terminalReason: "unclaimed_timeout" });
+        expect(await reopened.tickets.get(ticketId)).toMatchObject({ phase: "releasing", terminalReason: "unclaimed_timeout" });
         await controller.worker.reconcileCleanupLane();
         await controller.worker.reconcileExpiries();
         expect(await outstanding(controller.storage, ticketId)).toBe(1n);
@@ -1753,7 +1721,7 @@ it("applies Ticket deadlines after image validation errors without scheduling at
     {
         controller = await openController(fixture, "none", readWorkerClock);
         const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const queued: AcquireReceipt = await sdk.legacyTickets.acquire({ ...fixture.request, lease: { ...fixture.request.lease, queueTimeoutSeconds: 60 } }, { idempotencyKey: "validation-error-ticket-expiry" });
+        const queued: ConsumerAcquireReceipt = await sdk.tickets.acquire({ ...fixture.request, lease: { ...fixture.request.lease, queueTimeoutSeconds: 60 } }, { idempotencyKey: "validation-error-ticket-expiry" });
         const deadline: Readonly<Record<"queue_deadline_ms", bigint>> | undefined = await controller.storage.get(
             "SELECT queue_deadline_ms FROM tickets WHERE id=?", [queued.ticket.id],
         );
@@ -1770,7 +1738,7 @@ it("applies Ticket deadlines after image validation errors without scheduling at
 
         await expect(controller.worker.reconcileBeforeScheduling()).rejects.toBe(validationError);
         expect(scheduleWork).not.toHaveBeenCalled();
-        expect(await sdk.legacyTickets.get(queued.ticket.id)).toMatchObject({ phase: "released", terminalReason: "queue_timeout" });
+        expect(await sdk.tickets.get(queued.ticket.id)).toMatchObject({ phase: "released", terminalReason: "queue_timeout" });
         expect(await controller.contracts.read(queued.ticket.id)).toMatchObject({
             status: TicketStatus.Settled, settlement: { kind: TicketSettlementKind.Withdrawn },
         });
@@ -1814,8 +1782,8 @@ it("reconciles later expired Foundation contracts when an earlier ledger cannot 
     {
         controller = await openController(fixture);
         const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const first: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "contract-expiry-first" });
-        const second: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "contract-expiry-second" });
+        const first: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "contract-expiry-first" });
+        const second: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "contract-expiry-second" });
         const [blockedId, otherId]: readonly [string, string] = first.ticket.id < second.ticket.id
             ? [first.ticket.id, second.ticket.id]
             : [second.ticket.id, first.ticket.id];
@@ -1863,7 +1831,7 @@ it("reconciles later expired Foundation contracts when an earlier ledger cannot 
 }, 15_000);
 
 it.each([
-    { mode: "the legacy tool root", profile: { toolPacksEnabled: true } },
+    { mode: "the default tool root", profile: { toolPacksEnabled: true } },
     { mode: "a versioned tool session", profile: { toolSession: { required: [] } } },
 ])("replays generic mounts for $mode across reopen", async function testSameLeaseToolMount({ profile }): Promise<void>
 {
@@ -1875,20 +1843,16 @@ it.each([
     let controller: LeaseController | undefined;
     try
     {
-        controller = await openController(fixture, "none", Date.now, mountRuntime, false, undefined, detachRuntime);
+        controller = await openController(fixture, "none", Date.now, mountRuntime, undefined, detachRuntime);
         const sdk: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
-        const acquired: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, {idempotencyKey: "tool-test-acquire"});
+        const acquired: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, {idempotencyKey: "tool-test-acquire"});
         const ticketId: string = acquired.ticket.id;
         await controller.tickets.refreshSimulatorFixtureObservation();
         await controller.tickets.reserveNext();
         await controller.worker.reconcileBeforeScheduling();
-        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(ticketId, {timeoutMilliseconds: 2_000});
-        const claim: LeaseRenewalResult = await controller.leases.renew(fixture.consumerId, ticketId, "tool-test-claim", {
-            generation: ready.lease.generation, expectedLeaseVersion: ready.lease.version,
-        });
-        expect(claim.outcome).toBe("pending");
+        await createConsumerTicketLifecycle(controller.storage, controller.leases).reconcile();
         await controller.leases.reconcilePending();
-        const ownLease: Awaited<ReturnType<typeof sdk.legacyTickets.get>> = await sdk.legacyTickets.get(ticketId);
+        const ownLease: TicketView = await sdk.tickets.get(ticketId);
         if (ownLease.lease?.claimedAt === null || !ownLease.lease)
         {
             throw new Error("Expected a confirmed fixture lease");
@@ -1907,7 +1871,7 @@ it.each([
             [randomUUID(), "controlled-tool-test-native-observation", JSON.stringify({ runtimeProfile: profile }), ticketId]);
         await controller.storage.run(`UPDATE managed_resources SET provider_id=? WHERE kind='container'
             AND allocation_id=(SELECT id FROM allocations WHERE ticket_id=?)`, [containerId, ticketId]);
-        const initialClient: PublicHitchletClient = new PublicHitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
+        const initialClient: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
         await expect(initialClient.ticketCapabilities.mountToolPack(ticketId, "vscode", {...body, generation: body.generation + 1}, key))
             .rejects.toMatchObject({statusCode: 412});
         const retired: Response = await fetch(new URL(`/v1/tickets/${ticketId}/tools/vscode`, controller.origin), {
@@ -1927,10 +1891,10 @@ it.each([
         expect(await controller.storage.get("SELECT mounted_at_ms FROM ticket_tool_mounts")).toEqual({mounted_at_ms: null});
         await controller.close();
         controller = undefined;
-        controller = await openController(fixture, "none", Date.now, mountRuntime, false, undefined, detachRuntime);
+        controller = await openController(fixture, "none", Date.now, mountRuntime, undefined, detachRuntime);
         const resumed: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
-        const publicClient: PublicHitchletClient = new PublicHitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
-        const [left, right]: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["mountToolPack"]>>[] = await Promise.all([
+        const publicClient: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
+        const [left, right]: Awaited<ReturnType<HitchletClient["ticketCapabilities"]["mountToolPack"]>>[] = await Promise.all([
             publicClient.ticketCapabilities.mountToolPack(ticketId, "vscode", body, key),
             publicClient.ticketCapabilities.mountToolPack(ticketId, "vscode", body, key),
         ]);
@@ -1940,7 +1904,7 @@ it.each([
             mountPath: "/opt/hitchlet-tools/vscode", digest: `sha256:${"a".repeat(64)}`,
         });
         expect(operationIds).toEqual([operationIds[0], operationIds[0]]);
-        const mounted: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["mountToolPack"]>> =
+        const mounted: Awaited<ReturnType<HitchletClient["ticketCapabilities"]["mountToolPack"]>> =
             await publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, key);
         expect(mounted).toMatchObject({
             ...body, ticketId, toolId: "git", status: "mounted", mountPath: "/opt/hitchlet-tools/git",
@@ -1951,7 +1915,7 @@ it.each([
             .rejects.toMatchObject({statusCode: 409});
         expect(genericOperationIds).toEqual([mounted.operationId]);
         expect(await controller.storage.get("SELECT count(*) AS mounts FROM ticket_tool_mounts WHERE mounted_at_ms IS NOT NULL")).toEqual({mounts: 2n});
-        expect(await resumed.legacyTickets.get(ticketId)).toEqual(ownLease);
+        expect(await resumed.tickets.get(ticketId)).toEqual(ownLease);
         const removal: ToolPackUnmountRequest = { ...body, mountOperationId: mounted.operationId };
         const unloadKey: Readonly<Record<"idempotencyKey", string>> = { idempotencyKey: "git-unload" };
         const reopenedKey: Readonly<Record<"idempotencyKey", string>> = { idempotencyKey: "git-reopen" };
@@ -1969,20 +1933,20 @@ it.each([
         const unmounted: ToolPackUnmountReceipt = await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removal, unloadKey);
         expect(unmounted).toMatchObject({ ...removal, ticketId, toolId: "git", status: "unmounted", operationId: detachOperationIds[0] });
         expect(new Set<string>(detachOperationIds).size).toBe(1);
-        const reopened: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["mountToolPack"]>> = await publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, reopenedKey);
+        const reopened: Awaited<ReturnType<HitchletClient["ticketCapabilities"]["mountToolPack"]>> = await publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, reopenedKey);
         expect(reopened.operationId).not.toBe(mounted.operationId);
         expect(await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removal, unloadKey)).toEqual(unmounted);
         expect(await publicClient.ticketCapabilities.mountToolPack(ticketId, "git", body, key)).toEqual(mounted);
-        const exactReceipt: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>> =
+        const exactReceipt: Awaited<ReturnType<HitchletClient["ticketCapabilities"]["unmountToolPack"]>> =
             await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", { ...body, operationId: mounted.operationId });
         expect(exactReceipt).toEqual({ ...body, ticketId, toolId: "git", status: "unmounted", operationId: mounted.operationId });
         expect(await controller.storage.get("SELECT operation_id FROM ticket_tool_mounts WHERE tool_id='git'"))
             .toEqual({ operation_id: reopened.operationId });
         expect(detachOperationIds).toHaveLength(3);
-        const removeReopened: Parameters<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>[2] = {
+        const removeReopened: Parameters<HitchletClient["ticketCapabilities"]["unmountToolPack"]>[2] = {
             ...body, operationId: reopened.operationId,
         };
-        const removedReopened: Awaited<ReturnType<PublicHitchletClient["ticketCapabilities"]["unmountToolPack"]>> =
+        const removedReopened: Awaited<ReturnType<HitchletClient["ticketCapabilities"]["unmountToolPack"]>> =
             await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removeReopened);
         expect(removedReopened).toEqual({ ...removeReopened, ticketId, toolId: "git", status: "unmounted" });
         expect(await publicClient.ticketCapabilities.unmountToolPack(ticketId, "git", removeReopened)).toEqual(removedReopened);
@@ -1993,7 +1957,7 @@ it.each([
         storage.batchTransaction = returnBeforeConfirmation;
         const racingKey: string = "tool-test-return-race";
         await expect(publicClient.ticketCapabilities.mountToolPack(ticketId, "vscode", body, {idempotencyKey: racingKey})).rejects.toMatchObject({statusCode: 409});
-        expect(await resumed.legacyTickets.get(ticketId)).toMatchObject({phase: "releasing"});
+        expect(await resumed.tickets.get(ticketId)).toMatchObject({phase: "releasing"});
         expect(await storage.get("SELECT response_status FROM idempotency_keys WHERE route_scope='tickets.tools.vscode' AND idempotency_key=?", [racingKey]))
             .toEqual({response_status: null});
         await expect(publicClient.ticketCapabilities.mountToolPack(ticketId, "vscode", body, key)).rejects.toMatchObject({statusCode: 409});
@@ -2011,7 +1975,7 @@ it.each([
                 storage.batchTransaction = originalTransaction;
                 // Drop the synthetic Portainer observation before normal Simulator return builds its cleanup intent.
                 await storage.run("DELETE FROM operations WHERE dedup_key=?", ["controlled-tool-test-native-observation"]);
-                expect(await resumed.legacyTickets.release(ticketId, {reclaimable: true}, {idempotencyKey: "tool-test-release"})).toMatchObject({phase: "releasing"});
+                expect(await resumed.tickets.end(ticketId, {idempotencyKey: "tool-test-release"})).toMatchObject({phase: "releasing"});
             }
             return originalTransaction(statements);
         }
@@ -2087,15 +2051,13 @@ it("charges confirmed Docker memory growth to the original claim until reclamati
     try
     {
         const sdk: HitchletClient = new HitchletClient(controller.origin, {auth: {kind: "bearer", token: fixture.token}});
-        const acquired: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, {idempotencyKey: "memory-test-acquire"});
+        const acquired: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, {idempotencyKey: "memory-test-acquire"});
         const ticketId: string = acquired.ticket.id;
         await controller.tickets.refreshSimulatorFixtureObservation();
         await controller.tickets.reserveNext();
         await controller.worker.reconcileBeforeScheduling();
-        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(ticketId, {timeoutMilliseconds: 2_000});
-        await controller.leases.renew(fixture.consumerId, ticketId, "memory-test-claim", {
-            generation: ready.lease.generation, expectedLeaseVersion: ready.lease.version,
-        });
+        await createConsumerTicketLifecycle(controller.storage, controller.leases).reconcile();
+        const ready: ReadyTicketView = await readReady(controller, fixture.consumerId, ticketId);
         await controller.leases.reconcilePending();
 
         // Present Docker facts on the same real SQLite allocation fixture. Native
@@ -2126,7 +2088,7 @@ it("charges confirmed Docker memory growth to the original claim until reclamati
         await expect(memory.reserve({ ...cmd, memoryMiB: initial + 256 })).rejects.toMatchObject({ code: "memory_capacity_unavailable" });
 
         await db.run("UPDATE nodes SET config_json=json_set(config_json,'$.executionMode','simulator') WHERE id=(SELECT node_id FROM allocations WHERE id=?)", [reserved.allocation]);
-        await sdk.legacyTickets.release(ticketId, {reclaimable: true}, {idempotencyKey: "memory-test-release"});
+        await sdk.tickets.end(ticketId, {idempotencyKey: "memory-test-release"});
         expect(await db.get("SELECT state,memory_mib FROM capacity_claims WHERE id=?", [claimId]))
             .toEqual({ state: "committed", memory_mib: BigInt(initial + 128) });
         await controller.worker.reconcileBeforeScheduling();
@@ -2147,16 +2109,15 @@ it("does not accept a first claim after its deadline passes before the locked SQ
     try
     {
         controller = await openController(fixture);
-        const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const acquired: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "late-first-claim-acquire" });
+        const { ticketId: acquiredId }: AcquireResult = await controller.tickets.acquire(fixture.consumerId, "late-first-claim-acquire", fixture.request);
         await controller.tickets.refreshSimulatorFixtureObservation();
         const reservation: Awaited<ReturnType<TicketService["reserveNext"]>> = await controller.tickets.reserveNext();
-        expect(reservation).toMatchObject({ ticketId: acquired.ticket.id });
+        expect(reservation).toMatchObject({ ticketId: acquiredId });
         await controller.worker.reconcileBeforeScheduling();
-        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(acquired.ticket.id, { timeoutMilliseconds: 2_000 });
+        const ready: ReadyTicketView = await readReady(controller, fixture.consumerId, acquiredId);
         const pending: LeaseRenewalResult = await controller.leases.renew(
             fixture.consumerId,
-            acquired.ticket.id,
+            acquiredId,
             "late-first-claim-renewal",
             {
                 generation: ready.lease.generation,
@@ -2170,19 +2131,17 @@ it("does not accept a first claim after its deadline passes before the locked SQ
             throw new Error("Expected the first claim to be pending");
         }
         const renewalId: string = pending.renewal.id;
-        const mismatched: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, {
-            idempotencyKey: "late-first-claim-mismatched-ticket",
-        });
+        const mismatched: AcquireResult = await controller.tickets.acquire(fixture.consumerId, "late-first-claim-mismatched-ticket", fixture.request);
         const now: number = Date.now();
         const decision: ConfirmLeaseDecision = {
             renewalId,
-            ticketId: acquired.ticket.id,
+            ticketId: acquiredId,
             consumerId: fixture.consumerId,
             now,
             claimedAt: now,
             receipt: {
                 renewalId,
-                ticketId: acquired.ticket.id,
+                ticketId: acquiredId,
                 generation: ready.lease.generation,
                 leaseId: pending.renewal.leaseId,
                 leaseVersion: pending.renewal.proposedVersion,
@@ -2195,11 +2154,11 @@ it("does not accept a first claim after its deadline passes before the locked SQ
         };
         const renewals: SQLiteRenewalStore = new SQLiteRenewalStore(controller.storage);
         await expect(renewals.confirm(decision)).resolves.toBe(false);
-        await expect(renewals.confirmFirstUse({ ...decision, ticketId: mismatched.ticket.id })).resolves.toBe(false);
-        expect(await controller.contracts.read(mismatched.ticket.id)).toMatchObject({ status: "offered" });
-        expect(await controller.contracts.read(acquired.ticket.id)).toMatchObject({ status: "offered" });
+        await expect(renewals.confirmFirstUse({ ...decision, ticketId: mismatched.ticketId })).resolves.toBe(false);
+        expect(await controller.contracts.read(mismatched.ticketId)).toMatchObject({ status: "offered" });
+        expect(await controller.contracts.read(acquiredId)).toMatchObject({ status: "offered" });
         expect(await controller.storage.get("SELECT state FROM lease_renewals WHERE id=?", [renewalId])).toEqual({ state: "pending" });
-        expect(await controller.storage.get("SELECT claimed_at_ms FROM leases WHERE ticket_id=?", [acquired.ticket.id])).toEqual({ claimed_at_ms: null });
+        expect(await controller.storage.get("SELECT claimed_at_ms FROM leases WHERE ticket_id=?", [acquiredId])).toEqual({ claimed_at_ms: null });
 
         let resumeCommit: (() => void) | undefined;
         let signalCommitStarted: (() => void) | undefined;
@@ -2272,11 +2231,11 @@ it("does not accept a first claim after its deadline passes before the locked SQ
         }
 
         expect(await controller.storage.get("SELECT state FROM lease_renewals WHERE id=?", [renewalId])).toEqual({ state: "pending" });
-        expect(await controller.contracts.read(acquired.ticket.id)).toMatchObject({ status: "offered" });
-        expect(await controller.storage.get("SELECT claimed_at_ms FROM leases WHERE ticket_id=?", [acquired.ticket.id])).toEqual({ claimed_at_ms: null });
+        expect(await controller.contracts.read(acquiredId)).toMatchObject({ status: "offered" });
+        expect(await controller.storage.get("SELECT claimed_at_ms FROM leases WHERE ticket_id=?", [acquiredId])).toEqual({ claimed_at_ms: null });
         expect(await controller.leases.reconcilePending()).toBe(1);
         expect(await controller.storage.get("SELECT state FROM lease_renewals WHERE id=?", [renewalId])).toEqual({ state: "rejected" });
-        expect(await controller.contracts.read(acquired.ticket.id)).toMatchObject({ status: "offered" });
+        expect(await controller.contracts.read(acquiredId)).toMatchObject({ status: "offered" });
     }
     finally
     {
@@ -2293,15 +2252,15 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
     {
         controller = await openController(fixture);
         const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const acquired: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "late-ordinary-renewal-acquire" });
+        const { ticketId: acquiredId }: AcquireResult = await controller.tickets.acquire(fixture.consumerId, "late-ordinary-renewal-acquire", fixture.request);
         await controller.tickets.refreshSimulatorFixtureObservation();
         const reservation: Awaited<ReturnType<TicketService["reserveNext"]>> = await controller.tickets.reserveNext();
-        expect(reservation).toMatchObject({ ticketId: acquired.ticket.id });
+        expect(reservation).toMatchObject({ ticketId: acquiredId });
         await controller.worker.reconcileBeforeScheduling();
-        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(acquired.ticket.id, { timeoutMilliseconds: 2_000 });
+        const ready: ReadyTicketView = await readReady(controller, fixture.consumerId, acquiredId);
         const claim: LeaseRenewalResult = await controller.leases.renew(
             fixture.consumerId,
-            acquired.ticket.id,
+            acquiredId,
             "late-ordinary-renewal-first-claim",
             {
                 generation: ready.lease.generation,
@@ -2314,7 +2273,7 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
 
         const claimed: LeaseVersionExpiryRow | undefined = await controller.storage.get<LeaseVersionExpiryRow>(
             "SELECT generation,version,expires_at_ms FROM leases WHERE ticket_id=?",
-            [acquired.ticket.id],
+            [acquiredId],
         );
         if (claimed === undefined)
         {
@@ -2322,11 +2281,11 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
         }
         await controller.storage.run(
             "UPDATE leases SET claim_by_ms=? WHERE ticket_id=?",
-            [Date.now() - 1, acquired.ticket.id],
+            [Date.now() - 1, acquiredId],
         );
         const timelyRenewal: LeaseRenewalResult = await controller.leases.renew(
             fixture.consumerId,
-            acquired.ticket.id,
+            acquiredId,
             "ordinary-renewal-after-claim-by",
             {
                 generation: Number(claimed.generation),
@@ -2348,7 +2307,7 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
 
         const renewed: LeaseVersionExpiryRow | undefined = await controller.storage.get<LeaseVersionExpiryRow>(
             "SELECT generation,version,expires_at_ms FROM leases WHERE ticket_id=?",
-            [acquired.ticket.id],
+            [acquiredId],
         );
         if (renewed === undefined)
         {
@@ -2358,7 +2317,7 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
 
         const lateRenewal: LeaseRenewalResult = await controller.leases.renew(
             fixture.consumerId,
-            acquired.ticket.id,
+            acquiredId,
             "late-ordinary-renewal-second-claim",
             {
                 generation: Number(renewed.generation),
@@ -2376,7 +2335,7 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
         const lockedDeadline: number = Date.now() + 900;
         await controller.storage.run(
             "UPDATE leases SET expires_at_ms=? WHERE ticket_id=?",
-            [lockedDeadline, acquired.ticket.id],
+            [lockedDeadline, acquiredId],
         );
         await controller.storage.run(
             "UPDATE lease_renewals SET decision_deadline_ms=? WHERE id=? AND state='pending'",
@@ -2408,7 +2367,7 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
 
         const unchanged: LeaseVersionExpiryRow | undefined = await controller.storage.get<LeaseVersionExpiryRow>(
             "SELECT generation,version,expires_at_ms FROM leases WHERE ticket_id=?",
-            [acquired.ticket.id],
+            [acquiredId],
         );
         expect(unchanged).toEqual({ ...renewed, expires_at_ms: BigInt(lockedDeadline) });
         expect(await controller.storage.get(
@@ -2423,27 +2382,27 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
         )).toMatchObject({ state: "rejected", rejection_json: expect.stringContaining("decision_deadline_expired") });
         expect(await controller.storage.get(
             "SELECT generation,version,expires_at_ms,state FROM leases WHERE ticket_id=?",
-            [acquired.ticket.id],
+            [acquiredId],
         )).toEqual({ ...renewed, expires_at_ms: BigInt(lockedDeadline), state: "active" });
-        expect((await sdk.legacyTickets.get(acquired.ticket.id)).phase).toBe("ready");
-        expect(await outstanding(controller.storage, acquired.ticket.id)).toBe(1n);
+        expect((await sdk.tickets.get(acquiredId)).phase).toBe("ready");
+        expect(await outstanding(controller.storage, acquiredId)).toBe(1n);
         expect(await controller.worker.reconcileCleanupLane()).toBe(0);
 
         expect(await controller.worker.reconcileExpiries()).toBe(1);
-        expect(await sdk.legacyTickets.get(acquired.ticket.id)).toMatchObject({
+        expect(await sdk.tickets.get(acquiredId)).toMatchObject({
             phase: "releasing",
             terminalReason: "lease_expired",
             lease: { state: "revoking", version: Number(renewed.version) + 1 },
         });
-        expect(await outstanding(controller.storage, acquired.ticket.id)).toBe(1n);
+        expect(await outstanding(controller.storage, acquiredId)).toBe(1n);
         expect(await controller.worker.reconcileCleanupLane()).toBe(1);
         await controller.worker.reconcileExpiries();
-        expect(await sdk.legacyTickets.get(acquired.ticket.id)).toMatchObject({
+        expect(await sdk.tickets.get(acquiredId)).toMatchObject({
             phase: "released", terminalReason: "lease_expired", cleanupStatus: "complete",
         });
-        expect(await outstanding(controller.storage, acquired.ticket.id)).toBe(0n);
-        expect(await controller.contracts.read(acquired.ticket.id)).toMatchObject({ status: TicketStatus.Settled });
-        expect(await sdk.legacyTickets.getRenewal(acquired.ticket.id, renewalId)).toMatchObject({
+        expect(await outstanding(controller.storage, acquiredId)).toBe(0n);
+        expect(await controller.contracts.read(acquiredId)).toMatchObject({ status: TicketStatus.Settled });
+        expect(await controller.leases.get(fixture.consumerId, acquiredId, renewalId)).toMatchObject({
             id: renewalId, state: "rejected", reasonCode: "decision_deadline_expired",
         });
     }
@@ -2454,7 +2413,7 @@ it("does not confirm an ordinary renewal after the locked SQLite lease expiry", 
     }
 }, 15_000);
 
-it("replays an ordinary proposal timeout over HTTP while the same lease and environment remain usable", async function testOrdinaryDecisionTimeout(): Promise<void>
+it("replays an ordinary proposal timeout while the same lease and environment remain usable", async function testOrdinaryDecisionTimeout(): Promise<void>
 {
     const fixture: LeaseFixture = await seedFixture();
     let controller: LeaseController | undefined;
@@ -2462,45 +2421,38 @@ it("replays an ordinary proposal timeout over HTTP while the same lease and envi
     {
         controller = await openController(fixture);
         const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const { ticket }: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "renewal-timeout-acquire" });
+        const { ticketId }: AcquireResult = await controller.tickets.acquire(fixture.consumerId, "renewal-timeout-acquire", fixture.request);
         await controller.tickets.refreshSimulatorFixtureObservation();
-        expect(await controller.tickets.reserveNext()).toMatchObject({ ticketId: ticket.id });
+        expect(await controller.tickets.reserveNext()).toMatchObject({ ticketId });
         await controller.worker.reconcileBeforeScheduling();
-        const renewalUrl: string = `${controller.origin}/v1/tickets/${ticket.id}/renew`;
-        const lossy: HitchletClient = new HitchletClient(controller.origin, {
-            auth: { kind: "bearer", token: fixture.token },
-            fetch: dropAcceptedWrite(new URL(renewalUrl).pathname),
-        });
-        const claim: PreparedTicketCommand = await lostCommand(lossy.legacyTickets.claim(ticket.id, { idempotencyKey: "renewal-timeout-claim" }));
-        if (claim.kind !== "renew")
-        {
-            throw new Error("Expected the original claim command");
-        }
+        const ready: ReadyTicketView = await readReady(controller, fixture.consumerId, ticketId);
+        const firstUse: RenewRequest = {
+            generation: ready.lease.generation,
+            expectedLeaseVersion: ready.lease.version,
+        };
+        const claimKey: string = "renewal-timeout-claim";
+        expect(await controller.leases.renew(fixture.consumerId, ticketId, claimKey, firstUse)).toMatchObject({ outcome: "pending" });
         expect(await controller.leases.reconcilePending()).toBe(1);
-        const confirmed: RenewReceipt = await sdk.legacyTickets.resume(claim);
-        const original: TicketView = await sdk.legacyTickets.get(ticket.id);
+        const claim: LeaseRenewalResult = await controller.leases.renew(fixture.consumerId, ticketId, claimKey, firstUse);
+        if (claim.outcome !== "confirmed")
+        {
+            throw new Error("Expected a confirmed first use");
+        }
+        const confirmed: RenewReceipt = claim.receipt;
+        const original: TicketView = await sdk.tickets.get(ticketId);
         if (!original.environmentId)
         {
             throw new Error("Expected the claimed environment");
         }
         const environment: EnvironmentView = await sdk.environments.get(original.environmentId);
-        const contract: HitchletLeaseContract | undefined = await controller.contracts.read(ticket.id);
-        const request: RequestInit = {
-            method: "POST",
-            headers: {
-                authorization: `Bearer ${fixture.token}`,
-                "content-type": "application/json",
-                "idempotency-key": "expired-ordinary-proposal",
-            },
-            body: JSON.stringify({
-                generation: confirmed.generation,
-                expectedLeaseVersion: confirmed.leaseVersion,
-                requestedTtlSec: 1_200,
-            }),
+        const contract: HitchletLeaseContract | undefined = await controller.contracts.read(ticketId);
+        const request: RenewRequest = {
+            generation: confirmed.generation,
+            expectedLeaseVersion: confirmed.leaseVersion,
+            requestedTtlSec: 1_200,
         };
-        const submitted: Response = await fetch(renewalUrl, request);
-        expect(submitted.status).toBe(202);
-        const pending: RenewOutcome = RenewOutcomeSchema.parse(await submitted.json());
+        const key: string = "expired-ordinary-proposal";
+        const pending: LeaseRenewalResult = await controller.leases.renew(fixture.consumerId, ticketId, key, request);
         if (pending.outcome !== "pending")
         {
             throw new Error("Expected an undecided renewal proposal");
@@ -2515,7 +2467,7 @@ it("replays an ordinary proposal timeout over HTTP while the same lease and envi
         expect(recorded).toContain(0);
         expect(await decisions.reconcilePending()).toBe(0);
 
-        const rejected: LeaseRenewalView = await sdk.legacyTickets.getRenewal(ticket.id, pending.renewal.id);
+        const rejected: LeaseRenewalView | null = await controller.leases.get(fixture.consumerId, ticketId, pending.renewal.id);
         expect(rejected).toMatchObject({ id: pending.renewal.id, state: "rejected", reasonCode: "decision_deadline_expired" });
         expect(await controller.storage.get(
             `SELECT o.state, i.response_status, json_extract(o.result_json, '$.code') AS code
@@ -2523,21 +2475,19 @@ it("replays an ordinary proposal timeout over HTTP while the same lease and envi
              JOIN idempotency_keys AS i ON i.renewal_id=r.id WHERE r.id=?`,
             [pending.renewal.id],
         )).toEqual({ state: "failed", response_status: 409n, code: "decision_deadline_expired" });
-        const replay: Response = await fetch(renewalUrl, request);
-        expect(replay.status).toBe(409);
-        expect(RenewOutcomeSchema.parse(await replay.json())).toEqual({
+        expect(await controller.leases.renew(fixture.consumerId, ticketId, key, request)).toEqual({
             outcome: "rejected", reasonCode: "decision_deadline_expired", renewal: rejected,
         });
-        expect(await sdk.legacyTickets.get(ticket.id)).toMatchObject({
+        expect(await sdk.tickets.get(ticketId)).toMatchObject({
             phase: "ready", environmentId: original.environmentId, version: original.version, lease: original.lease,
         });
         expect(await sdk.environments.get(original.environmentId)).toMatchObject({
             id: environment.id, generation: environment.generation, desiredState: "present", observedState: "running", lease: environment.lease,
         });
-        expect(await controller.contracts.read(ticket.id)).toEqual(contract);
-        expect(await outstanding(controller.storage, ticket.id)).toBe(1n);
+        expect(await controller.contracts.read(ticketId)).toEqual(contract);
+        expect(await outstanding(controller.storage, ticketId)).toBe(1n);
         expect(await controller.worker.reconcileCleanupLane()).toBe(0);
-        expect(await sdk.legacyTickets.getAccess(ticket.id, { idempotencyKey: "access-after-proposal-timeout" })).toMatchObject({
+        expect(await sdk.ticketCapabilities.getAccess(ticketId, { idempotencyKey: "access-after-proposal-timeout" })).toMatchObject({
             leaseId: confirmed.leaseId, leaseVersion: confirmed.leaseVersion, access: { expiresAt: confirmed.expiresAt },
         });
 
@@ -2566,15 +2516,15 @@ it("rejects a timed-out first use and returns the original Ticket in one transac
     {
         controller = await openController(fixture, "none", readClock);
         const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const { ticket }: AcquireReceipt = await sdk.legacyTickets.acquire(fixture.request, { idempotencyKey: "first-use-timeout-acquire" });
+        const { ticketId }: AcquireResult = await controller.tickets.acquire(fixture.consumerId, "first-use-timeout-acquire", fixture.request);
         await controller.tickets.refreshSimulatorFixtureObservation();
-        expect(await controller.tickets.reserveNext()).toMatchObject({ ticketId: ticket.id });
+        expect(await controller.tickets.reserveNext()).toMatchObject({ ticketId });
         const storage: Storage = controller.storage;
         await controller.worker.reconcileBeforeScheduling();
-        const ready: ReadyTicketView = await sdk.legacyTickets.waitUntilReady(ticket.id, { timeoutMilliseconds: 2_000 });
+        const ready: ReadyTicketView = await readReady(controller, fixture.consumerId, ticketId);
         const key: string = "first-use-timeout";
         const request: RenewRequest = { generation: ready.lease.generation, expectedLeaseVersion: ready.lease.version };
-        const pending: LeaseRenewalResult = await controller.leases.renew(fixture.consumerId, ticket.id, key, request);
+        const pending: LeaseRenewalResult = await controller.leases.renew(fixture.consumerId, ticketId, key, request);
         if (pending.outcome !== "pending")
         {
             throw new Error("Expected the first-use proposal to await a decision");
@@ -2583,10 +2533,10 @@ it("rejects a timed-out first use and returns the original Ticket in one transac
         const decisions: LeaseService = createLeaseService(storage, readClock);
         await storage.run("CREATE TRIGGER reject_test_first_use_return BEFORE INSERT ON events WHEN NEW.event_type='ticket.terminated' BEGIN SELECT RAISE(ABORT, 'forced first-use timeout rollback'); END");
         await expect(decisions.reconcilePending()).rejects.toMatchObject({ code: "STORAGE_CONSTRAINT" });
-        expect(await sdk.legacyTickets.get(ticket.id)).toMatchObject({ phase: "ready", lease: { claimedAt: null, state: "active" } });
-        expect(await sdk.legacyTickets.getRenewal(ticket.id, pending.renewal.id)).toMatchObject({ state: "pending" });
-        expect(await controller.contracts.read(ticket.id)).toMatchObject({ status: TicketStatus.Offered });
-        expect(await outstanding(storage, ticket.id)).toBe(1n);
+        expect(await sdk.tickets.get(ticketId)).toMatchObject({ phase: "ready", lease: { claimedAt: null, state: "active" } });
+        expect(await controller.leases.get(fixture.consumerId, ticketId, pending.renewal.id)).toMatchObject({ state: "pending" });
+        expect(await controller.contracts.read(ticketId)).toMatchObject({ status: TicketStatus.Offered });
+        expect(await outstanding(storage, ticketId)).toBe(1n);
         expect(await storage.get("SELECT id FROM operations WHERE kind='allocation.cleanup'")).toBeUndefined();
 
         await storage.run("DROP TRIGGER reject_test_first_use_return");
@@ -2595,10 +2545,10 @@ it("rejects a timed-out first use and returns the original Ticket in one transac
         ]);
         expect(reconciled).toContain(1);
         expect(reconciled).toContain(0);
-        expect(await decisions.renew(fixture.consumerId, ticket.id, key, request)).toMatchObject({
+        expect(await decisions.renew(fixture.consumerId, ticketId, key, request)).toMatchObject({
             outcome: "rejected", reasonCode: "decision_deadline_expired", renewal: { id: pending.renewal.id },
         });
-        expect(await sdk.legacyTickets.get(ticket.id)).toMatchObject({
+        expect(await sdk.tickets.get(ticketId)).toMatchObject({
             phase: "releasing", terminalReason: "lease_expired", lease: { claimedAt: null, state: "revoking" },
         });
         expect(await storage.get(
@@ -2606,16 +2556,16 @@ it("rejects a timed-out first use and returns the original Ticket in one transac
              FROM operations c JOIN allocations a ON a.id=c.allocation_id
              JOIN operations p ON p.allocation_id=a.id AND p.kind='allocation.provision'
              WHERE a.ticket_id=? AND c.kind='allocation.cleanup'`,
-            [ticket.id],
+            [ticketId],
         )).toEqual({ n: 1n, same_fence: 1n });
-        expect(await outstanding(storage, ticket.id)).toBe(1n);
+        expect(await outstanding(storage, ticketId)).toBe(1n);
         expect(await controller.worker.reconcileCleanupLane()).toBe(1);
         await controller.worker.reconcileExpiries();
-        expect(await sdk.legacyTickets.get(ticket.id)).toMatchObject({
+        expect(await sdk.tickets.get(ticketId)).toMatchObject({
             phase: "released", terminalReason: "lease_expired", cleanupStatus: "complete",
         });
-        expect(await outstanding(storage, ticket.id)).toBe(0n);
-        expect(await controller.contracts.read(ticket.id)).toMatchObject({ status: TicketStatus.Settled });
+        expect(await outstanding(storage, ticketId)).toBe(0n);
+        expect(await controller.contracts.read(ticketId)).toMatchObject({ status: TicketStatus.Settled });
     }
     finally
     {

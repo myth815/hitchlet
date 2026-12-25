@@ -1,13 +1,11 @@
 import { expect, it } from "vitest";
-import type {
-    InfrastructureAuditFacts,
-    InfrastructureAuditIdentity,
-    IntegrityAuditFacts,
-} from "../src/integrity-audit.js";
 import {
+    type InfrastructureAuditFacts,
+    type InfrastructureAuditIdentity,
+    type IntegrityAuditFacts,
     classifyInfrastructureAudit,
     classifyIntegrityAudit,
-} from "../src/integrity-audit.js";
+} from "@hitchlet/execution-engine";
 
 const manifestFacts: IntegrityAuditFacts = {
     presence: "present" as const,

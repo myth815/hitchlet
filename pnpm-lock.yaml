@@ -159,6 +159,9 @@ importers:
       '@devolutions/iron-remote-desktop-rdp':
         specifier: 0.9.0
         version: 0.9.0
+      '@hitchlet/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
       '@novnc/novnc':
         specifier: 1.7.0
         version: 1.7.0
@@ -168,10 +171,13 @@ importers:
       '@xterm/xterm':
         specifier: 5.5.0
         version: 5.5.0
+      react:
+        specifier: 19.2.0
+        version: 19.2.0
+      react-dom:
+        specifier: 19.2.0
+        version: 19.2.0(react@19.2.0)
     devDependencies:
-      '@hitchlet/sdk':
-        specifier: workspace:*
-        version: link:../../packages/sdk
       '@types/react':
         specifier: 19.2.2
         version: 19.2.2
@@ -184,12 +190,6 @@ importers:
       jsdom:
         specifier: 26.1.0
         version: 26.1.0
-      react:
-        specifier: 19.2.0
-        version: 19.2.0
-      react-dom:
-        specifier: 19.2.0
-        version: 19.2.0(react@19.2.0)
       typescript:
         specifier: 5.9.3
         version: 5.9.3
@@ -265,9 +265,6 @@ importers:
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
-      '@hitchlet/inventory':
-        specifier: workspace:*
-        version: link:../inventory
     devDependencies:
       typescript:
         specifier: 5.9.3
@@ -530,9 +527,6 @@ importers:
 
   packages/maintenance:
     dependencies:
-      '@hitchlet/capacity':
-        specifier: workspace:*
-        version: link:../capacity
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts
@@ -744,6 +738,9 @@ importers:
       vitest:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.10.0)(jsdom@26.1.0)(tsx@4.20.6)
+      zod:
+        specifier: 4.1.12
+        version: 4.1.12
 
   packages/sqlite:
     dependencies:
@@ -792,9 +789,6 @@ importers:
       '@hitchlet/power-control':
         specifier: workspace:*
         version: link:../power-control
-      '@hitchlet/provider-docker':
-        specifier: workspace:*
-        version: link:../provider-docker
       '@hitchlet/resources':
         specifier: workspace:*
         version: link:../resources
@@ -804,9 +798,6 @@ importers:
       '@hitchlet/scheduling':
         specifier: workspace:*
         version: link:../scheduling
-      '@hitchlet/ticket-admission':
-        specifier: workspace:*
-        version: link:../ticket-admission
       '@hitchlet/tickets':
         specifier: workspace:*
         version: link:../tickets
@@ -823,6 +814,9 @@ importers:
         specifier: 4.1.12
         version: 4.1.12
     devDependencies:
+      '@hitchlet/ticket-admission':
+        specifier: workspace:*
+        version: link:../ticket-admission
       '@types/better-sqlite3':
         specifier: 9.6.0
         version: 9.6.0
@@ -853,9 +847,6 @@ importers:
       '@hitchlet/tickets':
         specifier: workspace:*
         version: link:../tickets
-      zod:
-        specifier: 4.1.12
-        version: 4.1.12
     devDependencies:
       '@types/node':
         specifier: 24.10.0

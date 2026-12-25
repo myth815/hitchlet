@@ -4481,7 +4481,7 @@ describe("power evidence at Ticket admission", () => {
     expect(send).toHaveBeenCalledExactlyOnceWith(wol);
     expect(await storage.all("SELECT id FROM capacity_claims")).toEqual([]);
   });
-  it("does not reserve on a machine with an unresolved legacy command", async () => {
+  it("does not reserve on a machine with an unresolved power command", async () => {
     const { service, storage, now, power } = await prepare();
 
     await storage.run(
@@ -4492,7 +4492,7 @@ describe("power evidence at Ticket admission", () => {
       "UPDATE machines SET power_review_id='evidence',power_lifecycle='idle' WHERE id=?",
       [mid],
     );
-    await service.acquire(owner, "review-legacy", request());
+    await service.acquire(owner, "unresolved-power", request());
 
     expect((await power.view(mid)).policyStatus).toBe("review");
     expect(await service.reserveNext()).toBeNull();

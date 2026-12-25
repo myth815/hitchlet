@@ -6,20 +6,25 @@
       "src/firewall.ts",
       "src/worker.ts",
       "scripts/preflight-context.sh",
-      "scripts/probe-published-port.sh"
+      "scripts/probe-published-port.sh",
+      "src/consumer-tunnel.ts",
+      "src/network.ts"
     ],
     "tests": [
       "test/container-group-engine.test.ts",
       "test/engine.test.ts",
       "test/firewall.test.ts",
+      "test/runtime-host-egress.test.ts",
       "test/preflight-script.test.ts",
-      "test/worker.test.ts"
+      "test/worker.test.ts",
+      "test/consumer-tunnel.test.ts",
+      "test/network.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/runtime-agent test test/container-group-engine.test.ts test/engine.test.ts test/firewall.test.ts test/preflight-script.test.ts test/worker.test.ts"
+      "command": "pnpm --filter @hitchlet/runtime-agent test test/container-group-engine.test.ts test/engine.test.ts test/firewall.test.ts test/runtime-host-egress.test.ts test/preflight-script.test.ts test/worker.test.ts test/consumer-tunnel.test.ts test/network.test.ts"
     }
   ]
 }

@@ -2,16 +2,15 @@
   "id": "runtime-network-and-storage",
   "writeSet": {
     "implementation": ["src/bootstrap/providers/runtime/*.ts"],
-    "tests": [
-      "test/runtime-host-egress.test.ts",
-      "test/runtime-network-client.test.ts",
-      "test/runtime-storage-client.test.ts"
-    ],
+    "tests": [],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/runtime-host-egress.test.ts test/runtime-network-client.test.ts test/runtime-storage-client.test.ts"
+      "command": "pnpm --filter @hitchlet/runtime-agent exec vitest run test/runtime-host-egress.test.ts"
+    },
+    {
+      "command": "pnpm --filter @hitchlet/runtime-client exec vitest run test/runtime-network-client.test.ts test/runtime-storage-client.test.ts"
     }
   ]
 }

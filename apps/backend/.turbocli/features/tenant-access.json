@@ -7,7 +7,9 @@
       "src/bootstrap/providers/hyperv/hyperv-console.ts",
       "src/bootstrap/access/tool-packs.ts",
       "src/bootstrap/sqlite/access.ts",
-      "src/workflows/manage-environment/lease-memory.ts"
+      "src/workflows/manage-environment/lease-memory.ts",
+      "src/entrypoints/http/lease-memory-routes.ts",
+      "src/entrypoints/http/tool-pack-routes.ts"
     ],
     "tests": [
       "test/access-material-store.test.ts",

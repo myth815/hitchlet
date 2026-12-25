@@ -68,7 +68,7 @@ export function runtimeNetworkRulesMaterial(
         "--dport",
         String(port),
         "-j",
-        // Revoke must also precede the legacy gateway reply allowance.
+        // Revoke must also precede the gateway reply allowance.
         revoked ? "DROP" : "ACCEPT",
       ]);
   }

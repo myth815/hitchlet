@@ -368,7 +368,7 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
           );
           if (parsed.success) diagnostic = parsed.data.error;
         } catch {
-          /* Legacy empty or malformed error body remains an HTTP failure. */
+          /* An empty or malformed error body remains an HTTP failure. */
         }
       }
       throw new RuntimeAgentResponseError(response.status, diagnostic);

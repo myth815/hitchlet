@@ -6,7 +6,7 @@ import { hasFixedSshEndpoint, supportsContainerEntrypoint } from "@hitchlet/cont
  * @param access - Declared access recipe of the image.
  * @returns Whether the image uses the supported Node SSH recipe.
  */
-export function supportsNodeSshRecipe(
+function supportsNodeSshRecipe(
     requirements: unknown,
     access: unknown,
 ): boolean

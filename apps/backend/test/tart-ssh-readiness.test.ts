@@ -1,7 +1,5 @@
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 
 const fixture = vi.hoisted(() => ({ client: undefined as unknown }));
@@ -28,12 +26,13 @@ class TestClient extends EventEmitter {
 afterEach(() => vi.useRealTimers());
 
 it("loads the compiled provider through Node's native ESM loader", () => {
-  const moduleUrl = pathToFileURL(
-    resolve("../../packages/provider-tart/dist/tart-ssh-readiness.js"),
-  ).href;
   const result = spawnSync(
     process.execPath,
-    ["--input-type=module", "-e", `await import(${JSON.stringify(moduleUrl)})`],
+    [
+      "--input-type=module",
+      "-e",
+      'await import("@hitchlet/provider-tart/ssh-readiness")',
+    ],
     { encoding: "utf8" },
   );
   expect(result.status, result.stderr).toBe(0);

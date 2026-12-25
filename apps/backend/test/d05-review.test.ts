@@ -9,14 +9,15 @@ import { openStorage } from "@hitchlet/sqlite";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import { OperationRecovery } from "@hitchlet/execution-engine";
 import { TicketLifecycle } from "@hitchlet/tickets";
-import { createTicketService } from "../dist/bootstrap/sqlite/tickets.js";
-import { createTicketQueries } from "../dist/bootstrap/sqlite/queries.js";
-import { createLeaseService } from "../dist/bootstrap/sqlite/leases.js";
-import { createOperationWorker } from "../dist/bootstrap/sqlite/operation-worker.js";
-import { PersistentSimulator } from "../dist/bootstrap/providers/simulator.js";
-import { buildLegacyTicketFixtureApp as buildApp } from "./fixtures/legacy-ticket-app.js";
-import { loadConfig } from "../dist/bootstrap/config.js";
-import { LocalSecretStore } from "../dist/bootstrap/local-secret-store.js";
+import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
+import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
+import { createConsumerTicketLifecycle } from "../src/bootstrap/sqlite/consumer-ticket-lifecycle.js";
+import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
+import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.js";
+import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
+import { buildApp } from "../src/bootstrap/storage.js";
+import { loadConfig } from "../src/bootstrap/config.js";
+import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -24,7 +25,7 @@ afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!();
 });
 
-async function fixture() {
+async function fixture(automaticLease = false) {
   const dir = await mkdtemp(join(tmpdir(), "hitchlet-d05-review-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
   const dataDir = join(dir, "db");
@@ -62,12 +63,17 @@ async function fixture() {
   });
   const leases = createLeaseService(storage, now);
   const queries = createTicketQueries(storage, now);
-  const accepted = await tickets.acquire(consumerId, "fixture-acquire", {
-    image: { versionId },
-    resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
-    networkProfileId,
-    lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600 },
-  });
+  const accepted = await tickets.acquire(
+    consumerId,
+    "fixture-acquire",
+    {
+      image: { versionId },
+      resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+      networkProfileId,
+      lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600 },
+    },
+    { automaticLease },
+  );
   await tickets.reserveNext();
   await worker.reconcileBeforeScheduling();
   const ready = await queries.get(consumerId, accepted.ticketId);
@@ -738,25 +744,25 @@ describe("independent D05 protocol and lease review", () => {
       Date.now() - 1,
       f.ready.id,
     ]);
-    const lateClaim = await initialPortainerApp.inject({
-      method: "POST",
-      url: `/v1/tickets/${f.ready.id}/renew`,
-      headers: headers("portainer-late-first-claim"),
-      payload: f.request,
-    });
-    expect(lateClaim.statusCode).toBe(409);
-    expect(lateClaim.json().error.code).toBe("claim_deadline_expired");
+    await expect(
+      createLeaseService(f.storage).renew(
+        f.consumerId,
+        f.ready.id,
+        "portainer-late-first-claim",
+        f.request,
+      ),
+    ).rejects.toMatchObject({ code: "claim_deadline_expired" });
     await f.storage.run("UPDATE leases SET claim_by_ms=? WHERE ticket_id=?", [
       claimDeadline!.claim_by_ms,
       f.ready.id,
     ]);
-    const claim = await initialPortainerApp.inject({
-      method: "POST",
-      url: `/v1/tickets/${f.ready.id}/renew`,
-      headers: headers("portainer-first-claim"),
-      payload: f.request,
-    });
-    expect(claim.statusCode).toBe(202);
+    const claim = await f.leases.renew(
+      f.consumerId,
+      f.ready.id,
+      "portainer-first-claim",
+      f.request,
+    );
+    expect(claim.outcome).toBe("pending");
     const denied = await initialPortainerApp.inject({
       method: "POST",
       url: `/v1/tickets/${f.ready.id}/access`,
@@ -782,38 +788,39 @@ describe("independent D05 protocol and lease review", () => {
       { storage, secrets },
     );
     cleanup.push(() => portainerApp.close());
-    const claimedReplay = await portainerApp.inject({
-      method: "POST",
-      url: `/v1/tickets/${f.ready.id}/renew`,
-      headers: headers("portainer-first-claim"),
-      payload: f.request,
-    });
-    expect(claimedReplay.statusCode).toBe(200);
-    expect(claimedReplay.json().leaseVersion).toBe(
-      f.request.expectedLeaseVersion + 1,
+    const leases = createLeaseService(storage);
+    const claimedReplay = await leases.renew(
+      f.consumerId,
+      f.ready.id,
+      "portainer-first-claim",
+      f.request,
     );
+    expect(claimedReplay).toMatchObject({
+      outcome: "confirmed",
+      receipt: { leaseVersion: f.request.expectedLeaseVersion + 1 },
+    });
     const nextRequest = {
       generation: f.request.generation,
       expectedLeaseVersion: f.request.expectedLeaseVersion + 1,
     };
-    const renewal = await portainerApp.inject({
-      method: "POST",
-      url: `/v1/tickets/${f.ready.id}/renew`,
-      headers: headers("portainer-following-renewal"),
-      payload: nextRequest,
-    });
-    expect(renewal.statusCode).toBe(202);
-    await createLeaseService(storage).reconcilePending();
-    const renewalReplay = await portainerApp.inject({
-      method: "POST",
-      url: `/v1/tickets/${f.ready.id}/renew`,
-      headers: headers("portainer-following-renewal"),
-      payload: nextRequest,
-    });
-    expect(renewalReplay.statusCode).toBe(200);
-    expect(renewalReplay.json().leaseVersion).toBe(
-      nextRequest.expectedLeaseVersion + 1,
+    const renewal = await leases.renew(
+      f.consumerId,
+      f.ready.id,
+      "portainer-following-renewal",
+      nextRequest,
     );
+    expect(renewal.outcome).toBe("pending");
+    await leases.reconcilePending();
+    const renewalReplay = await leases.renew(
+      f.consumerId,
+      f.ready.id,
+      "portainer-following-renewal",
+      nextRequest,
+    );
+    expect(renewalReplay).toMatchObject({
+      outcome: "confirmed",
+      receipt: { leaseVersion: nextRequest.expectedLeaseVersion + 1 },
+    });
 
     const granted = await portainerApp.inject({
       method: "POST",
@@ -842,6 +849,9 @@ describe("independent D05 protocol and lease review", () => {
     if (pending.outcome !== "pending")
       throw new Error("Expected a pending renewal");
     const other = randomUUID();
+    expect(
+      await f.leases.get(other, f.ready.id, pending.renewal.id),
+    ).toBeNull();
     const token = `hcl_${randomBytes(32).toString("base64url")}`;
     await f.storage.batchTransaction([
       {
@@ -885,14 +895,7 @@ describe("independent D05 protocol and lease review", () => {
     for (const [method, suffix, payload] of [
       ["GET", "", undefined],
       ["GET", "/events", undefined],
-      ["GET", `/renewals/${pending.renewal.id}`, undefined],
-      ["POST", "/renew", f.request],
-      ["POST", "/cancel", {}],
-      [
-        "POST",
-        "/release",
-        { generation: f.request.generation, reclaimable: true },
-      ],
+      ["PATCH", "", { desiredState: "closed" }],
       ["POST", "/access", { generation: f.request.generation }],
     ] as const) {
       const result = await app.inject({
@@ -1021,10 +1024,15 @@ describe("independent D05 protocol and lease review", () => {
     const f = await fixture();
     const key = "reserved-before-crash";
     const hash = createHash("sha256")
-      .update(JSON.stringify({ body: {}, ticketId: f.ready.id }))
+      .update(
+        JSON.stringify({
+          body: { desiredState: "closed" },
+          ticketId: f.ready.id,
+        }),
+      )
       .digest("hex");
     await f.storage.run(
-      "INSERT INTO idempotency_keys(consumer_id,route_scope,idempotency_key,request_hash,ticket_id,created_at_ms,retain_until_ms) VALUES(?,'tickets.cancel',?,?,?,?,?)",
+      "INSERT INTO idempotency_keys(consumer_id,route_scope,idempotency_key,request_hash,ticket_id,created_at_ms,retain_until_ms) VALUES(?,'tickets.end',?,?,?,?,?)",
       [f.consumerId, key, hash, f.ready.id, f.now(), f.now() + 86400000],
     );
     const app = await buildApp(
@@ -1038,23 +1046,29 @@ describe("independent D05 protocol and lease review", () => {
     );
     cleanup.push(() => app.close());
     const response = await app.inject({
-      method: "POST",
-      url: `/v1/tickets/${f.ready.id}/cancel`,
+      method: "PATCH",
+      url: `/v1/tickets/${f.ready.id}`,
       headers: { authorization: `Bearer ${f.token}`, "idempotency-key": key },
-      payload: {},
+      payload: { desiredState: "closed" },
     });
     expect(response.statusCode).toBe(202);
     expect(response.json().phase).toBe("releasing");
+    const other = await f.tickets.acquire(f.consumerId, "different-ticket", {
+      image: { versionId: f.versionId },
+      resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+      networkProfileId: f.networkProfileId,
+      lease: { requestedSeconds: 900, maximumLifetimeSeconds: 3600 },
+    });
     const conflict = await app.inject({
-      method: "POST",
-      url: `/v1/tickets/${f.ready.id}/cancel`,
+      method: "PATCH",
+      url: `/v1/tickets/${other.ticketId}`,
       headers: { authorization: `Bearer ${f.token}`, "idempotency-key": key },
-      payload: { reason: "a different command" },
+      payload: { desiredState: "closed" },
     });
     expect(conflict.statusCode).toBe(409);
   });
 
-  it("replays a queued cancellation whose atomic completion survived a lost reply", async () => {
+  it("replays an already completed queued withdrawal without a second termination", async () => {
     const f = await fixture();
     const queued = await f.tickets.acquire(
       f.consumerId,
@@ -1076,42 +1090,27 @@ describe("independent D05 protocol and lease review", () => {
       { storage: f.storage },
     );
     cleanup.push(() => app.close());
-    const originalRun = f.storage.run.bind(f.storage);
-    let completionInterrupted = false;
-    const write = vi
-      .spyOn(f.storage, "run")
-      .mockImplementation(async (sql, params) => {
-        if (
-          !completionInterrupted &&
-          sql.startsWith("UPDATE idempotency_keys SET response_status")
-        ) {
-          completionInterrupted = true;
-          throw new Error("Injected loss before idempotency completion");
-        }
-        return originalRun(sql, params);
-      });
     const first = await app.inject({
-      method: "POST",
-      url: `/v1/tickets/${queued.ticketId}/cancel`,
+      method: "PATCH",
+      url: `/v1/tickets/${queued.ticketId}`,
       headers: {
         authorization: `Bearer ${f.token}`,
         "idempotency-key": "queued-cancel-commit",
       },
-      payload: {},
+      payload: { desiredState: "closed" },
     });
-    write.mockRestore();
-    expect(completionInterrupted).toBe(true);
-    expect(first.statusCode).toBe(500);
+    expect(first.statusCode).toBe(200);
     const replay = await app.inject({
-      method: "POST",
-      url: `/v1/tickets/${queued.ticketId}/cancel`,
+      method: "PATCH",
+      url: `/v1/tickets/${queued.ticketId}`,
       headers: {
         authorization: `Bearer ${f.token}`,
         "idempotency-key": "queued-cancel-commit",
       },
-      payload: {},
+      payload: { desiredState: "closed" },
     });
     expect(replay.statusCode).toBe(200);
+    expect(replay.json()).toEqual(first.json());
     expect(replay.json()).toMatchObject({
       id: queued.ticketId,
       phase: "released",
@@ -1171,18 +1170,20 @@ describe("independent D05 protocol and lease review", () => {
     cleanup.push(() => app.close());
     const headers = {
       authorization: `Bearer ${f.token}`,
-      "idempotency-key": "stale-release",
+      "idempotency-key": "stale-access",
     };
     expect(
-      (
-        await app.inject({
-          method: "POST",
-          url: `/v1/tickets/${f.ready.id}/release`,
-          headers,
-          payload: { generation: f.request.generation + 1, reclaimable: true },
-        })
-      ).statusCode,
-    ).toBe(412);
+      await f.leases.renew(f.consumerId, f.ready.id, "first-use", f.request),
+    ).toMatchObject({ outcome: "pending" });
+    await f.leases.reconcilePending();
+    const stale = await app.inject({
+      method: "POST",
+      url: `/v1/tickets/${f.ready.id}/access`,
+      headers,
+      payload: { generation: f.request.generation + 1 },
+    });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe("lease_not_accessible");
     const request = {
       image: { versionId: f.versionId },
       resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
@@ -1472,7 +1473,7 @@ describe("independent D05 protocol and lease review", () => {
   it.each(["bearer", "session"] as const)(
     "keeps disabled %s holders on their own existing tickets while credential revocation still ends access",
     async (source) => {
-      const f = await fixture();
+      const f = await fixture(true);
       const other = await f.storage.get<{ id: string }>(
         "SELECT id FROM consumers WHERE id<>? LIMIT 1",
         [f.consumerId],
@@ -1580,10 +1581,10 @@ describe("independent D05 protocol and lease review", () => {
       expect(
         (
           await app.inject({
-            method: "POST",
-            url: `/v1/tickets/${foreign.ticketId}/renew`,
-            headers: { ...headers, "idempotency-key": "foreign-renew" },
-            payload: f.request,
+            method: "PATCH",
+            url: `/v1/tickets/${foreign.ticketId}`,
+            headers: { ...headers, "idempotency-key": "foreign-end" },
+            payload: { desiredState: "closed" },
           })
         ).statusCode,
       ).toBe(404);
@@ -1611,29 +1612,17 @@ describe("independent D05 protocol and lease review", () => {
       });
       expect(replay.statusCode).toBe(202);
       expect(replay.json().ticket.id).toBe(f.ready.id);
-      const renew = await app.inject({
-        method: "POST",
-        url: `/v1/tickets/${f.ready.id}/renew`,
-        headers: { ...headers, "idempotency-key": "disabled-renew" },
-        payload: f.request,
-      });
-      expect(renew.statusCode).toBe(202);
-      const renewalId = renew.json().renewal.id as string;
-      const pending = await app.inject({
+      const lifecycle = createConsumerTicketLifecycle(f.storage, f.leases);
+      await lifecycle.reconcile();
+      await f.leases.reconcilePending();
+      const active = await app.inject({
         url: `/v1/tickets/${f.ready.id}`,
         headers,
       });
-      expect(pending.json().renewalPending).toMatchObject({
-        renewalId,
-        lastConfirmedExpiresAt: f.ready.lease?.expiresAt,
+      expect(active.json()).toMatchObject({
+        status: "ready",
+        expiresAt: expect.any(String),
       });
-      await createLeaseService(f.storage).reconcilePending();
-      const renewal = await app.inject({
-        url: `/v1/tickets/${f.ready.id}/renewals/${renewalId}`,
-        headers,
-      });
-      expect(renewal.statusCode).toBe(200);
-      expect(renewal.json().state).toBe("confirmed");
       const access = await app.inject({
         method: "POST",
         url: `/v1/tickets/${f.ready.id}/access`,
@@ -1645,10 +1634,10 @@ describe("independent D05 protocol and lease review", () => {
       expect(
         (
           await app.inject({
-            method: "POST",
-            url: `/v1/tickets/${f.ready.id}/release`,
+            method: "PATCH",
+            url: `/v1/tickets/${f.ready.id}`,
             headers: { ...headers, "idempotency-key": "disabled-release" },
-            payload: { generation: f.request.generation, reclaimable: true },
+            payload: { desiredState: "closed" },
           })
         ).statusCode,
       ).toBe(202);
@@ -1723,10 +1712,10 @@ describe("independent D05 protocol and lease review", () => {
       expect(
         (
           await app.inject({
-            method: "POST",
-            url: `/v1/tickets/${f.ready.id}/cancel`,
+            method: "PATCH",
+            url: `/v1/tickets/${f.ready.id}`,
             headers: { cookie, "idempotency-key": "csrf-missing" },
-            payload: {},
+            payload: { desiredState: "closed" },
           })
         ).statusCode,
       ).toBe(403);

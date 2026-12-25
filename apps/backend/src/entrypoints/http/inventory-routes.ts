@@ -34,7 +34,24 @@ import {
 import type { IdentifyRequest } from "./http-authenticator.js";
 import type { AdminService } from "../../workflows/manage-platform/inventory-admin.js";
 import type { MaintenanceHoldService } from "@hitchlet/maintenance";
-import type { DeviceActions } from "../../bootstrap/controller-services.js";
+/** Device enrollment and address operations used by the inventory HTTP routes. */
+export interface DeviceBindingActions {
+  bindExistingDevice(
+    machineId: string,
+    enrollmentId: string,
+    actor: string,
+    requestId: string,
+    now: number,
+  ): Promise<void>;
+}
+
+export interface ControllerAddressActions {
+  controllerOrigin(): Promise<string | null | undefined>;
+  setControllerOrigin(
+    origin: string | null,
+  ): Promise<string | null | undefined>;
+}
+
 /** Registers machine and node changes, manual enrollment bindings and maintenance holds. */
 export function registerInventoryRoutes(
   app: FastifyInstance,
@@ -42,8 +59,8 @@ export function registerInventoryRoutes(
   requireAdmin: IdentifyRequest,
   admin: AdminService,
   maintenanceHolds: MaintenanceHoldService,
-  enrollmentStore: DeviceActions["enrollments"],
-  addressStore: DeviceActions["address"],
+  enrollmentStore: DeviceBindingActions,
+  addressStore: ControllerAddressActions,
   enrollmentOrigin: string | undefined,
 ) {
   app.get("/v1/admin/installation", async (request, reply) => {

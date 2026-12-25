@@ -4,7 +4,7 @@ import { defaultArtifactSourceId, ghcrOrigin, PublishArtifactSchema, type Publis
 import {
     ArtifactSources, NativeOciRegistry, type ArtifactSourceStore, type ArtifactManifest,
     type ArtifactRegistry, type ArtifactCredentialStore, type ArtifactUpload, type ArtifactSourceRecord,
-} from "../src/index.js";
+} from "@hitchlet/images";
 
 const input: PublishArtifact = {
     kind: "tool-pack", repository: "hitchlet/probe", tag: "1.0.0", fileName: "probe.ext4",

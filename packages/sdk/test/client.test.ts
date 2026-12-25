@@ -1,14 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  ComputeClientError,
-  HitchletClient as PublicHitchletClient,
-} from "../src/index.js";
-import { LegacyFixtureClient as HitchletClient } from "./fixtures/legacy-client.js";
+import { ComputeClientError, HitchletClient } from "../src/index.js";
 import { acquireRequestHash } from "@hitchlet/contracts";
-import type {
-  PreparedConsumerAcquireCommand,
-  PreparedTicketCommand,
-} from "@hitchlet/contracts/public";
+import type { PreparedConsumerAcquireCommand } from "@hitchlet/contracts/public";
 
 const ids = {
   consumer: "00000000-0000-4000-8000-000000000001",
@@ -35,7 +28,7 @@ it("uses the normal write credential and command key when an owner configures mo
     .mockResolvedValue(
       new Response(JSON.stringify(confirmation), { status: 200 }),
     );
-  const tenant = new PublicHitchletClient("https://hitchlet.example", {
+  const tenant = new HitchletClient("https://hitchlet.example", {
     auth: { kind: "cookie", csrfToken: () => "tenant-csrf" },
     fetch: fetcher,
   });
@@ -67,7 +60,7 @@ it("configures a native Profile with a command key and the administrator's CSRF 
   const fetcher = vi
     .fn<typeof fetch>()
     .mockResolvedValue(new Response(JSON.stringify(confirmation)));
-  const admin = new PublicHitchletClient("https://hitchlet.example", {
+  const admin = new HitchletClient("https://hitchlet.example", {
     auth: { kind: "cookie", csrfToken: () => "admin-csrf" },
     fetch: fetcher,
   });
@@ -196,7 +189,7 @@ it("expands memory on the same lease and rejects a receipt for a different gener
     .fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json(receipt))
     .mockResolvedValueOnce(Response.json({ ...receipt, generation: 3 }));
-  const tenant = new PublicHitchletClient("https://hitchlet.example", {
+  const tenant = new HitchletClient("https://hitchlet.example", {
     auth: { kind: "bearer", token: "fixture-tenant" },
     fetch: fetcher,
   });
@@ -229,7 +222,7 @@ it("recovers the exact delegation and checks the echoed key for the same parent"
         replayed: true,
       }),
     );
-  const { grant } = new PublicHitchletClient("https://hitchlet.invalid", {
+  const { grant } = new HitchletClient("https://hitchlet.invalid", {
     fetch: fetcher,
   }).ticketDelegations;
   const unknown = await grant(ids.ticket, requested, {
@@ -278,7 +271,7 @@ it("exposes a durable rejection only for the keyed delegation and rejects invali
       409,
     ),
   );
-  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+  const client = new HitchletClient("https://hitchlet.invalid", {
     fetch: fetcher,
   });
   const request = { recipientId: ids.consumer, request: acquireRequest() };
@@ -344,19 +337,10 @@ it("uses the consumer Ticket contract for apply, read, end and list", async () =
         nextCursor: null,
       }),
     );
-  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+  const client = new HitchletClient("https://hitchlet.invalid", {
     fetch: fetcher,
     auth: { kind: "cookie", csrfToken: "test-csrf" },
   });
-  expect(client).not.toHaveProperty("legacyTickets");
-  expect(Object.keys(client.tickets).sort()).toEqual([
-    "acquire",
-    "end",
-    "get",
-    "list",
-    "lookupAcquire",
-    "withdrawAcquire",
-  ]);
   await expect(
     client.tickets.acquire(acquireRequest(), {
       idempotencyKey: "apply-key",
@@ -398,13 +382,6 @@ it("uses the consumer Ticket contract for apply, read, end and list", async () =
     "PATCH",
     "GET",
   ]);
-  expect(
-    fetcher.mock.calls.every(
-      ([, init]) =>
-        new Headers(init?.headers).get("hitchlet-ticket-contract") ===
-        "consumer",
-    ),
-  ).toBe(true);
   for (const [, request] of fetcher.mock.calls.slice(2, 4)) {
     expect(new Headers(request?.headers).get("idempotency-key")).toBe(
       "end-key",
@@ -445,7 +422,7 @@ it("looks up and withdraws a prepared consumer application under its original ke
     .mockResolvedValueOnce(
       response({ outcome: "accepted", requestHash, ticketId: ids.ticket }),
     );
-  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+  const client = new HitchletClient("https://hitchlet.invalid", {
     fetch: fetcher,
     auth: { kind: "cookie", csrfToken: "test-csrf" },
   });
@@ -471,9 +448,6 @@ it("looks up and withdraws a prepared consumer application under its original ke
   expect(new Headers(lookupInit?.headers).get("idempotency-key")).toBe(
     "line-1:acquire",
   );
-  expect(new Headers(lookupInit?.headers).get("hitchlet-ticket-contract")).toBe(
-    "consumer",
-  );
 
   const [withdrawAddress, withdrawInit] = fetcher.mock.calls[1]!;
   expect(String(withdrawAddress)).toBe(
@@ -484,9 +458,6 @@ it("looks up and withdraws a prepared consumer application under its original ke
   expect(new Headers(withdrawInit?.headers).get("idempotency-key")).toBe(
     "line-1:acquire",
   );
-  expect(
-    new Headers(withdrawInit?.headers).get("hitchlet-ticket-contract"),
-  ).toBe("consumer");
 });
 
 it("refuses unbound lookup or withdrawal results before they can be mistaken for a decision", async () => {
@@ -499,7 +470,7 @@ it("refuses unbound lookup or withdrawal results before they can be mistaken for
   };
   const requestHash = acquireRequestHash(prepared.request, true);
   const build = (fetcher: typeof fetch) =>
-    new PublicHitchletClient("https://hitchlet.invalid", { fetch: fetcher });
+    new HitchletClient("https://hitchlet.invalid", { fetch: fetcher });
 
   const unused = vi.fn<typeof fetch>();
   await expect(
@@ -508,7 +479,7 @@ it("refuses unbound lookup or withdrawal results before they can be mistaken for
   await expect(
     build(unused).tickets.withdrawAcquire({
       ...prepared,
-      contract: "legacy",
+      contract: "invalid",
     } as never),
   ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
   expect(unused).not.toHaveBeenCalled();
@@ -604,7 +575,7 @@ it("keeps a closed original key distinct from a changed request or an unreadable
       409,
     ),
   );
-  const closedClient = new PublicHitchletClient("https://hitchlet.invalid", {
+  const closedClient = new HitchletClient("https://hitchlet.invalid", {
     fetch: closedFetch,
   });
   const closedError = await closedClient.tickets
@@ -633,7 +604,7 @@ it("keeps a closed original key distinct from a changed request or an unreadable
     ),
   );
   await expect(
-    new PublicHitchletClient("https://hitchlet.invalid", {
+    new HitchletClient("https://hitchlet.invalid", {
       fetch: reusedFetch,
     }).tickets.lookupAcquire(prepared),
   ).rejects.toMatchObject({
@@ -658,7 +629,7 @@ it("keeps a closed original key distinct from a changed request or an unreadable
     ),
   );
   await expect(
-    new PublicHitchletClient("https://hitchlet.invalid", {
+    new HitchletClient("https://hitchlet.invalid", {
       fetch: unavailableFetch,
     }).tickets.lookupAcquire(prepared),
   ).rejects.toMatchObject({
@@ -673,7 +644,7 @@ it("returns the prepared consumer command when a write's result stays unknown", 
   const fetcher = vi
     .fn<typeof fetch>()
     .mockRejectedValue(new TypeError("connection closed"));
-  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+  const client = new HitchletClient("https://hitchlet.invalid", {
     fetch: fetcher,
   });
   const onPrepared = vi.fn(async () => undefined);
@@ -759,7 +730,7 @@ it("only accepts a cleanup proof bound to the original generation and expected m
     fetcher.mockResolvedValueOnce(response({ ...proof, ...mismatch }));
   }
   fetcher.mockResolvedValueOnce(response(proof));
-  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+  const client = new HitchletClient("https://hitchlet.invalid", {
     fetch: fetcher,
   });
   const query = {
@@ -815,7 +786,7 @@ it("rejects an access grant for a different Ticket, lease or generation", async 
     fetcher.mockResolvedValueOnce(response({ ...grant, ...mismatch }));
   }
   fetcher.mockResolvedValueOnce(response(grant));
-  const client = new PublicHitchletClient("https://hitchlet.invalid", {
+  const client = new HitchletClient("https://hitchlet.invalid", {
     fetch: fetcher,
   });
   const command = {
@@ -826,10 +797,9 @@ it("rejects an access grant for a different Ticket, lease or generation", async 
     request: { generation: 1 },
     idempotencyKey: "replay-access",
   };
-  const { leaseId, ...oldCommand } = command;
   await expect(
-    client.ticketCapabilities.resumeAccess(oldCommand),
-  ).resolves.toMatchObject({ leaseId });
+    client.ticketCapabilities.resumeAccess(command),
+  ).resolves.toEqual(grant);
   for (let index = 0; index < 3; ++index) {
     await expect(
       client.ticketCapabilities.resumeAccess(command),
@@ -841,39 +811,29 @@ it("rejects an access grant for a different Ticket, lease or generation", async 
   await expect(
     client.ticketCapabilities.resumeAccess(command),
   ).resolves.toEqual(grant);
+  const restored = JSON.parse(JSON.stringify(command));
+  await expect(
+    client.ticketCapabilities.resumeAccess({
+      ...restored,
+      ticketId: ids.consumer,
+    }),
+  ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT" });
+  await expect(
+    client.ticketCapabilities.resumeAccess({
+      ...restored,
+      request: { generation: 2 },
+    }),
+  ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT" });
+  await expect(
+    client.ticketCapabilities.resumeAccess({ ...restored, unexpected: true }),
+  ).rejects.toMatchObject({ code: "INVALID_PREPARED_COMMAND" });
+  expect(Object.isFrozen(restored)).toBe(false);
   expect(fetcher.mock.calls.map(([, init]) => init?.body)).toEqual(
     Array.from({ length: 5 }, () => JSON.stringify(command.request)),
   );
 });
-function pendingRenewal(state: "pending" | "confirmed" = "pending") {
-  const receipt = {
-    renewalId: ids.renewal,
-    ticketId: ids.ticket,
-    generation: 1,
-    leaseId: ids.lease,
-    leaseVersion: 2,
-    claimedAt: at,
-    expiresAt: "2026-10-19T02:00:00.000Z",
-    renewUntil: "2026-10-20T00:00:00.000Z",
-    offlineEnforcement: "not_guaranteed",
-    guardAcknowledgementId: null,
-  };
-  return {
-    id: ids.renewal,
-    leaseId: ids.lease,
-    proposedVersion: 2,
-    proposedExpiresAt: "2026-10-19T02:00:00.000Z",
-    isInitialClaim: true,
-    decisionDeadline: "2026-10-20T00:01:00.000Z",
-    createdAt: at,
-    updatedAt: at,
-    state,
-    reasonCode: null,
-    confirmedReceipt: state === "confirmed" ? receipt : null,
-  };
-}
 const acquireReceipt = (key: string) => ({
-  ticket: ticket(),
+  ticket: ticket("queued", { status: "pending", expiresAt: null }),
   idempotencyKey: key,
 });
 
@@ -889,74 +849,6 @@ describe("HitchletClient consumer surface", () => {
       code: "INVALID_REQUEST",
     });
     expect(fetcher).not.toHaveBeenCalled();
-  });
-
-  it("decodes renewed receipts with root and nested response extensions", async () => {
-    const receipt = {
-      renewalId: ids.renewal,
-      ticketId: ids.ticket,
-      generation: 1,
-      leaseId: ids.lease,
-      leaseVersion: 2,
-      claimedAt: at,
-      expiresAt: "2026-10-19T02:00:00.000Z",
-      renewUntil: "2026-10-20T00:00:00.000Z",
-      offlineEnforcement: "not_guaranteed",
-      guardAcknowledgementId: null,
-    };
-    const command: PreparedTicketCommand = {
-      schemaVersion: 1,
-      kind: "renew",
-      idempotencyKey: "renew-with-extensions",
-      ticketId: ids.ticket,
-      request: { generation: 1, expectedLeaseVersion: 1, requestedTtlSec: 900 },
-    };
-    const fetcher = vi.fn(async () =>
-      response({
-        outcome: "confirmed",
-        renewalId: ids.renewal,
-        receipt: { ...receipt, nestedExtension: { trace: true } },
-        extension: { source: "future-server" },
-      }),
-    );
-    const client = new HitchletClient("http://localhost", { fetch: fetcher });
-
-    await expect(client.legacyTickets.resume(command)).resolves.toMatchObject({
-      renewalId: ids.renewal,
-      leaseVersion: 2,
-    });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it("selects the extended direct renewal receipt before trying an outcome envelope", async () => {
-    const command: PreparedTicketCommand = {
-      schemaVersion: 1,
-      kind: "renew",
-      idempotencyKey: "direct-renew-with-extension",
-      ticketId: ids.ticket,
-      request: { generation: 1, expectedLeaseVersion: 1, requestedTtlSec: 900 },
-    };
-    const fetcher = vi.fn(async () =>
-      response({
-        renewalId: ids.renewal,
-        ticketId: ids.ticket,
-        generation: 1,
-        leaseId: ids.lease,
-        leaseVersion: 2,
-        claimedAt: at,
-        expiresAt: "2026-10-19T02:00:00.000Z",
-        renewUntil: "2026-10-20T00:00:00.000Z",
-        offlineEnforcement: "not_guaranteed",
-        guardAcknowledgementId: null,
-        extension: true,
-      }),
-    );
-    const client = new HitchletClient("http://localhost", { fetch: fetcher });
-
-    await expect(client.legacyTickets.resume(command)).resolves.toMatchObject({
-      renewalId: ids.renewal,
-      leaseVersion: 2,
-    });
   });
 
   it("keeps health available and injects bearer or cookie/CSRF auth without putting credentials in URLs", async () => {
@@ -982,13 +874,13 @@ describe("HitchletClient consumer surface", () => {
     ).toBe("Bearer secret-token");
 
     const cookieFetch = vi.fn<typeof fetch>(async () =>
-      response(ticket("queued"), 202),
+      response(ticket("queued", { status: "pending", expiresAt: null }), 202),
     );
     const cookie = new HitchletClient("http://localhost:3000", {
       fetch: cookieFetch,
       auth: { kind: "cookie", csrfToken: "csrf-secret" },
     });
-    await cookie.legacyTickets.cancel(ids.ticket);
+    await cookie.tickets.end(ids.ticket);
     const init = cookieFetch.mock.calls[0]?.[1];
     expect(init?.credentials).toBe("include");
     expect(new Headers(init?.headers).get("X-CSRF-Token")).toBe("csrf-secret");
@@ -1010,7 +902,7 @@ describe("HitchletClient consumer surface", () => {
       },
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    const receipt = await client.legacyTickets.acquire(acquireRequest(), {
+    const receipt = await client.tickets.acquire(acquireRequest(), {
       onPrepared: async (command) => {
         expect(Object.isFrozen(command)).toBe(true);
         saved = true;
@@ -1024,7 +916,7 @@ describe("HitchletClient consumer surface", () => {
       fetch: failingFetch,
     });
     await expect(
-      failing.legacyTickets.acquire(acquireRequest(), {
+      failing.tickets.acquire(acquireRequest(), {
         onPrepared: async () => {
           throw new Error("disk full");
         },
@@ -1048,8 +940,8 @@ describe("HitchletClient consumer surface", () => {
       },
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    const saved: PreparedTicketCommand[] = [];
-    const operation = client.legacyTickets.acquire(mutable, {
+    const saved: PreparedConsumerAcquireCommand[] = [];
+    const operation = client.tickets.acquire(mutable, {
       idempotencyKey: "acquire-key",
       onPrepared: async (command) => {
         saved.push(command);
@@ -1062,474 +954,6 @@ describe("HitchletClient consumer surface", () => {
     expect(calls[1]).toEqual(calls[0]);
     expect(JSON.parse(calls[0]?.body ?? "{}").resources.cpuMillis).toBe(1000);
     expect(saved).toHaveLength(1);
-  });
-
-  it("resumes a saved renewal in a new client without rereading the Ticket and polls only its original renewal", async () => {
-    const command: PreparedTicketCommand = {
-      schemaVersion: 1,
-      kind: "renew",
-      idempotencyKey: "renew-key",
-      ticketId: ids.ticket,
-      request: {
-        generation: 1,
-        expectedLeaseVersion: 1,
-        requestedTtlSec: 3600,
-      },
-    };
-    const urls: string[] = [];
-    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      urls.push(url);
-      if (url.endsWith("/renew"))
-        return response(
-          {
-            outcome: "pending",
-            renewal: pendingRenewal(),
-            location: `/v1/tickets/${ids.ticket}/renewals/${ids.renewal}`,
-            lastConfirmedExpiresAt: at,
-          },
-          202,
-        );
-      if (url.endsWith(`/renewals/${ids.renewal}`))
-        return response(pendingRenewal("confirmed"));
-      throw new Error(`Unexpected read ${url}`);
-    });
-    const client = new HitchletClient("http://localhost", {
-      fetch: fetcher,
-      now: () => Date.parse(at),
-      sleep: async () => undefined,
-    });
-    const receipt = await client.legacyTickets.resume(command);
-    expect(receipt.renewalId).toBe(ids.renewal);
-    expect(urls).toHaveLength(2);
-    expect(urls.every((url) => !url.endsWith(`/tickets/${ids.ticket}`))).toBe(
-      true,
-    );
-  });
-
-  it("validates resume commands, rejects unknown fields, and does not freeze the caller's saved object", async () => {
-    const command: PreparedTicketCommand = {
-      schemaVersion: 1,
-      kind: "cancel",
-      idempotencyKey: "cancel-key",
-      ticketId: ids.ticket,
-      request: {},
-    };
-    const fetcher = vi.fn(async () => response(ticket("queued"), 202));
-    const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await client.legacyTickets.resume(command);
-    expect(Object.isFrozen(command)).toBe(false);
-    const invalid = { ...command, surprise: true };
-    await expect(client.legacyTickets.resume(invalid)).rejects.toMatchObject({
-      code: "INVALID_PREPARED_COMMAND",
-    });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it("rejects same-key changed intent and a same-key command for another Ticket", async () => {
-    const fetcher = vi.fn(async () => response(ticket("queued"), 202));
-    const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await client.legacyTickets.cancel(
-      ids.ticket,
-      { reason: "done" },
-      { idempotencyKey: "cancel-key" },
-    );
-    await expect(
-      client.legacyTickets.cancel(
-        ids.ticket,
-        { reason: "different" },
-        { idempotencyKey: "cancel-key" },
-      ),
-    ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT" });
-    await expect(
-      client.legacyTickets.cancel(
-        ids.consumer,
-        { reason: "done" },
-        { idempotencyKey: "cancel-key" },
-      ),
-    ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT" });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it("returns recovery data when the original renewal stays pending, and rejects same-key changes", async () => {
-    let now = 0;
-    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/renew"))
-        return response(
-          {
-            outcome: "pending",
-            renewal: pendingRenewal(),
-            location: "renewal",
-            lastConfirmedExpiresAt: at,
-          },
-          202,
-        );
-      return response(pendingRenewal());
-    });
-    const client = new HitchletClient("http://localhost", {
-      fetch: fetcher,
-      now: () => now,
-      sleep: async (ms) => {
-        now += ms;
-      },
-    });
-    const command: PreparedTicketCommand = {
-      schemaVersion: 1,
-      kind: "renew",
-      idempotencyKey: "same",
-      ticketId: ids.ticket,
-      request: { generation: 1, expectedLeaseVersion: 1, requestedTtlSec: 900 },
-    };
-    const error = await client.legacyTickets
-      .resume(command)
-      .catch((value: unknown) => value);
-    expect(error).toBeInstanceOf(ComputeClientError);
-    expect(error).toMatchObject({
-      code: "RENEWAL_PENDING",
-      recovery: {
-        command,
-        ticketId: ids.ticket,
-        renewalId: ids.renewal,
-        idempotencyKey: "same",
-      },
-    });
-    const conflictingCommand = { ...command, ticketId: ids.consumer };
-    await expect(
-      client.legacyTickets.resume(conflictingCommand),
-    ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT" });
-  });
-
-  it("does not turn a 409/412 version conflict into a fresh proposal", async () => {
-    let reads = 0;
-    let writes = 0;
-    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/renew")) {
-        writes += 1;
-        return response(
-          {
-            error: {
-              code: "VERSION_CONFLICT",
-              message: "changed",
-              details: {},
-              retryable: false,
-              requestId: ids.renewal,
-            },
-          },
-          412,
-        );
-      }
-      reads += 1;
-      return response(ticket("ready"));
-    });
-    const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await expect(client.legacyTickets.claim(ids.ticket)).rejects.toMatchObject({
-      code: "VERSION_CONFLICT",
-    });
-    expect(reads).toBe(1);
-    expect(writes).toBe(1);
-  });
-
-  it("marks explicit rejected renewal separately from its actual HTTP status", async () => {
-    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/renew"))
-        return response(
-          {
-            outcome: "rejected",
-            renewal: {
-              id: ids.renewal,
-              leaseId: ids.lease,
-              proposedVersion: 2,
-              proposedExpiresAt: "2026-10-19T02:00:00.000Z",
-              isInitialClaim: true,
-              decisionDeadline: "2026-10-20T00:01:00.000Z",
-              createdAt: at,
-              updatedAt: at,
-              state: "rejected",
-              reasonCode: "quota_changed",
-              confirmedReceipt: null,
-            },
-            reasonCode: "quota_changed",
-          },
-          409,
-        );
-      return response(ticket("ready"));
-    });
-    const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await expect(
-      client.legacyTickets.claim(ids.ticket, { idempotencyKey: "claim-key" }),
-    ).rejects.toMatchObject({
-      code: "quota_changed",
-      statusCode: 409,
-      operationOutcome: "rejected",
-      recovery: { idempotencyKey: "claim-key" },
-    });
-  });
-
-  it("preserves rejected renewal state when discovered by a successful poll GET", async () => {
-    let now = 0;
-    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).includes("/renewals/"))
-        return response(
-          {
-            ...pendingRenewal(),
-            state: "rejected",
-            reasonCode: "quota_changed",
-          },
-          200,
-        );
-      if (String(input).endsWith("/renew"))
-        return response(
-          {
-            outcome: "pending",
-            renewal: pendingRenewal(),
-            location: "renewal",
-            lastConfirmedExpiresAt: at,
-          },
-          202,
-        );
-      return response(ticket("ready"));
-    });
-    const client = new HitchletClient("http://localhost", {
-      fetch: fetcher,
-      now: () => now,
-      sleep: async (ms) => {
-        now += ms;
-      },
-    });
-    const error = await client.legacyTickets
-      .claim(ids.ticket, { idempotencyKey: "claim-key" })
-      .catch((value: unknown) => value);
-    expect(error).toMatchObject({
-      code: "quota_changed",
-      statusCode: 200,
-      operationOutcome: "rejected",
-      recovery: { idempotencyKey: "claim-key" },
-    });
-    expect(fetcher).toHaveBeenCalledTimes(3);
-  });
-
-  it("reads, waits, claims, gets access, renewals and releases through their typed routes", async () => {
-    const routes: string[] = [];
-    const claimed = ticket("ready", {
-      lease: {
-        id: ids.lease,
-        generation: 1,
-        version: 2,
-        state: "active",
-        claimBy: at,
-        claimedAt: at,
-        expiresAt: "2026-10-19T02:00:00.000Z",
-        renewUntil: "2026-10-20T00:00:00.000Z",
-        revokedAt: null,
-      },
-    });
-    const releasing = ticket("ready", {
-      phase: "releasing",
-      terminalReason: "consumer_release",
-      cleanupStatus: "pending",
-      releasedAt: null,
-    });
-    const access = {
-      ticketId: ids.ticket,
-      leaseId: ids.lease,
-      leaseVersion: 2,
-      generation: 1,
-      access: {
-        protocol: "ssh",
-        host: "dev.example",
-        port: 22,
-        username: "tenant",
-        hostKeyFingerprint: "SHA256:host",
-        expiresAt: at,
-      },
-      authentication: {
-        kind: "ssh_certificate",
-        certificate: "ephemeral-certificate",
-      },
-    };
-    const receipt = {
-      renewalId: ids.renewal,
-      ticketId: ids.ticket,
-      generation: 1,
-      leaseId: ids.lease,
-      leaseVersion: 2,
-      claimedAt: at,
-      expiresAt: "2026-10-19T02:00:00.000Z",
-      renewUntil: "2026-10-20T00:00:00.000Z",
-      offlineEnforcement: "not_guaranteed",
-      guardAcknowledgementId: null,
-    };
-    let claimConfirmed = false;
-    let releaseRequested = false;
-    const fetcher = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = new URL(String(input));
-        routes.push(`${init?.method ?? "GET"} ${url.pathname}`);
-        if (
-          url.pathname === `/v1/tickets/${ids.ticket}` &&
-          init?.method === "GET"
-        )
-          return response(
-            releaseRequested
-              ? ticket("released")
-              : claimConfirmed
-                ? claimed
-                : ticket("ready"),
-          );
-        if (url.pathname === "/v1/tickets" && init?.method === "GET") {
-          const value = ticket("queued");
-          return response({
-            items: [
-              {
-                id: value.id,
-                consumerId: value.consumerId,
-                phase: value.phase,
-                version: value.version,
-                pinnedImageVersionId: value.pinnedImageVersionId,
-                terminalReason: value.terminalReason,
-                cleanupStatus: value.cleanupStatus,
-                createdAt: value.createdAt,
-                updatedAt: value.updatedAt,
-                readyAt: value.readyAt,
-                releasedAt: value.releasedAt,
-              },
-            ],
-            nextCursor: null,
-          });
-        }
-        if (url.pathname.endsWith("/renew") && init?.method === "POST") {
-          claimConfirmed = true;
-          return response(receipt, 200);
-        }
-        if (url.pathname.endsWith(`/renewals/${ids.renewal}`))
-          return response(pendingRenewal("confirmed"));
-        if (url.pathname.endsWith("/access"))
-          return response(access, 200, {
-            "Cache-Control": "no-store",
-            Pragma: "no-cache",
-          });
-        if (url.pathname.endsWith("/release")) {
-          releaseRequested = true;
-          return response(releasing, 202);
-        }
-        if (
-          url.pathname ===
-          "/v1/image-versions/00000000-0000-4000-8000-00000000000a"
-        )
-          return response({
-            id: "00000000-0000-4000-8000-00000000000a",
-            imageId: ids.image,
-            version: "v1",
-            status: "published",
-            minimumResources: amounts,
-            artifacts: [
-              {
-                id: ids.artifact,
-                provider: "docker",
-                kind: "container",
-                architecture: "amd64",
-                guestOs: "linux",
-                digest: `sha256:${"a".repeat(64)}`,
-                accessProtocols: ["ssh"],
-              },
-            ],
-          });
-        throw new Error(`Unexpected route ${init?.method} ${url.pathname}`);
-      },
-    );
-    const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await expect(client.legacyTickets.get(ids.ticket)).resolves.toMatchObject({
-      id: ids.ticket,
-    });
-    await expect(client.legacyTickets.list()).resolves.toMatchObject({
-      items: [{ id: ids.ticket }],
-      nextCursor: null,
-    });
-    await expect(
-      client.legacyTickets.waitUntilReady(ids.ticket),
-    ).resolves.toMatchObject({
-      phase: "ready",
-      lease: { state: "active" },
-      placement: { nodeId: ids.node },
-    });
-    await expect(
-      client.legacyTickets.claim(ids.ticket, { idempotencyKey: "claim-key" }),
-    ).resolves.toEqual(receipt);
-    await expect(
-      client.legacyTickets.getRenewal(ids.ticket, ids.renewal),
-    ).resolves.toMatchObject({ state: "confirmed" });
-    await expect(
-      client.legacyTickets.getAccess(ids.ticket, {
-        idempotencyKey: "access-key",
-      }),
-    ).resolves.toEqual(access);
-    await expect(
-      client.legacyTickets.release(
-        ids.ticket,
-        { reclaimable: true },
-        { idempotencyKey: "release-key" },
-      ),
-    ).resolves.toMatchObject({ phase: "releasing" });
-    await expect(
-      client.legacyTickets.waitUntilReleased(ids.ticket),
-    ).resolves.toMatchObject({ phase: "released", cleanupStatus: "complete" });
-    await expect(
-      client.images.getVersion("00000000-0000-4000-8000-00000000000a"),
-    ).resolves.toMatchObject({ status: "published" });
-    expect(routes).toContain(`POST /v1/tickets/${ids.ticket}/renew`);
-    expect(routes).toContain(`POST /v1/tickets/${ids.ticket}/release`);
-    expect(routes).toContain(`POST /v1/tickets/${ids.ticket}/access`);
-  });
-
-  it("stops a local wait on cancellation or a hanging fetch without writing to the Ticket", async () => {
-    let calls = 0;
-    const fetcher = vi.fn(
-      async (_input: RequestInfo | URL, init?: RequestInit) => {
-        calls += 1;
-        if (calls > 1)
-          return new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () =>
-              reject(new DOMException("Aborted", "AbortError")),
-            );
-          });
-        return response(ticket("queued"));
-      },
-    );
-    const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await expect(
-      client.legacyTickets.waitUntilReady(ids.ticket, {
-        timeoutMilliseconds: 20,
-      }),
-    ).rejects.toMatchObject({ code: "WAIT_TIMEOUT" });
-    expect(
-      fetcher.mock.calls.every(([, init]) => init?.method !== "POST"),
-    ).toBe(true);
-
-    const cancelledFetcher = vi.fn(
-      async (_input: RequestInfo | URL, init?: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () =>
-            reject(new DOMException("Aborted", "AbortError")),
-          );
-        }),
-    );
-    const cancelledClient = new HitchletClient("http://localhost", {
-      fetch: cancelledFetcher,
-    });
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      cancelled = true;
-    }, 5);
-    await expect(
-      cancelledClient.legacyTickets.waitUntilReady(ids.ticket, {
-        timeoutMilliseconds: 1000,
-        isCancelled: () => cancelled,
-      }),
-    ).rejects.toMatchObject({ code: "WAIT_CANCELLED" });
-    clearTimeout(timer);
-    expect(
-      cancelledFetcher.mock.calls.every(([, init]) => init?.method !== "POST"),
-    ).toBe(true);
   });
 
   it("passes large opaque cursors through as strings and rejects invalid image responses", async () => {
@@ -1555,53 +979,6 @@ describe("HitchletClient consumer surface", () => {
 });
 
 describe("original-key preparation and rejection boundaries", () => {
-  it.each([14_000, 16_000])(
-    "claim and renew still submit after a %i ms Ticket read",
-    async (delay) => {
-      for (const kind of ["claim", "renew"] as const) {
-        let now = Date.parse(at);
-        const writes: { key: string | null; body: unknown }[] = [];
-        let prepared: PreparedTicketCommand | undefined;
-        const client = new HitchletClient("http://localhost", {
-          now: () => now,
-          fetch: async (input, init) => {
-            if (String(input).endsWith("/renew")) {
-              writes.push({
-                key: new Headers(init?.headers).get("Idempotency-Key"),
-                body: JSON.parse(String(init?.body)),
-              });
-              return response(pendingRenewal("confirmed").confirmedReceipt);
-            }
-            now += delay;
-            return response(ticket("ready"));
-          },
-        });
-        const options = {
-          idempotencyKey: "original-delayed-key",
-          onPrepared: async (command: PreparedTicketCommand) => {
-            prepared = command;
-            now += 16_000;
-          },
-        };
-        const result =
-          kind === "claim"
-            ? await client.legacyTickets.claim(ids.ticket, options)
-            : await client.legacyTickets.renew(ids.ticket, {}, options);
-        expect(result.leaseVersion).toBe(2);
-        expect(writes).toEqual([
-          {
-            key: "original-delayed-key",
-            body: { generation: 1, expectedLeaseVersion: 1 },
-          },
-        ]);
-        expect(prepared).toMatchObject({
-          kind: "renew",
-          idempotencyKey: "original-delayed-key",
-          request: writes[0]!.body,
-        });
-      }
-    },
-  );
   it("does not infer no Ticket from an ordinary 422 or unrelated rejection marker", async () => {
     const fetcher = vi.fn(async () =>
       response(
@@ -1619,7 +996,7 @@ describe("original-key preparation and rejection boundaries", () => {
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
     await expect(
-      client.legacyTickets.acquire(acquireRequest(), {
+      client.tickets.acquire(acquireRequest(), {
         idempotencyKey: "same",
       }),
     ).rejects.toMatchObject({
@@ -1642,10 +1019,8 @@ describe("original-key preparation and rejection boundaries", () => {
           422,
         ),
     });
-    await expect(unrelated.legacyTickets.get(ids.ticket)).rejects.toMatchObject(
-      {
-        operationOutcome: null,
-      },
-    );
+    await expect(unrelated.tickets.get(ids.ticket)).rejects.toMatchObject({
+      operationOutcome: null,
+    });
   });
 });

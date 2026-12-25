@@ -6,7 +6,7 @@
       "tests": ["test/**/*.ts"],
       "assets": ["*.md", "examples/**/*.md", "package.json", "tsconfig.json"]
     },
-    "shared": ["test/management.test.ts"],
+    "shared": ["test/management.test.ts", "test/client.test.ts"],
     "projectLevel": [
       "README.md",
       "examples/README.md",

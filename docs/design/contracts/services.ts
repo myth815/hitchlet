@@ -58,16 +58,15 @@ export interface ConsumerService {
   updateAccess(context: CommandContext, consumerId: Id, request: UpdateConsumerAccessRequest): Promise<Consumer>;
 }
 import type { CursorPage, Id } from './common';
+import type { ConsumerTicketEndRequest, ConsumerTicketView } from '../../../packages/contracts/src/consumer-ticket.js';
 import type {
   AccessGrant,
   AcquireRequest,
-  CancelRequest,
   ImageValidationRequest,
   EventQuery,
   ResourceEvent,
   LeaseRenewalView,
   ProfileGrantRevokeRequest,
-  ReleaseRequest,
   RenewOutcome,
   RenewRequest,
   RevokeRequest,
@@ -131,18 +130,12 @@ export interface TicketService {
    * @param renewalId 可由 owner 查询的持久续租记录标识。
    * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
   getRenewal(context: QueryContext, ticketId: Id, renewalId: Id): Promise<LeaseRenewalView>;
-  /** 先持久终止授权，再异步清理；重复请求幂等。
+  /** 撤回排队申请或结束环境使用，按原请求键重放。已分配资源须经核实回收。
    * @param context 可信应用上下文；不接受请求体自报身份。
    * @param ticketId 关联租客 Ticket 标识。
    * @param request 经过边界 schema 校验的输入；权限与跨表不变量仍在用例中检查。
    * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  release(context: CommandContext, ticketId: Id, request: ReleaseRequest): Promise<TicketView>;
-  /** 取消申请；若已有资源必须统一回收。
-   * @param context 可信应用上下文；不接受请求体自报身份。
-   * @param ticketId 关联租客 Ticket 标识。
-   * @param request 经过边界 schema 校验的输入；权限与跨表不变量仍在用例中检查。
-   * @returns 仅在该方法定义的确认边界返回；Promise 拒绝不代表外部副作用不存在。 */
-  cancel(context: CommandContext, ticketId: Id, request: CancelRequest): Promise<TicketView>;
+  end(context: CommandContext, ticketId: Id, request: ConsumerTicketEndRequest): Promise<ConsumerTicketView>;
   /** 限定范围的管理员撤销；版本或 generation 冲突拒绝，不能冒充消费者归还。
    * @param context 可信应用上下文；不接受请求体自报身份。
    * @param ticketId 关联租客 Ticket 标识。

@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { Inspection, ProvisionPlan } from "@hitchlet/execution-contract";
-import { validateExecutionInspection } from "../src/inspection.js";
+import { validateExecutionInspection } from "@hitchlet/execution-engine";
 
 const identity: ProvisionPlan["identity"] = {
     installationId: "installation",

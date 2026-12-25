@@ -45,7 +45,7 @@ export function matchesToolRootSource(
     posix.basename(posix.dirname(source)) === "allocations"
   );
 }
-export function containerToolRootMount(source: string) {
+function containerToolRootMount(source: string) {
   return {
     Type: "bind",
     Source: source,

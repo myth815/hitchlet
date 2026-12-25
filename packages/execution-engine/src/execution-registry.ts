@@ -85,7 +85,7 @@ export function isExecutionMode(mode: unknown): mode is ExecutionMode
 
 /**
  * Checks whether new side effects may use the selected execution mode.
- * @param selection - Configured modes, or undefined for legacy direct compositions.
+ * @param selection - Configured modes, or undefined for an unrestricted catalog preview.
  * @param mode - Mode recorded in the frozen plan.
  * @returns Whether new provisioning effects are enabled.
  */
@@ -94,7 +94,7 @@ export function executionEnabled(
     mode: unknown,
 ): boolean
 {
-    // Undefined preserves existing direct test/service composition behaviour.
+    // Catalog previews include registered providers even when execution is disabled.
     if (selection === undefined)
     {
         return true;

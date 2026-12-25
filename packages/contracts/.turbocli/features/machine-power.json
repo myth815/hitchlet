@@ -1,14 +1,16 @@
 {
   "id": "machine-power",
   "writeSet": {
-    "implementation": ["src/power.ts", "src/power-execution.ts"],
+    "implementation": ["src/energy.ts", "src/smart-plugs.ts"],
     "tests": ["test/power.test.ts"],
     "assets": []
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/contracts test test/power.test.ts" },
     {
-      "command": "pnpm --filter @hitchlet/backend test test/power-execution.test.ts"
+      "command": "pnpm --filter @hitchlet/contracts test test/power.test.ts"
+    },
+    {
+      "command": "pnpm --filter @hitchlet/backend exec vitest run test/device-power.test.ts test/allocation-power.test.ts test/plug.test.ts"
     }
   ]
 }

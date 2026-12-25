@@ -9,7 +9,7 @@
         "scripts/**/*.mjs",
         "scripts/**/*.sh"
       ],
-      "tests": ["test/**/*.test.ts", "test/fixtures/**/*.json"],
+      "tests": ["test/**/*.test.ts", "test/fixtures/**/*.ps1"],
       "assets": [
         "package.json",
         "tsconfig.json",
@@ -30,7 +30,9 @@
       "src/vm-server.ts",
       "test/command-exec.test.ts",
       "test/diagnostic.test.ts",
-      "test/journal.test.ts"
+      "test/journal.test.ts",
+      "src/vm-stdio.ts",
+      "test/http-transport.test.ts"
     ],
     "projectLevel": [
       "src/main.ts",

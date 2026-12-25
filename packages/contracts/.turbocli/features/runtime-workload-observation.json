@@ -1,13 +1,19 @@
 {
   "id": "runtime-workload-observation",
   "writeSet": {
-    "implementation": ["src/runtime-workload.ts"],
-    "tests": [],
+    "implementation": [
+      "src/runtime-workload.ts",
+      "src/observation-execution.ts"
+    ],
+    "tests": ["test/system-profile.test.ts"],
     "assets": []
   },
   "testEntries": [
     {
       "command": "pnpm --filter @hitchlet/runtime-agent test test/workloads.test.ts test/workload-native.test.ts"
+    },
+    {
+      "command": "pnpm --filter @hitchlet/contracts exec vitest run test/system-profile.test.ts"
     }
   ]
 }

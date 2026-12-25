@@ -6,7 +6,12 @@
       "tests": ["test/**/*.ts", "src/**/*.typecheck.ts"],
       "assets": ["package.json", "tsconfig.json"]
     },
-    "shared": ["src/common.ts", "src/execution-diagnostic.ts"],
+    "shared": [
+      "src/common.ts",
+      "src/execution-diagnostic.ts",
+      "src/application-errors.ts",
+      "src/canonical-json.ts"
+    ],
     "projectLevel": [
       "src/index.ts",
       "src/public.ts",

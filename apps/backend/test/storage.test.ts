@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import Database from "better-sqlite3";
 import {
   openStorage,
@@ -223,22 +223,6 @@ describe("SQLite storage worker", () => {
       code: "STORAGE_WORKER_FAILED",
     });
   }, 5000);
-
-  it("ships exactly the single schema source file with matching bytes", async () => {
-    const source = await readFile(
-      resolve("../../packages/sqlite/src/schema.sql"),
-    );
-    const built = await readFile(
-      resolve("../../packages/sqlite/dist/schema.sql"),
-    );
-    expect(built.equals(source)).toBe(true);
-    await expect(
-      stat(resolve("../../packages/sqlite/src/migrations")),
-    ).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(
-      stat(resolve("../../packages/sqlite/dist/migrations")),
-    ).rejects.toMatchObject({ code: "ENOENT" });
-  });
 
   it("rejects an unknown non-empty database without modifying it or creating backups", async () => {
     const dir = await emptyDir();

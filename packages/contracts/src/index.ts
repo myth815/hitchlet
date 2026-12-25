@@ -33,10 +33,6 @@ export {
 export type { HealthResponse } from "./health.js";
 export type * from "./public.js";
 export {
-  consumerTicketContractHeader,
-  consumerTicketContractValue,
-} from "./consumer-ticket.js";
-export {
   AcquireRequestSchema,
   ResourceAmountsSchema,
   RequestedResourcesSchema,
@@ -47,8 +43,6 @@ export {
   AccessRequestSchema,
   RenewRequestSchema,
   AccessCommandRequestSchema,
-  ReleaseRequestSchema,
-  CancelRequestSchema,
   RevokeRequestSchema,
   AuthenticatedPrincipalSchema,
   PageQuerySchema,
@@ -95,7 +89,6 @@ export {
   ImageArtifactViewSchema,
   ImageVersionViewSchema,
   ImageSummaryPageSchema,
-  PreparedTicketCommandSchema,
   PreparedTicketAccessSchema,
   PublicSchemas,
   toPublicJsonSchema,

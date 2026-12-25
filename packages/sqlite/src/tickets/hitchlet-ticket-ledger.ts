@@ -222,8 +222,7 @@ export class SQLiteHitchletTicketLedger
   ): Promise<void> {
     const snapshot = await this.read(reference.ticketId);
     if (snapshot === undefined) {
-      await this.storage.batchTransaction(statements);
-      return;
+      throw new StorageError("STORAGE_CAS_FAILED", "Missing Foundation Ticket");
     }
     const ticket = new HitchletTicket(snapshot);
     try {
@@ -280,9 +279,7 @@ export class SQLiteHitchletTicketLedger
     const snapshot: HitchletLeaseContract | undefined =
       await this.read(ticketId);
     if (snapshot === undefined) {
-      // Older deployments can still have a physical Ticket without a Foundation contract.
-      await this.storage.batchTransaction(statements);
-      return;
+      throw new StorageError("STORAGE_CAS_FAILED", "Missing Foundation Ticket");
     }
     const ticket: HitchletTicket = new HitchletTicket(snapshot);
     const acceptance:

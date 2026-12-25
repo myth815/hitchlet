@@ -31,7 +31,7 @@ When waiting for capacity, the Ticket has `status: "pending"` and `progress: "qu
 
 Persist the original request and key in `onPrepared` to recover across process restarts. A rejected persistence callback prevents the write from being sent. Recover a lost application response by calling `acquire` with the original request and key. Recover a lost early-end response by calling `end` with the same Ticket ID and key, then read the original Ticket. A transport error can leave the result unknown. Use the same key and body when retrying.
 
-The client accepts a `fetch` override as its second constructor argument for existing callers, or a `SdkOptions` object for authentication and deterministic wait/fetch dependencies. Responses, requests, and saved prepared commands are validated against shared contracts before use.
+The second constructor argument is an optional `SdkOptions` object. Use `auth` for authentication and `fetch` to supply a transport. Responses, requests, and saved prepared commands are validated against shared contracts before use.
 
 Use `client.ticketCapabilities.getAccess()` to request access material. Save the prepared access command before sending and use `resumeAccess()` to recover the same generation and key after an unknown result.
 

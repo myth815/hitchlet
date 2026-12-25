@@ -12,8 +12,8 @@ import {
 } from "@hitchlet/resources/storage";
 import { expect, it } from "vitest";
 
-it("imports and uses all three resource subpaths without a backend", checkResourcePlans);
-it("requires resolved storage observations when replaying a real allocation", checkMountReplay);
+it("plans compute and freezes network and storage grants", checkResourcePlans);
+it("requires the stored mount facts for replay", checkMountReplay);
 
 /**
 
@@ -40,9 +40,13 @@ function checkResourcePlans(): void
         architecture: "amd64",
         requirements: {},
     });
-    expect(JSON.stringify(compute.artifact)).toBe(
-        '{"id":"image","ref":"ubuntu-template","digest":"fixture-digest","guestOS":"linux","architecture":"amd64"}',
-    );
+    expect(compute.artifact).toEqual({
+        id: "image",
+        ref: "ubuntu-template",
+        digest: "fixture-digest",
+        guestOS: "linux",
+        architecture: "amd64",
+    });
     expect(provisionLimitsMatch(compute.resources, {
         limits: { ...limits, scratchMiB: 900 },
         cpuEnforcement: "hard",
@@ -60,11 +64,19 @@ function checkResourcePlans(): void
         nextGrantId: networkGrantId,
     };
     const network: ProvisionNetwork = decodeProvisionNetwork(freezeNetworkGrant(networkSelection), "hyperv_nat");
-    expect(JSON.stringify(network)).toBe(
-        '{"grantId":"net-grant","revisionId":"net-rev","frozenPlatformDenyRevisionId":"deny-rev","platformDenyRevisionId":"deny-rev",' +
-        '"mode":"trusted_nat","ipv6":"not_enforced","allowedEgress":[],"allowedIngressSourceCidrs":[],"managementDenyRules":[],' +
-        '"enforcement":"hyperv_nat","verificationRequired":false}',
-    );
+    expect(network).toEqual({
+        grantId: "net-grant",
+        revisionId: "net-rev",
+        frozenPlatformDenyRevisionId: "deny-rev",
+        platformDenyRevisionId: "deny-rev",
+        mode: "trusted_nat",
+        ipv6: "not_enforced",
+        allowedEgress: [],
+        allowedIngressSourceCidrs: [],
+        managementDenyRules: [],
+        enforcement: "hyperv_nat",
+        verificationRequired: false,
+    });
 
     const grant: StorageGrantSelection = freezeStorageGrant({
         storageProfileId: "storage",
@@ -78,37 +90,50 @@ function checkResourcePlans(): void
         secretVersionRef: null,
     }, storageGrantId);
     const bindings: FrozenStorageBinding[] = frozenStorageBindings([grant]);
-    expect(JSON.stringify(bindings)).toBe(
-        '[{"grantId":"mount-grant","grantRevision":1,"storageProfileRevisionId":"storage-rev","protocol":"local",' +
-        '"authorizedSubpath":"work/project","mountPath":"/mnt/source","mode":"read_only","approvedSourceRef":"/data","secretVersionRef":null}]',
-    );
-    const initial: ResolvedStorageMount[] = decodeProvisionMounts(bindings, false);
-    expect(initial).toHaveLength(1);
-    expect(restoreProvisionMounts(initial, bindings, true)).toBe(initial);
+    expect(bindings).toEqual([{
+        grantId: "mount-grant",
+        grantRevision: 1,
+        storageProfileRevisionId: "storage-rev",
+        protocol: "local",
+        authorizedSubpath: "work/project",
+        mountPath: "/mnt/source",
+        mode: "read_only",
+        approvedSourceRef: "/data",
+        secretVersionRef: null,
+    }]);
+    const initial: ResolvedStorageMount[] = decodeProvisionMounts(bindings);
+    expect(restoreProvisionMounts(initial)).toEqual(initial);
 
     const mount: ResolvedStorageMount = initial[0]!;
     const observed: ResolvedStorageMount = { ...mount, resolvedSourceRef: "/data/work/project", sourceValidationEvidenceId: "runtime-observation" };
-    expect(restoreProvisionMounts(initial, [observed], false)).toEqual([observed]);
+    expect(restoreProvisionMounts([observed])).toEqual([observed]);
 }
 
 /**
-
- * Verifies that real allocations require observations while Simulator snapshots can retain provisional sources.
-
+ * Rejects a frozen grant or missing binding in place of the resolved contract.
  */
 function checkMountReplay(): void
 {
-    expect(readRealMountsWithoutObservation).toThrow("Real runtime mount evidence missing");
-    expect(restoreProvisionMounts([], [{ approvedSourceRef: "/data" }], true)).toEqual([]);
+    expect(readMissingMounts).toThrow("Bound mount facts missing");
+    expect(readUnresolvedMounts).toThrow();
 }
 
 /**
- * Replays a real allocation from a snapshot that never recorded a resolved source.
- * @returns The restored bindings if the invalid snapshot is accepted.
+ * Reads a missing mount list.
+ * @returns Resolved bindings if the invalid snapshot is accepted.
  */
-function readRealMountsWithoutObservation(): ResolvedStorageMount[]
+function readMissingMounts(): ResolvedStorageMount[]
 {
-    return restoreProvisionMounts([], [{ approvedSourceRef: "/data" }], false);
+    return restoreProvisionMounts(undefined);
+}
+
+/**
+ * Replays a grant that never recorded a resolved source.
+ * @returns Resolved bindings if the invalid snapshot is accepted.
+ */
+function readUnresolvedMounts(): ResolvedStorageMount[]
+{
+    return restoreProvisionMounts([{ approvedSourceRef: "/data" }]);
 }
 
 /**

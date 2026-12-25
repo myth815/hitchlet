@@ -1,15 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ComputeClientError } from "../src/index.js";
-import { LegacyFixtureClient as HitchletClient } from "./fixtures/legacy-client.js";
+import { ComputeClientError, HitchletClient } from "../src/index.js";
 import { HttpTransport } from "../src/transport.js";
-import type { PreparedTicketCommand } from "@hitchlet/contracts/public";
+import type { PreparedTicketAccess } from "@hitchlet/contracts/public";
 
-const command: PreparedTicketCommand = {
+const command: PreparedTicketAccess = {
   schemaVersion: 1,
-  kind: "renew",
+  kind: "access",
   ticketId: "00000000-0000-4000-8000-000000000001",
-  idempotencyKey: "review-renewal",
-  request: { generation: 1, expectedLeaseVersion: 2 },
+  idempotencyKey: "review-access",
+  request: { generation: 1 },
 };
 
 afterEach(() => vi.restoreAllMocks());
@@ -53,13 +52,13 @@ describe("independent SDK protocol review", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it("preserves an ordinary 409 API error without preparing a new renewal", async () => {
+  it("preserves an ordinary 409 API error without preparing a new access request", async () => {
     const fetcher = vi.fn(async () =>
       Response.json(
         {
           error: {
-            code: "renewal_in_progress",
-            message: "A proposal is already pending.",
+            code: "access_material_unavailable",
+            message: "Access material unavailable.",
             details: {},
             retryable: false,
             requestId: "00000000-0000-4000-8000-000000000002",
@@ -69,8 +68,10 @@ describe("independent SDK protocol review", () => {
       ),
     );
     const client = new HitchletClient("http://localhost", { fetch: fetcher });
-    await expect(client.legacyTickets.resume(command)).rejects.toMatchObject({
-      code: "renewal_in_progress",
+    await expect(
+      client.ticketCapabilities.resumeAccess(command),
+    ).rejects.toMatchObject({
+      code: "access_material_unavailable",
       statusCode: 409,
       recovery: { command, idempotencyKey: command.idempotencyKey },
     });

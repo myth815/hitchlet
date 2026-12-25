@@ -93,7 +93,7 @@ export function consumerTicketApplication(
         command.request,
         (value: unknown): ConsumerAcquireReceipt =>
           parseResponse(ConsumerAcquireReceiptSchema, value),
-        { command, key: command.idempotencyKey, ticketContract: "consumer" },
+        { command, key: command.idempotencyKey },
       );
       if (receipt.idempotencyKey !== command.idempotencyKey) {
         throw new ComputeClientError({
@@ -122,7 +122,6 @@ export function consumerTicketApplication(
           command,
           key: command.idempotencyKey,
           keyOnRead: true,
-          ticketContract: "consumer",
         },
       );
       return readDecision(decision, command, requestHash);
@@ -141,7 +140,7 @@ export function consumerTicketApplication(
         command.request,
         (value: unknown): AcquireDecision =>
           parseResponse(AcquireDecisionSchema, value),
-        { command, key: command.idempotencyKey, ticketContract: "consumer" },
+        { command, key: command.idempotencyKey },
       );
       const verified: AcquireDecision = readDecision(
         decision,

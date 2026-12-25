@@ -7,7 +7,6 @@ import type {
   AcquireReceipt,
   AcquireRequest,
   AccessGrant,
-  PreparedTicketCommand,
   TicketListQuery,
   TicketSummary,
   TicketView,
@@ -31,12 +30,6 @@ import type {
   ToolPackUnmountReceipt,
 } from "./tool-pack.js";
 import type { AcquireDecision } from "./ticket-acquisition.js";
-
-/** Header used to select the consumer workflow contract during migration. */
-export const consumerTicketContractHeader: string = "hitchlet-ticket-contract";
-
-/** Header value for the four consumer workflow operations. */
-export const consumerTicketContractValue: string = "consumer";
 
 /** Progress a consumer can act on. */
 export type ConsumerTicketStatus =
@@ -201,10 +194,20 @@ export interface TicketEvidenceClient {
 }
 
 /** A prepared access request frozen to its original environment generation. */
-export type PreparedTicketAccess = Extract<
-  PreparedTicketCommand,
-  { kind: "access" }
->;
+export interface PreparedTicketAccess {
+  /** Version of the persisted access request. */
+  readonly schemaVersion: 1;
+  /** Identifies the access operation. */
+  readonly kind: "access";
+  /** Stable key for replaying the original request. */
+  readonly idempotencyKey: string;
+  /** Ticket whose environment is accessed. */
+  readonly ticketId: Id;
+  /** Original lease observed when preparing the request. */
+  readonly leaseId?: Id | undefined;
+  /** Original allocation generation. */
+  readonly request: { readonly generation: number };
+}
 
 /** Durable request options for issuing access to a current environment. */
 export interface TicketAccessOptions {

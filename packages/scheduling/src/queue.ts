@@ -236,7 +236,7 @@ function collect(reasons: Set<string>, additions: readonly string[]): void
  * @param right - Later candidate.
  * @returns A stable ordering with no change for ties.
  */
-export function comparePowerPreference(left: PlacementCandidate, right: PlacementCandidate): number
+function comparePowerPreference(left: PlacementCandidate, right: PlacementCandidate): number
 {
     return Number(Boolean(left.standby)) - Number(Boolean(right.standby))
         || Number(Boolean(left.wakeForDemand)) - Number(Boolean(right.wakeForDemand));

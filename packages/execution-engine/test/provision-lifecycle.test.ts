@@ -4,7 +4,7 @@ import {
     executeProvisionLifecycle,
     type ProvisionLifecycleFacts,
     type ProvisionLifecycleEffects,
-} from "../src/provision-lifecycle.js";
+} from "@hitchlet/execution-engine";
 
 const identity: ProvisionPlan["identity"] = {
     installationId: "installation",

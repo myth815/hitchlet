@@ -97,16 +97,16 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         }
     }
 
-    const legacy: ResourceContract["limit"] | undefined = source.limits;
-    if (legacy && (source.cpuLimitMillis !== undefined || source.memoryLimitMiB !== undefined))
+    const executionCaps: ResourceContract["limit"] | undefined = source.limits;
+    if (executionCaps && (source.cpuLimitMillis !== undefined || source.memoryLimitMiB !== undefined))
     {
-        throw new RangeError("Choose either legacy execution limits or flat resource limits");
+        throw new RangeError("Choose either explicit execution caps or flat resource limits");
     }
-    if (legacy)
+    if (executionCaps)
     {
-        checkLegacyLimits(legacy);
+        checkExecutionCaps(executionCaps);
     }
-    const cpuLimit: number = source.cpuLimitMillis ?? legacy?.cpuMillis ?? source.cpuMillis;
+    const cpuLimit: number = source.cpuLimitMillis ?? executionCaps?.cpuMillis ?? source.cpuMillis;
     const memoryCeiling: number = source.memoryLimitMiB ?? source.memoryMiB;
     if (cpuLimit < source.cpuMillis)
     {
@@ -126,7 +126,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
             field: "resources.memoryLimitMiB", reason: "above_maximum", requested: memoryCeiling, limit: context.resourceMaximums.memoryMiB,
         });
     }
-    const elastic: boolean = !legacy && (cpuLimit !== source.cpuMillis || memoryCeiling !== source.memoryMiB);
+    const elastic: boolean = !executionCaps && (cpuLimit !== source.cpuMillis || memoryCeiling !== source.memoryMiB);
     if (elastic && (kind !== "container" || !providers.includes("docker")))
     {
         throw new NoMatchingEnvironmentError();
@@ -149,7 +149,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
             memoryMiB: source.memoryMiB,
             scratchMiB: source.scratchMiB,
         },
-        limit: legacy ? { ...legacy } : {
+        limit: executionCaps ? { ...executionCaps } : {
             cpuMillis: cpuLimit,
             memoryMiB: source.memoryMiB,
             scratchMiB: source.scratchMiB,
@@ -196,10 +196,10 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
     };
 
     /**
-     * Preserves validation and execution caps for the recorded legacy request shape.
-     * @param limits - Legacy resource limit fields supplied with the request.
+     * Checks explicit execution caps against the reservation and consumer quota.
+     * @param limits - Execution caps supplied together in resources.limits.
      */
-    function checkLegacyLimits(limits: ResourceContract["limit"]): void
+    function checkExecutionCaps(limits: ResourceContract["limit"]): void
     {
         for (const key of ["cpuMillis", "memoryMiB", "scratchMiB"] as const)
         {

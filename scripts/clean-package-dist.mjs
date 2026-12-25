@@ -29,5 +29,6 @@ if (!packageDirectory) {
     process.exitCode = 1;
   } else {
     rmSync(resolve(expectedCwd, "dist"), { recursive: true, force: true });
+    rmSync(resolve(expectedCwd, "tsconfig.tsbuildinfo"), { force: true });
   }
 }

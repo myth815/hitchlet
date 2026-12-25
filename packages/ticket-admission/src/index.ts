@@ -1,5 +1,4 @@
 export {
-    prepareAdmission,
     RequestAdmission,
     type AcquireOptions,
     type AcquirePreview,
@@ -10,7 +9,6 @@ export {
     type AdmissionCommitFacts,
     type AdmissionCommitOutcome,
     type AdmissionFactsPort,
-    type AdmissionPreparationOptions,
     type ConsumerAdmissionFacts,
     type DirectoryAdmissionFact,
     type ImageAdmissionFacts,

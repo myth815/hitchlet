@@ -7,5 +7,88 @@
     "rootDir": "src",
     "types": ["node"]
   },
-  "include": ["src"]
+  "include": ["src"],
+  "references": [
+    {
+      "path": "../../packages/access"
+    },
+    {
+      "path": "../../packages/audit"
+    },
+    {
+      "path": "../../packages/capacity"
+    },
+    {
+      "path": "../../packages/contracts"
+    },
+    {
+      "path": "../../packages/device-remote"
+    },
+    {
+      "path": "../../packages/device-session"
+    },
+    {
+      "path": "../../packages/environment-lifecycle"
+    },
+    {
+      "path": "../../packages/environments"
+    },
+    {
+      "path": "../../packages/execution-contract"
+    },
+    {
+      "path": "../../packages/execution-engine"
+    },
+    {
+      "path": "../../packages/identity"
+    },
+    {
+      "path": "../../packages/images"
+    },
+    {
+      "path": "../../packages/inventory"
+    },
+    {
+      "path": "../../packages/lease-remote"
+    },
+    {
+      "path": "../../packages/leases"
+    },
+    {
+      "path": "../../packages/maintenance"
+    },
+    {
+      "path": "../../packages/power-control"
+    },
+    {
+      "path": "../../packages/provider-docker"
+    },
+    {
+      "path": "../../packages/provider-hyperv"
+    },
+    {
+      "path": "../../packages/provider-ssh"
+    },
+    {
+      "path": "../../packages/provider-tart"
+    },
+    {
+      "path": "../../packages/resources"
+    },
+    {
+      "path": "../../packages/runtime-client"
+    },
+    {
+      "path": "../../packages/sqlite"
+    },
+    {
+      "path": "../../packages/ticket-admission"
+    },
+    {
+      "path": "../../packages/tickets"
+    },
+    {
+      "path": "../../packages/tooling"
+    }
+  ]
 }

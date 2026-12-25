@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { buildProvisionPlan, type ProvisionPlanningFacts } from "../src/provision-planning.js";
+import { buildProvisionPlan, type ProvisionPlanningFacts } from "@hitchlet/execution-engine";
 
 const amounts: ProvisionPlanningFacts["compute"]["resources"]["request"] = { cpuMillis: 1000, memoryMiB: 512, scratchMiB: 0 };
 

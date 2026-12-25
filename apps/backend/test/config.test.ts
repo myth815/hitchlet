@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { loadConfig, redact } from "../src/bootstrap/config.js";
+import { loadConfig } from "../src/bootstrap/config.js";
+import { redact } from "../src/entrypoints/http/app.js";
 describe("configuration", () => {
   it("requires a data directory", () => {
     expect(() => loadConfig({})).toThrow(/DATA_DIR/);

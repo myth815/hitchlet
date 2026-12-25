@@ -161,7 +161,6 @@ function harness(
     initialPhase?: "ready" | "queued";
     initiallyAuthenticated?: boolean;
     catalogTarget?: boolean;
-    beforeEnvironment?: () => Promise<void>;
     beforeLogout?: () => Promise<void>;
     beforeMe?: () => Promise<void>;
     beforeIssueCredential?: (request: number) => Promise<void>;
@@ -540,7 +539,6 @@ function harness(
         storage: [{ mountPath: "/workspace", mode: "read_write" }],
       };
       if (url.pathname !== "/v1/environments") {
-        await options.beforeEnvironment?.();
         return response(environment);
       }
       return response({
@@ -555,10 +553,7 @@ function harness(
       currentTicket = ticket("queued", null);
       return response(
         {
-          ticket:
-            headers.get("hitchlet-ticket-contract") === "legacy"
-              ? currentTicket
-              : publicTicket(currentTicket),
+          ticket: publicTicket(currentTicket),
           idempotencyKey: headers.get("Idempotency-Key"),
         },
         202,
@@ -584,11 +579,7 @@ function harness(
     ) {
       if (currentTicket.phase === "releasing" && releasingPolls++ > 0)
         currentTicket = ticket("released", at);
-      return response(
-        headers.get("hitchlet-ticket-contract") === "legacy"
-          ? currentTicket
-          : publicTicket(currentTicket),
-      );
+      return response(publicTicket(currentTicket));
     }
     if (
       options.otherTicketId &&
@@ -771,11 +762,10 @@ describe("consumer console", () => {
     ).toHaveLength(1);
   });
 
-  it("opens the original Ticket and its inline storage from a renter's old environment link", async () => {
+  it("shows inline storage on a renter's Ticket and redirects unauthorized topology links", async () => {
     const h = harness({ initialTicket: true });
-    const environmentHref = `/environments/${ids.environment}`;
     const ticketHref = `/tickets/${ids.ticket}`;
-    const element = await mount(h.client, environmentHref);
+    const element = await mount(h.client, ticketHref);
     await enter(element, "粘贴一次性显示的 token", "token");
     await submit(element, ".login-card form");
     expect(location.pathname).toBe(ticketHref);
@@ -801,39 +791,6 @@ describe("consumer console", () => {
         ({ method, url }) => method !== "GET" && url.startsWith("/v1/tickets"),
       ),
     ).toHaveLength(0);
-  });
-
-  it("keeps the current Ticket after a delayed legacy environment lookup completes", async () => {
-    const otherTicketId = "00000000-0000-4000-8000-000000000016";
-    let finishEnvironment!: () => void;
-    const h = harness({
-      initialTicket: true,
-      otherTicketId,
-      beforeEnvironment: () =>
-        new Promise<void>((resolve) => {
-          finishEnvironment = resolve;
-        }),
-    });
-    const element = await mount(h.client, `/environments/${ids.environment}`);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
-    expect(finishEnvironment).toBeTypeOf("function");
-
-    await act(async () => {
-      history.pushState(null, "", `/tickets/${otherTicketId}`);
-      window.dispatchEvent(new PopStateEvent("popstate"));
-    });
-    expect(
-      element.querySelector(`[data-ticket-id='${otherTicketId}']`),
-    ).not.toBeNull();
-    await act(async () => finishEnvironment());
-    expect(location.pathname).toBe(`/tickets/${otherTicketId}`);
-    expect(
-      element.querySelector(`[data-ticket-id='${otherTicketId}']`),
-    ).not.toBeNull();
-    expect(
-      element.querySelector(`[data-environment-id='${ids.environment}']`),
-    ).toBeNull();
   });
 
   it("opens the resource canvas for a restored administrator and retains environment and Ticket links", async () => {

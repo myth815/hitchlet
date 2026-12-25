@@ -13,8 +13,9 @@ import type {
   ReadyTicketView,
   RenewReceipt,
   TicketView,
-  PreparedTicketCommand,
-  TicketCommandResult,
+  PreparedTicketAccess,
+  PreparedConsumerAcquireCommand,
+  PreparedConsumerEndCommand,
 } from './public';
 import type { Allocation, AllocationOwner, OwnedResourceRef, RuntimeIdentity, Consumer, ConsumerAuthorization, FrozenStorageGrant, NetworkDestination } from './domain';
 import type { AcceptedLeaseRequest, EventCursor, ResourceEvent } from './public';
@@ -141,10 +142,10 @@ type InterimReplyHasNoOutput = Assert<Equal<Extract<AgentCommandResult<AgentComm
 type NativeActionsHaveAllResults = Assert<Equal<keyof NativeProviderPayloads, keyof NativeProviderResults>>;
 type ControlActionsHaveAllResults = Assert<Equal<AgentControlCommand['kind'] | DockerNetworkCommand['kind'], keyof ControlCommandResults>>;
 type CreateWireHasAllocationContext = Assert<Equal<Extract<NativeProviderCommand, { action: 'create' }>['operation'], AllocationOperationIdentity>>;
-type SavedRenewal = Extract<PreparedTicketCommand, { kind: 'renew' }>;
-type SavedRenewalHasOriginalVersion = Assert<Equal<SavedRenewal['request']['expectedLeaseVersion'], number>>;
-type SavedRenewalHasNoToken = Assert<Not<Extends<'token', keyof SavedRenewal>>>;
-type ResumeKeepsConfirmedReturn = Assert<Equal<TicketCommandResult<SavedRenewal>, RenewReceipt>>;
+type SavedAcquireHasOriginalRequest = Assert<Equal<PreparedConsumerAcquireCommand['request'], AcquireRequest>>;
+type SavedEndHasTicket = Assert<Equal<PreparedConsumerEndCommand['ticketId'], string>>;
+type SavedAccessHasGeneration = Assert<Equal<PreparedTicketAccess['request']['generation'], number>>;
+type SavedCommandHasNoToken = Assert<Not<Extends<'token', keyof Public.RecoverableTicketCommand>>>;
 type FrozenTtlLimitIsPresent = Assert<Equal<AcceptedLeaseRequest['maximumTtlSeconds'], number>>;
 type ConsumerScopeIsExplicit = Assert<Equal<Consumer['authorization'], ConsumerAuthorization>>;
 type ScopeMayExplicitlyDenyAll = Assert<Extends<readonly [], ConsumerAuthorization['nodeIds']>>;

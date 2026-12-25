@@ -6,7 +6,7 @@
       "src/hyperv-*.ts",
       "src/drivers/hyperv*.ps1"
     ],
-    "tests": ["test/hyperv-*.test.ts"],
+    "tests": ["test/hyperv-*.test.ts", "test/fixtures/hyperv-thumbnail.ps1"],
     "assets": []
   },
   "testEntries": [

@@ -28,26 +28,26 @@ it("rechecks authorization after preparation and before attaching", checkRevocat
 it("checks the lease again after Runtime credentials become available", checkRevocationBeforeDispatch);
 it("rejects a mount when the lease is revoked before confirmation", checkRevocationBeforeConfirmation);
 
-it.each(["arm64", "amd64"])("uses the frozen %s release for the workload instead of the legacy digest", async architecture =>
+it.each(["arm64", "amd64"])("uses the frozen %s release for the workload instead of the configured digest", async architecture =>
 {
     const workload: ToolPackRuntimeTarget = { ...target, nodeId: architecture };
     const store: TestActivationStore = new TestActivationStore(false, workload);
     const attach: Mock<AttachToolPackAtRuntime> = vi.fn<AttachToolPackAtRuntime>().mockResolvedValue(undefined);
     const digest: string = architecture === "arm64" ? "arm-release" : "x86-release";
     const resolve: Mock<ResolveToolPackAtRuntime> = vi.fn<ResolveToolPackAtRuntime>().mockResolvedValue({ managed: true, digest });
-    const toolkit: ToolPackActivations = createActivations(store, "legacy-release", attach, resolve);
+    const toolkit: ToolPackActivations = createActivations(store, "configured-release", attach, resolve);
     const result: ToolPackMountReceipt = await toolkit.mount("consumer", "ticket", "git", "same-request", lease);
     expect(resolve).toHaveBeenCalledWith(workload, "git", expect.any(Function));
     expect(attach).toHaveBeenCalledWith(workload, digest, "mount-operation", "git", expect.any(Function));
     expect(result.digest).toBe(digest);
 });
 
-it("rejects a missing managed release even when a legacy digest exists", async () =>
+it("rejects a missing managed release even when a configured digest exists", async () =>
 {
     const store: TestActivationStore = new TestActivationStore();
     const attach: Mock<AttachToolPackAtRuntime> = vi.fn<AttachToolPackAtRuntime>();
     const resolve: ResolveToolPackAtRuntime = async () => ({ managed: true, digest: null });
-    const toolkit: ToolPackActivations = createActivations(store, "legacy-release", attach, resolve);
+    const toolkit: ToolPackActivations = createActivations(store, "configured-release", attach, resolve);
     await expect(toolkit.mount("consumer", "ticket", "git", "same-request", lease)).rejects.toMatchObject({ code: "tool_pack_unsupported" });
     expect(attach).not.toHaveBeenCalled();
 });

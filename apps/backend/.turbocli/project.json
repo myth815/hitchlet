@@ -9,7 +9,16 @@
     "shared": [
       "src/entrypoints/http/requests.ts",
       "src/entrypoints/http/http-authenticator.ts",
-      "src/bootstrap/providers/operation-worker.ts"
+      "src/bootstrap/providers/operation-worker.ts",
+      "src/bootstrap/providers/hyperv/hyperv-console.ts",
+      "src/bootstrap/providers/runtime/device-vm-runtime.ts",
+      "src/bootstrap/providers/runtime/docker-connections.ts",
+      "src/bootstrap/providers/runtime/recovery-control.ts",
+      "src/entrypoints/http/tickets/cleanup-proof-route.ts",
+      "src/entrypoints/http/tickets/ready-inventory-route.ts",
+      "test/d05-review.test.ts",
+      "test/maintenance-holds.test.ts",
+      "test/ticket-proof-provider-integration.test.ts"
     ],
     "projectLevel": [
       "src/bootstrap/app.ts",
@@ -30,7 +39,8 @@
       "src/bootstrap/sqlite/serving.ts",
       "src/bootstrap/sqlite/application.ts",
       "src/entrypoints/http/app.ts",
-      "src/cli/init-admin.ts"
+      "src/server.ts",
+      "README.md"
     ],
     "exclude": []
   }

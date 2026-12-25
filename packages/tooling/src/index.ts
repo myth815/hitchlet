@@ -57,7 +57,7 @@ export interface ToolUnmountOperation
 /** The release selection offered by the frozen workload. */
 export type ToolPackReleaseResolution =
     | {
-        /** Legacy tool mounts consult the Controller's configured digest. */
+        /** Without a managed session the Controller selects its configured digest. */
         readonly managed: false;
     }
     | {
@@ -72,7 +72,7 @@ export type ToolPackReleaseResolution =
  * @param target - Authorized running workload.
  * @param toolId - Tool allowed by the frozen session.
  * @param revalidate - Checks the same Lease and workload before sending.
- * @returns The session's selection or its legacy capability.
+ * @returns The session's selection or a request to use the Controller registry.
  */
 export type ResolveToolPackAtRuntime = (
     target: ToolPackRuntimeTarget,
@@ -96,9 +96,9 @@ export interface ToolActivationRequest extends ToolPackMountRequest
 /** Owner, tool, and generation shared by both activation paths. */
 export type ToolActivationSubject = Omit<ToolActivationRequest, "key">;
 
-/** An exact unmount is journaled against the mount itself. Legacy calls also carry a replay key. */
+/** An exact unmount is journaled against the mount itself. A keyed unmount also carries a replay key. */
 export type ToolDeactivationRequest = ToolActivationSubject & ToolPackUnmountRequest & {
-    /** Optional client-assigned idempotency key for the legacy endpoint. */
+    /** Client-assigned idempotency key for a body-based unmount. */
     readonly key?: string;
 };
 

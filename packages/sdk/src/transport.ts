@@ -1,6 +1,5 @@
 import {
   ApiErrorResponseSchema,
-  consumerTicketContractHeader,
   type ApiErrorResponse,
   type ResourceEvent,
 } from "@hitchlet/contracts";
@@ -42,8 +41,6 @@ export type { RecoveryReference } from "./recovery.js";
 
 export interface SdkRuntime {
   readonly fetch?: typeof fetch;
-  readonly now?: () => number;
-  readonly sleep?: (milliseconds: number) => Promise<void>;
 }
 
 export interface SdkOptions extends SdkRuntime {
@@ -58,15 +55,12 @@ export interface SdkOptions extends SdkRuntime {
 export interface RequestContext {
   /** Binary source publication with metadata separated from the streamed body. */
   readonly artifactUpload?: { readonly file: Blob; readonly metadata: string };
-  /** Selects the consumer Ticket representation; the isolated legacy fixture defaults to legacy when omitted. */
-  readonly ticketContract?: "consumer";
   /** Quoted numeric version required by the controller for immutable-revision activation. */
   readonly expectedVersion?: number;
   readonly command?: RecoverableTicketCommand;
   /** Original grant eligible for keyed recovery and a durable admission rejection. */
   readonly preparedDelegation?: PreparedTicketDelegation;
   readonly ticketId?: string;
-  readonly renewalId?: string;
   readonly key?: string;
   /** Send the original Idempotency-Key on a read-only receipt lookup. */
   readonly keyOnRead?: boolean;
@@ -78,8 +72,6 @@ export interface RequestContext {
   readonly allowEmptyResponse?: boolean;
   /** Disable retry for credential-sensitive endpoints. */
   readonly retry?: boolean;
-  /** Permit parsing a contractually defined non-success body, such as the isolated renewal outcome. */
-  readonly acceptedStatuses?: readonly number[];
   /** Bounds local network waiting; abort does not undo a write already accepted by the server. */
   readonly timeoutMilliseconds?: number;
   readonly isCancelled?: () => boolean;
@@ -87,8 +79,6 @@ export interface RequestContext {
 
 export class HttpTransport {
   readonly baseUrl: URL;
-  readonly now: () => number;
-  readonly sleep: (milliseconds: number) => Promise<void>;
   private readonly fetcher: typeof fetch;
 
   constructor(
@@ -97,10 +87,6 @@ export class HttpTransport {
   ) {
     this.baseUrl = new URL(baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
     this.fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.now = options.now ?? Date.now;
-    this.sleep =
-      options.sleep ??
-      ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   async request<T>(
@@ -116,13 +102,9 @@ export class HttpTransport {
       command: context.command,
       preparedDelegation: context.preparedDelegation,
       ticketId: context.ticketId,
-      renewalId: context.renewalId,
       idempotencyKey: context.key,
     });
     const headers = new Headers({ Accept: "application/json" });
-    if (context.ticketContract !== undefined) {
-      headers.set(consumerTicketContractHeader, context.ticketContract);
-    }
     if (context.expectedVersion !== undefined) {
       if (
         !Number.isSafeInteger(context.expectedVersion) ||
@@ -349,15 +331,13 @@ export class HttpTransport {
           recovery,
         });
       }
-      if (!context.acceptedStatuses?.includes(response.status)) {
-        throw new ComputeClientError({
-          code: "HTTP_ERROR",
-          message: `The server returned HTTP ${response.status} with an invalid error body.`,
-          retryable: response.status >= 500,
-          recovery,
-          statusCode: response.status,
-        });
-      }
+      throw new ComputeClientError({
+        code: "HTTP_ERROR",
+        message: `The server returned HTTP ${response.status} with an invalid error body.`,
+        retryable: response.status >= 500,
+        recovery,
+        statusCode: response.status,
+      });
     }
     try {
       const value = parse(json, response);

@@ -1,8 +1,6 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 const fixture = vi.hoisted(() => ({ client: undefined as unknown }));
 vi.mock("ssh2", async (original) => {
@@ -60,12 +58,13 @@ function setup(os: "windows" | "linux" = "windows") {
   return { host, client, stream, input };
 }
 it("loads the compiled Hyper-V readiness port with native Node ESM", () => {
-  const url = pathToFileURL(
-    resolve("../../packages/provider-hyperv/dist/hyperv-ssh-readiness.js"),
-  ).href;
   const r = spawnSync(
     process.execPath,
-    ["--input-type=module", "-e", `await import(${JSON.stringify(url)})`],
+    [
+      "--input-type=module",
+      "-e",
+      'await import("@hitchlet/provider-hyperv/ssh-readiness")',
+    ],
     { encoding: "utf8" },
   );
   expect(r.status, r.stderr).toBe(0);

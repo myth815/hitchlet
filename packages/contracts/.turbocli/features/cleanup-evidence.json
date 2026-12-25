@@ -1,7 +1,11 @@
 {
   "id": "cleanup-evidence",
   "writeSet": {
-    "implementation": ["src/cleanup-proof.ts"],
+    "implementation": [
+      "src/cleanup-proof.ts",
+      "src/ticket-proof.ts",
+      "src/image-validation-cleanup.ts"
+    ],
     "tests": ["test/pre-ready-cleanup-proof.test.ts"],
     "assets": []
   },

@@ -10,7 +10,6 @@ export interface RecoveryReference {
   /** Original grant, including its key and target, when recovering a delegation. */
   readonly preparedDelegation?: PreparedTicketDelegation;
   readonly ticketId: string | null;
-  readonly renewalId: string | null;
   readonly idempotencyKey: string | null;
 }
 
@@ -18,7 +17,6 @@ export interface RecoveryReferenceInput {
   readonly command?: RecoverableTicketCommand | null | undefined;
   readonly preparedDelegation?: PreparedTicketDelegation | undefined;
   readonly ticketId?: string | null | undefined;
-  readonly renewalId?: string | null | undefined;
   readonly idempotencyKey?: string | null | undefined;
 }
 
@@ -36,7 +34,6 @@ export function createRecoveryReference(
       ? {}
       : { preparedDelegation: input.preparedDelegation }),
     ticketId: input.ticketId ?? null,
-    renewalId: input.renewalId ?? null,
     idempotencyKey: input.idempotencyKey ?? null,
   };
 }
@@ -75,7 +72,6 @@ export class ComputeClientError extends Error {
         ? {}
         : { preparedDelegation: args.recovery.preparedDelegation }),
       ticketId: args.recovery?.ticketId ?? null,
-      renewalId: args.recovery?.renewalId ?? null,
       idempotencyKey: args.recovery?.idempotencyKey ?? null,
     });
   }

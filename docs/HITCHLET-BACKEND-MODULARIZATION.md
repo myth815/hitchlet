@@ -10,7 +10,7 @@
 
 交付以隔离 Windows → Hyper-V Ubuntu → Docker → TurboCli 实机链路为主，并验证其余现有能力的受影响路径。公有云 Provider、函数服务、Windows VHDX 与其他新工具包格式使用本计划的资源和证据语义扩展，分别完成自身接入与验收。
 
-源码迁移从[当前后端索引](HITCHLET-BACKEND-MAP.md)、[票据模块](../apps/backend/src/tickets/README.md)和[混合云计划](HITCHLET-HYBRID-IMPLEMENTATION.md)接续。已有 [首次热挂载实机报告](HITCHLET-HYBRID-FIRST-LIVE-2026-12-06.md)、[托管 Ubuntu 与父子额度实机报告](HITCHLET-HYBRID-MANAGED-LIVE-2026-12-06.md)和[双身份前端验收](HITCHLET-FRONTEND-ACCEPTANCE-2026-12-06.md)。
+源码迁移从[当前后端索引](HITCHLET-BACKEND-MAP.md)、[票据模块](../packages/tickets/README.md)和[混合云计划](HITCHLET-HYBRID-IMPLEMENTATION.md)接续。已有 [首次热挂载实机报告](HITCHLET-HYBRID-FIRST-LIVE-2026-12-06.md)、[托管 Ubuntu 与父子额度实机报告](HITCHLET-HYBRID-MANAGED-LIVE-2026-12-06.md)和[双身份前端验收](HITCHLET-FRONTEND-ACCEPTANCE-2026-12-06.md)。
 
 ## 2. 目录与依赖
 
@@ -114,7 +114,7 @@ apps/backend/src/
 | `maintenance/holds`、`power`                          | `setHold`、`clearHold`、`planHostPower`、`executeHostPower`。覆盖人机共用、WSL 使用证据、维护排空和已有电源计划及执行。 | `MaintenanceChanged` 供准入和调度刷新。原生电源结果读回，活跃占用或证据未知按既有策略处理。              |
 | `maintenance/recovery`、`data-maintenance`            | `recoverControl`、`createBackup`、`verifyRestore`、`applyRetention`。管理控制权恢复、数据库备份/保留、磁盘及维护状态。  | 发布影响准入的 `MaintenanceChanged`。控制切换核原执行权，旧回执按原 epoch 和作用域读回或拒绝。           |
 | `audit/admin-actions`、`resource-history`、`evidence` | `recordAdminOutcome`、`listTimeline`、`readEvidence`。管理动作及幂等回执、资源历史和原始证据引用。                      | 关键审计和操作结果随业务事务提交。订阅用于读模型刷新。现有带保留周期的 `events` 支持历史/SSE。           |
-| `entrypoints/consumer-http`、`management-http`        | 解析四个租客动作、票内专项能力、管理环境与 Ticket、操作和诊断。通过 SDK 契约映射 HTTP/SSE。                             | 路由不派发业务事实。输出同一用例提交结果。租户、管理员和旧链接沿现有投影和权限路径。                     |
+| `entrypoints/consumer-http`、`management-http`        | 解析四个租客动作、票内专项能力、管理环境与 Ticket、操作和诊断。通过 SDK 契约映射 HTTP/SSE。                             | 路由不派发业务事实。输出同一用例提交结果。租户和管理员沿现有投影和权限路径。                             |
 | `entrypoints/agent-protocol`、`background`、`cli`     | Agent 接收与回执、后台定期扫描和 CLI 工具。输入 actor/agent 上下文和经过校验的请求。                                    | 后台用例通过装配层订阅，CLI、HTTP 和后台共用业务命令。                                                   |
 | `bootstrap/runtime`、`subscriptions` 和 `persistence` | 装配 Provider、Worker、模块、事件与 HTTP 生命周期。持久层管理连接、迁移、备份接口、数据化事务协议。                     | 按依赖顺序启动、首次对账后沿现有语义提供服务。进程退出释放订阅与 Worker。业务事件由各事实拥有者发布。    |
 
@@ -130,7 +130,7 @@ apps/backend/src/
 | 环境 → 契约       | 交付或回收证据指向同一分配、代次及相应操作 ID。Ticket 核有效期、授权及所处阶段，返回接受、阶段冲突或原回执。                                                                                                      |
 | 执行 → 各资源域   | 使用原 Operation/Allocation、代次和连接修订。资源域接收计算、网络或存储自己的类型化观测，返回已接收、重复或旧代次。环境只组合实际接收的证据。                                                                     |
 
-受理和阶段冲突经现有 API 错误映射返回。业务写入的版本与当前主体由负责模块裁决。接口参考 [消费者契约](../packages/contracts/src/consumer-ticket.ts)、[SDK](../packages/sdk/src/consumer-tickets.ts)及[原生执行契约](../apps/backend/src/execution/ports/execution-port.ts)。
+受理和阶段冲突经现有 API 错误映射返回。业务写入的版本与当前主体由负责模块裁决。接口参考 [消费者契约](../packages/contracts/src/consumer-ticket.ts)、[SDK](../packages/sdk/src/consumer-tickets.ts)及[原生执行契约](../packages/execution-contract/src/index.ts)。
 
 ## 4. 用例入口与事件接线
 
@@ -215,9 +215,10 @@ SQLite Worker 继续单写。用例提供类型化输入，各模块在自己的
 ```sh
 pnpm install --frozen-lockfile
 pnpm build
-pnpm --filter @hitchlet/backend exec vitest run test/foundation-lease.integration.test.ts test/foundation-ticket-store.test.ts test/lease-background.test.ts test/operation-store-integrity.test.ts
+pnpm --filter @hitchlet/backend exec vitest run test/foundation-lease.integration.test.ts test/lease-background.test.ts test/operation-store-integrity.test.ts
 pnpm --filter @hitchlet/backend exec vitest run test/hyperv-ubuntu-infrastructure.test.ts test/hyperv-provider.test.ts test/management.test.ts test/foundation-ledger-recall.test.ts
-pnpm --filter @hitchlet/runtime-agent exec vitest run test/tool-packs.test.ts
+pnpm --filter @hitchlet/sqlite exec vitest run test/foundation-ticket-store.test.ts
+pnpm --filter @hitchlet/runtime-agent exec vitest run test/tool-packs.test.ts test/runtime-host-egress.test.ts
 pnpm --filter @hitchlet/sdk exec vitest run test/client.test.ts
 pnpm format:check
 pnpm typecheck
@@ -233,7 +234,7 @@ pnpm test
 1. 记录 Hitchlet 与 TurboCli 候选 SHA 或写集摘要、SDK 构建来源、封存 Ubuntu 模板、无 IDE AMD64 镜像及工具包 digest。使用专用后端进程、SQLite、Runtime 和 Center 实例。配置目录、端口、凭据、镜像别名和挂载数据均为本轮独立资源。Windows 侧使用已验证 Hyper-V 模板与既有网络方案，保留正常使用策略。
 2. 从[现行运行手册](runbook.md)和[托管实机报告](HITCHLET-HYBRID-MANAGED-LIVE-2026-12-06.md)复用启动、版本核验与配置形状。Windows Runtime 用本轮命名空间和根目录。来宾使用原生 Linux `amd64` Docker 与 Portainer，核实 VM GUID、来宾事实和 Engine 身份的关联。预备独立工作区与用户目录。第一轮用已有验证的 glibc 制品组合和只读 ext4，验证 Linux Runtime 的传播、设备和挂载路径。
 3. 管理端用正式管理 SDK 或等价路由。通过 `PUT /v1/infrastructure/hyperv-ubuntu/{allocationId}` 创建，`GET` 查原分配，`PUT .../docker-runtime` 核验并登记子 Runtime，`POST .../release` 发起排空。复用[当前 SDK 管理入口](../packages/sdk/src/admin.ts)。
-4. TurboCli 走现有测试 Center 的 HTTPS、SDK 和真实 Worker。启用新版四动作消费者契约，核实 SDK 实际请求、版本协商、原票响应和 Worker 日志。Chrome 通过正常入口打开、关闭和重开 IDE，并在各自工作区读写探针。管理员与租客分别登录测试实例，覆盖环境和 Ticket 双向定位、跨归属拒绝、身份切换后旧订阅关闭。
+4. TurboCli 走现有测试 Center 的 HTTPS、SDK 和真实 Worker。启用新版四动作消费者契约，核实 SDK 实际请求、准备命令、原票响应和 Worker 日志。Chrome 通过正常入口打开、关闭和重开 IDE，并在各自工作区读写探针。管理员与租客分别登录测试实例，覆盖环境和 Ticket 双向定位、跨归属拒绝、身份切换后旧订阅关闭。
 5. 如果已有 Studio 证据目录，参考同级 `.hitchlet-foundation-artifacts/20261206-hyperv-managed.bdVwvVAL` 的 `controller/managed-flow.mjs`、`child-flow.mjs`、`capacity-proof.mjs` 和 `turbocli/executed-hybrid-live-browser.mjs`。它们是历史实测脚本。先核对旧路径、端口和目标资源，把所需入口明确换成本轮值，浏览器脚本在新隔离工作区运行。也可用现行 UI/SDK 完成同等读回。已有[脱敏证据](HITCHLET-HYBRID-MANAGED-EVIDENCE-2026-12-06.json)提供字段对照。
 
 ### 7.2 执行步骤与通过判据

@@ -8,7 +8,7 @@ import {
     type AdmissionCommitOutcome,
     type PreparedAdmission,
     type RequestAdmissionPort,
-} from "../src/index.js";
+} from "@hitchlet/ticket-admission";
 
 const request: AcquireRequest = {
     image: { versionId: "00000000-0000-4000-8000-000000000001" },

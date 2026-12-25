@@ -30,6 +30,7 @@ import type {
 import type {
   PreparedConsumerAcquireCommand,
   PreparedConsumerEndCommand,
+  PreparedTicketAccess,
   TicketCapabilityClient,
   TicketClient,
   TicketEvidenceClient,
@@ -318,14 +319,6 @@ export type RenewOutcome =
       readonly reasonCode: string;
     };
 
-/** 明确允许删除本次临时环境的归还请求；reclaimable 不能默认为 true。 */
-export interface ReleaseRequest {
-  /** 分配身份代次，续租和归还不递增。 */
-  readonly generation: number;
-  /** 消费者明确确认临时环境可删；必须字面量 true。 */
-  readonly reclaimable: true;
-}
-
 /** operator/admin 的主动撤销输入，必须校验对象范围、版本与理由。 */
 export interface RevokeRequest {
   /** 分配身份代次，续租和归还不递增。 */
@@ -376,12 +369,6 @@ export interface AccessGrant {
       };
 }
 
-/** 取消申请；尚未分配可直接终止，已产生资源必须走统一回收。 */
-export interface CancelRequest {
-  /** 非空、可审计的操作原因。 */
-  readonly reason?: string;
-}
-
 /** 申请的技术连接方式；平台只负责交付入口，不接收业务 shell 命令。 */
 export interface AccessRequest {
   /** 传输协议或连接协议的判别值。 */
@@ -403,7 +390,7 @@ export interface AcceptedAcquireRequest {
   readonly networkProfileId: Id;
   /** 对象或请求的判别种类。 */
   readonly kind: ResourceKind;
-  /** Explicit workload OS frozen at admission; absent on legacy or image-default requests. */
+  /** Explicit workload OS frozen at admission; absent when using the image default. */
   readonly guestOs?: HostOs;
   /** 可接受架构；省略表示授权目录中所有兼容架构，显式给值必须非空。 */
   readonly allowedArchitectures: NonEmptyReadonlyArray<Architecture>;
@@ -481,7 +468,7 @@ export interface TicketPlacementView {
   readonly architecture: Architecture;
   /** 本次固定使用的镜像制品标识。 */
   readonly imageArtifactId: Id;
-  /** Workload OS from the immutable artifact, independent of the host; absent on legacy servers. */
+  /** Workload OS from the immutable artifact, independent of the host. */
   readonly guestOs?: HostOs | undefined;
 }
 
@@ -497,7 +484,7 @@ export interface TicketHealthView {
 
 /** 等待原因和下一次检查提示；可匹配数量不构成容量预留承诺。 */
 export interface SchedulingView {
-  /** Unsupported environment vs compatible environment awaiting capacity/admission; absent on legacy servers. */
+  /** Unsupported environment vs compatible environment awaiting capacity/admission. */
   readonly availability?:
     | "unsupported"
     | "temporarily_unavailable"
@@ -638,34 +625,12 @@ export interface TicketListQuery extends PageQuery {
   readonly phase?: TicketState;
 }
 
-/** SDK 写入选项。可传持久幂等键恢复调用；省略时 SDK 为本次逻辑调用生成一次并在网络重试复用。 */
-export interface ClientWriteOptions {
-  /** 一次逻辑写入的持久键，网络重试复用；不同意图必须换键。 */
-  readonly idempotencyKey?: string;
-  /** 第一次网络发送前等待此回调成功。需要跨进程恢复时在这里持久化不可变请求；回调失败不发送。 */
-  readonly onPrepared?: (command: PreparedTicketCommand) => Promise<void>;
-}
-
-/** SDK 等待选项；超时/取消只停止本地等待，不自动取消 Ticket 或归还环境。 */
-export interface WaitOptions {
-  /** 仅限制本地等待。waitUntilReady默认60分钟、waitUntilReleased默认5分钟；整数1–86400000毫秒。 */
-  readonly timeoutMilliseconds?: number;
-  /** SDK 轮询前检查的协作取消函数，例如 () => signal.aborted。 */
-  readonly isCancelled?: () => boolean;
-}
-
 /** SDK 申请回执，暴露实际幂等键，便于保存后在进程重启时恢复申请。 */
 export interface AcquireReceipt {
   /** 受理后的当前 Ticket 视图。 */
   readonly ticket: TicketView;
   /** 一次逻辑写入的持久键，网络重试复用；不同意图必须换键。 */
   readonly idempotencyKey: string;
-}
-
-/** SDK 续租偏好；generation 和 expectedLeaseVersion 由 SDK 从当前票据读取。 */
-export interface ClientRenewRequest {
-  /** 请求新 TTL 秒数，省略使用已接受默认。 */
-  readonly requestedTtlSec?: number;
 }
 
 /** SDK 的结构化错误接口。未知结果附恢复引用，不把超时当作服务端未执行。 */
@@ -682,8 +647,6 @@ export interface ComputeClientError extends Error {
     readonly command: RecoverableTicketCommand | null;
     /** 关联租客 Ticket 标识。 */
     readonly ticketId: Id | null;
-    /** 可由 owner 查询的持久续租记录标识。 */
-    readonly renewalId: Id | null;
     /** 一次逻辑写入的持久键，网络重试复用；不同意图必须换键。 */
     readonly idempotencyKey: string | null;
   };
@@ -759,80 +722,8 @@ export interface ComputeClient {
   readonly images: ImageCatalogClient;
 }
 
-/** SDK 写入命令与实际 HTTP 请求体的对应表；恢复时不重读版本或重算参数。 */
-export interface TicketCommandRequests {
-  /** 验证并归一化请求，在短事务内受理 Ticket；返回不代表已完成资源准备。 */
-  readonly acquire: {
-    /** 记账预留资源；v1 与 limit 完全相等。 */
-    readonly request: AcquireRequest;
-  };
-  /** 检查 owner、generation、Lease CAS 与截止；返回 confirmed、pending 或 rejected，不把候选期限当承诺。 */
-  readonly renew: {
-    /** 关联租客 Ticket 标识。 */
-    readonly ticketId: Id;
-    /** 记账预留资源；v1 与 limit 完全相等。 */
-    readonly request: RenewRequest;
-  };
-  /** 先持久终止授权，再异步清理；重复请求幂等。 */
-  readonly release: {
-    /** 关联租客 Ticket 标识。 */
-    readonly ticketId: Id;
-    /** 记账预留资源；v1 与 limit 完全相等。 */
-    readonly request: ReleaseRequest;
-  };
-  /** 取消申请；若已有资源必须统一回收。 */
-  readonly cancel: {
-    /** 关联租客 Ticket 标识。 */
-    readonly ticketId: Id;
-    /** 记账预留资源；v1 与 limit 完全相等。 */
-    readonly request: CancelRequest;
-  };
-  /** 敏感入口领取命令或连接参数，依所属结构区分。 */
-  readonly access: {
-    /** 关联租客 Ticket 标识。 */
-    readonly ticketId: Id;
-    /** SDK 准备请求时观察到的原租约。 */
-    readonly leaseId?: Id | undefined;
-    /** 记账预留资源；v1 与 limit 完全相等。 */
-    readonly request: {
-      /** 分配身份代次，续租和归还不递增。 */
-      readonly generation: number;
-    };
-  };
-}
-
-/** 可持久化的已准备写入请求。保存固定版本、完整请求体及幂等键，不含认证秘密。恢复仍须服务端重新鉴权。 */
-export type PreparedTicketCommand = {
-  readonly [Kind in keyof TicketCommandRequests]: {
-    /** 准备请求的序列化格式版本，当前为 1；未知版本拒绝恢复。 */
-    readonly schemaVersion: 1;
-    /** 对象或请求的判别种类。 */
-    readonly kind: Kind;
-    /** 一次逻辑写入的持久键，网络重试复用；不同意图必须换键。 */
-    readonly idempotencyKey: string;
-  } & TicketCommandRequests[Kind];
-}[keyof TicketCommandRequests];
-
-/** SDK 恢复引用包含原 Ticket 命令与消费者申请、提前结束命令。 */
+/** SDK 恢复引用保留原申请、提前结束或访问命令。 */
 export type RecoverableTicketCommand =
-  | PreparedTicketCommand
   | PreparedConsumerAcquireCommand
-  | PreparedConsumerEndCommand;
-
-/** 根据原始准备请求推导 resume 返回类型；续租恢复仍等待同一提案确认。 */
-export type TicketCommandResult<C extends PreparedTicketCommand> = C extends {
-  /** 对象或请求的判别种类。 */
-  readonly kind: "acquire";
-}
-  ? AcquireReceipt
-  : C extends {
-        /** 对象或请求的判别种类。 */
-        readonly kind: "renew";
-      }
-    ? RenewReceipt
-    : C extends {
-          /** 对象或请求的判别种类。 */
-          readonly kind: "access";
-        }
-      ? AccessGrant
-      : TicketView;
+  | PreparedConsumerEndCommand
+  | PreparedTicketAccess;

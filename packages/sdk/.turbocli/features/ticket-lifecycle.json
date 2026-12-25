@@ -7,8 +7,7 @@
       "src/consumer-tickets.ts",
       "src/consumer-ticket-*.ts"
     ],
-    "tests": ["test/client.test.ts", "test/console.test.ts"],
-    "assets": ["examples/resumable-tenant.mjs"]
+    "tests": ["test/client.test.ts", "test/console.test.ts"]
   },
   "testEntries": [
     {

@@ -30,7 +30,7 @@ export {
   type InitialDraftRequirementsInput,
   type PreparedDraftManifest,
 } from "./catalog/draft-artifact.js";
-export { supportsNodeSshRecipe, supportsDockerImageAccess } from "./catalog/docker-recipe.js";
+export { supportsDockerImageAccess } from "./catalog/docker-recipe.js";
 export { supportsPlacementArtifactAccess } from "./catalog/placement-access.js";
 export { ImageValidationService } from "./qualification.js";
 export {

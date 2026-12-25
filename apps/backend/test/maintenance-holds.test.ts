@@ -6,7 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openStorage, type Storage } from "@hitchlet/sqlite";
-import { HitchletClient } from "../../../packages/sdk/src/index.js";
+import { HitchletClient } from "@hitchlet/sdk";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { MaintenanceHoldService } from "@hitchlet/maintenance";

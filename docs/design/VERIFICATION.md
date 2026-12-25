@@ -42,7 +42,7 @@
 | TicketView通过Omit内部实体构造 | Ticket、Lease、入口和镜像均采用明确公开视图 | 内部新增字段不会默认进入外部API |
 | 申请重复填写request与limit，精确镜像重复填父ID | 资源数量只填一次；精确选择只填versionId；受理后生成完整合同 | 简化常见调用，同时保留受理后的不可变、完整预算 |
 | SDK被迫处理Actor、版本和底层操作 | ComputeClient封装普通调用；服务端统一QueryContext/CommandContext | 认证、业务参数和执行上下文分别放在对应层次 |
-| SDK隐藏版本后，同键重试可能重读出不同版本 | PreparedTicketCommand、onPrepared、resume保存和重放原请求 | 跨进程恢复不能只凭一个幂等键重新计算请求体 |
+| 未知提交结果 | onPrepared 保存原申请、归还或访问命令 | 使用原请求和幂等键查回结果，避免重复申请或更换代次 |
 | 状态允许矛盾字段，执行命令可以接到无关结果 | 判别联合约束归属、续租、运行时与网络规则；Agent结果按动作关联 | 提前拒绝结构错误，运行时继续验证外部事实和权限 |
 | getAccess混合技术就绪与消费者领取材料 | Provider改为checkReady；消费者getAccess保留 | 让方法名称与职责一致，避免调用方混用 |
 | 版本字段映射不完整 | 镜像entityVersion区分字符串版本；发布/block要求CAS；Consumer补updated_at_ms | 接口字段有明确持久映射，不伪造更新时间或用字符串版本做CAS |

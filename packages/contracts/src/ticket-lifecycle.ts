@@ -112,12 +112,6 @@ export type TicketOwnerEnd = Pick<TicketEndOperations, "requestConsumerEnd">;
 /** Operator-facing application port for an audited, versioned revocation. */
 export type TicketOperatorEnd = Pick<TicketEndOperations, "requestRevoke">;
 
-/** Compatibility application port for the old, explicitly separated owner commands. */
-export type LegacyTicketOwnerEnd = Pick<
-  TicketEndOperations,
-  "requestCancel" | "requestRelease"
->;
-
 // The tenant-facing command/read interface and its representation are published separately.
 export type {
   ConsumerTicketProgress,

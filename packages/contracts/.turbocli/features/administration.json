@@ -1,11 +1,25 @@
 {
   "id": "administration",
   "writeSet": {
-    "implementation": ["src/admin.ts"],
+    "implementation": [
+      "src/admin.ts",
+      "src/engine-deployment.ts",
+      "src/engine-environment.ts",
+      "src/engine-retirement.ts",
+      "src/host-enrollment.ts",
+      "src/infrastructure.ts",
+      "src/machine-engines.ts",
+      "src/management-ports.ts",
+      "src/public-cloud.ts",
+      "src/resource-node-status.ts",
+      "src/vm-engine-setup.ts"
+    ],
     "tests": ["test/admin.test.ts"],
     "assets": []
   },
   "testEntries": [
-    { "command": "pnpm --filter @hitchlet/contracts test test/admin.test.ts" }
+    {
+      "command": "pnpm --filter @hitchlet/contracts test test/admin.test.ts"
+    }
   ]
 }

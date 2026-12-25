@@ -9,18 +9,22 @@
       "src/bootstrap/sqlite/maintenance.ts",
       "src/bootstrap/sqlite/offline-recovery.ts",
       "src/bootstrap/sqlite/failure.ts",
-      "src/entrypoints/http/system-routes.ts"
+      "src/entrypoints/http/system-routes.ts",
+      "src/bootstrap/logging/background-failures.ts",
+      "src/entrypoints/http/lease-monitoring-routes.ts",
+      "src/entrypoints/http/system-profile-routes.ts"
     ],
     "tests": [
       "test/maintenance.test.ts",
       "test/maintenance-holds.test.ts",
-      "test/lease-monitoring.test.ts"
+      "test/lease-monitoring.test.ts",
+      "test/background-failures.test.ts"
     ],
     "assets": []
   },
   "testEntries": [
     {
-      "command": "pnpm --filter @hitchlet/backend test test/maintenance.test.ts test/maintenance-holds.test.ts test/lease-monitoring.test.ts"
+      "command": "pnpm --filter @hitchlet/backend test test/maintenance.test.ts test/maintenance-holds.test.ts test/lease-monitoring.test.ts test/background-failures.test.ts"
     }
   ]
 }

@@ -23,8 +23,6 @@ export {
   type HyperVUbuntuDockerCapacity,
 } from "./hyperv-ubuntu.js";
 
-export { UbuntuDockerEngine } from "./ubuntu-docker-engine.js";
-
 export {
   DockerSocketTransport,
   SshDockerTransport,

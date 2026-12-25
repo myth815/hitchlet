@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ProfileGrantRevocationPolicy } from "../src/profile-revocation.js";
+import { ProfileGrantRevocationPolicy } from "@hitchlet/resources/profile-revocation";
 
 describe("profile grant revocation policy", () =>
   {

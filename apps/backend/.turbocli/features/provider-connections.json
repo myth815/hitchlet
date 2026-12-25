@@ -3,7 +3,8 @@
   "writeSet": {
     "implementation": [
       "src/workflows/manage-platform/provider-connections.ts",
-      "src/bootstrap/providers/runtime/{device-vm-runtime,docker-connections}.ts"
+      "src/bootstrap/providers/runtime/{device-vm-runtime,docker-connections}.ts",
+      "src/entrypoints/http/vm-device-transport-routes.ts"
     ],
     "tests": [
       "test/connection-revision-race.test.ts",
