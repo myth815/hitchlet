@@ -75,5 +75,8 @@ func finishRetirement(ctx context.Context, directory, identity string, options O
 	if err := removeService(); err != nil {
 		return fmt.Errorf("remove retired device service: %w", err)
 	}
+	if err := service.RemoveFile(filepath.Join(directory, "listener.json")); err != nil {
+		return err
+	}
 	return service.RemoveFile(filepath.Join(directory, "device.json"))
 }

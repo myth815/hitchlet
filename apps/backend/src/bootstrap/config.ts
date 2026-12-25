@@ -61,6 +61,7 @@ const ConfigSchema = z
     HITCHLET_ENROLLMENT_ORIGIN: HostEnrollmentOriginSchema.transform(
       (value) => new URL(value).origin,
     ).optional(),
+    HITCHLET_DEVICE_TARGETS_FILE: z.string().min(1).optional(),
     HITCHLET_DEVICE_BIN_DIR: z.string().min(1).optional(),
     HITCHLET_VM_ENGINE_ASSETS_DIR: z.string().min(1).optional(),
     HITCHLET_DOCKER_ENGINE_ASSETS_DIR: z.string().min(1).optional(),
@@ -128,6 +129,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     "SIMULATOR_DATA_DIR",
     "HITCHLET_SECRET_KEY_FILE",
     "HITCHLET_ENROLLMENT_ORIGIN",
+    "HITCHLET_DEVICE_TARGETS_FILE",
     "HITCHLET_DEVICE_BIN_DIR",
     "HITCHLET_VM_ENGINE_ASSETS_DIR",
     "HITCHLET_DOCKER_ENGINE_ASSETS_DIR",

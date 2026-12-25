@@ -17,6 +17,7 @@ import { EngineEnvironments } from "../workflows/manage-infrastructure/engine-en
 import { registerEngineEnvironmentRoutes } from "../entrypoints/http/engine-environment-routes.js";
 import { runtimeAgentTransport } from "./providers/runtime/runtime-credentials.js";
 import { registerPublicCloudRoutes } from "../entrypoints/http/public-cloud-routes.js";
+import { registerDeviceTargets } from "./device-targets.js";
 import { registerDeviceChannelRoutes } from "../entrypoints/http/device-channel-routes.js";
 import { registerHostEnrollmentRoutes } from "../entrypoints/http/host-enrollment-routes.js";
 import { HostRetirementService } from "../workflows/manage-platform/host-retirement.js";
@@ -254,7 +255,14 @@ export function registerControllerRoutes(
     requireAdmin,
   );
   registerSystemRoutes(app, requireAdmin, runtime.management);
-  if (config.HITCHLET_DEVICE_BIN_DIR)
+  if (config.HITCHLET_DEVICE_TARGETS_FILE)
+    registerDeviceTargets(
+      app,
+      config.HITCHLET_DEVICE_TARGETS_FILE,
+      runtime.devices.session,
+      deviceChannels,
+    );
+  if (config.HITCHLET_DEVICE_BIN_DIR || config.HITCHLET_DEVICE_TARGETS_FILE)
     registerDeviceChannelRoutes(app, {
       deviceInventory: enrollmentStore.deviceInventory.bind(enrollmentStore),
       session: runtime.devices.session,

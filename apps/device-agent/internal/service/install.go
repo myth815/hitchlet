@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -18,9 +20,16 @@ type InstallCallbacks struct {
 }
 
 func Install(args []string, callbacks InstallCallbacks) error {
+	return install(args, callbacks, StateDirectory(), CheckInstallPrivilege, installDeviceService)
+}
+
+func install(args []string, callbacks InstallCallbacks, directory string, checkPrivilege func() error, installService func(string) error) error {
 	flags := flag.NewFlagSet("install", flag.ContinueOnError)
 	controller := flags.String("controller", "", "Controller origin")
 	name := flags.String("name", "", "Optional machine display name")
+	listen := flags.String("listen", "", "Accept Controller connections on host:port (default: connect to Controller)")
+	cert := flags.String("tls-cert", "", "Device listener TLS certificate file")
+	key := flags.String("tls-key", "", "Device listener TLS key file")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -31,11 +40,30 @@ func Install(args []string, callbacks InstallCallbacks) error {
 	if flags.NArg() != 0 {
 		return errors.New("unexpected install argument")
 	}
-	if err := CheckInstallPrivilege(); err != nil {
+	var listener *Listener
+	if *listen != "" {
+		listener = &Listener{Address: *listen, Certificate: *cert, Key: *key}
+		if err := listener.validate(); err != nil {
+			return err
+		}
+		if *cert != "" {
+			if listener.Certificate, err = filepath.Abs(*cert); err != nil {
+				return err
+			}
+			if listener.Key, err = filepath.Abs(*key); err != nil {
+				return err
+			}
+			if _, err := tls.LoadX509KeyPair(listener.Certificate, listener.Key); err != nil {
+				return fmt.Errorf("device listener TLS: %w", err)
+			}
+		}
+	} else if *key != "" || *cert != "" {
+		return errors.New("TLS listener files require --listen")
+	}
+	if err := checkPrivilege(); err != nil {
 		return err
 	}
-	directory := StateDirectory()
-	cfg, err := ReadConfig(directory)
+	cfg, err := readIdentity(directory)
 	if errors.Is(err, os.ErrNotExist) {
 		if callbacks.Prepare != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -45,11 +73,12 @@ func Install(args []string, callbacks InstallCallbacks) error {
 				return err
 			}
 		}
-		err = CreateConfig(directory, NewConfig(address.String(), strings.TrimSpace(*name)))
+		cfg = NewConfig(address.String(), strings.TrimSpace(*name))
+		err = CreateConfig(directory, cfg)
 		if err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
-		cfg, err = ReadConfig(directory)
+		cfg, err = readIdentity(directory)
 	}
 	if err != nil {
 		return err
@@ -57,8 +86,15 @@ func Install(args []string, callbacks InstallCallbacks) error {
 	if cfg.Controller != address.String() {
 		return errors.New("this installation already belongs to " + cfg.Controller)
 	}
-	if err := installDeviceService(directory); err != nil {
+	if err := saveListener(directory, cfg.Identity, listener); err != nil {
 		return err
+	}
+	if err := installService(directory); err != nil {
+		return err
+	}
+	if listener != nil {
+		fmt.Printf("Device %s configured for Controller connections at %s. To configure the Controller target, use identity and credential from %s. Enrollment completes on first hello.\n", cfg.Identity, listener.Address, filepath.Join(directory, "device.json"))
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()

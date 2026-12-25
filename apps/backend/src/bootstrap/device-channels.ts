@@ -2,7 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { Duplex } from "node:stream";
 import { createWebSocketStream, type WebSocket } from "ws";
 
+export type DialDeviceStream = (
+  id: string,
+  signal: AbortSignal,
+  accept: (socket: WebSocket) => void,
+) => Promise<void>;
+
 type Device = {
+  readonly dialStream: DialDeviceStream | undefined;
   readonly credential: string;
   readonly control: WebSocket;
   readonly commands: ReadonlySet<string>;
@@ -12,6 +19,7 @@ type Device = {
 };
 
 type Request = {
+  open?: () => void;
   readonly cleanup: boolean;
   readonly accept: (connection: Duplex) => void;
   readonly cancel: (error: unknown) => void;
@@ -30,10 +38,12 @@ export class DeviceChannels {
     control: WebSocket,
     commands: readonly string[],
     cleanupOnly: boolean,
+    dialStream?: DialDeviceStream,
   ) {
     const previous = this.devices.get(enrollmentId);
     const device: Device = {
       credential,
+      dialStream,
       control,
       commands: new Set(commands),
       cleanupOnly,
@@ -148,7 +158,9 @@ export class DeviceChannels {
 
     let stream: Duplex | undefined;
     let abort: (() => void) | undefined;
+    let dial: AbortController | undefined;
     const clearRequest = () => {
+      dial?.abort();
       this.pending.delete(id);
       device.requests.delete(id);
     };
@@ -160,7 +172,7 @@ export class DeviceChannels {
         };
         abort = () => cancel(opening.reason);
         opening.addEventListener("abort", abort, { once: true });
-        device.requests.set(id, {
+        const request: Request = {
           cleanup,
           accept(connection) {
             clearRequest();
@@ -168,8 +180,26 @@ export class DeviceChannels {
             resolve(connection);
           },
           cancel,
-        });
-        this.pending.set(id, device);
+        };
+        device.requests.set(id, request);
+        if (device.dialStream) {
+          const dialStream = device.dialStream;
+          request.open = () => {
+            dial = new AbortController();
+            void dialStream(id, dial.signal, (socket) => {
+              if (
+                this.devices.get(enrollmentId) !== device ||
+                device.requests.get(id) !== request ||
+                device.control.readyState !== device.control.OPEN
+              ) {
+                socket.terminate();
+                cancel(new Error("Device disconnected"));
+                return;
+              }
+              this.acceptStream(request, socket);
+            }).catch(cancel);
+          };
+        } else this.pending.set(id, device);
         device.control.send(JSON.stringify(frame), (error) => {
           if (error) cancel(error);
         });
@@ -204,11 +234,30 @@ export class DeviceChannels {
       !request
     )
       return false;
+    this.acceptStream(request, socket);
+    return true;
+  }
+
+  public openDeviceStream(
+    enrollmentId: string,
+    control: WebSocket,
+    id: string,
+  ) {
+    const device = this.devices.get(enrollmentId);
+    if (device?.control !== control) return;
+    const request = device.requests.get(id);
+    const open = request?.open;
+    if (request && open) {
+      delete request.open;
+      open();
+    }
+  }
+
+  private acceptStream(request: Request, socket: WebSocket) {
     const stream = createWebSocketStream(socket, { highWaterMark: 64 * 1024 });
     stream.on("error", () => {
       // Requests and relays observe the stream error through their own readers.
     });
     request.accept(stream);
-    return true;
   }
 }

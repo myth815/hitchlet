@@ -166,6 +166,10 @@ export const DeviceDockerBindingSchema = z
   .object({ connectionId: id, nodeId: id })
   .strict();
 
+export const DeviceStreamReadySchema = z
+  .object({ type: z.literal("stream.ready"), id: z.uuid() })
+  .strict();
+
 export const DeviceDockerOpenSchema = z
   .object({
     type: z.literal("docker.open"),

@@ -7,16 +7,38 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 )
 
+// Listener opts this device into Controller-initiated management connections.
+type Listener struct {
+	Address     string `json:"address"`
+	Certificate string `json:"certificate,omitempty"`
+	Key         string `json:"key,omitempty"`
+}
+
+func (listener Listener) validate() error {
+	_, port, err := net.SplitHostPort(listener.Address)
+	number, parseErr := strconv.Atoi(port)
+	if err != nil || parseErr != nil || number < 1 || number > 65535 {
+		return errors.New("listen address must specify host:port")
+	}
+	if (listener.Certificate == "") != (listener.Key == "") {
+		return errors.New("provide both the TLS certificate and key")
+	}
+	return nil
+}
+
 type Config struct {
-	Controller string `json:"controller"`
-	Identity   string `json:"identity"`
-	Credential string `json:"credential"`
-	Name       string `json:"name,omitempty"`
+	Listener   *Listener `json:"-"`
+	Controller string    `json:"controller"`
+	Identity   string    `json:"identity"`
+	Credential string    `json:"credential"`
+	Name       string    `json:"name,omitempty"`
 }
 
 func ControllerURL(value string) (*url.URL, error) {
@@ -45,7 +67,7 @@ func NewConfig(controller, name string) Config {
 	}
 }
 
-func ReadConfig(directory string) (Config, error) {
+func readIdentity(directory string) (Config, error) {
 	var cfg Config
 	file, err := os.Open(filepath.Join(directory, "device.json"))
 	if err != nil {
@@ -59,6 +81,44 @@ func ReadConfig(directory string) (Config, error) {
 		return cfg, errors.New("installed device identity is incomplete")
 	}
 	return cfg, nil
+}
+
+type listenerRecord struct {
+	Identity string `json:"identity"`
+	Listener
+}
+
+func ReadConfig(directory string) (Config, error) {
+	cfg, err := readIdentity(directory)
+	if err != nil {
+		return cfg, err
+	}
+	f, err := os.Open(filepath.Join(directory, "listener.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	defer f.Close()
+	var saved listenerRecord
+	if err := json.NewDecoder(io.LimitReader(f, 16384)).Decode(&saved); err != nil {
+		return cfg, fmt.Errorf("read listener settings: %w", err)
+	}
+	if saved.Identity == cfg.Identity {
+		cfg.Listener = &saved.Listener
+		return cfg, cfg.Listener.validate()
+	}
+	return cfg, nil
+}
+
+// Updating the transport must never rewrite credentials or an in-progress retirement record.
+func saveListener(directory, identity string, listener *Listener) error {
+	path := filepath.Join(directory, "listener.json")
+	if listener == nil {
+		return RemoveFile(path)
+	}
+	return WriteInstalledFile(path, 0600, func(w io.Writer) error { return json.NewEncoder(w).Encode(listenerRecord{identity, *listener}) })
 }
 
 func CreateConfig(directory string, cfg Config) error {

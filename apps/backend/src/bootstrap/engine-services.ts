@@ -71,7 +71,13 @@ export function registerEngineServices(
     devices.deployments,
     options.dockerEngineDeployment ?? {
       async supports(target) {
-        if (!("deviceIdentity" in target) || !config.HITCHLET_DEVICE_BIN_DIR)
+        if (
+          !("deviceIdentity" in target) ||
+          !(
+            config.HITCHLET_DEVICE_BIN_DIR ||
+            config.HITCHLET_DEVICE_TARGETS_FILE
+          )
+        )
           return false;
         if (target.os === "linux")
           return /^Ubuntu(?:\s|$)/.test(target.osVersion);

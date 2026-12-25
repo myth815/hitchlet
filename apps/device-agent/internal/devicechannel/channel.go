@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -19,6 +20,7 @@ import (
 type CommandHandler func(context.Context, json.RawMessage) error
 
 type Client struct {
+	receiver   *receiver
 	origin     url.URL
 	credential string
 }
@@ -33,6 +35,9 @@ func New(origin url.URL, credential string) Client {
 }
 
 func (client Client) dial(ctx context.Context, path string) (*websocket.Conn, error) {
+	if client.receiver != nil {
+		return client.receiver.stream(ctx, path)
+	}
 	address := client.origin
 	address.Path = path
 	headers := http.Header{"Authorization": {"Bearer " + client.credential}}
@@ -72,9 +77,13 @@ func (client Client) OpenArtifact(ctx context.Context, path string) (io.ReadClos
 // Control has one reader and one writer, independent of streams opened for its commands.
 type Control struct {
 	socket *websocket.Conn
+	writer sync.Mutex
 }
 
 func (client Client) OpenControl(ctx context.Context, path string) (*Control, error) {
+	if client.receiver != nil {
+		return client.receiver.control, nil
+	}
 	socket, err := client.dial(ctx, path)
 	if err != nil {
 		return nil, err
@@ -99,6 +108,8 @@ func (control *Control) Receive(frame any, timeout time.Duration) error {
 }
 
 func (control *Control) Send(frame any, timeout time.Duration) error {
+	control.writer.Lock()
+	defer control.writer.Unlock()
 	if err := control.socket.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
 		return err
 	}

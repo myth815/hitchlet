@@ -226,6 +226,14 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		return err
 	}
 	client := devicechannel.New(*address, cfg.Credential)
+	if cfg.Listener != nil {
+		var closeListener func()
+		client, closeListener, err = client.Listen(serviceContext, cfg.Listener.Address, cfg.Listener.Certificate, cfg.Listener.Key)
+		if err != nil {
+			return err
+		}
+		defer closeListener()
+	}
 	commands := make(map[string]devicechannel.CommandHandler)
 	desktop.Register(client, commands, desktopSetup, directory, cfg.Identity)
 	runtimePrepared := make(chan struct{}, 1)

@@ -10,13 +10,9 @@ import {
   DockerDesktopArchitectureSchema,
   DeviceDockerAttachSchema,
   DeviceDockerBindingSchema,
-  DeviceChannelMessageSchema,
-  DeviceChannelStateSchema,
 } from "@hitchlet/contracts/admin";
-import {
-  processDeviceMessage,
-  type DeviceSessionPorts,
-} from "@hitchlet/device-session";
+import type { DeviceSessionPorts } from "@hitchlet/device-session";
+import { bindDeviceControl } from "../../bootstrap/device-control-session.js";
 import type { DeviceChannels } from "../../bootstrap/device-channels.js";
 import type { EngineDeployment } from "@hitchlet/inventory";
 import type { IdentifyRequest } from "./http-authenticator.js";
@@ -29,21 +25,12 @@ const binaryParams = z.object({
   arch: z.enum(["aarch64", "arm64", "x86_64", "amd64", "AMD64", "ARM64"]),
 });
 
-function readMessage(data: string) {
-  try {
-    const value: unknown = JSON.parse(data);
-    return DeviceChannelMessageSchema.safeParse(value);
-  } catch {
-    return undefined;
-  }
-}
-
 type Options = {
   deviceInventory: (
     id: string,
   ) => Promise<z.infer<typeof DeviceInventorySchema> | undefined>;
   session: DeviceSessionPorts;
-  binaryDirectory: string;
+  binaryDirectory: string | undefined;
   vmEngineAssets?: VmEngineAssets;
   desktopAssets?: DockerDesktopAssets;
   deviceChannels: DeviceChannels;
@@ -83,22 +70,23 @@ export function registerDeviceChannelRoutes(
       await engines.attach(id, engineId, actor.consumerId),
     );
   });
-  app.get("/join/device/:os/:arch", async (request, reply) => {
-    const { os, arch } = parseInput(binaryParams, request.params);
-    const architecture = ["aarch64", "arm64", "ARM64"].includes(arch)
-      ? "arm64"
-      : "amd64";
-    const filename = `hitchlet-${os}-${architecture}${os === "windows" ? ".exe" : ""}`;
-    const path = join(binaryDirectory, filename);
-    const artifact = await stat(path).catch(() => undefined);
-    if (!artifact?.isFile())
-      return reply.code(404).send(apiError(request.id, "not_found", false));
-    return reply
-      .header("Content-Length", artifact.size)
-      .header("Cache-Control", "no-cache")
-      .type("application/octet-stream")
-      .send(createReadStream(path));
-  });
+  if (binaryDirectory)
+    app.get("/join/device/:os/:arch", async (request, reply) => {
+      const { os, arch } = parseInput(binaryParams, request.params);
+      const architecture = ["aarch64", "arm64", "ARM64"].includes(arch)
+        ? "arm64"
+        : "amd64";
+      const filename = `hitchlet-${os}-${architecture}${os === "windows" ? ".exe" : ""}`;
+      const path = join(binaryDirectory, filename);
+      const artifact = await stat(path).catch(() => undefined);
+      if (!artifact?.isFile())
+        return reply.code(404).send(apiError(request.id, "not_found", false));
+      return reply
+        .header("Content-Length", artifact.size)
+        .header("Cache-Control", "no-cache")
+        .type("application/octet-stream")
+        .send(createReadStream(path));
+    });
 
   if (vmEngineAssets)
     app.get(
@@ -172,66 +160,8 @@ export function registerDeviceChannelRoutes(
       socket.close(1008, "Device credential required");
       return;
     }
-    let enrollmentId: string | undefined;
-    let busy = false;
-    const firstMessage = setTimeout(
-      () => socket.close(1008, "Device hello required"),
-      10_000,
+    bindDeviceControl(socket, credential, session, deviceChannels, () =>
+      request.log.warn("Device channel request failed"),
     );
-    firstMessage.unref();
-    socket.once("close", () => clearTimeout(firstMessage));
-    socket.on("message", (raw, binary) => {
-      if (busy || binary || Array.isArray(raw) || raw.byteLength > 16_384) {
-        socket.close(1008, "Invalid device message");
-        return;
-      }
-      const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-      const message = readMessage(data.toString("utf8"));
-      if (!message?.success) {
-        socket.close(1008, "Invalid device message");
-        return;
-      }
-      busy = true;
-      if (message.data.type === "hello" && !enrollmentId)
-        clearTimeout(firstMessage);
-      void processDeviceMessage(session, {
-        message: message.data,
-        credentialHash: credential,
-        enrollmentId,
-        nowMs: Date.now(),
-      })
-        .then(({ state, enrollmentId: binding }) => {
-          enrollmentId = binding;
-          if (socket.readyState !== socket.OPEN) return;
-          socket.send(JSON.stringify(DeviceChannelStateSchema.parse(state)));
-          if (
-            state.type === "state" &&
-            message.data.type === "hello" &&
-            message.data.commands?.length &&
-            enrollmentId
-          )
-            deviceChannels.connect(
-              enrollmentId,
-              credential,
-              socket,
-              message.data.commands,
-              state.cleanupOnly === true,
-            );
-          else if (state.type === "state" && enrollmentId)
-            deviceChannels.update(
-              enrollmentId,
-              socket,
-              state.cleanupOnly === true,
-            );
-          if (state.type !== "state") socket.close(1000);
-        })
-        .catch(() => {
-          request.log.warn("Device channel request failed");
-          socket.close(1011, "Device state unavailable");
-        })
-        .finally(() => {
-          busy = false;
-        });
-    });
   });
 }
