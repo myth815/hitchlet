@@ -56,7 +56,8 @@ export function createPowerShellDirectBootstrap(options: {
       request.clientPublicKeyFingerprint
     )
       throw Error("Guest bootstrap client key mismatch");
-    const budgetMs = Math.floor(deadlineMs - now());
+    // The guest accepts at most 30 seconds per PowerShell Direct command.
+    const budgetMs = Math.min(30_000, Math.floor(deadlineMs - now()));
     if (!Number.isSafeInteger(budgetMs) || budgetMs < 1)
       throw Error("Guest bootstrap deadline expired");
     const result = hyperVGuestBootstrapObservationSchema.parse(
