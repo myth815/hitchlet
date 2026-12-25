@@ -45,6 +45,8 @@ export interface LeaseContractPlacement
     readonly isolation: AcceptedAcquireRequest["resources"]["isolation"];
     /** Scratch enforcement required by this contract. */
     readonly scratchEnforcement: AcceptedAcquireRequest["resources"]["scratchEnforcement"];
+    /** Registered tool payload and write mode granted upstream. */
+    readonly toolDisk?: NonNullable<AcceptedAcquireRequest["resources"]["toolDisk"]>;
     /** Number of persistent mounts reserved for this environment. */
     readonly storageMounts: number;
     /** Number of accelerator requests bound to the original environment. */
@@ -102,6 +104,7 @@ export function leaseContractScopeFor(
             capabilities: [...contract.requiredCapabilities],
             isolation: contract.resources.isolation,
             scratchEnforcement: contract.resources.scratchEnforcement,
+            ...(contract.resources.toolDisk ? {toolDisk: contract.resources.toolDisk} : {}),
             storageMounts: contract.storage.length,
             acceleratorRequests: contract.resources.accelerators.length,
         },
@@ -227,9 +230,17 @@ function placementWithin(
     }
     if (parent === undefined)
     {
-        return true;
+        return child.toolDisk === undefined;
     }
+    const grantedJunctions: ReadonlySet<string> = new Set<string>(parent.toolDisk?.workspaceJunctions?.map(
+        (path: string): string => path.toLowerCase(),
+    ));
     if (
+        (child.toolDisk !== undefined && (
+            child.toolDisk.digest !== parent.toolDisk?.digest ||
+            child.toolDisk.mode !== parent.toolDisk.mode ||
+            child.toolDisk.workspaceJunctions?.some((path: string): boolean => !grantedJunctions.has(path.toLowerCase()))
+        )) ||
         child.imageVersionId !== parent.imageVersionId ||
         child.networkRevisionId !== parent.networkRevisionId ||
         child.kind !== parent.kind ||

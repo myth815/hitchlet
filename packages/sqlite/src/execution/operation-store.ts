@@ -147,16 +147,23 @@ export class SQLiteOperationStore
     this.contracts = new SQLiteHitchletTicketLedger(db);
   }
 
-  async dueOperations(
+  async dueAllocationWork(
     installationId: string,
     epoch: number,
     now: number,
-    includeCleanup = true,
-  ): Promise<string[]> {
-    const rows: Row[] = await this.db.all<Row>(
-      `SELECT id FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND (kind<>'allocation.provision' OR ${provisionTopologyAllowedSql}) AND kind IN ('allocation.provision','allocation.cleanup') AND (? OR kind='allocation.provision') AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=? OR ${dockerExitNeedsRecovery("?")})) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 32`,
+    kind: "allocation.provision" | "allocation.cleanup" | null,
+  ): Promise<{ operationId: string; runtimeIdentityId: string | null }[]> {
+    return this.db.all<{
+      operationId: string;
+      runtimeIdentityId: string | null;
+    }>(
+      `SELECT id AS operationId, COALESCE(runtime_identity_id,
+        (SELECT a.runtime_identity_id FROM allocations a WHERE a.id=operations.allocation_id)) AS runtimeIdentityId
+       FROM operations WHERE (kind<>'allocation.cleanup' OR ${cleanupBranchReadySql}) AND (kind<>'allocation.provision' OR ${provisionTopologyAllowedSql}) AND kind IN ('allocation.provision','allocation.cleanup') AND (? IS NULL OR kind=?) AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND (next_check_at_ms<=? OR ${dockerExitNeedsRecovery("?")})) OR (state='running' AND locked_until_ms<=?))
+       ORDER BY next_check_at_ms,id`,
       [
-        includeCleanup ? 1 : 0,
+        kind,
+        kind,
         this.executionPolicyJson,
         installationId,
         epoch,
@@ -166,9 +173,21 @@ export class SQLiteOperationStore
         now,
       ],
     );
-    return rows.flatMap((row: Row): string[] =>
-      typeof row.id === "string" ? [row.id] : [],
+  }
+
+  async dueOperations(
+    installationId: string,
+    epoch: number,
+    now: number,
+    includeCleanup = true,
+  ): Promise<string[]> {
+    const work = await this.dueAllocationWork(
+      installationId,
+      epoch,
+      now,
+      includeCleanup ? null : "allocation.provision",
     );
+    return work.map((item) => item.operationId);
   }
 
   async dueCleanupOperations(
@@ -176,21 +195,27 @@ export class SQLiteOperationStore
     epoch: number,
     now: number,
   ): Promise<string[]> {
-    const rows: Row[] = await this.db.all<Row>(
-      `SELECT id FROM operations WHERE ${cleanupBranchReadySql} AND kind='allocation.cleanup' AND json_extract(intent_json,'$.executionMode') IN (SELECT key FROM json_each(?)) AND (installation_id=? OR installation_id IS NULL) AND controller_epoch<=? AND (?=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations))) AND ((state IN ('planned','unknown','failed') AND next_check_at_ms<=?) OR (state='running' AND locked_until_ms<=?)) ORDER BY next_check_at_ms,id LIMIT 1`,
-      [this.executionPolicyJson, installationId, epoch, epoch, now, now],
+    const work = await this.dueAllocationWork(
+      installationId,
+      epoch,
+      now,
+      "allocation.cleanup",
     );
-    return rows.flatMap((row: Row): string[] =>
-      typeof row.id === "string" ? [row.id] : [],
-    );
+    return work.map((item) => item.operationId);
   }
 
   async dueIntegrityAudits(
     now: number,
-    limit = 16,
-  ): Promise<{ operationId: string; operationVersion: number }[]> {
+    limit = -1,
+  ): Promise<
+    {
+      operationId: string;
+      operationVersion: number;
+      runtimeIdentityId: string;
+    }[]
+  > {
     const rows: Row[] = await this.db.all<Row>(
-      `SELECT o.id,o.version,o.allocation_id,o.control_version,o.controller_epoch
+      `SELECT o.id,o.version,a.runtime_identity_id
          FROM operations o JOIN allocations a ON a.id=o.allocation_id
          LEFT JOIN tickets t ON t.id=a.ticket_id
          LEFT JOIN hyperv_ubuntu_bases b ON b.allocation_id=a.id
@@ -203,7 +228,13 @@ export class SQLiteOperationStore
     );
     return rows.flatMap((row: Row) =>
       typeof row.id === "string"
-        ? [{ operationId: row.id, operationVersion: Number(row.version) }]
+        ? [
+            {
+              operationId: row.id,
+              operationVersion: Number(row.version),
+              runtimeIdentityId: storedString(row.runtime_identity_id),
+            },
+          ]
         : [],
     );
   }

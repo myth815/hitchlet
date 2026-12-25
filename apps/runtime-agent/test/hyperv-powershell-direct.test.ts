@@ -70,7 +70,7 @@ describe("fixed Windows PowerShell Direct channel (controlled runner, no Windows
       mode: "inspect",
       request,
       credentialFile: "/private/guest.xml",
-      budgetMs: 99_000,
+      budgetMs: 30_000,
     });
     expect(JSON.stringify(run.mock.calls)).not.toContain("privateKey");
   });
@@ -117,6 +117,24 @@ describe("fixed Windows PowerShell Direct channel (controlled runner, no Windows
       status: "unknown",
     });
     expect(run).toHaveBeenCalledOnce();
+  });
+  it("pins the saved host key on tool-volume recovery", async () => {
+    const { request, receipt } = fixture();
+    const run = vi.fn(async () => receipt);
+    const channel = createPowerShellDirectBootstrap({
+      credentialFile: "/guest.xml",
+      run,
+      now: () => 1000,
+    });
+    expect(
+      await channel.apply(request, 5000, receipt.hostKeyFingerprint),
+    ).toEqual(receipt);
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      expectedHostKeyFingerprint: receipt.hostKeyFingerprint,
+    });
+    await expect(
+      channel.apply(request, 5000, hyperVPublicKeyFingerprint(publicKey())),
+    ).rejects.toThrow("host key mismatch");
   });
   it("rejects mismatched host key proof and late results", async () => {
     const { request, receipt } = fixture();

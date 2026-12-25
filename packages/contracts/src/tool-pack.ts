@@ -6,6 +6,53 @@ export const ToolPackVersionSchema = z
   .string()
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u);
 
+// Absolute paths, devices and streams cannot name a directory below the tool volume.
+const relativeToolDirectory = z
+  .string()
+  .min(1)
+  .max(32763)
+  .refine(
+    (path) =>
+      path
+        .split("\\")
+        .every(
+          (part) =>
+            part.length > 0 &&
+            part.length <= 255 &&
+            !/[<>:"/|?*\u0000-\u001f]|[ .]$/u.test(part) &&
+            !/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)/iu.test(
+              part,
+            ),
+        ),
+    "Use a relative Windows directory path below the tool volume",
+  );
+
+/** Immutable Windows tool disk selected independently of the VM image. */
+export const VmToolDiskSchema = z
+  .object({
+    digest: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+    mode: z.enum(["read_only", "differencing"]),
+    workspaceJunctions: z
+      .array(relativeToolDirectory)
+      .refine(
+        (paths) =>
+          new Set(paths.map((path) => path.toLowerCase())).size ===
+          paths.length,
+        "Workspace Junctions must be unique",
+      )
+      .refine(
+        // PowerShell Direct has a 64 KiB receipt. Reserve the other half for
+        // allocation identity, SSH public material and the JSON envelope.
+        (paths) =>
+          new TextEncoder().encode(JSON.stringify(paths)).byteLength <=
+          32 * 1024,
+        "Workspace Junction path data must fit in 32 KiB of UTF-8 JSON",
+      )
+      .optional(),
+  })
+  .strict();
+export type VmToolDisk = Readonly<z.infer<typeof VmToolDiskSchema>>;
+
 /** Exact tool required before a workload can be delivered. */
 export const StartupToolSchema = z
   .object({ toolId: ToolPackIdSchema, version: ToolPackVersionSchema })

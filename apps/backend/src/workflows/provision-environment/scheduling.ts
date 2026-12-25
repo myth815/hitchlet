@@ -20,11 +20,22 @@ export async function reconcileTicketScheduling(
   onValidationFailure?: (error: unknown) => void,
 ): Promise<void> {
   await worker.reconcileScheduledWork(onValidationFailure);
-  // Yield to provisioning after a bounded pass, leaving waiting Tickets eligible.
-  for (let index: number = 0; index < 32; index += 1) {
-    if (!(await tickets.reserveNext())) break;
-  }
+  await reserveWaitingTickets(tickets);
   await worker.reconcileOperations();
+}
+
+/** Drains the eligible queue in its existing consumer-fair order. Each reservation is its own atomic decision. */
+export async function reserveWaitingTickets(
+  tickets: Pick<TicketPlacement, "reserveNext">,
+  stop?: AbortSignal,
+  onFirstReservation?: () => void,
+): Promise<number> {
+  let reserved = 0;
+  while (!stop?.aborted && (await tickets.reserveNext())) {
+    reserved++;
+    if (reserved === 1) onFirstReservation?.();
+  }
+  return reserved;
 }
 
 /**

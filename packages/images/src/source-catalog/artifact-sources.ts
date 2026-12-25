@@ -56,8 +56,8 @@ export interface ArtifactSourceStore
 /** A seekable upload spooled by the transport adapter. */
 export interface ArtifactUpload
 {
-    /** Replayable contents of the artifact. */
-    readonly bytes: Blob;
+    /** Full byte count and a fresh readable stream for each OCI upload attempt. */
+    readonly bytes: Pick<Blob, "size" | "stream">;
     /** SHA-256 of the corresponding raw bytes. */
     readonly digest: string;
 }
@@ -84,6 +84,8 @@ export interface ArtifactManifest
     readonly kind: SourceArtifact["kind"];
     /** Read-only disk descriptor of a tool pack, when published. */
     readonly toolDiskDigest?: string;
+    /** Declared Windows/amd64 tool VHDX payload in the display catalogue. */
+    readonly windowsToolDiskDigest?: string;
     /** Payload selected from a verified VM manifest. */
     readonly template?: Pick<VmTemplateFile, "name" | "size" | "digest">;
     /** Details declared by the verified OCI manifest or one of its small metadata blobs. */
@@ -238,6 +240,7 @@ export class ArtifactSources
         );
         const artifacts: ListedSourceArtifact[] = remote.map(({ repository, reference, manifest }: RegistryArtifact): ListedSourceArtifact => ({
             ...sourceArtifact(record.source.id, repository, reference, manifest),
+            ...(includeDisplay && manifest.windowsToolDiskDigest ? { windowsToolDiskDigest: manifest.windowsToolDiskDigest } : {}),
             ...(includeDisplay && manifest.metadata ? { metadata: manifest.metadata } : {}),
             ...(includeDisplay && manifest.template ? { templateFileName: manifest.template.name } : {}),
         }));

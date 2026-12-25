@@ -1,3 +1,4 @@
+import type { EngineWork } from "./engine-work-queue.js";
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
 import type { EnvironmentLifecycleFacts } from "@hitchlet/contracts/environment-lifecycle";
 import type {
@@ -162,23 +163,14 @@ interface ValidationCompletion
 export interface OperationWorkerStore extends OperationRetryStore
 {
   /**
-   * Enumerates due allocation operations for this installation.
+   * Lists due original operations with the Engine that owns their allocation.
    * @param installationId - Installation that owns the operations.
    * @param epoch - Active controller epoch.
-   * @param now - Current controller time in epoch milliseconds.
-   * @param includeCleanup - Whether this pass also owns cleanup.
-   * @returns Original identifiers in scheduling order.
+   * @param now - Current controller time.
+   * @param kind - Provision or cleanup, or both when a caller owns both lanes.
+   * @returns Due identities in durable scheduling order.
    */
-  dueOperations(installationId: string, epoch: number, now: number, includeCleanup: boolean): Promise<readonly string[]>;
-
-  /**
-   * Enumerates due cleanup operations independently of provisioning.
-   * @param installationId - Installation that owns the operations.
-   * @param epoch - Active controller epoch.
-   * @param now - Current controller time in epoch milliseconds.
-   * @returns Original cleanup identifiers in scheduling order.
-   */
-  dueCleanupOperations(installationId: string, epoch: number, now: number): Promise<readonly string[]>;
+  dueAllocationWork(installationId: string, epoch: number, now: number, kind: "allocation.provision" | "allocation.cleanup" | null): Promise<readonly EngineWork[]>;
 
   /**
    * Reads due audits for successfully provisioned allocations.

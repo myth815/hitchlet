@@ -54,7 +54,11 @@ export interface SdkOptions extends SdkRuntime {
 
 export interface RequestContext {
   /** Binary source publication with metadata separated from the streamed body. */
-  readonly artifactUpload?: { readonly file: Blob; readonly metadata: string };
+  readonly artifactUpload?: {
+    readonly file: Blob | ReadableStream<Uint8Array>;
+    readonly metadata: string;
+    readonly signal?: AbortSignal;
+  };
   /** Quoted numeric version required by the controller for immutable-revision activation. */
   readonly expectedVersion?: number;
   readonly command?: RecoverableTicketCommand;
@@ -158,6 +162,9 @@ export class HttpTransport {
       ...(sendsJson
         ? { body: context.artifactUpload?.file ?? JSON.stringify(body) }
         : {}),
+      ...(context.artifactUpload && "getReader" in context.artifactUpload.file
+        ? { duplex: "half" as const }
+        : {}),
       credentials: requestCredentials(auth, context.authExchangeToken),
     };
     let managementPrepared: PreparedManagementRequest | undefined;
@@ -211,16 +218,19 @@ export class HttpTransport {
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       let guard: RequestAttemptGuard | undefined;
       try {
-        guard = startRequestAttemptGuard({
-          deadline: requestDeadline,
-          isCancelled: context.isCancelled,
-          onCancelled: () => {
-            responseCancelled = true;
-          },
-        });
+        if (!context.artifactUpload) {
+          guard = startRequestAttemptGuard({
+            deadline: requestDeadline,
+            isCancelled: context.isCancelled,
+            onCancelled: () => {
+              responseCancelled = true;
+            },
+          });
+        }
+        const signal = context.artifactUpload?.signal ?? guard?.signal;
         response = await this.fetcher(url, {
           ...init,
-          signal: guard.signal,
+          ...(signal ? { signal } : {}),
         });
         networkError = undefined;
         if (shouldRetryServerResponse(response.status, attempt, maxAttempts))
@@ -234,7 +244,8 @@ export class HttpTransport {
         } catch (error) {
           bodyReadFailed = true;
           bodyReadError = error;
-          responseTimedOut = guard.signal.aborted && !responseCancelled;
+          responseTimedOut =
+            guard?.signal.aborted === true && !responseCancelled;
         }
         break;
       } catch (error) {

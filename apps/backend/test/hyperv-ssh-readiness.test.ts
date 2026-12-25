@@ -41,6 +41,7 @@ function setup(os: "windows" | "linux" = "windows") {
   const stream = Object.assign(new EventEmitter(), {
     stderr: new EventEmitter(),
     destroy: vi.fn(),
+    end: vi.fn(),
   });
   client.exec.mockImplementation((_cmd, _opts, done) => done(null, stream));
   const input = {
@@ -191,4 +192,61 @@ it("accepts an ephemeral relay port while retaining exact guest host-key verific
   );
   f.stream.emit("close", 0);
   expect(await p).toMatchObject({ authenticated: true });
+});
+
+it.each([
+  { paths: [], writes: true },
+  { paths: ["Engine\\Intermediate", "项目\\[Editor] $(label)"], writes: true },
+  { paths: ["Build\\Saved"], writes: false },
+])(
+  "supplies the fixed tenant probe and exact relative Junctions as separate fields",
+  async ({ paths, writes }) => {
+    const f = setup();
+    const p = probeHyperVSsh({
+      ...f.input,
+      includeOsRelease: true,
+      checkWorkspaceWrites: writes,
+      toolDisk: {
+        digest: "sha256:" + "0".repeat(64),
+        mode: "read_only",
+        workspaceJunctions: paths,
+      },
+    });
+    f.client.emit("ready");
+    const command = f.client.exec.mock.calls[0]![0] as string;
+    expect(command.length).toBeLessThan(8191);
+    const encoded = f.stream.end.mock.calls[0]![0] as string;
+    const payload = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+    expect(payload.junctions).toEqual(paths);
+    expect(payload.verifyWrites).toBe(writes);
+    for (const path of paths) expect(payload.script).not.toContain(path);
+    f.stream.emit(
+      "data",
+      Buffer.from(
+        "workspace\r\nWindows\r\namd64\r\nhitchlet-scratch-writable\r\nhitchlet-tool-volume-verified\r\nWindows 11 Pro\r\n",
+      ),
+    );
+    f.stream.emit("close", 0);
+    await expect(p).resolves.toMatchObject({
+      toolDiskVerified: true,
+      guestOsRelease: "Windows 11 Pro",
+    });
+  },
+);
+
+it("refuses a tools lease when ordinary SSH succeeds but tenant tool verification is missing", async () => {
+  const f = setup();
+  const p = probeHyperVSsh({
+    ...f.input,
+    toolDisk: { digest: "sha256:" + "0".repeat(64), mode: "differencing" },
+  });
+  f.client.emit("ready");
+  f.stream.emit(
+    "data",
+    Buffer.from(
+      "workspace\nWindows\namd64\nhitchlet-scratch-writable\nWindows 11 Pro\n",
+    ),
+  );
+  f.stream.emit("close", 0);
+  await expect(p).rejects.toThrow("guest facts or scratch check");
 });

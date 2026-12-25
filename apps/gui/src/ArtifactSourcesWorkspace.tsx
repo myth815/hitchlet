@@ -40,6 +40,11 @@ interface ArtifactRow {
   readonly kind: ArtifactKind;
   readonly version: string;
   readonly download?: string;
+  readonly toolDisk?: {
+    repository: string;
+    manifestDigest: string;
+    diskDigest: string;
+  };
   readonly platforms: Map<string, ArtifactPlatform>;
   readonly descriptions: Set<string>;
 }
@@ -62,8 +67,10 @@ function displayArtifacts(
       item.kind,
       name,
       version || item.reference,
-      // A template download is pinned to one manifest, even across equal versions.
-      item.kind === "vm-template" ? item.digest : null,
+      // A template download or Windows disk prewarm addresses a single manifest.
+      item.kind === "vm-template" || item.windowsToolDiskDigest
+        ? item.digest
+        : null,
     ]);
     let row = rows.get(key);
     if (!row) {
@@ -78,6 +85,15 @@ function displayArtifacts(
                 repository: item.repository,
                 digest: item.digest,
               }),
+            }
+          : {}),
+        ...(item.windowsToolDiskDigest
+          ? {
+              toolDisk: {
+                repository: item.repository,
+                manifestDigest: item.digest,
+                diskDigest: item.windowsToolDiskDigest,
+              },
             }
           : {}),
         platforms: new Map(),
@@ -316,6 +332,7 @@ export function ArtifactSourcesWorkspace({
                 label,
                 content: (
                   <ArtifactTable
+                    origin={source?.origin}
                     items={
                       id === "all"
                         ? matches
@@ -393,7 +410,9 @@ export function ArtifactSourcesWorkspace({
 function ArtifactTable({
   items,
   empty,
+  origin,
 }: {
+  readonly origin: string | undefined;
   readonly items: readonly ArtifactRow[];
   readonly empty: string;
 }) {
@@ -414,6 +433,17 @@ function ArtifactTable({
             <tr key={item.key}>
               <th scope="row">
                 {item.name}
+                {item.toolDisk && origin ? (
+                  <details className="workbench-inline-detail">
+                    <summary>宿主预热</summary>
+                    <p>
+                      <code>{`hitchlet tool prewarm ${origin} ${item.toolDisk.repository} ${item.toolDisk.manifestDigest}`}</code>
+                    </p>
+                    <p>
+                      租约工具盘摘要 <code>{item.toolDisk.diskDigest}</code>
+                    </p>
+                  </details>
+                ) : null}
                 {item.download ? (
                   <a href={item.download} download className="workbench-link">
                     下载模板

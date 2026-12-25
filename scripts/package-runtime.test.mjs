@@ -37,6 +37,7 @@ test("assembles a dependency-closed Runtime candidate outside the workspace with
       "dist/drivers/hyperv-local.ps1",
       "node_modules/@hitchlet/contracts/dist/internal.js",
       "node_modules/@hitchlet/runtime-client/dist/iptables-rules.js",
+      "node_modules/@hitchlet/oci-client/dist/index.js",
       "node_modules/zod/package.json",
     ]) {
       const data = await readFile(join(out, name));

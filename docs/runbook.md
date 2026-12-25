@@ -52,6 +52,11 @@ secure cookies. For native providers set `EXECUTION_MODE=registered` and inject
 `HITCHLET_SECRET_KEY_FILE` as a separate read-only 32-byte key. Keep the key
 backup separate from the SQLite backup.
 
+`ENGINE_IO_CONCURRENCY` sets the number of simultaneous provider calls per
+Engine in each provision, cleanup and integrity audit queue. Each queue defaults
+to four. Additional operations stay queued until a slot opens. If a shared audit
+executor is supplied, its own capacity governs audit calls.
+
 Set a Controller address reachable by the target device. Run the platform
 command from the private cloud registration page on the target to install the
 Go device service. The service reports hardware and operating system facts over

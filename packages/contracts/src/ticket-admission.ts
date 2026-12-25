@@ -510,6 +510,8 @@ export interface PlacementSearch {
 
 /** Inventory and capacity observations needed by candidate matching. */
 export interface PlacementDirectory {
+  /** Shares advisory machine observations for one scheduling pass. Writes still reread and fence current facts. */
+  forSchedulingPass?(now: number): PlacementDirectory;
   /**
    * Reads current placements allowed by the application snapshot.
    * @param query - Image and authorized placement scope.
@@ -589,6 +591,8 @@ export interface PlacementCapabilityChecks {
 
 /** Candidate operations shared by previews and queued placement. */
 export interface TicketPlacementMatcher {
+  /** Obtains advisory facts scoped to this pass's timestamp and authorization filters. */
+  forSchedulingPass?(now: number): TicketPlacementMatcher;
   /**
    * Looks up placements allowed by the original application.
    * @param contract - Frozen accepted request.
@@ -619,6 +623,8 @@ export interface TicketPlacementMatcher {
 
 /** Frozen queue entry examined by placement. */
 export interface QueuedTicketPlacement {
+  /** Compares the last persisted decision without refreshing its timestamp or version. */
+  hasAssessment?(assessment: TicketPlacementAssessment): boolean;
   readonly queueDeadlineMs: number;
   readonly ticketId: string;
   readonly consumerId: string;

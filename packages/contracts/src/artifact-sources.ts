@@ -216,6 +216,8 @@ export const ListedSourceArtifactSchema = SourceArtifactSchema.extend({
   metadata: ArtifactDisplayMetadataSchema.optional(),
   /** Present only for a VM manifest with a single downloadable payload. */
   templateFileName: PublishArtifactSchema.shape.fileName.optional(),
+  /** Windows/amd64 VHDX payload for a pinned tool manifest. */
+  windowsToolDiskDigest: OciDigestSchema.optional(),
 });
 export type ListedSourceArtifact = z.infer<typeof ListedSourceArtifactSchema>;
 

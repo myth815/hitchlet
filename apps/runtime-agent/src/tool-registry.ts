@@ -21,6 +21,10 @@ import {
   type ToolPackOciSource,
   type ArtifactRegistryCredential,
 } from "@hitchlet/contracts";
+import {
+  ArtifactRegistryError,
+  OciRegistrySession,
+} from "@hitchlet/oci-client";
 import { z } from "zod";
 import { currentCommandSignal } from "./command-exec.js";
 import { isMissingToolCachePath } from "./tool-cache.js";
@@ -36,11 +40,7 @@ export const toolRegistrySchema = z
 const descriptorSchema = z.object({
   mediaType: z.string(),
   digest: OciDigestSchema,
-  size: z
-    .number()
-    .int()
-    .nonnegative()
-    .max(1024 ** 4),
+  size: z.number().int().nonnegative().safe(),
   annotations: z.record(z.string(), z.string()).optional(),
 });
 
@@ -71,7 +71,7 @@ function verifyBytes(bytes: Buffer, digest: string): void {
     throw new Error("Registry content does not match its pinned digest");
 }
 
-/** Downloads only administrator-approved Linux tool disks by immutable OCI digest. */
+/** Resolves pinned tool releases and streams verified disk bytes into the host cache. */
 export class ToolRegistry {
   private readonly pending = new Map<string, Promise<void>>();
 
@@ -79,6 +79,7 @@ export class ToolRegistry {
     private readonly config: z.infer<typeof toolRegistrySchema>,
     private readonly fetcher: typeof fetch = fetch,
     private readonly sourceCredential?: ArtifactRegistryCredential,
+    private readonly platform: "linux" | "windows" = "linux",
   ) {}
 
   download(
@@ -117,16 +118,18 @@ export class ToolRegistry {
     return release.declaration;
   }
 
+  async resolveDisk(source: ToolPackOciSource, directory: string) {
+    return this.readRelease(
+      undefined,
+      source,
+      directory,
+      async () => (await this.releaseRequests(source)).fetchBlob,
+    );
+  }
+
   private async releaseRequests(source: ToolPackOciSource) {
-    const headers: Record<string, string> = {};
-    if (this.sourceCredential) {
-      const credential = this.sourceCredential;
-      headers.Authorization =
-        "Basic " +
-        Buffer.from(credential.username + ":" + credential.password).toString(
-          "base64",
-        );
-    } else if (this.config.credentialsFile) {
+    let credential = this.sourceCredential;
+    if (!credential && this.config.credentialsFile) {
       const path = this.config.credentialsFile;
       const file = await lstat(path);
       if (
@@ -139,23 +142,24 @@ export class ToolRegistry {
         throw new Error(
           "Registry credential file must be private and root-owned",
         );
-      const credential = ArtifactRegistryCredentialSchema.parse(
+      credential = ArtifactRegistryCredentialSchema.parse(
         JSON.parse(await readFile(path, "utf8")),
       );
-      headers.Authorization =
-        "Basic " +
-        Buffer.from(credential.username + ":" + credential.password).toString(
-          "base64",
-        );
     }
+    const session = new OciRegistrySession(
+      this.config.origin,
+      source.repository,
+      credential,
+      this.fetcher,
+    );
     const signal = currentCommandSignal();
     const fetchBlob = (name: string, accept?: string) =>
-      this.request(source.repository, name, headers, signal, accept);
+      this.request(session, name, signal, accept);
     return { fetchBlob, signal };
   }
 
   private async readRelease(
-    digest: string,
+    digest: string | undefined,
     source: ToolPackOciSource,
     directory: string | undefined,
     request: () => Promise<
@@ -232,17 +236,19 @@ export class ToolRegistry {
   }
 
   private async validateRelease(
-    digest: string,
+    digest: string | undefined,
     manifestDigest: string,
     manifest: Buffer,
     readDocument: (digest: string) => Promise<Buffer>,
   ) {
     const architecture =
-      process.arch === "arm64"
-        ? "arm64"
-        : process.arch === "x64"
-          ? "amd64"
-          : undefined;
+      this.platform === "windows"
+        ? "amd64"
+        : process.arch === "arm64"
+          ? "arm64"
+          : process.arch === "x64"
+            ? "amd64"
+            : undefined;
     if (!architecture) throw new Error("Unsupported Linux tool architecture");
     if (manifest.length > metadataLimit)
       throw new Error("Registry metadata exceeds its limit");
@@ -256,16 +262,24 @@ export class ToolRegistry {
         layer.annotations?.["org.opencontainers.image.title"] ===
           "manifest.json",
     );
-    const disk = layers.find(
+    const disks = layers.filter(
       (layer) =>
-        layer.mediaType === "application/vnd.hitchlet.disk.ext4" &&
-        layer.digest === digest &&
+        layer.mediaType ===
+          (this.platform === "windows"
+            ? "application/vnd.hitchlet.disk.vhdx"
+            : "application/vnd.hitchlet.disk.ext4") &&
+        (!digest || layer.digest === digest) &&
         layer.size > 0,
     );
+    const disk = disks.length === 1 ? disks[0] : undefined;
     if (!disk || !metadata)
       throw new Error(
-        "Registry tool release is missing its declared ext4 disk",
+        "Registry tool release is missing its declared " +
+          (this.platform === "windows" ? "VHDX" : "ext4") +
+          " disk",
       );
+    if (this.platform === "linux" && disk.size > 1024 ** 4)
+      throw Error("Linux disk exceeds the supported size");
     const document = await readDocument(metadata.digest);
     if (document.length > metadataLimit)
       throw new Error("Registry metadata exceeds its limit");
@@ -277,12 +291,12 @@ export class ToolRegistry {
     );
     if (
       declaration.architecture !== architecture ||
-      (declaration.os ?? "linux") !== "linux"
+      (declaration.os ?? "linux") !== this.platform
     )
       throw new Error(
         "Registry tool release does not match the Runtime platform",
       );
-    return { declaration, diskSize: disk.size };
+    return { declaration, digest: disk.digest, diskSize: disk.size };
   }
 
   private async pull(
@@ -329,6 +343,11 @@ export class ToolRegistry {
         throw new Error(
           "Registry tool disk does not match its declared content",
         );
+      if (this.platform === "windows") {
+        // The caller owns a private staging directory. Publish it after sealing.
+        await rename(temporary, destination);
+        return;
+      }
       await chmod(temporary, 0o444);
       await link(temporary, destination).catch(
         (error: NodeJS.ErrnoException) => {
@@ -341,22 +360,29 @@ export class ToolRegistry {
   }
 
   private async request(
-    repository: string,
+    session: OciRegistrySession,
     name: string,
-    headers: Record<string, string>,
     signal: AbortSignal | undefined,
     accept?: string,
   ): Promise<Response> {
-    const response = await this.fetcher(
-      this.config.origin + "/v2/" + repository + "/" + name,
-      {
-        headers: accept ? { ...headers, Accept: accept } : headers,
-        redirect: "error",
-        ...(signal && { signal }),
-      },
-    ).catch(() => {
-      throw new Error("The approved Registry could not be reached");
-    });
+    const response = await session
+      .request(session.path("/" + name), {
+        ...(accept ? { headers: { Accept: accept } } : {}),
+        // Windows artifact registries commonly redirect signed blob reads to object storage.
+        redirect:
+          this.platform === "windows" && name.startsWith("blobs/")
+            ? "follow"
+            : "error",
+        signal: signal ?? null,
+      })
+      .catch((error: unknown) => {
+        if (
+          error instanceof ArtifactRegistryError &&
+          error.reason === "registry_auth_required"
+        )
+          throw new Error("Registry rejected the tool pull credential");
+        throw new Error("The approved Registry could not be reached");
+      });
     if (response.status !== 200) {
       await response.body?.cancel();
       throw new Error("Registry rejected the approved tool pull");

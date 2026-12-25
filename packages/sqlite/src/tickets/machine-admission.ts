@@ -98,7 +98,11 @@ type Material = {
     "capabilityExpiresAtMs" | "capabilityProofValid"
   > & {
     version: number;
-    capabilities: { capacity?: unknown; expiresAt?: string };
+    capabilities: {
+      capacity?: unknown;
+      expiresAt?: string;
+      toolDiskCache?: unknown;
+    };
     config: { executionMode?: string; rootCapacityLimit?: unknown };
     backendKind: string;
     connectionRevisionId: string | null;
@@ -345,6 +349,23 @@ export async function prepareMachineAdmission(
   operation: "placement" | "memory_expansion" = "placement",
 ) {
   const snapshot = await loadMachineAdmission(db, machineId, now);
+  return evaluatedMachineAdmissionFence(
+    snapshot,
+    nodeId,
+    requested,
+    now,
+    operation,
+  );
+}
+
+/** Fences the exact observation used to qualify this reservation and its capacity. */
+export function evaluatedMachineAdmissionFence(
+  snapshot: MachineAdmissionSnapshot,
+  nodeId: string,
+  requested: Resources,
+  now: number,
+  operation: "placement" | "memory_expansion" = "placement",
+) {
   const evaluation = evaluateMachineAdmission(
     snapshot.context,
     now,

@@ -8,6 +8,34 @@ import (
 	"testing"
 )
 
+func TestCapturePreflight(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "image.TAR.GZ")
+	if _, err := templateArchivePath(archive, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archive, []byte("existing archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := templateArchivePath(archive, true); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("capture into existing archive returned %v", err)
+	}
+	if _, err := templateArchivePath(archive, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := templateArchivePath(filepath.Join(dir, "image.zip"), true); err == nil {
+		t.Fatal("unsupported archive format passed capture preflight")
+	}
+	for _, name := range []string{"windows.", ".", "../windows"} {
+		if validTemplateName(name) {
+			t.Fatalf("invalid portable template name %q", name)
+		}
+	}
+	if !validTemplateName("windows-dev.2") {
+		t.Fatal("versioned template name rejected")
+	}
+}
+
 func TestPortableHyperVTemplate(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "source")
@@ -25,9 +53,13 @@ func TestPortableHyperVTemplate(t *testing.T) {
 		ExpectedDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
 	for _, ext := range []string{".tar", ".tar.gz", ".TAR.GZ"} {
 		t.Run(ext, func(t *testing.T) {
+			descriptor := d
+			if ext == ".tar" {
+				descriptor.GuestOS = "windows"
+			}
 			dir := t.TempDir()
 			archive := filepath.Join(dir, "sample"+ext)
-			if err := packHyperVTemplate(archive, d); err != nil {
+			if err := packHyperVTemplate(archive, descriptor); err != nil {
 				t.Fatal(err)
 			}
 			local := filepath.Join(dir, "local"+ext)
@@ -45,6 +77,12 @@ func TestPortableHyperVTemplate(t *testing.T) {
 					return "", errors.New("incorrect binding")
 				}
 				for name, data := range files {
+					if descriptor.GuestOS == "windows" && filepath.Ext(name) == ".vhdx" {
+						info, err := os.Stat(filepath.Join(restored.ExportRoot, name))
+						if err != nil || info.Mode().Perm()&0200 != 0 {
+							return "", errors.New("imported template disk is writable")
+						}
+					}
 					raw, err := os.ReadFile(filepath.Join(restored.ExportRoot, name))
 					if err != nil || string(raw) != data {
 						return "", errors.New("incorrect template file")

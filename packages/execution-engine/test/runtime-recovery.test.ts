@@ -150,6 +150,50 @@ it("keeps a slow Docker audit under its original owner while other audits comple
     }
 });
 
+it("advances one thousand due audits across one hundred Engines with two-second provider latency", async () =>
+{
+    vi.useFakeTimers({ now: 0 });
+    const candidates: IntegrityAuditCandidate[] = Array.from({ length: 1000 }, (_entry, index: number) =>
+        ({ operationId: String(index), operationVersion: 1, runtimeIdentityId: String(index % 100) }));
+    const active: Map<string, number> = new Map<string, number>();
+    const completedAt: Map<number, number> = new Map<number, number>();
+    let peakPerEngine: number = 0;
+    const f: RecoveryFixture = fixture({
+        now: Date.now,
+        dueCandidates: async () => candidates,
+        claim: async (item: IntegrityAuditCandidate) =>
+            ({ ...claim, operationId: item.operationId, integritySnapshot: item.runtimeIdentityId }),
+        inspect: async (observation: ProvisionPlan) =>
+        {
+            const engine: string = String(observation.integritySnapshot);
+            const live: number = (active.get(engine) ?? 0) + 1;
+            active.set(engine, live);
+            peakPerEngine = Math.max(peakPerEngine, live);
+            await new Promise<void>((resolve: () => void) => setTimeout(resolve, 2000));
+            active.set(engine, active.get(engine)! - 1);
+            return present;
+        },
+        recordTicketAudit: async () =>
+        {
+            const at: number = Date.now();
+            completedAt.set(at, (completedAt.get(at) ?? 0) + 1);
+        },
+    });
+    try
+    {
+        const advancing: Promise<number> = reconcileRuntimeIntegrity(f.effects);
+        await vi.advanceTimersByTimeAsync(6000);
+        expect(await advancing).toBe(1000);
+        expect(active.size).toBe(100);
+        expect(peakPerEngine).toBe(4);
+        expect([...completedAt]).toEqual([[2000, 400], [4000, 400], [6000, 200]]);
+    }
+    finally
+    {
+        vi.useRealTimers();
+    }
+});
+
 it("finishes later batches before surfacing an earlier claim failure", async () =>
 {
     const candidates: IntegrityAuditCandidate[] = Array.from({ length: 8 }, (_value, index: number) =>

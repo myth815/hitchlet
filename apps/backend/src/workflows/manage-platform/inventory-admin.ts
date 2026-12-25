@@ -53,7 +53,10 @@ import {
   type NodeCapabilityAttestationInput,
   type ProfileGrantRevokeRequest,
 } from "@hitchlet/contracts/admin";
-import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
+import type {
+  HyperVRuntimeFacts,
+  ImageValidationRequest,
+} from "@hitchlet/contracts/internal";
 import { NativeConnectionService } from "./provider-connections.js";
 
 /** Cohesive business dependencies used by the administrator workflow. */
@@ -483,6 +486,7 @@ export class AdminService {
             return expired ? ("expired" as const) : ("unhealthy" as const);
           return "unchanged" as const;
         }
+        let toolDiskCache: NonNullable<HyperVRuntimeFacts["toolDiskCache"]>;
         try {
           if (!this.hyperVFactsForRevision)
             throw new Error(
@@ -499,6 +503,10 @@ export class AdminService {
             config: parsedConfig,
           });
           assertHyperVObservationMatches(snapshot, capabilities, facts);
+          toolDiskCache = facts.toolDiskCache ?? {
+            digests: [],
+            readOnlyShare: false,
+          };
         } catch {
           if (
             await this.dependencies.hyperV.recordObservation(
@@ -513,6 +521,7 @@ export class AdminService {
           snapshot,
           "healthy",
           checkedAt,
+          toolDiskCache,
         ))
           ? ("refreshed" as const)
           : ("unchanged" as const);

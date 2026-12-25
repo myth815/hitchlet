@@ -10,6 +10,16 @@ describe("configuration", () => {
       loadConfig({ DATA_DIR: "/tmp/hitchlet", PORT: "nope" }),
     ).toThrow(/PORT/);
   });
+  it("reads the optional Engine I/O concurrency at startup", () => {
+    const env = { DATA_DIR: "/tmp/hitchlet" };
+    expect(loadConfig(env).ENGINE_IO_CONCURRENCY).toBeUndefined();
+    expect(
+      loadConfig({ ...env, ENGINE_IO_CONCURRENCY: "2" }).ENGINE_IO_CONCURRENCY,
+    ).toBe(2);
+    expect(() => loadConfig({ ...env, ENGINE_IO_CONCURRENCY: "0" })).toThrow(
+      /ENGINE_IO_CONCURRENCY/,
+    );
+  });
   it("requires a separate persistent directory when Simulator execution is enabled", () => {
     expect(() =>
       loadConfig({ DATA_DIR: "/tmp/hitchlet", EXECUTION_MODE: "simulator" }),

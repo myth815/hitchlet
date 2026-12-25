@@ -1,4 +1,5 @@
 import { consumerUsage } from "./consumer-usage.js";
+import { toolDiskPlacementBlocker } from "@hitchlet/scheduling";
 import { wakeAttemptMs } from "@hitchlet/scheduling/queue";
 import type { Statement } from "../protocol.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
@@ -7,9 +8,13 @@ import { StorageError, type Storage } from "../index.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   loadMachineAdmission,
-  prepareMachineAdmission,
+  evaluatedMachineAdmissionFence,
+  type MachineAdmissionSnapshot,
 } from "./machine-admission.js";
-import { evaluateMachineAdmission } from "@hitchlet/capacity";
+import {
+  evaluateMachineAdmission,
+  type MachineAdmissionContext,
+} from "@hitchlet/capacity";
 import type {
   AcquireReceipt,
   AdmissionCommitCommand,
@@ -42,7 +47,7 @@ import {
   leaseContractScopeFor,
   type LeaseContractScope,
 } from "@hitchlet/tickets/contract";
-import type { TicketDelegationIntent } from "@hitchlet/contracts";
+import type { TicketDelegationIntent, VmToolDisk } from "@hitchlet/contracts";
 import { delegatedAuthorityUntilSql } from "./delegation-authority.js";
 import type { AdmissionLimit } from "@hitchlet/contracts/application-errors";
 import type { ReadRow as Row } from "../read-projection.js";
@@ -64,7 +69,23 @@ import {
 const imageCacheAvailable =
   "NOT EXISTS(SELECT 1 FROM image_caches ev JOIN image_artifacts ea ON ea.id=ev.image_artifact_id JOIN image_artifacts target ON target.id=? AND target.content_digest=ea.content_digest WHERE ev.node_id=? AND ev.observed_state='evicting')";
 
+function observedToolDiskBlocker(
+  snapshot: MachineAdmissionSnapshot,
+  nodeId: string,
+  disk: VmToolDisk | undefined,
+): string | null {
+  if (!disk) return null;
+  const node = snapshot.data.nodes.find((candidate) => candidate.id === nodeId);
+  return toolDiskPlacementBlocker(
+    disk,
+    node?.config.executionMode === "hyperv"
+      ? node.capabilities.toolDiskCache
+      : undefined,
+  );
+}
+
 interface ReservationWrite {
+  readonly toolDisk: VmToolDisk | undefined;
   readonly allocationId: string;
   readonly claimId: string;
   readonly leaseId: string;
@@ -631,22 +652,65 @@ export class SQLiteTicketStore
     return candidates.map(projectCandidate);
   }
 
+  public forSchedulingPass(now: number): PlacementDirectory {
+    const machines = new Map<string, Promise<MachineAdmissionContext>>();
+    const selections = new Map<
+      string,
+      Promise<readonly PlacementCandidateFacts[]>
+    >();
+    return {
+      schedulingCandidates: (query) => {
+        const key = stable(query);
+        let candidates = selections.get(key);
+        if (candidates === undefined) {
+          candidates = this.schedulingCandidates(query);
+          selections.set(key, candidates);
+        }
+        return candidates;
+      },
+      machineAdmission: (candidate, at, requested) => {
+        if (at !== now) return this.machineAdmission(candidate, at, requested);
+        let context = machines.get(candidate.machineId);
+        if (context === undefined) {
+          context = loadMachineAdmission(
+            this.storage,
+            candidate.machineId,
+            now,
+          ).then((snapshot) => snapshot.context);
+          machines.set(candidate.machineId, context);
+        }
+        return context.then((facts) =>
+          evaluateMachineAdmission(facts, at, candidate.nodeId, requested),
+        );
+      },
+    };
+  }
+
   public async machineAdmission(
     candidate: Pick<PlacementCandidateFacts, "machineId" | "nodeId">,
     now: number,
     requested: ReservationWrite["requested"],
+    toolDisk?: VmToolDisk,
   ): Promise<PlacementAdmission> {
     const snapshot = await loadMachineAdmission(
       this.storage,
       candidate.machineId,
       now,
     );
-    return evaluateMachineAdmission(
+    const admission = evaluateMachineAdmission(
       snapshot.context,
       now,
       candidate.nodeId,
       requested,
     );
+    const blocker = observedToolDiskBlocker(
+      snapshot,
+      candidate.nodeId,
+      toolDisk,
+    );
+    return blocker
+      ? { reasonCodes: [...admission.reasonCodes, blocker] }
+      : admission;
   }
   public async consumerQuota(
     consumerId: string,
@@ -848,6 +912,7 @@ export class SQLiteTicketStore
       transition,
       generation: 1,
       resourceContractJson: stable(ticket.contract.resources),
+      toolDisk: ticket.contract.resources.toolDisk,
       now,
     };
     const begin: (statements: readonly Statement[]) => Promise<void> =
@@ -865,8 +930,7 @@ export class SQLiteTicketStore
         transition.expectedVersion,
       );
     try {
-      await this.reserve(write, begin);
-      return { kind: "reserved" };
+      return await this.reserve(write, begin);
     } catch (error: unknown) {
       if (
         !(error instanceof StorageError) ||
@@ -877,6 +941,7 @@ export class SQLiteTicketStore
         candidate,
         now,
         check.requested,
+        write.toolDisk,
       );
       const blockers: string[] = await this.reservationBlockers(check);
       return {
@@ -889,7 +954,7 @@ export class SQLiteTicketStore
   private async reserve(
     input: ReservationWrite,
     write: (statements: readonly Statement[]) => Promise<void>,
-  ): Promise<void> {
+  ): Promise<PlacementReservationOutcome> {
     const capCheck =
       "((SELECT coalesce(sum(cpu_millis),0) FROM capacity_claims WHERE pool_id=? AND state<>'released') + ?) <= p.total_cpu_millis-p.system_cpu_millis AND ((SELECT coalesce(sum(memory_mib),0) FROM capacity_claims WHERE pool_id=? AND state<>'released') + ?) <= p.total_memory_mib-p.system_memory_mib AND ((SELECT coalesce(sum(scratch_mib),0) FROM capacity_claims WHERE pool_id=? AND state<>'released') + ?) <= p.total_scratch_mib-p.system_scratch_mib";
     const request = input.requested;
@@ -913,9 +978,19 @@ export class SQLiteTicketStore
       request.scratchMiB,
       limits.scratchMiB,
     ];
-    const admissionFence = await prepareMachineAdmission(
+    const snapshot = await loadMachineAdmission(
       this.storage,
       input.machineId,
+      input.now,
+    );
+    const blocker = observedToolDiskBlocker(
+      snapshot,
+      input.nodeId,
+      input.toolDisk,
+    );
+    if (blocker) return { kind: "changed", reasons: [blocker] };
+    const admissionFence = evaluatedMachineAdmissionFence(
+      snapshot,
       input.nodeId,
       input.requested,
       input.now,
@@ -1060,5 +1135,6 @@ export class SQLiteTicketStore
       },
     ];
     await write(statements);
+    return { kind: "reserved" };
   }
 }

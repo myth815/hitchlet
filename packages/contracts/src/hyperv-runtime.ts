@@ -1,4 +1,5 @@
 import { InstancePowerActionSchema } from "./energy.js";
+import { VmToolDiskSchema } from "./tool-pack.js";
 import { z } from "zod";
 import {
   vmAllocationIdentitySchema,
@@ -18,9 +19,11 @@ export const hyperVAbsolutePathSchema = z
 export const hyperVRequestSchema = z
   .object({
     identity: vmAllocationIdentitySchema,
+    toolDisk: VmToolDiskSchema.optional(),
     template: z
       .object({
         configPath: hyperVAbsolutePathSchema,
+        parentDisks: z.array(hyperVAbsolutePathSchema).min(1).optional(),
         configSha256: z.string().regex(/^[a-f0-9]{64}$/),
         guestOs: z.enum(["windows", "linux"]),
         architecture: z.literal("amd64"),
@@ -41,7 +44,9 @@ export const hyperVNativeVmSchema = z
     diskPaths: z.array(hyperVAbsolutePathSchema),
     cpus: z.number().int().positive(),
     memoryMiB: z.number().int().positive(),
+    templateParentsVerified: z.boolean().optional(),
     dynamicMemory: z.boolean(),
+    toolDisk: VmToolDiskSchema.optional(),
     generation: z.union([z.literal(1), z.literal(2)]),
     state: z.enum(["running", "stopped", "other"]),
     switchNames: z.array(z.string()),
@@ -66,6 +71,7 @@ export const hyperVGuestBootstrapRequestSchema = z
   .object({
     identity: vmAllocationIdentitySchema,
     vmId: z.string().uuid(),
+    toolDisk: VmToolDiskSchema.optional(),
     nonce: z
       .string()
       .min(16)
@@ -176,6 +182,7 @@ export type HyperVInspection = z.infer<typeof hyperVInspectionSchema>;
 export const hyperVNativeFactsSchema = z
   .object({
     available: z.boolean(),
+    readOnlyToolShare: z.boolean().optional(),
     reason: z.string().optional(),
     hostArchitecture: z.string(),
     implementedOperations: z.array(z.string()),
@@ -195,14 +202,23 @@ export const hyperVTemplateProofSchema = z
   })
   .strict();
 export type HyperVTemplateProof = z.infer<typeof hyperVTemplateProofSchema>;
-export const hyperVRuntimeFactsSchema = hyperVNativeFactsSchema.extend({
-  nativeRuntimeNamespaceId: z.string().uuid(),
-  hostOS: z.literal("windows").optional(),
-  hostCpuCount: z.number().int().positive().safe().optional(),
-  hostMemoryBytes: z.number().int().positive().safe().optional(),
-  hyperVVersion: z.string().min(1).optional(),
-  templates: z.array(hyperVTemplateProofSchema).default([]),
-});
+export const hyperVRuntimeFactsSchema = hyperVNativeFactsSchema
+  .omit({ readOnlyToolShare: true })
+  .extend({
+    toolDiskCache: z
+      .object({
+        digests: z.array(VmToolDiskSchema.shape.digest),
+        readOnlyShare: z.boolean(),
+      })
+      .strict()
+      .optional(),
+    nativeRuntimeNamespaceId: z.string().uuid(),
+    hostOS: z.literal("windows").optional(),
+    hostCpuCount: z.number().int().positive().safe().optional(),
+    hostMemoryBytes: z.number().int().positive().safe().optional(),
+    hyperVVersion: z.string().min(1).optional(),
+    templates: z.array(hyperVTemplateProofSchema).default([]),
+  });
 export type HyperVRuntimeFacts = z.infer<typeof hyperVRuntimeFactsSchema>;
 
 import {

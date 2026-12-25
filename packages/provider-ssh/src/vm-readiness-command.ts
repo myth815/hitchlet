@@ -24,6 +24,7 @@ export async function runSshReadinessCommand(
   command: string,
   label: "Tart" | "Hyper-V",
   now = Date.now,
+  stdin?: string,
 ): Promise<SshCommandOutput> {
   const expectedHostBlob = publicKeyBlob(input.hostPublicKey, label);
   const clientKey = privateKeyBlob(input.privateKey, label);
@@ -98,6 +99,7 @@ export async function runSshReadinessCommand(
           if (settled) return;
           done(undefined, { stdout, exitCode: code });
         });
+        if (stdin !== undefined) stream.end(stdin);
       });
     });
     // Keep a single terminal error path: ssh2 may report a late handshake error during close.

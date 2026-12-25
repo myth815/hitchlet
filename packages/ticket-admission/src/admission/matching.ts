@@ -12,6 +12,7 @@ import { containerGroupFromRequirements } from "@hitchlet/contracts/internal";
 import {
     applyLivePlacement,
     assessCandidate,
+    toolDiskPlacementBlocker,
     type CandidateArtifact,
     type CandidateDecision,
 } from "@hitchlet/scheduling";
@@ -29,6 +30,17 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         private readonly installed: PlacementCapabilityChecks,
     )
     {
+    }
+
+    /**
+     * Shares directory reads within one call to reserveNext.
+     * @param now - Time common to the eligible queue and its observations.
+     * @returns A matcher with pass-local directory facts.
+     */
+    public forSchedulingPass(now: number): TicketPlacementMatcher
+    {
+        const directory: PlacementDirectory | undefined = this.directory.forSchedulingPass?.(now);
+        return directory === undefined ? this : new TicketCandidateMatcher(directory, this.installed);
     }
 
     /**
@@ -73,8 +85,9 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
     {
         const mode: PlacementExecutionMode = candidate.executionMode;
         const caps: Record<string, unknown> = candidate.capabilities;
-        const implementationReason: string | null =
-            this.installed.environmentContractReason(
+        const toolDisk: CandidateContract["resources"]["toolDisk"] = contract.resources.toolDisk;
+        const diskBlocker: string | null = toolDisk ? toolDiskPlacementBlocker(toolDisk, mode === "hyperv" ? caps.toolDiskCache : undefined) : null;
+        const implementationReason: string | null = diskBlocker ?? this.installed.environmentContractReason(
                 candidate.provider,
                 contract,
                 candidate.artifact?.guestOs ?? null,

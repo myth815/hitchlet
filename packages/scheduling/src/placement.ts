@@ -2,7 +2,24 @@ import type { PlacementAvailability, PlacementDecision as CandidateDecision } fr
 
 export type { PlacementDecision as CandidateDecision } from "@hitchlet/contracts/ticket-admission";
 
-import type { HostOs, ResourceAmounts, ResourceContract, ResourceKind } from "@hitchlet/contracts";
+import type { HostOs, ResourceAmounts, ResourceContract, ResourceKind, VmToolDisk } from "@hitchlet/contracts";
+import { hyperVRuntimeFactsSchema, type HyperVRuntimeFacts } from "@hitchlet/contracts/internal";
+
+/**
+ * Checks the selected tool disk against one authenticated node cache observation.
+ * @param disk - Frozen tool disk requested by this Ticket.
+ * @param evidence - Hyper-V cache observation, when the node provides one.
+ * @returns The placement blocker or null when this disk is available.
+ */
+export function toolDiskPlacementBlocker(disk: VmToolDisk, evidence: unknown): string | null
+{
+    const cache: HyperVRuntimeFacts["toolDiskCache"] = hyperVRuntimeFactsSchema.shape.toolDiskCache.safeParse(evidence).data;
+    if (!cache?.digests.includes(disk.digest))
+    {
+        return "tool_disk_not_cached";
+    }
+    return disk.mode === "read_only" && !cache.readOnlyShare ? "tool_disk_read_only_share_unavailable" : null;
+}
 
 /** Normalized accepted placement criteria and the profile revisions they depend on. */
 export interface PlacementRequirements

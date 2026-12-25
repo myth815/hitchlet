@@ -103,7 +103,7 @@ it("loads activation from the requested immutable release even for the same disk
     defaultCommand: "node",
     environment: { NODE_HOME: "." },
   });
-  expect(f.fetcher.mock.calls[0]?.[0]).toBe(
+  expect(String(f.fetcher.mock.calls[0]?.[0])).toBe(
     "http://127.0.0.1:5000/v2/tools/node/manifests/" + f.manifestDigest,
   );
   expect(f.fetcher).toHaveBeenCalledTimes(2);

@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename } from "node:fs/promises";
 import { join, win32 } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
   hyperVInteractiveRequestSchema,
@@ -20,6 +21,7 @@ import {
   hyperVNativeVmSchema,
   hyperVNativeFactsSchema,
   type HyperVRequest,
+  type HyperVRuntimeFacts,
   type HyperVNativeVm,
   type HyperVInspection,
   hyperVGuestBootstrapRequestSchema,
@@ -110,6 +112,7 @@ export type HyperVNativeCommand = Readonly<{
   orphanedFilesOnly?: true;
   readGuestIdentity?: true;
   console?: HyperVConsoleRequest["action"];
+  toolCache: string;
   spec?: Spec;
 }>;
 export type HyperVNativeRunner = (
@@ -125,6 +128,9 @@ export class HyperVLocalDriver {
     private readonly options: {
       manifestDirectory: string;
       workRoot: string;
+      verifyTemplate?: (template: Spec["template"]) => Promise<void>;
+      cachedToolDisks?: () => Promise<string[]>;
+      verifyToolDisk?: (digest: string) => Promise<void>;
       run?: HyperVNativeRunner;
       guestBootstrap?: HyperVGuestBootstrapPort;
       guestInteractive?: import("./hyperv-interactive.js").HyperVGuestInteractivePort;
@@ -138,12 +144,29 @@ export class HyperVLocalDriver {
   async facts() {
     const value = await this.command({
       action: "facts",
+      toolCache: this.toolCache,
       directory: this.workRoot,
       owner: "",
       specHash: "",
       vmId: null,
     });
-    return hyperVNativeFactsSchema.parse(value);
+    const { readOnlyToolShare, ...native } =
+      hyperVNativeFactsSchema.parse(value);
+    let toolDiskCache: HyperVRuntimeFacts["toolDiskCache"];
+    if (this.options.cachedToolDisks) {
+      try {
+        toolDiskCache = {
+          digests: await this.options.cachedToolDisks(),
+          readOnlyShare:
+            readOnlyToolShare === true &&
+            this.options.guestBootstrap !== undefined,
+        };
+      } catch {
+        // An inaccessible tool cache withdraws tool placements. Native VM facts remain available for ordinary leases and cleanup.
+        toolDiskCache = { digests: [], readOnlyShare: false };
+      }
+    }
+    return { ...native, ...(toolDiskCache ? { toolDiskCache } : {}) };
   }
   reconcile(input: unknown): Promise<HyperVInspection> {
     const request = hyperVRequestSchema.parse(input);
@@ -156,7 +179,7 @@ export class HyperVLocalDriver {
       if (expectedVmId && m?.vmId && m.vmId !== expectedVmId)
         return this.unknown(identity, "native_vm_id_changed");
       const o = await this.observe(identity, m, expectedVmId);
-      const result = this.inspection(identity, o, m);
+      const result = await this.toolVolumeInspection(identity, o, m, "inspect");
       return expectedVmId && result.presence === "absent"
         ? { ...result, absentVmId: expectedVmId }
         : result;
@@ -216,11 +239,86 @@ export class HyperVLocalDriver {
           return this.unknown(identity, "vm_not_stopped");
         await this.command(this.native(identity, m, "start"));
         current = await read();
+        if (m.spec.toolDisk && m.bootstrapRequest && m.bootstrapReceipt) {
+          const confirmed = await this.toolVolumeInspection(
+            identity,
+            current,
+            m,
+            "apply",
+            true,
+          );
+          if (confirmed.bootstrapStatus !== "applied")
+            return this.unknown(identity, "guest_tool_volume_unconfirmed");
+          return confirmed;
+        }
       }
-      return this.inspection(identity, current, m);
+      return this.toolVolumeInspection(identity, current, m, "inspect");
     });
   }
 
+  private async toolVolumeInspection(
+    identity: VmAllocationIdentity,
+    native: Observation,
+    m: Manifest | null,
+    action: "inspect" | "apply",
+    waitForGuest = false,
+  ): Promise<HyperVInspection> {
+    let view = this.inspection(identity, native, m);
+    if (!m || !view.vm || identity.operationId !== m.identity.operationId)
+      return view;
+    if (!m.spec.toolDisk || !m.bootstrapRequest || !m.bootstrapReceipt)
+      return view;
+
+    const request = m.bootstrapRequest,
+      original = m.bootstrapReceipt;
+    const guest = this.options.guestBootstrap;
+    const deadline = currentCommandDeadlineMs() ?? Date.now() + 30_000;
+    while (
+      guest &&
+      view.vm?.state === "running" &&
+      this.matches(view.vm, m.spec) &&
+      view.vm.id === request.vmId &&
+      Date.now() < deadline
+    ) {
+      try {
+        const observed = hyperVGuestBootstrapObservationSchema.parse(
+          action === "inspect"
+            ? await guest.inspect(request, deadline)
+            : await guest.apply(request, deadline, original.hostKeyFingerprint),
+        );
+        if (observed.status === "applied") {
+          if (
+            Date.now() >= deadline ||
+            observed.hostKeyFingerprint !== original.hostKeyFingerprint ||
+            !bootstrapMatches(observed, request)
+          )
+            break;
+          if (action === "inspect") return view;
+          view = this.inspection(identity, await this.observe(identity, m), m);
+          if (
+            view.vm?.id === request.vmId &&
+            view.vm.state === "running" &&
+            this.matches(view.vm, m.spec)
+          )
+            return view;
+          break;
+        }
+        if (observed.status === "not_applied") break;
+      } catch {
+        // PowerShell Direct can become available after Hyper-V reports Running.
+      }
+      if (!waitForGuest) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(1_000, remaining));
+    }
+    const { bootstrapReceipt: _, ...unconfirmed } = view;
+    return {
+      ...unconfirmed,
+      bootstrapStatus: "unknown",
+      reason: "guest_tool_volume_unconfirmed",
+    };
+  }
   stop(input: unknown): Promise<HyperVInspection> {
     return this.cleanup(input, false);
   }
@@ -463,6 +561,8 @@ export class HyperVLocalDriver {
           "bootstrap_native_identity_or_state_changed",
         );
       if (
+        canonical(request.toolDisk ?? null) !==
+          canonical(m.spec.toolDisk ?? null) ||
         request.guestOs !== m.spec.template.guestOs ||
         request.architecture !== m.spec.template.architecture ||
         canonical(m.identity) !== canonical(identity)
@@ -480,7 +580,8 @@ export class HyperVLocalDriver {
         canonical(m.bootstrapRequest) !== canonical(request)
       )
         throw Error("Hyper-V bootstrap request changed");
-      if (m.bootstrapReceipt) return this.inspection(identity, observed, m);
+      if (m.bootstrapReceipt)
+        return this.toolVolumeInspection(identity, observed, m, "apply");
       if (!this.options.guestBootstrap)
         return this.inspection(identity, observed, m);
       const deadlineMs = currentCommandDeadlineMs() ?? Date.now() + 30_000;
@@ -517,6 +618,7 @@ export class HyperVLocalDriver {
           !confirmed.vm ||
           !this.owns(identity, m, confirmed.vm) ||
           confirmed.vm.id !== request.vmId ||
+          !this.matches(confirmed.vm, m.spec) ||
           confirmed.vm.state !== "running"
         )
           throw Error("bootstrap_native_readback_changed");
@@ -555,6 +657,14 @@ export class HyperVLocalDriver {
     request: HyperVRequest,
   ): Promise<HyperVInspection> {
     const identity = request.identity;
+    if (request.toolDisk) {
+      if (
+        !this.options.verifyToolDisk ||
+        request.template.guestOs !== "windows"
+      )
+        throw Error("Windows tool disk cache is unavailable");
+      await this.options.verifyToolDisk(request.toolDisk.digest);
+    }
     const { identity: _, ...spec } = request;
     let m = await this.load(identity);
     if (m) {
@@ -565,6 +675,8 @@ export class HyperVLocalDriver {
         return this.unknown(identity, "allocation_terminating_or_released");
     }
     if (!m) {
+      if (spec.template.parentDisks)
+        await this.options.verifyTemplate?.(spec.template);
       const before = await this.observe(identity, null);
       if (
         before.presence !== "absent" ||
@@ -595,7 +707,26 @@ export class HyperVLocalDriver {
       };
       if (await this.claim(m)) {
         try {
-          await this.command(this.native(identity, m, "import"));
+          const imported = await this.command(
+            this.native(identity, m, "import"),
+          );
+          if (
+            z
+              .object({ failedBeforeRegistration: z.literal(true) })
+              .strict()
+              .safeParse(imported).success
+          ) {
+            const check = await this.observe(identity, m);
+            if (
+              check.presence === "absent" &&
+              check.inventoryComplete &&
+              !check.directoryPresent
+            ) {
+              m.phase = "released";
+              await this.store(m);
+              return this.inspection(identity, check, m);
+            }
+          }
         } catch {
           return this.unknown(identity, "import_outcome_unknown");
         }
@@ -650,7 +781,7 @@ export class HyperVLocalDriver {
       observed.vm.state !== "running"
     )
       return this.unknown(identity, "start_not_confirmed");
-    return this.inspection(identity, observed, m);
+    return this.toolVolumeInspection(identity, observed, m, "apply");
   }
 
   private cleanup(
@@ -680,16 +811,40 @@ export class HyperVLocalDriver {
         before.inventoryComplete
       )
         return this.inspection(identity, before, m);
+      // A marked preparation with a closed native process lock never reached
+      // Import-VM. Revoke/stop can reclaim these files without a journaled VM.
+      const discardingPreparation = m.phase === "deleting" && m.vmId === null;
+      if (
+        discardingPreparation &&
+        before.presence === "absent" &&
+        !before.directoryPresent &&
+        before.inventoryComplete
+      ) {
+        m.phase = "released";
+        await this.store(m);
+        return this.inspection(identity, before, m);
+      }
+      const abandonedPreparation =
+        (m.phase === "importing" || discardingPreparation) &&
+        m.vmId === null &&
+        before.presence === "unknown" &&
+        before.inventoryComplete &&
+        before.directoryPresent &&
+        before.reason === "import_preparation_abandoned";
+      if (discardingPreparation && !abandonedPreparation)
+        return this.unknown(identity, "import_preparation_cleanup_unconfirmed");
       if (before.presence === "present" && before.vm) {
         if (!this.owns(identity, m, before.vm))
           return this.unknown(identity, "native_owner_mismatch");
         m.vmId = before.vm.id;
-      } else if (m.phase === "importing")
+      } else if (m.phase === "importing" && !abandonedPreparation)
         return this.unknown(identity, "import_outcome_unknown");
       else if (
         !before.inventoryComplete ||
         !(
-          before.presence === "absent" || before.reason === "owned_files_remain"
+          before.presence === "absent" ||
+          before.reason === "owned_files_remain" ||
+          abandonedPreparation
         )
       )
         return this.unknown(
@@ -698,18 +853,26 @@ export class HyperVLocalDriver {
         );
       m.identity = identity;
       m.highestControlVersion = identity.controlVersion;
-      if (remove) m.phase = "deleting";
+      const deleteFiles = remove || abandonedPreparation;
+      if (deleteFiles) m.phase = "deleting";
       await this.store(m);
       try {
         await this.command({
-          ...this.native(identity, m, remove ? "remove" : "stop", orphanedVmId),
-          ...(orphanedVmId ? { orphanedFilesOnly: true } : {}),
+          ...this.native(
+            identity,
+            m,
+            deleteFiles ? "remove" : "stop",
+            orphanedVmId,
+          ),
+          ...(orphanedVmId || abandonedPreparation
+            ? { orphanedFilesOnly: true }
+            : {}),
         });
       } catch {
         return this.unknown(identity, "cleanup_outcome_unknown");
       }
       const after = await this.observe(identity, m, orphanedVmId);
-      if (remove) {
+      if (deleteFiles) {
         if (
           after.presence !== "absent" ||
           after.directoryPresent ||
@@ -725,6 +888,11 @@ export class HyperVLocalDriver {
   }
   private matches(vm: HyperVNativeVm, spec: Spec) {
     return (
+      (!spec.template.parentDisks || vm.templateParentsVerified === true) &&
+      canonical(vm.toolDisk ?? null) ===
+        canonical(
+          spec.toolDisk?.mode === "differencing" ? spec.toolDisk : null,
+        ) &&
       vm.cpus === spec.resources.cpus &&
       vm.memoryMiB === spec.resources.memoryMiB &&
       !vm.dynamicMemory &&
@@ -759,6 +927,13 @@ export class HyperVLocalDriver {
       (!m || !o.vm || !this.owns(identity, m, o.vm))
     )
       return this.unknown(identity, "native_owner_mismatch");
+    if (
+      o.vm?.state === "running" &&
+      m?.spec.template.parentDisks &&
+      identity.operationId === m.identity.operationId &&
+      o.vm.templateParentsVerified !== true
+    )
+      return this.unknown(identity, "template_parent_chain_unconfirmed");
     if (m?.phase === "importing" && o.presence === "absent")
       return this.unknown(identity, "import_outcome_unknown");
     if (o.presence === "absent" && (o.directoryPresent || !o.inventoryComplete))
@@ -803,6 +978,12 @@ export class HyperVLocalDriver {
   private owner(identity: VmAllocationIdentity) {
     return sha(vmAllocationOwnerTuple(identity));
   }
+  private get toolCache(): string {
+    return win32.join(
+      win32.dirname(this.options.manifestDirectory),
+      "tool-disks",
+    );
+  }
   private directory(identity: VmAllocationIdentity) {
     return win32.join(this.workRoot, this.owner(identity));
   }
@@ -817,12 +998,15 @@ export class HyperVLocalDriver {
   ): HyperVNativeCommand {
     return {
       action,
+      toolCache: this.toolCache,
       directory: this.directory(identity),
       owner:
         "hitchlet/v1/" + this.owner(identity) + (m ? "/" + m.specHash : ""),
       specHash: m?.specHash ?? "",
       vmId: expectedVmId ?? m?.vmId ?? null,
-      ...(expectedVmId ? { verifyOwnedAbsence: true } : {}),
+      ...(expectedVmId || (m?.phase === "deleting" && m.vmId === null)
+        ? { verifyOwnedAbsence: true }
+        : {}),
       ...(m?.spec.template.guestOs === "linux"
         ? { readGuestIdentity: true }
         : {}),
@@ -917,6 +1101,8 @@ export class HyperVLocalDriver {
   private async command(command: HyperVNativeCommand) {
     const actionBudgetMs =
       command.action === "import" ||
+      (command.action === "configure" &&
+        (command.spec?.template.parentDisks || command.spec?.toolDisk)) ||
       command.action === "remove" ||
       command.action === "shutdown"
         ? Infinity
@@ -952,6 +1138,8 @@ function bootstrapMatches(
 ): boolean {
   return (
     canonical(receipt.identity) === canonical(request.identity) &&
+    canonical(receipt.toolDisk ?? null) ===
+      canonical(request.toolDisk ?? null) &&
     receipt.vmId === request.vmId &&
     receipt.nonce === request.nonce &&
     receipt.account === request.account &&

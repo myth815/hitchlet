@@ -1,6 +1,7 @@
 type BackgroundKind =
   | "observation"
   | "reconcile"
+  | "provision"
   | "cleanup"
   | "integrity"
   | "lease"
@@ -8,8 +9,10 @@ type BackgroundKind =
 
 type ControllerBackgroundOptions = Readonly<{
   refreshObservations(): Promise<unknown>;
-  reconcile(): Promise<void>;
-  /** One independent durable allocation-cleanup operation at a time. */
+  reconcile(): Promise<void | number>;
+  /** When installed, the execution worker coalesces original operations across scans. */
+  reconcileProvision?(): Promise<unknown>;
+  /** Reconciles independent durable allocation-cleanup operations. */
   reconcileCleanup?(): Promise<unknown>;
   /** Reads native state without occupying the Ticket scheduling lane. */
   reconcileIntegrity?(): Promise<unknown>;
@@ -19,6 +22,7 @@ type ControllerBackgroundOptions = Readonly<{
   onLeaseSuccess(): void;
   onReconcileSuccess(): void;
   onCleanupSuccess?(): void;
+  onProvisionSuccess?(): void;
   onFailure(kind: BackgroundKind, error: unknown): void;
   observationIntervalMs?: number;
   reconcileIntervalMs?: number;
@@ -35,16 +39,27 @@ export class ControllerBackgroundLoops {
   private cleanupTimer: NodeJS.Timeout | undefined;
   private cacheTimer: NodeJS.Timeout | undefined;
   private integrityTimer: NodeJS.Timeout | undefined;
-  private readonly running = new Set<BackgroundKind>();
+  private readonly running = new Map<
+    BackgroundKind,
+    { active: number; failed: boolean }
+  >();
+  private provisionEnabled = false;
   private stopped = false;
   private closePromise: Promise<void> | undefined;
   private readonly tasks = new Set<Promise<void>>();
 
   constructor(private readonly options: ControllerBackgroundOptions) {}
 
-  /** Schedules accepted work on the existing provisioning lane. */
+  /** Wakes Ticket placement after a committed application or return. */
   wakeReconcile(): void {
     this.launch("reconcile");
+  }
+
+  /** The first durable placement can begin I/O while admission continues draining the queue. */
+  wakeProvision(): void {
+    if (!this.options.reconcileProvision || this.stopped) return;
+    this.provisionEnabled = true;
+    this.launch("provision");
   }
 
   /** Schedules acceptance for verified provisioning. */
@@ -73,14 +88,14 @@ export class ControllerBackgroundLoops {
       () => this.launch("observation"),
       observationInterval,
     );
-    this.reconcileTimer = setInterval(
-      () => this.launch("reconcile"),
-      reconcileInterval,
-    );
+    this.reconcileTimer = setInterval(() => {
+      this.launch("reconcile");
+      if (this.provisionEnabled) this.launch("provision", true);
+    }, reconcileInterval);
     this.leaseTimer = setInterval(() => this.launch("lease"), leaseInterval);
     if (this.options.reconcileCleanup) {
       this.cleanupTimer = setInterval(
-        () => this.launch("cleanup"),
+        () => this.launch("cleanup", true),
         this.options.cleanupIntervalMs ?? reconcileInterval,
       );
       this.cleanupTimer.unref();
@@ -92,7 +107,7 @@ export class ControllerBackgroundLoops {
     }
     if (this.options.reconcileIntegrity) {
       this.integrityTimer = setInterval(
-        () => this.launch("integrity"),
+        () => this.launch("integrity", true),
         reconcileInterval,
       );
       this.integrityTimer.unref();
@@ -117,30 +132,55 @@ export class ControllerBackgroundLoops {
     return this.closePromise;
   }
 
-  private launch(kind: BackgroundKind): void {
-    // The cache worker owns its per-Engine limit; ticks can advance other Engines.
-    const serialized = kind !== "cache";
-    if (this.stopped || (serialized && this.running.has(kind))) return;
-    if (serialized) this.running.add(kind);
+  private launch(kind: BackgroundKind, periodicRescan = false): void {
+    const inFlight = this.running.get(kind);
+    const canRescan =
+      kind === "cache" ||
+      (periodicRescan &&
+        this.options.reconcileProvision !== undefined &&
+        (kind === "provision" || kind === "cleanup" || kind === "integrity"));
+    if (this.stopped || (inFlight && !canRescan)) return;
+    const group = inFlight ?? { active: 0, failed: false };
+    group.active++;
+    this.running.set(kind, group);
     const task = Promise.resolve()
       .then(() => {
         if (kind === "observation") return this.options.refreshObservations();
         if (kind === "reconcile") return this.options.reconcile();
+        if (kind === "provision") return this.options.reconcileProvision?.();
         if (kind === "cleanup") return this.options.reconcileCleanup?.();
         if (kind === "integrity") return this.options.reconcileIntegrity?.();
         if (kind === "lease") return this.options.reconcileLeaseIntents();
         return this.options.reconcileCache?.();
       })
-      .then(() => {
-        if (this.stopped) return;
-        if (kind === "reconcile") this.options.onReconcileSuccess();
-        else if (kind === "cleanup") this.options.onCleanupSuccess?.();
-        else if (kind === "lease") this.options.onLeaseSuccess();
+      .then((changed) => {
+        if (
+          !this.stopped &&
+          kind === "reconcile" &&
+          this.options.reconcileProvision &&
+          (!this.provisionEnabled ||
+            (typeof changed === "number" && changed > 0))
+        ) {
+          this.wakeProvision();
+        }
       })
-      .catch((error: unknown) => this.options.onFailure(kind, error))
+      .catch((error: unknown) => {
+        group.failed = true;
+        this.options.onFailure(kind, error);
+      })
       .finally(() => {
-        if (serialized) this.running.delete(kind);
         this.tasks.delete(task);
+        if (--group.active > 0) return;
+        this.running.delete(kind);
+        if (this.stopped || group.failed) return;
+        try {
+          if (kind === "reconcile") this.options.onReconcileSuccess();
+          else if (kind === "provision") this.options.onProvisionSuccess?.();
+          else if (kind === "cleanup") this.options.onCleanupSuccess?.();
+          else if (kind === "lease") this.options.onLeaseSuccess();
+        } catch (error: unknown) {
+          this.options.onFailure(kind, error);
+        }
       });
     this.tasks.add(task);
   }

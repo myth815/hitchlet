@@ -338,6 +338,19 @@ describe("independent SDK module boundaries", () => {
       ),
     ).toEqual(input);
 
+    const cancel = new AbortController();
+    const stream = file.stream();
+    const streamFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      expect(init?.body).toBe(stream);
+      expect(init?.signal).toBe(cancel.signal);
+      expect(init).toMatchObject({ duplex: "half" });
+      return Response.json(artifact);
+    });
+    await expect(
+      new HitchletClient("https://controller.test", {
+        fetch: streamFetch,
+      }).artifactSources.publish("registry", input, stream, 3, cancel.signal),
+    ).resolves.toEqual(artifact);
     const lost = vi.fn<typeof fetch>(async () => {
       throw new TypeError("lost upload response");
     });

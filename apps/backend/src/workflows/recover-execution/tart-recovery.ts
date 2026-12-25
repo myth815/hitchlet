@@ -18,25 +18,26 @@ export function createTartRecoveryTick(input: {
   tickets: Pick<TicketPlacement, "reserveNext">;
   leases: LeaseReconciliationPort;
   onValidationFailure?: (error: unknown) => void;
-}): () => Promise<void> {
+  /** Scheduling-only pass when the Controller drives provider operations independently. */
+  schedule?: () => Promise<number>;
+}): () => Promise<void | number> {
   let initialRecoveryComplete = false;
-  let running = false;
-  return async () => {
-    if (running) return;
-    running = true;
-    try {
-      if (!initialRecoveryComplete) {
-        await input.worker.reconcileBeforeScheduling(input.onValidationFailure);
-        await input.leases.reconcilePending();
-        initialRecoveryComplete = true;
-      }
-      await reconcileTicketScheduling(
-        input.worker,
-        input.tickets,
-        input.onValidationFailure,
-      );
-    } finally {
-      running = false;
+  let running: Promise<void | number> | undefined;
+  async function advance() {
+    if (!initialRecoveryComplete) {
+      await input.worker.reconcileBeforeScheduling(input.onValidationFailure);
+      await input.leases.reconcilePending();
+      initialRecoveryComplete = true;
     }
-  };
+    if (input.schedule) return input.schedule();
+    await reconcileTicketScheduling(
+      input.worker,
+      input.tickets,
+      input.onValidationFailure,
+    );
+  }
+  return () =>
+    (running ??= advance().finally(() => {
+      running = undefined;
+    }));
 }

@@ -1,6 +1,7 @@
 export {
     applyLivePlacement,
     assessCandidate,
+    toolDiskPlacementBlocker,
     availability,
     type CandidateArtifact,
     type CandidateEvidence,

@@ -36,6 +36,7 @@ export type TartExecutionCompositionOptions = Readonly<{
   controllerEpoch: number;
   enabledExecutionMode?: ExecutionSelection;
   otherExecutionProviders?: Partial<Record<ExecutionMode, ExecutionPort>>;
+  cleanupLane?: AbortSignal;
   integrityLane?: AbortSignal;
   now?: () => number;
   /** Narrow fake-runtime seam for synthetic ledger tests. */
@@ -88,6 +89,7 @@ export function createTartExecutionComposition(
   const worker = createOperationWorker({
     createCalls: new AllocationCreateCalls(),
     ...(options.events ? { events: options.events } : {}),
+    ...(options.cleanupLane && { cleanupLane: options.cleanupLane }),
     ...(options.integrityLane && { integrityLane: options.integrityLane }),
     storage: options.storage,
     execution: new ExecutionProviderDispatcher(

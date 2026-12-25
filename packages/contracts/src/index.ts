@@ -9,6 +9,8 @@ export {
 export { HealthResponseSchema } from "./health.js";
 export * from "./resource-node-status.js";
 export {
+  VmToolDiskSchema,
+  type VmToolDisk,
   ToolPackIdSchema,
   ToolPackVersionSchema,
   ToolPackMountRequestSchema,

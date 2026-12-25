@@ -49,6 +49,7 @@ const ConfigSchema = z
       })
       .transform((value): string => new URL(value).origin)
       .optional(),
+    ENGINE_IO_CONCURRENCY: z.coerce.number().int().positive().optional(),
     EXECUTION_MODE: z
       .enum(["disabled", "simulator", "docker", "tart", "hyperv", "registered"])
       .default("disabled"),
@@ -111,32 +112,7 @@ const ConfigSchema = z
 export type Config = z.infer<typeof ConfigSchema>;
 
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
-  const keys = [
-    "HOST",
-    "PORT",
-    "LOG_LEVEL",
-    "BACKUP_DAILY_COPIES",
-    "BACKUP_WEEKLY_COPIES",
-    "DISK_LOW_WATER_MIB",
-    "DISK_RESERVE_MIB",
-    "LOG_MAX_BYTES",
-    "LOG_FILES",
-    "DATA_DIR",
-    "GUI_DIR",
-    "HITCHLET_OCI_REGISTRY_ORIGIN",
-    "HITCHLET_OCI_CACHE_ORIGIN",
-    "EXECUTION_MODE",
-    "SIMULATOR_DATA_DIR",
-    "HITCHLET_SECRET_KEY_FILE",
-    "HITCHLET_ENROLLMENT_ORIGIN",
-    "HITCHLET_DEVICE_TARGETS_FILE",
-    "HITCHLET_DEVICE_BIN_DIR",
-    "HITCHLET_VM_ENGINE_ASSETS_DIR",
-    "HITCHLET_DOCKER_ENGINE_ASSETS_DIR",
-    "HITCHLET_TOOL_PACKS_JSON",
-    "HITCHLET_CONSOLE_PASSWORDS",
-    "COOKIE_SECURE",
-  ] as const;
+  const keys = Object.keys(ConfigSchema.shape);
   const selected = Object.fromEntries(
     keys.flatMap((key) => (env[key] === undefined ? [] : [[key, env[key]]])),
   );

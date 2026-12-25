@@ -30,51 +30,80 @@ type hyperVDescriptor struct {
 
 var hyperVTemplateName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
+func validTemplateName(name string) bool {
+	return hyperVTemplateName.MatchString(name) && !strings.HasSuffix(name, ".") && filepath.IsLocal(name)
+}
+
+func templateArchivePath(filename string, create bool) (string, error) {
+	name := strings.ToLower(filename)
+	if !strings.HasSuffix(name, ".tar") && !strings.HasSuffix(name, ".tar.gz") {
+		return "", errors.New("expected a .tar or .tar.gz template")
+	}
+	target, err := filepath.Abs(filename)
+	if err != nil || !create {
+		return target, err
+	}
+	if _, err := os.Lstat(target); err == nil {
+		return "", fmt.Errorf("template archive %s: %w", target, os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return target, nil
+}
+
+func templateRuntime(directory string) (*deviceVMRuntime, error) {
+	runtime, err := loadDeviceVMRuntime(context.Background(), directory)
+	if err == nil && runtime == nil {
+		return nil, errors.New("install the Hyper-V Runtime before transferring templates")
+	}
+	return runtime, err
+}
+
 // TemplateCommand uses the installed Runtime for both source and destination proofs.
 // The archive carries only the portable descriptor and the stopped Hyper-V export.
 func TemplateCommand(out io.Writer, operation string, args []string) error {
 	if platformVMEngine != "hyperv" {
 		return errors.New("Hyper-V templates require a Windows device")
 	}
-	if (operation == "pack" && len(args) != 2) || (operation == "import" && len(args) != 1) {
+	if !(operation == "pack" && len(args) == 2 || operation == "import" && len(args) == 1) {
 		return errors.New("usage: hitchlet template pack <descriptor.json> <template.tar[.gz]> or hitchlet template import <template.tar[.gz]>")
 	}
-	filename := args[len(args)-1]
-	extension := strings.ToLower(filepath.Ext(filename))
-	if extension != ".tar" && !strings.HasSuffix(strings.ToLower(filename), ".tar.gz") {
-		return errors.New("expected a .tar or .tar.gz template")
-	}
-	directory := service.StateDirectory()
-	runtime, err := loadDeviceVMRuntime(context.Background(), directory)
+	filename, err := templateArchivePath(args[len(args)-1], operation == "pack")
 	if err != nil {
 		return err
 	}
-	if runtime == nil {
-		return errors.New("install the Hyper-V Runtime before transferring templates")
+	directory := service.StateDirectory()
+	runtime, err := templateRuntime(directory)
+	if err != nil {
+		return err
 	}
 	if operation == "pack" {
-		digest, err := runtime.templateProof("--inspect-template", args[0])
-		if err != nil {
-			return err
-		}
-		raw, err := os.ReadFile(args[0])
-		if err != nil {
-			return err
-		}
-		var descriptor hyperVDescriptor
-		if err := json.Unmarshal(raw, &descriptor); err != nil {
-			return err
-		}
-		descriptor.ExpectedDigest = digest
-		if err := packHyperVTemplate(filename, descriptor); err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(out, digest)
-		return err
+		return runtime.packTemplate(out, args[0], filename)
 	}
 	root := filepath.Join(directory, "engines", "hyperv-runtime", "templates")
 	digest, err := importHyperVTemplate(filename, root, runtime.templateProof)
 	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, digest)
+	return err
+}
+
+func (runtime *deviceVMRuntime) packTemplate(out io.Writer, source, filename string) error {
+	digest, err := runtime.templateProof("--inspect-template", source)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	var descriptor hyperVDescriptor
+	if err := json.Unmarshal(raw, &descriptor); err != nil {
+		return err
+	}
+	descriptor.ExpectedDigest = digest
+	if err := packHyperVTemplate(filename, descriptor); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintln(out, digest)
@@ -123,7 +152,7 @@ func packHyperVTemplate(filename string, descriptor hyperVDescriptor) (err error
 	defer func() {
 		err = errors.Join(err, output.Close())
 		if err != nil {
-			os.Remove(target)
+			err = errors.Join(err, os.Remove(target))
 		}
 	}()
 	var stream io.Writer = output
@@ -171,7 +200,7 @@ func packHyperVTemplate(filename string, descriptor hyperVDescriptor) (err error
 	})
 }
 
-func importHyperVTemplate(filename, root string, seal func(string, string) (string, error)) (string, error) {
+func importHyperVTemplate(filename, root string, seal func(string, string) (string, error)) (result string, err error) {
 	input, err := os.Open(filename)
 	if err != nil {
 		return "", err
@@ -197,8 +226,7 @@ func importHyperVTemplate(filename, root string, seal func(string, string) (stri
 	if err := decoder.Decode(&descriptor); err != nil {
 		return "", err
 	}
-	if !hyperVTemplateName.MatchString(descriptor.Name) || strings.HasSuffix(descriptor.Name, ".") ||
-		!filepath.IsLocal(descriptor.Name) || descriptor.ExportRoot != "" ||
+	if !validTemplateName(descriptor.Name) || descriptor.ExportRoot != "" ||
 		!strings.HasPrefix(descriptor.ExpectedDigest, "sha256:") || !vmAssetDigest.MatchString(strings.TrimPrefix(descriptor.ExpectedDigest, "sha256:")) {
 		return "", errors.New("invalid portable Hyper-V template descriptor")
 	}
@@ -212,11 +240,11 @@ func importHyperVTemplate(filename, root string, seal func(string, string) (stri
 	complete := false
 	defer func() {
 		if !complete {
-			os.RemoveAll(target)
+			err = errors.Join(err, os.RemoveAll(target))
 		}
 	}()
 	descriptor.ExportRoot = filepath.Join(target, "export")
-	if err := extractHyperVTemplate(archive, descriptor.ExportRoot); err != nil {
+	if err := extractHyperVTemplate(archive, descriptor.ExportRoot, descriptor.GuestOS == "windows"); err != nil {
 		return "", err
 	}
 	// Finish reading the gzip trailer before making the template visible.
@@ -239,7 +267,7 @@ func importHyperVTemplate(filename, root string, seal func(string, string) (stri
 	return digest, nil
 }
 
-func extractHyperVTemplate(archive *tar.Reader, root string) error {
+func extractHyperVTemplate(archive *tar.Reader, root string, sealDisks bool) error {
 	for {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
@@ -269,6 +297,11 @@ func extractHyperVTemplate(archive *tar.Reader, root string) error {
 		_, copyErr := io.Copy(output, archive)
 		if err := errors.Join(copyErr, output.Close()); err != nil {
 			return err
+		}
+		if sealDisks && strings.EqualFold(filepath.Ext(target), ".vhdx") {
+			if err := os.Chmod(target, 0444); err != nil {
+				return err
+			}
 		}
 	}
 }

@@ -10,6 +10,12 @@ import {
 } from "./drivers/hyperv.js";
 import type { HyperVGuestBootstrapPort } from "./drivers/hyperv-guest.js";
 import { FileJournal } from "./journal.js";
+import {
+  prewarmToolDisk,
+  checkCachedToolDisk,
+  listCachedToolDisks,
+} from "./hyperv-tool-disks.js";
+import { canonical } from "./canonical.js";
 import { HyperVTemplateRegistry } from "./hyperv-templates.js";
 import {
   createPowerShellDirectBootstrap,
@@ -131,21 +137,30 @@ export async function initializeHyperVNamespace(
   }
   return marker.nativeRuntimeNamespaceId;
 }
-export async function readHyperVNamespace(
-  raw: unknown,
-  inspectRoot: InspectWorkRoot = inspectWorkRoot,
-): Promise<string> {
-  const c = nativeConfig.parse(raw);
+// Artifact prewarming writes only to Runtime state. VM actions additionally
+// bind the live working volume before they inspect or mutate an allocation.
+async function configuredNamespace(c: z.infer<typeof nativeConfig>) {
   const marker = namespaceSchema.parse(
     JSON.parse(
       await readFile(join(c.stateDirectory, "namespace.json"), "utf8"),
     ),
   );
-  const root = rootSchema.parse(await inspectRoot(c.workRoot, false));
   if (
     marker.installationId !== c.installationId ||
     marker.runtimeIdentityId !== c.runtimeIdentityId ||
-    marker.configuredWorkRoot !== win32.normalize(c.workRoot).toLowerCase() ||
+    marker.configuredWorkRoot !== win32.normalize(c.workRoot).toLowerCase()
+  )
+    throw Error("hyperv_namespace_binding_mismatch");
+  return marker;
+}
+export async function readHyperVNamespace(
+  raw: unknown,
+  inspectRoot: InspectWorkRoot = inspectWorkRoot,
+): Promise<string> {
+  const c = nativeConfig.parse(raw);
+  const marker = await configuredNamespace(c);
+  const root = rootSchema.parse(await inspectRoot(c.workRoot, false));
+  if (
     marker.root.path !== root.path ||
     marker.root.device !== root.device ||
     marker.root.inode !== root.inode
@@ -172,9 +187,26 @@ async function createHyperVLocalRuntime(
     (config.guestBootstrap
       ? createPowerShellDirectBootstrap(config.guestBootstrap)
       : undefined);
+  const templates = () =>
+    new HyperVTemplateRegistry(
+      join(config.stateDirectory, "templates"),
+      namespaceId,
+    ).facts();
   const driver = new HyperVLocalDriver({
+    verifyTemplate: async (template) => {
+      if (
+        !(await templates()).some(
+          (proof) => canonical(proof.template) === canonical(template),
+        )
+      )
+        throw Error("Hyper-V sealed template changed before allocation");
+    },
     manifestDirectory: join(config.stateDirectory, "allocations"),
     workRoot: config.workRoot,
+    cachedToolDisks: () =>
+      listCachedToolDisks(join(config.stateDirectory, "tool-disks")),
+    verifyToolDisk: (digest) =>
+      checkCachedToolDisk(join(config.stateDirectory, "tool-disks"), digest),
     ...(dependencies.nativeRunner ? { run: dependencies.nativeRunner } : {}),
     ...(guestBootstrap ? { guestBootstrap } : {}),
     ...(dependencies.guestInteractive || config.guestBootstrap
@@ -187,11 +219,6 @@ async function createHyperVLocalRuntime(
   });
   const journal = new FileJournal(join(config.stateDirectory, "journal.json"));
   await journal.initialize();
-  const templates = () =>
-    new HyperVTemplateRegistry(
-      join(config.stateDirectory, "templates"),
-      namespaceId,
-    ).facts();
   return { config, driver, journal, namespaceId, templates };
 }
 
@@ -209,32 +236,59 @@ export async function createHyperVRuntimeApplication(
   );
   return { ...runtime, config, server };
 }
-async function start() {
+const cliCommand = z.union([
+  z.tuple([]),
+  z.tuple([z.enum(["--stdio", "--init"])]),
+  z.tuple([
+    z.enum(["--seal-template", "--inspect-template"]),
+    z.string().min(1),
+  ]),
+  z.tuple([
+    z.literal("--prewarm-tool-disk"),
+    z.string().min(1),
+    z.string().min(1),
+    z.string().min(1),
+    z.string().min(1).optional(),
+  ]),
+]);
+
+async function start(command: z.infer<typeof cliCommand>) {
   const file = process.env.HITCHLET_HYPERV_RUNTIME_CONFIG;
   if (!file) throw Error("hyperv_runtime_config_required");
   const raw: unknown = JSON.parse(await readFile(file, "utf8"));
-  if (process.argv[2] === "--init") {
+  if (command[0] === "--prewarm-tool-disk") {
+    const c = nativeConfig.parse(raw);
+    await configuredNamespace(c);
+    const [, origin, repository, manifestDigest, credentialFile] = command;
+    const digest = await prewarmToolDisk(
+      join(c.stateDirectory, "tool-disks"),
+      { origin, repository, manifestDigest },
+      credentialFile
+        ? JSON.parse(await readFile(credentialFile, "utf8"))
+        : undefined,
+    );
+    process.stdout.write(digest + "\n");
+    return;
+  }
+  if (command[0] === "--init") {
     const id = await initializeHyperVNamespace(raw);
     process.stdout.write(`Hyper-V namespace initialized: ${id}\n`);
     return;
   }
-  if (
-    process.argv[2] === "--seal-template" ||
-    process.argv[2] === "--inspect-template"
-  ) {
+  if (command[0] === "--seal-template" || command[0] === "--inspect-template") {
     const c = nativeConfig.parse(raw),
       namespace = await readHyperVNamespace(c);
     const proof = await new HyperVTemplateRegistry(
       join(c.stateDirectory, "templates"),
       namespace,
     ).seal(
-      JSON.parse(await readFile(process.argv[3]!, "utf8")),
-      process.argv[2] === "--inspect-template",
+      JSON.parse(await readFile(command[1], "utf8")),
+      command[0] === "--inspect-template",
     );
     process.stdout.write(JSON.stringify(proof) + "\n");
     return;
   }
-  if (process.argv[2] === "--stdio") {
+  if (command[0] === "--stdio") {
     const runtime = await createHyperVLocalRuntime(raw);
     return serveVmRuntimeStdio(
       createHyperVRuntimeOperations(
@@ -270,21 +324,18 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
-  if (
-    process.argv.length > 4 ||
-    (process.argv.length === 3 &&
-      !["--stdio", "--init"].includes(process.argv[2]!)) ||
-    (process.argv.length === 4 &&
-      !["--seal-template", "--inspect-template"].includes(process.argv[2]!))
-  ) {
+  const command = cliCommand.safeParse(process.argv.slice(2));
+  if (!command.success) {
     process.stderr.write(
-      "Usage: hyperv-main [--stdio | --init | --seal-template descriptor.json | --inspect-template descriptor.json]\n",
+      "Usage: hyperv-main [--stdio | --init | --seal-template descriptor.json | --inspect-template descriptor.json | --prewarm-tool-disk origin repository manifest-digest [credential-file]]\n",
     );
     process.exitCode = 1;
   } else
-    void start().catch(() => {
+    void start(command.data).catch(() => {
       process.stderr.write(
-        "Hitchlet Hyper-V Runtime initialization/startup failed\n",
+        command.data[0] === "--prewarm-tool-disk"
+          ? "Hyper-V tool disk prewarm failed\n"
+          : "Hitchlet Hyper-V Runtime initialization/startup failed\n",
       );
       process.exitCode = 1;
     });

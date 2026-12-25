@@ -1,4 +1,11 @@
-import { mkdtemp, writeFile, mkdir, rm, symlink } from "node:fs/promises";
+import {
+  chmod,
+  mkdtemp,
+  writeFile,
+  mkdir,
+  rm,
+  symlink,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -53,6 +60,16 @@ it("streams every nested export file so changing a VHDX changes content identity
     files.find((f) => f.path.endsWith("vhdx"))?.sha256,
   );
 });
+it("requires immutable Windows parents for registration while allowing a writable export to be packed", async () => {
+  const r = await root();
+  const disk = join(r, "system.VHDX");
+  await writeFile(disk, "OS");
+  const packed = await hashHyperVExport(r);
+  await expect(hashHyperVExport(r, true)).rejects.toThrow("read-only");
+  await chmod(disk, 0o444);
+  expect((await hashHyperVExport(r, true))[0]?.sha256).toBe(packed[0]?.sha256);
+});
+
 it("rejects an ambiguous VM config when packing or importing an export", async () => {
   const r = await root();
   await writeFile(join(r, "first.vmcx"), "first");

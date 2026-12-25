@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -213,6 +213,150 @@ it.each(["windows", "linux"] as const)(
     expect(m.vmId).toBe(got.vm!.id);
   },
 );
+it("keeps native host facts and ordinary VM cleanup available when the tool cache cannot be read", async () => {
+  const { options } = await fixture();
+  const cachedToolDisks = async () => {
+    throw Error("cache volume unavailable");
+  };
+  const driver = new HyperVLocalDriver({ ...options, cachedToolDisks });
+  expect(await driver.facts()).toMatchObject({
+    available: true,
+    hostArchitecture: "AMD64",
+    toolDiskCache: { digests: [], readOnlyShare: false },
+  });
+  expect(await driver.reconcile(request("linux"))).toMatchObject({
+    presence: "present",
+  });
+  expect(await driver.destroy(cleanup)).toMatchObject({
+    presence: "absent",
+    inventoryComplete: true,
+  });
+  const brokenNative = new HyperVLocalDriver({
+    ...options,
+    cachedToolDisks,
+    run: async () => {
+      throw Error("native probe unavailable");
+    },
+  });
+  await expect(brokenNative.facts()).rejects.toThrow();
+});
+
+it("checks the tool cache before import and releases an owned VM after a failed attachment", async () => {
+  const { options, native } = await fixture();
+  const toolDisk = {
+    digest: "sha256:" + "b".repeat(64),
+    mode: "differencing" as const,
+  };
+  const spec = { ...request(), toolDisk };
+  const missing = new HyperVLocalDriver({
+    ...options,
+    verifyToolDisk: async () => {
+      throw Error("missing cache");
+    },
+  });
+  await expect(missing.reconcile(spec)).rejects.toThrow("missing cache");
+  expect(count(native, "import")).toBe(0);
+  const driver = new HyperVLocalDriver({
+    ...options,
+    verifyToolDisk: async (digest) => {
+      expect(digest).toBe(toolDisk.digest);
+    },
+  });
+  // The native double creates the VM but supplies no readback for the requested child.
+  expect(await driver.reconcile(spec)).toMatchObject({
+    presence: "unknown",
+    reason: "configuration_not_confirmed",
+  });
+  expect(count(native, "start")).toBe(0);
+  expect((await driver.inspect(identity)).vm?.id).toBe(vm(native).id);
+  expect(await driver.destroy(cleanup)).toMatchObject({
+    presence: "absent",
+    inventoryComplete: true,
+  });
+});
+it("confirms absence after a synchronous pre-import rollback", async () => {
+  const { options, native } = await fixture();
+  const driver = new HyperVLocalDriver({
+    ...options,
+    run: async (cmd, timeout) =>
+      cmd.action === "import"
+        ? { failedBeforeRegistration: true }
+        : native.run(cmd, timeout),
+  });
+  expect(await driver.reconcile(request())).toMatchObject({
+    presence: "absent",
+    inventoryComplete: true,
+  });
+  expect(await driver.inspect(identity)).toMatchObject({ presence: "absent" });
+});
+
+it("reclaims a proven abandoned preparation and recovers a lost cleanup reply", async () => {
+  const { options, native } = await fixture();
+  let phase: "new" | "abandoned" | "removed" = "new";
+  let removals = 0;
+  const runtime = {
+    ...options,
+    run: async (cmd: HyperVNativeCommand, timeout: number) => {
+      if (cmd.action === "import") {
+        phase = "abandoned";
+        throw Error("process interrupted before registration");
+      }
+      if (cmd.action === "inspect" && phase === "abandoned") {
+        return {
+          presence: "unknown",
+          inventoryComplete: true,
+          directoryPresent: true,
+          reason: "import_preparation_abandoned",
+        };
+      }
+      if (cmd.action === "remove") {
+        expect(cmd.orphanedFilesOnly).toBe(true);
+        expect(cmd.vmId).toBeNull();
+        removals++;
+        phase = "removed";
+        throw Error("reply lost after deleting staging");
+      }
+      if (phase === "removed" && cmd.action === "inspect")
+        expect(cmd.verifyOwnedAbsence).toBe(true);
+      return native.run(cmd, timeout);
+    },
+  };
+  const driver = new HyperVLocalDriver(runtime);
+  expect((await driver.reconcile(request())).presence).toBe("unknown");
+  expect((await driver.stop(cleanup)).reason).toBe("cleanup_outcome_unknown");
+  expect(await new HyperVLocalDriver(runtime).stop(cleanup)).toMatchObject({
+    presence: "absent",
+  });
+  expect(removals).toBe(1);
+});
+
+it("keeps imported placeholders stopped until every template parent is visible and still reclaims the VM", async () => {
+  const f = await fixture();
+  const spec = request();
+  spec.template.parentDisks = [
+    "E:\\Templates\\OS.vhdx",
+    "E:\\Templates\\Workspace.vhdx",
+  ];
+  const got = await withCommandDeadline(Date.now() + 60_000, () =>
+    f.driver.reconcile(spec),
+  );
+  expect(
+    f.native.calls.find(({ command }) => command.action === "configure")
+      ?.timeout,
+  ).toBeGreaterThan(15_000);
+  expect(got.reason).toBe("configuration_not_confirmed");
+  expect(count(f.native, "start")).toBe(0);
+  const clone = vm(f.native);
+  clone.templateParentsVerified = true;
+  expect((await f.driver.reconcile(spec)).vm?.id).toBe(clone.id);
+  clone.templateParentsVerified = false;
+  expect((await f.driver.inspect(identity)).reason).toBe(
+    "template_parent_chain_unconfirmed",
+  );
+  expect((await f.driver.destroy(cleanup)).presence).toBe("absent");
+  expect(count(f.native, "import")).toBe(1);
+});
+
 it("serializes one allocation and recovers the same native ID across driver restart", async () => {
   const f = await fixture();
   const [a, b] = await Promise.all([
@@ -436,9 +580,18 @@ function publicKey(seed: number) {
   ]);
   return "ssh-ed25519 " + blob.toString("base64");
 }
-async function bootstrapFixture() {
+async function bootstrapFixture(toolDisk?: HyperVRequest["toolDisk"]) {
   const f = await fixture();
-  await f.driver.reconcile(request());
+  const options = {
+    ...f.options,
+    verifyToolDisk: async (digest: string) => {
+      expect(digest).toBe(toolDisk?.digest);
+    },
+  };
+  await new HyperVLocalDriver(options).reconcile({
+    ...request(),
+    ...(toolDisk ? { toolDisk } : {}),
+  });
   const key = publicKey(1),
     host = publicKey(2);
   const input: HyperVGuestBootstrapRequest = {
@@ -450,6 +603,7 @@ async function bootstrapFixture() {
     architecture: "amd64",
     clientPublicKey: key,
     clientPublicKeyFingerprint: hyperVPublicKeyFingerprint(key),
+    ...(toolDisk ? { toolDisk } : {}),
   };
   let stored: HyperVGuestBootstrapReceipt | undefined;
   let applies = 0;
@@ -487,9 +641,10 @@ async function bootstrapFixture() {
       return stored;
     },
   };
-  const driver = new HyperVLocalDriver({ ...f.options, guestBootstrap: guest });
+  const driver = new HyperVLocalDriver({ ...options, guestBootstrap: guest });
   return {
     ...f,
+    options,
     input,
     driver,
     guest,
@@ -515,6 +670,83 @@ it("does not invent guest initialization when no template channel exists", async
     bootstrapStatus: "not_implemented",
   });
   expect(f.applies).toBe(0);
+});
+
+it("checks an old receipt read-only and repairs only the original guest on bootstrap replay", async () => {
+  const toolDisk = {
+    digest: "sha256:" + "a".repeat(64),
+    mode: "read_only" as const,
+  };
+  const f = await bootstrapFixture(toolDisk);
+  const receipt = (await f.driver.bootstrapApply(f.input)).bootstrapReceipt!;
+  let mounted = false;
+  let replacedKey = true;
+  let repairs = 0;
+  const recovery = new HyperVLocalDriver({
+    ...f.options,
+    guestBootstrap: {
+      inspect: async () =>
+        mounted ? receipt : { status: "unknown", reason: "volume unavailable" },
+      apply: async (_req, _deadline, pin) => {
+        expect(pin).toBe(receipt.hostKeyFingerprint);
+        repairs++;
+        if (replacedKey) {
+          const key = publicKey(9);
+          return {
+            ...receipt,
+            hostPublicKey: key,
+            hostKeyFingerprint: hyperVPublicKeyFingerprint(key),
+          };
+        }
+        mounted = true;
+        return receipt;
+      },
+    },
+  });
+  expect((await recovery.inspect(identity)).reason).toBe(
+    "guest_tool_volume_unconfirmed",
+  );
+  expect(repairs).toBe(0);
+  expect(await recovery.bootstrapApply(f.input)).not.toHaveProperty(
+    "bootstrapReceipt",
+  );
+  replacedKey = false;
+  expect((await recovery.bootstrapApply(f.input)).bootstrapReceipt).toEqual(
+    receipt,
+  );
+  expect((await recovery.inspect(identity)).bootstrapReceipt).toEqual(receipt);
+  expect(count(f.native, "import")).toBe(1);
+});
+
+it("waits for the existing guest channel on restart before acknowledging its tool volume", async () => {
+  const f = await bootstrapFixture({
+    digest: "sha256:" + "c".repeat(64),
+    mode: "read_only",
+  });
+  const receipt = (await f.driver.bootstrapApply(f.input)).bootstrapReceipt!;
+  let attempts = 0;
+  const cold = new HyperVLocalDriver({
+    ...f.options,
+    guestBootstrap: {
+      inspect: async () => receipt,
+      apply: async (req, _deadline, pin) => {
+        expect(req.vmId).toBe(f.input.vmId);
+        expect(pin).toBe(receipt.hostKeyFingerprint);
+        if (++attempts === 1) throw Error("PowerShell Direct is starting");
+        return receipt;
+      },
+    },
+  });
+  const result = await withCommandDeadline(Date.now() + 4_000, () =>
+    cold.power(identity, receipt.vmId, "restart"),
+  );
+  expect(result).toMatchObject({
+    vm: { id: receipt.vmId, state: "running" },
+    bootstrapReceipt: receipt,
+  });
+  expect(attempts).toBe(2);
+  expect(count(f.native, "import")).toBe(1);
+  expect(count(f.native, "shutdown")).toBe(1);
 });
 it("persists public bootstrap intent before apply and recovers lost reply via same VM/nonce readback", async () => {
   const f = await bootstrapFixture();
@@ -747,6 +979,74 @@ it("the shipped PowerShell native dispatcher admits console before any VM lookup
     /New-LocalUser|Set-LocalUser|AutoAdminLogon|Enable-NetFirewall|Set-ExecutionPolicy/,
   );
 });
+
+it.for([
+  ["Read", true],
+  ["Change", false],
+  ["Full", false],
+  ["wrong_path", false],
+  ["missing", false],
+] as const)(
+  "checks the actual SMB share path and permissions for %s while retaining Hyper-V facts",
+  ([policy, expected], context) => {
+    const program = fileURLToPath(
+      new URL("../src/drivers/hyperv-local.ps1", import.meta.url),
+    );
+    const harness = String.raw`
+function Get-VM {}
+function Get-CimInstance { [pscustomobject]@{NumberOfLogicalProcessors=4;TotalPhysicalMemory=8GB} }
+function Get-Module { param($Name,[switch]$ListAvailable); [pscustomobject]@{Version=[version]'2.0'} }
+function Get-SmbShare { param($Name); if ($env:FIXTURE_POLICY -eq 'missing') {throw 'missing'}
+  $path = if ($env:FIXTURE_POLICY -eq 'wrong_path') {'E:\unrelated'} else {'E:\state\tool-disks'}
+  [pscustomobject]@{Path=$path;Name=$Name}
+}
+function Get-SmbShareAccess { param($Name); [pscustomobject]@{AccessControlType='Allow';AccessRight=$env:FIXTURE_POLICY} }
+& $env:FIXTURE_HYPERV
+`;
+    const result = spawnSync(
+      process.platform === "win32" ? "powershell.exe" : "pwsh",
+      ["-NoProfile", "-NonInteractive", "-Command", harness],
+      {
+        input: JSON.stringify({
+          action: "facts",
+          toolCache: "E:\\state\\tool-disks",
+        }),
+        env: {
+          ...process.env,
+          FIXTURE_POLICY: String(policy),
+          FIXTURE_HYPERV: program,
+        },
+        encoding: "utf8",
+        timeout: 10000,
+      },
+    );
+    if (result.error?.code === "ENOENT") context.skip();
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout.replace(/^\uFEFF/u, ""))).toMatchObject({
+      available: true,
+      readOnlyToolShare: expected,
+    });
+  },
+);
+
+it("executes the native template import, interrupted slot swap, verified startup and return with controlled Hyper-V cmdlets", async (context) => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "hitchlet-hyperv-template-")),
+  );
+  roots.push(root);
+  const fixture = fileURLToPath(
+    new URL("./fixtures/hyperv-template-lifecycle.ps1", import.meta.url),
+  );
+  const result = spawnSync(
+    process.platform === "win32" ? "powershell.exe" : "pwsh",
+    ["-NoProfile", "-NonInteractive", "-File", fixture, "-TestRoot", root],
+    { encoding: "utf8", timeout: 30_000 },
+  );
+  if (result.error?.code === "ENOENT") context.skip();
+  expect(result.error).toBeUndefined();
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).toBe("Native template lifecycle verified");
+}, 40_000);
 
 it("normalizes native RGB565 thumbnails with an optional verified length prefix", (context) => {
   const fixture = fileURLToPath(

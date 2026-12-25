@@ -65,9 +65,12 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         request.allowedArchitectures ?? context.authorizedArchitectures,
         context.authorizedArchitectures,
     );
+    const eligibleProviders: readonly string[] = request.resources.toolDisk
+        ? context.authorizedProviders.filter((provider: string): boolean => provider === "hyperv")
+        : context.authorizedProviders;
     const providers: string[] = intersection(
         request.allowedProviders ?? context.authorizedProviders,
-        context.authorizedProviders,
+        eligibleProviders,
     );
     const sites: string[] = request.siteIds?.length
         ? intersection(request.siteIds, context.authorizedSiteIds)
@@ -84,6 +87,10 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
     }
 
     const source: AcquireRequest["resources"] = request.resources;
+    if (source.toolDisk && (kind !== "vm" || (request.guestOs && request.guestOs !== "windows")))
+    {
+        throw new NoMatchingEnvironmentError();
+    }
     for (const key of ["cpuMillis", "memoryMiB", "scratchMiB"] as const)
     {
         if (source[key] > context.resourceMaximums[key])
@@ -155,6 +162,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
             scratchMiB: source.scratchMiB,
         },
         ...(memoryCeiling === source.memoryMiB ? {} : { memoryCeilingMiB: memoryCeiling }),
+        ...(source.toolDisk ? { toolDisk: { ...source.toolDisk } } : {}),
         scratchEnforcement: source.scratchEnforcement ?? "best_effort",
         isolation: source.isolation ?? (kind === "container" ? "shared_kernel" : "virtual_machine"),
         accelerators: (source.accelerators ?? []).map(copyAccelerator),
@@ -178,7 +186,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         resources,
         networkProfileId: request.networkProfileId,
         kind,
-        ...(request.guestOs ? { guestOs: request.guestOs } : {}),
+        ...(source.toolDisk ? { guestOs: "windows" as const } : request.guestOs ? { guestOs: request.guestOs } : {}),
         allowedArchitectures: nonEmpty(architectures),
         allowedProviders: nonEmpty(elastic ? ["docker"] : providers),
         locality: request.locality ?? "local_only",

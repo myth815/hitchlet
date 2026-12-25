@@ -115,8 +115,10 @@ export const AcceleratorRequirementSchema = z
         message: "Only valid when api is other",
       });
   });
+import { VmToolDiskSchema } from "./tool-pack.js";
 export const RequestedResourcesSchema = z
   .object({
+    toolDisk: VmToolDiskSchema.optional(),
     cpuMillis: positiveInt.max(1_000_000),
     memoryMiB: positiveInt.max(1_048_576),
     scratchMiB: nonnegativeInt.max(1_048_576),
@@ -390,6 +392,7 @@ export const ApiErrorResponseSchema: z.ZodType<ApiErrorResponse> = z
 
 export const ResourceContractSchema = z
   .object({
+    toolDisk: VmToolDiskSchema.optional(),
     request: ResourceAmountsSchema,
     limit: ResourceAmountsSchema,
     memoryCeilingMiB: positiveInt.max(1_048_576).optional(),
