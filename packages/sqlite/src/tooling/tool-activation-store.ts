@@ -155,21 +155,8 @@ export class SQLiteToolActivationStore implements ToolActivationStore
         }
         if (reservation.record.safeResponseJson !== null)
         {
-            // Legacy successful keys had only a ticket reference. The first activation predates migration.
-            const original: ToolMountOperation | undefined = await this.storage.get<ToolMountOperation>(`
-                SELECT operationId,digest FROM (
-                    SELECT operation_id AS operationId,digest,created_at_ms FROM ticket_tool_mounts
-                        WHERE allocation_id=? AND generation=? AND tool_id=? AND mounted_at_ms IS NOT NULL
-                    UNION ALL
-                    SELECT mount_operation_id AS operationId,digest,created_at_ms FROM ticket_tool_unmounts
-                        WHERE allocation_id=? AND generation=? AND tool_id=?
-                ) ORDER BY created_at_ms LIMIT 1`,
-            [target.allocationId, target.generation, toolId, target.allocationId, target.generation, toolId]);
-            if (original === undefined)
-            {
-                throw conflict("tool_pack_transition_pending");
-            }
-            return { ...original, confirmed: true };
+            // A receipt without its exact mount cannot authorize a later activation.
+            throw conflict("tool_pack_transition_pending");
         }
         await this.storage.batchTransaction([
             { kind: "run", sql: `INSERT INTO ticket_tool_mounts(allocation_id,generation,tool_id,operation_id,digest,created_at_ms)

@@ -9,7 +9,7 @@ import {
 import type { IdentifyRequest } from "./http-authenticator.js";
 import type { MaintenanceHoldService } from "@hitchlet/maintenance";
 import type { ManagementService } from "../../workflows/manage-platform/management.js";
-import type { AdminCommandJournal } from "../../bootstrap/admin-command-journal.js";
+import type { AdminCommandStore } from "@hitchlet/audit";
 /** Binds each recoverable management action to its authorized receipt for this request. */
 export function registerManagementJournal(
   app: FastifyInstance,
@@ -17,7 +17,7 @@ export function registerManagementJournal(
   requireAdmin: IdentifyRequest,
   maintenanceHolds: MaintenanceHoldService,
   managementAuthorization: ManagementService,
-  managementJournal: AdminCommandJournal,
+  managementJournal: AdminCommandStore,
 ) {
   const journalRequests = new Map<
     string,

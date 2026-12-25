@@ -45,7 +45,6 @@ import { createInventoryAdmin } from "./inventory.js";
 import { approveRecovery } from "../../workflows/maintain-controller/controller-recovery.js";
 import { createMaintenanceService } from "./maintenance.js";
 import type { MaintenanceService } from "../../workflows/maintain-controller/maintenance.js";
-import { AdminCommandJournal } from "../admin-command-journal.js";
 import { DeviceChannels } from "../device-channels.js";
 import { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
 import { DeviceDockerChannels } from "../providers/runtime/device-docker-channels.js";
@@ -77,9 +76,7 @@ function management(
     auth: new Authenticator(identities),
     identities,
     maintenance,
-    managementJournal: new AdminCommandJournal(
-      new SQLiteAdminCommandStore(storage),
-    ),
+    managementJournal: new SQLiteAdminCommandStore(storage),
     managementAuthorization: createManagementService(storage, {
       preview: tickets.catalogPreview,
       queries: tickets.queries,

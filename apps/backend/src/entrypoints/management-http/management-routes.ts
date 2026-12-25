@@ -8,7 +8,7 @@ import { TicketViewSchema } from "@hitchlet/contracts";
 import type { Principal } from "../http/http-authenticator.js";
 import { AuthFailure } from "../http/http-authenticator.js";
 import type { ManagementService } from "../../workflows/manage-platform/management.js";
-import type { AdminCommandJournal } from "../../bootstrap/admin-command-journal.js";
+import type { AdminCommandStore } from "@hitchlet/audit";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { z } from "zod";
 
@@ -16,7 +16,7 @@ import { z } from "zod";
 export function registerManagementRoutes(
   app: FastifyInstance,
   service: ManagementService,
-  journal: Pick<AdminCommandJournal, "receipts" | "review">,
+  journal: Pick<AdminCommandStore, "receipts" | "review">,
   identify: (request: FastifyRequest, write?: boolean) => Promise<Principal>,
   requireAdmin: (
     request: FastifyRequest,

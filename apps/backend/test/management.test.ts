@@ -21,7 +21,6 @@ import { loadConfig } from "../src/bootstrap/config.js";
 import { createManagementService } from "../src/bootstrap/sqlite/management.js";
 import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { SQLiteProfileStore } from "@hitchlet/sqlite/administration";
-import { AdminCommandJournal } from "../src/bootstrap/admin-command-journal.js";
 import type { ConsumerInput } from "@hitchlet/contracts/admin";
 import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.js";
 import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
@@ -1135,7 +1134,7 @@ describe("D24 management and safe consumer directory", () => {
       f.adminId,
     ]);
     expect((await request()).statusCode).toBe(403);
-    const journal = new AdminCommandJournal(new SQLiteAdminCommandStore(f.db));
+    const journal = new SQLiteAdminCommandStore(f.db);
     await journal.prepare(f.adminId, "crash-key", "POST /v1/machines", {
       name: "unknown",
     });
@@ -1378,9 +1377,7 @@ describe("D24 management and safe consumer directory", () => {
   });
   it("reviews an unknown command outside the recent 100 receipts without resolving its outcome", async () => {
     const f = await fixture(),
-      journal = new AdminCommandJournal(
-        new SQLiteAdminCommandStore(f.db, () => Date.now() - 10000),
-      ),
+      journal = new SQLiteAdminCommandStore(f.db, () => Date.now() - 10000),
       path = "POST /v1/machines";
     await journal.prepare(f.adminId, "old-unknown", path, { name: "original" });
     await f.db.batchTransaction(

@@ -38,7 +38,7 @@ import type {
   TicketCleanupProofReader,
 } from "@hitchlet/tickets/fulfillment";
 import type { ControllerOptions } from "./controller-options.js";
-import type { AdminCommandJournal } from "./admin-command-journal.js";
+import type { AdminCommandStore } from "@hitchlet/audit";
 import type { DeviceChannels } from "./device-channels.js";
 import type { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
 import type { DeviceDockerChannels } from "./providers/runtime/device-docker-channels.js";
@@ -68,7 +68,7 @@ interface ManagementActions {
     ): Promise<ReturnType<typeof CredentialReceiptSchema.parse>>;
   };
   maintenance: NonNullable<ControllerOptions["maintenance"]>;
-  managementJournal: AdminCommandJournal;
+  managementJournal: AdminCommandStore;
   managementAuthorization: ManagementService;
   holds: MaintenanceHoldStore;
   approveRecovery(
