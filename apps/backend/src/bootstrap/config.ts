@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { ToolPackIdSchema } from "@hitchlet/contracts";
+import {
+  SaveArtifactSourceSchema,
+  ToolPackIdSchema,
+} from "@hitchlet/contracts";
 import { HostEnrollmentOriginSchema } from "@hitchlet/contracts/admin";
 import { runtimeToolDigestSchema } from "@hitchlet/contracts/internal";
 
@@ -33,6 +36,8 @@ const ConfigSchema = z
     LOG_FILES: z.coerce.number().int().min(1).max(20).default(5),
     DATA_DIR: z.string().min(1),
     GUI_DIR: z.string().default("/app/gui"),
+    HITCHLET_OCI_REGISTRY_ORIGIN:
+      SaveArtifactSourceSchema.shape.origin.optional(),
     HITCHLET_OCI_CACHE_ORIGIN: z
       .url()
       .refine((value): boolean => {
@@ -117,6 +122,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     "LOG_FILES",
     "DATA_DIR",
     "GUI_DIR",
+    "HITCHLET_OCI_REGISTRY_ORIGIN",
     "HITCHLET_OCI_CACHE_ORIGIN",
     "EXECUTION_MODE",
     "SIMULATOR_DATA_DIR",

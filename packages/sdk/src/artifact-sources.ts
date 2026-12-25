@@ -7,12 +7,14 @@ import {
   PublishArtifactSchema,
   SaveArtifactSourceSchema,
   SourceArtifactSchema,
+  VmTemplateDownloadSchema,
   type ArtifactSource,
   type ArtifactSourceCatalogue,
   type ArtifactSourceDisplayCatalogue,
   type PublishArtifact,
   type SaveArtifactSource,
   type SourceArtifact,
+  type VmTemplateDownload,
 } from "@hitchlet/contracts";
 import { parseResponse } from "./response.js";
 import { randomKey, readRequest } from "./request.js";
@@ -41,6 +43,12 @@ export class ArtifactSourceCommands {
       (value: unknown) =>
         parseResponse(ArtifactSourceDisplayCatalogueSchema, value),
     );
+  }
+
+  /** Same-origin browser download using the current administrator session. */
+  public templateDownloadPath(id: string, input: VmTemplateDownload): string {
+    const query = new URLSearchParams(VmTemplateDownloadSchema.parse(input));
+    return sourcePath(id) + "/templates/download?" + query.toString();
   }
 
   /** Reads saved settings even when the registry cannot be reached. */

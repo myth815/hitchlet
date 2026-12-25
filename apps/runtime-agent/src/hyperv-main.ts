@@ -218,13 +218,19 @@ async function start() {
     process.stdout.write(`Hyper-V namespace initialized: ${id}\n`);
     return;
   }
-  if (process.argv[2] === "--seal-template") {
+  if (
+    process.argv[2] === "--seal-template" ||
+    process.argv[2] === "--inspect-template"
+  ) {
     const c = nativeConfig.parse(raw),
       namespace = await readHyperVNamespace(c);
     const proof = await new HyperVTemplateRegistry(
       join(c.stateDirectory, "templates"),
       namespace,
-    ).seal(JSON.parse(await readFile(process.argv[3]!, "utf8")));
+    ).seal(
+      JSON.parse(await readFile(process.argv[3]!, "utf8")),
+      process.argv[2] === "--inspect-template",
+    );
     process.stdout.write(JSON.stringify(proof) + "\n");
     return;
   }
@@ -268,10 +274,11 @@ if (
     process.argv.length > 4 ||
     (process.argv.length === 3 &&
       !["--stdio", "--init"].includes(process.argv[2]!)) ||
-    (process.argv.length === 4 && process.argv[2] !== "--seal-template")
+    (process.argv.length === 4 &&
+      !["--seal-template", "--inspect-template"].includes(process.argv[2]!))
   ) {
     process.stderr.write(
-      "Usage: hyperv-main [--stdio | --init | --seal-template descriptor.json]\n",
+      "Usage: hyperv-main [--stdio | --init | --seal-template descriptor.json | --inspect-template descriptor.json]\n",
     );
     process.exitCode = 1;
   } else

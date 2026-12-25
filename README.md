@@ -10,6 +10,8 @@ Hitchlet 将闲置计算资源变成可申请、可归还的临时环境。Agent
 
 ## OCI 制品源
 
+自建部署使用 `docker compose up -d` 启动 Hitchlet 和私有 OCI Registry。首次启动自动登记 `http://127.0.0.1:5000`，这是 Controller 与 Registry 共享的容器回环地址。已有源配置优先。Registry 数据保存在独立的 `hitchlet-registry` 卷，Controller 账本保存在 `hitchlet-data` 卷。迁移时保留两个卷。其他站点可在「源管理」下载 VM 模板并重新发布。
+
 管理员在「Hitchlet 根节点 → 配置」设置团队私有 Registry 的 URL、用户名和密码，并验证目录读取权限。控制器加密保存凭据。首次部署或从旧的本地登记版升级时，请在这里选择发布源。
 
 「源管理」直接读取该 Registry 的仓库、版本和 OCI manifest。从流水线直接推送的制品刷新后即可看到。通过「发布制品」上传工具包或 VM 模板时，控制器向同一个 Registry 推送并回读摘要。本地数据库仅保存源连接配置。

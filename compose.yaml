@@ -10,6 +10,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DATA_DIR: /var/lib/hitchlet
       GUI_DIR: /app/gui
+      HITCHLET_OCI_REGISTRY_ORIGIN: http://127.0.0.1:5000
       HITCHLET_OCI_CACHE_ORIGIN:
       EXECUTION_MODE: disabled
       COOKIE_SECURE: "true"
@@ -21,5 +22,20 @@ services:
       LOG_FILES: ${LOG_FILES:-5}
     volumes:
       - hitchlet-data:/var/lib/hitchlet
+  registry:
+    image: registry:3.0.0
+    restart: unless-stopped
+    # Share only the controller's loopback. The Registry has no published port.
+    network_mode: service:hitchlet
+    depends_on:
+      hitchlet:
+        condition: service_started
+        restart: true
+    environment:
+      REGISTRY_HTTP_ADDR: 127.0.0.1:5000
+      REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY: /var/lib/registry
+    volumes:
+      - hitchlet-registry:/var/lib/registry
 volumes:
   hitchlet-data:
+  hitchlet-registry:

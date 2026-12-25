@@ -85,6 +85,16 @@ func commands(out io.Writer) command {
 				}},
 			{name: "init", description: "Mount required tools and start a workload.",
 				arguments: "[--tool <tool[@version]>] -- <command> [args...]", run: tenant.StartWorkload},
+			{name: "template", description: "Transfer a stopped Hyper-V export between devices.", children: []command{
+				{name: "pack", description: "Package an export for publication.",
+					arguments: "<descriptor.json> <template.tar|template.tar.gz>", run: func(args []string) error {
+						return vm.TemplateCommand(out, "pack", args)
+					}},
+				{name: "import", description: "Verify and register a local Hyper-V template.",
+					arguments: "<template.tar|template.tar.gz>", run: func(args []string) error {
+						return vm.TemplateCommand(out, "import", args)
+					}},
+			}},
 			{name: "tool", description: "Manage tools in the current lease.", children: []command{
 				{name: "install", description: "Install a tool image on the registered device.",
 					arguments: "<name> <sha256:digest> <image-or-url>", run: func(args []string) error {

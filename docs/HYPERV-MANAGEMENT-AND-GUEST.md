@@ -40,6 +40,17 @@ Runtime `--seal-template descriptor.json` 为一个**停止且自包含的导出
 
 第一版**不解析 VHDX 外部父盘链，也不证明正在运行/保存的 VM 可用作模板**。准备者须使用停止、自包含的完整导出，不能把带外部依赖的配置封装当完整镜像。真实 NTFS identity、导出/导入和模板初次 seal 尚未实测。Linux/amd64 模板类型可表达，但下面的内置初始化渠道仅 Windows/amd64，因此不能凭类型登记 Linux 可租能力。
 
+## 跨站复用 Hyper-V 模板
+
+使用同版的 Windows Device 和 Hyper-V Runtime。先关机并完成自包含导出，再用上面的 descriptor 指向整个导出目录。Ubuntu 的 `guestOs` 填 `linux`，Windows 11 填 `windows`。母盘应预先完成来宾初始化，清理临时密钥，保留每个克隆首次启动生成独立身份的配置。
+
+1. 在源宿主执行 `hitchlet template pack descriptor.json ubuntu-amd64.tar`。需要压缩时将输出名改为 `ubuntu-amd64.tar.gz`。命令输出模板摘要，包内保留相对目录、配置和磁盘。
+2. 在「源管理 → 发布制品」选择 VM 模板和 x86-64，填写对应系统、仓库、版本和名称，上传完整包。通过「下载模板」取回同一制品。独立仓库可用原文件和同一发布信息重新发布。
+3. 把文件复制到目标宿主，执行 `hitchlet template import ubuntu-amd64.tar`。Runtime 重新计算文件摘要并核对源摘要，再绑定当地命名空间。同名目录或登记已存在时停止，保留原模板。
+4. 按当地引擎配置完成来宾能力验证和镜像发布。分配时 Hyper-V 用 `Import-VM -Copy -GenerateNewId` 创建独立 VM，沿用已安装的系统。目标宿主需具备兼容的 Hyper-V 配置版本、网络和来宾初始化条件。
+
+OCI 清单摘要、文件层摘要和 Runtime 模板摘要各自标识不同内容。跨站复制只需要完整模板包。每个站点分别维护设备身份、运行配置、凭据和租约。
+
 ## 固定 Windows guest 初始化
 
 Runtime 配置可显式提供：

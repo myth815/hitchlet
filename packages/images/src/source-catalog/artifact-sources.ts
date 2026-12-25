@@ -1,4 +1,5 @@
 import { supportsSystemProfile, type SystemProfileRelease } from "@hitchlet/contracts/lease-monitoring";
+import type { Readable } from "node:stream";
 import {
     ArtifactRegistryCredentialSchema,
     defaultArtifactSourceId,
@@ -12,6 +13,7 @@ import {
     type ListedSourceArtifact,
     type SaveArtifactSource,
     type SourceArtifact,
+    type VmTemplateDownload,
 } from "@hitchlet/contracts";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { ArtifactRegistryError } from "./oci-registry.js";
@@ -82,6 +84,8 @@ export interface ArtifactManifest
     readonly kind: SourceArtifact["kind"];
     /** Read-only disk descriptor of a tool pack, when published. */
     readonly toolDiskDigest?: string;
+    /** Payload selected from a verified VM manifest. */
+    readonly template?: Pick<VmTemplateFile, "name" | "size" | "digest">;
     /** Details declared by the verified OCI manifest or one of its small metadata blobs. */
     readonly metadata?: ArtifactDisplayMetadata;
 }
@@ -97,9 +101,30 @@ export interface RegistryArtifact
     readonly manifest: ArtifactManifest;
 }
 
+/** A verified VM payload streamed without buffering the disk in memory. */
+export interface VmTemplateFile
+{
+    /** Content digest of the payload, independent of the manifest digest. */
+    readonly digest: string;
+    /** Name advertised by the manifest. */
+    readonly name: string;
+    /** Size of the exact payload in bytes. */
+    readonly size: number;
+    /** Payload stream with a final integrity check. */
+    readonly body: Readable;
+}
+
 /** Registry transport used by source management. */
 export interface ArtifactRegistry
 {
+    /**
+     * Downloads a VM template selected by its immutable manifest digest.
+     * @param origin - Registry address.
+     * @param input - Repository and manifest digest.
+     * @param credential - Credential for this origin.
+     * @returns The VM payload and its transfer metadata.
+     */
+    downloadTemplate(origin: string, input: VmTemplateDownload, credential?: ArtifactRegistryCredential): Promise<VmTemplateFile>;
     /**
      * Probes the optional private cache for a Distribution response.
      * @param origin - Cache endpoint.
@@ -216,6 +241,18 @@ export class ArtifactSources
             ...(includeDisplay && manifest.metadata ? { metadata: manifest.metadata } : {}),
         }));
         return { sources: [record.source], artifacts };
+    }
+
+    /**
+     * Reads a VM template from the active source under its configured credential.
+     * @param id - Registry source ID.
+     * @param input - Repository and manifest digest.
+     * @returns The verified VM payload.
+     */
+    public async downloadTemplate(id: string, input: VmTemplateDownload): Promise<VmTemplateFile>
+    {
+        const record: ArtifactSourceRecord = await this.requireSource(id);
+        return this.registry.downloadTemplate(record.source.origin, input, await this.credential(record));
     }
 
     /**

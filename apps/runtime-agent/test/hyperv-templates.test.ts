@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { afterEach, it, expect } from "vitest";
 import {
   hashHyperVExport,
+  hyperVExportDigest,
   HyperVTemplateRegistry,
 } from "../src/hyperv-templates.js";
 const roots: string[] = [];
@@ -25,6 +26,18 @@ it("streams every nested export file so changing a VHDX changes content identity
   const bytes = Buffer.alloc(2 * 1024 * 1024, 27);
   await writeFile(join(r, "Virtual Hard Disks/disk.vhdx"), bytes);
   const files = await hashHyperVExport(r);
+  const template = {
+    name: "ubuntu-amd64",
+    template: { guestOs: "linux", architecture: "amd64", generation: 2 },
+  } as const;
+  const relocated = await root();
+  await mkdir(join(relocated, "Virtual Machines"));
+  await mkdir(join(relocated, "Virtual Hard Disks"));
+  await writeFile(join(relocated, "Virtual Machines/base.vmcx"), "config");
+  await writeFile(join(relocated, "Virtual Hard Disks/disk.vhdx"), bytes);
+  expect(hyperVExportDigest(template, await hashHyperVExport(relocated))).toBe(
+    hyperVExportDigest(template, files),
+  );
   expect(files).toHaveLength(2);
   expect(files.find((f) => f.path.endsWith("vhdx"))).toMatchObject({
     size: String(bytes.length),
@@ -33,6 +46,9 @@ it("streams every nested export file so changing a VHDX changes content identity
   bytes[0] = 99;
   await writeFile(join(r, "Virtual Hard Disks/disk.vhdx"), bytes);
   const changed = await hashHyperVExport(r);
+  expect(hyperVExportDigest(template, changed)).not.toBe(
+    hyperVExportDigest(template, files),
+  );
   expect(changed.find((f) => f.path.endsWith("vhdx"))?.sha256).not.toBe(
     files.find((f) => f.path.endsWith("vhdx"))?.sha256,
   );

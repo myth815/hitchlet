@@ -288,6 +288,28 @@ export function openApiDocument() {
           },
         },
       },
+      "/v1/admin/artifact-sources/{sourceId}/templates/download": {
+        get: {
+          summary:
+            "Download the verified VM template payload by manifest digest",
+          parameters: [
+            parameter("sourceId", "path", { type: "string" }),
+            parameter("repository", "query", { type: "string" }),
+            parameter("digest", "query", { type: "string" }),
+          ],
+          responses: {
+            "200": {
+              description: "VM template payload",
+              content: {
+                "application/octet-stream": {
+                  schema: { type: "string", format: "binary" },
+                },
+              },
+            },
+            ...errors,
+          },
+        },
+      },
       "/v1/admin/artifact-sources/{sourceId}/publications": {
         post: {
           summary:

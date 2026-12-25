@@ -9,6 +9,7 @@ import { NativeDesktopTransport } from "./remote/device-desktop.js";
 import { RemoteTargets } from "../workflows/manage-remote/targets.js";
 import { registerRemoteRoutes } from "./remote/routes.js";
 import { ArtifactSources, NativeOciRegistry } from "@hitchlet/images";
+import { defaultArtifactSourceId } from "@hitchlet/contracts";
 import { registerArtifactSourceRoutes } from "../entrypoints/http/artifact-source-routes.js";
 import { backgroundFailureLogFields } from "./logging/background-failures.js";
 import { PublicCloudAccounts } from "@hitchlet/inventory";
@@ -137,6 +138,17 @@ export function registerControllerRoutes(
     runtime.secrets,
     config.HITCHLET_OCI_CACHE_ORIGIN ?? null,
   );
+  const defaultOrigin = config.HITCHLET_OCI_REGISTRY_ORIGIN;
+  if (defaultOrigin) {
+    app.addHook("onReady", async () => {
+      if (!(await artifactSources.settings(defaultArtifactSourceId))) {
+        await artifactSources.save(defaultArtifactSourceId, {
+          origin: defaultOrigin,
+          version: 0,
+        });
+      }
+    });
+  }
   registerArtifactSourceRoutes(app, artifactSources, requireAdmin);
   const systemProfileStore = runtime.devices.profiles;
   const profileSecrets = runtime.secrets;
