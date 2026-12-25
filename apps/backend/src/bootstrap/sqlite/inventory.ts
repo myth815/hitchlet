@@ -1,4 +1,5 @@
 import type { Storage } from "@hitchlet/sqlite";
+import type { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
 import {
   SQLiteHyperVAdminStore,
   SQLiteMachineNodeStore,
@@ -36,6 +37,7 @@ type InventoryOptions = Pick<
   | "dockerFactsForRevision"
 > & {
   readonly enabledExecutionMode?: ExecutionSelection | undefined;
+  readonly deviceVmRuntime?: DeviceVmRuntime;
 };
 
 /**
@@ -49,7 +51,11 @@ export function createInventoryAdmin(
   options: InventoryOptions = {},
 ): AdminService {
   const now = options.now ?? Date.now;
-  const nodes = new SQLiteMachineNodeStore(storage, now);
+  const nodes = new SQLiteMachineNodeStore(
+    storage,
+    now,
+    options.deviceVmRuntime,
+  );
   return new AdminService({
     machines: nodes,
     nodes,

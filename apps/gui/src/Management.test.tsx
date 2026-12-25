@@ -149,6 +149,104 @@ afterEach(async () => {
 });
 
 describe("D24 structured GUI and recovery", () => {
+  it("shows a single Hyper-V configuration with only applicable controls", async () => {
+    const node = {
+      id,
+      name: "Hyper-V Engine",
+      machineId: network,
+      machineName: "Windows",
+      architecture: "amd64" as const,
+      admission: "disabled" as const,
+      health: "unknown",
+      version: 5,
+    };
+    const client = new HitchletClient("https://fixture.invalid", {
+      auth: { kind: "cookie", csrfToken: "csrf" },
+      fetch: async () => Response.json({ ...catalog, nodes: [node] }),
+    });
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const target = {
+      id,
+      kind: "virtual-machine-engine" as const,
+      provider: "hyperv" as const,
+      observedHealth: "unknown",
+      status: "运行中",
+      hostEnabled: true,
+      canAdmit: false,
+    };
+    const { element } = await mount(
+      <ManagementConsole
+        client={client}
+        principal={principal}
+        nodeOperationsFor={target}
+        onCredentialIssued={vi.fn()}
+        onNodeAdmissionChanged={refresh}
+      />,
+    );
+    expect(element.querySelectorAll('[aria-label="节点维护"]')).toHaveLength(1);
+    expect(element.textContent).toContain("引擎状态运行中");
+    expect(element.textContent).toContain("接单状态未开启");
+    expect(element.querySelector("input,select,button")).toBeNull();
+    expect(element.textContent).not.toContain("disabled");
+  });
+
+  it("uses the selected node version and reason when resuming admission", async () => {
+    const directory = {
+      ...catalog,
+      nodes: [
+        {
+          id,
+          name: "Hyper-V Engine",
+          machineId: network,
+          machineName: "Windows",
+          architecture: "amd64",
+          admission: "draining",
+          health: "healthy",
+          version: 5,
+        },
+      ],
+    };
+    const write = vi.fn();
+    const client = new HitchletClient("https://fixture.invalid", {
+      auth: { kind: "cookie", csrfToken: "csrf" },
+      fetch: async (input, init) => {
+        if (init?.method === "GET") return Response.json(directory);
+        write(new URL(String(input)).pathname, JSON.parse(String(init?.body)));
+        return Response.json({ id, version: 6 });
+      },
+    });
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const { element } = await mount(
+      <ManagementConsole
+        client={client}
+        principal={principal}
+        onCredentialIssued={vi.fn()}
+        nodeOperationsFor={{
+          id,
+          kind: "virtual-machine-engine",
+          provider: "hyperv",
+          observedHealth: "healthy",
+          status: "运行中",
+          hostEnabled: true,
+          canAdmit: false,
+        }}
+        onNodeAdmissionChanged={refresh}
+      />,
+    );
+    await click(element, "恢复接单");
+    await change(element.querySelector("input")!, "维护完成");
+    await submit(element.querySelector("form")!);
+    expect(write).toHaveBeenCalledExactlyOnceWith(
+      "/v1/nodes/" + id + "/admission",
+      {
+        admission: "enabled",
+        expectedVersion: 5,
+        reason: "维护完成",
+      },
+    );
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
   it("loads the M0 empty real-connection directory through SDK inventory and keeps disabled-resource registration usable", async () => {
     const reads: string[] = [],
       writes: { path: string; body: unknown }[] = [];

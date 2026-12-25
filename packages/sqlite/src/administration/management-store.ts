@@ -25,6 +25,7 @@ import type { Statement } from "../protocol.js";
 import { integer, type Row } from "../admin-row-values.js";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { roleScopes } from "@hitchlet/access";
+import { managedHyperV } from "../inventory/managed-hyperv.js";
 
 const scopeCte = "WITH scope(authorization,full_admin) AS (VALUES(?,?))";
 const imageVisible =
@@ -596,11 +597,16 @@ export class SQLiteManagementStore
       [id],
     );
     if (!row) throw new ApplicationError("not_found");
-    // Resuming a drain restores prior attestation, never manufactures one. Disabled Nodes need trusted attestation.
+    // Older managed installs start disabled. Enable only the preference on an
+    // unqualified install. Placement still requires healthy, current evidence.
     if (
       input.admission === "enabled" &&
       kind === "nodes" &&
-      row.admission === "disabled"
+      row.admission === "disabled" &&
+      !(await this.db.get(
+        `SELECT 1 FROM nodes n WHERE n.id=? AND n.capabilities_json='{}' AND ${managedHyperV}`,
+        [id],
+      ))
     )
       throw new RangeError(
         "Disabled Node requires trusted capability attestation",

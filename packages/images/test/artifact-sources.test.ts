@@ -53,11 +53,13 @@ describe("OCI artifact source review", () =>
         ["vm-template", "vm.qcow2", "linux"],
         ["vm-template", "vm.raw", "linux"],
         ["vm-template", "vm.img", "linux"],
+        ["vm-template", "vm.tar", "linux"],
+        ["vm-template", "vm.tar.gz", "windows"],
     ] as const)("requires a declared target OS when publishing %s %s", (kind, fileName, os) =>
     {
         expect(PublishArtifactSchema.safeParse({ ...input, kind, fileName }).success).toBe(false);
         expect(PublishArtifactSchema.safeParse({
-            ...input, kind, fileName, declaration: { ...input.declaration, os },
+            ...input, kind, fileName, declaration: { ...input.declaration, os, architecture: "amd64" },
         }).success).toBe(true);
     });
 });
@@ -92,7 +94,7 @@ async function checkConcurrentPublish(): Promise<void>
     const pending: PromiseWithResolvers<ArtifactManifest> = Promise.withResolvers<ArtifactManifest>();
     publish.mockReturnValueOnce(pending.promise).mockResolvedValue(manifest);
     const sources: ArtifactSources = new ArtifactSources(store(configured), {
-        publish, catalogue: vi.fn(), catalogueAvailable: vi.fn(), reachable: vi.fn(),
+        publish, catalogue: vi.fn(), catalogueAvailable: vi.fn(), reachable: vi.fn(), downloadTemplate: vi.fn(),
     });
     const first: Promise<SourceArtifact> = sources.publish(defaultArtifactSourceId, 1, input, upload);
     await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
@@ -114,7 +116,7 @@ async function checkLostCredentialEdit(): Promise<void>
         get: vi.fn(), remove: vi.fn().mockResolvedValue(undefined),
     };
     const sources: ArtifactSources = new ArtifactSources(records, {
-        publish: vi.fn(), catalogue: vi.fn(), catalogueAvailable: vi.fn(), reachable: vi.fn(),
+        publish: vi.fn(), catalogue: vi.fn(), catalogueAvailable: vi.fn(), reachable: vi.fn(), downloadTemplate: vi.fn(),
     }, secrets);
     await expect(sources.save(defaultArtifactSourceId, {
         origin: configured.source.origin, version: 0,
@@ -281,7 +283,7 @@ async function checkOriginCredential(): Promise<void>
         credentialRef: "fixture:old",
     });
     const sources: ArtifactSources = new ArtifactSources(records, {
-        publish: vi.fn(), catalogue: vi.fn(), catalogueAvailable: vi.fn(), reachable: vi.fn(),
+        publish: vi.fn(), catalogue: vi.fn(), catalogueAvailable: vi.fn(), reachable: vi.fn(), downloadTemplate: vi.fn(),
     });
     const origin: string = "https://new.example";
     await expect(sources.save(defaultArtifactSourceId, { origin, version: 1 })).resolves.toMatchObject({

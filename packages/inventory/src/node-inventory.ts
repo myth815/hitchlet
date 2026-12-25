@@ -40,8 +40,8 @@ export interface NodeRuntimeConfigReceipt
     readonly nodeId: string;
     /** Runtime configuration was stored. */
     readonly runtimeConfigured: true;
-    /** Configuration alone does not enable admission. */
-    readonly admission: "disabled";
+    /** Runtime configuration preserves the existing admission preference. */
+    readonly admission: "disabled" | "enabled";
     /** New node compare-and-swap version. */
     readonly version: number;
 }

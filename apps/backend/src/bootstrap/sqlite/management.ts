@@ -9,21 +9,24 @@ import type { Storage } from "@hitchlet/sqlite";
 import { ManagementService } from "../../workflows/manage-platform/management.js";
 import { executionCreateJournalPolicy } from "../providers/execution-registry.js";
 import type { TicketService } from "../tickets/tickets.js";
+import type { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
 
 /**
  * Connects management reads and versioned writes to the local Controller adapters.
  * @param storage - Storage shared with managed Ticket and execution operations.
  * @param tickets - Shared application and query ports for this Controller.
  * @param now - Source for observation, retry and audit time.
+ * @param deviceVmRuntime - Connected device channels for VM topology reads.
  * @returns Management entry point using named domain facts.
  */
 export function createManagementService(
   storage: Storage,
   tickets: Pick<TicketService, "preview" | "queries">,
   now: () => number = Date.now,
+  deviceVmRuntime?: DeviceVmRuntime,
 ): ManagementService {
   const store = new SQLiteManagementStore(storage, now);
-  const inventory = new SQLiteMachineNodeStore(storage, now);
+  const inventory = new SQLiteMachineNodeStore(storage, now, deviceVmRuntime);
   return new ManagementService(
     {
       reads: store,

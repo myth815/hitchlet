@@ -114,16 +114,23 @@ func vmEngineInstallMarker(directory string) string {
 }
 
 type vmEngineInstallRecord struct {
-	OperationID    string `json:"operationId"`
-	Provider       string `json:"provider"`
-	ArtifactDigest string `json:"artifactDigest,omitempty"`
+	OperationID             string `json:"operationId"`
+	Provider                string `json:"provider"`
+	ArtifactDigest          string `json:"artifactDigest,omitempty"`
+	ManagedHyperVPowerShell bool   `json:"managedHyperVPowerShell,omitempty"`
+	HyperVRestartBoot       string `json:"hyperVRestartBoot,omitempty"`
 }
 
 func recordVMEngineInstall(directory, operationID, artifactDigest string) error {
+	return writeVMEngineInstall(directory, vmEngineInstallRecord{
+		OperationID: operationID, ArtifactDigest: artifactDigest,
+	})
+}
+
+func writeVMEngineInstall(directory string, record vmEngineInstallRecord) error {
+	record.Provider = platformVMEngine
 	return service.WriteInstalledFile(vmEngineInstallMarker(directory), 0600, func(file io.Writer) error {
-		return json.NewEncoder(file).Encode(vmEngineInstallRecord{
-			OperationID: operationID, Provider: platformVMEngine, ArtifactDigest: artifactDigest,
-		})
+		return json.NewEncoder(file).Encode(record)
 	})
 }
 

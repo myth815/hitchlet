@@ -24,17 +24,22 @@ import {
   devicePresence,
   loginProtection,
 } from "@hitchlet/inventory";
-import { hash } from "../admin-row-values.js";
+import { plannedPowerOperation } from "./power-operation.js";
 import { StorageError, type Storage } from "../index.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
-import type {
-  EnergyOperation,
-  EnergySnapshot,
-  HostPowerStore,
-  PlugRecord,
-  PowerIntent,
-  PowerMaterial,
+import {
+  canRestartForEngine,
+  type EnergyOperation,
+  type EnergySnapshot,
+  type HostPowerStore,
+  type PlugRecord,
+  type PowerIntent,
+  type PowerMaterial,
 } from "@hitchlet/power-control";
+
+// A Windows role installation can keep the machine offline beyond the
+// normal power command window. Only extend observation after dispatch.
+const vmSetupRebootObservationMs = 300_000;
 
 // The same projection is compared under the write lock before interruption. It covers
 // children even where their pool belongs to another machine.
@@ -43,7 +48,15 @@ const material = `WITH RECURSIVE
  affected(id) AS (SELECT id FROM root UNION
  SELECT pool.machine_id FROM affected parent JOIN allocations a ON a.machine_id=parent.id
  JOIN capacity_pools pool ON pool.parent_allocation_id=a.id WHERE a.cleanup_status<>'complete'),
- work AS (SELECT a.id FROM allocations a WHERE a.machine_id IN affected AND a.cleanup_status<>'complete')
+ work AS (SELECT a.id FROM allocations a WHERE a.machine_id IN affected AND a.cleanup_status<>'complete'),
+ unfinished(id) AS (
+   SELECT NULL FROM capacity_claims c JOIN capacity_pools p ON p.id=c.pool_id
+   WHERE p.machine_id IN affected AND c.state<>'released'
+   UNION ALL
+   SELECT o.id FROM operations o WHERE o.state IN ('planned','running','unknown') AND
+     (o.machine_id IN affected AND (o.kind<>'environment.power' OR o.machine_id NOT IN root)
+       OR o.node_id IN(SELECT id FROM nodes WHERE machine_id IN affected) OR o.allocation_id IN work)
+ )
  SELECT json_object(
  'id',m.id,'version',m.version,'epoch',m.machine_epoch,'admission',m.admission,'usage',m.usage_mode,
  'enrollment',e.id,'seen',e.device_live_seen_at_ms,'boot',e.device_boot_id,'bootSeen',e.device_boot_seen_at_ms,
@@ -53,17 +66,73 @@ const material = `WITH RECURSIVE
  'reportedAcRecovery',json_extract(e.snapshot_json,'$.acRecovery'),
  'binding',(SELECT json_object('id',b.binding_id,'peripheralId',p.peripheral_id,'deviceId',p.device_id) FROM machine_plug_bindings b JOIN smart_plugs p USING(peripheral_id) WHERE b.machine_id=m.id),
  'review',m.power_review_id,'settings',json(m.energy_settings_json),
- 'hosts',json((SELECT json_group_array(json_object('mode',h.usage_mode,'seen',s.device_live_seen_at_ms,'presence',s.device_presence))
+ 'hosts',json((SELECT json_group_array(json_object('id',h.id,'mode',h.usage_mode,'seen',s.device_live_seen_at_ms,'presence',s.device_presence))
  FROM machines h LEFT JOIN host_enrollments s ON h.id=s.machine_id WHERE h.id IN affected ORDER BY h.id)),
  'allocations',(SELECT count(*) FROM work),
- 'work',EXISTS(SELECT 1 FROM capacity_claims c JOIN capacity_pools p ON p.id=c.pool_id WHERE p.machine_id IN affected AND c.state<>'released')
- OR EXISTS(SELECT 1 FROM operations o WHERE o.state IN ('planned','running','unknown') AND
- (o.machine_id IN affected AND o.kind<>'environment.power' OR o.node_id IN(SELECT id FROM nodes WHERE machine_id IN affected) OR o.allocation_id IN work)),
+ 'work',EXISTS(SELECT 1 FROM unfinished),
+ 'soleOperation',(SELECT min(id) FROM unfinished HAVING count(*)=1),
  'hold',EXISTS(SELECT 1 FROM holds h WHERE h.machine_id IN affected AND h.released_at_ms IS NULL AND (h.expires_at_ms IS NULL OR h.expires_at_ms>?))
  OR EXISTS(SELECT 1 FROM system_maintenance WHERE paused=1 OR recovery_json IS NOT NULL),
  'transition',(SELECT id FROM operations o WHERE o.machine_id=m.id AND o.kind='environment.power' AND o.state IN('planned','running','unknown')),
  'retired',EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id)
  ) AS material FROM machines m LEFT JOIN host_enrollments e ON e.machine_id=m.id AND e.device_credential_hash IS NOT NULL WHERE m.id IN root`;
+
+/** Reconcile a required reboot with the power ledger on the original boot. */
+export async function saveVmRestart(
+  db: Storage,
+  operationId: string,
+  owner: string,
+  now: number,
+  sql: string,
+  params: (string | number)[],
+) {
+  const target = await db.get<{ id: string; epoch: bigint; boot: string }>(
+    `SELECT m.id, m.machine_epoch AS epoch, e.device_boot_id AS boot
+     FROM operations o LEFT JOIN nodes n ON n.id=o.node_id
+     JOIN machines m ON m.id=coalesce(o.machine_id,n.machine_id)
+     JOIN host_enrollments e ON e.machine_id=m.id AND e.id=json_extract(o.intent_json,'$.enrollmentId')
+     WHERE o.id=? AND o.owner_token=? AND m.usage_mode='dedicated'
+       AND (o.machine_epoch IS NULL OR o.machine_epoch=m.machine_epoch)
+       AND e.device_boot_id=json_extract(o.intent_json,'$.restartBoot')
+       AND NOT EXISTS (
+         SELECT 1 FROM operations power
+         WHERE power.kind='environment.power' AND power.machine_id=m.id
+           AND (power.state IN ('planned','running','unknown') OR (
+             power.attempt_count>0 AND power.step_key='restart'
+             AND json_extract(power.intent_json,'$.boot')=e.device_boot_id
+             AND (json_extract(power.intent_json,'$.vmEngineOperationId')=o.id
+               OR power.created_at_ms>=o.created_at_ms)
+           ))
+       )`,
+    [operationId, owner],
+  );
+  const snapshot = target
+    ? await new SQLiteEnergyStore(db).read(target.id, now)
+    : undefined;
+  if (
+    !target ||
+    !snapshot ||
+    snapshot.boot !== target.boot ||
+    snapshot.usage !== "dedicated" ||
+    !canRestartForEngine(snapshot, operationId)
+  ) {
+    await db.run(sql, params);
+    return;
+  }
+  await db.batchTransaction([
+    { kind: "run", sql, params, expectChanges: 1 },
+    plannedPowerOperation(
+      randomUUID(),
+      { id: target.id, epoch: Number(target.epoch), now },
+      {
+        action: "restart",
+        origin: "vm_engine",
+        boot: target.boot,
+        vmEngineOperationId: operationId,
+      },
+    ),
+  ]);
+}
 
 export class SQLiteEnergyStore implements HostPowerStore {
   readonly plugs: SQLiteSmartPlugStore;
@@ -85,12 +154,11 @@ export class SQLiteEnergyStore implements HostPowerStore {
       policy.wol,
       WolInterfacesSchema.parse(data.wolInterfaces ?? []),
     );
-    const protection = loginProtection(
-      data.hosts.map((h) => ({
-        mode: h.mode,
-        presence: devicePresence(h.seen, h.presence, now),
-      })),
-    );
+    const hosts = data.hosts.map((h) => ({
+      id: h.id,
+      mode: h.mode,
+      presence: devicePresence(h.seen, h.presence, now),
+    }));
     return {
       ...data,
       wakePlan,
@@ -101,7 +169,8 @@ export class SQLiteEnergyStore implements HostPowerStore {
       acPlan: planAcRecovery(reportedAcRecovery, policy.acRecoveryFallback),
       plug: plug?.bindingId === data.binding?.id ? plug : null,
       online: currentDeviceSync({ lastSeenAtMs: data.seen, nowMs: now }),
-      protection,
+      protection: loginProtection(hosts),
+      descendantProtection: loginProtection(hosts.filter((h) => h.id !== id)),
     };
   }
   async wakePeers(targetId: string, now: number): Promise<WakePeer[]> {
@@ -220,17 +289,18 @@ export class SQLiteEnergyStore implements HostPowerStore {
     s: EnergySnapshot,
     action: DevicePowerAction,
     origin: "manual" | "energy",
+    vmEngineOperationId?: string,
   ): Promise<string> {
     const id = randomUUID();
     const intent: PowerIntent = {
       action,
       origin,
       boot: s.boot,
+      ...(vmEngineOperationId ? { vmEngineOperationId } : {}),
       ...(usesExternalSupply(action)
         ? { bindingId: s.binding?.id ?? null }
         : {}),
     };
-    const json = JSON.stringify(intent);
     try {
       await this.db.batchTransaction([
         {
@@ -239,24 +309,7 @@ export class SQLiteEnergyStore implements HostPowerStore {
           params: [s.id, s.id, s.now, s.material],
           expectChanges: 1,
         },
-        {
-          kind: "run",
-          sql: `INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
-      VALUES(?,?,?,(SELECT controller_epoch FROM installations WHERE singleton=1),'environment.power',?,?,'planned',?,?, '{}',?,?,?,?)`,
-          params: [
-            id,
-            s.id,
-            s.epoch,
-            action,
-            "power:" + id,
-            hash(json),
-            json,
-            s.now,
-            s.now + 120000,
-            s.now,
-            s.now,
-          ],
-        },
+        { ...plannedPowerOperation(id, s, intent), expectChanges: 1 },
       ]);
     } catch (error) {
       if (
@@ -339,6 +392,17 @@ export class SQLiteEnergyStore implements HostPowerStore {
           }
     WHERE id=? AND machine_id=? AND machine_epoch=? AND state=? AND deadline_ms>max(?,${sqliteCurrentTimeMs})
     AND (${material})=? AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=?)
+    AND (json_extract(intent_json,'$.vmEngineOperationId') IS NULL OR EXISTS(
+      SELECT 1 FROM operations engine WHERE engine.id=json_extract(operations.intent_json,'$.vmEngineOperationId')
+        AND json_extract(engine.intent_json,'$.enrollmentId')=?
+        AND ((engine.kind='host_vm_engine_setup' AND engine.machine_id=operations.machine_id
+          AND json_extract(engine.result_json,'$.provider')='hyperv'
+          AND json_extract(engine.result_json,'$.phase')='restart_required')
+          OR (engine.kind='node.engine_retire' AND json_extract(engine.intent_json,'$.action')='uninstall'
+          AND json_extract(engine.intent_json,'$.provider')='hyperv'
+          AND json_extract(engine.result_json,'$.phase')='waiting_for_restart'
+          AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=engine.node_id AND n.machine_id=operations.machine_id)))
+    ))
     AND (json_extract(intent_json,'$.origin')<>'demand' OR ${wakeDemandSql})`,
           params: [
             ...(first
@@ -358,6 +422,7 @@ export class SQLiteEnergyStore implements HostPowerStore {
             s.now,
             s.material,
             s.id,
+            s.enrollment,
             s.now,
             demand?.targets ?? "{}",
           ],
@@ -401,11 +466,14 @@ export class SQLiteEnergyStore implements HostPowerStore {
     accepted: boolean,
   ): Promise<void> {
     const wake = op.intent.action === "wake";
+    const deadline = op.intent.vmEngineOperationId
+      ? now + vmSetupRebootObservationMs
+      : op.deadline;
     const statements: import("../protocol.js").Statement[] = [
       {
         kind: "run",
-        sql: `UPDATE operations SET state='unknown',result_json=json_set(result_json,'$.accepted',?),version=version+1,updated_at_ms=? WHERE id=? AND state='running'`,
-        params: [Number(accepted), now, op.id],
+        sql: `UPDATE operations SET state='unknown',result_json=json_set(result_json,'$.accepted',?),deadline_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND state='running'`,
+        params: [Number(accepted), deadline, now, op.id],
         expectChanges: 1,
       },
     ];
@@ -418,7 +486,7 @@ export class SQLiteEnergyStore implements HostPowerStore {
           wake ? "waking" : "shutdown_requested",
           op.id,
           op.id,
-          op.deadline,
+          deadline,
           accepted ? now : null,
           accepted ? now : null,
           op.machineId,

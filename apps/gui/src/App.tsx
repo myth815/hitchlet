@@ -439,6 +439,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                     nodeId,
                     onTopologyRefresh,
                     topologyConnected,
+                    context,
                   ) => (
                     <ManagementConsole
                       key={nodeId}
@@ -446,7 +447,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                       principal={principal}
                       connected={topologyConnected}
                       onCredentialIssued={onCredentialIssued}
-                      nodeOperationsFor={nodeId}
+                      nodeOperationsFor={{ id: nodeId, ...context }}
                       onNodeAdmissionChanged={onTopologyRefresh}
                       onUnauthorized={safeError}
                     />

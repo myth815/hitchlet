@@ -39,12 +39,14 @@ interface ArtifactRow {
   readonly name: string;
   readonly kind: ArtifactKind;
   readonly version: string;
+  readonly download?: string;
   readonly platforms: Map<string, ArtifactPlatform>;
   readonly descriptions: Set<string>;
 }
 
 function displayArtifacts(
   items: readonly ListedSourceArtifact[],
+  client: ArtifactClient,
 ): ArtifactRow[] {
   const rows = new Map<string, ArtifactRow>();
   for (const item of items) {
@@ -60,6 +62,8 @@ function displayArtifacts(
       item.kind,
       name,
       version || item.reference,
+      // A template download is pinned to one manifest, even across equal versions.
+      item.kind === "vm-template" ? item.digest : null,
     ]);
     let row = rows.get(key);
     if (!row) {
@@ -68,6 +72,14 @@ function displayArtifacts(
         name,
         kind: item.kind,
         version,
+        ...(item.kind === "vm-template" && item.templateFileName
+          ? {
+              download: client.templateDownloadPath(item.sourceId, {
+                repository: item.repository,
+                digest: item.digest,
+              }),
+            }
+          : {}),
         platforms: new Map(),
         descriptions: new Set(),
       };
@@ -126,7 +138,7 @@ export function ArtifactSourcesWorkspace({
     };
   }, [client, report]);
 
-  const artifacts = displayArtifacts(catalogue?.artifacts ?? []);
+  const artifacts = displayArtifacts(catalogue?.artifacts ?? [], client);
   const platforms = artifacts.flatMap((item) => [...item.platforms.values()]);
   const systems = [
     ...new Set(platforms.map((platform) => platform.os).filter(Boolean)),
@@ -400,7 +412,14 @@ function ArtifactTable({
         <tbody>
           {items.map((item) => (
             <tr key={item.key}>
-              <th scope="row">{item.name}</th>
+              <th scope="row">
+                {item.name}
+                {item.download ? (
+                  <a href={item.download} download className="workbench-link">
+                    下载模板
+                  </a>
+                ) : null}
+              </th>
               <td>{artifactKinds[item.kind]}</td>
               <td>{item.version || "—"}</td>
               <td>
@@ -537,7 +556,7 @@ function PublishForm({
           <input
             name="file"
             type="file"
-            accept=".ext4,.vhdx,.vhd,.qcow2,.raw,.img,.dmg"
+            accept=".ext4,.vhdx,.vhd,.qcow2,.raw,.img,.dmg,.tar,.tar.gz"
             onChange={(event) =>
               setFileName(event.currentTarget.files?.[0]?.name ?? "")
             }

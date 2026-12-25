@@ -140,7 +140,11 @@ export const PublishArtifactSchema = z
     (value): boolean =>
       value.kind === "tool-pack"
         ? /\.(ext4|vhdx|dmg)$/iu.test(value.fileName)
-        : /\.(vhdx|vhd|qcow2|raw|img)$/iu.test(value.fileName),
+        : /\.(vhdx|vhd|qcow2|raw|img)$/iu.test(value.fileName) ||
+          (/\.tar(?:\.gz)?$/iu.test(value.fileName) &&
+            value.declaration.architecture === "amd64" &&
+            (value.declaration.os === "linux" ||
+              value.declaration.os === "windows")),
     { path: ["fileName"] },
   )
   .refine(
@@ -160,6 +164,11 @@ export const PublishArtifactSchema = z
     },
   );
 export type PublishArtifact = z.infer<typeof PublishArtifactSchema>;
+
+export const VmTemplateDownloadSchema = z
+  .object({ repository: ArtifactRepositorySchema, digest: OciDigestSchema })
+  .strict();
+export type VmTemplateDownload = z.infer<typeof VmTemplateDownloadSchema>;
 
 /** Verified and immutable source catalogue entry. */
 export const SourceArtifactSchema = z
@@ -205,6 +214,8 @@ export type ArtifactDisplayMetadata = z.infer<
 /** Catalogue projection with display details from the remote manifest. */
 export const ListedSourceArtifactSchema = SourceArtifactSchema.extend({
   metadata: ArtifactDisplayMetadataSchema.optional(),
+  /** Present only for a VM manifest with a single downloadable payload. */
+  templateFileName: PublishArtifactSchema.shape.fileName.optional(),
 });
 export type ListedSourceArtifact = z.infer<typeof ListedSourceArtifactSchema>;
 

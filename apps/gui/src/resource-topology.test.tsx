@@ -142,7 +142,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it("keeps installation choices independent of the selected tab and other installed engines", async () => {
+it("shows only the selected engine family's installation options", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },
   });
@@ -188,6 +188,7 @@ it("keeps installation choices independent of the selected tab and other install
     <MachineEnginesPanel
       client={client}
       machineId={machineId}
+      usageMode="dedicated"
       connected
       allowVmSetup
       navigate={vi.fn()}
@@ -201,13 +202,23 @@ it("keeps installation choices independent of the selected tab and other install
   await act(async () => open.click());
   const options = host.querySelector('[aria-label="支持的引擎安装方案"]')!;
   expect(options.textContent).toContain("Docker Engine已安装");
+  expect(options.textContent).not.toContain("Hyper-V");
   expect(options.querySelector('[aria-label="安装 Docker Engine"]')).toBeNull();
+  await act(async () =>
+    host.querySelector<HTMLInputElement>('input[value="vm"]')!.click(),
+  );
+  expect(options.textContent).not.toContain("Docker Engine");
+  expect(options.textContent).toContain("如需重启，Windows 将自动重启");
   const hyperv = options.querySelector<HTMLButtonElement>(
     '[aria-label="安装 Hyper-V"]',
   )!;
   expect(hyperv.disabled).toBe(false);
   await act(async () => hyperv.click());
   expect(install).toHaveBeenCalledExactlyOnceWith(machineId, "hyperv:native");
+  await act(async () =>
+    host.querySelector<HTMLInputElement>('input[value="docker"]')!.click(),
+  );
+  expect(options.textContent).not.toContain("Hyper-V");
   const engine = host.querySelector('[aria-label="Docker Engine"] li')!;
   expect(engine.querySelector('a[aria-label="定位节点"] svg')).toBeTruthy();
   expect(engine.textContent).not.toContain("查看节点");
@@ -1195,8 +1206,10 @@ it.each([
         canWrite
         refreshRevision={0}
         onUnauthorized={vi.fn()}
-        nodeActions={(_, refresh) => (
-          <button onClick={() => void refresh()}>Node refresh</button>
+        nodeActions={(nodeId, refresh) => (
+          <button key={nodeId} onClick={() => void refresh()}>
+            Node refresh
+          </button>
         )}
       />
     );
@@ -1340,6 +1353,11 @@ it.each([
       });
       await act(async () => refreshButton!.click());
       expect(reads).toHaveBeenCalledTimes(2);
+      expect(
+        Array.from(view.querySelectorAll("button")).filter(
+          (button) => button.textContent === "Node refresh",
+        ),
+      ).toHaveLength(1);
       window.history.replaceState(
         null,
         "",
@@ -1472,6 +1490,7 @@ it("retires the open device and scopes offline fallback to that archived device"
       version: "Ubuntu 24.04 LTS",
       architecture: "arm64",
       cpu: "ARM virtual CPU",
+      physicalCores: 1,
       logicalCpu: 2,
       memoryMiB: 2048,
       diskMiB: 4096,
@@ -1632,9 +1651,11 @@ it("retires the open device and scopes offline fallback to that archived device"
       (heading) => heading.textContent,
     ),
   ).toEqual(["硬件信息", "软件信息", "配置信息", "远程控制", "Profile 总览"]);
-  expect(
-    inspector().querySelector('[aria-label="硬件信息"]')?.textContent,
-  ).toContain("2048 MiB");
+  const hardware = inspector().querySelector('[aria-label="硬件信息"]');
+  expect(hardware?.textContent).toContain(
+    "ARM virtual CPU · 1 个物理核心 · 2 个逻辑处理器",
+  );
+  expect(hardware?.textContent).toContain("2048 MiB");
   expect(
     inspector().querySelector('[aria-label="软件信息"]')?.textContent,
   ).toContain("Docker · 29.5.2");

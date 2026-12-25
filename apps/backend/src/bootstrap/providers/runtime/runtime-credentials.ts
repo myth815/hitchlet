@@ -3,6 +3,7 @@ import type { z } from "zod";
 import {
   NodeRuntimeConfigSchema,
   TartNodeRuntimeConfigSchema,
+  type HyperVNodeRuntimeConfigSchema,
 } from "@hitchlet/contracts/admin";
 import {
   RuntimeAgentHttpTransport,
@@ -71,16 +72,22 @@ export function runtimeClient(
 
 /** Bounded Runtime HTTP transport with the current approved credentials. */
 export function runtimeAgentTransport(
-  profile: RuntimeAgentProfile,
+  profile: RuntimeAgentProfile | z.infer<typeof HyperVNodeRuntimeConfigSchema>,
   secrets: SecretReader,
   timeoutMs?: number,
   revalidateAccess?: () => Promise<void>,
   dialHost?: string,
 ) {
+  const runtimeAgent = profile.runtimeAgent;
+  if (!runtimeAgent) throw Error("Hyper-V device transport unavailable");
   return new RuntimeAgentHttpTransport({
-    baseUrl: profile.runtimeAgent.baseUrl,
+    baseUrl: runtimeAgent.baseUrl,
     ...(dialHost === undefined ? {} : { dialHost }),
-    loadCredentials: credentialLoader(profile, secrets, revalidateAccess),
+    loadCredentials: credentialLoader(
+      { runtimeAgent },
+      secrets,
+      revalidateAccess,
+    ),
     timeoutMs,
   });
 }
@@ -165,7 +172,7 @@ export type HyperVFactsForRevision = (
 ) => Promise<import("@hitchlet/contracts/internal").HyperVRuntimeFacts>;
 export async function hyperVRuntimeFactsForNode(
   input: {
-    profile: RuntimeAgentProfile;
+    profile: z.infer<typeof HyperVNodeRuntimeConfigSchema>;
     secrets: SecretReader;
     installationId: string;
     runtimeIdentityId: string;
@@ -207,7 +214,7 @@ export async function hyperVRuntimeFactsForRevision(
 }
 export async function createHyperVRuntimeClient(
   input: {
-    profile: RuntimeAgentProfile;
+    profile: z.infer<typeof HyperVNodeRuntimeConfigSchema>;
     secrets: SecretReader;
     installationId: string;
     runtimeIdentityId: string;

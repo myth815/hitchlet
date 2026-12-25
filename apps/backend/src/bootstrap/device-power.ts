@@ -58,8 +58,14 @@ export class DevicePower implements EnvironmentPower {
     machineId: string,
     action: DevicePowerAction,
     expectedBindingId?: string | null,
+    vmEngineOperationId?: string,
   ): Promise<DevicePowerReceipt> {
-    return this.host.request(machineId, action, expectedBindingId);
+    return this.host.request(
+      machineId,
+      action,
+      expectedBindingId,
+      vmEngineOperationId,
+    );
   }
   async tick(): Promise<void> {
     return this.host.tick();

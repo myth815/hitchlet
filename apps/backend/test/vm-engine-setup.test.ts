@@ -9,8 +9,12 @@ import {
 } from "@hitchlet/contracts/admin";
 import { InventoryNodeRegistration } from "@hitchlet/inventory";
 import { openStorage } from "@hitchlet/sqlite";
+import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
 import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
-import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
+import {
+  initializeSimulatorLedger,
+  SQLiteManagementStore,
+} from "@hitchlet/sqlite/administration";
 import {
   SQLiteEngineEnvironmentStore,
   SQLiteEngineRetirementStore,
@@ -20,6 +24,10 @@ import {
   SQLiteVmEngineSetupStore,
 } from "@hitchlet/sqlite/inventory";
 import { DeviceChannels } from "../src/bootstrap/device-channels.js";
+import { DevicePower } from "../src/bootstrap/device-power.js";
+import { createInventoryAdmin } from "../src/bootstrap/sqlite/inventory.js";
+import { hyperVRuntimeFactsForRevision } from "../src/bootstrap/providers/runtime/runtime-credentials.js";
+import { SmartPlugs } from "../src/bootstrap/smart-plugs.js";
 import { EngineEnvironments } from "../src/workflows/manage-infrastructure/engine-environments.js";
 import { EngineRetirementService } from "../src/workflows/manage-platform/engine-retirement.js";
 import { VmEngineSetup } from "../src/workflows/manage-platform/vm-engine-setup.js";
@@ -283,6 +291,230 @@ it.each(["tart", "hyperv"] as const)(
   },
 );
 
+it.each([
+  { scenario: "dedicated", restarts: 1 },
+  { scenario: "maintenance briefly blocks the restart", restarts: 1 },
+  {
+    scenario: "competing power request cancelled before dispatch",
+    restarts: 1,
+  },
+  { scenario: "restart dispatched but rejected", restarts: 1 },
+  { scenario: "shared", restarts: 0 },
+  { scenario: "switched to shared before dispatch", restarts: 0 },
+  { scenario: "already rebooted before dispatch", restarts: 0 },
+  { scenario: "implicit preparation", restarts: 0 },
+  { scenario: "attached engine", restarts: 0 },
+])(
+  "handles a pending Hyper-V reboot on $scenario",
+  async ({ scenario, restarts }) => {
+    const directory = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-restart-"));
+    const storage = await openStorage(directory);
+    try {
+      const users = await initializeSimulatorLedger(storage);
+      let now = Date.now();
+      const hosts = new SQLiteHostEnrollmentStore(storage);
+      const credential = "a".repeat(64);
+      const { state, enrollmentId } = await hosts.connectDevice(
+        randomUUID(),
+        credential,
+        {
+          name: "Windows",
+          os: "windows",
+          architecture: "amd64",
+          version: "fixture",
+          cpu: "fixture",
+          logicalCpu: 4,
+          memoryMiB: 8192,
+          diskMiB: 8192,
+          addresses: [],
+          backends: [],
+          collectedAt: new Date(now).toISOString(),
+        },
+        "Windows",
+        now,
+        {
+          bootId: randomUUID(),
+          presence: scenario === "shared" ? "present" : "absent",
+        },
+      );
+      if (state.type !== "state" || !enrollmentId)
+        throw new Error("Enrollment failed");
+      const machine = state.machineId;
+      const share = () =>
+        storage.run("UPDATE machines SET usage_mode='shared' WHERE id=?", [
+          machine,
+        ]);
+      if (scenario === "shared") await share();
+
+      const channels = new DeviceChannels();
+      const channelState = vi
+        .spyOn(channels, "commandState")
+        .mockReturnValue("ready");
+      const restart = vi.fn();
+      vi.spyOn(channels, "call").mockImplementation(
+        async (target, command, _signal, options) => {
+          expect(target).toBe(enrollmentId);
+          if (command(randomUUID()).type === "device.power") {
+            restart(options.request);
+            return options.decode({
+              action: "restart",
+              state:
+                scenario === "restart dispatched but rejected"
+                  ? "rejected"
+                  : "accepted",
+            });
+          }
+          return options.decode({
+            phase: "restart_required",
+            ownership: scenario === "attached engine" ? "attached" : "managed",
+          });
+        },
+      );
+      const setup = new VmEngineSetup(
+        new SQLiteVmEngineSetupStore(storage),
+        channels,
+        { preparedFacts: vi.fn() },
+        vi.fn(),
+        () => now,
+      );
+      const installation = await setup.start(
+        machine,
+        users.adminId,
+        scenario === "implicit preparation" ? undefined : "hyperv",
+      );
+      const energy = new SQLiteEnergyStore(storage);
+      const held = scenario === "maintenance briefly blocks the restart";
+      if (held) await storage.run("UPDATE system_maintenance SET paused=1");
+      const competing =
+        scenario === "competing power request cancelled before dispatch";
+      if (competing) {
+        await energy.begin(
+          await energy.read(machine, now),
+          "restart",
+          "manual",
+        );
+      }
+      await setup.reconcile();
+      expect((await setup.read(machine)).operation).toMatchObject({
+        id: installation?.id,
+        phase: "restart_required",
+      });
+      const reconnect = () =>
+        hosts.syncDevice(enrollmentId, credential, ++now, undefined, {
+          bootId: randomUUID(),
+          presence: "absent",
+        });
+      if (scenario === "switched to shared before dispatch") await share();
+      if (scenario === "already rebooted before dispatch") await reconnect();
+
+      // Recover the queued restart with a fresh worker and poll the same boot again.
+      const power = new DevicePower(
+        energy,
+        channels,
+        new SmartPlugs(energy.plugs, [], undefined, () => now),
+        () => now,
+      );
+      if (held) {
+        for (let poll = 0; poll < 2; poll++) {
+          await power.tick();
+          expect((await energy.read(machine, now)).transition).toBeNull();
+          now += 8_001;
+          await setup.reconcile();
+        }
+        expect(restart).not.toHaveBeenCalled();
+        expect(
+          await storage.all(
+            "SELECT id FROM operations WHERE kind='environment.power' AND machine_id=?",
+            [machine],
+          ),
+        ).toEqual([]);
+        await storage.run("UPDATE system_maintenance SET paused=0");
+      }
+      if (restarts && !competing && !held) {
+        channelState.mockReturnValue("offline");
+        await power.tick();
+        expect(restart).not.toHaveBeenCalled();
+        channelState.mockReturnValue("ready");
+      }
+      await power.tick();
+      if (competing) {
+        expect(restart).not.toHaveBeenCalled();
+        expect((await energy.read(machine, now)).transition).toBeNull();
+      }
+      now += 8_001;
+      await setup.reconcile();
+      await power.tick();
+      expect(restart).toHaveBeenCalledTimes(restarts);
+      if (scenario === "restart dispatched but rejected") {
+        expect((await energy.read(machine, now)).transition).toBeNull();
+        expect(
+          await storage.all(
+            "SELECT state,attempt_count FROM operations WHERE kind='environment.power' AND machine_id=?",
+            [machine],
+          ),
+        ).toEqual([{ state: "failed", attempt_count: 1n }]);
+        return;
+      }
+      if (scenario === "shared") {
+        expect((await power.view(machine)).protection).toBe("occupied");
+        await expect(power.request(machine, "restart")).rejects.toMatchObject({
+          code: "conflict",
+        });
+        await expect(
+          power.request(machine, "restart", undefined, randomUUID()),
+        ).rejects.toMatchObject({ code: "conflict" });
+        const otherWork = randomUUID();
+        const begin = energy.begin.bind(energy);
+        vi.spyOn(energy, "begin").mockImplementationOnce(async (...args) => {
+          const id = await begin(...args);
+          await storage.run(
+            `INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,request_hash,
+              intent_json,next_check_at_ms,created_at_ms,updated_at_ms)
+             SELECT ?,machine_id,machine_epoch,controller_epoch,'host_engine_deploy','deploy',?,request_hash,'{}',?,?,?
+             FROM operations WHERE id=?`,
+            [otherWork, otherWork, now, now, now, id],
+          );
+          return id;
+        });
+        await expect(
+          power.request(machine, "restart", undefined, installation!.id),
+        ).resolves.toMatchObject({ state: "rejected" });
+        await expect(
+          power.request(machine, "restart", undefined, installation!.id),
+        ).rejects.toMatchObject({ code: "conflict" });
+        await storage.run(
+          "UPDATE operations SET state='succeeded' WHERE id=?",
+          [otherWork],
+        );
+        expect(restart).not.toHaveBeenCalled();
+        await expect(
+          power.request(machine, "restart", undefined, installation!.id),
+        ).resolves.toMatchObject({ state: "accepted" });
+        expect(restart).toHaveBeenCalledExactlyOnceWith({ action: "restart" });
+      }
+      if (restarts) {
+        expect(restart).toHaveBeenCalledWith({ action: "restart" });
+        // Windows Server can stay offline for longer than a normal power cycle.
+        now += 163_000;
+        await power.tick();
+        expect((await energy.read(machine, now)).transition).toBeTruthy();
+        await reconnect();
+        await power.tick();
+        expect((await energy.read(machine, now)).transition).toBeNull();
+        expect(
+          await storage.all(
+            "SELECT state, json_extract(intent_json,'$.vmEngineOperationId') AS setup FROM operations WHERE kind='environment.power' AND machine_id=? AND attempt_count>0",
+            [machine],
+          ),
+        ).toEqual([{ state: "succeeded", setup: installation?.id }]);
+      }
+    } finally {
+      await storage.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
 it("resumes a VM engine setup across reboot, binds its exact Runtime, and submits the original VM request", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hitchlet-vm-engine-setup-"));
   const storage = await openStorage(directory);
@@ -465,15 +697,155 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
       await storage.get("SELECT backend_kind,admission FROM nodes WHERE id=?", [
         nodeId,
       ]),
-    ).toEqual({ backend_kind: "hyperv", admission: "disabled" });
+    ).toEqual({ backend_kind: "hyperv", admission: "enabled" });
+    const inventoryView = new SQLiteMachineNodeStore(storage, () => now);
+    const readNode = async () =>
+      (await inventoryView.listMachineDependencies())
+        .find((host) => host.machineId === machine)!
+        .nodes.find((node) => node.id === nodeId)!;
+    const initial = await readNode();
+    expect(initial).toMatchObject({
+      admission: "enabled",
+      observedHealth: "unknown",
+      canAdmit: false,
+    });
+    const management = new SQLiteManagementStore(storage, () => now);
+    const setAdmission = (
+      admission: "draining" | "enabled",
+      expectedVersion: number,
+    ) =>
+      management.admission(
+        "nodes",
+        nodeId,
+        { admission, expectedVersion, reason: "Engine maintenance" },
+        users.adminId,
+        randomUUID(),
+      );
+    const paused = await setAdmission("draining", initial.version);
+    await new SQLiteVmEngineSetupStore(storage).markManaged(
+      nodeId,
+      enrollment,
+      now,
+    );
+    expect(await readNode()).toMatchObject({
+      admission: "draining",
+      canAdmit: false,
+    });
+    await setAdmission("enabled", paused.version);
+    expect(await readNode()).toMatchObject({
+      admission: "enabled",
+      canAdmit: false,
+    });
+    const readSecret = vi.fn(async () => {
+      throw Error("Device transport must not read HTTP secrets");
+    });
+    const connections = new SQLiteProviderConnectionStore(storage);
+    const admin = createInventoryAdmin(storage, {
+      now: () => now,
+      readSecret,
+      hyperVFactsForRevision: (input) =>
+        hyperVRuntimeFactsForRevision(
+          input,
+          { get: readSecret },
+          {
+            forRevision: async (revisionId, backend) => {
+              const device = await connections.vmDeviceRevision(
+                revisionId,
+                backend,
+              );
+              expect(device?.enrollmentId).toBe(enrollment);
+              return {
+                exchangeJson: async (path, payload) => {
+                  expect(path).toBe("/v1/hyperv/facts");
+                  return {
+                    ...(payload as object),
+                    facts: {
+                      available: true,
+                      hostOS: "windows",
+                      hostArchitecture: "AMD64",
+                      nativeRuntimeNamespaceId: namespace,
+                      hostCpuCount: 4,
+                      hostMemoryBytes: 8_589_934_592,
+                      hyperVVersion: "fixture",
+                      implementedOperations: [
+                        "inspect",
+                        "import",
+                        "configure",
+                        "start",
+                        "stop",
+                        "remove",
+                      ],
+                      templates: [
+                        {
+                          name: "ubuntu",
+                          artifactDigest: "sha256:" + "c".repeat(64),
+                          proofKind: "sealed_export_bundle_v1",
+                          sealedAt: new Date(now).toISOString(),
+                          template: {
+                            configPath: "C:\\Templates\\base.vmcx",
+                            configSha256: "a".repeat(64),
+                            guestOs: "linux",
+                            architecture: "amd64",
+                            generation: 2,
+                          },
+                        },
+                      ],
+                    },
+                  };
+                },
+              };
+            },
+          },
+        ),
+    });
+    const configured = await admin.configureHyperVNodeRuntime({
+      nodeId,
+      expectedVersion: paused.version + 1,
+      operatorId: users.adminId,
+      requestId: randomUUID(),
+      config: {
+        switchName: "Default Switch",
+        managementDenyRevisionId: randomUUID(),
+        managementDenyRules: [],
+      },
+    });
+    const scope = {
+      status: "passed" as const,
+      summary: "fixture",
+      evidenceRef: "fixture",
+    };
+    const attested = await admin.attestHyperVNodeCapabilities({
+      nodeId,
+      expectedVersion: configured.version,
+      operatorId: users.adminId,
+      requestId: randomUUID(),
+      backendKind: "hyperv",
+      expectedNamespaceId: namespace,
+      expectedHyperVVersion: "fixture",
+      templateRef: "ubuntu",
+      templateDigest: "sha256:" + "c".repeat(64),
+      guestOs: "linux",
+      architecture: "amd64",
+      checkedAt: new Date(now).toISOString(),
+      report: {
+        runId: randomUUID(),
+        sha256: "e".repeat(64),
+        scopes: {
+          resourceLimits: scope,
+          sshBootstrap: scope,
+          cleanupRecovery: scope,
+        },
+      },
+      networkProfileRevisionIds: [],
+      storageProfileRevisionIds: [],
+    });
+    expect(attested.admission).toBe("enabled");
+    expect(readSecret).not.toHaveBeenCalled();
     await workflow.reconcile();
     await workflow.reconcile();
     expect(acquire).not.toHaveBeenCalled();
     await storage.run("UPDATE machines SET admission='enabled' WHERE id=?", [
       machine,
-    ]);
-    await storage.run("UPDATE nodes SET admission='enabled' WHERE id=?", [
-      nodeId,
     ]);
     now += 5_001;
     await workflow.reconcile();
@@ -549,7 +921,11 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
       () => now,
       setup,
     );
-    await retired.start(nodeId, users.adminId, "uninstall");
+    await storage.run(
+      "UPDATE host_enrollments SET device_boot_id=?, device_last_seen_at_ms=? WHERE id=?",
+      [randomUUID(), now, enrollment],
+    );
+    const removal = await retired.start(nodeId, users.adminId, "uninstall");
     await storage.run(
       "UPDATE allocations SET desired_state='absent',observed_state='absent',cleanup_status='complete' WHERE id IN(?,?)",
       [backingAllocation, guestAllocation],
@@ -567,6 +943,38 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
     expect(await retired.read(nodeId)).toMatchObject({
       phase: "waiting_for_restart",
     });
+    const energy = new SQLiteEnergyStore(storage);
+    const power = new DevicePower(
+      energy,
+      channels,
+      new SmartPlugs(energy.plugs, [], undefined, () => now),
+      () => now,
+    );
+    vi.spyOn(channels, "commandState").mockReturnValue("ready");
+    const restart = vi.fn();
+    vi.mocked(channels.call).mockImplementationOnce(
+      async (_target, command, _signal, options) => {
+        expect(command(randomUUID()).type).toBe("device.power");
+        restart(options.request);
+        return options.decode({ action: "restart", state: "accepted" });
+      },
+    );
+    await power.tick();
+    expect(restart).toHaveBeenCalledExactlyOnceWith({ action: "restart" });
+    now += 5_001;
+    await retired.reconcile();
+    await power.tick();
+    expect(
+      await storage.all(
+        "SELECT json_extract(intent_json,'$.vmEngineOperationId') AS operation FROM operations WHERE kind='environment.power' AND machine_id=?",
+        [machine],
+      ),
+    ).toEqual([{ operation: removal.id }]);
+    await storage.run(
+      "UPDATE host_enrollments SET device_boot_id=?, device_last_seen_at_ms=? WHERE id=?",
+      [randomUUID(), now, enrollment],
+    );
+    await power.tick();
     now += 5_001;
     removalNeedsRestart = false;
     await retired.reconcile();

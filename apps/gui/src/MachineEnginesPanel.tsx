@@ -54,6 +54,7 @@ export function engineRetirementLabel(receipt: EngineRetirement): string {
 export function MachineEnginesPanel({
   client,
   machineId,
+  usageMode,
   connected,
   navigate,
   onChanged,
@@ -62,6 +63,7 @@ export function MachineEnginesPanel({
 }: {
   client: HitchletClient;
   machineId: string;
+  usageMode: "dedicated" | "shared";
   connected: boolean;
   navigate: Navigate;
   onChanged: () => void;
@@ -74,13 +76,16 @@ export function MachineEnginesPanel({
     [inventory, machineId],
   );
   const state = useManagementRead(load);
-  const [family, setFamily] = useState<Family>("docker");
+  const [selectedFamily, setFamily] = useState<Family | null>(null);
   const [installOpen, setInstallOpen] = useState(false);
   const installListId = useId();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const refresh = state.refresh;
   const view = state.data;
+  const family =
+    selectedFamily ??
+    (view?.vm.operation?.phase === "restart_required" ? "vm" : "docker");
 
   useEffect(() => {
     if (!connected) return;
@@ -94,7 +99,8 @@ export function MachineEnginesPanel({
     ) ?? [];
   const installOptions =
     view?.installOptions.filter(
-      (option) => option.family === "docker" || allowVmSetup,
+      (option) =>
+        option.family === family && (family === "docker" || allowVmSetup),
     ) ?? [];
   const dockerOperation = family === "docker" ? view?.docker.operation : null;
   const vmOperation = family === "vm" ? view?.vm.operation : null;
@@ -129,6 +135,27 @@ export function MachineEnginesPanel({
     return run(row.id, () => inventory.prepareVmEngine(machineId));
   }
 
+  function restartForEngine(id: string) {
+    const shared = usageMode === "shared";
+    if (
+      shared &&
+      !window.confirm(
+        "确认现在重启这台共享设备？已登录用户的会话会中断，请先保存工作。",
+      )
+    )
+      return;
+    return run(id, async () => {
+      const result = await inventory.requestDevicePower(
+        machineId,
+        "restart",
+        "machines",
+        undefined,
+        shared ? id : undefined,
+      );
+      if (result.state !== "accepted") setError("Windows 未接受重启请求。");
+    });
+  }
+
   function retire(
     row: MachineEngineInstance,
     nodeId: string,
@@ -158,7 +185,7 @@ export function MachineEnginesPanel({
           disabled={false}
           onChange={setFamily}
         />
-        {view ? (
+        {installOptions.length > 0 ? (
           <button
             type="button"
             className="secondary-button"
@@ -170,46 +197,44 @@ export function MachineEnginesPanel({
           </button>
         ) : null}
       </div>
-      {installOpen ? (
-        installOptions.length > 0 ? (
-          <ul
-            id={installListId}
-            className="workbench-list"
-            aria-label="支持的引擎安装方案"
-          >
-            {installOptions.map((option) => (
-              <li key={option.id} className="workbench-toolbar">
-                <strong>{option.name}</strong>
-                {option.status === "available" ? (
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    aria-label={`安装 ${option.name}`}
-                    disabled={!connected || !!busy}
-                    onClick={() =>
-                      void run(option.id, () =>
-                        inventory.installMachineEngine(machineId, option.id),
-                      )
-                    }
-                  >
-                    安装
-                  </button>
-                ) : (
-                  <span className="muted">{installStatus[option.status]}</span>
-                )}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p id={installListId} className="muted">
-            这台设备暂无支持的引擎安装方案。
-          </p>
-        )
+      {installOpen && installOptions.length > 0 ? (
+        <ul
+          id={installListId}
+          className="workbench-list"
+          aria-label="支持的引擎安装方案"
+        >
+          {installOptions.map((option) => (
+            <li key={option.id} className="workbench-toolbar">
+              <strong>{option.name}</strong>
+              {option.provider === "hyperv" && option.status === "available" ? (
+                <span className="muted">
+                  {usageMode === "dedicated"
+                    ? "如需重启，Windows 将自动重启"
+                    : "如需重启，由管理员确认重启时间"}
+                </span>
+              ) : null}
+              {option.status === "available" ? (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  aria-label={`安装 ${option.name}`}
+                  disabled={!connected || !!busy}
+                  onClick={() =>
+                    void run(option.id, () =>
+                      inventory.installMachineEngine(machineId, option.id),
+                    )
+                  }
+                >
+                  安装
+                </button>
+              ) : (
+                <span className="muted">{installStatus[option.status]}</span>
+              )}
+            </li>
+          ))}
+        </ul>
       ) : null}
       {installing ? <p role="status">正在准备引擎…</p> : null}
-      {vmOperation?.phase === "restart_required" ? (
-        <p role="status">等待 Windows 重启，设备回连后继续。</p>
-      ) : null}
       {vmOperation?.issue === "artifact_unavailable" ? (
         <p role="status">等待运行时制品可用。</p>
       ) : null}
@@ -232,6 +257,20 @@ export function MachineEnginesPanel({
       {error || state.error ? (
         <p role="alert">{error || "无法读取引擎清单。"}</p>
       ) : null}
+      {vmOperation?.phase === "restart_required" ? (
+        <div className="workbench-toolbar">
+          <strong>Hyper-V</strong>
+          <span role="status">等待重启可用</span>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={!connected || !!busy}
+            onClick={() => void restartForEngine(vmOperation.id)}
+          >
+            重启
+          </button>
+        </div>
+      ) : null}
       <div aria-label={family === "docker" ? "Docker Engine" : "VM Engine"}>
         {rows.length ? (
           <ul className="workbench-list">
@@ -251,6 +290,19 @@ export function MachineEnginesPanel({
                     </span>
                     {row.scope === "runtime" ? (
                       <span className="muted">运行作用域</span>
+                    ) : null}
+                    {row.provider === "hyperv" &&
+                    row.retirement?.phase === "waiting_for_restart" ? (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={!connected || !!busy}
+                        onClick={() =>
+                          void restartForEngine(row.retirement!.id)
+                        }
+                      >
+                        重启
+                      </button>
                     ) : null}
                     {row.canAdopt &&
                     (row.provider !== "docker" || row.nativeId) &&
@@ -330,8 +382,12 @@ export function MachineEnginesPanel({
               );
             })}
           </ul>
-        ) : view ? (
-          <p className="muted">暂无发现或已接管的引擎。</p>
+        ) : view && vmOperation?.phase !== "restart_required" ? (
+          <p className="muted">
+            {family === "docker" && !installOptions.length
+              ? "未发现 Docker Engine，当前设备暂无可用的 Docker 安装方案。"
+              : "暂无发现或已接管的引擎。"}
+          </p>
         ) : null}
       </div>
       {family === "vm" && vmTransport ? (

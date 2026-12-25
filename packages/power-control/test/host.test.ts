@@ -80,6 +80,7 @@ function baseSnapshot(now: number): EnergySnapshot
         hosts: [],
         allocations: 0,
         work: 0,
+        soleOperation: null,
         hold: 0,
         transition: null,
         retired: 0,
@@ -90,6 +91,7 @@ function baseSnapshot(now: number): EnergySnapshot
         now,
         online: true,
         protection: null,
+        descendantProtection: null,
     };
 }
 
@@ -1092,6 +1094,28 @@ function relayHarness(): HostHarness
     });
     return harness;
 }
+
+it("limits a confirmed shared engine restart to the selected host's login", async () =>
+{
+    const harness: HostHarness = new HostHarness();
+    const snapshot: EnergySnapshot = harness.store.snapshot;
+    snapshot.usage = "shared";
+    snapshot.protection = "occupied";
+    snapshot.work = 1;
+    snapshot.soleOperation = "setup";
+    const confirm: () => Promise<DevicePowerReceipt> = (): Promise<DevicePowerReceipt> =>
+        harness.power.request(snapshot.id, "restart", undefined, "setup");
+    for (const protection of ["occupied", "unknown"] as const)
+    {
+        snapshot.descendantProtection = protection;
+        await expect(confirm()).rejects.toMatchObject({ code: "conflict" });
+    }
+    snapshot.descendantProtection = null;
+    snapshot.allocations = 1;
+    await expect(confirm()).rejects.toMatchObject({ code: "conflict" });
+    expect(harness.store.operations.size).toBe(0);
+    expect(harness.channel.calls).toHaveLength(0);
+});
 
 it("times grace and idle independently and blocks interruption for occupied or unknown login", async () =>
 {

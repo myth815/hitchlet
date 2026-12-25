@@ -56,7 +56,17 @@ export function HostInformation({
                 <div>
                   <dt>CPU</dt>
                   <dd>
-                    {inventory.cpu} · {inventory.logicalCpu} 核
+                    {inventory.cpu.trim()}
+                    {inventory.physicalCores !== undefined && (
+                      <span className="host-cpu-count">
+                        {" "}
+                        · {inventory.physicalCores} 个物理核心
+                      </span>
+                    )}
+                    <span className="host-cpu-count">
+                      {" "}
+                      · {inventory.logicalCpu} 个逻辑处理器
+                    </span>
                   </dd>
                 </div>
                 <div>

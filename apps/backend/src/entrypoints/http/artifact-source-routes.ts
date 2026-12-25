@@ -9,6 +9,7 @@ import {
   ArtifactSourceIdSchema,
   PublishArtifactSchema,
   SaveArtifactSourceSchema,
+  VmTemplateDownloadSchema,
   type PublishArtifact,
   type SourceArtifact,
 } from "@hitchlet/contracts";
@@ -75,6 +76,23 @@ export function registerArtifactSourceRoutes(
       );
     },
   );
+  app.get(root + "/:sourceId/templates/download", async (request, reply) => {
+    await requireAdmin(request);
+    const { sourceId } = parseInput(sourceParams, request.params);
+    const input = parseInput(VmTemplateDownloadSchema, request.query);
+    try {
+      const file = await sources.downloadTemplate(sourceId, input);
+      return reply
+        .header("Cache-Control", "no-store")
+        .header("Content-Disposition", `attachment; filename="${file.name}"`)
+        .header("Content-Length", file.size)
+        .header("Docker-Content-Digest", file.digest)
+        .type("application/octet-stream")
+        .send(file.body);
+    } catch (error) {
+      return registryErrorReply(request, reply, error);
+    }
+  });
   app.get(
     root + "/:sourceId/check",
     async (request: FastifyRequest, reply: FastifyReply) => {

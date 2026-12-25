@@ -133,18 +133,27 @@ interface TopologyEngineEvidence {
   readonly retired: bigint;
   readonly device_seen_at: bigint | null;
   readonly engine_seen_at: bigint | null;
+  readonly hyperv_enrollment_id: string | null;
 }
 
+// A Windows role report is only evidence for the Hyper-V runtime already
+// verified on that device. Presence of an installed role alone is insufficient.
 const selectTopologyEngineEvidence = `SELECT n.id,c.current_revision_id AS revision_id,
     EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||n.id AND o.state='succeeded') AS retired,
     e.device_live_seen_at_ms AS device_seen_at,
-    CASE WHEN EXISTS(SELECT 1 FROM json_each(e.snapshot_json,'$.dockerEngines') report
-      WHERE json_extract(report.value,'$.nativeId')=ri.native_id)
+    CASE WHEN ri.backend_kind='hyperv' THEN e.id END AS hyperv_enrollment_id,
+    CASE WHEN (ri.backend_kind='docker' AND EXISTS(SELECT 1 FROM json_each(e.snapshot_json,'$.dockerEngines') report
+      WHERE json_extract(report.value,'$.nativeId')=ri.native_id))
+      OR (ri.backend_kind='hyperv' AND e.id IS NOT NULL
+        AND json_type(r.evidence_json,'$.available')='true'
+        AND json_extract(r.evidence_json,'$.nativeRuntimeNamespaceId')=ri.native_id
+        AND EXISTS(SELECT 1 FROM json_each(e.snapshot_json,'$.backends') report WHERE report.value='hyperv'))
       THEN json_extract(e.snapshot_json,'$.enginesObservedAtMs') END AS engine_seen_at
   FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id
-  LEFT JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='docker'
+  LEFT JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind=n.backend_kind
+    AND c.runtime_identity_id=ri.id AND c.backend_kind=ri.backend_kind
   LEFT JOIN provider_connection_revisions r ON c.enabled=1 AND r.id=c.current_revision_id
-    AND r.verified_runtime_identity_id=ri.id
+    AND r.connection_id=c.id AND r.verified_runtime_identity_id=ri.id
   LEFT JOIN host_enrollments e ON r.endpoint_ref='device://'||e.id AND e.id=r.provider_endpoint_id
     AND e.device_credential_hash IS NOT NULL AND e.machine_id=n.machine_id
   WHERE n.machine_id=?`;
@@ -172,6 +181,12 @@ export class SQLiteMachineNodeStore
   constructor(
     private readonly db: Storage,
     private readonly now = Date.now,
+    private readonly vmRuntime?: {
+      channelState(
+        enrollmentId: string,
+        backend: "hyperv",
+      ): "ready" | "offline" | "driver_unavailable";
+    },
   ) {}
   async getInstallation(): Promise<AdminInstallationView | undefined> {
     const row = await this.db.get<Row>(
@@ -296,7 +311,13 @@ export class SQLiteMachineNodeStore
       platform,
       rows,
       deployment,
-      topology,
+      topology.map((entry) =>
+        entry.hyperv_enrollment_id &&
+        this.vmRuntime?.channelState(entry.hyperv_enrollment_id, "hyperv") !==
+          "ready"
+          ? { ...entry, engine_seen_at: null }
+          : entry,
+      ),
       this.now(),
     );
   }

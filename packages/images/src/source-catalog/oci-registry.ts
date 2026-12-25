@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
 import {
     ArtifactRepositorySchema, ArtifactTagSchema, ghcrOrigin, OciDigestSchema, ToolPackDeclarationSchema,
-    type ArtifactDisplayMetadata, type ArtifactRegistryCredential, type PublishArtifact,
+    type ArtifactDisplayMetadata, type ArtifactRegistryCredential, type PublishArtifact, type VmTemplateDownload,
 } from "@hitchlet/contracts";
 import { z } from "zod";
-import type { ArtifactManifest, ArtifactRegistry, ArtifactUpload, RegistryArtifact } from "./artifact-sources.js";
+import type { ArtifactManifest, ArtifactRegistry, ArtifactUpload, RegistryArtifact, VmTemplateFile } from "./artifact-sources.js";
 
 const ociManifest: "application/vnd.oci.image.manifest.v1+json" = "application/vnd.oci.image.manifest.v1+json";
 const ociIndex: "application/vnd.oci.image.index.v1+json" = "application/vnd.oci.image.index.v1+json";
@@ -290,6 +291,31 @@ export class NativeOciRegistry implements ArtifactRegistry
     }
 
     /**
+     * Resolves the exact VM manifest, then streams only its declared payload.
+     * @param origin - Registry URL.
+     * @param input - Repository and immutable manifest digest.
+     * @param credential - Registry credential.
+     * @returns The payload with its original filename.
+     */
+    public async downloadTemplate(origin: string, input: VmTemplateDownload, credential?: ArtifactRegistryCredential): Promise<VmTemplateFile>
+    {
+        const session: RegistrySession = new RegistrySession(origin, input.repository, credential, this.fetcher);
+        const manifest: ArtifactManifest = await session.manifest(input.digest);
+        const file: ArtifactManifest["template"] = manifest.template;
+        if (!file)
+        {
+            throw new ArtifactRegistryError("artifact_unsupported");
+        }
+        const response: Response = await session.request(session.path("/blobs/" + file.digest), { signal: null });
+        await expect(response, 200);
+        if (!response.body)
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        return { ...file, body: Readable.from(verifyTemplate(response.body, file)) };
+    }
+
+    /**
      * Publishes an immutable artifact with a declaration layer and a disk layer.
      * @param origin - Write destination.
      * @param input - User declaration and target repository/tag.
@@ -427,8 +453,9 @@ class RegistrySession
             headers.set("Authorization", this.authorization);
         }
         const timeout: number = init.body instanceof Blob ? 600_000 : 20_000;
+        const signal: AbortSignal | null = init.signal === null ? null : init.signal ?? AbortSignal.timeout(timeout);
         const redirect: RequestRedirect = init.redirect ?? (init.method === "PUT" || init.method === "POST" ? "error" : "follow");
-        let response: Response = await this.send(url, { ...init, headers, redirect, signal: AbortSignal.timeout(timeout) });
+        let response: Response = await this.send(url, { ...init, headers, redirect, signal });
         const challenge: string | null = response.headers.get("www-authenticate");
         if (response.status !== 401 || !challenge || url.pathname === "/v2/")
         {
@@ -437,7 +464,7 @@ class RegistrySession
         await response.body?.cancel();
         this.authorization = await this.authorize(challenge);
         headers.set("Authorization", this.authorization);
-        response = await this.send(url, { ...init, headers, redirect, signal: AbortSignal.timeout(timeout) });
+        response = await this.send(url, { ...init, headers, redirect, signal });
         return response;
     }
 
@@ -549,7 +576,14 @@ class RegistrySession
         const toolDiskDigest: string | undefined = kind === "tool-pack"
             ? value.layers?.find((layer: RegistryDescriptor) => layer.mediaType === "application/vnd.hitchlet.disk.ext4")?.digest
             : undefined;
-        return { digest, kind, mediaType, sizeBytes, ...(metadata ? { metadata } : {}), ...(toolDiskDigest ? { toolDiskDigest } : {}) };
+        const layers: RegistryDescriptor[] = kind === "vm-template"
+            ? (value.layers ?? []).filter((layer: RegistryDescriptor) => layer.mediaType.startsWith("application/vnd.hitchlet.disk."))
+            : [];
+        const layer: RegistryDescriptor | undefined = layers.length === 1 ? layers[0] : undefined;
+        const name: string | undefined = layer?.annotations?.["org.opencontainers.image.title"];
+        const template: ArtifactManifest["template"] = layer && name && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/u.test(name)
+            ? { name, digest: layer.digest, size: layer.size } : undefined;
+        return { digest, kind, mediaType, sizeBytes, ...(metadata ? { metadata } : {}), ...(toolDiskDigest ? { toolDiskDigest } : {}), ...(template ? { template } : {}) };
     }
 
     /**
@@ -897,8 +931,60 @@ function displayAnnotations(annotations?: Record<string, string>): ArtifactDispl
  */
 function payloadType(fileName: string): string
 {
+    if (/\.tar(?:\.gz)?$/iu.test(fileName))
+    {
+        return fileName.toLowerCase().endsWith(".gz") ? "application/vnd.hitchlet.disk.tar+gzip" : "application/vnd.hitchlet.disk.tar";
+    }
     const extension: string | undefined = fileName.toLowerCase().split(".").at(-1);
     return extension ? `application/vnd.hitchlet.disk.${extension}` : "application/octet-stream";
+}
+
+/**
+ * Streams a VM payload and verifies its size and digest before the final chunk.
+ * @param stream - Registry response body.
+ * @param file - Descriptor read from the pinned manifest.
+ * @yields The payload chunks in order.
+ */
+async function* verifyTemplate(stream: ReadableStream<Uint8Array>, file: NonNullable<ArtifactManifest["template"]>): AsyncGenerator<Uint8Array>
+{
+    const reader: ReadableStreamDefaultReader<Uint8Array> = stream.getReader();
+    const hash: ReturnType<typeof createHash> = createHash("sha256");
+    let length: number = 0;
+    let last: Uint8Array | undefined;
+    try
+    {
+        for (;;)
+        {
+            const chunk: ReadableStreamReadResult<Uint8Array> = await reader.read();
+            if (chunk.done)
+            {
+                break;
+            }
+            length += chunk.value.length;
+            if (length > file.size)
+            {
+                throw new ArtifactRegistryError("artifact_invalid");
+            }
+            hash.update(chunk.value);
+            if (last)
+            {
+                yield last;
+            }
+            last = chunk.value;
+        }
+        if (length !== file.size || "sha256:" + hash.digest("hex") !== file.digest)
+        {
+            throw new ArtifactRegistryError("artifact_invalid");
+        }
+        if (last)
+        {
+            yield last;
+        }
+    }
+    finally
+    {
+        await reader.cancel();
+    }
 }
 
 /**

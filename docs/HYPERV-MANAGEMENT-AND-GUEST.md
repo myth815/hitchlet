@@ -17,6 +17,7 @@
 
 - `POST /v1/provider-connections` 接受 `backendKind=hyperv`；SDK `inventory.discoverHyperV`。使用已有 Runtime mTLS/token 的受保护引用读取固定 host facts，不调用 Docker 探针。相同 native namespace 去重。
 - 人工库存登记 Windows/amd64 宿主及其独立容量池；注册节点初始 disabled。`PUT /v1/nodes/:id/hyperv-runtime-config` / SDK `configureHyperVRuntime` 绑定原 Runtime 身份和既有 switch 名称。
+- 设备安装的 Hyper-V 使用已验真的 `device://` 连接。配置节点时填写交换机和管理网络策略，沿用设备通道读取 Runtime facts，可省略 `runtimeAgent`。HTTP 连接仍需完整的 Runtime 配置和凭据。托管安装默认开启接单，实际分配依赖能力验证及镜像发布。
 - 原 capability attestation 入口接受 Hyper-V：精确 namespace、Hyper-V 版本、模板摘要及 resourceLimits/sshBootstrap/cleanupRecovery 三项实际报告。提交时核对节点版本和当前连接修订。正常观察刷新对比当前 host/模板/预算，不延长原资格寿命。
 - 草稿、image validation、清理和 publish 沿同一账本执行；新申请要求当前模板可用，清理只要求原精确 Allocation/Operation、身份和有效认证，不因停止新申请或模板消失而丢掉原回收责任。
 - 正式 server 已接 `EXECUTION_MODE=hyperv` 和 `registered` 的 Runtime resolver、共享 worker、lease/access、后台观察/恢复与 cleanup lane。源码可用不等于已在 Windows 安装服务。
@@ -39,6 +40,17 @@ Runtime `--seal-template descriptor.json` 为一个**停止且自包含的导出
 显式 seal 时流式计算目录内所有普通文件的 SHA/大小，包括 VHDX；逻辑模板名、guest OS/arch/generation 和文件清单共同形成制品摘要。状态落在 Runtime stateDirectory/templates。facts 检查 namespace、根目录身份、清单/文件元数据及配置摘要一致性；文件变化或导出不可用就不报告该模板，不自动重新 seal，不在每次申请时重新读完整虚拟磁盘。
 
 第一版**不解析 VHDX 外部父盘链，也不证明正在运行/保存的 VM 可用作模板**。准备者须使用停止、自包含的完整导出，不能把带外部依赖的配置封装当完整镜像。真实 NTFS identity、导出/导入和模板初次 seal 尚未实测。Linux/amd64 模板类型可表达，但下面的内置初始化渠道仅 Windows/amd64，因此不能凭类型登记 Linux 可租能力。
+
+## 跨站复用 Hyper-V 模板
+
+使用同版的 Windows Device 和 Hyper-V Runtime。设备已安装的 Runtime 会沿用原有版本，更新 Device 时需单独核对 Runtime 是否支持 `--inspect-template`。先关机并完成自包含导出，再用上面的 descriptor 指向整个导出目录。跨站导出包只包含一个 VM 配置文件（`.vmcx`），以便在不同宿主上确定同一配置。Ubuntu 的 `guestOs` 填 `linux`，Windows 11 填 `windows`。母盘应预先完成来宾初始化，清理临时密钥，保留每个克隆首次启动生成独立身份的配置。
+
+1. 在源宿主执行 `hitchlet template pack descriptor.json ubuntu-amd64.tar`。需要压缩时将输出名改为 `ubuntu-amd64.tar.gz`。命令输出模板摘要，包内保留相对目录、配置和磁盘。
+2. 在「源管理 → 发布制品」选择 VM 模板和 x86-64，填写对应系统、仓库、版本和名称，上传完整包。通过「下载模板」取回同一制品。独立仓库可用原文件和同一发布信息重新发布。
+3. 把文件复制到目标宿主，执行 `hitchlet template import ubuntu-amd64.tar`。Runtime 重新计算文件摘要并核对源摘要，再绑定当地命名空间。同名目录或登记已存在时停止，保留原模板。
+4. 按当地引擎配置完成来宾能力验证和镜像发布。分配时 Hyper-V 用 `Import-VM -Copy -GenerateNewId` 创建独立 VM，沿用已安装的系统。目标宿主需具备兼容的 Hyper-V 配置版本、网络和来宾初始化条件。
+
+OCI 清单摘要、文件层摘要和 Runtime 模板摘要各自标识不同内容。跨站复制只需要完整模板包。每个站点分别维护设备身份、运行配置、凭据和租约。
 
 ## 固定 Windows guest 初始化
 

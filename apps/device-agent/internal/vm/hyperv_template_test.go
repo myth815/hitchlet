@@ -1,0 +1,79 @@
+package vm
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestPortableHyperVTemplate(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source")
+	files := map[string]string{"Virtual Machines/base.vmcx": "configuration", "Virtual Hard Disks/base.vhdx": "disk image bytes"}
+	for name, data := range files {
+		file := filepath.Join(source, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := hyperVDescriptor{Name: "sample", ExportRoot: source, GuestOS: "linux", Generation: 2, ConfigRelativePath: "Virtual Machines/base.vmcx",
+		ExpectedDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+	for _, ext := range []string{".tar", ".tar.gz", ".TAR.GZ"} {
+		t.Run(ext, func(t *testing.T) {
+			dir := t.TempDir()
+			archive := filepath.Join(dir, "sample"+ext)
+			if err := packHyperVTemplate(archive, d); err != nil {
+				t.Fatal(err)
+			}
+			local := filepath.Join(dir, "local"+ext)
+			seal := func(action, file string) (string, error) {
+				raw, err := os.ReadFile(file)
+				if err != nil {
+					return "", err
+				}
+				var restored hyperVDescriptor
+				if err := json.Unmarshal(raw, &restored); err != nil {
+					return "", err
+				}
+				if action != "--seal-template" || restored.ExportRoot != filepath.Join(local, d.Name, "export") ||
+					restored.ExpectedDigest != d.ExpectedDigest || restored.ConfigRelativePath != d.ConfigRelativePath {
+					return "", errors.New("incorrect binding")
+				}
+				for name, data := range files {
+					raw, err := os.ReadFile(filepath.Join(restored.ExportRoot, name))
+					if err != nil || string(raw) != data {
+						return "", errors.New("incorrect template file")
+					}
+				}
+				return restored.ExpectedDigest, nil
+			}
+			if _, err := importHyperVTemplate(archive, local, func(string, string) (string, error) { return "", errors.New("digest mismatch") }); err == nil {
+				t.Fatal("expected rejection")
+			}
+			if _, err := os.Stat(filepath.Join(local, d.Name)); !os.IsNotExist(err) {
+				t.Fatal("partial import retained")
+			}
+			if _, err := importHyperVTemplate(archive, local, seal); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := importHyperVTemplate(archive, local, seal); !os.IsExist(err) {
+				t.Fatal("unexpected overwrite")
+			}
+			info, err := os.Stat(archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(archive, info.Size()/2); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := importHyperVTemplate(archive, filepath.Join(dir, "broken"+ext), seal); err == nil {
+				t.Fatal("truncated archive accepted")
+			}
+		})
+	}
+}

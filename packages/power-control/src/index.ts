@@ -1,5 +1,5 @@
 export type * from "./ports.js";
-export { HostPower } from "./host.js";
+export { HostPower, canRestartForEngine } from "./host.js";
 export type {
     DevicePowerCallOptions,
     DevicePowerChannel,

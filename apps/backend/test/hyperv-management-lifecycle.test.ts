@@ -155,6 +155,16 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
     operatorId: adminId,
   });
   expect(node.admission).toBe("disabled");
+  const { runtimeAgent: _, ...deviceProfile } = profile;
+  await expect(
+    admin.configureHyperVNodeRuntime({
+      nodeId: node.id,
+      expectedVersion: 1,
+      config: deviceProfile,
+      operatorId: adminId,
+      requestId: randomUUID(),
+    }),
+  ).rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
   const configured = await admin.configureHyperVNodeRuntime({
     nodeId: node.id,
     expectedVersion: 1,

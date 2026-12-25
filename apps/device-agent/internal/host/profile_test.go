@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"encoding/json"
+	"runtime"
 	"testing"
 )
 
@@ -24,6 +25,9 @@ func TestProfileCommandOnceOutput(t *testing.T) {
 	var out bytes.Buffer
 	err := ProfileCommand(&out, []string{"--once"})
 	if sample == nil {
+		if runtime.GOOS == "windows" {
+			t.Fatal("standalone Windows profile must collect the boot identity without a device hello")
+		}
 		if err == nil || err.Error() != "host counters unavailable" {
 			t.Fatalf("unavailable counters: got %v", err)
 		}

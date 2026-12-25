@@ -220,7 +220,20 @@ it("reconnects one device, fences other credentials, and returns current admissi
     impostor.socket.close();
     const reconnect = await handshake(credential, "ignored registration name", {
       ...message,
-      inventory: { ...message.inventory, acRecovery: "lastState" },
+      inventory: {
+        ...message.inventory,
+        physicalCores: 2,
+        acRecovery: "lastState",
+      },
+    });
+    const inventory = await app.inject({
+      url: `/v1/machines/${machineId}/device-inventory`,
+      headers,
+    });
+    expect(inventory.statusCode).toBe(200);
+    expect(inventory.json().snapshot).toMatchObject({
+      physicalCores: 2,
+      logicalCpu: 4,
     });
     expect(await powerSettings()).toMatchObject({
       reportedAcRecovery: "lastState",

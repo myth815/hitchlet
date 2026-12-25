@@ -124,7 +124,15 @@ export class VmEngineSetup {
         : selected;
     if (!provider) throw new ApplicationError("invalid_request");
     const assets = await this.assets?.release(provider);
-    return this.store.start(machineId, actor, this.now(), provider, assets);
+    // Only an explicit Hyper-V installation can initiate a host restart.
+    return this.store.start(
+      machineId,
+      actor,
+      this.now(),
+      provider,
+      assets,
+      selected === "hyperv",
+    );
   }
 
   async retire(

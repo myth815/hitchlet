@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
   lstat,
+  link,
   mkdir,
   open,
   readFile,
   readdir,
   rename,
   stat,
+  unlink,
 } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
@@ -22,6 +24,10 @@ const descriptorSchema = z
     configRelativePath: z.string().min(1),
     guestOs: z.enum(["windows", "linux"]),
     generation: z.union([z.literal(1), z.literal(2)]),
+    expectedDigest: z
+      .string()
+      .regex(/^sha256:[a-f0-9]{64}$/)
+      .optional(),
   })
   .strict();
 const fileSchema = z
@@ -95,8 +101,15 @@ export async function hashHyperVExport(root: string): Promise<FileProof[]> {
     throw Error("Hyper-V export changed while sealing");
   return out;
 }
-function digest(
-  proof: Pick<HyperVTemplateProof, "name" | "template">,
+/** A portable digest over the logical template and all relative files. */
+export function hyperVExportDigest(
+  proof: {
+    name: string;
+    template: Pick<
+      HyperVTemplateProof["template"],
+      "guestOs" | "architecture" | "generation"
+    >;
+  },
   files: FileProof[],
 ) {
   return (
@@ -123,7 +136,7 @@ export class HyperVTemplateRegistry {
     private readonly directory: string,
     private readonly namespace: string,
   ) {}
-  async seal(raw: unknown): Promise<HyperVTemplateProof> {
+  async seal(raw: unknown, inspectOnly = false): Promise<HyperVTemplateProof> {
     const d = descriptorSchema.parse(raw),
       root = resolve(d.exportRoot),
       config = resolve(root, d.configRelativePath);
@@ -138,6 +151,13 @@ export class HyperVTemplateRegistry {
       entry = files.find((f) => f.path === relative(root, config));
     if (!entry || !files.some((f) => f.path.toLowerCase().endsWith(".vhdx")))
       throw Error("Hyper-V export needs config and full VHDX payload");
+    // The existing export digest covers the file tree. For transport the
+    // selected VM must be unambiguous without changing previously sealed IDs.
+    if (
+      (inspectOnly || d.expectedDigest) &&
+      files.filter((f) => f.path.toLowerCase().endsWith(".vmcx")).length !== 1
+    )
+      throw Error("Portable Hyper-V export must identify a single VM config");
     // Operators export a stopped, self-contained VM. External parent disks and
     // running/saved export semantics are not supported by this first recipe.
     const base = {
@@ -152,10 +172,13 @@ export class HyperVTemplateRegistry {
     };
     const proof = hyperVTemplateProofSchema.parse({
       ...base,
-      artifactDigest: digest(base, files),
+      artifactDigest: hyperVExportDigest(base, files),
       proofKind: "sealed_export_bundle_v1",
       sealedAt: new Date().toISOString(),
     });
+    if (d.expectedDigest && d.expectedDigest !== proof.artifactDigest)
+      throw Error("Hyper-V template export digest mismatch");
+    if (inspectOnly) return proof;
     const info = await stat(root, { bigint: true });
     const record = recordSchema.parse({
       namespace: this.namespace,
@@ -175,7 +198,15 @@ export class HyperVTemplateRegistry {
     } finally {
       await file.close();
     }
-    await rename(temporary, target);
+    if (d.expectedDigest) {
+      try {
+        await link(temporary, target);
+      } finally {
+        await unlink(temporary);
+      }
+    } else {
+      await rename(temporary, target);
+    }
     return proof;
   }
   async facts(): Promise<HyperVTemplateProof[]> {
@@ -197,7 +228,7 @@ export class HyperVTemplateRegistry {
         if (
           r.namespace !== this.namespace ||
           name !== r.proof.name + ".json" ||
-          digest(r.proof, r.files) !== r.proof.artifactDigest
+          hyperVExportDigest(r.proof, r.files) !== r.proof.artifactDigest
         )
           continue;
         const rootInfo = await lstat(r.root, { bigint: true });

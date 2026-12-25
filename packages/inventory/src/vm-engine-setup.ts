@@ -70,6 +70,7 @@ export interface VmEngineSetupStore
      * @param now - Current controller time.
      * @param selected - Selected VM provider.
      * @param assets - Optional pinned engine assets.
+     * @param restartIfRequired - Explicit installation may restart a dedicated host.
      * @returns Saved setup receipt, when available.
      */
     start(
@@ -78,6 +79,7 @@ export interface VmEngineSetupStore
         now: number,
         selected: NonNullable<VmEngineSetupView["provider"]>,
         assets?: VmEngineAssets | undefined,
+        restartIfRequired?: boolean,
     ): Promise<VmEngineSetupReceipt | null>;
 
     /**

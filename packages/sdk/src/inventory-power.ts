@@ -68,6 +68,7 @@ export class InventoryPowerCommands {
     action: DevicePowerAction,
     scope: "machines" | "environments" = "machines",
     expectedBindingId?: string | null,
+    vmEngineOperationId?: string,
   ) {
     return this.http.request(
       `/v1/${scope}/${path(machineId)}/device-power`,
@@ -77,6 +78,7 @@ export class InventoryPowerCommands {
         : InstancePowerRequestSchema
       ).parse({
         action,
+        ...(vmEngineOperationId ? { vmEngineOperationId } : {}),
         ...(scope === "machines" && expectedBindingId !== undefined
           ? { expectedBindingId }
           : {}),

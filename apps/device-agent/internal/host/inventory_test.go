@@ -11,6 +11,17 @@ import (
 	"time"
 )
 
+func TestBootIdentityTracksOSRestartNotServiceReconnect(t *testing.T) {
+	const boot = "2026-12-25T09:56:11.0000000Z"
+	first := bootIdentityFromTime(boot)
+	if !bootIDPattern.MatchString(first) || first != bootIdentityFromTime(boot) {
+		t.Fatal("expected a stable boot UUID across reconnects")
+	}
+	if first == bootIdentityFromTime("2026-12-25T09:59:11.0000000Z") || bootIdentityFromTime("") != "" {
+		t.Fatal("expected a new identity only with a new OS boot time")
+	}
+}
+
 func TestObserveEngineInventoryInjectsDependencies(t *testing.T) {
 	engines := ObserveEngineInventory(context.Background(), Dependencies{})
 	if engines.Backends == nil || len(engines.Backends) != 0 || engines.DockerEngines != nil {

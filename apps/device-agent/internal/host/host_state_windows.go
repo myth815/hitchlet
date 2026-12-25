@@ -2,22 +2,33 @@ package host
 
 import (
 	"context"
-	"golang.org/x/sys/windows"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
+// Windows can retain the same boot environment GUID across restarts. Use the
+// OS boot time collected before hello, and share the result with profile reports.
+var windowsBootID atomic.Pointer[string]
+
 func systemBootID() string {
-	var info struct {
-		Boot     windows.GUID
-		Firmware uint32
-		Flags    uint64
+	if id := windowsBootID.Load(); id != nil {
+		return *id
 	}
-	// SystemBootEnvironmentInformation contains the kernel boot GUID.
-	if windows.NtQuerySystemInformation(90, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil) != nil {
+	// A standalone profile command has no preceding device hello.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	bootedAt, err := commandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+		"$ErrorActionPreference = 'Stop'; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')")
+	if err != nil || bootedAt == "" {
 		return ""
 	}
-	return strings.Trim(info.Boot.String(), "{}")
+	id := bootIdentityFromTime(bootedAt)
+	windowsBootID.CompareAndSwap(nil, &id)
+	return *windowsBootID.Load()
 }
 
 var querySession = windows.NewLazySystemDLL("wtsapi32.dll").NewProc("WTSQuerySessionInformationW")

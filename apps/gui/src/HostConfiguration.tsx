@@ -119,6 +119,7 @@ export function HostConfiguration({
           key={"engines:" + machine.machineId}
           client={client}
           machineId={machine.machineId}
+          usageMode={machine.usageMode}
           connected={connected}
           navigate={navigate}
           onChanged={onEngineRegistered}
