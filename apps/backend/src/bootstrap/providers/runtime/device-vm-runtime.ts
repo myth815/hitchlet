@@ -24,7 +24,7 @@ import {
   type RuntimeAgentJsonTransport,
 } from "@hitchlet/runtime-client";
 import { z } from "zod";
-import type { DeviceChannels } from "../../device-channels.js";
+import type { DeviceChannels } from "../../../entrypoints/device-channel/channels.js";
 
 type Backend = "tart" | "hyperv";
 type AdoptionContext = { consumerId: string; requestId: string };

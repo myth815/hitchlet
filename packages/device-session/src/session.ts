@@ -24,6 +24,10 @@ export async function processDeviceMessage(
     let binding: string | undefined;
     if (message.type === "hello" && enrollmentId === undefined)
     {
+        if (input.expectedIdentity !== undefined && input.expectedIdentity !== message.identity)
+        {
+            return { state: { type: "denied" } };
+        }
         const result: DeviceSessionResult = await ports.connectDevice(
             message.identity,
             credentialHash,
@@ -31,6 +35,7 @@ export async function processDeviceMessage(
             message.name ?? message.inventory.name,
             nowMs,
             message.host,
+            input.allowFirstEnrollment ?? true,
         );
         if (result.state.type === "denied")
         {

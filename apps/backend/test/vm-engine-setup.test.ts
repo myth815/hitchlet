@@ -23,7 +23,7 @@ import {
   SQLiteMachineNodeStore,
   SQLiteVmEngineSetupStore,
 } from "@hitchlet/sqlite/inventory";
-import { DeviceChannels } from "../src/bootstrap/device-channels.js";
+import { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
 import { DevicePower } from "../src/bootstrap/device-power.js";
 import { createInventoryAdmin } from "../src/bootstrap/sqlite/inventory.js";
 import { hyperVRuntimeFactsForRevision } from "../src/bootstrap/providers/runtime/runtime-credentials.js";

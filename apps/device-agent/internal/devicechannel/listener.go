@@ -139,7 +139,9 @@ func (client Client) Listen(ctx context.Context, address, cert, key string) (Cli
 // The command handler announces when it is ready for the command's data socket.
 // Only that one pending stream can consume the authenticated upgrade.
 func (session *receiver) stream(ctx context.Context, path string) (*websocket.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// Bound an abandoned stream offer by the same upgrade budget as outgoing streams.
+	// A shorter command setup deadline or a closed session releases it earlier.
+	ctx, cancel := context.WithTimeout(ctx, websocket.DefaultDialer.HandshakeTimeout)
 	defer cancel()
 	waiter := &streamWaiter{ctx: ctx, socket: make(chan *websocket.Conn)}
 	session.mu.Lock()

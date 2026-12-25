@@ -42,7 +42,7 @@ import type {
 } from "@hitchlet/tickets/fulfillment";
 import type { ControllerOptions } from "./controller-options.js";
 import type { AdminCommandStore } from "@hitchlet/audit";
-import type { DeviceChannels } from "./device-channels.js";
+import type { DeviceChannels } from "../entrypoints/device-channel/channels.js";
 import type { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
 import type { DeviceDockerChannels } from "./providers/runtime/device-docker-channels.js";
 import type { DockerSshConnections } from "./providers/runtime/docker-connections.js";

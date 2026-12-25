@@ -93,7 +93,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 		return err
 	}
 	if listener != nil {
-		fmt.Printf("Device %s configured for Controller connections at %s. To configure the Controller target, use identity and credential from %s. Enrollment completes on first hello.\n", cfg.Identity, listener.Address, filepath.Join(directory, "device.json"))
+		fmt.Printf("Device %s configured for Controller connections at %s. Installed executable: %s. Run its connection --origin <reachable-device-url> command to export the declaration. Enrollment completes on first hello.\n", cfg.Identity, listener.Address, installedDevicePath())
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)

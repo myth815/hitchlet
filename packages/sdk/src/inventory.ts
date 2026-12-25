@@ -11,6 +11,7 @@ import {
   type PublicCloudAccountsView,
   type SavePublicCloudAccount,
   type HostRetirementMode,
+  type DeviceConnectionDeclaration,
   type DevicePowerAction,
   type PowerSettingsUpdate,
   type PlugScanSettings,
@@ -234,6 +235,12 @@ export class InventoryCommands {
   /** Stops admitting new work and either drains or detaches the managed host. */
   retireHost(machineId: string, mode: HostRetirementMode) {
     return this.hostCommands.retireHost(machineId, mode);
+  }
+  deviceConnections() {
+    return this.deviceCommands.deviceConnections();
+  }
+  saveDeviceConnection(declaration: DeviceConnectionDeclaration) {
+    return this.deviceCommands.saveDeviceConnection(declaration);
   }
   attachDeviceDocker(machineId: string, engineId: string) {
     return this.deviceCommands.attachDeviceDocker(machineId, engineId);

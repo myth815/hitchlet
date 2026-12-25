@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"maps"
 	"slices"
@@ -17,6 +18,8 @@ import (
 )
 
 const deviceSyncInterval = 10 * time.Second
+
+var errOpeningListener = errors.New("open device listener")
 
 var errDeviceRetired = errors.New("this device registration was retired")
 
@@ -126,6 +129,10 @@ func run(ctx context.Context, directory string, options Options, removeService f
 			break
 		}
 		log.Printf("Controller connection: %v", err)
+		if cfg.Listener != nil && !errors.Is(err, errOpeningListener) {
+			// The Controller owns redial. Resume listening immediately after an accepted session.
+			continue
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(3 * time.Second):
@@ -230,7 +237,7 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		var closeListener func()
 		client, closeListener, err = client.Listen(serviceContext, cfg.Listener.Address, cfg.Listener.Certificate, cfg.Listener.Key)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errOpeningListener, err)
 		}
 		defer closeListener()
 	}

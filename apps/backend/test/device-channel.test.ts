@@ -1,4 +1,4 @@
-import { DeviceChannels } from "../src/bootstrap/device-channels.js";
+import { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
 import { once } from "node:events";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -118,7 +118,37 @@ it("reconnects one device, fences other credentials, and returns current admissi
       const state = DeviceChannelStateSchema.parse(JSON.parse(String(bytes)));
       return { socket, state };
     }
+    const connectionsUrl = "/v1/host-enrollments/device-connections";
+    const reserve = async (key: string) => {
+      const saved = await app.inject({
+        method: "PUT",
+        url: connectionsUrl + "/" + identity,
+        headers,
+        payload: {
+          direction: "controller",
+          origin: "http://127.0.0.1:1",
+          credential: key,
+        },
+      });
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json()).not.toHaveProperty("credential");
+    };
+    await reserve(credential);
+    const unpaired = await handshake(randomBytes(32).toString("base64url"));
+    expect(unpaired.state).toEqual({ type: "denied" });
+    unpaired.socket.close();
+    expect(
+      await storage.get(
+        "SELECT id FROM host_enrollments WHERE host_identity=?",
+        [identity],
+      ),
+    ).toBeUndefined();
     const first = await handshake(credential);
+    await expect
+      .poll(async () =>
+        (await app.inject({ url: connectionsUrl, headers })).json(),
+      )
+      .toEqual([]);
     expect(first.state).toMatchObject({ type: "state", admission: "enabled" });
     if (first.state.type !== "state")
       throw new Error("Missing device identity");
@@ -214,6 +244,8 @@ it("reconnects one device, fences other credentials, and returns current admissi
     expect((await changeMode("shared")).statusCode).toBe(200);
     expect((await viewMachine()).version).toBe(sharedView.version);
     expect(machine.canAdmitTenants).toBe(false);
+    // A mistyped address-book credential cannot replace an already enrolled identity.
+    await reserve(randomBytes(32).toString("base64url"));
     const replaced = once(first.socket, "close");
     const impostor = await handshake(randomBytes(32).toString("base64url"));
     expect(impostor.state).toEqual({ type: "denied" });
@@ -510,3 +542,76 @@ it("delivers WOL through a different device's authenticated stream without repor
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it.each([true, false])(
+  "preserves first node-initiated enrollment with explicit target configuration %s and no artifact directory",
+  async (configured) => {
+    const directory = await mkdtemp(
+      join(tmpdir(), "hitchlet-first-enrollment-"),
+    );
+    const storage = await openStorage(directory);
+    await initializeSimulatorLedger(storage);
+    const targetPath = join(directory, "targets.json");
+    if (configured) await writeFile(targetPath, "[]", { mode: 0o600 });
+    const app = await buildApp(
+      loadConfig({
+        DATA_DIR: directory,
+        GUI_DIR: join(directory, "unused-gui"),
+        LOG_LEVEL: "silent",
+        ...(configured ? { HITCHLET_DEVICE_TARGETS_FILE: targetPath } : {}),
+      }),
+      { storage },
+    );
+    const identity = randomUUID();
+    let socket: WebSocket | undefined;
+    try {
+      const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+      socket = new WebSocket(
+        origin.replace("http:", "ws:") + "/v1/devices/connect",
+        {
+          headers: {
+            authorization: "Bearer " + randomBytes(32).toString("base64url"),
+          },
+        },
+      );
+      await once(socket, "open");
+      const reply = once(socket, "message", {
+        signal: AbortSignal.timeout(3000),
+      });
+      socket.send(
+        JSON.stringify({
+          type: "hello",
+          identity,
+          commands: ["fixture.inspect"],
+          inventory: {
+            name: "new-node",
+            os: "linux",
+            architecture: "amd64",
+            version: "Ubuntu 24.04",
+            cpu: "test",
+            logicalCpu: 1,
+            memoryMiB: 1024,
+            diskMiB: 1024,
+            addresses: [],
+            backends: [],
+            collectedAt: new Date().toISOString(),
+          },
+        }),
+      );
+      const [bytes] = await reply;
+      expect(
+        DeviceChannelStateSchema.parse(JSON.parse(String(bytes))).type,
+      ).toBe(configured ? "state" : "denied");
+      const rows = await storage.all(
+        "SELECT id FROM host_enrollments WHERE host_identity=?",
+        [identity],
+      );
+      expect(rows).toHaveLength(configured ? 1 : 0);
+    } finally {
+      socket?.terminate();
+      await app.close();
+      await storage.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);

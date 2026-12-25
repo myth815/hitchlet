@@ -13,7 +13,7 @@ import {
   type PlugScanSettingsView,
 } from "@hitchlet/contracts/admin";
 import type { SmartPlugStore } from "./smart-plugs.js";
-import type { DeviceChannels } from "./device-channels.js";
+import type { DeviceChannels } from "../entrypoints/device-channel/channels.js";
 import {
   datagram,
   XiaomiPlug,

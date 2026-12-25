@@ -103,7 +103,9 @@ export async function createHttpApp(
                     error.code === "lease_version_conflict" ||
                     error.code === "ticket_version_conflict"
                   ? 412
-                  : 409
+                  : error.code === "storage_unavailable"
+                    ? 503
+                    : 409
         : undefined;
     const inputParserStatus =
       errorCode === "FST_ERR_CTP_INVALID_JSON_BODY" ||

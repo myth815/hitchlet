@@ -42,6 +42,9 @@ import {
   DeviceDockerAttachSchema,
   DeviceDockerBindingSchema,
   HostEnrollmentSetupSchema,
+  DeviceConnectionInputSchema,
+  DeviceConnectionViewSchema,
+  DeviceDialAddressSchema,
   ControllerAddressInputSchema,
   ControllerAddressSettingsSchema,
   HostRetirementRequestSchema,
@@ -355,6 +358,23 @@ export function openApiDocument() {
             ...errors,
           },
         },
+      },
+      "/v1/host-enrollments/device-connections": {
+        get: adminOperation(
+          "Read configured Controller dial addresses",
+          "200",
+          undefined,
+          DeviceDialAddressSchema.array(),
+        ),
+      },
+      "/v1/host-enrollments/device-connections/{id}": {
+        put: adminOperation(
+          "Apply a device connection declaration or change its address",
+          "200",
+          DeviceConnectionInputSchema,
+          DeviceConnectionViewSchema,
+          [pathId("id")],
+        ),
       },
       "/v1/host-enrollments/setup": {
         get: adminOperation(

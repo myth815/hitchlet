@@ -1,21 +1,15 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { HostEnrollmentOriginSchema } from "@hitchlet/contracts/admin";
-import type { DeviceSessionPorts } from "@hitchlet/device-session";
-import type { FastifyInstance } from "fastify";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import {
+  deviceSyncIntervalMs,
+  deviceSyncTimeoutMs,
+} from "@hitchlet/contracts/admin";
+import type {
+  DeviceDialTarget,
+  DeviceSessionPorts,
+} from "@hitchlet/device-session";
 import WebSocket from "ws";
-import { z } from "zod";
-import type { DeviceChannels } from "./device-channels.js";
-import { bindDeviceControl } from "./device-control-session.js";
-
-const TargetSchema = z
-  .object({
-    identity: z.uuid(),
-    origin: HostEnrollmentOriginSchema,
-    credential: z.string().regex(/^[A-Za-z0-9_-]{43}$/u),
-  })
-  .strict();
-type Target = z.infer<typeof TargetSchema>;
+import type { DeviceChannels } from "./channels.js";
+import { bindDeviceControl, deviceCredentialHash } from "./control.js";
 
 function bearer(credential: string, role: "controller" | "device"): Buffer {
   return Buffer.from(
@@ -27,7 +21,7 @@ function bearer(credential: string, role: "controller" | "device"): Buffer {
 }
 
 function dial(
-  target: Target,
+  target: DeviceDialTarget,
   path: string,
   signal: AbortSignal,
   onOpen: (socket: WebSocket) => void,
@@ -40,7 +34,7 @@ function dial(
     headers: {
       authorization: bearer(target.credential, "controller").toString(),
     },
-    handshakeTimeout: 10_000,
+    handshakeTimeout: deviceSyncIntervalMs,
     perMessageDeflate: false,
     maxPayload: path === "/v1/devices/connect" ? 16_384 : 1024 * 1024,
   });
@@ -71,33 +65,35 @@ function dial(
   });
 }
 
-function followTarget(
-  app: FastifyInstance,
-  target: Target,
+// The agent uses a three-second reconnect base. Spread retries and cap the window at one sync expiry.
+const reconnectBaseMs = 3_000;
+
+export function followDeviceTarget(
+  target: DeviceDialTarget,
   session: DeviceSessionPorts,
   channels: DeviceChannels,
-) {
+  warn: (message: string) => void,
+): () => void {
   const lifecycle = new AbortController();
-  const digest = createHash("sha256").update(target.credential).digest("hex");
+  const digest = deviceCredentialHash(target.credential);
   let control: WebSocket | undefined;
-  let timer: NodeJS.Timeout | undefined;
+  let retryTimer: NodeJS.Timeout | undefined;
+  let windowMs = 2 * reconnectBaseMs;
   let offline = false;
   function retry() {
-    if (lifecycle.signal.aborted) return;
-    if (!offline)
-      app.log.warn(
-        { identity: target.identity },
-        "Device connection unavailable; retrying",
-      );
+    if (lifecycle.signal.aborted || retryTimer) return;
+    if (!offline) warn("Device connection unavailable; retrying");
     offline = true;
-    timer = setTimeout(connect, 3_000);
-    timer.unref();
+    const delay = windowMs * (0.5 + Math.random() / 2);
+    windowMs = Math.min(deviceSyncTimeoutMs, windowMs * 2);
+    retryTimer = setTimeout(connect, delay);
+    retryTimer.unref();
   }
   function connect() {
+    retryTimer = undefined;
     if (lifecycle.signal.aborted) return;
     void dial(target, "/v1/devices/connect", lifecycle.signal, (socket) => {
       control = socket;
-      offline = false;
       socket.once("close", () => {
         control = undefined;
         retry();
@@ -107,10 +103,13 @@ function followTarget(
         digest,
         session,
         channels,
-        () =>
-          app.log.warn({ identity: target.identity }, "Device session failed"),
+        () => warn("Device session failed"),
         {
-          identity: target.identity,
+          expectedIdentity: target.identity,
+          connected() {
+            windowMs = 2 * reconnectBaseMs;
+            offline = false;
+          },
           dialStream: (id, signal, accept) =>
             dial(target, "/v1/devices/streams/" + id, signal, accept),
         },
@@ -119,41 +118,8 @@ function followTarget(
   }
   connect();
   return () => {
-    clearTimeout(timer);
+    clearTimeout(retryTimer);
     lifecycle.abort();
     control?.terminate();
   };
-}
-
-export function registerDeviceTargets(
-  app: FastifyInstance,
-  file: string,
-  session: DeviceSessionPorts,
-  channels: DeviceChannels,
-) {
-  const stop: Array<() => void> = [];
-  app.addHook("onReady", async () => {
-    const contents = await readFile(file, "utf8");
-    let value: unknown;
-    try {
-      value = JSON.parse(contents);
-    } catch {
-      throw new Error("Invalid JSON in device targets file");
-    }
-    const parsed = z.array(TargetSchema).safeParse(value);
-    if (!parsed.success)
-      throw new Error(
-        "Invalid device targets file: expected identity, origin and credential for each target",
-      );
-    if (
-      new Set(parsed.data.map((target) => target.identity)).size !==
-      parsed.data.length
-    )
-      throw new Error("Duplicate identity in device targets file");
-    for (const target of parsed.data)
-      stop.push(followTarget(app, target, session, channels));
-  });
-  app.addHook("preClose", async () => {
-    for (const close of stop) close();
-  });
 }

@@ -24,21 +24,28 @@ hitchlet install --controller https://controller.example \
   --listen 0.0.0.0:9443 --tls-cert /etc/hitchlet/device.crt --tls-key /etc/hitchlet/device.key
 ```
 
-`--listen` 声明由 Controller 拨号。Controller 从 `HITCHLET_DEVICE_TARGETS_FILE` 指定的受保护 JSON 文件读取目标。在可读写该文件的管理环境中，把节点受保护的 `device.json` 中的 `identity` 和 `credential` 原样填入。每台监听节点一项，`origin` 填 Controller 实际可达的设备地址。限制配置文件读取权限。设备端的 `--controller` 仍指定原有制品下载来源。
+`--listen` 让该设备等待 Controller 连接。`--controller` 仍是原有制品源。安装保留 `device.json` 中的 Device ID 和凭据，并将本节点的监听选项写入同目录的 `listener.json`。在节点上导出声明时，填写 **Controller 看到的地址**。例如，端口经代理转发时使用代理的 HTTPS 地址。
 
-```json
-[
-  {
-    "identity": "<device.json 中的 identity>",
-    "credential": "<device.json 中的 credential>",
-    "origin": "https://device.example:9443"
-  }
-]
+```sh
+umask 077
+sudo /usr/local/lib/hitchlet/hitchlet connection --origin https://device.example:9443 > device-connection.json
 ```
 
-保存目标文件后重启 Controller。安装输出给出身份文件路径；同目录的 `listener.json` 保存绑定到该身份的监听选项。首次有效 hello 完成登记，管理端的设备清单、心跳与命令回执随后使用该登记。可达地址可以来自局域网、已有 NetBird/WireGuard 网络或反向代理。使用已有 TLS 代理时，可让设备以 `--listen 127.0.0.1:9443` 监听代理后端，代理转发 `/v1/devices/connect` 和 `/v1/devices/streams/*` 的 WebSocket 以及双向 Authorization 头。若显式选择 HTTP，承载网络负责传输保护。
+Windows 使用管理员 PowerShell，在当前用户的私有目录中导出 UTF-8 JSON。
 
-每台节点的监听选项独立于宿主、VM 和资源父子关系。DNS 变更后重连会重新解析；使用新域名或端口时，更新对应 `origin` 并重启 Controller。地址不可达、凭据不匹配或证书无效时，该设备无法提供命令通道，Controller 每三秒重试。修正目标、证书信任或路由后使用同一身份恢复。切回节点拨号时，删除对应目标并重启 Controller，再用同一个 `--controller` 重跑安装并省略 `--listen`；安装保留设备身份。
+```powershell
+& "$env:ProgramFiles\Hitchlet\hitchlet.exe" connection --origin https://device.example:9443 | Set-Content -Encoding UTF8 device-connection.json
+```
+
+在 Hitchlet 打开「私有云 → 登记 → 节点管理连接」，导入这份 JSON。文件含该设备的配对凭据，使用受保护的位置传递。首次认证握手完成后，设备清单会显示库存和最后上报时间。该面板也可只修改可达地址，保存后立即对同一 Device ID 重新连接。SDK 对应 `client.admin.inventory.saveDeviceConnection(declaration)` 和 `deviceConnections()`，读回及保存回执只显示方向、Device ID 和地址。
+
+每个节点单独选择方向。可达地址可以来自局域网、现有 NetBird/WireGuard 网络或反向代理。已有 TLS 代理可以将 `/v1/devices/connect` 和 `/v1/devices/streams/*` 转发到设备的 `--listen 127.0.0.1:9443`，并保留请求和升级响应中的 `Authorization`。显式使用 HTTP 时，承载网络负责传输保护。
+
+DNS 变更后，下一次拨号会重新解析。固定 IP 或端口变化时，在登记面板更新该节点的地址。地址、凭据或证书有误时，Controller 保留配置并退避重试，日志用 Device ID 标识目标。凭据填错时重新导入节点声明；证书或路由修复后自动重连。切回节点拨号时，用相同 `--controller` 和原状态目录重新运行 `install`，省略 `--listen`。常驻服务用登记凭据拨入后，Controller 自动撤销该 ID 的旧目标。管理员也可在面板中停止向指定节点拨号。目标存储暂时不可写时，入站服务先接管通道，之后的正常同步会重试撤销原地址。
+
+首次由未知节点主动登记沿用配置了设备制品目录或显式目标文件的安装。已经登记或持有已配置节点配对凭据的设备也能拨入使用默认存储的 Controller。
+
+默认目标文件为 `$DATA_DIR/.device-targets.json`。可用 `HITCHLET_DEVICE_TARGETS_FILE` 指定已有的 `[{ "identity": "...", "origin": "https://...", "credential": "..." }]` 文件。Controller 启动时读取它；管理入口原子替换同一路径，运行账户需要对所在私有目录有写权限。手工编辑该文件时先停 Controller，再启动使新配置生效。
 
 ### 本地验收
 

@@ -10,7 +10,7 @@ import type {
 import type { MaintenanceService } from "../workflows/maintain-controller/maintenance.js";
 import type { LocalSecretStore } from "./local-secret-store.js";
 import type { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
-import type { DeviceChannels } from "./device-channels.js";
+import type { DeviceChannels } from "../entrypoints/device-channel/channels.js";
 import type { TicketLifecycleEvents } from "@hitchlet/tickets";
 import type { TartFactsForRevision } from "./providers/runtime/runtime-credentials.js";
 

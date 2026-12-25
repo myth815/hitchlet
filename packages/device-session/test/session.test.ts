@@ -135,6 +135,7 @@ describe("device session message processing", () =>
             inventory.name,
             nowMs,
             host,
+            true,
         );
         expect(ports.syncDevice).not.toHaveBeenCalled();
         expect(ports.deviceSettings).toHaveBeenCalledExactlyOnceWith(machineId);
@@ -163,6 +164,7 @@ describe("device session message processing", () =>
             "studio-mac",
             nowMs,
             host,
+            true,
         );
     });
 

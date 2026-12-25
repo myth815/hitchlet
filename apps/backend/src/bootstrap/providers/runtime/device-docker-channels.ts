@@ -17,7 +17,7 @@ import {
 import type { z } from "zod";
 import type { EngineInventoryNode } from "@hitchlet/inventory";
 import { DockerSocketTransport } from "@hitchlet/provider-docker";
-import type { DeviceChannels } from "../../device-channels.js";
+import type { DeviceChannels } from "../../../entrypoints/device-channel/channels.js";
 
 /** Docker operations carried by an authenticated device channel. */
 export class DeviceDockerChannels {

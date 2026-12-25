@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -83,5 +85,46 @@ func TestInstallSelectsDirectionWithoutChangingRegistration(t *testing.T) {
 	dialing, err := ReadConfig(dir)
 	if err != nil || dialing.Listener != nil || dialing.Identity != listening.Identity || dialing.Credential != listening.Credential || registrations != 1 || installs != 2 {
 		t.Fatal("node-initiated registration did not reuse identity", err)
+	}
+}
+
+func TestConnectionExportUsesInstalledModeAndRequiresReachableOrigin(t *testing.T) {
+	dir := t.TempDir()
+	identity := NewConfig("https://controller.test", "station")
+	if err := CreateConfig(dir, identity); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--state", dir}
+	var out bytes.Buffer
+	if err := ExportConnection(&out, args); err != nil {
+		t.Fatal(err)
+	}
+	var declaration map[string]string
+	if err := json.Unmarshal(out.Bytes(), &declaration); err != nil {
+		t.Fatal(err)
+	}
+	if len(declaration) != 2 || declaration["identity"] != identity.Identity || declaration["direction"] != "device" {
+		t.Fatal("node-initiated export should contain only the identity and direction")
+	}
+	out.Reset()
+	if err := ExportConnection(&out, append(args, "--origin", "https://listener.test")); err == nil || out.Len() != 0 {
+		t.Fatal("origin override changed a node-initiated declaration")
+	}
+	if err := saveListener(dir, identity.Identity, &Listener{Address: "0.0.0.0:9443"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, origin := range []string{"", "https://user@listener.test", "https://listener.test/path"} {
+		if err := ExportConnection(&out, append(args, "--origin", origin)); err == nil || out.Len() != 0 {
+			t.Fatal("invalid or missing reachable origin exported a listener credential")
+		}
+	}
+	if err := ExportConnection(&out, append(args, "--origin", "https://proxy.test/")); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &declaration); err != nil {
+		t.Fatal(err)
+	}
+	if declaration["identity"] != identity.Identity || declaration["origin"] != "https://proxy.test" || declaration["direction"] != "controller" || declaration["credential"] != identity.Credential {
+		t.Fatal("listener declaration differs from the installed device and the provided origin")
 	}
 }

@@ -17,7 +17,10 @@ import { EngineEnvironments } from "../workflows/manage-infrastructure/engine-en
 import { registerEngineEnvironmentRoutes } from "../entrypoints/http/engine-environment-routes.js";
 import { runtimeAgentTransport } from "./providers/runtime/runtime-credentials.js";
 import { registerPublicCloudRoutes } from "../entrypoints/http/public-cloud-routes.js";
-import { registerDeviceTargets } from "./device-targets.js";
+import { join } from "node:path";
+import { DeviceConnections } from "@hitchlet/device-session";
+import { FileDeviceTargets } from "../entrypoints/device-channel/target-file.js";
+import { followDeviceTarget } from "../entrypoints/device-channel/dial-target.js";
 import { registerDeviceChannelRoutes } from "../entrypoints/http/device-channel-routes.js";
 import { registerHostEnrollmentRoutes } from "../entrypoints/http/host-enrollment-routes.js";
 import { HostRetirementService } from "../workflows/manage-platform/host-retirement.js";
@@ -255,24 +258,35 @@ export function registerControllerRoutes(
     requireAdmin,
   );
   registerSystemRoutes(app, requireAdmin, runtime.management);
-  if (config.HITCHLET_DEVICE_TARGETS_FILE)
-    registerDeviceTargets(
-      app,
-      config.HITCHLET_DEVICE_TARGETS_FILE,
-      runtime.devices.session,
-      deviceChannels,
-    );
-  if (config.HITCHLET_DEVICE_BIN_DIR || config.HITCHLET_DEVICE_TARGETS_FILE)
-    registerDeviceChannelRoutes(app, {
-      deviceInventory: enrollmentStore.deviceInventory.bind(enrollmentStore),
-      session: runtime.devices.session,
-      binaryDirectory: config.HITCHLET_DEVICE_BIN_DIR,
-      ...(vmEngineAssets ? { vmEngineAssets } : {}),
-      ...(desktopAssets ? { desktopAssets } : {}),
-      deviceChannels,
-      engines: engineDeployments,
-      requireAdmin,
-    });
+  const connections = new DeviceConnections(
+    new FileDeviceTargets(
+      config.HITCHLET_DEVICE_TARGETS_FILE ??
+        join(config.DATA_DIR, ".device-targets.json"),
+    ),
+    (target) =>
+      followDeviceTarget(
+        target,
+        runtime.devices.session,
+        deviceChannels,
+        (message) => app.log.warn({ identity: target.identity }, message),
+      ),
+  );
+  app.addHook("onReady", () => connections.start());
+  app.addHook("preClose", () => connections.close());
+  registerDeviceChannelRoutes(app, {
+    connections,
+    selfEnrollment: Boolean(
+      config.HITCHLET_DEVICE_BIN_DIR || config.HITCHLET_DEVICE_TARGETS_FILE,
+    ),
+    deviceInventory: enrollmentStore.deviceInventory.bind(enrollmentStore),
+    session: runtime.devices.session,
+    binaryDirectory: config.HITCHLET_DEVICE_BIN_DIR,
+    ...(vmEngineAssets ? { vmEngineAssets } : {}),
+    ...(desktopAssets ? { desktopAssets } : {}),
+    deviceChannels,
+    engines: engineDeployments,
+    requireAdmin,
+  });
   const { store: energyStore, plugs: outlets } = runtime.energy;
   const plugs = new SmartPlugs(
     outlets,

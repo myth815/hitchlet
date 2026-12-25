@@ -129,6 +129,9 @@ export const DeviceProfileSampleSchema = z
   .strict();
 export type DeviceProfileSample = z.infer<typeof DeviceProfileSampleSchema>;
 
+/** Go agents send a sync every ten seconds. Three missed exchanges expire live evidence. */
+export const deviceSyncIntervalMs = 10_000;
+export const deviceSyncTimeoutMs = 3 * deviceSyncIntervalMs;
 export const DeviceChannelMessageSchema = z.discriminatedUnion("type", [
   z
     .object({
@@ -271,6 +274,46 @@ export const HostEnrollmentOriginSchema = z.url().refine((value) => {
     !url.hash
   );
 });
+
+export const DeviceCredentialSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
+const nodeInitiated = z.object({ direction: z.literal("device") }).strict();
+const controllerInitiated = z
+  .object({
+    direction: z.literal("controller"),
+    origin: HostEnrollmentOriginSchema,
+  })
+  .strict();
+
+/** Administrator input for one device. Subsequent address edits can retain its installed credential. */
+export const DeviceConnectionInputSchema = z.discriminatedUnion("direction", [
+  nodeInitiated,
+  controllerInitiated.extend({ credential: DeviceCredentialSchema.optional() }),
+]);
+/** Portable declaration produced by the installed device. */
+export const DeviceConnectionDeclarationSchema = z.discriminatedUnion(
+  "direction",
+  [
+    nodeInitiated.extend({ identity: id }),
+    controllerInitiated.extend({
+      identity: id,
+      credential: DeviceCredentialSchema.optional(),
+    }),
+  ],
+);
+/** Only location and identity are returned to management clients. */
+export const DeviceDialAddressSchema = controllerInitiated.extend({
+  identity: id,
+});
+export const DeviceConnectionViewSchema = z.discriminatedUnion("direction", [
+  nodeInitiated.extend({ identity: id }),
+  DeviceDialAddressSchema,
+]);
+export type DeviceConnectionInput = z.infer<typeof DeviceConnectionInputSchema>;
+export type DeviceConnectionDeclaration = z.infer<
+  typeof DeviceConnectionDeclarationSchema
+>;
+export type DeviceConnectionView = z.infer<typeof DeviceConnectionViewSchema>;
+export type DeviceDialAddress = z.infer<typeof DeviceDialAddressSchema>;
 
 export const ControllerAddressInputSchema = z
   .object({ origin: HostEnrollmentOriginSchema.nullable() })

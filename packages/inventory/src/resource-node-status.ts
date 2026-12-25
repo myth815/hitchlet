@@ -3,10 +3,9 @@ import {
     type IResourceNode,
     type ResourceNodeStatus,
 } from "@hitchlet/contracts";
-import type { EngineDeploymentReceipt } from "@hitchlet/contracts/admin";
+import { deviceSyncTimeoutMs, type EngineDeploymentReceipt } from "@hitchlet/contracts/admin";
 
-// The device sends a sync every ten seconds and retries the connection after three missed intervals.
-export const deviceSyncTimeoutMs: number = 30_000;
+export { deviceSyncTimeoutMs };
 
 /** Receipt time for the latest authenticated sync from a registered Go device. */
 interface DeviceSyncEvidence

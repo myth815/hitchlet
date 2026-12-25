@@ -22,7 +22,7 @@ import type { Config } from "../config.js";
 import type { buildApp } from "../storage.js";
 import type { ControllerOptions } from "../controller-options.js";
 import { LocalSecretStore } from "../local-secret-store.js";
-import { DeviceChannels } from "../device-channels.js";
+import { DeviceChannels } from "../../entrypoints/device-channel/channels.js";
 import { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
 import {
   createHyperVCredentialExecutor,

@@ -255,3 +255,10 @@ export {
   parseMachineDisplayName,
   parsePlugScanSubnets,
 } from "./inventory.js";
+
+export { parseDeviceConnectionDeclaration } from "./inventory-devices.js";
+export type {
+  DeviceConnectionDeclaration,
+  DeviceConnectionView,
+  DeviceDialAddress,
+} from "@hitchlet/contracts/admin";

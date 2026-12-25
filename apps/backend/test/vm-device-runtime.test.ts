@@ -20,7 +20,7 @@ import {
 import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
-import { DeviceChannels } from "../src/bootstrap/device-channels.js";
+import { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
 import { DeviceVmRuntime } from "../src/bootstrap/providers/runtime/device-vm-runtime.js";
 
 const runtimes = [

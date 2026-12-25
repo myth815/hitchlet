@@ -7,6 +7,7 @@ import { LoginPanel } from "./Panels.js";
 import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import type {
   AuthenticatedPrincipal,
+  DeviceDialAddress,
   EnvironmentView,
   TicketView,
 } from "@hitchlet/sdk";
@@ -1341,6 +1342,86 @@ describe("consumer console", () => {
     expect(commands[2]?.value).toContain("'Studio''s Mac'");
     expect(readSetup).toHaveBeenCalledTimes(2);
     expect(inspector.textContent).not.toContain("清理");
+
+    const declared = {
+      direction: "controller" as const,
+      identity: ids.machine,
+      origin: "https://listener.test",
+      credential: "a".repeat(43),
+    };
+    let addresses: DeviceDialAddress[] = [];
+    vi.spyOn(h.client.admin.inventory, "deviceConnections").mockImplementation(
+      async () => addresses,
+    );
+    const saveConnection = vi
+      .spyOn(h.client.admin.inventory, "saveDeviceConnection")
+      .mockImplementation(async (value) => {
+        addresses = addresses.filter(
+          (item) => item.identity !== value.identity,
+        );
+        if (value.direction === "device") return value;
+        const address = {
+          direction: "controller" as const,
+          identity: value.identity,
+          origin: value.origin,
+        };
+        addresses.push(address);
+        return address;
+      });
+    const details = inspector.querySelector<HTMLDetailsElement>(
+      ".host-enrollment details",
+    )!;
+    await act(async () => {
+      details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    expect(details.textContent).toContain(
+      "sudo /usr/local/lib/hitchlet/hitchlet connection",
+    );
+    expect(details.textContent).toContain(
+      "$env:ProgramFiles\\Hitchlet\\hitchlet.exe",
+    );
+    expect(details.textContent).toContain("Set-Content -Encoding UTF8");
+    const fileField =
+      details.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const file = new File([JSON.stringify(declared)], "node.json", {
+      type: "application/json",
+    });
+    Object.defineProperty(file, "text", {
+      value: async () => JSON.stringify(declared),
+    });
+    Object.defineProperty(fileField, "files", {
+      value: [file],
+      configurable: true,
+    });
+    await act(async () =>
+      fileField.dispatchEvent(new Event("change", { bubbles: true })),
+    );
+    await click(details, "导入声明");
+    expect(saveConnection).toHaveBeenCalledWith(declared);
+    expect(details.textContent).not.toContain(declared.credential);
+    const endpoint =
+      details.querySelector<HTMLInputElement>('input[type="url"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!;
+      setter.call(endpoint, "https://moved.test");
+      endpoint.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(details, "保存地址");
+    expect(saveConnection).toHaveBeenLastCalledWith({
+      identity: ids.machine,
+      direction: "controller",
+      origin: "https://moved.test",
+    });
+    await click(details, "停止拨号");
+    expect(saveConnection).toHaveBeenLastCalledWith({
+      identity: ids.machine,
+      direction: "device",
+    });
+    expect(details.querySelector("fieldset")).toBeNull();
 
     const copyButton = inspector.querySelector<HTMLButtonElement>(
       '[aria-label="复制 Windows 加入命令"]',

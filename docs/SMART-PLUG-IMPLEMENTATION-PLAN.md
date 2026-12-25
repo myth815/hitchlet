@@ -68,7 +68,7 @@
 
 ### 通信路径和地址变化
 
-发现阶段还没有绑定主机。复用 [WOL 的在线设备和网卡事实](../packages/maintenance/src/wake-routes.ts) 与[设备管理通道](../apps/backend/src/bootstrap/device-channels.ts)，区分单向发包和需要收回响应的 miIO。Controller 直连优先，可达性以真实响应为准。直连失败可由掌握该插座路径的 Go 服务代理，按实际网卡和站点选择。新增专用的发现、定向交换命令，握手和加密报文由 Controller 构造校验，Go 不保存 LAN Token。设备通道按上报能力选路，旧服务缺少能力时仍可直连或手动登记。
+发现阶段还没有绑定主机。复用 [WOL 的在线设备和网卡事实](../packages/maintenance/src/wake-routes.ts) 与[设备管理通道](../apps/backend/src/entrypoints/device-channel/channels.ts)，区分单向发包和需要收回响应的 miIO。Controller 直连优先，可达性以真实响应为准。直连失败可由掌握该插座路径的 Go 服务代理，按实际网卡和站点选择。新增专用的发现、定向交换命令，握手和加密报文由 Controller 构造校验，Go 不保存 LAN Token。设备通道按上报能力选路，旧服务缺少能力时仍可直连或手动登记。
 
 优先向最近核验的 IP 定向握手。地址失效或返回其他 DID 时，先查已有候选地址，再合并同站点的扫描请求，按原 DID 筛选。连续离线时降低发现频率，避免每次功耗采样都触发广播。只有通过该 DID 的认证读回才替换当前可用地址。晚到的旧响应不能倒写。地址更新不改绑定版本，不创建新主机。相同网段无法保证广播互通，不依赖 WOL 发送成功推断 miIO 可达。
 

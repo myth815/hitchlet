@@ -123,15 +123,25 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
     displayName: string,
     now: number,
     host?: DeviceHostState,
+    allowFirstEnrollment = true,
   ): Promise<{ enrollmentId?: string; state: DeviceChannelState }> {
     const row = await this.db.get<{ id: string }>(
       `INSERT INTO host_enrollments(id,host_identity,device_credential_hash)
        SELECT ?,?,?
        WHERE NOT EXISTS(SELECT 1 FROM host_retirements WHERE host_identity=?)
+       AND (? OR EXISTS(SELECT 1 FROM host_enrollments WHERE host_identity=? AND device_credential_hash=?))
        ON CONFLICT(host_identity) DO UPDATE SET host_identity=excluded.host_identity
        WHERE host_enrollments.device_credential_hash=excluded.device_credential_hash
        RETURNING id`,
-      [randomUUID(), identity, credentialHash, identity],
+      [
+        randomUUID(),
+        identity,
+        credentialHash,
+        identity,
+        Number(allowFirstEnrollment),
+        identity,
+        credentialHash,
+      ],
     );
     if (!row) {
       const retired = await this.db.get<{ id: string }>(

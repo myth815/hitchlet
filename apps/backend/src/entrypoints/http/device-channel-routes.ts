@@ -1,19 +1,27 @@
 import type { DockerDesktopAssets } from "../../bootstrap/providers/runtime/docker-desktop-assets.js";
 import type { VmEngineAssets } from "../../bootstrap/providers/runtime/vm-engine-assets.js";
-import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   DeviceInventorySchema,
+  DeviceConnectionInputSchema,
+  DeviceConnectionViewSchema,
+  DeviceDialAddressSchema,
   DockerDesktopPlatformSchema,
   DockerDesktopArchitectureSchema,
   DeviceDockerAttachSchema,
   DeviceDockerBindingSchema,
 } from "@hitchlet/contracts/admin";
-import type { DeviceSessionPorts } from "@hitchlet/device-session";
-import { bindDeviceControl } from "../../bootstrap/device-control-session.js";
-import type { DeviceChannels } from "../../bootstrap/device-channels.js";
+import type {
+  DeviceConnections,
+  DeviceSessionPorts,
+} from "@hitchlet/device-session";
+import {
+  bindDeviceControl,
+  deviceCredentialHash,
+} from "../device-channel/control.js";
+import type { DeviceChannels } from "../device-channel/channels.js";
 import type { EngineDeployment } from "@hitchlet/inventory";
 import type { IdentifyRequest } from "./http-authenticator.js";
 import type { FastifyInstance } from "fastify";
@@ -30,6 +38,11 @@ type Options = {
     id: string,
   ) => Promise<z.infer<typeof DeviceInventorySchema> | undefined>;
   session: DeviceSessionPorts;
+  selfEnrollment: boolean;
+  connections: Pick<
+    DeviceConnections,
+    "list" | "apply" | "observedInbound" | "allowsFirstEnrollment"
+  >;
   binaryDirectory: string | undefined;
   vmEngineAssets?: VmEngineAssets;
   desktopAssets?: DockerDesktopAssets;
@@ -43,6 +56,8 @@ export function registerDeviceChannelRoutes(
   {
     deviceInventory,
     session,
+    connections,
+    selfEnrollment,
     binaryDirectory,
     vmEngineAssets,
     desktopAssets,
@@ -52,6 +67,23 @@ export function registerDeviceChannelRoutes(
   }: Options,
 ): void {
   const machineParams = z.object({ id: z.uuid() });
+  app.get("/v1/host-enrollments/device-connections", async (request, reply) => {
+    await requireAdmin(request);
+    reply.header("Cache-Control", "no-store");
+    return DeviceDialAddressSchema.array().parse(connections.list());
+  });
+  app.put(
+    "/v1/host-enrollments/device-connections/:id",
+    async (request, reply) => {
+      await requireAdmin(request, true);
+      const { id } = parseInput(machineParams, request.params);
+      const settings = parseInput(DeviceConnectionInputSchema, request.body);
+      reply.header("Cache-Control", "no-store");
+      return DeviceConnectionViewSchema.parse(
+        await connections.apply(id, settings),
+      );
+    },
+  );
   app.get("/v1/machines/:id/device-inventory", async (request, reply) => {
     await requireAdmin(request);
     const { id } = parseInput(machineParams, request.params);
@@ -138,30 +170,51 @@ export function registerDeviceChannelRoutes(
       },
     );
 
-  function credentialHash(authorization: string | undefined) {
-    const credential = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(
-      authorization ?? "",
-    )?.[1];
-    return credential && createHash("sha256").update(credential).digest("hex");
+  function bearer(authorization: string | undefined) {
+    return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization ?? "")?.[1];
   }
   app.get("/v1/devices/streams/:id", { websocket: true }, (socket, request) => {
-    const credential = credentialHash(request.headers.authorization);
+    const credential = bearer(request.headers.authorization);
     const parsed = machineParams.safeParse(request.params);
     if (
       !parsed.success ||
       !credential ||
-      !deviceChannels.accept(parsed.data.id, credential, socket)
+      !deviceChannels.accept(
+        parsed.data.id,
+        deviceCredentialHash(credential),
+        socket,
+      )
     )
       socket.close(1008, "Device stream unavailable");
   });
   app.get("/v1/devices/connect", { websocket: true }, (socket, request) => {
-    const credential = credentialHash(request.headers.authorization);
+    const credential = bearer(request.headers.authorization);
     if (!credential) {
       socket.close(1008, "Device credential required");
       return;
     }
-    bindDeviceControl(socket, credential, session, deviceChannels, () =>
-      request.log.warn("Device channel request failed"),
+    bindDeviceControl(
+      socket,
+      deviceCredentialHash(credential),
+      session,
+      deviceChannels,
+      () => request.log.warn("Device channel request failed"),
+      {
+        allowFirstEnrollment: (identity) =>
+          connections.allowsFirstEnrollment(
+            identity,
+            credential,
+            selfEnrollment,
+          ),
+        connected(identity) {
+          return connections.observedInbound(identity, () =>
+            request.log.warn(
+              { identity },
+              "Could not persist device address withdrawal; retrying on sync",
+            ),
+          );
+        },
+      },
     );
   });
 }

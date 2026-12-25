@@ -15,6 +15,7 @@
 服务启动和离线命令在 [storage.ts](src/bootstrap/storage.ts) 选用同一个账本实现。替换数据库时，从这里选择另一套适配器。各业务动作所需的事务由适配器完成，业务用例只接收明确的输入、结果和冲突证据。
 
 - [serving.ts](src/bootstrap/sqlite/serving.ts) 连接运行中的设备、租客、执行器和观测服务。[application.ts](src/bootstrap/sqlite/application.ts) 为 HTTP 注册各组能力。[server.ts](src/bootstrap/server.ts) 负责后台工作、进程生命周期和关停。
+- [设备会话](../../packages/device-session) 管理身份绑定、同步和逐节点连接声明。[设备通道适配器](src/entrypoints/device-channel) 负责握手、控制帧及数据流。监听节点使用原生节点的 25 秒登记预算等待第一帧；连接后以同一份 10 秒同步、30 秒过期规则刷新失联期限。每个离线目标只有一个重拨任务，首轮随机等待 3–6 秒，之后指数退避，等待上限为一次同步过期窗口。
 - [inventory.ts](src/bootstrap/sqlite/inventory.ts) 连接主机、节点、镜像和原生资格。[operation-worker.ts](src/bootstrap/sqlite/operation-worker.ts) 提供执行日志、租约与容量操作，执行协调使用同一分配身份核对回收证据。
 - [access.ts](src/bootstrap/sqlite/access.ts) 注入租客授权与签发记录。[租客远程访问](../../packages/lease-remote) 维护服务绑定和清理游标。[remote](src/bootstrap/remote) 负责客户端连接和原生服务操作。
 - [offline-recovery.ts](src/bootstrap/sqlite/offline-recovery.ts) 在独立的离线命令中执行检查与恢复。[maintenance.ts](src/bootstrap/sqlite/maintenance.ts) 接入运行中的维护、磁盘检查和备份。

@@ -45,7 +45,7 @@ import { createInventoryAdmin } from "./inventory.js";
 import { approveRecovery } from "../../workflows/maintain-controller/controller-recovery.js";
 import { createMaintenanceService } from "./maintenance.js";
 import type { MaintenanceService } from "../../workflows/maintain-controller/maintenance.js";
-import { DeviceChannels } from "../device-channels.js";
+import { DeviceChannels } from "../../entrypoints/device-channel/channels.js";
 import { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
 import { DeviceDockerChannels } from "../providers/runtime/device-docker-channels.js";
 import { DockerSshConnections } from "../providers/runtime/docker-connections.js";

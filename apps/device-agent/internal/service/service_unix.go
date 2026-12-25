@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+func installedDevicePath() string { return installedDeviceBinary }
+
 func PrepareStateDirectory(directory string) error {
 	return os.MkdirAll(directory, 0700)
 }

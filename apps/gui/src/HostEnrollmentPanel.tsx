@@ -1,6 +1,7 @@
 import React from "react";
 import { ComputeClientError, parseHostEnrollmentOrigin } from "@hitchlet/sdk";
 import { managementError, type ManagementUI } from "./ManagementUI.js";
+import { DeviceConnectionSettings } from "./DeviceConnectionSettings.js";
 import { ResourcePlatformIcon } from "./ResourcePlatformIcon.js";
 import type { HostRetirement } from "./resource-topology-model.js";
 
@@ -191,6 +192,7 @@ export function HostEnrollmentPanel({
         </button>
       ) : null}
       {notice ? <p role="status">{notice}</p> : null}
+      <DeviceConnectionSettings client={client} disabled={disabled} />
     </section>
   );
 }

@@ -77,6 +77,8 @@ func commands(out io.Writer) command {
 						Register: registerDeviceForInstall,
 					})
 				}},
+			{name: "connection", description: "Export the installed connection declaration. A listener declaration contains its pairing credential.",
+				arguments: "[--origin <device-url>] [--state <directory>]", run: func(args []string) error { return service.ExportConnection(out, args) }},
 			{name: "agent", description: "Run the device management service.",
 				arguments: "[--state <directory>]", run: func(args []string) error {
 					return service.RunAsService(args, func(ctx context.Context, directory string) error {

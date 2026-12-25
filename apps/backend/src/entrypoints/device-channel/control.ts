@@ -1,35 +1,46 @@
+import { createHash } from "node:crypto";
 import {
   DeviceChannelMessageSchema,
   DeviceChannelStateSchema,
   DeviceStreamReadySchema,
+  deviceSyncIntervalMs,
+  deviceSyncTimeoutMs,
 } from "@hitchlet/contracts/admin";
 import {
   processDeviceMessage,
   type DeviceSessionPorts,
 } from "@hitchlet/device-session";
 import type { WebSocket } from "ws";
-import type { DeviceChannels, DialDeviceStream } from "./device-channels.js";
+import type { DeviceChannels, DialDeviceStream } from "./channels.js";
+
+/** The ledger and live data sockets both bind the digest of the installed credential. */
+export function deviceCredentialHash(credential: string): string {
+  return createHash("sha256").update(credential).digest("hex");
+}
 
 export function bindDeviceControl(
   socket: WebSocket,
-  credential: string,
+  credentialHash: string,
   session: DeviceSessionPorts,
   channels: DeviceChannels,
   warn: () => void,
-  target?: { identity: string; dialStream: DialDeviceStream },
+  peer: {
+    expectedIdentity?: string;
+    allowFirstEnrollment?(identity: string): boolean;
+    connected(identity: string): void | (() => void);
+    dialStream?: DialDeviceStream;
+  },
 ) {
   let enrollmentId: string | undefined;
   let busy = false;
-  let heartbeat: NodeJS.Timeout | undefined;
-  const firstMessage = setTimeout(
+  let onAuthenticatedSync: void | (() => void);
+  // A listening Go agent collects inventory after the upgrade, within its existing 25 s registration budget.
+  let deadline: NodeJS.Timeout | undefined = setTimeout(
     () => socket.close(1008, "Device hello required"),
-    target ? 25_000 : 10_000,
+    peer.dialStream ? 25_000 : deviceSyncIntervalMs,
   );
-  firstMessage.unref();
-  socket.once("close", () => {
-    clearTimeout(firstMessage);
-    clearTimeout(heartbeat);
-  });
+  deadline.unref();
+  socket.once("close", () => clearTimeout(deadline));
   socket.on("message", (raw, binary) => {
     if (binary || Array.isArray(raw) || raw.byteLength > 16_384) {
       socket.close(1008, "Invalid device message");
@@ -43,7 +54,7 @@ export function bindDeviceControl(
       socket.close(1008, "Invalid device message");
       return;
     }
-    if (target && enrollmentId) {
+    if (peer.dialStream && enrollmentId) {
       const ready = DeviceStreamReadySchema.safeParse(frame);
       if (ready.success) {
         channels.openDeviceStream(enrollmentId, socket, ready.data.id);
@@ -51,22 +62,24 @@ export function bindDeviceControl(
       }
     }
     const message = DeviceChannelMessageSchema.safeParse(frame);
-    if (
-      busy ||
-      !message.success ||
-      (target &&
-        message.data.type === "hello" &&
-        message.data.identity !== target.identity)
-    ) {
+    if (busy || !message.success) {
       socket.close(1008, "Invalid device message");
       return;
     }
     busy = true;
-    if (message.data.type === "hello" && !enrollmentId)
-      clearTimeout(firstMessage);
+    if (message.data.type === "hello" && !enrollmentId) {
+      clearTimeout(deadline);
+      deadline = undefined;
+    }
     void processDeviceMessage(session, {
       message: message.data,
-      credentialHash: credential,
+      credentialHash,
+      ...(peer.expectedIdentity
+        ? { expectedIdentity: peer.expectedIdentity }
+        : {}),
+      allowFirstEnrollment:
+        message.data.type !== "hello" ||
+        (peer.allowFirstEnrollment?.(message.data.identity) ?? true),
       enrollmentId,
       nowMs: Date.now(),
     })
@@ -79,22 +92,31 @@ export function bindDeviceControl(
           message.data.type === "hello" &&
           message.data.commands?.length &&
           enrollmentId
-        )
+        ) {
           channels.connect(
             enrollmentId,
-            credential,
+            credentialHash,
             socket,
             message.data.commands,
             state.cleanupOnly === true,
-            target?.dialStream,
+            peer.dialStream,
           );
-        else if (state.type === "state" && enrollmentId)
+          onAuthenticatedSync = peer.connected(message.data.identity);
+        } else if (state.type === "state" && enrollmentId) {
           channels.update(enrollmentId, socket, state.cleanupOnly === true);
+          if (message.data.type === "sync") onAuthenticatedSync?.();
+        }
         if (state.type !== "state") socket.close(1000);
-        else if (target) {
-          clearTimeout(heartbeat);
-          heartbeat = setTimeout(() => socket.terminate(), 30_000);
-          heartbeat.unref();
+        else if (peer.dialStream) {
+          // This end owns redial. A half-open socket must expire with the same sync evidence as inventory.
+          if (deadline) deadline.refresh();
+          else {
+            deadline = setTimeout(
+              () => socket.terminate(),
+              deviceSyncTimeoutMs,
+            );
+            deadline.unref();
+          }
         }
       })
       .catch(() => {

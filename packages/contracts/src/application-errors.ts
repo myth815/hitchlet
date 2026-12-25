@@ -6,6 +6,7 @@ import type {
 
 export type ApplicationErrorCode =
   | "management_result_unknown"
+  | "storage_unavailable"
   | "agent_epoch_conflict"
   | "environment_unsupported"
   | "invalid_request"

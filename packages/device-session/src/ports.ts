@@ -23,6 +23,10 @@ export interface DeviceSessionInput
 {
     /** Validated input from the device. */
     readonly message: Message;
+    /** Installed identity expected when the Controller opened the socket. */
+    readonly expectedIdentity?: string;
+    /** Whether a new ledger identity may be bound by this hello. Existing credentials remain authoritative. */
+    readonly allowFirstEnrollment?: boolean;
     /** Digest of the connecting device credential. */
     readonly credentialHash: string;
     /** Enrollment bound to the current socket, if any. */
@@ -51,6 +55,7 @@ export interface DeviceSessionPorts
      * @param displayName - Display name for the enrolled device.
      * @param nowMs - Controller observation time in milliseconds.
      * @param host - Current host observations.
+     * @param allowFirstEnrollment - Whether an unregistered identity may claim its first credential.
      * @returns Enrollment and initial state.
      */
     connectDevice(
@@ -60,6 +65,7 @@ export interface DeviceSessionPorts
         displayName: string,
         nowMs: number,
         host?: DeviceHostState,
+        allowFirstEnrollment?: boolean,
     ): Promise<DeviceSessionResult>;
 
     /**
