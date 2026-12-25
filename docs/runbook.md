@@ -101,12 +101,12 @@ Restart with `EXECUTION_MODE=registered` and the same control directory/master k
 
 Publish with `POST /v1/image-versions/{versionId}/publish` using `expectedEntityVersion`, then move the desired image alias using its own expected version. The server rechecks every required artifact, report, cleanup result, frozen contract and live runtime fingerprint. Consumers can then use the normal Ticket API/SDK: acquire, wait ready, claim, request access, renew and release. SSH material is per allocation and returned only through the authorized access endpoint. Release acceptance is not proof of cleanup: wait until released before considering capacity reusable.
 
-The management workbench now covers actor-scoped overview/Tickets/operations, backend revisions, Machine/Node registration, fixed Runtime secret refs, network/storage revision forms, Consumer grants/quotas, draft versions/artifacts, cache intents, validation mounts/reports, publication/aliases/retirement and device configuration, power actions, and system maintenance. Capability certification remains the trusted external evidence/API workflow: GUI fields cannot manufacture verified isolation or identity. D24 browser/clean-install and real Docker integration have **passed independent main-reviewer acceptance**; see [implementation evidence](IMPLEMENTATION.md). Historical per-node acceptance is recorded in [Docker acceptance](DOCKER-ACCEPTANCE.md).
+The management workbench now covers actor-scoped overview/Tickets/operations, backend revisions, Machine/Node registration, fixed Runtime secret refs, network/storage revision forms, Consumer grants/quotas, draft versions/artifacts, cache intents, validation mounts/reports, publication/aliases/retirement and device configuration, power actions, and system maintenance. Capability certification remains the trusted external evidence/API workflow: GUI fields cannot manufacture verified isolation or identity. Historical per-node acceptance is recorded in [Docker acceptance](DOCKER-ACCEPTANCE.md).
 
 This runbook starts the controller against an explicitly initialized local
 Simulator. It does not configure Docker, VM isolation, host power,
 or real SSH access. The GUI acceptance status is recorded in
-`docs/IMPLEMENTATION.md`; running this fixture does not establish real-node readiness.
+[the Docker acceptance record](DOCKER-ACCEPTANCE.md); running this fixture does not establish real-node readiness.
 
 ## Requirements and directories
 
@@ -130,7 +130,7 @@ Run this from the repository root:
 DATA_DIR=/absolute/path/hitchlet-data pnpm --filter @hitchlet/backend init:simulator
 ```
 
-The command builds the shared contracts and controller, applies the SQLite migrations, and seeds an
+The command builds the shared contracts and controller, initializes an empty SQLite database, and seeds an
 explicit Simulator fixture. It prints two bearer credentials once: a sample
 consumer token for API testing and an initial administrator token for
 administrative/browser sign-in. The database stores credential hashes, not the
@@ -241,16 +241,14 @@ credential expires or is revoked, or its Consumer is disabled. D23 provides full
 administration remains outside this operational API. Login failures are rate-limited per source
 IP.
 
-## Migrations, shutdown, and limitations
+## Database initialization, shutdown, and limitations
 
-The controller applies migrations from
-`packages/sqlite/src/migrations/`. Migration 001 is the frozen v1
-baseline; migration 002 adds the issuing-credential link for browser sessions.
-On upgrade, old v1 session rows have no source credential and are rejected;
-the existing Consumer, Ticket, Event, and migration ledger data remain in
-place. `docs/design/schema.sql` is the complete current schema snapshot, not a
-replacement for already-applied migration files. Back up both persistent
-directories before upgrading and keep failed upgrades stopped for diagnosis.
+The SQLite worker initializes an empty database in a single transaction from
+[the current schema](../packages/sqlite/src/schema.sql). The build copies it to
+the SQLite package’s `dist/schema.sql`. On restart the worker checks the schema
+version and maintenance record before opening the ledger. Keep an unrecognized
+database intact for diagnosis. For recovery, use a verified backup and the
+matching encrypted secrets as described below.
 
 Stop with Ctrl-C or SIGTERM. The controller closes active SSE streams and the
 SQLite worker, releasing its single-controller lock. Do not reset persistent
@@ -369,8 +367,7 @@ Claims and referenced JSON/FK graphs survive. Agent completed receipts survive
 command deadline+7 days; unresolved effects and active/revoked fences are retained.
 A removed fence can expire after8 days only without unresolved commands. Very old
 keys may become new requests; persist Ticket IDs. A pruned renewal404 never proves
-success. Regular and pre-upgrade backups retain7 daily plus4 weekly buckets
-(configurable); upgrade snapshots have fixed `upgrade-<ms>-v<schema>.sqlite` names.
+success. Regular backups retain seven daily and four weekly buckets by default.
 Logs rotate to a bounded count; low storage discards archived logs before probing.
 
 Controller disk policy defaults to DISK_LOW_WATER_MIB=0 and DISK_RESERVE_MIB=0.
@@ -378,10 +375,7 @@ An explicit reserve must not exceed the low-water mark. Runtime image-store
 observations inform health and cache eviction. Docker reports actual creation or
 pull failures for the selected Engine. LOG_MAX_BYTES=10485760, LOG_FILES=5,
 BACKUP_DAILY_COPIES=7, BACKUP_WEEKLY_COPIES=4.
-D23 adds migration007;001–006 remain byte-for-byte unchanged. Every upgrade from
-an older schema first creates and verifies an online snapshot; failure leaves
-maintenance markers and does not start a partially migrated service. Offline
-lease enforcement remains unsupported; VM and actual power actions remain deferred.
+Offline lease enforcement remains unsupported.
 
 ## Docker onboarding and trial checklist
 

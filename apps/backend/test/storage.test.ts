@@ -49,9 +49,7 @@ describe("SQLite storage worker", () => {
       "public_cloud_accounts",
     ])
       expect(tables).toContainEqual({ name });
-    expect(tables).not.toContainEqual({ name: "agent_boots" });
     expect(tables).not.toContainEqual({ name: "source_artifacts" });
-    expect(tables).not.toContainEqual({ name: "schema_migrations" });
     expect(await storage.get("PRAGMA user_version")).toEqual({
       user_version: 1n,
     });
@@ -76,11 +74,6 @@ describe("SQLite storage worker", () => {
     await storage.close();
     const restarted = await openStorage(dir);
     opened.push(restarted);
-    expect(
-      await restarted.get(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name='schema_migrations'",
-      ),
-    ).toBeUndefined();
     expect(await restarted.get("PRAGMA user_version")).toEqual({
       user_version: 1n,
     });
@@ -246,13 +239,6 @@ describe("SQLite storage worker", () => {
       expect(check.prepare("SELECT id FROM foreign_data").all()).toEqual([
         { id: "preserve-me" },
       ]);
-      expect(
-        check
-          .prepare(
-            "SELECT name FROM sqlite_schema WHERE name='schema_migrations'",
-          )
-          .get(),
-      ).toBeUndefined();
       expect(check.pragma("user_version", { simple: true })).toBe(9);
     } finally {
       check.close();
@@ -287,15 +273,16 @@ describe("SQLite storage worker", () => {
     }
   });
 
-  it("rejects an unsupported historical schema version without rewriting it", async () => {
-    const dir = await emptyDir();
+  it("rejects a version mismatch in an initialized ledger without rewriting it", async () => {
+    const { dir, storage } = await fixture();
     const file = join(dir, "hitchlet.sqlite");
-    const raw = new Database(file);
-    raw.exec(
-      `CREATE TABLE legacy_records(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
-       INSERT INTO legacy_records VALUES(50,'historical schema');
-       PRAGMA user_version = 50;`,
+    await storage.run(
+      "INSERT INTO images(id,name,created_at_ms) VALUES('i','image',1)",
     );
+    await storage.close();
+    const raw = new Database(file);
+    const version = Number(raw.pragma("user_version", { simple: true })) + 1;
+    raw.pragma(`user_version = ${version}`);
     raw.close();
     const bytes = await readFile(file);
 
@@ -305,10 +292,10 @@ describe("SQLite storage worker", () => {
     expect((await readFile(file)).equals(bytes)).toBe(true);
     const check = new Database(file, { readonly: true });
     try {
-      expect(
-        check.prepare("SELECT id, value FROM legacy_records").all(),
-      ).toEqual([{ id: 50, value: "historical schema" }]);
-      expect(check.pragma("user_version", { simple: true })).toBe(50);
+      expect(check.prepare("SELECT id, name FROM images").all()).toEqual([
+        { id: "i", name: "image" },
+      ]);
+      expect(check.pragma("user_version", { simple: true })).toBe(version);
     } finally {
       check.close();
     }
@@ -325,11 +312,6 @@ describe("SQLite storage worker", () => {
     expect(await reopened.all("SELECT id,name FROM images")).toEqual([
       { id: "i", name: "image" },
     ]);
-    expect(
-      await reopened.get(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name='schema_migrations'",
-      ),
-    ).toBeUndefined();
     expect(await reopened.get("PRAGMA user_version")).toEqual({
       user_version: 1n,
     });

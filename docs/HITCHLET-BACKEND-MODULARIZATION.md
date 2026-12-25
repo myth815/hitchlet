@@ -39,7 +39,7 @@ apps/backend/src/
 │                     manage-infrastructure/ · manage-tool/ · qualify-image/ · manage-platform/
 ├── entrypoints/      consumer-http/ · management-http/ · agent-protocol/ · background/
 ├── bootstrap/        runtime/ · subscriptions/
-└── persistence/      SQLite Worker · 事务协议 · migrations/
+└── persistence/      SQLite Worker · 事务协议 · schema.sql
 ```
 
 `entrypoints → workflows → 各业务模块` 是调用方向。`bootstrap` 创建各实例、注入依赖、订阅公开事件并持有释放句柄。占位、准备、接用、回收等后台任务调用同一组用例。业务模块内部的规则只依赖本模块 DTO、稳定值类型和窄端口。跨域引用传 ID、批准后的不可变输入或结构化证据。表结构、SQL 语句、API Request、Provider 客户端和订阅回调留在适配层。对外协议的 DTO 归 `packages/contracts`，运行时校验、HTTP 兼容映射和错误翻译在入口做一次。
@@ -177,7 +177,7 @@ apps/backend/src/
 
 先按现有表划归写入权限。`tickets`、`leases`、续期和 Foundation 账本归 Ticket，`allocations` 和冻结计划归环境，`capacity_pools`、`capacity_claims` 归容量，`operations` 及执行回执归执行。共享的 `managed_resources` 由各资源域通过按资源类型区分的持久接口更新。环境读组合结果，执行保留原生证据。沿用现有表和短事务，按命令与字段归属清理旧共享存储入口。
 
-SQLite Worker 继续单写。用例提供类型化输入，各模块在自己的持久适配器生成明确的状态变更，由事务适配器转换为现有数据化批处理。跨线程传数据，原生 I/O、SSH、挂载、探测和异步等待在事务外执行。继续使用当前 schema 11 和现有约束，避免把目录迁移和数据迁移合成一次切换。确需改表时沿用现有编号序列，并验证构建仍复制 SQL 文件。涉及现有数据结构、fence 或备份的改动验证新库、代表性 v11 副本及两种现有 v8 升级夹具。
+SQLite Worker 继续单写。用例提供类型化输入，各模块在自己的持久适配器生成明确的状态变更，由事务适配器转换为现有数据化批处理。跨线程传数据，原生 I/O、SSH、挂载、探测和异步等待在事务外执行。持久化改动以[当前结构](../packages/sqlite/src/schema.sql)为准，核对空库初始化、复开、事务回滚和备份恢复。
 
 | 原子点             | 同一事务确认                                                                                                       | 中断或并发处理                                                                                               |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |

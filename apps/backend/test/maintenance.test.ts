@@ -305,7 +305,7 @@ describe("D23 operational lifecycle", () => {
       }),
     ).rejects.toThrow("empty isolated");
   });
-  it("rejects restoring an unknown non-empty ledger and preserves it without upgrade snapshots", async () => {
+  it("rejects restoring an unknown non-empty ledger and preserves it without creating backups", async () => {
     const dir = await directory();
     const raw = new Database(join(dir, "unknown.sqlite"));
     raw.exec(
@@ -325,7 +325,7 @@ describe("D23 operational lifecycle", () => {
       JSON.parse(
         await readFile(join(destination, "maintenance-state.json"), "utf8"),
       ),
-    ).toMatchObject({ state: "migration_failed", admission: "closed" });
+    ).toMatchObject({ state: "restore_open_failed", admission: "closed" });
     const preserved = new Database(join(destination, "hitchlet.sqlite"), {
       readonly: true,
     });
@@ -339,9 +339,8 @@ describe("D23 operational lifecycle", () => {
     }
     const entries = await readdir(destination);
     expect(entries).not.toContain("backups");
-    expect(entries.filter((name) => name.startsWith("upgrade-"))).toEqual([]);
   });
-  it("rejects restoring a same-version unknown non-empty ledger and preserves it without upgrade snapshots", async () => {
+  it("rejects restoring a same-version unknown non-empty ledger and preserves it without creating backups", async () => {
     const dir = await directory();
     const raw = new Database(join(dir, "unknown.sqlite"));
     raw.exec(
@@ -361,7 +360,7 @@ describe("D23 operational lifecycle", () => {
       JSON.parse(
         await readFile(join(destination, "maintenance-state.json"), "utf8"),
       ),
-    ).toMatchObject({ state: "migration_failed", admission: "closed" });
+    ).toMatchObject({ state: "restore_open_failed", admission: "closed" });
     const preserved = new Database(join(destination, "hitchlet.sqlite"), {
       readonly: true,
     });
@@ -375,7 +374,6 @@ describe("D23 operational lifecycle", () => {
     }
     const entries = await readdir(destination);
     expect(entries).not.toContain("backups");
-    expect(entries.filter((name) => name.startsWith("upgrade-"))).toEqual([]);
   });
   it("reports schema version 1 from PRAGMA user_version in maintenance diagnostics", async () => {
     const dir = await directory(),

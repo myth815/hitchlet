@@ -10,8 +10,8 @@
 | README申请与SDK范例 | JSON以AcquireRequest检查；usage.examples.ts编译检查正常接用、续租、保存准备请求及恢复调用 | 通过，示例未实际调用网络 |
 | 编译期回归 | contracts/contracts.typecheck.ts | 47项类型断言、2项预期私有导出错误及使用示例通过；包括固定TTL、存储协议、预留空合同与create必备合同 |
 | 注释与依赖边界 | AST检查JSDoc、模块导入及公开导出 | 201项类型声明及属性/方法具JSDoc；模块无环、全为type-only；公开DTO仅依赖common |
-| schema.sql | 使用本机SQLite 3.51.0在临时目录创建新数据库 | 41张STRICT表成功创建 |
-| 数据约束与示例事务 | 执行verify-schema.cjs | 86项通过；本轮新增保留量单扣、延迟绑定、受控历史删除、终态续租、固定请求与物理快照来源检查 |
+| 设计草案 DDL | 在临时库中创建表 | 当时的草案创建了 41 张 STRICT 表 |
+| 数据约束与示例事务 | 设计阶段的临时数据库检查 | 86 项通过，覆盖保留量、延迟绑定、受控删除、续租与请求冻结 |
 | 文档结构 | 检查代码围栏、21个编号章节、JSON代码块及本目录文件引用 | 通过 |
 | 设计一致性 | 正文、TypeScript、SQLite分别修订后交叉审阅，再复核新增修订 | 本轮审阅未发现剩余阻断开发级问题；Docker的M0–M2不依赖Hyper-V/Tart的D30+工作包 |
 | 关键枚举 | 对比TypeScript联合与SQLite CHECK | Ticket、Lease、镜像、清理、Provider、资源种类、存储协议、电源阶段共8组一致 |
@@ -65,15 +65,9 @@
 
 第二轮额外修正了首次连接登记前尚无runtime ID的发现流程、NAS同IP管理口与数据口的区分、验证实例阻止空闲关机、LocalLeaseGuard完整候选/期限字段，以及初次ready使用expected/proposed Lease版本。续租明细另设有限保留期，并计入SQLite容量估算。
 
-## 重复运行
+## 现行验证入口
 
-在本目录执行，依赖Node.js和PATH中的sqlite3：
-
-```sh
-node verify-schema.cjs
-```
-
-脚本仅在系统临时目录创建数据库和文本报告，不连接真实Portainer、Windows或Mac。临时目录路径在输出中显示。它验证局部约束和示例串行事务；不会将示例事务误称为完整调度器。
+当前数据库验证使用[仓库测试命令](../../README.md)。以下接口骨架检查仅用于复核设计示例。
 
 项目安装TypeScript后，可用标准命令检查接口骨架：
 
@@ -85,7 +79,7 @@ pnpm exec tsc -p tsconfig.json
 
 ## 验证边界
 
-本节仅记录最初设计骨架验证时的边界；后续实现和独立实机验收以[实施记录](../IMPLEMENTATION.md)为权威。当时没有实现或运行控制服务、HTTP API、GUI、Provider或Agent。尚未完成并发worker、完整状态机、真实资源限制、网络可达、离线租约、人的会话和电源动作验收；这些属于README中的开发任务与实机门槛。
+本节仅记录最初设计骨架验证时的边界；实际实现及验证入口见[仓库 README](../../README.md)。当时没有实现或运行控制服务、HTTP API、GUI、Provider或Agent。尚未完成并发worker、完整状态机、真实资源限制、网络可达、离线租约、人的会话和电源动作验收；这些属于README中的开发任务与实机门槛。
 
 本机SQLite 3.51.0用于DDL与约束检查，不作为生产依赖选择。生产要求实际驱动内嵌SQLite使用3.51.3或更新修复版本，或明确验证的修复回移版本；同时验证本地文件系统、WAL、备份恢复和单控制端约束。
 

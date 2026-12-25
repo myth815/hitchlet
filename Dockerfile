@@ -46,6 +46,11 @@ COPY packages/sdk/package.json packages/sdk/package.json
 COPY packages/sqlite/package.json packages/sqlite/package.json
 COPY packages/tickets/package.json packages/tickets/package.json
 COPY packages/tooling/package.json packages/tooling/package.json
+COPY packages/device-remote/package.json packages/device-remote/package.json
+COPY packages/device-session/package.json packages/device-session/package.json
+COPY packages/lease-remote/package.json packages/lease-remote/package.json
+COPY packages/power-control/package.json packages/power-control/package.json
+COPY packages/ticket-admission/package.json packages/ticket-admission/package.json
 COPY vendor/foundation/ vendor/foundation/
 RUN pnpm install --frozen-lockfile
 COPY . .

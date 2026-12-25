@@ -83,7 +83,7 @@ export async function restoreLedger(
     await writeFile(
       join(destination, "maintenance-state.json"),
       JSON.stringify({
-        state: "migration_failed",
+        state: "restore_open_failed",
         admission: "closed",
         preservedLedger: true,
       }),

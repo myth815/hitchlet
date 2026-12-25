@@ -50,16 +50,6 @@ it("initializes the complete current schema directly in an empty directory", asy
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='view'",
       ),
     ).toEqual({ count: 1n });
-    expect(
-      await storage.get(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name='agent_boots'",
-      ),
-    ).toBeUndefined();
-    expect(
-      await storage.get(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name='schema_migrations'",
-      ),
-    ).toBeUndefined();
     expect(await storage.get("PRAGMA user_version")).toEqual({
       user_version: 1n,
     });
@@ -88,11 +78,6 @@ it("initializes the complete current schema directly in an empty directory", asy
     expect(await storage.all("SELECT id,name FROM images")).toEqual([
       { id: "i", name: "image" },
     ]);
-    expect(
-      await storage.get(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name='schema_migrations'",
-      ),
-    ).toBeUndefined();
   } finally {
     await cleanup();
   }
@@ -118,13 +103,6 @@ it("rejects a non-empty unknown database without modifying it", async () => {
       expect(check.prepare("SELECT id FROM foreign_data").all()).toEqual([
         { id: "preserve-me" },
       ]);
-      expect(
-        check
-          .prepare(
-            "SELECT name FROM sqlite_schema WHERE name='schema_migrations'",
-          )
-          .get(),
-      ).toBeUndefined();
       expect(check.pragma("user_version", { simple: true })).toBe(9);
     } finally {
       check.close();
@@ -168,16 +146,18 @@ it("rejects a same-version unknown database without modifying it", async () => {
   }
 });
 
-it("rejects an old unsupported schema version without upgrading it", async () => {
+it("rejects a version mismatch in an initialized ledger without rewriting it", async () => {
   try {
     const dir = await directory();
+    const storage = await keep(await openStorage(dir));
     const file = join(dir, "hitchlet.sqlite");
-    const raw = new Database(file);
-    raw.exec(
-      `CREATE TABLE legacy_records(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
-       INSERT INTO legacy_records VALUES(50,'historical schema');
-       PRAGMA user_version = 50;`,
+    await storage.run(
+      "INSERT INTO images(id,name,created_at_ms) VALUES('i','image',1)",
     );
+    await storage.close();
+    const raw = new Database(file);
+    const version = Number(raw.pragma("user_version", { simple: true })) + 1;
+    raw.pragma(`user_version = ${version}`);
     raw.close();
     const bytes = await readFile(file);
     await expect(openStorage(dir)).rejects.toMatchObject({
@@ -186,10 +166,10 @@ it("rejects an old unsupported schema version without upgrading it", async () =>
     expect((await readFile(file)).equals(bytes)).toBe(true);
     const check = new Database(file, { readonly: true });
     try {
-      expect(
-        check.prepare("SELECT id, value FROM legacy_records").all(),
-      ).toEqual([{ id: 50, value: "historical schema" }]);
-      expect(check.pragma("user_version", { simple: true })).toBe(50);
+      expect(check.prepare("SELECT id, name FROM images").all()).toEqual([
+        { id: "i", name: "image" },
+      ]);
+      expect(check.pragma("user_version", { simple: true })).toBe(version);
     } finally {
       check.close();
     }

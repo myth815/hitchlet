@@ -3,7 +3,7 @@
 2026-11-03 范围修订：用户明确选择 Tart 家庭受信任任务默认 NAT，网络可按需使用，不承诺强网络隔离或强制关闭 IPv6。Softnet 是显式可选能力；§14.2 的默认拒绝和平台网络硬拒绝继续适用于 Docker 与选择 Softnet 的任务，不再作为所有 VM 的前提。现有冻结票据不变，独立身份/资源归属/租约/回收确认保留。实现与启用阻塞见 [Tart 网络模式](../TART-NETWORK.md)。
 
 
-版本：1.3｜更新：2026-10-20｜状态：Docker M2 已实现并完成部署组合验收；VM、云与实际电源控制按明确后置范围保留设计。当前责任与权威索引见[仓库README](../../README.md#当前架构与权威索引)，实际证据见[Docker验收](../DOCKER-ACCEPTANCE.md)。
+本文记录设计决策和历史计划。实际实现及开发入口见[仓库 README](../../README.md#当前架构与权威索引)，运行方法见[运行手册](../runbook.md)。
 
 本系统以 Ticket 为入口，向消费者按需交付隔离的容器或虚拟机，负责资源预留、环境准备、续租、回收，以及机器的人机共用和节能策略。它可以独立于 OpenClaw 部署。Agent、开发工具、媒体处理程序和人工使用者均是消费者；调度器不理解它们的业务。
 
@@ -15,14 +15,14 @@
 | --- | --- |
 | [README.md](README.md) | 需求、领域边界、行为合同、模块接口、异常处理、GUI、开发任务和验收标准；可独立阅读 |
 | [contracts.ts](contracts.ts) | TypeScript 总索引；具体合同按公开 DTO、内部模型、服务、Provider 与 Agent 分模块，不包含运行实现 |
-| [contracts/README.md](contracts/README.md) | 接口分层、默认值、调用约定、设计取舍和v1.1迁移说明；消费者从[public.ts](contracts/public.ts)开始 |
+| [contracts/README.md](contracts/README.md) | 接口分层、默认值、调用约定、设计取舍；消费者从[public.ts](contracts/public.ts)开始 |
 | [contracts/usage.examples.ts](contracts/usage.examples.ts) | 简洁 SDK 的申请、接用、续租与明确归还示例，仅作编译校验 |
 | [contracts/contracts.typecheck.ts](contracts/contracts.typecheck.ts) | 编译期边界回归：公开字段、互斥状态、运行时身份及命令/结果关联 |
-| [schema.sql](schema.sql) | 可执行的 SQLite 初始数据模型；迁移和跨表工作流约束仍需按本文实现 |
-| [verify-schema.cjs](verify-schema.cjs) | 用临时数据库重复验证DDL、关键约束和示例记账事务；只依赖Node与sqlite3命令 |
+| [SQLite 结构](../../packages/sqlite/src/schema.sql) | 运行时使用的唯一 DDL |
+| [初始化测试](../../packages/sqlite/test/initialization.test.ts) | 通过实际 Worker 验证新库、复开和失败回滚 |
 | [VERIFICATION.md](VERIFICATION.md) | 本次设计交付的校验方法、结果和未覆盖范围 |
 
-正文规定行为；当前公开与管理DTO以 packages/contracts 运行时schema为权威，SDK、GUI与OpenAPI复用它们。实际SQLite升级以 packages/sqlite/src/migrations 为权威；本目录DDL保留初始模型校验，内部设计接口不能当作逐列ORM映射，冻结合同、manifest、观测及操作结果使用既有JSON列。本文的超时、额度和性能数字是**设计默认或容量估算**，不是已实测的设备能力。文中 v1 指协议与行为基线，具体在哪个发布阶段实现以第19节为准；VM设计先保留，不要求当前编码。
+公开与管理 DTO 由 `packages/contracts` 定义。SDK、GUI 与 OpenAPI 复用这些定义。数据库初始化、打开及恢复行为见 [SQLite 说明](../../packages/sqlite/README.md)。文中的容量和性能估算仅用于设计讨论。
 
 `siteId` 是安装内逻辑键，默认值为 `local`；也可使用管理员登记的非空字符串。它不代表独立 Site 实体或 UUID。
 
@@ -95,7 +95,7 @@ Portainer 管理的是已经存在的 Docker Engine；它不负责启动 Windows
 | --- | --- | --- |
 | 运行时 | Node.js 24 LTS，TypeScript | 开工锁定具体补丁；`strict`、`noUncheckedIndexedAccess`、`exactOptionalPropertyTypes`；不用 Python/Go 写自有服务 |
 | HTTP | Fastify；Zod 运行时 Schema | OpenAPI 和 SDK 从 Schema 生成；拒绝未知写入字段；统一错误、分页、鉴权与幂等中间件 |
-| 数据 | SQLite + better-sqlite3 | 专用数据库 worker 串行执行短事务，避免同步 I/O 阻塞 HTTP 主循环；显式 SQL migration，不要求 ORM |
+| 数据 | SQLite + better-sqlite3 | 专用数据库 worker 串行执行短事务，避免同步 I/O 阻塞 HTTP 主循环；使用显式 SQL，不要求 ORM |
 | GUI | React + Vite + TypeScript | 与 API 同源发布；查询缓存和 SSE 刷新；不直接访问数据库/厂商管理口 |
 | 测试 | Vitest + 真实 SQLite + Playwright | 可控时钟、故障 Provider、契约测试和真实硬件验收分层 |
 | 打包 | pnpm workspace；一个控制服务镜像；按实际宿主发布Agent | 首发只实现当前Docker宿主需要的平台；Windows/macOS与VM按需加入；版本固定，服务不依赖交互shell |
@@ -460,7 +460,7 @@ Mac Host Agent以固定服务身份通过 `spawn(executable, argv, {shell:false}
 
 ### 12.1 Agent协议和服务边界
 
-D20已实现字段以 `packages/contracts/src/host-agent.ts` 和 `host-observation.ts` 的运行时schema为唯一权威；[原生Host部署和恢复说明](../../apps/runtime-agent/HOST.md)列出配对、boot/session CAS、撤销重配、过期语义和逐OS边界。物理Host与D10b网络Runtime保留同一Agent概念、不同凭据和独立入口；此阶段没有VM/电源动作或离线守卫ACK。
+D20已实现字段以 `packages/contracts/src/host-agent.ts` 和 `host-observation.ts` 的运行时schema为唯一权威；[设备服务说明](../../apps/device-agent/README.md)列出配对、boot/session CAS、撤销重配、过期语义和逐OS边界。物理Host与D10b网络Runtime保留同一Agent概念、不同凭据和独立入口；此阶段没有VM/电源动作或离线守卫ACK。
 
 D20物理Host观测使用出站HTTPS心跳（默认10秒，完整请求总截止15秒），不运行命令长轮询；后置VM/电源命令保留出站TLS长轮询设计，默认最多等待25秒。管理员先生成短期单次配对码，Agent注册后得到独立可轮换凭据，控制端保存哈希。登记成功仍需能力验证才准入；GUI管理员登录与Agent身份分开。
 
@@ -487,7 +487,7 @@ D20物理Host观测使用出站HTTPS心跳（默认10秒，完整请求总截止
 
 后置命令字段至少有 `commandId/operationId/controllerEpoch/machineEpoch/allocationId?/generation?/leaseVersion?/deadline/argumentsHash`。届时本地持久日志保存回执、资源manifest和撤销墓碑；与控制账本职责不同，不需要独立数据库服务。执行前核对身份/代次/截止/白名单，动作后持久回执；重启先inventory再接收危险动作。这些执行日志与动作不属于D20只读Host服务。
 
-D20开机监督分别使用Linux systemd、Windows任务计划程序服务的AtStartup任务、macOS LaunchDaemon；配置和安装步骤见[HOST.md](../../apps/runtime-agent/HOST.md)。Node入口不能直接注册为Windows SCM服务。二进制、脚本路径和目录ACL由管理员固定；禁止普通消费者提供可执行程序路径、PowerShell源码、启动任务/服务名或宿主路径。D20升级保留Host身份配置，启动后重新取得受栅栏保护的boot；后置执行型Agent升级仍需先drain并保留日志、重新对账。
+D20开机监督分别使用Linux systemd、Windows任务计划程序服务的AtStartup任务、macOS LaunchDaemon；配置和安装步骤见[设备服务说明](../../apps/device-agent/README.md)。Node入口不能直接注册为Windows SCM服务。二进制、脚本路径和目录ACL由管理员固定；禁止普通消费者提供可执行程序路径、PowerShell源码、启动任务/服务名或宿主路径。D20升级保留Host身份配置，启动后重新取得受栅栏保护的boot；后置执行型Agent升级仍需先drain并保留日志、重新对账。
 
 ### 12.2 Linux Docker底座
 
@@ -561,7 +561,7 @@ Portainer/宿主管理身份从不发给消费者。控制面secret在本地加�
 
 ## 15. 数据模型和一致性实现要求
 
-完整起始DDL见 [schema.sql](schema.sql)。结构化列保存身份、关系、状态、截止时间和索引键；请求合同、能力报告、策略、manifest细节使用带`json_valid`的版本化JSON，并在应用边界验证。大文件、镜像层、业务输出不入库。DDL表达完整目标模型；Docker阶段可以只实现对应功能并将其整理为增量migration，不因预留VM字段/枚举而提前实现VM驱动。
+实际 DDL 见 [SQLite 结构](../../packages/sqlite/src/schema.sql)。结构化列保存身份、关系、状态、截止时间和索引键。请求合同、能力报告、策略及 manifest 细节使用带 `json_valid` 的 JSON，并在应用边界验证。大文件、镜像层和业务输出不入库。
 
 关键关系：Machine→Node/CapacityPool；RuntimeIdentity→Connection/Revision及Node/Allocation；Ticket→唯一tenant Allocation→Lease/Renewal/ManagedResource；ImageValidationRun→唯一validation Allocation；infrastructure Allocation→子Node/子Pool；Profile→不可变Revision→接受授权→内部ResolvedProvisionContract；ImageVersion→Artifact→Allocation；所有外部动作关联带version的Operation。保留FK/唯一约束，不用JSON掩盖需要关联查询的关键ID。
 
@@ -578,7 +578,7 @@ Portainer/宿主管理身份从不发给消费者。控制面secret在本地加�
 
 Docker 的每次原生 network、volume、container 创建，在 HTTP 请求之前把固定名称、请求摘要和 `unknown` 意图写入原 provision Operation 的 `result_json.createEffects`。同一未知意图不能重新发送；按完整 ownership、名称和冻结合同读回对象后才结算。控制器崩溃、连接超时和暂时的空 inventory 都不能证明远端创建已经结束。清理先收编迟到对象，未决意图存在时继续保留 Claim，不先删除其依赖。旧账本中已经尝试但没有这一日志的操作同样保守处理；没有可靠终结证据时进入人工核实，不能为了自动闭环猜测成功、重启 Docker 或释放容量。这里复用现有 Operation JSON，不增加独立任务框架。
 
-准备和 ready 实时核对原连接修订绑定的 Engine 与 Docker/Portainer 版本；发布前再执行实时 probe，并在原发布 CAS 内重核报告、能力、合同和依赖修订。版本变化阻止沿用旧验证报告，不阻止同一 Engine 上的安全回收。成功测试证据和完成后的验证报告由迁移约束保持不可变；测试通过而清理未完仍不能发布。
+准备和 ready 实时核对原连接修订绑定的 Engine 与 Docker/Portainer 版本；发布前再执行实时 probe，并在原发布 CAS 内重核报告、能力、合同和依赖修订。版本变化阻止沿用旧验证报告，不阻止同一 Engine 上的安全回收。成功测试证据和完成后的验证报告由数据库约束保持不可变；测试通过而清理未完仍不能发布。
 
 SQL负责FK、枚举、非负、唯一一票实例等局部不变量；池额度SUM、依赖无环、资源归属一致、相互状态转换必须在应用事务中实现，并用真实SQLite测试。所有并发更新带实体version条件；0行更新先重读，不能当成功。数据库事务内禁止网络调用、VM启动、镜像下载或通知。
 
@@ -586,7 +586,7 @@ Event本身是持久通知源；SSE从Event读取，不需要额外消息队列�
 
 ## 16. 部署、维护与数据保留
 
-控制服务一个容器，数据卷例如 `/var/lib/compute-control`；应用以非root运行，不挂宿主Docker socket。SQLite写入仅由数据库worker持有；图形界面、代理和外部工具全部走API。生产启动顺序：配置校验→获取单实例锁→版本/磁盘检查→迁移→恢复对账→按Node开放准入。
+控制服务一个容器，数据卷例如 `/var/lib/compute-control`；应用以非root运行，不挂宿主Docker socket。SQLite写入仅由数据库worker持有；图形界面、代理和外部工具全部走API。生产启动顺序：配置校验→获取单实例锁→结构与磁盘检查→空库初始化或复开→恢复对账→按Node开放准入。
 
 关闭服务时先停止新申请/操作领取，再等待有限时间的短事务/回执落库；长期操作标记可恢复，不阻塞无限关机。已有租约不能因控制服务升级就假定释放。
 
@@ -609,7 +609,7 @@ D23实现边界：Runtime Agent只读取固定local/NFS/SMB预挂载事实与实
 
 备份使用SQLite online backup API生成一致性文件，校验成功后再复制到NAS；不直接复制活跃`.db`忽略WAL。[SQLite备份API](https://www.sqlite.org/backup.html) 初期恢复目标：日备份RPO≤24小时、操作手册演练RTO≤1小时，均为待验收目标；旧账本恢复的资源状态仍须与真实后端核对。
 
-恢复步骤：停旧端并撤销其控制凭据→保留故障库→恢复一致性备份/独立secret→检查migration与integrity/FK→重新取得Agent控制权→全Node对账/隔离未知→管理员确认后开放准入。禁止GUI在线覆盖当前数据库。升级前备份；迁移失败停在维护态，不带半套schema继续跑。
+恢复步骤：停旧端并撤销其控制凭据→保留故障库→在独立目录恢复一致性备份和匹配的凭据→核验结构、完整性和外键→重新取得 Agent 控制权→核实节点及资源→管理员确认后开放准入。恢复失败时保留副本并关闭准入。
 
 空间低水位先停新增/预热并回收安全缓存、压缩保留日志，保留回收通路；配置磁盘告警阈值与预留空间，不能依赖“等磁盘写满再处理”。诊断包脱敏，不含token、私钥、原始人的会话详情和NAS凭据。
 
@@ -625,7 +625,7 @@ compute-service/
       main.ts                      # 配置加载、数据库迁移、进程单实例、优雅停止
       app.ts                       # HTTP、认证、中间件、静态 GUI 与事件流
       domain/                      # 纯规则与状态机，先不拆npm包
-      database/                    # migrations/repositories和短事务
+      database/                    # SQLite 适配器与短事务
       providers/{simulator,portainer}/ # 当前实现；VM驱动按需后置
       modules/
         consumers/                 # 消费者、凭据、配额、可用镜像/节点范围
@@ -744,7 +744,7 @@ M2 前置最小 Host Agent 观测；共享宿主必须经过人的使用、余�
 | D40 / D25＋出现相关需求 | Tart 能力 PoC：Apple Silicon 架构、版本/宿主兼容、服务账户与登录上下文、macOS/Linux 模板、网络和入口 | 实际机器验证重启后无人交互能否启动；若不能必须显示 requiresInteractiveSession 并阻止承诺自动恢复；不能静默登录人的账户绕过问题 |
 | D41 / D40 | Tart provider 契约实现；模板克隆与身份隔离、资源限制、readiness、连接、销毁与对账 | macOS 和 Linux VM 分别完整租用；模板/缓存可复用而租客磁盘独立；架构错误拒绝；创建/删除中断后无双重环境或容量泄露 |
 | D42 / D41,D21,D22a＋底座管理需求 | Mac Linux 基础 VM；Portainer Node 自动关联；底座复用/停止；Mac 会话、睡眠/唤醒能力矩阵 | 与 D32 同组依赖账本用例通过；明确 sleep wake 与断电冷启动不同；不支持的冷启动不进入自动路径；随后该机器可开展 D22b，D42不依赖D22b |
-| D50 / 当次完成的D31或D41；涉及底座再含D32或D42 | 新 VM 后端发布回归：契约、故障恢复、权限/凭据/临时盘隔离、SQLite迁移与Docker不回归；测试已部署的后端组合 | 只需对本次实际新增能力验收，不要求另一个未开发VM后端；Docker旧客户端/数据/备份流程继续可用；新后端未知状态不阻塞健康Docker Node |
+| D50 / 当次完成的D31或D41；涉及底座再含D32或D42 | 新 VM 后端发布回归：契约、故障恢复、权限/凭据/临时盘隔离、SQLite 事务与 Docker 回归；测试已部署的后端组合 | 只需对本次实际新增能力验收，不要求另一个未开发VM后端；Docker旧客户端/数据/备份流程继续可用；新后端未知状态不阻塞健康Docker Node |
 | D51 / 当次D50 | 新后端的 GUI 能力展示、接入/模板制作/升级与故障手册、实际硬件发布证据 | 按选定范围完成 M3 或 M4；若未实现底座管理，明确仅租客VM可用，不把整阶段标为所有能力齐备；不作为Docker正式交付门槛 |
 
 #### D25：正式 Docker 发布验收记录与节点承诺
@@ -903,6 +903,6 @@ v1.3最小输入只需image、resources和networkProfileId，其余字段可按[
 
 每个任务的证据至少记录版本/架构、测试前提、执行方法、预期与实际结果、日志引用、日期和限制。模拟结果标simulated，实机结果标hardware；能力报告可追溯到证据ID。硬件更换、OS/Provider重大升级或网络模式改变后，对关联能力重新验证。
 
-对外API采用/v1；增加可选字段可兼容，删除字段/修改状态语义需新版本或显式迁移。文档、运行时Schema、SQLite migration、SDK及GUI在同一变更中更新。新增后端须实现统一Provider与契约测试；新增业务消费者只实现客户端接入，不向调度器添加业务特判。
+对外API采用/v1；增加可选字段可兼容，删除字段/修改状态语义需新版本或显式迁移。文档、运行时Schema、SQLite 结构、SDK及GUI在同一变更中更新。新增后端须实现统一Provider与契约测试；新增业务消费者只实现客户端接入，不向调度器添加业务特判。
 
 D00–D25已完成当前已验证部署组合的Docker交付，具体结果及未承诺能力见[验收记录](../DOCKER-ACCEPTANCE.md)。Hyper-V/Tart保持本文设计与类型扩展点，出现需求再启动对应任务。

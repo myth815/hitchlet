@@ -1,6 +1,6 @@
 # Hitchlet 实施与验收记录
 
-> 2026-12-11 电源功能已切换到 [Environment 电源与策略](ENVIRONMENT-POWER.md)。以下早期批次描述仅作历史记录。安装、配置及验收以新文档为准。
+> 本文归档各批次当时的实施范围和验收证据。现行开发入口见[仓库 README](../README.md)，安装与配置见[运行手册](runbook.md)，电源操作见[电源与策略](ENVIRONMENT-POWER.md)。
 
 2026-11-02 接续更新：review 四修及相邻收尾已完成于 `c7d665a`；用户随后选择优先 Tart。Tart 同账本生命周期、可信 Runtime 通道、固定 guest 初始化/SSH、管理发现/资格/验证发布与租客 VM 选择已进入源码/受控验证阶段；原生 VM 网络计划/Softnet 读回回收及 server composition 已有受控源码；真实资格、观测与恢复边界尚未验收，生产 Tart 启动保持关闭，当前范围与未验证项见 [Tart 驱动说明](TART-DRIVER.md)。下文 D00–D25 的 Docker 批次与后置 VM 描述保留为该阶段历史，不能据此将 Tart 标为已可租用。
 
@@ -74,7 +74,7 @@ D01/D02 基础已提交为 `a363d8e` 并同步公开仓库。D03 的首个 Luna 
 
 D03 当前差异覆盖纯 Ticket/租期/容量规则、持久目录解析与 AcceptedAcquireRequest 冻结、消费者范围幂等、节点/制品/已验证能力筛选、SQLite 原子预留与版本/配额/池预算重检，以及一次性 provision contract 绑定和取消竞态。SQLite 适配集中于 controller 的 `SQLiteTicketStore`；应用层负责校验、冻结、筛选与编排。`local_only` 受理和预留均排除 cloud 来源机器；Node 的 `supportedAccess` 与 Artifact recipe 的 `accessProtocols` 都必须匹配请求。CPU、内存、网络执行要求 verified；要求临时盘硬限制时 `scratchHardLimit` 也必须 verified；GPU/加速器未支持时明确拒绝。子池仅在基础 infrastructure Allocation 仍运行且已提交父 Claim 覆盖子池总预算时可预留。离线候选仅在持久 PowerPolicy、能力、最新观测及匹配的停机操作/回执/安全唤醒证据满足条件时可预留；D03 不执行唤醒或 Provider 操作。
 
-Node 24.22.0 / pnpm 10.28.2 最终检查：`pnpm typecheck` 通过；`pnpm test` 通过（contracts 8、controller 44、SDK 3、GUI 2，共 57）；`pnpm build` 通过并复制当时的初始 `docs/design/schema.sql`；`pnpm format:check` 与 `git diff --check` 通过。D05 后运行 migration 权威改为 `apps/backend/src/persistence/migrations/`，`docs/design/schema.sql` 是当前完整 schema 快照。Controller 测试使用真实迁移 SQLite worker 与固定时钟，覆盖末份容量/并发幂等/两类消费者配额竞态、draining 排队、verified 硬能力与过期时间、加速器拒绝、local/cloud 边界、连接协议交集、root-child 预算和已停止父分配、reserve 事务回滚、unknown/quarantined claim、离线有证据预留后健康上线绑定、取消/换绑与版本 fencing。以上是 D03 实现测试，不证明 HTTP/鉴权/OpenAPI、Simulator、Provider/VM 或真实机器电源能力；M0/M1/M2 仍未完成。
+Node 24.22.0 / pnpm 10.28.2 最终检查：`pnpm typecheck` 通过；`pnpm test` 通过（contracts 8、controller 44、SDK 3、GUI 2，共 57）；`pnpm build` 通过并复制当时的设计 DDL；`pnpm format:check` 与 `git diff --check` 通过。当时的实现使用独立的迁移目录。Controller 测试使用真实迁移 SQLite worker 与固定时钟，覆盖末份容量/并发幂等/两类消费者配额竞态、draining 排队、verified 硬能力与过期时间、加速器拒绝、local/cloud 边界、连接协议交集、root-child 预算和已停止父分配、reserve 事务回滚、unknown/quarantined claim、离线有证据预留后健康上线绑定、取消/换绑与版本 fencing。以上是 D03 实现测试，不证明 HTTP/鉴权/OpenAPI、Simulator、Provider/VM 或真实机器电源能力；M0/M1/M2 仍未完成。
 
 主审独立复现最初5项反向验收失败，退回同一 Luna / high 修正；同时关闭本地范围、连接协议和父分配有效性缺口。最终由主智能体独立执行上述全部门禁，57项通过，原设计类型示例和86项SQL检查亦通过。D03放行的是尚未暴露HTTP的应用/账本模块；后续 D04 将预留与持久执行意图原子关联，并在调用执行端前写入意图。D04主审证据见下。
 
@@ -82,7 +82,7 @@ Node 24.22.0 / pnpm 10.28.2 最终检查：`pnpm typecheck` 通过；`pnpm test`
 
 D04 仅覆盖持久执行、恢复、清理和显式 Simulator；未进入 D05。预留事务一并写入 provision Operation intent；固定首次终止原因、撤销待决续租并增加 controlVersion，同事务写 cleanup intent。应用编排与 SQLiteOperationStore 分开；执行端口携带固定 artifact、资源及完整冻结网络/storage 授权语义。Simulator 的资源文件和逐操作 journal 位于控制账本以外的独立目录；每项外部对象写入后立即记录 SQLite receipt。启动时先增加 controller epoch、对账与恢复，再开启定时扫描。超时及 worker lease 过期后先 inspect，不作为外部动作已结束的证明。
 
-Node 24.22.0 / pnpm 10.28.2 最终复验：`pnpm typecheck`、`pnpm test`（contracts 8、SDK 3、controller 62、GUI 2，共 75）、`pnpm build`、`pnpm format:check` 通过；原设计 TypeScript contracts/examples 检查与 `node docs/design/verify-schema.cjs` 通过（86 项，41 张表）。实现未新增 schema 表或迁移；运行测试使用真实 SQLite worker、固定时钟并重建 controller/Simulator。
+Node 24.22.0 / pnpm 10.28.2 最终复验：`pnpm typecheck`、`pnpm test`（contracts 8、SDK 3、controller 62、GUI 2，共 75）、`pnpm build`、`pnpm format:check` 通过；原设计 TypeScript contracts/examples 检查与设计阶段的数据库约束检查 通过（86 项，41 张表）。实现未新增 schema 表或迁移；运行测试使用真实 SQLite worker、固定时钟并重建 controller/Simulator。
 
 Controller D04 测试覆盖 queued→reserved→provisioning→ready→终止清理、创建回执丢失及逐对象 receipt 丢失恢复、部分创建伴生资源逐项回收、删除失败保留容量并续接、错误 runtime identity/不完整 inventory 保持 unknown、取消或 deadline 边界下迟到创建/ready 不复活、worker lease 过期与旧 CAS、最终清理 DB 事务失败、两票隔离及 NAS reference 仅解绑。显式 Simulator 测试验证 `portainer` 和缺省 `unconfigured` Node 均不被模拟执行，要求硬 scratch 时完整 `ResourceContract` 传入执行端并校验实际 `EffectiveResources`；耗尽 cleanup 后低频 inspect 保留 Claim，带原因的内部 retry 可恢复。另以显式 Simulator 配置运行 `pnpm dev`：实际修改源码触发编译并重启 controller，loopback `/healthz` 两次返回 200；Ctrl-C 后重新打开同一 SQLite 数据目录成功（controller epoch=3），证明锁已释放。该 smoke 不证明 API 租用端点。
 
@@ -98,7 +98,7 @@ D04已通过主审。主智能体独立复现模拟模式隔离、完整资源�
 
 初始化命令显式创建空 Simulator 安装，拒绝重置已有账本，分别一次性显示 sample consumer 与初始 admin bearer。服务恢复账本后开启调度、续租裁决、到期与清理。只有绑定当前 installation 且身份和连接均确认为 Simulator 的 fixture 才刷新模拟观测及能力有效期，跨120秒/1小时仍可继续试用；真实或未配置 Node 不被刷新。默认执行模式 disabled。运行步骤和本地 GUI 静态目录见 [M0 手册](runbook.md)。
 
-SQLite 迁移001保留已公开 D04 的原始字节；新增迁移002，以明确外键把 GUI session 关联来源 credential。升级保留 Consumer、Ticket、Event 和迁移账本，旧来源为空的 session 失效。运行迁移权威位于 controller/src/storage/migrations；设计 schema.sql 是当前 v2 完整快照。会话为 HttpOnly/SameSite cookie，写入要求 CSRF；来源 bearer 吊销/过期或 Consumer 停用也使会话失效。SSE 会重新验证身份，logout 与服务关闭均能终止流。
+SQLite 迁移001保留已公开 D04 的原始字节；新增迁移002，以明确外键把 GUI session 关联来源 credential。升级保留 Consumer、Ticket、Event 和迁移账本，旧来源为空的 session 失效。该轮验收使用当时的迁移目录和设计快照。会话为 HttpOnly/SameSite cookie，写入要求 CSRF；来源 bearer 吊销/过期或 Consumer 停用也使会话失效。SSE 会重新验证身份，logout 与服务关闭均能终止流。
 
 中文响应式 GUI 实现授权镜像、Ticket 列表/详情/分页、显式申请/接用/续租/领取访问材料/取消/确认归还，以及原请求恢复。打开详情与轮询不会自动接用或延期；退出也不归还票据。写入前由 SDK onPrepared 保存原命令；每个 consumer 在当前 tab 的 sessionStorage 保留最多8个未决命令，满额拒绝新发送，不驱逐旧记录；SDK 共享 schema 验证后原键原体恢复。token 不保存；访问材料仅在内存短暂显示，退出、详情变化或终止时清除。Simulator 和离线租约不受支持均明确显示。
 
@@ -234,7 +234,7 @@ M1稳定提交`05199e8`已推送。D20按默认Luna/low启动；子智能体只�
 开发自验（Node 24.22.0 / pnpm 10.28.2）：
 
 - `pnpm typecheck`、`pnpm build`、`pnpm format:check`、`git diff --check` 通过；`pnpm exec tsc -p docs/design/tsconfig.json` 通过。设计类型检查已显式用 Bundler 解析共享 schema 的既有 zod 依赖，不复制 Host 字段维持旧 Classic 命令。
-- `node docs/design/verify-schema.cjs` 86 项通过、42 张表。它仍仅证明设计 SQL/示例事务，不替代实现测试。
+- 设计阶段的数据库约束检查 86 项通过、42 张表。它仍仅证明设计 SQL/示例事务，不替代实现测试。
 - contracts 16 项、D20 controller Host 7 项、runtime-agent 37 项单独执行通过；其中 D20 新增 23 项测试（会话合同 5、真实 SQLite/HTTP 7、OS fixtures/出站生命周期/真实临时 HTTPS 11）。SQLite 覆盖持久重开、旧凭据/旧 epoch/历史 boot、并发启动/并发快照、撤销提交竞态、重复幂等不延龄、乱序/时间回退、配对过期与身份/OS/架构绑定。HTTPS 测试验证证书、拒绝重定向/跨 origin、持续滴流也触发总截止。
 - 全量 `pnpm test` 两次被既有 SDK 日期 fixture 阻断：client.test.ts 的 decisionDeadline 固定为 2026-10-20T00:01Z，却未注入时钟，真实时间已越过；串行复验 controller 174/175 通过，既有 SSE 关闭测试单次 read 读到缓冲数据而 done=false。两者已报告主审，不能据此声称全量已通过；本子任务未修改 SDK 或 SSE 实现。
 
@@ -442,7 +442,7 @@ high同样明确无法胜任并停止。实际缺口包括Docker管理总览、�
 
 ### D24 实现冻结待独立验收（2026-10-20）
 
-Sol 接续完整 D24，交付 Docker 管理工作台、必要管理 API/SDK、授权申请向导和独立安装/故障文档。GUI 按 Ticket、后端/Node、profile、防护基线、消费者、镜像和维护职责分组件；不把配置堆入原 AdminPanel，也不增加通用表单框架。公开运行时协议和 DTO 统一在 contracts，SDK 复用 schema，HTTP 调用具体应用用例和 SQLite adapter。复用既有授权 JSON、Operation、audit 和 idempotency 表，没有新迁移；001–007 及设计 schema.sql 原字节未改。
+Sol 接续完整 D24，交付 Docker 管理工作台、必要管理 API/SDK、授权申请向导和独立安装/故障文档。GUI 按 Ticket、后端/Node、profile、防护基线、消费者、镜像和维护职责分组件；不把配置堆入原 AdminPanel，也不增加通用表单框架。公开运行时协议和 DTO 统一在 contracts，SDK 复用 schema，HTTP 调用具体应用用例和 SQLite adapter。复用既有授权 JSON、Operation、audit 和 idempotency 表，没有新迁移；001–007 及当时的设计 DDL 原字节未改。
 
 - 管理总览按当前 actor 范围统计完整 Ticket 集合，显示容量账本、观测新鲜度、Host/电源事实及问题跳转。Ticket 筛选、分页安全导出、原操作/事件和授权撤销/清理重试保留删除查实与 Claim 不变量。时间线只投影安全字段并显示操作者/理由，不返回原始 intent/result 或访问材料。
 - 连接登记、真实探测、原操作恢复、同 runtime 修订激活，Machine 保守预算、Node/runtime 固定 secret refs、network/storage 创建与修订，以及平台管理网段防护基线均有结构化管理入口。CLI 秘密导入、Agent 部署、真实身份与能力报告仍是可信前置；GUI 不能勾选或手填伪造 verified。保护规则放宽需先完成实际清理。
@@ -477,7 +477,7 @@ Node24.19/pnpm10下GUI32/32通过，全仓 typecheck/build/format/diff门禁执�
 
 主审浏览器确认同层key/SSE修订后管理员Ticket与时间线正常、持续轮询只有一个事件提示；后端登记页暴露官方init-simulator的合成连接不符合真实Portainer证据投影。此轮只在真实连接目录排除同时具有 simulator://local endpoint、simulator environment和executionMode=simulator的完整种子标记；保留数据库中的模拟执行绑定、无revision的真实连接和真实Portainer schema严格校验，不把种子当成已验证Engine，也不要求改SQL。GUI明确合成连接不列入真实Portainer；同步更正已有验证挂载文案和destroy政策名称/关联注释，无新功能。
 
-新增两项回归：实际官方init CLI→临时SQLite→HTTP连接GET200空目录→SDK inventory.connections空目录，并经SDK正常登记disabled/unknown且power disabled的Machine；InventorySetup经实际SDK读取空真实连接目录仍可填写和提交结构化禁用Machine。前者验证真实应用/API，后者使用协议响应fixture，不声称真实浏览器已复验。管理14/14、GUI管理6/6及全部GUI33/33通过。Node24.19/pnpm10未排除全仓412项中397通过，其余仍仅原loopback EPERM：controller3失败/10跳过、Runtime2跳过及对应套件报错，命令exit1。全仓typecheck/build/format/diff通过，001–007与设计schema.sql未改。日志 `/private/tmp/hitchlet-d24-m0-connection-{management,gui,all-tests,type,build,format-check}.log`。源码/dist重新冻结，等待主审同模块复验。
+新增两项回归：实际官方init CLI→临时SQLite→HTTP连接GET200空目录→SDK inventory.connections空目录，并经SDK正常登记disabled/unknown且power disabled的Machine；InventorySetup经实际SDK读取空真实连接目录仍可填写和提交结构化禁用Machine。前者验证真实应用/API，后者使用协议响应fixture，不声称真实浏览器已复验。管理14/14、GUI管理6/6及全部GUI33/33通过。Node24.19/pnpm10未排除全仓412项中397通过，其余仍仅原loopback EPERM：controller3失败/10跳过、Runtime2跳过及对应套件报错，命令exit1。全仓typecheck/build/format/diff通过，001–007与当时的设计 DDL未改。日志 `/private/tmp/hitchlet-d24-m0-connection-{management,gui,all-tests,type,build,format-check}.log`。源码/dist重新冻结，等待主审同模块复验。
 
 ### D24 Node 能力取证回执 hash 合同修订（2026-10-20，待主审真实 HTTP 复验）
 
@@ -489,7 +489,7 @@ Node24.19/pnpm10未排除完整414项中398通过；新真实HTTP分支同样因
 
 ### D24 独立验收放行（2026-10-20）
 
-主审在最终冻结源码独立执行 Node24.22.0 / pnpm10.28.2 全量检查：contracts22、Runtime50、SDK29、controller280、GUI33，共414/414通过，无失败或跳过。严格类型、完整构建、格式、diff、设计接口和SQLite86项/43表通过；001–007迁移与设计schema.sql未改。真实loopback回归确认裸hex取证回执通过SDK解析及同键恢复。已知真实凭据/Host身份扫描零匹配。
+主审在最终冻结源码独立执行 Node24.22.0 / pnpm10.28.2 全量检查：contracts22、Runtime50、SDK29、controller280、GUI33，共414/414通过，无失败或跳过。严格类型、完整构建、格式、diff、设计接口和SQLite86项/43表通过；001–007迁移与当时的设计 DDL未改。真实loopback回归确认裸hex取证回执通过SDK解析及同键恢复。已知真实凭据/Host身份扫描零匹配。
 
 从没有原node_modules/dist/.git的临时源码副本执行frozen-lockfile安装、构建、初始化并用安装后的SDK在真实HTTP完成M0申请/接用/归还。正式Dockerfile也从最终源码构建，在独立持久卷以UID1000运行，GUI与SQLite以及安装后SDK闭环通过；容器安装的M0不当作租客Docker证据。实际浏览器完成消费者目录/预览/申请/claim/renew、管理总览与各页、禁用Machine登记、断线只读及恢复；独立SDK负责实际归还。浏览器暴露的重复SSE key耗尽连接及Simulator合成后端目录422均已修复并复验。
 
@@ -507,7 +507,7 @@ D25实现将能力报告与正式共享Host准入明确分开：能力报告用�
 
 ### D25 独立验收放行与 M2 完成（2026-10-20）
 
-D25由Luna/high在固定完整范围实现，经主审反馈修订并独立验收，无须切换Sol。最终Node24.22.0 / pnpm10.28.2全仓418/418通过（contracts22、Runtime50、SDK29、controller284、GUI33），无失败或跳过；严格类型、构建、格式、diff和设计接口/SQLite86项43表检查通过。001–007迁移及设计schema.sql原字节未改；新增能力有效期/精确身份仍保存在现有Node JSON，没有并行数据库或发布框架。已知真实凭据及Host身份扫描零匹配。
+D25由Luna/high在固定完整范围实现，经主审反馈修订并独立验收，无须切换Sol。最终Node24.22.0 / pnpm10.28.2全仓418/418通过（contracts22、Runtime50、SDK29、controller284、GUI33），无失败或跳过；严格类型、构建、格式、diff和设计接口/SQLite86项43表检查通过。001–007迁移及当时的设计 DDL原字节未改；新增能力有效期/精确身份仍保存在现有Node JSON，没有并行数据库或发布框架。已知真实凭据及Host身份扫描零匹配。
 
 正式准入复用现有模式API和纯领域规则；能力报告默认为原一小时，可显式1小时至30天，从checkedAt固定计算且不由心跳延期。提升必须通过当前能力/Runtime身份/修订、Host认证和策略，事务内同时比较Machine完整输入与连接身份；报告更新保留原observed_host，避免临时退回人工路径。实际浏览器另发现总览对Node误用Host30秒窗口，最终抽取同一严格120秒Node判断，覆盖45秒有效、120秒/未来/缺失无效的API/SDK与真实SQLite准入反例；Host30秒协议不变。
 

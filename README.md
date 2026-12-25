@@ -10,7 +10,7 @@ Hitchlet 将闲置计算资源变成可申请、可归还的临时环境。Agent
 
 ## OCI 制品源
 
-管理员在「Hitchlet 根节点 → 配置」设置团队私有 Registry 的 URL、用户名和密码，并验证目录读取权限。控制器加密保存凭据。首次部署或从旧的本地登记版升级时，请在这里选择发布源。
+管理员在「Hitchlet 根节点 → 配置」设置团队私有 Registry 的 URL、用户名和密码，并验证目录读取权限。控制器加密保存凭据。
 
 「源管理」直接读取该 Registry 的仓库、版本和 OCI manifest。从流水线直接推送的制品刷新后即可看到。通过「发布制品」上传工具包或 VM 模板时，控制器向同一个 Registry 推送并回读摘要。本地数据库仅保存源连接配置。
 
@@ -18,7 +18,7 @@ Hitchlet 将闲置计算资源变成可申请、可归还的临时环境。Agent
 
 ## 当前状态
 
-**M2 Docker 正式交付已通过独立验收，承诺限于已验证的部署组合。** 当前采用原生 Docker SSH 接入、镜像验证后发布、独立容器与 SSH 凭据、Ticket 全生命周期、恢复回收、授权持久存储、备份恢复、完整管理 API、TypeScript SDK 与中文 GUI。实现测试已通过；干净安装、正式 Dockerfile、实际浏览器及真实 Docker/NFS 闭环均已验证。实际 Mac Host 已通过可信观测进入正式准入，部分观测仅在显式批准的有人预算内接单，未知、压力和过期证据会阻止新增。逐节点证据与限制见[交付验收](docs/DOCKER-ACCEPTANCE.md)和[实施记录](docs/IMPLEMENTATION.md)。
+**M2 Docker 正式交付已通过独立验收，承诺限于已验证的部署组合。** 当前采用原生 Docker SSH 接入、镜像验证后发布、独立容器与 SSH 凭据、Ticket 全生命周期、恢复回收、授权持久存储、备份恢复、完整管理 API、TypeScript SDK 与中文 GUI。实现测试已通过；干净安装、正式 Dockerfile、实际浏览器及真实 Docker/NFS 闭环均已验证。实际 Mac Host 已通过可信观测进入正式准入，部分观测仅在显式批准的有人预算内接单，未知、压力和过期证据会阻止新增。逐节点证据与限制见[交付验收](docs/DOCKER-ACCEPTANCE.md)。
 
 Docker、Tart macOS / Ubuntu ARM、Hyper-V Windows x64 已分别有真实租用与回收证据；Ubuntu Docker 模板还完成了 Vesta / Prism 服务生命周期验收。Windows 默认开发模板已重建为 guest 管理员。各临时验收栈已关闭，这些事实不代表已经提供常驻统一服务。当前正式上线冲刺重点是新 Mac / Windows 的全自动接入、默认模板准备和跨机分配，现存缺口及验收边界见 [正式交付核查](docs/RELEASE-READINESS-2026-11-05.md)。家庭受信任 VM 默认 NAT，Softnet 为可选能力；Docker 既有隔离行为不变。
 
@@ -57,7 +57,7 @@ StudioARM / Colima Docker 与 Runtime 镜像的发布候选准备和后续验收
 | 用例与恢复编排 | `apps/backend/src/workflows` 协调跨域流程，领域包提供规则和所需端口 |
 | 持久事务与版本fence | `@hitchlet/sqlite` 运行 SQLite Worker；实际 DDL 以 [当前结构](packages/sqlite/src/schema.sql) 为准 |
 | 原生执行、Runtime/Host协议 | `packages/execution-engine`、专用 Provider 与 `apps/runtime-agent`；`apps/backend/src/bootstrap/providers` 注入原生连接和身份 |
-| 当前部署证据与限制 | [Docker验收](docs/DOCKER-ACCEPTANCE.md)、[运行手册](docs/runbook.md)；[实施记录](docs/IMPLEMENTATION.md)与设计VERIFICATION保留历史批次事实 |
+| 部署与运维 | [运行手册](docs/runbook.md)、[Docker 验收记录](docs/DOCKER-ACCEPTANCE.md) |
 
 设计目录描述行为和后置扩展；设计内部类型不是SQLite行对象的一对一映射。JSON合同、manifest、证据和结果保存在既有JSON列，关联与关键不变量由SQL列、约束和短事务共同维护。`GET /healthz` 的 `stage: "D05"` 是兼容既有客户端的协议标记，不是当前M2验收状态。
 
@@ -100,23 +100,25 @@ Hitchlet 的典型分工是 Ticket 决定契约状态，Lease 决定首用、使
 - [混合云与环境交付开工计划](docs/HITCHLET-HYBRID-IMPLEMENTATION.md)
 - [Hitchlet 前端重写施工计划](docs/HITCHLET-FRONTEND-REWRITE.md)
 - [资源工作台与私有云引擎部署计划](docs/RESOURCE-WORKSPACE-PLAN.md#私有云从-os-节点部署引擎与创建环境)
-- [完整设计与分阶段开发计划](docs/design/README.md)
+- [设计背景与历史计划](docs/design/README.md)
 - [从空目录安装、Docker 接入与运维手册](docs/runbook.md)
 - [实际管理 API、SDK 与错误恢复](docs/api-sdk.md)
 - [租客环境需求、实现登记与等待语义](docs/ENVIRONMENT-SELECTION.md)
 - [TypeScript 接口说明](docs/design/contracts/README.md)
 - [消费者公开接口](docs/design/contracts/public.ts)
 - [SDK 调用示例](docs/design/contracts/usage.examples.ts)
-- [SQLite 数据模型](docs/design/schema.sql)
-- [设计验证记录与验证边界](docs/design/VERIFICATION.md)
+- [SQLite 数据模型](packages/sqlite/src/schema.sql)与[存储说明](packages/sqlite/README.md)
+- [设计验证记录](docs/design/VERIFICATION.md)（历史资料）
 
-运行模型约束检查需要 Node.js 和 `sqlite3` 命令：
+从仓库根目录构建后端及其依赖，再验证实际数据库初始化、存储事务和备份恢复。
 
 ```sh
-node docs/design/verify-schema.cjs
+pnpm --filter @hitchlet/backend... build
+pnpm --filter @hitchlet/sqlite exec vitest run test/initialization.test.ts
+pnpm --filter @hitchlet/backend exec vitest run test/storage.test.ts test/maintenance.test.ts
 ```
 
-脚本只在系统临时目录中创建测试数据库，不连接真实计算节点。当前 86 项检查验证数据库约束与示例事务，不代表实际后端、并发调度或电源控制已通过验收。
+这些测试使用临时账本。真实节点能力按[运行手册](docs/runbook.md)核验。
 
 ## 本地运行
 

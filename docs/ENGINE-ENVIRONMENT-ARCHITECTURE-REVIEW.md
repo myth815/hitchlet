@@ -8,7 +8,7 @@
 
 原计划可以继续，实施顺序需要调整。先明确引擎、执行作用域和连接修订，验证存量租约可以沿原账本履约和回收，再切换引擎管理入口。Environment 的 OS 能力提取放在后面单独做。
 
-1. **统一引擎 ID 之前，先区分原生实例与执行作用域。** Docker 清单按 daemon 的原生 ID 归并连接。Tart 和 Hyper-V 的设备接入会把 Runtime 命名空间写入 `runtime_identities.native_id`，退役命令又把这个值叫作 `engineId`。直接统一会把 VM 命名空间当成原生引擎，影响退役范围和容量归属。 [Docker 清单](../apps/device-agent/docker_inventory.go#L21) · [VM Runtime 绑定](../packages/sqlite/src/inventory/vm-engine-setup-store.ts#L182) · [退役意图](../packages/sqlite/src/inventory/engine-retirement-store.ts#L59)
+1. **统一引擎 ID 之前，先区分原生实例与执行作用域。** Docker 清单按 daemon 的原生 ID 归并连接。Tart 和 Hyper-V 的设备接入会把 Runtime 命名空间写入 `runtime_identities.native_id`，退役命令又把这个值叫作 `engineId`。直接统一会把 VM 命名空间当成原生引擎，影响退役范围和容量归属。 [Docker 清单](../apps/device-agent/internal/docker/docker_inventory.go#L21) · [VM Runtime 绑定](../packages/sqlite/src/inventory/vm-engine-setup-store.ts#L182) · [退役意图](../packages/sqlite/src/inventory/engine-retirement-store.ts#L59)
 2. **拆包按规则的所有者，平台差异留在现有适配器。** `inventory` 已经有部署与退役用例，执行已有 `ExecutionPort`。本轮在这两个边界收敛重复语义，新增接口以实际替换需求为准。 [引擎部署计划](RESOURCE-WORKSPACE-PLAN.md#模块职责和依赖) · [ExecutionPort](../packages/execution-contract/src/index.ts#L252)
 3. **迁移先做可撤回的读取，再做增量写入。** 现有 SQLite 对 Runtime、连接修订、分配身份和操作绑定设有不可变约束。新引擎关系只能补充这些事实。先验证真实形态的旧账本，再考虑引擎管理入口切换。 [账本不可变约束](../packages/sqlite/src/schema.sql#L837)
 
@@ -22,9 +22,9 @@
 | Connection revision | 某个 Runtime 上已经验真的连接方式与修订。地址变化、设备服务重连和 transport 接管更新连接事实。旧操作通过既有验真和接续回收协议使用替代通道，保留原来冻结的修订引用。                                                                      |
 | Environment 与容量  | Environment 保留分配 ID、代次、归属和技术交付证据。Docker、VM 等来源作为交付属性。Capacity 按现有根池、子池和 Claim 记账。同台机器接入多个引擎、或同一引擎接入多个 Runtime 时，继续共享原物理预算。                                       |
 
-管理入口需要让实例独立于 Runtime 增减而存在，或需要跨多个 Runtime 操作时，再单独持久化引擎 ID。为已验真的实例分配一次稳定 ID，记录所关联的 Runtime 和验真来源。一个 Runtime 同时只归属一个已验真实例，绑定变化追加历史。同一设备重装后若验真为新的原生实例，单独登记并保留旧实例的归属及回收证据。新安装在取得原生身份之前，复用原操作 ID、目标设备、明确的安装范围及回执做重试。拿到证据后再绑定实例。发现、接管和由 Hitchlet 安装分开记录归属，卸载权限按已证明的原生安装范围裁决。迁移 037 已有按 Runtime 和登记保存的安装记录，VM Runtime 自身的归属还见退役意图。新增映射时保持这些记录的原粒度。 [VM 原生标记](../apps/device-agent/vm_engine_runtime.go#L14) · [安装归属迁移](../packages/sqlite/src/migrations/037-engine-installations.sql) · [退役意图的归属判定](../packages/sqlite/src/inventory/engine-retirement-store.ts#L67)
+管理入口需要让实例独立于 Runtime 增减而存在，或需要跨多个 Runtime 操作时，再单独持久化引擎 ID。为已验真的实例分配一次稳定 ID，记录所关联的 Runtime 和验真来源。一个 Runtime 同时只归属一个已验真实例，绑定变化追加历史。同一设备重装后若验真为新的原生实例，单独登记并保留旧实例的归属及回收证据。新安装在取得原生身份之前，复用原操作 ID、目标设备、明确的安装范围及回执做重试。拿到证据后再绑定实例。发现、接管和由 Hitchlet 安装分开记录归属，卸载权限按已证明的原生安装范围裁决。现行账本已有按 Runtime 和登记保存的安装记录，VM Runtime 自身的归属还见退役意图。新增映射时保持这些记录的原粒度。 [VM 原生标记](../apps/device-agent/internal/vm/vm_engine_runtime.go#L14) · [安装归属](../packages/sqlite/src/schema.sql) · [退役意图的归属判定](../packages/sqlite/src/inventory/engine-retirement-store.ts#L67)
 
-多引擎接入涉及真实的路由改造。当前 VM setup 以机器去重，设备只加载一个 `vm-runtime.json` 并按 Provider 注册处理器。先验证管理意图携带明确目标，再让每条设备命令定位到指定 Runtime，并验证回执来自同一作用域。重试继续认原操作及目标。停止接单可以针对具体节点或作用域。卸载共享原生引擎时，要先盘清受影响作用域和存量依赖，并沿现有退役流程等到清理查实。外部引擎退役时解除 Hitchlet 侧绑定，只清理归属已查实的 Hitchlet 资源。 [VM setup 去重](../packages/sqlite/src/inventory/vm-engine-setup-store.ts#L19) · [设备端当前路由](../apps/device-agent/vm_runtime.go#L59) · [当前退役的待归还判定](../packages/sqlite/src/inventory/engine-retirement-store.ts#L22)
+多引擎接入涉及真实的路由改造。当前 VM setup 以机器去重，设备只加载一个 `vm-runtime.json` 并按 Provider 注册处理器。先验证管理意图携带明确目标，再让每条设备命令定位到指定 Runtime，并验证回执来自同一作用域。重试继续认原操作及目标。停止接单可以针对具体节点或作用域。卸载共享原生引擎时，要先盘清受影响作用域和存量依赖，并沿现有退役流程等到清理查实。外部引擎退役时解除 Hitchlet 侧绑定，只清理归属已查实的 Hitchlet 资源。 [VM setup 去重](../packages/sqlite/src/inventory/vm-engine-setup-store.ts#L19) · [设备端当前路由](../apps/device-agent/internal/vm/vm_runtime.go#L59) · [当前退役的待归还判定](../packages/sqlite/src/inventory/engine-retirement-store.ts#L22)
 
 ## 包依赖与领域职责
 
