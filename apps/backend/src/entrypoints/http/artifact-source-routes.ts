@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createWriteStream, openAsBlob } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -172,7 +172,13 @@ async function publishUpload(
     );
     if (length === 0) throw new ApplicationError("invalid_request");
     return await sources.publish(sourceId, version, input, {
-      bytes: await openAsBlob(path),
+      // Node 24 file-backed Blob sizes truncate at 32 bits. Keep the wire
+      // length and reopen the private spool for each authenticated PUT attempt.
+      bytes: {
+        size: length,
+        stream: () =>
+          Readable.toWeb(createReadStream(path)) as ReturnType<Blob["stream"]>,
+      },
       digest: "sha256:" + hash.digest("hex"),
     });
   } finally {
@@ -195,6 +201,15 @@ async function artifactReply(
   reply: FastifyReply,
   pending: Promise<SourceArtifact>,
 ): Promise<FastifyReply> {
+  // The Registry may still be receiving a large layer after the SDK's upload
+  // is complete. HTTP 102 keeps the client waiting for the final publication receipt.
+  const progress = setInterval(() => {
+    if (!reply.raw.destroyed && !reply.raw.headersSent)
+      reply.raw.writeProcessing();
+  }, 60_000);
+  progress.unref();
+  const stopProgress = () => clearInterval(progress);
+  reply.raw.once("close", stopProgress);
   try {
     return reply.code(201).send(await pending);
   } catch (error) {
@@ -203,6 +218,9 @@ async function artifactReply(
         .code(413)
         .send(apiError(request.id, "artifact_layer_too_large", false));
     return registryErrorReply(request, reply, error);
+  } finally {
+    stopProgress();
+    reply.raw.off("close", stopProgress);
   }
 }
 

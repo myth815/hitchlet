@@ -5,10 +5,19 @@ $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
 $r=[Console]::In.ReadToEnd() | ConvertFrom-Json
 if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console')){throw 'hyperv_action_unsupported'}
+function Full([string]$p){return [IO.Path]::GetFullPath($p).TrimEnd('\')}
+function Check-ToolShare {
+ $share=Get-SmbShare -Name 'HitchletToolDisks' -ErrorAction Stop
+ if((Full $share.Path) -ine (Full $r.toolCache)){throw 'hyperv_tool_share_path_changed'}
+ $allows=@(Get-SmbShareAccess -Name $share.Name | Where-Object AccessControlType -eq Allow)
+ if(!$allows.Count -or @($allows | Where-Object AccessRight -ne Read).Count){throw 'hyperv_tool_share_requires_read_access_only'}
+}
 $available=$null -ne (Get-Command Get-VM -ErrorAction SilentlyContinue)
 if($r.action -eq 'facts'){
  $facts=@{available=$available;hostArchitecture=[string]$env:PROCESSOR_ARCHITECTURE;implementedOperations=@('inspect','import','configure','start','stop','remove')}
  if($available){
+  # A sealed cache can serve differencing leases even without a read-only SMB transport.
+  try {Check-ToolShare; $facts.readOnlyToolShare=$true} catch {$facts.readOnlyToolShare=$false}
   $computer=Get-CimInstance Win32_ComputerSystem
   $module=Get-Module Hyper-V -ListAvailable | Sort-Object Version -Descending | Select-Object -First 1
   $facts.hostOS='windows';$facts.hostCpuCount=[int]$computer.NumberOfLogicalProcessors;$facts.hostMemoryBytes=[long]$computer.TotalPhysicalMemory;$facts.hyperVVersion=$module.Version.ToString()
@@ -17,12 +26,12 @@ if($r.action -eq 'facts'){
  exit
 }
 if(!$available){throw 'hyperv_tools_unavailable'}
-function Full([string]$p){return [IO.Path]::GetFullPath($p).TrimEnd('\')}
-function Inside([string]$root,[string]$p){return (Full $p).StartsWith((Full $root)+'\',[StringComparison]::OrdinalIgnoreCase)}
+function Inside([string]$root,[string]$p){return (Full $p).StartsWith((Full $root)+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)}
 $directory=Full $r.directory
 if($directory -notmatch '^[A-Za-z]:\\' -or (Split-Path -Leaf $directory) -notmatch '^[a-f0-9]{64}$'){throw 'hyperv_directory_not_owned_root'}
 if(!$r.owner.StartsWith('hitchlet/v1/'+(Split-Path -Leaf $directory))){throw 'hyperv_owner_key_mismatch'}
 $marker=Join-Path $directory '.hitchlet-owner.json'
+$importLock=Join-Path $directory '.hitchlet-import.lock'
 function Assert-NoReparse([string]$path){
  $p=$path
  while($p){
@@ -46,9 +55,15 @@ function Read-Marker{
  if($m.owner -cne $r.owner -or $m.specHash -cne $r.specHash){throw 'hyperv_directory_owner_mismatch'}
  return $m
 }
-function Write-Marker([string]$phase){
- $tmp=$marker+'.tmp';[IO.File]::WriteAllText($tmp,(@{owner=$r.owner;specHash=$r.specHash;phase=$phase}|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+function Write-Marker([string]$phase,[string]$vmId){
+ $tmp=$marker+'.tmp';[IO.File]::WriteAllText($tmp,(@{owner=$r.owner;specHash=$r.specHash;phase=$phase;vmId=$vmId}|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
  Move-Item -LiteralPath $tmp -Destination $marker -Force
+}
+function Is-AbandonedPreparation {
+ if((Read-Marker).phase -cne 'preparing'){return $false}
+ Assert-NoReparse $importLock
+ try {$file=[IO.File]::Open($importLock,'Open','Read','None')} catch [IO.IOException] {return $false}
+ try {return (Read-Marker).phase -ceq 'preparing'} finally {$file.Dispose()}
 }
 function Find-OwnedVm{
  # Query errors remain errors. A hidden/inaccessible known ID is never called absent.
@@ -72,12 +87,6 @@ function Tool-Parent {
  if($hash -cnotmatch '^sha256:[0-9a-f]{64}$'){throw 'hyperv_tool_digest_invalid'}
  return Join-Path (Join-Path $r.toolCache $hash.Substring(7)) 'disk.vhdx'
 }
-function Check-ToolShare {
- $share=Get-SmbShare -Name 'HitchletToolDisks' -ErrorAction Stop
- if((Full $share.Path) -ine (Full $r.toolCache)){throw 'hyperv_tool_share_path_changed'}
- $allows=@(Get-SmbShareAccess -Name $share.Name | Where-Object AccessControlType -eq Allow)
- if(!$allows.Count -or @($allows | Where-Object AccessRight -ne Read).Count){throw 'hyperv_tool_share_requires_read_access_only'}
-}
 function Verify-Parent([string]$path) {
  Assert-NoReparse $path
  $v=Get-VHD -Path $path -ErrorAction Stop
@@ -85,33 +94,59 @@ function Verify-Parent([string]$path) {
 }
 function Vm-Observation($vm){
  $m=Read-Marker
- if($vm.Notes -cne $r.owner){throw 'hyperv_vm_owner_not_confirmed'}
+ if($vm.Notes -cne $r.owner){
+  # A crash can land between registration and setting Notes. Only the exact
+  # planned GUID in the new marked directory can be adopted, while still off.
+  if($m.phase -cne 'registering' -or $m.vmId -ine $vm.Id.ToString() -or [string]$vm.State -ne 'Off' -or !(Inside $directory $vm.ConfigurationLocation)){throw 'hyperv_vm_owner_not_confirmed'}
+ }
  $drives=@(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop)
  $toolAttached=$false
  $observedParents=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
  $expectedTool=Join-Path $directory 'tool.vhdx'
  $templateParents=@($r.spec.template.parentDisks | Where-Object {$_})
+ $parentsByChild=@{}
+ foreach($parent in $templateParents){
+  $child=Join-Path (Join-Path $directory 'disks') (Split-Path -Leaf $parent)
+  $parentsByChild[(Full $child)]=$parent
+ }
  $paths=New-Object 'System.Collections.Generic.List[string]'
  foreach($drive in $drives){
   $disk=[string]$drive.Path
   if(!$disk -or !(Inside $directory $disk)){throw 'hyperv_attached_disk_outside_allocation'}
-  $isTool=(Full $disk) -ieq (Full $expectedTool)
-  if($isTool -and ($r.spec.toolDisk.mode -ne 'differencing' -or $drive.ControllerType -ne 'SCSI' -or $drive.ControllerNumber -ne 0 -or $drive.ControllerLocation -ne 63)){throw 'hyperv_tool_attachment_mismatch'}
-  $parent=if($isTool){Tool-Parent}else{$templateParents | Where-Object {(Split-Path -Leaf $_) -ieq (Split-Path -Leaf $disk)}}
+  $isTool=$false
+  $parent=$null
   $verifiedParent=$false
   $chain=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   $current=$disk
   while($current){
    if(!(Inside $directory $current)){
     if(!$parent -or (Full $current) -ine (Full $parent)){throw 'hyperv_disk_parent_outside_allocation'}
-    Verify-Parent $current
+    Assert-NoReparse $current
+    # An unreadable or unsealed expected parent invalidates startup. The
+    # marked VM and its attached lease-local files can still be reclaimed.
+    try {
+     if(!((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReadOnly)){break}
+     if(!$isTool){Verify-Parent $current}
+    } catch {break}
     $verifiedParent=$true
     break
    }
    Assert-NoReparse $current
    if(!$chain.Add((Full $current))){throw 'hyperv_disk_parent_cycle'}
+   if((Full $current) -ieq (Full $expectedTool)){
+    if($parent -or $r.spec.toolDisk.mode -ne 'differencing' -or $drive.ControllerType -ne 'SCSI' -or $drive.ControllerNumber -ne 0 -or $drive.ControllerLocation -ne 63){throw 'hyperv_tool_attachment_mismatch'}
+    $isTool=$true
+    $parent=Tool-Parent
+   }elseif($parentsByChild.ContainsKey((Full $current))){
+    if($parent){throw 'hyperv_template_disk_chain_mismatch'}
+    $parent=$parentsByChild[(Full $current)]
+   }
    if(!$paths.Contains($current)){$paths.Add($current)}
-   $current=[string](Get-VHD -Path $current -ErrorAction Stop).ParentPath
+   try {$current=[string](Get-VHD -Path $current -ErrorAction Stop).ParentPath}
+   catch {
+    if(!$templateParents.Count -and !$isTool){throw}
+    break
+   }
   }
   if($verifiedParent -and !$isTool){$null=$observedParents.Add((Full $parent))}
   if($isTool -and $verifiedParent){$toolAttached=$true}
@@ -127,7 +162,7 @@ function Vm-Observation($vm){
  $addresses=@($nics | ForEach-Object {$_.IPAddresses} | Where-Object {$_ -match '^\d{1,3}(\.\d{1,3}){3}$'})
  $state='other';if([string]$vm.State -eq 'Running'){$state='running'}elseif([string]$vm.State -eq 'Off'){$state='stopped'}
  $result=@{id=$vm.Id.ToString();owner=[string]$r.owner;directory=$directory;configurationPath=[string]$vm.ConfigurationLocation;diskPaths=$disks;cpus=[int]$cpu.Count;memoryMiB=[int64]($memory.Startup/1MB);dynamicMemory=[bool]$memory.DynamicMemoryEnabled;generation=[int]$vm.Generation;state=$state;switchNames=@($nics | ForEach-Object {[string]$_.SwitchName});dynamicMac=($nics.Count -eq 1 -and [bool]$nics[0].DynamicMacAddressEnabled);ipv4=$addresses}
- if($templateParents.Count){$result.templateParentsVerified=($observedParents.Count -eq $templateParents.Count)}
+ if($templateParents.Count){$result.templateParentsVerified=($observedParents.Count -eq $templateParents.Count -and $drives.Count -eq ($templateParents.Count+[int]$toolAttached))}
  if($toolAttached){$result.toolDisk=$r.spec.toolDisk}
  if($r.readGuestIdentity -eq $true -and $state -eq 'running'){
   $settings=@(Get-CimInstance -Namespace 'root/virtualization/v2' -ClassName Msvm_VirtualSystemSettingData -Filter ("VirtualSystemIdentifier='"+$vm.Id.ToString()+"' AND VirtualSystemType='Microsoft:Hyper-V:System:Realized'") -ErrorAction Stop)
@@ -142,6 +177,7 @@ function Observe{
  if($vm){return Vm-Observation $vm}
  if(Test-Path -LiteralPath $directory){
   if((Test-Path -LiteralPath $marker) -or !(($r.vmId) -and @(Get-ChildItem -LiteralPath $directory -Force).Count -eq 0)){$null=Read-Marker}
+  if(!$r.vmId -and (Is-AbandonedPreparation)){return @{presence='unknown';inventoryComplete=$true;directoryPresent=$true;reason='import_preparation_abandoned'}}
   return @{presence='unknown';inventoryComplete=$true;directoryPresent=$true;reason='owned_files_remain'}
  }
  if($r.verifyOwnedAbsence -eq $true){
@@ -170,7 +206,7 @@ function Check-Template{
  }
  if($r.spec.toolDisk){
   $parent=Tool-Parent
-  Verify-Parent $parent
+  Assert-NoReparse $parent
   if(!((Get-Item -LiteralPath $parent).Attributes -band [IO.FileAttributes]::ReadOnly)){throw 'hyperv_tool_cache_writable'}
   if($r.spec.toolDisk.mode -eq 'read_only'){Check-ToolShare}
  }
@@ -186,28 +222,61 @@ if($r.action -eq 'prepare'){
 if($r.action -eq 'import'){
  $before=Observe
  if($before.presence -ne 'absent'){throw 'hyperv_import_must_not_repeat'}
- Check-Template
+ try {Check-Template} catch {@{failedBeforeRegistration=$true}|ConvertTo-Json -Compress;exit}
  New-Item -ItemType Directory -Path $directory | Out-Null
- Write-Marker 'importing'
- $source=@{}
+ $guard=[IO.File]::Open($importLock,'CreateNew','ReadWrite','None')
+ Write-Marker 'preparing'
+ $import=@{Path=$r.spec.template.configPath;Copy=$true;GenerateNewId=$true;VirtualMachinePath=(Join-Path $directory 'vm');VhdDestinationPath=(Join-Path $directory 'disks');SnapshotFilePath=(Join-Path $directory 'checkpoints');SmartPagingFilePath=(Join-Path $directory 'paging')}
  try {
   if($r.spec.template.parentDisks){
    $staging=Join-Path $directory 'import-source'
+   $children=Join-Path $directory 'disks'
    New-Item -ItemType Directory -Path $staging | Out-Null
+   New-Item -ItemType Directory -Path $children | Out-Null
    foreach($parent in $r.spec.template.parentDisks){
-    New-VHD -Path (Join-Path $staging (Split-Path -Leaf $parent)) -ParentPath $parent -Differencing -ErrorAction Stop | Out-Null
+    $name=Split-Path -Leaf $parent
+    $v=Get-VHD -Path $parent -ErrorAction Stop
+    # Import-VM may copy a complete VHD chain. Its sources are therefore
+    # empty standalone disks; the prepared lease children never enter -Copy.
+    New-VHD -Path (Join-Path $staging $name) -Dynamic -SizeBytes $v.Size -LogicalSectorSizeBytes $v.LogicalSectorSize -PhysicalSectorSizeBytes $v.PhysicalSectorSize -ErrorAction Stop | Out-Null
+    New-VHD -Path (Join-Path $children $name) -ParentPath $parent -Differencing -ErrorAction Stop | Out-Null
    }
-   $source.VhdSourcePath=$staging
-  }
+   $import.VhdSourcePath=$staging
+   $import.VhdDestinationPath=Join-Path $directory 'import-disks'
+   $report=Compare-VM @import -ErrorAction Stop
+   $missingSwitches=@($report.Incompatibilities | Where-Object MessageId -eq 33012)
+   if($missingSwitches.Count){
+    foreach($issue in $missingSwitches){Disconnect-VMNetworkAdapter -VMNetworkAdapter $issue.Source -ErrorAction Stop}
+    $updated=Compare-VM -CompatibilityReport $report -ErrorAction Stop
+    if($updated){$report=$updated}
+   }
+   if(!$report -or @($report.Incompatibilities | Where-Object {$_}).Count){throw 'hyperv_template_incompatible'}
+   if(@(Get-VMDvdDrive -VM $report.VM | Where-Object Path).Count){throw 'hyperv_template_external_media'}
+   $plannedId=[Guid]::Parse([string]$report.VM.Id)
+   if($plannedId -eq [Guid]::Empty -or @(Get-VM | Where-Object Id -eq $plannedId).Count){throw 'hyperv_import_identity_changed'}
+   $pendingDisks=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+   foreach($parent in $r.spec.template.parentDisks){$null=$pendingDisks.Add((Split-Path -Leaf $parent))}
+   foreach($drive in Get-VMHardDiskDrive -VM $report.VM -ErrorAction Stop){
+    if(!$drive.Path -or !$pendingDisks.Remove((Split-Path -Leaf $drive.Path))){throw 'hyperv_template_drive_set_changed'}
+   }
+   if($pendingDisks.Count){throw 'hyperv_template_drive_set_changed'}
+   # A host restart between import and configure must not boot placeholder disks.
+   $planned=Set-VM -VM $report.VM -AutomaticStartAction Nothing -Notes $r.owner -Passthru -ErrorAction Stop
+   if($planned.Id -ne $plannedId -or $planned.Notes -cne $r.owner -or [string]$planned.AutomaticStartAction -ne 'Nothing'){throw 'hyperv_import_plan_changed'}
+   Write-Marker 'registering' $plannedId.ToString()
+   $import=@{CompatibilityReport=$report}
+  }else{Write-Marker 'registering'}
  } catch {
   # No VM registration was attempted. Only this new, marked staging tree exists.
+  $guard.Dispose()
   $null=Read-Marker
   Assert-Tree $directory
   if(Find-OwnedVm){throw 'hyperv_preimport_ownership_changed'}
   Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction Stop
   @{failedBeforeRegistration=$true}|ConvertTo-Json -Compress;exit
  }
- $vm=Import-VM @source -Path $r.spec.template.configPath -Copy -GenerateNewId -VirtualMachinePath (Join-Path $directory 'vm') -VhdDestinationPath (Join-Path $directory 'disks') -SnapshotFilePath (Join-Path $directory 'checkpoints') -SmartPagingFilePath (Join-Path $directory 'paging') -Confirm:$false -ErrorAction Stop
+ $guard.Dispose()
+ $vm=Import-VM @import -Confirm:$false -ErrorAction Stop
  $r.vmId=$vm.Id.ToString()
  # Persist native ownership before resource/network configuration or guest start.
  Set-VM -VM $vm -Notes $r.owner -ErrorAction Stop
@@ -219,11 +288,28 @@ if($r.action -eq 'configure'){
  $nics=@(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop);if($nics.Count -ne 1){throw 'hyperv_single_nic_required'}
  Set-VM -VM $vm -Notes $r.owner -AutomaticStartAction Nothing -ErrorAction Stop
  if($r.readGuestIdentity -eq $true -or $r.spec.template.parentDisks -or $r.spec.toolDisk){Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ErrorAction Stop}
+ if($r.spec.template.parentDisks){
+  $placeholders=Join-Path $directory 'import-disks'
+  foreach($disk in Get-VMHardDiskDrive -VM $vm -ErrorAction Stop){
+   if(Inside $placeholders $disk.Path){
+    $name=Split-Path -Leaf $disk.Path
+    $parent=@($r.spec.template.parentDisks | Where-Object {(Split-Path -Leaf $_) -ieq $name})
+    $child=Join-Path (Join-Path $directory 'disks') $name
+    Assert-NoReparse $child
+    if($parent.Count -ne 1 -or (Get-VHD -Path $child -ErrorAction Stop).ParentPath -ine $parent[0]){throw 'hyperv_template_child_mismatch'}
+    Set-VMHardDiskDrive -VMHardDiskDrive $disk -Path $child -ErrorAction Stop
+   }
+  }
+  if(!(Vm-Observation $vm).vm.templateParentsVerified){throw 'hyperv_template_children_unconfirmed'}
+  foreach($temporary in @($placeholders,(Join-Path $directory 'import-source'))){
+   if(Test-Path -LiteralPath $temporary){Assert-Tree $temporary;Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction Stop}
+  }
+ }
  if($r.spec.toolDisk.mode -eq 'differencing'){
   $parent=Tool-Parent
   $child=Join-Path $directory 'tool.vhdx'
   $slot=@(Get-VMHardDiskDrive -VM $vm | Where-Object {$_.ControllerType -eq 'SCSI' -and $_.ControllerNumber -eq 0 -and $_.ControllerLocation -eq 63})
-  if($slot.Count -and $slot[0].Path -ine $child){throw 'hyperv_tool_slot_occupied'}
+  if($slot.Count -and $slot[0].Path -ine $child -and !(Vm-Observation $vm).vm.toolDisk){throw 'hyperv_tool_slot_occupied'}
   if(!(Test-Path -LiteralPath $child)){New-VHD -Path $child -ParentPath $parent -Differencing | Out-Null}
   Assert-NoReparse $child
   if((Get-VHD -Path $child).ParentPath -ine $parent){throw 'hyperv_tool_parent_changed'}
@@ -236,7 +322,10 @@ if($r.action -eq 'configure'){
  Write-Marker 'owned'
 }
 if($r.action -eq 'start'){
- $vm=Get-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
+ $vm=Find-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
+ $native=(Vm-Observation $vm).vm
+ if($r.spec.template.parentDisks -and !$native.templateParentsVerified){throw 'hyperv_template_children_unconfirmed'}
+ if($r.spec.toolDisk.mode -eq 'differencing' -and !$native.toolDisk){throw 'hyperv_tool_child_unconfirmed'}
  if([string]$vm.State -ne 'Running'){Start-VM -VM $vm -ErrorAction Stop | Out-Null}
 }
 if($r.action -eq 'shutdown'){
@@ -246,6 +335,7 @@ if($r.action -eq 'shutdown'){
 if($r.action -in @('stop','remove')){
  $vm=Get-OwnedVm
  if($vm -and $r.orphanedFilesOnly -eq $true){throw 'hyperv_orphaned_vm_still_present'}
+ if($r.orphanedFilesOnly -eq $true -and !$r.vmId -and !(Is-AbandonedPreparation)){throw 'hyperv_import_still_active_or_submitted'}
  if($vm -and [string]$vm.State -ne 'Off'){Stop-VM -VM $vm -TurnOff -Confirm:$false -ErrorAction Stop | Out-Null}
  if($r.action -eq 'remove'){
   if($vm){

@@ -1,6 +1,16 @@
 import Fastify from "fastify";
+import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, chmod, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  chmod,
+  writeFile,
+} from "node:fs/promises";
+import { once } from "node:events";
+import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, it, vi } from "vitest";
@@ -21,6 +31,13 @@ it("publishes through the SDK and HTTP controller, downloads a template and reus
   const registry = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
     const key = url.pathname.split("/").at(-1)!;
+    if (url.pathname === "/v2/_catalog")
+      return Response.json({ repositories: ["vm/dev", "tools/sdk"] });
+    if (url.pathname.endsWith("/tags/list"))
+      return Response.json({
+        name: url.pathname.split("/").slice(2, -2).join("/"),
+        tags: [url.pathname.includes("/tools/sdk/") ? "tools" : "os"],
+      });
     if (init?.method === "POST")
       return new Response(null, {
         status: 202,
@@ -29,7 +46,7 @@ it("publishes through the SDK and HTTP controller, downloads a template and reus
     if (url.pathname.includes("/blobs/uploads/") && init?.method === "PUT") {
       blobs.set(
         url.searchParams.get("digest")!,
-        new Blob([await (init.body as Blob).arrayBuffer()]),
+        new Blob([await new Response(init.body).arrayBuffer()]),
       );
       return new Response(null, { status: 201 });
     }
@@ -65,6 +82,12 @@ it("publishes through the SDK and HTTP controller, downloads a template and reus
   );
   const app = Fastify();
   const root = await mkdtemp(join(tmpdir(), "hitchlet-tool-disk-"));
+  const cache = join(root, "tool-disks");
+  const inspectVhd = vi.fn(async (_path: string) => ({
+    format: "VHDX",
+    type: "Dynamic",
+    parentPath: "",
+  }));
   try {
     registerArtifactSourceRoutes(app, sources, async () => {});
     const address = await app.listen({ host: "127.0.0.1", port: 0 });
@@ -94,6 +117,8 @@ it("publishes through the SDK and HTTP controller, downloads a template and reus
       digest: template.digest,
     });
     expect(await (await fetch(address + path)).text()).toBe("template fixture");
+    const localVhdx = join(root, "sample.vhdx");
+    await writeFile(localVhdx, "tool fixture");
     const release = await client.artifactSources.publish(
       "registry",
       {
@@ -103,7 +128,7 @@ it("publishes through the SDK and HTTP controller, downloads a template and reus
         fileName: "tools.vhdx",
         declaration,
       },
-      new Blob(["tool fixture"]),
+      createReadStream(localVhdx),
       1,
     );
     const pinned = {
@@ -112,31 +137,195 @@ it("publishes through the SDK and HTTP controller, downloads a template and reus
       manifestDigest: release.digest,
     };
     const expected = digest("tool fixture");
+    const catalogue = await client.artifactSources.listForDisplay();
+    expect(
+      catalogue.artifacts.find(
+        (entry) => entry.repository === release.repository,
+      ),
+    ).toMatchObject({
+      digest: release.digest,
+      windowsToolDiskDigest: expected,
+    });
     const payload = blobs.get(expected)!;
     blobs.set(expected, new Blob(["bad fixture"]));
     await expect(
-      prewarmToolDisk(root, pinned, undefined, registry),
+      prewarmToolDisk(cache, pinned, undefined, registry, inspectVhd),
     ).rejects.toThrow(/declared content/);
-    expect(await listCachedToolDisks(root)).toEqual([]);
+    expect(await listCachedToolDisks(cache)).toEqual([]);
     blobs.set(expected, payload);
-    expect(await prewarmToolDisk(root, pinned, undefined, registry)).toBe(
-      expected,
-    );
+    expect(inspectVhd).not.toHaveBeenCalled();
+    for (const invalid of [
+      { format: "VHD", type: "Dynamic", parentPath: "" },
+      { format: "VHDX", type: "Differencing", parentPath: "parent.vhdx" },
+    ]) {
+      inspectVhd.mockResolvedValueOnce(invalid);
+      await expect(
+        prewarmToolDisk(cache, pinned, undefined, registry, inspectVhd),
+      ).rejects.toThrow(/standalone/);
+      expect(await readdir(cache)).toEqual([]);
+      expect(await readdir(cache + "-state")).toEqual(["releases"]);
+    }
+    await expect(
+      prewarmToolDisk(
+        cache,
+        pinned,
+        undefined,
+        registry,
+        inspectVhd,
+        async () => {
+          throw Error("fixture: cannot inherit the public cache DACL");
+        },
+      ),
+    ).rejects.toThrow(/DACL/);
+    expect(await listCachedToolDisks(cache)).toEqual([]);
+    expect(
+      await readFile(join(cache, expected.slice(7), "disk.vhdx"), "utf8"),
+    ).toBe("tool fixture");
     const offline = vi.fn<typeof fetch>().mockRejectedValue(Error("offline"));
-    expect(await prewarmToolDisk(root, pinned, undefined, offline)).toBe(
-      expected,
-    );
+    const preparedAcl = vi.fn(async () => {});
+    expect(
+      await prewarmToolDisk(
+        cache,
+        pinned,
+        undefined,
+        offline,
+        inspectVhd,
+        preparedAcl,
+      ),
+    ).toBe(expected);
+    expect(preparedAcl).toHaveBeenCalledWith(join(cache, expected.slice(7)));
+    const inspections = inspectVhd.mock.calls.length;
+    expect(
+      await prewarmToolDisk(
+        cache,
+        pinned,
+        undefined,
+        offline,
+        inspectVhd,
+        preparedAcl,
+      ),
+    ).toBe(expected);
+    expect(inspectVhd.mock.calls).toHaveLength(inspections);
+    expect(preparedAcl).toHaveBeenCalledTimes(1);
     expect(offline).not.toHaveBeenCalled();
-    expect(await listCachedToolDisks(root)).toEqual([expected]);
-    const disk = join(root, expected.slice(7), "disk.vhdx");
+    expect(await listCachedToolDisks(cache)).toEqual([expected]);
+    const disk = join(cache, expected.slice(7), "disk.vhdx");
+    const proofPath = join(cache, expected.slice(7), "seal.json");
+    const { vhdType, ...incomplete } = JSON.parse(
+      await readFile(proofPath, "utf8"),
+    );
+    expect(vhdType).toBe("Dynamic");
+    await writeFile(proofPath, JSON.stringify(incomplete));
+    expect(await listCachedToolDisks(cache)).toEqual([]);
+    inspectVhd.mockResolvedValueOnce({
+      format: "VHD",
+      type: "Dynamic",
+      parentPath: "",
+    });
+    await expect(
+      prewarmToolDisk(cache, pinned, undefined, offline, inspectVhd),
+    ).rejects.toThrow(/standalone/);
+    expect(await listCachedToolDisks(cache)).toEqual([]);
+    await expect(
+      prewarmToolDisk(cache, pinned, undefined, offline, inspectVhd),
+    ).resolves.toBe(expected);
+    expect(await listCachedToolDisks(cache)).toEqual([expected]);
+    expect(offline).not.toHaveBeenCalled();
     await chmod(disk, 0o600);
     await writeFile(disk, "replacement");
-    expect(await listCachedToolDisks(root)).toEqual([]);
+    expect(await listCachedToolDisks(cache)).toEqual([]);
     await expect(
-      prewarmToolDisk(root, pinned, undefined, offline),
+      prewarmToolDisk(cache, pinned, undefined, offline, inspectVhd),
     ).rejects.toThrow(/sealed|changed/);
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("sends HTTP 102 while waiting on Registry storage and sends the final publication receipt on the same connection", async () => {
+  const entered = Promise.withResolvers<void>();
+  const stored = Promise.withResolvers<void>();
+  const registry = new NativeOciRegistry(vi.fn());
+  const hash = "sha256:" + "a".repeat(64);
+  vi.spyOn(registry, "publish").mockImplementation(
+    async (_origin, input, upload) => {
+      entered.resolve();
+      await stored.promise;
+      return {
+        digest: hash,
+        mediaType: "application/vnd.oci.image.manifest.v1+json",
+        kind: input.kind,
+        sizeBytes: upload.bytes.size,
+      };
+    },
+  );
+  const sources = new ArtifactSources(
+    {
+      find: async () => ({
+        source: {
+          id: "registry",
+          name: "test",
+          origin: "http://127.0.0.1:1",
+          cacheOrigin: null,
+          hasCredential: false,
+          version: 1,
+        },
+        credentialRef: null,
+      }),
+      save: vi.fn(),
+    },
+    registry,
+  );
+  const app = Fastify();
+  try {
+    registerArtifactSourceRoutes(app, sources, async () => {});
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const metadata = {
+      kind: "tool-pack",
+      repository: "tools/ue",
+      tag: "frozen",
+      fileName: "ue.vhdx",
+      declaration: {
+        name: "UE",
+        version: "5.9",
+        os: "windows",
+        architecture: "amd64",
+      },
+    };
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const client = httpRequest(
+      address + "/v1/admin/artifact-sources/registry/publications",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Hitchlet-Artifact": Buffer.from(JSON.stringify(metadata)).toString(
+            "base64url",
+          ),
+          "If-Match": "1",
+        },
+      },
+    );
+    const progress = once(client, "information");
+    const complete = once(client, "response");
+    client.end("payload");
+    await entered.promise;
+    vi.advanceTimersByTime(60_000);
+    expect((await progress)[0].statusCode).toBe(102);
+    stored.resolve();
+    const [response] = await complete;
+    expect(response.statusCode).toBe(201);
+    const pieces = [];
+    for await (const bytes of response) pieces.push(bytes);
+    expect(JSON.parse(Buffer.concat(pieces).toString("utf8"))).toMatchObject({
+      digest: hash,
+      reference: "frozen",
+      sizeBytes: 7,
+    });
+  } finally {
+    stored.resolve();
+    vi.useRealTimers();
+    await app.close();
   }
 });

@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { VmToolDiskSchema } from "../src/tool-pack.js";
 import {
   hyperVInspectionSchema,
   hyperVGuestBootstrapRequestSchema,
@@ -15,6 +16,57 @@ const identity = {
   controlVersion: 1,
   purpose: "tenant",
 };
+it("preserves optional relative workspace Junctions and rejects names that escape or alias a Windows volume", () => {
+  const disk = { digest: "sha256:" + "0".repeat(64), mode: "read_only" };
+  expect(VmToolDiskSchema.parse(disk)).toEqual(disk);
+  const valid = {
+    ...disk,
+    workspaceJunctions: ["引擎\\Intermediate", "Build Tools\\[Cache]"],
+  };
+  expect(VmToolDiskSchema.parse(valid)).toEqual(valid);
+  for (const path of [
+    "",
+    ".",
+    "..\\project",
+    "UE\\..\\project",
+    "U:\\Editor",
+    "\\\\host\\share",
+    "\\?\\device",
+    "UE/Cache",
+    "Cache:other",
+    "UE\\\\Cache",
+    "UE\\CON.txt",
+    "LPT¹",
+    "UE\\Cache.",
+  ]) {
+    expect(
+      VmToolDiskSchema.safeParse({ ...disk, workspaceJunctions: [path] })
+        .success,
+      path,
+    ).toBe(false);
+  }
+  expect(
+    VmToolDiskSchema.safeParse({
+      ...disk,
+      workspaceJunctions: ["Build\\Saved", "build\\SAVED"],
+    }).success,
+  ).toBe(false);
+  const longPaths = Array.from(
+    { length: 80 },
+    (_, n) => "目录".repeat(100) + n,
+  );
+  expect(
+    VmToolDiskSchema.safeParse({
+      ...disk,
+      workspaceJunctions: longPaths.slice(0, 50),
+    }).success,
+  ).toBe(true);
+  const tooLong = VmToolDiskSchema.safeParse({
+    ...disk,
+    workspaceJunctions: longPaths,
+  });
+  expect(tooLong.error?.issues[0]?.message).toContain("32 KiB");
+});
 it("keeps guest OS independent from x64 host/backend metadata", () => {
   const base = {
     identity,

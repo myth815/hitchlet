@@ -43,6 +43,37 @@ function testLifecyclePolicy(): void
 
 it("runs the same contract evidence policy on a Foundation in-memory ledger", testContractEvidence);
 
+it("permits only workspace Junctions within the upstream tool disk grant", async (): Promise<void> =>
+{
+    const scope: LeaseContractScope = { ticketId: "parent", cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 0 };
+    const placement: NonNullable<LeaseContractScope["placement"]> = {
+        imageVersionId: "image", networkRevisionId: "network", kind: "vm", accessProtocol: "ssh", guestOs: "windows",
+        architectures: ["amd64"], providers: ["hyperv"], sites: [], machines: null, nodes: null,
+        labels: {}, capabilities: [], isolation: "virtual_machine", scratchEnforcement: "best_effort", storageMounts: 0, acceleratorRequests: 0,
+    };
+    const disk: NonNullable<typeof placement.toolDisk> = { mode: "read_only", digest: "sha256:" + "a".repeat(64) };
+    const manager: TicketManager<LeaseContractScope, LeaseContractEvidence> = new TicketManager(new InMemoryTicketStore(), leaseContractPolicy);
+    try
+    {
+        await manager.execute(HitchletTicket.offer("grant", {
+            ...scope, placement: { ...placement, toolDisk: { ...disk, workspaceJunctions: ["Editor\\Saved"] } },
+        }, "tenant"));
+        await manager.execute(HitchletTicket.offer("no-placement", { ...scope, ticketId: "without-tool" }, "tenant"));
+        const parent: HitchletLeaseContract = await readContract(manager, "parent");
+        const missing: HitchletLeaseContract = await readContract(manager, "without-tool");
+        const grant: (junction: string) => OfferTicketCommand<LeaseContractScope> = (junction: string): OfferTicketCommand<LeaseContractScope> => HitchletTicket.offer("child", {
+            ...scope, ticketId: "child", placement: { ...placement, toolDisk: { ...disk, workspaceJunctions: [junction] } },
+        }, "child", { expiresAt: 100 });
+        expect(leaseContractPolicy.canDelegate(parent, grant("editor\\SAVED"), [])).toBe(true);
+        expect(leaseContractPolicy.canDelegate(parent, grant("Unrequested\\Output"), [])).toBe(false);
+        expect(leaseContractPolicy.canDelegate(missing, grant("Editor\\Saved"), [])).toBe(false);
+    }
+    finally
+    {
+        manager.dispose();
+    }
+});
+
 it("captures offer terms when preparing the command without evaluating accessors", testPreparedInputs);
 
 /**

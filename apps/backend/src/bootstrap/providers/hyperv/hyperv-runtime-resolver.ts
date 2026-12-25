@@ -230,9 +230,14 @@ export async function resolveHyperVRuntimeFromAgent(
   assertFactsMatchPlan(facts, binding, plan, now);
   if (
     plan.resources.toolDisk &&
-    !facts.cachedToolDisks?.includes(plan.resources.toolDisk.digest)
+    !facts.toolDiskCache?.digests.includes(plan.resources.toolDisk.digest)
   )
     throw Error("Hyper-V tool disk is missing from the selected host cache");
+  if (
+    plan.resources.toolDisk?.mode === "read_only" &&
+    !facts.toolDiskCache?.readOnlyShare
+  )
+    throw Error("Hyper-V tool disk read-only share is unavailable");
   const guest = profile.infrastructureGuest;
   const platformGuest =
     plan.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP;

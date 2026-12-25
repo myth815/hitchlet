@@ -182,6 +182,7 @@ export type HyperVInspection = z.infer<typeof hyperVInspectionSchema>;
 export const hyperVNativeFactsSchema = z
   .object({
     available: z.boolean(),
+    readOnlyToolShare: z.boolean().optional(),
     reason: z.string().optional(),
     hostArchitecture: z.string(),
     implementedOperations: z.array(z.string()),
@@ -201,15 +202,23 @@ export const hyperVTemplateProofSchema = z
   })
   .strict();
 export type HyperVTemplateProof = z.infer<typeof hyperVTemplateProofSchema>;
-export const hyperVRuntimeFactsSchema = hyperVNativeFactsSchema.extend({
-  cachedToolDisks: z.array(VmToolDiskSchema.shape.digest).optional(),
-  nativeRuntimeNamespaceId: z.string().uuid(),
-  hostOS: z.literal("windows").optional(),
-  hostCpuCount: z.number().int().positive().safe().optional(),
-  hostMemoryBytes: z.number().int().positive().safe().optional(),
-  hyperVVersion: z.string().min(1).optional(),
-  templates: z.array(hyperVTemplateProofSchema).default([]),
-});
+export const hyperVRuntimeFactsSchema = hyperVNativeFactsSchema
+  .omit({ readOnlyToolShare: true })
+  .extend({
+    toolDiskCache: z
+      .object({
+        digests: z.array(VmToolDiskSchema.shape.digest),
+        readOnlyShare: z.boolean(),
+      })
+      .strict()
+      .optional(),
+    nativeRuntimeNamespaceId: z.string().uuid(),
+    hostOS: z.literal("windows").optional(),
+    hostCpuCount: z.number().int().positive().safe().optional(),
+    hostMemoryBytes: z.number().int().positive().safe().optional(),
+    hyperVVersion: z.string().min(1).optional(),
+    templates: z.array(hyperVTemplateProofSchema).default([]),
+  });
 export type HyperVRuntimeFacts = z.infer<typeof hyperVRuntimeFactsSchema>;
 
 import {

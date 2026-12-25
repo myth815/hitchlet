@@ -15,15 +15,23 @@ import (
 )
 
 // CaptureWindowsTemplate exports only the named offline VM into a private staging tree.
-func CaptureWindowsTemplate(out io.Writer, args []string) error {
-	if len(args) != 3 || !hyperVTemplateName.MatchString(args[1]) {
+func CaptureWindowsTemplate(out io.Writer, args []string) (err error) {
+	if len(args) != 3 || !validTemplateName(args[1]) {
 		return errors.New("capture requires Windows, a stopped VM GUID, a template name and an archive destination")
 	}
-	stage, err := os.MkdirTemp("", "hitchlet-template-")
+	filename, err := templateArchivePath(args[2], true)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stage)
+	runtime, err := templateRuntime(service.StateDirectory())
+	if err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(filename), ".hitchlet-capture-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
 	const capture = `
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
@@ -49,7 +57,7 @@ $descriptor=@{name=$env:HITCHLET_CAPTURE_NAME;exportRoot=$root;configRelativePat
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("export stopped VM: %w: %.300s", err, output)
 	}
-	return TemplateCommand(out, "pack", []string{filepath.Join(stage, "descriptor.json"), args[2]})
+	return runtime.packTemplate(out, filepath.Join(stage, "descriptor.json"), filename)
 }
 
 // PrewarmToolDisk delegates OCI verification to the installed runtime that will attach the disk.

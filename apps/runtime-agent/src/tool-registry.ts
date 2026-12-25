@@ -21,6 +21,10 @@ import {
   type ToolPackOciSource,
   type ArtifactRegistryCredential,
 } from "@hitchlet/contracts";
+import {
+  ArtifactRegistryError,
+  OciRegistrySession,
+} from "@hitchlet/oci-client";
 import { z } from "zod";
 import { currentCommandSignal } from "./command-exec.js";
 import { isMissingToolCachePath } from "./tool-cache.js";
@@ -67,7 +71,7 @@ function verifyBytes(bytes: Buffer, digest: string): void {
     throw new Error("Registry content does not match its pinned digest");
 }
 
-/** Downloads only administrator-approved Linux tool disks by immutable OCI digest. */
+/** Resolves pinned tool releases and streams verified disk bytes into the host cache. */
 export class ToolRegistry {
   private readonly pending = new Map<string, Promise<void>>();
 
@@ -124,15 +128,8 @@ export class ToolRegistry {
   }
 
   private async releaseRequests(source: ToolPackOciSource) {
-    const headers: Record<string, string> = {};
-    if (this.sourceCredential) {
-      const credential = this.sourceCredential;
-      headers.Authorization =
-        "Basic " +
-        Buffer.from(credential.username + ":" + credential.password).toString(
-          "base64",
-        );
-    } else if (this.config.credentialsFile) {
+    let credential = this.sourceCredential;
+    if (!credential && this.config.credentialsFile) {
       const path = this.config.credentialsFile;
       const file = await lstat(path);
       if (
@@ -145,18 +142,19 @@ export class ToolRegistry {
         throw new Error(
           "Registry credential file must be private and root-owned",
         );
-      const credential = ArtifactRegistryCredentialSchema.parse(
+      credential = ArtifactRegistryCredentialSchema.parse(
         JSON.parse(await readFile(path, "utf8")),
       );
-      headers.Authorization =
-        "Basic " +
-        Buffer.from(credential.username + ":" + credential.password).toString(
-          "base64",
-        );
     }
+    const session = new OciRegistrySession(
+      this.config.origin,
+      source.repository,
+      credential,
+      this.fetcher,
+    );
     const signal = currentCommandSignal();
     const fetchBlob = (name: string, accept?: string) =>
-      this.request(source.repository, name, headers, signal, accept);
+      this.request(session, name, signal, accept);
     return { fetchBlob, signal };
   }
 
@@ -362,22 +360,29 @@ export class ToolRegistry {
   }
 
   private async request(
-    repository: string,
+    session: OciRegistrySession,
     name: string,
-    headers: Record<string, string>,
     signal: AbortSignal | undefined,
     accept?: string,
   ): Promise<Response> {
-    const response = await this.fetcher(
-      this.config.origin + "/v2/" + repository + "/" + name,
-      {
-        headers: accept ? { ...headers, Accept: accept } : headers,
-        redirect: "error",
-        ...(signal && { signal }),
-      },
-    ).catch(() => {
-      throw new Error("The approved Registry could not be reached");
-    });
+    const response = await session
+      .request(session.path("/" + name), {
+        ...(accept ? { headers: { Accept: accept } } : {}),
+        // Windows artifact registries commonly redirect signed blob reads to object storage.
+        redirect:
+          this.platform === "windows" && name.startsWith("blobs/")
+            ? "follow"
+            : "error",
+        signal: signal ?? null,
+      })
+      .catch((error: unknown) => {
+        if (
+          error instanceof ArtifactRegistryError &&
+          error.reason === "registry_auth_required"
+        )
+          throw new Error("Registry rejected the tool pull credential");
+        throw new Error("The approved Registry could not be reached");
+      });
     if (response.status !== 200) {
       await response.body?.cancel();
       throw new Error("Registry rejected the approved tool pull");

@@ -11,6 +11,9 @@
       "path": "../../packages/contracts"
     },
     {
+      "path": "../../packages/oci-client"
+    },
+    {
       "path": "../../packages/runtime-client"
     }
   ]

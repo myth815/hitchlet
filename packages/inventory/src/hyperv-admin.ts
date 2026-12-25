@@ -175,13 +175,13 @@ export interface HyperVAdministrationStore
      * @param snapshot - Snapshot selected for this observation.
      * @param result - Resulting health state.
      * @param observedAtMs - Observation time for healthy results.
-     * @param cachedToolDisks - Payload digests verified by the authenticated host.
+     * @param toolDiskCache - Sealed payloads and read-only share observed on the authenticated host.
      * @returns Whether the fenced write applied.
      */
     recordObservation(
         snapshot: HyperVObservationSnapshot,
         result: "healthy" | "degraded" | "unknown",
         observedAtMs?: number | undefined,
-        cachedToolDisks?: readonly string[],
+        toolDiskCache?: HyperVRuntimeFacts["toolDiskCache"],
     ): Promise<boolean>;
 }

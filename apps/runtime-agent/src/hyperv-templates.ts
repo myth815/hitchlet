@@ -71,10 +71,14 @@ async function regularFiles(root: string): Promise<string[]> {
   await visit(root);
   return result.sort();
 }
-async function fileIdentity(path: string) {
+async function fileIdentity(path: string, requireReadOnly = false) {
   const s = await lstat(path, { bigint: true });
   if (!s.isFile() || s.isSymbolicLink())
     throw Error("Hyper-V template file changed");
+  if (requireReadOnly && /\.vhdx$/i.test(path) && (s.mode & 0o222n) !== 0n)
+    throw Error(
+      "Seal the stopped Windows export VHDX files read-only before registration",
+    );
   return {
     size: String(s.size),
     dev: String(s.dev),
@@ -84,15 +88,18 @@ async function fileIdentity(path: string) {
   };
 }
 /** Stream all files once at explicit seal time, not on the ticket's critical path. */
-export async function hashHyperVExport(root: string): Promise<FileProof[]> {
+export async function hashHyperVExport(
+  root: string,
+  requireReadOnly = false,
+): Promise<FileProof[]> {
   const paths = await regularFiles(root),
     out: FileProof[] = [];
   for (const path of paths) {
     const full = join(root, path),
-      before = await fileIdentity(full),
+      before = await fileIdentity(full, requireReadOnly),
       h = createHash("sha256");
     for await (const chunk of createReadStream(full)) h.update(chunk);
-    const after = await fileIdentity(full);
+    const after = await fileIdentity(full, requireReadOnly);
     if (canonical(before) !== canonical(after))
       throw Error("Hyper-V export changed while sealing");
     out.push({ path, ...before, sha256: h.digest("hex") });
@@ -147,7 +154,10 @@ export class HyperVTemplateRegistry {
       throw Error(
         "Template config must be within its self-contained stopped export",
       );
-    const files = await hashHyperVExport(root),
+    const files = await hashHyperVExport(
+        root,
+        d.guestOs === "windows" && !inspectOnly,
+      ),
       entry = files.find((f) => f.path === relative(root, config));
     if (!entry || !files.some((f) => f.path.toLowerCase().endsWith(".vhdx")))
       throw Error("Hyper-V export needs config and full VHDX payload");
@@ -267,8 +277,12 @@ export class HyperVTemplateRegistry {
         for (const f of r.files) {
           const { path, sha256, ...expected } = f;
           if (
-            canonical(await fileIdentity(join(r.root, path))) !==
-            canonical(expected)
+            canonical(
+              await fileIdentity(
+                join(r.root, path),
+                r.proof.template.guestOs === "windows",
+              ),
+            ) !== canonical(expected)
           ) {
             same = false;
             break;

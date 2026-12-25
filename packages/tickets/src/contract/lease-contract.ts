@@ -230,10 +230,17 @@ function placementWithin(
     }
     if (parent === undefined)
     {
-        return true;
+        return child.toolDisk === undefined;
     }
+    const grantedJunctions: ReadonlySet<string> = new Set<string>(parent.toolDisk?.workspaceJunctions?.map(
+        (path: string): string => path.toLowerCase(),
+    ));
     if (
-        (child.toolDisk !== undefined && (child.toolDisk.digest !== parent.toolDisk?.digest || child.toolDisk.mode !== parent.toolDisk.mode)) ||
+        (child.toolDisk !== undefined && (
+            child.toolDisk.digest !== parent.toolDisk?.digest ||
+            child.toolDisk.mode !== parent.toolDisk.mode ||
+            child.toolDisk.workspaceJunctions?.some((path: string): boolean => !grantedJunctions.has(path.toLowerCase()))
+        )) ||
         child.imageVersionId !== parent.imageVersionId ||
         child.networkRevisionId !== parent.networkRevisionId ||
         child.kind !== parent.kind ||

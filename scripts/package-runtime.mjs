@@ -35,6 +35,7 @@ async function sourceMap() {
     ...(await filesUnder(join(REPO, "apps/runtime-agent/src"))),
     ...(await filesUnder(join(REPO, "packages/contracts/src"))),
     ...(await filesUnder(join(REPO, "packages/runtime-client/src"))),
+    ...(await filesUnder(join(REPO, "packages/oci-client/src"))),
     ...[
       "apps/runtime-agent/package.json",
       "apps/runtime-agent/tsconfig.json",
@@ -43,6 +44,8 @@ async function sourceMap() {
       "packages/contracts/tsconfig.json",
       "packages/runtime-client/package.json",
       "packages/runtime-client/tsconfig.json",
+      "packages/oci-client/package.json",
+      "packages/oci-client/tsconfig.json",
       "package.json",
       "pnpm-workspace.yaml",
       "tsconfig.base.json",
@@ -62,7 +65,8 @@ export async function packageRuntime(outputDirectory) {
   await mkdir(output); // Exclusive: never merge into or overwrite an existing destination.
   const runtime = join(REPO, "apps/runtime-agent"),
     contracts = join(REPO, "packages/contracts"),
-    runtimeClient = join(REPO, "packages/runtime-client");
+    runtimeClient = join(REPO, "packages/runtime-client"),
+    ociClient = join(REPO, "packages/oci-client");
   const runtimePkg = JSON.parse(
     await readFile(join(runtime, "package.json"), "utf8"),
   );
@@ -71,6 +75,9 @@ export async function packageRuntime(outputDirectory) {
   );
   const runtimeClientPkg = JSON.parse(
     await readFile(join(runtimeClient, "package.json"), "utf8"),
+  );
+  const ociClientPkg = JSON.parse(
+    await readFile(join(ociClient, "package.json"), "utf8"),
   );
   validateBuild("@hitchlet/contracts");
   const inputs = await sourceMap();
@@ -82,15 +89,17 @@ export async function packageRuntime(outputDirectory) {
       stdio: "pipe",
     },
   );
-  execFileSync(
-    process.execPath,
-    [
-      join(REPO, "node_modules/typescript/bin/tsc"),
-      "-p",
-      join(runtimeClient, "tsconfig.json"),
-    ],
-    { cwd: runtimeClient, stdio: "pipe" },
-  );
+  for (const dependency of [runtimeClient, ociClient]) {
+    execFileSync(
+      process.execPath,
+      [
+        join(REPO, "node_modules/typescript/bin/tsc"),
+        "-p",
+        join(dependency, "tsconfig.json"),
+      ],
+      { cwd: dependency, stdio: "pipe" },
+    );
+  }
   execFileSync(
     process.execPath,
     [
@@ -116,7 +125,8 @@ export async function packageRuntime(outputDirectory) {
   );
   if (
     zodPkg.version !== runtimePkg.dependencies.zod ||
-    zodPkg.version !== contractsPkg.dependencies.zod
+    zodPkg.version !== contractsPkg.dependencies.zod ||
+    zodPkg.version !== ociClientPkg.dependencies.zod
   )
     throw Error("Installed Zod does not match the paired package versions");
   await cp(join(runtime, "dist"), join(output, "dist"), {
@@ -126,6 +136,7 @@ export async function packageRuntime(outputDirectory) {
   for (const [source, pkg] of [
     [contracts, contractsPkg],
     [runtimeClient, runtimeClientPkg],
+    [ociClient, ociClientPkg],
   ]) {
     const target = join(output, "node_modules", pkg.name);
     await mkdir(target, { recursive: true });
@@ -134,8 +145,8 @@ export async function packageRuntime(outputDirectory) {
       dereference: true,
     });
     const metadata = packageMetadata(pkg);
-    if (pkg.name === runtimeClientPkg.name) {
-      metadata.dependencies = { [contractsPkg.name]: contractsPkg.version };
+    if (pkg.name !== contractsPkg.name) {
+      metadata.dependencies[contractsPkg.name] = contractsPkg.version;
     }
     await writeFile(
       join(target, "package.json"),
@@ -154,11 +165,13 @@ export async function packageRuntime(outputDirectory) {
         dependencies: {
           "@hitchlet/contracts": contractsPkg.version,
           "@hitchlet/runtime-client": runtimeClientPkg.version,
+          "@hitchlet/oci-client": ociClientPkg.version,
           zod: zodPkg.version,
         },
         bundledDependencies: [
           "@hitchlet/contracts",
           "@hitchlet/runtime-client",
+          "@hitchlet/oci-client",
           "zod",
         ],
       },
@@ -191,6 +204,7 @@ export async function packageRuntime(outputDirectory) {
       [runtimePkg.name]: runtimePkg.version,
       [contractsPkg.name]: contractsPkg.version,
       [runtimeClientPkg.name]: runtimeClientPkg.version,
+      [ociClientPkg.name]: ociClientPkg.version,
       zod: zodPkg.version,
     },
     nodeBinaryIncluded: false,

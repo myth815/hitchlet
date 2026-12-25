@@ -20,6 +20,7 @@ export type HyperVGuestCommand =
       request: HyperVGuestBootstrapRequest;
       credentialFile: string;
       budgetMs: number;
+      expectedHostKeyFingerprint?: string;
     }>
   | Readonly<{
       mode: "interactive.inspect" | "interactive.apply";
@@ -47,6 +48,7 @@ export function createPowerShellDirectBootstrap(options: {
     mode: "inspect" | "apply",
     raw: HyperVGuestBootstrapRequest,
     deadlineMs: number,
+    expectedHostKeyFingerprint?: string,
   ) {
     const request = hyperVGuestBootstrapRequestSchema.parse(raw);
     if (request.guestOs !== "windows" || request.architecture !== "amd64")
@@ -66,6 +68,7 @@ export function createPowerShellDirectBootstrap(options: {
         request,
         credentialFile: options.credentialFile,
         budgetMs,
+        ...(expectedHostKeyFingerprint ? { expectedHostKeyFingerprint } : {}),
       }),
     );
     if (now() >= deadlineMs) throw Error("Guest bootstrap deadline expired");
@@ -80,7 +83,9 @@ export function createPowerShellDirectBootstrap(options: {
       }
       if (
         hyperVPublicKeyFingerprint(result.hostPublicKey) !==
-        result.hostKeyFingerprint
+          result.hostKeyFingerprint ||
+        (expectedHostKeyFingerprint !== undefined &&
+          result.hostKeyFingerprint !== expectedHostKeyFingerprint)
       )
         throw Error("Guest bootstrap host key mismatch");
     }
@@ -88,7 +93,8 @@ export function createPowerShellDirectBootstrap(options: {
   }
   return {
     inspect: (request, deadline) => action("inspect", request, deadline),
-    apply: (request, deadline) => action("apply", request, deadline),
+    apply: (request, deadline, expectedHostKeyFingerprint) =>
+      action("apply", request, deadline, expectedHostKeyFingerprint),
   };
 }
 

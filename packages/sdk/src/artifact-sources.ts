@@ -100,14 +100,15 @@ export class ArtifactSourceCommands {
    * Streams a package file to the Controller for native OCI publishing.
    * @param id - Registry source identifier.
    * @param input - Publication metadata including the original file name.
-   * @param file - Raw payload.
+   * @param file - Browser File/Blob, Web byte stream, or Node file stream.
    * @param expectedVersion - Registry configuration version selected for the upload.
+   * @param signal - Allows the caller to cancel a long-running upload.
    * @returns The digest verified and read back after upload.
    */
   public async publish(
     id: string,
     input: PublishArtifact,
-    file: Blob,
+    file: Blob | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>,
     expectedVersion: number,
     signal?: AbortSignal,
   ): Promise<SourceArtifact> {
@@ -133,13 +134,35 @@ export class ArtifactSourceCommands {
         expectedVersion,
         retry: false,
         artifactUpload: {
-          file,
+          file: publicationBody(file),
           metadata: encoded,
           ...(signal ? { signal } : {}),
         },
       },
     );
   }
+}
+
+/**
+ * Adapts a Node file stream without buffering it or using Node-specific browser imports.
+ * @param file - Binary publication from the caller.
+ * @returns A Fetch body preserving backpressure and cancellation.
+ */
+function publicationBody(
+  file: Blob | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>,
+): Blob | ReadableStream<Uint8Array> {
+  if ("getReader" in file || !(Symbol.asyncIterator in file)) return file;
+  const chunks = file[Symbol.asyncIterator]();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await chunks.next();
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+    async cancel() {
+      await chunks.return?.();
+    },
+  });
 }
 
 /**

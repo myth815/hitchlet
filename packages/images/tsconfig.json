@@ -19,6 +19,9 @@
     },
     {
       "path": "../inventory"
+    },
+    {
+      "path": "../oci-client"
     }
   ]
 }

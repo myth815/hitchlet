@@ -68,8 +68,8 @@ interface HyperVQualificationRequest
 /** Qualified evidence needed to write the attestation. */
 interface HyperVQualificationDecision
 {
-    /** Current payload digests in this host's tool cache. */
-    readonly cachedToolDisks: readonly string[];
+    /** Sealed payloads and the observed read-only transport on this host. */
+    readonly toolDiskCache: NonNullable<HyperVRuntimeFacts["toolDiskCache"]>;
     /** Verification report time in Unix milliseconds. */
     readonly checkedAtMs: number;
     /** Exclusive report deadline to recheck under the write lock. */
@@ -137,7 +137,7 @@ export class InventoryHyperVQualification
             throw new RangeError("Hyper-V attestation must match the current namespace, sealed template and the required qualification scopes");
         }
         return {
-            cachedToolDisks: facts.cachedToolDisks ?? [],
+            toolDiskCache: facts.toolDiskCache ?? { digests: [], readOnlyShare: false },
             checkedAtMs, reportValidBeforeMs, validForSeconds,
             hardware: { cpuCount: facts.hostCpuCount, memoryBytes: facts.hostMemoryBytes },
         };
@@ -168,7 +168,7 @@ export class InventoryHyperVQualification
             networkMode, networkProfileRevisionIds, report: request.report,
         })).digest("hex");
         return {
-            cachedToolDisks: decision.cachedToolDisks,
+            toolDiskCache: decision.toolDiskCache,
             cpuHardLimit: "verified", memoryHardLimit: "verified", scratchHardLimit: "unsupported",
             networkMode, networkPolicyEnforcement: "unsupported", storagePolicyEnforcement: "unsupported",
             supportedAccess: ["ssh"], resourceKinds: ["vm"], architectures: ["amd64"], guestOs: [request.guestOs], capacity,

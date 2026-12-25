@@ -85,6 +85,54 @@ it("downloads the selected VM platform by its own manifest digest", async () => 
   }
 });
 
+it("shows the manifest for host prewarm and the separate disk digest for a Windows VM lease", async () => {
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  }).artifactSources;
+  const manifest = "sha256:" + "2".repeat(64);
+  const disk = "sha256:" + "3".repeat(64);
+  vi.spyOn(client, "listForDisplay").mockResolvedValue({
+    sources: [source],
+    artifacts: [
+      {
+        sourceId: source.id,
+        repository: "tools/lyra",
+        kind: "tool-pack",
+        reference: "dev",
+        digest: manifest,
+        windowsToolDiskDigest: disk,
+        sizeBytes: 256,
+        mediaType: "application/vnd.oci.image.manifest.v1+json",
+        metadata: {
+          name: "Lyra",
+          platforms: [{ os: "windows", architecture: "amd64" }],
+        },
+      },
+    ],
+  });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <ArtifactSourcesWorkspace client={client} onUnauthorized={vi.fn()} />,
+      ),
+    );
+    const details = host.querySelector("tbody details")!;
+    expect(details.querySelector("summary")?.textContent).toBe("宿主预热");
+    expect(
+      [...details.querySelectorAll("code")].map(
+        (element) => element.textContent,
+      ),
+    ).toEqual([
+      `hitchlet tool prewarm ${source.origin} tools/lyra ${manifest}`,
+      disk,
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("filters readable artifact details and suppresses registry identifiers", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },

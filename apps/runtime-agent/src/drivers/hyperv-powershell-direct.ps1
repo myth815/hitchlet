@@ -27,7 +27,9 @@ try {
         if ($digest -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'invalid_tool_disk' }
         $guestArgument = '\\' + $env:COMPUTERNAME + '\HitchletToolDisks\' + $digest.Substring(7) + '\disk.vhdx'
     }
-    $result = @(Invoke-Command -VMId $vmId -Credential $credential -ScriptBlock ([ScriptBlock]::Create($program)) -ArgumentList $mode, $requestJson, ([int]$inputCommand.budgetMs), $guestArgument -ErrorAction Stop)
+    $arguments = @($mode, $requestJson, ([int]$inputCommand.budgetMs), $guestArgument)
+    if (!$interactive) { $arguments += @($inputCommand.expectedHostKeyFingerprint) }
+    $result = @(Invoke-Command -VMId $vmId -Credential $credential -ScriptBlock ([ScriptBlock]::Create($program)) -ArgumentList $arguments -ErrorAction Stop)
     if ($result.Count -ne 1 -or $result[0] -isnot [string]) { throw 'guest_response_invalid' }
     [Console]::Out.WriteLine($result[0])
 } catch {

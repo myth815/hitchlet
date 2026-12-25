@@ -8,7 +8,7 @@ import type {
     PlacementExecutionMode,
     TicketPlacementMatcher,
 } from "@hitchlet/contracts/ticket-admission";
-import { containerGroupFromRequirements } from "@hitchlet/contracts/internal";
+import { containerGroupFromRequirements, hyperVRuntimeFactsSchema, type HyperVRuntimeFacts } from "@hitchlet/contracts/internal";
 import {
     applyLivePlacement,
     assessCandidate,
@@ -74,8 +74,11 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         const mode: PlacementExecutionMode = candidate.executionMode;
         const caps: Record<string, unknown> = candidate.capabilities;
         const toolDisk: CandidateContract["resources"]["toolDisk"] = contract.resources.toolDisk;
-        const diskMissing: boolean = toolDisk !== undefined && (mode !== "hyperv" || !stringList(caps.cachedToolDisks).includes(toolDisk.digest));
+        const cache: HyperVRuntimeFacts["toolDiskCache"] = mode === "hyperv" && toolDisk
+            ? hyperVRuntimeFactsSchema.shape.toolDiskCache.safeParse(caps.toolDiskCache).data : undefined;
+        const diskMissing: boolean = toolDisk !== undefined && !cache?.digests.includes(toolDisk.digest);
         const implementationReason: string | null = diskMissing ? "tool_disk_not_cached" :
+            toolDisk?.mode === "read_only" && cache?.readOnlyShare !== true ? "tool_disk_read_only_share_unavailable" :
             this.installed.environmentContractReason(
                 candidate.provider,
                 contract,

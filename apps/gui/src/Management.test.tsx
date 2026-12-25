@@ -148,6 +148,66 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+it.each(["read_only", "differencing"])(
+  "submits a Windows VHDX by payload digest in %s mode",
+  async (mode) => {
+    const platform = {
+      ...catalog.versions[0]!.platforms[0]!,
+      kind: "vm",
+      architecture: "amd64",
+      guestOs: "windows",
+    };
+    const windowsCatalog = {
+      ...catalog,
+      versions: [
+        {
+          ...catalog.versions[0]!,
+          architectures: ["amd64"],
+          platforms: [platform],
+        },
+      ],
+    };
+    const client = new HitchletClient("https://controller.test", {
+      fetch: async () => Response.json(windowsCatalog),
+    });
+    const acquire = vi.fn();
+    const { element } = await mount(
+      <AuthorizedAcquire
+        client={client}
+        canOperate
+        busy={false}
+        blocked={false}
+        onAcquire={acquire}
+      />,
+    );
+    const digest = "sha256:" + "c".repeat(64);
+    await change(
+      element.querySelector<HTMLSelectElement>('[aria-label="工具盘模式"]')!,
+      mode,
+    );
+    await change(
+      element.querySelector<HTMLInputElement>('[aria-label="工具盘摘要"]')!,
+      digest,
+    );
+    const junctions = element.querySelector<HTMLTextAreaElement>(
+      '[aria-label="工作区 Junction"]',
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!.call(junctions, "Lyra\\Saved\nUE\\Intermediate");
+      junctions.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await submit(element.querySelector("form")!);
+    expect(acquire.mock.calls[0]?.[0].resources.toolDisk).toEqual({
+      mode,
+      digest,
+      workspaceJunctions: ["Lyra\\Saved", "UE\\Intermediate"],
+    });
+  },
+);
+
 describe("D24 structured GUI and recovery", () => {
   it("shows a single Hyper-V configuration with only applicable controls", async () => {
     const node = {

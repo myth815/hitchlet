@@ -23,6 +23,7 @@
     "@hitchlet/contracts": "workspace:*",
     "@hitchlet/execution-engine": "workspace:*",
     "@hitchlet/inventory": "workspace:*",
+    "@hitchlet/oci-client": "workspace:*",
     "zod": "4.1.12"
   },
   "devDependencies": {

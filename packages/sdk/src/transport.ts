@@ -55,7 +55,7 @@ export interface SdkOptions extends SdkRuntime {
 export interface RequestContext {
   /** Binary source publication with metadata separated from the streamed body. */
   readonly artifactUpload?: {
-    readonly file: Blob;
+    readonly file: Blob | ReadableStream<Uint8Array>;
     readonly metadata: string;
     readonly signal?: AbortSignal;
   };
@@ -161,6 +161,9 @@ export class HttpTransport {
       headers,
       ...(sendsJson
         ? { body: context.artifactUpload?.file ?? JSON.stringify(body) }
+        : {}),
+      ...(context.artifactUpload && "getReader" in context.artifactUpload.file
+        ? { duplex: "half" as const }
         : {}),
       credentials: requestCredentials(auth, context.authExchangeToken),
     };

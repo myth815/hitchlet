@@ -1,4 +1,4 @@
-param([string]$Mode, [string]$PublicRequestJson, [int]$BudgetMs, [string]$ToolImage)
+param([string]$Mode, [string]$PublicRequestJson, [int]$BudgetMs, [string]$ToolImage, [string]$ExpectedHostKeyFingerprint)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -69,15 +69,37 @@ function Resolve-ToolVolume([bool]$configure) {
         $disk = Get-Disk -Number $drive[0].Index
     }
     if ($disk.IsBoot -or $disk.IsSystem -or $disk.IsReadOnly -ne $readOnly) { throw 'guest_tool_write_policy_mismatch' }
-    if ($configure -and $disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }
+    if ($disk.IsOffline) {
+        if (!$configure) { throw 'guest_tool_disk_offline' }
+        Set-Disk -Number $disk.Number -IsOffline $false
+    }
     $partition = @(Get-Partition -DiskNumber $disk.Number | Where-Object Type -eq Basic)
     if ($partition.Count -ne 1) { throw 'guest_tool_partition_ambiguous' }
     if ($configure -and $partition[0].DriveLetter -ne 'U') {
-        Set-Partition -DiskNumber $disk.Number -PartitionNumber $partition[0].PartitionNumber -NewDriveLetter U
+        if ($partition[0].DriveLetter -match '^[A-Z]$') {
+            Set-Partition -DiskNumber $disk.Number -PartitionNumber $partition[0].PartitionNumber -NewDriveLetter U
+        } else {
+            Add-PartitionAccessPath -DiskNumber $disk.Number -PartitionNumber $partition[0].PartitionNumber -AccessPath 'U:\'
+        }
     }
-    if ((Get-Partition -DriveLetter U).DiskNumber -ne $disk.Number) { throw 'guest_tool_drive_mismatch' }
+    $toolPartition = Get-Partition -DriveLetter U
+    if ($toolPartition.DiskNumber -ne $disk.Number -or $toolPartition.PartitionNumber -ne $partition[0].PartitionNumber -or
+        (Get-Volume -DriveLetter U).FileSystem -ne 'NTFS') { throw 'guest_tool_drive_mismatch' }
+    if ($r.toolDisk.workspaceJunctions.Count) {
+        # A lease template supplies this independent data disk. Exclude a guest
+        # mounted SMB/file-backed disk, a mapped drive, and the boot/system disk.
+        $work = Get-Partition -DriveLetter W
+        $workDisk = Get-Disk -Number $work.DiskNumber
+        $workVolume = Get-Volume -DriveLetter W
+        if ($workDisk.Number -eq $disk.Number -or $workDisk.IsSystem -or $workDisk.IsBoot -or
+            $workDisk.IsReadOnly -or $workDisk.IsOffline -or $work.IsReadOnly -or
+            $workDisk.BusType -notin @('SCSI','ATA','ATAPI','SAS','SATA','NVMe') -or
+            $workVolume.DriveType -ne 'Fixed' -or $workVolume.FileSystem -ne 'NTFS') { throw 'guest_workspace_disk_invalid' }
+        $workspace = Get-Item -LiteralPath 'W:\Workspace' -Force
+        if (!$workspace.PSIsContainer -or ($workspace.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'guest_workspace_root_invalid' }
+    }
 }
-function ReadApplied($state) {
+function ReadApplied($state, [bool]$repairTool = $false) {
     if ($state.requestHash -cne $requestHash) { throw 'guest_bootstrap_identity_changed' }
     if (!(Test-Path -LiteralPath ($hostKey+'.pub')) -or !(Test-Path -LiteralPath $authorized) -or !(Test-Path -LiteralPath $config)) { return $null }
     $current = Get-CimInstance Win32_Service -Filter "Name='sshd'"
@@ -90,7 +112,12 @@ function ReadApplied($state) {
     $public = (Get-Content -LiteralPath ($hostKey+'.pub') -Raw).Trim()
     $keyFingerprint = Fingerprint $public
     if ($state.hostKeyFingerprint -cne $keyFingerprint) { return $null }
-    Resolve-ToolVolume $false
+    if ($ExpectedHostKeyFingerprint) {
+        if ($state.status -ne 'applied' -or $keyFingerprint -cne $ExpectedHostKeyFingerprint -or !(Test-Path -LiteralPath $hostKey -PathType Leaf)) { return $null }
+        $keyFromPrivate = @(& $keygen -y -f $hostKey)
+        if ($LASTEXITCODE -ne 0 -or $keyFromPrivate.Count -ne 1 -or (Fingerprint $keyFromPrivate[0]) -cne $ExpectedHostKeyFingerprint) { return $null }
+    }
+    Resolve-ToolVolume $repairTool
     $receipt = [ordered]@{}
     foreach ($property in $r.PSObject.Properties) { if ($property.Name -ne 'clientPublicKey') { $receipt[$property.Name] = $property.Value } }
     $receipt.status='applied';$receipt.hostPublicKey=$public;$receipt.hostKeyFingerprint=$keyFingerprint;$receipt.observedAt=[DateTime]::UtcNow.ToString('o')
@@ -98,11 +125,23 @@ function ReadApplied($state) {
 }
 $state = $null
 if (Test-Path -LiteralPath $stateFile) {
-    $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
-    if ($Mode -eq 'apply' -and $state.status -eq 'applied' -and $state.requestHash -ceq $requestHash) { Resolve-ToolVolume $true }
-    $applied = ReadApplied $state
+    try {
+        $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+        if ($state.status -ne 'applied') {
+            # Initial bootstrap did not persist its final commit. The owner can
+            # reclaim this clone; a later inspect or apply cannot finalize it.
+            @{status='unknown';reason='guest_original_bootstrap_incomplete'} | ConvertTo-Json -Compress; return
+        }
+        $applied = ReadApplied $state ($Mode -eq 'apply' -and [bool]$ExpectedHostKeyFingerprint)
+    } catch {
+        if (!$ExpectedHostKeyFingerprint) { throw }
+        $applied = $null
+    }
     if ($applied) { $applied | ConvertTo-Json -Depth 12 -Compress; return }
     @{status='unknown';reason='guest_initialization_incomplete_or_changed'} | ConvertTo-Json -Compress; return
+}
+if ($ExpectedHostKeyFingerprint) {
+    @{status='unknown';reason='guest_original_bootstrap_state_missing'} | ConvertTo-Json -Compress; return
 }
 if ((Test-Path -LiteralPath $hostKey) -or (Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath $authorized)) { throw 'guest_unowned_ssh_material_present' }
 if ($service.State -ne 'Stopped' -or @(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue).Count -ne 0) { throw 'guest_ssh_port_in_use' }

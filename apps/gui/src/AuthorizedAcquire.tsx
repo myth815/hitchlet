@@ -53,6 +53,11 @@ export function AuthorizedAcquire({
       memoryMiB: 1024,
       scratchMiB: 2048,
     }),
+    [toolDiskMode, setToolDiskMode] = React.useState<
+      "" | "read_only" | "differencing"
+    >(""),
+    [toolDiskDigest, setToolDiskDigest] = React.useState(""),
+    [junctionPaths, setJunctionPaths] = React.useState(""),
     [ttl, setTtl] = React.useState(900),
     [node, setNode] = React.useState(nodeId ?? ""),
     [architecture, setArchitecture] = React.useState<"" | "amd64" | "arm64">(
@@ -135,6 +140,20 @@ export function AuthorizedAcquire({
       setTtl((t) => Math.min(t, catalog.data!.quota.maxLeaseTtlSeconds));
     }
   }, [catalog.data, target, versionId, network]);
+  const windowsToolDisk =
+    kind === "vm" &&
+    (!guestOs || guestOs === "windows") &&
+    (!architecture || architecture === "amd64") &&
+    selected?.platforms.some(
+      (platform) =>
+        platform.kind === "vm" &&
+        platform.guestOs === "windows" &&
+        platform.architecture === "amd64",
+    );
+  const junctions = junctionPaths
+    .split(/\r?\n/u)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
   const request: AcquireRequest = {
     image: { versionId },
     kind,
@@ -142,6 +161,15 @@ export function AuthorizedAcquire({
     networkProfileId: network,
     resources: {
       ...resources,
+      ...(windowsToolDisk && toolDiskMode
+        ? {
+            toolDisk: {
+              mode: toolDiskMode,
+              digest: toolDiskDigest.trim(),
+              ...(junctions.length ? { workspaceJunctions: junctions } : {}),
+            },
+          }
+        : {}),
       scratchEnforcement: hardScratch ? "required" : "best_effort",
       isolation: kind === "vm" ? "virtual_machine" : "shared_kernel",
     },
@@ -357,6 +385,50 @@ export function AuthorizedAcquire({
             onChange={setResources}
             cpuStep={kind === "vm" ? 1000 : 1}
           />
+          {windowsToolDisk ? (
+            <details>
+              <summary>Windows 工具 VHDX</summary>
+              <label>
+                工具盘模式
+                <select
+                  aria-label="工具盘模式"
+                  value={toolDiskMode}
+                  onChange={(event) =>
+                    setToolDiskMode(event.target.value as typeof toolDiskMode)
+                  }
+                >
+                  <option value="">不挂载</option>
+                  <option value="read_only">严格只读</option>
+                  <option value="differencing">租约独立差分盘</option>
+                </select>
+              </label>
+              {toolDiskMode ? (
+                <>
+                  <label>
+                    工具盘摘要
+                    <input
+                      aria-label="工具盘摘要"
+                      required
+                      pattern="sha256:[a-f0-9]{64}"
+                      placeholder="sha256:…"
+                      value={toolDiskDigest}
+                      onChange={(event) =>
+                        setToolDiskDigest(event.target.value)
+                      }
+                    />
+                  </label>
+                  <label>
+                    需要验证的工作区 Junction（可选，每行一个相对 U: 的目录）
+                    <textarea
+                      aria-label="工作区 Junction"
+                      value={junctionPaths}
+                      onChange={(event) => setJunctionPaths(event.target.value)}
+                    />
+                  </label>
+                </>
+              ) : null}
+            </details>
+          ) : null}
           {catalog.data ? (
             <p>
               消费者并发累计资源上限 {catalog.data.quota.maxResources.cpuMillis}

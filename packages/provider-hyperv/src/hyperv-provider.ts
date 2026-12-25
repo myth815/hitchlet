@@ -87,6 +87,7 @@ export type HyperVSshEvidence = Readonly<{
   guestOs: "windows" | "linux";
   architecture: "amd64";
   scratchWritable: true;
+  toolDiskVerified?: true;
   guestOsRelease?: string;
 }>;
 export type HyperVExecutionProviderOptions = Readonly<{
@@ -121,6 +122,8 @@ export type HyperVExecutionProviderOptions = Readonly<{
         guestOs: "windows" | "linux";
         architecture: "amd64";
         includeOsRelease?: boolean;
+        toolDisk?: HyperVGuestBootstrapRequest["toolDisk"];
+        checkWorkspaceWrites?: boolean;
         deadlineMs: number;
       }>,
     ): Promise<HyperVSshEvidence>;
@@ -269,6 +272,11 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         };
       }
       if (plan.executionPhase === "observe") {
+        if (
+          plan.resources.toolDisk &&
+          got.reason === "guest_tool_volume_unconfirmed"
+        )
+          return unknown("storage_evidence_unverified");
         const receipt = got.bootstrapReceipt;
         failureReason = "access_facts_changed";
         const material = await this.options.accessMaterials.readExisting(
@@ -321,6 +329,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           clientPublicKeyFingerprint: material.fingerprint,
           guestOs: receipt.guestOs,
           architecture: "amd64",
+          ...(receipt.toolDisk
+            ? { toolDisk: receipt.toolDisk, checkWorkspaceWrites: false }
+            : {}),
           deadlineMs: await provisionCommandDeadline(plan),
         });
         if (
@@ -329,6 +340,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           probe.guestOs !== receipt.guestOs ||
           probe.architecture !== "amd64" ||
           probe.scratchWritable !== true ||
+          (receipt.toolDisk && probe.toolDiskVerified !== true) ||
           probe.hostKeyFingerprint !== receipt.hostKeyFingerprint ||
           probe.clientPublicKeyFingerprint !== material.fingerprint ||
           (plan.deadlineMs !== null && this.now() >= plan.deadlineMs)
@@ -469,6 +481,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       clientPublicKeyFingerprint: access.fingerprint,
       guestOs: request.guestOs,
       architecture: "amd64",
+      ...(request.toolDisk ? { toolDisk: request.toolDisk } : {}),
       includeOsRelease: true,
       deadlineMs: await provisionCommandDeadline(plan),
     });
@@ -480,7 +493,8 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       ssh.clientPublicKeyFingerprint !== access.fingerprint ||
       ssh.guestOs !== request.guestOs ||
       ssh.architecture !== "amd64" ||
-      ssh.scratchWritable !== true
+      ssh.scratchWritable !== true ||
+      (request.toolDisk && ssh.toolDiskVerified !== true)
     )
       throw Error("Hyper-V authenticated guest facts mismatch");
     const final = await inspect(resolved.runtime, plan);

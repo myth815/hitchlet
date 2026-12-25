@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@hitchlet/contracts": "workspace:*",
+    "@hitchlet/oci-client": "workspace:*",
     "@hitchlet/runtime-client": "workspace:*",
     "zod": "4.1.12"
   },

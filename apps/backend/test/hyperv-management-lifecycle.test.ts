@@ -35,7 +35,13 @@ it.each([undefined, "read_only", "differencing"] as const)(
 );
 async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
   const toolDisk = mode
-    ? { mode, digest: "sha256:" + "d".repeat(64) }
+    ? {
+        mode,
+        digest: "sha256:" + "d".repeat(64),
+        ...(mode === "read_only"
+          ? { workspaceJunctions: ["Project\\Intermediate"] }
+          : {}),
+      }
     : undefined;
   const dir = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-management-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
@@ -78,7 +84,10 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     generation: 2 as const,
   };
   const facts: HyperVRuntimeFacts = {
-    cachedToolDisks: toolDisk ? [toolDisk.digest] : [],
+    toolDiskCache: {
+      digests: toolDisk ? [toolDisk.digest] : [],
+      readOnlyShare: true,
+    },
     nativeRuntimeNamespaceId: namespace,
     available: true,
     hostOS: "windows",
@@ -416,6 +425,7 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
         guestOs: i.guestOs,
         architecture: i.architecture,
         scratchWritable: true,
+        ...(i.toolDisk ? { toolDiskVerified: true as const } : {}),
       }),
     },
   });
@@ -594,13 +604,35 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
   expect(probe).not.toHaveBeenCalled();
 
   if (!toolDisk) return;
-  facts.cachedToolDisks = [];
+  await db.run(
+    "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.toolDiskCache',json(?)) WHERE id=?",
+    [JSON.stringify(["malformed"]), node.id],
+  );
+  expect(
+    (await composition.tickets.preview(adminId, request)).eligibleNodeIds,
+  ).toEqual([]);
+  const { toolDisk: _tool, ...plainResources } = request.resources;
+  expect(
+    (
+      await composition.tickets.preview(adminId, {
+        ...request,
+        resources: plainResources,
+      })
+    ).eligibleNodeIds,
+  ).toEqual([node.id]);
+  facts.toolDiskCache = { digests: [], readOnlyShare: false };
   clock += 46_000;
   await admin.refreshHyperVObservations();
   expect(
     (await composition.tickets.preview(adminId, request)).eligibleNodeIds,
   ).toEqual([]);
-  facts.cachedToolDisks = [toolDisk.digest];
+  facts.toolDiskCache = { digests: [toolDisk.digest], readOnlyShare: false };
+  clock += 46_000;
+  await admin.refreshHyperVObservations();
+  expect(
+    (await composition.tickets.preview(adminId, request)).eligibleNodeIds,
+  ).toEqual(toolDisk.mode === "read_only" ? [] : [node.id]);
+  facts.toolDiskCache.readOnlyShare = true;
   clock += 46_000;
   await admin.refreshHyperVObservations();
   expect(

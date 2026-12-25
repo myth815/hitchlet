@@ -581,6 +581,29 @@ it("returns healthy after all read-only native, access, SSH, and final checks pa
   });
 });
 
+it("keeps a cold guest with an unconfirmed tool mount recoverable without changing it in observe", async () => {
+  const f = fixture();
+  const toolDisk = {
+    digest: "sha256:" + "a".repeat(64),
+    mode: "read_only" as const,
+  };
+  const plan = { ...f.plan, resources: { ...f.plan.resources, toolDisk } };
+  await f.execution.create(plan, f.journal);
+  f.setObservation({
+    ...f.observation,
+    bootstrapStatus: "unknown",
+    reason: "guest_tool_volume_unconfirmed",
+  });
+  expect(
+    await f.execution.inspect({ ...plan, executionPhase: "observe" }),
+  ).toEqual({
+    presence: "unknown",
+    reason: "storage_evidence_unverified",
+  });
+  expect(f.runtime.bootstrapApply).not.toHaveBeenCalled();
+  expect(f.runtime.stop).not.toHaveBeenCalled();
+});
+
 it("recovers the exact journaled VM's disks when native inventory proves the VM is gone", async () => {
   const f = fixture();
   const objects = await f.execution.create(f.plan, f.journal);
