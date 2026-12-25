@@ -137,6 +137,16 @@ approved mount credential version and must still be available before prepare.
 Local profiles normally use null. Secret rotation requires explicit new mount/
 profile/Agent static approval; it does not retarget frozen grants.
 
+For TurboCli workspaces on separate ext4 images, set `localSubmountPrefix` on
+the local root to the relative mount parent, for example `mounts`. Keep
+`mountPoint` and `mountSource` anchored to the parent filesystem. Set
+`TURBOCLI_WORKSPACE_MOUNT_FACTS_DIRECTORY` to the same absolute root-owned
+`0700` directory on TurboCli maintenance and Runtime. Maintenance publishes
+the verified loop device and backing image on borrow and withdraws the record
+on return. Runtime checks that record against the live mount before preparing
+the requested project and home paths. For a containerized Runtime, bind the
+facts directory at the same path read-only.
+
 The Agent container requires `--pid=host` to compare `/proc/1/mountinfo` with
 `/proc/self/mountinfo`, a same-absolute-path readonly `rslave` bind of the approved
 parent, and a same-path readonly bind of the daemon's actual DockerRootDir. For
@@ -188,6 +198,8 @@ mount facts; host mount administration stays outside Hitchlet.
 ## 原生 Linux Docker 的只读工具包
 
 在供给 Docker Engine 的 Linux 环境内运行同一个 `dist/main.js`。启用时，Runtime 需要本机 Unix Docker socket 和原生宿主 mount namespace 的 root 权限。租客容器沿用原有权限。新配租客容器会预留自己的 `/opt/hitchlet-tools`，现有工作区和数据挂载继续使用原配置。
+
+使用原生服务时，确保工具目录和启动器对容器内的工作用户可遍历、可执行。Studio 的 systemd Runtime 使用 `UMask=0022`，专用缓存目录仍由 root 保护。若使用 `0077`，工作用户无法访问工具会话的 `control.sock`。只提供版本与架构元数据的镜像应按[工具发布项](../../docs/TOOLS-CLI.md)配置 `commands` 和 `probe`，直接使用 OCI 声明时清单还须包含 `activation`。
 
 在 Runtime 配置中加入 `toolPacks.directory` 和 `toolPacks.packs`，按工具包 ID 登记允许的 SHA-256 摘要。指定专属的 root 所有目录，并在其 `images/` 下放置 `${SHA256_HEX}.ext4`，镜像所有者为 root，文件权限 `0444`。消费方负责镜像内的可执行入口及当前 worker OS、架构和 ABI 所需的依赖。发布前验证镜像干净可只读使用、工具在正常租客账号下可执行。对启用工具包的原生 Docker 节点，登记 `runtimeProfile.toolPacksEnabled: true`。只有冻结配置含此能力的新租约会预留工具根。
 
