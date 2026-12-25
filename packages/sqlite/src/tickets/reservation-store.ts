@@ -58,7 +58,7 @@ import {
 } from "./reservation-projection.js";
 
 import {
-  activeCount,
+  activeTicketAvailable,
   frozenProfilesAvailable,
 } from "./placement-conditions.js";
 const imageCacheAvailable =
@@ -712,7 +712,7 @@ export class SQLiteTicketStore
     input: PlacementReservationCheck,
   ): Promise<string[]> {
     const row = await this.storage.get<Row>(
-      `SELECT COALESCE(${activeCount} >= ?, 0) AS consumer_active_quota_exceeded,
+      `SELECT NOT ${activeTicketAvailable()} AS consumer_active_quota_exceeded,
        ${consumerUsage("cpu_millis")} + ? > ? OR ${consumerUsage("memory_mib")} + ? > ? OR ${consumerUsage("scratch_mib")} + ? > ? AS consumer_resource_quota_exceeded,
        NOT (${frozenProfilesAvailable}) AS profile_grant_revoked,
        NOT (${imageCacheAvailable}) AS image_cache_evicting
@@ -767,7 +767,7 @@ export class SQLiteTicketStore
       AND NOT EXISTS(SELECT 1 FROM operations failed WHERE failed.machine_id=m.id AND failed.kind='environment.power'
         AND failed.state='failed' AND json_extract(failed.intent_json,'$.action')='wake'
         AND (json_extract(failed.intent_json,'$.ticketId')=t.id OR EXISTS(SELECT 1 FROM json_each(failed.result_json,'$.waiting') WHERE value=t.id)))
-      AND ${activeCount}<? AND ${consumerUsage("cpu_millis")}+?<=? AND ${consumerUsage("memory_mib")}+?<=? AND ${consumerUsage("scratch_mib")}+?<=?`;
+      AND ${activeTicketAvailable()} AND ${consumerUsage("cpu_millis")}+?<=? AND ${consumerUsage("memory_mib")}+?<=? AND ${consumerUsage("scratch_mib")}+?<=?`;
     const params = [
       ticket.ticketId,
       candidate.machineId,
@@ -935,7 +935,7 @@ export class SQLiteTicketStore
           frozenProfilesAvailable +
           ") AND EXISTS(SELECT 1 FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN capacity_pools p ON p.id=n.pool_id WHERE n.id=? AND n.version=? AND m.id=? AND m.version=? AND m.source='local' AND m.admission='enabled' AND n.admission='enabled' AND p.version=? AND p.id=? AND " +
           capCheck +
-          `) AND COALESCE(${activeCount} < ?, 1) AND ${consumerUsage("cpu_millis")} + ? <= ? AND ${consumerUsage("memory_mib")} + ? <= ? AND ${consumerUsage("scratch_mib")} + ? <= ? AND ${imageCacheAvailable}`,
+          `) AND ${activeTicketAvailable()} AND ${consumerUsage("cpu_millis")} + ? <= ? AND ${consumerUsage("memory_mib")} + ? <= ? AND ${consumerUsage("scratch_mib")} + ? <= ? AND ${imageCacheAvailable}`,
         params: [
           input.now,
           input.allocationId,

@@ -4399,6 +4399,53 @@ describe("power evidence at Ticket admission", () => {
     await power.tick();
     expect(send).toHaveBeenCalledExactlyOnceWith(wol);
   });
+  async function planWakeWithActiveTicket(limit: number | null) {
+    const f = await coldMachine();
+    const { service, storage } = f;
+    // Model another active ticket without consuming this machine's capacity.
+    const active = await service.acquire(owner, "other", request());
+    await storage.run("UPDATE tickets SET phase='reserved' WHERE id=?", [
+      active.ticketId,
+    ]);
+    await storage.run(
+      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxActiveTickets',CAST(? AS INTEGER)) WHERE id=?",
+      [limit, owner],
+    );
+    await service.acquire(owner, "cold", request());
+    expect(await service.reserveNext()).toBeNull();
+    const planned = await storage.get(
+      "SELECT id FROM operations WHERE kind='environment.power' AND state='planned'",
+    );
+    expect(await storage.all("SELECT id FROM capacity_claims")).toEqual([]);
+    return { ...f, planned };
+  }
+  it("plans and dispatches WOL with an unlimited active-ticket quota", async () => {
+    const { power, send, planned } = await planWakeWithActiveTicket(null);
+    expect(planned).toBeDefined();
+    await power.tick();
+    expect(send).toHaveBeenCalledExactlyOnceWith(wol);
+  });
+  it("does not plan a wake at the active-ticket limit", async () => {
+    const { power, send, planned } = await planWakeWithActiveTicket(1);
+    expect(planned).toBeUndefined();
+    await power.tick();
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("cancels a planned wake when the active-ticket limit is reached before dispatch", async () => {
+    const { storage, power, send, planned } = await planWakeWithActiveTicket(2);
+    expect(planned).toBeDefined();
+    await storage.run(
+      "UPDATE consumers SET quota_json=json_set(quota_json,'$.maxActiveTickets',1),version=version+1 WHERE id=?",
+      [owner],
+    );
+    await power.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      await storage.get("SELECT state FROM operations WHERE id=?", [
+        planned!.id,
+      ]),
+    ).toEqual({ state: "cancelled" });
+  });
   it("skips WOL if free CPU disappeared after the wake was planned", async () => {
     const { service, storage, power, send } = await coldMachine();
     await service.acquire(owner, "lost-capacity", request());
