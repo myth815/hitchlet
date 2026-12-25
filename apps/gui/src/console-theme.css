@@ -554,6 +554,10 @@
   overflow-wrap: anywhere;
 }
 
+.host-cpu-count {
+  white-space: nowrap;
+}
+
 .workbench-facts dt {
   color: var(--muted);
   font-size: 12px;

@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/shirou/gopsutil/v4/cpu"
 )
 
 type ACRecoveryMode string
@@ -51,6 +53,7 @@ type DeviceInventory struct {
 	Version       string         `json:"version"`
 	Architecture  string         `json:"architecture"`
 	CPU           string         `json:"cpu"`
+	PhysicalCores int            `json:"physicalCores,omitempty"`
 	LogicalCPU    int            `json:"logicalCpu"`
 	MemoryMiB     uint64         `json:"memoryMiB"`
 	DiskMiB       uint64         `json:"diskMiB"`
@@ -119,6 +122,9 @@ func CollectDeviceInventory(ctx context.Context, deps Dependencies) (DeviceInven
 	}
 	if inventory.MemoryMiB == 0 || inventory.Version == "" {
 		return inventory, errors.New("could not read native inventory")
+	}
+	if cores, err := cpu.CountsWithContext(ctx, false); err == nil && cores > 0 {
+		inventory.PhysicalCores = cores
 	}
 	addresses, _ := net.InterfaceAddrs()
 	for _, address := range addresses {

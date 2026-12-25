@@ -1472,6 +1472,7 @@ it("retires the open device and scopes offline fallback to that archived device"
       version: "Ubuntu 24.04 LTS",
       architecture: "arm64",
       cpu: "ARM virtual CPU",
+      physicalCores: 1,
       logicalCpu: 2,
       memoryMiB: 2048,
       diskMiB: 4096,
@@ -1632,9 +1633,11 @@ it("retires the open device and scopes offline fallback to that archived device"
       (heading) => heading.textContent,
     ),
   ).toEqual(["硬件信息", "软件信息", "配置信息", "远程控制", "Profile 总览"]);
-  expect(
-    inspector().querySelector('[aria-label="硬件信息"]')?.textContent,
-  ).toContain("2048 MiB");
+  const hardware = inspector().querySelector('[aria-label="硬件信息"]');
+  expect(hardware?.textContent).toContain(
+    "ARM virtual CPU · 1 个物理核心 · 2 个逻辑处理器",
+  );
+  expect(hardware?.textContent).toContain("2048 MiB");
   expect(
     inspector().querySelector('[aria-label="软件信息"]')?.textContent,
   ).toContain("Docker · 29.5.2");

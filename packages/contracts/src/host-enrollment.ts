@@ -81,6 +81,7 @@ export const HostInventorySnapshotSchema = z
     version: z.string().min(1).max(160),
     architecture: z.enum(["amd64", "arm64"]),
     cpu: z.string().min(1).max(240),
+    physicalCores: z.number().int().positive().max(65536).optional(),
     logicalCpu: z.number().int().positive().max(65536),
     memoryMiB: z.number().int().positive().safe(),
     diskMiB: z.number().int().nonnegative().safe(),
