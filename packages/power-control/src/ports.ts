@@ -116,7 +116,9 @@ export interface PowerIntent
     /** Requested power action. */
     action: DevicePowerAction;
     /** Caller or policy that initiated the action. */
-    origin: "manual" | "energy" | "demand";
+    origin: "manual" | "energy" | "demand" | "vm_setup";
+    /** Installation operation that requested a normal restart. */
+    vmSetupId?: string;
     /** Last observed boot identity. */
     boot?: string | null;
     /** Original supply binding identity. */

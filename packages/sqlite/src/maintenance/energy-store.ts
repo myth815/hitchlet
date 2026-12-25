@@ -24,7 +24,7 @@ import {
   devicePresence,
   loginProtection,
 } from "@hitchlet/inventory";
-import { hash } from "../admin-row-values.js";
+import { plannedPowerOperation } from "./power-operation.js";
 import { StorageError, type Storage } from "../index.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import type {
@@ -35,6 +35,10 @@ import type {
   PowerIntent,
   PowerMaterial,
 } from "@hitchlet/power-control";
+
+// A Windows role installation can keep the machine offline beyond the
+// normal power command window. Only extend observation after dispatch.
+const vmSetupRebootObservationMs = 300_000;
 
 // The same projection is compared under the write lock before interruption. It covers
 // children even where their pool belongs to another machine.
@@ -230,7 +234,6 @@ export class SQLiteEnergyStore implements HostPowerStore {
         ? { bindingId: s.binding?.id ?? null }
         : {}),
     };
-    const json = JSON.stringify(intent);
     try {
       await this.db.batchTransaction([
         {
@@ -239,24 +242,7 @@ export class SQLiteEnergyStore implements HostPowerStore {
           params: [s.id, s.id, s.now, s.material],
           expectChanges: 1,
         },
-        {
-          kind: "run",
-          sql: `INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
-      VALUES(?,?,?,(SELECT controller_epoch FROM installations WHERE singleton=1),'environment.power',?,?,'planned',?,?, '{}',?,?,?,?)`,
-          params: [
-            id,
-            s.id,
-            s.epoch,
-            action,
-            "power:" + id,
-            hash(json),
-            json,
-            s.now,
-            s.now + 120000,
-            s.now,
-            s.now,
-          ],
-        },
+        { ...plannedPowerOperation(id, s, intent), expectChanges: 1 },
       ]);
     } catch (error) {
       if (
@@ -339,6 +325,12 @@ export class SQLiteEnergyStore implements HostPowerStore {
           }
     WHERE id=? AND machine_id=? AND machine_epoch=? AND state=? AND deadline_ms>max(?,${sqliteCurrentTimeMs})
     AND (${material})=? AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=?)
+    AND (json_extract(intent_json,'$.origin')<>'vm_setup' OR EXISTS(
+      SELECT 1 FROM operations setup WHERE setup.id=json_extract(operations.intent_json,'$.vmSetupId')
+        AND setup.kind='host_vm_engine_setup' AND setup.machine_id=operations.machine_id
+        AND json_extract(setup.result_json,'$.phase')='restart_required'
+        AND json_extract(setup.intent_json,'$.enrollmentId')=?
+    ))
     AND (json_extract(intent_json,'$.origin')<>'demand' OR ${wakeDemandSql})`,
           params: [
             ...(first
@@ -358,6 +350,7 @@ export class SQLiteEnergyStore implements HostPowerStore {
             s.now,
             s.material,
             s.id,
+            s.enrollment,
             s.now,
             demand?.targets ?? "{}",
           ],
@@ -401,11 +394,15 @@ export class SQLiteEnergyStore implements HostPowerStore {
     accepted: boolean,
   ): Promise<void> {
     const wake = op.intent.action === "wake";
+    const deadline =
+      op.intent.origin === "vm_setup"
+        ? now + vmSetupRebootObservationMs
+        : op.deadline;
     const statements: import("../protocol.js").Statement[] = [
       {
         kind: "run",
-        sql: `UPDATE operations SET state='unknown',result_json=json_set(result_json,'$.accepted',?),version=version+1,updated_at_ms=? WHERE id=? AND state='running'`,
-        params: [Number(accepted), now, op.id],
+        sql: `UPDATE operations SET state='unknown',result_json=json_set(result_json,'$.accepted',?),deadline_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND state='running'`,
+        params: [Number(accepted), deadline, now, op.id],
         expectChanges: 1,
       },
     ];
@@ -418,7 +415,7 @@ export class SQLiteEnergyStore implements HostPowerStore {
           wake ? "waking" : "shutdown_requested",
           op.id,
           op.id,
-          op.deadline,
+          deadline,
           accepted ? now : null,
           accepted ? now : null,
           op.machineId,

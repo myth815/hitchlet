@@ -87,6 +87,7 @@ it("dispatches adoption by engine family and skips Docker rows without native id
         <MachineEnginesPanel
           client={client}
           machineId={machineId}
+          usageMode="dedicated"
           connected
           navigate={vi.fn()}
           onChanged={onChanged}

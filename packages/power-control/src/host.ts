@@ -501,6 +501,14 @@ export class HostPower
                     {
                         await this.store.finish(op, "cancelled", snapshot.now);
                     }
+                    else if (op.intent.origin === "vm_setup" &&
+                        snapshot.enrollment &&
+                        (!snapshot.online || this.channels.commandState(snapshot.enrollment, [command]) === "offline"))
+                    {
+                        // The device may still be reconnecting after controller recovery.
+                        // Only an undispatched operation may wait for the channel.
+                        return;
+                    }
                     else
                     {
                         await this.run(op);
@@ -580,7 +588,7 @@ export class HostPower
     private async run(op: EnergyOperation): Promise<DevicePowerReceipt>
     {
         const action: DevicePowerAction = op.intent.action;
-        const origin: "manual" | "energy" | "demand" = op.intent.origin;
+        const origin: EnergyOperation["intent"]["origin"] = op.intent.origin;
         const rejected: DevicePowerReceipt = { action, state: "rejected" };
         if (this.pending.has(op.machineId))
         {
@@ -597,6 +605,11 @@ export class HostPower
                 !view?.[action] ||
                 snapshot.transition !== op.id ||
                 op.deadline <= snapshot.now ||
+                (origin === "vm_setup" &&
+                    (snapshot.usage !== "dedicated" ||
+                        snapshot.boot !== op.intent.boot ||
+                        snapshot.allocations > 0 ||
+                        snapshot.hold)) ||
                 (origin === "energy" && view.policyStatus !== "due") ||
                 (origin === "demand" &&
                     (!op.wanted ||

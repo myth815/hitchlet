@@ -188,6 +188,7 @@ it("keeps installation choices independent of the selected tab and other install
     <MachineEnginesPanel
       client={client}
       machineId={machineId}
+      usageMode="dedicated"
       connected
       allowVmSetup
       navigate={vi.fn()}
@@ -201,6 +202,7 @@ it("keeps installation choices independent of the selected tab and other install
   await act(async () => open.click());
   const options = host.querySelector('[aria-label="支持的引擎安装方案"]')!;
   expect(options.textContent).toContain("Docker Engine已安装");
+  expect(options.textContent).toContain("如需重启，Windows 将自动重启");
   expect(options.querySelector('[aria-label="安装 Docker Engine"]')).toBeNull();
   const hyperv = options.querySelector<HTMLButtonElement>(
     '[aria-label="安装 Hyper-V"]',

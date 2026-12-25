@@ -54,6 +54,7 @@ export function engineRetirementLabel(receipt: EngineRetirement): string {
 export function MachineEnginesPanel({
   client,
   machineId,
+  usageMode,
   connected,
   navigate,
   onChanged,
@@ -62,6 +63,7 @@ export function MachineEnginesPanel({
 }: {
   client: HitchletClient;
   machineId: string;
+  usageMode: "dedicated" | "shared";
   connected: boolean;
   navigate: Navigate;
   onChanged: () => void;
@@ -180,6 +182,14 @@ export function MachineEnginesPanel({
             {installOptions.map((option) => (
               <li key={option.id} className="workbench-toolbar">
                 <strong>{option.name}</strong>
+                {option.provider === "hyperv" &&
+                option.status === "available" ? (
+                  <span className="muted">
+                    {usageMode === "dedicated"
+                      ? "如需重启，Windows 将自动重启"
+                      : "如需重启，安装将等待手动重启"}
+                  </span>
+                ) : null}
                 {option.status === "available" ? (
                   <button
                     type="button"

@@ -9,6 +9,7 @@ import {
 } from "@hitchlet/contracts/admin";
 import { InventoryNodeRegistration } from "@hitchlet/inventory";
 import { openStorage } from "@hitchlet/sqlite";
+import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
 import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import {
@@ -20,6 +21,8 @@ import {
   SQLiteVmEngineSetupStore,
 } from "@hitchlet/sqlite/inventory";
 import { DeviceChannels } from "../src/bootstrap/device-channels.js";
+import { DevicePower } from "../src/bootstrap/device-power.js";
+import { SmartPlugs } from "../src/bootstrap/smart-plugs.js";
 import { EngineEnvironments } from "../src/workflows/manage-infrastructure/engine-environments.js";
 import { EngineRetirementService } from "../src/workflows/manage-platform/engine-retirement.js";
 import { VmEngineSetup } from "../src/workflows/manage-platform/vm-engine-setup.js";
@@ -276,6 +279,137 @@ it.each(["tart", "hyperv"] as const)(
         phase: "ready",
         nodeId: expect.any(String),
       });
+    } finally {
+      await storage.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([
+  { scenario: "dedicated", restarts: 1 },
+  { scenario: "shared", restarts: 0 },
+  { scenario: "switched to shared before dispatch", restarts: 0 },
+  { scenario: "already rebooted before dispatch", restarts: 0 },
+  { scenario: "implicit preparation", restarts: 0 },
+  { scenario: "attached engine", restarts: 0 },
+])(
+  "handles a pending Hyper-V reboot on $scenario",
+  async ({ scenario, restarts }) => {
+    const directory = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-restart-"));
+    const storage = await openStorage(directory);
+    try {
+      const users = await initializeSimulatorLedger(storage);
+      let now = Date.now();
+      const hosts = new SQLiteHostEnrollmentStore(storage);
+      const credential = "a".repeat(64);
+      const { state, enrollmentId } = await hosts.connectDevice(
+        randomUUID(),
+        credential,
+        {
+          name: "Windows",
+          os: "windows",
+          architecture: "amd64",
+          version: "fixture",
+          cpu: "fixture",
+          logicalCpu: 4,
+          memoryMiB: 8192,
+          diskMiB: 8192,
+          addresses: [],
+          backends: [],
+          collectedAt: new Date(now).toISOString(),
+        },
+        "Windows",
+        now,
+        { bootId: randomUUID(), presence: "absent" },
+      );
+      if (state.type !== "state" || !enrollmentId)
+        throw new Error("Enrollment failed");
+      const machine = state.machineId;
+      const share = () =>
+        storage.run("UPDATE machines SET usage_mode='shared' WHERE id=?", [
+          machine,
+        ]);
+      if (scenario === "shared") await share();
+
+      const channels = new DeviceChannels();
+      const channelState = vi
+        .spyOn(channels, "commandState")
+        .mockReturnValue("ready");
+      const restart = vi.fn();
+      vi.spyOn(channels, "call").mockImplementation(
+        async (target, command, _signal, options) => {
+          expect(target).toBe(enrollmentId);
+          if (command(randomUUID()).type === "device.power") {
+            restart(options.request);
+            return options.decode({ action: "restart", state: "accepted" });
+          }
+          return options.decode({
+            phase: "restart_required",
+            ownership: scenario === "attached engine" ? "attached" : "managed",
+          });
+        },
+      );
+      const setup = new VmEngineSetup(
+        new SQLiteVmEngineSetupStore(storage),
+        channels,
+        { preparedFacts: vi.fn() },
+        vi.fn(),
+        () => now,
+      );
+      const installation = await setup.start(
+        machine,
+        users.adminId,
+        scenario === "implicit preparation" ? undefined : "hyperv",
+      );
+      await setup.reconcile();
+      expect((await setup.read(machine)).operation).toMatchObject({
+        id: installation?.id,
+        phase: "restart_required",
+      });
+      const reconnect = () =>
+        hosts.syncDevice(enrollmentId, credential, ++now, undefined, {
+          bootId: randomUUID(),
+          presence: "absent",
+        });
+      if (scenario === "switched to shared before dispatch") await share();
+      if (scenario === "already rebooted before dispatch") await reconnect();
+
+      // Recover the queued restart with a fresh worker and poll the same boot again.
+      const energy = new SQLiteEnergyStore(storage);
+      const power = new DevicePower(
+        energy,
+        channels,
+        new SmartPlugs(energy.plugs, [], undefined, () => now),
+        () => now,
+      );
+      if (restarts) {
+        channelState.mockReturnValue("offline");
+        await power.tick();
+        expect(restart).not.toHaveBeenCalled();
+        channelState.mockReturnValue("ready");
+      }
+      await power.tick();
+      now += 8_001;
+      await setup.reconcile();
+      await power.tick();
+      expect(restart).toHaveBeenCalledTimes(restarts);
+      if (restarts) {
+        expect(restart).toHaveBeenCalledWith({ action: "restart" });
+        // Windows Server can stay offline for longer than a normal power cycle.
+        now += 163_000;
+        await power.tick();
+        expect((await energy.read(machine, now)).transition).toBeTruthy();
+        await reconnect();
+        await power.tick();
+        expect((await energy.read(machine, now)).transition).toBeNull();
+        expect(
+          await storage.all(
+            "SELECT state, json_extract(intent_json,'$.vmSetupId') AS setup FROM operations WHERE kind='environment.power' AND machine_id=?",
+            [machine],
+          ),
+        ).toEqual([{ state: "succeeded", setup: installation?.id }]);
+      }
     } finally {
       await storage.close();
       await rm(directory, { recursive: true, force: true });

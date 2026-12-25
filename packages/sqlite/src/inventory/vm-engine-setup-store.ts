@@ -20,6 +20,7 @@ import type {
   VmEngineSetupStore,
 } from "@hitchlet/inventory";
 import { StorageError, type Storage } from "../index.js";
+import { plannedPowerOperation } from "../maintenance/power-operation.js";
 
 const kind = "host_vm_engine_setup";
 const key = "vm-engine-setup:";
@@ -90,6 +91,7 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
     now: number,
     selected: NonNullable<VmEngineSetupView["provider"]>,
     assets?: VmEngineAssets,
+    restartIfRequired = false,
   ): Promise<VmEngineSetupReceipt | null> {
     const receipt: VmEngineSetupReceipt = {
       id: randomUUID(),
@@ -103,7 +105,8 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
       `INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,request_hash,
         intent_json,result_json,next_check_at_ms,created_at_ms,updated_at_ms)
        SELECT ?,m.id,m.machine_epoch,i.controller_epoch,?,'setup-vm-engine',?,?,
-        json_object('actor',?,'enrollmentId',e.id,'hostIdentity',e.host_identity,'runtimeIdentityId',?,'assets',json(?)),?,?,?,?
+        json_object('actor',?,'enrollmentId',e.id,'hostIdentity',e.host_identity,'runtimeIdentityId',?,'assets',json(?),
+          'restartBoot',CASE WHEN ? AND m.usage_mode='dedicated' THEN e.device_boot_id END),?,?,?,?
        FROM machines m ${enrolled} JOIN installations i ON i.singleton=1
        WHERE m.id=? AND m.source='local' AND h.machine_id IS NULL AND ${provider}=?
        AND NOT EXISTS(SELECT 1 FROM operations retire JOIN nodes n ON n.id=retire.node_id
@@ -111,13 +114,14 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
            AND retire.state IN('planned','running') AND json_extract(retire.intent_json,'$.action')='uninstall')
        ON CONFLICT(dedup_key) DO UPDATE SET state='planned',next_check_at_ms=excluded.next_check_at_ms,
         updated_at_ms=excluded.updated_at_ms,version=operations.version+1,
-        intent_json=CASE WHEN json_extract(operations.result_json,'$.phase')='retired' OR
+        intent_json=json_set(CASE WHEN json_extract(operations.result_json,'$.phase')='retired' OR
           (json_type(excluded.intent_json,'$.assets')='object' AND (
             json_type(operations.intent_json,'$.assets') IS NULL OR
             json_type(operations.intent_json,'$.assets')='null' OR
             json_extract(operations.result_json,'$.issue') IN ('artifact_unavailable','installer_unavailable','runtime_setup_failed')
           )) THEN
           json_set(operations.intent_json,'$.assets',json_extract(excluded.intent_json,'$.assets')) ELSE operations.intent_json END,
+          '$.restartBoot',json_extract(excluded.intent_json,'$.restartBoot')),
         result_json=json_set(operations.result_json,'$.phase','waiting_for_device','$.issue',NULL)
        WHERE (operations.state='failed' OR (operations.state='succeeded' AND json_extract(operations.result_json,'$.nodeId') IS NULL)) AND json_extract(operations.intent_json,'$.enrollmentId')=json_extract(excluded.intent_json,'$.enrollmentId')`,
       [
@@ -128,6 +132,7 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
         actor,
         randomUUID(),
         JSON.stringify(assets ?? null),
+        restartIfRequired && selected === "hyperv" ? 1 : 0,
         JSON.stringify(receipt),
         now,
         now,
@@ -448,11 +453,59 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
         : receipt.phase === "failed"
           ? "failed"
           : "planned";
-    await this.db.run(
-      `UPDATE operations SET state=?,owner_token=NULL,locked_until_ms=NULL,result_json=?,version=version+1,
+    const sql = `UPDATE operations SET state=?,owner_token=NULL,locked_until_ms=NULL,result_json=?,version=version+1,
        updated_at_ms=?,next_check_at_ms=? WHERE id=? AND owner_token=?
-        AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
-      [status, JSON.stringify(receipt), now, now + 8_000, receipt.id, owner],
+        AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`;
+    const params = [
+      status,
+      JSON.stringify(receipt),
+      now,
+      now + 8_000,
+      receipt.id,
+      owner,
+    ];
+    if (
+      receipt.provider !== "hyperv" ||
+      receipt.phase !== "restart_required" ||
+      receipt.ownership !== "managed"
+    ) {
+      await this.db.run(sql, params);
+      return;
+    }
+
+    // Freeze the reboot to the original installation boot. A shared host, an
+    // implicit VM request or a pre-upgrade operation has no restart authorization.
+    const target = await this.db.get<{
+      id: string;
+      epoch: bigint;
+      boot: string;
+    }>(
+      `SELECT m.id, m.machine_epoch AS epoch, e.device_boot_id AS boot
+       FROM operations o JOIN machines m ON m.id=o.machine_id AND m.machine_epoch=o.machine_epoch
+       JOIN host_enrollments e ON e.machine_id=m.id AND e.id=json_extract(o.intent_json,'$.enrollmentId')
+       WHERE o.id=? AND o.owner_token=? AND m.usage_mode='dedicated'
+         AND e.device_boot_id=json_extract(o.intent_json,'$.restartBoot')
+         AND json_extract(o.result_json,'$.phase')<>'restart_required'`,
+      [receipt.id, owner],
     );
+    if (!target) {
+      await this.db.run(sql, params);
+      return;
+    }
+    // Commit the receipt and the normal power operation together. Only the
+    // power worker sends the command and reconciles a missing acknowledgement.
+    await this.db.batchTransaction([
+      { kind: "run", sql, params, expectChanges: 1 },
+      plannedPowerOperation(
+        randomUUID(),
+        { id: target.id, epoch: Number(target.epoch), now },
+        {
+          action: "restart",
+          origin: "vm_setup",
+          boot: target.boot,
+          vmSetupId: receipt.id,
+        },
+      ),
+    ]);
   }
 }
