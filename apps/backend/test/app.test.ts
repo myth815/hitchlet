@@ -27,7 +27,6 @@ describe("controller app", () => {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toEqual({
         status: "ok",
-        stage: "D05",
         executionMode: "docker",
         recoveryState: "ready",
       });
@@ -54,7 +53,6 @@ describe("controller app", () => {
         expect(response.statusCode).toBe(200);
         expect(response.json()).toEqual({
           status: "ok",
-          stage: "D05",
           executionMode,
           recoveryState: "ready",
         });
@@ -83,7 +81,6 @@ describe("controller app", () => {
       expect(health.statusCode).toBe(200);
       expect(health.json()).toEqual({
         status: "ok",
-        stage: "D05",
         executionMode: "disabled",
         recoveryState: "ready",
       });

@@ -59,7 +59,7 @@ StudioARM / Colima Docker 与 Runtime 镜像的发布候选准备和后续验收
 | 原生执行、Runtime/Host协议 | `packages/execution-engine`、专用 Provider 与 `apps/runtime-agent`；`apps/backend/src/bootstrap/providers` 注入原生连接和身份 |
 | 部署与运维 | [运行手册](docs/runbook.md)、[Docker 验收记录](docs/DOCKER-ACCEPTANCE.md) |
 
-设计目录描述行为和后置扩展；设计内部类型不是SQLite行对象的一对一映射。JSON合同、manifest、证据和结果保存在既有JSON列，关联与关键不变量由SQL列、约束和短事务共同维护。`GET /healthz` 的 `stage: "D05"` 是兼容既有客户端的协议标记，不是当前M2验收状态。
+设计目录描述行为和后置扩展；设计内部类型不是SQLite行对象的一对一映射。JSON合同、manifest、证据和结果保存在既有JSON列，关联与关键不变量由SQL列、约束和短事务共同维护。`GET /healthz` 返回控制器的 `status`、`executionMode` 和 `recoveryState`。计算节点健康与接单能力由节点观测和准入规则判断。
 
 ## 架构与模块封装规范
 
@@ -104,9 +104,8 @@ Hitchlet 的典型分工是 Ticket 决定契约状态，Lease 决定首用、使
 - [从空目录安装、Docker 接入与运维手册](docs/runbook.md)
 - [实际管理 API、SDK 与错误恢复](docs/api-sdk.md)
 - [租客环境需求、实现登记与等待语义](docs/ENVIRONMENT-SELECTION.md)
-- [TypeScript 接口说明](docs/design/contracts/README.md)
-- [消费者公开接口](docs/design/contracts/public.ts)
-- [SDK 调用示例](docs/design/contracts/usage.examples.ts)
+- [消费者公开类型](packages/contracts/src/public.ts)从 `@hitchlet/contracts/public` 导入，客户端从 `@hitchlet/sdk` 导入。
+- [SDK 使用说明](packages/sdk/README.md)与[独立消费者安装及调用示例](packages/sdk/examples/README.md)
 - [SQLite 数据模型](packages/sqlite/src/schema.sql)与[存储说明](packages/sqlite/README.md)
 - [设计验证记录](docs/design/VERIFICATION.md)（历史资料）
 

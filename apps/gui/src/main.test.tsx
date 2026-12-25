@@ -226,7 +226,6 @@ function harness(
     if (url.pathname === "/healthz")
       return response({
         status: "ok",
-        stage: "D05",
         executionMode: "simulator",
         recoveryState: options.recoveryState ?? "ready",
       });

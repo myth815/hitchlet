@@ -2,17 +2,15 @@ import { describe, expect, it } from "vitest";
 import { HealthResponseSchema } from "../src/health.js";
 
 describe("health response contract", () => {
-  it("accepts the D05 runtime health response", () => {
+  it("accepts controller health with the execution mode and recovery state", () => {
     expect(
       HealthResponseSchema.parse({
         status: "ok",
-        stage: "D05",
         executionMode: "simulator",
         recoveryState: "ready",
       }),
     ).toEqual({
       status: "ok",
-      stage: "D05",
       executionMode: "simulator",
       recoveryState: "ready",
     });
@@ -21,7 +19,6 @@ describe("health response contract", () => {
     expect(
       HealthResponseSchema.parse({
         status: "ok",
-        stage: "D05",
         executionMode: "docker",
         recoveryState: "ready",
       }).executionMode,
@@ -31,7 +28,6 @@ describe("health response contract", () => {
     expect(
       HealthResponseSchema.parse({
         status: "ok",
-        stage: "D05",
         executionMode: "tart",
         recoveryState: "ready",
       }).executionMode,
@@ -41,14 +37,12 @@ describe("health response contract", () => {
     expect(
       HealthResponseSchema.safeParse({
         status: "ok",
-        stage: "M0",
         simulator: "ready",
       }).success,
     ).toBe(false);
     expect(
       HealthResponseSchema.safeParse({
         status: "ok",
-        stage: "D05",
         executionMode: "disabled",
         recoveryState: "unavailable",
         extra: true,

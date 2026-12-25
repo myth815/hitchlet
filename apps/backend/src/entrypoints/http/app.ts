@@ -191,7 +191,6 @@ export async function createHttpApp(
   app.get("/healthz", async () =>
     HealthResponseSchema.parse({
       status: "ok",
-      stage: "D05",
       executionMode: config.EXECUTION_MODE,
       recoveryState: runtime.recoveryState?.() ?? "ready",
     }),

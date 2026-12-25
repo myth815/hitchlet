@@ -1,8 +1,8 @@
 # TypeScript 接口使用与设计审阅
 
-此目录保留行为设计与编译期示例。当前 Docker、VM 和电源控制的实现范围、部署限制和责任索引见[仓库 README](../../../README.md#当前架构与权威索引)。
+此目录保留行为设计与编译期示例。实际消费者使用 [公开类型](../../../packages/contracts/src/public.ts)（`@hitchlet/contracts/public`）和 [SDK](../../../packages/sdk/README.md)（`@hitchlet/sdk`）。当前 Docker、VM 和电源控制的实现范围、部署限制和责任索引见[仓库 README](../../../README.md#当前架构与权威索引)。
 
-## 从哪个入口开始
+## 设计草案中的接口分层
 
 | 使用者 | 入口 | 职责 |
 | --- | --- | --- |

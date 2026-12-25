@@ -175,9 +175,9 @@ to the local controller. Use the same hostname consistently for a browser sessio
 The controller recovers persisted operations and pending renewals before it
 accepts new work, then periodically reserves queued Tickets, reconciles
 operations, decides pending Simulator renewals, and processes expiration and
-cleanup. `GET http://127.0.0.1:3000/healthz` reports process stage,
-`executionMode`, and `recoveryState`; it is not proof of real compute-node
-health.
+cleanup. `GET http://127.0.0.1:3000/healthz` returns the controller’s `status`,
+`executionMode`, and `recoveryState`. Check node observations separately for
+compute-node health.
 
 ## Exercise the GUI
 

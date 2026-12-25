@@ -855,7 +855,6 @@ describe("HitchletClient consumer surface", () => {
     const bearerFetch = vi.fn<typeof fetch>(async () =>
       response({
         status: "ok",
-        stage: "D05",
         executionMode: "simulator",
         recoveryState: "ready",
       }),
@@ -864,7 +863,11 @@ describe("HitchletClient consumer surface", () => {
       fetch: bearerFetch,
       auth: { kind: "bearer", token: "secret-token" },
     });
-    await expect(bearer.health()).resolves.toMatchObject({ stage: "D05" });
+    await expect(bearer.health()).resolves.toEqual({
+      status: "ok",
+      executionMode: "simulator",
+      recoveryState: "ready",
+    });
     expect(bearerFetch.mock.calls[0]?.[0]).toBeInstanceOf(URL);
     expect(String(bearerFetch.mock.calls[0]?.[0])).not.toContain(
       "secret-token",

@@ -43,7 +43,6 @@ const principal: AuthenticatedPrincipal = {
 };
 const health: TicketWorkspaceHealth = {
   status: "ok",
-  stage: "D05",
   executionMode: "simulator",
   recoveryState: "ready",
 };

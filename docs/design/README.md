@@ -3,7 +3,7 @@
 2026-11-03 范围修订：用户明确选择 Tart 家庭受信任任务默认 NAT，网络可按需使用，不承诺强网络隔离或强制关闭 IPv6。Softnet 是显式可选能力；§14.2 的默认拒绝和平台网络硬拒绝继续适用于 Docker 与选择 Softnet 的任务，不再作为所有 VM 的前提。现有冻结票据不变，独立身份/资源归属/租约/回收确认保留。实现与启用阻塞见 [Tart 网络模式](../TART-NETWORK.md)。
 
 
-本文记录设计决策和历史计划。实际实现及开发入口见[仓库 README](../../README.md#当前架构与权威索引)，运行方法见[运行手册](../runbook.md)。
+本文记录设计决策和历史计划。下列接口骨架和编译示例仅供查阅设计背景。消费者从 `@hitchlet/contracts/public` 导入公开类型，从 `@hitchlet/sdk` 使用客户端。实际实现及开发入口见[仓库 README](../../README.md#当前架构与权威索引)，运行方法见[运行手册](../runbook.md)。
 
 本系统以 Ticket 为入口，向消费者按需交付隔离的容器或虚拟机，负责资源预留、环境准备、续租、回收，以及机器的人机共用和节能策略。它可以独立于 OpenClaw 部署。Agent、开发工具、媒体处理程序和人工使用者均是消费者；调度器不理解它们的业务。
 
@@ -15,7 +15,7 @@
 | --- | --- |
 | [README.md](README.md) | 需求、领域边界、行为合同、模块接口、异常处理、GUI、开发任务和验收标准；可独立阅读 |
 | [contracts.ts](contracts.ts) | TypeScript 总索引；具体合同按公开 DTO、内部模型、服务、Provider 与 Agent 分模块，不包含运行实现 |
-| [contracts/README.md](contracts/README.md) | 接口分层、默认值、调用约定、设计取舍；消费者从[public.ts](contracts/public.ts)开始 |
+| [contracts/README.md](contracts/README.md) | 接口分层、默认值、调用约定、设计取舍；设计草案的类型索引见[public.ts](contracts/public.ts) |
 | [contracts/usage.examples.ts](contracts/usage.examples.ts) | 简洁 SDK 的申请、接用、续租与明确归还示例，仅作编译校验 |
 | [contracts/contracts.typecheck.ts](contracts/contracts.typecheck.ts) | 编译期边界回归：公开字段、互斥状态、运行时身份及命令/结果关联 |
 | [SQLite 结构](../../packages/sqlite/src/schema.sql) | 运行时使用的唯一 DDL |
