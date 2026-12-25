@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+
+	"golang.org/x/sys/windows"
 )
 
 const windowsPowerShell = "powershell.exe"
@@ -37,6 +39,10 @@ $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
 	facts.Version = value.Version
 	if value.CPU != "" {
 		facts.CPU = value.CPU
+	}
+	// Host capacity uses active processors across all Windows processor groups.
+	if logicalCPU := windows.GetActiveProcessorCount(windows.ALL_PROCESSOR_GROUPS); logicalCPU > 0 {
+		facts.LogicalCPU = int(logicalCPU)
 	}
 	facts.MemoryMiB = value.MemoryMiB
 	facts.DiskMiB = value.DiskMiB

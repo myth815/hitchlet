@@ -56,7 +56,7 @@ export function HostInformation({
                 <div>
                   <dt>CPU</dt>
                   <dd>
-                    {inventory.cpu} · {inventory.logicalCpu} 核
+                    {inventory.cpu} · {inventory.logicalCpu} 个逻辑处理器
                   </dd>
                 </div>
                 <div>
