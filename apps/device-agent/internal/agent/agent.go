@@ -4,11 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -62,7 +59,7 @@ type Options struct {
 	StartRuntime func(ctx context.Context, directory string) (Runtime, func(), error)
 	// RetireHostVMEngine cleans up a managed VM engine during device retirement.
 	RetireHostVMEngine func(context.Context, string) error
-	// VMRestartRequired reports whether a VM retirement error requires exiting the service without removing config.
+	// VMRestartRequired reports whether local VM retirement must resume after a reboot.
 	VMRestartRequired func(error) bool
 	// RetireManagedDocker cleans up a managed Docker package during device retirement.
 	RetireManagedDocker func(context.Context, string) error
@@ -85,8 +82,19 @@ func Register(ctx context.Context, cfg service.Config, hostDeps host.Dependencie
 
 // Run owns the reconnect loop and retirement sequence for a running device service.
 func Run(ctx context.Context, directory string, options Options) error {
+	var removeService func() error
+	if directory == service.StateDirectory() {
+		removeService = service.RemoveService
+	}
+	return run(ctx, directory, options, removeService)
+}
+
+func run(ctx context.Context, directory string, options Options, removeService func() error) error {
 	cfg, err := service.ReadConfig(directory)
 	if err != nil {
+		if removeService != nil && cfg.Identity != "" && cfg.Controller == "" && cfg.Credential == "" && isRetiring(directory, cfg.Identity) {
+			return finishRetirement(ctx, directory, cfg.Identity, options, removeService)
+		}
 		return err
 	}
 	runtime, closeRuntime, err := loadRuntime(ctx, directory, options.StartRuntime)
@@ -106,46 +114,13 @@ func Run(ctx context.Context, directory string, options Options) error {
 		}
 		if errors.Is(err, errDeviceRetired) {
 			log.Print(err)
-			if directory != service.StateDirectory() {
+			if removeService == nil {
 				return nil
 			}
 			closeRuntime()
-			if options.RetireHostVMEngine != nil {
-				if err := options.RetireHostVMEngine(ctx, directory); err != nil {
-					log.Printf("Managed VM engine kept for local reconciliation: %v", err)
-					if options.VMRestartRequired != nil && options.VMRestartRequired(err) {
-						return nil
-					}
-				}
-			}
-			if err := service.RemoveFile(filepath.Join(directory, "vm-runtime.json")); err != nil {
-				return fmt.Errorf("remove retired VM runtime configuration: %w", err)
-			}
-			if options.RetireManagedDocker != nil {
-				if err := options.RetireManagedDocker(ctx, directory); err != nil {
-					return fmt.Errorf("remove managed Docker package: %w", err)
-				}
-			}
 			desktopSetup.Lock()
-			desktopErr := desktop.Retire(ctx, directory, cfg.Identity)
-			if desktopErr == nil {
-				desktopErr = desktop.RemoveManagedDesktopAccount(ctx, directory, cfg.Identity)
-			}
-			desktopSetup.Unlock()
-			if errors.Is(desktopErr, desktop.ErrCleanupPending) {
-				log.Print(desktopErr)
-				desktopErr = nil
-			}
-			if desktopErr != nil {
-				return fmt.Errorf("remove retired device desktop: %w", desktopErr)
-			}
-			if err := os.RemoveAll(filepath.Join(directory, "tools")); err != nil {
-				return fmt.Errorf("remove retired device tools: %w", err)
-			}
-			if err := service.RemoveService(); err != nil {
-				return fmt.Errorf("remove retired device service: %w", err)
-			}
-			return service.RemoveFile(filepath.Join(directory, "device.json"))
+			defer desktopSetup.Unlock()
+			return retireDevice(ctx, directory, cfg.Identity, options, removeService)
 		}
 		if ctx.Err() != nil {
 			break

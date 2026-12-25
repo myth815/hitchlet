@@ -16,7 +16,14 @@ the device retirement ordering extracted from the device agent `main` package.
 - `Register` opens one hello connection (no commands) for device installation and
   returns the registered machine ID.
 - `Run` owns the reconnect loop and retirement sequence for a running device
-  service.
+  service. On retirement the service replaces its credentials with a local
+  cleanup record. A subsequent launch resumes cleanup without reconnecting or
+  starting the VM Runtime. Native failures retain the record and loader, and
+  a required reboot keeps the record until the next launch.
+  On Windows, start the stopped service again after correcting the native
+  failure. If service removal already succeeded, run `hitchlet agent` as
+  administrator from the same release's installer binary to resume cleanup
+  in the default state directory before reinstalling.
 
 ## Entry dependencies
 

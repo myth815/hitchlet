@@ -190,6 +190,9 @@ func RetireHostEngine(parent context.Context, directory string) error {
 	}
 	vmEngineInstaller.Lock()
 	defer vmEngineInstaller.Unlock()
+	if _, err := finishInterruptedVMEngineRetirement(directory); err != nil {
+		return err
+	}
 	installed, err := vmEngineInstall(directory)
 	if err != nil {
 		return err
@@ -230,6 +233,24 @@ func RetireHostEngine(parent context.Context, directory string) error {
 			return errVMEngineRestartRequired
 		}
 	}
-	_, err = completeLocalVMRemoval(directory, platformVMEngine, outcome, ownsVMRuntime(loader, directory, platformVMEngine))
+	if !ownsVMRuntime(loader, directory, platformVMEngine) {
+		_, err = completeLocalVMRemoval(directory, platformVMEngine, outcome, false)
+		return err
+	}
+	// Native removal is complete. Persist the decision before deleting the loader
+	// so an interrupted file cleanup can finish without re-running native actions.
+	receipt := vmEngineRetirement{
+		OperationID:    identity.RuntimeIdentityID,
+		Provider:       platformVMEngine,
+		InstallationID: identity.InstallationID,
+		NamespaceID:    identity.NamespaceID,
+		ManagedRuntime: true,
+		Type:           outcome,
+	}
+	path := filepath.Join(directory, platformVMEngine+"-retirement.json")
+	if err := saveVMEngineRetirement(path, receipt); err != nil {
+		return err
+	}
+	_, err = finalizeVMEngineRetirement(directory, path, receipt)
 	return err
 }
