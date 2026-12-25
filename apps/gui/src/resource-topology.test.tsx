@@ -1197,8 +1197,10 @@ it.each([
         canWrite
         refreshRevision={0}
         onUnauthorized={vi.fn()}
-        nodeActions={(_, refresh) => (
-          <button onClick={() => void refresh()}>Node refresh</button>
+        nodeActions={(nodeId, refresh) => (
+          <button key={nodeId} onClick={() => void refresh()}>
+            Node refresh
+          </button>
         )}
       />
     );
@@ -1342,6 +1344,11 @@ it.each([
       });
       await act(async () => refreshButton!.click());
       expect(reads).toHaveBeenCalledTimes(2);
+      expect(
+        Array.from(view.querySelectorAll("button")).filter(
+          (button) => button.textContent === "Node refresh",
+        ),
+      ).toHaveLength(1);
       window.history.replaceState(
         null,
         "",

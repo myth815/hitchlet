@@ -542,7 +542,6 @@ export function TopologyResourceInspector({
                 machine.source === "local" &&
                 engine ? (
                   <EngineRetirementPanel
-                    key={node.id}
                     client={client}
                     nodeId={node.id}
                     connected={connected}
