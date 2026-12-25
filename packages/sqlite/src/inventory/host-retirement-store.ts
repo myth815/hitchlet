@@ -294,11 +294,20 @@ export class SQLiteHostRetirementStore implements HostRetirementStore {
       ),
       effect(
         `UPDATE provider_connections SET enabled=0,updated_at_ms=? WHERE id IN
-        (SELECT provider_connection_id FROM nodes WHERE machine_id=?)
+        (SELECT provider_connection_id FROM nodes WHERE machine_id=?
+          UNION
+          SELECT c.id FROM provider_connections c
+          JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.verified_runtime_identity_id=c.runtime_identity_id
+          JOIN host_enrollments e ON e.id=r.provider_endpoint_id AND r.endpoint_ref='device://'||e.id
+          JOIN operations setup ON setup.machine_id=e.machine_id AND setup.kind='host_vm_engine_setup'
+          WHERE e.machine_id=? AND c.backend_kind IN ('tart','hyperv')
+            AND json_extract(setup.intent_json,'$.enrollmentId')=e.id
+            AND json_extract(setup.intent_json,'$.managedRuntimeId')=c.runtime_identity_id
+            AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.provider_connection_id=c.id))
         AND NOT EXISTS(SELECT 1 FROM nodes other WHERE other.provider_connection_id=provider_connections.id AND other.machine_id<>?
           AND NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=other.machine_id AND r.retired_at_ms IS NOT NULL))
         AND enabled=1 AND ${archived}`,
-        [now, machineId, machineId, machineId, now],
+        [now, machineId, machineId, machineId, machineId, now],
       ),
       effect(
         `UPDATE agents SET status='disabled',credential_hash=lower(hex(randomblob(32))),enrollment_hash=NULL,

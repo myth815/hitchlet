@@ -221,18 +221,7 @@ export class VmEngineSetup {
     try {
       if (result.runtime.installationId !== task.installationId)
         throw new ApplicationError("conflict");
-      const managedRuntimeId = result.runtime.managedByDevice
-        ? result.runtime.runtimeIdentityId
-        : null;
-      if (
-        !(await this.store.recordManagedRuntime(
-          saved.id,
-          owner,
-          managedRuntimeId,
-        ))
-      )
-        return staged;
-      const nodeId = await this.bind(task, enrollmentId, result.runtime);
+      const nodeId = await this.bind(task, enrollmentId, owner, result.runtime);
       if (!nodeId) return staged;
       if (result.ownership === "managed")
         await this.store.markManaged(nodeId, enrollmentId, this.now());
@@ -247,25 +236,36 @@ export class VmEngineSetup {
   private async bind(
     task: VmEngineSetupClaim,
     enrollmentId: string,
+    owner: string,
     identity: PreparedVmRuntime,
   ): Promise<string | null> {
     const { provider } = task.receipt;
     const endpoint = "device://" + enrollmentId;
-    let binding = await this.store.readBinding(provider, identity);
-    if (binding?.machineId && binding.machineId !== task.machineId)
-      throw new ApplicationError("conflict");
+    const previous = await this.store.readBinding(provider, identity);
     // Existing HTTP writers have an explicit takeover workflow.
     if (
-      binding &&
-      binding.endpoint !== endpoint &&
-      !binding.endpoint.startsWith("device://")
+      previous &&
+      previous.endpoint !== endpoint &&
+      !previous.endpoint.startsWith("device://")
     )
       return null;
+    const rebind =
+      previous &&
+      previous.endpoint !== endpoint &&
+      previous.machineId !== task.machineId &&
+      !previous.enabled &&
+      identity.managedByDevice === true;
     if (
-      binding &&
-      (binding.endpoint !== endpoint ||
-        (!binding.enabled && !binding.retired) ||
-        binding.runtimeIdentityId !== identity.runtimeIdentityId)
+      (identity.runtimeIdentityId !== task.runtimeIdentityId &&
+        !rebind &&
+        (previous || identity.managedByDevice === true)) ||
+      (previous &&
+        (previous.runtimeIdentityId !== identity.runtimeIdentityId ||
+          (!rebind &&
+            (previous.endpoint !== endpoint ||
+              (!previous.enabled && !previous.retired) ||
+              (previous.machineId !== null &&
+                previous.machineId !== task.machineId)))))
     )
       throw new ApplicationError("conflict");
     const facts = await this.runtime.preparedFacts(
@@ -273,15 +273,13 @@ export class VmEngineSetup {
       provider,
       identity,
     );
-    if (!binding || !binding.enabled)
-      binding = await this.store.bindRuntime(
-        task.machineId,
-        enrollmentId,
-        provider,
-        identity,
-        facts,
-        this.now(),
-      );
+    const binding = await this.store.bindRuntime(
+      task,
+      owner,
+      identity,
+      facts,
+      this.now(),
+    );
     if (
       !binding ||
       binding.runtimeIdentityId !== identity.runtimeIdentityId ||
@@ -300,7 +298,13 @@ export class VmEngineSetup {
       name: provider === "hyperv" ? "Hyper-V Engine" : "Tart Engine",
     }).catch(async (error: unknown) => {
       const current = await this.store.readBinding(provider, identity);
-      if (current?.nodeId && current.machineId === task.machineId)
+      if (
+        current?.nodeId &&
+        current.machineId === task.machineId &&
+        current.enabled &&
+        current.connectionId === binding.connectionId &&
+        current.endpoint === endpoint
+      )
         return { id: current.nodeId };
       throw error;
     });

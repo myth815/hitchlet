@@ -63,12 +63,11 @@ func prepareEngineRuntime(ctx context.Context, directory string, request vmEngin
 	}
 	loader.Config = managedVMRuntimeConfig(directory, request.Provider)
 	loader.ManagedByDevice = true
-	settings := map[string]any{
-		"installationId":    request.InstallationID,
-		"runtimeIdentityId": request.RuntimeIdentityID,
-	}
+	settings := map[string]any{"installationId": request.InstallationID}
+	marker := filepath.Join(root, "namespace.json")
 	environment := "HITCHLET_HYPERV_RUNTIME_CONFIG"
 	if request.Provider == "hyperv" {
+		marker = filepath.Join(root, "state", "namespace.json")
 		settings["stateDirectory"] = filepath.Join(root, "state")
 		settings["workRoot"] = filepath.Join(root, "virtual-machines")
 	} else {
@@ -83,8 +82,18 @@ func prepareEngineRuntime(ctx context.Context, directory string, request vmEngin
 		settings["manifestDirectory"] = filepath.Join(root, "manifests")
 		settings["templateRegistryDirectory"] = filepath.Join(root, "templates")
 		settings["journalFile"] = filepath.Join(root, "journal.json")
-		settings["namespaceFile"] = filepath.Join(root, "namespace.json")
+		settings["namespaceFile"] = marker
 	}
+	// A retired engine keeps its namespace, templates and journal. Report the
+	// original identity so the Controller can verify its previous binding.
+	runtimeID := request.RuntimeIdentityID
+	retained, err := readVMNamespace(marker, request.InstallationID)
+	if err == nil {
+		runtimeID = retained.RuntimeIdentityID
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+	settings["runtimeIdentityId"] = runtimeID
 	if err := service.WriteInstalledFile(loader.Config, 0600, func(file io.Writer) error {
 		return json.NewEncoder(file).Encode(settings)
 	}); err != nil {
@@ -102,7 +111,8 @@ func prepareEngineRuntime(ctx context.Context, directory string, request vmEngin
 	if err != nil {
 		return nil, false, err
 	}
-	if identity == nil || identity.RuntimeIdentityID != request.RuntimeIdentityID {
+	if identity == nil || identity.RuntimeIdentityID != runtimeID ||
+		(retained != nil && identity.NamespaceID != retained.NamespaceID) {
 		return nil, false, errors.New("VM namespace belongs to a different setup")
 	}
 	if err := service.WriteInstalledFile(file, 0600, func(file io.Writer) error {
@@ -138,10 +148,21 @@ func configuredVMIdentity(configFile, installationID string) (*vmEngineRuntimeId
 	if platformVMEngine == "hyperv" {
 		marker = filepath.Join(config.StateDirectory, "namespace.json")
 	}
+	identity, err := readVMNamespace(marker, installationID)
+	if err != nil {
+		return nil, err
+	}
+	if identity.RuntimeIdentityID != config.RuntimeIdentityID {
+		return nil, errors.New("VM ownership marker differs from the Runtime configuration")
+	}
+	return identity, nil
+}
+
+func readVMNamespace(marker, installationID string) (*vmEngineRuntimeIdentity, error) {
 	if !filepath.IsAbs(marker) {
 		return nil, errors.New("VM ownership marker must be an absolute path")
 	}
-	data, err = os.ReadFile(marker)
+	data, err := os.ReadFile(marker)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +170,7 @@ func configuredVMIdentity(configFile, installationID string) (*vmEngineRuntimeId
 	if err := json.Unmarshal(data, &identity); err != nil {
 		return nil, err
 	}
-	if identity.InstallationID != installationID || identity.RuntimeIdentityID != config.RuntimeIdentityID ||
+	if identity.InstallationID != installationID ||
 		!relayID.MatchString(identity.RuntimeIdentityID) || !relayID.MatchString(identity.NamespaceID) {
 		return nil, errors.New("VM ownership marker differs from the Runtime configuration")
 	}

@@ -238,7 +238,7 @@ export class SQLiteProviderConnectionStore
       [backend, backend + "_host", facts.nativeRuntimeNamespaceId],
     );
     const existing = await this.db.get<Row>(
-      "SELECT id FROM provider_connections WHERE runtime_identity_id=?",
+      "SELECT id FROM provider_connections WHERE runtime_identity_id=? ORDER BY enabled DESC,rowid DESC LIMIT 1",
       [runtime?.id ?? ""],
     );
     if (existing) {

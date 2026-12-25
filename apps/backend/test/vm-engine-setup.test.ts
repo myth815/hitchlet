@@ -14,6 +14,8 @@ import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import {
   SQLiteEngineEnvironmentStore,
   SQLiteEngineRetirementStore,
+  SQLiteHostEnrollmentStore,
+  SQLiteHostRetirementStore,
   SQLiteMachineNodeStore,
   SQLiteVmEngineSetupStore,
 } from "@hitchlet/sqlite/inventory";
@@ -21,6 +23,265 @@ import { DeviceChannels } from "../src/bootstrap/device-channels.js";
 import { EngineEnvironments } from "../src/workflows/manage-infrastructure/engine-environments.js";
 import { EngineRetirementService } from "../src/workflows/manage-platform/engine-retirement.js";
 import { VmEngineSetup } from "../src/workflows/manage-platform/vm-engine-setup.js";
+
+it.each(["tart", "hyperv"] as const)(
+  "rebinds the managed %s namespace only after host retirement and preserves the old node",
+  async (provider) => {
+    const directory = await mkdtemp(join(tmpdir(), "hitchlet-vm-rebind-"));
+    const storage = await openStorage(directory);
+    try {
+      const users = await initializeSimulatorLedger(storage);
+      const hosts = new SQLiteHostEnrollmentStore(storage);
+      const retirement = new SQLiteHostRetirementStore(storage);
+      const channels = new DeviceChannels();
+      let namespace = randomUUID();
+      let now = Date.now();
+      const enroll = async () => {
+        const { state, enrollmentId } = await hosts.connectDevice(
+          randomUUID(),
+          "a".repeat(64),
+          {
+            name: "VM host",
+            os: provider === "tart" ? "macos" : "windows",
+            architecture: provider === "tart" ? "arm64" : "amd64",
+            version: "fixture",
+            cpu: "fixture",
+            logicalCpu: 4,
+            memoryMiB: 8192,
+            diskMiB: 8192,
+            addresses: [],
+            backends: [provider],
+            collectedAt: new Date(now).toISOString(),
+          },
+          "VM host",
+          now,
+        );
+        if (state.type !== "state" || !enrollmentId)
+          throw new Error("Enrollment failed");
+        return { machine: state.machineId, enrollmentId };
+      };
+      const original = await enroll();
+      let marker: string | undefined;
+      const requestedIds: string[] = [];
+      vi.spyOn(channels, "call").mockImplementation(
+        async (_target, _command, _signal, options) => {
+          const request = VmEngineSetupDeviceRequestSchema.parse(
+            options.request,
+          );
+          requestedIds.push(request.runtimeIdentityId);
+          marker ??= request.runtimeIdentityId;
+          return options.decode({
+            phase: "ready",
+            ownership: "managed",
+            runtime: {
+              managedByDevice: true,
+              installationId: request.installationId,
+              runtimeIdentityId: marker,
+              nativeRuntimeNamespaceId: namespace,
+            },
+          });
+        },
+      );
+      const inventory = new InventoryNodeRegistration(
+        new SQLiteMachineNodeStore(storage),
+        () => true,
+        () => now,
+        randomUUID,
+      );
+      const register = vi.fn(
+        (input: Parameters<typeof inventory.register>[0]) =>
+          inventory.register(input),
+      );
+      const createSetup = () =>
+        new VmEngineSetup(
+          new SQLiteVmEngineSetupStore(storage),
+          channels,
+          {
+            async preparedFacts(_target, _platform, runtime) {
+              expect(runtime.runtimeIdentityId).toBe(marker);
+              return {
+                nativeRuntimeNamespaceId: runtime.nativeRuntimeNamespaceId,
+                hostCpuCount: 4,
+                hostMemoryBytes: 8 * 1024 ** 3,
+                ...(provider === "tart"
+                  ? {
+                      hostOS: "macos" as const,
+                      hostArch: "arm64" as const,
+                      tartVersion: "fixture",
+                      templates: [],
+                    }
+                  : {
+                      hostOS: "windows" as const,
+                      hostArchitecture: "AMD64" as const,
+                      hyperVVersion: "fixture",
+                      available: true,
+                      implementedOperations: [],
+                    }),
+              };
+            },
+          },
+          register,
+          () => now,
+        );
+      let setup = createSetup();
+      const attempt = async (machine: string) => {
+        await setup.start(machine, users.adminId);
+        await setup.reconcile();
+        return (await setup.read(machine)).operation;
+      };
+      const old = await attempt(original.machine);
+      expect(old).toMatchObject({ phase: "ready", nodeId: expect.any(String) });
+      const replacement = await enroll();
+      const rejected = { phase: "failed", issue: "runtime_setup_failed" };
+      expect(await attempt(replacement.machine)).toMatchObject(rejected);
+      const archive = async (machineId: string) => {
+        await retirement.start({
+          actor: users.adminId,
+          requestId: randomUUID(),
+          machineId,
+          mode: "normal",
+          now,
+          publicKeys: [],
+          secretRefs: [],
+        });
+        await retirement.archive(machineId, now);
+      };
+      await archive(original.machine);
+      expect(await attempt(replacement.machine)).toMatchObject(rejected);
+      await retirement.credentialsRemoved(original.machine, now);
+      const runtimeId = marker!;
+      marker = randomUUID();
+      expect(await attempt(replacement.machine)).toMatchObject(rejected);
+      marker = runtimeId;
+      const allocation = randomUUID();
+      await storage.run(
+        `INSERT INTO allocations(id,purpose,machine_id,node_id,runtime_identity_id,image_artifact_id,generation,desired_state,observed_state,cleanup_status,ownership_json,created_at_ms)
+         SELECT ?,'infrastructure',machine_id,id,runtime_identity_id,(SELECT id FROM image_artifacts LIMIT 1),1,'absent','absent','complete','{}',?
+         FROM nodes WHERE id=?`,
+        [allocation, now, old!.nodeId],
+      );
+      await storage.run(
+        `INSERT INTO capacity_claims(id,allocation_id,pool_id,state,cpu_millis,memory_mib,scratch_mib,created_at_ms)
+         SELECT ?,?,pool_id,'quarantined',1000,512,0,? FROM nodes WHERE id=?`,
+        [randomUUID(), allocation, now, old!.nodeId],
+      );
+      expect(await attempt(replacement.machine)).toMatchObject(rejected);
+      await storage.run(
+        "UPDATE capacity_claims SET state='released',released_at_ms=? WHERE allocation_id=?",
+        [now, allocation],
+      );
+      expect(
+        await storage.all(
+          "SELECT enabled FROM provider_connections WHERE runtime_identity_id=?",
+          [runtimeId],
+        ),
+      ).toEqual([{ enabled: 0n }]);
+      register.mockRejectedValueOnce(new Error("Interrupted after binding"));
+      expect(await attempt(replacement.machine)).toMatchObject({
+        phase: "waiting_for_runtime",
+      });
+      expect(requestedIds.at(-1)).not.toBe(runtimeId);
+      setup = createSetup();
+      now += 8001;
+      await setup.reconcile();
+      expect(requestedIds.at(-1)).toBe(runtimeId);
+      const ready = (await setup.read(replacement.machine)).operation;
+      expect(ready).toMatchObject({
+        phase: "ready",
+        nodeId: expect.any(String),
+      });
+      expect(ready?.nodeId).not.toBe(old?.nodeId);
+      expect(await attempt(replacement.machine)).toEqual(ready);
+      const connections = new SQLiteProviderConnectionStore(storage);
+      expect(
+        await connections.listVmDeviceConnections(replacement.machine),
+      ).toMatchObject([
+        { enrollmentId: replacement.enrollmentId, retired: false },
+      ]);
+      expect(
+        await connections.listVmDeviceConnections(original.machine),
+      ).toEqual([]);
+      expect(
+        await storage.all(
+          "SELECT n.id,n.machine_id,c.enabled,r.provider_endpoint_id FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id JOIN provider_connection_revisions r ON r.id=c.current_revision_id WHERE n.runtime_identity_id=? ORDER BY c.enabled",
+          [runtimeId],
+        ),
+      ).toEqual([
+        {
+          id: old?.nodeId,
+          machine_id: original.machine,
+          enabled: 0n,
+          provider_endpoint_id: original.enrollmentId,
+        },
+        {
+          id: ready?.nodeId,
+          machine_id: replacement.machine,
+          enabled: 1n,
+          provider_endpoint_id: replacement.enrollmentId,
+        },
+      ]);
+      const external = await enroll();
+      const externalId = randomUUID();
+      const externalNamespace = randomUUID();
+      vi.mocked(channels.call).mockImplementationOnce(
+        async (_target, _command, _signal, options) => {
+          const request = VmEngineSetupDeviceRequestSchema.parse(
+            options.request,
+          );
+          return options.decode({
+            phase: "ready",
+            ownership: "attached",
+            runtime: {
+              managedByDevice: false,
+              installationId: request.installationId,
+              runtimeIdentityId: externalId,
+              nativeRuntimeNamespaceId: externalNamespace,
+            },
+          });
+        },
+      );
+      marker = externalId;
+      expect(await attempt(external.machine)).toMatchObject({
+        phase: "ready",
+        ownership: "attached",
+      });
+      expect(
+        await storage.get(
+          "SELECT native_id FROM runtime_identities WHERE id=?",
+          [externalId],
+        ),
+      ).toEqual({ native_id: externalNamespace });
+
+      // A host can retire after binding but before Inventory publishes the node.
+      const pending = await enroll();
+      marker = undefined;
+      namespace = randomUUID();
+      register.mockRejectedValueOnce(
+        new Error("Interrupted before node registration"),
+      );
+      expect(await attempt(pending.machine)).toMatchObject({
+        phase: "waiting_for_runtime",
+        nodeId: null,
+      });
+      await archive(pending.machine);
+      await retirement.credentialsRemoved(pending.machine, now);
+      expect(
+        await storage.get(
+          "SELECT enabled FROM provider_connections WHERE runtime_identity_id=?",
+          [marker!],
+        ),
+      ).toEqual({ enabled: 0n });
+      const resumed = await enroll();
+      expect(await attempt(resumed.machine)).toMatchObject({
+        phase: "ready",
+        nodeId: expect.any(String),
+      });
+    } finally {
+      await storage.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
 
 it("resumes a VM engine setup across reboot, binds its exact Runtime, and submits the original VM request", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hitchlet-vm-engine-setup-"));

@@ -19,7 +19,7 @@ import type {
   VmEngineSetupDue,
   VmEngineSetupStore,
 } from "@hitchlet/inventory";
-import type { Storage } from "../index.js";
+import { StorageError, type Storage } from "../index.js";
 
 const kind = "host_vm_engine_setup";
 const key = "vm-engine-setup:";
@@ -29,6 +29,36 @@ const provider = `CASE
   WHEN m.host_os='windows' AND m.architecture='amd64' THEN 'hyperv'
   WHEN m.host_os='macos' AND m.architecture='arm64' THEN 'tart'
   END`;
+
+// Keep archived connections and nodes attached to their original ledger. Only
+// a verified managed namespace with no outstanding work can get a new writer.
+const retiredManagedRuntime = `
+  NOT EXISTS (
+    SELECT 1 FROM provider_connections prior
+    WHERE prior.runtime_identity_id=i.id AND (
+      prior.enabled=1 OR NOT EXISTS (
+        SELECT 1 FROM provider_connection_revisions original
+        JOIN host_retirements h ON h.enrollment_id=original.provider_endpoint_id
+        JOIN operations setup ON setup.machine_id=h.machine_id AND setup.kind='host_vm_engine_setup'
+        WHERE original.id=prior.current_revision_id
+          AND original.verified_runtime_identity_id=i.id
+          AND original.endpoint_ref='device://'||h.enrollment_id
+          AND json_extract(original.config_json,'$.transport')='device'
+          AND h.mode='normal' AND h.retired_at_ms IS NOT NULL AND h.credentials_removed_at_ms IS NOT NULL
+          AND json_extract(setup.intent_json,'$.enrollmentId')=h.enrollment_id
+          AND json_extract(setup.intent_json,'$.managedRuntimeId')=i.id
+          AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.provider_connection_id=prior.id AND n.machine_id<>h.machine_id)
+      )
+    )
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM allocations a WHERE a.runtime_identity_id=i.id AND (
+      a.cleanup_status<>'complete'
+      OR EXISTS(SELECT 1 FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released')
+      OR EXISTS(SELECT 1 FROM managed_resources item WHERE item.allocation_id=a.id AND item.observed_state<>'absent')
+      OR EXISTS(SELECT 1 FROM leases l WHERE l.allocation_id=a.id AND l.state IN ('pending','active','revoking'))
+    )
+  )`;
 
 /** Owns durable installation attempts for VM engines on registered physical hosts. */
 export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
@@ -184,20 +214,6 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
     return saved.changes === 1n;
   }
 
-  async recordManagedRuntime(
-    id: string,
-    owner: string,
-    runtimeId: string | null,
-  ): Promise<boolean> {
-    const saved = await this.db.run(
-      `UPDATE operations SET intent_json=json_set(intent_json,'$.managedRuntimeId',?)
-        WHERE id=? AND kind=? AND state='running' AND owner_token=?
-          AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
-      [runtimeId, id, kind, owner],
-    );
-    return saved.changes === 1n;
-  }
-
   readBinding(
     backend: VmEngineSetupReceipt["provider"],
     runtime: PreparedVmRuntime,
@@ -219,7 +235,7 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
        JOIN provider_connection_revisions r ON r.id=c.current_revision_id
        LEFT JOIN nodes n ON n.provider_connection_id=c.id AND n.runtime_identity_id=ri.id
        WHERE ri.backend_kind=? AND ri.native_id=?
-       ORDER BY c.enabled DESC,c.id LIMIT 1`,
+       ORDER BY c.enabled DESC,c.rowid DESC LIMIT 1`,
         [backend, runtime.nativeRuntimeNamespaceId],
       )
       .then((row) =>
@@ -238,20 +254,28 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
   }
 
   async bindRuntime(
-    machineId: string,
-    enrollmentId: string,
-    backend: VmEngineSetupReceipt["provider"],
+    task: VmEngineSetupClaim,
+    owner: string,
     runtime: PreparedVmRuntime,
     facts: HyperVRuntimeFacts | TartRuntimeFacts,
     now: number,
   ): Promise<VmEngineBinding | undefined> {
+    const {
+      machineId,
+      enrollmentId,
+      receipt: { provider: backend },
+    } = task;
+    const canCreate =
+      !runtime.managedByDevice ||
+      task.runtimeIdentityId === runtime.runtimeIdentityId;
     const connectionId = randomUUID(),
       revisionId = randomUUID();
     const endpoint = "device://" + enrollmentId;
-    await this.db.batchTransaction([
-      {
-        kind: "run",
-        sql: `INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,
+    await this.db
+      .batchTransaction([
+        {
+          kind: "run",
+          sql: `INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,
           config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms)
           SELECT ?,c.id,r.revision+1,?,e.id,json_object('transport','device'),ri.id,?,?,?
           FROM provider_connections c JOIN provider_connection_revisions r ON r.id=c.current_revision_id
@@ -263,90 +287,137 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
           WHERE c.enabled=0 AND r.endpoint_ref=? AND n.machine_id=? AND ri.id=? AND ri.backend_kind=? AND ri.native_id=?
             AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=e.machine_id)
             AND NOT EXISTS(SELECT 1 FROM provider_connections active WHERE active.runtime_identity_id=ri.id AND active.enabled=1)`,
-        params: [
-          revisionId,
-          endpoint,
-          now,
-          JSON.stringify(facts),
-          now,
-          enrollmentId,
-          runtime.installationId,
-          endpoint,
-          machineId,
-          runtime.runtimeIdentityId,
-          backend,
-          runtime.nativeRuntimeNamespaceId,
-        ],
-      },
-      {
-        kind: "run",
-        sql: `UPDATE provider_connections SET enabled=1,current_revision_id=?,version=version+1,updated_at_ms=?
+          params: [
+            revisionId,
+            endpoint,
+            now,
+            JSON.stringify(facts),
+            now,
+            enrollmentId,
+            runtime.installationId,
+            endpoint,
+            machineId,
+            runtime.runtimeIdentityId,
+            backend,
+            runtime.nativeRuntimeNamespaceId,
+          ],
+        },
+        {
+          kind: "run",
+          sql: `UPDATE provider_connections SET enabled=1,current_revision_id=?,version=version+1,updated_at_ms=?
           WHERE enabled=0 AND id=(SELECT connection_id FROM provider_connection_revisions WHERE id=?)`,
-        params: [revisionId, now, revisionId],
-      },
-      {
-        kind: "run",
-        sql: `UPDATE operations SET dedup_key=dedup_key||':'||id
+          params: [revisionId, now, revisionId],
+        },
+        {
+          kind: "run",
+          sql: `UPDATE operations SET dedup_key=dedup_key||':'||id
           WHERE dedup_key='engine-retirement:'||node_id AND state='succeeded'
             AND node_id IN(SELECT n.id FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id
                          WHERE c.current_revision_id=?)`,
-        params: [revisionId],
-      },
-      {
-        kind: "run",
-        sql: `INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms)
-          VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`,
-        params: [
-          runtime.runtimeIdentityId,
-          backend,
-          backend + "_host",
-          runtime.nativeRuntimeNamespaceId,
-          now,
-        ],
-      },
-      {
-        kind: "run",
-        sql: `INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms)
+          params: [revisionId],
+        },
+        {
+          kind: "run",
+          sql: `INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms)
+          SELECT ?,?,?,?,? WHERE ?=1 ON CONFLICT DO NOTHING`,
+          params: [
+            runtime.runtimeIdentityId,
+            backend,
+            backend + "_host",
+            runtime.nativeRuntimeNamespaceId,
+            now,
+            canCreate ? 1 : 0,
+          ],
+        },
+        {
+          kind: "run",
+          sql: `INSERT INTO provider_connections(id,backend_kind,runtime_identity_id,created_at_ms,updated_at_ms)
           SELECT ?,i.backend_kind,i.id,?,? FROM runtime_identities i
           JOIN host_enrollments e ON e.id=? AND e.machine_id=? AND e.host_identity IS NOT NULL
           JOIN installations installation ON installation.installation_id=?
           WHERE i.id=? AND i.backend_kind=? AND i.native_id=?
             AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=e.machine_id)
-            AND NOT EXISTS(SELECT 1 FROM provider_connections known WHERE known.runtime_identity_id=i.id)`,
-        params: [
-          connectionId,
-          now,
-          now,
-          enrollmentId,
-          machineId,
-          runtime.installationId,
-          runtime.runtimeIdentityId,
-          backend,
-          runtime.nativeRuntimeNamespaceId,
-        ],
-      },
-      {
-        kind: "run",
-        sql: `INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,
+            AND ((
+              ?=1 AND NOT EXISTS(SELECT 1 FROM provider_connections known WHERE known.runtime_identity_id=i.id)
+            ) OR (
+              ?=1 AND EXISTS(SELECT 1 FROM provider_connections prior WHERE prior.runtime_identity_id=i.id)
+              AND ${retiredManagedRuntime}
+            ))`,
+          params: [
+            connectionId,
+            now,
+            now,
+            enrollmentId,
+            machineId,
+            runtime.installationId,
+            runtime.runtimeIdentityId,
+            backend,
+            runtime.nativeRuntimeNamespaceId,
+            canCreate ? 1 : 0,
+            runtime.managedByDevice ? 1 : 0,
+          ],
+        },
+        {
+          kind: "run",
+          sql: `INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,
           config_json,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms)
           SELECT ?,c.id,1,'device://'||?,?,json_object('transport','device'),c.runtime_identity_id,?,?,?
             FROM provider_connections c WHERE c.id=?`,
-        params: [
-          revisionId,
-          enrollmentId,
-          enrollmentId,
-          now,
-          JSON.stringify(facts),
-          now,
-          connectionId,
-        ],
-      },
-      {
-        kind: "run",
-        sql: "UPDATE provider_connections SET current_revision_id=?,version=version+1,updated_at_ms=? WHERE id=?",
-        params: [revisionId, now, connectionId],
-      },
-    ]);
+          params: [
+            revisionId,
+            enrollmentId,
+            enrollmentId,
+            now,
+            JSON.stringify(facts),
+            now,
+            connectionId,
+          ],
+        },
+        {
+          kind: "run",
+          sql: "UPDATE provider_connections SET current_revision_id=?,version=version+1,updated_at_ms=? WHERE id=?",
+          params: [revisionId, now, connectionId],
+        },
+        {
+          kind: "run",
+          sql: `UPDATE operations SET intent_json=json_set(intent_json,'$.runtimeIdentityId',?,'$.managedRuntimeId',?)
+          WHERE id=? AND machine_id=? AND kind=? AND state='running' AND owner_token=?
+            AND json_extract(intent_json,'$.runtimeIdentityId')=?
+            AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1 AND installation_id=?)
+            AND EXISTS(
+              SELECT 1 FROM provider_connections c
+              JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.verified_runtime_identity_id=c.runtime_identity_id
+              JOIN runtime_identities i ON i.id=c.runtime_identity_id
+              JOIN host_enrollments e ON e.id=r.provider_endpoint_id AND e.machine_id=operations.machine_id
+              WHERE c.enabled=1 AND c.backend_kind=? AND i.id=? AND i.native_id=?
+                AND r.endpoint_ref='device://'||e.id AND e.id=json_extract(operations.intent_json,'$.enrollmentId')
+                AND e.host_identity=json_extract(operations.intent_json,'$.hostIdentity') AND e.device_credential_hash IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM host_retirements h WHERE h.machine_id=e.machine_id)
+            )`,
+          params: [
+            runtime.runtimeIdentityId,
+            runtime.managedByDevice ? runtime.runtimeIdentityId : null,
+            task.receipt.id,
+            machineId,
+            kind,
+            owner,
+            task.runtimeIdentityId,
+            runtime.installationId,
+            backend,
+            runtime.runtimeIdentityId,
+            runtime.nativeRuntimeNamespaceId,
+          ],
+          expectChanges: 1,
+        },
+      ])
+      .catch((error: unknown) => {
+        if (
+          error instanceof StorageError &&
+          error.code === "STORAGE_CAS_FAILED"
+        )
+          throw new ApplicationError("conflict");
+        throw error;
+      });
     return this.readBinding(backend, runtime);
   }
 

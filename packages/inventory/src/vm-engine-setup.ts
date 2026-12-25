@@ -106,15 +106,6 @@ export interface VmEngineSetupStore
     pinAssets(id: string, owner: string, assets: VmEngineAssets): Promise<boolean>;
 
     /**
-     * Records whether the prepared runtime is managed by the device.
-     * @param id - Operation identity.
-     * @param owner - Claim token owning the operation.
-     * @param runtimeId - Managed runtime identity, or null when not managed.
-     * @returns Whether the runtime ownership was recorded.
-     */
-    recordManagedRuntime(id: string, owner: string, runtimeId: string | null): Promise<boolean>;
-
-    /**
      * Reads the current verified binding for one native runtime namespace.
      * @param backend - Native VM provider family.
      * @param runtime - Prepared runtime facts.
@@ -124,18 +115,16 @@ export interface VmEngineSetupStore
 
     /**
      * Binds a verified native runtime to an enrolled device transport.
-     * @param machineId - Machine owning the setup.
-     * @param enrollmentId - Enrolled device identity.
-     * @param backend - Native VM provider family.
+     * @param task - Claimed setup with the reserved identity and target enrollment.
+     * @param owner - Current operation claim token.
      * @param runtime - Prepared runtime facts.
      * @param facts - Authenticated runtime facts stored on the revision.
      * @param now - Current controller time.
      * @returns The active binding after the write.
      */
     bindRuntime(
-        machineId: string,
-        enrollmentId: string,
-        backend: VmEngineSetupReceipt["provider"],
+        task: VmEngineSetupClaim,
+        owner: string,
         runtime: PreparedVmRuntime,
         facts: HyperVRuntimeFacts | TartRuntimeFacts,
         now: number,
