@@ -147,7 +147,7 @@ export class DeviceVmRuntime {
     return facts;
   }
 
-  private channelState(enrollmentId: string, backend: Backend) {
+  channelState(enrollmentId: string, backend: Backend) {
     return this.channels.commandState(enrollmentId, [
       backend + ".facts",
       backend + ".action",

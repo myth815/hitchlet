@@ -69,6 +69,7 @@ function management(
   config: Config,
   options: ControllerOptions,
   tickets: ControllerServices["tenant"]["ticketOperations"],
+  deviceVmRuntime: DeviceVmRuntime,
 ): ControllerServices["management"] {
   const identities = new SQLiteIdentityStore(storage);
   const maintenance = options.maintenance ?? createMaintenance(storage, config);
@@ -77,10 +78,12 @@ function management(
     identities,
     maintenance,
     managementJournal: new SQLiteAdminCommandStore(storage),
-    managementAuthorization: createManagementService(storage, {
-      preview: tickets.catalogPreview,
-      queries: tickets.queries,
-    }),
+    managementAuthorization: createManagementService(
+      storage,
+      { preview: tickets.catalogPreview, queries: tickets.queries },
+      Date.now,
+      deviceVmRuntime,
+    ),
     holds: new SQLiteMaintenanceHoldStore(storage),
     approveRecovery: approveRecovery.bind(
       undefined,
@@ -115,6 +118,7 @@ export function createDeviceActions(
       )
     : undefined;
   const admin = createInventoryAdmin(storage, {
+    deviceVmRuntime,
     readSecret: options.secrets?.get.bind(options.secrets),
     tartFactsForRevision: options.tartFactsForRevision,
     hyperVFactsForRevision: options.hyperVFactsForRevision,
@@ -235,7 +239,13 @@ export function sqliteApplication(
       : {}),
     devices: device,
     tenant: consumer,
-    management: management(storage, config, options, consumer.ticketOperations),
+    management: management(
+      storage,
+      config,
+      options,
+      consumer.ticketOperations,
+      device.deviceVmRuntime,
+    ),
     energy: {
       store: energy,
       plugs: energy.plugs,

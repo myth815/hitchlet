@@ -90,7 +90,7 @@ it.each(
       logicalCpu: 4,
       memoryMiB: 4096,
       diskMiB: 8192,
-      backends: [],
+      backends: backend === "hyperv" ? ["hyperv"] : [],
       addresses: [],
       collectedAt: new Date().toISOString(),
     };
@@ -481,6 +481,31 @@ it.each(
       }>();
       expect(connectionRevisionId).not.toBe(frozen);
       expect(await list()).toEqual([{ ...listed, transport: "device" }]);
+      if (backend === "hyperv") {
+        const phase = async () => {
+          const response = await app.inject({ url: "/v1/machines", headers });
+          expect(response.statusCode).toBe(200);
+          const machines = response.json<
+            {
+              machineId: string;
+              dependencyTree: { id: string; status?: { phase: string } }[];
+            }[]
+          >();
+          return machines
+            .find((m) => m.machineId === machineId)
+            ?.dependencyTree.find((entry) => entry.id === node)?.status?.phase;
+        };
+        expect(await phase()).toBe("running");
+        const sync = async (backends: string[]) => {
+          const reply = once(control, "message");
+          control.send(JSON.stringify({ type: "sync", engines: { backends } }));
+          await reply;
+        };
+        await sync([]);
+        expect(await phase()).toBe("awaiting_confirmation");
+        await sync(["hyperv"]);
+        expect(await phase()).toBe("running");
+      }
       expect((await (adopt ? post() : switchUsing(namespace))).json()).toEqual({
         connectionRevisionId,
       });
