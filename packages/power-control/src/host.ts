@@ -35,6 +35,18 @@ import type {
 const command: string = "device.power";
 const sendCommand: string = "device.wol";
 
+/**
+ * Checks that only the requesting setup or removal remains pending.
+ * @param snapshot - Host and descendant activity at the decision point.
+ * @param operationId - Engine operation that requires the reboot.
+ * @returns Whether the reboot can proceed without interrupting other work.
+ */
+function canRestartForEngine(snapshot: EnergySnapshot, operationId: string): boolean
+{
+    return !snapshot.descendantProtection && !snapshot.hold && snapshot.allocations === 0 &&
+        (!snapshot.work || snapshot.soleOperation === operationId);
+}
+
 /** Power settings read view including observed recovery support and relay names. */
 export type PowerSettingsView = ReturnType<typeof PowerSettingsViewSchema.parse>;
 
@@ -433,7 +445,8 @@ export class HostPower
         {
             throw new ApplicationError("conflict");
         }
-        if (vmEngineOperationId && (action !== "restart" || snapshot.usage !== "shared"))
+        if (vmEngineOperationId && (action !== "restart" || snapshot.usage !== "shared" ||
+            !canRestartForEngine(snapshot, vmEngineOperationId)))
         {
             throw new ApplicationError("conflict");
         }
@@ -615,11 +628,10 @@ export class HostPower
                 snapshot.transition !== op.id ||
                 op.deadline <= snapshot.now ||
                 (origin === "manual" && !!op.intent.vmEngineOperationId && !confirmedRestart) ||
+                (op.intent.vmEngineOperationId && !canRestartForEngine(snapshot, op.intent.vmEngineOperationId)) ||
                 (origin === "vm_engine" &&
                     (snapshot.usage !== "dedicated" ||
-                        snapshot.boot !== op.intent.boot ||
-                        snapshot.allocations > 0 ||
-                        snapshot.hold)) ||
+                        snapshot.boot !== op.intent.boot)) ||
                 (origin === "energy" && view.policyStatus !== "due") ||
                 (origin === "demand" &&
                     (!op.wanted ||

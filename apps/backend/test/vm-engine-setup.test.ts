@@ -291,6 +291,11 @@ it.each(["tart", "hyperv"] as const)(
 
 it.each([
   { scenario: "dedicated", restarts: 1 },
+  {
+    scenario: "competing power request cancelled before dispatch",
+    restarts: 1,
+  },
+  { scenario: "restart dispatched but rejected", restarts: 1 },
   { scenario: "shared", restarts: 0 },
   { scenario: "switched to shared before dispatch", restarts: 0 },
   { scenario: "already rebooted before dispatch", restarts: 0 },
@@ -348,7 +353,13 @@ it.each([
           expect(target).toBe(enrollmentId);
           if (command(randomUUID()).type === "device.power") {
             restart(options.request);
-            return options.decode({ action: "restart", state: "accepted" });
+            return options.decode({
+              action: "restart",
+              state:
+                scenario === "restart dispatched but rejected"
+                  ? "rejected"
+                  : "accepted",
+            });
           }
           return options.decode({
             phase: "restart_required",
@@ -368,6 +379,16 @@ it.each([
         users.adminId,
         scenario === "implicit preparation" ? undefined : "hyperv",
       );
+      const energy = new SQLiteEnergyStore(storage);
+      const competing =
+        scenario === "competing power request cancelled before dispatch";
+      if (competing) {
+        await energy.begin(
+          await energy.read(machine, now),
+          "restart",
+          "manual",
+        );
+      }
       await setup.reconcile();
       expect((await setup.read(machine)).operation).toMatchObject({
         id: installation?.id,
@@ -382,24 +403,37 @@ it.each([
       if (scenario === "already rebooted before dispatch") await reconnect();
 
       // Recover the queued restart with a fresh worker and poll the same boot again.
-      const energy = new SQLiteEnergyStore(storage);
       const power = new DevicePower(
         energy,
         channels,
         new SmartPlugs(energy.plugs, [], undefined, () => now),
         () => now,
       );
-      if (restarts) {
+      if (restarts && !competing) {
         channelState.mockReturnValue("offline");
         await power.tick();
         expect(restart).not.toHaveBeenCalled();
         channelState.mockReturnValue("ready");
       }
       await power.tick();
+      if (competing) {
+        expect(restart).not.toHaveBeenCalled();
+        expect((await energy.read(machine, now)).transition).toBeNull();
+      }
       now += 8_001;
       await setup.reconcile();
       await power.tick();
       expect(restart).toHaveBeenCalledTimes(restarts);
+      if (scenario === "restart dispatched but rejected") {
+        expect((await energy.read(machine, now)).transition).toBeNull();
+        expect(
+          await storage.all(
+            "SELECT state,attempt_count FROM operations WHERE kind='environment.power' AND machine_id=?",
+            [machine],
+          ),
+        ).toEqual([{ state: "failed", attempt_count: 1n }]);
+        return;
+      }
       if (scenario === "shared") {
         expect((await power.view(machine)).protection).toBe("occupied");
         await expect(power.request(machine, "restart")).rejects.toMatchObject({
@@ -407,7 +441,30 @@ it.each([
         });
         await expect(
           power.request(machine, "restart", undefined, randomUUID()),
+        ).rejects.toMatchObject({ code: "conflict" });
+        const otherWork = randomUUID();
+        const begin = energy.begin.bind(energy);
+        vi.spyOn(energy, "begin").mockImplementationOnce(async (...args) => {
+          const id = await begin(...args);
+          await storage.run(
+            `INSERT INTO operations(id,machine_id,machine_epoch,controller_epoch,kind,step_key,dedup_key,request_hash,
+              intent_json,next_check_at_ms,created_at_ms,updated_at_ms)
+             SELECT ?,machine_id,machine_epoch,controller_epoch,'host_engine_deploy','deploy',?,request_hash,'{}',?,?,?
+             FROM operations WHERE id=?`,
+            [otherWork, otherWork, now, now, now, id],
+          );
+          return id;
+        });
+        await expect(
+          power.request(machine, "restart", undefined, installation!.id),
         ).resolves.toMatchObject({ state: "rejected" });
+        await expect(
+          power.request(machine, "restart", undefined, installation!.id),
+        ).rejects.toMatchObject({ code: "conflict" });
+        await storage.run(
+          "UPDATE operations SET state='succeeded' WHERE id=?",
+          [otherWork],
+        );
         expect(restart).not.toHaveBeenCalled();
         await expect(
           power.request(machine, "restart", undefined, installation!.id),
@@ -425,7 +482,7 @@ it.each([
         expect((await energy.read(machine, now)).transition).toBeNull();
         expect(
           await storage.all(
-            "SELECT state, json_extract(intent_json,'$.vmEngineOperationId') AS setup FROM operations WHERE kind='environment.power' AND machine_id=?",
+            "SELECT state, json_extract(intent_json,'$.vmEngineOperationId') AS setup FROM operations WHERE kind='environment.power' AND machine_id=? AND attempt_count>0",
             [machine],
           ),
         ).toEqual([{ state: "succeeded", setup: installation?.id }]);

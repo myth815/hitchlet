@@ -31,7 +31,7 @@ export function plannedPowerOperation(
   };
 }
 
-/** Persist the first reboot requirement and its power request in one transaction. */
+/** Reconcile a required reboot with the power ledger on the original boot. */
 export async function saveVmRestart(
   db: Storage,
   operationId: string,
@@ -48,7 +48,16 @@ export async function saveVmRestart(
      WHERE o.id=? AND o.owner_token=? AND m.usage_mode='dedicated'
        AND (o.machine_epoch IS NULL OR o.machine_epoch=m.machine_epoch)
        AND e.device_boot_id=json_extract(o.intent_json,'$.restartBoot')
-       AND json_extract(o.result_json,'$.phase') NOT IN ('restart_required','waiting_for_restart')`,
+       AND NOT EXISTS (
+         SELECT 1 FROM operations power
+         WHERE power.kind='environment.power' AND power.machine_id=m.id
+           AND (power.state IN ('planned','running','unknown') OR (
+             power.attempt_count>0 AND power.step_key='restart'
+             AND json_extract(power.intent_json,'$.boot')=e.device_boot_id
+             AND (json_extract(power.intent_json,'$.vmEngineOperationId')=o.id
+               OR power.created_at_ms>=o.created_at_ms)
+           ))
+       )`,
     [operationId, owner],
   );
   if (!target) {

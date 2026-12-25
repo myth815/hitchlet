@@ -33,6 +33,8 @@ interface PlugBindingIdentity
 /** Current presence on one affected host. */
 interface HostPresence
 {
+    /** Machine whose session the device reported. */
+    id: string;
     /** Host usage mode. */
     mode: string;
     /** Most recent live observation in milliseconds. */
@@ -85,6 +87,8 @@ export interface PowerMaterial
     allocations: number;
     /** Unfinished operations or claims. */
     work: number;
+    /** The only unfinished operation, if no other work or claims exist. */
+    soleOperation: string | null;
     /** Active maintenance protection. */
     hold: number;
     /** Outstanding power operation. */
@@ -109,6 +113,8 @@ export interface EnergySnapshot extends PowerMaterial
     online: boolean;
     /** Login protection of the affected hosts. */
     protection: "occupied" | "unknown" | null;
+    /** Login protection outside the selected host. */
+    descendantProtection: "occupied" | "unknown" | null;
 }
 /** Original operation intent. */
 export interface PowerIntent

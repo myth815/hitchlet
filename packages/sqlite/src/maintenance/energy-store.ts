@@ -47,7 +47,15 @@ const material = `WITH RECURSIVE
  affected(id) AS (SELECT id FROM root UNION
  SELECT pool.machine_id FROM affected parent JOIN allocations a ON a.machine_id=parent.id
  JOIN capacity_pools pool ON pool.parent_allocation_id=a.id WHERE a.cleanup_status<>'complete'),
- work AS (SELECT a.id FROM allocations a WHERE a.machine_id IN affected AND a.cleanup_status<>'complete')
+ work AS (SELECT a.id FROM allocations a WHERE a.machine_id IN affected AND a.cleanup_status<>'complete'),
+ unfinished(id) AS (
+   SELECT NULL FROM capacity_claims c JOIN capacity_pools p ON p.id=c.pool_id
+   WHERE p.machine_id IN affected AND c.state<>'released'
+   UNION ALL
+   SELECT o.id FROM operations o WHERE o.state IN ('planned','running','unknown') AND
+     (o.machine_id IN affected AND (o.kind<>'environment.power' OR o.machine_id NOT IN root)
+       OR o.node_id IN(SELECT id FROM nodes WHERE machine_id IN affected) OR o.allocation_id IN work)
+ )
  SELECT json_object(
  'id',m.id,'version',m.version,'epoch',m.machine_epoch,'admission',m.admission,'usage',m.usage_mode,
  'enrollment',e.id,'seen',e.device_live_seen_at_ms,'boot',e.device_boot_id,'bootSeen',e.device_boot_seen_at_ms,
@@ -57,12 +65,11 @@ const material = `WITH RECURSIVE
  'reportedAcRecovery',json_extract(e.snapshot_json,'$.acRecovery'),
  'binding',(SELECT json_object('id',b.binding_id,'peripheralId',p.peripheral_id,'deviceId',p.device_id) FROM machine_plug_bindings b JOIN smart_plugs p USING(peripheral_id) WHERE b.machine_id=m.id),
  'review',m.power_review_id,'settings',json(m.energy_settings_json),
- 'hosts',json((SELECT json_group_array(json_object('mode',h.usage_mode,'seen',s.device_live_seen_at_ms,'presence',s.device_presence))
+ 'hosts',json((SELECT json_group_array(json_object('id',h.id,'mode',h.usage_mode,'seen',s.device_live_seen_at_ms,'presence',s.device_presence))
  FROM machines h LEFT JOIN host_enrollments s ON h.id=s.machine_id WHERE h.id IN affected ORDER BY h.id)),
  'allocations',(SELECT count(*) FROM work),
- 'work',EXISTS(SELECT 1 FROM capacity_claims c JOIN capacity_pools p ON p.id=c.pool_id WHERE p.machine_id IN affected AND c.state<>'released')
- OR EXISTS(SELECT 1 FROM operations o WHERE o.state IN ('planned','running','unknown') AND
- (o.machine_id IN affected AND o.kind<>'environment.power' OR o.node_id IN(SELECT id FROM nodes WHERE machine_id IN affected) OR o.allocation_id IN work)),
+ 'work',EXISTS(SELECT 1 FROM unfinished),
+ 'soleOperation',(SELECT min(id) FROM unfinished HAVING count(*)=1),
  'hold',EXISTS(SELECT 1 FROM holds h WHERE h.machine_id IN affected AND h.released_at_ms IS NULL AND (h.expires_at_ms IS NULL OR h.expires_at_ms>?))
  OR EXISTS(SELECT 1 FROM system_maintenance WHERE paused=1 OR recovery_json IS NOT NULL),
  'transition',(SELECT id FROM operations o WHERE o.machine_id=m.id AND o.kind='environment.power' AND o.state IN('planned','running','unknown')),
@@ -89,12 +96,11 @@ export class SQLiteEnergyStore implements HostPowerStore {
       policy.wol,
       WolInterfacesSchema.parse(data.wolInterfaces ?? []),
     );
-    const protection = loginProtection(
-      data.hosts.map((h) => ({
-        mode: h.mode,
-        presence: devicePresence(h.seen, h.presence, now),
-      })),
-    );
+    const hosts = data.hosts.map((h) => ({
+      id: h.id,
+      mode: h.mode,
+      presence: devicePresence(h.seen, h.presence, now),
+    }));
     return {
       ...data,
       wakePlan,
@@ -105,7 +111,8 @@ export class SQLiteEnergyStore implements HostPowerStore {
       acPlan: planAcRecovery(reportedAcRecovery, policy.acRecoveryFallback),
       plug: plug?.bindingId === data.binding?.id ? plug : null,
       online: currentDeviceSync({ lastSeenAtMs: data.seen, nowMs: now }),
-      protection,
+      protection: loginProtection(hosts),
+      descendantProtection: loginProtection(hosts.filter((h) => h.id !== id)),
     };
   }
   async wakePeers(targetId: string, now: number): Promise<WakePeer[]> {
