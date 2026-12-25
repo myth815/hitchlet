@@ -41,7 +41,7 @@ const sendCommand: string = "device.wol";
  * @param operationId - Engine operation that requires the reboot.
  * @returns Whether the reboot can proceed without interrupting other work.
  */
-function canRestartForEngine(snapshot: EnergySnapshot, operationId: string): boolean
+export function canRestartForEngine(snapshot: EnergySnapshot, operationId: string): boolean
 {
     return !snapshot.descendantProtection && !snapshot.hold && snapshot.allocations === 0 &&
         (!snapshot.work || snapshot.soleOperation === operationId);

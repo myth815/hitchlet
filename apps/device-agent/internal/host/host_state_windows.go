@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -17,7 +18,17 @@ func systemBootID() string {
 	if id := windowsBootID.Load(); id != nil {
 		return *id
 	}
-	return ""
+	// A standalone profile command has no preceding device hello.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	bootedAt, err := commandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+		"$ErrorActionPreference = 'Stop'; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')")
+	if err != nil || bootedAt == "" {
+		return ""
+	}
+	id := bootIdentityFromTime(bootedAt)
+	windowsBootID.CompareAndSwap(nil, &id)
+	return *windowsBootID.Load()
 }
 
 var querySession = windows.NewLazySystemDLL("wtsapi32.dll").NewProc("WTSQuerySessionInformationW")

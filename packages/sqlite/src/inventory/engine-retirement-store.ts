@@ -14,7 +14,7 @@ import {
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { z } from "zod";
 import type { Storage } from "../index.js";
-import { saveVmRestart } from "../maintenance/power-operation.js";
+import { saveVmRestart } from "../maintenance/energy-store.js";
 
 export const engineRetirementKind = "node.engine_retire";
 const target = "engine-retirement:";

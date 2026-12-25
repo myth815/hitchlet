@@ -39,8 +39,9 @@ $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
 		return err
 	}
 	facts.Version = value.Version
-	id := bootIdentityFromTime(value.BootedAt)
-	windowsBootID.Store(&id)
+	if id := bootIdentityFromTime(value.BootedAt); id != "" {
+		windowsBootID.Store(&id)
+	}
 	if value.CPU != "" {
 		facts.CPU = value.CPU
 	}

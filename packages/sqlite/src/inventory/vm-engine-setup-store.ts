@@ -20,7 +20,7 @@ import type {
   VmEngineSetupStore,
 } from "@hitchlet/inventory";
 import { StorageError, type Storage } from "../index.js";
-import { saveVmRestart } from "../maintenance/power-operation.js";
+import { saveVmRestart } from "../maintenance/energy-store.js";
 import { managedHyperV } from "./managed-hyperv.js";
 
 const kind = "host_vm_engine_setup";

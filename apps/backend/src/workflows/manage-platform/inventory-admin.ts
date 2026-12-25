@@ -119,14 +119,17 @@ export class AdminService {
     return this.connectionUseCases.discoverHyperV(input);
   }
   async configureHyperVNodeRuntime(input: HyperVNodeRuntimeConfigCommand) {
-    if (!this.readSecret) throw Error("Encrypted secret store required");
-    for (const key of [
-      "tokenSecretRef",
-      "caSecretRef",
-      "clientCertSecretRef",
-      "clientKeySecretRef",
-    ] as const)
-      await this.readSecret(input.config.runtimeAgent[key]);
+    const agent = input.config.runtimeAgent;
+    if (agent) {
+      if (!this.readSecret) throw Error("Encrypted secret store required");
+      for (const key of [
+        "tokenSecretRef",
+        "caSecretRef",
+        "clientCertSecretRef",
+        "clientKeySecretRef",
+      ] as const)
+        await this.readSecret(agent[key]);
+    }
     return this.dependencies.hyperV.configureRuntime(input);
   }
   async attestHyperVNodeCapabilities(

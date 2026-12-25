@@ -27,13 +27,14 @@ import {
 import { plannedPowerOperation } from "./power-operation.js";
 import { StorageError, type Storage } from "../index.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
-import type {
-  EnergyOperation,
-  EnergySnapshot,
-  HostPowerStore,
-  PlugRecord,
-  PowerIntent,
-  PowerMaterial,
+import {
+  canRestartForEngine,
+  type EnergyOperation,
+  type EnergySnapshot,
+  type HostPowerStore,
+  type PlugRecord,
+  type PowerIntent,
+  type PowerMaterial,
 } from "@hitchlet/power-control";
 
 // A Windows role installation can keep the machine offline beyond the
@@ -75,6 +76,63 @@ const material = `WITH RECURSIVE
  'transition',(SELECT id FROM operations o WHERE o.machine_id=m.id AND o.kind='environment.power' AND o.state IN('planned','running','unknown')),
  'retired',EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=m.id)
  ) AS material FROM machines m LEFT JOIN host_enrollments e ON e.machine_id=m.id AND e.device_credential_hash IS NOT NULL WHERE m.id IN root`;
+
+/** Reconcile a required reboot with the power ledger on the original boot. */
+export async function saveVmRestart(
+  db: Storage,
+  operationId: string,
+  owner: string,
+  now: number,
+  sql: string,
+  params: (string | number)[],
+) {
+  const target = await db.get<{ id: string; epoch: bigint; boot: string }>(
+    `SELECT m.id, m.machine_epoch AS epoch, e.device_boot_id AS boot
+     FROM operations o LEFT JOIN nodes n ON n.id=o.node_id
+     JOIN machines m ON m.id=coalesce(o.machine_id,n.machine_id)
+     JOIN host_enrollments e ON e.machine_id=m.id AND e.id=json_extract(o.intent_json,'$.enrollmentId')
+     WHERE o.id=? AND o.owner_token=? AND m.usage_mode='dedicated'
+       AND (o.machine_epoch IS NULL OR o.machine_epoch=m.machine_epoch)
+       AND e.device_boot_id=json_extract(o.intent_json,'$.restartBoot')
+       AND NOT EXISTS (
+         SELECT 1 FROM operations power
+         WHERE power.kind='environment.power' AND power.machine_id=m.id
+           AND (power.state IN ('planned','running','unknown') OR (
+             power.attempt_count>0 AND power.step_key='restart'
+             AND json_extract(power.intent_json,'$.boot')=e.device_boot_id
+             AND (json_extract(power.intent_json,'$.vmEngineOperationId')=o.id
+               OR power.created_at_ms>=o.created_at_ms)
+           ))
+       )`,
+    [operationId, owner],
+  );
+  const snapshot = target
+    ? await new SQLiteEnergyStore(db).read(target.id, now)
+    : undefined;
+  if (
+    !target ||
+    !snapshot ||
+    snapshot.boot !== target.boot ||
+    snapshot.usage !== "dedicated" ||
+    !canRestartForEngine(snapshot, operationId)
+  ) {
+    await db.run(sql, params);
+    return;
+  }
+  await db.batchTransaction([
+    { kind: "run", sql, params, expectChanges: 1 },
+    plannedPowerOperation(
+      randomUUID(),
+      { id: target.id, epoch: Number(target.epoch), now },
+      {
+        action: "restart",
+        origin: "vm_engine",
+        boot: target.boot,
+        vmEngineOperationId: operationId,
+      },
+    ),
+  ]);
+}
 
 export class SQLiteEnergyStore implements HostPowerStore {
   readonly plugs: SQLiteSmartPlugStore;

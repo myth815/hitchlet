@@ -1,5 +1,5 @@
 import { qualifyMachineSql } from "./host-power.js";
-import { hyperVSetupAdmission } from "./managed-hyperv.js";
+import { deviceHyperV, hyperVSetupAdmission } from "./managed-hyperv.js";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
 import type {
   HyperVAdministrationStore,
@@ -134,13 +134,17 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `UPDATE nodes AS n SET config_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND ${hyperVSetupAdmission} AND backend_kind='hyperv' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)`,
+        sql: `UPDATE nodes AS n SET config_json=?,version=version+1,updated_at_ms=?
+          WHERE id=? AND version=? AND ${hyperVSetupAdmission} AND backend_kind='hyperv'
+            AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)
+            AND (?=1 OR (${deviceHyperV}))`,
         params: [
           JSON.stringify(config),
           time,
           input.nodeId,
           input.expectedVersion,
           String(node.native_id),
+          input.config.runtimeAgent ? 1 : 0,
         ],
         expectChanges: 1,
       },
@@ -154,7 +158,9 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
           time,
           JSON.stringify({
             backendKind: "hyperv",
-            runtimeAgentId: input.config.runtimeAgent.id,
+            ...(input.config.runtimeAgent
+              ? { runtimeAgentId: input.config.runtimeAgent.id }
+              : { transport: "device" }),
             managementDenyRevisionId: input.config.managementDenyRevisionId,
           }),
         ],

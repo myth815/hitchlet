@@ -473,9 +473,10 @@ export const TartConnectionInputSchema = z
     runtimeProfile: TartNodeRuntimeConfigSchema,
   })
   .strict();
-/** Hyper-V reuses the same authenticated Runtime credential model; switch choice is operator-owned. */
+/** Device-backed nodes use their verified enrollment instead of an HTTP Runtime profile. */
 export const HyperVNodeRuntimeConfigSchema = TartNodeRuntimeConfigSchema.extend(
   {
+    runtimeAgent: TartNodeRuntimeConfigSchema.shape.runtimeAgent.optional(),
     switchName: z.string().min(1).max(200),
     /** A platform image's pinned guest identity, used only for a parent Docker VM. */
     infrastructureGuest: z
@@ -512,7 +513,9 @@ export const HyperVConnectionInputSchema = z
   .object({
     backendKind: z.literal("hyperv"),
     runtimeIdentityId: id,
-    runtimeProfile: HyperVNodeRuntimeConfigSchema,
+    runtimeProfile: HyperVNodeRuntimeConfigSchema.extend({
+      runtimeAgent: TartNodeRuntimeConfigSchema.shape.runtimeAgent,
+    }),
   })
   .strict();
 export const ProviderConnectionInputSchema = z.union([

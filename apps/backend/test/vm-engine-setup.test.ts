@@ -25,6 +25,8 @@ import {
 } from "@hitchlet/sqlite/inventory";
 import { DeviceChannels } from "../src/bootstrap/device-channels.js";
 import { DevicePower } from "../src/bootstrap/device-power.js";
+import { createInventoryAdmin } from "../src/bootstrap/sqlite/inventory.js";
+import { hyperVRuntimeFactsForRevision } from "../src/bootstrap/providers/runtime/runtime-credentials.js";
 import { SmartPlugs } from "../src/bootstrap/smart-plugs.js";
 import { EngineEnvironments } from "../src/workflows/manage-infrastructure/engine-environments.js";
 import { EngineRetirementService } from "../src/workflows/manage-platform/engine-retirement.js";
@@ -291,6 +293,7 @@ it.each(["tart", "hyperv"] as const)(
 
 it.each([
   { scenario: "dedicated", restarts: 1 },
+  { scenario: "maintenance briefly blocks the restart", restarts: 1 },
   {
     scenario: "competing power request cancelled before dispatch",
     restarts: 1,
@@ -380,6 +383,8 @@ it.each([
         scenario === "implicit preparation" ? undefined : "hyperv",
       );
       const energy = new SQLiteEnergyStore(storage);
+      const held = scenario === "maintenance briefly blocks the restart";
+      if (held) await storage.run("UPDATE system_maintenance SET paused=1");
       const competing =
         scenario === "competing power request cancelled before dispatch";
       if (competing) {
@@ -409,7 +414,23 @@ it.each([
         new SmartPlugs(energy.plugs, [], undefined, () => now),
         () => now,
       );
-      if (restarts && !competing) {
+      if (held) {
+        for (let poll = 0; poll < 2; poll++) {
+          await power.tick();
+          expect((await energy.read(machine, now)).transition).toBeNull();
+          now += 8_001;
+          await setup.reconcile();
+        }
+        expect(restart).not.toHaveBeenCalled();
+        expect(
+          await storage.all(
+            "SELECT id FROM operations WHERE kind='environment.power' AND machine_id=?",
+            [machine],
+          ),
+        ).toEqual([]);
+        await storage.run("UPDATE system_maintenance SET paused=0");
+      }
+      if (restarts && !competing && !held) {
         channelState.mockReturnValue("offline");
         await power.tick();
         expect(restart).not.toHaveBeenCalled();
@@ -715,6 +736,111 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
       admission: "enabled",
       canAdmit: false,
     });
+    const readSecret = vi.fn(async () => {
+      throw Error("Device transport must not read HTTP secrets");
+    });
+    const connections = new SQLiteProviderConnectionStore(storage);
+    const admin = createInventoryAdmin(storage, {
+      now: () => now,
+      readSecret,
+      hyperVFactsForRevision: (input) =>
+        hyperVRuntimeFactsForRevision(
+          input,
+          { get: readSecret },
+          {
+            forRevision: async (revisionId, backend) => {
+              const device = await connections.vmDeviceRevision(
+                revisionId,
+                backend,
+              );
+              expect(device?.enrollmentId).toBe(enrollment);
+              return {
+                exchangeJson: async (path, payload) => {
+                  expect(path).toBe("/v1/hyperv/facts");
+                  return {
+                    ...(payload as object),
+                    facts: {
+                      available: true,
+                      hostOS: "windows",
+                      hostArchitecture: "AMD64",
+                      nativeRuntimeNamespaceId: namespace,
+                      hostCpuCount: 4,
+                      hostMemoryBytes: 8_589_934_592,
+                      hyperVVersion: "fixture",
+                      implementedOperations: [
+                        "inspect",
+                        "import",
+                        "configure",
+                        "start",
+                        "stop",
+                        "remove",
+                      ],
+                      templates: [
+                        {
+                          name: "ubuntu",
+                          artifactDigest: "sha256:" + "c".repeat(64),
+                          proofKind: "sealed_export_bundle_v1",
+                          sealedAt: new Date(now).toISOString(),
+                          template: {
+                            configPath: "C:\\Templates\\base.vmcx",
+                            configSha256: "a".repeat(64),
+                            guestOs: "linux",
+                            architecture: "amd64",
+                            generation: 2,
+                          },
+                        },
+                      ],
+                    },
+                  };
+                },
+              };
+            },
+          },
+        ),
+    });
+    const configured = await admin.configureHyperVNodeRuntime({
+      nodeId,
+      expectedVersion: paused.version + 1,
+      operatorId: users.adminId,
+      requestId: randomUUID(),
+      config: {
+        switchName: "Default Switch",
+        managementDenyRevisionId: randomUUID(),
+        managementDenyRules: [],
+      },
+    });
+    const scope = {
+      status: "passed" as const,
+      summary: "fixture",
+      evidenceRef: "fixture",
+    };
+    const attested = await admin.attestHyperVNodeCapabilities({
+      nodeId,
+      expectedVersion: configured.version,
+      operatorId: users.adminId,
+      requestId: randomUUID(),
+      backendKind: "hyperv",
+      expectedNamespaceId: namespace,
+      expectedHyperVVersion: "fixture",
+      templateRef: "ubuntu",
+      templateDigest: "sha256:" + "c".repeat(64),
+      guestOs: "linux",
+      architecture: "amd64",
+      checkedAt: new Date(now).toISOString(),
+      report: {
+        runId: randomUUID(),
+        sha256: "e".repeat(64),
+        scopes: {
+          resourceLimits: scope,
+          sshBootstrap: scope,
+          cleanupRecovery: scope,
+        },
+      },
+      networkProfileRevisionIds: [],
+      storageProfileRevisionIds: [],
+    });
+    expect(attested.admission).toBe("enabled");
+    expect(readSecret).not.toHaveBeenCalled();
     await workflow.reconcile();
     await workflow.reconcile();
     expect(acquire).not.toHaveBeenCalled();
