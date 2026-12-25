@@ -11,7 +11,10 @@ import { InventoryNodeRegistration } from "@hitchlet/inventory";
 import { openStorage } from "@hitchlet/sqlite";
 import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
 import { SQLiteProviderConnectionStore } from "@hitchlet/sqlite/execution";
-import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
+import {
+  initializeSimulatorLedger,
+  SQLiteManagementStore,
+} from "@hitchlet/sqlite/administration";
 import {
   SQLiteEngineEnvironmentStore,
   SQLiteEngineRetirementStore,
@@ -616,15 +619,50 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
       await storage.get("SELECT backend_kind,admission FROM nodes WHERE id=?", [
         nodeId,
       ]),
-    ).toEqual({ backend_kind: "hyperv", admission: "disabled" });
+    ).toEqual({ backend_kind: "hyperv", admission: "enabled" });
+    const inventoryView = new SQLiteMachineNodeStore(storage, () => now);
+    const readNode = async () =>
+      (await inventoryView.listMachineDependencies())
+        .find((host) => host.machineId === machine)!
+        .nodes.find((node) => node.id === nodeId)!;
+    const initial = await readNode();
+    expect(initial).toMatchObject({
+      admission: "enabled",
+      observedHealth: "unknown",
+      canAdmit: false,
+    });
+    const management = new SQLiteManagementStore(storage, () => now);
+    const setAdmission = (
+      admission: "draining" | "enabled",
+      expectedVersion: number,
+    ) =>
+      management.admission(
+        "nodes",
+        nodeId,
+        { admission, expectedVersion, reason: "Engine maintenance" },
+        users.adminId,
+        randomUUID(),
+      );
+    const paused = await setAdmission("draining", initial.version);
+    await new SQLiteVmEngineSetupStore(storage).markManaged(
+      nodeId,
+      enrollment,
+      now,
+    );
+    expect(await readNode()).toMatchObject({
+      admission: "draining",
+      canAdmit: false,
+    });
+    await setAdmission("enabled", paused.version);
+    expect(await readNode()).toMatchObject({
+      admission: "enabled",
+      canAdmit: false,
+    });
     await workflow.reconcile();
     await workflow.reconcile();
     expect(acquire).not.toHaveBeenCalled();
     await storage.run("UPDATE machines SET admission='enabled' WHERE id=?", [
       machine,
-    ]);
-    await storage.run("UPDATE nodes SET admission='enabled' WHERE id=?", [
-      nodeId,
     ]);
     now += 5_001;
     await workflow.reconcile();

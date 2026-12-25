@@ -1,4 +1,5 @@
 import { qualifyMachineSql } from "./host-power.js";
+import { hyperVSetupAdmission } from "./managed-hyperv.js";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
 import type {
   HyperVAdministrationStore,
@@ -39,6 +40,7 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
          AND r.verified_runtime_identity_id=n.runtime_identity_id
        JOIN installations i ON i.singleton=1
        WHERE n.backend_kind='hyperv' AND n.admission='enabled'
+         AND n.capabilities_json<>'{}'
          AND json_extract(n.config_json,'$.executionMode')='hyperv'
          AND (n.observed_at_ms IS NULL OR n.observed_at_ms<=?)
        ORDER BY n.updated_at_ms,n.observed_at_ms,n.id LIMIT ?`,
@@ -117,7 +119,7 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
     input: HyperVNodeRuntimeConfigCommand,
   ): Promise<NodeRuntimeConfigReceipt> {
     const node = await this.db.get<Row>(
-      "SELECT n.config_json,n.version,r.native_id FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='disabled'",
+      `SELECT n.admission,n.config_json,n.version,r.native_id FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='hyperv' AND ${hyperVSetupAdmission}`,
       [input.nodeId],
     );
     if (!node) throw new ApplicationError("not_found");
@@ -132,7 +134,7 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: "UPDATE nodes SET config_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='hyperv' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)",
+        sql: `UPDATE nodes AS n SET config_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND ${hyperVSetupAdmission} AND backend_kind='hyperv' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)`,
         params: [
           JSON.stringify(config),
           time,
@@ -161,7 +163,7 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
     return {
       nodeId: input.nodeId,
       runtimeConfigured: true,
-      admission: "disabled",
+      admission: node.admission === "enabled" ? "enabled" : "disabled",
       version: input.expectedVersion + 1,
     };
   }
@@ -170,7 +172,7 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
     nodeId: string,
   ): Promise<HyperVAttestationTarget | undefined> {
     const row = await this.db.get<Row>(
-      "SELECT n.runtime_identity_id,n.config_json,n.version,pc.current_revision_id,ri.native_id,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv' WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='disabled'",
+      `SELECT n.runtime_identity_id,n.config_json,n.version,pc.current_revision_id,ri.native_id,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv' WHERE n.id=? AND n.backend_kind='hyperv' AND ${hyperVSetupAdmission}`,
       [nodeId],
     );
     if (
@@ -195,7 +197,7 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
     input: HyperVCapabilityAttestationCommand,
   ): Promise<NodeCapabilityAttestationReceipt> {
     const node = await this.db.get<Row>(
-      "SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.version,n.backend_kind,m.version AS machine_version,m.architecture,m.host_os,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id AND pc.enabled=1 JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv' JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='disabled'",
+      `SELECT n.machine_id,n.runtime_identity_id,n.pool_id,n.config_json,n.version,n.backend_kind,m.version AS machine_version,m.architecture,m.host_os,pc.current_revision_id,ri.native_id,r.evidence_json FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.runtime_identity_id=n.runtime_identity_id AND pc.enabled=1 JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv' JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=? AND n.backend_kind='hyperv' AND ${hyperVSetupAdmission}`,
       [input.nodeId],
     );
     if (
@@ -273,7 +275,7 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
       },
       {
         kind: "run",
-        sql: "UPDATE nodes SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='hyperv' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='hyperv') AND EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.id=nodes.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=nodes.runtime_identity_id AND pc.current_revision_id=?) AND EXISTS(SELECT 1 FROM capacity_pools p WHERE p.id=nodes.pool_id AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||nodes.id)",
+        sql: `UPDATE nodes AS n SET capabilities_json=?,admission='enabled',observed_health='healthy',observed_at_ms=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND ${hyperVSetupAdmission} AND backend_kind='hyperv' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=? AND backend_kind='hyperv') AND EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id AND pc.current_revision_id=?) AND EXISTS(SELECT 1 FROM capacity_pools p WHERE p.id=n.pool_id AND p.id=? AND p.version=? AND p.total_cpu_millis=? AND p.total_memory_mib=? AND p.total_scratch_mib=?) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||n.id)`,
         params: [
           JSON.stringify(capability),
           decision.checkedAtMs,

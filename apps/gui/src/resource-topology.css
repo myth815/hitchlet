@@ -6,9 +6,9 @@
   min-height: 0;
 }
 
-.hitchlet-console .workbench-resource-page {
+.hitchlet-console .workbench.workbench-resource-page {
   position: relative;
-  width: auto;
+  width: 100%;
   height: 100dvh;
   padding: 0;
   overflow: hidden;

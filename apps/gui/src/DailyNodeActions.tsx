@@ -4,16 +4,30 @@ import { useManagementRead, type ManagementUI } from "./ManagementUI.js";
 export type FocusedNode = {
   id: string;
   kind: "docker-engine" | "virtual-machine-engine";
+  provider: "docker" | "hyperv" | "tart";
   status: string;
   hostEnabled: boolean;
   canAdmit: boolean;
+  observedHealth: string;
 };
 
-const admissionLabels = {
+export const admissionLabels = {
   enabled: "已开启",
   draining: "已暂停",
-  disabled: "已暂停",
+  disabled: "未开启",
 };
+
+export function placementLabel({
+  canAdmit,
+  hostEnabled,
+  observedHealth,
+}: Pick<FocusedNode, "canAdmit" | "hostEnabled" | "observedHealth">) {
+  if (canAdmit) return "可接单";
+  if (!hostEnabled) return "设备已暂停接单";
+  if (observedHealth === "unknown") return "等待能力验证";
+  if (observedHealth !== "healthy") return "引擎状态异常";
+  return "暂不可调度";
+}
 
 /** Use the current authorized catalogue version for each admission change. */
 export function DailyNodeActions({
@@ -34,9 +48,34 @@ export function DailyNodeActions({
   const [editing, setEditing] = React.useState(false);
   const nodeId = focused?.id ?? choice;
   const node = snapshot.data?.nodes.find((item) => item.id === nodeId);
+  const lookupInstallation =
+    focused?.provider === "hyperv" && node?.admission === "disabled"
+      ? node.machineId
+      : undefined;
+  const readInstallation = React.useCallback(
+    () =>
+      lookupInstallation
+        ? client.admin.inventory.machineEngines(lookupInstallation)
+        : Promise.resolve(null),
+    [client, lookupInstallation],
+  );
+  const installation = useManagementRead(readInstallation);
+  const canEnable =
+    node?.admission !== "disabled" ||
+    installation.data?.instances.some(
+      (instance) =>
+        instance.provider === "hyperv" &&
+        instance.state === "managed" &&
+        !instance.retirement &&
+        instance.nodes.some((entry) => entry.id === nodeId && entry.active),
+    );
   const blocked = disabled || !!snapshot.error;
   const pause = node?.admission === "enabled";
-  const actionLabel = pause ? "暂停接单" : "恢复接单";
+  const actionLabel = pause
+    ? "暂停接单"
+    : node?.admission === "disabled"
+      ? "开启接单"
+      : "恢复接单";
   const artifacts =
     node &&
     pause &&
@@ -67,8 +106,7 @@ export function DailyNodeActions({
   }
 
   async function updateAdmission() {
-    if (!node || !reason.trim() || blocked || node.admission === "disabled")
-      return;
+    if (!node || !reason.trim() || blocked || !canEnable) return;
     const ok = await action(actionLabel + " " + node.id, (key) =>
       client.admin.management.admission(
         "nodes",
@@ -120,17 +158,22 @@ export function DailyNodeActions({
               </div>
               <div>
                 <dt>接单状态</dt>
-                <dd>{focused.canAdmit ? "可接单" : "暂停接单"}</dd>
+                <dd>{admissionLabels[node.admission]}</dd>
               </div>
+              {pause ? (
+                <div>
+                  <dt>调度状态</dt>
+                  <dd>{placementLabel(focused)}</dd>
+                </div>
+              ) : null}
             </dl>
           ) : null}
-          {node.admission === "disabled" ? (
+          {installation.error && lookupInstallation ? (
+            <p role="alert">{installation.error}</p>
+          ) : !canEnable ? (
             <p className="muted">完成引擎能力验证后可接单。</p>
           ) : (
             <>
-              {focused && !focused.hostEnabled ? (
-                <p className="muted">设备已暂停接单。</p>
-              ) : null}
               {editing ? (
                 <form
                   onSubmit={(event) => {

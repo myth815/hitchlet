@@ -729,7 +729,7 @@ export const NodeRuntimeConfigReceiptSchema = z
   .object({
     nodeId: id,
     runtimeConfigured: z.literal(true),
-    admission: z.literal("disabled"),
+    admission: z.enum(["disabled", "enabled"]),
     version: z.number().int().positive(),
   })
   .strict();

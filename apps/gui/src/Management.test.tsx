@@ -168,6 +168,8 @@ describe("D24 structured GUI and recovery", () => {
     const target = {
       id,
       kind: "virtual-machine-engine" as const,
+      provider: "hyperv" as const,
+      observedHealth: "unknown",
       status: "运行中",
       hostEnabled: true,
       canAdmit: false,
@@ -183,7 +185,7 @@ describe("D24 structured GUI and recovery", () => {
     );
     expect(element.querySelectorAll('[aria-label="节点维护"]')).toHaveLength(1);
     expect(element.textContent).toContain("引擎状态运行中");
-    expect(element.textContent).toContain("接单状态暂停接单");
+    expect(element.textContent).toContain("接单状态未开启");
     expect(element.querySelector("input,select,button")).toBeNull();
     expect(element.textContent).not.toContain("disabled");
   });
@@ -222,6 +224,8 @@ describe("D24 structured GUI and recovery", () => {
         nodeOperationsFor={{
           id,
           kind: "virtual-machine-engine",
+          provider: "hyperv",
+          observedHealth: "healthy",
           status: "运行中",
           hostEnabled: true,
           canAdmit: false,

@@ -29,6 +29,11 @@ import {
   LeaseRemoteSessions,
 } from "./DeviceRemoteDesktop.js";
 import { EngineRetirementPanel } from "./EngineRetirementPanel.js";
+import {
+  admissionLabels,
+  placementLabel,
+  type FocusedNode,
+} from "./DailyNodeActions.js";
 import { SystemPerformance } from "./SystemPerformance.js";
 import { LeasePerformance } from "./LeasePerformance.js";
 import { InspectorSections, ResourceInspector } from "./ResourceInspector.js";
@@ -54,12 +59,7 @@ export type NodeActions = (
   nodeId: string,
   refresh: () => Promise<void>,
   connected: boolean,
-  context: {
-    kind: "docker-engine" | "virtual-machine-engine";
-    status: string;
-    hostEnabled: boolean;
-    canAdmit: boolean;
-  },
+  context: Omit<FocusedNode, "id">,
 ) => React.ReactNode;
 
 interface TopologyResourceInspectorProps {
@@ -333,8 +333,19 @@ export function TopologyResourceInspector({
                         </div>
                         <div>
                           <dt>接单状态</dt>
-                          <dd>{node.canAdmit ? "可接单" : "暂停接单"}</dd>
+                          <dd>{admissionLabels[node.admission]}</dd>
                         </div>
+                        {node.admission === "enabled" ? (
+                          <div>
+                            <dt>调度状态</dt>
+                            <dd>
+                              {placementLabel({
+                                ...node,
+                                hostEnabled: machine.admission === "enabled",
+                              })}
+                            </dd>
+                          </div>
+                        ) : null}
                       </>
                     ) : null}
                   </dl>
@@ -515,6 +526,8 @@ export function TopologyResourceInspector({
                 {isSelectedEngine && node && engine
                   ? nodeActions?.(node.id, refreshTopology, connected, {
                       kind: engine.kind,
+                      provider: engine.provider,
+                      observedHealth: node.observedHealth,
                       status: resourceNodeStatusLabel(
                         selection.status,
                         connected,

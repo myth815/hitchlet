@@ -21,6 +21,7 @@ import type {
 } from "@hitchlet/inventory";
 import { StorageError, type Storage } from "../index.js";
 import { saveVmRestart } from "../maintenance/power-operation.js";
+import { managedHyperV } from "./managed-hyperv.js";
 
 const kind = "host_vm_engine_setup";
 const key = "vm-engine-setup:";
@@ -431,15 +432,26 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
     enrollmentId: string,
     now: number,
   ): Promise<void> {
-    await this.db.run(
-      `INSERT INTO engine_installations(runtime_identity_id,enrollment_id,installed_at_ms)
+    await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `INSERT INTO engine_installations(runtime_identity_id,enrollment_id,installed_at_ms)
         SELECT n.runtime_identity_id,e.id,? FROM nodes n JOIN host_enrollments e ON e.machine_id=n.machine_id
         JOIN provider_connections c ON c.id=n.provider_connection_id AND c.enabled=1
         JOIN provider_connection_revisions r ON r.id=c.current_revision_id AND r.endpoint_ref='device://'||e.id
         WHERE n.id=? AND e.id=? AND NOT EXISTS(SELECT 1 FROM host_retirements h WHERE h.machine_id=n.machine_id)
         ON CONFLICT DO NOTHING`,
-      [now, nodeId, enrollmentId],
-    );
+        params: [now, nodeId, enrollmentId],
+      },
+      {
+        kind: "run",
+        // Only a newly inserted installation gets the default. Replays preserve operator choices.
+        sql: `UPDATE nodes AS n SET admission='enabled',version=version+1,updated_at_ms=?
+          WHERE changes()=1 AND n.id=? AND n.admission='disabled'
+            AND n.capabilities_json='{}' AND ${managedHyperV}`,
+        params: [now, nodeId],
+      },
+    ]);
   }
 
   async finish(
