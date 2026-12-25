@@ -19,6 +19,7 @@ $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
 [pscustomobject]@{
   version = [string]$os.Caption
+  bootedAt = $os.LastBootUpTime.ToUniversalTime().ToString('o')
   cpu = [string]$cpu.Name
   memoryMiB = [uint64][math]::Floor($os.TotalVisibleMemorySize / 1024)
   diskMiB = [uint64][math]::Floor($disk.Size / 1MB)
@@ -29,6 +30,7 @@ $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
 	}
 	var value struct {
 		Version   string
+		BootedAt  string
 		CPU       string
 		MemoryMiB uint64
 		DiskMiB   uint64
@@ -37,6 +39,8 @@ $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
 		return err
 	}
 	facts.Version = value.Version
+	id := bootIdentityFromTime(value.BootedAt)
+	windowsBootID.Store(&id)
 	if value.CPU != "" {
 		facts.CPU = value.CPU
 	}
