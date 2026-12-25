@@ -3,6 +3,7 @@ import { SmartPlugs } from "../src/bootstrap/smart-plugs.js";
 import { testPlug } from "./fixtures/test-plug.js";
 import { DevicePower } from "../src/bootstrap/device-power.js";
 import { PowerSettingsSchema } from "@hitchlet/contracts/admin";
+import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import { loadMachineAdmission } from "@hitchlet/sqlite/tickets";
 import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
 import Database from "better-sqlite3";
@@ -1814,13 +1815,13 @@ describe("persistent simulator lifecycle", () => {
     );
 
     const observedAt: string = new Date(now).toISOString();
-    let readAt: number = now + 30_000;
+    let readAt: number = now + 45_000;
     const queries = createTicketQueries(storage, (): number => readAt);
     expect(await queries.get(owner, ticketId)).toMatchObject({
       phase: "ready",
       health: { state: "degraded", observedAt, reasonCodes: ["node_degraded"] },
     });
-    readAt += 1;
+    readAt = now + NODE_OBSERVATION_MAX_AGE_MS;
     expect(await queries.getAny(ticketId)).toMatchObject({
       health: {
         state: "unknown",

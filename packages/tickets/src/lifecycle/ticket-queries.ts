@@ -20,20 +20,20 @@ import type {
 import type { ConsumerTicketProgress } from "@hitchlet/contracts/ticket-lifecycle";
 import { TicketLifecycle } from "./ticket-lifecycle.js";
 
-const maximumHealthObservationAgeMs: number = 30_000;
-
 /** Projects committed Ticket and Lease facts into the owner's view. */
 export class TicketQueries implements TicketReadOperations
 {
     /**
-     * Connects decoding-free Ticket queries to the Lease usage policy.
+     * Connects Ticket queries to the Lease usage and Node observation policies.
      * @param reader - Authorized Ticket and lease facts.
      * @param leaseUsage - Lease policy for confirming current usage.
+     * @param isNodeObservationFresh - The same freshness policy used by Node admission.
      * @param now - Observation clock.
      */
     public constructor(
         private readonly reader: TicketViewReader,
         private readonly leaseUsage: LeaseUsagePort,
+        private readonly isNodeObservationFresh: (observedAtMs: number | null, now: number) => boolean,
         private readonly now: () => number = Date.now,
     )
     {
@@ -196,14 +196,13 @@ export class TicketQueries implements TicketReadOperations
         {
             return { state: "preparing", observedAt, reasonCodes: [] };
         }
-        const stale: boolean = timestamp !== null && now - timestamp > maximumHealthObservationAgeMs;
-        if (phase !== "ready" || timestamp === null || timestamp > now || stale)
+        if (phase !== "ready" || timestamp === null || timestamp > now)
         {
-            return {
-                state: "unknown",
-                observedAt,
-                reasonCodes: [stale ? "observation_stale" : "observation_unavailable"],
-            };
+            return { state: "unknown", observedAt, reasonCodes: ["observation_unavailable"] };
+        }
+        if (!this.isNodeObservationFresh(timestamp, now))
+        {
+            return { state: "unknown", observedAt, reasonCodes: ["observation_stale"] };
         }
         const observed: string | null = observation.state;
         const state: TicketView["health"]["state"] =

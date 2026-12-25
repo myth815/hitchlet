@@ -76,6 +76,7 @@ describe("Ticket detail projection", () =>
     const queries: TicketQueries = new TicketQueries(
       reader,
       leaseUsage,
+      () => false,
       () => 1_700_000_000_000,
     );
 

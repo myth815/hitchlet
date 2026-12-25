@@ -1,4 +1,5 @@
 import { TicketQueries } from "@hitchlet/tickets";
+import { isNodeObservationFresh } from "@hitchlet/capacity";
 import { LeaseTiming } from "@hitchlet/leases";
 import { SQLiteTicketViewReader } from "@hitchlet/sqlite/tickets";
 import type { Storage } from "@hitchlet/sqlite";
@@ -18,6 +19,7 @@ export function createTicketQueries(
   return new TicketQueries(
     new SQLiteTicketViewReader(storage),
     new LeaseTiming(),
+    isNodeObservationFresh,
     now,
   );
 }
