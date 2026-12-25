@@ -1,3 +1,4 @@
+import { EngineWorkQueue, type EngineWork } from "./engine-work-queue.js";
 import { randomUUID } from "node:crypto";
 import {
   EnvironmentLifecycleAction,
@@ -148,6 +149,12 @@ export class OperationWorker
   private readonly createCalls: AllocationCreateCalls;
   /** Reuses the frozen plan for provision, audit and cleanup. */
   private readonly planner: FrozenProvisionPlanner;
+  /** Provider operations in the main execution lane, including cleanup when it owns both. */
+  private readonly provisions: EngineWorkQueue = new EngineWorkQueue();
+  /** Verified return has its own slots so a pending create cannot monopolize cleanup. */
+  private readonly cleanups: EngineWorkQueue = new EngineWorkQueue();
+  /** Tracks audits across overlapping periodic scans. */
+  private readonly audits: EngineWorkQueue;
 
   /**
    * Connects the worker to its frozen inputs and lifecycle effects.
@@ -160,6 +167,7 @@ export class OperationWorker
   )
   {
     this.clock = options.now ?? Date.now;
+    this.audits = new EngineWorkQueue(options.observations?.capacity, options.observations !== undefined);
     this.createCalls = options.createCalls ?? new AllocationCreateCalls();
     this.planner = new FrozenProvisionPlanner(
       dependencies.store,
@@ -185,7 +193,7 @@ export class OperationWorker
   public async reconcile(): Promise<number>
   {
     const worked: number = await this.reconcileOperations();
-    return worked + await this.reconcileIntegrityAudits();
+    return this.options.integrityLane ? worked + await this.reconcileIntegrityAudits() : worked;
   }
 
   /**
@@ -194,44 +202,30 @@ export class OperationWorker
    */
   public async reconcileOperations(): Promise<number>
   {
-    const due: readonly string[] = await this.dependencies.store.dueOperations(
-      this.options.installationId,
-      this.options.controllerEpoch ?? 1,
-      this.now(),
-      this.options.cleanupLane === undefined,
+    const due: readonly EngineWork[] = await this.dependencies.store.dueAllocationWork(
+      this.options.installationId, this.options.controllerEpoch ?? 1, this.now(),
+      this.options.cleanupLane ? "allocation.provision" : null,
     );
-    let worked: number = 0;
-    for (const operationId of due)
-    {
-      if (await this.run(operationId))
-      {
-        worked++;
-      }
-    }
-    if (!this.options.integrityLane)
-    {
-      worked += await this.reconcileIntegrityAudits();
-    }
-    return worked;
+    const worked: number = await this.provisions.run(due,
+      async (operation: EngineWork) => this.options.cleanupLane?.aborted ? 0 : Number(await this.run(operation.operationId)),
+      "Allocation operation reconciliation failed",
+    );
+    return this.options.integrityLane ? worked : worked + await this.reconcileIntegrityAudits();
   }
+
   /**
-   * Runs one due cleanup independently of provisioning.
-   * @returns The number of cleanup operations processed.
+   * Advances independent cleanups while the durable topology fence protects dependent allocations.
+   * @returns The number of claimed original cleanups.
    */
   public async reconcileCleanupLane(): Promise<number>
   {
-    const due: readonly string[] =
-      await this.dependencies.store.dueCleanupOperations(
-        this.options.installationId,
-        this.options.controllerEpoch ?? 1,
-        this.now(),
-      );
-    const operationId: string | undefined = due[0];
-    if (typeof operationId !== "string")
-    {
-      return 0;
-    }
-    return (await this.run(operationId)) ? 1 : 0;
+    const due: readonly EngineWork[] = await this.dependencies.store.dueAllocationWork(
+      this.options.installationId, this.options.controllerEpoch ?? 1, this.now(), "allocation.cleanup",
+    );
+    return this.cleanups.run(due,
+      async (operation: EngineWork) => this.options.cleanupLane?.aborted ? 0 : Number(await this.run(operation.operationId)),
+      "Allocation cleanup reconciliation failed",
+    );
   }
   /**
    * Reconciles integrity in a separate pass whose tokens cannot leak between scans.
@@ -249,6 +243,7 @@ export class OperationWorker
       this.dependencies.lifecycle.reportResourceLost.bind(this.dependencies.lifecycle),
       this.options.integrityLane,
       this.options.observations,
+      this.audits,
     );
     return pass.reconcile();
   }

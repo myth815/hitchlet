@@ -490,7 +490,7 @@ export interface SchedulingView {
     | "temporarily_unavailable"
     | "available"
     | undefined;
-  /** 该校验在可信执行路径完成的时间。 */
+  /** 当前调度解释写入时的校验时间。重复得到相同解释时沿用原时间。 */
   readonly checkedAt: UtcTimestamp | null;
   /** 可稳定匹配的原因码列表，显示文本由界面转换。 */
   readonly reasonCodes: readonly string[];

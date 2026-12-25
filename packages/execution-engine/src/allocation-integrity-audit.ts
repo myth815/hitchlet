@@ -35,6 +35,7 @@ export class AllocationIntegrityAuditPass
    * @param reportLoss - Ticket return operation for verified loss evidence.
    * @param stop - Cancellation from the owning Controller lane.
    * @param observations - Optional native read executor.
+   * @param work - Engine slots shared by this worker's overlapping audit scans.
    */
   public constructor(
     private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "renewDockerIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest">,
@@ -46,6 +47,7 @@ export class AllocationIntegrityAuditPass
     private readonly reportLoss: (input: LostAllocation) => Promise<void>,
     private readonly stop?: AbortSignal,
     private readonly observations?: import("@hitchlet/contracts/observation-execution").ObservationExecution,
+    private readonly work?: import("./engine-work-queue.js").EngineWorkQueue,
   )
   {
   }
@@ -74,7 +76,7 @@ export class AllocationIntegrityAuditPass
       recordTicketAudit: this.recordTicketAudit.bind(this),
       reportResourceLost: this.reportResourceLost.bind(this),
       recordInfrastructureAudit: this.recordInfrastructureAudit.bind(this),
-    }, this.observations);
+    }, this.observations, this.work);
   }
 
   /**

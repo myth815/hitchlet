@@ -1,3 +1,4 @@
+import { EngineWorkQueue } from "./engine-work-queue.js";
 import type { Inspection, OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
 import { withOperationClaim } from "./operation-attempt.js";
 import type { ObservationExecution } from "@hitchlet/contracts/observation-execution";
@@ -14,6 +15,8 @@ export interface IntegrityAuditCandidate
     readonly operationId: string;
     /** Version observed by the scan and checked again during claim. */
     readonly operationVersion: number;
+    /** Native Engine used to dispatch independent observations. */
+    readonly runtimeIdentityId?: string;
 }
 
 /** Semantic facts returned only after the adapter acquires the audit claim. */
@@ -162,66 +165,18 @@ export interface RuntimeRecoveryEffects
  * Scans and reconciles due integrity audits with bounded independent slots.
  * @param effects - Due-scan, claim, provider-inspection, and persistence ports.
  * @param observations - Optional executor that bounds simultaneous native reads.
+ * @param work - Slots and original identities shared across this worker's scans.
  * @returns Number of audit claims acquired during this pass.
  */
 export async function reconcileRuntimeIntegrity(
     effects: RuntimeRecoveryEffects,
     observations?: ObservationExecution,
+    work: EngineWorkQueue = new EngineWorkQueue(observations?.capacity, observations !== undefined),
 ): Promise<number>
 {
     const candidates: readonly IntegrityAuditCandidate[] = await effects.dueCandidates();
-    const slots: number = Math.min(observations?.capacity ?? 4, candidates.length);
-    const pending: IterableIterator<[number, IntegrityAuditCandidate]> = candidates.entries();
-    const results: PromiseSettledResult<number>[] = [];
-    await Promise.all(Array.from({ length: slots }, () => drainIntegritySlot(pending, effects, results)));
-
-    let worked: number = 0;
-    const failures: unknown[] = [];
-    for (const result of results)
-    {
-        if (result.status === "fulfilled")
-        {
-            worked += result.value;
-        }
-        else
-        {
-            failures.push(result.reason);
-        }
-    }
-    if (failures.length === 1)
-    {
-        throw failures[0];
-    }
-    if (failures.length > 1)
-    {
-        throw new AggregateError(failures, "Allocation integrity reconciliation failed");
-    }
-    return worked;
-}
-
-/**
- * Advances queued audits while this slot is free and stores each result in scan order.
- * @param pending - Shared iterator of due audits for the current pass.
- * @param effects - Ports for acquiring and completing a claim.
- * @param results - Per-candidate results in the order of the persistent due scan.
- */
-async function drainIntegritySlot(
-    pending: IterableIterator<[number, IntegrityAuditCandidate]>,
-    effects: RuntimeRecoveryEffects,
-    results: PromiseSettledResult<number>[],
-): Promise<void>
-{
-    for (const [index, candidate] of pending)
-    {
-        try
-        {
-            results[index] = { status: "fulfilled", value: await reconcileIntegrityCandidate(candidate, effects) };
-        }
-        catch (reason: unknown)
-        {
-            results[index] = { status: "rejected", reason };
-        }
-    }
+    return work.run(candidates, (candidate: IntegrityAuditCandidate) => reconcileIntegrityCandidate(candidate, effects),
+        "Allocation integrity reconciliation failed");
 }
 
 /**

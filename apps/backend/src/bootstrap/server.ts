@@ -21,7 +21,7 @@ import type { ExecutionPort } from "@hitchlet/execution-contract";
 import { ControllerBackgroundLoops } from "../entrypoints/background/controller-lanes.js";
 import {
   reconcileLeaseAndExpiryIntents,
-  reconcileTicketScheduling,
+  reserveWaitingTickets,
   refreshProviderObservations,
 } from "../workflows/provision-environment/scheduling.js";
 
@@ -165,6 +165,8 @@ try {
     const worker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
       events: ticketEvents,
+      cleanupLane: cleanupLane.signal,
+      integrityLane: cleanupLane.signal,
       execution: new ExecutionProviderDispatcher(
         configuredExecutions,
         configuredExecutionModes(config.EXECUTION_MODE),
@@ -182,33 +184,43 @@ try {
     const consumerLifecycle = createConsumerTicketLifecycle(leases);
     await tickets.refreshSimulatorFixtureObservation();
     await worker.reconcileBeforeScheduling(reportValidationRetryFailure);
+    await worker.reconcileCleanupLane();
+    await worker.reconcileIntegrityAudits();
     await leases.reconcilePending();
-    let reconciling = false;
     const tick = async () => {
-      if (reconciling) return;
-      reconciling = true;
-      try {
-        await tickets.refreshSimulatorFixtureObservation();
-        await reconcileTicketScheduling(
-          worker,
-          tickets,
-          reportValidationRetryFailure,
-        );
-      } finally {
-        reconciling = false;
-      }
+      await tickets.refreshSimulatorFixtureObservation();
+      return placeWaitingTickets(worker, tickets);
     };
     await tick();
+    await worker.reconcileOperations();
     recoveryState = "ready";
     let mainWorkHealthy = true;
+    let provisionWorkHealthy = true;
+    let cleanupWorkHealthy = true;
     let intentWorkHealthy = true;
     const refreshSimulatorRecovery = () => {
       recoveryState =
-        mainWorkHealthy && intentWorkHealthy ? "ready" : "unavailable";
+        mainWorkHealthy &&
+        provisionWorkHealthy &&
+        cleanupWorkHealthy &&
+        intentWorkHealthy
+          ? "ready"
+          : "unavailable";
     };
     backgroundLoops = new ControllerBackgroundLoops({
       refreshObservations: async () => undefined,
       reconcile: tick,
+      reconcileProvision: () => worker.reconcileOperations(),
+      reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
+      reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
+      onCleanupSuccess: () => {
+        cleanupWorkHealthy = true;
+        refreshSimulatorRecovery();
+      },
+      onProvisionSuccess: () => {
+        provisionWorkHealthy = true;
+        refreshSimulatorRecovery();
+      },
       reconcileLeaseIntents: () =>
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
       onReconcileSuccess: () => {
@@ -221,6 +233,8 @@ try {
       },
       onFailure: (kind, error) => {
         if (kind === "reconcile") mainWorkHealthy = false;
+        if (kind === "provision") provisionWorkHealthy = false;
+        if (kind === "cleanup") cleanupWorkHealthy = false;
         if (kind === "lease") intentWorkHealthy = false;
         refreshSimulatorRecovery();
         app?.log.error(
@@ -279,11 +293,7 @@ try {
       configuredExecutionModes(config.EXECUTION_MODE),
     );
     const imageObservations = new ObservationWorkers(4);
-    const integrityObservations = new ObservationWorkers(4);
-    closeNativeObservations.push(
-      () => imageObservations.close(),
-      () => integrityObservations.close(),
-    );
+    closeNativeObservations.push(() => imageObservations.close());
     const imageCache = new ImageCacheWorker(
       imageCacheStore,
       new DockerImageCacheProvider((operation) =>
@@ -298,7 +308,6 @@ try {
       integrityLane: cleanupLane.signal,
       events: ticketEvents,
       execution: dispatchedExecution,
-      observations: integrityObservations,
       installationId: installation.installationId,
       controllerEpoch: epoch,
       enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
@@ -311,11 +320,15 @@ try {
     const leases = createLeaseService();
     const consumerLifecycle = createConsumerTicketLifecycle(leases);
     let mainWorkHealthy = false;
+    let provisionWorkHealthy = false;
     let cleanupWorkHealthy = false;
     let intentWorkHealthy = false;
     const refreshDockerRecovery = () => {
       recoveryState =
-        mainWorkHealthy && cleanupWorkHealthy && intentWorkHealthy
+        mainWorkHealthy &&
+        provisionWorkHealthy &&
+        cleanupWorkHealthy &&
+        intentWorkHealthy
           ? "ready"
           : "unavailable";
     };
@@ -378,12 +391,12 @@ try {
           observeDisks,
           config.EXECUTION_MODE === "registered",
         ),
-      reconcile: () =>
-        reconcileTicketScheduling(
-          worker,
-          tickets,
-          reportValidationRetryFailure,
-        ),
+      reconcile: () => placeWaitingTickets(worker, tickets),
+      reconcileProvision: () => worker.reconcileOperations(),
+      onProvisionSuccess: () => {
+        provisionWorkHealthy = true;
+        refreshDockerRecovery();
+      },
       reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
       reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
       reconcileCache: () => imageCache.reconcile(),
@@ -403,6 +416,7 @@ try {
       },
       onFailure: (kind, error) => {
         if (kind === "reconcile") mainWorkHealthy = false;
+        if (kind === "provision") provisionWorkHealthy = false;
         if (kind === "cleanup") cleanupWorkHealthy = false;
         if (kind === "lease") intentWorkHealthy = false;
         refreshDockerRecovery();
@@ -443,6 +457,7 @@ try {
     )({
       devices: devices.deviceVmRuntime,
       secrets,
+      cleanupLane: cleanupLane.signal,
       integrityLane: cleanupLane.signal,
       events: ticketEvents,
       installationId: installation.installationId,
@@ -466,15 +481,20 @@ try {
       worker,
       tickets,
       leases,
+      schedule: () => placeWaitingTickets(worker, tickets),
       onValidationFailure: reportValidationRetryFailure,
     });
     let mainWorkHealthy = false;
+    let provisionWorkHealthy = false;
     let cleanupWorkHealthy = false;
     let intentWorkHealthy = false;
     let initialRecoveryFailed = false;
     const refreshTartRecovery = () => {
       recoveryState =
-        mainWorkHealthy && cleanupWorkHealthy && intentWorkHealthy
+        mainWorkHealthy &&
+        provisionWorkHealthy &&
+        cleanupWorkHealthy &&
+        intentWorkHealthy
           ? "ready"
           : initialRecoveryFailed
             ? "unavailable"
@@ -487,6 +507,11 @@ try {
           ? admin.refreshHyperVObservations()
           : admin.refreshTartObservations(),
       reconcile: tick,
+      reconcileProvision: () => worker.reconcileOperations(),
+      onProvisionSuccess: () => {
+        provisionWorkHealthy = true;
+        refreshTartRecovery();
+      },
       reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
       reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
       reconcileLeaseIntents: () =>
@@ -505,9 +530,11 @@ try {
       },
       onFailure: (kind, error) => {
         if (kind === "reconcile") mainWorkHealthy = false;
+        if (kind === "provision") provisionWorkHealthy = false;
         if (kind === "cleanup") cleanupWorkHealthy = false;
         if (kind === "lease") intentWorkHealthy = false;
-        if (kind === "reconcile") initialRecoveryFailed = true;
+        if (kind === "reconcile" || kind === "provision")
+          initialRecoveryFailed = true;
         refreshTartRecovery();
         app?.log.error(
           backgroundFailureLogFields(kind, error),
@@ -550,6 +577,20 @@ try {
   await Promise.all(closeHyperVTransports.map((close) => close()));
   await controller.close().catch(() => undefined);
   throw error;
+}
+
+/** Advances admission independently of provider I/O. Startup replay still precedes this pass. */
+async function placeWaitingTickets(
+  worker: Pick<
+    ReturnType<typeof createOperationWorker>,
+    "retryBlockedValidations"
+  >,
+  tickets: Pick<ReturnType<typeof createTicketService>, "reserveNext">,
+): Promise<number> {
+  await worker.retryBlockedValidations(reportValidationRetryFailure);
+  return reserveWaitingTickets(tickets, cleanupLane.signal, () =>
+    backgroundLoops?.wakeProvision(),
+  );
 }
 
 /** Wakes scheduling after a committed consumer application. */

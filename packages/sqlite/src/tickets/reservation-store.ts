@@ -9,7 +9,10 @@ import {
   loadMachineAdmission,
   prepareMachineAdmission,
 } from "./machine-admission.js";
-import { evaluateMachineAdmission } from "@hitchlet/capacity";
+import {
+  evaluateMachineAdmission,
+  type MachineAdmissionContext,
+} from "@hitchlet/capacity";
 import type {
   AcquireReceipt,
   AdmissionCommitCommand,
@@ -629,6 +632,40 @@ export class SQLiteTicketStore
       ],
     );
     return candidates.map(projectCandidate);
+  }
+
+  public forSchedulingPass(now: number): PlacementDirectory {
+    const machines = new Map<string, Promise<MachineAdmissionContext>>();
+    const selections = new Map<
+      string,
+      Promise<readonly PlacementCandidateFacts[]>
+    >();
+    return {
+      schedulingCandidates: (query) => {
+        const key = stable(query);
+        let candidates = selections.get(key);
+        if (candidates === undefined) {
+          candidates = this.schedulingCandidates(query);
+          selections.set(key, candidates);
+        }
+        return candidates;
+      },
+      machineAdmission: (candidate, at, requested) => {
+        if (at !== now) return this.machineAdmission(candidate, at, requested);
+        let context = machines.get(candidate.machineId);
+        if (context === undefined) {
+          context = loadMachineAdmission(
+            this.storage,
+            candidate.machineId,
+            now,
+          ).then((snapshot) => snapshot.context);
+          machines.set(candidate.machineId, context);
+        }
+        return context.then((facts) =>
+          evaluateMachineAdmission(facts, at, candidate.nodeId, requested),
+        );
+      },
+    };
   }
 
   public async machineAdmission(

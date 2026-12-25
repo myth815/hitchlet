@@ -32,6 +32,17 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
     }
 
     /**
+     * Shares directory reads within one call to reserveNext.
+     * @param now - Time common to the eligible queue and its observations.
+     * @returns A matcher with pass-local directory facts.
+     */
+    public forSchedulingPass(now: number): TicketPlacementMatcher
+    {
+        const directory: PlacementDirectory | undefined = this.directory.forSchedulingPass?.(now);
+        return directory === undefined ? this : new TicketCandidateMatcher(directory, this.installed);
+    }
+
+    /**
      * Finds inventory candidates for the frozen request.
      * @param contract - The accepted request.
      * @param imageVersion - The resolved image version ID.

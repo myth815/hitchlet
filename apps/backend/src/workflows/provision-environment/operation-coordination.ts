@@ -165,8 +165,8 @@ export class BackendOperationWorker {
 
   /** Runs durable operations and integrity audits explicitly for maintenance callers. */
   async reconcile(): Promise<number> {
-    const worked = await this.reconcileOperations();
-    return worked + (await this.reconcileIntegrityAudits());
+    await this.effects.scheduleDrainedInfrastructure(this.now());
+    return this.engine.reconcile();
   }
 
   /** Schedules infrastructure reclamation before processing durable operations. */
@@ -251,13 +251,20 @@ export class BackendOperationWorker {
   async reconcileScheduledWork(
     onValidationFailure?: (error: unknown) => void,
   ): Promise<number> {
+    await this.retryBlockedValidations(onValidationFailure);
+    return this.reconcileOperations();
+  }
+
+  /** Retries image admission on the scheduling lane before placing queued Tickets. */
+  async retryBlockedValidations(
+    onValidationFailure?: (error: unknown) => void,
+  ): Promise<void> {
     try {
       await this.effects.retryBlockedValidations();
     } catch (error: unknown) {
       if (!onValidationFailure) throw error;
       onValidationFailure(error);
     }
-    return this.reconcileOperations();
   }
   expireDue(): Promise<number> {
     return this.effects.ticketReturns.expireDue();

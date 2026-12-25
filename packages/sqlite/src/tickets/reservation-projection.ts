@@ -207,6 +207,22 @@ export function projectQueuedPlacement(row: Row): QueuedTicketPlacement {
   return {
     ticketId: String(row.id),
     queueDeadlineMs: Number(row.queue_deadline_ms),
+    hasAssessment(assessment) {
+      const saved =
+        typeof row.scheduling_reason_json === "string"
+          ? parseJson(row.scheduling_reason_json, "scheduling assessment")
+          : null;
+      if (!isRecord(saved) || !Number.isSafeInteger(saved.checkedAtMs))
+        return false;
+      const codes = saved.reasonCodes;
+      return (
+        saved.availability === assessment.availability &&
+        saved.matchingNodeCount === assessment.matchingNodeCount &&
+        Array.isArray(codes) &&
+        codes.length === assessment.reasonCodes.length &&
+        codes.every((code, index) => code === assessment.reasonCodes[index])
+      );
+    },
     consumerId: String(row.consumer_id),
     version: Number(row.version),
     get contract(): AcceptedTicketApplication {
