@@ -160,10 +160,19 @@ export class HyperVTemplateRegistry {
       throw Error("Portable Hyper-V export must identify a single VM config");
     // Operators export a stopped, self-contained VM. External parent disks and
     // running/saved export semantics are not supported by this first recipe.
+    const parentDisks = files
+      .filter((f) => f.path.toLowerCase().endsWith(".vhdx"))
+      .map((f) => join(root, f.path));
+    if (
+      d.guestOs === "windows" &&
+      files.some((f) => /\.(avhdx?|vhd)$/i.test(f.path))
+    )
+      throw Error("Windows template needs full, standalone VHDX disks");
     const base = {
       name: d.name,
       template: {
         configPath: config,
+        ...(d.guestOs === "windows" ? { parentDisks } : {}),
         configSha256: entry.sha256,
         guestOs: d.guestOs,
         architecture: "amd64" as const,
@@ -265,7 +274,21 @@ export class HyperVTemplateRegistry {
             break;
           }
         }
-        if (same) result.push(r.proof);
+        if (same) {
+          const parentDisks = r.files
+            .filter((f) => f.path.toLowerCase().endsWith(".vhdx"))
+            .map((f) => join(r.root, f.path));
+          // Derive native paths only from the verified, namespace-bound export.
+          result.push({
+            ...r.proof,
+            template: {
+              ...r.proof.template,
+              ...(r.proof.template.guestOs === "windows"
+                ? { parentDisks }
+                : {}),
+            },
+          });
+        }
       } catch {
         /* An unavailable/changed sealed export is omitted, never silently resealed. */
       }

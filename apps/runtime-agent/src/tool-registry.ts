@@ -36,11 +36,7 @@ export const toolRegistrySchema = z
 const descriptorSchema = z.object({
   mediaType: z.string(),
   digest: OciDigestSchema,
-  size: z
-    .number()
-    .int()
-    .nonnegative()
-    .max(1024 ** 4),
+  size: z.number().int().nonnegative().safe(),
   annotations: z.record(z.string(), z.string()).optional(),
 });
 
@@ -79,6 +75,7 @@ export class ToolRegistry {
     private readonly config: z.infer<typeof toolRegistrySchema>,
     private readonly fetcher: typeof fetch = fetch,
     private readonly sourceCredential?: ArtifactRegistryCredential,
+    private readonly platform: "linux" | "windows" = "linux",
   ) {}
 
   download(
@@ -115,6 +112,15 @@ export class ToolRegistry {
       async () => (await this.releaseRequests(source)).fetchBlob,
     );
     return release.declaration;
+  }
+
+  async resolveDisk(source: ToolPackOciSource, directory: string) {
+    return this.readRelease(
+      undefined,
+      source,
+      directory,
+      async () => (await this.releaseRequests(source)).fetchBlob,
+    );
   }
 
   private async releaseRequests(source: ToolPackOciSource) {
@@ -155,7 +161,7 @@ export class ToolRegistry {
   }
 
   private async readRelease(
-    digest: string,
+    digest: string | undefined,
     source: ToolPackOciSource,
     directory: string | undefined,
     request: () => Promise<
@@ -232,17 +238,19 @@ export class ToolRegistry {
   }
 
   private async validateRelease(
-    digest: string,
+    digest: string | undefined,
     manifestDigest: string,
     manifest: Buffer,
     readDocument: (digest: string) => Promise<Buffer>,
   ) {
     const architecture =
-      process.arch === "arm64"
-        ? "arm64"
-        : process.arch === "x64"
-          ? "amd64"
-          : undefined;
+      this.platform === "windows"
+        ? "amd64"
+        : process.arch === "arm64"
+          ? "arm64"
+          : process.arch === "x64"
+            ? "amd64"
+            : undefined;
     if (!architecture) throw new Error("Unsupported Linux tool architecture");
     if (manifest.length > metadataLimit)
       throw new Error("Registry metadata exceeds its limit");
@@ -256,16 +264,24 @@ export class ToolRegistry {
         layer.annotations?.["org.opencontainers.image.title"] ===
           "manifest.json",
     );
-    const disk = layers.find(
+    const disks = layers.filter(
       (layer) =>
-        layer.mediaType === "application/vnd.hitchlet.disk.ext4" &&
-        layer.digest === digest &&
+        layer.mediaType ===
+          (this.platform === "windows"
+            ? "application/vnd.hitchlet.disk.vhdx"
+            : "application/vnd.hitchlet.disk.ext4") &&
+        (!digest || layer.digest === digest) &&
         layer.size > 0,
     );
+    const disk = disks.length === 1 ? disks[0] : undefined;
     if (!disk || !metadata)
       throw new Error(
-        "Registry tool release is missing its declared ext4 disk",
+        "Registry tool release is missing its declared " +
+          (this.platform === "windows" ? "VHDX" : "ext4") +
+          " disk",
       );
+    if (this.platform === "linux" && disk.size > 1024 ** 4)
+      throw Error("Linux disk exceeds the supported size");
     const document = await readDocument(metadata.digest);
     if (document.length > metadataLimit)
       throw new Error("Registry metadata exceeds its limit");
@@ -277,12 +293,12 @@ export class ToolRegistry {
     );
     if (
       declaration.architecture !== architecture ||
-      (declaration.os ?? "linux") !== "linux"
+      (declaration.os ?? "linux") !== this.platform
     )
       throw new Error(
         "Registry tool release does not match the Runtime platform",
       );
-    return { declaration, diskSize: disk.size };
+    return { declaration, digest: disk.digest, diskSize: disk.size };
   }
 
   private async pull(
@@ -329,6 +345,11 @@ export class ToolRegistry {
         throw new Error(
           "Registry tool disk does not match its declared content",
         );
+      if (this.platform === "windows") {
+        // The caller owns a private staging directory. Publish it after sealing.
+        await rename(temporary, destination);
+        return;
+      }
       await chmod(temporary, 0o444);
       await link(temporary, destination).catch(
         (error: NodeJS.ErrnoException) => {

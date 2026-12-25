@@ -71,10 +71,11 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
     snapshot: HyperVObservationSnapshot,
     result: "healthy" | "degraded" | "unknown",
     observedAtMs?: number,
+    cachedToolDisks?: readonly string[],
   ): Promise<boolean> {
     const time = this.now();
     const changes = await this.db.run(
-      `UPDATE nodes SET observed_health=?,observed_at_ms=CASE WHEN ?='healthy' THEN ? ELSE observed_at_ms END,updated_at_ms=?
+      `UPDATE nodes SET capabilities_json=CASE WHEN ? IS NULL THEN capabilities_json ELSE json_set(capabilities_json,'$.cachedToolDisks',json(?)) END,observed_health=?,observed_at_ms=CASE WHEN ?='healthy' THEN ? ELSE observed_at_ms END,updated_at_ms=?
        WHERE id=? AND version=? AND backend_kind='hyperv' AND admission='enabled'
          AND config_json=? AND capabilities_json=? AND observed_at_ms IS ?
          AND provider_connection_id=? AND runtime_identity_id=?
@@ -91,6 +92,8 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
              AND r.verified_runtime_identity_id=nodes.runtime_identity_id
          )`,
       [
+        cachedToolDisks ? 1 : null,
+        JSON.stringify(cachedToolDisks ?? []),
         result,
         result,
         observedAtMs ?? null,

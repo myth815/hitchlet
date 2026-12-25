@@ -213,6 +213,55 @@ it.each(["windows", "linux"] as const)(
     expect(m.vmId).toBe(got.vm!.id);
   },
 );
+it("checks the tool cache before import and releases an owned VM after a failed attachment", async () => {
+  const { options, native } = await fixture();
+  const toolDisk = {
+    digest: "sha256:" + "b".repeat(64),
+    mode: "differencing" as const,
+  };
+  const spec = { ...request(), toolDisk };
+  const missing = new HyperVLocalDriver({
+    ...options,
+    verifyToolDisk: async () => {
+      throw Error("missing cache");
+    },
+  });
+  await expect(missing.reconcile(spec)).rejects.toThrow("missing cache");
+  expect(count(native, "import")).toBe(0);
+  const driver = new HyperVLocalDriver({
+    ...options,
+    verifyToolDisk: async (digest) => {
+      expect(digest).toBe(toolDisk.digest);
+    },
+  });
+  // The native double creates the VM but supplies no readback for the requested child.
+  expect(await driver.reconcile(spec)).toMatchObject({
+    presence: "unknown",
+    reason: "configuration_not_confirmed",
+  });
+  expect(count(native, "start")).toBe(0);
+  expect((await driver.inspect(identity)).vm?.id).toBe(vm(native).id);
+  expect(await driver.destroy(cleanup)).toMatchObject({
+    presence: "absent",
+    inventoryComplete: true,
+  });
+});
+it("confirms absence after a synchronous pre-import rollback", async () => {
+  const { options, native } = await fixture();
+  const driver = new HyperVLocalDriver({
+    ...options,
+    run: async (cmd, timeout) =>
+      cmd.action === "import"
+        ? { failedBeforeRegistration: true }
+        : native.run(cmd, timeout),
+  });
+  expect(await driver.reconcile(request())).toMatchObject({
+    presence: "absent",
+    inventoryComplete: true,
+  });
+  expect(await driver.inspect(identity)).toMatchObject({ presence: "absent" });
+});
+
 it("serializes one allocation and recovers the same native ID across driver restart", async () => {
   const f = await fixture();
   const [a, b] = await Promise.all([

@@ -6,6 +6,15 @@ export const ToolPackVersionSchema = z
   .string()
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u);
 
+/** Immutable Windows tool disk selected independently of the VM image. */
+export const VmToolDiskSchema = z
+  .object({
+    digest: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+    mode: z.enum(["read_only", "differencing"]),
+  })
+  .strict();
+export type VmToolDisk = Readonly<z.infer<typeof VmToolDiskSchema>>;
+
 /** Exact tool required before a workload can be delivered. */
 export const StartupToolSchema = z
   .object({ toolId: ToolPackIdSchema, version: ToolPackVersionSchema })

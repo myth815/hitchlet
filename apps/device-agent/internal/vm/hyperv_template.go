@@ -216,7 +216,7 @@ func importHyperVTemplate(filename, root string, seal func(string, string) (stri
 		}
 	}()
 	descriptor.ExportRoot = filepath.Join(target, "export")
-	if err := extractHyperVTemplate(archive, descriptor.ExportRoot); err != nil {
+	if err := extractHyperVTemplate(archive, descriptor.ExportRoot, descriptor.GuestOS == "windows"); err != nil {
 		return "", err
 	}
 	// Finish reading the gzip trailer before making the template visible.
@@ -239,7 +239,7 @@ func importHyperVTemplate(filename, root string, seal func(string, string) (stri
 	return digest, nil
 }
 
-func extractHyperVTemplate(archive *tar.Reader, root string) error {
+func extractHyperVTemplate(archive *tar.Reader, root string, sealDisks bool) error {
 	for {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
@@ -269,6 +269,11 @@ func extractHyperVTemplate(archive *tar.Reader, root string) error {
 		_, copyErr := io.Copy(output, archive)
 		if err := errors.Join(copyErr, output.Close()); err != nil {
 			return err
+		}
+		if sealDisks && strings.EqualFold(filepath.Ext(target), ".vhdx") {
+			if err := os.Chmod(target, 0444); err != nil {
+				return err
+			}
 		}
 	}
 }

@@ -118,6 +118,8 @@ export interface AcceleratorRequirement {
 
 /** 服务端归一化的容量合同。 */
 export interface ResourceContract {
+  /** Immutable tool VHDX and the selected lease write policy. */
+  readonly toolDisk?: import("./tool-pack.js").VmToolDisk;
   /** 初始记账预留资源。 */
   readonly request: ResourceAmounts;
   /** 交付时执行端施加的上限。 */
@@ -207,6 +209,8 @@ export type NonEmptyReadonlyArray<T> = readonly [T, ...T[]];
 
 /** 消费者申请的初始资源。Docker 可单独填写 CPU 上限和内存扩额上限。 */
 export interface RequestedResources extends ResourceAmounts {
+  /** Immutable tool VHDX and the selected lease write policy. */
+  readonly toolDisk?: import("./tool-pack.js").VmToolDisk;
   /** Docker CPU 运行上限，单位 mCPU。默认等于 cpuMillis。 */
   readonly cpuLimitMillis?: number;
   /** Docker 内存扩额上限，单位 MiB。默认等于 memoryMiB。 */

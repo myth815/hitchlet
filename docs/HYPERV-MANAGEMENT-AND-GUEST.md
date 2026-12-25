@@ -39,7 +39,7 @@ Runtime `--seal-template descriptor.json` 为一个**停止且自包含的导出
 
 显式 seal 时流式计算目录内所有普通文件的 SHA/大小，包括 VHDX；逻辑模板名、guest OS/arch/generation 和文件清单共同形成制品摘要。状态落在 Runtime stateDirectory/templates。facts 检查 namespace、根目录身份、清单/文件元数据及配置摘要一致性；文件变化或导出不可用就不报告该模板，不自动重新 seal，不在每次申请时重新读完整虚拟磁盘。
 
-第一版**不解析 VHDX 外部父盘链，也不证明正在运行/保存的 VM 可用作模板**。准备者须使用停止、自包含的完整导出，不能把带外部依赖的配置封装当完整镜像。真实 NTFS identity、导出/导入和模板初次 seal 尚未实测。Linux/amd64 模板类型可表达，但下面的内置初始化渠道仅 Windows/amd64，因此不能凭类型登记 Linux 可租能力。
+采集 Windows 模板时检查关机状态、快照和每块 VHDX。租赁前再次检查父盘为固定或动态的独立 VHDX。准备者须使用停止、自包含的完整导出，不能把带外部依赖的配置封装当完整镜像。真实 NTFS identity、导出/导入和模板初次 seal 尚未实测。Linux/amd64 模板类型可表达，但下面的内置初始化渠道仅 Windows/amd64，因此不能凭类型登记 Linux 可租能力。
 
 ## 跨站复用 Hyper-V 模板
 
@@ -48,9 +48,21 @@ Runtime `--seal-template descriptor.json` 为一个**停止且自包含的导出
 1. 在源宿主执行 `hitchlet template pack descriptor.json ubuntu-amd64.tar`。需要压缩时将输出名改为 `ubuntu-amd64.tar.gz`。命令输出模板摘要，包内保留相对目录、配置和磁盘。
 2. 在「源管理 → 发布制品」选择 VM 模板和 x86-64，填写对应系统、仓库、版本和名称，上传完整包。通过「下载模板」取回同一制品。独立仓库可用原文件和同一发布信息重新发布。
 3. 把文件复制到目标宿主，执行 `hitchlet template import ubuntu-amd64.tar`。Runtime 重新计算文件摘要并核对源摘要，再绑定当地命名空间。同名目录或登记已存在时停止，保留原模板。
-4. 按当地引擎配置完成来宾能力验证和镜像发布。分配时 Hyper-V 用 `Import-VM -Copy -GenerateNewId` 创建独立 VM，沿用已安装的系统。目标宿主需具备兼容的 Hyper-V 配置版本、网络和来宾初始化条件。
+4. 按当地引擎配置完成来宾能力验证和镜像发布。Windows 模板按导出中的各个 VHDX 创建租约差分盘，并用 `-VhdSourcePath` 将小型差分盘交给 Hyper-V 复制导入，保留来宾配置并生成新 VM ID。交付前检查附着盘链确实回到登记的各个父盘。Linux 模板沿用完整复制导入。目标宿主需具备兼容的 Hyper-V 配置版本、网络和来宾初始化条件。
 
 OCI 清单摘要、文件层摘要和 Runtime 模板摘要各自标识不同内容。跨站复制只需要完整模板包。每个站点分别维护设备身份、运行配置、凭据和租约。
+
+## 发布 Windows 模板与独立工具 VHDX
+
+源宿主准备 Windows 和已有来宾初始化账号。AI Build Tools、Visual Studio 和 Rider 都由模板作者选择。需要将 OS、工作区、用户目录放在不同卷时，先在源 VM 配好系统盘、工作区盘与用户数据盘及盘符或挂载点。例如将项目工作区放在 `W:\\Workspace`，将用户资料放在另一数据卷。每块随模板导出的盘在租约中各有独立差分子盘。工具 VHDX 单独发布，采集 VM 前将其分离。
+
+1. 对已关机、已合并检查点的 VM 运行 `hitchlet template capture <VM-GUID> windows-dev windows-dev.tar`。命令输出模板摘要。通过「源管理 → 发布制品」或 SDK `artifactSources.publish` 发布为 `vm-template`。下载到目标宿主后执行 `hitchlet template import windows-dev.tar`，并沿正常验证流程发布租用镜像。导入的 Windows 母盘设置只读；直接登记本地导出时需先将自有副本的 VHDX 封存为只读。
+2. 将独立、已卸载的 Windows 工具 VHDX 通过同一发布入口发布为 `tool-pack`，选择 Windows/amd64 和固定版本。宿主运行 `hitchlet tool prewarm <registry-origin> <repository> <manifest-digest> [credential-json-file]`。预热使用匿名或 Basic Registry 访问；私有源可传宿主可读的凭据文件。命令返回**盘层摘要**。宿主流式核对 OCI 清单、声明、盘层长度和 SHA-256，再将只读文件登记在 Runtime 的 `stateDirectory/tool-disks/<sha256-hex>/disk.vhdx`。后续预热可从本地记录返回。Runtime facts 列出有效摘要，原有节点观察刷新后才参与调度。
+3. 用通常的 Windows VM Ticket 请求，在 `resources` 中增加工具盘选择。例如 `"toolDisk": {"digest": "sha256:<盘层的64位小写十六进制摘要>", "mode": "differencing"}`。镜像版本继续选择 OS 模板。工具卷采用单个 GPT 基本数据分区，来宾将其挂在 `U:`，模板应保留该盘符。
+4. 对 `read_only`，宿主提供名为 `HitchletToolDisks` 的现有 SMB 只读共享，指向上述缓存根。为需要这些制品的模板配置来宾可用的读取身份及宿主名解析。共享中仅放允许该读取身份获取的制品。宿主核对共享路径与读取权限，PowerShell Direct 在来宾通过 UNC 使用 `Mount-DiskImage -Access ReadOnly` 并核对返回磁盘只读、分区与盘符。将目录 Junction 在制盘时预置并指向工作区，租约创建、删除、重命名工作文件发生在各自工作区。工具母盘的文件替换不会自动转到工作区。
+5. 对 `differencing`，宿主从同一不可变工具母盘创建租约目录的 `tool.vhdx`，附加到 SCSI 0 的 LUN 63。无需 SMB 共享。来宾核对磁盘身份和可写属性后配置盘符。不同租约分别拥有子盘，归还时清理原 VM 和已标记租约目录。正常归还保留 OS 模板与工具缓存。若完整宿主库存、VM 所有权或删除结果无法确认，原租赁回收保持待处理。
+
+控制器发布会先在临时目录流式落盘，再写入 Registry。大盘需要按 VHDX **实际文件大小**为临时目录、Registry 和宿主预留空间；目标 Registry、代理或存储仍受各自单层上限约束。跨机器读写、Windows 来宾挂载和应用层行为须在适配的 Windows 宿主验收。本候选的本机接口与缓存测试使用小制品，真实 UE 编译、PIE 和 4 TB 传输另行验收。
 
 ## 固定 Windows guest 初始化
 

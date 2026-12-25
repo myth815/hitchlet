@@ -1,3 +1,7 @@
+import Fastify from "fastify";
+import { HitchletClient } from "@hitchlet/sdk";
+import { AcquireRequestSchema } from "@hitchlet/contracts";
+import { registerTicketRoutes } from "../src/entrypoints/http/tickets/ticket-routes.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,7 +29,14 @@ const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   for (const f of cleanup.splice(0).reverse()) await f();
 });
-it("normal Hyper-V discovery → disabled registration → qualification → validation/cleanup → publication (synthetic Runtime only)", async () => {
+it.each([undefined, "read_only", "differencing"] as const)(
+  "normal Hyper-V publication, lease and cleanup with %s tool mode (synthetic Runtime)",
+  exerciseLease,
+);
+async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
+  const toolDisk = mode
+    ? { mode, digest: "sha256:" + "d".repeat(64) }
+    : undefined;
   const dir = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-management-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
   const db = await openStorage(dir);
@@ -67,6 +78,7 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
     generation: 2 as const,
   };
   const facts: HyperVRuntimeFacts = {
+    cachedToolDisks: toolDisk ? [toolDisk.digest] : [],
     nativeRuntimeNamespaceId: namespace,
     available: true,
     hostOS: "windows",
@@ -332,6 +344,9 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
         requestedEnvironment: { guestOs: "windows", architecture: "amd64" },
         vm: {
           id: randomUUID(),
+          ...(request.toolDisk?.mode === "differencing"
+            ? { toolDisk: request.toolDisk }
+            : {}),
           owner: "synthetic",
           directory: "E:\\Hitchlet\\allocation",
           configurationPath: "E:\\Hitchlet\\allocation\\base.vmcx",
@@ -440,6 +455,7 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
       memoryMiB: 2048,
       scratchMiB: 0,
       isolation: "virtual_machine",
+      ...(toolDisk ? { toolDisk } : {}),
     },
     networkProfileId: network.id,
     lease: { requestedSeconds: 900 },
@@ -487,6 +503,10 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
       guestOs: "windows",
     },
   });
+  expect(
+    states.get(allocation!.allocationId)?.bootstrapReceipt?.toolDisk,
+  ).toEqual(toolDisk);
+  expect(ready?.acceptedRequest.resources.toolDisk).toEqual(toolDisk);
   const claim = await composition.leases.renew(
     adminId,
     ticket.ticketId,
@@ -572,4 +592,68 @@ it("normal Hyper-V discovery → disabled registration → qualification → val
     ),
   ).toEqual({ n: 0n });
   expect(probe).not.toHaveBeenCalled();
-});
+
+  if (!toolDisk) return;
+  facts.cachedToolDisks = [];
+  clock += 46_000;
+  await admin.refreshHyperVObservations();
+  expect(
+    (await composition.tickets.preview(adminId, request)).eligibleNodeIds,
+  ).toEqual([]);
+  facts.cachedToolDisks = [toolDisk.digest];
+  clock += 46_000;
+  await admin.refreshHyperVObservations();
+  expect(
+    (await composition.tickets.preview(adminId, request)).eligibleNodeIds,
+  ).toEqual([node.id]);
+  const app = Fastify();
+  cleanup.push(() => app.close());
+  registerTicketRoutes(app, {
+    applications: composition.tickets,
+    delegations: composition.tickets.delegations,
+    endings: composition.tickets,
+    queries,
+    readyInventory: { read: vi.fn() },
+    cleanupProof: { read: vi.fn() },
+    eventReader: { page: vi.fn() },
+    identify: async () => ({
+      principalId: adminId,
+      consumerId: adminId,
+      consumerStatus: "active",
+      role: "admin",
+      scopes: ["tickets:read", "tickets:write"],
+      source: "session",
+    }),
+  });
+  const address = await app.listen({ host: "127.0.0.1", port: 0 });
+  const client = new HitchletClient(address, {
+    auth: { kind: "cookie", csrfToken: "fixture" },
+  });
+  const sdkTicket = await client.tickets.acquire(
+    AcquireRequestSchema.parse(request),
+  );
+  const sdkAllocation = await composition.tickets.reserveNext();
+  expect(sdkAllocation?.ticketId).toBe(sdkTicket.ticket.id);
+  async function runOperation(kind: string) {
+    const op = await db.get<{ id: string }>(
+      "SELECT id FROM operations WHERE allocation_id=? AND kind=?",
+      [sdkAllocation!.allocationId, kind],
+    );
+    expect(await composition.worker.run(op!.id)).toBe(true);
+  }
+  await runOperation("allocation.provision");
+  expect(
+    states.get(sdkAllocation!.allocationId)?.bootstrapReceipt?.toolDisk,
+  ).toEqual(toolDisk);
+  await client.tickets.end(sdkTicket.ticket.id);
+  await runOperation("allocation.cleanup");
+  expect((await queries.get(adminId, sdkTicket.ticket.id))?.cleanupStatus).toBe(
+    "complete",
+  );
+  expect(states.size).toBe(0);
+  expect(
+    await db.get(
+      "SELECT count(*) AS n FROM capacity_claims WHERE state!='released'",
+    ),
+  ).toEqual({ n: 0n });
+}

@@ -73,7 +73,9 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
     {
         const mode: PlacementExecutionMode = candidate.executionMode;
         const caps: Record<string, unknown> = candidate.capabilities;
-        const implementationReason: string | null =
+        const toolDisk: CandidateContract["resources"]["toolDisk"] = contract.resources.toolDisk;
+        const diskMissing: boolean = toolDisk !== undefined && (mode !== "hyperv" || !stringList(caps.cachedToolDisks).includes(toolDisk.digest));
+        const implementationReason: string | null = diskMissing ? "tool_disk_not_cached" :
             this.installed.environmentContractReason(
                 candidate.provider,
                 contract,

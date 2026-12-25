@@ -483,6 +483,7 @@ export class AdminService {
             return expired ? ("expired" as const) : ("unhealthy" as const);
           return "unchanged" as const;
         }
+        let cachedToolDisks: readonly string[];
         try {
           if (!this.hyperVFactsForRevision)
             throw new Error(
@@ -499,6 +500,7 @@ export class AdminService {
             config: parsedConfig,
           });
           assertHyperVObservationMatches(snapshot, capabilities, facts);
+          cachedToolDisks = facts.cachedToolDisks ?? [];
         } catch {
           if (
             await this.dependencies.hyperV.recordObservation(
@@ -513,6 +515,7 @@ export class AdminService {
           snapshot,
           "healthy",
           checkedAt,
+          cachedToolDisks,
         ))
           ? ("refreshed" as const)
           : ("unchanged" as const);

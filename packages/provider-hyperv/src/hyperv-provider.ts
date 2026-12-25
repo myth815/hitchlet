@@ -172,6 +172,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         identity: plan.identity,
         template: resolved.template,
         switchName: resolved.switchName,
+        ...(plan.resources.toolDisk
+          ? { toolDisk: plan.resources.toolDisk }
+          : {}),
         resources: {
           cpus: plan.resources.limit.cpuMillis / 1000,
           memoryMiB: plan.resources.limit.memoryMiB,
@@ -294,6 +297,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         const host = got.vm.ipv4.find(isIPv4);
         if (
           !host ||
+          !equal(receipt.toolDisk, plan.resources.toolDisk) ||
           receipt.vmId !== got.vm.id ||
           receipt.account !== plan.access.account ||
           receipt.guestOs !== plan.artifact.guestOS ||
@@ -422,6 +426,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       account: plan.access.account,
       guestOs: plan.artifact.guestOS,
       architecture: plan.artifact.architecture,
+      ...(plan.resources.toolDisk ? { toolDisk: plan.resources.toolDisk } : {}),
       clientPublicKey: access.publicKey,
       clientPublicKeyFingerprint: access.fingerprint,
     });
@@ -435,6 +440,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     );
     if (
       got.bootstrapStatus !== "applied" ||
+      !equal(receipt.toolDisk, request.toolDisk) ||
       receipt.vmId !== vmId ||
       receipt.nonce !== request.nonce ||
       receipt.account !== request.account ||
@@ -765,6 +771,7 @@ function assertPlan(p: ProvisionPlan) {
     p.artifact.architecture !== "amd64" ||
     p.resources.isolation !== "virtual_machine" ||
     p.resources.scratchEnforcement !== "best_effort" ||
+    (p.resources.toolDisk && p.artifact.guestOS !== "windows") ||
     p.resources.accelerators.length ||
     p.resources.limit.cpuMillis % 1000 ||
     p.resources.limit.cpuMillis !== p.resources.request.cpuMillis ||
@@ -858,6 +865,12 @@ function assertVm(
     o.presence !== "present" ||
     !o.inventoryComplete ||
     !o.vm ||
+    !equal(
+      o.vm.toolDisk,
+      p.resources.toolDisk?.mode === "differencing"
+        ? p.resources.toolDisk
+        : undefined,
+    ) ||
     o.vm.state !== "running" ||
     o.vm.dynamicMemory ||
     o.vm.cpus * 1000 !== p.resources.limit.cpuMillis ||

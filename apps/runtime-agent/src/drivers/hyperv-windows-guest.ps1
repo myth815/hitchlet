@@ -1,4 +1,4 @@
-param([string]$Mode, [string]$PublicRequestJson, [int]$BudgetMs)
+param([string]$Mode, [string]$PublicRequestJson, [int]$BudgetMs, [string]$ToolImage)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -53,6 +53,30 @@ function WriteState($state) {
     if (Test-Path -LiteralPath $stateFile) { [IO.File]::Replace($temporary,$stateFile,[NullString]::Value) }
     else { [IO.File]::Move($temporary,$stateFile) }
 }
+function Resolve-ToolVolume([bool]$configure) {
+    if (!$r.toolDisk) { return }
+    $readOnly = $r.toolDisk.mode -eq 'read_only'
+    if ($readOnly) {
+        $image = Get-DiskImage -ImagePath $ToolImage -ErrorAction Stop
+        if (!$image.Attached -and $configure) {
+            $image = Mount-DiskImage -ImagePath $ToolImage -Access ReadOnly -NoDriveLetter -PassThru
+        }
+        if (!$image.Attached) { throw 'guest_tool_image_unmounted' }
+        $disk = $image | Get-Disk
+    } else {
+        $drive = @(Get-CimInstance Win32_DiskDrive | Where-Object SCSILogicalUnit -eq 63)
+        if ($drive.Count -ne 1) { throw 'guest_tool_disk_ambiguous' }
+        $disk = Get-Disk -Number $drive[0].Index
+    }
+    if ($disk.IsBoot -or $disk.IsSystem -or $disk.IsReadOnly -ne $readOnly) { throw 'guest_tool_write_policy_mismatch' }
+    if ($configure -and $disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }
+    $partition = @(Get-Partition -DiskNumber $disk.Number | Where-Object Type -eq Basic)
+    if ($partition.Count -ne 1) { throw 'guest_tool_partition_ambiguous' }
+    if ($configure -and $partition[0].DriveLetter -ne 'U') {
+        Set-Partition -DiskNumber $disk.Number -PartitionNumber $partition[0].PartitionNumber -NewDriveLetter U
+    }
+    if ((Get-Partition -DriveLetter U).DiskNumber -ne $disk.Number) { throw 'guest_tool_drive_mismatch' }
+}
 function ReadApplied($state) {
     if ($state.requestHash -cne $requestHash) { throw 'guest_bootstrap_identity_changed' }
     if (!(Test-Path -LiteralPath ($hostKey+'.pub')) -or !(Test-Path -LiteralPath $authorized) -or !(Test-Path -LiteralPath $config)) { return $null }
@@ -66,6 +90,7 @@ function ReadApplied($state) {
     $public = (Get-Content -LiteralPath ($hostKey+'.pub') -Raw).Trim()
     $keyFingerprint = Fingerprint $public
     if ($state.hostKeyFingerprint -cne $keyFingerprint) { return $null }
+    Resolve-ToolVolume $false
     $receipt = [ordered]@{}
     foreach ($property in $r.PSObject.Properties) { if ($property.Name -ne 'clientPublicKey') { $receipt[$property.Name] = $property.Value } }
     $receipt.status='applied';$receipt.hostPublicKey=$public;$receipt.hostKeyFingerprint=$keyFingerprint;$receipt.observedAt=[DateTime]::UtcNow.ToString('o')
@@ -74,6 +99,7 @@ function ReadApplied($state) {
 $state = $null
 if (Test-Path -LiteralPath $stateFile) {
     $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    if ($Mode -eq 'apply' -and $state.status -eq 'applied' -and $state.requestHash -ceq $requestHash) { Resolve-ToolVolume $true }
     $applied = ReadApplied $state
     if ($applied) { $applied | ConvertTo-Json -Depth 12 -Compress; return }
     @{status='unknown';reason='guest_initialization_incomplete_or_changed'} | ConvertTo-Json -Compress; return
@@ -81,6 +107,7 @@ if (Test-Path -LiteralPath $stateFile) {
 if ((Test-Path -LiteralPath $hostKey) -or (Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath $authorized)) { throw 'guest_unowned_ssh_material_present' }
 if ($service.State -ne 'Stopped' -or @(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue).Count -ne 0) { throw 'guest_ssh_port_in_use' }
 if ($Mode -eq 'inspect') { @{status='not_applied'} | ConvertTo-Json -Compress; return }
+Resolve-ToolVolume $true
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 PrivateAcl $root $true
 $state = [ordered]@{requestHash=$requestHash;status='preparing';configHash=$null;hostKeyFingerprint=$null}

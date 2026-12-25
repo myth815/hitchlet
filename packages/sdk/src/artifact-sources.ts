@@ -109,6 +109,7 @@ export class ArtifactSourceCommands {
     input: PublishArtifact,
     file: Blob,
     expectedVersion: number,
+    signal?: AbortSignal,
   ): Promise<SourceArtifact> {
     const metadata: string = JSON.stringify(
       readRequest(PublishArtifactSchema, input),
@@ -131,8 +132,11 @@ export class ArtifactSourceCommands {
         key: randomKey(),
         expectedVersion,
         retry: false,
-        timeoutMilliseconds: 900_000,
-        artifactUpload: { file, metadata: encoded },
+        artifactUpload: {
+          file,
+          metadata: encoded,
+          ...(signal ? { signal } : {}),
+        },
       },
     );
   }

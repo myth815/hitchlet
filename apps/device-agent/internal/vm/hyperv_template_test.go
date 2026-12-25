@@ -25,9 +25,13 @@ func TestPortableHyperVTemplate(t *testing.T) {
 		ExpectedDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
 	for _, ext := range []string{".tar", ".tar.gz", ".TAR.GZ"} {
 		t.Run(ext, func(t *testing.T) {
+			descriptor := d
+			if ext == ".tar" {
+				descriptor.GuestOS = "windows"
+			}
 			dir := t.TempDir()
 			archive := filepath.Join(dir, "sample"+ext)
-			if err := packHyperVTemplate(archive, d); err != nil {
+			if err := packHyperVTemplate(archive, descriptor); err != nil {
 				t.Fatal(err)
 			}
 			local := filepath.Join(dir, "local"+ext)
@@ -45,6 +49,12 @@ func TestPortableHyperVTemplate(t *testing.T) {
 					return "", errors.New("incorrect binding")
 				}
 				for name, data := range files {
+					if descriptor.GuestOS == "windows" && filepath.Ext(name) == ".vhdx" {
+						info, err := os.Stat(filepath.Join(restored.ExportRoot, name))
+						if err != nil || info.Mode().Perm()&0200 != 0 {
+							return "", errors.New("imported template disk is writable")
+						}
+					}
 					raw, err := os.ReadFile(filepath.Join(restored.ExportRoot, name))
 					if err != nil || string(raw) != data {
 						return "", errors.New("incorrect template file")

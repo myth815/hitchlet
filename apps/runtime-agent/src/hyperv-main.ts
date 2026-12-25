@@ -10,6 +10,12 @@ import {
 } from "./drivers/hyperv.js";
 import type { HyperVGuestBootstrapPort } from "./drivers/hyperv-guest.js";
 import { FileJournal } from "./journal.js";
+import {
+  prewarmToolDisk,
+  checkCachedToolDisk,
+  listCachedToolDisks,
+} from "./hyperv-tool-disks.js";
+import { canonical } from "./canonical.js";
 import { HyperVTemplateRegistry } from "./hyperv-templates.js";
 import {
   createPowerShellDirectBootstrap,
@@ -172,9 +178,26 @@ async function createHyperVLocalRuntime(
     (config.guestBootstrap
       ? createPowerShellDirectBootstrap(config.guestBootstrap)
       : undefined);
+  const templates = () =>
+    new HyperVTemplateRegistry(
+      join(config.stateDirectory, "templates"),
+      namespaceId,
+    ).facts();
   const driver = new HyperVLocalDriver({
+    verifyTemplate: async (template) => {
+      if (
+        !(await templates()).some(
+          (proof) => canonical(proof.template) === canonical(template),
+        )
+      )
+        throw Error("Hyper-V sealed template changed before allocation");
+    },
     manifestDirectory: join(config.stateDirectory, "allocations"),
     workRoot: config.workRoot,
+    cachedToolDisks: () =>
+      listCachedToolDisks(join(config.stateDirectory, "tool-disks")),
+    verifyToolDisk: (digest) =>
+      checkCachedToolDisk(join(config.stateDirectory, "tool-disks"), digest),
     ...(dependencies.nativeRunner ? { run: dependencies.nativeRunner } : {}),
     ...(guestBootstrap ? { guestBootstrap } : {}),
     ...(dependencies.guestInteractive || config.guestBootstrap
@@ -187,11 +210,6 @@ async function createHyperVLocalRuntime(
   });
   const journal = new FileJournal(join(config.stateDirectory, "journal.json"));
   await journal.initialize();
-  const templates = () =>
-    new HyperVTemplateRegistry(
-      join(config.stateDirectory, "templates"),
-      namespaceId,
-    ).facts();
   return { config, driver, journal, namespaceId, templates };
 }
 
@@ -213,6 +231,21 @@ async function start() {
   const file = process.env.HITCHLET_HYPERV_RUNTIME_CONFIG;
   if (!file) throw Error("hyperv_runtime_config_required");
   const raw: unknown = JSON.parse(await readFile(file, "utf8"));
+  if (process.argv[2] === "--prewarm-tool-disk") {
+    const c = nativeConfig.parse(raw);
+    await readHyperVNamespace(c);
+    const [origin, repository, manifestDigest, credentialFile] =
+      process.argv.slice(3);
+    const digest = await prewarmToolDisk(
+      join(c.stateDirectory, "tool-disks"),
+      { origin, repository, manifestDigest },
+      credentialFile
+        ? JSON.parse(await readFile(credentialFile, "utf8"))
+        : undefined,
+    );
+    process.stdout.write(digest + "\n");
+    return;
+  }
   if (process.argv[2] === "--init") {
     const id = await initializeHyperVNamespace(raw);
     process.stdout.write(`Hyper-V namespace initialized: ${id}\n`);

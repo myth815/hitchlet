@@ -717,7 +717,7 @@ class RegistrySession
         }
         put.searchParams.set("digest", digest);
         const stored: Response = await this.request(put, {
-            method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: bytes,
+            method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: bytes, signal: null,
         });
         await expect(stored, 201);
     }
