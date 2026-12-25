@@ -289,14 +289,14 @@ export class InventoryCommands {
     action: DevicePowerAction,
     scope?: "machines" | "environments",
     expectedBindingId?: string | null,
-    vmSetupId?: string,
+    vmEngineOperationId?: string,
   ) {
     return this.powerCommands.requestDevicePower(
       machineId,
       action,
       scope,
       expectedBindingId,
-      vmSetupId,
+      vmEngineOperationId,
     );
   }
 

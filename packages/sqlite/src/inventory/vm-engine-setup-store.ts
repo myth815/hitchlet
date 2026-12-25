@@ -20,7 +20,7 @@ import type {
   VmEngineSetupStore,
 } from "@hitchlet/inventory";
 import { StorageError, type Storage } from "../index.js";
-import { plannedPowerOperation } from "../maintenance/power-operation.js";
+import { saveVmRestart } from "../maintenance/power-operation.js";
 
 const kind = "host_vm_engine_setup";
 const key = "vm-engine-setup:";
@@ -475,37 +475,6 @@ export class SQLiteVmEngineSetupStore implements VmEngineSetupStore {
 
     // Freeze the reboot to the original installation boot. A shared host, an
     // implicit VM request or a pre-upgrade operation has no restart authorization.
-    const target = await this.db.get<{
-      id: string;
-      epoch: bigint;
-      boot: string;
-    }>(
-      `SELECT m.id, m.machine_epoch AS epoch, e.device_boot_id AS boot
-       FROM operations o JOIN machines m ON m.id=o.machine_id AND m.machine_epoch=o.machine_epoch
-       JOIN host_enrollments e ON e.machine_id=m.id AND e.id=json_extract(o.intent_json,'$.enrollmentId')
-       WHERE o.id=? AND o.owner_token=? AND m.usage_mode='dedicated'
-         AND e.device_boot_id=json_extract(o.intent_json,'$.restartBoot')
-         AND json_extract(o.result_json,'$.phase')<>'restart_required'`,
-      [receipt.id, owner],
-    );
-    if (!target) {
-      await this.db.run(sql, params);
-      return;
-    }
-    // Commit the receipt and the normal power operation together. Only the
-    // power worker sends the command and reconciles a missing acknowledgement.
-    await this.db.batchTransaction([
-      { kind: "run", sql, params, expectChanges: 1 },
-      plannedPowerOperation(
-        randomUUID(),
-        { id: target.id, epoch: Number(target.epoch), now },
-        {
-          action: "restart",
-          origin: "vm_setup",
-          boot: target.boot,
-          vmSetupId: receipt.id,
-        },
-      ),
-    ]);
+    await saveVmRestart(this.db, receipt.id, owner, now, sql, params);
   }
 }

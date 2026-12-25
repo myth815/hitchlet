@@ -131,7 +131,9 @@ export function registerPowerRoutes(
               "expectedBindingId" in input
                 ? input.expectedBindingId
                 : undefined,
-              "vmSetupId" in input ? input.vmSetupId : undefined,
+              "vmEngineOperationId" in input
+                ? input.vmEngineOperationId
+                : undefined,
             )
           : await environment.request(id, input.action),
       );

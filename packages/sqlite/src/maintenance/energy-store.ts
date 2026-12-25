@@ -224,14 +224,14 @@ export class SQLiteEnergyStore implements HostPowerStore {
     s: EnergySnapshot,
     action: DevicePowerAction,
     origin: "manual" | "energy",
-    vmSetupId?: string,
+    vmEngineOperationId?: string,
   ): Promise<string> {
     const id = randomUUID();
     const intent: PowerIntent = {
       action,
       origin,
       boot: s.boot,
-      ...(vmSetupId ? { vmSetupId } : {}),
+      ...(vmEngineOperationId ? { vmEngineOperationId } : {}),
       ...(usesExternalSupply(action)
         ? { bindingId: s.binding?.id ?? null }
         : {}),
@@ -327,12 +327,16 @@ export class SQLiteEnergyStore implements HostPowerStore {
           }
     WHERE id=? AND machine_id=? AND machine_epoch=? AND state=? AND deadline_ms>max(?,${sqliteCurrentTimeMs})
     AND (${material})=? AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=?)
-    AND (json_extract(intent_json,'$.vmSetupId') IS NULL OR EXISTS(
-      SELECT 1 FROM operations setup WHERE setup.id=json_extract(operations.intent_json,'$.vmSetupId')
-        AND setup.kind='host_vm_engine_setup' AND setup.machine_id=operations.machine_id
-        AND json_extract(setup.result_json,'$.phase')='restart_required'
-        AND json_extract(setup.result_json,'$.provider')='hyperv'
-        AND json_extract(setup.intent_json,'$.enrollmentId')=?
+    AND (json_extract(intent_json,'$.vmEngineOperationId') IS NULL OR EXISTS(
+      SELECT 1 FROM operations engine WHERE engine.id=json_extract(operations.intent_json,'$.vmEngineOperationId')
+        AND json_extract(engine.intent_json,'$.enrollmentId')=?
+        AND ((engine.kind='host_vm_engine_setup' AND engine.machine_id=operations.machine_id
+          AND json_extract(engine.result_json,'$.provider')='hyperv'
+          AND json_extract(engine.result_json,'$.phase')='restart_required')
+          OR (engine.kind='node.engine_retire' AND json_extract(engine.intent_json,'$.action')='uninstall'
+          AND json_extract(engine.intent_json,'$.provider')='hyperv'
+          AND json_extract(engine.result_json,'$.phase')='waiting_for_restart'
+          AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=engine.node_id AND n.machine_id=operations.machine_id)))
     ))
     AND (json_extract(intent_json,'$.origin')<>'demand' OR ${wakeDemandSql})`,
           params: [
@@ -397,7 +401,7 @@ export class SQLiteEnergyStore implements HostPowerStore {
     accepted: boolean,
   ): Promise<void> {
     const wake = op.intent.action === "wake";
-    const deadline = op.intent.vmSetupId
+    const deadline = op.intent.vmEngineOperationId
       ? now + vmSetupRebootObservationMs
       : op.deadline;
     const statements: import("../protocol.js").Statement[] = [

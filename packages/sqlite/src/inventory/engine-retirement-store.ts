@@ -14,6 +14,7 @@ import {
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { z } from "zod";
 import type { Storage } from "../index.js";
+import { saveVmRestart } from "../maintenance/power-operation.js";
 
 export const engineRetirementKind = "node.engine_retire";
 const target = "engine-retirement:";
@@ -177,6 +178,7 @@ export class SQLiteEngineRetirementStore implements EngineRetirementStore {
           intent_json,result_json,next_check_at_ms,created_at_ms,updated_at_ms)
           SELECT ?,n.id,i.controller_epoch,?,'retire-engine',?,?,json_patch(json_object(
              'actor',?,'engineId',ri.native_id,'connectionId',pc.id,'enrollmentId',e.id,
+              'restartBoot',CASE WHEN n.backend_kind='hyperv' AND m.usage_mode='dedicated' THEN e.device_boot_id END,
               'provider',n.backend_kind,'installationId',i.installation_id,'managedRuntime',json(
                CASE WHEN r.endpoint_ref='device://'||e.id AND n.backend_kind IN ('hyperv','tart')
                   AND EXISTS(SELECT 1 FROM operations setup WHERE setup.kind='host_vm_engine_setup'
@@ -287,17 +289,21 @@ export class SQLiteEngineRetirementStore implements EngineRetirementStore {
       | "waiting_for_restart"
       | "waiting_for_dependencies",
   ): Promise<void> {
-    await this.db.run(
-      `UPDATE operations SET state='planned',owner_token=NULL,locked_until_ms=NULL,result_json=?,
-       updated_at_ms=?,next_check_at_ms=?,version=version+1 WHERE id=? AND owner_token=?`,
-      [
-        JSON.stringify({ ...receipt, phase }),
-        now,
-        now + 5_000,
-        receipt.id,
-        owner,
-      ],
-    );
+    const sql = `UPDATE operations SET state='planned',owner_token=NULL,locked_until_ms=NULL,result_json=?,
+       updated_at_ms=?,next_check_at_ms=?,version=version+1 WHERE id=? AND owner_token=?
+       AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`;
+    const params = [
+      JSON.stringify({ ...receipt, phase }),
+      now,
+      now + 5_000,
+      receipt.id,
+      owner,
+    ];
+    if (phase === "waiting_for_restart" && receipt.action === "uninstall") {
+      await saveVmRestart(this.db, receipt.id, owner, now, sql, params);
+      return;
+    }
+    await this.db.run(sql, params);
   }
 
   async finish(

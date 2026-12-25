@@ -132,7 +132,7 @@ export function MachineEnginesPanel({
     return run(row.id, () => inventory.prepareVmEngine(machineId));
   }
 
-  function restartForSetup(id: string) {
+  function restartForEngine(id: string) {
     const shared = usageMode === "shared";
     if (
       shared &&
@@ -269,7 +269,7 @@ export function MachineEnginesPanel({
             type="button"
             className="secondary-button"
             disabled={!connected || !!busy}
-            onClick={() => void restartForSetup(pendingRestart.id)}
+            onClick={() => void restartForEngine(pendingRestart.id)}
           >
             重启
           </button>
@@ -294,6 +294,19 @@ export function MachineEnginesPanel({
                     </span>
                     {row.scope === "runtime" ? (
                       <span className="muted">运行作用域</span>
+                    ) : null}
+                    {row.provider === "hyperv" &&
+                    row.retirement?.phase === "waiting_for_restart" ? (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={!connected || !!busy}
+                        onClick={() =>
+                          void restartForEngine(row.retirement!.id)
+                        }
+                      >
+                        重启
+                      </button>
                     ) : null}
                     {row.canAdopt &&
                     (row.provider !== "docker" || row.nativeId) &&

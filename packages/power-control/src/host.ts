@@ -353,7 +353,7 @@ export class HostPower
      * Builds capabilities and policy status from one snapshot.
      * @param snapshot - Current host facts and wake plan.
      * @param dispatch - Whether a claimed operation is being checked.
-     * @param confirmedRestart - Explicit administrator confirmation for this shared host installation.
+     * @param confirmedRestart - Explicit administrator confirmation for this shared host engine operation.
      * @returns Current capabilities and policy state.
      */
     private describe(snapshot: EnergySnapshot, dispatch: boolean = false, confirmedRestart: boolean = false): DevicePowerView
@@ -415,14 +415,14 @@ export class HostPower
      * @param machineId - Machine identity.
      * @param action - Requested power action.
      * @param expectedBindingId - Supply binding observed by the caller.
-     * @param vmSetupId - Pending installation whose restart the administrator confirmed.
+     * @param vmEngineOperationId - Pending VM engine operation whose restart the administrator confirmed.
      * @returns Operation receipt.
      */
     public async request(
         machineId: string,
         action: DevicePowerAction,
         expectedBindingId?: string | null,
-        vmSetupId?: string,
+        vmEngineOperationId?: string,
     ): Promise<DevicePowerReceipt>
     {
         const snapshot: EnergySnapshot = await this.store.read(machineId, this.now());
@@ -433,11 +433,11 @@ export class HostPower
         {
             throw new ApplicationError("conflict");
         }
-        if (vmSetupId && (action !== "restart" || snapshot.usage !== "shared"))
+        if (vmEngineOperationId && (action !== "restart" || snapshot.usage !== "shared"))
         {
             throw new ApplicationError("conflict");
         }
-        if (!this.describe(snapshot, false, !!vmSetupId)[action])
+        if (!this.describe(snapshot, false, !!vmEngineOperationId)[action])
         {
             throw new ApplicationError("conflict");
         }
@@ -448,7 +448,7 @@ export class HostPower
         this.submitting.add(machineId);
         try
         {
-            const id: string = await this.store.begin(snapshot, action, "manual", vmSetupId);
+            const id: string = await this.store.begin(snapshot, action, "manual", vmEngineOperationId);
             const op: EnergyOperation | undefined = await this.store.operation(id, this.now());
             if (!op)
             {
@@ -508,7 +508,7 @@ export class HostPower
                     {
                         await this.store.finish(op, "cancelled", snapshot.now);
                     }
-                    else if (op.intent.origin === "vm_setup" &&
+                    else if (op.intent.origin === "vm_engine" &&
                         snapshot.enrollment &&
                         (!snapshot.online || this.channels.commandState(snapshot.enrollment, [command]) === "offline"))
                     {
@@ -606,7 +606,7 @@ export class HostPower
         {
             let snapshot: EnergySnapshot = await this.store.read(op.machineId, this.now());
             const confirmedRestart: boolean = origin === "manual" && action === "restart" &&
-                !!op.intent.vmSetupId && snapshot.usage === "shared" && snapshot.boot === op.intent.boot;
+                !!op.intent.vmEngineOperationId && snapshot.usage === "shared" && snapshot.boot === op.intent.boot;
             const view: DevicePowerView | null = snapshot.retired
                 ? null
                 : this.describe(snapshot, true, confirmedRestart);
@@ -614,8 +614,8 @@ export class HostPower
                 !view?.[action] ||
                 snapshot.transition !== op.id ||
                 op.deadline <= snapshot.now ||
-                (origin === "manual" && !!op.intent.vmSetupId && !confirmedRestart) ||
-                (origin === "vm_setup" &&
+                (origin === "manual" && !!op.intent.vmEngineOperationId && !confirmedRestart) ||
+                (origin === "vm_engine" &&
                     (snapshot.usage !== "dedicated" ||
                         snapshot.boot !== op.intent.boot ||
                         snapshot.allocations > 0 ||
@@ -892,7 +892,7 @@ export class HostPower
             {
                 request: {
                     action,
-                    ...(snapshot.usage === "shared" && !op.intent.vmSetupId ? { requireVacant: true } : {}),
+                    ...(snapshot.usage === "shared" && !op.intent.vmEngineOperationId ? { requireVacant: true } : {}),
                 },
                 maxBytes: 256,
                 decode: (value: unknown): DevicePowerReceipt =>

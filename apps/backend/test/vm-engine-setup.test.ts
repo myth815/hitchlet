@@ -422,7 +422,7 @@ it.each([
         expect((await energy.read(machine, now)).transition).toBeNull();
         expect(
           await storage.all(
-            "SELECT state, json_extract(intent_json,'$.vmSetupId') AS setup FROM operations WHERE kind='environment.power' AND machine_id=?",
+            "SELECT state, json_extract(intent_json,'$.vmEngineOperationId') AS setup FROM operations WHERE kind='environment.power' AND machine_id=?",
             [machine],
           ),
         ).toEqual([{ state: "succeeded", setup: installation?.id }]);
@@ -700,7 +700,11 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
       () => now,
       setup,
     );
-    await retired.start(nodeId, users.adminId, "uninstall");
+    await storage.run(
+      "UPDATE host_enrollments SET device_boot_id=?, device_last_seen_at_ms=? WHERE id=?",
+      [randomUUID(), now, enrollment],
+    );
+    const removal = await retired.start(nodeId, users.adminId, "uninstall");
     await storage.run(
       "UPDATE allocations SET desired_state='absent',observed_state='absent',cleanup_status='complete' WHERE id IN(?,?)",
       [backingAllocation, guestAllocation],
@@ -718,6 +722,38 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
     expect(await retired.read(nodeId)).toMatchObject({
       phase: "waiting_for_restart",
     });
+    const energy = new SQLiteEnergyStore(storage);
+    const power = new DevicePower(
+      energy,
+      channels,
+      new SmartPlugs(energy.plugs, [], undefined, () => now),
+      () => now,
+    );
+    vi.spyOn(channels, "commandState").mockReturnValue("ready");
+    const restart = vi.fn();
+    vi.mocked(channels.call).mockImplementationOnce(
+      async (_target, command, _signal, options) => {
+        expect(command(randomUUID()).type).toBe("device.power");
+        restart(options.request);
+        return options.decode({ action: "restart", state: "accepted" });
+      },
+    );
+    await power.tick();
+    expect(restart).toHaveBeenCalledExactlyOnceWith({ action: "restart" });
+    now += 5_001;
+    await retired.reconcile();
+    await power.tick();
+    expect(
+      await storage.all(
+        "SELECT json_extract(intent_json,'$.vmEngineOperationId') AS operation FROM operations WHERE kind='environment.power' AND machine_id=?",
+        [machine],
+      ),
+    ).toEqual([{ operation: removal.id }]);
+    await storage.run(
+      "UPDATE host_enrollments SET device_boot_id=?, device_last_seen_at_ms=? WHERE id=?",
+      [randomUUID(), now, enrollment],
+    );
+    await power.tick();
     now += 5_001;
     removalNeedsRestart = false;
     await retired.reconcile();

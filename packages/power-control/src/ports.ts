@@ -116,9 +116,9 @@ export interface PowerIntent
     /** Requested power action. */
     action: DevicePowerAction;
     /** Caller or policy that initiated the action. */
-    origin: "manual" | "energy" | "demand" | "vm_setup";
-    /** Installation operation that requested a normal restart. */
-    vmSetupId?: string;
+    origin: "manual" | "energy" | "demand" | "vm_engine";
+    /** VM engine operation that requested a normal restart. */
+    vmEngineOperationId?: string;
     /** Last observed boot identity. */
     boot?: string | null;
     /** Original supply binding identity. */
@@ -217,10 +217,10 @@ export interface HostPowerStore
      * @param s - Original host snapshot.
      * @param action - Requested power action.
      * @param origin - Caller or policy that initiated the action.
-    * @param vmSetupId - Pending installation confirmed by the administrator.
+    * @param vmEngineOperationId - Pending VM engine operation confirmed by the administrator.
      * @returns Durable operation identity.
      */
-    begin(s: EnergySnapshot, action: DevicePowerAction, origin: "manual" | "energy", vmSetupId?: string): Promise<string>;
+    begin(s: EnergySnapshot, action: DevicePowerAction, origin: "manual" | "energy", vmEngineOperationId?: string): Promise<string>;
     /**
      * Read a durable power intent.
      * @param id - Identity under examination.
