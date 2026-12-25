@@ -10,7 +10,6 @@ import {
   type ManagementUI,
 } from "./ManagementUI.js";
 import { phaseLabel, dateLabel, cleanupLabel } from "./format.js";
-import { DailyNodeActions } from "./DailyNodeActions.js";
 import {
   followWorkspaceLink,
   workspaceHref,
@@ -179,14 +178,6 @@ export function ManagementTickets({
     <section aria-label="管理Ticket">
       <h3>授权范围内的 Ticket</h3>
       {detail.error ? <p role="alert">{detail.error}</p> : null}
-      {!workspace ? (
-        <DailyNodeActions
-          client={client}
-          principal={principal}
-          disabled={disabled}
-          action={action}
-        />
-      ) : null}
       <Observation at={snapshot.at} error={snapshot.error} />
       <details className="admin-card">
         <summary>原操作与告警（最近200项；按授权范围）</summary>

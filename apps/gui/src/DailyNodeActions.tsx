@@ -1,123 +1,229 @@
 import React from "react";
-import {
-  Observation,
-  useManagementRead,
-  type ManagementUI,
-} from "./ManagementUI.js";
+import { useManagementRead, type ManagementUI } from "./ManagementUI.js";
 
-/** Daily operations use the safe actor directory, including current Node CAS. Registration remains full administrator only. */
+export type FocusedNode = {
+  id: string;
+  kind: "docker-engine" | "virtual-machine-engine";
+  status: string;
+  hostEnabled: boolean;
+  canAdmit: boolean;
+};
+
+const admissionLabels = {
+  enabled: "已开启",
+  draining: "已暂停",
+  disabled: "已暂停",
+};
+
+/** Use the current authorized catalogue version for each admission change. */
 export function DailyNodeActions({
   client,
   disabled,
   action,
-  focusedNodeId,
+  focused,
   onAdmissionChanged,
 }: ManagementUI & {
-  focusedNodeId?: string;
+  focused?: FocusedNode | undefined;
   onAdmissionChanged?: (() => Promise<void>) | undefined;
 }) {
-  const load = React.useCallback(() => client.catalog(), [client]),
-    snapshot = useManagementRead(load);
-  const [choice, setNode] = React.useState(""),
-    [artifactId, setArtifact] = React.useState(""),
-    [reason, setReason] = React.useState("");
-  const nodeId = focusedNodeId ?? choice;
-  const node = snapshot.data?.nodes.find((n) => n.id === nodeId);
-  return (
-    <details className="admin-card" open={focusedNodeId ? true : undefined}>
-      <summary>授权 Node 排空、恢复与预热</summary>
-      <Observation at={snapshot.at} error={snapshot.error} />
-      {focusedNodeId ? (
-        <p>
-          {node
-            ? `${node.name} · ${node.admission}`
-            : "该节点未出现在当前授权目录。"}
-        </p>
-      ) : (
+  const load = React.useCallback(() => client.catalog(), [client]);
+  const snapshot = useManagementRead(load);
+  const [choice, setNode] = React.useState("");
+  const [artifactId, setArtifact] = React.useState("");
+  const [reason, setReason] = React.useState("");
+  const [editing, setEditing] = React.useState(false);
+  const nodeId = focused?.id ?? choice;
+  const node = snapshot.data?.nodes.find((item) => item.id === nodeId);
+  const blocked = disabled || !!snapshot.error;
+  const pause = node?.admission === "enabled";
+  const actionLabel = pause ? "暂停接单" : "恢复接单";
+  const artifacts =
+    node &&
+    pause &&
+    (!focused || (focused.kind === "docker-engine" && focused.hostEnabled))
+      ? (snapshot.data?.versions.flatMap((version) =>
+          version.platforms
+            .filter(
+              (platform) =>
+                platform.kind === "container" &&
+                platform.architecture === node.architecture,
+            )
+            .map((platform) => ({
+              id: platform.artifactId,
+              label:
+                version.imageName +
+                " / " +
+                version.version +
+                " · " +
+                platform.digest.slice(7, 19),
+            })),
+        ) ?? [])
+      : [];
+
+  function reset() {
+    setEditing(false);
+    setReason("");
+    setArtifact("");
+  }
+
+  async function updateAdmission() {
+    if (!node || !reason.trim() || blocked || node.admission === "disabled")
+      return;
+    const ok = await action(actionLabel + " " + node.id, (key) =>
+      client.admin.management.admission(
+        "nodes",
+        node.id,
+        {
+          expectedVersion: node.version,
+          admission: pause ? "draining" : "enabled",
+          reason: reason.trim(),
+        },
+        key,
+      ),
+    );
+    if (ok) {
+      reset();
+      await Promise.all([snapshot.refresh(), onAdmissionChanged?.()]);
+    }
+  }
+
+  const controls = (
+    <>
+      {snapshot.error ? <p role="alert">{snapshot.error}</p> : null}
+      {!focused ? (
         <label>
-          Node
-          <select value={nodeId} onChange={(e) => setNode(e.target.value)}>
-            <option value="">选择授权 Node</option>
-            {snapshot.data?.nodes.map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.machineName}/{n.name} · {n.admission}/{n.health} · v
-                {n.version}
+          引擎
+          <select
+            value={nodeId}
+            onChange={(event) => {
+              setNode(event.target.value);
+              reset();
+            }}
+          >
+            <option value="">选择引擎</option>
+            {snapshot.data?.nodes.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.machineName} / {item.name} ·{" "}
+                {admissionLabels[item.admission]}
               </option>
             ))}
           </select>
         </label>
-      )}
-      <label>
-        理由
-        <input
-          value={reason}
-          onChange={(e) => setReason(e.target.value)}
-          maxLength={500}
-        />
-      </label>
-      {(["draining", "enabled"] as const).map((admission) => (
-        <button
-          key={admission}
-          disabled={
-            disabled ||
-            !!snapshot.error ||
-            !node ||
-            !reason.trim() ||
-            node.admission === admission ||
-            node.admission === "disabled"
-          }
-          onClick={() => {
-            if (node)
-              void action(`日常Node准入 ${node.id}`, (key) =>
-                client.admin.management.admission(
-                  "nodes",
-                  node.id,
-                  { expectedVersion: node.version, admission, reason },
-                  key,
-                ),
-              ).then((ok) => {
-                if (ok) {
-                  void snapshot.refresh();
-                  void onAdmissionChanged?.();
-                }
-              });
-          }}
-        >
-          {admission === "draining"
-            ? "排空：阻止新申请"
-            : "恢复已有取证的排空节点"}
-        </button>
-      ))}
-      <label>
-        已发布精确制品
-        <select
-          value={artifactId}
-          onChange={(e) => setArtifact(e.target.value)}
-        >
-          <option value="">选择已授权制品</option>
-          {snapshot.data?.versions.flatMap((v) =>
-            v.platforms.map((p) => (
-              <option value={p.artifactId} key={p.artifactId}>
-                {v.imageName}/{v.version} · {p.architecture} · {p.digest}
-              </option>
-            )),
+      ) : null}
+      {node ? (
+        <>
+          {focused ? (
+            <dl className="workbench-facts">
+              <div>
+                <dt>引擎状态</dt>
+                <dd>{focused.status}</dd>
+              </div>
+              <div>
+                <dt>接单状态</dt>
+                <dd>{focused.canAdmit ? "可接单" : "暂停接单"}</dd>
+              </div>
+            </dl>
+          ) : null}
+          {node.admission === "disabled" ? (
+            <p className="muted">完成引擎能力验证后可接单。</p>
+          ) : (
+            <>
+              {focused && !focused.hostEnabled ? (
+                <p className="muted">设备已暂停接单。</p>
+              ) : null}
+              {editing ? (
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void updateAdmission();
+                  }}
+                >
+                  <label>
+                    {actionLabel}原因
+                    <input
+                      value={reason}
+                      onChange={(event) => setReason(event.target.value)}
+                      maxLength={500}
+                      required
+                    />
+                  </label>
+                  <div className="workbench-toolbar">
+                    <button
+                      className="primary-button"
+                      type="submit"
+                      disabled={blocked || !reason.trim()}
+                    >
+                      确认{actionLabel}
+                    </button>
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      onClick={reset}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={blocked}
+                  onClick={() => setEditing(true)}
+                >
+                  {actionLabel}
+                </button>
+              )}
+            </>
           )}
-        </select>
-      </label>
-      <button
-        disabled={disabled || !!snapshot.error || !node || !artifactId}
-        onClick={() =>
-          void action(`日常缓存预热 ${nodeId} ${artifactId}`, (key) =>
-            client.admin.inventory.prewarm(nodeId, artifactId, key),
-          )
-        }
-      >
-        预热精确制品
-      </button>
-      <p>
-        准入恢复不生成能力证明；disabled Node 需要可信取证。预热受理不等于缓存
-        ready，原操作见下面操作列表。viewer不能写入，operator始终由服务端复核Node范围。
-      </p>
+          {artifacts.length ? (
+            <div className="workbench-section">
+              <label>
+                镜像预热
+                <select
+                  value={artifactId}
+                  onChange={(event) => setArtifact(event.target.value)}
+                >
+                  <option value="">选择已发布镜像</option>
+                  {artifacts.map((artifact) => (
+                    <option value={artifact.id} key={artifact.id}>
+                      {artifact.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={
+                  blocked ||
+                  !artifacts.some((artifact) => artifact.id === artifactId)
+                }
+                onClick={() =>
+                  void action("镜像预热 " + nodeId + " " + artifactId, (key) =>
+                    client.admin.inventory.prewarm(nodeId, artifactId, key),
+                  )
+                }
+              >
+                预热镜像
+              </button>
+            </div>
+          ) : null}
+        </>
+      ) : nodeId && !snapshot.error ? (
+        <p className="muted" role="status">
+          {snapshot.data ? "当前账号无法管理此引擎。" : "正在读取引擎配置…"}
+        </p>
+      ) : null}
+    </>
+  );
+
+  return focused ? (
+    <div className="engine-maintenance">{controls}</div>
+  ) : (
+    <details className="admin-card">
+      <summary>引擎接单与镜像预热</summary>
+      {controls}
     </details>
   );
 }

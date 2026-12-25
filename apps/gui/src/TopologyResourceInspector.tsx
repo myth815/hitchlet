@@ -50,6 +50,18 @@ import {
 
 type ResourceSelection = Extract<TopologyEntry, { claimed: unknown }>;
 
+export type NodeActions = (
+  nodeId: string,
+  refresh: () => Promise<void>,
+  connected: boolean,
+  context: {
+    kind: "docker-engine" | "virtual-machine-engine";
+    status: string;
+    hostEnabled: boolean;
+    canAdmit: boolean;
+  },
+) => React.ReactNode;
+
 interface TopologyResourceInspectorProps {
   readonly client: HitchletClient;
   readonly machine: TopologyMachine;
@@ -65,13 +77,7 @@ interface TopologyResourceInspectorProps {
   readonly onUnauthorized: (error: ComputeClientError) => void;
   readonly onClose: () => void;
   readonly onEngineRegistered: () => void;
-  readonly nodeActions?:
-    | ((
-        nodeId: string,
-        refresh: () => Promise<void>,
-        connected: boolean,
-      ) => React.ReactNode)
-    | undefined;
+  readonly nodeActions?: NodeActions | undefined;
 }
 
 /**
@@ -506,8 +512,16 @@ export function TopologyResourceInspector({
                   </dl>
                 ) : null}
                 {engineEnvironmentLinks()}
-                {isSelectedEngine && node
-                  ? nodeActions?.(node.id, refreshTopology, connected)
+                {isSelectedEngine && node && engine
+                  ? nodeActions?.(node.id, refreshTopology, connected, {
+                      kind: engine.kind,
+                      status: resourceNodeStatusLabel(
+                        selection.status,
+                        connected,
+                      ),
+                      hostEnabled: machine.admission === "enabled",
+                      canAdmit: node.canAdmit,
+                    })
                   : null}
                 {canWrite &&
                 isSelectedEngine &&

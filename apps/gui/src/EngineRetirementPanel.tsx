@@ -58,7 +58,7 @@ export function EngineRetirementPanel({
   if (!retirement && (!verified || state.at === null)) return null;
   return (
     <section className="workbench-section" aria-label="引擎退役">
-      <h3>引擎退役</h3>
+      <h3>托管管理</h3>
       {retirement?.phase === "draining" ? (
         <p role="status">
           已停止接单，等待 {retirement.pendingAllocations} 项环境归还。
@@ -73,24 +73,29 @@ export function EngineRetirementPanel({
         <p role="status">{resultLabels[retirement.disposition]}。</p>
       ) : confirm ? (
         <>
-          <p>停止这个引擎接单，等现有环境归还后解除接入。设备仍可使用。</p>
-          <button
-            type="button"
-            disabled={busy || !connected}
-            onClick={() => void retire()}
-          >
-            确认解除托管
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setConfirm(false)}
-          >
-            取消
-          </button>
+          <p>引擎将暂停接单，现有环境归还后解除托管。</p>
+          <div className="workbench-toolbar">
+            <button
+              className="danger-button"
+              type="button"
+              disabled={busy || !connected}
+              onClick={() => void retire()}
+            >
+              确认解除托管
+            </button>
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirm(false)}
+            >
+              取消
+            </button>
+          </div>
         </>
       ) : (
         <button
+          className="secondary-button"
           type="button"
           disabled={!connected || busy}
           onClick={() => setConfirm(true)}

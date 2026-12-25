@@ -41,6 +41,7 @@ import { InspectorSections, ResourceInspector } from "./ResourceInspector.js";
 import {
   PlatformCapacity,
   TopologyResourceInspector,
+  type NodeActions,
 } from "./TopologyResourceInspector.js";
 import {
   Observation,
@@ -756,11 +757,7 @@ export function TopologyWorkspace({
   refreshRevision: number;
   onUnauthorized: (error: ComputeClientError) => void;
   rootActions?: (connected: boolean) => React.ReactNode;
-  nodeActions?: (
-    nodeId: string,
-    onTopologyRefresh: () => Promise<void>,
-    connected: boolean,
-  ) => React.ReactNode;
+  nodeActions?: NodeActions;
 }) {
   const load = React.useCallback(
     () =>

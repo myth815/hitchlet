@@ -17,7 +17,7 @@ import {
   ManagementTickets,
   type ManagedTicketWorkspace,
 } from "./ManagementTickets.js";
-import { DailyNodeActions } from "./DailyNodeActions.js";
+import { DailyNodeActions, type FocusedNode } from "./DailyNodeActions.js";
 import { InventorySetup } from "./InventorySetup.js";
 import { ProfileSetup } from "./ProfileSetup.js";
 import { ConsumerSetup } from "./ConsumerSetup.js";
@@ -92,7 +92,7 @@ export function ManagementConsole({
   onCredentialIssued: (token: string) => void;
   connected?: boolean;
   ticketWorkspace?: ManagedTicketWorkspace;
-  nodeOperationsFor?: string;
+  nodeOperationsFor?: FocusedNode;
   resourceInspector?: boolean;
   initialArtifactSource?: boolean;
   onNodeAdmissionChanged?: () => Promise<void>;
@@ -481,10 +481,10 @@ export function ManagementConsole({
           </p>
         </div>
       ))}
-      {nodeOperationsFor ? (
+      {nodeOperationsFor || (!ticketWorkspace && tab === "tickets") ? (
         <DailyNodeActions
           {...ui}
-          focusedNodeId={nodeOperationsFor}
+          focused={nodeOperationsFor}
           onAdmissionChanged={onNodeAdmissionChanged}
         />
       ) : null}
