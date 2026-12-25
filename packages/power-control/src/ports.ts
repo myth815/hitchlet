@@ -217,9 +217,10 @@ export interface HostPowerStore
      * @param s - Original host snapshot.
      * @param action - Requested power action.
      * @param origin - Caller or policy that initiated the action.
+    * @param vmSetupId - Pending installation confirmed by the administrator.
      * @returns Durable operation identity.
      */
-    begin(s: EnergySnapshot, action: DevicePowerAction, origin: "manual" | "energy"): Promise<string>;
+    begin(s: EnergySnapshot, action: DevicePowerAction, origin: "manual" | "energy", vmSetupId?: string): Promise<string>;
     /**
      * Read a durable power intent.
      * @param id - Identity under examination.

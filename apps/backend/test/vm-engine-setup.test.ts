@@ -321,7 +321,10 @@ it.each([
         },
         "Windows",
         now,
-        { bootId: randomUUID(), presence: "absent" },
+        {
+          bootId: randomUUID(),
+          presence: scenario === "shared" ? "present" : "absent",
+        },
       );
       if (state.type !== "state" || !enrollmentId)
         throw new Error("Enrollment failed");
@@ -394,6 +397,20 @@ it.each([
       await setup.reconcile();
       await power.tick();
       expect(restart).toHaveBeenCalledTimes(restarts);
+      if (scenario === "shared") {
+        expect((await power.view(machine)).protection).toBe("occupied");
+        await expect(power.request(machine, "restart")).rejects.toMatchObject({
+          code: "conflict",
+        });
+        await expect(
+          power.request(machine, "restart", undefined, randomUUID()),
+        ).resolves.toMatchObject({ state: "rejected" });
+        expect(restart).not.toHaveBeenCalled();
+        await expect(
+          power.request(machine, "restart", undefined, installation!.id),
+        ).resolves.toMatchObject({ state: "accepted" });
+        expect(restart).toHaveBeenCalledExactlyOnceWith({ action: "restart" });
+      }
       if (restarts) {
         expect(restart).toHaveBeenCalledWith({ action: "restart" });
         // Windows Server can stay offline for longer than a normal power cycle.

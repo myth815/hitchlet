@@ -224,12 +224,14 @@ export class SQLiteEnergyStore implements HostPowerStore {
     s: EnergySnapshot,
     action: DevicePowerAction,
     origin: "manual" | "energy",
+    vmSetupId?: string,
   ): Promise<string> {
     const id = randomUUID();
     const intent: PowerIntent = {
       action,
       origin,
       boot: s.boot,
+      ...(vmSetupId ? { vmSetupId } : {}),
       ...(usesExternalSupply(action)
         ? { bindingId: s.binding?.id ?? null }
         : {}),
@@ -325,10 +327,11 @@ export class SQLiteEnergyStore implements HostPowerStore {
           }
     WHERE id=? AND machine_id=? AND machine_epoch=? AND state=? AND deadline_ms>max(?,${sqliteCurrentTimeMs})
     AND (${material})=? AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=?)
-    AND (json_extract(intent_json,'$.origin')<>'vm_setup' OR EXISTS(
+    AND (json_extract(intent_json,'$.vmSetupId') IS NULL OR EXISTS(
       SELECT 1 FROM operations setup WHERE setup.id=json_extract(operations.intent_json,'$.vmSetupId')
         AND setup.kind='host_vm_engine_setup' AND setup.machine_id=operations.machine_id
         AND json_extract(setup.result_json,'$.phase')='restart_required'
+        AND json_extract(setup.result_json,'$.provider')='hyperv'
         AND json_extract(setup.intent_json,'$.enrollmentId')=?
     ))
     AND (json_extract(intent_json,'$.origin')<>'demand' OR ${wakeDemandSql})`,
@@ -394,10 +397,9 @@ export class SQLiteEnergyStore implements HostPowerStore {
     accepted: boolean,
   ): Promise<void> {
     const wake = op.intent.action === "wake";
-    const deadline =
-      op.intent.origin === "vm_setup"
-        ? now + vmSetupRebootObservationMs
-        : op.deadline;
+    const deadline = op.intent.vmSetupId
+      ? now + vmSetupRebootObservationMs
+      : op.deadline;
     const statements: import("../protocol.js").Statement[] = [
       {
         kind: "run",

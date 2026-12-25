@@ -12,6 +12,70 @@ const connectionId = "00000000-0000-4000-8000-000000000002";
 const nodeId = "00000000-0000-4000-8000-000000000003";
 const operationId = "00000000-0000-4000-8000-000000000004";
 
+it("requires the administrator to choose when to restart a shared Hyper-V host", async () => {
+  const client = new HitchletClient("http://fixture.invalid", {
+    auth: { kind: "bearer", token: "fixture" },
+  });
+  const inventory = client.admin.inventory;
+  vi.spyOn(inventory, "machineEngines").mockResolvedValue({
+    installOptions: [],
+    instances: [],
+    docker: { operation: null },
+    vm: {
+      operation: {
+        id: operationId,
+        provider: "hyperv",
+        phase: "restart_required",
+        ownership: "managed",
+        nodeId: null,
+        issue: null,
+      },
+    },
+  });
+  const request = vi
+    .spyOn(inventory, "requestDevicePower")
+    .mockResolvedValue({ action: "restart", state: "accepted" });
+  const confirm = vi
+    .spyOn(window, "confirm")
+    .mockReturnValueOnce(false)
+    .mockReturnValueOnce(true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <MachineEnginesPanel
+          client={client}
+          machineId={machineId}
+          usageMode="shared"
+          connected
+          navigate={vi.fn()}
+          onChanged={vi.fn()}
+          allowVmSetup
+          vmTransport={null}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("等待重启可用");
+    const button = [...host.querySelectorAll("button")].find(
+      (item) => item.textContent === "重启",
+    )!;
+    await act(async () => button.click());
+    expect(request).not.toHaveBeenCalled();
+    await act(async () => button.click());
+    expect(request).toHaveBeenCalledExactlyOnceWith(
+      machineId,
+      "restart",
+      "machines",
+      undefined,
+      operationId,
+    );
+  } finally {
+    confirm.mockRestore();
+    await act(async () => root.unmount());
+  }
+});
+
 it("dispatches adoption by engine family and skips Docker rows without native identity", async () => {
   const client = new HitchletClient("http://fixture.invalid", {
     auth: { kind: "bearer", token: "fixture" },

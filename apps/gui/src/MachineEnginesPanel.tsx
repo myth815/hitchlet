@@ -100,6 +100,7 @@ export function MachineEnginesPanel({
     ) ?? [];
   const dockerOperation = family === "docker" ? view?.docker.operation : null;
   const vmOperation = family === "vm" ? view?.vm.operation : null;
+  const pendingRestart = view?.vm.operation;
   const installing =
     (dockerOperation?.phase === "running" &&
       dockerOperation.issue !== "docker_desktop_needs_start") ||
@@ -129,6 +130,27 @@ export function MachineEnginesPanel({
       );
     }
     return run(row.id, () => inventory.prepareVmEngine(machineId));
+  }
+
+  function restartForSetup(id: string) {
+    const shared = usageMode === "shared";
+    if (
+      shared &&
+      !window.confirm(
+        "确认现在重启这台共享设备？已登录用户的会话会中断，请先保存工作。",
+      )
+    )
+      return;
+    return run(id, async () => {
+      const result = await inventory.requestDevicePower(
+        machineId,
+        "restart",
+        "machines",
+        undefined,
+        shared ? id : undefined,
+      );
+      if (result.state !== "accepted") setError("Windows 未接受重启请求。");
+    });
   }
 
   function retire(
@@ -187,7 +209,7 @@ export function MachineEnginesPanel({
                   <span className="muted">
                     {usageMode === "dedicated"
                       ? "如需重启，Windows 将自动重启"
-                      : "如需重启，安装将等待手动重启"}
+                      : "如需重启，由管理员确认重启时间"}
                   </span>
                 ) : null}
                 {option.status === "available" ? (
@@ -217,9 +239,6 @@ export function MachineEnginesPanel({
         )
       ) : null}
       {installing ? <p role="status">正在准备引擎…</p> : null}
-      {vmOperation?.phase === "restart_required" ? (
-        <p role="status">等待 Windows 重启，设备回连后继续。</p>
-      ) : null}
       {vmOperation?.issue === "artifact_unavailable" ? (
         <p role="status">等待运行时制品可用。</p>
       ) : null}
@@ -241,6 +260,20 @@ export function MachineEnginesPanel({
       ) : null}
       {error || state.error ? (
         <p role="alert">{error || "无法读取引擎清单。"}</p>
+      ) : null}
+      {pendingRestart?.phase === "restart_required" ? (
+        <div className="workbench-toolbar">
+          <strong>Hyper-V</strong>
+          <span role="status">等待重启可用</span>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={!connected || !!busy}
+            onClick={() => void restartForSetup(pendingRestart.id)}
+          >
+            重启
+          </button>
+        </div>
       ) : null}
       <div aria-label={family === "docker" ? "Docker Engine" : "VM Engine"}>
         {rows.length ? (
@@ -340,7 +373,7 @@ export function MachineEnginesPanel({
               );
             })}
           </ul>
-        ) : view ? (
+        ) : view && vmOperation?.phase !== "restart_required" ? (
           <p className="muted">暂无发现或已接管的引擎。</p>
         ) : null}
       </div>

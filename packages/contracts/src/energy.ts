@@ -95,6 +95,7 @@ export const InstancePowerRequestSchema = z
   .strict();
 export const DevicePowerRequestSchema = InstancePowerRequestSchema.extend({
   expectedBindingId: z.uuid().nullable().optional(),
+  vmSetupId: z.uuid().optional(),
   action: InstancePowerActionSchema.or(z.literal("restorePower")),
 });
 export type DevicePowerAction = z.infer<
@@ -102,6 +103,7 @@ export type DevicePowerAction = z.infer<
 >["action"];
 export const DevicePowerReceiptSchema = DevicePowerRequestSchema.omit({
   expectedBindingId: true,
+  vmSetupId: true,
 }).extend({
   state: z.enum(["accepted", "rejected"]),
 });
