@@ -214,6 +214,8 @@ export type ArtifactDisplayMetadata = z.infer<
 /** Catalogue projection with display details from the remote manifest. */
 export const ListedSourceArtifactSchema = SourceArtifactSchema.extend({
   metadata: ArtifactDisplayMetadataSchema.optional(),
+  /** Present only for a VM manifest with a single downloadable payload. */
+  templateFileName: PublishArtifactSchema.shape.fileName.optional(),
 });
 export type ListedSourceArtifact = z.infer<typeof ListedSourceArtifactSchema>;
 

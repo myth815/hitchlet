@@ -151,6 +151,13 @@ export class HyperVTemplateRegistry {
       entry = files.find((f) => f.path === relative(root, config));
     if (!entry || !files.some((f) => f.path.toLowerCase().endsWith(".vhdx")))
       throw Error("Hyper-V export needs config and full VHDX payload");
+    // The existing export digest covers the file tree. For transport the
+    // selected VM must be unambiguous without changing previously sealed IDs.
+    if (
+      (inspectOnly || d.expectedDigest) &&
+      files.filter((f) => f.path.toLowerCase().endsWith(".vmcx")).length !== 1
+    )
+      throw Error("Portable Hyper-V export must identify a single VM config");
     // Operators export a stopped, self-contained VM. External parent disks and
     // running/saved export semantics are not supported by this first recipe.
     const base = {

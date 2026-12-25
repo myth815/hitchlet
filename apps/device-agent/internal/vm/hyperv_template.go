@@ -40,7 +40,8 @@ func TemplateCommand(out io.Writer, operation string, args []string) error {
 		return errors.New("usage: hitchlet template pack <descriptor.json> <template.tar[.gz]> or hitchlet template import <template.tar[.gz]>")
 	}
 	filename := args[len(args)-1]
-	if !strings.HasSuffix(filename, ".tar") && !strings.HasSuffix(filename, ".tar.gz") {
+	extension := strings.ToLower(filepath.Ext(filename))
+	if extension != ".tar" && !strings.HasSuffix(strings.ToLower(filename), ".tar.gz") {
 		return errors.New("expected a .tar or .tar.gz template")
 	}
 	directory := service.StateDirectory()
@@ -126,7 +127,7 @@ func packHyperVTemplate(filename string, descriptor hyperVDescriptor) (err error
 		}
 	}()
 	var stream io.Writer = output
-	if strings.HasSuffix(filename, ".gz") {
+	if strings.EqualFold(filepath.Ext(filename), ".gz") {
 		compressed, err := gzip.NewWriterLevel(output, gzip.BestSpeed)
 		if err != nil {
 			return err
@@ -177,7 +178,7 @@ func importHyperVTemplate(filename, root string, seal func(string, string) (stri
 	}
 	defer input.Close()
 	var stream io.Reader = input
-	if strings.HasSuffix(filename, ".gz") {
+	if strings.EqualFold(filepath.Ext(filename), ".gz") {
 		compressed, err := gzip.NewReader(input)
 		if err != nil {
 			return "", err

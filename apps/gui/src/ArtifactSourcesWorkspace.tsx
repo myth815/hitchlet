@@ -62,6 +62,8 @@ function displayArtifacts(
       item.kind,
       name,
       version || item.reference,
+      // A template download is pinned to one manifest, even across equal versions.
+      item.kind === "vm-template" ? item.digest : null,
     ]);
     let row = rows.get(key);
     if (!row) {
@@ -70,7 +72,7 @@ function displayArtifacts(
         name,
         kind: item.kind,
         version,
-        ...(item.kind === "vm-template"
+        ...(item.kind === "vm-template" && item.templateFileName
           ? {
               download: client.templateDownloadPath(item.sourceId, {
                 repository: item.repository,

@@ -23,8 +23,9 @@ func TestPortableHyperVTemplate(t *testing.T) {
 	}
 	d := hyperVDescriptor{Name: "sample", ExportRoot: source, GuestOS: "linux", Generation: 2, ConfigRelativePath: "Virtual Machines/base.vmcx",
 		ExpectedDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
-	for _, ext := range []string{".tar", ".tar.gz"} {
+	for _, ext := range []string{".tar", ".tar.gz", ".TAR.GZ"} {
 		t.Run(ext, func(t *testing.T) {
+			dir := t.TempDir()
 			archive := filepath.Join(dir, "sample"+ext)
 			if err := packHyperVTemplate(archive, d); err != nil {
 				t.Fatal(err)

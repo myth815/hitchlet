@@ -53,6 +53,36 @@ it("streams every nested export file so changing a VHDX changes content identity
     files.find((f) => f.path.endsWith("vhdx"))?.sha256,
   );
 });
+it("rejects an ambiguous VM config when packing or importing an export", async () => {
+  const r = await root();
+  await writeFile(join(r, "first.vmcx"), "first");
+  await writeFile(join(r, "second.vmcx"), "second");
+  await writeFile(join(r, "disk.vhdx"), "disk");
+  const registry = new HyperVTemplateRegistry(
+    join(r, "registry"),
+    "00000000-0000-4000-8000-000000000001",
+  );
+  const descriptor = {
+    name: "ubuntu",
+    exportRoot: r,
+    configRelativePath: "first.vmcx",
+    guestOs: "linux",
+    generation: 2,
+  } as const;
+  const expectedDigest = hyperVExportDigest(
+    { ...descriptor, template: { ...descriptor, architecture: "amd64" } },
+    await hashHyperVExport(r),
+  );
+  await expect(registry.seal(descriptor, true)).rejects.toThrow("single VM");
+  await expect(
+    registry.seal({
+      ...descriptor,
+      configRelativePath: "second.vmcx",
+      expectedDigest,
+    }),
+  ).rejects.toThrow("single VM");
+  expect(await registry.facts()).toEqual([]);
+});
 it("does not follow links out of an export or report malformed registry as a template", async () => {
   const r = await root();
   await writeFile(join(r, "foreign"), "unrelated");

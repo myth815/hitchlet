@@ -239,6 +239,7 @@ export class ArtifactSources
         const artifacts: ListedSourceArtifact[] = remote.map(({ repository, reference, manifest }: RegistryArtifact): ListedSourceArtifact => ({
             ...sourceArtifact(record.source.id, repository, reference, manifest),
             ...(includeDisplay && manifest.metadata ? { metadata: manifest.metadata } : {}),
+            ...(includeDisplay && manifest.template ? { templateFileName: manifest.template.name } : {}),
         }));
         return { sources: [record.source], artifacts };
     }

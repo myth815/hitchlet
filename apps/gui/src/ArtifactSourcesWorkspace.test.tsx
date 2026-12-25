@@ -18,6 +18,73 @@ const source = {
   hasCredential: true,
 };
 
+it("downloads the selected VM platform by its own manifest digest", async () => {
+  const client = new HitchletClient(window.location.origin, {
+    auth: { kind: "cookie", csrfToken: () => "" },
+  }).artifactSources;
+  const linux: ListedSourceArtifact = {
+    sourceId: "registry",
+    repository: "example/desktop",
+    kind: "vm-template",
+    reference: "linux",
+    digest: `sha256:${"a".repeat(64)}`,
+    sizeBytes: 128,
+    mediaType: "application/vnd.oci.image.manifest.v1+json",
+    templateFileName: "linux.tar",
+    metadata: {
+      name: "desktop",
+      version: "1.0",
+      platforms: [{ os: "linux", architecture: "amd64" }],
+    },
+  };
+  const windows: ListedSourceArtifact = {
+    ...linux,
+    reference: "windows",
+    digest: `sha256:${"b".repeat(64)}`,
+    templateFileName: "windows.tar.gz",
+    metadata: {
+      ...linux.metadata,
+      platforms: [{ os: "windows", architecture: "amd64" }],
+    },
+  };
+  const { templateFileName: _, ...index } = linux;
+  vi.spyOn(client, "listForDisplay").mockResolvedValue({
+    sources: [source],
+    artifacts: [
+      linux,
+      windows,
+      { ...index, reference: "index", digest: `sha256:${"c".repeat(64)}` },
+    ],
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <ArtifactSourcesWorkspace client={client} onUnauthorized={vi.fn()} />,
+      ),
+    );
+    expect(host.querySelectorAll("tbody tr")).toHaveLength(3);
+    expect(host.querySelectorAll("a[download]")).toHaveLength(2);
+    const select = host.querySelector<HTMLSelectElement>(
+      'select[aria-label="筛选操作系统"]',
+    )!;
+    await act(async () => {
+      select.value = "windows";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const links = host.querySelectorAll<HTMLAnchorElement>("a[download]");
+    expect(links).toHaveLength(1);
+    expect(new URL(links[0]!.href).searchParams.get("digest")).toBe(
+      windows.digest,
+    );
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
 it("filters readable artifact details and suppresses registry identifiers", async () => {
   const client = new HitchletClient(window.location.origin, {
     auth: { kind: "cookie", csrfToken: () => "" },
