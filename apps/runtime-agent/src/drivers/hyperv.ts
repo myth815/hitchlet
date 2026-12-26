@@ -84,6 +84,7 @@ const manifestSchema = z
       .object({
         key: z.string().regex(/^[a-f0-9]{64}$/),
         mode: z.enum(["running", "saved"]),
+        hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
       })
       .strict()
       .optional(),
@@ -679,7 +680,11 @@ export class HyperVLocalDriver {
           ? undefined
           : hyperVGuestBootstrapObservationSchema.parse(
               await measureHyperV("guest.inspect", request.vmId, () =>
-                guest.inspect(request, deadlineMs),
+                guest.inspect(
+                  request,
+                  deadlineMs,
+                  m.standby?.hostKeyFingerprint,
+                ),
               ),
             );
         if (Date.now() >= deadlineMs) throw Error("bootstrap_deadline_expired");
@@ -688,14 +693,21 @@ export class HyperVLocalDriver {
           stage = "apply";
           receipt = hyperVGuestBootstrapObservationSchema.parse(
             await measureHyperV("guest.apply", request.vmId, () =>
-              guest.apply(request, deadlineMs),
+              guest.apply(
+                request,
+                deadlineMs,
+                undefined,
+                m.standby?.hostKeyFingerprint,
+              ),
             ),
           );
         }
         if (
           receipt.status !== "applied" ||
           Date.now() >= deadlineMs ||
-          !bootstrapMatches(receipt, request)
+          !bootstrapMatches(receipt, request) ||
+          (m.standby &&
+            receipt.hostKeyFingerprint !== m.standby.hostKeyFingerprint)
         )
           throw Error("bootstrap_receipt_unknown_or_mismatched");
         stage = "confirm";
@@ -1333,11 +1345,25 @@ export class HyperVLocalDriver {
             m.consoleCommands
           )
             throw Error("Windows standby must be an unused, running VM");
-          await this.command({
-            ...this.native(identity, m, "standby"),
-            ...(mode === "saved" ? { saveStandby: true } : {}),
-          });
-          m.standby = { key: this.owner(identity), mode };
+          const prepared = z
+            .object({
+              status: z.literal("prepared"),
+              hostKeyFingerprint: z
+                .string()
+                .regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
+            })
+            .strict()
+            .parse(
+              await this.command({
+                ...this.native(identity, m, "standby"),
+                ...(mode === "saved" ? { saveStandby: true } : {}),
+              }),
+            );
+          m.standby = {
+            key: this.owner(identity),
+            mode,
+            hostKeyFingerprint: prepared.hostKeyFingerprint,
+          };
           await this.store(m);
           await this.standbyLock(slot, async () => {
             if (await this.standbyRecord(slot))

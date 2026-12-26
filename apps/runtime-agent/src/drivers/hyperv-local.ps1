@@ -347,35 +347,24 @@ if($r.action -eq 'standby'){
  $vm=Get-OwnedVm
  if(!$vm -or !$r.windowsFirstBoot -or $vm.State -ne 'Running'){throw 'hyperv_standby_unavailable'}
  $credential=Import-Clixml -LiteralPath (Join-Path $directory '.hitchlet-guest.xml')
- # Wait for the original generalized clone to complete setup. A tenant must
- # never inherit a previous SSH identity, workspace profile or desktop session.
+ $guestProgram=[ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-windows-guest.ps1')))
+ $standbyRequest=@{guestOs='windows';architecture='amd64';account='workspace'}|ConvertTo-Json -Compress
  $until=[datetime]::UtcNow.AddMinutes(5)
  do {
   try {
-   $status=Invoke-Command -VMId $vm.Id -Credential $credential -ErrorAction Stop -ScriptBlock {
-    $ErrorActionPreference='Stop'
-    $image=Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' ImageState
-    if($image -ne 'IMAGE_STATE_COMPLETE'){return 'pending'}
-    if(!(Get-LocalUser -Name workspace).Enabled -or (Get-Service sshd).Status -ne 'Stopped' -or
-       (Get-ChildItem "$env:ProgramData\Hitchlet" -Force) -or
-       @(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue|Where-Object UserName -like '*\workspace').Count){
-     return 'used'
-    }
-    foreach($file in 'Panther\Unattend\Unattend.xml','Panther\Unattend.xml'){
-     $answer=Join-Path $env:SystemRoot $file
-     if(Test-Path -LiteralPath $answer){Remove-Item -LiteralPath $answer -Force}
-    }
-    return 'ready'
-   }
-  } catch {$status='pending'}
-  if($status -eq 'used'){throw 'hyperv_standby_guest_already_used'}
-  if($status -eq 'ready'){break}
+   $result=@(Invoke-Command -VMId $vm.Id -Credential $credential -ErrorAction Stop -ScriptBlock $guestProgram -ArgumentList @('standby',$standbyRequest,30000,'','',$true,''))
+   if($result.Count -ne 1 -or $result[0] -isnot [string]){throw 'hyperv_standby_guest_response_invalid'}
+   $prepared=$result[0]|ConvertFrom-Json
+  } catch {$prepared=$null}
+  if($prepared.status -ceq 'used'){throw 'hyperv_standby_guest_already_used'}
+  if($prepared.status -ceq 'prepared' -and $prepared.hostKeyFingerprint -cmatch '^SHA256:[A-Za-z0-9+/]{43}$'){break}
   Start-Sleep -Seconds 2
  }while([datetime]::UtcNow -lt $until)
- if($status -ne 'ready'){throw 'hyperv_standby_guest_not_ready'}
+ if($prepared.status -cne 'prepared' -or $prepared.hostKeyFingerprint -cnotmatch '^SHA256:[A-Za-z0-9+/]{43}$'){throw 'hyperv_standby_guest_not_ready'}
  if($r.saveStandby){Save-VM -VM $vm -ErrorAction Stop
   if((Get-VM -Id $vm.Id).State -ne 'Saved'){throw 'hyperv_standby_save_unconfirmed'}
  }
+ @{status='prepared';hostKeyFingerprint=$prepared.hostKeyFingerprint}|ConvertTo-Json -Compress;exit
 }
 if($r.action -eq 'start'){
  $vm=Find-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}

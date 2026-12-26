@@ -95,6 +95,11 @@ class Native {
     }
     let entry = this.data.get(command.directory);
     if (command.action === "prepare") return { prepared: true };
+    if (command.action === "standby")
+      return {
+        status: "prepared",
+        hostKeyFingerprint: hyperVPublicKeyFingerprint(publicKey(2)),
+      };
     if (command.action === "import") {
       await this.onImport?.();
       if (this.importNeverObserved) throw Error("import outcome unknown");
@@ -277,6 +282,17 @@ it.each(["running", "saved"] as const)(
     });
     expect(guest.inspect).toHaveBeenCalledOnce();
     expect(guest.apply).toHaveBeenCalledOnce();
+    expect(guest.inspect).toHaveBeenCalledWith(
+      input,
+      expect.any(Number),
+      receipt.hostKeyFingerprint,
+    );
+    expect(guest.apply).toHaveBeenCalledWith(
+      input,
+      expect.any(Number),
+      undefined,
+      receipt.hostKeyFingerprint,
+    );
     const restart = new HyperVLocalDriver({ ...opts, windowsStandby: false });
     expect(restart.windowsCredential(active.identity)).toBe(
       next.windowsCredential(active.identity),
