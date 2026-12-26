@@ -41,6 +41,7 @@ export type HyperVRuntimeHttpClientOptions = Readonly<{
   transport: RuntimeAgentJsonTransport;
   installationId: string;
   runtimeIdentityId: string;
+  expectedNativeRuntimeNamespaceId?: string;
   controllerEpoch: number;
   deadlineMs: number | (() => Promise<number>);
   now?: () => number;
@@ -162,6 +163,12 @@ export class HyperVRuntimeHttpClient {
       controllerEpoch: this.options.controllerEpoch,
       installationId: this.options.installationId,
       runtimeIdentityId: this.options.runtimeIdentityId,
+      ...(this.options.expectedNativeRuntimeNamespaceId
+        ? {
+            expectedNativeRuntimeNamespaceId:
+              this.options.expectedNativeRuntimeNamespaceId,
+          }
+        : {}),
       action,
     });
     assertIdentityBinding(

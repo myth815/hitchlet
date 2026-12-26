@@ -90,7 +90,10 @@ export type HyperVSshEvidence = Readonly<{
   guestOsRelease?: string;
 }>;
 export type HyperVExecutionProviderOptions = Readonly<{
-  resolveRuntime(plan: ProvisionPlan): Promise<ResolvedHyperVRuntime>;
+  resolveRuntime(
+    plan: ProvisionPlan,
+    stage?: "create" | "ready",
+  ): Promise<ResolvedHyperVRuntime>;
   /** Caller verifies the exact durable cleanup Operation and effective credentials; no template/publish qualification needed. */
   resolveCleanupRuntime(
     plan: ProvisionPlan,
@@ -152,15 +155,27 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     assertPlan(plan);
     if (!journal.beforeCreate || !journal.assertActive)
       throw Error("Hyper-V requires a durable resource journal");
-    const resolved = await this.runtime(plan);
+    const resolved = await this.runtime(plan, "create");
     const linuxBootstrap =
       plan.artifact.guestOS === "linux" && plan.accessProtocol === "ssh"
         ? (await this.guestIdentity(plan)).identity
         : undefined;
-    let observed = await inspect(resolved.runtime, plan);
-    if (observed.presence === "unknown")
+    const original = journal.initialAbsence;
+    if (original) {
+      assertIdentity(original.identity, plan.identity);
+      if (!equal(original.runtime, binding(plan)))
+        throw Error("Hyper-V create inventory runtime changed");
+    }
+    const prior =
+      original &&
+      plan.identity.purpose === "tenant" &&
+      plan.artifact.guestOS === "windows" &&
+      !plan.resources.toolDisk
+        ? undefined
+        : await inspect(resolved.runtime, plan);
+    if (prior?.presence === "unknown")
       throw Error("Hyper-V creation inventory is unknown");
-    if (observed.presence === "absent")
+    if (!prior || prior.presence === "absent")
       await journal.beforeCreate({
         kind: "vm",
         name: "hyperv-" + hash(owner(plan.identity)),
@@ -172,9 +187,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           ...(linuxBootstrap ? { linuxBootstrap } : {}),
         }),
       });
-    else await journal.recordCreated(this.resource(plan, observed));
+    else await journal.recordCreated(this.resource(plan, prior));
     await journal.assertActive();
-    observed = hyperVInspectionSchema.parse(
+    const observed = hyperVInspectionSchema.parse(
       await resolved.runtime.reconcile({
         identity: plan.identity,
         template: resolved.template,
@@ -426,7 +441,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
   ): Promise<ReadyReceipt> {
     assertNewWork(plan);
     assertPlan(plan);
-    const resolved = await this.runtime(plan);
+    const resolved = await this.runtime(plan, "ready");
     assertIdentity(inventory.identity, plan.identity);
     if (
       inventory.completeness !== "complete" ||
@@ -801,9 +816,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       deadlineMs: await provisionCommandDeadline(plan),
     });
   }
-  private async runtime(plan: ProvisionPlan) {
+  private async runtime(plan: ProvisionPlan, stage?: "create" | "ready") {
     assertPlan(plan);
-    const r = await this.options.resolveRuntime(plan);
+    const r = await this.options.resolveRuntime(plan, stage);
     assertBinding(r, plan);
     if (
       r.template.guestOs !== plan.artifact.guestOS ||

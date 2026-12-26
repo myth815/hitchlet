@@ -551,7 +551,7 @@ export class OperationWorker
     const now: number = this.now();
     const subject: OperationSubject = operationSubject(op);
     const mode: string | undefined = executionMode(op.intent);
-    const create: ProvisionLifecycleEffects["create"] = async (): Promise<Inspection | void> =>
+    const create: ProvisionLifecycleEffects["create"] = async (inspection: Inspection): Promise<Inspection | void> =>
     {
       let inventory: InventoryEvidence | undefined;
       const reportCreateInventory: (evidence: InventoryEvidence) => void = (evidence: InventoryEvidence): void =>
@@ -560,6 +560,9 @@ export class OperationWorker
       };
       await this.options.execution.create(plan, {
         ...(op.result.restartExistingDocker === true && { restartExisting: true }),
+        ...(op.attemptCount === 1 && inspection.presence === "absent"
+          ? { initialAbsence: inspection.evidence }
+          : {}),
         beforeCreate: (effect: CreateEffect) =>
           this.dependencies.store.beforeCreate({
             operationId: op.id,
@@ -634,7 +637,8 @@ export class OperationWorker
         },
         inspect: () => this.timeProvision(op, "controller.inventory", () => this.inspect(plan)),
         admissionOpen: () => this.dependencies.canAdmit(op.nodeId, this.now()),
-        create: () => this.timeProvision(op, "controller.create", create),
+        create: (inspection: Inspection) =>
+          this.timeProvision(op, "controller.create", create.bind(undefined, inspection)),
         recordObserved: (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),

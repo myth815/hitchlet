@@ -296,6 +296,7 @@ export const hyperVRuntimeActionRequestSchema = z
   .object({
     requestNonce: z.string().uuid(),
     ...binding,
+    expectedNativeRuntimeNamespaceId: z.uuid().optional(),
     controllerEpoch: z.number().int().positive(),
     deadline: z.string().datetime({ offset: true }),
     action: hyperVRuntimeActionSchema,

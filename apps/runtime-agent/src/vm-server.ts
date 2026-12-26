@@ -29,6 +29,7 @@ type Binding = {
   runtimeIdentityId: string;
 };
 type ActionRequest<A> = Binding & {
+  expectedNativeRuntimeNamespaceId?: string | undefined;
   controllerEpoch: number;
   deadline: string;
   action: A;
@@ -90,7 +91,13 @@ export function createVmRuntimeOperations<
       const parsed = protocol.actionRequest.safeParse(json);
       if (!parsed.success) return { status: 400 };
       const { requestNonce, action, controllerEpoch, deadline } = parsed.data;
-      if (!bound(parsed.data)) return { status: 409 };
+      if (
+        !bound(parsed.data) ||
+        (parsed.data.expectedNativeRuntimeNamespaceId !== undefined &&
+          parsed.data.expectedNativeRuntimeNamespaceId !==
+            nativeRuntimeNamespaceId)
+      )
+        return { status: 409 };
       const deadlineMs = Date.parse(deadline);
       if (deadlineMs <= Date.now()) return { status: 408 };
 

@@ -24,7 +24,7 @@ import {
 import {
   createHyperVReadinessPorts,
   resolveHyperVCleanupRuntime,
-  resolveHyperVExecutionRuntime,
+  createHyperVExecutionResolver,
 } from "../providers/hyperv/hyperv-runtime-resolver.js";
 
 export type HyperVExecutionCompositionOptions = Readonly<{
@@ -59,15 +59,13 @@ export function createHyperVExecutionComposition(
   const execution = new HyperVExecutionProvider({
     resolveRuntime:
       options.resolveRuntime ??
-      ((plan) =>
-        resolveHyperVExecutionRuntime(
-          new SQLiteRuntimeBindings(options.storage),
-          options.secrets,
-          plan,
-          options.controllerEpoch,
-          now(),
-          options.devices,
-        )),
+      createHyperVExecutionResolver(
+        new SQLiteRuntimeBindings(options.storage),
+        options.secrets,
+        options.controllerEpoch,
+        now,
+        options.devices,
+      ),
     resolveCleanupRuntime:
       options.resolveCleanupRuntime ??
       ((plan, authorization) =>

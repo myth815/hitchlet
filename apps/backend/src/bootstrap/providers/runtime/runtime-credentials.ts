@@ -218,6 +218,7 @@ export async function createHyperVRuntimeClient(
     secrets: SecretReader;
     installationId: string;
     runtimeIdentityId: string;
+    expectedNativeRuntimeNamespaceId?: string;
     controllerEpoch: number;
     deadlineMs: number | (() => Promise<number>);
     revalidateAccess?: () => Promise<void>;
@@ -243,6 +244,12 @@ export async function createHyperVRuntimeClient(
       ),
     installationId: input.installationId,
     runtimeIdentityId: input.runtimeIdentityId,
+    ...(input.expectedNativeRuntimeNamespaceId
+      ? {
+          expectedNativeRuntimeNamespaceId:
+            input.expectedNativeRuntimeNamespaceId,
+        }
+      : {}),
     controllerEpoch: input.controllerEpoch,
     deadlineMs: input.deadlineMs,
   });

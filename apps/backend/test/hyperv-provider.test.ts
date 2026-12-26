@@ -14,6 +14,7 @@ import {
   type HyperVExecutionProviderOptions,
 } from "@hitchlet/provider-hyperv/provider";
 import { encodeEd25519OpenSshKey } from "@hitchlet/sqlite/access";
+import { createHyperVExecutionResolver } from "../src/bootstrap/providers/hyperv/hyperv-runtime-resolver.js";
 import type {
   ProvisionPlan,
   OwnedResource,
@@ -336,6 +337,125 @@ it("projects a managed console only from an initialized Windows workspace", asyn
   const ready = await f.dispatcher.ready(f.plan, f.inventory(objects));
   expect(ready.managedConsole).toBe(true);
 });
+it("journals the first Windows create using its already-confirmed absence", async () => {
+  const f = fixture("windows", "tenant");
+  const observation = await f.execution.inspect(f.plan);
+  expect(observation.presence).toBe("absent");
+  if (observation.presence !== "absent") throw Error("Expected absence");
+  const journal = { ...f.journal, initialAbsence: observation.evidence };
+  const resources = await f.execution.create(f.plan, journal);
+  expect(f.runtime.inspect).toHaveBeenCalledOnce();
+  expect(f.journal.beforeCreate).toHaveBeenCalledOnce();
+  expect(
+    vi.mocked(f.journal.beforeCreate!).mock.invocationCallOrder[0],
+  ).toBeLessThan(f.runtime.reconcile.mock.invocationCallOrder[0]!);
+  expect(f.journal.reportCreateInventory).toHaveBeenCalledWith(
+    f.inventory(resources),
+  );
+  await expect(
+    f.execution.create(f.plan, {
+      ...journal,
+      initialAbsence: {
+        ...observation.evidence,
+        identity: { ...f.plan.identity, allocationId: "different" },
+      },
+    }),
+  ).rejects.toThrow();
+  expect(f.runtime.reconcile).toHaveBeenCalledOnce();
+});
+
+it("reuses authenticated template proof only within the same Windows provision attempt and binding", async () => {
+  const f = fixture("windows", "tenant");
+  const runtime = await f.options.resolveRuntime(f.plan);
+  const plan = f.plan;
+  const nativeRuntimeNamespaceId = "cbcf255a-e182-419e-bc68-21149746d901";
+  const runtimeProfile = {
+    switchName: runtime.switchName,
+    managementDenyRevisionId: "5c7d4ab5-5d14-4ce3-80cb-68db923de1b3",
+    managementDenyRules: [],
+  };
+  const vmProvision = vi.fn(async () => ({
+    ...plan.identity,
+    nativeRuntimeNamespaceId,
+    executionMode: "hyperv",
+    runtimeProfile,
+  }));
+  let published = true;
+  const exchangeJson = vi.fn(async (_path: string, payload: unknown) => {
+    if (typeof payload !== "object" || payload === null)
+      throw Error("Expected Runtime request");
+    return {
+      ...payload,
+      facts: {
+        available: true,
+        hostOS: "windows",
+        hostArchitecture: "AMD64",
+        nativeRuntimeNamespaceId,
+        implementedOperations: [],
+        templates: published
+          ? [
+              {
+                name: plan.artifact.ref,
+                artifactDigest: plan.artifact.digest,
+                proofKind: "sealed_export_bundle_v1",
+                sealedAt: new Date(Date.now() - 1_000).toISOString(),
+                template: runtime.template,
+              },
+            ]
+          : [],
+      },
+    };
+  });
+  const resolver = createHyperVExecutionResolver(
+    {
+      vmProvision,
+      vmCleanup: async () => undefined,
+      hyperVGuestDockerCredential: async () => undefined,
+    },
+    {
+      get: async () => {
+        throw Error("Device transport owns authentication");
+      },
+    },
+    1,
+    Date.now,
+    { forRevision: async () => ({ exchangeJson }) },
+  );
+  expect(await resolver(plan)).toMatchObject({ template: runtime.template });
+  published = false;
+  await expect(resolver(plan, "create")).rejects.toThrow(
+    "Hyper-V frozen export proof",
+  );
+  published = true;
+  exchangeJson.mockClear();
+  expect(await resolver(plan, "create")).toMatchObject({
+    template: runtime.template,
+  });
+  expect(await resolver(plan, "ready")).toMatchObject({
+    template: runtime.template,
+  });
+  expect(exchangeJson).toHaveBeenCalledOnce();
+  expect(await resolver({ ...plan }, "ready")).toMatchObject({
+    template: runtime.template,
+  });
+  expect(exchangeJson).toHaveBeenCalledTimes(2);
+  await resolver(plan, "create");
+  runtimeProfile.switchName = "Replacement switch";
+  expect(await resolver(plan, "ready")).toMatchObject({
+    switchName: "Replacement switch",
+  });
+  expect(exchangeJson).toHaveBeenCalledTimes(4);
+  const wrongNamespace = {
+    ...(await vmProvision()),
+    nativeRuntimeNamespaceId: "bb498d93-3153-4c04-93fe-605ed517ad65",
+  };
+  vmProvision.mockResolvedValueOnce(wrongNamespace);
+  await expect(resolver(plan, "ready")).rejects.toThrow(
+    "Hyper-V frozen export proof",
+  );
+  expect(exchangeJson).toHaveBeenCalledTimes(5);
+});
+
 it("hands the exact Windows inventory GUID to bootstrap and reads native facts again after SSH", async () => {
   const f = fixture("windows");
   const [resource] = await f.execution.create(f.plan, f.journal);
@@ -363,6 +483,13 @@ it("hands the exact Windows inventory GUID to bootstrap and reads native facts a
     ),
   ).rejects.toThrow("Hyper-V bootstrap receipt mismatch");
   expect(f.options.ssh.verify).not.toHaveBeenCalled();
+  f.runtime.inspect.mockImplementationOnce(async () => ({
+    ...f.observation,
+    vm: { ...f.observation.vm!, ipv4: ["192.0.2.11"] },
+  }));
+  await expect(f.execution.ready(f.plan, inventory)).rejects.toThrow(
+    "Hyper-V endpoint changed during readiness",
+  );
 });
 it("qualifies and provisions platform Ubuntu only after native VM and Docker identity match", async () => {
   const f = fixture("linux", "infrastructure");

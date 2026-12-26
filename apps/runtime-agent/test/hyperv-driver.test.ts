@@ -271,29 +271,50 @@ it.each(["running", "saved"] as const)(
     const guest = {
       inspect: vi.fn(async () => receipt),
       apply: vi.fn(async () => {
-        throw Error("Guest bootstrap channel failed");
+        if (mode === "saved") throw Error("Guest bootstrap channel failed");
+        return receipt;
       }),
     };
     const initializing = new HyperVLocalDriver({
       ...opts,
       guestBootstrap: guest,
     });
-    expect(await initializing.bootstrapApply(input)).toMatchObject({
-      bootstrapStatus: "unknown",
-      reason: "guest_bootstrap_apply_channel_failed",
-    });
-    expect(guest.inspect).not.toHaveBeenCalled();
-    expect(await initializing.bootstrapApply(input)).toMatchObject({
-      bootstrapStatus: "applied",
-      bootstrapReceipt: receipt,
-    });
-    expect(guest.inspect).toHaveBeenCalledOnce();
+    const nativeInspects = count(native, "inspect");
+    if (mode === "saved") {
+      expect(await initializing.bootstrapApply(input)).toMatchObject({
+        bootstrapStatus: "unknown",
+        reason: "guest_bootstrap_apply_channel_failed",
+      });
+      expect(guest.inspect).not.toHaveBeenCalled();
+      expect(await initializing.bootstrapApply(input)).toMatchObject({
+        bootstrapStatus: "applied",
+        bootstrapReceipt: receipt,
+      });
+      expect(guest.inspect).toHaveBeenCalledExactlyOnceWith(
+        input,
+        expect.any(Number),
+        receipt.hostKeyFingerprint,
+      );
+    } else {
+      expect(await initializing.bootstrapApply(input)).toMatchObject({
+        vm: { id, ipv4: ["192.0.2.10"] },
+        bootstrapStatus: "applied",
+        bootstrapReceipt: receipt,
+      });
+      expect(count(native, "inspect") - nativeInspects).toBe(1);
+      expect(guest.inspect).not.toHaveBeenCalled();
+      const claimedNativeVm = [...native.data.values()].find(
+        (entry) => entry.vm?.id === id,
+      )?.vm;
+      if (!claimedNativeVm) throw Error("Missing claimed VM fixture");
+      claimedNativeVm.dynamicMac = false;
+      expect(await initializing.inspect(active.identity)).toMatchObject({
+        presence: "unknown",
+        reason: "standby_configuration_changed",
+      });
+      claimedNativeVm.dynamicMac = true;
+    }
     expect(guest.apply).toHaveBeenCalledOnce();
-    expect(guest.inspect).toHaveBeenCalledWith(
-      input,
-      expect.any(Number),
-      receipt.hostKeyFingerprint,
-    );
     expect(guest.apply).toHaveBeenCalledWith(
       input,
       expect.any(Number),

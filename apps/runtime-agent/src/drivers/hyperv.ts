@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
+import { isIPv4 } from "node:net";
 import { join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -713,18 +714,30 @@ export class HyperVLocalDriver {
             receipt.hostKeyFingerprint !== m.standby.hostKeyFingerprint)
         )
           throw Error("bootstrap_receipt_unknown_or_mismatched");
-        stage = "confirm";
-        const confirmed = await this.observe(identity, m);
+        // A newly claimed standby's pinned PowerShell Direct reply confirms
+        // binding to this GUID. The previously observed address is only used
+        // for the pinned SSH probe. Delivery still requires a fresh native
+        // read after that probe. Other guests keep the immediate readback.
         if (
-          confirmed.presence !== "present" ||
-          !confirmed.vm ||
-          !this.owns(identity, m, confirmed.vm) ||
-          confirmed.vm.id !== request.vmId ||
-          !this.matches(confirmed.vm, m.spec) ||
-          confirmed.vm.state !== "running"
-        )
-          throw Error("bootstrap_native_readback_changed");
-        if (!request.toolDisk) confirmedObservation = confirmed;
+          firstStandbyApply &&
+          m.standby?.hostKeyFingerprint &&
+          observed.vm.ipv4.some(isIPv4)
+        ) {
+          confirmedObservation = observed;
+        } else {
+          stage = "confirm";
+          const confirmed = await this.observe(identity, m);
+          if (
+            confirmed.presence !== "present" ||
+            !confirmed.vm ||
+            !this.owns(identity, m, confirmed.vm) ||
+            confirmed.vm.id !== request.vmId ||
+            !this.matches(confirmed.vm, m.spec) ||
+            confirmed.vm.state !== "running"
+          )
+            throw Error("bootstrap_native_readback_changed");
+          if (!request.toolDisk) confirmedObservation = confirmed;
+        }
         m.bootstrapReceipt = {
           ...receipt,
           ...(this.options.windowsFirstBoot &&
@@ -1094,6 +1107,14 @@ export class HyperVLocalDriver {
       o.vm.templateParentsVerified !== true
     )
       return this.unknown(identity, "template_parent_chain_unconfirmed");
+    if (
+      o.vm?.state === "running" &&
+      m?.standby?.hostKeyFingerprint &&
+      m.bootstrapState === "applied" &&
+      canonical(m.identity) === canonical(identity) &&
+      !this.matches(o.vm, m.spec)
+    )
+      return this.unknown(identity, "standby_configuration_changed");
     if (m?.phase === "importing" && o.presence === "absent")
       return this.unknown(identity, "import_outcome_unknown");
     if (o.presence === "absent" && (o.directoryPresent || !o.inventoryComplete))

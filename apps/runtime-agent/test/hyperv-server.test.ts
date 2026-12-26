@@ -207,6 +207,16 @@ it("serves only authenticated, runtime-bound, nonce-echoed Hyper-V actions and p
   expect(stale.status).toBe(409);
   expect(calls).toEqual(["inspect"]);
 
+  const foreignNamespace = await post("/v1/hyperv/actions", {
+    ...request,
+    expectedNativeRuntimeNamespaceId: "f75c1987-c1af-43a9-a717-f23fa510d472",
+    controllerEpoch: 6,
+    action: { kind: "stop", identity },
+  });
+  expect(foreignNamespace.status).toBe(409);
+  expect(journal.epoch).toBe(5);
+  expect(calls).toEqual(["inspect"]);
+
   const mismatch = await post("/v1/hyperv/actions", {
     ...request,
     requestNonce: "3b241101-e2bb-4255-8caf-4136c566a965",
@@ -227,6 +237,7 @@ it("serves only authenticated, runtime-bound, nonce-echoed Hyper-V actions and p
   const longerDeadline = new Date(Date.now() + 300_000).toISOString();
   const longer = await post("/v1/hyperv/actions", {
     ...request,
+    expectedNativeRuntimeNamespaceId: facts.nativeRuntimeNamespaceId,
     requestNonce: "3b241101-e2bb-4255-8caf-4136c566a968",
     deadline: longerDeadline,
   });

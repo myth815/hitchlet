@@ -43,14 +43,46 @@ export type HyperVRuntimeBinding = Readonly<{
   controllerEpoch: number;
 }>;
 
+type AttemptFacts = Readonly<{
+  namespace: string;
+  profile: string;
+  viaDevice: boolean;
+  facts: HyperVRuntimeFacts;
+}>;
+
+/** Read the seal before every create. Readiness may reuse that proof from the
+ * same attempt, while resolving the current SQL binding and transport again. */
+export function createHyperVExecutionResolver(
+  bindings: HyperVRuntimeBindings,
+  secrets: SecretReader,
+  controllerEpoch: number,
+  now: () => number,
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
+): HyperVExecutionProviderOptions["resolveRuntime"] {
+  const attempts = new WeakMap<ProvisionPlan, AttemptFacts>();
+  return (plan, stage) =>
+    resolveHyperVExecutionRuntime(
+      bindings,
+      secrets,
+      plan,
+      controllerEpoch,
+      now(),
+      devices,
+      attempts,
+      stage,
+    );
+}
+
 /** Resolve the current authenticated transport from the exact frozen operation and its HyperV Node. */
-export async function resolveHyperVExecutionRuntime(
+async function resolveHyperVExecutionRuntime(
   bindings: HyperVRuntimeBindings,
   secrets: SecretReader,
   plan: ProvisionPlan,
   controllerEpoch: number,
-  now = Date.now(),
-  devices?: Pick<DeviceVmRuntime, "forRevision">,
+  now: number,
+  devices: Pick<DeviceVmRuntime, "forRevision"> | undefined,
+  attempts: WeakMap<ProvisionPlan, AttemptFacts>,
+  stage?: "create" | "ready",
 ): Promise<ResolvedHyperVRuntime> {
   const row = await bindings.vmProvision(plan.identity);
   if (!row)
@@ -71,19 +103,30 @@ export async function resolveHyperVExecutionRuntime(
   if (profile.infrastructureGuest && activatedGuestKey) {
     profile.infrastructureGuest.privateKeySecretRef = activatedGuestKey;
   }
+  const binding = {
+    profile,
+    secrets,
+    installationId: row.installationId,
+    runtimeIdentityId: row.runtimeIdentityId,
+    connectionRevisionId: row.connectionRevisionId,
+    nativeRuntimeNamespaceId: row.nativeRuntimeNamespaceId,
+    controllerEpoch,
+  };
+  const transport = await devices?.forRevision(
+    row.connectionRevisionId,
+    "hyperv",
+  );
+  const scoped =
+    plan.executionPhase !== "observe" &&
+    plan.identity.purpose === "tenant" &&
+    plan.artifact.guestOS === "windows" &&
+    !plan.resources.toolDisk;
   return resolveHyperVRuntimeFromAgent(
     plan,
-    {
-      profile,
-      secrets,
-      installationId: row.installationId,
-      runtimeIdentityId: row.runtimeIdentityId,
-      connectionRevisionId: row.connectionRevisionId,
-      nativeRuntimeNamespaceId: row.nativeRuntimeNamespaceId,
-      controllerEpoch,
-    },
+    binding,
     now,
-    await devices?.forRevision(row.connectionRevisionId, "hyperv"),
+    transport,
+    scoped ? { proofs: attempts, stage } : undefined,
   );
 }
 
@@ -200,11 +243,15 @@ function assertCleanupIdentity(
 }
 
 /** Resolve from live authenticated facts and sealed template evidence, never from config hash alone. */
-export async function resolveHyperVRuntimeFromAgent(
+async function resolveHyperVRuntimeFromAgent(
   plan: ProvisionPlan,
   binding: HyperVRuntimeBinding,
   now = Date.now(),
   transport?: RuntimeAgentJsonTransport,
+  attempt?: Readonly<{
+    proofs: WeakMap<ProvisionPlan, AttemptFacts>;
+    stage: "create" | "ready" | undefined;
+  }>,
 ): Promise<ResolvedHyperVRuntime> {
   const profile = HyperVNodeRuntimeConfigSchema.parse(binding.profile);
   if (
@@ -217,17 +264,36 @@ export async function resolveHyperVRuntimeFromAgent(
   const remainingMs = (await provisionCommandDeadline(plan)) - now;
   if (remainingMs < 1)
     throw new Error("HyperV Runtime Agent action deadline has expired");
-  const facts = await hyperVRuntimeFactsForNode(
-    {
-      profile,
-      secrets: binding.secrets,
-      installationId: binding.installationId,
-      runtimeIdentityId: binding.runtimeIdentityId,
-    },
-    Math.min(HYPERV_FACTS_TIMEOUT_MS, remainingMs),
-    transport,
-  );
+  const previous =
+    attempt?.stage === "ready" ? attempt.proofs.get(plan) : undefined;
+  if (attempt?.stage === "ready") attempt.proofs.delete(plan);
+  const namespace = binding.nativeRuntimeNamespaceId;
+  const profileSnapshot = attempt ? JSON.stringify(profile) : "";
+  const viaDevice = transport !== undefined;
+  const sameSource =
+    previous?.namespace === namespace &&
+    previous.profile === profileSnapshot &&
+    previous.viaDevice === viaDevice;
+  const facts = sameSource
+    ? previous.facts
+    : await hyperVRuntimeFactsForNode(
+        {
+          profile,
+          secrets: binding.secrets,
+          installationId: binding.installationId,
+          runtimeIdentityId: binding.runtimeIdentityId,
+        },
+        Math.min(HYPERV_FACTS_TIMEOUT_MS, remainingMs),
+        transport,
+      );
   assertFactsMatchPlan(facts, binding, plan, now);
+  if (attempt?.stage === "create")
+    attempt.proofs.set(plan, {
+      namespace,
+      profile: profileSnapshot,
+      viaDevice,
+      facts,
+    });
   if (
     plan.resources.toolDisk &&
     !facts.toolDiskCache?.digests.includes(plan.resources.toolDisk.digest)
@@ -269,6 +335,7 @@ export async function resolveHyperVRuntimeFromAgent(
         secrets: binding.secrets,
         installationId: binding.installationId,
         runtimeIdentityId: binding.runtimeIdentityId,
+        ...(attempt ? { expectedNativeRuntimeNamespaceId: namespace } : {}),
         controllerEpoch: binding.controllerEpoch,
         deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
       },
