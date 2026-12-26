@@ -816,13 +816,7 @@ it("clears a rejected publish intent from management recovery storage", async ()
   const root = createRoot(element);
   roots.push(root);
   await act(async () => {
-    root.render(
-      <ManagementConsole
-        client={client}
-        principal={principal}
-        onCredentialIssued={() => {}}
-      />,
-    );
+    root.render(<ManagementConsole client={client} principal={principal} />);
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   await maintenanceClick(element, "验证、机器与系统维护");
@@ -868,7 +862,6 @@ async function maintenanceFixture(connected = true) {
         client={client}
         principal={principal}
         connected={connected}
-        onCredentialIssued={() => {}}
       />,
     );
     await new Promise((r) => setTimeout(r, 0));

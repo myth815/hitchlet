@@ -6,7 +6,6 @@ import type {
   ConsumerInput,
   ConsumerUpdate,
   ConsumerView,
-  IssuedCredentialSchema,
   LifecyclePolicyViewSchema,
   ManagementEventSchema,
   ManagementOperationSchema,
@@ -128,12 +127,6 @@ export interface ManagementWriteStore {
     id?: string,
     expected?: number,
   ): Promise<z.infer<typeof LifecyclePolicyViewSchema>>;
-  issueCredential(
-    consumerId: string,
-    actor: string,
-    requestId: string,
-    key?: string,
-  ): Promise<z.infer<typeof IssuedCredentialSchema>>;
   admission(
     kind: "nodes" | "machines",
     id: string,

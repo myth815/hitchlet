@@ -105,7 +105,7 @@ describe("D24 SDK management boundaries", () => {
     expect(init.credentials).toBe("include");
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
-  it("never automatically retries a creation or one-time credential after an unknown response", async () => {
+  it("never automatically retries a creation after an unknown response", async () => {
     const fetcher = vi.fn<typeof fetch>(async () => {
       throw new TypeError("lost response");
     });
@@ -126,10 +126,7 @@ describe("D24 SDK management boundaries", () => {
       code: "NETWORK_RESULT_UNKNOWN",
       recovery: { idempotencyKey: "persisted-machine-key" },
     });
-    await expect(
-      client.admin.management.issueCredential(id, "one-time-key"),
-    ).rejects.toBeInstanceOf(ComputeClientError);
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it("validates SSE frames and preserves decimal cursors beyond JavaScript's integer precision", async () => {
     const event = {

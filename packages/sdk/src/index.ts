@@ -129,7 +129,7 @@ export class HitchletClient implements ComputeClient {
   readonly systemProfiles: SystemProfilesClient;
   readonly admin: AdminCommands;
   readonly artifactSources: ArtifactSourceCommands;
-  readonly session: Pick<SessionCommands, "create" | "me" | "logout">;
+  readonly session: Pick<SessionCommands, "me" | "logout">;
   readonly tickets: TicketClient;
   /** Operations on an environment already assigned to the consumer. */
   readonly ticketCapabilities: TicketCapabilityClient;

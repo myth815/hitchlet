@@ -15,19 +15,17 @@ const client = new HitchletClient(process.env.HITCHLET_ORIGIN, {
 
 自己的 workspace 可依赖 `@hitchlet/sdk`，并从包名导入。跨工程使用见[成对本地 SDK 制品安装](../packages/sdk/examples/README.md#install-the-sdk-in-a-separate-consumer-project)：同时安装同次构建的 contracts 和 SDK tarball，核对配对清单与 SHA-256；仓库尚未向公共 registry 发布这两个私有包。不要把服务器源码或设计目录当运行时依赖。长期 token 从受控终端、秘密管理器或进程环境注入；不放入 URL、代码、日志或浏览器 localStorage。
 
-浏览器使用 `client.session.create(token)` 换取 HttpOnly 会话，然后使用 cookie 模式客户端及 CSRF provider：
+Hitchlet GUI 从 `GET /v1/auth/login` 跳转到 Logto。OIDC 回调在服务端建立同源会话。浏览器继续使用 SDK 的 cookie 模式和 CSRF provider：
 
 ```js
 const browser = new HitchletClient(location.origin, {
   auth: { kind: "cookie", csrfToken: () => readCsrfCookie() },
 });
-await browser.session.create(enteredToken);
-enteredToken = "";
 const principal = await browser.session.me();
 await browser.session.logout();
 ```
 
-`readCsrfCookie()` 是调用者读取 `hitchlet_csrf` 的函数，仓库 GUI 已实现。HTTPS 下保留 `COOKIE_SECURE=true`；只有本地原生服务 `HOST=127.0.0.1` 才允许关闭安全 cookie。会话默认 8 小时。退出会话和撤销源凭据会使对应认证失效；cookie 写入仍要求 CSRF。
+`readCsrfCookie()` 读取 `hitchlet_csrf`，仓库 GUI 已实现。生产与开发浏览器入口均使用 HTTPS。会话默认 8 小时，写入仍要求 CSRF。无人值守调用方可把按需更新的访问令牌来源传给 SDK，例如 `auth: { kind: "bearer", token: getAccessToken }`。凭据来源通过 Logto Client Credentials 获取该 API 受众的令牌。
 
 停用消费者会关闭新准入。持有效凭据的停用消费者仍可查询、结束本人 Ticket，读取 Ticket 事件、已签发的子票并请求收回，具体动作须具备相应 scope。`access` 还要求 Ticket 已接用且使用授权有效。`POST /v1/tickets` 可用原幂等键恢复已有申请。`/v1/catalog`、管理接口和其他不在白名单的路由要求消费者处于 active 状态。凭据撤销、会话注销和授权收窄仍按各自规则生效。
 
@@ -164,27 +162,26 @@ if (profile)
 
 以下均为 SDK 上的真实方法。写入传入自己保存的 `key`，一个意图一个键；相同键的 body 或 If-Match 不可改变。
 
-| 工作                        | API                                                                                                          | SDK                                                                                                                         |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| 总览、容量/Host 摘要        | `GET /v1/admin/overview`                                                                                     | `admin.management.overview()`                                                                                               |
-| 按所有者/Node/镜像/阶段分页 | `GET /v1/admin/tickets`                                                                                      | `admin.management.tickets(query)`                                                                                           |
-| 详情、原操作、事件          | `GET /v1/admin/tickets/{id}`、`/{id}/timeline`、`/v1/admin/operations`                                       | `ticket(id)`、`timeline(id)`、`operations()`                                                                                |
-| 授权撤销/失败重试           | `POST /v1/tickets/{id}/revoke`、`/v1/admin/operations/{id}/retry`                                            | `revoke(id, body, key)`、`retryOperation(id, {expectedVersion,reason}, key)`                                                |
-| Node/Machine 排空恢复       | `PUT /v1/{nodes                                                                                              | machines}/{id}/admission`                                                                                                   | `admin.management.admission(kind,id,body,key)`                 |
-| 探测/修订/同 Engine 激活    | `/v1/provider-connections`、`/{id}/revisions`、`/{id}/activate-revision`                                     | `admin.inventory.discover/proposeRevision/activateRevision`                                                                 |
-| 原探测回执与重试            | `/v1/provider-discovery/{id}`、`/v1/provider-connection-proposals/{id}` 及 `/retry`                          | `discovery/retryDiscovery/proposal/retryProposal`                                                                           |
-| Machine/Node 与 Runtime     | `/v1/machines`、`/v1/nodes`、`/{id}/runtime-config`                                                          | `createMachine/createNode/configureRuntime`                                                                                 |
-| 可信能力报告                | `/v1/nodes/{id}/capability-attestations`                                                                     | `attestCapabilities(id, externallyCollectedReport, expectedVersion, key)`                                                   |
-| 平台管理保护基线            | `PUT /v1/admin/network-deny`                                                                                 | `admin.inventory.updateNetworkDeny(body,key)`                                                                               |
-| Network/Storage profiles    | `/v1/network-profiles`、`/v1/storage-profiles` 与 `/{id}/revisions`                                          | `createNetwork/reviseNetwork/createStorage/reviseStorage`                                                                   |
-| 草稿/版本/制品              | `/v1/images`、`/{id}/versions`、`/v1/image-versions/{id}/artifacts`                                          | `createDraft/createVersion/addArtifact`                                                                                     |
-| 验证/报告/取消              | `/v1/image-versions/{id}/validate`、`/v1/image-validations/{id}` 与 `/cancel`                                | `admin.scheduleValidation/validation/cancelValidation`                                                                      |
-| 发布/别名/退役              | `/v1/image-versions/{id}/publish`、`/v1/images/{id}/aliases/{alias}`、`/v1/admin/image-versions/{id}/retire` | `admin.publish/setAlias`、`admin.management.retire`                                                                         |
-| 缓存预热/回收/原回执        | `/v1/nodes/{id}/image-cache/{prewarm                                                                         | gc}`、`/operations/{operationId}`                                                                                           | `admin.inventory.prewarm/evict`、`admin.cacheOperationReceipt` |
-| Consumer 配额/授权 CAS      | `/v1/admin/consumers`、`/{id}`                                                                               | `admin.management.consumers/createConsumer/updateConsumer`                                                                  |
-| destroy 政策名称/关联       | `/v1/admin/policies`、`/{id}`                                                                                | `policies/createPolicy/updatePolicy`；TTL 与总寿命来自 Consumer quota                                                       |
-| 新凭据一次性签发            | `POST /v1/admin/credentials`                                                                                 | `admin.management.issueCredential(consumerId,key)`                                                                          |
-| 备份/恢复/磁盘/轮换         | `/v1/system/*`                                                                                               | `admin.systemHealth/backups/backup/diagnostics/credentials/rotateCredential/pauseAdmission/resumeAdmission/approveRecovery` |
+| 工作                        | API                                                                                                          | SDK                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| 总览、容量/Host 摘要        | `GET /v1/admin/overview`                                                                                     | `admin.management.overview()`                                                                  |
+| 按所有者/Node/镜像/阶段分页 | `GET /v1/admin/tickets`                                                                                      | `admin.management.tickets(query)`                                                              |
+| 详情、原操作、事件          | `GET /v1/admin/tickets/{id}`、`/{id}/timeline`、`/v1/admin/operations`                                       | `ticket(id)`、`timeline(id)`、`operations()`                                                   |
+| 授权撤销/失败重试           | `POST /v1/tickets/{id}/revoke`、`/v1/admin/operations/{id}/retry`                                            | `revoke(id, body, key)`、`retryOperation(id, {expectedVersion,reason}, key)`                   |
+| Node/Machine 排空恢复       | `PUT /v1/{nodes                                                                                              | machines}/{id}/admission`                                                                      | `admin.management.admission(kind,id,body,key)`                 |
+| 探测/修订/同 Engine 激活    | `/v1/provider-connections`、`/{id}/revisions`、`/{id}/activate-revision`                                     | `admin.inventory.discover/proposeRevision/activateRevision`                                    |
+| 原探测回执与重试            | `/v1/provider-discovery/{id}`、`/v1/provider-connection-proposals/{id}` 及 `/retry`                          | `discovery/retryDiscovery/proposal/retryProposal`                                              |
+| Machine/Node 与 Runtime     | `/v1/machines`、`/v1/nodes`、`/{id}/runtime-config`                                                          | `createMachine/createNode/configureRuntime`                                                    |
+| 可信能力报告                | `/v1/nodes/{id}/capability-attestations`                                                                     | `attestCapabilities(id, externallyCollectedReport, expectedVersion, key)`                      |
+| 平台管理保护基线            | `PUT /v1/admin/network-deny`                                                                                 | `admin.inventory.updateNetworkDeny(body,key)`                                                  |
+| Network/Storage profiles    | `/v1/network-profiles`、`/v1/storage-profiles` 与 `/{id}/revisions`                                          | `createNetwork/reviseNetwork/createStorage/reviseStorage`                                      |
+| 草稿/版本/制品              | `/v1/images`、`/{id}/versions`、`/v1/image-versions/{id}/artifacts`                                          | `createDraft/createVersion/addArtifact`                                                        |
+| 验证/报告/取消              | `/v1/image-versions/{id}/validate`、`/v1/image-validations/{id}` 与 `/cancel`                                | `admin.scheduleValidation/validation/cancelValidation`                                         |
+| 发布/别名/退役              | `/v1/image-versions/{id}/publish`、`/v1/images/{id}/aliases/{alias}`、`/v1/admin/image-versions/{id}/retire` | `admin.publish/setAlias`、`admin.management.retire`                                            |
+| 缓存预热/回收/原回执        | `/v1/nodes/{id}/image-cache/{prewarm                                                                         | gc}`、`/operations/{operationId}`                                                              | `admin.inventory.prewarm/evict`、`admin.cacheOperationReceipt` |
+| Consumer 配额/授权 CAS      | `/v1/admin/consumers`、`/{id}`                                                                               | `admin.management.consumers/createConsumer/updateConsumer`                                     |
+| destroy 政策名称/关联       | `/v1/admin/policies`、`/{id}`                                                                                | `policies/createPolicy/updatePolicy`；TTL 与总寿命来自 Consumer quota                          |
+| 备份/恢复/磁盘              | `/v1/system/*`                                                                                               | `admin.systemHealth/backups/backup/diagnostics/pauseAdmission/resumeAdmission/approveRecovery` |
 
 除表中明确写 `admin.inventory` / `admin` 外，方法归表内同一分组。准确签名见 SDK 声明与 OpenAPI。Runtime/物理 Host 的部署、配对与秘密 CLI 是可信管理前置；不从 GUI 认证未实测能力。
 

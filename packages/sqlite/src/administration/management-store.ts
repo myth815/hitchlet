@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   AuthorizedCatalogSchema,
   ConsumerViewSchema,
@@ -24,7 +24,6 @@ import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
 import { integer, type Row } from "../admin-row-values.js";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
-import { roleScopes } from "@hitchlet/access";
 import { managedHyperV } from "../inventory/managed-hyperv.js";
 
 const scopeCte = "WITH scope(authorization,full_admin) AS (VALUES(?,?))";
@@ -63,6 +62,10 @@ export class SQLiteManagementStore
   constructor(
     readonly db: Storage,
     readonly now = Date.now,
+    private readonly administratorBindings: {
+      readonly human: readonly string[];
+      readonly service: readonly string[];
+    } = { human: [], service: [] },
   ) {}
   async consumers() {
     const rows = await this.db.all<Row>(
@@ -133,9 +136,17 @@ export class SQLiteManagementStore
     const expected =
       "expectedVersion" in input ? input.expectedVersion : undefined;
     const time = this.now();
-    // Keep one usable full administrator. The predicate is rechecked under the same IMMEDIATE transaction.
-    const keepAdmin =
-      "(role<>'admin' OR status<>'active' OR (?='admin' AND ?='active') OR EXISTS(SELECT 1 FROM consumers other JOIN consumer_credentials cc ON cc.consumer_id=other.id WHERE other.id<>consumers.id AND other.role='admin' AND other.status='active' AND cc.revoked_at_ms IS NULL AND (cc.expires_at_ms IS NULL OR cc.expires_at_ms>?) AND json_array_length(cc.scopes_json)=json_array_length(?) AND NOT EXISTS(SELECT 1 FROM json_each(?) required WHERE required.value NOT IN (SELECT value FROM json_each(cc.scopes_json)))))";
+    // Resolve usable administrator bindings with the role edit in the same transaction.
+    const bound = (id: string, kind: string) => `EXISTS(
+      SELECT 1 FROM admin_bindings b WHERE b.id=${id} AND
+        ((${kind}='human' AND b.kind='human') OR
+         (${kind} IN ('service','agent') AND b.kind='service'))
+    )`;
+    const keepAdmin = `(role<>'admin' OR status<>'active'
+      OR NOT ${bound("consumers.id", "consumers.kind")}
+      OR (?='admin' AND ?='active' AND ${bound("consumers.id", "?")})
+      OR EXISTS(SELECT 1 FROM consumers other WHERE other.id<>consumers.id
+        AND other.role='admin' AND other.status='active' AND ${bound("other.id", "other.kind")}))`;
     const statements: Statement[] = [
       expected === undefined
         ? {
@@ -155,8 +166,13 @@ export class SQLiteManagementStore
           }
         : {
             kind: "run",
-            sql: `UPDATE consumers SET name=?,kind=?,role=?,status=?,authorization_json=?,quota_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND ${keepAdmin}`,
+            sql: `WITH admin_bindings(id,kind) AS (
+              SELECT value,'human' FROM json_each(?) UNION ALL
+              SELECT value,'service' FROM json_each(?)
+            ) UPDATE consumers SET name=?,kind=?,role=?,status=?,authorization_json=?,quota_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND ${keepAdmin}`,
             params: [
+              JSON.stringify(this.administratorBindings.human),
+              JSON.stringify(this.administratorBindings.service),
               input.name,
               input.kind,
               input.role,
@@ -168,20 +184,13 @@ export class SQLiteManagementStore
               expected,
               input.role,
               input.status,
-              time,
-              JSON.stringify(roleScopes("admin")),
-              JSON.stringify(roleScopes("admin")),
+              input.kind,
+              input.kind,
             ],
             expectChanges: 1,
           },
     ];
     if (expected !== undefined) {
-      // Session scope cannot grow after a role edit. Bearers are immediately synchronized to the new bounded role.
-      statements.push({
-        kind: "run",
-        sql: "UPDATE consumer_credentials SET scopes_json=(SELECT json_group_array(value) FROM json_each(consumer_credentials.scopes_json) WHERE value IN (SELECT value FROM json_each(?))) WHERE consumer_id=?",
-        params: [JSON.stringify(roleScopes(input.role)), id],
-      });
       statements.push({
         kind: "run",
         sql: "UPDATE gui_sessions SET revoked_at_ms=? WHERE consumer_id=? AND revoked_at_ms IS NULL",
@@ -234,76 +243,6 @@ export class SQLiteManagementStore
       ))
     )
       throw new RangeError("Unknown lifecycle policy");
-  }
-  async issueCredential(
-    consumerId: string,
-    actor: string,
-    requestId: string,
-    key?: string,
-  ) {
-    if (
-      key &&
-      (await this.db.get<Row>(
-        "SELECT 1 FROM idempotency_keys WHERE consumer_id=? AND route_scope='admin:POST /v1/admin/credentials' AND idempotency_key=?",
-        [actor, key],
-      ))
-    )
-      throw new ApplicationError("conflict");
-    const consumer = await this.db.get<Row>(
-      "SELECT role FROM consumers WHERE id=? AND status='active'",
-      [consumerId],
-    );
-    if (!consumer) throw new ApplicationError("not_found");
-    const role = ConsumerViewSchema.shape.role.parse(consumer.role),
-      token = `hcl_${randomBytes(32).toString("base64url")}`,
-      credentialId = randomUUID(),
-      time = this.now();
-    await this.db.batchTransaction([
-      ...(key
-        ? [
-            {
-              kind: "run" as const,
-              sql: "INSERT INTO idempotency_keys(consumer_id,route_scope,idempotency_key,request_hash,response_status,safe_response_json,created_at_ms,retain_until_ms) VALUES(?,'admin:POST /v1/admin/credentials',?,?,201,?,?,?)",
-              params: [
-                actor,
-                key,
-                createHash("sha256").update(consumerId).digest("hex"),
-                JSON.stringify({
-                  consumerId,
-                  credentialId,
-                  tokenOmitted: true,
-                }),
-                time,
-                time + 180 * 86400000,
-              ],
-            },
-          ]
-        : []),
-      {
-        kind: "run",
-        sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM consumers WHERE id=? AND role=? AND status='active')",
-        params: [
-          credentialId,
-          consumerId,
-          token.slice(0, 12),
-          createHash("sha256").update(token).digest("hex"),
-          JSON.stringify(roleScopes(role)),
-          time,
-          consumerId,
-          role,
-        ],
-        expectChanges: 1,
-      },
-      this.audit(
-        actor,
-        requestId,
-        "credential.issued",
-        "consumer",
-        consumerId,
-        { credentialId },
-      ),
-    ]);
-    return { consumerId, credentialId, token };
   }
   async scope(consumerId: string) {
     const row = await this.db.get<Row>(

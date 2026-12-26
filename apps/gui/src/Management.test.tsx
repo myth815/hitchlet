@@ -239,7 +239,6 @@ describe("D24 structured GUI and recovery", () => {
         client={client}
         principal={principal}
         nodeOperationsFor={target}
-        onCredentialIssued={vi.fn()}
         onNodeAdmissionChanged={refresh}
       />,
     );
@@ -280,7 +279,6 @@ describe("D24 structured GUI and recovery", () => {
       <ManagementConsole
         client={client}
         principal={principal}
-        onCredentialIssued={vi.fn()}
         nodeOperationsFor={{
           id,
           kind: "virtual-machine-engine",
@@ -658,11 +656,7 @@ describe("D24 structured GUI and recovery", () => {
     });
     const render = () => (
       <React.StrictMode>
-        <ManagementConsole
-          client={client}
-          principal={principal}
-          onCredentialIssued={() => {}}
-        />
+        <ManagementConsole client={client} principal={principal} />
       </React.StrictMode>
     );
     const first = await mount(render());
@@ -774,11 +768,7 @@ describe("D24 structured GUI and recovery", () => {
     });
     const { element } = await mount(
       <React.StrictMode>
-        <ManagementConsole
-          client={client}
-          principal={principal}
-          onCredentialIssued={() => {}}
-        />
+        <ManagementConsole client={client} principal={principal} />
       </React.StrictMode>,
     );
     expect(element.textContent).toContain(path);
@@ -1253,11 +1243,7 @@ it("allows unrelated retries despite overview failure and eight unknown commands
     },
   });
   const { element } = await mount(
-    <ManagementConsole
-      client={client}
-      principal={principal}
-      onCredentialIssued={() => {}}
-    />,
+    <ManagementConsole client={client} principal={principal} />,
   );
   expect(element.textContent).toContain("storage_unavailable");
   await click(element, "Ticket 与操作");
@@ -1382,11 +1368,7 @@ it("clears a rejected management command so the same intent can be retried witho
     },
   });
   const { element } = await mount(
-    <ManagementConsole
-      client={client}
-      principal={principal}
-      onCredentialIssued={() => {}}
-    />,
+    <ManagementConsole client={client} principal={principal} />,
   );
   await click(element, "消费者与配额");
   const policyForm = element.querySelectorAll("form")[1]!;
@@ -1465,11 +1447,7 @@ it("clears a deterministic recovery rejection instead of leaving the original co
     },
   });
   const { element } = await mount(
-    <ManagementConsole
-      client={client}
-      principal={principal}
-      onCredentialIssued={() => {}}
-    />,
+    <ManagementConsole client={client} principal={principal} />,
   );
   await click(element, "按保存的原请求恢复");
   expect(element.textContent).toContain("rejected original policy");
@@ -1546,7 +1524,6 @@ it("keeps an unconfirmed recovery command pending when its replay is unauthorize
     <ManagementConsole
       client={client}
       principal={principal}
-      onCredentialIssued={() => {}}
       onUnauthorized={onUnauthorized}
     />,
   );
@@ -1590,7 +1567,6 @@ it("reports an expired session when consumer setup or its writes receive 401", a
         await work(id);
         return true;
       }}
-      onCredentialIssued={() => {}}
       onUnauthorized={onUnauthorized}
     />,
   );
@@ -1637,7 +1613,6 @@ it("reports an expired session when consumer setup or its writes receive 401", a
     <ManagementConsole
       client={client}
       principal={principal}
-      onCredentialIssued={() => {}}
       onUnauthorized={writeUnauthorized}
     />,
   );

@@ -1,10 +1,10 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { Storage } from "../index.js";
 
 /**
  * Initializes the first administrator and policy in an empty installation ledger.
  * @param db - The isolated, newly created SQLite installation.
- * @returns The administrator credential to print once at the CLI.
+ * @returns The Consumer ID for the administrator’s external identity binding.
  */
 export async function initializeAdminLedger(db: Storage): Promise<string> {
   const initialized = await db.get<{ n: bigint }>(
@@ -18,11 +18,8 @@ export async function initializeAdminLedger(db: Storage): Promise<string> {
   const now = Date.now(),
     installationId = randomUUID(),
     adminId = randomUUID(),
-    credentialId = randomUUID(),
     policyId = randomUUID(),
     denyRevisionId = randomUUID();
-  const token = `hcl_${randomBytes(32).toString("base64url")}`;
-  const tokenHash = createHash("sha256").update(token).digest("hex");
   const quota = {
     maxQueuedTickets: 10,
     maxActiveTickets: 2,
@@ -63,34 +60,14 @@ export async function initializeAdminLedger(db: Storage): Promise<string> {
       sql: "INSERT INTO installations(singleton,installation_id,controller_epoch,current_network_deny_revision_id,created_at_ms) VALUES(1,?,1,?,?)",
       params: [installationId, denyRevisionId, now],
     },
-    {
-      kind: "run",
-      sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      params: [
-        credentialId,
-        adminId,
-        token.slice(0, 12),
-        tokenHash,
-        JSON.stringify([
-          "tickets:read",
-          "tickets:write",
-          "tickets:revoke",
-          "images:read",
-          "events:read",
-        ]),
-        now,
-      ],
-    },
   ]);
-  return token;
+  return adminId;
 }
 
 /** Values printed once by the explicit Simulator initializer. */
 export interface SimulatorLedgerReceipt {
   readonly consumerId: string;
-  readonly consumerToken: string;
   readonly adminId: string;
-  readonly adminToken: string;
   readonly imageVersionId: string;
   readonly imageId: string;
   readonly networkProfileId: string;
@@ -108,9 +85,7 @@ export async function initializeSimulatorLedger(
   const ids = {
     installation: randomUUID(),
     consumer: randomUUID(),
-    credential: randomUUID(),
     admin: randomUUID(),
-    adminCredential: randomUUID(),
     image: randomUUID(),
     version: randomUUID(),
     artifact: randomUUID(),
@@ -126,10 +101,6 @@ export async function initializeSimulatorLedger(
     denyRevision: randomUUID(),
     policy: randomUUID(),
   };
-  const token = `hcl_${randomBytes(32).toString("base64url")}`;
-  const tokenHash = createHash("sha256").update(token).digest("hex");
-  const adminToken = `hcl_${randomBytes(32).toString("base64url")}`;
-  const adminTokenHash = createHash("sha256").update(adminToken).digest("hex");
   const auth = {
     imageIds: [ids.image],
     nodeIds: [ids.node],
@@ -188,41 +159,6 @@ export async function initializeSimulatorLedger(
       kind: "run",
       sql: "INSERT INTO installations(singleton,installation_id,controller_epoch,created_at_ms) VALUES(1,?,1,?)",
       params: [ids.installation, now],
-    },
-    {
-      kind: "run",
-      sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      params: [
-        ids.credential,
-        ids.consumer,
-        token.slice(0, 12),
-        tokenHash,
-        JSON.stringify([
-          "tickets:read",
-          "tickets:write",
-          "images:read",
-          "events:read",
-        ]),
-        now,
-      ],
-    },
-    {
-      kind: "run",
-      sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      params: [
-        ids.adminCredential,
-        ids.admin,
-        adminToken.slice(0, 12),
-        adminTokenHash,
-        JSON.stringify([
-          "tickets:read",
-          "tickets:write",
-          "tickets:revoke",
-          "images:read",
-          "events:read",
-        ]),
-        now,
-      ],
     },
     {
       kind: "run",
@@ -355,9 +291,7 @@ export async function initializeSimulatorLedger(
   ]);
   return {
     consumerId: ids.consumer,
-    consumerToken: token,
     adminId: ids.admin,
-    adminToken,
     imageVersionId: ids.version,
     imageId: ids.image,
     networkProfileId: ids.network,

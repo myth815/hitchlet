@@ -16,28 +16,38 @@ function response(body: unknown, status = 200, headers?: HeadersInit) {
 }
 
 describe("HitchletClient session surface", () => {
-  it("exchanges a one-shot bearer for cookies and validates session metadata", async () => {
-    const fetcher = vi.fn(async () =>
-      response(principal, 201, { "X-CSRF-Token": "csrf-value" }),
+  it("delivers a fresh provider token to API requests and SSE connections", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    fetcher.mockResolvedValueOnce(response({ ...principal, source: "bearer" }));
+    fetcher.mockResolvedValueOnce(
+      new Response("", { headers: { "content-type": "text/event-stream" } }),
     );
-    const client = new HitchletClient("http://localhost:3000", {
+    const token = vi
+      .fn<() => Promise<string>>()
+      .mockResolvedValueOnce("initial-token")
+      .mockResolvedValueOnce("updated-token");
+    const client = new HitchletClient("https://controller.test", {
       fetch: fetcher,
-      auth: { kind: "cookie", csrfToken: () => "csrf-cookie-value" },
+      auth: { kind: "bearer", token },
     });
 
-    await expect(client.session.create("bearer-secret")).resolves.toEqual(
-      principal,
+    await expect(client.session.me()).resolves.toMatchObject({
+      source: "bearer",
+    });
+    const stream = vi.fn();
+    await client.watchEvents(
+      "0",
+      new AbortController().signal,
+      vi.fn(),
+      stream,
     );
-    const [url, init] = fetcher.mock.calls[0]!;
-    expect(String(url)).toBe("http://localhost:3000/v1/auth/session");
-    expect(new Headers(init?.headers).get("Authorization")).toBe(
-      "Bearer bearer-secret",
-    );
-    expect(new Headers(init?.headers).get("Idempotency-Key")).toBeNull();
-    expect(new Headers(init?.headers).get("X-CSRF-Token")).toBeNull();
-    expect(init?.body).toBeUndefined();
-    expect(init?.credentials).toBe("include");
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(stream).toHaveBeenCalledOnce();
+    expect(
+      fetcher.mock.calls.map(([, init]) =>
+        new Headers(init?.headers).get("Authorization"),
+      ),
+    ).toEqual(["Bearer initial-token", "Bearer updated-token"]);
+    expect(token).toHaveBeenCalledTimes(2);
   });
 
   it("uses the configured cookie and CSRF provider for me and bodyless logout", async () => {
@@ -61,27 +71,24 @@ describe("HitchletClient session surface", () => {
     expect(init?.body).toBeUndefined();
   });
 
-  it("does not retry uncertain credential exchange or expose its token in recovery", async () => {
-    const fetcher = vi.fn(async () => {
-      throw new Error("connection closed");
-    });
-    const client = new HitchletClient("http://localhost:3000", {
+  it("does not expose a failing access token source", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    const client = new HitchletClient("https://controller.test", {
       fetch: fetcher,
+      auth: {
+        kind: "bearer",
+        token: async () => {
+          throw new Error("private-secret");
+        },
+      },
     });
-
-    let caught: unknown;
-    try {
-      await client.session.create("never-persist-this-token");
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(ComputeClientError);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    const error = caught as ComputeClientError;
-    expect(JSON.stringify(error.recovery)).not.toContain(
-      "never-persist-this-token",
-    );
-    expect(JSON.stringify(error)).not.toContain("never-persist-this-token");
+    const error: unknown = await client.session
+      .me()
+      .catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(ComputeClientError);
+    expect(String(error)).not.toContain("private-secret");
+    expect(JSON.stringify(error)).not.toContain("private-secret");
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it("does not expose invalid or throwing CSRF credentials", async () => {

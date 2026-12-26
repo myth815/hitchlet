@@ -38,10 +38,8 @@ export function ConsumerSetup({
   client,
   disabled,
   action,
-  onCredentialIssued,
   onUnauthorized,
 }: ManagementUI & {
-  onCredentialIssued: (token: string) => void;
   onUnauthorized?: ((error: ComputeClientError) => void) | undefined;
 }) {
   const load = React.useCallback(async () => {
@@ -342,36 +340,13 @@ export function ConsumerSetup({
             不被改写。停用会立即拒绝该身份后续认证并撤销会话；活动 Ticket
             继续按冻结合同到期/清理，需要立即终止时由授权 operator/admin
             撤销。角色编辑只收窄现有 token
-            scopes，不自动扩大；新权限须显式签发新凭据。最后一个可用完整管理员不可降权/停用。
+            范围。最后一个已配置管理员不可降权或停用。
           </p>
           <button>
             {selected ? `按 v${selected.version} 保存` : "创建消费者"}
           </button>
         </fieldset>
       </form>
-      {selected ? (
-        <div className="admin-card">
-          <h4>单独签发凭据</h4>
-          <p>
-            目标 {selected.name} · {selected.id}。新 token
-            仅在页面内存显示一次。响应丢失后先到系统凭据元数据页确认并轮换，不自动重复签发。
-          </p>
-          <button
-            disabled={blocked || selected.status !== "active"}
-            onClick={() =>
-              void action(`签发凭据 ${selected.id}`, async (key) => {
-                const issued = await client.admin.management.issueCredential(
-                  selected.id,
-                  key,
-                );
-                onCredentialIssued(issued.token);
-              })
-            }
-          >
-            为该身份显式签发角色权限 token
-          </button>
-        </div>
-      ) : null}
       <form
         className="admin-card"
         onSubmit={(e) => {

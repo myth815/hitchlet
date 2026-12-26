@@ -28,13 +28,11 @@ class MemoryIdentityStore implements IdentityCredentialStore
 
     /**
      * Resolves the configured bearer record.
-     * @param _prefix - Token prefix provided by the authenticator.
-     * @param _hash - Token digest provided by the authenticator.
+     * @param _consumerId - Consumer selected by the verified binding.
      * @returns The configured bearer credential record.
      */
     public async bearer(
-        _prefix: string,
-        _hash: string,
+        _consumerId: string,
     ): Promise<CredentialRecord>
     {
         return this.record;
@@ -83,7 +81,7 @@ class MemoryIdentityStore implements IdentityCredentialStore
 
 describe("IdentityAuthenticator", () =>
 {
-    it("resolves persisted bearer scopes and rejects an unknown role", async () =>
+    it("keeps verified service grants within the current Consumer role", async () =>
     {
         const record: CredentialRecord = {
             principalId: "principal",
@@ -95,21 +93,21 @@ describe("IdentityAuthenticator", () =>
         const authenticator: IdentityAuthenticator = new IdentityAuthenticator(
             new MemoryIdentityStore(record),
         );
-        const principal: Principal = await authenticator.bearerPrincipal(
-            "Bearer " + "x".repeat(32),
-        );
+        const identity = { principalId: "client", consumerId: "consumer",
+            scopes: ["tickets:read", "tickets:revoke"] };
+        const principal: Principal = await authenticator.bearerPrincipal(identity, false);
         expect(principal.scopes).toEqual(["tickets:read"]);
         const invalid: IdentityAuthenticator = new IdentityAuthenticator(
             new MemoryIdentityStore({ ...record, role: "unknown" }),
         );
         await expect(
-            invalid.bearerPrincipal("Bearer " + "x".repeat(32)),
+            invalid.bearerPrincipal(identity, false),
         ).rejects.toBeInstanceOf(IdentityFailure);
     });
 
-    it("reports a disabled consumer before invalid bearer scopes", async () =>
+    it("preserves explicit disabled-Consumer recovery", async () =>
     {
-        const token: string = "Bearer " + "x".repeat(32);
+        const identity = { principalId: "client", consumerId: "consumer", scopes: ["tickets:read"] };
         const authenticator: IdentityAuthenticator = new IdentityAuthenticator(
             new MemoryIdentityStore({
                 principalId: "principal",
@@ -118,21 +116,20 @@ describe("IdentityAuthenticator", () =>
                 status: "disabled",
             }),
         );
-        await expect(authenticator.bearerPrincipal(token)).rejects.toMatchObject({
+        await expect(authenticator.bearerPrincipal(identity, false)).rejects.toMatchObject({
             code: "forbidden",
         });
-        await expect(authenticator.bearerPrincipal(token, true)).rejects.toMatchObject({
-            code: "unauthenticated",
+        await expect(authenticator.bearerPrincipal(identity, true)).resolves.toMatchObject({
+            consumerStatus: "disabled",
         });
     });
 
-    it("keeps browser authorization within the credential grant and requires matching CSRF", async () =>
+    it("establishes a verified human session and requires matching CSRF", async () =>
     {
         const store: MemoryIdentityStore = new MemoryIdentityStore({
             principalId: "principal",
             consumerId: "consumer",
-            role: "admin",
-            scopes: ["tickets:read"],
+            role: "viewer",
             status: "active",
         });
         const authenticator: IdentityAuthenticator = new IdentityAuthenticator(
@@ -140,7 +137,6 @@ describe("IdentityAuthenticator", () =>
         );
         const session: CreatedIdentitySession = await authenticator.createSession(
             "consumer",
-            "credential",
         );
         const request: IdentityRequest = {
             cookie: `hitchlet_session=${session.token}; hitchlet_csrf=${session.csrfToken}`,
@@ -149,7 +145,7 @@ describe("IdentityAuthenticator", () =>
         await expect(authenticator.authenticate(request, true)).resolves.toMatchObject({
             source: "session",
             consumerId: "consumer",
-            scopes: ["tickets:read"],
+            scopes: ["tickets:read", "images:read", "events:read"],
         });
         await expect(
             authenticator.authenticate({ ...request, csrfToken: "wrong" }, true),

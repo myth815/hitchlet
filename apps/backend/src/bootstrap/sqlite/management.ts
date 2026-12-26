@@ -24,8 +24,11 @@ export function createManagementService(
   tickets: Pick<TicketService, "preview" | "queries">,
   now: () => number = Date.now,
   deviceVmRuntime?: DeviceVmRuntime,
+  administratorBindings?: ConstructorParameters<
+    typeof SQLiteManagementStore
+  >[2],
 ): ManagementService {
-  const store = new SQLiteManagementStore(storage, now);
+  const store = new SQLiteManagementStore(storage, now, administratorBindings);
   const inventory = new SQLiteMachineNodeStore(storage, now, deviceVmRuntime);
   return new ManagementService(
     {

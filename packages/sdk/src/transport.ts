@@ -69,7 +69,6 @@ export interface RequestContext {
   /** Send the original Idempotency-Key on a read-only receipt lookup. */
   readonly keyOnRead?: boolean;
   /** One-shot bearer credential exchange; omitted from recovery data and never retried. */
-  readonly authExchangeToken?: string;
   /** Require the configured cookie-mode CSRF provider, used by session logout. */
   readonly cookieCsrf?: boolean;
   /** Accept a contractually bodyless response such as DELETE /session 204. */
@@ -121,13 +120,12 @@ export class HttpTransport {
       headers.set("If-Match", `"${context.expectedVersion}"`);
     }
     const auth = this.options.auth;
-    applyAuthorization(headers, auth, context.authExchangeToken, recovery);
+    await applyAuthorization(headers, auth, recovery);
     const sendsJson =
-      (method === "POST" ||
-        method === "PUT" ||
-        method === "PATCH" ||
-        (method === "DELETE" && body !== undefined)) &&
-      context.authExchangeToken === undefined;
+      method === "POST" ||
+      method === "PUT" ||
+      method === "PATCH" ||
+      (method === "DELETE" && body !== undefined);
     if (sendsJson) {
       if (context.artifactUpload) {
         headers.set("Content-Type", "application/octet-stream");
@@ -143,7 +141,6 @@ export class HttpTransport {
         });
     }
     if (
-      context.authExchangeToken === undefined &&
       context.key !== undefined &&
       (sendsJson || context.keyOnRead === true)
     ) {
@@ -152,7 +149,6 @@ export class HttpTransport {
     await applyCsrfProtection(headers, auth, {
       method,
       sendsJson,
-      authExchangeToken: context.authExchangeToken,
       cookieCsrf: context.cookieCsrf,
       recovery,
     });
@@ -165,7 +161,7 @@ export class HttpTransport {
       ...(context.artifactUpload && "getReader" in context.artifactUpload.file
         ? { duplex: "half" as const }
         : {}),
-      credentials: requestCredentials(auth, context.authExchangeToken),
+      credentials: requestCredentials(auth),
     };
     let managementPrepared: PreparedManagementRequest | undefined;
     if (
@@ -211,10 +207,7 @@ export class HttpTransport {
     let responseTimedOut = false;
     let responseCancelled = false;
     // Retry writes with the same body and idempotency key.
-    const maxAttempts = maxRequestAttempts(
-      context.retry,
-      context.authExchangeToken,
-    );
+    const maxAttempts = maxRequestAttempts(context.retry);
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       let guard: RequestAttemptGuard | undefined;
       try {
@@ -378,7 +371,7 @@ export class HttpTransport {
     onConnected: () => void,
   ): Promise<void> {
     validateEventCursor(after);
-    const headers = eventStreamHeaders(after, this.options.auth);
+    const headers = await eventStreamHeaders(after, this.options.auth);
     const response = await this.fetcher(
       new URL("v1/events/stream", this.baseUrl),
       {

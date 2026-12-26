@@ -109,16 +109,6 @@ export class ManagementCommands {
       { key, retry: false },
     );
   }
-  /** One-time bearer: never retried, journalled or persisted by the SDK. Read metadata before issuing a replacement after an unknown response. */
-  issueCredential(consumerId: string, key: string = randomKey()) {
-    return this.http.request(
-      "/v1/admin/credentials",
-      "POST",
-      readRequest(S.IssueCredentialSchema, { consumerId }),
-      (v) => parseResponse(S.IssuedCredentialSchema, v),
-      { key, retry: false },
-    );
-  }
   policies() {
     return this.http.request("/v1/admin/policies", "GET", undefined, (v) =>
       parseResponse(S.LifecyclePolicyViewSchema.array(), v),

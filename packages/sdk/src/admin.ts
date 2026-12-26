@@ -2,7 +2,6 @@ import type { HttpTransport } from "./transport.js";
 import { InventoryCommands } from "./inventory.js";
 import { ManagementCommands } from "./management.js";
 import { AdminAuthorizationCommands } from "./admin-authorization.js";
-import { AdminCredentialsCommands } from "./admin-credentials.js";
 import { AdminHostCommands } from "./admin-host.js";
 import { AdminHyperVUbuntuCommands } from "./admin-hyperv-ubuntu.js";
 import { AdminImagesCommands } from "./admin-images.js";
@@ -22,7 +21,6 @@ export class AdminCommands {
   readonly management: ManagementCommands;
   private readonly hyperVUbuntuCommands: AdminHyperVUbuntuCommands;
   private readonly managementResumeCommands: AdminManagementResumeCommands;
-  private readonly credentialsCommands: AdminCredentialsCommands;
   private readonly systemCommands: AdminSystemCommands;
   private readonly maintenanceCommands: AdminMaintenanceCommands;
   private readonly hostCommands: AdminHostCommands;
@@ -33,7 +31,6 @@ export class AdminCommands {
     this.management = new ManagementCommands(http);
     this.hyperVUbuntuCommands = new AdminHyperVUbuntuCommands(http);
     this.managementResumeCommands = new AdminManagementResumeCommands(http);
-    this.credentialsCommands = new AdminCredentialsCommands(http);
     this.systemCommands = new AdminSystemCommands(http);
     this.maintenanceCommands = new AdminMaintenanceCommands(http);
     this.hostCommands = new AdminHostCommands(http);
@@ -71,10 +68,6 @@ export class AdminCommands {
   resumeManagement(command: PreparedManagementRequest) {
     return this.managementResumeCommands.resumeManagement(command);
   }
-  /** Lists only administrative credential metadata; bearer values and hashes never appear. */
-  credentials(consumerId?: string) {
-    return this.credentialsCommands.credentials(consumerId);
-  }
   /** Deliberately limited to operational summaries; no tokens, source paths, raw sessions or secret files. */
   diagnostics() {
     return this.systemCommands.diagnostics();
@@ -102,12 +95,6 @@ export class AdminCommands {
   /** Approves reconciled or isolated allocations; leaves admission paused for final review. */
   approveRecovery(body: import("@hitchlet/contracts/admin").RecoveryApproval) {
     return this.maintenanceCommands.approveRecovery(body);
-  }
-  /** One-time token response. A lost response requires explicit administrative recovery, never automatic retry. */
-  rotateCredential(
-    body: import("@hitchlet/contracts/admin").CredentialRotationRequest,
-  ) {
-    return this.credentialsCommands.rotateCredential(body);
   }
   nodes(isCancelled?: () => boolean) {
     return this.hostCommands.nodes(isCancelled);

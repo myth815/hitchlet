@@ -178,23 +178,6 @@ export function registerManagementRoutes(
       param(r, "id"),
     );
   });
-  app.post("/v1/admin/credentials", async (r, reply) => {
-    const actor = await requireAdmin(r, true);
-    const key = input(z.string().min(1).max(200), r.headers["idempotency-key"]);
-    reply.header("Cache-Control", "no-store");
-    return reply
-      .code(201)
-      .send(
-        S.IssuedCredentialSchema.parse(
-          await service.issueCredential(
-            input(S.IssueCredentialSchema, r.body).consumerId,
-            actor.consumerId,
-            r.id,
-            key,
-          ),
-        ),
-      );
-  });
   app.get("/v1/admin/policies", async (r, reply) => {
     await requireAdmin(r);
     reply.header("Cache-Control", "no-store");

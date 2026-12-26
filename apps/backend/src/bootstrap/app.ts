@@ -456,7 +456,7 @@ export function registerControllerRoutes(
     eventReader,
     ...(runtime.recoveryState ? { recoveryState: runtime.recoveryState } : {}),
   });
-  registerSessionRoutes(app, identify, auth, config.COOKIE_SECURE);
+  registerSessionRoutes(app, identify, auth);
   registerEnvironmentRoutes(app, {
     identify,
     environmentQueries,

@@ -160,11 +160,10 @@ export async function restoreLedger(
         )
       ).map((a) => a.id),
     });
-    const admin = await db.get<{ id: string }>(
-      "SELECT id FROM consumers WHERE role='admin' AND status='active' ORDER BY created_at_ms LIMIT 1",
+    const admin = await db.get<{ id: string; kind: string }>(
+      "SELECT id,kind FROM consumers WHERE role='admin' AND status='active' ORDER BY kind<>'human',created_at_ms LIMIT 1",
     );
     if (!admin) throw new Error("Restored ledger has no administrator");
-    const adminToken = randomBytes(32).toString("base64url");
     await db.batchTransaction([
       {
         kind: "run",
@@ -218,30 +217,16 @@ export async function restoreLedger(
         sql: "UPDATE operations SET state='failed',result_json='{\"code\":\"LOCAL_ACTION_INTERRUPTED_BY_RESTORE\"}',owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=? WHERE kind='system.backup' AND state IN('planned','running','unknown')",
         params: [time],
       },
-      {
-        kind: "run",
-        sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-        params: [
-          randomUUID(),
-          admin.id,
-          adminToken.slice(0, 12),
-          createHash("sha256").update(adminToken).digest("hex"),
-          JSON.stringify([
-            "tickets:read",
-            "tickets:write",
-            "tickets:revoke",
-            "images:read",
-            "events:read",
-          ]),
-          time,
-        ],
-      },
       audit("offline-restore", id, "system.restored", time, {
         oldControllerStopped: input.oldControllerStopped,
       }),
     ]);
     await unlink(join(destination, "restore-in-progress.json"));
-    return { adminToken, recoveryId: id };
+    return {
+      adminConsumerId: admin.id,
+      adminConsumerKind: admin.kind,
+      recoveryId: id,
+    };
   } finally {
     await db.close();
   }
