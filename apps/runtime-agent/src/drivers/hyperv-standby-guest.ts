@@ -1,4 +1,5 @@
 import { watch, type FSWatcher } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { win32 } from "node:path";
 import { z } from "zod";
 import type { VmAllocationIdentity } from "@hitchlet/contracts/internal";
@@ -39,7 +40,12 @@ export const windowsStandbyPreparedSchema = z
 
 const retainedPreparationSchema = z.strictObject({
   prepared: windowsStandbyPreparedSchema,
-  retained: z.boolean(),
+  session: z.enum(["during_prepare", "after_guest_ready", "unavailable"]),
+});
+const publishedStandbySchema = z.object({
+  vmId: z.string().uuid(),
+  phase: z.literal("owned"),
+  standby: z.object({ hostKeyFingerprint: z.string() }),
 });
 const sessionLostBeforeApplySchema = z.strictObject({
   standbySessionLost: z.literal(true),
@@ -76,8 +82,15 @@ export class HyperVStandbyGuest {
           AbortSignal.any(signals),
         ),
       );
-      if (result.retained) held.pin = result.prepared.hostKeyFingerprint;
-      else this.close(held.vmId);
+      if (process.env.HITCHLET_HYPERV_TIMINGS === "1")
+        process.stderr.write(
+          JSON.stringify({
+            hypervStandbyGuest: result.session,
+            vm: held.vmId,
+          }) + "\n",
+        );
+      if (result.session === "unavailable") this.close(held.vmId);
+      else held.pin = result.prepared.hostKeyFingerprint;
       return result.prepared;
     } catch (error) {
       this.close(held.vmId);
@@ -90,7 +103,7 @@ export class HyperVStandbyGuest {
     if (!held || held.vmId !== vmId) return;
     try {
       held.watcher = watch(slot, { persistent: false }, () => {
-        if (this.held === held) this.close(vmId);
+        void this.verifyPublished(held, slot);
       });
       held.watcher.once("error", () => {
         if (this.held === held) this.close(vmId);
@@ -99,6 +112,22 @@ export class HyperVStandbyGuest {
       // The slot is already durably prepared. Without a watcher, use one shot.
       this.close(vmId);
     }
+  }
+
+  private async verifyPublished(held: Held, slot: string): Promise<void> {
+    try {
+      const published = publishedStandbySchema.parse(
+        JSON.parse(await readFile(slot, "utf8")),
+      );
+      if (
+        published.vmId === held.vmId &&
+        published.standby.hostKeyFingerprint === held.pin
+      )
+        return;
+    } catch {
+      // A renamed or removed record withdraws this unclaimed standby.
+    }
+    if (this.held === held && !held.claim) this.close(held.vmId);
   }
 
   claim(vmId: string, identity: VmAllocationIdentity): void {

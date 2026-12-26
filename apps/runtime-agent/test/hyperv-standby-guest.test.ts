@@ -52,7 +52,7 @@ function fixture() {
       frame.phase === "prepare"
         ? {
             prepared: { status: "prepared", hostKeyFingerprint: pin },
-            retained: true,
+            session: "during_prepare",
           }
         : { status: "applied" },
   );
@@ -129,7 +129,14 @@ it("closes the unclaimed slot when a separate local operator withdraws its durab
   const root = await mkdtemp(join(tmpdir(), "hitchlet-standby-watch-"));
   try {
     const ready = join(root, "standby.json");
-    await writeFile(ready, "{}");
+    await writeFile(
+      ready,
+      JSON.stringify({
+        vmId,
+        phase: "owned",
+        standby: { hostKeyFingerprint: pin },
+      }),
+    );
     await f.host.prepare(native, 0);
     f.host.published(vmId, ready);
     await rename(ready, join(root, "withdrawn.json"));
@@ -165,7 +172,7 @@ it("keeps a prepared slot usable when retaining the session was unavailable", as
   const f = fixture();
   f.worker.read.mockResolvedValueOnce({
     prepared: { status: "prepared", hostKeyFingerprint: pin },
-    retained: false,
+    session: "unavailable",
   });
   expect(await f.host.prepare(native, 0)).toEqual({
     status: "prepared",
@@ -174,4 +181,35 @@ it("keeps a prepared slot usable when retaining the session was unavailable", as
   f.host.claim(vmId, request.identity);
   expect(await f.host.run(guest)).toMatchObject({ status: "ordinary" });
   expect(f.worker.read).toHaveBeenCalledTimes(1);
+});
+
+it("retains the exact still-published slot across a filesystem notification", async () => {
+  const f = fixture();
+  const root = await mkdtemp(join(tmpdir(), "hitchlet-standby-watch-"));
+  try {
+    const ready = join(root, "standby.json");
+    const record = {
+      vmId,
+      phase: "owned",
+      standby: { hostKeyFingerprint: pin },
+    };
+    await writeFile(ready, JSON.stringify(record));
+    f.worker.read.mockResolvedValueOnce({
+      prepared: { status: "prepared", hostKeyFingerprint: pin },
+      session: "after_guest_ready",
+    });
+    await f.host.prepare(native, 0);
+    f.host.published(vmId, ready);
+    const { utimes } = await import("node:fs/promises");
+    const now = new Date(Date.now() - 3_000);
+    await utimes(ready, now, now);
+    // Drain real fs.watch notifications before exercising the normal claim.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(f.worker.close).not.toHaveBeenCalled();
+    f.host.claim(vmId, request.identity);
+    expect(await f.host.run(guest)).toMatchObject({ status: "applied" });
+  } finally {
+    f.host.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
