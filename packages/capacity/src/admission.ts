@@ -92,6 +92,25 @@ export type MachineAdmissionContext = {
   holds: { id: string; kind: string; reason: string }[];
 };
 
+/** Index one snapshot without changing which row wins a duplicate ID. */
+function indexById<T extends { readonly id: string }>(
+  rows: readonly T[],
+): Map<string, T> {
+  const byId = new Map<string, T>();
+  for (const row of rows) {
+    if (!byId.has(row.id)) byId.set(row.id, row);
+  }
+  return byId;
+}
+
+function addToTotal(
+  totals: Map<string, Resources>,
+  id: string,
+  value: Resources,
+) {
+  totals.set(id, addResources(totals.get(id) ?? zeroResources(), value));
+}
+
 /**
  * Evaluates human use, physical capacity and Node admission from a snapshot.
  *
@@ -119,7 +138,17 @@ export function evaluateMachineAdmission(
   };
   const roots = context.pools.filter((p) => p.parentAllocationId === null);
   const root = roots[0];
-  const node = context.nodes.find((n) => n.id === nodeId);
+  const nodes = indexById(context.nodes);
+  const pools = indexById(context.pools);
+  const allocations = indexById(context.allocations);
+  const node = nodeId === undefined ? undefined : nodes.get(nodeId);
+  const parentPoolId = (pool: PoolBudget): string | undefined => {
+    if (pool.parentAllocationId === null) return undefined;
+    const allocation = allocations.get(pool.parentAllocationId);
+    return allocation === undefined
+      ? undefined
+      : nodes.get(allocation.nodeId)?.poolId;
+  };
   const humanPresence = context.devicePresence ?? "unknown";
   const attended = context.usageMode === "shared" && humanPresence !== "absent";
   if (roots.length !== 1)
@@ -191,14 +220,25 @@ export function evaluateMachineAdmission(
       if (["maintenance", "recovery"].includes(hold.kind))
         block("machine_hold", `Hold: ${hold.reason}`);
   }
-  const active = context.claims.filter((c) => c.state !== "released");
   const usage = new Map(context.pools.map((p) => [p.id, zeroResources()]));
+  const backingAllocations = new Set(
+    context.pools.map((pool) => pool.parentAllocationId),
+  );
+  const activeBacking = new Map<string, Resources>();
+  const committedBacking = new Map<string, Resources>();
+  const requiredPools = new Set<string>();
   let workloadUsage = zeroResources();
-  for (const claim of active) {
-    const allocation = context.allocations.find(
-      (a) => a.id === claim.allocationId,
-    );
-    const pool = context.pools.find((p) => p.id === claim.poolId);
+  for (const claim of context.claims) {
+    if (claim.state === "released") continue;
+    requiredPools.add(claim.poolId);
+    if (backingAllocations.has(claim.allocationId)) {
+      addToTotal(activeBacking, claim.allocationId, claim.resources);
+      if (claim.state === "committed") {
+        addToTotal(committedBacking, claim.allocationId, claim.resources);
+      }
+    }
+    const allocation = allocations.get(claim.allocationId);
+    const pool = pools.get(claim.poolId);
     if (!pool || !allocation) {
       block("capacity_topology_invalid", "Claim ownership is inconsistent");
       continue;
@@ -207,9 +247,7 @@ export function evaluateMachineAdmission(
     if (allocation.purpose !== "infrastructure" && !allocation.backsChildPools)
       workloadUsage = addResources(workloadUsage, claim.resources);
     // Every allocation is charged to its Node pool; cross-pool claims cannot evade the root envelope.
-    if (
-      context.nodes.find((n) => n.id === allocation.nodeId)?.poolId !== pool.id
-    )
+    if (nodes.get(allocation.nodeId)?.poolId !== pool.id)
       block(
         "capacity_topology_invalid",
         "Claim is outside its allocation Node pool",
@@ -218,31 +256,36 @@ export function evaluateMachineAdmission(
   // Only the requested branch needs to be running. Other branches still
   // require physical backing for their retained Claims.
   const targetPools = new Set<string>();
-  let destination: PoolBudget | undefined = context.pools.find(
-    (pool) => pool.id === node?.poolId,
-  );
+  let destination = node === undefined ? undefined : pools.get(node.poolId);
   while (destination && !targetPools.has(destination.id)) {
     targetPools.add(destination.id);
-    const parent = context.allocations.find(
-      (allocation) => allocation.id === destination?.parentAllocationId,
-    );
-    const owner = context.nodes.find(
-      (candidate) => candidate.id === parent?.nodeId,
-    );
-    destination = context.pools.find((pool) => pool.id === owner?.poolId);
+    const parentId = parentPoolId(destination);
+    destination = parentId === undefined ? undefined : pools.get(parentId);
   }
-  const childAdmissionDeadlines: number[] = [];
-  const requiredPools = new Set(active.map((c) => c.poolId));
-  if (node) requiredPools.add(node.poolId);
-  for (let pass = 0; pass < context.pools.length; pass++)
-    for (const p of context.pools) {
-      if (!requiredPools.has(p.id) || !p.parentAllocationId) continue;
-      const parent = context.allocations.find(
-          (a) => a.id === p.parentAllocationId,
-        ),
-        parentNode = context.nodes.find((n) => n.id === parent?.nodeId);
-      if (parentNode) requiredPools.add(parentNode.poolId);
+
+  const parentPools = new Map<string, string[]>();
+  const siblingCapacity = new Map<string, Resources>();
+  const siblingUsage = new Map<string, Resources>();
+  for (const pool of context.pools) {
+    const parent = pool.parentAllocationId;
+    if (parent === null) continue;
+    addToTotal(siblingCapacity, parent, pool.capacity);
+    addToTotal(siblingUsage, parent, usage.get(pool.id)!);
+    const parentId = parent ? parentPoolId(pool) : undefined;
+    if (parentId !== undefined) {
+      const parents = parentPools.get(pool.id) ?? [];
+      parents.push(parentId);
+      parentPools.set(pool.id, parents);
     }
+  }
+
+  if (node) requiredPools.add(node.poolId);
+  // Set iteration visits newly required ancestors once, even for cyclic input.
+  for (const id of requiredPools) {
+    for (const parent of parentPools.get(id) ?? []) requiredPools.add(parent);
+  }
+
+  const childAdmissionDeadlines: number[] = [];
   for (const pool of context.pools) {
     const used = usage.get(pool.id)!;
     const selected = targetPools.has(pool.id);
@@ -254,18 +297,12 @@ export function evaluateMachineAdmission(
       )
         block("capacity_exhausted", `Pool ${pool.id} ${k} is over budget`);
     if (pool.parentAllocationId !== null) {
-      const parent = context.allocations.find(
-        (a) => a.id === pool.parentAllocationId,
-      );
-      const parentClaims = active.filter(
-        (c) =>
-          c.allocationId === parent?.id &&
-          (!selected || c.state === "committed"),
-      );
-      const backing = parentClaims.reduce(
-        (sum, c) => addResources(sum, c.resources),
-        zeroResources(),
-      );
+      const parent = allocations.get(pool.parentAllocationId);
+      const recordedBacking =
+        parent === undefined
+          ? undefined
+          : (selected ? committedBacking : activeBacking).get(parent.id);
+      const backing = recordedBacking ?? zeroResources();
       if (
         selected &&
         (!parent ||
@@ -281,7 +318,7 @@ export function evaluateMachineAdmission(
         );
       if (
         requiredPools.has(pool.id) &&
-        (parentClaims.length === 0 ||
+        (recordedBacking === undefined ||
           checkedResources.some(
             (k) => (selected ? pool.capacity[k] : used[k]) > backing[k],
           ))
@@ -312,13 +349,9 @@ export function evaluateMachineAdmission(
           }
         }
       }
-      const siblings = context.pools
-        .filter((p) => p.parentAllocationId === pool.parentAllocationId)
-        .reduce(
-          (sum, p) =>
-            addResources(sum, selected ? p.capacity : usage.get(p.id)!),
-          zeroResources(),
-        );
+      const siblings = (selected ? siblingCapacity : siblingUsage).get(
+        pool.parentAllocationId,
+      )!;
       if (
         requiredPools.has(pool.id) &&
         checkedResources.some((k) => siblings[k] > backing[k])
@@ -336,11 +369,8 @@ export function evaluateMachineAdmission(
           break;
         }
         seen.add(cursor.id);
-        const owner = context.allocations.find(
-          (a) => a.id === cursor?.parentAllocationId,
-        );
-        const ownerNode = context.nodes.find((n) => n.id === owner?.nodeId);
-        cursor = context.pools.find((p) => p.id === ownerNode?.poolId);
+        const parentId = parentPoolId(cursor);
+        cursor = parentId === undefined ? undefined : pools.get(parentId);
       }
       if (cursor?.id !== root?.id)
         block(
@@ -350,9 +380,7 @@ export function evaluateMachineAdmission(
     }
   }
   const physicalUsage = root ? usage.get(root.id)! : zeroResources();
-  const targetPool = node
-    ? context.pools.find((p) => p.id === node.poolId)
-    : root;
+  const targetPool = node ? pools.get(node.poolId) : root;
   const rootCeiling = (key: keyof Resources, includeAttended: boolean) =>
     Math.max(
       0,
