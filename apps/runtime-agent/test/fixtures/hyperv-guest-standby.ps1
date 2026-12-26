@@ -61,8 +61,8 @@ function Invoke-LabKeygen($t,$N,$f,[switch]$q) {
     $global:LASTEXITCODE = 0
 }
 function Invoke-LabSshd { $global:LASTEXITCODE = 0 }
-function Invoke-Guest([string]$mode,[string]$request,[string]$pin) {
-    (& $program $mode $request 30000 '' '' $true $pin) | ConvertFrom-Json
+function Invoke-Guest([string]$mode,[string]$request,[string]$pin,[int]$budget=30000) {
+    (& $program $mode $request $budget '' '' $true $pin) | ConvertFrom-Json
 }
 
 try {
@@ -87,8 +87,20 @@ try {
     Remove-Item -LiteralPath $root -Recurse -Force
     $keygenCalls = 0
     $failAuthorizationAcl = $false
+    try {
+        $null = Invoke-Guest 'standby' $standbyRequest '' 1
+        throw 'preparation confirmed a listener after the observation budget'
+    } catch {
+        if ($_.Exception.Message -notmatch 'guest_standby_ssh_start_not_confirmed') { throw }
+    }
+    Assert-Lab ($startCalls -eq 1 -and $keygenCalls -eq 1) 'test did not interrupt after configuring and starting sshd'
+    $initial = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    Assert-Lab ($initial.status -ceq 'preparing' -and !$initial.requestHash) 'interruption retained no unclaimed preparation'
+    [IO.File]::WriteAllText($authorized, 'unexpected authorization')
+    Assert-Lab ((Invoke-Guest 'standby' $standbyRequest '').status -ceq 'used') 'preparation accepted a preexisting authorized key'
+    [IO.File]::WriteAllText($authorized, '')
     $prepared = Invoke-Guest 'standby' $standbyRequest ''
-    Assert-Lab ($prepared.status -ceq 'prepared') 'prepared slot missing'
+    Assert-Lab ($prepared.status -ceq 'prepared' -and $prepared.hostKeyFingerprint -ceq $initial.hostKeyFingerprint) 'interrupted setup did not finish with the original pin'
     Assert-Lab ((Invoke-Guest 'standby' $standbyRequest '').status -ceq 'used') 'lost preparation receipt allowed another initialization'
     $pin = $prepared.hostKeyFingerprint
     $requestJson = $inputData.request | ConvertTo-Json -Depth 12 -Compress

@@ -193,18 +193,29 @@ function ReadApplied($state, [bool]$repairTool = $false) {
 }
 if ($Mode -eq 'standby') {
     if (!(SetupComplete)) { @{status='pending'} | ConvertTo-Json -Compress; return }
-    if (!$account.Enabled -or $service.State -ne 'Stopped' -or
-        ((Test-Path -LiteralPath $root) -and @(Get-ChildItem -LiteralPath $root -Force).Count -ne 0) -or
-        @(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName -like '*\workspace').Count) {
+    if (!$account.Enabled -or @(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName -like '*\workspace').Count) {
         @{status='used'} | ConvertTo-Json -Compress; return
     }
-    if (@(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue).Count) { throw 'guest_ssh_port_in_use' }
-    ClearSetupAnswer
-    $state = [ordered]@{requestHash=$null;status='preparing';configHash=$null;hostKeyFingerprint=$null}
-    InitializeJournal $state
-    # A unique host key and workspace-only configuration can start with an
-    # empty authorized_keys file. No client has access until a claim binds it.
-    ConfigureSsh $state ''
+    if ((Test-Path -LiteralPath $root) -and @(Get-ChildItem -LiteralPath $root -Force).Count -ne 0) {
+        $state = if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+            Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+        }
+        # Setup may time out after starting sshd. Finish only the original
+        # unclaimed preparation with its pinned config and empty authorization.
+        if ($state.status -cne 'preparing' -or $state.requestHash -or
+            !(Test-Path -LiteralPath $hostKey -PathType Leaf) -or !(ReadSetupAssets $state) -or
+            (Get-Item -LiteralPath $authorized).Length -ne 0) {
+            @{status='used'} | ConvertTo-Json -Compress; return
+        }
+    } else {
+        if ($service.State -ne 'Stopped') { @{status='used'} | ConvertTo-Json -Compress; return }
+        if (@(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue).Count) { throw 'guest_ssh_port_in_use' }
+        ClearSetupAnswer
+        $state = [ordered]@{requestHash=$null;status='preparing';configHash=$null;hostKeyFingerprint=$null}
+        InitializeJournal $state
+        # No client has access until a claim installs its key.
+        ConfigureSsh $state ''
+    }
     while ($watch.ElapsedMilliseconds -lt $BudgetMs) {
         if (HasSshListener (Get-CimInstance Win32_Service -Filter "Name='sshd'")) {
             $state.status='standby';WriteState $state
