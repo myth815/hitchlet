@@ -4,10 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ssh2 from "ssh2";
 import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
-import {
-  SQLiteAccessMaterialStore,
-  encodeEd25519OpenSshKey,
-} from "@hitchlet/sqlite/access";
+import { encodeEd25519OpenSshKey } from "@hitchlet/access";
+import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import type { Storage } from "@hitchlet/sqlite";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 
@@ -37,10 +35,14 @@ describe("allocation SSH access material", () => {
       "base64url",
     );
     expect(expected[0]).toBe(0);
-    const parsed = ssh2.utils.parseKey(encodeEd25519OpenSshKey(key));
+    const encoded = encodeEd25519OpenSshKey(key);
+    const parsed = ssh2.utils.parseKey(encoded.privateKey);
     expect(parsed).not.toBeInstanceOf(Error);
     if (parsed instanceof Error) throw parsed;
     expect(parsed.getPublicSSH().subarray(-32)).toEqual(expected);
+    expect(encoded.publicKey).toBe(
+      `ssh-ed25519 ${parsed.getPublicSSH().toString("base64")} hitchlet`,
+    );
     const message = Buffer.from("hitchlet fixed-key regression");
     expect(
       verify(

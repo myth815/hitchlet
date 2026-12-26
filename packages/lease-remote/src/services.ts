@@ -1,8 +1,10 @@
-import { generateKeyPairSync, randomBytes, type KeyObject } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import type { Duplex } from "node:stream";
 import { z } from "zod";
 import {
     effectiveLeaseAccessExpiry,
+    encodeEd25519OpenSshKey,
+    type Ed25519OpenSshKey,
     isLeaseAccessAuthorized,
     isLeaseAccessible,
 } from "@hitchlet/access";
@@ -93,15 +95,6 @@ interface VncCredential
 /** Stored credential document for an original service binding. */
 type RemoteCredential = SshCredential | VncCredential;
 
-/** Generated SSH key material for a new original service binding. */
-interface GeneratedSshKey
-{
-    /** OpenSSH authorized_keys public key. */
-    readonly publicKey: string;
-    /** OpenSSH private key presented to the owner. */
-    readonly privateKey: string;
-}
-
 /** Active original lease generation and allocation. */
 interface ActiveLease
 {
@@ -125,22 +118,6 @@ const credentialSchema: z.ZodType<RemoteCredential> = z.discriminatedUnion("prot
     z.object({ protocol: z.literal("vnc"), password: z.string() }),
 ]);
 
-/** Ed25519 key object pair before OpenSSH encoding. */
-interface Ed25519KeyPair
-{
-    /** Generated private key object. */
-    readonly privateKey: KeyObject;
-}
-
-/** Ed25519 JWK fields used to construct the OpenSSH envelope. */
-interface Ed25519Jwk
-{
-    /** Base64url encoded public key bytes. */
-    readonly x?: string;
-    /** Base64url encoded private seed bytes. */
-    readonly d?: string;
-}
-
 /** Observed identity reported by an opened native service. */
 interface OpenedService
 {
@@ -148,84 +125,6 @@ interface OpenedService
     readonly username: string;
     /** Observed host key fingerprint. */
     readonly fingerprint: string | null;
-}
-
-/**
- * Encodes a bounded SSH protocol length prefix.
- * @param value - Unsigned 32-bit field value.
- * @returns Four big-endian bytes.
- */
-function sshLength(value: number): Buffer
-{
-    const bytes: Buffer = Buffer.alloc(4);
-    bytes.writeUInt32BE(value);
-    return bytes;
-}
-
-/**
- * Encodes one SSH wire-format string.
- * @param value - UTF-8 text or raw bytes.
- * @returns Length-prefixed SSH string bytes.
- */
-function sshString(value: string | Buffer): Buffer
-{
-    const bytes: Buffer = typeof value === "string" ? Buffer.from(value) : value;
-    return Buffer.concat([sshLength(bytes.length), bytes]);
-}
-
-/**
- * Generates an Ed25519 key pair encoded as OpenSSH private and public text.
- * @returns OpenSSH encoded public and private key material.
- */
-function generateSshKey(): GeneratedSshKey
-{
-    const pair: Ed25519KeyPair = generateKeyPairSync("ed25519");
-    const jwk: Ed25519Jwk = pair.privateKey.export({
-        format: "jwk",
-    });
-    if (!jwk.x || !jwk.d)
-    {
-        throw new Error("Ed25519 key bytes are missing");
-    }
-    const publicBytes: Buffer = Buffer.from(jwk.x, "base64url");
-    const seed: Buffer = Buffer.from(jwk.d, "base64url");
-    if (publicBytes.length !== 32 || seed.length !== 32)
-    {
-        throw new Error("Ed25519 keys require 32-byte public and seed values");
-    }
-    const publicBlob: Buffer = Buffer.concat([
-        sshString("ssh-ed25519"),
-        sshString(publicBytes),
-    ]);
-    const check: Buffer = randomBytes(4);
-    const privateBlock: Buffer = Buffer.concat([
-        check,
-        check,
-        publicBlob,
-        sshString(Buffer.concat([seed, publicBytes])),
-        sshString("hitchlet"),
-    ]);
-    const paddingLength: number = 8 - (privateBlock.length % 8);
-    const paddingValues: number[] = [];
-    for (let index: number = 1; index <= paddingLength; index++)
-    {
-        paddingValues.push(index);
-    }
-    const padding: Buffer = Buffer.from(paddingValues);
-    const envelope: Buffer = Buffer.concat([
-        Buffer.from("openssh-key-v1\0"),
-        sshString("none"),
-        sshString("none"),
-        sshString(""),
-        sshLength(1),
-        sshString(publicBlob),
-        sshString(Buffer.concat([privateBlock, padding])),
-    ]);
-    const encodedLines: string[] = envelope.toString("base64").match(/.{1,70}/gu) ?? [];
-    return {
-        privateKey: `-----BEGIN OPENSSH PRIVATE KEY-----\n${encodedLines.join("\n")}\n-----END OPENSSH PRIVATE KEY-----\n`,
-        publicKey: `ssh-ed25519 ${publicBlob.toString("base64")} hitchlet`,
-    };
 }
 
 /**
@@ -237,7 +136,7 @@ function createCredential(protocol: LeaseDesktopProtocol): RemoteCredential
 {
     if (protocol === "ssh")
     {
-        const keys: GeneratedSshKey = generateSshKey();
+        const keys: Ed25519OpenSshKey = encodeEd25519OpenSshKey(generateKeyPairSync("ed25519").privateKey);
         return {
             protocol: "ssh",
             publicKey: keys.publicKey,

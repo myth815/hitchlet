@@ -14,3 +14,4 @@ export { rgb565Png } from "./rgb565-png.js";
 export { effectiveLeaseAccessExpiry, isLeaseAccessible, isLeaseAccessAuthorized, type AccessibleLeaseFacts } from "./lease-access.js";
 export { issueLeaseAccessGrant, LeaseAccessIssueError, type LeaseAccessIssueErrorCode, type LeaseAccessIssuancePorts, type LeaseAccessIssueInput, type LeaseAccessIdempotency, type LeaseAccessGrant, type LeaseAccessConfirmation } from "./lease-access-issuance.js";
 export type { LeaseAccessContext, LeaseAccessFacts } from "@hitchlet/contracts/lease-access";
+export { encodeEd25519OpenSshKey, type Ed25519OpenSshKey } from "./openssh-ed25519.js";
