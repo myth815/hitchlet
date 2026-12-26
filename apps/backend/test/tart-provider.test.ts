@@ -274,6 +274,7 @@ it("resumes one owned VM after guest apply failure and readies it with the same 
   let currentNetwork: TartNetworkPlan | undefined;
   let cleanupReceipt: TartNetworkCleanupReceipt | undefined;
   let cleanupReceiptOverride: TartNetworkCleanupReceipt | undefined;
+  let returnedProjectDisposition: "save" | "discard" | undefined;
   let sshHostKeyMatches = true;
   let observation: TartInspection = {
     presence: "absent",
@@ -373,9 +374,22 @@ it("resumes one owned VM after guest apply failure and readies it with the same 
           },
           networkCleanupReceipt: cleanupReceipt,
         };
+      else if (
+        observation.presence === "unknown" &&
+        observation.reason === "owned_project_disk_remains"
+      )
+        observation = {
+          ...observation,
+          identity,
+          networkCleanupReceipt: cleanupReceipt,
+        };
       return structuredClone(observation);
     },
-    async destroy(identity: TartAllocationIdentity) {
+    async destroy(
+      identity: TartAllocationIdentity,
+      projectDisposition?: "save" | "discard",
+    ) {
+      returnedProjectDisposition = projectDisposition;
       observation = {
         presence: "absent",
         identity,
@@ -408,7 +422,8 @@ it("resumes one owned VM after guest apply failure and readies it with the same 
         inspect: (identity) => runtime.inspect(identity),
         revokeNetwork: (identity, network) =>
           runtime.revokeNetwork(identity, network),
-        destroy: (identity) => runtime.destroy(identity),
+        destroy: (identity, projectDisposition) =>
+          runtime.destroy(identity, projectDisposition),
       },
     }),
     accessMaterials: {
@@ -632,4 +647,41 @@ it("resumes one owned VM after guest apply failure and readies it with the same 
   await expect(provider.revokeStop(cleanupPlan)).rejects.toThrow(
     "Tart network cleanup receipt does not match the plan",
   );
+
+  cleanupReceiptOverride = undefined;
+  observation = {
+    presence: "unknown",
+    identity: owner,
+    reason: "owned_project_disk_remains",
+  };
+  const retry: ProvisionPlan = {
+    ...cleanupPlan,
+    identity: {
+      ...cleanupPlan.identity,
+      controlVersion: cleanupPlan.identity.controlVersion + 1,
+    },
+    cleanupResources: ownedResources,
+    projectDisk: {
+      id: "c2e11510-eed7-4cf6-ac99-44894e484986",
+      consumerId: "9d34650c-abb8-433b-88e3-f08973958346",
+      base: {
+        kind: "tart-raw",
+        version: "sha256:" + "a".repeat(64),
+        file: "/unused/project.img",
+        volumeId: "51bd7472-518f-42de-8788-733352ce1faa",
+      },
+      source: "saved",
+      disposition: "save",
+    },
+  };
+  expect(await provider.inspect(retry)).toMatchObject({
+    presence: "present",
+    evidence: { objects: [ownedResources[0]] },
+  });
+  await provider.revokeStop(retry);
+  expect((await provider.destroy(retry, ownedResources[0]!)).networkRules).toBe(
+    "removed",
+  );
+  expect(returnedProjectDisposition).toBe("save");
+  expect((await provider.inspect(retry)).presence).toBe("absent");
 });

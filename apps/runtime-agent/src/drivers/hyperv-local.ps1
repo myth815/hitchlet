@@ -102,6 +102,88 @@ function Verify-Parent([string]$path) {
  $v=Get-VHD -Path $path -ErrorAction Stop
  if($v.VhdFormat -ne 'VHDX' -or $v.VhdType -notin @('Fixed','Dynamic') -or $v.ParentPath){throw 'hyperv_standalone_parent_required'}
 }
+function Project-Paths {
+ $project=$r.spec.project
+ if(!$project){return $null}
+ $runtime=[Guid]::Parse([string]$r.projectRuntime).ToString()
+ $id=[Guid]::Parse([string]$project.disk.id).ToString()
+ $consumer=[Guid]::Parse([string]$project.disk.consumerId).ToString()
+ $version=[string]$project.disk.base.version
+ if($version -cnotmatch '^sha256:[a-f0-9]{64}$'){throw 'hyperv_project_version_invalid'}
+ $root=Full $project.storage.path
+ $storage=Get-Item -LiteralPath $root -Force -ErrorAction Stop
+ if(!$storage.PSIsContainer){throw 'hyperv_project_storage_invalid'}
+ Assert-NoReparse $root
+ $parent=Join-Path (Join-Path $r.toolCache $version.Substring(7)) 'disk.vhdx'
+ $location=Join-Path (Join-Path (Join-Path $root '.hitchlet-project-disks') $runtime) $id
+ Assert-NoReparse $location
+ $definition=([ordered]@{runtime=$runtime;disk=$id;consumer=$consumer;version=$version;volume=[string]$project.disk.base.volumeId;revision=[string]$project.storage.revisionId;backing=[string]$project.storage.backingId}|ConvertTo-Json -Compress)
+ return @{directory=$location;file=(Join-Path $location 'project.vhdx');parent=$parent;marker=(Join-Path $location 'base.json');loan=(Join-Path $location 'allocation.json');definition=$definition}
+}
+function Read-Project-Marker([string]$path){
+ if(!(Test-Path -LiteralPath $path)){return $null}
+ Assert-NoReparse $path
+ $item=Get-Item -LiteralPath $path -Force -ErrorAction Stop
+ if($item.PSIsContainer -or $item.Length -gt 4096){throw 'hyperv_project_marker_invalid'}
+ return [IO.File]::ReadAllText($path)
+}
+function Write-Project-Marker([string]$path,[string]$value){
+ $file=[IO.File]::Open($path,'CreateNew','Write','None')
+ try{$data=[Text.UTF8Encoding]::new($false).GetBytes($value);$file.Write($data,0,$data.Length);$file.Flush($true)}
+ finally{$file.Dispose()}
+}
+function Assert-Project-Attachment($drive,$project){
+ if($drive.ControllerType -ne 'SCSI' -or $drive.ControllerNumber -ne 0 -or $drive.ControllerLocation -ne 62 -or
+     (Full $drive.Path) -ine (Full $project.file) -or
+     (Read-Project-Marker $project.marker) -cne $project.definition -or
+     (Read-Project-Marker $project.loan) -cne $r.owner){throw 'hyperv_project_attachment_mismatch'}
+ Assert-NoReparse $project.file
+ return (Get-VHD -Path $project.file -ErrorAction Stop).ParentPath -ieq (Full $project.parent)
+}
+function Attach-Project($vm){
+ $project=Project-Paths
+ if(!$project){return}
+ Verify-Parent $project.parent
+ if(!((Get-Item -LiteralPath $project.parent -Force).Attributes -band [IO.FileAttributes]::ReadOnly)){throw 'hyperv_project_parent_writable'}
+ $slot=@(Get-VMHardDiskDrive -VM $vm | Where-Object {$_.ControllerType -eq 'SCSI' -and $_.ControllerNumber -eq 0 -and $_.ControllerLocation -eq 62})
+ if($slot.Count -and (Full $slot[0].Path) -ine (Full $project.file)){throw 'hyperv_project_slot_occupied'}
+ $saved=$r.spec.project.disk.source -eq 'saved'
+ if($saved -and !(Test-Path -LiteralPath $project.file -PathType Leaf)){throw 'hyperv_saved_project_disk_missing'}
+ New-Item -ItemType Directory -Path $project.directory -Force -ErrorAction Stop | Out-Null
+ Assert-NoReparse $project.directory
+ $marker=Read-Project-Marker $project.marker
+ $loan=Read-Project-Marker $project.loan
+ Assert-NoReparse $project.file
+ $hasFile=Test-Path -LiteralPath $project.file -PathType Leaf
+ if(!$marker){
+  if($saved -or @(Get-ChildItem -LiteralPath $project.directory -Force).Count){throw 'hyperv_project_marker_missing'}
+  Write-Project-Marker $project.marker $project.definition
+ }elseif($marker -cne $project.definition){throw 'hyperv_project_owner_changed'}
+ if((!$saved -and $hasFile -and $loan -cne $r.owner) -or ($loan -and $loan -cne $r.owner)){throw 'hyperv_project_already_attached'}
+ if(!$loan){Write-Project-Marker $project.loan $r.owner}
+ if(!$hasFile){New-VHD -Path $project.file -ParentPath $project.parent -Differencing -ErrorAction Stop | Out-Null}
+ Assert-NoReparse $project.file
+ if((Get-VHD -Path $project.file -ErrorAction Stop).ParentPath -ine (Full $project.parent)){throw 'hyperv_project_parent_changed'}
+ if(!$slot.Count){Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 62 -Path $project.file -ErrorAction Stop}
+}
+function Return-Project {
+ $project=Project-Paths
+ if(!$project -or !(Test-Path -LiteralPath $project.directory -PathType Container)){return}
+ $marker=Read-Project-Marker $project.marker
+ $loan=Read-Project-Marker $project.loan
+ if($loan -ceq $r.owner -and $marker -cne $project.definition){throw 'hyperv_project_owner_changed'}
+ if(($marker -and $marker -cne $project.definition) -or ($loan -and $loan -cne $r.owner)){return}
+ $hasFile=Test-Path -LiteralPath $project.file -PathType Leaf
+ if($hasFile -and !$loan){return}
+ $disposition=$r.projectDisposition
+ if(!$disposition){$disposition=$r.spec.project.disk.disposition}
+ if($hasFile -and $disposition -eq 'save'){Remove-Item -LiteralPath $project.loan -ErrorAction Stop;return}
+ Assert-NoReparse $project.file
+ if($hasFile){Remove-Item -LiteralPath $project.file -Force -ErrorAction Stop}
+ if($loan){Remove-Item -LiteralPath $project.loan -ErrorAction Stop}
+ if($marker){Remove-Item -LiteralPath $project.marker -ErrorAction Stop}
+ [IO.Directory]::Delete($project.directory)
+}
 function Vm-Observation($vm){
  $m=Read-Marker
  if($vm.Notes -cne $r.owner){
@@ -111,6 +193,8 @@ function Vm-Observation($vm){
  }
  $drives=@(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop)
  $toolAttached=$false
+ $project=Project-Paths
+ $projectAttached=$false
  $observedParents=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
  $expectedTool=Join-Path $directory 'tool.vhdx'
  $templateParents=@($r.spec.template.parentDisks | Where-Object {$_})
@@ -122,6 +206,10 @@ function Vm-Observation($vm){
  $paths=New-Object 'System.Collections.Generic.List[string]'
  foreach($drive in $drives){
   $disk=[string]$drive.Path
+  if($project -and $disk -and (Full $disk) -ieq (Full $project.file)){
+   $projectAttached=Assert-Project-Attachment $drive $project
+   continue
+  }
   if(!$disk -or !(Inside $directory $disk)){throw 'hyperv_attached_disk_outside_allocation'}
   $isTool=$false
   $parent=$null
@@ -172,12 +260,13 @@ function Vm-Observation($vm){
  $addresses=@($nics | ForEach-Object {$_.IPAddresses} | Where-Object {$_ -match '^\d{1,3}(\.\d{1,3}){3}$'})
  $state='other';if([string]$vm.State -eq 'Running'){$state='running'}elseif([string]$vm.State -eq 'Off'){$state='stopped'}
  $result=@{id=$vm.Id.ToString();owner=[string]$r.owner;directory=$directory;configurationPath=[string]$vm.ConfigurationLocation;diskPaths=$disks;cpus=[int]$cpu.Count;memoryMiB=[int64]($memory.Startup/1MB);dynamicMemory=[bool]$memory.DynamicMemoryEnabled;generation=[int]$vm.Generation;state=$state;switchNames=@($nics | ForEach-Object {[string]$_.SwitchName});dynamicMac=($nics.Count -eq 1 -and [bool]$nics[0].DynamicMacAddressEnabled);ipv4=$addresses}
- if($templateParents.Count){$result.templateParentsVerified=($observedParents.Count -eq $templateParents.Count -and $drives.Count -eq ($templateParents.Count+[int]$toolAttached))}
+ if($templateParents.Count){$result.templateParentsVerified=($observedParents.Count -eq $templateParents.Count -and $drives.Count -eq ($templateParents.Count+[int]$toolAttached+[int]$projectAttached))}
  if($toolAttached){$result.toolDisk=$r.spec.toolDisk}
  if($r.spec.linuxBootstrap){
   $public=Read-NoCloudHostKey $vm
   if($public){$result.linuxHostPublicKey=$public}
  }
+ if($projectAttached){$result.projectVolumeId=[string]$r.spec.project.disk.base.volumeId}
  if($r.readGuestIdentity -eq $true -and $state -eq 'running'){
   $settings=@(Get-CimInstance -Namespace 'root/virtualization/v2' -ClassName Msvm_VirtualSystemSettingData -Filter ("VirtualSystemIdentifier='"+$vm.Id.ToString()+"' AND VirtualSystemType='Microsoft:Hyper-V:System:Realized'") -ErrorAction Stop)
   if($settings.Count -ne 1){throw 'hyperv_smbios_identity_unavailable'}
@@ -192,6 +281,11 @@ function Observe{
  if(Test-Path -LiteralPath $directory){
   if((Test-Path -LiteralPath $marker) -or !(($r.vmId) -and @(Get-ChildItem -LiteralPath $directory -Force).Count -eq 0)){$null=Read-Marker}
   if(!$r.vmId -and (Is-AbandonedPreparation)){return @{presence='unknown';inventoryComplete=$true;directoryPresent=$true;reason='import_preparation_abandoned'}}
+  return @{presence='unknown';inventoryComplete=$true;directoryPresent=$true;reason='owned_files_remain'}
+ }
+ $project=Project-Paths
+ if($project -and (Read-Project-Marker $project.loan) -ceq $r.owner){
+  if((Read-Project-Marker $project.marker) -cne $project.definition){throw 'hyperv_project_owner_changed'}
   return @{presence='unknown';inventoryComplete=$true;directoryPresent=$true;reason='owned_files_remain'}
  }
  if($r.verifyOwnedAbsence -eq $true){
@@ -312,7 +406,7 @@ if($r.action -eq 'configure'){
  Check-Template
  $nics=@(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop);if($nics.Count -ne 1){throw 'hyperv_single_nic_required'}
  Set-VM -VM $vm -Notes $r.owner -AutomaticStartAction Nothing -ErrorAction Stop
- if($r.readGuestIdentity -eq $true -or $r.spec.template.parentDisks -or $r.spec.toolDisk){Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ErrorAction Stop}
+ if($r.readGuestIdentity -eq $true -or $r.spec.template.parentDisks -or $r.spec.toolDisk -or $r.spec.project){Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ErrorAction Stop}
  if($r.spec.template.parentDisks){
   $placeholders=Join-Path $directory 'import-disks'
   foreach($disk in Get-VMHardDiskDrive -VM $vm -ErrorAction Stop){
@@ -340,6 +434,7 @@ if($r.action -eq 'configure'){
   if((Get-VHD -Path $child).ParentPath -ine $parent){throw 'hyperv_tool_parent_changed'}
   if(!$slot.Count){Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 63 -Path $child -ErrorAction Stop}
  }
+ Attach-Project $vm
  Set-VMProcessor -VM $vm -Count $r.spec.resources.cpus -ErrorAction Stop
  Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes ([int64]$r.spec.resources.memoryMiB*1MB) -ErrorAction Stop
  Set-VMNetworkAdapter -VMNetworkAdapter $nics[0] -DynamicMacAddress -ErrorAction Stop
@@ -381,6 +476,7 @@ if($r.action -eq 'start'){
  if($r.spec.template.parentDisks -and !$native.templateParentsVerified){throw 'hyperv_template_children_unconfirmed'}
  if($r.spec.toolDisk.mode -eq 'differencing' -and !$native.toolDisk){throw 'hyperv_tool_child_unconfirmed'}
  if($r.windowsFirstBoot -and !(Test-Path -LiteralPath (Join-Path $directory '.hitchlet-first-boot'))){throw 'hyperv_windows_setup_unconfirmed'}
+ if($r.spec.project -and !$native.projectVolumeId){throw 'hyperv_project_child_unconfirmed'}
  if([string]$vm.State -ne 'Running'){Start-VM -VM $vm -ErrorAction Stop | Out-Null}
 }
 if($r.action -eq 'shutdown'){
@@ -391,13 +487,19 @@ if($r.action -in @('stop','remove')){
  $vm=Get-OwnedVm
  if($vm -and $r.orphanedFilesOnly -eq $true){throw 'hyperv_orphaned_vm_still_present'}
  if($r.orphanedFilesOnly -eq $true -and !$r.vmId -and !(Is-AbandonedPreparation)){throw 'hyperv_import_still_active_or_submitted'}
- if($vm -and [string]$vm.State -ne 'Off'){Stop-VM -VM $vm -TurnOff -Confirm:$false -ErrorAction Stop | Out-Null}
+ if($vm -and [string]$vm.State -ne 'Off'){
+  if($r.spec.project -and $r.projectGuestReady -eq $true -and $r.projectDisposition -eq 'save'){Stop-VM -VM $vm -Confirm:$false -ErrorAction Stop | Out-Null}
+  else{Stop-VM -VM $vm -TurnOff -Confirm:$false -ErrorAction Stop | Out-Null}
+  $vm=Get-OwnedVm
+  if(!$vm -or [string]$vm.State -ne 'Off'){throw 'hyperv_stop_not_confirmed'}
+ }
  if($r.action -eq 'remove'){
   if($vm){
    $vm=Get-OwnedVm;if([string]$vm.State -ne 'Off'){throw 'hyperv_stop_not_confirmed'}
    Remove-VM -VM $vm -Force -Confirm:$false -ErrorAction Stop
   }
   if(Find-OwnedVm){throw 'hyperv_vm_still_present'}
+  Return-Project
   # Remove-VM does not delete VHDX. Only the exact marked allocation tree is removed.
   if(Test-Path -LiteralPath $directory){
    if($r.windowsFirstBoot -and (Test-Path -LiteralPath (Join-Path $directory 'windows-setup'))){$null=Read-Marker;Clear-WindowsSetupMount}

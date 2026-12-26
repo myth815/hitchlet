@@ -175,6 +175,20 @@ foreach ($relative in $junctions) {
 [Console]::Out.WriteLine('hitchlet-tool-volume-verified')
 `;
 
+const WINDOWS_PROJECT_CHECK = String.raw`
+$workspaceItem=Get-Item -LiteralPath 'P:\Workspace' -Force
+if (!$workspaceItem.PSIsContainer -or ($workspaceItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+  throw 'guest_project_directory_invalid'
+}
+if (# VERIFY_WRITES) {
+  $proof=Join-Path $workspaceItem.FullName ('.hitchlet-write-'+[Guid]::NewGuid().ToString('N'))
+  $projectHandle=[IO.File]::Open($proof,'CreateNew','Write','None')
+  try { $projectHandle.WriteByte(0);$projectHandle.Flush() }
+  finally { $projectHandle.Dispose();[IO.File]::Delete($proof) }
+}
+[Console]::Out.WriteLine('hitchlet-project-volume-verified')
+`;
+
 const WINDOWS_SCRIPT = String.raw`
 # TOOL_PARAMETERS
 $ErrorActionPreference='Stop'
@@ -195,6 +209,7 @@ try {
 [Console]::Out.WriteLine('amd64')
 [Console]::Out.WriteLine('hitchlet-scratch-writable')
 # TOOL_CHECK
+# PROJECT_CHECK
 # OPTIONAL_OS_RELEASE
 `;
 
@@ -224,12 +239,22 @@ function windowsCheck(
   includeOsRelease: boolean,
   toolDisk?: VmToolDisk,
   verifyWrites = true,
+  projectDisk = false,
 ) {
   const script = WINDOWS_SCRIPT.replace(
     "# TOOL_PARAMETERS",
     toolDisk ? "param([string[]]$junctions, [bool]$verifyWrites)" : "",
   )
     .replace("# TOOL_CHECK", toolDisk ? WINDOWS_TOOL_CHECK : "")
+    .replace(
+      "# PROJECT_CHECK",
+      projectDisk
+        ? WINDOWS_PROJECT_CHECK.replace(
+            "# VERIFY_WRITES",
+            verifyWrites ? "$true" : "$false",
+          )
+        : "",
+    )
     .replace("# OPTIONAL_OS_RELEASE", includeOsRelease ? WINDOWS_RELEASE : "");
   if (!toolDisk) return { command: encodedPowerShell(script) };
   // Windows OpenSSH's default cmd.exe limits each command line to 8,191
@@ -295,6 +320,7 @@ export async function probeHyperVSsh(
           input.includeOsRelease === true,
           toolDisk,
           input.checkWorkspaceWrites,
+          input.projectDisk,
         )
       : {
           command: input.includeOsRelease
@@ -322,7 +348,8 @@ export async function probeHyperVSsh(
     input.guestOs === "windows"
       ? lines[0]?.toLowerCase() === input.username.toLowerCase()
       : lines[0] === input.username;
-  const releaseIndex = toolDisk ? 5 : 4;
+  const projectIndex = toolDisk ? 5 : 4;
+  const releaseIndex = input.projectDisk ? projectIndex + 1 : projectIndex;
   if (
     output.exitCode !== 0 ||
     (lines.length !== releaseIndex &&
@@ -331,7 +358,9 @@ export async function probeHyperVSsh(
     os !== input.guestOs ||
     arch !== input.architecture ||
     lines[3] !== "hitchlet-scratch-writable" ||
-    (toolDisk && lines[4] !== "hitchlet-tool-volume-verified")
+    (toolDisk && lines[4] !== "hitchlet-tool-volume-verified") ||
+    (input.projectDisk &&
+      lines[projectIndex] !== "hitchlet-project-volume-verified")
   )
     throw Error("Hyper-V SSH guest facts or scratch check did not match");
   const release =
@@ -347,6 +376,7 @@ export async function probeHyperVSsh(
     architecture: arch,
     scratchWritable: true,
     ...(toolDisk ? { toolDiskVerified: true as const } : {}),
+    ...(input.projectDisk ? { projectDiskVerified: true as const } : {}),
     ...(release ? { guestOsRelease: release } : {}),
   };
 }

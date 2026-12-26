@@ -177,6 +177,37 @@ it.each([
   f.stream.emit("close", 0);
   await expect(p).rejects.toThrow("guest facts or scratch check did not match");
 });
+it.each([true, false])(
+  "requires the requested project disk write proof (%s)",
+  async (writable) => {
+    const f = setup();
+    const result = probeHyperVSsh({ ...f.input, projectDisk: true });
+    f.client.emit("ready");
+    const command = f.client.exec.mock.calls[0]![0] as string;
+    const powershell = Buffer.from(
+      command.split(" ").at(-1)!,
+      "base64",
+    ).toString("utf16le");
+    expect(powershell).toContain("P:\\Workspace");
+    f.stream.emit(
+      "data",
+      Buffer.from(
+        "workspace\nWindows\namd64\nhitchlet-scratch-writable\n" +
+          (writable ? "hitchlet-project-volume-verified\n" : ""),
+      ),
+    );
+    f.stream.emit("close", 0);
+    if (writable)
+      await expect(result).resolves.toMatchObject({
+        projectDiskVerified: true,
+      });
+    else
+      await expect(result).rejects.toThrow(
+        "guest facts or scratch check did not match",
+      );
+  },
+);
+
 it("rejects expired or fingerprint-mismatched input before connecting", async () => {
   const f = setup();
   await expect(

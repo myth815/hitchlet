@@ -112,18 +112,27 @@ export class HyperVRuntimeHttpClient {
     });
   }
 
-  stop(identity: HyperVAllocationIdentity): Promise<HyperVInspection> {
-    return this.action({ kind: "stop", identity });
+  stop(
+    identity: HyperVAllocationIdentity,
+    projectDisposition?: "save" | "discard",
+  ): Promise<HyperVInspection> {
+    return this.action({
+      kind: "stop",
+      identity,
+      ...(projectDisposition ? { projectDisposition } : {}),
+    });
   }
 
   destroy(
     identity: HyperVAllocationIdentity,
     orphanedVmId?: string,
+    projectDisposition?: "save" | "discard",
   ): Promise<HyperVInspection> {
     return this.action({
       kind: "destroy",
       identity,
       ...(orphanedVmId ? { orphanedVmId } : {}),
+      ...(projectDisposition ? { projectDisposition } : {}),
     });
   }
 

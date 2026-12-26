@@ -176,6 +176,33 @@ function Resolve-ToolVolume([bool]$configure) {
         if (!$workspace.PSIsContainer -or ($workspace.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'guest_workspace_root_invalid' }
     }
 }
+function Resolve-ProjectVolume([bool]$configure) {
+    if (!$r.projectVolumeId) { return }
+    $expected = [Guid]::Parse([string]$r.projectVolumeId)
+    $drive = @(Get-CimInstance Win32_DiskDrive | Where-Object SCSILogicalUnit -eq 62)
+    if ($drive.Count -ne 1) { throw 'guest_project_disk_ambiguous' }
+    $disk = Get-Disk -Number $drive[0].Index
+    if ($disk.IsBoot -or $disk.IsSystem -or $disk.IsReadOnly) { throw 'guest_project_requires_writable_data_disk' }
+    if ($disk.IsOffline) {
+        if (!$configure) { throw 'guest_project_disk_offline' }
+        Set-Disk -Number $disk.Number -IsOffline $false
+    }
+    $partition = @(Get-Partition -DiskNumber $disk.Number | Where-Object {$_.Type -eq 'Basic' -and $_.Guid -and ([Guid]$_.Guid) -eq $expected})
+    if ($partition.Count -ne 1) { throw 'guest_project_partition_unconfirmed' }
+    $existing = Get-Partition -DriveLetter P -ErrorAction SilentlyContinue
+    if ($existing -and ($existing.DiskNumber -ne $disk.Number -or $existing.PartitionNumber -ne $partition[0].PartitionNumber)){ throw 'guest_project_drive_letter_in_use' }
+    if (!$existing -and $configure) {
+        if ($partition[0].DriveLetter -match '^[A-Z]$') {
+            Set-Partition -DiskNumber $disk.Number -PartitionNumber $partition[0].PartitionNumber -NewDriveLetter P
+        } else {
+            Add-PartitionAccessPath -DiskNumber $disk.Number -PartitionNumber $partition[0].PartitionNumber -AccessPath 'P:\'
+        }
+        $existing = Get-Partition -DriveLetter P
+    }
+    if (!$existing -or (Get-Volume -DriveLetter P).FileSystem -ne 'NTFS') { throw 'guest_project_mount_unconfirmed' }
+    $workspace = Get-Item -LiteralPath 'P:\Workspace' -Force
+    if (!$workspace.PSIsContainer -or ($workspace.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'guest_project_directory_invalid' }
+}
 function ReadApplied($state, [bool]$repairTool = $false) {
     if ($state.requestHash -cne $requestHash) { throw 'guest_bootstrap_identity_changed' }
     $public = ReadSetupAssets $state
@@ -189,6 +216,7 @@ function ReadApplied($state, [bool]$repairTool = $false) {
         if ($LASTEXITCODE -ne 0 -or $keyFromPrivate.Count -ne 1 -or (Fingerprint $keyFromPrivate[0]) -cne $ExpectedHostKeyFingerprint) { return $null }
     }
     Resolve-ToolVolume $repairTool
+    Resolve-ProjectVolume $repairTool
     return (Receipt $public $keyFingerprint)
 }
 if ($Mode -eq 'standby') {
@@ -285,6 +313,7 @@ if ($FirstBoot -and !(SetupComplete)) {
 if ($Mode -eq 'inspect') { @{status='not_applied'} | ConvertTo-Json -Compress; return }
 if ($FirstBoot) { ClearSetupAnswer }
 Resolve-ToolVolume $true
+Resolve-ProjectVolume $true
 $state = [ordered]@{requestHash=$requestHash;status='preparing';configHash=$null;hostKeyFingerprint=$null}
 InitializeJournal $state
 ConfigureSsh $state $r.clientPublicKey

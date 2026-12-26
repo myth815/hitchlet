@@ -809,7 +809,9 @@ export interface WorkspaceAdmission {
   readonly id: string;
   readonly consumerId: string;
   readonly versionId: string;
-  readonly bases: Readonly<Record<string, string>>;
+  readonly bases: Readonly<
+    Record<string, import("./project-workspace.js").ProjectBaseLocation>
+  >;
   readonly retainedStorage?: import("./engine-storage.js").EngineStorageRevision;
   readonly retainedRuntimeId?: string;
 }

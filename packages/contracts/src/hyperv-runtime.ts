@@ -1,3 +1,8 @@
+import {
+  hyperVProjectDiskSchema,
+  projectDispositionSchema,
+  boundEngineStorageSchema,
+} from "./runtime-engine-workspace.js";
 import { InstancePowerActionSchema } from "./energy.js";
 import { VmToolDiskSchema } from "./tool-pack.js";
 import { z } from "zod";
@@ -63,6 +68,13 @@ export const hyperVRequestSchema = z
       requiredMiB: z.number().int().nonnegative().safe(),
     }).optional(),
     toolDisk: VmToolDiskSchema.optional(),
+    project: z
+      .object({
+        disk: hyperVProjectDiskSchema,
+        storage: boundEngineStorageSchema,
+      })
+      .strict()
+      .optional(),
     template: z
       .object({
         configPath: hyperVAbsolutePathSchema,
@@ -90,6 +102,7 @@ export const hyperVNativeVmSchema = z
     templateParentsVerified: z.boolean().optional(),
     dynamicMemory: z.boolean(),
     toolDisk: VmToolDiskSchema.optional(),
+    projectVolumeId: z.uuid().optional(),
     generation: z.union([z.literal(1), z.literal(2)]),
     state: z.enum(["running", "stopped", "other"]),
     switchNames: z.array(z.string()),
@@ -112,6 +125,7 @@ export const hyperVGuestBootstrapRequestSchema = guestIdentity
     identity: vmAllocationIdentitySchema,
     vmId: z.string().uuid(),
     toolDisk: VmToolDiskSchema.optional(),
+    projectVolumeId: z.uuid().optional(),
     guestOs: z.enum(["windows", "linux"]),
     architecture: z.literal("amd64"),
   })
@@ -305,13 +319,18 @@ export const hyperVRuntimeActionSchema = z.discriminatedUnion("kind", [
     })
     .strict(),
   z
-    .object({ kind: z.literal("stop"), identity: vmAllocationIdentitySchema })
+    .object({
+      kind: z.literal("stop"),
+      identity: vmAllocationIdentitySchema,
+      projectDisposition: projectDispositionSchema.optional(),
+    })
     .strict(),
   z
     .object({
       kind: z.literal("destroy"),
       identity: vmAllocationIdentitySchema,
       orphanedVmId: z.uuid().optional(),
+      projectDisposition: projectDispositionSchema.optional(),
     })
     .strict(),
 ]);

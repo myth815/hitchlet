@@ -1,3 +1,7 @@
+import {
+  hyperVProjectDiskSchema,
+  boundEngineStorageSchema,
+} from "@hitchlet/contracts/internal";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash, randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
@@ -43,10 +47,14 @@ export type HyperVRuntimePort = Readonly<{
     request: HyperVGuestBootstrapRequest,
     provisionAttemptId?: string,
   ): Promise<HyperVInspection>;
-  stop(identity: VmAllocationIdentity): Promise<HyperVInspection>;
+  stop(
+    identity: VmAllocationIdentity,
+    projectDisposition?: "save" | "discard",
+  ): Promise<HyperVInspection>;
   destroy(
     identity: VmAllocationIdentity,
     orphanedVmId?: string,
+    projectDisposition?: "save" | "discard",
   ): Promise<HyperVInspection>;
 }>;
 export type HyperVSshRelayProfile =
@@ -92,6 +100,7 @@ export type HyperVSshEvidence = Readonly<{
   architecture: "amd64";
   scratchWritable: true;
   toolDiskVerified?: true;
+  projectDiskVerified?: true;
   guestOsRelease?: string;
 }>;
 export type HyperVExecutionProviderOptions = Readonly<{
@@ -131,6 +140,7 @@ export type HyperVExecutionProviderOptions = Readonly<{
         includeOsRelease?: boolean;
         toolDisk?: HyperVGuestBootstrapRequest["toolDisk"];
         checkWorkspaceWrites?: boolean;
+        projectDisk?: boolean;
         deadlineMs: number;
       }>,
     ): Promise<HyperVSshEvidence>;
@@ -173,6 +183,14 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       if (!equal(original.runtime, binding(plan)))
         throw Error("Hyper-V create inventory runtime changed");
     }
+    const project = plan.projectDisk
+      ? {
+          disk: hyperVProjectDiskSchema.parse(plan.projectDisk),
+          storage: boundEngineStorageSchema.parse(
+            plan.retainedProjectStorage ?? plan.engineStorage,
+          ),
+        }
+      : undefined;
     const prior =
       original &&
       plan.identity.purpose === "tenant" &&
@@ -192,6 +210,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           switchName: resolved.switchName,
           resources: plan.resources,
           ...(plan.engineStorage ? { engineStorage: plan.engineStorage } : {}),
+          ...(project ? { project } : {}),
           ...(linuxBootstrap ? { linuxBootstrap } : {}),
         }),
       });
@@ -214,6 +233,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
             },
           }
         : {}),
+      ...(project ? { project } : {}),
       template: resolved.template,
       switchName: resolved.switchName,
       ...(linuxBootstrap ? { linuxBootstrap } : {}),
@@ -363,6 +383,10 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         if (
           !host ||
           !equal(receipt.toolDisk, plan.resources.toolDisk) ||
+          receipt.projectVolumeId !==
+            (plan.projectDisk
+              ? hyperVProjectDiskSchema.parse(plan.projectDisk).base.volumeId
+              : undefined) ||
           receipt.vmId !== got.vm.id ||
           receipt.account !== plan.access.account ||
           receipt.guestOs !== plan.artifact.guestOS ||
@@ -386,13 +410,15 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           clientPublicKeyFingerprint: material.fingerprint,
           guestOs: receipt.guestOs,
           architecture: "amd64",
-          ...(receipt.toolDisk
-            ? { toolDisk: receipt.toolDisk, checkWorkspaceWrites: false }
-            : {}),
+          ...(receipt.toolDisk ? { toolDisk: receipt.toolDisk } : {}),
+          ...(receipt.projectVolumeId ? { projectDisk: true } : {}),
+          checkWorkspaceWrites: false,
           deadlineMs: await provisionCommandDeadline(plan),
         });
         if (
           probe.authenticated !== true ||
+          (receipt.projectVolumeId !== undefined &&
+            probe.projectDiskVerified !== true) ||
           probe.username !== receipt.account ||
           probe.guestOs !== receipt.guestOs ||
           probe.architecture !== "amd64" ||
@@ -515,6 +541,12 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       guestOs: plan.artifact.guestOS,
       architecture: plan.artifact.architecture,
       ...(plan.resources.toolDisk ? { toolDisk: plan.resources.toolDisk } : {}),
+      ...(plan.projectDisk
+        ? {
+            projectVolumeId: hyperVProjectDiskSchema.parse(plan.projectDisk)
+              .base.volumeId,
+          }
+        : {}),
     });
     // Ordinary Windows bootstrap checks live ownership, configuration and
     // this exact inventory GUID before touching the guest, then reads it back.
@@ -536,6 +568,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       !equal(receipt.toolDisk, request.toolDisk) ||
       receipt.vmId !== vmId ||
       receipt.nonce !== request.nonce ||
+      receipt.projectVolumeId !== request.projectVolumeId ||
       receipt.account !== request.account ||
       receipt.guestOs !== request.guestOs ||
       receipt.architecture !== request.architecture ||
@@ -577,6 +610,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
               guestOs: request.guestOs,
               architecture: "amd64",
               ...(request.toolDisk ? { toolDisk: request.toolDisk } : {}),
+              ...(request.projectVolumeId ? { projectDisk: true } : {}),
               includeOsRelease: true,
               deadlineMs: deadline,
             })
@@ -614,6 +648,8 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     if (
       (plan.deadlineMs !== null && this.now() >= plan.deadlineMs) ||
       ssh.authenticated !== true ||
+      (request.projectVolumeId !== undefined &&
+        ssh.projectDiskVerified !== true) ||
       ssh.username !== plan.access.account ||
       ssh.hostKeyFingerprint !== receipt.hostKeyFingerprint ||
       ssh.clientPublicKeyFingerprint !== access.fingerprint ||
@@ -785,7 +821,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     const journaled = journaledCleanupVm(plan);
     await this.options.endpoints?.close(plan.identity);
     const got = hyperVInspectionSchema.parse(
-      await resolved.runtime.stop(plan.identity),
+      await resolved.runtime.stop(plan.identity, plan.projectDisk?.disposition),
     );
     assertIdentity(got.identity, plan.identity);
     const readback = await inspect(resolved.runtime, plan, journaled?.id);
@@ -812,9 +848,11 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       throw Error("Hyper-V cleanup native identity unknown");
     await this.options.endpoints?.close(plan.identity);
     const got = hyperVInspectionSchema.parse(
-      ownedFilesRemain(before)
-        ? await resolved.runtime.destroy(plan.identity, vm.nativeId)
-        : await resolved.runtime.destroy(plan.identity),
+      await resolved.runtime.destroy(
+        plan.identity,
+        ownedFilesRemain(before) ? vm.nativeId : undefined,
+        plan.projectDisk?.disposition,
+      ),
     );
     assertIdentity(got.identity, plan.identity);
     const after = await inspect(resolved.runtime, plan, vm.nativeId);
@@ -1025,6 +1063,10 @@ function assertVm(
         ? p.resources.toolDisk
         : undefined,
     ) ||
+    o.vm.projectVolumeId !==
+      (p.projectDisk
+        ? hyperVProjectDiskSchema.parse(p.projectDisk).base.volumeId
+        : undefined) ||
     o.vm.state !== "running" ||
     o.vm.dynamicMemory ||
     o.vm.cpus * 1000 !== p.resources.limit.cpuMillis ||

@@ -211,13 +211,13 @@ export async function resolveHyperVCleanupRuntime(
         assertCleanupIdentity(identity, boundIdentity);
         return client.inspect(boundIdentity);
       },
-      stop: (identity) => {
+      stop: (identity, projectDisposition) => {
         assertCleanupIdentity(identity, boundIdentity);
-        return client.stop(boundIdentity);
+        return client.stop(boundIdentity, projectDisposition);
       },
-      destroy: (identity) => {
+      destroy: (identity, orphanedVmId, projectDisposition) => {
         assertCleanupIdentity(identity, boundIdentity);
-        return client.destroy(boundIdentity);
+        return client.destroy(boundIdentity, orphanedVmId, projectDisposition);
       },
     },
   };

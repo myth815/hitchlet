@@ -91,17 +91,33 @@ export function ConsumerEnvironmentAcquire({
         : network
           ? { profileId: network }
           : undefined;
-  const supportsProject =
+  const workspacePlatforms =
     mode === "requirements"
-      ? os === "linux"
-      : selected?.platforms.some(
-          ({ kind, guestOs }) => kind === "container" && guestOs === "linux",
-        );
-  const workspaces = supportsProject ? catalog.data?.workspaces : undefined;
+      ? [os]
+      : (selected?.platforms
+          .filter(({ kind, guestOs }) =>
+            guestOs === "linux" ? kind === "container" : kind === "vm",
+          )
+          .map(({ guestOs }) => guestOs) ?? []);
+  const options = catalog.data?.workspaces;
+  const workspaces = options
+    ? {
+        templates: options.templates.filter(({ platforms }) =>
+          (platforms ?? ["linux"]).some((platform) =>
+            workspacePlatforms.includes(platform),
+          ),
+        ),
+        saved: options.saved.filter(({ platform }) =>
+          workspacePlatforms.includes(platform ?? "linux"),
+        ),
+      }
+    : undefined;
   const workSelection: EnvironmentAcquireRequest["workspace"] =
-    workspaces && workspace.startsWith("new:")
+    workspaces?.templates.some(
+      ({ versionId }) => workspace === "new:" + versionId,
+    )
       ? { mode: "new", versionId: workspace.slice(4) }
-      : workspaces && workspace.startsWith("restore:")
+      : workspaces?.saved.some(({ id }) => workspace === "restore:" + id)
         ? { mode: "restore", workspaceId: workspace.slice(8) }
         : undefined;
   const request: EnvironmentAcquireRequest = {

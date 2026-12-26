@@ -141,10 +141,13 @@ export class FrozenProvisionPlanner
     {
       throw new Error("Saved workspace belongs to another runtime");
     }
+    const nativeBase: unknown = workspace === undefined ? undefined : objectValue(workspace.bases)[inputs.nodeId];
     const projectDisk: EngineProjectDisk | undefined = workspace === undefined ? undefined : engineProjectDiskSchema.parse({
       id: workspace.id,
       consumerId: workspace.consumerId,
-      base: { version: workspace.versionId, directory: objectValue(workspace.bases)[inputs.nodeId] },
+      base: typeof nativeBase === "string"
+        ? { version: workspace.versionId, directory: nativeBase }
+        : { ...objectValue(nativeBase), version: workspace.versionId },
       source: retainedProjectStorage ? "saved" : "new",
       disposition: inputs.workspaceDisposition ?? (retainedProjectStorage ? "save" : "discard"),
     });

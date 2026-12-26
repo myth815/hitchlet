@@ -145,6 +145,8 @@ class Native {
       vm.switchNames = [command.spec!.switchName];
       vm.dynamicMac = true;
       if (command.spec!.linuxBootstrap) vm.linuxHostPublicKey = publicKey(2);
+      if (command.spec?.project)
+        vm.projectVolumeId = command.spec.project.disk.base.volumeId;
     }
     if (command.action === "start" && entry?.vm) {
       entry.vm.state = "running";
@@ -719,6 +721,69 @@ it("checks the tool cache before import and releases an owned VM after a failed 
     inventoryComplete: true,
   });
 });
+it("keeps the retained project binding separate from VM storage and carries disposition through normal cleanup", async () => {
+  const { options, native } = await fixture();
+  const volumeId = randomUUID();
+  const retained = {
+    kind: "local" as const,
+    path: "E:\\Private\\Old-work",
+    revisionId: randomUUID(),
+    backingId: "b".repeat(64),
+  };
+  const current = {
+    ...retained,
+    path: options.workRoot,
+    revisionId: randomUUID(),
+    backingId: "a".repeat(64),
+  };
+  const desired: HyperVRequest = {
+    ...request(),
+    engineStorage: { ...current, requiredMiB: 1 },
+    project: {
+      disk: {
+        id: randomUUID(),
+        consumerId: randomUUID(),
+        base: {
+          kind: "hyperv-vhdx",
+          version: "sha256:" + "d".repeat(64),
+          volumeId,
+        },
+        source: "saved",
+        disposition: "save",
+      },
+      storage: retained,
+    },
+  };
+  const driver = new HyperVLocalDriver({
+    ...options,
+    storageAt: async (path) => (path === retained.path ? retained : current),
+    requireStorageCapacity: async () => {},
+    verifyToolDisk: async (digest) => {
+      expect(digest).toBe(desired.project?.disk.base.version);
+    },
+  });
+  expect(await driver.reconcile(desired)).toMatchObject({
+    presence: "present",
+    vm: { projectVolumeId: volumeId, state: "running" },
+  });
+  expect(
+    native.calls.find(({ command }) => command.action === "configure")?.command
+      .spec?.project?.storage,
+  ).toEqual(retained);
+  expect(await driver.stop(cleanup, "save")).toMatchObject({
+    presence: "present",
+    vm: { state: "stopped" },
+  });
+  expect(await driver.destroy(cleanup, undefined, "save")).toMatchObject({
+    presence: "absent",
+  });
+  expect(
+    native.calls
+      .filter(({ command }) => ["stop", "remove"].includes(command.action))
+      .map(({ command }) => command.projectDisposition),
+  ).toEqual(["save", "save"]);
+});
+
 it("confirms absence after a synchronous pre-import rollback", async () => {
   const { options, native } = await fixture();
   const driver = new HyperVLocalDriver({

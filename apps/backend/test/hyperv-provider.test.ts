@@ -821,7 +821,11 @@ it("recovers the exact journaled VM's disks when native inventory proves the VM 
   expect(f.runtime.destroy).not.toHaveBeenCalled();
   expect((await f.execution.destroy(cleanup, vm)).presence).toBe("absent");
   expect(f.runtime.destroy).toHaveBeenCalledOnce();
-  expect(f.runtime.destroy).toHaveBeenCalledWith(cleanup.identity, vm.id);
+  expect(f.runtime.destroy).toHaveBeenCalledWith(
+    cleanup.identity,
+    vm.id,
+    undefined,
+  );
 });
 it("refreshes explicit ready integrity over existing SSH material and does not mint keys", async () => {
   const f = fixture();

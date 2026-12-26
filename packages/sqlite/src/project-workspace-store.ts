@@ -1,7 +1,9 @@
 import { EngineStorageRevisionSchema } from "@hitchlet/contracts/admin";
 import {
   WorkspaceReferenceSchema,
-  type WorkspaceReference,
+  ProjectBaseLocationSchema,
+  WorkspaceCatalogSchema,
+  workspacePlatform,
 } from "@hitchlet/contracts";
 import type { WorkspaceAdmission } from "@hitchlet/contracts/ticket-admission";
 import { z } from "zod";
@@ -12,7 +14,7 @@ const savedBinding = z
   .object({
     nodeId: z.uuid(),
     runtimeId: z.uuid(),
-    directory: z.string().startsWith("/"),
+    directory: ProjectBaseLocationSchema,
     storage: EngineStorageRevisionSchema,
   })
   .strict();
@@ -49,12 +51,26 @@ export function reserveProjectWorkspace(
 export class SQLiteProjectWorkspaces {
   constructor(private readonly storage: Storage) {}
 
-  async list(consumerId: string): Promise<WorkspaceReference[]> {
-    const rows = await this.storage.all(
-      "SELECT id,version_id AS versionId FROM project_workspaces WHERE consumer_id=? AND ticket_id IS NULL ORDER BY id",
+  async list(
+    consumerId: string,
+  ): Promise<z.output<typeof WorkspaceCatalogSchema>["saved"]> {
+    const rows = await this.storage.all<{
+      id: string;
+      versionId: string;
+      binding: string;
+    }>(
+      "SELECT id,version_id AS versionId,saved_binding_json AS binding FROM project_workspaces WHERE consumer_id=? AND ticket_id IS NULL ORDER BY id",
       [consumerId],
     );
-    return WorkspaceReferenceSchema.array().parse(rows);
+    return rows.map(({ id, versionId, binding }) => {
+      const platform = workspacePlatform(
+        savedBinding.parse(JSON.parse(binding)).directory,
+      );
+      return {
+        ...WorkspaceReferenceSchema.parse({ id, versionId }),
+        ...(platform === "linux" ? {} : { platform }),
+      };
+    });
   }
 
   async restore(

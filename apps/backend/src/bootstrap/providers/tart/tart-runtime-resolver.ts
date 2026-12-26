@@ -154,13 +154,13 @@ export async function resolveTartCleanupRuntime(
         assertCleanupIdentity(identity, boundIdentity);
         return client.inspect(boundIdentity);
       },
-      revokeNetwork: (identity, network) => {
+      revokeNetwork: (identity, network, projectDisposition) => {
         assertCleanupIdentity(identity, boundIdentity);
-        return client.revokeNetwork(boundIdentity, network);
+        return client.revokeNetwork(boundIdentity, network, projectDisposition);
       },
-      destroy: (identity) => {
+      destroy: (identity, projectDisposition) => {
         assertCleanupIdentity(identity, boundIdentity);
-        return client.destroy(boundIdentity);
+        return client.destroy(boundIdentity, projectDisposition);
       },
     },
   };

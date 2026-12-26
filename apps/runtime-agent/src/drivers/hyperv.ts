@@ -162,6 +162,9 @@ export type HyperVNativeCommand = Readonly<{
   saveStandby?: true;
   console?: HyperVConsoleRequest["action"];
   toolCache: string;
+  projectRuntime?: string;
+  projectGuestReady?: true;
+  projectDisposition?: "save" | "discard";
   spec?: Spec;
 }>;
 export type HyperVNativeRunner = (
@@ -375,7 +378,11 @@ export class HyperVLocalDriver {
           return this.unknown(identity, "vm_not_stopped");
         await this.command(this.native(identity, m, "start"));
         current = await read();
-        if (m.spec.toolDisk && m.bootstrapRequest && m.bootstrapReceipt) {
+        if (
+          (m.spec.toolDisk || m.spec.project) &&
+          m.bootstrapRequest &&
+          m.bootstrapReceipt
+        ) {
           const confirmed = await this.toolVolumeInspection(
             identity,
             current,
@@ -402,7 +409,11 @@ export class HyperVLocalDriver {
     let view = this.inspection(identity, native, m);
     if (!m || !view.vm || identity.operationId !== m.identity.operationId)
       return view;
-    if (!m.spec.toolDisk || !m.bootstrapRequest || !m.bootstrapReceipt)
+    if (
+      (!m.spec.toolDisk && !m.spec.project) ||
+      !m.bootstrapRequest ||
+      !m.bootstrapReceipt
+    )
       return view;
 
     const request = m.bootstrapRequest,
@@ -455,11 +466,18 @@ export class HyperVLocalDriver {
       reason: "guest_tool_volume_unconfirmed",
     };
   }
-  stop(input: unknown): Promise<HyperVInspection> {
-    return this.cleanup(input, false);
+  stop(
+    input: unknown,
+    projectDisposition?: "save" | "discard",
+  ): Promise<HyperVInspection> {
+    return this.cleanup(input, false, undefined, projectDisposition);
   }
-  destroy(input: unknown, orphanedVmId?: string): Promise<HyperVInspection> {
-    return this.cleanup(input, true, orphanedVmId);
+  destroy(
+    input: unknown,
+    orphanedVmId?: string,
+    projectDisposition?: "save" | "discard",
+  ): Promise<HyperVInspection> {
+    return this.cleanup(input, true, orphanedVmId, projectDisposition);
   }
 
   console(input: unknown): Promise<HyperVConsoleResult> {
@@ -715,6 +733,7 @@ export class HyperVLocalDriver {
     if (
       canonical(request.toolDisk ?? null) !==
         canonical(m.spec.toolDisk ?? null) ||
+      request.projectVolumeId !== m.spec.project?.disk.base.volumeId ||
       request.guestOs !== m.spec.template.guestOs ||
       request.architecture !== m.spec.template.architecture ||
       canonical(m.identity) !== canonical(identity)
@@ -901,6 +920,17 @@ export class HyperVLocalDriver {
         throw Error("Windows tool disk cache is unavailable");
       await this.options.verifyToolDisk(request.toolDisk.digest);
     }
+    if (request.project) {
+      if (
+        !this.options.verifyToolDisk ||
+        request.template.guestOs !== "windows"
+      )
+        throw Error(
+          "Hyper-V project disk requires a Windows guest and a sealed VHDX release",
+        );
+      await this.assertStorage(request.project.storage);
+      await this.options.verifyToolDisk(request.project.disk.base.version);
+    }
     const { identity: _, ...spec } = request;
     let m = await this.load(identity);
     let observed: Observation | undefined;
@@ -910,7 +940,8 @@ export class HyperVLocalDriver {
       identity.purpose === "tenant" &&
       spec.template.guestOs === "windows" &&
       spec.template.parentDisks &&
-      !spec.toolDisk
+      !spec.toolDisk &&
+      !spec.project
     ) {
       const slot = this.standbyFile(identity, spec);
       // The cold path has no slot. When one exists, transfer exactly the
@@ -1089,6 +1120,7 @@ export class HyperVLocalDriver {
     input: unknown,
     remove: boolean,
     orphanedVmId?: string,
+    projectDisposition?: "save" | "discard",
   ): Promise<HyperVInspection> {
     const identity = vmAllocationIdentitySchema.parse(input);
     return this.lock(identity, async () => {
@@ -1157,6 +1189,7 @@ export class HyperVLocalDriver {
       m.identity = identity;
       m.highestControlVersion = identity.controlVersion;
       const deleteFiles = remove || abandonedPreparation;
+      if (m.spec.project) await this.assertStorage(m.spec.project.storage);
       if (deleteFiles) m.phase = "deleting";
       await this.store(m);
       try {
@@ -1167,6 +1200,10 @@ export class HyperVLocalDriver {
             deleteFiles ? "remove" : "stop",
             orphanedVmId,
           ),
+          ...(projectDisposition ? { projectDisposition } : {}),
+          ...(m.bootstrapReceipt?.projectVolumeId
+            ? { projectGuestReady: true }
+            : {}),
           ...(orphanedVmId || abandonedPreparation
             ? { orphanedFilesOnly: true }
             : {}),
@@ -1196,6 +1233,7 @@ export class HyperVLocalDriver {
         canonical(
           spec.toolDisk?.mode === "differencing" ? spec.toolDisk : null,
         ) &&
+      vm.projectVolumeId === spec.project?.disk.base.volumeId &&
       vm.cpus === spec.resources.cpus &&
       vm.memoryMiB === spec.resources.memoryMiB &&
       !vm.dynamicMemory &&
@@ -1300,7 +1338,10 @@ export class HyperVLocalDriver {
     return storage?.backingId ? win32.normalize(storage.path) : this.workRoot;
   }
   private async assertStorage(
-    storage: NonNullable<Spec["engineStorage"]>,
+    storage: Pick<
+      NonNullable<Spec["engineStorage"]>,
+      "kind" | "path" | "backingId"
+    >,
   ): Promise<void> {
     if (storage.backingId) {
       const actual = await this.options.storageAt?.(storage.path);
@@ -1338,6 +1379,7 @@ export class HyperVLocalDriver {
   ): HyperVNativeCommand {
     return {
       action,
+      projectRuntime: identity.runtimeIdentityId,
       toolCache: this.toolCache,
       directory: this.directory(identity, m, storage),
       owner:
@@ -1581,6 +1623,7 @@ export class HyperVLocalDriver {
       spec.template.guestOs !== "windows" ||
       !spec.template.parentDisks ||
       spec.toolDisk ||
+      spec.project ||
       spec.linuxBootstrap
     )
       throw Error("Windows standby is unavailable for this request");
@@ -1801,6 +1844,7 @@ function bootstrapMatches(
 ): boolean {
   return (
     canonical(receipt.identity) === canonical(request.identity) &&
+    receipt.projectVolumeId === request.projectVolumeId &&
     canonical(receipt.toolDisk ?? null) ===
       canonical(request.toolDisk ?? null) &&
     receipt.vmId === request.vmId &&

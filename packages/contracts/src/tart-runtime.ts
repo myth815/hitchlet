@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+  tartProjectDiskSchema,
+  boundEngineStorageSchema,
+} from "./runtime-engine-workspace.js";
 import { EngineStorageRevisionSchema } from "./engine-storage.js";
 import { tartNetworkPlanSchema } from "./tart-network.js";
 import {
@@ -51,6 +55,7 @@ export const tartGuestBootstrapRequestSchema = z
     account: tartGuestAccountSchema,
     clientPublicKey: publicKey,
     clientPublicKeyFingerprint: fingerprint,
+    projectVolumeId: z.uuid().optional(),
     networkEvidence: z
       .object({
         reference: id,
@@ -71,6 +76,7 @@ export const tartGuestBootstrapReceiptSchema = z.discriminatedUnion("status", [
       clientPublicKeyFingerprint: fingerprint,
       hostPublicKey: publicKey,
       hostKeyFingerprint: fingerprint,
+      projectVolumeId: z.uuid().optional(),
       networkEvidenceReference: id,
       networkEvidenceExpiresAt: z.string().datetime({ offset: true }),
       observedAt: z.string().datetime({ offset: true }),
@@ -87,12 +93,18 @@ export const tartGuestBootstrapReceiptSchema = z.discriminatedUnion("status", [
     .strict(),
 ]);
 
+export const tartProjectBindingSchema = z
+  .object({ disk: tartProjectDiskSchema, storage: boundEngineStorageSchema })
+  .strict();
+export type TartProjectBinding = z.infer<typeof tartProjectBindingSchema>;
+
 export const tartReconcileRequestSchema = z
   .object({
     identity: tartAllocationIdentitySchema,
     engineStorage: EngineStorageRevisionSchema.extend({
       requiredMiB: z.number().int().nonnegative().safe(),
     }).optional(),
+    project: tartProjectBindingSchema.optional(),
     template: tartLocalTemplateRefSchema,
     resources: tartResourceSpecSchema,
     network: tartNetworkPlanSchema,
@@ -269,6 +281,7 @@ export const tartInspectionSchema = z.discriminatedUnion("presence", [
       presence: z.literal("unknown"),
       identity: tartInspectionIdentity,
       reason: z.string().min(1).max(200),
+      networkCleanupReceipt: tartNetworkCleanupReceiptSchema.optional(),
     })
     .strict(),
 ]);

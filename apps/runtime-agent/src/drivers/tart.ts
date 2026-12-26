@@ -30,6 +30,7 @@ import {
   tartGuestBootstrapRequestSchema,
   tartLocalTemplateRefSchema,
   tartReconcileRequestSchema,
+  tartProjectBindingSchema,
   tartResourceSpecSchema,
   tartNetworkPlanSchema,
   tartNetworkCleanupReceiptSchema,
@@ -47,6 +48,7 @@ import {
   type TartNetworkObservation,
   type TartNetworkCleanupReceipt,
 } from "@hitchlet/contracts/internal";
+import { TartProjectFiles } from "./tart-project-disk.js";
 import { canonical, hash } from "../canonical.js";
 import { currentCommandDeadlineMs } from "../command-exec.js";
 import {
@@ -82,6 +84,7 @@ const ownedManifestSchema = z
     ...manifestBase,
     phase: z.enum(["clone_intent", "owned", "deleting"]),
     resources: tartResourceSpecSchema,
+    project: tartProjectBindingSchema.optional(),
     templateRef: tartLocalTemplateRefSchema,
     networkPlan: tartNetworkPlanSchema,
     networkLaunchIntent: z.boolean().optional(),
@@ -221,6 +224,7 @@ export type TartDriverOptions = Readonly<{
 export class TartLocalDriver {
   private readonly catalogHome: string;
   private readonly storageRoots: ReadonlySet<string>;
+  private readonly projectFiles = new TartProjectFiles();
   private readonly leaseHome = new AsyncLocalStorage<string>();
   private readonly manifestRoot: string;
   private readonly registryRoot: string;
@@ -487,19 +491,25 @@ export class TartLocalDriver {
     );
   }
 
-  destroy(rawIdentity: unknown): Promise<TartInspection> {
+  destroy(
+    rawIdentity: unknown,
+    projectDisposition?: "save" | "discard",
+  ): Promise<TartInspection> {
     const identity = tartAllocationIdentitySchema.parse(rawIdentity);
-    return this.inAllocation(identity, () => this.destroyOwned(identity));
+    return this.inAllocation(identity, () =>
+      this.destroyOwned(identity, projectDisposition),
+    );
   }
 
   revokeNetwork(
     rawIdentity: unknown,
     rawNetwork: unknown,
+    projectDisposition?: "save" | "discard",
   ): Promise<TartInspection> {
     const identity = tartAllocationIdentitySchema.parse(rawIdentity);
     const network = tartNetworkPlanSchema.parse(rawNetwork);
     return this.inAllocation(identity, () =>
-      this.revokeNetworkOwned(identity, network),
+      this.revokeNetworkOwned(identity, network, projectDisposition),
     );
   }
 
@@ -702,6 +712,14 @@ export class TartLocalDriver {
       );
     }
 
+    if (request.project && request.template.guestOS !== "darwin")
+      return unknown(identity, "tart_project_requires_macos_guest");
+    if (
+      manifest &&
+      manifest.phase !== "released" &&
+      canonical(manifest.project ?? null) !== canonical(request.project ?? null)
+    )
+      return unknown(identity, "tart_project_contract_changed");
     if (manifest && !sameOwner(manifest.identity, identity))
       return unknown(identity, "manifest_owner_mismatch");
     if (
@@ -757,6 +775,7 @@ export class TartLocalDriver {
         phase: "clone_intent",
         resources: request.resources,
         networkPlan: request.network,
+        ...(request.project ? { project: request.project } : {}),
         home: await this.homeIdentity(),
         templateRef: template.ref,
         templateIdentity: template.identity,
@@ -885,6 +904,11 @@ export class TartLocalDriver {
     }
 
     if (request.bootstrap) {
+      if (
+        request.bootstrap.projectVolumeId !==
+        manifest.project?.disk.base.volumeId
+      )
+        return unknown(identity, "tart_project_bootstrap_volume_changed");
       if (!sameActionIdentity(request.bootstrap.identity, identity))
         return unknown(identity, "bootstrap_action_identity_mismatch");
       if (!validBootstrapPublicKeyFingerprints(request.bootstrap))
@@ -1114,6 +1138,7 @@ export class TartLocalDriver {
     const parsed = tartGuestBootstrapReceiptSchema.parse(JSON.parse(output));
     if (
       parsed.status !== "applied" ||
+      parsed.projectVolumeId !== request.projectVolumeId ||
       !sameActionIdentity(parsed.identity, request.identity) ||
       parsed.nonce !== request.nonce
     )
@@ -1213,15 +1238,7 @@ export class TartLocalDriver {
     if (inventory.status !== "complete")
       return unknown(identity, "inventory_incomplete");
     if (!inventory.names.has(manifest.vmName)) {
-      if (manifest.phase === "released")
-        return {
-          presence: "absent",
-          identity: manifest.identity,
-          inventoryCompleteness: "complete",
-          ...(manifest.networkCleanupReceipt
-            ? { networkCleanupReceipt: manifest.networkCleanupReceipt }
-            : {}),
-        };
+      if (manifest.phase === "released") return verifiedAbsence(manifest);
       if (
         manifest.networkPlan?.mode !== "trusted_nat" &&
         manifest.networkLaunchIntent &&
@@ -1232,19 +1249,27 @@ export class TartLocalDriver {
         return unknown(identity, "network_process_absence_unverified");
       if (manifest.phase === "clone_intent" || !manifest.instance)
         return unknown(identity, "clone_identity_not_recorded");
+      if (manifest.project) {
+        const project = await this.projectStorage(manifest);
+        if (
+          project &&
+          (await this.projectFiles.held(manifest.identity, project))
+        )
+          return {
+            presence: "unknown",
+            identity,
+            reason: "owned_project_disk_remains",
+            ...(manifest.networkCleanupReceipt
+              ? { networkCleanupReceipt: manifest.networkCleanupReceipt }
+              : {}),
+          };
+      }
       await this.writeManifest(
         this.manifestPath(identity),
         toTombstone(manifest),
       );
       this.ownedRunningVMs.delete(manifest.vmName);
-      return {
-        presence: "absent",
-        identity: manifest.identity,
-        inventoryCompleteness: "complete",
-        ...(manifest.networkCleanupReceipt
-          ? { networkCleanupReceipt: manifest.networkCleanupReceipt }
-          : {}),
-      };
+      return verifiedAbsence(manifest);
     }
     if (manifest.phase === "released")
       return unknown(identity, "released_vm_still_present");
@@ -1377,9 +1402,10 @@ export class TartLocalDriver {
   private async revokeNetworkOwned(
     identity: TartAllocationIdentity,
     network: TartNetworkPlan,
+    projectDisposition?: "save" | "discard",
   ): Promise<TartInspection> {
     if (network.mode === "trusted_nat")
-      return this.stopNatOwned(identity, network);
+      return this.stopNatOwned(identity, network, projectDisposition);
     let expected: ReturnType<typeof compileTartNetworkPolicy>;
     try {
       expected = compileTartNetworkPolicy(network);
@@ -1445,8 +1471,7 @@ export class TartLocalDriver {
       manifest.phase !== "released" &&
       (savedReceipt?.status === "removed" ||
         savedReceipt?.status === "process_exited") &&
-      sameActionIdentity(manifest.identity, identity) &&
-      sameActionIdentity(savedReceipt.identity, identity) &&
+      sameActionIdentity(savedReceipt.identity, manifest.identity) &&
       savedReceipt.revisionId === network.revisionId &&
       savedReceipt.contractHash === network.contractHash
     ) {
@@ -1472,13 +1497,22 @@ export class TartLocalDriver {
         return unknown(identity, "inventory_incomplete");
       const row = inventory.rows.find((item) => item.Name === vmName);
       if (
-        !row ||
-        row.Source !== "local" ||
-        row.Running ||
-        row.State !== "stopped" ||
-        (await this.verifyOwned(manifest)) !== "present"
+        row &&
+        (row.Source !== "local" ||
+          row.Running ||
+          row.State !== "stopped" ||
+          (await this.verifyOwned(manifest)) !== "present")
       )
         return unknown(identity, "network_release_vm_stop_not_verified");
+      if (identity.controlVersion > manifest.highestControlVersion) {
+        manifest = {
+          ...manifest,
+          identity,
+          highestControlVersion: identity.controlVersion,
+          networkCleanupReceipt: { ...savedReceipt, identity },
+        };
+        await this.writeManifest(manifestPath, manifest);
+      }
       return this.inspectOwned(identity);
     }
 
@@ -1518,6 +1552,17 @@ export class TartLocalDriver {
       if (manifest.networkLaunchIntent)
         return unknown(identity, "network_process_absence_unverified");
       const receipt = notStartedReceipt(identity, network, vmName);
+      if (
+        manifest.project &&
+        manifest.instance &&
+        manifest.phase !== "clone_intent"
+      ) {
+        await this.writeManifest(manifestPath, {
+          ...manifest,
+          networkCleanupReceipt: receipt,
+        });
+        return this.inspectOwned(identity);
+      }
       const released = {
         ...toTombstone(manifest),
         identity,
@@ -1564,6 +1609,7 @@ export class TartLocalDriver {
     if (!instance || !sameInstanceIdentity(running.instance, instance))
       return unknown(identity, "network_vm_identity_mismatch");
 
+    await this.flushProject(manifest, projectDisposition);
     const denyPolicy = compileDenyAllNetworkPolicy();
     let readback;
     try {
@@ -1693,6 +1739,7 @@ export class TartLocalDriver {
 
   private async destroyOwned(
     identity: TartAllocationIdentity,
+    projectDisposition?: "save" | "discard",
   ): Promise<TartInspection> {
     await this.prepareDirectories();
     let manifest = await this.readManifest(this.manifestPath(identity));
@@ -1765,14 +1812,15 @@ export class TartLocalDriver {
     if (inventory.status !== "complete")
       return unknown(identity, "inventory_incomplete");
     if (!inventory.names.has(vmName)) {
-      manifest = toTombstone(manifest);
-      await this.writeManifest(this.manifestPath(identity), manifest);
+      if (!(await this.stopRunChild(vmName)))
+        return unknown(identity, "run_process_exit_not_observed");
+      await this.returnProject(manifest, projectDisposition);
+      await this.writeManifest(
+        this.manifestPath(identity),
+        toTombstone(manifest),
+      );
       this.ownedRunningVMs.delete(vmName);
-      return {
-        presence: "absent",
-        identity,
-        inventoryCompleteness: "complete",
-      };
+      return verifiedAbsence(manifest);
     }
     if ((await this.verifyOwned(manifest)) !== "present")
       return unknown(identity, "owned_vm_identity_or_inventory_mismatch");
@@ -1802,10 +1850,13 @@ export class TartLocalDriver {
       return unknown(identity, "inventory_incomplete_after_delete");
     if (inventory.names.has(vmName))
       return unknown(identity, "deletion_absence_not_verified");
-    manifest = toTombstone(manifest);
-    await this.writeManifest(this.manifestPath(identity), manifest);
+    await this.returnProject(manifest, projectDisposition);
+    await this.writeManifest(
+      this.manifestPath(identity),
+      toTombstone(manifest),
+    );
     this.ownedRunningVMs.delete(vmName);
-    return { presence: "absent", identity, inventoryCompleteness: "complete" };
+    return verifiedAbsence(manifest);
   }
 
   private async finishCloneHandoff(
@@ -2237,6 +2288,68 @@ export class TartLocalDriver {
     }
   }
 
+  private async projectStorage(manifest: Manifest) {
+    if (!manifest.project) return;
+    const storage = manifest.project.storage;
+    const observed = await this.storageAt(storage.path);
+    if (
+      observed?.backingId !== storage.backingId ||
+      observed.kind !== storage.kind
+    )
+      throw new Error("Tart project storage backing changed");
+    return manifest.project;
+  }
+
+  private async flushProject(
+    manifest: Manifest,
+    disposition?: "save" | "discard",
+  ): Promise<void> {
+    const volumeId = manifest.project?.disk.base.volumeId;
+    if (
+      disposition !== "save" ||
+      !volumeId ||
+      manifest.bootstrapReceipt?.status !== "applied"
+    )
+      return;
+    const exec = (action: string) =>
+      this.runInteractive(
+        [
+          "exec",
+          "-i",
+          manifest.vmName,
+          "/usr/bin/sudo",
+          "-n",
+          "/usr/sbin/diskutil",
+          action,
+          ...(action === "info" ? ["-plist"] : []),
+          volumeId,
+        ],
+        "",
+      );
+    const { stdout } = await exec("info");
+    const mount = /<key>MountPoint<\/key>\s*<string>([^<]+)<\/string>/u.exec(
+      stdout,
+    )?.[1];
+    if (mount !== undefined) {
+      if (mount !== "/Volumes/HitchletProject")
+        throw new Error("Tart project mount changed");
+      await exec("unmount");
+    }
+  }
+
+  private async returnProject(
+    manifest: Manifest,
+    disposition?: "save" | "discard",
+  ): Promise<void> {
+    const project = await this.projectStorage(manifest);
+    if (project)
+      await this.projectFiles.release(
+        manifest.identity,
+        project,
+        disposition ?? project.disk.disposition,
+      );
+  }
+
   private async startNatRun(
     vmName: string,
     manifestPath: string,
@@ -2245,16 +2358,24 @@ export class TartLocalDriver {
     if (this.closed) throw new Error("tart_driver_closed");
     if (this.natChildren.has(vmName))
       throw new Error("nat_run_already_in_flight");
+    const project = await this.projectStorage(manifest);
+    const diskArgs = project
+      ? ["--disk", await this.projectFiles.prepare(manifest.identity, project)]
+      : [];
     await this.writeManifest(manifestPath, {
       ...manifest,
       networkLaunchIntent: true,
     });
-    const child = spawn(this.executable, ["run", "--no-graphics", vmName], {
-      cwd: this.home,
-      env: this.env,
-      shell: false,
-      stdio: "ignore",
-    });
+    const child = spawn(
+      this.executable,
+      ["run", "--no-graphics", ...diskArgs, vmName],
+      {
+        cwd: this.home,
+        env: this.env,
+        shell: false,
+        stdio: "ignore",
+      },
+    );
     const exit = new Promise<void>((resolve) =>
       child.once("close", () => resolve()),
     );
@@ -2273,6 +2394,7 @@ export class TartLocalDriver {
   private async stopNatOwned(
     identity: TartAllocationIdentity,
     network: TartNetworkPlan,
+    projectDisposition?: "save" | "discard",
   ): Promise<TartInspection> {
     await this.prepareDirectories();
     const manifestPath = this.manifestPath(identity);
@@ -2331,7 +2453,10 @@ export class TartLocalDriver {
       (await this.verifyOwned(manifest)) !== "present"
     )
       return unknown(identity, "owned_vm_identity_or_inventory_mismatch");
-    if (row.Running) await this.runShort(["stop", manifest.vmName]);
+    if (row.Running) {
+      await this.flushProject(manifest, projectDisposition);
+      await this.runShort(["stop", manifest.vmName]);
+    }
     if (!(await this.stopRunChild(manifest.vmName)))
       return unknown(identity, "run_process_exit_not_observed");
     const stopped = await this.inventory();
@@ -2378,9 +2503,14 @@ export class TartLocalDriver {
     if (manifest.networkLaunchIntent)
       throw new Error("network_launch_outcome_unknown");
 
+    const project = await this.projectStorage(manifest);
+    const projectImage = project
+      ? await this.projectFiles.prepare(manifest.identity, project)
+      : undefined;
     const launching = { ...manifest, networkLaunchIntent: true };
     await this.writeManifest(manifestPath, launching);
     const session = await this.networkAdapter.launch({
+      ...(projectImage ? { projectImage } : {}),
       executable: this.executable,
       home: this.home,
       env: this.env,
@@ -2503,6 +2633,17 @@ function isMissing(error: unknown): boolean {
 
 function ownerKey(identity: TartAllocationIdentity): string {
   return JSON.stringify(tartAllocationOwnerTuple(identity));
+}
+
+function verifiedAbsence(manifest: StoredManifest): TartInspection {
+  return {
+    presence: "absent",
+    identity: manifest.identity,
+    inventoryCompleteness: "complete",
+    ...(manifest.networkCleanupReceipt
+      ? { networkCleanupReceipt: manifest.networkCleanupReceipt }
+      : {}),
+  };
 }
 
 function toTombstone(manifest: Manifest): ReleasedTombstone {

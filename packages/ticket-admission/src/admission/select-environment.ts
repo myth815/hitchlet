@@ -3,6 +3,8 @@ import {
     ExactAcquireRequestSchema,
     type EnvironmentAcquireRequest,
     type ExactAcquireRequest,
+    type ProjectBaseLocation,
+    workspacePlatform,
 } from "@hitchlet/contracts";
 import { ConsumerAuthorizationSchema } from "@hitchlet/contracts/admin";
 import { AdmissionLimitError, ApplicationError } from "@hitchlet/contracts/application-errors";
@@ -111,12 +113,18 @@ export async function selectEnvironment(
         {
             break;
         }
-        // The current managed route and work disk adapters are implemented for containers.
-        if ((managed || workspace) && choice.kind !== "container")
+        if (managed && choice.kind !== "container")
         {
             continue;
         }
-        const request: ExactAcquireRequest | undefined = exactRequest(input, choice, networkProfileId, eligibleNodes);
+        const projectNodes: readonly string[] | undefined = workspace && eligibleNodes?.filter(
+            (nodeId: string): boolean => projectBaseMatches(workspace.bases[nodeId]!, choice),
+        );
+        if (projectNodes?.length === 0)
+        {
+            continue;
+        }
+        const request: ExactAcquireRequest | undefined = exactRequest(input, choice, networkProfileId, projectNodes ?? eligibleNodes);
         if (!request)
         {
             continue;
@@ -223,6 +231,18 @@ function exactRequest(
         ...(input.clientRef ? { clientRef: input.clientRef } : {}),
     });
     return parsed.success ? parsed.data as unknown as ExactAcquireRequest : undefined;
+}
+
+/**
+ * Matches a prepared project disk to the guest platform and image kind.
+ * @param base - Registered project disk location on this node.
+ * @param choice - System image considered for the Ticket.
+ * @returns Whether the image can mount this project disk.
+ */
+function projectBaseMatches(base: ProjectBaseLocation, choice: EnvironmentChoice): boolean
+{
+    return workspacePlatform(base) === choice.os &&
+        choice.kind === (typeof base === "string" ? "container" : "vm");
 }
 
 /**

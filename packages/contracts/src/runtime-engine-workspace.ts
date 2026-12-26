@@ -5,7 +5,7 @@ import {
   EngineStorageRevisionSchema,
 } from "./engine-storage.js";
 
-const boundEngineStorage = EngineStorageRevisionSchema.extend({
+export const boundEngineStorageSchema = EngineStorageRevisionSchema.extend({
   backingId: EngineStorageBackingSchema.shape.backingId,
 });
 const identity = {
@@ -33,20 +33,50 @@ const overlayPath = z
       !path.split("/").some((part) => part === "." || part === ".."),
   );
 
+const projectVersion = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
+export const tartProjectBaseSchema = z
+  .object({
+    kind: z.literal("tart-raw"),
+    version: projectVersion,
+    file: z.string().startsWith("/"),
+    volumeId: z.uuid(),
+  })
+  .strict();
+export const hyperVProjectBaseSchema = z
+  .object({
+    kind: z.literal("hyperv-vhdx"),
+    version: projectVersion,
+    volumeId: z.uuid(),
+  })
+  .strict();
+const dockerProjectBaseSchema = z
+  .object({
+    version: projectVersion,
+    directory: overlayPath,
+  })
+  .strict();
+
 export const engineProjectDiskSchema = z
   .object({
     id: z.uuid(),
     consumerId: z.uuid(),
-    base: z
-      .object({
-        version: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
-        directory: overlayPath,
-      })
-      .strict(),
+    base: z.union([
+      dockerProjectBaseSchema,
+      tartProjectBaseSchema,
+      hyperVProjectBaseSchema,
+    ]),
     source: z.enum(["new", "saved"]),
     disposition: z.enum(["save", "discard"]),
   })
   .strict();
+export const tartProjectDiskSchema = engineProjectDiskSchema.extend({
+  base: tartProjectBaseSchema,
+});
+export const hyperVProjectDiskSchema = engineProjectDiskSchema.extend({
+  base: hyperVProjectBaseSchema,
+});
+export const projectDispositionSchema =
+  engineProjectDiskSchema.shape.disposition;
 export type EngineProjectDisk = z.infer<typeof engineProjectDiskSchema>;
 
 export const runtimeEngineWorkspaceRequestSchema = z.discriminatedUnion(
@@ -63,7 +93,7 @@ export const runtimeEngineWorkspaceRequestSchema = z.discriminatedUnion(
       .object({
         ...identity,
         action: z.enum(["inspect", "prepare", "remove"]),
-        storage: boundEngineStorage,
+        storage: boundEngineStorageSchema,
         owner: engineWorkspaceOwnerSchema,
         project: engineProjectDiskSchema.optional(),
       })
@@ -122,6 +152,8 @@ export function dockerProjectWorkspace(
   name: string,
   project: EngineProjectDisk,
 ) {
+  if (!("directory" in project.base))
+    throw new Error("Docker workspace requires a staged directory");
   const allocation = engineWorkspaceDirectory(root, runtimeId, name).slice(
     0,
     -"/data".length,

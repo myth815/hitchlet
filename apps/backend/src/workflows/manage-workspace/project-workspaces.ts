@@ -1,6 +1,8 @@
 import {
   OciDigestSchema,
-  type WorkspaceReference,
+  ProjectBaseLocationSchema,
+  WorkspaceCatalogSchema,
+  workspacePlatform,
   type WorkspaceSelection,
 } from "@hitchlet/contracts";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
@@ -14,7 +16,7 @@ export const WorkspaceTemplatesSchema = z
         versionId: OciDigestSchema,
         name: z.string().trim().min(1).max(150),
         consumerIds: z.union([z.literal("all"), z.array(z.uuid()).min(1)]),
-        nodes: z.record(z.uuid(), z.string().startsWith("/")),
+        nodes: z.record(z.uuid(), ProjectBaseLocationSchema),
       })
       .strict(),
   )
@@ -26,7 +28,9 @@ export const WorkspaceTemplatesSchema = z
   );
 
 interface ProjectWorkspaceStore {
-  list(consumerId: string): Promise<WorkspaceReference[]>;
+  list(
+    consumerId: string,
+  ): Promise<z.output<typeof WorkspaceCatalogSchema>["saved"]>;
   restore(
     consumerId: string,
     id: string,
@@ -45,7 +49,17 @@ export class ProjectWorkspaces {
       nodeIds === "all" || nodeIds.includes(nodeId);
     const templates = this.allowed(consumerId)
       .filter(({ nodes }) => Object.keys(nodes).some(accepts))
-      .map(({ versionId, name }) => ({ versionId, name }));
+      .map(({ versionId, name, nodes }) => ({
+        versionId,
+        name,
+        platforms: [
+          ...new Set(
+            Object.entries(nodes)
+              .filter(([id]) => accepts(id))
+              .map(([, base]) => workspacePlatform(base)),
+          ),
+        ],
+      }));
     return { templates, saved: await this.store.list(consumerId) };
   }
 

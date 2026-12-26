@@ -88,8 +88,12 @@ export function createHyperVRuntimeOperations(
                       attempt,
                     )
                   : action.kind === "destroy"
-                    ? driver.destroy(action.identity, action.orphanedVmId)
-                    : driver.stop(action.identity);
+                    ? driver.destroy(
+                        action.identity,
+                        action.orphanedVmId,
+                        action.projectDisposition,
+                      )
+                    : driver.stop(action.identity, action.projectDisposition),
     },
   });
 }

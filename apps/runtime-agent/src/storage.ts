@@ -285,6 +285,8 @@ export class RuntimeStorageFacts {
     if (request.project && !request.owner.name.endsWith("-workspace"))
       throw new Error("Only the workload volume can carry a project disk");
     if (request.project && request.action === "prepare") {
+      if (!("directory" in request.project.base))
+        throw new Error("Docker workspace requires a staged directory");
       const lower = request.project.base.directory;
       const approvedMother = this.roots.find(
         (root) => root.sourceRef === lower,

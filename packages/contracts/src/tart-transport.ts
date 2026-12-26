@@ -1,3 +1,4 @@
+import { projectDispositionSchema } from "./runtime-engine-workspace.js";
 import { EngineStorageBackingSchema } from "./engine-storage.js";
 import { z } from "zod";
 import {
@@ -57,12 +58,14 @@ export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
       kind: z.literal("network.revoke"),
       identity: tartAllocationIdentitySchema,
       network: tartNetworkPlanSchema,
+      projectDisposition: projectDispositionSchema.optional(),
     })
     .strict(),
   z
     .object({
       kind: z.literal("destroy"),
       identity: tartAllocationIdentitySchema,
+      projectDisposition: projectDispositionSchema.optional(),
     })
     .strict(),
 ]);

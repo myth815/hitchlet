@@ -94,6 +94,64 @@ it("creates the fixed guest SSH service once and reuses the same persisted recei
     expect(first).not.toHaveProperty("hostPrivateKey");
   }));
 
+it("proves the mounted APFS project volume through the non-root account before publishing SSH readiness", async () => {
+  const root = await makeRoot();
+  const helper = await loadHelper();
+  const calls: { command: string; args: string[] }[] = [];
+  let loaded = false;
+  const deps = dependencies(
+    root,
+    calls,
+    () => loaded,
+    (next) => {
+      loaded = next;
+    },
+  );
+  const volumeId = "83f38568-bcb6-4e44-b6c9-21486a343aef";
+  const request = { ...bootstrapRequest(), projectVolumeId: volumeId };
+  let actualPath = "/Volumes/Foreign";
+  const proof = "/Volumes/HitchletProject/.hitchlet-write.fixture";
+  const mount = {
+    ...deps,
+    run(command: string, args: string[]) {
+      if (command === "/usr/sbin/diskutil") {
+        calls.push({ command, args });
+        return {
+          status: 0,
+          stdout:
+            "<key>VolumeUUID</key><string>" +
+            volumeId +
+            "</string><key>MountPoint</key><string>" +
+            actualPath +
+            "</string>",
+        };
+      }
+      if (command === "/usr/bin/sudo") {
+        calls.push({ command, args });
+        return {
+          status: 0,
+          stdout: args.includes("/usr/bin/mktemp") ? proof : "",
+        };
+      }
+      return deps.run(command, args);
+    },
+  };
+  expect(() => helper.runGuestBootstrap(request, mount)).toThrow(
+    "guest_project_mount_path_mismatch",
+  );
+  expect(calls.some((call) => call.command === "/usr/bin/ssh-keygen")).toBe(
+    false,
+  );
+  actualPath = "/Volumes/HitchletProject";
+  expect(helper.runGuestBootstrap(request, mount)).toMatchObject({
+    status: "applied",
+    projectVolumeId: volumeId,
+  });
+  expect(
+    calls.findLast((call) => call.command === "/usr/bin/sudo")?.args,
+  ).toContain(proof);
+});
+
 it("fails closed on unprepared, non-root, conflicting nonce, or occupied SSH port without replacing service files", async () => {
   const root = await makeRoot();
   const helper = await loadHelper();

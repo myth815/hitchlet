@@ -93,8 +93,12 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         const projectBacking: unknown = workspace
             ? (workspace.retainedStorage ?? object(frozen.engineStorage ?? {})[candidate.nodeId])
             : undefined;
+        const projectBase: unknown = workspace ? object(workspace.bases)[candidate.nodeId] : undefined;
+        const projectMode: string | undefined = typeof projectBase === "string" ? "docker" :
+            projectBase === undefined ? undefined :
+                object(projectBase).kind === "tart-raw" ? "tart" : "hyperv";
         const projectBlocker: string | null = workspace &&
-            (mode !== "docker" || projectBacking === undefined || !object(projectBacking).backingId ||
+            (mode !== projectMode || projectBacking === undefined || !object(projectBacking).backingId ||
                 (workspace.retainedRuntimeId !== undefined && workspace.retainedRuntimeId !== candidate.runtimeIdentityId))
             ? "project_workspace_unsupported" : null;
         const implementationReason: string | null = projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(

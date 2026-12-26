@@ -475,12 +475,20 @@ describe("D24 structured GUI and recovery", () => {
   it("lets a consumer use the default directory, a mother release or an owned saved work disk", async () => {
     const acquire = vi.fn();
     const baseVersion = "sha256:" + "a".repeat(64);
+    const windowsBase = "sha256:" + "b".repeat(64);
     const client = new HitchletClient("https://controller.test", {
       fetch: async () =>
         Response.json({
           ...catalog,
           workspaces: {
-            templates: [{ versionId: baseVersion, name: "Starter" }],
+            templates: [
+              { versionId: baseVersion, name: "Starter" },
+              {
+                versionId: windowsBase,
+                name: "Windows starter",
+                platforms: ["windows"],
+              },
+            ],
             saved: [{ id, versionId: baseVersion }],
           },
         }),
@@ -497,6 +505,9 @@ describe("D24 structured GUI and recovery", () => {
     const field =
       element.querySelector<HTMLSelectElement>('[aria-label="工作盘"]')!;
     const form = element.querySelector("form")!;
+    expect([...field.options].map(({ value }) => value)).not.toContain(
+      "new:" + windowsBase,
+    );
     await submit(form);
     expect(acquire).toHaveBeenLastCalledWith({
       environment: { mode: "requirements", os: "linux" },
@@ -512,6 +523,20 @@ describe("D24 structured GUI and recovery", () => {
     expect(acquire).toHaveBeenLastCalledWith({
       environment: { mode: "requirements", os: "linux" },
       workspace: { mode: "restore", workspaceId: id },
+    });
+    await change(
+      element.querySelector<HTMLSelectElement>('[aria-label="操作系统"]')!,
+      "windows",
+    );
+    expect([...field.options].map(({ value }) => value)).toEqual([
+      "",
+      "new:" + windowsBase,
+    ]);
+    await change(field, "new:" + windowsBase);
+    await submit(form);
+    expect(acquire).toHaveBeenLastCalledWith({
+      environment: { mode: "requirements", os: "windows" },
+      workspace: { mode: "new", versionId: windowsBase },
     });
   });
 

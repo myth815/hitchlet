@@ -12,6 +12,8 @@ import {
   tartNetworkCleanupReceiptSchema,
   tartNetworkObservationSchema,
   tartNetworkPlanSchema,
+  tartProjectDiskSchema,
+  boundEngineStorageSchema,
   tartAllocationOwnerTuple,
   sameVmAllocationOwner,
   matchesVmAllocationObservation,
@@ -53,8 +55,12 @@ export type TartRuntimePort = Readonly<{
   revokeNetwork(
     identity: TartAllocationIdentity,
     network: TartNetworkPlan,
+    projectDisposition?: "save" | "discard",
   ): Promise<TartInspection>;
-  destroy(identity: TartAllocationIdentity): Promise<TartInspection>;
+  destroy(
+    identity: TartAllocationIdentity,
+    projectDisposition?: "save" | "discard",
+  ): Promise<TartInspection>;
 }>;
 
 export type ResolvedTartRuntime = Readonly<{
@@ -191,6 +197,14 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     }
     await journal.assertActive();
 
+    const project = plan.projectDisk
+      ? {
+          disk: tartProjectDiskSchema.parse(plan.projectDisk),
+          storage: boundEngineStorageSchema.parse(
+            plan.retainedProjectStorage ?? plan.engineStorage,
+          ),
+        }
+      : undefined;
     // Reconcile checks an existing manifest before any clone and repairs only that owned VM.
     const reconciled = tartInspectionSchema.parse(
       await resolved.runtime.reconcile({
@@ -203,6 +217,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
               },
             }
           : {}),
+        ...(project ? { project } : {}),
         template: resolved.template,
         resources: tartResources(plan),
         network: networkPlan,
@@ -239,6 +254,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
         template: resolved.template,
         resources: tartResources(plan),
         network: networkPlan,
+        ...(project ? { project } : {}),
         bootstrap: request,
       }),
     );
@@ -282,8 +298,31 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     }
     if (!inspectionOwnerMatches(observed, identity))
       return { presence: "unknown", reason: "inventory_incomplete" };
-    if (observed.presence === "unknown")
+    if (observed.presence === "unknown") {
+      if (
+        plan.executionPhase === "cleanup" &&
+        observed.reason === "owned_project_disk_remains"
+      ) {
+        const object = plan.cleanupResources?.find(
+          (item) =>
+            item.kind === "vm" &&
+            item.ownership === "owned" &&
+            item.id === tartVmName(identity),
+        );
+        if (object) cleanupVm(plan, object);
+        if (object)
+          return {
+            presence: "present",
+            evidence: {
+              completeness: "complete",
+              runtime: runtimeBinding(plan),
+              identity: plan.identity,
+              objects: [object],
+            },
+          };
+      }
       return { presence: "unknown", reason: "inventory_incomplete" };
+    }
     if (observed.presence === "absent")
       return {
         presence: "absent",
@@ -463,7 +502,11 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     const identity = tartIdentity(plan);
     const network = tartNetworkPlanFor(plan);
     const result = tartInspectionSchema.parse(
-      await resolved.runtime.revokeNetwork(identity, network),
+      await resolved.runtime.revokeNetwork(
+        identity,
+        network,
+        plan.projectDisk?.disposition,
+      ),
     );
     assertInspectionOwner(result, identity);
     const resultRules = assertNetworkCleanupReceipt(
@@ -490,7 +533,8 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       network.mode === "trusted_nat" &&
       [result, confirmed].some(
         (observation) =>
-          observation.presence === "unknown" ||
+          (observation.presence === "unknown" &&
+            observation.reason !== "owned_project_disk_remains") ||
           (observation.presence === "present" &&
             observation.state !== "stopped"),
       )
@@ -503,15 +547,10 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     resource: OwnedResource,
   ): Promise<CleanupReceipt> {
     const resolved = await this.cleanupRuntime(plan);
-    const vm: VirtualMachine = new VirtualMachine(resource, plan);
+    cleanupVm(plan, resource);
     const identity = tartIdentity(plan);
-    if (
-      vm.nativeId !== tartVmName(identity) ||
-      !sameProvisionIdentity(vm.identity, plan.identity)
-    )
-      throw new Error("Tart destroy resource ownership does not match plan");
     const result = tartInspectionSchema.parse(
-      await resolved.runtime.destroy(identity),
+      await resolved.runtime.destroy(identity, plan.projectDisk?.disposition),
     );
     assertInspectionOwner(result, identity);
     if (result.presence === "unknown")
@@ -682,6 +721,10 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       return unknown();
     if (
       bootstrap.nonce !== expectedBootstrapNonce(plan) ||
+      bootstrap.projectVolumeId !==
+        (plan.projectDisk
+          ? tartProjectDiskSchema.parse(plan.projectDisk).base.volumeId
+          : undefined) ||
       bootstrap.account !== plan.access.account ||
       username !== plan.access.account ||
       bootstrap.clientPublicKeyFingerprint !== clientFingerprint ||
@@ -924,6 +967,16 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       resolved.artifactDigest === plan.artifact.digest
     );
   }
+}
+
+function cleanupVm(plan: ProvisionPlan, resource: OwnedResource): void {
+  const vm = new VirtualMachine(resource, plan);
+  if (
+    vm.nativeId !== tartVmName(tartIdentity(plan)) ||
+    vm.identity.operationId !== plan.cleanupAuthorization?.createOperationId ||
+    vm.identity.controlVersion > plan.identity.controlVersion
+  )
+    throw new Error("Tart destroy resource ownership does not match plan");
 }
 
 function assertSupportedPlan(plan: ProvisionPlan): void {
@@ -1182,6 +1235,12 @@ function makeBootstrapRequest(
     account: plan.access.account,
     clientPublicKey,
     clientPublicKeyFingerprint,
+    ...(plan.projectDisk
+      ? {
+          projectVolumeId: tartProjectDiskSchema.parse(plan.projectDisk).base
+            .volumeId,
+        }
+      : {}),
     networkEvidence: {
       reference: network.reference,
       revisionId: network.revisionId,
@@ -1201,6 +1260,7 @@ function assertBootstrapReceipt(
 > {
   if (
     receipt.status !== "applied" ||
+    receipt.projectVolumeId !== request.projectVolumeId ||
     !sameProvisionIdentity(receipt.identity, request.identity) ||
     receipt.nonce !== request.nonce ||
     receipt.account !== request.account ||

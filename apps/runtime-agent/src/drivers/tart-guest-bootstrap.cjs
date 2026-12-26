@@ -40,6 +40,9 @@ function runGuestBootstrap(input, overrides) {
   )
     fail("client_key_fingerprint_mismatch");
 
+  if (request.projectVolumeId)
+    ensureProjectMount(deps, request.projectVolumeId);
+
   const allocationHash = crypto
     .createHash("sha256")
     .update(
@@ -226,6 +229,9 @@ function runGuestBootstrap(input, overrides) {
     clientPublicKeyFingerprint: request.clientPublicKeyFingerprint,
     hostPublicKey: hostPublicKey,
     hostKeyFingerprint: "SHA256:" + hostFingerprint,
+    ...(request.projectVolumeId
+      ? { projectVolumeId: request.projectVolumeId }
+      : {}),
     networkEvidenceReference: request.networkEvidence.reference,
     networkEvidenceExpiresAt: request.networkEvidence.expiresAt,
     observedAt: deps.now().toISOString(),
@@ -238,6 +244,43 @@ function runGuestBootstrap(input, overrides) {
   return receipt;
 }
 
+function ensureProjectMount(deps, volumeId) {
+  if (deps.platform !== "darwin") fail("guest_project_platform_unsupported");
+  const mountPath = "/Volumes/HitchletProject";
+  const diskutil = "/usr/sbin/diskutil";
+  const projectInfo = () =>
+    deps.run(diskutil, ["info", "-plist", volumeId]).stdout;
+  const field = (xml, name) =>
+    new RegExp("<key>" + name + "</key>\\s*<string>([^<]+)</string>").exec(
+      xml,
+    )?.[1];
+  let info = projectInfo();
+  if (field(info, "VolumeUUID")?.toLowerCase() !== volumeId.toLowerCase())
+    fail("guest_project_volume_unconfirmed");
+  const current = field(info, "MountPoint");
+  if (!current) {
+    deps.run(diskutil, ["mount", volumeId]);
+    info = projectInfo();
+  }
+  if (field(info, "MountPoint") !== mountPath)
+    fail("guest_project_mount_path_mismatch");
+  const prove = deps
+    .run("/usr/bin/sudo", [
+      "-n",
+      "-u",
+      ACCOUNT,
+      "/usr/bin/mktemp",
+      mountPath + "/.hitchlet-write.XXXXXXXX",
+    ])
+    .stdout.trim();
+  if (
+    !prove.startsWith(mountPath + "/.hitchlet-write.") ||
+    prove.slice(mountPath.length + 1).includes("/")
+  )
+    fail("guest_project_write_probe_invalid");
+  deps.run("/usr/bin/sudo", ["-n", "-u", ACCOUNT, "/bin/rm", "--", prove]);
+}
+
 function validStoredReceipt(receipt, request) {
   return (
     !!receipt &&
@@ -245,6 +288,7 @@ function validStoredReceipt(receipt, request) {
     canonical(receipt.identity) === canonical(request.identity) &&
     receipt.nonce === request.nonce &&
     receipt.account === ACCOUNT &&
+    receipt.projectVolumeId === request.projectVolumeId &&
     receipt.clientPublicKeyFingerprint === request.clientPublicKeyFingerprint &&
     receipt.networkEvidenceReference === request.networkEvidence.reference &&
     receipt.networkEvidenceExpiresAt === request.networkEvidence.expiresAt &&
@@ -461,6 +505,7 @@ function validateRequest(request) {
     "clientPublicKey",
     "clientPublicKeyFingerprint",
     "networkEvidence",
+    ...(request?.projectVolumeId === undefined ? [] : ["projectVolumeId"]),
   ]);
   exactKeys(request.identity, [
     "installationId",
@@ -488,6 +533,11 @@ function validateRequest(request) {
     typeof request.nonce !== "string" ||
     !/^[A-Za-z0-9_-]{16,256}$/.test(request.nonce) ||
     request.account !== ACCOUNT ||
+    (request.projectVolumeId !== undefined &&
+      (typeof request.projectVolumeId !== "string" ||
+        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(
+          request.projectVolumeId,
+        ))) ||
     typeof request.clientPublicKey !== "string" ||
     !/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) [A-Za-z0-9+/]+={0,2}(?: .*)?$/.test(
       request.clientPublicKey,

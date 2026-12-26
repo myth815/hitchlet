@@ -50,9 +50,13 @@ export function createTartRuntimeOperations(
         case "bootstrap.apply":
           return driver.bootstrapApply(action.identity, action.request);
         case "network.revoke":
-          return driver.revokeNetwork(action.identity, action.network);
+          return driver.revokeNetwork(
+            action.identity,
+            action.network,
+            action.projectDisposition,
+          );
         case "destroy":
-          return driver.destroy(action.identity);
+          return driver.destroy(action.identity, action.projectDisposition);
       }
     },
   });

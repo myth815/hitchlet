@@ -95,12 +95,25 @@ export class TartRuntimeHttpClient {
   revokeNetwork(
     identity: TartAllocationIdentity,
     network: TartNetworkPlan,
+    projectDisposition?: "save" | "discard",
   ): Promise<TartInspection> {
-    return this.action({ kind: "network.revoke", identity, network });
+    return this.action({
+      kind: "network.revoke",
+      identity,
+      network,
+      ...(projectDisposition ? { projectDisposition } : {}),
+    });
   }
 
-  destroy(identity: TartAllocationIdentity): Promise<TartInspection> {
-    return this.action({ kind: "destroy", identity });
+  destroy(
+    identity: TartAllocationIdentity,
+    projectDisposition?: "save" | "discard",
+  ): Promise<TartInspection> {
+    return this.action({
+      kind: "destroy",
+      identity,
+      ...(projectDisposition ? { projectDisposition } : {}),
+    });
   }
 
   async facts(): Promise<TartRuntimeFacts> {
