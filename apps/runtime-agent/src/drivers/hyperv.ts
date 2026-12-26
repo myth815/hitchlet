@@ -84,7 +84,10 @@ const manifestSchema = z
       .object({
         key: z.string().regex(/^[a-f0-9]{64}$/),
         mode: z.enum(["running", "saved"]),
-        hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
+        hostKeyFingerprint: z
+          .string()
+          .regex(/^SHA256:[A-Za-z0-9+/]{43}$/)
+          .optional(),
       })
       .strict()
       .optional(),
@@ -706,7 +709,7 @@ export class HyperVLocalDriver {
           receipt.status !== "applied" ||
           Date.now() >= deadlineMs ||
           !bootstrapMatches(receipt, request) ||
-          (m.standby &&
+          (m.standby?.hostKeyFingerprint &&
             receipt.hostKeyFingerprint !== m.standby.hostKeyFingerprint)
         )
           throw Error("bootstrap_receipt_unknown_or_mismatched");
@@ -799,7 +802,10 @@ export class HyperVLocalDriver {
       // manifest still published under the shared per-spec lock.
       if (await this.standbyRecord(slot)) {
         await this.standbyLock(slot, async () => {
-          if (await this.standbyRecord(slot))
+          const ready = await this.standbyRecord(slot);
+          // A slot without prepared guest evidence remains available to its
+          // original operator for withdrawal. New tenants take the cold path.
+          if (ready && manifestSchema.parse(ready).standby?.hostKeyFingerprint)
             await rename(slot, this.file(identity));
         });
         m = await this.load(identity);

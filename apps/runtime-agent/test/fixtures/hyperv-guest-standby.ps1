@@ -17,6 +17,8 @@ $imageState = 'IMAGE_STATE_SPECIALIZE_RESEAL_TO_OOBE'
 $startCalls = 0
 $keygenCalls = 0
 $failAuthorizationAcl = $false
+$failReplacementAcl = $false
+$replacementAclCalls = 0
 
 function Assert-Lab([bool]$condition, [string]$message) {
     if (!$condition) { throw $message }
@@ -39,6 +41,10 @@ function New-Object { return (Get-Acl) }
 function Set-Acl([string]$LiteralPath) {
     if ($script:failAuthorizationAcl -and $LiteralPath -eq $script:authorized) {
         throw 'lab authorization ACL failure'
+    }
+    if ((Split-Path -Leaf $LiteralPath) -like 'key-*.tmp') {
+        if ($script:failReplacementAcl) { throw 'lab replacement ACL failure' }
+        $script:replacementAclCalls++
     }
 }
 function Set-Service {}
@@ -98,9 +104,26 @@ try {
     Assert-Lab ((Invoke-Guest 'apply' $requestJson $pin).reason -ceq 'guest_standby_changed') 'unauthorized slot was accepted'
     Assert-Lab ([IO.File]::ReadAllText($authorized) -ceq 'foreign authorized key fixture') 'claim overwrote unexpected authorization'
     [IO.File]::WriteAllText($authorized, '')
+    $failReplacementAcl = $true
+    try {
+        $null = Invoke-Guest 'apply' $requestJson $pin
+        throw 'lease key was installed without a replacement ACL'
+    } catch {
+        if ($_.Exception.Message -notmatch 'lab replacement ACL failure') { throw }
+    }
+    Assert-Lab ((Get-Item -LiteralPath $authorized).Length -eq 0) 'failed ACL changed the live authorization'
+    Assert-Lab ((Invoke-Guest 'inspect' $requestJson $pin).status -ceq 'not_applied') 'same lease cannot recover a temporary key publishing failure'
+    $failReplacementAcl = $false
     $applied = Invoke-Guest 'apply' $requestJson $pin
     Assert-Lab ($applied.status -ceq 'applied' -and $applied.hostKeyFingerprint -ceq $pin) 'lease did not bind the original host key'
+    Assert-Lab ($replacementAclCalls -eq 2) 'replacement key missed the explicit owner or workspace read access'
     Assert-Lab ([IO.File]::ReadAllText($authorized).Trim() -ceq $inputData.request.clientPublicKey) 'incorrect public key was bound'
+    $interrupted = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    $interrupted.status = 'binding'
+    $interrupted | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $stateFile -Encoding UTF8
+    Assert-Lab ((Invoke-Guest 'inspect' $requestJson $pin).status -ceq 'not_applied') 'binding was reported complete before the durable commit'
+    Assert-Lab ((Invoke-Guest 'apply' $requestJson $pin).status -ceq 'applied') 'exact existing key could not finish its original binding'
+    Assert-Lab ($replacementAclCalls -eq 2) 'recovery needlessly replaced the same key'
     Assert-Lab ((Invoke-Guest 'inspect' $requestJson $pin).nonce -ceq $inputData.request.nonce) 'original persisted request cannot be recovered'
     $inputData.request.nonce = 'another-tenant-nonce'
     try {

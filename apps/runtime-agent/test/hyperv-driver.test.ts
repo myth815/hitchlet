@@ -1,6 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import {
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -379,7 +386,19 @@ it("reclaims an interrupted preparation before reserving the same spec again", a
   interrupted = false;
   const replacement = await restarted.prepareStandby(next, "running");
   expect(replacement).toBeTruthy();
+  const published = (await readdir(configured.manifestDirectory)).find(
+    (name) => name.startsWith("standby-") && name.endsWith(".json"),
+  );
+  expect(published).toBeDefined();
+  const publishedPath = join(configured.manifestDirectory, published!);
+  const previousSlot = JSON.parse(await readFile(publishedPath, "utf8"));
+  delete previousSlot.standby.hostKeyFingerprint;
+  await writeFile(publishedPath, JSON.stringify(previousSlot));
+  const tenant = await restarted.reconcile(spec);
+  expect(tenant.vm?.state).toBe("running");
+  expect(tenant.vm?.id).not.toBe(replacement);
   expect((await restarted.discardStandby(next)).presence).toBe("absent");
+  expect((await restarted.destroy(cleanup)).presence).toBe("absent");
 });
 
 function standbyLocks() {

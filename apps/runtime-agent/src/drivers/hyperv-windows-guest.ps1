@@ -78,11 +78,18 @@ function KeyFileText([string]$key) {
     if (!$key) { return '' }
     return $key.Trim() + [Environment]::NewLine
 }
+function AuthorizationAcl([string]$path) {
+    PrivateAcl $path $false
+    $acl = Get-Acl -LiteralPath $path
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($account.SID,'Read','Allow')))
+    Set-Acl -LiteralPath $path -AclObject $acl
+}
 function BindStandbyClientKey([string]$key) {
     $temporary = Join-Path $root ('key-' + [Guid]::NewGuid().ToString() + '.tmp')
     try {
         [IO.File]::WriteAllText($temporary, (KeyFileText $key), [Text.Encoding]::ASCII)
-        # Replace in the same directory, preserving the preconfigured authorization ACL.
+        # The replacement must carry the same explicit owner and access rules.
+        AuthorizationAcl $temporary
         [IO.File]::Replace($temporary,$authorized,[NullString]::Value)
     } finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
@@ -93,10 +100,7 @@ function ConfigureSsh($state, [string]$key) {
     if ($LASTEXITCODE -ne 0) { throw 'guest_host_key_generation_failed' }
     PrivateAcl $hostKey $false
     [IO.File]::WriteAllText($authorized, (KeyFileText $key), [Text.Encoding]::ASCII)
-    PrivateAcl $authorized $false
-    $acl = Get-Acl -LiteralPath $authorized
-    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($account.SID,'Read','Allow')))
-    Set-Acl -LiteralPath $authorized -AclObject $acl
+    AuthorizationAcl $authorized
     $settings = @("Port 22", "ListenAddress 0.0.0.0", "HostKey `"$hostKey`"", "AuthorizedKeysFile `"$authorized`"", "AllowUsers $($r.account)", "PubkeyAuthentication yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "AllowTcpForwarding no", "PermitTunnel no", "Subsystem sftp internal-sftp")
     if ($Mode -eq 'standby') { $settings += 'AuthenticationMethods publickey' }
     $settings | Set-Content -LiteralPath $config -Encoding Ascii
@@ -215,19 +219,29 @@ $state = $null
 if (Test-Path -LiteralPath $stateFile) {
     try {
         $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
-        if ($state.status -ceq 'standby') {
-            if (!$StandbyHostKeyFingerprint -or $StandbyHostKeyFingerprint -cne $state.hostKeyFingerprint -or $state.requestHash) { throw 'guest_standby_identity_mismatch' }
+        if ($state.status -cin @('standby','binding')) {
+            $binding = $state.status -ceq 'binding'
+            if (!$StandbyHostKeyFingerprint -or $StandbyHostKeyFingerprint -cne $state.hostKeyFingerprint -or
+                ($binding -and $state.requestHash -cne $requestHash) -or
+                (!$binding -and $state.requestHash)) { throw 'guest_standby_identity_mismatch' }
             $public = ReadSetupAssets $state
             if (!$public -or !(Test-Path -LiteralPath $hostKey -PathType Leaf) -or
-                (Get-Item -LiteralPath $authorized).Length -ne 0 -or !(HasSshListener $service)) {
+                !(HasSshListener $service)) {
+                @{status='unknown';reason='guest_standby_changed'} | ConvertTo-Json -Compress; return
+            }
+            $keyText = KeyFileText $r.clientPublicKey
+            $currentKey = [IO.File]::ReadAllText($authorized)
+            if ($currentKey -and (!$binding -or $currentKey -cne $keyText)) {
                 @{status='unknown';reason='guest_standby_changed'} | ConvertTo-Json -Compress; return
             }
             if ($Mode -eq 'inspect') { @{status='not_applied'} | ConvertTo-Json -Compress; return }
-            $state.requestHash=$requestHash
-            $state.status='preparing'
-            WriteState $state
-            BindStandbyClientKey $r.clientPublicKey
-            if ([IO.File]::ReadAllText($authorized).Trim() -cne $r.clientPublicKey.Trim()) { throw 'guest_standby_key_write_failed' }
+            if (!$binding) {
+                $state.requestHash=$requestHash
+                $state.status='binding'
+                WriteState $state
+            }
+            if (!$currentKey) { BindStandbyClientKey $r.clientPublicKey }
+            if ([IO.File]::ReadAllText($authorized) -cne $keyText) { throw 'guest_standby_key_write_failed' }
             $state.status='applied'
             WriteState $state
             Receipt $public $StandbyHostKeyFingerprint | ConvertTo-Json -Depth 12 -Compress
