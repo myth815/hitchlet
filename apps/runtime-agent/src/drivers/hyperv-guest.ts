@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { HyperVGuestBootstrapRequest } from "@hitchlet/contracts/internal";
-/** Template-specific channel must bind the exact native VM and implement read-before-apply.
- * No production Windows/Linux channel is selected by this interface. */
+/** Windows guest channel for read-before-apply on an already running VM.
+ * Linux uses allocation-bound NoCloud media before its first boot. */
 export type HyperVGuestBootstrapPort = Readonly<{
   inspect(
     request: HyperVGuestBootstrapRequest,

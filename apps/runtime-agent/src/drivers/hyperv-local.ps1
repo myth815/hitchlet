@@ -4,6 +4,7 @@ $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
 $r=[Console]::In.ReadToEnd() | ConvertFrom-Json
+if($r.spec.linuxBootstrap){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-nocloud.ps1'))))}
 if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console')){throw 'hyperv_action_unsupported'}
 function Full([string]$p){return [IO.Path]::GetFullPath($p).TrimEnd('\')}
 function Check-ToolShare {
@@ -164,6 +165,10 @@ function Vm-Observation($vm){
  $result=@{id=$vm.Id.ToString();owner=[string]$r.owner;directory=$directory;configurationPath=[string]$vm.ConfigurationLocation;diskPaths=$disks;cpus=[int]$cpu.Count;memoryMiB=[int64]($memory.Startup/1MB);dynamicMemory=[bool]$memory.DynamicMemoryEnabled;generation=[int]$vm.Generation;state=$state;switchNames=@($nics | ForEach-Object {[string]$_.SwitchName});dynamicMac=($nics.Count -eq 1 -and [bool]$nics[0].DynamicMacAddressEnabled);ipv4=$addresses}
  if($templateParents.Count){$result.templateParentsVerified=($observedParents.Count -eq $templateParents.Count -and $drives.Count -eq ($templateParents.Count+[int]$toolAttached))}
  if($toolAttached){$result.toolDisk=$r.spec.toolDisk}
+ if($r.spec.linuxBootstrap){
+  $public=Read-NoCloudHostKey $vm
+  if($public){$result.linuxHostPublicKey=$public}
+ }
  if($r.readGuestIdentity -eq $true -and $state -eq 'running'){
   $settings=@(Get-CimInstance -Namespace 'root/virtualization/v2' -ClassName Msvm_VirtualSystemSettingData -Filter ("VirtualSystemIdentifier='"+$vm.Id.ToString()+"' AND VirtualSystemType='Microsoft:Hyper-V:System:Realized'") -ErrorAction Stop)
   if($settings.Count -ne 1){throw 'hyperv_smbios_identity_unavailable'}
@@ -196,6 +201,13 @@ function Check-Template{
  if($env:PROCESSOR_ARCHITECTURE -ne 'AMD64'){throw 'hyperv_native_amd64_required'}
  if(!$r.spec -or $r.spec.template.configPath -notmatch '\.vmcx$'){throw 'hyperv_template_invalid'}
  if((Get-FileHash -LiteralPath $r.spec.template.configPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $r.spec.template.configSha256){throw 'hyperv_template_config_changed'}
+ if($r.spec.linuxBootstrap){
+  $root=Split-Path -Parent (Split-Path -Parent $r.spec.template.configPath)
+  $disk=@(Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.vhdx')
+  if($disk.Count -ne 1){throw 'hyperv_linux_root_disk_required'}
+  $script:linuxSource=$disk[0].FullName
+  Verify-Parent $script:linuxSource
+ }
  $names=@{}
  foreach($p in $r.spec.template.parentDisks){
   Verify-Parent $p
@@ -276,7 +288,11 @@ if($r.action -eq 'import'){
   @{failedBeforeRegistration=$true}|ConvertTo-Json -Compress;exit
  }
  $guard.Dispose()
- $vm=Import-VM @import -Confirm:$false -ErrorAction Stop
+ if($r.spec.linuxBootstrap){
+  $vm=New-LinuxVm $linuxSource
+ }else{
+  $vm=Import-VM @import -Confirm:$false -ErrorAction Stop
+ }
  $r.vmId=$vm.Id.ToString()
  # Persist native ownership before resource/network configuration or guest start.
  Set-VM -VM $vm -Notes $r.owner -ErrorAction Stop
@@ -319,11 +335,13 @@ if($r.action -eq 'configure'){
  Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes ([int64]$r.spec.resources.memoryMiB*1MB) -ErrorAction Stop
  Set-VMNetworkAdapter -VMNetworkAdapter $nics[0] -DynamicMacAddress -ErrorAction Stop
  Connect-VMNetworkAdapter -VMNetworkAdapter $nics[0] -SwitchName $r.spec.switchName -ErrorAction Stop
+ if($r.spec.linuxBootstrap){New-NoCloudMedia $vm}
  Write-Marker 'owned'
 }
 if($r.action -eq 'start'){
  $vm=Find-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
  $native=(Vm-Observation $vm).vm
+ if($r.spec.linuxBootstrap -and !$native.linuxHostPublicKey){throw 'hyperv_nocloud_media_unconfirmed'}
  if($r.spec.template.parentDisks -and !$native.templateParentsVerified){throw 'hyperv_template_children_unconfirmed'}
  if($r.spec.toolDisk.mode -eq 'differencing' -and !$native.toolDisk){throw 'hyperv_tool_child_unconfirmed'}
  if([string]$vm.State -ne 'Running'){Start-VM -VM $vm -ErrorAction Stop | Out-Null}

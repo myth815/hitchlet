@@ -129,6 +129,7 @@ export interface TicketProofManifestObject {
     | "container"
     | "volume"
     | "network_policy"
+    | "vm"
     | "storage_reference";
   readonly ownership: "owned" | "reference";
   readonly identity: TicketProofIdentity;

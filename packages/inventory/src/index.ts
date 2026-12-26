@@ -118,6 +118,7 @@ export type {
     ImageCacheOperationKind,
     ImageCacheOperationReceipt,
     ImageCachePlan,
+    HyperVTemplateTarget,
     ImageCacheReadStore,
     ImageCacheTarget,
     ImageDraftAdministrationStore,

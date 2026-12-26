@@ -154,6 +154,10 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     if (!journal.beforeCreate || !journal.assertActive)
       throw Error("Hyper-V requires a durable resource journal");
     const resolved = await this.runtime(plan);
+    const linuxBootstrap =
+      plan.artifact.guestOS === "linux" && plan.accessProtocol === "ssh"
+        ? (await this.guestIdentity(plan)).identity
+        : undefined;
     let observed = await inspect(resolved.runtime, plan);
     if (observed.presence === "unknown")
       throw Error("Hyper-V creation inventory is unknown");
@@ -166,6 +170,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           template: resolved.template,
           switchName: resolved.switchName,
           resources: plan.resources,
+          ...(linuxBootstrap ? { linuxBootstrap } : {}),
         }),
       });
     else await journal.recordCreated(this.resource(plan, observed));
@@ -175,6 +180,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         identity: plan.identity,
         template: resolved.template,
         switchName: resolved.switchName,
+        ...(linuxBootstrap ? { linuxBootstrap } : {}),
         ...(plan.resources.toolDisk
           ? { toolDisk: plan.resources.toolDisk }
           : {}),
@@ -384,6 +390,26 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       );
     }
   }
+  /** Freeze the same allocation-owned client key for first boot and delivery. */
+  private async guestIdentity(plan: ProvisionPlan) {
+    const access = await this.options.accessMaterials.getOrCreate(
+      plan.identity.allocationId,
+    );
+    if (fingerprint(access.publicKey) !== access.fingerprint)
+      throw Error("Hyper-V client key fingerprint mismatch");
+    return {
+      access,
+      identity: {
+        nonce: hash({
+          identity: plan.identity,
+          contract: plan.resolved.contractHash,
+        }),
+        account: plan.access.account,
+        clientPublicKey: access.publicKey,
+        clientPublicKeyFingerprint: access.fingerprint,
+      },
+    };
+  }
   async ready(
     plan: ProvisionPlan,
     inventory: InventoryEvidence,
@@ -423,24 +449,14 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         ...(guestOsRelease ? { guestOsRelease } : {}),
       };
     }
-    const access = await this.options.accessMaterials.getOrCreate(
-      plan.identity.allocationId,
-    );
-    if (fingerprint(access.publicKey) !== access.fingerprint)
-      throw Error("Hyper-V client key fingerprint mismatch");
+    const { access, identity } = await this.guestIdentity(plan);
     const request = hyperVGuestBootstrapRequestSchema.parse({
       identity: plan.identity,
       vmId,
-      nonce: hash({
-        identity: plan.identity,
-        contract: plan.resolved.contractHash,
-      }),
-      account: plan.access.account,
+      ...identity,
       guestOs: plan.artifact.guestOS,
       architecture: plan.artifact.architecture,
       ...(plan.resources.toolDisk ? { toolDisk: plan.resources.toolDisk } : {}),
-      clientPublicKey: access.publicKey,
-      clientPublicKeyFingerprint: access.fingerprint,
     });
     got = hyperVInspectionSchema.parse(
       await resolved.runtime.bootstrapApply(request),
@@ -452,6 +468,8 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     );
     if (
       got.bootstrapStatus !== "applied" ||
+      (request.guestOs === "linux" &&
+        receipt.hostPublicKey !== got.vm.linuxHostPublicKey) ||
       !equal(receipt.toolDisk, request.toolDisk) ||
       receipt.vmId !== vmId ||
       receipt.nonce !== request.nonce ||
@@ -464,27 +482,53 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     )
       throw Error("Hyper-V bootstrap receipt mismatch");
     assertIdentity(receipt.identity, plan.identity);
-    const readback = await inspect(resolved.runtime, plan);
+    let readback = await inspect(resolved.runtime, plan);
     assertVm(readback, plan);
     if (readback.vm.id !== vmId || !equal(readback.bootstrapReceipt, receipt))
       throw Error("Hyper-V bootstrap readback changed");
-    const host = readback.vm.ipv4.find(isIPv4);
-    if (!host || (plan.deadlineMs !== null && this.now() >= plan.deadlineMs))
-      throw Error("Hyper-V SSH endpoint is unavailable");
-    const endpoint = await this.endpoint(plan, resolved, vmId, host);
-    const ssh = await this.options.ssh.verify({
-      ...endpoint,
-      username: plan.access.account,
-      privateKey: access.privateKey,
-      hostPublicKey: receipt.hostPublicKey,
-      hostKeyFingerprint: receipt.hostKeyFingerprint,
-      clientPublicKeyFingerprint: access.fingerprint,
-      guestOs: request.guestOs,
-      architecture: "amd64",
-      ...(request.toolDisk ? { toolDisk: request.toolDisk } : {}),
-      includeOsRelease: true,
-      deadlineMs: await provisionCommandDeadline(plan),
-    });
+    const deadline = await provisionCommandDeadline(plan);
+    let host: string | undefined;
+    let endpoint: HyperVSshEndpoint;
+    let ssh: HyperVSshEvidence;
+    for (;;) {
+      plan.provisionClaim?.signal.throwIfAborted();
+      host = readback.vm.ipv4.find(isIPv4);
+      if (host && this.now() < deadline) {
+        endpoint = await this.endpoint(plan, resolved, vmId, host);
+        try {
+          ssh = await this.options.ssh.verify({
+            ...endpoint,
+            username: plan.access.account,
+            privateKey: access.privateKey,
+            hostPublicKey: receipt.hostPublicKey,
+            hostKeyFingerprint: receipt.hostKeyFingerprint,
+            clientPublicKeyFingerprint: access.fingerprint,
+            guestOs: request.guestOs,
+            architecture: "amd64",
+            ...(request.toolDisk ? { toolDisk: request.toolDisk } : {}),
+            includeOsRelease: true,
+            deadlineMs: deadline,
+          });
+          break;
+        } catch (error) {
+          if (
+            request.guestOs !== "linux" ||
+            !(error instanceof Error) ||
+            error.message !== "Hyper-V SSH readiness connection failed"
+          )
+            throw error;
+        }
+      }
+      if (request.guestOs !== "linux" || this.now() >= deadline)
+        throw Error("Hyper-V SSH endpoint is unavailable");
+      await delay(Math.min(1000, deadline - this.now()), undefined, {
+        signal: plan.provisionClaim?.signal,
+      });
+      readback = await inspect(resolved.runtime, plan);
+      assertVm(readback, plan);
+      if (readback.vm.id !== vmId || !equal(readback.bootstrapReceipt, receipt))
+        throw Error("Hyper-V bootstrap readback changed");
+    }
     if (
       (plan.deadlineMs !== null && this.now() >= plan.deadlineMs) ||
       ssh.authenticated !== true ||

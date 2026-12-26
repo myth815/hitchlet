@@ -268,7 +268,7 @@ export async function probeHyperVSsh(
         )
       : {
           command: input.includeOsRelease
-            ? `${LINUX_CHECK} && (${linuxGuestReleaseCommand})`
+            ? `cloud-init status --wait >/dev/null && ${LINUX_CHECK} && (${linuxGuestReleaseCommand})`
             : LINUX_CHECK,
         };
   const output = await runSshReadinessCommand(

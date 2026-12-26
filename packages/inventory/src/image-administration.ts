@@ -8,6 +8,7 @@ import type {
     ImageVersionDraftInput,
 } from "@hitchlet/contracts/admin";
 import type { ImageValidationRequest } from "@hitchlet/contracts/internal";
+import type { RuntimeFactsRequest } from "./runtime-facts.js";
 
 /** Receipt returned after creating an image draft or version. */
 export interface DraftCreationReceipt
@@ -46,6 +47,23 @@ export interface ImageCacheTarget
     readonly nodeId: string;
     /** Image artifact being cached or evicted. */
     readonly artifactId: string;
+}
+
+/** Identity of a local export managed by a Hyper-V Runtime rather than an OCI cache. */
+export interface HyperVTemplateTarget
+{
+    /** Current runtime binding used to retrieve the live native proof. */
+    readonly runtime: RuntimeFactsRequest;
+    /** Runtime namespace bound to the node. */
+    readonly nativeRuntimeNamespaceId: string;
+    /** Template name in the native registry. */
+    readonly artifactRef: string;
+    /** Digest of the sealed export. */
+    readonly digest: string;
+    /** Guest processor architecture. */
+    readonly architecture: string;
+    /** Guest operating system. */
+    readonly guestOs: string;
 }
 
 /** Image identity receiving a new draft version. */
@@ -208,6 +226,13 @@ export interface ImageAdministrationReadStore
 /** Reads one image cache operation receipt. */
 export interface ImageCacheReadStore
 {
+    /**
+     * Reads the native template bound to the cache target.
+     * @param input - Node and artifact identities.
+     * @returns Frozen template identity for a Hyper-V node, if applicable.
+     */
+    hyperVTemplate(input: ImageCacheTarget): Promise<HyperVTemplateTarget | undefined>;
+
     /**
      * Reads a cache operation receipt scoped to one node.
      * @param nodeId - Node owning the operation.

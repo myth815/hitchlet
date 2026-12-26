@@ -649,8 +649,15 @@ export class AdminService {
       operationId,
     );
   }
-  prewarmImageCache(input: ImageCacheTarget) {
-    return this.dependencies.images.prewarmImageCache(input);
+  async prewarmImageCache(input: ImageCacheTarget) {
+    const template =
+      await this.dependencies.imageCacheReads.hyperVTemplate(input);
+    if (!template) return this.dependencies.images.prewarmImageCache(input);
+    if (!this.hyperVFactsForRevision) return { state: "conflict" as const };
+    const facts = await this.hyperVFactsForRevision(template.runtime);
+    return hyperVTemplateProofMatches(facts, template)
+      ? { state: "ready" as const, operationId: null }
+      : { state: "conflict" as const };
   }
   planCacheEviction(input: ImageCacheTarget) {
     return this.dependencies.images.planCacheEviction(input);

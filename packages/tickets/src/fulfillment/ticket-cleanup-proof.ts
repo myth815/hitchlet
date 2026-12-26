@@ -169,7 +169,7 @@ const Ready: z.ZodType<ReadyManifest> = z.object({
     contractHash: Hash,
     manifestId: Id,
     manifestHash: Hash,
-    objectIds: z.array(Id).min(3),
+    objectIds: z.array(Id).min(1),
 });
 const Managed: z.ZodObject<{
     /** Original resource identifier. */
@@ -211,8 +211,8 @@ const Evidence: z.ZodType<CleanupEvidence> = z.object({
         runtime: CleanupProofRuntimeSchema,
         identity: CleanupProofIdentitySchema,
     }),
-    resources: z.array(CleanupProofObjectSchema).min(3),
-    destructionReceipts: z.array(CleanupProofReceiptSchema).min(3),
+    resources: z.array(CleanupProofObjectSchema).min(1),
+    destructionReceipts: z.array(CleanupProofReceiptSchema).min(1),
 });
 const Operation: z.ZodType<CleanupOperation> = z.object({
     id: Id,
@@ -352,7 +352,7 @@ export class TicketCleanupProofReader implements TicketCleanupProofPort
                     facts.observedState === "absent" &&
                     facts.allocationCleanup === "complete" &&
                     proofInteger(facts.manifestComplete) === 1 &&
-                    facts.executionMode === "docker" &&
+                    (facts.executionMode === "docker" || facts.executionMode === "hyperv") &&
                     proofInteger(facts.revokedAtMs) > 0 &&
                     proofInteger(facts.claimCount) > 0 &&
                     proofInteger(facts.unreleasedClaims) === 0 &&
@@ -360,11 +360,18 @@ export class TicketCleanupProofReader implements TicketCleanupProofPort
             );
             const readyRaw: unknown = facts.readReady();
             const objectsRaw: unknown = facts.readObjects();
-            const group: ReturnType<typeof containerGroupFromRequirements> =
-                containerGroupFromRequirements(facts.readRequirements());
-            const expectedKinds: ReturnType<typeof expectedContainerKinds> = expectedContainerKinds(group);
+            const isVm: boolean = facts.executionMode === "hyperv";
+            const group: ReturnType<typeof containerGroupFromRequirements> = isVm
+                ? undefined
+                : containerGroupFromRequirements(facts.readRequirements());
+            const expectedKinds: readonly string[] = isVm ? ["vm"] : expectedContainerKinds(group);
             const ready: ReadyManifest = Ready.parse(readyRaw);
             const inventory: InventoryResource[] = z.array(InventoryObject).parse(objectsRaw);
+            if (isVm)
+            {
+                requireProof(inventory.length === 1 && inventory[0]?.kind === "vm" &&
+                    facts.networkEnforcement === "hyperv_nat");
+            }
             const objects: OwnedResource[] = z
                 .array(Owned)
                 .length(expectedKinds.length)

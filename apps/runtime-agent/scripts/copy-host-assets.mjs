@@ -11,6 +11,7 @@ await copyFile(
 );
 
 for (const file of [
+  "hyperv-nocloud.ps1",
   "hyperv-powershell-direct.ps1",
   "hyperv-windows-guest.ps1",
   "hyperv-windows-interactive.ps1",

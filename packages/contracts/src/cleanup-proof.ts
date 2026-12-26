@@ -42,14 +42,14 @@ export const CleanupProofRuntimeSchema = z
 export const CleanupProofObjectSchema = z
   .object({
     id: Id,
-    kind: z.enum(["container", "volume", "network_policy"]),
+    kind: z.enum(["container", "volume", "network_policy", "vm"]),
     ownership: z.literal("owned"),
   })
   .strict();
 export const CleanupProofReceiptSchema = z
   .object({
     resourceId: Id,
-    kind: z.enum(["container", "volume", "network_policy"]),
+    kind: CleanupProofObjectSchema.shape.kind,
     presence: z.literal("absent"),
     runtime: CleanupProofRuntimeSchema,
     identity: CleanupProofIdentitySchema,
@@ -73,9 +73,12 @@ export const ReadyTicketCleanupProofSchema = z
     cleanupIdentity: CleanupProofIdentitySchema,
     objects: z
       .array(CleanupProofObjectSchema)
-      .min(3)
-      .refine(validDockerOwnedKinds),
-    receipts: z.array(CleanupProofReceiptSchema).min(3),
+      .refine((objects) =>
+        objects.length === 1 && objects[0]?.kind === "vm"
+          ? true
+          : validDockerOwnedKinds(objects),
+      ),
+    receipts: z.array(CleanupProofReceiptSchema).min(1),
     after: z
       .object({
         presence: z.literal("absent"),
@@ -93,9 +96,19 @@ export const ReadyTicketCleanupProofSchema = z
     io: z.literal("unknown"),
     wholeScopeWriteExclusion: z.literal("unknown"),
   })
-  .strict();
+  .strict()
+  .refine((value) =>
+    value.objects[0]?.kind === "vm"
+      ? value.containerGroup === undefined &&
+        value.receipts.length === 1 &&
+        value.receipts[0]?.kind === "vm" &&
+        value.receipts[0].resourceId === value.objects[0].id
+      : value.receipts.length >= 3 &&
+        value.receipts.every((r) => r.kind !== "vm"),
+  );
 
 const PreReadyObjectSchema = CleanupProofObjectSchema.extend({
+  kind: z.enum(["container", "volume", "network_policy"]),
   memberName: z.enum(["workload", "gateway"]).optional(),
 }).strict();
 export const PreReadyTicketCleanupProofSchema = z
@@ -127,7 +140,7 @@ export const PreReadyTicketCleanupProofSchema = z
                 "container_gateway",
                 "volume_gateway",
               ]),
-              kind: CleanupProofObjectSchema.shape.kind,
+              kind: PreReadyObjectSchema.shape.kind,
               resourceId: Id,
             })
             .strict(),
@@ -135,7 +148,11 @@ export const PreReadyTicketCleanupProofSchema = z
       })
       .strict(),
     objects: z.array(PreReadyObjectSchema),
-    receipts: z.array(CleanupProofReceiptSchema),
+    receipts: z.array(
+      CleanupProofReceiptSchema.extend({
+        kind: PreReadyObjectSchema.shape.kind,
+      }),
+    ),
     after: ReadyTicketCleanupProofSchema.shape.after.nullable(),
     claimState: z.literal("released"),
     leaseState: z.literal("revoked"),

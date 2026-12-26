@@ -5,6 +5,7 @@ import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
 import {
   hyperVGuestBootstrapReceiptSchema,
   type HyperVInspection,
+  type HyperVRequest,
   type HyperVGuestBootstrapRequest,
 } from "@hitchlet/contracts/internal";
 import { ExecutionProviderDispatcher } from "@hitchlet/execution-engine";
@@ -121,6 +122,7 @@ function fixture(
       ? {
           biosUuid: "00000000-0000-4000-8000-000000000011",
           ethernetMac: "00155d412345",
+          linuxHostPublicKey: host.publicKey,
         }
       : {}),
     ipv4: ["192.0.2.10"],
@@ -303,6 +305,12 @@ it.each(["windows", "linux"] as const)(
       access: { host: "192.0.2.10", username: "workspace" },
     });
     expect(f.runtime.bootstrapApply.mock.calls[0]![0].guestOs).toBe(os);
+    const request = f.runtime.reconcile.mock.calls[0]![0] as HyperVRequest;
+    if (os === "linux") {
+      const { identity, vmId, guestOs, architecture, ...seed } =
+        f.runtime.bootstrapApply.mock.calls[0]![0];
+      expect(request.linuxBootstrap).toEqual(seed);
+    } else expect(request.linuxBootstrap).toBeUndefined();
     expect((f.options.ssh.verify as any).mock.calls[0]![0].guestOs).toBe(os);
     await f.dispatcher.revokeStop(f.cleanup);
     expect((await f.dispatcher.inspect(f.cleanup)).presence).toBe("present");

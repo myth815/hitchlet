@@ -455,6 +455,14 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
   expect(
     await admin.publishVersion(draft.versionId, version.version.entityVersion),
   ).toMatchObject({ status: "published" });
+  const prewarm = { nodeId: node.id, artifactId: draft.artifactId };
+  expect(await admin.prewarmImageCache(prewarm)).toEqual({
+    state: "ready",
+    operationId: null,
+  });
+  facts.templates = [];
+  expect(await admin.prewarmImageCache(prewarm)).toEqual({ state: "conflict" });
+  facts.templates = [proof];
   // The tenant describes the environment, never a host/backend/node.
   const request = {
     image: { versionId: draft.versionId },

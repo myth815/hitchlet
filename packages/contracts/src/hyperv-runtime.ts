@@ -16,9 +16,29 @@ export const hyperVAbsolutePathSchema = z
       !v.split(/[\\/]/).includes(".."),
     "local absolute Windows path required",
   );
+const sshPublicKey = z
+  .string()
+  .max(4096)
+  .regex(/^ssh-ed25519 [A-Za-z0-9+/]+={0,2}(?: [^\r\n]*)?$/);
+const sshFingerprint = z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/);
+/** Only public lease material crosses the controller/runtime boundary before first boot. */
+const guestIdentity = z
+  .object({
+    nonce: z
+      .string()
+      .min(16)
+      .max(256)
+      .regex(/^[A-Za-z0-9_-]+$/),
+    account: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$/),
+    clientPublicKey: sshPublicKey,
+    clientPublicKeyFingerprint: sshFingerprint,
+  })
+  .strict();
 export const hyperVRequestSchema = z
   .object({
     identity: vmAllocationIdentitySchema,
+    /** A first-boot NoCloud seed for an ordinary Linux SSH lease. */
+    linuxBootstrap: guestIdentity.optional(),
     toolDisk: VmToolDiskSchema.optional(),
     template: z
       .object({
@@ -52,6 +72,8 @@ export const hyperVNativeVmSchema = z
     switchNames: z.array(z.string()),
     dynamicMac: z.boolean(),
     biosUuid: z.string().uuid().optional(),
+    /** Host identity installed by this allocation's NoCloud media, before SSH proof. */
+    linuxHostPublicKey: sshPublicKey.optional(),
     ethernetMac: z
       .string()
       .regex(/^[a-f0-9]{12}$/)
@@ -61,27 +83,14 @@ export const hyperVNativeVmSchema = z
   .strict();
 export type HyperVNativeVm = z.infer<typeof hyperVNativeVmSchema>;
 
-const sshPublicKey = z
-  .string()
-  .max(4096)
-  .regex(/^ssh-ed25519 [A-Za-z0-9+/]+={0,2}(?: [^\r\n]*)?$/);
-const sshFingerprint = z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/);
 /** Public bootstrap material only; a native VM GUID binds it to the owned clone. */
-export const hyperVGuestBootstrapRequestSchema = z
-  .object({
+export const hyperVGuestBootstrapRequestSchema = guestIdentity
+  .extend({
     identity: vmAllocationIdentitySchema,
     vmId: z.string().uuid(),
     toolDisk: VmToolDiskSchema.optional(),
-    nonce: z
-      .string()
-      .min(16)
-      .max(256)
-      .regex(/^[A-Za-z0-9_-]+$/),
-    account: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$/),
     guestOs: z.enum(["windows", "linux"]),
     architecture: z.literal("amd64"),
-    clientPublicKey: sshPublicKey,
-    clientPublicKeyFingerprint: sshFingerprint,
   })
   .strict();
 export type HyperVGuestBootstrapRequest = z.infer<

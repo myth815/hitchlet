@@ -580,6 +580,39 @@ export class HyperVLocalDriver {
         canonical(m.bootstrapRequest) !== canonical(request)
       )
         throw Error("Hyper-V bootstrap request changed");
+      if (request.guestOs === "linux") {
+        const {
+          identity: _,
+          vmId,
+          guestOs,
+          architecture,
+          toolDisk,
+          ...seed
+        } = request;
+        const hostPublicKey = observed.vm.linuxHostPublicKey;
+        if (
+          !m.spec.linuxBootstrap ||
+          canonical(seed) !== canonical(m.spec.linuxBootstrap) ||
+          !hostPublicKey ||
+          (m.bootstrapReceipt &&
+            m.bootstrapReceipt.hostPublicKey !== hostPublicKey)
+        )
+          return this.unknown(identity, "linux_seed_identity_unconfirmed");
+        if (!m.bootstrapReceipt) {
+          const { clientPublicKey: __, ...publicRequest } = request;
+          m.bootstrapRequest = request;
+          m.bootstrapReceipt = hyperVGuestBootstrapReceiptSchema.parse({
+            ...publicRequest,
+            hostPublicKey,
+            hostKeyFingerprint: hyperVPublicKeyFingerprint(hostPublicKey),
+            status: "applied",
+            observedAt: new Date().toISOString(),
+          });
+          m.bootstrapState = "applied";
+          await this.store(m);
+        }
+        return this.inspection(identity, observed, m);
+      }
       if (m.bootstrapReceipt)
         return this.toolVolumeInspection(identity, observed, m, "apply");
       if (!this.options.guestBootstrap)
@@ -657,6 +690,16 @@ export class HyperVLocalDriver {
     request: HyperVRequest,
   ): Promise<HyperVInspection> {
     const identity = request.identity;
+    if (
+      request.linuxBootstrap &&
+      (request.template.guestOs !== "linux" ||
+        request.template.generation !== 2 ||
+        request.template.parentDisks ||
+        request.toolDisk ||
+        hyperVPublicKeyFingerprint(request.linuxBootstrap.clientPublicKey) !==
+          request.linuxBootstrap.clientPublicKeyFingerprint)
+    )
+      throw Error("Invalid Linux NoCloud allocation");
     if (request.toolDisk) {
       if (
         !this.options.verifyToolDisk ||
@@ -675,7 +718,7 @@ export class HyperVLocalDriver {
         return this.unknown(identity, "allocation_terminating_or_released");
     }
     if (!m) {
-      if (spec.template.parentDisks)
+      if (spec.template.parentDisks || spec.linuxBootstrap)
         await this.options.verifyTemplate?.(spec.template);
       const before = await this.observe(identity, null);
       if (
@@ -765,7 +808,8 @@ export class HyperVLocalDriver {
         if (
           observed.presence !== "present" ||
           !observed.vm ||
-          !this.matches(observed.vm, spec)
+          !this.matches(observed.vm, spec) ||
+          (spec.linuxBootstrap && !observed.vm.linuxHostPublicKey)
         )
           return this.unknown(identity, "configuration_not_confirmed");
         await this.command(this.native(identity, m, "start"));
@@ -778,6 +822,7 @@ export class HyperVLocalDriver {
       observed.presence !== "present" ||
       !observed.vm ||
       !this.matches(observed.vm, spec) ||
+      (spec.linuxBootstrap && !observed.vm.linuxHostPublicKey) ||
       observed.vm.state !== "running"
     )
       return this.unknown(identity, "start_not_confirmed");

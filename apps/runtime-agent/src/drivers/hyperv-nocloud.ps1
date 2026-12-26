@@ -1,0 +1,98 @@
+# The native adapter owns the working tree and the lifetime of the seed ISO.
+function New-LinuxVm([string]$source) {
+ $disk=Join-Path $directory 'root.vhdx'
+ Copy-Item -LiteralPath $source -Destination $disk -ErrorAction Stop
+ (Get-Item -LiteralPath $disk).IsReadOnly=$false
+ $vm=New-VM -Name ('hitchlet-'+(Split-Path -Leaf $directory)) -Generation 2 -Path (Join-Path $directory 'vm') -VHDPath $disk -SwitchName $r.spec.switchName -MemoryStartupBytes ([int64]$r.spec.resources.memoryMiB*1MB) -ErrorAction Stop
+ $r.vmId=$vm.Id.ToString()
+ Write-Marker 'registering' $r.vmId
+ Set-VM -VM $vm -Notes $r.owner -AutomaticStartAction Nothing -AutomaticCheckpointsEnabled $false -SnapshotFileLocation (Join-Path $directory 'checkpoints') -SmartPagingFilePath (Join-Path $directory 'paging') -ErrorAction Stop
+ Write-Marker 'owned'
+ return $vm
+}
+
+function New-NoCloudMedia($vm) {
+ $drive=Get-VMHardDiskDrive -VM $vm -ErrorAction Stop
+ Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority -FirstBootDevice $drive -ErrorAction Stop
+ $media=Join-Path $directory 'seed.iso'
+ $proof=Join-Path $directory 'seed.pub'
+ $staging=Join-Path $directory 'seed-staging'
+ if(!(Test-Path -LiteralPath $media)){
+  if(Test-Path -LiteralPath $proof){throw 'hyperv_nocloud_media_missing'}
+  if(Test-Path -LiteralPath $staging){Assert-Tree $staging;Remove-Item -LiteralPath $staging -Recurse -Force}
+  New-Item -ItemType Directory -Path $staging | Out-Null
+  $files=Join-Path $staging 'files'
+  New-Item -ItemType Directory -Path $files | Out-Null
+  $hostKey=Join-Path $staging 'hostkey'
+  $env:TEMP=$env:TMP=$staging
+  try {
+   $cmd=Start-Process -FilePath "$env:WINDIR\System32\OpenSSH\ssh-keygen.exe" -ArgumentList ('-q -t ed25519 -N "" -C hitchlet -f "'+$hostKey+'"') -NoNewWindow -Wait -PassThru
+   if($cmd.ExitCode -ne 0){throw 'hyperv_nocloud_key_generation_failed'}
+   $public=([IO.File]::ReadAllText($hostKey+'.pub')).Trim()
+   $seed=$r.spec.linuxBootstrap
+   $hostname='hitchlet-'+$vm.Id.ToString('N')
+   $metadata=@{'instance-id'='iid-'+$vm.Id.ToString('N');'local-hostname'=$hostname}
+   $config=@{
+    hostname=$hostname;manage_etc_hosts=$true;preserve_hostname=$false
+    users=@(@{name=$seed.account;shell='/bin/bash';lock_passwd=$true;ssh_authorized_keys=@($seed.clientPublicKey)})
+    disable_root=$true;ssh_pwauth=$false;ssh_deletekeys=$true;ssh_genkeytypes=@('ed25519')
+    ssh_keys=@{ed25519_private=[IO.File]::ReadAllText($hostKey);ed25519_public=$public}
+   }
+   $utf8=[Text.UTF8Encoding]::new($false)
+   [IO.File]::WriteAllText((Join-Path $files 'meta-data'),($metadata|ConvertTo-Json -Compress),$utf8)
+   [IO.File]::WriteAllText((Join-Path $files 'user-data'),("#cloud-config`n"+($config|ConvertTo-Json -Depth 8 -Compress)),$utf8)
+   Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+public static class NoCloudMedia {
+  public static void Write(object source, string path) {
+    var stream = (IStream)source;
+    var count = Marshal.AllocHGlobal(4);
+    try {
+      var bytes = new byte[65536];
+      using (var file = new FileStream(path, FileMode.CreateNew)) {
+        while (true) {
+          stream.Read(bytes, bytes.Length, count);
+          int size = Marshal.ReadInt32(count);
+          if (size == 0) break;
+          file.Write(bytes, 0, size);
+        }
+      }
+    } finally { Marshal.FreeHGlobal(count); }
+  }
+}
+'@
+   $image=New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+   $image.FileSystemsToCreate=3
+   $image.VolumeName='CIDATA'
+   $image.Root.AddTree($files,$false)
+   $result=$image.CreateResultImage()
+   $tmp=Join-Path $staging 'seed.iso'
+   [NoCloudMedia]::Write($result.ImageStream,$tmp)
+   Move-Item -LiteralPath $tmp -Destination $media -ErrorAction Stop
+   [IO.File]::WriteAllText($proof,$public,$utf8)
+  } finally {
+   if($result){$null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($result)}
+   if($image){$null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($image)}
+   Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction Stop
+  }
+ }
+ Assert-NoReparse $media
+ Assert-NoReparse $proof
+ $drives=@(Get-VMDvdDrive -VM $vm -ErrorAction Stop)
+ if(!$drives.Count){Add-VMDvdDrive -VM $vm -Path $media -ErrorAction Stop}
+ elseif($drives.Count -ne 1 -or $drives[0].Path -ine $media){throw 'hyperv_nocloud_media_changed'}
+}
+
+function Read-NoCloudHostKey($vm) {
+ $media=Join-Path $directory 'seed.iso'
+ $proof=Join-Path $directory 'seed.pub'
+ $drives=@(Get-VMDvdDrive -VM $vm -ErrorAction Stop)
+ if($drives.Count -eq 1 -and $drives[0].Path -ieq $media -and (Test-Path -LiteralPath $media)){
+  Assert-NoReparse $media
+  Assert-NoReparse $proof
+  return [IO.File]::ReadAllText($proof).Trim()
+ }
+}

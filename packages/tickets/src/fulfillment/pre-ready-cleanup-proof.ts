@@ -3,8 +3,8 @@ import { isDeepStrictEqual as equal } from "node:util";
 import { z } from "zod";
 import {
     CleanupProofIdentitySchema as Identity,
-    CleanupProofObjectSchema as ObjectRecord,
-    CleanupProofReceiptSchema as Receipt,
+    CleanupProofObjectSchema,
+    CleanupProofReceiptSchema,
     CleanupProofRuntimeSchema as Runtime,
     PreReadyTicketCleanupProofSchema,
     type CleanupProofQuery,
@@ -16,6 +16,17 @@ import { ApplicationError } from "@hitchlet/contracts/application-errors";
 
 /** Original tenant identity included in a durable execution record. */
 type ProofIdentity = z.output<typeof Identity>;
+
+const ObjectRecord: z.ZodObject<Omit<typeof CleanupProofObjectSchema.shape, "kind"> & {
+    /** Only container resources participate in this create journal. */
+    kind: z.ZodEnum<Record<"container", "container"> & Record<"volume", "volume"> & Record<"network_policy", "network_policy">>;
+}> = CleanupProofObjectSchema.extend({
+    kind: z.enum(["container", "volume", "network_policy"]),
+});
+const Receipt: z.ZodObject<Omit<typeof CleanupProofReceiptSchema.shape, "kind"> & {
+    /** Receipts must refer to the same kinds as the create journal. */
+    kind: typeof ObjectRecord.shape.kind;
+}> = CleanupProofReceiptSchema.extend({ kind: ObjectRecord.shape.kind });
 
 /** Native object recorded by the execution provider. */
 type ProofObject = z.output<typeof ObjectRecord>;

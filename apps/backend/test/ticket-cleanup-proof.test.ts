@@ -30,7 +30,7 @@ afterEach(() => {
   for (const db of dbs.splice(0)) db.close();
 });
 type Fixture = ReturnType<typeof seed>;
-function seed(referenceCount = 0) {
+function seed(referenceCount = 0, vm = false) {
   const db = new DatabaseSync(":memory:");
   dbs.push(db);
   db.exec(`CREATE TABLE tickets(id,consumer_id,phase,cleanup_status,request_json,ready_at_ms);
@@ -53,23 +53,25 @@ function seed(referenceCount = 0) {
     connectionRevisionId: ids.revision,
   };
   const cleanup = { ...create, controlVersion: 2 };
-  const owned = (["container", "volume", "network_policy"] as const).map(
-    (kind) => ({
-      id: "native-" + kind,
-      kind,
-      ownership: "owned" as const,
-      identity: create,
-      contractHash: "a".repeat(64),
-      evidence: {
-        artifactDigest: "sha256:" + "b".repeat(64),
-        resourcesHash: "c".repeat(64),
-        networkHash: "d".repeat(64),
-        mountsHash: "e".repeat(64),
-        accessProtocol: "ssh" as const,
-      },
-      details: { privateExample: "DO_NOT_DISCLOSE" },
-    }),
-  );
+  const owned = (
+    vm
+      ? (["vm"] as const)
+      : (["container", "volume", "network_policy"] as const)
+  ).map((kind) => ({
+    id: "native-" + kind,
+    kind,
+    ownership: "owned" as const,
+    identity: create,
+    contractHash: "a".repeat(64),
+    evidence: {
+      artifactDigest: "sha256:" + "b".repeat(64),
+      resourcesHash: "c".repeat(64),
+      networkHash: "d".repeat(64),
+      mountsHash: "e".repeat(64),
+      accessProtocol: "ssh" as const,
+    },
+    details: { privateExample: "DO_NOT_DISCLOSE" },
+  }));
   const objects = [
     ...owned,
     ...Array.from({ length: referenceCount }, (_, n) => ({
@@ -86,7 +88,7 @@ function seed(referenceCount = 0) {
     objects,
   );
   const ready = {
-    executionMode: "docker",
+    executionMode: vm ? "hyperv" : "docker",
     receipt: {
       identity: create,
       contractHash: "a".repeat(64),
@@ -164,6 +166,9 @@ function seed(referenceCount = 0) {
   });
   insert("resolved_provision_contracts", {
     id: "contract",
+    network_binding_json: vm
+      ? JSON.stringify({ enforcement: "hyperv_nat" })
+      : null,
     contract_hash: "a".repeat(64),
   });
   for (const o of objects)
@@ -233,6 +238,24 @@ function updateEvidence(f: Fixture) {
 }
 
 describe("owner-bound immutable cleanup proof", () => {
+  it("certifies exactly one destroyed Hyper-V VM from its original manifest", async () => {
+    const f = seed(0, true);
+    expect(await read(reader(f).service)).toMatchObject({
+      objects: [{ id: "native-vm", kind: "vm", ownership: "owned" }],
+      receipts: [{ resourceId: "native-vm", kind: "vm", presence: "absent" }],
+      claimState: "released",
+    });
+  });
+
+  it("rejects a mismatched VM destruction receipt", async () => {
+    const f = seed(0, true);
+    f.evidence.destructionReceipts[0]!.resourceId = "other-vm";
+    updateEvidence(f);
+    await expect(read(reader(f).service)).rejects.toMatchObject({
+      code: "conflict",
+    });
+  });
+
   it("binds the proof's access mode to the frozen request", async () => {
     const f = seed(2),
       item = f.ready.objects[0]!;

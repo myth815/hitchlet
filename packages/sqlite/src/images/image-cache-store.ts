@@ -10,7 +10,11 @@ import type {
   ImageCacheOperationReceipt,
   ImageCacheOperationStore,
 } from "@hitchlet/images";
-import type { ImageCacheReadStore } from "@hitchlet/inventory";
+import type {
+  HyperVTemplateTarget,
+  ImageCacheReadStore,
+  ImageCacheTarget,
+} from "@hitchlet/inventory";
 export type {
   ClaimedImageCacheOperation,
   ImageCacheDiagnostic,
@@ -19,6 +23,7 @@ export type {
 } from "@hitchlet/images";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
+import { parseJson, type Row } from "../admin-row-values.js";
 
 const evictionScope = {
   nodeId: "cache.node_id",
@@ -88,6 +93,48 @@ export class SQLiteImageCacheStore
     private readonly now = Date.now,
     private readonly leaseMs = 360_000,
   ) {}
+
+  /** Reads the local VM export and its bound namespace without creating a Docker cache entry. */
+  async hyperVTemplate(
+    input: ImageCacheTarget,
+  ): Promise<HyperVTemplateTarget | undefined> {
+    const row = await this.db.get<Row>(
+      `SELECT ri.native_id AS nativeRuntimeNamespaceId, a.artifact_ref AS artifactRef,
+              a.content_digest AS digest, a.architecture, a.guest_os AS guestOs,
+              n.config_json, ri.id AS runtimeIdentityId, cr.id AS connectionRevisionId,
+              (SELECT installation_id FROM installations WHERE singleton=1) AS installationId
+       FROM nodes n
+       JOIN machines m ON m.id=n.machine_id AND m.admission='enabled'
+       JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv'
+       JOIN provider_connections pc ON pc.id=n.provider_connection_id
+         AND pc.runtime_identity_id=ri.id AND pc.enabled=1
+       JOIN provider_connection_revisions cr ON cr.id=pc.current_revision_id
+         AND cr.verified_runtime_identity_id=ri.id
+       JOIN image_artifacts a ON a.id=? AND a.backend_kind=n.backend_kind
+       WHERE n.id=? AND n.backend_kind='hyperv' AND n.admission='enabled'`,
+      [input.artifactId, input.nodeId],
+    );
+    if (!row) return undefined;
+    if (typeof row.config_json !== "string")
+      throw new StorageError(
+        "STORAGE_CAS_FAILED",
+        "Hyper-V runtime configuration missing",
+      );
+    return {
+      nativeRuntimeNamespaceId: String(row.nativeRuntimeNamespaceId),
+      artifactRef: String(row.artifactRef),
+      digest: String(row.digest),
+      architecture: String(row.architecture),
+      guestOs: String(row.guestOs),
+      runtime: {
+        nodeId: input.nodeId,
+        runtimeIdentityId: String(row.runtimeIdentityId),
+        connectionRevisionId: String(row.connectionRevisionId),
+        installationId: String(row.installationId),
+        config: parseJson(row.config_json),
+      },
+    };
+  }
 
   async operationReceipt(
     nodeId: string,

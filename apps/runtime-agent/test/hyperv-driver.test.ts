@@ -130,6 +130,7 @@ class Native {
       vm.dynamicMemory = false;
       vm.switchNames = [command.spec!.switchName];
       vm.dynamicMac = true;
+      if (command.spec!.linuxBootstrap) vm.linuxHostPublicKey = publicKey(2);
     }
     if (command.action === "start" && entry?.vm) {
       entry.vm.state = "running";
@@ -580,6 +581,42 @@ function publicKey(seed: number) {
   ]);
   return "ssh-ed25519 " + blob.toString("base64");
 }
+it("binds the Linux seed before start and recovers the same host key without PowerShell Direct", async () => {
+  const f = await fixture();
+  const clientPublicKey = publicKey(1);
+  const linuxBootstrap = {
+    account: "workspace",
+    nonce: "bootstrap-nonce-0123456789",
+    clientPublicKey,
+    clientPublicKeyFingerprint: hyperVPublicKeyFingerprint(clientPublicKey),
+  };
+  const spec = { ...request("linux"), linuxBootstrap };
+  const created = await f.driver.reconcile(spec);
+  expect(created.vm?.linuxHostPublicKey).toBe(publicKey(2));
+  const input = {
+    ...linuxBootstrap,
+    identity,
+    vmId: created.vm!.id,
+    guestOs: "linux",
+    architecture: "amd64",
+  };
+  expect(
+    (await f.driver.bootstrapApply({ ...input, account: "other" }))
+      .bootstrapStatus,
+  ).not.toBe("applied");
+  const applied = await f.driver.bootstrapApply(input);
+  expect(applied.bootstrapReceipt?.hostKeyFingerprint).toBe(
+    hyperVPublicKeyFingerprint(publicKey(2)),
+  );
+  const restarted = new HyperVLocalDriver(f.options);
+  expect((await restarted.bootstrapApply(input)).bootstrapReceipt).toEqual(
+    applied.bootstrapReceipt,
+  );
+  expect(count(f.native, "configure")).toBe(1);
+  expect(count(f.native, "start")).toBe(1);
+  expect((await restarted.destroy(cleanup)).presence).toBe("absent");
+});
+
 async function bootstrapFixture(toolDisk?: HyperVRequest["toolDisk"]) {
   const f = await fixture();
   const options = {
