@@ -1,3 +1,4 @@
+import { KeyedSerialQueue } from "@differentiableai/foundation/concurrency";
 import { ToolPackIdSchema, toolPackMountPath, type ToolPackMountReceipt, type ToolPackMountRequest, type ToolPackUnmountRequest, type ToolPackUnmountReceipt } from "@hitchlet/contracts";
 import { ApplicationError, conflict, notFound } from "@hitchlet/contracts/application-errors";
 import type { LeaseAccessContext, LeaseAccessReadPort } from "@hitchlet/contracts/lease-access";
@@ -162,7 +163,7 @@ export type ToolPackRegistry = Readonly<Record<string, string>>;
 export class ToolPackActivations
 {
     /** Orders mount and unmount within the same lease and package. */
-    private readonly pending: Map<string, Promise<unknown>> = new Map<string, Promise<unknown>>();
+    private readonly pending: KeyedSerialQueue<string> = new KeyedSerialQueue<string>();
 
     /**
      * Configures tooling for the registered immutable package.
@@ -297,20 +298,7 @@ export class ToolPackActivations
     private async serialize<T>(request: ToolActivationSubject, work: () => Promise<T>): Promise<T>
     {
         const key: string = JSON.stringify([request.ticketId, request.generation, request.toolId]);
-        const previous: Promise<unknown> = this.pending.get(key) ?? Promise.resolve();
-        const run: Promise<T> = previous.then(work, work);
-        this.pending.set(key, run);
-        try
-        {
-            return await run;
-        }
-        finally
-        {
-            if (this.pending.get(key) === run)
-            {
-                this.pending.delete(key);
-            }
-        }
+        return this.pending.run(key, work);
     }
 
     /**

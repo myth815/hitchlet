@@ -1,3 +1,4 @@
+import { KeyedSerialQueue } from "@differentiableai/foundation/concurrency";
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Duplex } from "node:stream";
 import {
@@ -126,7 +127,7 @@ export function protocolFor(platform: string): DesktopProtocol
 export class DeviceDesktop implements DeviceDesktopAccess
 {
     /** Serialized desktop setup operations keyed by machine identifier. */
-    private readonly enabling: Map<string, Promise<unknown>> = new Map<string, Promise<unknown>>();
+    private readonly operations: KeyedSerialQueue<string> = new KeyedSerialQueue<string>();
 
     /**
      * Creates the coordinator with its lookup, secret, channel and native ports.
@@ -321,7 +322,7 @@ export class DeviceDesktop implements DeviceDesktopAccess
      */
     public enable(id: string, desktop?: DesktopPack): Promise<DesktopResult>
     {
-        return this.serialize(id, () => this.configure(id, desktop));
+        return this.operations.run(id, () => this.configure(id, desktop));
     }
 
     /**
@@ -332,7 +333,7 @@ export class DeviceDesktop implements DeviceDesktopAccess
      */
     public disable(id: string, desktop: DesktopPack): Promise<DesktopConfiguration>
     {
-        return this.serialize(id, this.disableLocked.bind(this, id, desktop));
+        return this.operations.run(id, this.disableLocked.bind(this, id, desktop));
     }
 
     /**
@@ -343,7 +344,7 @@ export class DeviceDesktop implements DeviceDesktopAccess
      */
     public openDesktop(id: string, desktop: DesktopPack): Promise<string | undefined>
     {
-        return this.serialize(id, this.openDesktopLocked.bind(this, id, desktop));
+        return this.operations.run(id, this.openDesktopLocked.bind(this, id, desktop));
     }
 
     /**
@@ -395,32 +396,6 @@ export class DeviceDesktop implements DeviceDesktopAccess
         const key: string = await this.managementKey(device.record);
         await this.ports.transport.tunnelVnc(device.record, key, bridge, signal);
         return true;
-    }
-
-    /**
-     * Run one desktop operation in sequence with other work for the same machine.
-     * @param id - Machine identifier.
-     * @param action - Operation executed after earlier work settles.
-     * @returns The operation outcome.
-     */
-    private async serialize<T>(id: string, action: () => Promise<T>): Promise<T>
-    {
-        const previous: Promise<unknown> | undefined = this.enabling.get(id);
-        const pending: Promise<T> = (
-            previous?.catch((): undefined => undefined) ?? Promise.resolve()
-        ).then(action);
-        this.enabling.set(id, pending);
-        try
-        {
-            return await pending;
-        }
-        finally
-        {
-            if (this.enabling.get(id) === pending)
-            {
-                this.enabling.delete(id);
-            }
-        }
     }
 
     /**

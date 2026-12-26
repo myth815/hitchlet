@@ -1,3 +1,4 @@
+import { KeyedSerialQueue } from "@differentiableai/foundation/concurrency";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { ConsoleCredentialViewSchema, type ConsoleCredentialView } from "@hitchlet/contracts";
 import { conflict, notFound } from "@hitchlet/contracts/application-errors";
@@ -52,7 +53,7 @@ interface ConsoleCredentialSecrets
 export class ConsoleCredentialService
 {
   /** In-process serialization of preparation, reads and cleanup for each lease generation. */
-  private readonly locks: Map<string, Promise<unknown>> = new Map<string, Promise<unknown>>();
+  private readonly locks: KeyedSerialQueue<string> = new KeyedSerialQueue<string>();
 
   /**
    * Configures the service with durable intent, Lease, encrypted material and native action ports.
@@ -124,25 +125,7 @@ export class ConsoleCredentialService
   private locked<T>(owner: string, ticket: string, generation: number, work: () => Promise<T>): Promise<T>
   {
     const lockKey: string = JSON.stringify([owner, ticket, generation]);
-    const next: Promise<T> = (this.locks.get(lockKey) ?? Promise.resolve())
-      .catch((): undefined => undefined)
-      .then(work);
-    this.locks.set(lockKey, next);
-    void next.finally(this.forgetLock.bind(this, lockKey, next)).catch((): undefined => undefined);
-    return next;
-  }
-
-  /**
-   * Removes a settled lock unless a later operation is already queued.
-   * @param key - Lease-specific key.
-   * @param settled - Promise that completed.
-   */
-  private forgetLock(key: string, settled: Promise<unknown>): void
-  {
-    if (this.locks.get(key) === settled)
-    {
-      this.locks.delete(key);
-    }
+    return this.locks.run(lockKey, work);
   }
 
   /**

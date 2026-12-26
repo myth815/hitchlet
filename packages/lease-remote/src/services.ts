@@ -1,3 +1,4 @@
+import { KeyedSerialQueue } from "@differentiableai/foundation/concurrency";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import type { Duplex } from "node:stream";
 import { z } from "zod";
@@ -150,7 +151,7 @@ function createCredential(protocol: LeaseDesktopProtocol): RemoteCredential
 export class LeaseRemoteServices
 {
     /** In-process serialization keyed by original allocation identity. */
-    private readonly operations: Map<string, Promise<unknown>> = new Map<string, Promise<unknown>>();
+    private readonly operations: KeyedSerialQueue<string> = new KeyedSerialQueue<string>();
     /** Opaque continuation for the next cleanup scan page. */
     private cleanupCursor: string | undefined;
     /** Original lease binding store supplied by the application. */
@@ -491,7 +492,7 @@ export class LeaseRemoteServices
         {
             throw notFound();
         }
-        return this.serialize(
+        return this.operations.run(
             lease.allocation,
             () => this.runWithRequiredLease(owner, ticket, lease, allowStopped, action),
         );
@@ -887,7 +888,7 @@ export class LeaseRemoteServices
                 ? await this.store.released()
                 : await this.store.released(this.cleanupCursor);
         this.cleanupCursor = page.next;
-        const busy: Set<string> = new Set<string>(this.operations.keys());
+        const busy: Set<string> = new Set<string>(this.operations.pendingKeys());
         await Promise.all(
             page.items.map((item: LeaseRemoteCleanupPage["items"][number]) =>
                 this.reconcileItem(item, busy),
@@ -909,7 +910,7 @@ export class LeaseRemoteServices
         {
             return;
         }
-        await this.serialize(
+        await this.operations.run(
             item.allocationId,
             () => this.reconcileBinding(item),
         ).catch((): undefined => undefined);
@@ -940,32 +941,6 @@ export class LeaseRemoteServices
         else
         {
             await this.forget(current);
-        }
-    }
-
-    /**
-     * Serializes work for one original allocation in explicit order.
-     * @param allocation - Original allocation identity.
-     * @param action - Protected action.
-     * @returns The action outcome.
-     */
-    private async serialize<T>(allocation: string, action: () => Promise<T>): Promise<T>
-    {
-        const earlier: Promise<unknown> | undefined = this.operations.get(allocation);
-        const result: Promise<T> = (earlier?.catch((): undefined => undefined) ?? Promise.resolve()).then(
-            action,
-        );
-        this.operations.set(allocation, result);
-        try
-        {
-            return await result;
-        }
-        finally
-        {
-            if (this.operations.get(allocation) === result)
-            {
-                this.operations.delete(allocation);
-            }
         }
     }
 
