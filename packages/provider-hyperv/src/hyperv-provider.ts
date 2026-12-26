@@ -1,5 +1,5 @@
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
@@ -33,10 +33,15 @@ export type HyperVRuntimePort = Readonly<{
   inspect(
     identity: VmAllocationIdentity,
     expectedVmId?: string,
+    provisionAttemptId?: string,
   ): Promise<HyperVInspection>;
-  reconcile(request: HyperVRequest): Promise<HyperVInspection>;
+  reconcile(
+    request: HyperVRequest,
+    provisionAttemptId?: string,
+  ): Promise<HyperVInspection>;
   bootstrapApply(
     request: HyperVGuestBootstrapRequest,
+    provisionAttemptId?: string,
   ): Promise<HyperVInspection>;
   stop(identity: VmAllocationIdentity): Promise<HyperVInspection>;
   destroy(
@@ -140,6 +145,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
   public readonly engineKind: "hyperv" = "hyperv";
 
   private readonly now: () => number;
+  private readonly provisionAttempts = new WeakMap<ProvisionPlan, string>();
   constructor(private readonly options: HyperVExecutionProviderOptions) {
     this.now = options.now ?? Date.now;
   }
@@ -153,6 +159,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
   ): Promise<readonly OwnedResource[]> {
     assertNewWork(plan);
     assertPlan(plan);
+    this.provisionAttempts.delete(plan);
     if (!journal.beforeCreate || !journal.assertActive)
       throw Error("Hyper-V requires a durable resource journal");
     const resolved = await this.runtime(plan, "create");
@@ -189,25 +196,35 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       });
     else await journal.recordCreated(this.resource(plan, prior));
     await journal.assertActive();
+    const provisionAttemptId =
+      plan.identity.purpose === "tenant" &&
+      plan.artifact.guestOS === "windows" &&
+      resolved.template.parentDisks &&
+      !plan.resources.toolDisk
+        ? randomUUID()
+        : undefined;
+    const request: HyperVRequest = {
+      identity: plan.identity,
+      template: resolved.template,
+      switchName: resolved.switchName,
+      ...(linuxBootstrap ? { linuxBootstrap } : {}),
+      ...(plan.resources.toolDisk ? { toolDisk: plan.resources.toolDisk } : {}),
+      resources: {
+        cpus: plan.resources.limit.cpuMillis / 1000,
+        memoryMiB: plan.resources.limit.memoryMiB,
+      },
+    };
     const observed = hyperVInspectionSchema.parse(
-      await resolved.runtime.reconcile({
-        identity: plan.identity,
-        template: resolved.template,
-        switchName: resolved.switchName,
-        ...(linuxBootstrap ? { linuxBootstrap } : {}),
-        ...(plan.resources.toolDisk
-          ? { toolDisk: plan.resources.toolDisk }
-          : {}),
-        resources: {
-          cpus: plan.resources.limit.cpuMillis / 1000,
-          memoryMiB: plan.resources.limit.memoryMiB,
-        },
-      }),
+      provisionAttemptId
+        ? await resolved.runtime.reconcile(request, provisionAttemptId)
+        : await resolved.runtime.reconcile(request),
     );
     assertIdentity(observed.identity, plan.identity);
     assertVm(observed, plan);
     const resource = this.resource(plan, observed);
     await journal.recordCreated(resource);
+    if (provisionAttemptId)
+      this.provisionAttempts.set(plan, provisionAttemptId);
     if (
       plan.identity.purpose === "tenant" &&
       plan.artifact.guestOS === "windows" &&
@@ -441,6 +458,8 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
   ): Promise<ReadyReceipt> {
     assertNewWork(plan);
     assertPlan(plan);
+    const provisionAttemptId = this.provisionAttempts.get(plan);
+    this.provisionAttempts.delete(plan);
     const resolved = await this.runtime(plan, "ready");
     assertIdentity(inventory.identity, plan.identity);
     if (
@@ -491,7 +510,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     // Ordinary Windows bootstrap checks live ownership, configuration and
     // this exact inventory GUID before touching the guest, then reads it back.
     const got = hyperVInspectionSchema.parse(
-      await resolved.runtime.bootstrapApply(request),
+      provisionAttemptId
+        ? await resolved.runtime.bootstrapApply(request, provisionAttemptId)
+        : await resolved.runtime.bootstrapApply(request),
     );
     assertIdentity(got.identity, plan.identity);
     assertVm(got, plan);
@@ -593,7 +614,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       (request.toolDisk && ssh.toolDiskVerified !== true)
     )
       throw Error("Hyper-V authenticated guest facts mismatch");
-    const final = await inspect(resolved.runtime, plan);
+    const final = provisionAttemptId
+      ? await inspect(resolved.runtime, plan, vmId, provisionAttemptId)
+      : await inspect(resolved.runtime, plan);
     assertVm(final, plan);
     if (
       final.vm.id !== vmId ||
@@ -939,9 +962,12 @@ async function inspect(
   r: Pick<HyperVRuntimePort, "inspect">,
   p: ProvisionPlan,
   expectedVmId?: string,
+  provisionAttemptId?: string,
 ) {
   const o = hyperVInspectionSchema.parse(
-    await r.inspect(p.identity, expectedVmId),
+    provisionAttemptId
+      ? await r.inspect(p.identity, expectedVmId, provisionAttemptId)
+      : await r.inspect(p.identity, expectedVmId),
   );
   assertIdentity(o.identity, p.identity);
   return o;

@@ -34,7 +34,16 @@ import {
 } from "@hitchlet/contracts/internal";
 import { canonical } from "../canonical.js";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
-import { currentCommandDeadlineMs } from "../command-exec.js";
+import {
+  currentCommandDeadlineMs,
+  currentCommandSignal,
+  withCommandDeadline,
+} from "../command-exec.js";
+import {
+  startHyperVInspectionProcess,
+  type HyperVInspectionProcess,
+} from "./hyperv-inspection-process.js";
+import { HyperVProvisionInspection } from "./hyperv-provision-inspection.js";
 import {
   type HyperVStandbyLock,
   withHyperVStandbyLock,
@@ -151,6 +160,18 @@ export type HyperVNativeRunner = (
   request: HyperVNativeCommand,
   timeoutMs: number,
 ) => Promise<unknown>;
+export type HyperVProvisionAttempt = Readonly<{
+  id: string;
+  controllerEpoch: number;
+  signal?: AbortSignal | undefined;
+}>;
+
+function inspectionScope(
+  identity: VmAllocationIdentity,
+  attempt: HyperVProvisionAttempt,
+): string {
+  return canonical([identity, attempt.controllerEpoch, attempt.id]);
+}
 function allocationKey(identity: VmAllocationIdentity): string {
   return sha(vmAllocationOwnerTuple(identity));
 }
@@ -168,6 +189,7 @@ export class HyperVLocalDriver {
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly run: HyperVNativeRunner;
   private readonly workRoot: string;
+  private readonly provisionInspection?: HyperVProvisionInspection;
   constructor(
     private readonly options: {
       manifestDirectory: string;
@@ -176,6 +198,7 @@ export class HyperVLocalDriver {
       cachedToolDisks?: () => Promise<string[]>;
       verifyToolDisk?: (digest: string) => Promise<void>;
       run?: HyperVNativeRunner;
+      startInspectionProcess?: () => HyperVInspectionProcess;
       guestBootstrap?: HyperVGuestBootstrapPort;
       windowsFirstBoot?: boolean;
       windowsStandby?: boolean;
@@ -187,6 +210,16 @@ export class HyperVLocalDriver {
     if (this.workRoot === win32.parse(this.workRoot).root)
       throw Error("Hyper-V work root must be a dedicated directory");
     this.run = options.run ?? runHyperVNative;
+    if (
+      options.startInspectionProcess ||
+      (!options.run && process.platform === "win32")
+    )
+      this.provisionInspection = new HyperVProvisionInspection(
+        options.startInspectionProcess ?? startHyperVInspectionProcess,
+      );
+  }
+  closeProvisionInspections(): void {
+    this.provisionInspection?.closeAll();
   }
   async facts() {
     const value = await this.command({
@@ -215,21 +248,51 @@ export class HyperVLocalDriver {
     }
     return { ...native, ...(toolDiskCache ? { toolDiskCache } : {}) };
   }
-  reconcile(input: unknown): Promise<HyperVInspection> {
+  reconcile(
+    input: unknown,
+    attempt?: HyperVProvisionAttempt,
+  ): Promise<HyperVInspection> {
     const request = hyperVRequestSchema.parse(input);
-    return this.lock(request.identity, () => this.reconcileOwned(request));
+    return this.lock(request.identity, () =>
+      this.finishUnusableInspection(
+        request.identity,
+        attempt,
+        this.reconcileOwned(request, attempt),
+        (result) =>
+          result.presence === "present" && result.vm?.state === "running",
+      ),
+    );
   }
-  inspect(input: unknown, expectedVmId?: string): Promise<HyperVInspection> {
+  inspect(
+    input: unknown,
+    expectedVmId?: string,
+    completedAttempt?: HyperVProvisionAttempt,
+  ): Promise<HyperVInspection> {
     const identity = vmAllocationIdentitySchema.parse(input);
     return this.lock(identity, async () => {
-      const m = await this.load(identity);
-      if (expectedVmId && m?.vmId && m.vmId !== expectedVmId)
-        return this.unknown(identity, "native_vm_id_changed");
-      const o = await this.observe(identity, m, expectedVmId);
-      const result = await this.toolVolumeInspection(identity, o, m, "inspect");
-      return expectedVmId && result.presence === "absent"
-        ? { ...result, absentVmId: expectedVmId }
-        : result;
+      try {
+        const m = await this.load(identity);
+        if (expectedVmId && m?.vmId && m.vmId !== expectedVmId)
+          return this.unknown(identity, "native_vm_id_changed");
+        const o = await this.observe(
+          identity,
+          m,
+          expectedVmId,
+          completedAttempt,
+        );
+        const result = await this.toolVolumeInspection(
+          identity,
+          o,
+          m,
+          "inspect",
+        );
+        return expectedVmId && result.presence === "absent"
+          ? { ...result, absentVmId: expectedVmId }
+          : result;
+      } finally {
+        if (completedAttempt)
+          this.closeProvisionInspection(identity, completedAttempt);
+      }
     });
   }
   // Power control keeps the original manifest and all disks. Never call the cleanup path.
@@ -249,6 +312,7 @@ export class HyperVLocalDriver {
       )
         return this.unknown(identity, "power_target_changed");
       this.fence(m, identity);
+      this.provisionInspection?.close(this.owner(identity));
       const read = async () => {
         const o = await this.observe(identity, m);
         if (
@@ -586,199 +650,212 @@ export class HyperVLocalDriver {
     });
   }
 
-  bootstrapApply(input: unknown): Promise<HyperVInspection> {
+  bootstrapApply(
+    input: unknown,
+    attempt?: HyperVProvisionAttempt,
+  ): Promise<HyperVInspection> {
     const request = hyperVGuestBootstrapRequestSchema.parse(input);
-    return this.lock(request.identity, async () => {
-      const identity = request.identity;
-      const m = await this.load(identity);
-      if (!m) return this.unknown(identity, "bootstrap_manifest_missing");
-      this.fence(m, identity);
-      const observed = await this.observe(identity, m);
+    return this.lock(request.identity, () =>
+      this.finishUnusableInspection(
+        request.identity,
+        attempt,
+        this.bootstrapOwned(request, attempt),
+        (result) => result.bootstrapStatus === "applied",
+      ),
+    );
+  }
+
+  private async bootstrapOwned(
+    request: HyperVGuestBootstrapRequest,
+    attempt?: HyperVProvisionAttempt,
+  ): Promise<HyperVInspection> {
+    const identity = request.identity;
+    const m = await this.load(identity);
+    if (!m) return this.unknown(identity, "bootstrap_manifest_missing");
+    this.fence(m, identity);
+    const observed = await this.observe(identity, m, undefined, attempt);
+    if (
+      m.phase !== "owned" ||
+      observed.presence !== "present" ||
+      !observed.vm ||
+      !this.owns(identity, m, observed.vm) ||
+      observed.vm.id !== request.vmId ||
+      observed.vm.state !== "running" ||
+      !this.matches(observed.vm, m.spec)
+    )
+      return this.unknown(
+        identity,
+        "bootstrap_native_identity_or_state_changed",
+      );
+    if (
+      canonical(request.toolDisk ?? null) !==
+        canonical(m.spec.toolDisk ?? null) ||
+      request.guestOs !== m.spec.template.guestOs ||
+      request.architecture !== m.spec.template.architecture ||
+      canonical(m.identity) !== canonical(identity)
+    )
+      throw Error(
+        "Hyper-V bootstrap request does not match frozen environment",
+      );
+    if (
+      hyperVPublicKeyFingerprint(request.clientPublicKey) !==
+      request.clientPublicKeyFingerprint
+    )
+      throw Error("Hyper-V bootstrap client key fingerprint mismatch");
+    if (
+      m.bootstrapRequest &&
+      canonical(m.bootstrapRequest) !== canonical(request)
+    )
+      throw Error("Hyper-V bootstrap request changed");
+    if (request.guestOs === "linux") {
+      const {
+        identity: _,
+        vmId,
+        guestOs,
+        architecture,
+        toolDisk,
+        ...seed
+      } = request;
+      const hostPublicKey = observed.vm.linuxHostPublicKey;
       if (
-        m.phase !== "owned" ||
-        observed.presence !== "present" ||
-        !observed.vm ||
-        !this.owns(identity, m, observed.vm) ||
-        observed.vm.id !== request.vmId ||
-        observed.vm.state !== "running" ||
-        !this.matches(observed.vm, m.spec)
+        !m.spec.linuxBootstrap ||
+        canonical(seed) !== canonical(m.spec.linuxBootstrap) ||
+        !hostPublicKey ||
+        (m.bootstrapReceipt &&
+          m.bootstrapReceipt.hostPublicKey !== hostPublicKey)
       )
-        return this.unknown(
-          identity,
-          "bootstrap_native_identity_or_state_changed",
-        );
-      if (
-        canonical(request.toolDisk ?? null) !==
-          canonical(m.spec.toolDisk ?? null) ||
-        request.guestOs !== m.spec.template.guestOs ||
-        request.architecture !== m.spec.template.architecture ||
-        canonical(m.identity) !== canonical(identity)
-      )
-        throw Error(
-          "Hyper-V bootstrap request does not match frozen environment",
-        );
-      if (
-        hyperVPublicKeyFingerprint(request.clientPublicKey) !==
-        request.clientPublicKeyFingerprint
-      )
-        throw Error("Hyper-V bootstrap client key fingerprint mismatch");
-      if (
-        m.bootstrapRequest &&
-        canonical(m.bootstrapRequest) !== canonical(request)
-      )
-        throw Error("Hyper-V bootstrap request changed");
-      if (request.guestOs === "linux") {
-        const {
-          identity: _,
-          vmId,
-          guestOs,
-          architecture,
-          toolDisk,
-          ...seed
-        } = request;
-        const hostPublicKey = observed.vm.linuxHostPublicKey;
-        if (
-          !m.spec.linuxBootstrap ||
-          canonical(seed) !== canonical(m.spec.linuxBootstrap) ||
-          !hostPublicKey ||
-          (m.bootstrapReceipt &&
-            m.bootstrapReceipt.hostPublicKey !== hostPublicKey)
-        )
-          return this.unknown(identity, "linux_seed_identity_unconfirmed");
-        if (!m.bootstrapReceipt) {
-          const { clientPublicKey: __, ...publicRequest } = request;
-          m.bootstrapRequest = request;
-          m.bootstrapReceipt = hyperVGuestBootstrapReceiptSchema.parse({
-            ...publicRequest,
-            hostPublicKey,
-            hostKeyFingerprint: hyperVPublicKeyFingerprint(hostPublicKey),
-            status: "applied",
-            observedAt: new Date().toISOString(),
-          });
-          m.bootstrapState = "applied";
-          await this.store(m);
-        }
-        return this.inspection(identity, observed, m);
+        return this.unknown(identity, "linux_seed_identity_unconfirmed");
+      if (!m.bootstrapReceipt) {
+        const { clientPublicKey: __, ...publicRequest } = request;
+        m.bootstrapRequest = request;
+        m.bootstrapReceipt = hyperVGuestBootstrapReceiptSchema.parse({
+          ...publicRequest,
+          hostPublicKey,
+          hostKeyFingerprint: hyperVPublicKeyFingerprint(hostPublicKey),
+          status: "applied",
+          observedAt: new Date().toISOString(),
+        });
+        m.bootstrapState = "applied";
+        await this.store(m);
       }
-      if (m.bootstrapReceipt)
-        return this.toolVolumeInspection(identity, observed, m, "apply");
-      if (!this.options.guestBootstrap)
-        return this.inspection(identity, observed, m);
-      const deadlineMs = currentCommandDeadlineMs() ?? Date.now() + 30_000;
-      if (deadlineMs <= Date.now())
-        throw Error("Hyper-V bootstrap deadline expired");
-      const guest = this.options.guestBootstrap;
-      // The first apply on an unused standby already checks the guest's
-      // persisted state before changing it. Retries still inspect first.
-      const firstStandbyApply = m.standby !== undefined && !m.bootstrapRequest;
-      m.identity = identity;
-      m.highestControlVersion = identity.controlVersion;
-      m.bootstrapRequest = request;
-      m.bootstrapState = "pending";
-      await this.store(m);
-      let stage = firstStandbyApply ? "apply" : "inspect";
-      let failureReason: string | undefined;
-      let confirmedObservation: Observation | undefined;
-      try {
-        const prior = firstStandbyApply
-          ? undefined
-          : hyperVGuestBootstrapObservationSchema.parse(
-              await measureHyperV("guest.inspect", request.vmId, () =>
-                guest.inspect(
-                  request,
-                  deadlineMs,
-                  m.standby?.hostKeyFingerprint,
-                ),
-              ),
-            );
-        if (Date.now() >= deadlineMs) throw Error("bootstrap_deadline_expired");
-        let receipt = prior;
-        if (!receipt || receipt.status === "not_applied") {
-          stage = "apply";
-          receipt = hyperVGuestBootstrapObservationSchema.parse(
-            await measureHyperV("guest.apply", request.vmId, () =>
-              guest.apply(
-                request,
-                deadlineMs,
-                undefined,
-                m.standby?.hostKeyFingerprint,
-              ),
+      return this.inspection(identity, observed, m);
+    }
+    if (m.bootstrapReceipt)
+      return this.toolVolumeInspection(identity, observed, m, "apply");
+    if (!this.options.guestBootstrap)
+      return this.inspection(identity, observed, m);
+    const deadlineMs = currentCommandDeadlineMs() ?? Date.now() + 30_000;
+    if (deadlineMs <= Date.now())
+      throw Error("Hyper-V bootstrap deadline expired");
+    const guest = this.options.guestBootstrap;
+    // The first apply on an unused standby already checks the guest's
+    // persisted state before changing it. Retries still inspect first.
+    const firstStandbyApply = m.standby !== undefined && !m.bootstrapRequest;
+    m.identity = identity;
+    m.highestControlVersion = identity.controlVersion;
+    m.bootstrapRequest = request;
+    m.bootstrapState = "pending";
+    await this.store(m);
+    let stage = firstStandbyApply ? "apply" : "inspect";
+    let failureReason: string | undefined;
+    let confirmedObservation: Observation | undefined;
+    try {
+      const prior = firstStandbyApply
+        ? undefined
+        : hyperVGuestBootstrapObservationSchema.parse(
+            await measureHyperV("guest.inspect", request.vmId, () =>
+              guest.inspect(request, deadlineMs, m.standby?.hostKeyFingerprint),
             ),
           );
-        }
-        if (
-          receipt.status !== "applied" ||
-          Date.now() >= deadlineMs ||
-          !bootstrapMatches(receipt, request) ||
-          (m.standby?.hostKeyFingerprint &&
-            receipt.hostKeyFingerprint !== m.standby.hostKeyFingerprint)
-        )
-          throw Error("bootstrap_receipt_unknown_or_mismatched");
-        // A newly claimed standby's pinned PowerShell Direct reply confirms
-        // binding to this GUID. The previously observed address is only used
-        // for the pinned SSH probe. Delivery still requires a fresh native
-        // read after that probe. Other guests keep the immediate readback.
-        if (
-          firstStandbyApply &&
-          m.standby?.hostKeyFingerprint &&
-          observed.vm.ipv4.some(isIPv4)
-        ) {
-          confirmedObservation = observed;
-        } else {
-          stage = "confirm";
-          const confirmed = await this.observe(identity, m);
-          if (
-            confirmed.presence !== "present" ||
-            !confirmed.vm ||
-            !this.owns(identity, m, confirmed.vm) ||
-            confirmed.vm.id !== request.vmId ||
-            !this.matches(confirmed.vm, m.spec) ||
-            confirmed.vm.state !== "running"
-          )
-            throw Error("bootstrap_native_readback_changed");
-          if (!request.toolDisk) confirmedObservation = confirmed;
-        }
-        m.bootstrapReceipt = {
-          ...receipt,
-          ...(this.options.windowsFirstBoot &&
-          m.spec.template.parentDisks &&
-          this.options.guestInteractive &&
-          receipt.account === "workspace"
-            ? { managedConsole: true }
-            : {}),
-        };
-        m.bootstrapState = "applied";
-      } catch (error) {
-        m.bootstrapState = "unknown";
-        // Only closed, non-secret categories leave the channel; never copy native diagnostics.
-        const codes = new Map([
-          ["Guest bootstrap channel failed", "channel_failed"],
-          ["Guest bootstrap channel unavailable", "channel_unavailable"],
-          ["Guest bootstrap outcome unknown: timeout", "timed_out"],
-          ["Guest bootstrap response invalid", "invalid_response"],
-          ["Guest bootstrap receipt identity mismatch", "receipt_mismatch"],
-          ["Guest bootstrap host key mismatch", "key_mismatch"],
-          ["Guest bootstrap deadline expired", "deadline_expired"],
-          ["bootstrap_deadline_expired", "deadline_expired"],
-          ["bootstrap_receipt_unknown_or_mismatched", "receipt_unconfirmed"],
-          ["bootstrap_native_readback_changed", "native_changed"],
-        ]);
-        failureReason = `guest_bootstrap_${stage}_${codes.get(error instanceof Error ? error.message : "") ?? "unclassified"}`;
+      if (Date.now() >= deadlineMs) throw Error("bootstrap_deadline_expired");
+      let receipt = prior;
+      if (!receipt || receipt.status === "not_applied") {
+        stage = "apply";
+        receipt = hyperVGuestBootstrapObservationSchema.parse(
+          await measureHyperV("guest.apply", request.vmId, () =>
+            guest.apply(
+              request,
+              deadlineMs,
+              undefined,
+              m.standby?.hostKeyFingerprint,
+            ),
+          ),
+        );
       }
-      await this.store(m);
-      const view = this.inspection(
-        identity,
-        confirmedObservation ?? (await this.observe(identity, m)),
-        m,
-      );
-      return failureReason && !view.reason
-        ? { ...view, reason: failureReason }
-        : view;
-    });
+      if (
+        receipt.status !== "applied" ||
+        Date.now() >= deadlineMs ||
+        !bootstrapMatches(receipt, request) ||
+        (m.standby?.hostKeyFingerprint &&
+          receipt.hostKeyFingerprint !== m.standby.hostKeyFingerprint)
+      )
+        throw Error("bootstrap_receipt_unknown_or_mismatched");
+      // A newly claimed standby's pinned PowerShell Direct reply confirms
+      // binding to this GUID. The previously observed address is only used
+      // for the pinned SSH probe. Delivery still requires a fresh native
+      // read after that probe. Other guests keep the immediate readback.
+      if (
+        firstStandbyApply &&
+        m.standby?.hostKeyFingerprint &&
+        observed.vm.ipv4.some(isIPv4)
+      ) {
+        confirmedObservation = observed;
+      } else {
+        stage = "confirm";
+        const confirmed = await this.observe(identity, m, undefined, attempt);
+        if (
+          confirmed.presence !== "present" ||
+          !confirmed.vm ||
+          !this.owns(identity, m, confirmed.vm) ||
+          confirmed.vm.id !== request.vmId ||
+          !this.matches(confirmed.vm, m.spec) ||
+          confirmed.vm.state !== "running"
+        )
+          throw Error("bootstrap_native_readback_changed");
+        if (!request.toolDisk) confirmedObservation = confirmed;
+      }
+      m.bootstrapReceipt = {
+        ...receipt,
+        ...(this.options.windowsFirstBoot &&
+        m.spec.template.parentDisks &&
+        this.options.guestInteractive &&
+        receipt.account === "workspace"
+          ? { managedConsole: true }
+          : {}),
+      };
+      m.bootstrapState = "applied";
+    } catch (error) {
+      m.bootstrapState = "unknown";
+      // Only closed, non-secret categories leave the channel; never copy native diagnostics.
+      const codes = new Map([
+        ["Guest bootstrap channel failed", "channel_failed"],
+        ["Guest bootstrap channel unavailable", "channel_unavailable"],
+        ["Guest bootstrap outcome unknown: timeout", "timed_out"],
+        ["Guest bootstrap response invalid", "invalid_response"],
+        ["Guest bootstrap receipt identity mismatch", "receipt_mismatch"],
+        ["Guest bootstrap host key mismatch", "key_mismatch"],
+        ["Guest bootstrap deadline expired", "deadline_expired"],
+        ["bootstrap_deadline_expired", "deadline_expired"],
+        ["bootstrap_receipt_unknown_or_mismatched", "receipt_unconfirmed"],
+        ["bootstrap_native_readback_changed", "native_changed"],
+      ]);
+      failureReason = `guest_bootstrap_${stage}_${codes.get(error instanceof Error ? error.message : "") ?? "unclassified"}`;
+    }
+    await this.store(m);
+    const view = this.inspection(
+      identity,
+      confirmedObservation ??
+        (await this.observe(identity, m, undefined, attempt)),
+      m,
+    );
+    return failureReason && !view.reason
+      ? { ...view, reason: failureReason }
+      : view;
   }
 
   private async reconcileOwned(
     request: HyperVRequest,
+    attempt?: HyperVProvisionAttempt,
   ): Promise<HyperVInspection> {
     const identity = request.identity;
     if (
@@ -897,7 +974,7 @@ export class HyperVLocalDriver {
           throw Error("Hyper-V allocation specification changed");
       }
     }
-    observed ??= await this.observe(identity, m);
+    observed ??= await this.observe(identity, m, undefined, attempt, true);
     if (observed.presence !== "present" || !observed.vm)
       return this.unknown(
         identity,
@@ -977,6 +1054,7 @@ export class HyperVLocalDriver {
           ? this.inspection(identity, before, null)
           : this.unknown(identity, "manifest_missing");
       this.fence(m, identity);
+      this.provisionInspection?.close(this.owner(identity));
       if (
         m.phase === "released" &&
         before.presence === "absent" &&
@@ -1205,11 +1283,65 @@ export class HyperVLocalDriver {
     identity: VmAllocationIdentity,
     m: Manifest | null,
     expectedVmId?: string,
+    attempt?: HyperVProvisionAttempt,
+    beginAttempt = false,
   ): Promise<Observation> {
     try {
-      return parseNativeObservation(
-        await this.command(this.native(identity, m, "inspect", expectedVmId)),
-      );
+      const native = this.native(identity, m, "inspect", expectedVmId);
+      const provisionInspection = this.provisionInspection;
+      const mayReuse =
+        provisionInspection &&
+        attempt &&
+        identity.purpose === "tenant" &&
+        m?.standby?.hostKeyFingerprint &&
+        m.vmId &&
+        m.phase === "owned" &&
+        canonical(m.identity) === canonical(identity);
+      const inspect: HyperVNativeRunner = mayReuse
+        ? async (request, timeout) => {
+            const budget = AbortSignal.timeout(timeout);
+            const caller = currentCommandSignal();
+            const signal = AbortSignal.any([
+              budget,
+              ...(caller ? [caller] : []),
+              ...(attempt.signal ? [attempt.signal] : []),
+            ]);
+            signal.throwIfAborted();
+            const started = performance.now();
+            try {
+              const pending = provisionInspection.read(
+                this.owner(identity),
+                inspectionScope(identity, attempt),
+                request,
+                signal,
+                beginAttempt,
+              );
+              if (pending)
+                return await measureHyperV(
+                  "native.inspect.process",
+                  request.vmId ?? request.owner,
+                  async () => observationSchema.parse(await pending),
+                );
+            } catch {
+              // Accelerator startup or transport failed. Re-read using the
+              // existing one-shot path within the original read budget.
+              this.closeProvisionInspection(identity, attempt);
+            }
+            signal.throwIfAborted();
+            const remaining = Math.floor(
+              timeout - (performance.now() - started),
+            );
+            if (remaining < 1) throw Error("Hyper-V command deadline reached");
+            const result = await withCommandDeadline(
+              Date.now() + remaining,
+              () => this.run(request, remaining),
+              signal,
+            );
+            signal.throwIfAborted();
+            return result;
+          }
+        : this.run;
+      return parseNativeObservation(await this.command(native, inspect));
     } catch {
       return {
         presence: "unknown",
@@ -1217,6 +1349,31 @@ export class HyperVLocalDriver {
         directoryPresent: false,
         reason: "native_inspection_unknown",
       };
+    }
+  }
+  private closeProvisionInspection(
+    identity: VmAllocationIdentity,
+    attempt: HyperVProvisionAttempt,
+  ): void {
+    this.provisionInspection?.close(
+      this.owner(identity),
+      inspectionScope(identity, attempt),
+    );
+  }
+  private async finishUnusableInspection(
+    identity: VmAllocationIdentity,
+    attempt: HyperVProvisionAttempt | undefined,
+    work: Promise<HyperVInspection>,
+    keep: (result: HyperVInspection) => boolean,
+  ): Promise<HyperVInspection> {
+    let retained = false;
+    try {
+      const result = await work;
+      retained = keep(result);
+      return result;
+    } finally {
+      if (attempt && !retained)
+        this.closeProvisionInspection(identity, attempt);
     }
   }
   private fence(m: Manifest, i: VmAllocationIdentity) {
@@ -1474,7 +1631,7 @@ export class HyperVLocalDriver {
     }
     await rename(tmp, path);
   }
-  private async command(command: HyperVNativeCommand) {
+  private async command(command: HyperVNativeCommand, run = this.run) {
     const actionBudgetMs =
       command.action === "standby" ||
       command.action === "import" ||
@@ -1494,7 +1651,7 @@ export class HyperVLocalDriver {
     return measureHyperV(
       "native." + command.action,
       command.vmId ?? command.owner,
-      () => this.run(command, Number.isFinite(timeout) ? timeout : 0),
+      () => run(command, Number.isFinite(timeout) ? timeout : 0),
     );
   }
   private lock<T>(

@@ -11,7 +11,10 @@ import {
   hyperVRuntimeFactsResponseSchema,
   hyperVActionIdentity,
 } from "@hitchlet/contracts/internal";
-import type { HyperVLocalDriver } from "./drivers/hyperv.js";
+import type {
+  HyperVLocalDriver,
+  HyperVProvisionAttempt,
+} from "./drivers/hyperv.js";
 import type { FileJournal } from "./journal.js";
 import {
   createVmRuntimeOperations,
@@ -59,24 +62,35 @@ export function createHyperVRuntimeOperations(
     }),
     execute: async (
       action,
+      controllerEpoch,
+      signal,
     ): Promise<
       HyperVInspection | HyperVConsoleResult | HyperVInteractiveReceipt
-    > =>
-      action.kind === "power"
+    > => {
+      const attempt: HyperVProvisionAttempt | undefined =
+        "provisionAttemptId" in action && action.provisionAttemptId
+          ? { id: action.provisionAttemptId, controllerEpoch, signal }
+          : undefined;
+      return action.kind === "power"
         ? driver.power(action.identity, action.target, action.action)
         : action.kind === "console.credentials"
           ? driver.consoleCredentials(action.request)
           : action.kind === "console"
             ? driver.console(action.request)
             : action.kind === "bootstrap.apply"
-              ? driver.bootstrapApply(action.request)
+              ? driver.bootstrapApply(action.request, attempt)
               : action.kind === "reconcile"
-                ? driver.reconcile(action.request)
+                ? driver.reconcile(action.request, attempt)
                 : action.kind === "inspect"
-                  ? driver.inspect(action.identity, action.expectedVmId)
+                  ? driver.inspect(
+                      action.identity,
+                      action.expectedVmId,
+                      attempt,
+                    )
                   : action.kind === "destroy"
                     ? driver.destroy(action.identity, action.orphanedVmId)
-                    : driver.stop(action.identity),
+                    : driver.stop(action.identity);
+    },
   });
 }
 

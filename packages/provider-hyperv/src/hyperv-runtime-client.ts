@@ -80,22 +80,36 @@ export class HyperVRuntimeHttpClient {
   inspect(
     identity: HyperVAllocationIdentity,
     expectedVmId?: string,
+    provisionAttemptId?: string,
   ): Promise<HyperVInspection> {
     return this.action({
       kind: "inspect",
       identity,
       ...(expectedVmId ? { expectedVmId } : {}),
+      ...(provisionAttemptId ? { provisionAttemptId } : {}),
     });
   }
 
-  reconcile(request: HyperVRequest): Promise<HyperVInspection> {
-    return this.action({ kind: "reconcile", request });
+  reconcile(
+    request: HyperVRequest,
+    provisionAttemptId?: string,
+  ): Promise<HyperVInspection> {
+    return this.action({
+      kind: "reconcile",
+      request,
+      ...(provisionAttemptId ? { provisionAttemptId } : {}),
+    });
   }
 
   bootstrapApply(
     request: HyperVGuestBootstrapRequest,
+    provisionAttemptId?: string,
   ): Promise<HyperVInspection> {
-    return this.action({ kind: "bootstrap.apply", request });
+    return this.action({
+      kind: "bootstrap.apply",
+      request,
+      ...(provisionAttemptId ? { provisionAttemptId } : {}),
+    });
   }
 
   stop(identity: HyperVAllocationIdentity): Promise<HyperVInspection> {

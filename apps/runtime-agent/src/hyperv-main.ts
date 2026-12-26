@@ -235,6 +235,7 @@ export async function createHyperVRuntimeApplication(
     runtime.journal,
     runtime.templates,
   );
+  server.once("close", () => runtime.driver.closeProvisionInspections());
   return { ...runtime, config, server };
 }
 const cliCommand = z.union([
@@ -319,14 +320,25 @@ async function start(command: z.infer<typeof cliCommand>) {
   }
   if (command[0] === "--stdio") {
     const runtime = await createHyperVLocalRuntime(raw);
-    return serveVmRuntimeStdio(
-      createHyperVRuntimeOperations(
-        { ...runtime.config, nativeRuntimeNamespaceId: runtime.namespaceId },
-        runtime.driver,
-        runtime.journal,
-        runtime.templates,
-      ),
+    const lifetime = new AbortController();
+    const operations = createHyperVRuntimeOperations(
+      { ...runtime.config, nativeRuntimeNamespaceId: runtime.namespaceId },
+      runtime.driver,
+      runtime.journal,
+      runtime.templates,
+    );
+    return await serveVmRuntimeStdio(
+      {
+        facts: operations.facts,
+        action: (input) => operations.action(input, lifetime.signal),
+      },
       runtime.namespaceId,
+      process.stdin,
+      process.stdout,
+      () => {
+        lifetime.abort();
+        runtime.driver.closeProvisionInspections();
+      },
     );
   }
   const app = await createHyperVRuntimeApplication(raw);

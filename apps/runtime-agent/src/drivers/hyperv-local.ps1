@@ -1,9 +1,12 @@
 # Internal fixed native actions. JSON stdin contains VM ownership/spec or bounded console input.
 # This file never enables Hyper-V, changes a host switch/firewall or creates host accounts.
+param([object]$Request)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
-[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
-$r=[Console]::In.ReadToEnd() | ConvertFrom-Json
+if($null -eq $Request){
+ [Console]::InputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+}
+$r=if($null -ne $Request){$Request}else{[Console]::In.ReadToEnd() | ConvertFrom-Json}
 if($r.spec.linuxBootstrap){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-nocloud.ps1'))))}
 if($r.windowsFirstBoot){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-windows-first-boot.ps1'))))}
 if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console','standby')){throw 'hyperv_action_unsupported'}

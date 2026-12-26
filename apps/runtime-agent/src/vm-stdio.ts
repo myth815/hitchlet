@@ -16,6 +16,7 @@ export async function serveVmRuntimeStdio(
   nativeRuntimeNamespaceId: string,
   input: Readable = process.stdin,
   output: Writable = process.stdout,
+  onInputClosed?: () => void,
 ): Promise<void> {
   const lines = createInterface({ input, crlfDelay: Infinity });
   const pending = new Set<Promise<void>>();
@@ -53,6 +54,7 @@ export async function serveVmRuntimeStdio(
     }
   } finally {
     lines.close();
+    onInputClosed?.();
     await Promise.all(pending);
   }
   if (streamFailure) throw streamFailure;

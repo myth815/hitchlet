@@ -40,7 +40,7 @@ type VmRuntimeProtocol<A, R, F> = {
   factsRequest: z.ZodType<Binding>;
   factsResponse: z.ZodType;
   identity(action: A): VmAllocationIdentity;
-  execute(action: A): Promise<R>;
+  execute(action: A, controllerEpoch: number, signal?: AbortSignal): Promise<R>;
   facts(): Promise<F>;
 };
 
@@ -87,7 +87,10 @@ export function createVmRuntimeOperations<
       }
     },
 
-    async action(json: unknown): Promise<VmRuntimeExchangeResult> {
+    async action(
+      json: unknown,
+      signal?: AbortSignal,
+    ): Promise<VmRuntimeExchangeResult> {
       const parsed = protocol.actionRequest.safeParse(json);
       if (!parsed.success) return { status: 400 };
       const { requestNonce, action, controllerEpoch, deadline } = parsed.data;
@@ -121,7 +124,7 @@ export function createVmRuntimeOperations<
           });
           checkDeadline();
           return withCommandDeadline(deadlineMs, () =>
-            protocol.execute(action),
+            protocol.execute(action, controllerEpoch, signal),
           );
         });
         const tail = run.catch(() => undefined);
@@ -161,7 +164,10 @@ export async function createVmRuntimeServer(
   backend: "tart" | "hyperv",
   operations: {
     facts(input: unknown): Promise<VmRuntimeExchangeResult>;
-    action(input: unknown): Promise<VmRuntimeExchangeResult>;
+    action(
+      input: unknown,
+      signal?: AbortSignal,
+    ): Promise<VmRuntimeExchangeResult>;
   },
 ): Promise<https.Server> {
   const credentials = await loadRuntimeServerCredentials(config);
@@ -197,9 +203,12 @@ export async function createVmRuntimeServer(
         reply(response, 400);
         return;
       }
-      const result = action
-        ? await operations.action(json)
-        : await operations.facts(json);
+      const result =
+        action && backend === "hyperv"
+          ? await hyperVAction(response, operations, json)
+          : action
+            ? await operations.action(json)
+            : await operations.facts(json);
       reply(response, result.status, result.body);
     })().catch(() => {
       if (!response.headersSent) reply(response, 500);
@@ -209,6 +218,22 @@ export async function createVmRuntimeServer(
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
   return server;
+}
+
+async function hyperVAction(
+  response: import("node:http").ServerResponse,
+  operations: Pick<Parameters<typeof createVmRuntimeServer>[2], "action">,
+  input: unknown,
+): Promise<VmRuntimeExchangeResult> {
+  const abort = new AbortController();
+  const disconnected = () => abort.abort();
+  response.once("close", disconnected);
+  if (response.destroyed) disconnected();
+  try {
+    return await operations.action(input, abort.signal);
+  } finally {
+    response.off("close", disconnected);
+  }
 }
 
 async function readBoundedBody(

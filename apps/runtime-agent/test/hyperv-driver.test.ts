@@ -234,10 +234,22 @@ it.each(["running", "saved"] as const)(
         mode,
       ),
     ).rejects.toThrow("already exists");
-    const next = new HyperVLocalDriver(opts);
+    const reader = {
+      read: vi.fn(async (input: HyperVNativeCommand) =>
+        nativeCall(input, 15_000),
+      ),
+      close: vi.fn(),
+    };
+    let launchFailure = false;
+    const startInspectionProcess = vi.fn(() => {
+      if (launchFailure) throw Error("Inspection process failed to start");
+      return reader;
+    });
+    const next = new HyperVLocalDriver({ ...opts, startInspectionProcess });
+    const attempt = { id: randomUUID(), controllerEpoch: 1 };
     const pair = await Promise.all([
-      next.reconcile(spec),
-      next.reconcile(second),
+      next.reconcile(spec, attempt),
+      next.reconcile(second, attempt),
     ]);
     expect(pair.filter((o) => o.vm?.id === id)).toHaveLength(1);
     expect(pair.every((o) => o.vm?.state === "running")).toBe(true);
@@ -245,6 +257,20 @@ it.each(["running", "saved"] as const)(
       native.calls.filter((c) => c.command.action === "import"),
     ).toHaveLength(2);
     const active = pair.find((o) => o.vm?.id === id)!;
+    expect(startInspectionProcess).toHaveBeenCalledOnce();
+    expect(await next.inspect(active.identity, id, attempt)).toMatchObject({
+      vm: { id, state: "running" },
+    });
+    expect(reader.read.mock.calls.every(([cmd]) => cmd.vmId === id)).toBe(true);
+    expect(reader.read).toHaveBeenCalledTimes(2);
+    expect(reader.close).toHaveBeenCalledOnce();
+    const activeSpec = active === pair[0] ? spec : second;
+    launchFailure = true;
+    const beforeFallback = count(native, "inspect");
+    expect(
+      await next.reconcile(activeSpec, { ...attempt, id: randomUUID() }),
+    ).toMatchObject({ vm: { id } });
+    expect(count(native, "inspect") - beforeFallback).toBe(1);
     expect(next.windowsCredential(active.identity)).toBe(
       windowsAllocationCredential(options.workRoot, warm.identity),
     );

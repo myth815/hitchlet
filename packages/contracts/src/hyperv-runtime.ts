@@ -261,16 +261,22 @@ export const hyperVRuntimeActionSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("bootstrap.apply"),
       request: hyperVGuestBootstrapRequestSchema,
+      provisionAttemptId: z.uuid().optional(),
     })
     .strict(),
   z
-    .object({ kind: z.literal("reconcile"), request: hyperVRequestSchema })
+    .object({
+      kind: z.literal("reconcile"),
+      request: hyperVRequestSchema,
+      provisionAttemptId: z.uuid().optional(),
+    })
     .strict(),
   z
     .object({
       kind: z.literal("inspect"),
       identity: vmAllocationIdentitySchema,
       expectedVmId: z.uuid().optional(),
+      provisionAttemptId: z.uuid().optional(),
     })
     .strict(),
   z
