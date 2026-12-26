@@ -4,6 +4,7 @@ import { expect, it, vi } from "vitest";
 import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
 import {
   hyperVGuestBootstrapReceiptSchema,
+  hyperVRuntimeFactsRequestSchema,
   type HyperVInspection,
   type HyperVRequest,
   type HyperVGuestBootstrapRequest,
@@ -382,10 +383,12 @@ it("reuses authenticated template proof only within the same Windows provision a
   }));
   let published = true;
   const exchangeJson = vi.fn(async (_path: string, payload: unknown) => {
-    if (typeof payload !== "object" || payload === null)
-      throw Error("Expected Runtime request");
+    const { requestNonce, installationId, runtimeIdentityId } =
+      hyperVRuntimeFactsRequestSchema.parse(payload);
     return {
-      ...payload,
+      requestNonce,
+      installationId,
+      runtimeIdentityId,
       facts: {
         available: true,
         hostOS: "windows",
