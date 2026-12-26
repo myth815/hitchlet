@@ -28,6 +28,7 @@ type Held = {
   pin?: string;
   claim?: string;
   watcher?: FSWatcher;
+  releaseNative?: () => void;
   worker: Worker;
 };
 
@@ -98,9 +99,17 @@ export class HyperVStandbyGuest {
     }
   };
 
-  published(vmId: string, slot: string): void {
+  retains(vmId: string): boolean {
+    return this.held?.vmId === vmId && this.held.worker.available();
+  }
+
+  published(vmId: string, slot: string, releaseNative?: () => void): void {
     const held = this.held;
-    if (!held || held.vmId !== vmId) return;
+    if (!held || held.vmId !== vmId) {
+      releaseNative?.();
+      return;
+    }
+    if (releaseNative) held.releaseNative = releaseNative;
     try {
       held.watcher = watch(slot, { persistent: false }, () => {
         void this.verifyPublished(held, slot);
@@ -151,6 +160,7 @@ export class HyperVStandbyGuest {
       return this.oneShot(guest);
     this.held = undefined;
     held.watcher?.close();
+    held.releaseNative?.();
     if (!held.worker.available()) {
       held.worker.close();
       return this.oneShot(guest);
@@ -194,6 +204,7 @@ export class HyperVStandbyGuest {
     if (held && (vmId === undefined || held.vmId === vmId)) {
       this.held = undefined;
       held.watcher?.close();
+      held.releaseNative?.();
       held.worker.close();
     }
     if (vmId === undefined) this.activeBind?.close();

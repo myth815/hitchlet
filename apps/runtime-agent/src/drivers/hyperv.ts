@@ -1553,6 +1553,7 @@ export class HyperVLocalDriver {
           const vmId = view.vm.id;
           const guest =
             mode === "running" ? this.options.standbyGuest : undefined;
+          let releaseNative: (() => void) | undefined;
           try {
             const prepared = windowsStandbyPreparedSchema.parse(
               await this.command(
@@ -1568,15 +1569,18 @@ export class HyperVLocalDriver {
               mode,
               hostKeyFingerprint: prepared.hostKeyFingerprint,
             };
+            if (guest?.retains(vmId))
+              releaseNative = await this.primeStandbyInspection(identity, m);
             await this.store(m);
             await this.standbyLock(slot, async () => {
               if (await this.standbyRecord(slot))
                 throw Error("Windows standby changed during preparation");
               await rename(this.file(identity), slot);
-              guest?.published(vmId, slot);
+              guest?.published(vmId, slot, releaseNative);
               await rm(slot + ".preparing");
             });
           } catch (error) {
+            releaseNative?.();
             guest?.close(vmId);
             throw error;
           }
@@ -1585,6 +1589,34 @@ export class HyperVLocalDriver {
       },
       false,
     );
+  }
+
+  private async primeStandbyInspection(
+    identity: VmAllocationIdentity,
+    manifest: Manifest,
+  ): Promise<(() => void) | undefined> {
+    const inspection = this.provisionInspection;
+    if (!inspection) return undefined;
+    let release: (() => void) | undefined;
+    try {
+      await this.command(
+        this.native(identity, manifest, "inspect"),
+        async (command, timeout) => {
+          const signals = [AbortSignal.timeout(timeout)];
+          if (this.options.shutdownSignal)
+            signals.push(this.options.shutdownSignal);
+          const caller = currentCommandSignal();
+          if (caller) signals.push(caller);
+          release = await inspection.primeStandby(
+            command,
+            AbortSignal.any(signals),
+          );
+        },
+      );
+    } catch {
+      // A failed optimization leaves the slot usable with ordinary inspections.
+    }
+    return release;
   }
 
   private async load(identity: VmAllocationIdentity): Promise<Manifest | null> {

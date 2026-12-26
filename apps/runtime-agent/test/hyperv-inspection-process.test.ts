@@ -111,6 +111,69 @@ it("cannot reuse a stale attempt, a different target, or a broken output pipe", 
   }
 });
 
+it("transfers a primed child once to a matching claim and performs a new read", async () => {
+  const launch = vi.fn(start);
+  const readers = new HyperVProvisionInspection(launch);
+  try {
+    const release = await readers.primeStandby(command, signal());
+    const unrelated = await readers.read(
+      "unrelated",
+      "attempt",
+      { ...command, vmId: randomUUID() },
+      signal(),
+      true,
+    );
+    expect(unrelated).toMatchObject({ calls: 1 });
+    const claimed = (await readers.read(
+      "tenant",
+      "first",
+      command,
+      signal(),
+      true,
+    )) as { pid: number };
+    expect(claimed).toMatchObject({ calls: 2 });
+    expect(launch).toHaveBeenCalledTimes(2);
+    release();
+    expect(
+      await readers.read("tenant", "first", command, signal(), false),
+    ).toMatchObject({
+      calls: 3,
+      pid: claimed.pid,
+    });
+    const retried = await readers.read(
+      "tenant",
+      "retry",
+      command,
+      signal(),
+      true,
+    );
+    expect(retried).toMatchObject({ calls: 1 });
+    await checkExited(claimed.pid);
+  } finally {
+    readers.closeAll();
+  }
+});
+
+it("releases a primed child withdrawn before claim and survives failed priming", async () => {
+  const process = start();
+  const close = vi.spyOn(process, "close");
+  const launch = vi.fn(start).mockReturnValueOnce(process);
+  const readers = new HyperVProvisionInspection(launch);
+  try {
+    const release = await readers.primeStandby(command, signal());
+    release();
+    expect(close).toHaveBeenCalledOnce();
+    await expect(
+      readers.primeStandby({ ...command, owner: "broken" }, signal()),
+    ).rejects.toThrow("process stopped");
+    expect(
+      await readers.read("tenant", "attempt", command, signal(), true),
+    ).toMatchObject({ calls: 1 });
+  } finally {
+    readers.closeAll();
+  }
+});
+
 it("cancels a pending inspection on stdio EOF before draining replies", async () => {
   const child = start();
   const life = new AbortController();

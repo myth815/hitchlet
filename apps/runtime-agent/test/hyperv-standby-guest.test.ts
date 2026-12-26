@@ -138,9 +138,11 @@ it("closes the unclaimed slot when a separate local operator withdraws its durab
       }),
     );
     await f.host.prepare(native, 0);
-    f.host.published(vmId, ready);
+    const releaseNative = vi.fn();
+    f.host.published(vmId, ready, releaseNative);
     await rename(ready, join(root, "withdrawn.json"));
     await vi.waitFor(() => expect(f.worker.close).toHaveBeenCalledOnce());
+    expect(releaseNative).toHaveBeenCalledOnce();
     f.host.claim(vmId, request.identity);
     expect(await f.host.run(guest)).toMatchObject({ status: "ordinary" });
   } finally {

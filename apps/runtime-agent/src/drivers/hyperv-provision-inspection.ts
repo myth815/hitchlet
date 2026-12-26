@@ -1,10 +1,13 @@
 import type { HyperVInspectionProcess } from "./hyperv-inspection-process.js";
+import { measureHyperV } from "./hyperv-timings.js";
 import type { HyperVNativeCommand } from "./hyperv.js";
 
-type Reader = {
-  scope: string;
+type PrimedReader = {
   target: string;
   process: HyperVInspectionProcess;
+};
+type Reader = PrimedReader & {
+  scope: string;
   idle?: NodeJS.Timeout;
 };
 
@@ -12,7 +15,34 @@ type Reader = {
 export class HyperVProvisionInspection {
   private readonly readers = new Map<string, Reader>();
 
+  private primed: PrimedReader | undefined;
+
   constructor(private readonly start: () => HyperVInspectionProcess) {}
+
+  /** Load the native provider for this VM and discard the pre-claim observation. */
+  async primeStandby(
+    command: HyperVNativeCommand,
+    signal: AbortSignal,
+  ): Promise<() => void> {
+    signal.throwIfAborted();
+    this.discardPrime(this.primed);
+    const primed = { target: targetOf(command), process: this.start() };
+    this.primed = primed;
+    try {
+      await primed.process.read(command, signal);
+      signal.throwIfAborted();
+      return () => this.discardPrime(primed);
+    } catch (error) {
+      this.discardPrime(primed);
+      throw error;
+    }
+  }
+
+  private discardPrime(reader: PrimedReader | undefined): void {
+    if (!reader || this.primed !== reader) return;
+    this.primed = undefined;
+    reader.process.close();
+  }
 
   read(
     allocation: string,
@@ -21,19 +51,24 @@ export class HyperVProvisionInspection {
     signal: AbortSignal,
     begin: boolean,
   ): Promise<unknown> | undefined {
-    const target = JSON.stringify([
-      command.vmId,
-      command.owner,
-      command.directory,
-      command.specHash,
-    ]);
+    const target = targetOf(command);
     let reader = this.readers.get(allocation);
     if (!reader || reader.scope !== scope || reader.target !== target) {
       if (!begin) return undefined;
       this.close(allocation);
       signal.throwIfAborted();
-      reader = { scope, target, process: this.start() };
+      const primed = this.primed?.target === target ? this.primed : undefined;
+      if (primed) this.primed = undefined;
+      reader = { scope, target, process: primed?.process ?? this.start() };
       this.readers.set(allocation, reader);
+      if (primed) {
+        const claimed = reader;
+        return measureHyperV(
+          "native.inspect.primed",
+          command.vmId ?? command.owner,
+          () => this.readCurrent(allocation, claimed, command, signal),
+        );
+      }
     }
     return this.readCurrent(allocation, reader, command, signal);
   }
@@ -72,6 +107,16 @@ export class HyperVProvisionInspection {
   }
 
   closeAll(): void {
+    this.discardPrime(this.primed);
     for (const allocation of this.readers.keys()) this.close(allocation);
   }
+}
+
+function targetOf(command: HyperVNativeCommand): string {
+  return JSON.stringify([
+    command.vmId,
+    command.owner,
+    command.directory,
+    command.specHash,
+  ]);
 }
