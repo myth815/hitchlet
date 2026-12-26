@@ -111,6 +111,7 @@ export type HyperVNativeCommand = Readonly<{
   verifyOwnedAbsence?: true;
   orphanedFilesOnly?: true;
   readGuestIdentity?: true;
+  windowsFirstBoot?: true;
   console?: HyperVConsoleRequest["action"];
   toolCache: string;
   spec?: Spec;
@@ -119,6 +120,18 @@ export type HyperVNativeRunner = (
   request: HyperVNativeCommand,
   timeoutMs: number,
 ) => Promise<unknown>;
+function allocationKey(identity: VmAllocationIdentity): string {
+  return sha(vmAllocationOwnerTuple(identity));
+}
+
+/** The local credential belongs to the owned work tree, never to its template or manifest. */
+export function windowsAllocationCredential(
+  workRoot: string,
+  identity: VmAllocationIdentity,
+): string {
+  return win32.join(workRoot, allocationKey(identity), ".hitchlet-guest.xml");
+}
+
 /** Native lifecycle kernel only: not registered as a rentable ExecutionPort. */
 export class HyperVLocalDriver {
   private readonly locks = new Map<string, Promise<unknown>>();
@@ -133,6 +146,7 @@ export class HyperVLocalDriver {
       verifyToolDisk?: (digest: string) => Promise<void>;
       run?: HyperVNativeRunner;
       guestBootstrap?: HyperVGuestBootstrapPort;
+      windowsFirstBoot?: boolean;
       guestInteractive?: import("./hyperv-interactive.js").HyperVGuestInteractivePort;
     },
   ) {
@@ -1021,7 +1035,7 @@ export class HyperVLocalDriver {
     };
   }
   private owner(identity: VmAllocationIdentity) {
-    return sha(vmAllocationOwnerTuple(identity));
+    return allocationKey(identity);
   }
   private get toolCache(): string {
     return win32.join(
@@ -1054,6 +1068,11 @@ export class HyperVLocalDriver {
         : {}),
       ...(m?.spec.template.guestOs === "linux"
         ? { readGuestIdentity: true }
+        : {}),
+      ...(this.options.windowsFirstBoot &&
+      m?.spec.template.guestOs === "windows" &&
+      m.spec.template.parentDisks
+        ? { windowsFirstBoot: true }
         : {}),
       ...(m ? { spec: m.spec } : {}),
     };

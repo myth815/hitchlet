@@ -8,6 +8,7 @@ import {
   hyperVGuestBootstrapRequestSchema,
   hyperVGuestBootstrapObservationSchema,
   type HyperVGuestBootstrapRequest,
+  type VmAllocationIdentity,
 } from "@hitchlet/contracts/internal";
 import {
   hyperVPublicKeyFingerprint,
@@ -19,6 +20,7 @@ export type HyperVGuestCommand =
       mode: "inspect" | "apply";
       request: HyperVGuestBootstrapRequest;
       credentialFile: string;
+      firstBoot?: true;
       budgetMs: number;
       expectedHostKeyFingerprint?: string;
     }>
@@ -33,14 +35,29 @@ export type HyperVGuestRunner = (
   command: HyperVGuestCommand,
 ) => Promise<unknown>;
 
-/** Windows PowerShell Direct uses an existing host-protected guest PSCredential.
- * Neither password nor host maintenance identity is copied into the request. */
+type GuestCredential = string | ((identity: VmAllocationIdentity) => string);
+
+function credentialFor(
+  credential: GuestCredential,
+  identity: VmAllocationIdentity,
+): string {
+  const file =
+    typeof credential === "string" ? credential : credential(identity);
+  if (!isAbsolute(file))
+    throw Error("Absolute guest credential reference required");
+  return file;
+}
+
+/** A protected PSCredential is resolved on the host. Requests carry only its file reference. */
 export function createPowerShellDirectBootstrap(options: {
-  credentialFile: string;
+  credentialFile: GuestCredential;
   run?: HyperVGuestRunner;
   now?: () => number;
 }): HyperVGuestBootstrapPort {
-  if (!isAbsolute(options.credentialFile))
+  if (
+    typeof options.credentialFile === "string" &&
+    !isAbsolute(options.credentialFile)
+  )
     throw Error("Absolute guest credential reference required");
   const now = options.now ?? Date.now;
   const run = options.run ?? runPowerShellDirectGuest;
@@ -66,7 +83,10 @@ export function createPowerShellDirectBootstrap(options: {
       await run({
         mode,
         request,
-        credentialFile: options.credentialFile,
+        credentialFile: credentialFor(options.credentialFile, request.identity),
+        ...(typeof options.credentialFile === "function"
+          ? { firstBoot: true }
+          : {}),
         budgetMs,
         ...(expectedHostKeyFingerprint ? { expectedHostKeyFingerprint } : {}),
       }),
@@ -158,11 +178,14 @@ export const runPowerShellDirectGuest: HyperVGuestRunner = (command) => {
 /** Uses the existing bootstrap channel to configure only the existing clone account.
  * No account, host credential, group, network or template changes are performed. */
 export function createPowerShellDirectInteractiveAccess(options: {
-  credentialFile: string;
+  credentialFile: GuestCredential;
   run?: HyperVGuestRunner;
   now?: () => number;
 }): import("./hyperv-interactive.js").HyperVGuestInteractivePort {
-  if (!isAbsolute(options.credentialFile))
+  if (
+    typeof options.credentialFile === "string" &&
+    !isAbsolute(options.credentialFile)
+  )
     throw Error("Absolute guest credential reference required");
   const now = options.now ?? Date.now,
     run = options.run ?? runPowerShellDirectGuest;
@@ -179,7 +202,7 @@ export function createPowerShellDirectInteractiveAccess(options: {
       await run({
         mode,
         request,
-        credentialFile: options.credentialFile,
+        credentialFile: credentialFor(options.credentialFile, request.identity),
         budgetMs,
         ...(password === undefined ? {} : { password }),
       }),

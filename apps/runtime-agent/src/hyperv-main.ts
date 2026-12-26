@@ -6,6 +6,7 @@ import { z } from "zod";
 import { hyperVAbsolutePathSchema } from "@hitchlet/contracts/internal";
 import {
   HyperVLocalDriver,
+  windowsAllocationCredential,
   type HyperVNativeRunner,
 } from "./drivers/hyperv.js";
 import type { HyperVGuestBootstrapPort } from "./drivers/hyperv-guest.js";
@@ -182,11 +183,10 @@ async function createHyperVLocalRuntime(
     config,
     dependencies.inspectRoot,
   );
-  const guestBootstrap =
-    dependencies.guestBootstrap ??
-    (config.guestBootstrap
-      ? createPowerShellDirectBootstrap(config.guestBootstrap)
-      : undefined);
+  const credentialFile =
+    config.guestBootstrap?.credentialFile ??
+    ((identity: import("@hitchlet/contracts/internal").VmAllocationIdentity) =>
+      windowsAllocationCredential(config.workRoot, identity));
   const templates = () =>
     new HyperVTemplateRegistry(
       join(config.stateDirectory, "templates"),
@@ -208,14 +208,13 @@ async function createHyperVLocalRuntime(
     verifyToolDisk: (digest) =>
       checkCachedToolDisk(join(config.stateDirectory, "tool-disks"), digest),
     ...(dependencies.nativeRunner ? { run: dependencies.nativeRunner } : {}),
-    ...(guestBootstrap ? { guestBootstrap } : {}),
-    ...(dependencies.guestInteractive || config.guestBootstrap
-      ? {
-          guestInteractive:
-            dependencies.guestInteractive ??
-            createPowerShellDirectInteractiveAccess(config.guestBootstrap!),
-        }
-      : {}),
+    windowsFirstBoot: !config.guestBootstrap && !dependencies.guestBootstrap,
+    guestBootstrap:
+      dependencies.guestBootstrap ??
+      createPowerShellDirectBootstrap({ credentialFile }),
+    guestInteractive:
+      dependencies.guestInteractive ??
+      createPowerShellDirectInteractiveAccess({ credentialFile }),
   });
   const journal = new FileJournal(join(config.stateDirectory, "journal.json"));
   await journal.initialize();

@@ -8,7 +8,7 @@ try {
     $vmId = [Guid]$inputCommand.request.vmId
     $vm = Get-VM -Id $vmId -ErrorAction Stop
     if ($vm.State.ToString() -ne 'Running') { throw 'vm_not_running' }
-    # DPAPI-protected PSCredential created by the template owner, never by this action.
+    # DPAPI-protected PSCredential created by the template owner or the allocation's first boot.
     $credential = Import-Clixml -LiteralPath $inputCommand.credentialFile
     if ($credential -isnot [System.Management.Automation.PSCredential]) { throw 'guest_credential_invalid' }
     $interactive = $inputCommand.mode.StartsWith('interactive.')
@@ -28,7 +28,7 @@ try {
         $guestArgument = '\\' + $env:COMPUTERNAME + '\HitchletToolDisks\' + $digest.Substring(7) + '\disk.vhdx'
     }
     $arguments = @($mode, $requestJson, ([int]$inputCommand.budgetMs), $guestArgument)
-    if (!$interactive) { $arguments += @($inputCommand.expectedHostKeyFingerprint) }
+    if (!$interactive) { $arguments += @($inputCommand.expectedHostKeyFingerprint, [bool]$inputCommand.firstBoot) }
     $result = @(Invoke-Command -VMId $vmId -Credential $credential -ScriptBlock ([ScriptBlock]::Create($program)) -ArgumentList $arguments -ErrorAction Stop)
     if ($result.Count -ne 1 -or $result[0] -isnot [string]) { throw 'guest_response_invalid' }
     [Console]::Out.WriteLine($result[0])

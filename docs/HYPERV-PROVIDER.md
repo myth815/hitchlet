@@ -7,7 +7,7 @@
 - Provider 从同一 allocation 的凭据记录取租客公钥，连同账户和契约摘要冻结到创建请求。Runtime 校验模板并复制系统盘，创建独立 Gen2 VM，启用 Linux Secure Boot。
 - Runtime 在该 VM 的专属目录生成主机密钥和 CIDATA 光盘。NoCloud 以原生 VM ID 派生实例 ID 和主机名，授权租客公钥。主机私钥仅用于来宾初始化，临时文件在制盘后清除。光盘随 VM 归还。
 - Provider 读回同一 VM、初始化回执和主机公钥，在原交付期限内等待地址和 SSH。只有主机身份、租客认证、cloud-init、系统架构和工作目录验证通过，才能交付。
-- Windows 继续使用 PowerShell Direct。平台自用 Ubuntu 按现有无租客 SSH 的路径处理。Linux 普通租约当前只支持单系统盘，不支持附加工具盘。
+- Windows 使用[泛化模板首次启动和 PowerShell Direct](HYPERV-MANAGEMENT-AND-GUEST.md#windows-首次启动与租客身份)。平台自用 Ubuntu 按现有无租客 SSH 的路径处理。Linux 普通租约当前只支持单系统盘，不支持附加工具盘。
 
 ## 恢复与归还
 

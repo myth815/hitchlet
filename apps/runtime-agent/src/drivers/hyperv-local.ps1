@@ -1,10 +1,11 @@
 # Internal fixed native actions. JSON stdin contains VM ownership/spec or bounded console input.
-# This file never enables Hyper-V, changes a host switch/firewall or creates credentials.
+# This file never enables Hyper-V, changes a host switch/firewall or creates host accounts.
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
 $r=[Console]::In.ReadToEnd() | ConvertFrom-Json
 if($r.spec.linuxBootstrap){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-nocloud.ps1'))))}
+if($r.windowsFirstBoot){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-windows-first-boot.ps1'))))}
 if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console')){throw 'hyperv_action_unsupported'}
 function Full([string]$p){return [IO.Path]::GetFullPath($p).TrimEnd('\')}
 function Check-ToolShare {
@@ -336,6 +337,7 @@ if($r.action -eq 'configure'){
  Set-VMNetworkAdapter -VMNetworkAdapter $nics[0] -DynamicMacAddress -ErrorAction Stop
  Connect-VMNetworkAdapter -VMNetworkAdapter $nics[0] -SwitchName $r.spec.switchName -ErrorAction Stop
  if($r.spec.linuxBootstrap){New-NoCloudMedia $vm}
+ if($r.windowsFirstBoot){Initialize-WindowsClone $vm}
  Write-Marker 'owned'
 }
 if($r.action -eq 'start'){
@@ -344,6 +346,7 @@ if($r.action -eq 'start'){
  if($r.spec.linuxBootstrap -and !$native.linuxHostPublicKey){throw 'hyperv_nocloud_media_unconfirmed'}
  if($r.spec.template.parentDisks -and !$native.templateParentsVerified){throw 'hyperv_template_children_unconfirmed'}
  if($r.spec.toolDisk.mode -eq 'differencing' -and !$native.toolDisk){throw 'hyperv_tool_child_unconfirmed'}
+ if($r.windowsFirstBoot -and !(Test-Path -LiteralPath (Join-Path $directory '.hitchlet-first-boot'))){throw 'hyperv_windows_setup_unconfirmed'}
  if([string]$vm.State -ne 'Running'){Start-VM -VM $vm -ErrorAction Stop | Out-Null}
 }
 if($r.action -eq 'shutdown'){
@@ -363,6 +366,7 @@ if($r.action -in @('stop','remove')){
   if(Find-OwnedVm){throw 'hyperv_vm_still_present'}
   # Remove-VM does not delete VHDX. Only the exact marked allocation tree is removed.
   if(Test-Path -LiteralPath $directory){
+   if($r.windowsFirstBoot -and (Test-Path -LiteralPath (Join-Path $directory 'windows-setup'))){$null=Read-Marker;Clear-WindowsSetupMount}
    Assert-Tree $directory
    $children=@(Get-ChildItem -LiteralPath $directory -Force)
    if($children.Count -gt 0){

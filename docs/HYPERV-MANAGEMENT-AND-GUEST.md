@@ -90,24 +90,15 @@ Junction 的目标在**来宾 NTFS** 中解析。模板提供租客可写的 `W:
 
 在测试宿主用相同模板和预热摘要同时申请两张票，记录缓存命中后从申请到 SSH 就绪的用时、导入读取量和租约目录新增的实际占用，核对导入只复制空占位盘。对严格只读模式，租客 A 经预置 Junction 写一个随机标记，从 A 的 `W:\Workspace` 对读，在租客 B 中核实缺席。验证普通 `U:` 工具文件拒绝写入。对差分模式，分别写入两个工具卷并确认互不影响。归还后核查 VM GUID、租约子盘和 Claim 均已消失，比较测试前后母盘的 SHA-256。全盘比较只用于这次实机验收。Studio 上的受控测试覆盖 SDK、GUI、缓存和租约路径。原生 Hyper-V、双来宾 SMB、实际 4 TB 传输、UE 编译及 PIE 均须在 Windows 实机验收。
 
-## 固定 Windows guest 初始化
+## Windows 首次启动与租客身份
 
-Runtime 配置可显式提供：
+新建 Windows 模板使用完整关机的 Gen2 amd64 导出。封存前运行 Sysprep /generalize /oobe /shutdown，保留 Windows OpenSSH、停止的专用 sshd、入站规则及服务配置路径 `C:\ProgramData\Hitchlet\sshd_config`。移除旧的租客授权、主机密钥及临时安装应答。系统盘封存为只读 VHDX。模板上无需预置账户或密码。
 
-```json
-{
-  "guestBootstrap": {
-    "kind": "powershell_direct_windows_v1",
-    "credentialFile": "E:\\HitchletRuntime\\private\\existing-guest-credential.xml"
-  }
-}
-```
+- 默认 Runtime 在 VM 关机状态下先查实系统差分盘归属，再挂载该子盘。使用 Windows Setup 的 [UserAccounts](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-shell-setup-useraccounts-localaccounts-localaccount) 初始化本机管理员 `HitchletBoot` 及普通用户 `workspace`。首次启动应答只放在对应子盘上。应答文件中的口令编码可逆，宿主应保护租约目录及其备份。
+- Runtime 用本机服务身份的 DPAPI 保存该 allocation 的管理员凭据。可通过同一资源归属记录在重启后继续使用。PowerShell Direct 确认 Windows Setup 已建立账户后清理应答，再沿用既有 SSH 初始化、指纹与回执检查。SSH 就绪仅证明远程执行通路已建立。某些 Windows 版本会在首次交互登录时继续显示地区、许可条款等 OOBE 页面。租客只使用 `workspace`，交互密码由现有控制台凭据接口按需签发。
+- 归还时按原 VM ID 和工作目录删除该子盘及对应凭据，确认缺席后释放容量。宿主对本地模板或工作目录的访问由宿主管理员负责。
 
-引用必须是 Runtime 身份可读取的**既有 DPAPI PSCredential**，本代码不创建它、不输出密码，也不把宿主维护身份交给租客。PowerShell Direct 通过精确 VM GUID 执行打包的固定脚本，JSON stdin 只含公钥、身份和凭据文件引用；最长 30 秒、输出 64 KiB，未知结果按原初始化意图观察恢复。
-
-模板应预先具有指定的本地 workspace 账号、Windows OpenSSH 和停止的专用 `sshd` 服务，服务指向 `C:\ProgramData\Hitchlet\sshd_config`。初始化只写本 VM 的临时授权公钥、独立 SSH host key/配置及持久回执，启动该已有服务并核端口进程/公钥/配置摘要。账号、OpenSSH、服务创建和 guest firewall 准备不隐藏在申请动作中。没有 Node/Python 前置；Windows SSH readiness 使用系统 PowerShell，Linux readiness 使用原生命令。
-
-SSH 原始 key/指纹、账号、VM/nonce/Allocation 身份与 receipt 对齐后才交付。中断或材料变化保持 unknown，不盲重放部分初始化；可由原 owned VM 的清理流程结束，不回收其他 VM。PowerShell 5 参数、实际 ACL/服务启动/SSH 行为未实机验证，不能把假 runner 回执当初始化成功。
+已预置账号的专用模板继续使用运行时的显式 `guestBootstrap` 配置，指定原有 DPAPI 文件。此方式要求镜像已具有 `workspace` 用户，且 Runtime 进程能以该凭据经 PowerShell Direct 连接来宾。该配置仅适用于明确准备的模板。
 
 ## 网络、存储和剩余实际条件
 

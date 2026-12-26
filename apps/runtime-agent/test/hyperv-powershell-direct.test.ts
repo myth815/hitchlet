@@ -54,6 +54,29 @@ function fixture() {
   };
 }
 describe("fixed Windows PowerShell Direct channel (controlled runner, no Windows execution)", () => {
+  it("resolves the protected credential against the request owner, never a previous guest", async () => {
+    const { request } = fixture();
+    const run = vi.fn(async () => ({ status: "not_applied" }));
+    const channel = createPowerShellDirectBootstrap({
+      credentialFile: (owner) => "/work/" + owner.allocationId + "/guest.xml",
+      run,
+      now: () => 1000,
+    });
+    const other = "00000000-0000-4000-8000-000000000002";
+    await channel.inspect(request, 5000);
+    await channel.inspect(
+      { ...request, identity: { ...request.identity, allocationId: other } },
+      5000,
+    );
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      credentialFile: "/work/" + id + "/guest.xml",
+      firstBoot: true,
+    });
+    expect(run.mock.calls[1]?.[0]).toMatchObject({
+      credentialFile: "/work/" + other + "/guest.xml",
+      firstBoot: true,
+    });
+  });
   it("reads before applying and sends only a protected credential reference plus public material", async () => {
     const { request } = fixture(),
       run = vi.fn(async () => ({ status: "not_applied" }));

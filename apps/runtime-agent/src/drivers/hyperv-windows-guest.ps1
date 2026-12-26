@@ -1,4 +1,4 @@
-param([string]$Mode, [string]$PublicRequestJson, [int]$BudgetMs, [string]$ToolImage, [string]$ExpectedHostKeyFingerprint)
+param([string]$Mode, [string]$PublicRequestJson, [int]$BudgetMs, [string]$ToolImage, [string]$ExpectedHostKeyFingerprint, [bool]$FirstBoot)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -145,7 +145,19 @@ if ($ExpectedHostKeyFingerprint) {
 }
 if ((Test-Path -LiteralPath $hostKey) -or (Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath $authorized)) { throw 'guest_unowned_ssh_material_present' }
 if ($service.State -ne 'Stopped' -or @(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue).Count -ne 0) { throw 'guest_ssh_port_in_use' }
+if ($FirstBoot) {
+    $image = Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' -Name ImageState
+    if ($image -ne 'IMAGE_STATE_COMPLETE') {
+        @{status='unknown';reason='guest_windows_setup_pending'} | ConvertTo-Json -Compress; return
+    }
+}
 if ($Mode -eq 'inspect') { @{status='not_applied'} | ConvertTo-Json -Compress; return }
+if ($FirstBoot) {
+    foreach ($file in 'Panther\Unattend\Unattend.xml','Panther\Unattend.xml') {
+        $answer = Join-Path $env:SystemRoot $file
+        if (Test-Path -LiteralPath $answer) { Remove-Item -LiteralPath $answer -Force }
+    }
+}
 Resolve-ToolVolume $true
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 PrivateAcl $root $true

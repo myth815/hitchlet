@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
 import {
   HyperVLocalDriver,
+  windowsAllocationCredential,
   type HyperVNativeCommand,
   type HyperVNativeVm,
   type HyperVRequest,
@@ -329,6 +330,47 @@ it("reclaims a proven abandoned preparation and recovers a lost cleanup reply", 
     presence: "absent",
   });
   expect(removals).toBe(1);
+});
+
+it("prepares only an owned Windows clone before start and keeps its credential path stable across control changes", async () => {
+  const f = await fixture();
+  const spec = request();
+  spec.template.parentDisks = ["E:\\Templates\\OS.vhdx"];
+  const driver = new HyperVLocalDriver({
+    ...f.options,
+    windowsFirstBoot: true,
+  });
+  await driver.reconcile(spec);
+  const configure = f.native.calls.find(
+    ({ command }) => command.action === "configure",
+  )!.command;
+  expect(configure.windowsFirstBoot).toBe(true);
+  expect(count(f.native, "start")).toBe(0);
+  const path = windowsAllocationCredential(f.options.workRoot, identity);
+  expect(path).toBe(win32.join(configure.directory, ".hitchlet-guest.xml"));
+  expect(windowsAllocationCredential(f.options.workRoot, cleanup)).toBe(path);
+  expect(
+    windowsAllocationCredential(f.options.workRoot, {
+      ...identity,
+      generation: 2,
+    }),
+  ).not.toBe(path);
+  expect(
+    windowsAllocationCredential(f.options.workRoot, {
+      ...identity,
+      allocationId: "other",
+    }),
+  ).not.toBe(path);
+  vm(f.native).templateParentsVerified = true;
+  await driver.reconcile(spec);
+  expect(count(f.native, "start")).toBe(1);
+  expect(count(f.native, "import")).toBe(1);
+  expect((await driver.destroy(cleanup)).presence).toBe("absent");
+  await driver.reconcile({
+    ...request("linux"),
+    identity: { ...identity, allocationId: "linux-allocation" },
+  });
+  expect(f.native.calls.at(-1)?.command.windowsFirstBoot).toBeUndefined();
 });
 
 it("keeps imported placeholders stopped until every template parent is visible and still reclaims the VM", async () => {
