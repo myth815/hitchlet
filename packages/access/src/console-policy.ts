@@ -15,6 +15,8 @@ export interface ConsoleLeaseBinding
 {
   /** Verified native allocation identity. */
   readonly identity: VmAllocationIdentity;
+  /** The Runtime created and manages the Windows workspace account. */
+  readonly managedConsole: boolean;
   /** Last authorized millisecond timestamp for this access. */
   readonly expires: number;
 }
@@ -62,5 +64,5 @@ export async function readConsoleLease(
   {
     throw conflict("lease_not_accessible");
   }
-  return { identity, expires: effectiveLeaseAccessExpiry(lease.facts) };
+  return { identity, managedConsole: lease.managedConsole === true, expires: effectiveLeaseAccessExpiry(lease.facts) };
 }

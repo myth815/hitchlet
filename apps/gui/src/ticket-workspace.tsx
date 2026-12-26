@@ -890,6 +890,7 @@ export function TicketWorkspace({
           </div>
           {tenantOnly ? (
             <TicketEnvironmentSection
+              canAccess={canAccess && canEnd}
               client={client}
               ticketId={ticket.id}
               environmentId={

@@ -82,6 +82,7 @@ export const ConsoleCredentialViewSchema = z
       "destroyed",
     ]),
     credentialId: z.string().uuid().optional(),
+    canPrepare: z.literal(true).optional(),
     authentication: z
       .object({
         kind: z.literal("ephemeral_password"),

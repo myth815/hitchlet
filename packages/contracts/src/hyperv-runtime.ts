@@ -101,6 +101,7 @@ export const hyperVGuestBootstrapReceiptSchema =
     .omit({ clientPublicKey: true })
     .extend({
       status: z.literal("applied"),
+      managedConsole: z.literal(true).optional(),
       hostPublicKey: sshPublicKey,
       hostKeyFingerprint: sshFingerprint,
       observedAt: z.string().datetime({ offset: true }),

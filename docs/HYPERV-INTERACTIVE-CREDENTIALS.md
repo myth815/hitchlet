@@ -4,14 +4,15 @@ This supplements the existing Hyper-V console and SSH access. The account is the
 clone's existing `workspace`; its existing group membership is unchanged. No new
 user, autologon, RDP listener, host credential or template change is introduced.
 
-## Candidate and activation boundary
+## Availability
 
-`HITCHLET_CONSOLE_PASSWORDS` defaults to `false`. A prepare request while disabled
-does not reserve an intent, generate material or contact the guest. This source
-candidate has only controlled runner, SQLite, encrypted-store, SDK/HTTP and local
-mTLS coverage. It has not changed a Windows password or established interactive
-login, native DPAPI or GUI acceptance. Deploying code does not authorize enabling
-this option or setting a clone password: those are separate operational actions.
+By default, Windows leases with Runtime-managed workspace accounts can prepare
+a console password. The authenticated bootstrap receipt is the source of this
+capability. An explicit `HITCHLET_CONSOLE_PASSWORDS=false` disables preparation.
+Use `true` for deployments that also manage credentials for preconfigured guests.
+The owner can check `canPrepare` on an unprepared credential before requesting a
+password. Console access and an issued password do not establish desktop readiness.
+The first sign-in may still require Windows setup.
 
 The controller, contracts, SDK and Hyper-V Runtime must be paired. The Runtime
 reuses its existing authenticated controller transport and protected PowerShell

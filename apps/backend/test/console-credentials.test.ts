@@ -23,7 +23,7 @@ const identity = {
   controlVersion: 1,
   purpose: "tenant",
 };
-function fixture(enabled = true) {
+function fixture(enabled: boolean | "managed" = true) {
   const db = new DatabaseSync(":memory:");
   databases.push(db);
   const startedAt = Date.now();
@@ -157,11 +157,12 @@ function fixture(enabled = true) {
       ),
   };
 }
-it("defaults disabled: preparation performs no ledger, secret or native work", async () => {
-  expect(
-    loadConfig({ DATA_DIR: "/synthetic" }).HITCHLET_CONSOLE_PASSWORDS,
-  ).toBe(false);
-  const f = fixture(false);
+it("by default an unproven account cannot reserve a console password", async () => {
+  const defaultMode = loadConfig({
+    DATA_DIR: "/synthetic",
+  }).HITCHLET_CONSOLE_PASSWORDS;
+  expect(defaultMode).toBe("managed");
+  const f = fixture(defaultMode);
   await expect(
     f.service.prepare("owner", "ticket", 1, "key"),
   ).rejects.toMatchObject({ code: "console_credentials_disabled" });
@@ -170,6 +171,54 @@ it("defaults disabled: preparation performs no ledger, secret or native work", a
   );
   expect(f.creates).toBe(0);
   expect(f.calls).toEqual([]);
+});
+it("allows only the owner of the managed allocation to prepare its default console credential", async () => {
+  const f = fixture("managed");
+  f.db
+    .prepare("UPDATE allocations SET actual_resources_json=?")
+    .run(JSON.stringify({ receipt: { managedConsole: true } }));
+  expect(await f.service.read("owner", "ticket", 1)).toMatchObject({
+    status: "not_prepared",
+    canPrepare: true,
+  });
+  expect(await f.service.read("owner", "ticket", 2)).not.toHaveProperty(
+    "canPrepare",
+  );
+  await expect(
+    f.service.prepare("other", "ticket", 1, "wrong"),
+  ).rejects.toThrow();
+  await expect(
+    f.service.prepare("owner", "ticket", 2, "wrong"),
+  ).rejects.toThrow();
+  expect(f.creates).toBe(0);
+  const issued = await f.service.prepare("owner", "ticket", 1, "right");
+  expect(issued).toMatchObject({
+    status: "ready",
+    authentication: { username: "workspace" },
+  });
+  expect(f.calls[0]!.mode).toBe("prepare");
+  f.release();
+  await f.service.cleanup();
+  expect(f.material.size).toBe(0);
+  expect(await f.service.read("owner", "ticket", 1)).toMatchObject({
+    status: "destroyed",
+  });
+});
+it("respects an explicit installation opt-out even for a managed account", async () => {
+  const f = fixture(
+    loadConfig({ DATA_DIR: "/synthetic", HITCHLET_CONSOLE_PASSWORDS: "false" })
+      .HITCHLET_CONSOLE_PASSWORDS,
+  );
+  f.db
+    .prepare("UPDATE allocations SET actual_resources_json=?")
+    .run(JSON.stringify({ receipt: { managedConsole: true } }));
+  expect(await f.service.read("owner", "ticket", 1)).not.toHaveProperty(
+    "canPrepare",
+  );
+  await expect(
+    f.service.prepare("owner", "ticket", 1, "key"),
+  ).rejects.toMatchObject({ code: "console_credentials_disabled" });
+  expect(f.creates).toBe(0);
 });
 it("lease generations retain one reference and nonce across restarts and different retry keys", async () => {
   const f = fixture();

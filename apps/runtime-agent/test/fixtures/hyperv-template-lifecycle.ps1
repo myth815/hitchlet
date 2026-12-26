@@ -132,6 +132,40 @@ function Start-VM($VM){$script:startCount++;$VM.State='Running'}
 function Stop-VM($VM,[switch]$TurnOff,[switch]$Confirm){$VM.State='Off'}
 function Remove-VM($VM,[switch]$Force,[switch]$Confirm){$script:registered=$null}
 
+. (Join-Path $PSScriptRoot '../../src/drivers/hyperv-windows-first-boot.ps1')
+$r | Add-Member -NotePropertyName windowsFirstBoot -NotePropertyValue $true
+$script:mounts=@()
+function Get-VMFirmware($VM) {
+    # Data comes before the OS and a separate tool disk is listed too.
+    $order=foreach($slot in (1,2,0,3)){[pscustomobject]@{Device=$script:devices[$slot]}}
+    [pscustomobject]@{BootOrder=$order}
+}
+function Mount-VHD([string]$Path,[switch]$ReadOnly,[switch]$NoDriveLetter,[switch]$Passthru) {
+    $script:mounted=Split-Path -Leaf $Path
+    $script:mounts+=($script:mounted+':'+[bool]$ReadOnly)
+    Check ($ReadOnly -or $script:mounted -eq 'os.vhdx') 'Data disk mounted writable'
+    [pscustomobject]@{Number=7}
+}
+function Dismount-VHD([string]$Path){$script:mounted=$null}
+function Get-Disk { process { $_ } }
+function Get-Partition($DiskNumber){[pscustomobject]@{Type='Basic';DiskNumber=$DiskNumber}}
+function Add-PartitionAccessPath($InputObject,$AccessPath) {
+    if($script:mounted -eq 'os.vhdx'){
+        $dir=Join-Path $AccessPath 'Windows\Setup\State'
+        [void][IO.Directory]::CreateDirectory($dir)
+        [IO.File]::WriteAllText((Join-Path $dir 'State.ini'),'ImageState=IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE')
+    }
+}
+function Remove-PartitionAccessPath($InputObject,$AccessPath) {
+    $os=Join-Path $AccessPath 'Windows'
+    if(Test-Path -LiteralPath $os){
+        $answer=Join-Path $os 'Panther\Unattend\Unattend.xml'
+        if(Test-Path $answer){$script:answer=[xml](Get-Content -LiteralPath $answer -Raw)}
+        Remove-Item -LiteralPath $os -Recurse -Force
+    }
+}
+function Get-WinSystemLocale {[pscustomobject]@{Name='en-US'}}
+
 # Exercise both an interrupted allocation being returned and an interrupted
 # allocation retrying its exact native VM before completing startup.
 foreach($finish in @($false,$true)){
@@ -148,6 +182,10 @@ foreach($finish in @($false,$true)){
         $r.action='configure'
         . $actions['$r.action -eq ''configure''']
         Check (!(Test-Path -LiteralPath (Join-Path $directory 'import-source')) -and !(Test-Path -LiteralPath (Join-Path $directory 'import-disks'))) 'Import-only disks still present'
+        Check (($script:mounts -join ',') -eq 'work.vhdx:True,user.vhdx:True,os.vhdx:True,os.vhdx:False') 'Should inspect only owned template disks and write only the Windows volume'
+        $names=@($script:answer.unattend.settings.component.UserAccounts.LocalAccounts.LocalAccount.Name)
+        Check (($names -join ',') -eq 'HitchletBoot,workspace') 'No managed workspace in the answer'
+        Check (Test-Path -LiteralPath (Join-Path $directory '.hitchlet-guest.xml')) 'Missing protected credential'
         Check ($script:devices.Count -eq 4) 'Expected OS, workspace, profile and tool drives'
         for($slot=0;$slot -lt $parents.Count;$slot++){
             $disk=$script:devices[$slot]
@@ -163,6 +201,7 @@ foreach($finish in @($false,$true)){
         Add-TestDisk $toolCheckpoint 4TB $tool.Path
         $tool.Path=$toolCheckpoint
         . $actions['$r.action -eq ''configure''']
+        Check ($script:mounts.Count -eq 4) 'Repeated configure rewrote the initial credentials'
         Check ($tool.Path -eq $toolCheckpoint) 'Reconfiguration replaced the original tool checkpoint'
         $r.action='start'
         . $actions['$r.action -eq ''start''']

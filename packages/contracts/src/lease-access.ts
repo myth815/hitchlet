@@ -32,6 +32,8 @@ export interface LeaseAccessContext {
   readonly leaseVersion: number;
   /** Execution backend selected for this Lease. */
   readonly executionMode: string | null;
+  /** Proven by the original Runtime receipt for this allocation generation. */
+  readonly managedConsole?: true;
   /** Reference to encrypted access material, when present. */
   readonly accessSecretRef: string | null;
   /** Current facts required by the shared accessibility rule. */

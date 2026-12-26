@@ -551,6 +551,11 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       throw Error("Hyper-V endpoint changed during readiness");
     return {
       ...this.readyReceipt(plan, final),
+      ...(receipt.guestOs === "windows" &&
+      receipt.account === "workspace" &&
+      receipt.managedConsole
+        ? { managedConsole: true }
+        : {}),
       ...(ssh.guestOsRelease ? { guestOsRelease: ssh.guestOsRelease } : {}),
       access: {
         ...endpoint,

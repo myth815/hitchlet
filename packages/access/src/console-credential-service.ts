@@ -15,6 +15,7 @@ import {
   type ConsoleCredentialIntentPort,
 } from "./console-credential.js";
 import { readConsoleLease, type ConsoleLeaseBinding } from "./console-policy.js";
+import { isLeaseAccessible } from "./lease-access.js";
 
 /**
  * Executes the native credential action with its persisted nonce.
@@ -62,7 +63,7 @@ export class ConsoleCredentialService
    * @param secrets - Durable encrypted secret port.
    * @param execute - Native execution port.
    * @param usage - Lease's active-use policy.
-   * @param enabled - Whether this installation offers ephemeral console passwords.
+   * @param enabled - Whether the installation permits issuance for managed accounts, all supported accounts, or none.
    * @param now - Controller clock in Unix milliseconds.
    */
   public constructor(
@@ -72,7 +73,7 @@ export class ConsoleCredentialService
     private readonly secrets: ConsoleCredentialSecrets,
     private readonly execute: ConsoleCredentialExecutor,
     private readonly usage: LeaseUsagePort,
-    private readonly enabled: boolean = false,
+    private readonly enabled: boolean | "managed" = "managed",
     private readonly now: () => number = Date.now,
   )
   {}
@@ -87,10 +88,6 @@ export class ConsoleCredentialService
    */
   public prepare(owner: string, ticket: string, generation: number, key: string): Promise<ConsoleCredentialView>
   {
-    if (!this.enabled)
-    {
-      return Promise.reject(conflict("console_credentials_disabled"));
-    }
     return this.locked(owner, ticket, generation, this.prepareLocked.bind(this, owner, ticket, generation, key));
   }
 
@@ -160,6 +157,10 @@ export class ConsoleCredentialService
   private async prepareLocked(owner: string, ticket: string, generation: number, key: string): Promise<ConsoleCredentialView>
   {
     const lease: ConsoleLeaseBinding = await readConsoleLease(this.leases, owner, ticket, generation, this.now, this.usage);
+    if (!this.canPrepare(lease.managedConsole))
+    {
+      throw conflict("console_credentials_disabled");
+    }
     const hash: string = createHash("sha256").update(JSON.stringify({ ticket, generation })).digest("hex");
     const reservation: ConsoleCredentialIdempotencyReservation = await this.keys.reserve({
       consumerId: owner, scope: "tickets.console.credentials", key, hash, ticketId: ticket, now: this.now(),
@@ -187,6 +188,16 @@ export class ConsoleCredentialService
   }
 
   /**
+   * Applies the same installation policy to capability discovery and issuance.
+   * @param managed - Whether the Runtime provisioned the workspace account.
+   * @returns Whether this account supports password preparation.
+   */
+  private canPrepare(managed: boolean): boolean
+  {
+    return this.enabled === true || (this.enabled === "managed" && managed);
+  }
+
+  /**
    * Reads local recovery state or inspects a previously prepared native credential.
    * @param owner - Owning consumer.
    * @param ticket - Ticket owning the allocation.
@@ -208,7 +219,12 @@ export class ConsoleCredentialService
     };
     if (!intent)
     {
-      return ConsoleCredentialViewSchema.parse({ ...base, status: "not_prepared" });
+      const available: boolean = lease.executionMode === "hyperv" &&
+        this.canPrepare(lease.managedConsole === true) &&
+        isLeaseAccessible(lease.facts, generation, this.now(), this.usage);
+      return ConsoleCredentialViewSchema.parse({
+        ...base, status: "not_prepared", ...(available ? { canPrepare: true } : {}),
+      });
     }
     if (intent.state === "destroyed" || intent.state === "destroying")
     {

@@ -78,25 +78,11 @@ function Clear-WindowsSetupMount {
     [IO.Directory]::Delete($mount)
 }
 
-function Initialize-WindowsClone($vm) {
+function Use-WindowsSystemVolume([string]$path, [bool]$probe) {
     $credential = Join-Path $directory '.hitchlet-guest.xml'
-    $ready = Join-Path $directory '.hitchlet-first-boot'
-    if (Test-Path -LiteralPath $ready) {
-        if (!(Test-Path -LiteralPath $credential)) { throw 'hyperv_guest_credential_missing' }
-        return
-    }
-    $drive = @((Get-VMFirmware -VM $vm).BootOrder | Where-Object { $_.Device.Path -match '\.vhdx$' })
-    if ($drive.Count -ne 1) { throw 'hyperv_windows_boot_disk_ambiguous' }
-    $path = $drive[0].Device.Path
-    if (!(Inside (Join-Path $directory 'disks') $path) -or !(Get-VHD -Path $path).ParentPath) {
-        throw 'hyperv_windows_boot_disk_not_owned'
-    }
-    Assert-NoReparse $path
     $mount = Join-Path $directory 'windows-setup'
-    Clear-WindowsSetupMount
     New-Item -ItemType Directory -Path $mount | Out-Null
-    $prepared = $false
-    $attached = Mount-VHD -Path $path -NoDriveLetter -Passthru
+    $attached = Mount-VHD -Path $path -NoDriveLetter -ReadOnly:$probe -Passthru
     try {
         $disk = $attached | Get-Disk
         $partitions = @(Get-Partition -DiskNumber $disk.Number | Where-Object Type -eq 'Basic')
@@ -108,6 +94,7 @@ function Initialize-WindowsClone($vm) {
                 if ((Get-Content -LiteralPath $state -Raw) -notmatch 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') {
                     throw 'hyperv_windows_image_not_generalized'
                 }
+                if ($probe) { return $true }
                 $answer = Join-Path $mount 'Windows\Panther\Unattend\Unattend.xml'
                 if (!(Test-Path -LiteralPath $credential)) {
                     if (Test-Path -LiteralPath $answer) { throw 'hyperv_windows_existing_answer' }
@@ -125,8 +112,7 @@ function Initialize-WindowsClone($vm) {
                     [IO.File]::WriteAllText("$answer.tmp", $xml, [Text.UTF8Encoding]::new($false))
                     Move-Item -LiteralPath "$answer.tmp" -Destination $answer
                 }
-                $prepared = $true
-                break
+                return $true
             } finally {
                 Remove-PartitionAccessPath -InputObject $partition -AccessPath ($mount + '\')
             }
@@ -135,6 +121,32 @@ function Initialize-WindowsClone($vm) {
         Dismount-VHD -Path $path
         [IO.Directory]::Delete($mount)
     }
-    if (!$prepared) { throw 'hyperv_windows_system_volume_missing' }
+    return $false
+}
+
+function Initialize-WindowsClone($vm) {
+    $credential = Join-Path $directory '.hitchlet-guest.xml'
+    $ready = Join-Path $directory '.hitchlet-first-boot'
+    if (Test-Path -LiteralPath $ready) {
+        if (!(Test-Path -LiteralPath $credential)) { throw 'hyperv_guest_credential_missing' }
+        return
+    }
+    Clear-WindowsSetupMount
+    $children = Join-Path $directory 'disks'
+    $candidates = @(foreach ($entry in (Get-VMFirmware -VM $vm).BootOrder) {
+        $path = $entry.Device.Path
+        if (!$path -or !(Inside $children $path)) { continue }
+        Assert-NoReparse $path
+        if ((Get-VHD -Path $path).ParentPath -in $r.spec.template.parentDisks) { $path }
+    })
+    # Firmware can list the data disks before the system disk. Inspect only
+    # owned template children and never attach a data disk for writing.
+    if ($candidates.Count -gt 1) {
+        $candidates = @(foreach ($path in $candidates) {
+            if (Use-WindowsSystemVolume $path $true) { $path }
+        })
+    }
+    if ($candidates.Count -ne 1) { throw 'hyperv_windows_boot_disk_ambiguous' }
+    if (!(Use-WindowsSystemVolume $candidates[0] $false)) { throw 'hyperv_windows_system_volume_missing' }
     [IO.File]::WriteAllText($ready, $vm.Id.ToString())
 }

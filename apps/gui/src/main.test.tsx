@@ -159,6 +159,7 @@ function publicTicket(value: ReturnType<typeof ticket>) {
 function harness(
   options: {
     initialTicket?: boolean;
+    windowsConsole?: boolean;
     initialPhase?: "ready" | "queued";
     initiallyAuthenticated?: boolean;
     catalogTarget?: boolean;
@@ -538,6 +539,14 @@ function harness(
         latestOperation: null,
         storage: [{ mountPath: "/workspace", mode: "read_write" }],
       };
+      if (options.windowsConsole) {
+        Object.assign(environment, {
+          environmentType: "vm",
+          provider: "hyperv",
+          guestOs: "windows",
+          lease: currentTicket.lease,
+        });
+      }
       if (url.pathname !== "/v1/environments") {
         return response(environment);
       }
@@ -793,6 +802,54 @@ describe("consumer console", () => {
     ).toHaveLength(0);
   });
 
+  it("checks the active Windows lease before offering its workspace credential", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      initialTicket: true,
+      windowsConsole: true,
+    });
+    const base = { ticketId: ids.ticket, generation: 1, expiresAt: at };
+    const get = vi
+      .spyOn(h.client.ticketCapabilities, "getConsoleCredentials")
+      .mockResolvedValueOnce({ ...base, status: "not_prepared" })
+      .mockResolvedValueOnce({
+        ...base,
+        status: "not_prepared",
+        canPrepare: true,
+      });
+    const prepare = vi
+      .spyOn(h.client.ticketCapabilities, "prepareConsoleCredentials")
+      .mockResolvedValue({
+        ...base,
+        status: "ready",
+        authentication: {
+          kind: "ephemeral_password",
+          username: "workspace",
+          password: "a".repeat(48),
+        },
+      });
+    const element = await mount(h.client, "/tickets/" + ids.ticket);
+    expect(get).not.toHaveBeenCalled();
+    await click(element, "查看桌面凭据");
+    expect(element.textContent).toContain("当前租约未提供桌面凭据");
+    expect(prepare).not.toHaveBeenCalled();
+    await act(async () => {
+      history.pushState(null, "", "/tickets");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await act(async () => {
+      history.pushState(null, "", "/tickets/" + ids.ticket);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await click(element, "查看桌面凭据");
+    await click(element, "签发本租约的桌面凭据");
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(
+      element.querySelector("input[aria-label='临时密码']"),
+    ).not.toBeNull();
+    await click(element, "隐藏凭据");
+    expect(element.querySelector("input[aria-label='临时密码']")).toBeNull();
+  });
   it("opens the resource canvas for a restored administrator and retains environment and Ticket links", async () => {
     const h = harness({
       initiallyAuthenticated: true,

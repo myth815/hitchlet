@@ -86,6 +86,7 @@ function environmentStatusTone(
 
 interface TicketEnvironmentSectionProps {
   readonly client: HitchletClient;
+  readonly canAccess?: boolean;
   readonly ticketId: string;
   readonly environmentId: string | null | undefined;
   readonly refreshRevision: number;
@@ -99,6 +100,7 @@ interface TicketEnvironmentSectionProps {
  */
 export function TicketEnvironmentSection({
   client,
+  canAccess,
   ticketId,
   environmentId,
   refreshRevision,
@@ -200,6 +202,7 @@ export function TicketEnvironmentSection({
             ) : null}
           </dl>
           <EnvironmentStorage entry={entry} />
+          {canAccess && <WindowsConsole client={client} entry={entry} />}
         </>
       ) : null}
       {environmentId ? (
@@ -571,6 +574,11 @@ function EnvironmentDetail({
         <h3>存储</h3>
         <EnvironmentStorage entry={entry} />
       </section>
+      {entry.ticketConsumerId === principal.consumerId &&
+        principal.role !== "viewer" &&
+        principal.scopes.includes("tickets:write") && (
+          <WindowsConsole client={client} entry={entry} />
+        )}
       {entry.provider === "docker" &&
       !returned &&
       entry.ticketId &&
@@ -605,6 +613,140 @@ function EnvironmentDetail({
         </section>
       ) : null}
     </article>
+  );
+}
+
+function WindowsConsole({
+  client,
+  entry,
+}: {
+  client: HitchletClient;
+  entry: EnvironmentView;
+}) {
+  if (
+    entry.provider !== "hyperv" ||
+    entry.guestOs !== "windows" ||
+    entry.ticketPhase !== "ready" ||
+    entry.observedState !== "running" ||
+    entry.lease?.state !== "active" ||
+    !entry.lease.claimedAt ||
+    !entry.ticketId
+  )
+    return null;
+  return (
+    <WindowsConsolePanel
+      key={entry.ticketId + ":" + entry.generation}
+      client={client}
+      ticketId={entry.ticketId}
+      generation={entry.generation}
+    />
+  );
+}
+
+function WindowsConsolePanel({
+  client,
+  ticketId,
+  generation,
+}: {
+  client: HitchletClient;
+  ticketId: string;
+  generation: number;
+}) {
+  const [view, setView] =
+    React.useState<
+      Awaited<
+        ReturnType<
+          HitchletClient["ticketCapabilities"]["getConsoleCredentials"]
+        >
+      >
+    >();
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState(false);
+  const [image, setImage] = React.useState<string>();
+  const key = React.useRef<string | undefined>(undefined);
+  async function capture() {
+    setBusy(true);
+    setError(false);
+    try {
+      const result = await client.ticketCapabilities.console(ticketId, {
+        generation,
+        commandId: crypto.randomUUID(),
+        action: { kind: "frame", width: 640, height: 480 },
+      });
+      setImage(result.frame?.dataBase64);
+    } catch {
+      setImage(undefined);
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function read(prepare: boolean) {
+    setBusy(true);
+    setError(false);
+    try {
+      if (prepare) {
+        key.current ??= crypto.randomUUID();
+        setView(
+          await client.ticketCapabilities.prepareConsoleCredentials(
+            ticketId,
+            generation,
+            { idempotencyKey: key.current },
+          ),
+        );
+      } else {
+        setView(
+          await client.ticketCapabilities.getConsoleCredentials(
+            ticketId,
+            generation,
+          ),
+        );
+      }
+    } catch {
+      setView(undefined);
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="workbench-section" aria-label="Windows 控制台">
+      <h3>Windows 控制台</h3>
+      <p>首次登录可能需要完成 Windows 设置。</p>
+      <button disabled={busy} onClick={() => void capture()}>
+        {image ? "刷新控制台画面" : "查看控制台画面"}
+      </button>
+      {image && (
+        <img
+          alt="Windows 控制台当前画面"
+          src={"data:image/png;base64," + image}
+        />
+      )}
+      {view?.authentication ? (
+        <>
+          <p>账号 {view.authentication.username}</p>
+          <input
+            aria-label="临时密码"
+            type="text"
+            autoComplete="off"
+            readOnly
+            value={view.authentication.password}
+          />
+          <button onClick={() => setView(undefined)}>隐藏凭据</button>
+        </>
+      ) : view?.canPrepare ? (
+        <button disabled={busy} onClick={() => void read(true)}>
+          签发本租约的桌面凭据
+        </button>
+      ) : view?.status === "not_prepared" ? (
+        <p>当前租约未提供桌面凭据。</p>
+      ) : (
+        <button disabled={busy} onClick={() => void read(false)}>
+          {view ? "重新检查登录凭据" : "查看桌面凭据"}
+        </button>
+      )}
+      {error ? <p role="alert">无法读取当前租约的控制台信息。</p> : null}
+    </section>
   );
 }
 

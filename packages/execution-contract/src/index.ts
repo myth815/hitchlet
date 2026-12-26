@@ -208,6 +208,8 @@ export type ReadyReceipt = Readonly<{
   mountContractHash: string;
   accessProtocol: "ssh" | "rdp" | "vnc" | "none";
   bootstrapComplete: true;
+  /** The Runtime created this lease's Windows workspace account and can set its login password. */
+  managedConsole?: true;
   offlineLeaseEnforcement: "unsupported";
   /** Guest OS release read over its authenticated readiness channel, when available. */
   guestOsRelease?: string;

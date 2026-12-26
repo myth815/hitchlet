@@ -56,8 +56,8 @@ const ConfigSchema = z
     SIMULATOR_DATA_DIR: z.string().min(1).optional(),
     HITCHLET_CONSOLE_PASSWORDS: z
       .enum(["true", "false"])
-      .default("false")
-      .transform((v) => v === "true"),
+      .optional()
+      .transform((v) => (v === undefined ? "managed" : v === "true")),
     HITCHLET_SECRET_KEY_FILE: z.string().min(1).optional(),
     HITCHLET_ENROLLMENT_ORIGIN: HostEnrollmentOriginSchema.transform(
       (value) => new URL(value).origin,

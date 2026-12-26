@@ -669,7 +669,15 @@ export class HyperVLocalDriver {
           confirmed.vm.state !== "running"
         )
           throw Error("bootstrap_native_readback_changed");
-        m.bootstrapReceipt = receipt;
+        m.bootstrapReceipt = {
+          ...receipt,
+          ...(this.options.windowsFirstBoot &&
+          m.spec.template.parentDisks &&
+          this.options.guestInteractive &&
+          receipt.account === "workspace"
+            ? { managedConsole: true }
+            : {}),
+        };
         m.bootstrapState = "applied";
       } catch (error) {
         m.bootstrapState = "unknown";

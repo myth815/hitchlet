@@ -40,6 +40,7 @@ function key() {
 function fixture(
   os: "windows" | "linux" = "windows",
   purpose: ProvisionPlan["identity"]["purpose"] = "validation",
+  managedConsole = false,
 ) {
   const client = key(),
     host = key();
@@ -152,6 +153,7 @@ function fixture(
       const receipt = hyperVGuestBootstrapReceiptSchema.parse({
         ...fields,
         status: "applied",
+        ...(managedConsole ? { managedConsole: true } : {}),
         hostPublicKey: host.publicKey,
         hostKeyFingerprint: host.fingerprint,
         observedAt: new Date().toISOString(),
@@ -298,6 +300,7 @@ it.each(["windows", "linux"] as const)(
         .digest("hex"),
     );
     const ready = await f.dispatcher.ready(f.plan, f.inventory(objects));
+    expect(ready.managedConsole).toBeUndefined();
     expect(ready).toMatchObject({
       bootstrapComplete: true,
       offlineLeaseEnforcement: "unsupported",
@@ -323,6 +326,12 @@ it.each(["windows", "linux"] as const)(
     expect((await f.dispatcher.inspect(f.cleanup)).presence).toBe("absent");
   },
 );
+it("projects a managed console only from an initialized Windows workspace", async () => {
+  const f = fixture("windows", "tenant", true);
+  const objects = await f.dispatcher.create(f.plan, f.journal);
+  const ready = await f.dispatcher.ready(f.plan, f.inventory(objects));
+  expect(ready.managedConsole).toBe(true);
+});
 it("qualifies and provisions platform Ubuntu only after native VM and Docker identity match", async () => {
   const f = fixture("linux", "infrastructure");
   const platform: ProvisionPlan = {
