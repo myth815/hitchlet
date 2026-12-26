@@ -3848,7 +3848,7 @@ describe("Tart VM ticket ledger integration", () => {
     let savedNetwork: TartNetworkPlan | undefined;
     let networkCleanupReceipt: TartNetworkCleanupReceipt | undefined;
     let cloneCount = 0;
-    let loseFirstBootstrapResponse = true;
+    let loseFirstReconcileResponse = true;
     let cleanupInventoryUnknown = false;
     let cleanupStopUnverified = false;
     let auditInventoryUnknown = false;
@@ -3883,7 +3883,7 @@ describe("Tart VM ticket ledger integration", () => {
         );
       },
       async reconcile(request: TartReconcileRequest): Promise<TartInspection> {
-        savedBootstrap = request.bootstrap ?? savedBootstrap;
+        expect(request.bootstrap).toBeUndefined();
         savedNetwork = request.network;
         if (!observation || observation.presence === "absent") cloneCount++;
         observation = {
@@ -3902,10 +3902,10 @@ describe("Tart VM ticket ledger integration", () => {
           ...(networkCleanupReceipt ? { networkCleanupReceipt } : {}),
           ipAddress: "192.0.2.44",
         };
-        if (request.bootstrap && loseFirstBootstrapResponse) {
-          loseFirstBootstrapResponse = false;
+        if (loseFirstReconcileResponse) {
+          loseFirstReconcileResponse = false;
           throw new Error(
-            "synthetic Tart reconcile response lost after VM and bootstrap intent persisted",
+            "synthetic Tart reconcile response lost after VM creation",
           );
         }
         return structuredClone(observation);
@@ -3914,7 +3914,8 @@ describe("Tart VM ticket ledger integration", () => {
         identity: TartAllocationIdentity,
         request: TartGuestBootstrapRequest,
       ): Promise<TartInspection> {
-        expect(request).toEqual(savedBootstrap);
+        if (savedBootstrap) expect(request).toEqual(savedBootstrap);
+        else savedBootstrap = request;
         const receipt: TartGuestBootstrapReceipt = {
           status: "applied",
           identity,

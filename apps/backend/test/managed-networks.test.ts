@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, expect, it } from "vitest";
 import { openStorage } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
+import { fixtureSeedLogto } from "./fixtures/logto.js";
 import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import { HitchletClient } from "@hitchlet/sdk";
@@ -101,7 +102,11 @@ async function scenario() {
   teardown.push(() => rm(root, { recursive: true, force: true }));
   const storage = await openStorage(join(root, "ledger"));
   teardown.push(() => storage.close());
-  const seeded = await initializeSimulatorLedger(storage);
+  const seeded = await fixtureSeedLogto(
+    storage,
+    root,
+    await initializeSimulatorLedger(storage),
+  );
   const installed = await storage.get<{ installation_id: string }>(
     "SELECT installation_id FROM installations",
   );
@@ -128,6 +133,7 @@ async function scenario() {
       DATA_DIR: root,
       SIMULATOR_DATA_DIR: simulator,
       EXECUTION_MODE: "simulator",
+      HITCHLET_LOGTO_FILE: seeded.logto.configFile,
     }),
     { storage, managedNetworks },
   );

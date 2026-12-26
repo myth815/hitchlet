@@ -5212,6 +5212,7 @@ it("saves, exclusively restores and destroys a project disk through the public T
     DATA_DIR: f.dir,
     LOG_LEVEL: "silent",
     EXECUTION_MODE: "docker",
+    HITCHLET_LOGTO_FILE: f.logtoFile,
     HITCHLET_SECRET_KEY_FILE: join(f.dir, "test-only-config.key"),
   });
   const app = await buildApp(configured, {
