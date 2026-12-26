@@ -43,6 +43,11 @@ import {
   startHyperVInspectionProcess,
   type HyperVInspectionProcess,
 } from "./hyperv-inspection-process.js";
+import {
+  windowsStandbyPreparedSchema,
+  type HyperVStandbyGuest,
+} from "./hyperv-standby-guest.js";
+import { measureHyperV } from "./hyperv-timings.js";
 import { HyperVProvisionInspection } from "./hyperv-provision-inspection.js";
 import {
   type HyperVStandbyLock,
@@ -202,6 +207,8 @@ export class HyperVLocalDriver {
       guestBootstrap?: HyperVGuestBootstrapPort;
       windowsFirstBoot?: boolean;
       windowsStandby?: boolean;
+      standbyGuest?: HyperVStandbyGuest;
+      shutdownSignal?: AbortSignal;
       standbyLock?: HyperVStandbyLock;
       guestInteractive?: import("./hyperv-interactive.js").HyperVGuestInteractivePort;
     },
@@ -209,7 +216,10 @@ export class HyperVLocalDriver {
     this.workRoot = win32.normalize(absolutePath.parse(options.workRoot));
     if (this.workRoot === win32.parse(this.workRoot).root)
       throw Error("Hyper-V work root must be a dedicated directory");
-    this.run = options.run ?? runHyperVNative;
+    this.run =
+      options.run ??
+      ((request, timeout) =>
+        runHyperVNative(request, timeout, options.shutdownSignal));
     if (
       options.startInspectionProcess ||
       (!options.run && process.platform === "win32")
@@ -220,6 +230,7 @@ export class HyperVLocalDriver {
   }
   closeProvisionInspections(): void {
     this.provisionInspection?.closeAll();
+    this.options.standbyGuest?.close();
   }
   async facts() {
     const value = await this.command({
@@ -313,6 +324,7 @@ export class HyperVLocalDriver {
         return this.unknown(identity, "power_target_changed");
       this.fence(m, identity);
       this.provisionInspection?.close(this.owner(identity));
+      if (m.vmId) this.options.standbyGuest?.close(m.vmId);
       const read = async () => {
         const o = await this.observe(identity, m);
         if (
@@ -895,8 +907,16 @@ export class HyperVLocalDriver {
           const ready = await this.standbyRecord(slot);
           // A slot without prepared guest evidence remains available to its
           // original operator for withdrawal. New tenants take the cold path.
-          if (ready && manifestSchema.parse(ready).standby?.hostKeyFingerprint)
+          const standby = ready === null ? null : manifestSchema.parse(ready);
+          if (!standby || !standby.standby?.hostKeyFingerprint) return;
+          if (standby.vmId)
+            this.options.standbyGuest?.claim(standby.vmId, identity);
+          try {
             await rename(slot, this.file(identity));
+          } catch (error) {
+            if (standby.vmId) this.options.standbyGuest?.close(standby.vmId);
+            throw error;
+          }
         });
         m = await this.load(identity);
       }
@@ -1055,6 +1075,7 @@ export class HyperVLocalDriver {
           : this.unknown(identity, "manifest_missing");
       this.fence(m, identity);
       this.provisionInspection?.close(this.owner(identity));
+      if (m.vmId) this.options.standbyGuest?.close(m.vmId);
       if (
         m.phase === "released" &&
         before.presence === "absent" &&
@@ -1529,32 +1550,36 @@ export class HyperVLocalDriver {
             m.consoleCommands
           )
             throw Error("Windows standby must be an unused, running VM");
-          const prepared = z
-            .object({
-              status: z.literal("prepared"),
-              hostKeyFingerprint: z
-                .string()
-                .regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
-            })
-            .strict()
-            .parse(
-              await this.command({
-                ...this.native(identity, m, "standby"),
-                ...(mode === "saved" ? { saveStandby: true } : {}),
-              }),
+          const vmId = view.vm.id;
+          const guest =
+            mode === "running" ? this.options.standbyGuest : undefined;
+          try {
+            const prepared = windowsStandbyPreparedSchema.parse(
+              await this.command(
+                {
+                  ...this.native(identity, m, "standby"),
+                  ...(mode === "saved" ? { saveStandby: true } : {}),
+                },
+                guest?.prepare,
+              ),
             );
-          m.standby = {
-            key: this.owner(identity),
-            mode,
-            hostKeyFingerprint: prepared.hostKeyFingerprint,
-          };
-          await this.store(m);
-          await this.standbyLock(slot, async () => {
-            if (await this.standbyRecord(slot))
-              throw Error("Windows standby changed during preparation");
-            await rename(this.file(identity), slot);
-            await rm(slot + ".preparing");
-          });
+            m.standby = {
+              key: this.owner(identity),
+              mode,
+              hostKeyFingerprint: prepared.hostKeyFingerprint,
+            };
+            await this.store(m);
+            await this.standbyLock(slot, async () => {
+              if (await this.standbyRecord(slot))
+                throw Error("Windows standby changed during preparation");
+              await rename(this.file(identity), slot);
+              guest?.published(vmId, slot);
+              await rm(slot + ".preparing");
+            });
+          } catch (error) {
+            guest?.close(vmId);
+            throw error;
+          }
           return view.vm.id;
         });
       },
@@ -1670,27 +1695,6 @@ export class HyperVLocalDriver {
     return next;
   }
 }
-async function measureHyperV<T>(
-  step: string,
-  target: string,
-  run: () => Promise<T>,
-): Promise<T> {
-  if (process.env.HITCHLET_HYPERV_TIMINGS !== "1") return run();
-  const at = new Date().toISOString();
-  const start = performance.now();
-  try {
-    return await run();
-  } finally {
-    process.stderr.write(
-      JSON.stringify({
-        hypervTiming: step,
-        target,
-        at,
-        ms: Math.round(performance.now() - start),
-      }) + "\n",
-    );
-  }
-}
 
 function bootstrapMatches(
   receipt: HyperVGuestBootstrapReceipt,
@@ -1719,7 +1723,11 @@ function inside(root: string, path: string) {
 }
 
 /** Fixed script + structured stdin. Does not request elevation or configure the host. */
-export const runHyperVNative: HyperVNativeRunner = (request, timeoutMs) => {
+export function runHyperVNative(
+  request: HyperVNativeCommand,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
   if (process.platform !== "win32")
     return Promise.reject(Error("Hyper-V native commands require Windows"));
   return new Promise((resolve, reject) => {
@@ -1728,6 +1736,7 @@ export const runHyperVNative: HyperVNativeRunner = (request, timeoutMs) => {
       hyperVPowerShellProgram(new URL("./hyperv-local.ps1", import.meta.url)),
       {
         timeout: timeoutMs,
+        ...(signal && { signal }),
         maxBuffer: request.action === "console" ? 3 * 1024 * 1024 : 1024 * 1024,
         windowsHide: true,
       },
@@ -1746,4 +1755,4 @@ export const runHyperVNative: HyperVNativeRunner = (request, timeoutMs) => {
     child.stdin?.on("error", () => {});
     child.stdin?.end(JSON.stringify(request));
   });
-};
+}

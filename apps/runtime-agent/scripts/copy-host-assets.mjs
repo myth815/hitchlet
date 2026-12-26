@@ -16,6 +16,7 @@ for (const file of [
   "hyperv-powershell-direct.ps1",
   "hyperv-windows-first-boot.ps1",
   "hyperv-standby-lock.ps1",
+  "hyperv-standby-guest-worker.ps1",
   "hyperv-windows-guest.ps1",
   "hyperv-windows-interactive.ps1",
 ]) {

@@ -7,6 +7,7 @@ import { hyperVAbsolutePathSchema } from "@hitchlet/contracts/internal";
 import {
   HyperVLocalDriver,
   hyperVRequestSchema,
+  windowsAllocationCredential,
   type HyperVNativeRunner,
 } from "./drivers/hyperv.js";
 import type { HyperVGuestBootstrapPort } from "./drivers/hyperv-guest.js";
@@ -17,6 +18,7 @@ import {
   listCachedToolDisks,
 } from "./hyperv-tool-disks.js";
 import { canonical } from "./canonical.js";
+import { HyperVStandbyGuest } from "./drivers/hyperv-standby-guest.js";
 import { HyperVTemplateRegistry } from "./hyperv-templates.js";
 import {
   createPowerShellDirectBootstrap,
@@ -39,6 +41,7 @@ const driverConfig = z.object({
   stateDirectory: localPath,
   workRoot: hyperVAbsolutePathSchema,
   windowsStandby: z.literal(true).optional(),
+  runningStandbyRequestFile: localPath.optional(),
   guestBootstrap: z
     .object({
       kind: z.literal("powershell_direct_windows_v1"),
@@ -48,6 +51,12 @@ const driverConfig = z.object({
     .optional(),
 });
 const nativeConfig = driverConfig.superRefine((c, ctx) => {
+  if (c.runningStandbyRequestFile && (!c.windowsStandby || c.guestBootstrap))
+    ctx.addIssue({
+      code: "custom",
+      message: "Running standby requires allocation-local Windows first boot",
+      path: ["runningStandbyRequestFile"],
+    });
   if (win32.normalize(c.workRoot) === win32.parse(c.workRoot).root)
     ctx.addIssue({
       code: "custom",
@@ -178,12 +187,18 @@ async function createHyperVLocalRuntime(
     guestBootstrap?: HyperVGuestBootstrapPort;
     guestInteractive?: import("./drivers/hyperv-interactive.js").HyperVGuestInteractivePort;
   } = {},
+  serve = false,
 ) {
   const config = nativeConfig.parse(raw);
   const namespaceId = await readHyperVNamespace(
     config,
     dependencies.inspectRoot,
   );
+  const shutdown = new AbortController();
+  const standbyGuest =
+    serve && config.runningStandbyRequestFile && !dependencies.guestBootstrap
+      ? new HyperVStandbyGuest(shutdown.signal)
+      : undefined;
   const credentialFile =
     config.guestBootstrap?.credentialFile ??
     ((identity: import("@hitchlet/contracts/internal").VmAllocationIdentity) =>
@@ -211,16 +226,77 @@ async function createHyperVLocalRuntime(
     ...(dependencies.nativeRunner ? { run: dependencies.nativeRunner } : {}),
     windowsFirstBoot: !config.guestBootstrap && !dependencies.guestBootstrap,
     windowsStandby: config.windowsStandby === true,
+    ...(standbyGuest && { standbyGuest, shutdownSignal: shutdown.signal }),
     guestBootstrap:
       dependencies.guestBootstrap ??
-      createPowerShellDirectBootstrap({ credentialFile }),
+      createPowerShellDirectBootstrap({
+        credentialFile,
+        ...(standbyGuest && { run: standbyGuest.run }),
+      }),
     guestInteractive:
       dependencies.guestInteractive ??
       createPowerShellDirectInteractiveAccess({ credentialFile }),
   });
   const journal = new FileJournal(join(config.stateDirectory, "journal.json"));
   await journal.initialize();
-  return { config, driver, journal, namespaceId, templates };
+  return {
+    config,
+    driver,
+    journal,
+    namespaceId,
+    templates,
+    closeNativeWork() {
+      shutdown.abort();
+      driver.closeProvisionInspections();
+    },
+  };
+}
+
+function prepareConfiguredStandby(
+  runtime: Awaited<ReturnType<typeof createHyperVLocalRuntime>>,
+): void {
+  const file = runtime.config.runningStandbyRequestFile;
+  if (!file) return;
+  void prepare(file).catch(() => {
+    process.stderr.write(
+      "Configured Windows running standby was not prepared\n",
+    );
+  });
+  async function prepare(requestFile: string): Promise<void> {
+    const request = await readStandbyRequest(requestFile, runtime.config);
+    // If this same startup request has already made a VM, its independent
+    // credential stays in the owned directory through atomic tenant transfer.
+    // Reboot must not recreate the original infrastructure identity meanwhile.
+    try {
+      await stat(
+        windowsAllocationCredential(runtime.config.workRoot, request.identity),
+      );
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const id = await runtime.driver.prepareStandby(request, "running");
+    // stderr is diagnostic-only, including for the device's stdio transport.
+    process.stderr.write(JSON.stringify({ hypervRunningStandby: id }) + "\n");
+  }
+}
+
+async function readStandbyRequest(
+  file: string,
+  config: Pick<
+    z.infer<typeof nativeConfig>,
+    "installationId" | "runtimeIdentityId"
+  >,
+) {
+  const request = hyperVRequestSchema.parse(
+    JSON.parse(await readFile(file, "utf8")),
+  );
+  if (
+    request.identity.installationId !== config.installationId ||
+    request.identity.runtimeIdentityId !== config.runtimeIdentityId
+  )
+    throw Error("Standby request is outside the configured Runtime");
+  return request;
 }
 
 export async function createHyperVRuntimeApplication(
@@ -228,14 +304,14 @@ export async function createHyperVRuntimeApplication(
   dependencies: Parameters<typeof createHyperVLocalRuntime>[1] = {},
 ) {
   const config = parseHyperVRuntimeConfig(raw);
-  const runtime = await createHyperVLocalRuntime(config, dependencies);
+  const runtime = await createHyperVLocalRuntime(config, dependencies, true);
   const server = await createHyperVRuntimeServer(
     { ...config, nativeRuntimeNamespaceId: runtime.namespaceId },
     runtime.driver,
     runtime.journal,
     runtime.templates,
   );
-  server.once("close", () => runtime.driver.closeProvisionInspections());
+  server.once("close", runtime.closeNativeWork);
   return { ...runtime, config, server };
 }
 const cliCommand = z.union([
@@ -269,14 +345,7 @@ async function start(command: z.infer<typeof cliCommand>) {
     command[0] === "--discard-windows-standby"
   ) {
     const { config, driver } = await createHyperVLocalRuntime(raw);
-    const request = hyperVRequestSchema.parse(
-      JSON.parse(await readFile(command[1], "utf8")),
-    );
-    if (
-      request.identity.installationId !== config.installationId ||
-      request.identity.runtimeIdentityId !== config.runtimeIdentityId
-    )
-      throw Error("Standby request is outside the configured Runtime");
+    const request = await readStandbyRequest(command[1], config);
     if (command[0] === "--discard-windows-standby") {
       await driver.discardStandby(request);
       process.stdout.write("absent\n");
@@ -319,7 +388,8 @@ async function start(command: z.infer<typeof cliCommand>) {
     return;
   }
   if (command[0] === "--stdio") {
-    const runtime = await createHyperVLocalRuntime(raw);
+    const runtime = await createHyperVLocalRuntime(raw, {}, true);
+    prepareConfiguredStandby(runtime);
     const lifetime = new AbortController();
     const operations = createHyperVRuntimeOperations(
       { ...runtime.config, nativeRuntimeNamespaceId: runtime.namespaceId },
@@ -337,7 +407,7 @@ async function start(command: z.infer<typeof cliCommand>) {
       process.stdout,
       () => {
         lifetime.abort();
-        runtime.driver.closeProvisionInspections();
+        runtime.closeNativeWork();
       },
     );
   }
@@ -350,10 +420,12 @@ async function start(command: z.infer<typeof cliCommand>) {
   process.stdout.write(
     `Hitchlet Hyper-V Runtime Agent listening on ${address.address}:${address.port}\n`,
   );
+  prepareConfiguredStandby(app);
   let closing = false;
   const close = () => {
     if (closing) return;
     closing = true;
+    app.closeNativeWork();
     app.server.close(() => {
       process.exitCode = 0;
     });

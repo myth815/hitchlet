@@ -1,6 +1,6 @@
 # Internal fixed native actions. JSON stdin contains VM ownership/spec or bounded console input.
 # This file never enables Hyper-V, changes a host switch/firewall or creates host accounts.
-param([object]$Request)
+param([object]$Request,[scriptblock]$CallStandbyGuest)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 if($null -eq $Request){
@@ -355,7 +355,10 @@ if($r.action -eq 'standby'){
  $until=[datetime]::UtcNow.AddMinutes(5)
  do {
   try {
-   $result=@(Invoke-Command -VMId $vm.Id -Credential $credential -ErrorAction Stop -ScriptBlock $guestProgram -ArgumentList @('standby',$standbyRequest,30000,'','',$true,''))
+   $arguments=@('standby',$standbyRequest,30000,'','',$true,'')
+   $result=if($CallStandbyGuest){@(& $CallStandbyGuest $vm.Id $credential $guestProgram $arguments)}
+      else{@(Invoke-Command -VMId $vm.Id -Credential $credential -ErrorAction Stop -ScriptBlock $guestProgram -ArgumentList $arguments)}
+   $result=@($result)
    if($result.Count -ne 1 -or $result[0] -isnot [string]){throw 'hyperv_standby_guest_response_invalid'}
    $prepared=$result[0]|ConvertFrom-Json
   } catch {$prepared=$null}
@@ -367,7 +370,7 @@ if($r.action -eq 'standby'){
  if($r.saveStandby){Save-VM -VM $vm -ErrorAction Stop
   if((Get-VM -Id $vm.Id).State -ne 'Saved'){throw 'hyperv_standby_save_unconfirmed'}
  }
- @{status='prepared';hostKeyFingerprint=$prepared.hostKeyFingerprint}|ConvertTo-Json -Compress;exit
+ @{status='prepared';hostKeyFingerprint=$prepared.hostKeyFingerprint}|ConvertTo-Json -Compress;return
 }
 if($r.action -eq 'start'){
  $vm=Find-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
