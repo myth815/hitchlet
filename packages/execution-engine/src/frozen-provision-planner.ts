@@ -1,3 +1,4 @@
+import { engineProjectDiskSchema, type EngineProjectDisk } from "@hitchlet/contracts/internal";
 import { EngineStorageRevisionSchema, type EngineStorageRevision } from "@hitchlet/contracts/admin";
 import {
   AcceptedAcquireRequestSchema,
@@ -134,6 +135,19 @@ export class FrozenProvisionPlanner
     const engineStorage: EngineStorageRevision | undefined = EngineStorageRevisionSchema.optional().parse(
       objectValue(frozen.engineStorage ?? {})[inputs.nodeId],
     );
+    const workspace: Record<string, unknown> | undefined = frozen.workspace === undefined ? undefined : objectValue(frozen.workspace);
+    const retainedProjectStorage: EngineStorageRevision | undefined = EngineStorageRevisionSchema.optional().parse(workspace?.retainedStorage);
+    if (retainedProjectStorage && workspace?.retainedRuntimeId !== inputs.runtimeIdentityId)
+    {
+      throw new Error("Saved workspace belongs to another runtime");
+    }
+    const projectDisk: EngineProjectDisk | undefined = workspace === undefined ? undefined : engineProjectDiskSchema.parse({
+      id: workspace.id,
+      consumerId: workspace.consumerId,
+      base: { version: workspace.versionId, directory: objectValue(workspace.bases)[inputs.nodeId] },
+      source: retainedProjectStorage ? "saved" : "new",
+      disposition: inputs.workspaceDisposition ?? (retainedProjectStorage ? "save" : "discard"),
+    });
     const network: Record<string, unknown> = objectValue(frozen.network);
     const storage: Record<string, unknown>[] = Array.isArray(frozen.storage)
       ? frozen.storage.map(objectValue)
@@ -170,6 +184,8 @@ export class FrozenProvisionPlanner
       plan: {
         deadlineMs: op.deadlineMs,
         ...(engineStorage ? { engineStorage } : {}),
+        ...(projectDisk ? { projectDisk } : {}),
+        ...(retainedProjectStorage ? { retainedProjectStorage } : {}),
         runtimeConfig: {
           ...frozenConfig,
           ...(startupTools?.length ? { runtimeProfile, requestedStartupTools: startupTools } : {}),

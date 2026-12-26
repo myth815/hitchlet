@@ -34,24 +34,24 @@ it("initializes the complete current schema directly in an empty directory", asy
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
       ),
-    ).toEqual({ count: 66n });
+    ).toEqual({ count: 67n });
     expect(
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL",
       ),
-    ).toEqual({ count: 44n });
+    ).toEqual({ count: 45n });
     expect(
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='trigger'",
       ),
-    ).toEqual({ count: 43n });
+    ).toEqual({ count: 44n });
     expect(
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='view'",
       ),
     ).toEqual({ count: 1n });
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 3n,
+      user_version: 4n,
     });
     expect(await storage.all("SELECT * FROM system_maintenance")).toEqual([
       {
@@ -115,7 +115,7 @@ it("adds the storage selection to the original ledger without rewriting existing
 
     const storage = await keep(await openStorage(dir));
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 3n,
+      user_version: 4n,
     });
     expect(
       await storage.all(

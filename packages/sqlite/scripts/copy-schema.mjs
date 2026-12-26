@@ -8,3 +8,8 @@ await copyFile(
   resolve("src/managed-networks.sql"),
   resolve("dist/managed-networks.sql"),
 );
+
+await copyFile(
+  resolve("src/project-workspaces.sql"),
+  resolve("dist/project-workspaces.sql"),
+);

@@ -24,6 +24,31 @@ export const engineWorkspaceOwnerSchema = z
     contractHash: z.string().min(1).max(200),
   })
   .strict();
+const overlayPath = z
+  .string()
+  .startsWith("/")
+  .refine(
+    (path) =>
+      !/[:,\\\u0000\r\n]/u.test(path) &&
+      !path.split("/").some((part) => part === "." || part === ".."),
+  );
+
+export const engineProjectDiskSchema = z
+  .object({
+    id: z.uuid(),
+    consumerId: z.uuid(),
+    base: z
+      .object({
+        version: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+        directory: overlayPath,
+      })
+      .strict(),
+    source: z.enum(["new", "saved"]),
+    disposition: z.enum(["save", "discard"]),
+  })
+  .strict();
+export type EngineProjectDisk = z.infer<typeof engineProjectDiskSchema>;
+
 export const runtimeEngineWorkspaceRequestSchema = z.discriminatedUnion(
   "action",
   [
@@ -40,6 +65,7 @@ export const runtimeEngineWorkspaceRequestSchema = z.discriminatedUnion(
         action: z.enum(["inspect", "prepare", "remove"]),
         storage: boundEngineStorage,
         owner: engineWorkspaceOwnerSchema,
+        project: engineProjectDiskSchema.optional(),
       })
       .strict(),
   ],
@@ -87,4 +113,37 @@ export function engineWorkspaceDirectory(
     name +
     "/data"
   );
+}
+
+/** Paths and mount options owned by the Docker Engine workspace adapter. */
+export function dockerProjectWorkspace(
+  root: string,
+  runtimeId: string,
+  name: string,
+  project: EngineProjectDisk,
+) {
+  const allocation = engineWorkspaceDirectory(root, runtimeId, name).slice(
+    0,
+    -"/data".length,
+  );
+  const runtime = allocation.slice(0, -(name.length + 1));
+  const retained = runtime + "/.projects/" + project.id;
+  const upper = overlayPath.parse(retained + "/upper");
+  const work = overlayPath.parse(allocation + "/work");
+  return {
+    retained,
+    upper,
+    work,
+    options: {
+      type: "overlay",
+      device: "overlay",
+      o:
+        "lowerdir=" +
+        overlayPath.parse(project.base.directory) +
+        ",upperdir=" +
+        upper +
+        ",workdir=" +
+        work,
+    },
+  };
 }

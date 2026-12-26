@@ -7,6 +7,7 @@ import { RuntimeStorageFacts } from "./storage.js";
 import { ToolPackIdSchema } from "@hitchlet/contracts";
 import { managedCliSchema, RuntimeToolPacks } from "./tool-packs.js";
 import { toolRegistrySchema, ToolRegistry } from "./tool-registry.js";
+import { stageProjectMother } from "./stage-project-mother.js";
 import { toolCachePolicySchema } from "./tool-cache.js";
 import { localToolLaunchPlanSchema } from "./local-tool-session.js";
 import { readFile } from "node:fs/promises";
@@ -79,6 +80,26 @@ async function start(): Promise<void> {
   const parsed = configSchema.parse(
     JSON.parse(await readFile(configPath, "utf8")),
   );
+  if (process.argv[2] === "stage-project-mother") {
+    const [repository, manifestDigest, root] = process.argv.slice(3);
+    if (
+      !repository ||
+      !manifestDigest ||
+      !root ||
+      process.argv.length !== 6 ||
+      !parsed.toolPacks?.registry
+    )
+      throw new Error(
+        "stage-project-mother requires a Registry, repository, manifest digest and cache root",
+      );
+    const result = await stageProjectMother(
+      new ToolRegistry(parsed.toolPacks.registry),
+      { repository, manifestDigest },
+      root,
+    );
+    process.stdout.write(JSON.stringify(result) + "\n");
+    return;
+  }
   const engine = new LocalEngine({
     dockerHost: parsed.dockerHost,
     nativeEngineId: parsed.nativeEngineId,

@@ -70,6 +70,9 @@ export interface ConsumerAcquireReceipt extends AcquireReceipt {
 export interface ConsumerTicketEndRequest {
   /** Consent to end usage and reclaim any resulting temporary resources. */
   readonly desiredState: "closed";
+  readonly workspace?:
+    | import("./project-workspace.js").WorkspaceDisposition
+    | undefined;
 }
 
 /** Information needed to repeat one consumer write. */
@@ -110,6 +113,14 @@ export interface ConsumerTicketWriteOptions<
   readonly idempotencyKey?: string;
   /** Save the original write before the SDK sends the request. */
   readonly onPrepared?: (command: Command) => Promise<void>;
+}
+
+export interface ConsumerTicketEndOptions
+  extends ConsumerTicketWriteOptions<PreparedConsumerEndCommand> {
+  /** Preserve or delete the mounted project workspace on return. */
+  readonly workspace?:
+    | import("./project-workspace.js").WorkspaceDisposition
+    | undefined;
 }
 
 /** A consumer applies, follows the same Ticket, and may end it early. */
@@ -158,7 +169,7 @@ export interface TicketClient {
    */
   end(
     ticketId: Id,
-    options?: ConsumerTicketWriteOptions<PreparedConsumerEndCommand>,
+    options?: ConsumerTicketEndOptions,
   ): Promise<ConsumerTicketView>;
 
   /**

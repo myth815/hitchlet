@@ -5,10 +5,10 @@ import type {
   ConsumerTicketSummary,
   ConsumerTicketView,
   ConsumerTicketWriteOptions,
+  ConsumerTicketEndOptions,
   CursorPage,
   Id,
   PreparedConsumerAcquireCommand,
-  PreparedConsumerEndCommand,
   TicketClient,
   TicketListQuery,
 } from "@hitchlet/contracts/public";
@@ -88,7 +88,7 @@ export class ConsumerTickets implements TicketClient {
    */
   public async end(
     ticketId: Id,
-    options: ConsumerTicketWriteOptions<PreparedConsumerEndCommand> = {},
+    options: ConsumerTicketEndOptions = {},
   ): Promise<ConsumerTicketView> {
     return this.resource.end(ticketId, options);
   }

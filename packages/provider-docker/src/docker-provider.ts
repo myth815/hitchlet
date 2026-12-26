@@ -34,6 +34,7 @@ import type {
 import {
   RuntimeToolPackKind,
   engineWorkspaceDirectory,
+  dockerProjectWorkspace,
   memoryExpansionEvidenceSchema,
   runtimeMemberLinkSchema,
   runtimeToolRoot,
@@ -236,9 +237,10 @@ export class DockerEngineProvider implements ExecutionPort {
     runtime?: RuntimeAccess,
     checkEngineStorage = false,
   ): Promise<void> {
-    if (checkEngineStorage && plan.engineStorage?.backingId) {
+    const workspaceStorage = plan.retainedProjectStorage ?? plan.engineStorage;
+    if (checkEngineStorage && workspaceStorage?.backingId) {
       const access = runtime ?? (await this.runtime(plan, true));
-      const storage = plan.engineStorage;
+      const storage = workspaceStorage;
       const result = await this.engineWorkspace(
         access,
         {
@@ -257,7 +259,7 @@ export class DockerEngineProvider implements ExecutionPort {
         throw new Error("engine_storage_capacity_unavailable");
     }
     const verifyImageStore =
-      checkEngineStorage && plan.engineStorage && !plan.engineStorage.backingId;
+      checkEngineStorage && workspaceStorage && !workspaceStorage.backingId;
     if (!plan.resolved.mounts.length && !verifyImageStore) return;
     const fresh = await this.readMounts(
       plan,
@@ -295,13 +297,19 @@ export class DockerEngineProvider implements ExecutionPort {
     return runtime.engineWorkspace(request, signal);
   }
 
+  private workspaceStorage(plan: ProvisionPlan, name: string) {
+    return name.endsWith("-workspace") && plan.projectDisk
+      ? (plan.retainedProjectStorage ?? plan.engineStorage)
+      : plan.engineStorage;
+  }
+
   private async workspaceAction(
     plan: ProvisionPlan,
     runtime: RuntimeAccess,
     action: "inspect" | "prepare" | "remove",
     name: string,
   ) {
-    const storage = plan.engineStorage;
+    const storage = this.workspaceStorage(plan, name);
     if (!storage?.backingId) return false;
     const result = await this.engineWorkspace(
       runtime,
@@ -315,6 +323,9 @@ export class DockerEngineProvider implements ExecutionPort {
           generation: plan.identity.generation,
           contractHash: plan.resolved.contractHash,
         },
+        ...(name.endsWith("-workspace") && plan.projectDisk
+          ? { project: plan.projectDisk }
+          : {}),
       },
       plan.cleanupAuthorization?.liveClaim?.signal ??
         plan.observationClaim?.signal,
@@ -329,8 +340,18 @@ export class DockerEngineProvider implements ExecutionPort {
   }
 
   private workspaceVolumeOptions(plan: ProvisionPlan, name: string) {
-    const storage = plan.engineStorage;
+    const storage = this.workspaceStorage(plan, name);
+    const project = name.endsWith("-workspace") ? plan.projectDisk : undefined;
+    if (project && !storage?.backingId)
+      throw new Error("Project disk requires a frozen Engine storage backing");
     if (!storage?.backingId) return undefined;
+    if (project)
+      return dockerProjectWorkspace(
+        storage.path,
+        plan.identity.runtimeIdentityId,
+        name,
+        project,
+      ).options;
     return {
       type: "none",
       o: "bind",
@@ -736,6 +757,9 @@ export class DockerEngineProvider implements ExecutionPort {
                   Source: volumeName,
                   Target: "/workspace",
                   ReadOnly: false,
+                  ...(plan.projectDisk
+                    ? { VolumeOptions: { NoCopy: true } }
+                    : {}),
                 },
               ],
             },
@@ -1772,7 +1796,10 @@ export class DockerEngineProvider implements ExecutionPort {
           );
         }
       }
-      if (plan.engineStorage?.backingId) {
+      if (
+        plan.engineStorage?.backingId ||
+        plan.retainedProjectStorage?.backingId
+      ) {
         const paths = plan.containerGroup
           ? ["workspace", "gateway-state"]
           : ["workspace"];

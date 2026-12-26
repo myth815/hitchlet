@@ -1,3 +1,4 @@
+import type { ProjectWorkspaces } from "../manage-workspace/project-workspaces.js";
 import type { ManagedNetworks } from "../manage-network/managed-networks.js";
 import {
   AuthorizedCatalogSchema,
@@ -42,6 +43,7 @@ interface ManagementDependencies {
   readonly writes: ManagementWriteStore;
   readonly preview: TicketApplication["preview"];
   readonly managedNetworks?: Pick<ManagedNetworks, "list" | "close">;
+  readonly workspaces?: Pick<ProjectWorkspaces, "catalog">;
   readonly ticket: (id: string) => Promise<TicketView | null>;
   readonly recovery: OperationRetryStore;
   readonly machines: () => Promise<readonly MachineDependencyView[]>;
@@ -58,13 +60,17 @@ export class ManagementService {
   async catalog(consumerId: string) {
     const { reads } = this.dependencies;
     const { authorization, quota } = await reads.scope(consumerId);
-    const [artifacts, networks, storage, nodes, managedNetworks] =
+    const [artifacts, networks, storage, nodes, managedNetworks, workspaces] =
       await Promise.all([
         reads.versions(),
         reads.networkProfiles(),
         reads.storageProfiles(),
         reads.nodes(),
         this.dependencies.managedNetworks?.list(consumerId),
+        this.dependencies.workspaces?.catalog(
+          consumerId,
+          authorization.nodeIds,
+        ),
       ]);
     const versions = new Map<string, AuthorizedCatalog["versions"][number]>();
     for (const fact of artifacts) {
@@ -98,6 +104,7 @@ export class ManagementService {
         permits(authorization.networkProfileIds, profile.id),
       ),
       ...(managedNetworks === undefined ? {} : { managedNetworks }),
+      ...(workspaces === undefined ? {} : { workspaces }),
       storage: storage.filter((profile) =>
         permits(authorization.storageProfileIds, profile.id),
       ),

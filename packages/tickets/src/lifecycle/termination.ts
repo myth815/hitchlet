@@ -75,7 +75,7 @@ export class ReturnEnvironment implements TicketEndOperations
     {
         return this.commands.idempotent(
             { ...input, scope: "tickets.end" },
-            this.endPreparedConsumerTicket.bind(this),
+            this.endPreparedConsumerTicket.bind(this, input.body.workspace),
         );
     }
 
@@ -117,12 +117,20 @@ export class ReturnEnvironment implements TicketEndOperations
 
     /**
      * Passes the original command receipt to the termination transaction.
-     * @param _ticket - Ticket read by the journal before preparing the command.
+     * @param workspace - Requested disposition for the attached work disk.
+     * @param ticket - Ticket read by the journal before preparing the command.
      * @param completion - Journal completion to write with termination.
      */
-    private endPreparedConsumerTicket(_ticket: TicketView, completion: IdempotencyCompletionRef): Promise<void>
+    private endPreparedConsumerTicket(workspace: TerminationContext["workspace"], ticket: TicketView, completion: IdempotencyCompletionRef): Promise<void>
     {
-        return this.endConsumerTicket(completion.ticketId, completion.consumerId, completion);
+        if (workspace !== undefined && (ticket.phase !== "ready" || !ticket.acceptedRequest.workspace))
+        {
+            if (ticket.phase !== "releasing" && ticket.phase !== "released")
+            {
+                throw preconditionFailed("ticket_version_conflict");
+            }
+        }
+        return this.endConsumerTicket(completion.ticketId, completion.consumerId, completion, workspace);
     }
 
     /**
@@ -158,8 +166,9 @@ export class ReturnEnvironment implements TicketEndOperations
      * @param ticketId - Original Ticket identifier.
      * @param consumerId - Authenticated Ticket owner.
      * @param completion - Optional durable receipt for an external end command.
+     * @param workspace - Validated disposition supplied by the owner command.
      */
-    public async endConsumerTicket(ticketId: string, consumerId: string, completion?: IdempotencyCompletionRef): Promise<void>
+    public async endConsumerTicket(ticketId: string, consumerId: string, completion?: IdempotencyCompletionRef, workspace?: TerminationContext["workspace"]): Promise<void>
     {
         let ticket: TicketEndTarget | undefined = await this.store.cancelTarget(ticketId, consumerId);
         if (!ticket)
@@ -176,7 +185,7 @@ export class ReturnEnvironment implements TicketEndOperations
 
             try
             {
-                await this.terminateTicket(ticketId, consumerId, ticket, null, completion ? { completion } : {});
+                await this.terminateTicket(ticketId, consumerId, ticket, null, { ...(completion ? { completion } : {}), ...(workspace ? { workspace } : {}) });
                 return;
             }
             catch (error: unknown)
@@ -309,6 +318,7 @@ export class ReturnEnvironment implements TicketEndOperations
             write: {
                 ...write,
                 phase: transition.from,
+                ...(context.workspace ? { workspace: context.workspace } : {}),
                 generation: ticket.generation ?? 1,
                 ...(transition.expectedFirstUse === undefined ? {} : { expectedFirstUse: transition.expectedFirstUse }),
                 operationId: operationId(),

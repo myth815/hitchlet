@@ -269,6 +269,9 @@ export function groupContainerBody(
           Source: volume,
           Target: plan.ownedVolumeTarget ?? "/workspace",
           ReadOnly: false,
+          ...(!gateway && plan.projectDisk
+            ? { VolumeOptions: { NoCopy: true } }
+            : {}),
         },
       ],
     },

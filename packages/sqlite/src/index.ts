@@ -223,3 +223,5 @@ export function openStorageWithWorker(
 ): Promise<Storage> {
   return openStorageUsing(dataDir, workerUrl);
 }
+
+export { SQLiteProjectWorkspaces } from "./project-workspace-store.js";

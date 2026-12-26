@@ -1,3 +1,4 @@
+import type { WorkspaceAdmission } from "@hitchlet/contracts/ticket-admission";
 import {
     ExactAcquireRequestSchema,
     type EnvironmentAcquireRequest,
@@ -62,12 +63,22 @@ export async function selectEnvironment(
     {
         throw new ApplicationError("environment_unsupported");
     }
+    const workspace: WorkspaceAdmission | undefined = input.workspace
+        ? await options.selectWorkspace?.(consumerId, input.workspace)
+        : undefined;
+    if (input.workspace && !workspace)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
     const engineId: string | undefined = input.placement?.engineId;
-    const managedNodes: readonly string[] | undefined = managed?.nodeIds.filter(
+    const resourceNodes: readonly string[] | undefined = workspace
+        ? Object.keys(workspace.bases).filter((nodeId: string): boolean => managed === undefined || managed.nodeIds.includes(nodeId))
+        : managed?.nodeIds;
+    const eligibleNodes: readonly string[] | undefined = resourceNodes?.filter(
         (nodeId: string): boolean => (engineId === undefined || nodeId === engineId) &&
           (auth.nodeIds === "all" || auth.nodeIds.includes(nodeId)),
     );
-    if (managedNodes?.length === 0)
+    if (eligibleNodes?.length === 0)
     {
         throw new ApplicationError("environment_unsupported");
     }
@@ -80,7 +91,7 @@ export async function selectEnvironment(
             consumerId,
             environment: input.environment,
             ...(auth.imageIds === "all" ? {} : { imageIds: auth.imageIds }),
-            ...(managedNodes ? { nodeIds: managedNodes } : engineId ? { nodeIds: [engineId] } : auth.nodeIds === "all" ? {} : { nodeIds: auth.nodeIds }),
+            ...(eligibleNodes ? { nodeIds: eligibleNodes } : engineId ? { nodeIds: [engineId] } : auth.nodeIds === "all" ? {} : { nodeIds: auth.nodeIds }),
         }),
         (selectedNetwork && "profileId" in selectedNetwork ? selectedNetwork.profileId : undefined) ??
             facts.defaultNetworkProfile?.(auth.networkProfileIds === "all" ? undefined : auth.networkProfileIds),
@@ -100,12 +111,12 @@ export async function selectEnvironment(
         {
             break;
         }
-        // A managed route is allowed only for the provider with stable per-allocation native addresses.
-        if (managed && choice.kind !== "container")
+        // The current managed route and work disk adapters are implemented for containers.
+        if ((managed || workspace) && choice.kind !== "container")
         {
             continue;
         }
-        const request: ExactAcquireRequest | undefined = exactRequest(input, choice, networkProfileId, managedNodes);
+        const request: ExactAcquireRequest | undefined = exactRequest(input, choice, networkProfileId, eligibleNodes);
         if (!request)
         {
             continue;
@@ -119,7 +130,7 @@ export async function selectEnvironment(
         let prepared: PreparedAdmission;
         try
         {
-            prepared = await prepareAdmission(consumerId, request, facts, options, choice, managed);
+            prepared = await prepareAdmission(consumerId, request, facts, options, choice, managed, workspace);
         }
         catch (error)
         {
@@ -161,14 +172,14 @@ export async function selectEnvironment(
  * @param input - Optional preferences from the applicant.
  * @param choice - Published artifact and its minimum requirements.
  * @param networkProfileId - Authorized network selection.
- * @param managedNodes - Qualified nodes for a managed gateway, when requested.
+ * @param eligibleNodes - Nodes eligible for the selected workspace or network.
  * @returns An exact candidate, when its startup configuration is attainable.
  */
 function exactRequest(
     input: EnvironmentAcquireRequest,
     choice: EnvironmentChoice,
     networkProfileId: string,
-    managedNodes?: readonly string[],
+    eligibleNodes?: readonly string[],
 ): ExactAcquireRequest | undefined
 {
     const request: EnvironmentAcquireRequest["resources"] = input.resources;
@@ -193,7 +204,7 @@ function exactRequest(
         guestOs: choice.os,
         kind: choice.kind,
         networkProfileId,
-        ...(managedNodes ? { allowedNodeIds: managedNodes } : input.placement ? { allowedNodeIds: [input.placement.engineId] } : {}),
+        ...(eligibleNodes ? { allowedNodeIds: eligibleNodes } : input.placement ? { allowedNodeIds: [input.placement.engineId] } : {}),
         resources: {
             cpuMillis: cpu,
             memoryMiB: memory,

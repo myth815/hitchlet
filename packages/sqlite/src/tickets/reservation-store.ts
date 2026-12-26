@@ -1,3 +1,6 @@
+import type { WorkspaceAdmission } from "@hitchlet/contracts/ticket-admission";
+import { supportsContainerEntrypoint } from "@hitchlet/contracts/internal";
+import { reserveProjectWorkspace } from "../project-workspace-store.js";
 import { reserveManagedNetwork } from "../managed-network-store.js";
 import { consumerUsage } from "./consumer-usage.js";
 import { toolDiskPlacementBlocker } from "@hitchlet/scheduling";
@@ -160,6 +163,7 @@ interface QueuedTicketWrite {
   }[];
   readonly storageGrantIds: readonly string[];
   readonly managedNetwork?: NetworkAdmission;
+  readonly workspace?: WorkspaceAdmission;
   readonly key: string;
 }
 
@@ -246,6 +250,7 @@ export class SQLiteTicketStore
       ...(prepared.managedNetwork
         ? { managedNetwork: prepared.managedNetwork }
         : {}),
+      ...(prepared.workspace ? { workspace: prepared.workspace } : {}),
       key,
     };
     const scope: LeaseContractScope = leaseContractScopeFor(
@@ -446,7 +451,7 @@ export class SQLiteTicketStore
     ].join(" AND ");
     const rows = await this.storage.all<Row>(
       `SELECT v.id AS version_id, a.environment_kind, a.guest_os,
-         a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib,a.access_recipe_json,
+         a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib,a.access_recipe_json,a.requirements_json,
          MAX(EXISTS(SELECT 1 FROM image_caches c WHERE c.node_id=n.id
            AND c.image_artifact_id=a.id AND c.desired_state='present' AND c.observed_state='ready'
            AND c.digest_verified_at_ms IS NOT NULL)) AS cached
@@ -491,7 +496,13 @@ export class SQLiteTicketStore
             entry === "rdp" ||
             entry === "vnc" ||
             entry === "none",
-        );
+        ) ??
+        (supportsContainerEntrypoint(
+          parseJson(row.requirements_json, "image requirements"),
+          recipe,
+        )
+          ? "none"
+          : "ssh");
       return [
         {
           versionId: String(row.version_id),
@@ -678,6 +689,9 @@ export class SQLiteTicketStore
       },
       ...(input.managedNetwork
         ? reserveManagedNetwork(ticketId, input.managedNetwork, input.now)
+        : []),
+      ...(input.workspace
+        ? [reserveProjectWorkspace(ticketId, input.workspace)]
         : []),
       ...input.storageRows.map((row, i) => {
         const grantId = input.storageGrantIds[i];

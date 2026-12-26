@@ -75,6 +75,10 @@ export type ProvisionPlan = Readonly<{
   runtimeConfig?: Readonly<Record<string, unknown>>;
   /** The backing location promised by the selected engine at Ticket acceptance. */
   engineStorage?: EngineStorageRevision;
+  /** Provider-facing work disk bound to the original Consumer and storage revision. */
+  projectDisk?: import("@hitchlet/contracts/internal").EngineProjectDisk;
+  /** Retained work disks stay on the backing of their original lease. */
+  retainedProjectStorage?: EngineStorageRevision;
   identity: ProvisionIdentity;
   artifact: ComputeArtifact;
   resources: ResourceContract;

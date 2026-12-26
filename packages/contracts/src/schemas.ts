@@ -1,4 +1,8 @@
 import {
+  WorkspaceReferenceSchema,
+  WorkspaceSelectionSchema,
+} from "./project-workspace.js";
+import {
   EnvironmentNetworkSelectionSchema,
   ManagedNetworkReferenceSchema,
 } from "./managed-network.js";
@@ -303,6 +307,7 @@ export const EnvironmentAcquireRequestSchema = z
       })
       .optional(),
     network: EnvironmentNetworkSelectionSchema.optional(),
+    workspace: WorkspaceSelectionSchema.optional(),
     toolDisk: VmToolDiskSchema.optional(),
     storage: z.array(StorageRequestSchema).optional(),
     startupTools: StartupToolsSchema.optional(),
@@ -529,6 +534,7 @@ export const AcceptedAcquireRequestSchema = z
     ),
     capabilityQuery: CapabilityQuerySchema.optional(),
     managedNetwork: ManagedNetworkReferenceSchema.optional(),
+    workspace: WorkspaceReferenceSchema.optional(),
     storage: z.array(StorageRequestSchema),
     startupTools: StartupToolsSchema.optional(),
     access: AccessRequestSchema,
@@ -751,7 +757,12 @@ export const ConsumerAcquireReceiptSchema: z.ZodType<ConsumerAcquireReceipt> = z
   })
   .strict();
 export const ConsumerTicketEndRequestSchema: z.ZodType<ConsumerTicketEndRequest> =
-  z.object({ desiredState: z.literal("closed") }).strict();
+  z
+    .object({
+      desiredState: z.literal("closed"),
+      workspace: z.enum(["save", "discard"]).optional(),
+    })
+    .strict();
 /** Canonical lowercase SHA-256 fingerprint of one normalized acquisition request. */
 export const AcquireRequestHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 /** Read-only lookup criteria for the original consumer acquisition receipt. */

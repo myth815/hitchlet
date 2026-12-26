@@ -472,6 +472,49 @@ describe("D24 structured GUI and recovery", () => {
     });
   });
 
+  it("lets a consumer use the default directory, a mother release or an owned saved work disk", async () => {
+    const acquire = vi.fn();
+    const baseVersion = "sha256:" + "a".repeat(64);
+    const client = new HitchletClient("https://controller.test", {
+      fetch: async () =>
+        Response.json({
+          ...catalog,
+          workspaces: {
+            templates: [{ versionId: baseVersion, name: "Starter" }],
+            saved: [{ id, versionId: baseVersion }],
+          },
+        }),
+    });
+    const { element } = await mount(
+      <AuthorizedAcquire
+        client={client}
+        canOperate
+        busy={false}
+        blocked={false}
+        onAcquire={acquire}
+      />,
+    );
+    const field =
+      element.querySelector<HTMLSelectElement>('[aria-label="工作盘"]')!;
+    const form = element.querySelector("form")!;
+    await submit(form);
+    expect(acquire).toHaveBeenLastCalledWith({
+      environment: { mode: "requirements", os: "linux" },
+    });
+    await change(field, "new:" + baseVersion);
+    await submit(form);
+    expect(acquire).toHaveBeenLastCalledWith({
+      environment: { mode: "requirements", os: "linux" },
+      workspace: { mode: "new", versionId: baseVersion },
+    });
+    await change(field, "restore:" + id);
+    await submit(form);
+    expect(acquire).toHaveBeenLastCalledWith({
+      environment: { mode: "requirements", os: "linux" },
+      workspace: { mode: "restore", workspaceId: id },
+    });
+  });
+
   it("keeps viewer writes disabled while directory reads remain usable", async () => {
     const client = new HitchletClient("https://controller.test", {
         fetch: async () => Response.json(catalog),

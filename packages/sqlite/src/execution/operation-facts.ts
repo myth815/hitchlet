@@ -90,6 +90,10 @@ export function decodeProvisionInputs(row: Row): FrozenProvisionInputs {
   return {
     request: JSON.parse(row.request_json) as unknown,
     acceptance: document(row.accepted_contract_json),
+    ...(row.workspace_disposition === "save" ||
+    row.workspace_disposition === "discard"
+      ? { workspaceDisposition: row.workspace_disposition }
+      : {}),
     runtimeConfig:
       typeof row.frozen_config_json === "string"
         ? document(row.frozen_config_json)

@@ -10,7 +10,8 @@ import { promisify } from "node:util";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { openStorage } from "@hitchlet/sqlite";
+import { openStorage, SQLiteProjectWorkspaces } from "@hitchlet/sqlite";
+import { ProjectWorkspaces } from "../src/workflows/manage-workspace/project-workspaces.js";
 import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
 import { leaseProfileReplayWindowMs } from "@hitchlet/contracts/lease-monitoring";
 import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
@@ -211,7 +212,7 @@ function dockerTransport(
       }
       if (method === "POST" && path === "volumes/create") {
         const v = JSON.parse(String(init!.body));
-        volumes.set(v.Name, v);
+        volumes.set(v.Name, { ...v, Options: v.DriverOpts });
         return json({ Name: v.Name });
       }
       if (
@@ -502,6 +503,7 @@ async function fixture(
     ) => RuntimeStorageResult["mounts"];
     releaseTools?: () => void | Promise<void>;
     cleanupLane?: AbortSignal;
+    projectWorkspace?: boolean;
     gatewayMissingTun?: boolean;
     gatewayForwardingDisabled?: boolean;
   } = { loseGatewayCreateResponse: false },
@@ -736,6 +738,39 @@ async function fixture(
       }),
     ],
   );
+  const projectMother = "sha256:" + "c".repeat(64);
+  const projectActions: {
+    action: string;
+    disposition: string | undefined;
+    source: string | undefined;
+  }[] = [];
+  const backedVolumes = new Set<string>();
+  const revision = {
+    kind: "local",
+    path: "/var/lib/docker",
+    backingId: "b".repeat(64),
+    revisionId: randomUUID(),
+  } as const;
+  const imageStoreRevision = {
+    kind: revision.kind,
+    path: revision.path,
+    revisionId: revision.revisionId,
+  };
+  await storage.run("UPDATE runtime_identities SET engine_storage_json=?", [
+    JSON.stringify(faults.projectWorkspace ? revision : imageStoreRevision),
+  ]);
+  let workspaces: ProjectWorkspaces | undefined;
+  if (faults.projectWorkspace) {
+    const node = (await storage.get<{ id: string }>("SELECT id FROM nodes"))!;
+    workspaces = new ProjectWorkspaces(new SQLiteProjectWorkspaces(storage), [
+      {
+        versionId: projectMother,
+        name: "Project fixture",
+        nodes: { [node.id]: "/readonly/project/base" },
+        consumerIds: [consumerId],
+      },
+    ]);
+  }
   const transport = dockerTransport(
     artifactRef,
     digest,
@@ -858,6 +893,41 @@ async function fixture(
         revoke: networkResult,
         remove: networkResult,
       },
+      ...(faults.projectWorkspace
+        ? {
+            engineWorkspace: async (request) => {
+              const identity = {
+                requestId: request.requestId,
+                installationId: request.installationId,
+                runtimeIdentityId: request.runtimeIdentityId,
+                nativeEngineId: request.nativeEngineId,
+              };
+              if (request.action === "probe")
+                return {
+                  ...identity,
+                  action: request.action,
+                  location: revision,
+                  availableMiB: 64000,
+                };
+              const { name } = request.owner;
+              if (request.action !== "inspect")
+                projectActions.push({
+                  action: request.action,
+                  disposition: request.project?.disposition,
+                  source: request.project?.source,
+                });
+              if (request.action === "prepare") backedVolumes.add(name);
+              if (request.action === "remove") backedVolumes.delete(name);
+              return {
+                ...identity,
+                action: request.action,
+                backingId: revision.backingId,
+                name,
+                present: backedVolumes.has(name),
+              };
+            },
+          }
+        : {}),
       storageFacts: async (request) => {
         if (request.mounts.length && faults.toolStorageInterrupted?.())
           throw new RuntimeAgentTransportError(true);
@@ -900,6 +970,7 @@ async function fixture(
     installationId: installation.installation_id,
     now: clock,
     enabledExecutionMode: "docker",
+    ...(workspaces ? { workspaces } : {}),
   });
   const worker = createOperationWorker({
     storage,
@@ -909,29 +980,37 @@ async function fixture(
     now: clock,
     enabledExecutionMode: "docker",
   });
-  const receipt = await tickets.acquire(consumerId, "synthetic-acquire", {
-    image: { versionId },
-    resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
-    networkProfileId: networkId,
-    lease: {
-      requestedSeconds: 900,
-      maximumLifetimeSeconds: 3600,
-      ...(faults.provisioningTimeoutSeconds !== undefined && {
-        provisioningTimeoutSeconds: faults.provisioningTimeoutSeconds,
-      }),
-    },
-    ...(accessMode === "none" ? { access: { protocol: "none" as const } } : {}),
-    ...(accessMode === "ssh" ? {} : { access: { protocol: accessMode } }),
-    storage: Array.from({ length: referenceCount }, (_, n) => ({
-      storageProfileId: profile.id,
-      authorizedSubpath:
-        "mounts/borrow/" +
-        (n === 0 ? "project" : n === 1 ? "home" : "gateway-config"),
-      mountPath:
-        n === 0 ? "/work" : n === 1 ? "/persist/home" : "/persist/gateway",
-      mode: n === 2 ? "read_only" : "read_write",
-    })),
-  });
+  const receipt = workspaces
+    ? await tickets.acquire(consumerId, "synthetic-acquire", {
+        environment: { mode: "requirements", os: "linux" },
+        workspace: { mode: "new", versionId: projectMother },
+        network: { profileId: networkId },
+      })
+    : await tickets.acquire(consumerId, "synthetic-acquire", {
+        image: { versionId },
+        resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+        networkProfileId: networkId,
+        lease: {
+          requestedSeconds: 900,
+          maximumLifetimeSeconds: 3600,
+          ...(faults.provisioningTimeoutSeconds !== undefined && {
+            provisioningTimeoutSeconds: faults.provisioningTimeoutSeconds,
+          }),
+        },
+        ...(accessMode === "none"
+          ? { access: { protocol: "none" as const } }
+          : {}),
+        ...(accessMode === "ssh" ? {} : { access: { protocol: accessMode } }),
+        storage: Array.from({ length: referenceCount }, (_, n) => ({
+          storageProfileId: profile.id,
+          authorizedSubpath:
+            "mounts/borrow/" +
+            (n === 0 ? "project" : n === 1 ? "home" : "gateway-config"),
+          mountPath:
+            n === 0 ? "/work" : n === 1 ? "/persist/home" : "/persist/gateway",
+          mode: n === 2 ? "read_only" : "read_write",
+        })),
+      });
   if (!faults.skipReserve) await tickets.reserveNext();
   if (!faults.skipProvision && !faults.skipReserve) await worker.reconcile();
   const queries = createTicketQueries(storage, clock),
@@ -992,6 +1071,10 @@ async function fixture(
     networkId,
     networkProfile,
     toolPackAction,
+    workspaces,
+    projectActions,
+    projectMother,
+    revision,
   };
 }
 
@@ -5118,3 +5201,126 @@ it.each([
     expect(f.networkResult).not.toHaveBeenCalled();
   },
 );
+
+it("saves, exclusively restores and destroys a project disk through the public Ticket SDK", async () => {
+  const f = await fixture(0, "none", true, [], undefined, {
+    loseGatewayCreateResponse: false,
+    dockerBridge: true,
+    projectWorkspace: true,
+  });
+  const configured = loadConfig({
+    DATA_DIR: f.dir,
+    LOG_LEVEL: "silent",
+    EXECUTION_MODE: "docker",
+    HITCHLET_SECRET_KEY_FILE: join(f.dir, "test-only-config.key"),
+  });
+  const app = await buildApp(configured, {
+    storage: f.storage,
+    workspaces: f.workspaces!,
+  });
+  cleanup.push(() => app.close());
+  const clientFor = (token: string) =>
+    new HitchletClient("https://controller.invalid", {
+      auth: { kind: "bearer", token },
+      fetch: async (request, init) => {
+        const url = new URL(String(request));
+        const response = await app.inject({
+          method: (init?.method as "GET" | "POST" | "PATCH") ?? "GET",
+          url: url.pathname + url.search,
+          headers: Object.fromEntries(new Headers(init?.headers)),
+          ...(typeof init?.body === "string" ? { payload: init.body } : {}),
+        });
+        return new Response(response.body, {
+          status: response.statusCode,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+  const owner = clientFor(f.consumerToken);
+  const operator = clientFor(f.adminToken);
+  const saved = f.ready.acceptedRequest.workspace!;
+  expect(saved.versionId).toBe(f.projectMother);
+  expect((await owner.catalog()).workspaces).toMatchObject({
+    templates: [{ versionId: f.projectMother }],
+    saved: [],
+  });
+  expect((await operator.catalog()).workspaces).toEqual({
+    templates: [],
+    saved: [],
+  });
+  expect(f.projectActions).toContainEqual({
+    action: "prepare",
+    disposition: "discard",
+    source: "new",
+  });
+  const key = randomUUID();
+  const prepared: unknown[] = [];
+  await owner.tickets.end(f.ready.id, {
+    workspace: "save",
+    idempotencyKey: key,
+    onPrepared: async (command) => {
+      prepared.push(command);
+    },
+  });
+  await owner.tickets.end(f.ready.id, {
+    workspace: "save",
+    idempotencyKey: key,
+  });
+  expect(prepared).toMatchObject([
+    { request: { desiredState: "closed", workspace: "save" } },
+  ]);
+  expect((await owner.catalog()).workspaces?.saved).toEqual([]);
+  f.advance(Math.max(0, Date.now() - f.clock()));
+  await f.worker.reconcileCleanupLane();
+  expect((await owner.tickets.get(f.ready.id)).status).toBe("closed");
+  expect((await owner.catalog()).workspaces?.saved).toEqual([saved]);
+  expect(f.projectActions).toContainEqual({
+    action: "remove",
+    disposition: "save",
+    source: "new",
+  });
+  const restore = {
+    environment: { mode: "requirements", os: "linux" },
+    workspace: { mode: "restore", workspaceId: saved.id },
+    network: { profileId: f.networkId },
+    access: { protocol: "none" },
+  } as const;
+  await expect(operator.tickets.acquire(restore)).rejects.toBeDefined();
+  const cancelled = await owner.tickets.acquire(restore);
+  await owner.tickets.end(cancelled.ticket.id);
+  expect((await owner.catalog()).workspaces?.saved).toEqual([saved]);
+  const newStorage = {
+    ...f.revision,
+    revisionId: randomUUID(),
+    path: "/var/lib/docker-v2",
+  };
+  await f.storage.run("UPDATE runtime_identities SET engine_storage_json=?", [
+    JSON.stringify(newStorage),
+  ]);
+  const attempt = await Promise.allSettled([
+    owner.tickets.acquire(restore),
+    owner.tickets.acquire(restore),
+  ]);
+  const accepted = attempt.filter((result) => result.status === "fulfilled");
+  expect(accepted).toHaveLength(1);
+  const resumed = accepted[0]!.value.ticket;
+  expect(resumed.acceptedRequest.workspace).toEqual(saved);
+  await f.tickets.reserveNext();
+  await f.worker.reconcile();
+  expect((await f.queries.get(f.consumerId, resumed.id))?.phase).toBe("ready");
+  expect(f.projectActions).toContainEqual({
+    action: "prepare",
+    disposition: "save",
+    source: "saved",
+  });
+  await owner.tickets.end(resumed.id, { workspace: "discard" });
+  f.advance(Math.max(0, Date.now() - f.clock()));
+  await f.worker.reconcileCleanupLane();
+  expect((await owner.tickets.get(resumed.id)).status).toBe("closed");
+  expect((await owner.catalog()).workspaces?.saved).toEqual([]);
+  expect(f.projectActions).toContainEqual({
+    action: "remove",
+    disposition: "discard",
+    source: "saved",
+  });
+});

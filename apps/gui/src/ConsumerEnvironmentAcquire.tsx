@@ -54,6 +54,7 @@ export function ConsumerEnvironmentAcquire({
   const [engine, setEngine] = React.useState("");
   const [tags, setTags] = React.useState<Tags>({ all: "", any: "", none: "" });
   const [resources, setResources] = React.useState<Resources>({});
+  const [workspace, setWorkspace] = React.useState("");
   const [network, setNetwork] = React.useState("");
   const [networkName, setNetworkName] = React.useState("");
   const [networkLifetime, setNetworkLifetime] = React.useState<
@@ -90,12 +91,26 @@ export function ConsumerEnvironmentAcquire({
         : network
           ? { profileId: network }
           : undefined;
+  const supportsProject =
+    mode === "requirements"
+      ? os === "linux"
+      : selected?.platforms.some(
+          ({ kind, guestOs }) => kind === "container" && guestOs === "linux",
+        );
+  const workspaces = supportsProject ? catalog.data?.workspaces : undefined;
+  const workSelection: EnvironmentAcquireRequest["workspace"] =
+    workspaces && workspace.startsWith("new:")
+      ? { mode: "new", versionId: workspace.slice(4) }
+      : workspaces && workspace.startsWith("restore:")
+        ? { mode: "restore", workspaceId: workspace.slice(8) }
+        : undefined;
   const request: EnvironmentAcquireRequest = {
     environment: mode === "image" ? { mode, versionId } : { mode, os },
     ...(manual ? { placement: { engineId: engine } } : {}),
     ...(capable ? { capabilityQuery: capable } : {}),
     ...(Object.values(resources).some(Boolean) ? { resources } : {}),
     ...(networkSelection ? { network: networkSelection } : {}),
+    ...(workSelection ? { workspace: workSelection } : {}),
     ...(access ? { access: { protocol: access } } : {}),
     ...(ttl ? { lease: { requestedSeconds: Number(ttl) } } : {}),
     ...(windows && toolDisk.trim()
@@ -248,8 +263,34 @@ export function ConsumerEnvironmentAcquire({
                 </select>
               </label>
             ) : null}
+            {workspaces &&
+            (workspaces.templates.length > 0 || workspaces.saved.length > 0) ? (
+              <label>
+                工作盘
+                <select
+                  aria-label="工作盘"
+                  value={workspace}
+                  onChange={(event) => setWorkspace(event.target.value)}
+                >
+                  <option value="">使用环境默认目录</option>
+                  {workspaces.templates.map(({ versionId: digest, name }) => (
+                    <option key={digest} value={"new:" + digest}>
+                      从母盘新建 · {name}
+                    </option>
+                  ))}
+                  {workspaces.saved.map(({ id, versionId: digest }) => (
+                    <option key={id} value={"restore:" + id}>
+                      恢复 ·{" "}
+                      {workspaces.templates.find(
+                        (entry) => entry.versionId === digest,
+                      )?.name ?? "已保存工作盘"}{" "}
+                      · {id.slice(0, 8)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
           </div>
-          <p>工作区使用环境自带的独立目录。</p>
           {(mode === "image" || manual) && catalog.error ? (
             <button type="button" onClick={() => void catalog.refresh()}>
               重新读取可选环境

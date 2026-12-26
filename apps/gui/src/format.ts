@@ -61,6 +61,7 @@ export function reasonLabel(code: string) {
       {
         environment_unsupported: "当前没有对应的环境能力",
         capability_tags_unavailable: "等待符合能力标签的 Engine",
+        project_workspace_unsupported: "该 Engine 无法挂载所选工作盘",
         guest_os_unsupported: "当前执行实现尚不支持该客体 OS",
         environment_kind_unsupported: "当前实现不支持该环境类型",
         tart_contract_unsupported:

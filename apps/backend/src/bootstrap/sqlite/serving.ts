@@ -1,3 +1,9 @@
+import { readFile as readWorkspaceTemplates } from "node:fs/promises";
+import { SQLiteProjectWorkspaces } from "@hitchlet/sqlite";
+import {
+  ProjectWorkspaces,
+  WorkspaceTemplatesSchema,
+} from "../../workflows/manage-workspace/project-workspaces.js";
 import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
 import { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import { openNetBirdGateway } from "../network/netbird.js";
@@ -135,8 +141,22 @@ export async function sqliteController(
       )
     : undefined;
   const managedNetworks = new ManagedNetworks(networkStore, gateway);
+  const workspaces = new ProjectWorkspaces(
+    new SQLiteProjectWorkspaces(storage),
+    config.HITCHLET_WORKSPACE_TEMPLATES_FILE
+      ? WorkspaceTemplatesSchema.parse(
+          JSON.parse(
+            await readWorkspaceTemplates(
+              config.HITCHLET_WORKSPACE_TEMPLATES_FILE,
+              "utf8",
+            ),
+          ),
+        )
+      : [],
+  );
   const options: ControllerOptions = {
     managedNetworks,
+    workspaces,
     deviceChannels,
     deviceVmRuntime,
     maintenance,
@@ -232,7 +252,8 @@ export async function sqliteController(
     tenant: {
       createTicketService: (
         input: Omit<Parameters<typeof createTicketService>[0], "storage">,
-      ) => createTicketService({ ...input, storage, managedNetworks }),
+      ) =>
+        createTicketService({ ...input, storage, managedNetworks, workspaces }),
       createLeaseService: createLeaseService.bind(undefined, storage),
       createConsumerTicketLifecycle: createConsumerTicketLifecycle.bind(
         undefined,

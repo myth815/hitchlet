@@ -79,6 +79,7 @@ export type {
 export type {
   ConsumerAcquireReceipt,
   ConsumerTicketEndRequest,
+  ConsumerTicketEndOptions,
   ConsumerTicketProgress,
   ConsumerTicketStatus,
   ConsumerTicketSummary,

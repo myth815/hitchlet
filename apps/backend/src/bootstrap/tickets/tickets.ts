@@ -1,3 +1,4 @@
+import type { ProjectWorkspaces } from "../../workflows/manage-workspace/project-workspaces.js";
 import type { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import { randomUUID } from "node:crypto";
 import type {
@@ -72,6 +73,7 @@ export interface TicketServiceOptions {
   /** Post-commit notifications for the new consumer request and return workflows. */
   readonly events?: Pick<TicketLifecycleEvents, "publish">;
   readonly managedNetworks?: Pick<ManagedNetworks, "select">;
+  readonly workspaces?: Pick<ProjectWorkspaces, "select">;
 }
 
 /** The Ticket operations used by this Controller, including its Simulator fixture. */
@@ -109,6 +111,7 @@ export function composeTicketService(
       options.enabledExecutionMode,
     ),
   });
+  const workspaces = options.workspaces;
   const admissionOptions = {
     now,
     id,
@@ -123,6 +126,14 @@ export function composeTicketService(
           selectManagedNetwork: options.managedNetworks.select.bind(
             options.managedNetworks,
           ),
+        }
+      : {}),
+    ...(workspaces
+      ? {
+          selectWorkspace: (
+            consumerId: string,
+            selection: import("@hitchlet/contracts").WorkspaceSelection,
+          ) => workspaces.select(consumerId, selection, id),
         }
       : {}),
     onQueued: (ticketId: string): void =>

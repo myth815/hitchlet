@@ -282,6 +282,29 @@ export class RuntimeStorageFacts {
     }
     if (request.storage.backingId !== backingId)
       throw new Error("Frozen Engine workspace backing changed");
+    if (request.project && !request.owner.name.endsWith("-workspace"))
+      throw new Error("Only the workload volume can carry a project disk");
+    if (request.project && request.action === "prepare") {
+      const lower = request.project.base.directory;
+      const approvedMother = this.roots.find(
+        (root) => root.sourceRef === lower,
+      );
+      const agentMount = selectMount(info, lower);
+      const hostMount = assertHostMapping(info, host, lower);
+      if (
+        !approvedMother ||
+        hostMount.point !== approvedMother.mountPoint ||
+        hostMount.source !== approvedMother.mountSource ||
+        !agentMount?.options.includes("ro") ||
+        !hostMount.options.includes("ro") ||
+        !(await lstat(lower)).isDirectory() ||
+        (await realpath(lower)) !== lower
+      )
+        throw new Error(
+          "Project mother is not a registered read-only host mount",
+        );
+      await assertProtectedAncestors(lower);
+    }
     const data = engineWorkspaceDirectory(
       path,
       request.runtimeIdentityId,

@@ -128,6 +128,7 @@ export type NetworkAdmission = Readonly<{
 /** Prepared admission facts consumed by the atomic persistence operation. */
 export interface PreparedAdmission {
   readonly managedNetwork?: NetworkAdmission;
+  readonly workspace?: WorkspaceAdmission;
   readonly contract: AcceptedTicketApplication;
   readonly versionId: string;
   readonly networkRevisionId: string;
@@ -801,4 +802,14 @@ export interface TicketPlacement {
    * @returns The committed allocation or null when none can proceed.
    */
   reserveNext(): Promise<TicketReservation | null>;
+}
+
+/** Project storage selected alongside the Ticket, before any allocation exists. */
+export interface WorkspaceAdmission {
+  readonly id: string;
+  readonly consumerId: string;
+  readonly versionId: string;
+  readonly bases: Readonly<Record<string, string>>;
+  readonly retainedStorage?: import("./engine-storage.js").EngineStorageRevision;
+  readonly retainedRuntimeId?: string;
 }

@@ -141,3 +141,5 @@ export {
 } from "./capability-query.js";
 
 export * from "./managed-network.js";
+
+export * from "./project-workspace.js";

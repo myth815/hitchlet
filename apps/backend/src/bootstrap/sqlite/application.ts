@@ -90,6 +90,7 @@ function management(
       {
         preview: tickets.catalogPreview,
         queries: tickets.queries,
+        ...(options.workspaces ? { workspaces: options.workspaces } : {}),
         ...(options.managedNetworks
           ? { managedNetworks: options.managedNetworks }
           : {}),
@@ -209,6 +210,7 @@ function tenant(
   const ticketOperations = createTicketService({
     storage,
     enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
+    ...(options.workspaces ? { workspaces: options.workspaces } : {}),
     ...(options.ticketEvents ? { events: options.ticketEvents } : {}),
     ...(options.managedNetworks
       ? { managedNetworks: options.managedNetworks }

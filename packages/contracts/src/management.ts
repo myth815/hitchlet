@@ -1,3 +1,4 @@
+import { WorkspaceCatalogSchema } from "./project-workspace.js";
 import { ManagedNetworkViewSchema } from "./managed-network.js";
 import { OperationFailureSchema } from "./execution-diagnostic.js";
 export { OperationFailureSchema };
@@ -112,6 +113,7 @@ export const AuthorizedCatalogSchema = z
         .strict(),
     ),
     managedNetworks: z.array(ManagedNetworkViewSchema).optional(),
+    workspaces: WorkspaceCatalogSchema.optional(),
     storage: z.array(
       z
         .object({

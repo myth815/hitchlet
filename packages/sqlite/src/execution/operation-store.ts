@@ -923,6 +923,7 @@ export class SQLiteOperationStore
               a.purpose,COALESCE(t.request_json,json_extract(v.accepted_contract_json,'$.request'),
                 CASE WHEN a.purpose='infrastructure' THEN a.resource_contract_json END) AS request_json,
               COALESCE(t.accepted_contract_json,v.accepted_contract_json,json_extract(pr.intent_json,'$.infrastructure')) AS accepted_contract_json,
+              w.disposition AS workspace_disposition,
               a.node_id,a.resolved_provision_contract_id,a.runtime_identity_id,n.version AS node_version,COALESCE(t.version,v.version) AS subject_version,
               CASE a.purpose WHEN 'validation' THEN json_extract(v.accepted_contract_json,'$.artifactRef')
                 WHEN 'infrastructure' THEN json_extract(pr.intent_json,'$.infrastructure.artifactRef') ELSE art.artifact_ref END AS artifact_ref,
@@ -934,6 +935,7 @@ export class SQLiteOperationStore
               CASE a.purpose WHEN 'validation' THEN json_extract(v.accepted_contract_json,'$.access')
                 WHEN 'infrastructure' THEN json_extract(pr.intent_json,'$.infrastructure.access') ELSE art.access_recipe_json END AS access_recipe_json
          FROM allocations a JOIN nodes n ON n.id=a.node_id LEFT JOIN tickets t ON a.ticket_id=t.id
+         LEFT JOIN project_workspaces w ON w.ticket_id=t.id
          LEFT JOIN image_validations v ON v.id=a.image_validation_id
          JOIN image_artifacts art ON art.id=a.image_artifact_id
          LEFT JOIN operations pr ON pr.allocation_id=a.id AND pr.kind='allocation.provision' WHERE a.id=?`,

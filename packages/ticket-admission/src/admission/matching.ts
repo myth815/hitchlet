@@ -89,7 +89,15 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         const caps: Record<string, unknown> = candidate.capabilities;
         const toolDisk: CandidateContract["resources"]["toolDisk"] = contract.resources.toolDisk;
         const diskBlocker: string | null = toolDisk ? toolDiskPlacementBlocker(toolDisk, mode === "hyperv" ? caps.toolDiskCache : undefined) : null;
-        const implementationReason: string | null = diskBlocker ?? this.installed.environmentContractReason(
+        const workspace: Record<string, unknown> | undefined = contract.workspace ? object(frozen.workspace) : undefined;
+        const projectBacking: unknown = workspace
+            ? (workspace.retainedStorage ?? object(frozen.engineStorage ?? {})[candidate.nodeId])
+            : undefined;
+        const projectBlocker: string | null = workspace &&
+            (mode !== "docker" || projectBacking === undefined || !object(projectBacking).backingId ||
+                (workspace.retainedRuntimeId !== undefined && workspace.retainedRuntimeId !== candidate.runtimeIdentityId))
+            ? "project_workspace_unsupported" : null;
+        const implementationReason: string | null = projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
                 candidate.provider,
                 contract,
                 candidate.artifact?.guestOs ?? null,

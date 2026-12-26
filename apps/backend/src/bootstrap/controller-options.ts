@@ -1,3 +1,4 @@
+import type { ProjectWorkspaces } from "../workflows/manage-workspace/project-workspaces.js";
 import type { ManagedNetworks } from "../workflows/manage-network/managed-networks.js";
 import type {
   AttachToolPackAtRuntime,
@@ -17,6 +18,7 @@ import type { TartFactsForRevision } from "./providers/runtime/runtime-credentia
 
 export interface ControllerOptions {
   readonly managedNetworks?: ManagedNetworks;
+  readonly workspaces?: ProjectWorkspaces;
   /** Runtime callback for verified in-place tool attachment. */
   readonly mountToolPack?: AttachToolPackAtRuntime;
   readonly unmountToolPack?: DetachToolPackAtRuntime;

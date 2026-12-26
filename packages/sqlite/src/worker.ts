@@ -11,9 +11,10 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let initializing = false;
-const storageSchemaVersion: number = 3;
+const storageSchemaVersion: number = 4;
 const schemaFile = new URL("./schema.sql", import.meta.url);
 const networkSchemaFile = new URL("./managed-networks.sql", import.meta.url);
+const projectSchemaFile = new URL("./project-workspaces.sql", import.meta.url);
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -157,10 +158,12 @@ async function open(): Promise<void> {
     configureDurability(connection);
     const schema = await readFile(schemaFile, "utf8");
     const networks = await readFile(networkSchemaFile, "utf8");
+    const projects = await readFile(projectSchemaFile, "utf8");
     connection
       .transaction(() => {
         connection.exec(schema);
         connection.exec(networks);
+        connection.exec(projects);
         assertCurrentSchema(connection);
       })
       .immediate();
@@ -191,6 +194,11 @@ async function open(): Promise<void> {
       assertCurrentSchema(connection, 2);
       const networks = await readFile(networkSchemaFile, "utf8");
       connection.transaction(() => connection.exec(networks)).immediate();
+    }
+    if (Number(connection.pragma("user_version", { simple: true })) === 3) {
+      assertCurrentSchema(connection, 3);
+      const projects = await readFile(projectSchemaFile, "utf8");
+      connection.transaction(() => connection.exec(projects)).immediate();
     }
     assertCurrentSchema(connection);
     configureDurability(connection);

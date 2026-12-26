@@ -1,3 +1,5 @@
+import type { WorkspaceSelection } from "@hitchlet/contracts";
+import type { WorkspaceAdmission } from "@hitchlet/contracts/ticket-admission";
 import { createHash } from "node:crypto";
 import {
     AcceptedAcquireRequestSchema,
@@ -48,6 +50,13 @@ export interface AdmissionPreparationOptions
      */
     readonly id: () => string;
     /**
+     * Resolves a selected mother release or a workspace owned by the consumer.
+     * @param consumerId - Authenticated workspace consumer.
+     * @param selection - New or restore request.
+     * @returns The storage facts to freeze with the Ticket.
+     */
+    readonly selectWorkspace?: (consumerId: string, selection: WorkspaceSelection) => Promise<WorkspaceAdmission>;
+    /**
      * Resolves a managed network the authenticated consumer may use.
      * @param consumerId - Network owner.
      * @param selection - Create or join intent.
@@ -89,6 +98,7 @@ interface FreezeNetworkInput
  * @param options - Policy defaults and identity sources.
  * @param platform - Platform selected for an environment preference, when present.
  * @param managedNetwork - Optional authenticated network membership to reserve.
+ * @param workspace - Optional owned work disk to reserve.
  * @returns The prepared application snapshot for atomic persistence.
  */
 export async function prepareAdmission(
@@ -98,6 +108,7 @@ export async function prepareAdmission(
     options: AdmissionPreparationOptions,
     platform?: Pick<EnvironmentChoice, "kind" | "os">,
     managedNetwork?: NetworkAdmission,
+    workspace?: WorkspaceAdmission,
 ): Promise<PreparedAdmission>
 {
     const consumer: ConsumerAdmissionFacts | undefined = await facts.consumer(consumerId);
@@ -216,6 +227,7 @@ export async function prepareAdmission(
     const contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse> = AcceptedAcquireRequestSchema.parse({
         ...normalized,
         ...(managedNetwork ? { managedNetwork: { networkId: managedNetwork.networkId } } : {}),
+        ...(workspace ? { workspace: { id: workspace.id, versionId: workspace.versionId } } : {}),
         storage: request.storage ?? [],
     });
     const deny: NetworkDenyAdmissionFacts | undefined = await facts.networkDenyBaseline();
@@ -233,12 +245,14 @@ export async function prepareAdmission(
     }
     const frozen: Record<string, unknown> = {
         engineStorage,
+        ...(workspace ? { workspace } : {}),
         selectionHash: digest(
             stable({
                 accepted: contract,
                 networkProfileRevisionId: network.revisionId,
                 storage: storageGrants.map(storageGrantRevisionId),
                 engineStorage,
+                ...(workspace ? { workspace } : {}),
             }),
         ),
         acceptedAt: new Date(now).toISOString(),
@@ -255,6 +269,7 @@ export async function prepareAdmission(
     return {
         contract,
         ...(managedNetwork ? { managedNetwork } : {}),
+        ...(workspace ? { workspace } : {}),
         versionId,
         networkRevisionId: network.revisionId,
         frozen,

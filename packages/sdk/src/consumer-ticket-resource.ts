@@ -7,7 +7,7 @@ import {
 import type {
   ConsumerTicketSummary,
   ConsumerTicketView,
-  ConsumerTicketWriteOptions,
+  ConsumerTicketEndOptions,
   CursorPage,
   Id,
   PreparedConsumerEndCommand,
@@ -76,7 +76,7 @@ export function consumerTicketResource(
       ),
     end: async (
       ticketId: Id,
-      options: ConsumerTicketWriteOptions<PreparedConsumerEndCommand> = {},
+      options: ConsumerTicketEndOptions = {},
     ): Promise<ConsumerTicketView> => {
       const command: PreparedConsumerEndCommand = await persistConsumerWrite(
         readRequest(PreparedConsumerEndCommandSchema, {
@@ -85,7 +85,12 @@ export function consumerTicketResource(
           kind: "end",
           ticketId,
           idempotencyKey: options.idempotencyKey ?? randomKey(),
-          request: { desiredState: "closed" },
+          request: {
+            desiredState: "closed",
+            ...(options.workspace === undefined
+              ? {}
+              : { workspace: options.workspace }),
+          },
         }),
         options.onPrepared,
       );

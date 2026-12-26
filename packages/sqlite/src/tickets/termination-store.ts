@@ -287,6 +287,16 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
         ],
         expectChanges: 1,
       },
+      ...(input.workspace
+        ? [
+            {
+              kind: "run" as const,
+              sql: "UPDATE project_workspaces SET disposition=? WHERE ticket_id=? AND consumer_id=?",
+              params: [input.workspace, input.ticketId, input.consumerId],
+              expectChanges: 1,
+            },
+          ]
+        : []),
       ...allocatedTerminationEffects({
         ticketId: input.ticketId,
         consumerId: input.consumerId,

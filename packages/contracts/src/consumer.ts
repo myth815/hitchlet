@@ -419,6 +419,9 @@ export interface AcceptedAcquireRequest {
     | import("./capability-query.js").CapabilityQuery
     | undefined;
   readonly managedNetwork?: { readonly networkId: Id } | undefined;
+  readonly workspace?:
+    | import("./project-workspace.js").WorkspaceReference
+    | undefined;
   /** Exact versions frozen with the application. */
   readonly startupTools?: readonly StartupTool[];
   /** 挂载授权请求或冻结授权集合；不含任意 mount 参数。 */
