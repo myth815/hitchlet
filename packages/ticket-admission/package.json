@@ -19,7 +19,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@differentiableai/foundation": "file:../../vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz",
+    "@differentiableai/foundation": "file:../../vendor/foundation/29ef2cf6c4f2d5df2db36e5c0e5a58649b407a73/differentiableai-foundation-0.1.0.tgz",
     "@hitchlet/contracts": "workspace:*",
     "@hitchlet/scheduling": "workspace:*",
     "@hitchlet/resources": "workspace:*",
