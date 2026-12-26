@@ -12,6 +12,65 @@ function deferred() {
 afterEach(() => vi.useRealTimers());
 
 describe("Portainer background loops", () => {
+  it.each(["wakeReconcile", "wakeLease"] as const)(
+    "coalesces committed work signaled by %s before the periodic scan",
+    async (wake) => {
+      vi.useFakeTimers();
+      const active = deferred();
+      const pass = vi.fn().mockResolvedValue(undefined);
+      pass.mockImplementationOnce(() => active.promise);
+      const loops = new ControllerBackgroundLoops({
+        refreshObservations: async () => undefined,
+        reconcile: wake === "wakeReconcile" ? pass : async () => undefined,
+        reconcileLeaseIntents:
+          wake === "wakeLease" ? pass : async () => undefined,
+        onReconcileSuccess: () => undefined,
+        onLeaseSuccess: () => undefined,
+        onFailure: () => undefined,
+      });
+      try {
+        loops[wake]();
+        await vi.advanceTimersByTimeAsync(0);
+        loops[wake]();
+        loops[wake]();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(pass).toHaveBeenCalledTimes(1);
+        active.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(pass).toHaveBeenCalledTimes(2);
+      } finally {
+        active.resolve();
+        await loops.close();
+      }
+    },
+  );
+
+  it("shows a new durable provision to the worker while earlier native work is still running", async () => {
+    vi.useFakeTimers();
+    const active = deferred();
+    const provision = vi.fn().mockResolvedValue(undefined);
+    provision.mockImplementationOnce(() => active.promise);
+    const loops = new ControllerBackgroundLoops({
+      refreshObservations: async () => undefined,
+      reconcile: async () => undefined,
+      reconcileProvision: provision,
+      reconcileLeaseIntents: async () => undefined,
+      onReconcileSuccess: () => undefined,
+      onLeaseSuccess: () => undefined,
+      onFailure: () => undefined,
+    });
+    try {
+      loops.wakeProvision();
+      await vi.advanceTimersByTimeAsync(0);
+      loops.wakeProvision();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(provision).toHaveBeenCalledTimes(2);
+    } finally {
+      active.resolve();
+      await loops.close();
+    }
+  });
+
   it("finishes other providers and disk observations before reporting the original Tart failure", async () => {
     const calls: string[] = [];
     const result = { checked: 0, refreshed: 0, unhealthy: 0, expired: 0 };

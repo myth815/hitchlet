@@ -126,6 +126,19 @@ it("stops on unknown inventory and never creates or reaches readiness", async ()
     expect(f.effects.create).not.toHaveBeenCalled();
 });
 
+it("passes the exact inventory from the same create attempt through the existing readiness fences", async () =>
+{
+    const f: ReturnType<typeof fixture> = fixture({
+        create: vi.fn<ProvisionLifecycleEffects["create"]>().mockResolvedValue(present),
+    });
+    await executeProvisionLifecycle(facts, f.effects);
+    expect(f.effects.inspect).toHaveBeenCalledOnce();
+    expect(f.effects.recordObserved).toHaveBeenCalledWith([resource]);
+    expect(f.effects.assertActive).toHaveBeenCalledTimes(2);
+    expect(f.effects.ready).toHaveBeenCalledWith(present);
+    expect(f.effects.completeTenant).toHaveBeenCalledWith(receipt, [resource]);
+});
+
 it("keeps provider side effects off when lifecycle facts fail before inspection", async () =>
     {
     const f: ReturnType<typeof fixture> = fixture();

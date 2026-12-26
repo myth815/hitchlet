@@ -44,6 +44,7 @@ export class ControllerBackgroundLoops {
     { active: number; failed: boolean }
   >();
   private provisionEnabled = false;
+  private readonly pendingWake = new Set<"reconcile" | "lease">();
   private stopped = false;
   private closePromise: Promise<void> | undefined;
   private readonly tasks = new Set<Promise<void>>();
@@ -52,19 +53,21 @@ export class ControllerBackgroundLoops {
 
   /** Wakes Ticket placement after a committed application or return. */
   wakeReconcile(): void {
-    this.launch("reconcile");
+    this.wakeSerial("reconcile");
   }
 
   /** The first durable placement can begin I/O while admission continues draining the queue. */
   wakeProvision(): void {
     if (!this.options.reconcileProvision || this.stopped) return;
     this.provisionEnabled = true;
-    this.launch("provision");
+    // The execution worker already deduplicates operations and limits each Engine.
+    // A slow provider call must not hide a newly committed reservation from the worker.
+    this.launch("provision", true);
   }
 
   /** Schedules acceptance for verified provisioning. */
   wakeLease(): void {
-    this.launch("lease");
+    this.wakeSerial("lease");
     if (this.options.reconcileIntegrity) this.launch("integrity");
   }
 
@@ -132,6 +135,12 @@ export class ControllerBackgroundLoops {
     return this.closePromise;
   }
 
+  private wakeSerial(kind: "reconcile" | "lease"): void {
+    if (this.stopped) return;
+    if (this.running.has(kind)) this.pendingWake.add(kind);
+    else this.launch(kind);
+  }
+
   private launch(kind: BackgroundKind, periodicRescan = false): void {
     const inFlight = this.running.get(kind);
     const canRescan =
@@ -172,6 +181,11 @@ export class ControllerBackgroundLoops {
         this.tasks.delete(task);
         if (--group.active > 0) return;
         this.running.delete(kind);
+        if (
+          (kind === "reconcile" || kind === "lease") &&
+          this.pendingWake.delete(kind)
+        )
+          this.launch(kind);
         if (this.stopped || group.failed) return;
         try {
           if (kind === "reconcile") this.options.onReconcileSuccess();

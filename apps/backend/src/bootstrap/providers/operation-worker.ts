@@ -71,6 +71,11 @@ export function composeOperationWorker(
     clock,
     events,
   );
+  if (process.env.HITCHLET_HYPERV_TIMINGS === "1") {
+    workerOptions.observeHyperVTiming ??= (event) => {
+      process.stderr.write(JSON.stringify(event) + "\n");
+    };
+  }
   const engine = new OperationWorker(workerOptions, {
     store,
     validations,

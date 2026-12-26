@@ -45,8 +45,9 @@ export interface ProvisionLifecycleEffects
     admissionOpen(): Promise<boolean>;
     /**
      * Executes the original provider create and its durable resource journal.
+     * @returns Complete current inventory when the provider confirmed it within this attempt.
      */
-    create(): Promise<void>;
+    create(): Promise<Inspection | void>;
     /**
      * Persists provider objects confirmed by a complete inspection.
      * @param resources - Complete observed resource set.
@@ -141,8 +142,7 @@ export async function executeProvisionLifecycle(
         (inspection.presence === "absent" || inspection.presence === "present")
     )
     {
-        await effects.create();
-        inspection = await effects.inspect();
+        inspection = (await effects.create()) ?? (await effects.inspect());
     }
     if (inspection.presence !== "present" || inspection.evidence.completeness !== "complete")
     {

@@ -23,6 +23,7 @@ import type {
   ProvisionAttemptFacts,
   ExecutionPort,
   Inspection,
+  InventoryEvidence,
   OwnedResource,
   ProvisionPlan,
   ReadyReceipt,
@@ -78,6 +79,28 @@ export interface OperationWorkerOptions
   readonly engineIoConcurrency?: number | undefined;
   /** Optional execution slots for independent native audit reads. */
   readonly observations?: import("@hitchlet/contracts/observation-execution").ObservationExecution;
+  /**
+   * Receives measured timings for a Hyper-V tenant delivery.
+   * @param event - Completed timing stage.
+   */
+  readonly observeHyperVTiming?: (event: HyperVProvisionTiming) => void;
+}
+
+/** A timed stage of the original Hyper-V tenant delivery. */
+interface HyperVProvisionTiming
+{
+  /** Stage timed by the Controller. Provider and Runtime timings can be nested inside it. */
+  readonly hypervTiming: "controller.claim" | "controller.plan" | "controller.inventory" | "controller.create" | "controller.ready" | "controller.handoff";
+  /** Original durable ticket, used to correlate the consumer request. */
+  readonly ticket: string;
+  /** Original durable provision operation. */
+  readonly operation: string;
+  /** Current attempt of the same operation. */
+  readonly attempt: number;
+  /** Time the stage started, expressed as an ISO timestamp. */
+  readonly at: string;
+  /** Wall-clock duration as measured by a monotonic clock, in milliseconds. */
+  readonly ms: number;
 }
 
 /** Cross-domain effects composed by the application with its atomic transactions. */
@@ -260,6 +283,7 @@ export class OperationWorker
   public async run(operationId: string): Promise<boolean>
   {
     const now: number = this.now();
+    const claimStart: number = this.options.observeHyperVTiming ? performance.now() : 0;
     const token: string = (this.options.id ?? randomUUID)();
     const op: ClaimedOperation | undefined = await this.dependencies.store.claimOperation({
       operationId,
@@ -272,6 +296,7 @@ export class OperationWorker
     {
       return false;
     }
+    this.provisionTiming(op, "controller.claim", now, claimStart);
     const provision: boolean = op.kind === "allocation.provision";
     const target: EnvironmentActionTarget = {
       allocationId: op.allocationId,
@@ -357,7 +382,55 @@ export class OperationWorker
     signal?: AbortSignal,
   ): Promise<void>
   {
-    await this.provision(op, await this.provisionPlan(op, operationId, token, signal), token);
+    const plan: ProvisionPlan = await this.timeProvision(op, "controller.plan", () =>
+      this.provisionPlan(op, operationId, token, signal));
+    await this.provision(op, plan, token);
+  }
+
+  /** Times one effect without changing its result or recovery behavior.
+   * @param op - Original operation with its current fence.
+   * @param step - Controller stage being measured.
+   * @param work - The original effect.
+   * @returns The result of the original effect.
+   */
+  private timeProvision<T>(
+    op: ClaimedOperation,
+    step: HyperVProvisionTiming["hypervTiming"],
+    work: () => Promise<T>,
+  ): Promise<T>
+  {
+    if (!this.options.observeHyperVTiming || op.ticketId === null || executionMode(op.intent) !== "hyperv")
+    {
+      return work();
+    }
+    const at: number = this.now();
+    const start: number = performance.now();
+    return work().finally(this.provisionTiming.bind(this, op, step, at, start));
+  }
+
+  /** Emits identifiers and duration only, independently of the operation result.
+   * @param op - Original operation.
+   * @param step - Measured stage.
+   * @param at - Controller time when the stage began.
+   * @param start - Same instant on the monotonic clock.
+   */
+  private provisionTiming(op: ClaimedOperation, step: HyperVProvisionTiming["hypervTiming"], at: number, start: number): void
+  {
+    if (this.options.observeHyperVTiming && op.kind === "allocation.provision"
+      && op.ticketId !== null && executionMode(op.intent) === "hyperv")
+    {
+      try
+      {
+        this.options.observeHyperVTiming({
+          hypervTiming: step, ticket: op.ticketId, operation: op.id, attempt: op.attemptCount,
+          at: new Date(at).toISOString(), ms: Math.round(performance.now() - start),
+        });
+      }
+      catch
+      {
+        // Timing output has no authority over the durable operation.
+      }
+    }
   }
 
   /**
@@ -478,6 +551,59 @@ export class OperationWorker
     const now: number = this.now();
     const subject: OperationSubject = operationSubject(op);
     const mode: string | undefined = executionMode(op.intent);
+    const create: ProvisionLifecycleEffects["create"] = async (): Promise<Inspection | void> =>
+    {
+      let inventory: InventoryEvidence | undefined;
+      const reportCreateInventory: (evidence: InventoryEvidence) => void = (evidence: InventoryEvidence): void =>
+      {
+        inventory = evidence;
+      };
+      await this.options.execution.create(plan, {
+        ...(op.result.restartExistingDocker === true && { restartExisting: true }),
+        beforeCreate: (effect: CreateEffect) =>
+          this.dependencies.store.beforeCreate({
+            operationId: op.id,
+            token,
+            operationVersion: op.version,
+            effect,
+            now: this.now(),
+          }),
+        assertActive: async () =>
+          void await this.dependencies.store.assertProvisionActive(
+            op.id,
+            token,
+            op.version,
+            this.now(),
+          ),
+        recordCreated: (resource: OwnedResource) => this.recordResource(op, resource),
+        reportCreateInventory,
+      });
+      if (inventory)
+      {
+        return validateExecutionInspection(plan, { presence: "present", evidence: inventory });
+      }
+    };
+    const completeTenant: ProvisionLifecycleEffects["completeTenant"] = async (receipt: ReadyReceipt, resources: readonly OwnedResource[]): Promise<boolean> =>
+    {
+      if (subject.kind !== "tenant")
+      {
+        throw new Error("Tenant subject changed during provision");
+      }
+      return this.dependencies.lifecycle.delivery.confirm({
+        receipt,
+        executionMode: String(mode),
+        provisionDeadline: op.deadlineMs,
+        operationId: op.id,
+        token,
+        operationVersion: op.version,
+        allocationId: op.allocationId,
+        generation: op.generation,
+        controlVersion: op.controlVersion,
+        ticketId: subject.ticketId,
+        contractId: plan.resolved.id,
+        objects: resources,
+      });
+    };
     await executeProvisionLifecycle(
       {
         subject: subject.kind,
@@ -506,30 +632,9 @@ export class OperationWorker
             );
           }
         },
-        inspect: () => this.inspect(plan),
+        inspect: () => this.timeProvision(op, "controller.inventory", () => this.inspect(plan)),
         admissionOpen: () => this.dependencies.canAdmit(op.nodeId, this.now()),
-        create: async () =>
-        {
-          await this.options.execution.create(plan, {
-            ...(op.result.restartExistingDocker === true && { restartExisting: true }),
-            beforeCreate: (effect: CreateEffect) =>
-              this.dependencies.store.beforeCreate({
-                operationId: op.id,
-                token,
-                operationVersion: op.version,
-                effect,
-                now: this.now(),
-              }),
-            assertActive: async () =>
-              void await this.dependencies.store.assertProvisionActive(
-                op.id,
-                token,
-                op.version,
-                this.now(),
-              ),
-            recordCreated: (resource: OwnedResource) => this.recordResource(op, resource),
-          });
-        },
+        create: () => this.timeProvision(op, "controller.create", create),
         recordObserved: (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),
@@ -541,7 +646,7 @@ export class OperationWorker
             this.now(),
           ),
         ready: (inspection: Parameters<ProvisionLifecycleEffects["ready"]>[0]) =>
-          this.options.execution.ready(plan, inspection.evidence),
+          this.timeProvision(op, "controller.ready", () => this.options.execution.ready(plan, inspection.evidence)),
         receiptMatches: (resources: readonly OwnedResource[], receipt: ReadyReceipt) =>
           matchesReadyReceipt(plan, resources, receipt),
         completeInfrastructure: async (receipt: ReadyReceipt, resources: readonly OwnedResource[]) =>
@@ -570,27 +675,8 @@ export class OperationWorker
             now: this.now(),
           });
         },
-        completeTenant: async (receipt: ReadyReceipt, resources: readonly OwnedResource[]) =>
-        {
-          if (subject.kind !== "tenant")
-          {
-            throw new Error("Tenant subject changed during provision");
-          }
-          return this.dependencies.lifecycle.delivery.confirm({
-            receipt,
-            executionMode: String(mode),
-            provisionDeadline: op.deadlineMs,
-            operationId: op.id,
-            token,
-            operationVersion: op.version,
-            allocationId: op.allocationId,
-            generation: op.generation,
-            controlVersion: op.controlVersion,
-            ticketId: subject.ticketId,
-            contractId: plan.resolved.id,
-            objects: resources,
-          });
-        },
+        completeTenant: (receipt: ReadyReceipt, resources: readonly OwnedResource[]) =>
+          this.timeProvision(op, "controller.handoff", completeTenant.bind(undefined, receipt, resources)),
         defer: (reason: string | undefined) => this.defer(op, token, reason),
       },
     );

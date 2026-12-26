@@ -270,6 +270,8 @@ export interface ResourceJournal {
   assertActive?(): Promise<void>;
   /** Persist each verified side effect immediately; failure leaves capacity reserved for reconciliation. */
   recordCreated(resource: OwnedResource): Promise<void>;
+  /** Offers the complete native inventory already read back within this create attempt. */
+  reportCreateInventory?(evidence: InventoryEvidence): void;
 }
 
 /** Small internal D04 execution boundary; providers return evidence, never Ticket state. */
