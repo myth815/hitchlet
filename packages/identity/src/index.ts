@@ -230,14 +230,25 @@ export class IdentityAuthenticator
         await this.store.revokeSession(digest(token), this.now());
     }
 
-    /** Maps a verified service identity to the current Consumer. */
+    /**
+     * Maps a verified service identity to the current Consumer.
+     * @param identity - Verified service identity and credential scopes.
+     * @param allowDisabled - Whether this request permits disabled Consumer recovery.
+     * @returns The mapped principal with its current scoped permissions.
+     */
     public async bearerPrincipal(
-        identity: { consumerId: string; principalId: string; scopes: readonly string[] },
+        identity: Pick<Principal, "consumerId" | "principalId" | "scopes">,
         allowDisabled: boolean,
     ): Promise<Principal>
     {
-        const row = requireConsumer(await this.store.bearer(identity.consumerId), allowDisabled);
-        return principal({ ...row, principalId: identity.principalId, scopes: identity.scopes }, "bearer");
+        const row: ValidatedCredentialRecord = requireConsumer(
+            await this.store.bearer(identity.consumerId),
+            allowDisabled,
+        );
+        return principal(
+            { ...row, principalId: identity.principalId, scopes: identity.scopes },
+            "bearer",
+        );
     }
 
     /**

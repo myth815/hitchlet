@@ -93,9 +93,15 @@ describe("IdentityAuthenticator", () =>
         const authenticator: IdentityAuthenticator = new IdentityAuthenticator(
             new MemoryIdentityStore(record),
         );
-        const identity = { principalId: "client", consumerId: "consumer",
-            scopes: ["tickets:read", "tickets:revoke"] };
-        const principal: Principal = await authenticator.bearerPrincipal(identity, false);
+        const identity: Pick<Principal, "consumerId" | "principalId" | "scopes"> = {
+            principalId: "client",
+            consumerId: "consumer",
+            scopes: ["tickets:read", "tickets:revoke"],
+        };
+        const principal: Principal = await authenticator.bearerPrincipal(
+            identity,
+            false,
+        );
         expect(principal.scopes).toEqual(["tickets:read"]);
         const invalid: IdentityAuthenticator = new IdentityAuthenticator(
             new MemoryIdentityStore({ ...record, role: "unknown" }),
@@ -107,7 +113,11 @@ describe("IdentityAuthenticator", () =>
 
     it("preserves explicit disabled-Consumer recovery", async () =>
     {
-        const identity = { principalId: "client", consumerId: "consumer", scopes: ["tickets:read"] };
+        const identity: Pick<Principal, "consumerId" | "principalId" | "scopes"> = {
+            principalId: "client",
+            consumerId: "consumer",
+            scopes: ["tickets:read"],
+        };
         const authenticator: IdentityAuthenticator = new IdentityAuthenticator(
             new MemoryIdentityStore({
                 principalId: "principal",
@@ -116,12 +126,12 @@ describe("IdentityAuthenticator", () =>
                 status: "disabled",
             }),
         );
-        await expect(authenticator.bearerPrincipal(identity, false)).rejects.toMatchObject({
-            code: "forbidden",
-        });
-        await expect(authenticator.bearerPrincipal(identity, true)).resolves.toMatchObject({
-            consumerStatus: "disabled",
-        });
+        await expect(
+            authenticator.bearerPrincipal(identity, false),
+        ).rejects.toMatchObject({ code: "forbidden" });
+        await expect(
+            authenticator.bearerPrincipal(identity, true),
+        ).resolves.toMatchObject({ consumerStatus: "disabled" });
     });
 
     it("establishes a verified human session and requires matching CSRF", async () =>
