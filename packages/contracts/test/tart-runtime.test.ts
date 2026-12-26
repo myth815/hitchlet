@@ -48,6 +48,14 @@ const network = {
 };
 
 describe("internal Tart contract", () => {
+  it("keeps the frozen network contract byte-for-byte after parsing", () => {
+    const expected =
+      '{"accessPorts":[22],"accessSourceCidrs":["192.0.2.0/24"],"allowedEgress":[],"allowedIngressSourceCidrs":["192.0.2.0/24"],"enforcement":"tart_agent","frozenPlatformDenyRevisionId":"frozen-deny-1","grantId":"grant-1","ipv6":"disabled","managementDenyRules":[],"mode":"isolated_vm","platformDenyRevisionId":"effective-deny-1","revisionId":"network-revision-1"}';
+
+    expect(canonicalTartNetworkPlan(networkWithoutHash)).toBe(expected);
+    expect(canonicalTartNetworkPlan(network)).toBe(expected);
+  });
+
   it("keeps bootstrap requests public-key-only and binds them to the same immutable allocation", () => {
     const request = {
       identity,

@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { canonicalJson } from "./canonical-json.js";
+
 const id = z.string().min(1).max(200);
 const sha256 = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const cidr = z.string().min(3).max(64);
@@ -62,21 +64,7 @@ export function canonicalTartNetworkPlan(value: unknown): string {
   if (parsed.success) {
     const plan: Record<string, unknown> = { ...parsed.data };
     delete plan.contractHash;
-    return canonical(plan);
+    return canonicalJson(plan);
   }
-  return canonical(tartNetworkPlanWithoutHashSchema.parse(value));
-}
-
-function canonical(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  const record = value as Record<string, unknown>;
-  return (
-    "{" +
-    Object.keys(record)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
-      .join(",") +
-    "}"
-  );
+  return canonicalJson(tartNetworkPlanWithoutHashSchema.parse(value));
 }
