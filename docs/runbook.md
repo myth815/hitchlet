@@ -18,7 +18,7 @@ export DATA_DIR="$HITCHLET_LAB_ROOT/controller"
 export SIMULATOR_DATA_DIR="$HITCHLET_LAB_ROOT/simulator"
 mkdir -m 700 "$DATA_DIR" "$SIMULATOR_DATA_DIR"
 pnpm --filter @hitchlet/backend init:simulator
-HOST=127.0.0.1 COOKIE_SECURE=true EXECUTION_MODE=simulator \
+HOST=127.0.0.1 EXECUTION_MODE=simulator \
 HITCHLET_LOGTO_FILE=/absolute/path/to/private/logto.json \
 GUI_DIR="$PWD/apps/gui/dist" pnpm --filter @hitchlet/backend start
 ```
@@ -160,7 +160,6 @@ Use a local reverse proxy with a certificate trusted by the browser and client.
 
 ```sh
 HOST=127.0.0.1 \
-COOKIE_SECURE=true \
 HITCHLET_LOGTO_FILE=/absolute/path/to/private/logto.json \
 DATA_DIR=/absolute/path/hitchlet-data \
 EXECUTION_MODE=simulator \

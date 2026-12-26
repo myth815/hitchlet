@@ -81,10 +81,6 @@ const ConfigSchema = z
       })
       .pipe(LogtoSettings)
       .optional(),
-    COOKIE_SECURE: z
-      .enum(["true", "false"])
-      .default("true")
-      .transform((value) => value === "true"),
   })
   .superRefine((config, context) => {
     if (config.DISK_RESERVE_MIB > config.DISK_LOW_WATER_MIB)
@@ -111,16 +107,6 @@ const ConfigSchema = z
         path: ["HITCHLET_SECRET_KEY_FILE"],
         message:
           "required when EXECUTION_MODE=docker, tart, hyperv or registered",
-      });
-    if (
-      !config.COOKIE_SECURE &&
-      (config.HITCHLET_LOGTO ||
-        !["localhost", "127.0.0.1", "::1"].includes(config.HOST))
-    )
-      context.addIssue({
-        code: "custom",
-        path: ["COOKIE_SECURE"],
-        message: "false is allowed only for headless loopback",
       });
   })
   .strict();
