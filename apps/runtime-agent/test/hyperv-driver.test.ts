@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   HyperVLocalDriver,
   windowsAllocationCredential,
@@ -236,7 +236,51 @@ it.each(["running", "saved"] as const)(
     expect(next.windowsCredential(active.identity)).toBe(
       windowsAllocationCredential(options.workRoot, warm.identity),
     );
-    const restart = new HyperVLocalDriver(opts);
+    const clientPublicKey = publicKey(1);
+    const hostPublicKey = publicKey(2);
+    const input: HyperVGuestBootstrapRequest = {
+      identity: active.identity,
+      vmId: id,
+      nonce: "bootstrap-nonce-0123456789",
+      account: "workspace",
+      guestOs: "windows",
+      architecture: "amd64",
+      clientPublicKey,
+      clientPublicKeyFingerprint: hyperVPublicKeyFingerprint(clientPublicKey),
+    };
+    const { clientPublicKey: _, ...publicInput } = input;
+    const receipt = {
+      ...publicInput,
+      status: "applied" as const,
+      hostPublicKey,
+      hostKeyFingerprint: hyperVPublicKeyFingerprint(hostPublicKey),
+      observedAt: new Date().toISOString(),
+    };
+    const guest = {
+      inspect: vi.fn(async () => receipt),
+      apply: vi.fn(async () => {
+        throw Error("Guest bootstrap channel failed");
+      }),
+    };
+    const initializing = new HyperVLocalDriver({
+      ...opts,
+      guestBootstrap: guest,
+    });
+    expect(await initializing.bootstrapApply(input)).toMatchObject({
+      bootstrapStatus: "unknown",
+      reason: "guest_bootstrap_apply_channel_failed",
+    });
+    expect(guest.inspect).not.toHaveBeenCalled();
+    expect(await initializing.bootstrapApply(input)).toMatchObject({
+      bootstrapStatus: "applied",
+      bootstrapReceipt: receipt,
+    });
+    expect(guest.inspect).toHaveBeenCalledOnce();
+    expect(guest.apply).toHaveBeenCalledOnce();
+    const restart = new HyperVLocalDriver({ ...opts, windowsStandby: false });
+    expect(restart.windowsCredential(active.identity)).toBe(
+      next.windowsCredential(active.identity),
+    );
     expect((await restart.inspect(active.identity)).vm?.id).toBe(id);
     expect(
       (
@@ -245,7 +289,23 @@ it.each(["running", "saved"] as const)(
         )
       ).vm?.id,
     ).toBe(id);
-    for (const lease of pair) {
+    const replacement = {
+      ...warm,
+      identity: { ...warm.identity, allocationId: "replacement" },
+    };
+    const replacementId = await new HyperVLocalDriver(opts).prepareStandby(
+      replacement,
+      mode,
+    );
+    await expect(next.discardStandby(warm)).rejects.toThrow(
+      "absent or already claimed",
+    );
+    const final = await new HyperVLocalDriver(opts).reconcile({
+      ...spec,
+      identity: { ...identity, allocationId: "final" },
+    });
+    expect(final.vm?.id).toBe(replacementId);
+    for (const lease of [...pair, final]) {
       const released = await restart.destroy({
         ...lease.identity,
         operationId: "return",
@@ -255,9 +315,71 @@ it.each(["running", "saved"] as const)(
     }
     expect(
       native.calls.filter((c) => c.command.action === "remove"),
-    ).toHaveLength(2);
+    ).toHaveLength(3);
   },
 );
+
+it("reclaims an interrupted preparation before reserving the same spec again", async () => {
+  const { options, native } = await fixture();
+  const spec = request();
+  spec.template.parentDisks = ["E:\\Templates\\os.vhdx"];
+  const first = {
+    ...spec,
+    identity: {
+      ...identity,
+      allocationId: "first-prepare",
+      purpose: "infrastructure" as const,
+    },
+  };
+  const next = {
+    ...first,
+    identity: { ...first.identity, allocationId: "next-prepare" },
+  };
+  let interrupted = true;
+  const configured = {
+    ...options,
+    windowsFirstBoot: true,
+    windowsStandby: true,
+    run: async (command: HyperVNativeCommand, timeout: number) => {
+      const result = await options.run(command, timeout);
+      const vm = native.data.get(command.directory)?.vm;
+      if (vm && command.action === "configure") {
+        vm.templateParentsVerified = true;
+        return { ...(result as object), vm: structuredClone(vm) };
+      }
+      if (interrupted && command.action === "standby")
+        throw Error("Preparation process exited");
+      return result;
+    },
+  };
+  await expect(
+    new HyperVLocalDriver(configured).prepareStandby(first, "running"),
+  ).rejects.toThrow("Preparation process exited");
+  const restarted = new HyperVLocalDriver(configured);
+  await expect(restarted.prepareStandby(next, "running")).rejects.toThrow(
+    "Reclaim the previous",
+  );
+  expect((await restarted.discardStandby(first)).presence).toBe("absent");
+  interrupted = false;
+  const replacement = await restarted.prepareStandby(next, "running");
+  expect(replacement).toBeTruthy();
+  expect((await restarted.discardStandby(next)).presence).toBe("absent");
+});
+
+function standbyLocks() {
+  const active = new Map<string, Promise<unknown>>();
+  return async <T>(path: string, work: () => Promise<T>, wait = true) => {
+    const prior = active.get(path);
+    if (prior && !wait) throw Error("Standby preparation active");
+    const next = (prior ?? Promise.resolve()).catch(() => {}).then(work);
+    active.set(path, next);
+    try {
+      return await next;
+    } finally {
+      if (active.get(path) === next) active.delete(path);
+    }
+  };
+}
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-"));
@@ -267,6 +389,7 @@ async function fixture() {
     manifestDirectory: join(root, "manifests"),
     workRoot: "E:\\ComputeNode\\Hitchlet",
     run: native.run.bind(native),
+    standbyLock: standbyLocks(),
   };
   return { native, options, driver: new HyperVLocalDriver(options) };
 }

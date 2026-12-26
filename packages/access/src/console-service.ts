@@ -4,10 +4,7 @@ import {
   type ConsoleCommand,
   type ConsoleResult,
 } from "@hitchlet/contracts";
-import {
-  effectiveLeaseAccessExpiry,
-  isLeaseAccessible,
-} from "./lease-access.js";
+import { effectiveLeaseAccessExpiry } from "./lease-access.js";
 import { rgb565Png } from "./rgb565-png.js";
 import {
   hyperVConsoleResultSchema,
@@ -19,7 +16,7 @@ import type {
 } from "@hitchlet/contracts/lease-access";
 import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
 import { conflict } from "@hitchlet/contracts/application-errors";
-import { readConsoleLease, type ConsoleLeaseBinding } from "./console-policy.js";
+import { canUseNativeConsole, readConsoleLease, type ConsoleLeaseBinding } from "./console-policy.js";
 /**
  * Executes a single scoped native console action.
  * @param request - Native console action bound to the active lease.
@@ -85,7 +82,7 @@ export class ConsoleService
     )?.facts;
     if (
       !facts ||
-      !isLeaseAccessible(facts, command.generation, this.now(), this.usage)
+      !canUseNativeConsole(facts, command.generation, this.now(), this.usage)
     )
     {
       throw conflict("lease_not_accessible");

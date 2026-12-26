@@ -1,11 +1,13 @@
 import {
   effectiveLeaseAccessExpiry,
-  isLeaseAccessible,
+  isLeaseAccessAuthorized,
+  type AccessibleLeaseFacts,
 } from "./lease-access.js";
 import type { VmAllocationIdentity } from "@hitchlet/contracts/internal";
 import type {
   ConsoleLeaseReadPort,
   LeaseAccessContext,
+  LeaseAccessFacts,
 } from "@hitchlet/contracts/lease-access";
 import type { LeaseUsagePort } from "@hitchlet/contracts/lease-environment";
 import { conflict, notFound } from "@hitchlet/contracts/application-errors";
@@ -19,6 +21,26 @@ export interface ConsoleLeaseBinding
   readonly managedConsole: boolean;
   /** Last authorized millisecond timestamp for this access. */
   readonly expires: number;
+}
+
+/**
+ * Allows the authenticated Runtime to verify an exact console target when
+ * a periodic observation is temporarily unknown.
+ * @param facts - Current lease and resource facts.
+ * @param generation - Requested allocation generation.
+ * @param now - Access check time in milliseconds.
+ * @param usage - Lease usage policy.
+ * @returns Whether the lease may attempt a native console operation.
+ */
+export function canUseNativeConsole(
+  facts: LeaseAccessFacts,
+  generation: number,
+  now: number,
+  usage: LeaseUsagePort,
+): facts is AccessibleLeaseFacts
+{
+  return (facts.observedState === "running" || facts.observedState === "unknown")
+    && isLeaseAccessAuthorized(facts, generation, now, usage);
 }
 
 /**
@@ -50,7 +72,7 @@ export async function readConsoleLease(
   {
     throw conflict("execution_mode_unsupported");
   }
-  if (!isLeaseAccessible(lease.facts, generation, now(), usage))
+  if (!canUseNativeConsole(lease.facts, generation, now(), usage))
   {
     throw conflict("lease_not_accessible");
   }

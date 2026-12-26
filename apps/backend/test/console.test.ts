@@ -99,6 +99,14 @@ it("console accepts only the claimed owner and does not invent interactive crede
   ).rejects.toMatchObject({ code: "not_found" });
   expect(f.calls).toBe(1);
 });
+it("delegates an unknown observed state to the native console", async () => {
+  const f = fixture();
+  f.db.exec("UPDATE allocations SET observed_state='unknown'");
+  await expect(
+    f.service.command("owner", "ticket", f.command),
+  ).resolves.toMatchObject({ status: "available" });
+  expect(f.calls).toBe(1);
+});
 it("reads console facts without decoding access grant documents", async () => {
   const f = fixture();
   f.db.exec(
@@ -129,6 +137,7 @@ it.each([
   ["expired", "UPDATE leases SET expires_at_ms=4000"],
   ["released", "UPDATE tickets SET phase='released'"],
   ["cleanup", "UPDATE allocations SET desired_state='absent'"],
+  ["stopped", "UPDATE allocations SET observed_state='stopped'"],
   ["revoked", "INSERT INTO profile_grant_revocations VALUES('network',NULL)"],
   ["generation", "UPDATE leases SET generation=2"],
   [

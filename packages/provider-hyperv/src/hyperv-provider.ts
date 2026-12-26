@@ -482,7 +482,14 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     )
       throw Error("Hyper-V bootstrap receipt mismatch");
     assertIdentity(receipt.identity, plan.identity);
-    let readback = await inspect(resolved.runtime, plan);
+    // Plain Windows bootstrap already returns a fresh matching native VM.
+    // Keep a final read after the authenticated SSH probe.
+    let readback =
+      request.guestOs === "windows" &&
+      !request.toolDisk &&
+      got.vm.ipv4.some(isIPv4)
+        ? got
+        : await inspect(resolved.runtime, plan);
     assertVm(readback, plan);
     if (readback.vm.id !== vmId || !equal(readback.bootstrapReceipt, receipt))
       throw Error("Hyper-V bootstrap readback changed");
@@ -496,19 +503,33 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       if (host && this.now() < deadline) {
         endpoint = await this.endpoint(plan, resolved, vmId, host);
         try {
-          ssh = await this.options.ssh.verify({
-            ...endpoint,
-            username: plan.access.account,
-            privateKey: access.privateKey,
-            hostPublicKey: receipt.hostPublicKey,
-            hostKeyFingerprint: receipt.hostKeyFingerprint,
-            clientPublicKeyFingerprint: access.fingerprint,
-            guestOs: request.guestOs,
-            architecture: "amd64",
-            ...(request.toolDisk ? { toolDisk: request.toolDisk } : {}),
-            includeOsRelease: true,
-            deadlineMs: deadline,
-          });
+          const sshStart = performance.now();
+          const sshAt = new Date().toISOString();
+          ssh = await this.options.ssh
+            .verify({
+              ...endpoint,
+              username: plan.access.account,
+              privateKey: access.privateKey,
+              hostPublicKey: receipt.hostPublicKey,
+              hostKeyFingerprint: receipt.hostKeyFingerprint,
+              clientPublicKeyFingerprint: access.fingerprint,
+              guestOs: request.guestOs,
+              architecture: "amd64",
+              ...(request.toolDisk ? { toolDisk: request.toolDisk } : {}),
+              includeOsRelease: true,
+              deadlineMs: deadline,
+            })
+            .finally(() => {
+              if (process.env.HITCHLET_HYPERV_TIMINGS === "1")
+                process.stderr.write(
+                  JSON.stringify({
+                    hypervTiming: "ssh.verify",
+                    target: vmId,
+                    at: sshAt,
+                    ms: Math.round(performance.now() - sshStart),
+                  }) + "\n",
+                );
+            });
           break;
         } catch (error) {
           if (

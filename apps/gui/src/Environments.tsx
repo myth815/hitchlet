@@ -627,7 +627,7 @@ function WindowsConsole({
     entry.provider !== "hyperv" ||
     entry.guestOs !== "windows" ||
     entry.ticketPhase !== "ready" ||
-    entry.observedState !== "running" ||
+    !["running", "unknown"].includes(entry.observedState) ||
     entry.lease?.state !== "active" ||
     !entry.lease.claimedAt ||
     !entry.ticketId

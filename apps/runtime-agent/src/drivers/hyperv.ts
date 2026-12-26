@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -34,6 +34,10 @@ import {
 import { canonical } from "../canonical.js";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 import { currentCommandDeadlineMs } from "../command-exec.js";
+import {
+  type HyperVStandbyLock,
+  withHyperVStandbyLock,
+} from "./hyperv-standby-lock.js";
 
 import {
   hyperVPublicKeyFingerprint,
@@ -158,6 +162,7 @@ export class HyperVLocalDriver {
       guestBootstrap?: HyperVGuestBootstrapPort;
       windowsFirstBoot?: boolean;
       windowsStandby?: boolean;
+      standbyLock?: HyperVStandbyLock;
       guestInteractive?: import("./hyperv-interactive.js").HyperVGuestInteractivePort;
     },
   ) {
@@ -645,22 +650,34 @@ export class HyperVLocalDriver {
       const deadlineMs = currentCommandDeadlineMs() ?? Date.now() + 30_000;
       if (deadlineMs <= Date.now())
         throw Error("Hyper-V bootstrap deadline expired");
+      const guest = this.options.guestBootstrap;
+      // The first apply on an unused standby already checks the guest's
+      // persisted state before changing it. Retries still inspect first.
+      const firstStandbyApply = m.standby !== undefined && !m.bootstrapRequest;
       m.identity = identity;
       m.highestControlVersion = identity.controlVersion;
       m.bootstrapRequest = request;
       m.bootstrapState = "pending";
       await this.store(m);
-      let stage = "inspect";
+      let stage = firstStandbyApply ? "apply" : "inspect";
       let failureReason: string | undefined;
+      let confirmedObservation: Observation | undefined;
       try {
-        let receipt = hyperVGuestBootstrapObservationSchema.parse(
-          await this.options.guestBootstrap.inspect(request, deadlineMs),
-        );
+        const prior = firstStandbyApply
+          ? undefined
+          : hyperVGuestBootstrapObservationSchema.parse(
+              await measureHyperV("guest.inspect", request.vmId, () =>
+                guest.inspect(request, deadlineMs),
+              ),
+            );
         if (Date.now() >= deadlineMs) throw Error("bootstrap_deadline_expired");
-        if (receipt.status === "not_applied") {
+        let receipt = prior;
+        if (!receipt || receipt.status === "not_applied") {
           stage = "apply";
           receipt = hyperVGuestBootstrapObservationSchema.parse(
-            await this.options.guestBootstrap.apply(request, deadlineMs),
+            await measureHyperV("guest.apply", request.vmId, () =>
+              guest.apply(request, deadlineMs),
+            ),
           );
         }
         if (
@@ -680,6 +697,7 @@ export class HyperVLocalDriver {
           confirmed.vm.state !== "running"
         )
           throw Error("bootstrap_native_readback_changed");
+        if (!request.toolDisk) confirmedObservation = confirmed;
         m.bootstrapReceipt = {
           ...receipt,
           ...(this.options.windowsFirstBoot &&
@@ -710,7 +728,7 @@ export class HyperVLocalDriver {
       await this.store(m);
       const view = this.inspection(
         identity,
-        await this.observe(identity, m),
+        confirmedObservation ?? (await this.observe(identity, m)),
         m,
       );
       return failureReason && !view.reason
@@ -751,12 +769,16 @@ export class HyperVLocalDriver {
       spec.template.parentDisks &&
       !spec.toolDisk
     ) {
-      try {
-        await rename(this.standbyFile(identity, spec), this.file(identity));
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      const slot = this.standbyFile(identity, spec);
+      // The cold path has no slot. When one exists, transfer exactly the
+      // manifest still published under the shared per-spec lock.
+      if (await this.standbyRecord(slot)) {
+        await this.standbyLock(slot, async () => {
+          if (await this.standbyRecord(slot))
+            await rename(slot, this.file(identity));
+        });
+        m = await this.load(identity);
       }
-      m = await this.load(identity);
     }
     if (m) {
       this.fence(m, identity);
@@ -849,6 +871,8 @@ export class HyperVLocalDriver {
     await this.store(m);
     if (observed.vm.state === "running" && !this.matches(observed.vm, spec))
       return this.unknown(identity, "running_configuration_mismatch");
+    if (m.standby && observed.vm.state === "running")
+      return this.toolVolumeInspection(identity, observed, m, "apply");
     try {
       if (m.standby?.mode === "saved" && observed.vm.state === "other") {
         await this.command(this.native(identity, m, "start"));
@@ -1153,8 +1177,6 @@ export class HyperVLocalDriver {
   /** The physical VM and protected credential stay in their original directory.
    * Only its unique manifest may be transferred to one new allocation. */
   windowsCredential(identity: VmAllocationIdentity): string {
-    if (!this.options.windowsStandby)
-      return windowsAllocationCredential(this.workRoot, identity);
     const manifest = manifestSchema.parse(
       JSON.parse(readFileSync(this.file(identity), "utf8")),
     );
@@ -1179,42 +1201,74 @@ export class HyperVLocalDriver {
     );
   }
 
-  /** Withdraw only the named unclaimed slot. The same atomic transfer that
-   * lets a tenant claim it prevents a late withdrawal from deleting a lease. */
+  private async standbyRecord(path: string) {
+    try {
+      return JSON.parse(await readFile(path, "utf8")) as unknown;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  private standbyLock<T>(slot: string, work: () => Promise<T>, wait = true) {
+    return (this.options.standbyLock ?? withHyperVStandbyLock)(
+      slot + ".lock",
+      work,
+      wait,
+    );
+  }
+
+  /** The compare and transfer use the same per-spec lock as publication.
+   * Withdrawal may only take the exact original, still-unclaimed slot. */
   async discardStandby(raw: unknown) {
     const { identity, ...spec } = hyperVRequestSchema.parse(raw);
     if (identity.purpose !== "infrastructure")
       throw Error("Not a standby owner");
     const slot = this.standbyFile(identity, spec);
-    const onDisk = await readFile(slot, "utf8").catch(
-      (e: NodeJS.ErrnoException) => {
-        if (e.code !== "ENOENT") throw e;
-        return null;
-      },
-    );
-    if (onDisk) {
-      const m = manifestSchema.parse(JSON.parse(onDisk));
-      if (
-        this.owner(m.identity) !== this.owner(identity) ||
-        m.standby?.key !== this.owner(identity)
-      )
-        throw Error("Different standby owner");
-      await rename(slot, this.file(identity));
-    } else if (!(await this.load(identity))) {
-      throw Error("Standby absent or already claimed");
-    }
-    const result = await this.destroy({
-      ...identity,
-      controlVersion: identity.controlVersion + 1,
-      operationId: randomUUID(),
+    await mkdir(this.options.manifestDirectory, {
+      recursive: true,
+      mode: 0o700,
     });
-    if (result.presence !== "absent" || !result.inventoryComplete)
-      throw Error("Standby cleanup incomplete");
-    return result;
+    return this.standbyLock(
+      slot + ".prepare",
+      async () => {
+        await this.standbyLock(slot, async () => {
+          const ready = await this.standbyRecord(slot);
+          if (ready) {
+            const m = manifestSchema.parse(ready);
+            if (
+              this.owner(m.identity) === this.owner(identity) &&
+              m.standby?.key === this.owner(identity)
+            ) {
+              await rename(slot, this.file(identity));
+            }
+          }
+          if (!(await this.load(identity)))
+            throw Error("Standby absent or already claimed");
+        });
+        const result = await this.destroy({
+          ...identity,
+          controlVersion: identity.controlVersion + 1,
+          operationId: randomUUID(),
+        });
+        if (result.presence !== "absent" || !result.inventoryComplete)
+          throw Error("Standby cleanup incomplete");
+        const pending = await this.standbyRecord(slot + ".preparing");
+        if (
+          pending &&
+          this.owner(vmAllocationIdentitySchema.parse(pending)) ===
+            this.owner(identity)
+        )
+          await rm(slot + ".preparing");
+        return result;
+      },
+      false,
+    );
   }
 
-  /** Prepare one unassigned Windows VM under an explicit operator-owned identity.
-   * No tenant credentials or guest bootstrap request are committed here. */
+  /** Keep the long native setup outside the short claim/publication transaction.
+   * The preparation lock disappears on exit; its identity is durable until
+   * the exact native allocation has been transferred or reclaimed. */
   async prepareStandby(raw: unknown, mode: "running" | "saved") {
     const request = hyperVRequestSchema.parse(raw);
     const { identity, ...spec } = request;
@@ -1233,42 +1287,54 @@ export class HyperVLocalDriver {
       recursive: true,
       mode: 0o700,
     });
-    // Separate operator invocations can race. Never overwrite an existing slot.
-    const reservation = await open(slot + ".preparing", "wx", 0o600);
-    try {
-      await reservation.writeFile(JSON.stringify(identity));
-      await reservation.sync();
-      const existing = await stat(slot).catch((e: NodeJS.ErrnoException) => {
-        if (e.code !== "ENOENT") throw e;
-        return null;
-      });
-      if (existing) throw Error("An equivalent Windows standby already exists");
-      return await this.lock(identity, async () => {
-        const view = await this.reconcileOwned(request);
-        const m = await this.load(identity);
-        if (
-          !m ||
-          m.phase !== "owned" ||
-          !view.vm ||
-          view.vm.state !== "running" ||
-          m.bootstrapRequest ||
-          m.interactive ||
-          m.consoleCommands
-        )
-          throw Error("Windows standby must be an unused, running VM");
-        await this.command({
-          ...this.native(identity, m, "standby"),
-          ...(mode === "saved" ? { saveStandby: true } : {}),
+    return this.standbyLock(
+      slot + ".prepare",
+      async () => {
+        await this.standbyLock(slot, async () => {
+          if (await this.standbyRecord(slot))
+            throw Error("An equivalent Windows standby already exists");
+          const pending = await this.standbyRecord(slot + ".preparing");
+          if (pending) {
+            const previous = vmAllocationIdentitySchema.parse(pending);
+            const manifest = await this.load(previous);
+            if (manifest && manifest.phase !== "released")
+              throw Error(
+                "Reclaim the previous Windows standby before preparing another",
+              );
+            await rm(slot + ".preparing");
+          }
+          await this.writeRecord(slot + ".preparing", identity);
         });
-        m.standby = { key: this.owner(identity), mode };
-        await this.store(m);
-        await rename(this.file(identity), slot);
-        return view.vm.id;
-      });
-    } finally {
-      await reservation.close();
-      await rm(slot + ".preparing");
-    }
+        return this.lock(identity, async () => {
+          const view = await this.reconcileOwned(request);
+          const m = await this.load(identity);
+          if (
+            !m ||
+            m.phase !== "owned" ||
+            !view.vm ||
+            view.vm.state !== "running" ||
+            m.bootstrapRequest ||
+            m.interactive ||
+            m.consoleCommands
+          )
+            throw Error("Windows standby must be an unused, running VM");
+          await this.command({
+            ...this.native(identity, m, "standby"),
+            ...(mode === "saved" ? { saveStandby: true } : {}),
+          });
+          m.standby = { key: this.owner(identity), mode };
+          await this.store(m);
+          await this.standbyLock(slot, async () => {
+            if (await this.standbyRecord(slot))
+              throw Error("Windows standby changed during preparation");
+            await rename(this.file(identity), slot);
+            await rm(slot + ".preparing");
+          });
+          return view.vm.id;
+        });
+      },
+      false,
+    );
   }
 
   private async load(identity: VmAllocationIdentity): Promise<Manifest | null> {
@@ -1327,11 +1393,13 @@ export class HyperVLocalDriver {
     return true;
   }
   private async store(m: Manifest) {
-    const path = this.file(m.identity),
-      tmp = path + "." + randomUUID() + ".tmp";
+    return this.writeRecord(this.file(m.identity), m);
+  }
+  private async writeRecord(path: string, value: unknown) {
+    const tmp = path + "." + randomUUID() + ".tmp";
     const file = await open(tmp, "wx", 0o600);
     try {
-      await file.writeFile(JSON.stringify(m));
+      await file.writeFile(JSON.stringify(value));
       await file.sync();
     } finally {
       await file.close();
@@ -1355,7 +1423,11 @@ export class HyperVLocalDriver {
       ),
     );
     if (timeout <= 0) throw Error("Hyper-V command deadline reached");
-    return this.run(command, Number.isFinite(timeout) ? timeout : 0);
+    return measureHyperV(
+      "native." + command.action,
+      command.vmId ?? command.owner,
+      () => this.run(command, Number.isFinite(timeout) ? timeout : 0),
+    );
   }
   private lock<T>(
     identity: VmAllocationIdentity,
@@ -1373,6 +1445,28 @@ export class HyperVLocalDriver {
     return next;
   }
 }
+async function measureHyperV<T>(
+  step: string,
+  target: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (process.env.HITCHLET_HYPERV_TIMINGS !== "1") return run();
+  const at = new Date().toISOString();
+  const start = performance.now();
+  try {
+    return await run();
+  } finally {
+    process.stderr.write(
+      JSON.stringify({
+        hypervTiming: step,
+        target,
+        at,
+        ms: Math.round(performance.now() - start),
+      }) + "\n",
+    );
+  }
+}
+
 function bootstrapMatches(
   receipt: HyperVGuestBootstrapReceipt,
   request: HyperVGuestBootstrapRequest,

@@ -40,7 +40,9 @@ export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
     const row: ReadRow | undefined = await this.storage.get<ReadRow>(
       `SELECT t.phase,t.request_json,l.id AS lease_id,l.generation,l.version AS lease_version,l.state AS lease_state,l.claimed_at_ms,l.expires_at_ms,
     ${delegatedAuthorityUntilSql("t.id")} AS authority_until_ms,a.desired_state,a.observed_state,a.ownership_json,a.actual_resources_json,a.access_secret_ref,
-    json_type(a.actual_resources_json,'$.receipt.managedConsole')='true' AS managed_console,
+    CASE WHEN json_valid(a.actual_resources_json)
+      THEN json_type(a.actual_resources_json,'$.receipt.managedConsole')='true'
+    END AS managed_console,
     (SELECT json_extract(o.intent_json,'$.executionMode') FROM operations o WHERE o.allocation_id=a.id AND o.kind='allocation.provision' ORDER BY o.created_at_ms DESC LIMIT 1) AS execution_mode,
     EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id) AS network_revoked,
     EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id) AS storage_revoked
@@ -122,7 +124,7 @@ export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {
          JOIN tickets t ON t.id=l.ticket_id AND t.phase='ready'
          WHERE a.id=? AND a.runtime_identity_id=? AND a.generation=? AND a.control_version=? AND o.control_version=a.control_version
            AND o.generation=a.generation AND o.connection_revision_id=? AND installed.installation_id=?
-           AND a.desired_state='present' AND a.observed_state='running'
+           AND a.desired_state='present' AND a.observed_state IN ('running','unknown')
            AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id)
            AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r
              ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)

@@ -14,8 +14,7 @@ import {
   type ConsoleCredentialIntent,
   type ConsoleCredentialIntentPort,
 } from "./console-credential.js";
-import { readConsoleLease, type ConsoleLeaseBinding } from "./console-policy.js";
-import { isLeaseAccessible } from "./lease-access.js";
+import { canUseNativeConsole, readConsoleLease, type ConsoleLeaseBinding } from "./console-policy.js";
 
 /**
  * Executes the native credential action with its persisted nonce.
@@ -221,7 +220,7 @@ export class ConsoleCredentialService
     {
       const available: boolean = lease.executionMode === "hyperv" &&
         this.canPrepare(lease.managedConsole === true) &&
-        isLeaseAccessible(lease.facts, generation, this.now(), this.usage);
+        canUseNativeConsole(lease.facts, generation, this.now(), this.usage);
       return ConsoleCredentialViewSchema.parse({
         ...base, status: "not_prepared", ...(available ? { canPrepare: true } : {}),
       });
