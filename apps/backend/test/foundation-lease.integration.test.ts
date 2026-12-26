@@ -1,7 +1,7 @@
 import type { ToolPackUnmountRequest, ToolPackUnmountReceipt } from "@hitchlet/contracts";
 import { SQLiteLeaseMemory } from "@hitchlet/sqlite/execution";
 import { execFile } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,13 +26,14 @@ import { conflict } from "@hitchlet/contracts/application-errors";
 import type { AttachToolPackAtRuntime, DetachToolPackAtRuntime, ToolPackRuntimeTarget } from "@hitchlet/tooling";
 import { createLeaseService, type LeaseService } from "../src/bootstrap/sqlite/leases.js";
 import { TicketDeadlines } from "../src/bootstrap/sqlite/ticket-deadlines.js";
-import { createManagementService } from "../src/bootstrap/sqlite/management.js";
+import { roleScopes } from "@hitchlet/access";
 import type { BackendOperationWorker as OperationWorker } from "../src/workflows/provision-environment/operation-coordination.js";
 import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.js";
 import { createTicketService, type TicketService, type AcquireResult } from "../src/bootstrap/sqlite/tickets.js";
 import { loadConfig } from "../src/bootstrap/config.js";
 import { PersistentSimulator, type SimulatorFault } from "../src/bootstrap/providers/simulator.js";
 import type { SqlValue, Statement } from "@hitchlet/sqlite/protocol";
+import { fixtureLogto } from "./fixtures/logto.js";
 import { openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
 
 /** Disposable Simulator inputs. Both the SQLite file and Provider state survive Controller reopen. */
@@ -45,12 +46,14 @@ type LeaseFixture = {
     readonly simulatorDir: string;
     /** Optional connection opener for tests that exercise a second SQLite writer. */
     readonly openStorage?: typeof openStorage;
-    /** Bearer token for the initial consumer. */
+    /** Signed Logto access token for the initial M2M client. */
     readonly token: string;
     /** Consumer party that owns the test tickets. */
     readonly consumerId: string;
-    /** Operator allowed to rotate the test consumer's credential. */
-    readonly adminId: string;
+    /** Local issuer for signed fixture identities and test-local mappings. */
+    readonly logto: Awaited<ReturnType<typeof fixtureLogto>>;
+    /** Consumers mapped before the Controller reads its Logto configuration. */
+    readonly delegationHolders: readonly [string, string];
     /** Ordinary acquisition request accepted by the seeded profiles. */
     readonly request: AcquireRequest;
 };
@@ -132,13 +135,24 @@ async function seedFixture(): Promise<LeaseFixture>
         const { stdout }: Readonly<Record<"stdout", string>> = await promisify(execFile)(process.execPath, [resolve("dist/cli/init-simulator.js")], {
             env: { DATA_DIR: dataDir },
         });
+        const consumerId: string = seedField(stdout, /Consumer ID: (\S+)/);
+        const delegationHolders: readonly [string, string] = [randomUUID(), randomUUID()];
+        const middle: string = delegationHolders[0];
+        const leaf: string = delegationHolders[1];
+        const logto: LeaseFixture["logto"] = await fixtureLogto(join(root, "logto.json"));
+        await logto.writeMachines({
+            original: { consumerId, scopes: roleScopes("consumer") },
+            [middle]: { consumerId: middle, scopes: ["tickets:read", "tickets:write"] },
+            [leaf]: { consumerId: leaf, scopes: ["tickets:read", "tickets:write"] },
+        });
         return {
             root,
             dataDir,
             simulatorDir: join(root, "simulator"),
-            token: seedField(stdout, /Bearer token \(shown once\): (\S+)/),
-            consumerId: seedField(stdout, /Consumer ID: (\S+)/),
-            adminId: seedField(stdout, /Initial admin ID: (\S+)/),
+            token: await logto.token("original"),
+            consumerId,
+            logto,
+            delegationHolders,
             request: {
                 image: { versionId: seedField(stdout, /Image version: (\S+)/) },
                 resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 1 },
@@ -203,8 +217,8 @@ async function openController(
         const app: Awaited<ReturnType<typeof buildApp>> = await buildApp(loadConfig({
             HOST: "127.0.0.1",
             LOG_LEVEL: "silent",
-            COOKIE_SECURE: "false",
             DATA_DIR: fixture.dataDir,
+            HITCHLET_LOGTO_FILE: fixture.logto.configFile,
             SIMULATOR_DATA_DIR: fixture.simulatorDir,
             EXECUTION_MODE: "simulator",
             ...(attachToolPack ? {
@@ -452,36 +466,29 @@ interface DelegationHolder
 /**
  * Adds a distinct holder with the fixture's existing image and node grants.
  * @param controller - Live disposable Controller.
- * @param baseConsumerId - Fixture identity from which to copy admission grants.
- * @returns The new consumer and its SDK.
+ * @param fixture - Owns the issuer and the base Consumer grants.
+ * @param id - Bound Logto client and distinct Consumer identity.
+ * @returns The new Consumer and its SDK.
  */
 async function createDelegationHolder(
     controller: LeaseController,
-    baseConsumerId: string,
+    fixture: LeaseFixture,
+    id: string,
 ): Promise<DelegationHolder>
 {
-    const id: string = randomUUID();
-    const token: string = `hcl_${randomBytes(32).toString("base64url")}`;
     const now: number = Date.now();
     await controller.storage.batchTransaction([
         {
             kind: "run",
             sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) SELECT ?,?,'agent','consumer',authorization_json,quota_json,?,? FROM consumers WHERE id=?",
-            params: [id, id, now, now, baseConsumerId],
-            expectChanges: 1,
-        },
-        {
-            kind: "run",
-            sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-            params: [
-                randomUUID(), id, token.slice(0, 12),
-                createHash("sha256").update(token).digest("hex"),
-                JSON.stringify(["tickets:read", "tickets:write"]), now,
-            ],
+            params: [id, id, now, now, fixture.consumerId],
             expectChanges: 1,
         },
     ]);
-    return { id, client: new HitchletClient(controller.origin, { auth: { kind: "bearer", token } }) };
+    return {
+        id,
+        client: new HitchletClient(controller.origin, { auth: { kind: "bearer", token: () => fixture.logto.token(id) } }),
+    };
 }
 
 /**
@@ -512,8 +519,8 @@ async function checkDelegationBranch(): Promise<void>
     {
         controller = await openController(fixture, "none", Date.now);
         const root: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: fixture.token } });
-        const middle: DelegationHolder = await createDelegationHolder(controller, fixture.consumerId);
-        const leaf: DelegationHolder = await createDelegationHolder(controller, fixture.consumerId);
+        const middle: DelegationHolder = await createDelegationHolder(controller, fixture, fixture.delegationHolders[0]);
+        const leaf: DelegationHolder = await createDelegationHolder(controller, fixture, fixture.delegationHolders[1]);
         const rootId: string = (await root.tickets.acquire({ ...fixture.request, delegable: true })).ticket.id;
         await provisionDelegationFixture(controller, rootId);
 
@@ -1514,7 +1521,7 @@ it("continues reserving queued work when a selected ticket is withdrawn concurre
     }
 }, 15_000);
 
-it("preserves the original contract and public SDK commands across claim, credential rotation and Controller reopen", async function testLifecycle(): Promise<void>
+it("preserves the original contract and public SDK commands across claim, Logto client rotation and Controller reopen", async function testLifecycle(): Promise<void>
 {
     const fixture: LeaseFixture = await seedFixture();
     let controller: LeaseController | undefined;
@@ -1543,18 +1550,14 @@ it("preserves the original contract and public SDK commands across claim, creden
         expect(await controller.contracts.read(ticketId)).toMatchObject({
             id: ticketId, status: TicketStatus.Offered, revision: 1,
         });
-        const rotated: Awaited<ReturnType<ReturnType<typeof createManagementService>["issueCredential"]>> = await createManagementService(
-            controller.storage,
-            createTicketService({ storage: controller.storage }),
-        ).issueCredential(fixture.consumerId, fixture.adminId, randomUUID());
-        await controller.storage.run(
-            "UPDATE consumer_credentials SET revoked_at_ms=? WHERE token_hash=?",
-            [Date.now(), createHash("sha256").update(fixture.token).digest("hex")],
-        );
         await controller.close();
+        await fixture.logto.writeMachines({
+            successor: { consumerId: fixture.consumerId, scopes: roleScopes("consumer") },
+        });
+        const rotatedToken: () => Promise<string> = () => fixture.logto.token("successor");
         controller = undefined;
         controller = await openController(fixture);
-        const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: rotated.token } });
+        const sdk: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: rotatedToken } });
         expect((await sdk.tickets.acquire(acquire.request, { idempotencyKey: acquire.idempotencyKey })).ticket.id).toBe(ticketId);
         expect(await controller.storage.get("SELECT count(*) n FROM tickets WHERE consumer_id=?", [fixture.consumerId]))
             .toEqual({ n: 1n });
@@ -1590,7 +1593,7 @@ it("preserves the original contract and public SDK commands across claim, creden
         });
 
         const lostRelease: HitchletClient = new HitchletClient(controller.origin, {
-            auth: { kind: "bearer", token: rotated.token },
+            auth: { kind: "bearer", token: rotatedToken },
             fetch: dropAcceptedWrite(`/v1/tickets/${ticketId}`),
         });
         const release: RecoverableTicketCommand = await lostCommand(lostRelease.tickets.end(
@@ -1604,7 +1607,7 @@ it("preserves the original contract and public SDK commands across claim, creden
         await controller.close();
         controller = undefined;
         controller = await openController(fixture);
-        const reopened: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: rotated.token } });
+        const reopened: HitchletClient = new HitchletClient(controller.origin, { auth: { kind: "bearer", token: rotatedToken } });
         expect(await reopened.tickets.end(release.ticketId, { idempotencyKey: release.idempotencyKey })).toMatchObject({ id: ticketId, phase: "releasing" });
         await controller.worker.reconcileExpiries();
         expect(await controller.contracts.read(ticketId)).toMatchObject({

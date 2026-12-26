@@ -1,3 +1,5 @@
+import { roleScopes } from "@hitchlet/access";
+import { fixtureLogto } from "./fixtures/logto.js";
 import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
 // Synthetic Portainer/SSH/Runtime transports; real ordinary Ticket, Provider,
 // OperationWorker, migrated SQLite journal and proof readers. No host operations.
@@ -101,7 +103,6 @@ function cleanupProofReader(
 const probeSsh = vi.fn(async (): Promise<void> => undefined);
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
-  vi.unstubAllGlobals();
   while (cleanup.length) await cleanup.pop()!();
 });
 
@@ -516,9 +517,14 @@ async function fixture(
   const consumerId = stdout.match(/Consumer ID: (\S+)/)![1]!,
     versionId = stdout.match(/Image version: (\S+)/)![1]!,
     seedNetworkId = stdout.match(/Network profile: (\S+)/)![1]!,
-    consumerToken = stdout.match(/Bearer token \(shown once\): (\S+)/)![1]!;
+    adminId = stdout.match(/Initial admin ID: (\S+)/)![1]!;
   const storage = await openStorage(dir);
   cleanup.push(() => storage.close());
+  const serviceAdminId = randomUUID();
+  await storage.run(
+    "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) SELECT ?, 'Fixture service administrator', 'service', role, authorization_json, quota_json, created_at_ms, updated_at_ms FROM consumers WHERE id=?",
+    [serviceAdminId, adminId],
+  );
   const installation = (await storage.get<{ installation_id: string }>(
     "SELECT installation_id FROM installations WHERE singleton=1",
   ))!;
@@ -741,7 +747,11 @@ async function fixture(
     containerGroup?.gateway,
     faults,
   );
-  vi.stubGlobal("fetch", transport.fetcher);
+  const logto = await fixtureLogto(join(dir, "logto.json"), transport.fetcher);
+  await logto.writeMachines({
+    consumer: { consumerId, scopes: roleScopes("consumer") },
+    operator: { consumerId: serviceAdminId, scopes: roleScopes("admin") },
+  });
   const networkResult = vi.fn(
     async (command: RuntimeNetworkCommand): Promise<RuntimeNetworkResult> => {
       if (faults.dockerBridge)
@@ -965,10 +975,9 @@ async function fixture(
   if (ready!.lease) expect(ready!.lease!.claimedAt).toBeNull();
   return {
     dir,
-    consumerToken,
-    adminToken: stdout.match(
-      /Initial admin bearer token \(shown once\): (\S+)/,
-    )![1]!,
+    logtoFile: logto.configFile,
+    consumerToken: await logto.token("consumer"),
+    adminToken: await logto.token("operator"),
     storage,
     clock,
     advance: (ms: number) => {
@@ -3044,6 +3053,7 @@ it.each([
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dir,
+        HITCHLET_LOGTO_FILE: f.logtoFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
@@ -3564,6 +3574,7 @@ it("runs the existing queue by Docker reservations with independent runtime limi
   const app = await buildApp(
     loadConfig({
       DATA_DIR: f.dir,
+      HITCHLET_LOGTO_FILE: f.logtoFile,
       LOG_LEVEL: "silent",
       EXECUTION_MODE: "docker",
       HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
@@ -4464,6 +4475,7 @@ it.each(["recover", "deadline"] as const)(
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dir,
+        HITCHLET_LOGTO_FILE: f.logtoFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
@@ -4670,6 +4682,7 @@ it.each([
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dir,
+        HITCHLET_LOGTO_FILE: f.logtoFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
@@ -4759,6 +4772,7 @@ it.each(["create", "start"] as const)(
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dir,
+        HITCHLET_LOGTO_FILE: f.logtoFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),
@@ -5057,6 +5071,7 @@ it.each([
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dir,
+        HITCHLET_LOGTO_FILE: f.logtoFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: join(f.dir, "synthetic-unused.key"),

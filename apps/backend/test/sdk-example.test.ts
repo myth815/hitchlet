@@ -1,3 +1,5 @@
+import { roleScopes } from "@hitchlet/access";
+import { fixtureLogto } from "./fixtures/logto.js";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -20,16 +22,22 @@ it("recovers the original public SDK application in another consumer process", a
       [resolve("dist/cli/init-simulator.js")],
       { env: { ...process.env, DATA_DIR: dataDir } },
     );
-    const token = seed.match(/Bearer token \(shown once\): (\S+)/)?.[1];
+    const consumerId = seed.match(/Consumer ID: (\S+)/)?.[1];
     const versionId = seed.match(/Image version: (\S+)/)?.[1];
     const networkProfileId = seed.match(/Network profile: (\S+)/)?.[1];
-    if (!token || !versionId || !networkProfileId)
+    if (!consumerId || !versionId || !networkProfileId)
       throw new Error("Incomplete disposable Simulator seed");
+    const logto = await fixtureLogto(join(root, "logto.json"));
+    await logto.writeMachines({
+      consumer: { consumerId, scopes: roleScopes("consumer") },
+    });
+    const token = await logto.token("consumer");
     const storage = await openStorage(dataDir);
     try {
       const app = await buildApp(
         loadConfig({
           DATA_DIR: dataDir,
+          HITCHLET_LOGTO_FILE: logto.configFile,
           SIMULATOR_DATA_DIR: join(root, "simulator"),
           EXECUTION_MODE: "simulator",
           HOST: "127.0.0.1",
@@ -49,7 +57,7 @@ it("recovers the original public SDK application in another consumer process", a
         const env = {
           ...process.env,
           HITCHLET_ORIGIN: origin,
-          HITCHLET_TOKEN: token,
+          HITCHLET_ACCESS_TOKEN: token,
           PREPARED_PATH: path,
           REQUEST: JSON.stringify({
             image: { versionId },
@@ -67,7 +75,7 @@ it("recovers the original public SDK application in another consumer process", a
             import { writeFile } from "node:fs/promises";
             import { HitchletClient } from "@hitchlet/sdk";
             const client = new HitchletClient(process.env.HITCHLET_ORIGIN, {
-              auth: { kind: "bearer", token: process.env.HITCHLET_TOKEN },
+              auth: { kind: "bearer", token: process.env.HITCHLET_ACCESS_TOKEN },
               async fetch(input, init) {
                 const response = await fetch(input, init);
                 if (!response.ok) return response;
@@ -99,7 +107,7 @@ it("recovers the original public SDK application in another consumer process", a
             import { readFile } from "node:fs/promises";
             import { HitchletClient } from "@hitchlet/sdk";
             const client = new HitchletClient(process.env.HITCHLET_ORIGIN, {
-              auth: { kind: "bearer", token: process.env.HITCHLET_TOKEN },
+              auth: { kind: "bearer", token: process.env.HITCHLET_ACCESS_TOKEN },
             });
             const command = JSON.parse(await readFile(process.env.PREPARED_PATH, "utf8"));
             const decision = await client.tickets.lookupAcquire(command);
