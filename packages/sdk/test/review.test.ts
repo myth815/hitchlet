@@ -38,7 +38,8 @@ describe("independent SDK protocol review", () => {
       () =>
         new HitchletClient("http://localhost", {
           fetch: fetcher,
-        }).session.create(token),
+          auth: { kind: "bearer", token: async () => token },
+        }).health(),
       () =>
         new HitchletClient("http://localhost", {
           fetch: fetcher,

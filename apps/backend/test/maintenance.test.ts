@@ -20,6 +20,7 @@ import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
 import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
+import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import { pruneHistory } from "@hitchlet/sqlite/maintenance";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
@@ -233,8 +234,23 @@ describe("D23 operational lifecycle", () => {
     expect(await admissionOpen(f.db)).toBe(true);
   });
   it("restores a real temporary database in isolation, rejects old credentials, and requires explicit takeover and approval", async () => {
-    const f = await fixture(),
-      maintenance = createMaintenanceService(f.db, f.dir);
+    const dir = await directory();
+    const original = await openStorage(dir);
+    dbs.push(original);
+    const { adminId } = await initializeSimulatorLedger(original);
+    await original.run(
+      "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
+      [
+        randomUUID(),
+        adminId,
+        "historical-prefix",
+        "historic-fingerprint",
+        "[]",
+        Date.now(),
+      ],
+    );
+    const f = { dir, db: original, admin: adminId };
+    const maintenance = createMaintenanceService(f.db, f.dir);
     const view = await maintenance.backup();
     const target = await directory(),
       restored = await restoreBackup({
@@ -244,20 +260,17 @@ describe("D23 operational lifecycle", () => {
       });
     const db = await openStorage(target);
     dbs.push(db);
-    const identity = new SQLiteIdentityStore(db);
-    const hash = await import("node:crypto");
+    expect(restored).toMatchObject({
+      adminConsumerId: f.admin,
+      adminConsumerKind: "human",
+    });
     expect(
-      await identity.bearer(
-        f.token.slice(0, 12),
-        hash.createHash("sha256").update(f.token).digest("hex"),
-      ),
-    ).toBeUndefined();
-    expect(
-      await identity.bearer(
-        restored.adminToken.slice(0, 12),
-        hash.createHash("sha256").update(restored.adminToken).digest("hex"),
-      ),
-    ).toBeDefined();
+      (
+        await db.get<{ live: bigint }>(
+          "SELECT count(*) AS live FROM consumer_credentials WHERE revoked_at_ms IS NULL",
+        )
+      )?.live,
+    ).toBe(0n);
     expect(await admissionOpen(db)).toBe(false);
     await expect(
       createMaintenanceService(db, target).resume("before checks"),
@@ -296,7 +309,7 @@ describe("D23 operational lifecycle", () => {
       await f.db.get(
         "SELECT count(*) n FROM consumer_credentials WHERE revoked_at_ms IS NULL",
       ),
-    ).toEqual({ n: 2n });
+    ).toEqual({ n: 1n });
     await expect(
       restoreBackup({
         backupFile: join(f.dir, "backups", `${view.id}.sqlite`),

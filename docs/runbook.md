@@ -18,24 +18,25 @@ export DATA_DIR="$HITCHLET_LAB_ROOT/controller"
 export SIMULATOR_DATA_DIR="$HITCHLET_LAB_ROOT/simulator"
 mkdir -m 700 "$DATA_DIR" "$SIMULATOR_DATA_DIR"
 pnpm --filter @hitchlet/backend init:simulator
-HOST=127.0.0.1 COOKIE_SECURE=false EXECUTION_MODE=simulator \
+HOST=127.0.0.1 EXECUTION_MODE=simulator \
+HITCHLET_LOGTO_FILE=/absolute/path/to/private/logto.json \
 GUI_DIR="$PWD/apps/gui/dist" pnpm --filter @hitchlet/backend start
 ```
 
-The initializer prints one consumer token and one administrator token once.
-Keep them in a controlled terminal/password manager; do not save terminal output
-in source control. `mktemp` creates a disposable local lab; for persistent use
-choose two protected local directories instead. Keep the Simulator directory
-outside DATA_DIR. Visit `http://127.0.0.1:3000`, consistently using that hostname.
-Login as the consumer, select the published Simulator version and authorized
-network by name, run the eligibility preview, then submit. Open the Ticket,
+The initializer prints the sample service Consumer ID and the administrator
+Consumer ID. Map the developer and service identities as described in
+[Logto development and browser sessions](#logto-development-and-browser-sessions)
+before starting the controller. `mktemp` creates a disposable local lab.
+Keep the Simulator directory outside DATA_DIR. Visit the configured HTTPS origin
+and sign in with the development account. Select the published Simulator
+version and authorized network by name, run the eligibility preview, then submit. Open the Ticket,
 explicitly claim, renew and release after both deletion confirmations. Wait for
 `released`; Simulator provides no real SSH endpoint. Refresh during a prepared
 write to exercise the original-key recovery panel. Logout does not release a
 Ticket. Login as administrator to inspect the management overview and timelines.
 
 The browser stores no long-lived token; only safe prepared request records are
-kept per Consumer in this tab. Access/new credential output stays in memory.
+kept per Consumer in this tab. Short-lived resource access output stays in memory.
 The [API/SDK guide](api-sdk.md) gives the equivalent bounded SDK sequence and
 recovery semantics. The remaining sections cover real Docker and maintenance.
 Keep this Simulator lab separate from a real installation; `init:admin` and
@@ -47,8 +48,8 @@ Studio ARM 的 Controller/GUI、Runtime Agent 与 SDK/contracts 的历史发布�
 
 Build the root Dockerfile and use a dedicated controller data directory. Run
 `pnpm --filter @hitchlet/backend init:admin` to initialize a fresh installation.
-Protect the one-time administrator credential and run the GUI over HTTPS with
-secure cookies. For native providers set `EXECUTION_MODE=registered` and inject
+Map the returned administrator Consumer ID in the private Logto settings and
+serve the GUI over HTTPS with secure cookies. For native providers set `EXECUTION_MODE=registered` and inject
 `HITCHLET_SECRET_KEY_FILE` as a separate read-only 32-byte key. Keep the key
 backup separate from the SQLite backup.
 
@@ -136,11 +137,8 @@ DATA_DIR=/absolute/path/hitchlet-data pnpm --filter @hitchlet/backend init:simul
 ```
 
 The command builds the shared contracts and controller, initializes an empty SQLite database, and seeds an
-explicit Simulator fixture. It prints two bearer credentials once: a sample
-consumer token for API testing and an initial administrator token for
-administrative/browser sign-in. The database stores credential hashes, not the
-printed tokens. Treat both outputs as secrets and keep them out of shell
-history, logs, and source control.
+explicit Simulator fixture. It prints the sample service Consumer ID and initial
+administrator Consumer ID for the Logto identity mappings.
 
 The output also contains the sample image ID, its published version UUID, the
 network profile ID, and the image alias. The alias is `latest` for that seeded
@@ -156,14 +154,13 @@ Build the workspace from the repository root before serving the production GUI:
 pnpm build
 ```
 
-For a local HTTP-only run, explicitly bind to loopback and set the independent
-Simulator directory. `COOKIE_SECURE=false` is accepted only with a loopback
-`HOST`; it allows the local browser session to work over plain HTTP. Secure
-cookies remain enabled by default and should stay enabled behind HTTPS.
+Bind the backend to loopback, set the independent Simulator directory, and
+serve the browser through the HTTPS origin registered for Hitchlet in Logto.
+Use a local reverse proxy with a certificate trusted by the browser and client.
 
 ```sh
 HOST=127.0.0.1 \
-COOKIE_SECURE=false \
+HITCHLET_LOGTO_FILE=/absolute/path/to/private/logto.json \
 DATA_DIR=/absolute/path/hitchlet-data \
 EXECUTION_MODE=simulator \
 SIMULATOR_DATA_DIR=/absolute/path/hitchlet-simulator \
@@ -172,10 +169,9 @@ pnpm --filter @hitchlet/backend start
 ```
 
 The initializer builds `dist`, so the `start` command uses the compiled
-controller. Open `http://127.0.0.1:3000` for the built GUI. To run the API and
-development GUI together instead, use the same environment variables with
-`pnpm dev` and open `http://localhost:5173`; Vite proxies `/v1` and `/healthz`
-to the local controller. Use the same hostname consistently for a browser session.
+controller. Open the registered HTTPS origin for the built GUI. For Vite development, use
+`pnpm dev` behind the same HTTPS origin and let Vite proxy `/v1` and
+`/healthz` to the local controller.
 
 The controller recovers persisted operations and pending renewals before it
 accepts new work, then periodically reserves queued Tickets, reconciles
@@ -186,10 +182,8 @@ compute-node health.
 
 ## Exercise the GUI
 
-1. Sign in with the printed sample consumer token. The administrator token can
-   also operate its own Tickets when it has `tickets:write`; viewers remain read-only.
-   The password field clears on submission. The GUI exchanges the bearer for an
-   HttpOnly session and does not store the bearer in browser storage.
+1. Sign in through Logto with the developer account mapped to the seeded human administrator.
+   The administrator can operate its own Tickets when it has `tickets:write`; viewers remain read-only.
 2. Select the published seeded version and authorized network by name in the
    request wizard, then request resources within quota and preview eligibility.
    Network/storage and per-architecture version choices come from `/v1/catalog`;
@@ -215,11 +209,11 @@ offline lease enforcement explicitly.
 
 ## Exercise the API
 
-Use the sample consumer bearer for tenant API calls:
+Use a Logto access token mapped to the sample Consumer for tenant API calls:
 
 ```sh
 curl -H 'Authorization: Bearer <consumer-token>' \
-  http://127.0.0.1:3000/v1/images
+  https://hitchlet.example/v1/images
 ```
 
 `GET /v1/events` returns a paginated JSON `ResourceEventPage`. The resumable
@@ -227,24 +221,40 @@ server-sent event stream is `GET /v1/events/stream`; pass `Last-Event-ID` as a
 decimal string to resume. Ticket-scoped JSON history is
 `GET /v1/tickets/{ticketId}/events`.
 
-The initial administrator bearer can be exchanged for a browser session:
+### Logto development and browser sessions
 
-```sh
-curl -i -X POST http://127.0.0.1:3000/v1/auth/session \
-  -H 'Authorization: Bearer <admin-token>'
+Configure a private JSON file and set `HITCHLET_LOGTO_FILE` to its path. Use one
+Logto issuer for both products and register Hitchlet's own traditional Web app.
+The callback URL is the configured HTTPS `origin` plus `/v1/auth/callback`.
+
+```json
+{
+  "issuer": "https://identity.example/oidc",
+  "origin": "https://hitchlet.example",
+  "clientId": "<Hitchlet Web client ID>",
+  "clientSecret": "<Hitchlet Web client secret>",
+  "audience": "https://api.hitchlet.example",
+  "humans": { "<verified Logto subject>": "<administrator Consumer UUID>" },
+  "machines": {
+    "<Logto M2M client ID>": {
+      "consumerId": "<original service Consumer UUID>",
+      "scopes": ["tickets:read", "tickets:write", "images:read", "events:read"]
+    }
+  }
+}
 ```
 
-The response sets an HttpOnly `hitchlet_session` cookie and a readable
-`hitchlet_csrf` cookie, and returns the CSRF value in `X-CSRF-Token`. The
-browser uses the cookie for same-origin requests and sends the CSRF value in
-`X-CSRF-Token` on writes and logout. `GET /v1/auth/me` returns the safe
-principal summary and is `no-store`. Logout is
-`DELETE /v1/auth/session` with the session cookies and `X-CSRF-Token`; it
-revokes that session. A session also stops authenticating when its issuing
-credential expires or is revoked, or its Consumer is disabled. D23 provides full-administrator credential metadata and rotation through
-`/v1/system/credentials` and `/v1/system/credentials/rotate`; full account
-administration remains outside this operational API. Login failures are rate-limited per source
-IP.
+Bind the Admin Consumer from the initializer to the developer's verified subject.
+Map the native client to the existing service Consumer that owns its work. Configure
+the Logto resource and grant for this API. Keep the JSON private and use a distinct
+candidate HTTPS hostname and data directory for development.
+
+Click **使用 Logto 登录** to establish a local session. The HttpOnly session cookie and
+readable CSRF cookie stay on the Hitchlet origin. `GET /v1/auth/me` gives the safe
+principal. `DELETE /v1/auth/session` revokes the current app session and requires
+the normal CSRF header. Closing or signing out of the GUI leaves running Tickets
+with their original owner. Machine credentials and roles remain available for
+legitimate operations subject to the existing Consumer status and guards.
 
 ## Database initialization, shutdown, and limitations
 
@@ -287,24 +297,16 @@ reservation and creation even with no persistent mounts.
 
 Full administrators may call (all responses `Cache-Control: no-store`):
 
-- `GET /v1/system/health`, `/diagnostics`, `/backups`, `/credentials?consumerId=...`.
+- `GET /v1/system/health`, `/diagnostics`, `/backups`.
 - `POST /v1/system/admission/pause` or `/resume`, body `{ "reason": "..." }`.
 - `POST /v1/system/backups`, with JSON body `{}` and `Idempotency-Key`. Reusing the key returns the
   original receipt, including after a lost response; failed backups need a new key.
-- `POST /v1/system/credentials/rotate`, body `{ "consumerId": "...", "credentialId": "..." }`.
-  Obtain IDs from the metadata list, never SQLite. Old bearer and all its derived
-  GUI sessions immediately fail. Save the one-time token securely. Restored
-  consumers whose credentials were all revoked may receive a replacement through
-  this same API. A lost rotation response requires explicit administrator recovery.
 - `POST /v1/system/recovery/approve`, body `{ "reason": "...", "oldControllerStopped": true,
 "oldProviderCredentialsRevoked": true, "oldRuntimeCredentialsRevoked": true }`.
   Approval checks evidence and leaves admission paused; resume is separate.
 
-Use `client.admin.systemHealth/diagnostics/backups/backup/credentials`,
-`pauseAdmission/resumeAdmission`, `rotateCredential` and `approveRecovery` in the
-TypeScript SDK. Rotation never retries automatically. Browser one-time token
-output lives only in memory, including when self-rotation invalidates that session.
-Clear the output after safely recording it; closing/reloading the page loses it.
+Use `client.admin.systemHealth/diagnostics/backups/backup`,
+`pauseAdmission/resumeAdmission` and `approveRecovery` in the TypeScript SDK.
 
 The worker uses better-sqlite3's online backup API, serializes it with SQL/close,
 checks integrity and foreign keys, fsyncs and publishes a self-contained snapshot
@@ -321,14 +323,16 @@ Offline restore sequence (run from `apps/backend`, Node24, compiled dist):
    directory. Restore is allowed only into an empty, separate destination.
 2. `BACKUP_FILE=/safe/snapshot.sqlite RESTORE_DATA_DIR=/new/isolated-data OLD_CONTROLLER_STOPPED=true RESTORE_SECRETS_DIR=/safe/encrypted-secrets HITCHLET_SECRET_KEY_FILE=/separate/master-key node dist/cli/recovery-cli.js restore`.
    Secret directory may be omitted only when no encrypted backend secrets are
-   needed. The fresh admin token is emitted once to the controlled terminal.
+   needed. The command returns the recovered administrator Consumer ID and kind for Logto mapping.
    Backups made before the old HTTP provider credentials were retired are rejected.
    Migration/integrity/FK failure leaves the isolated destination closed and the
    original fault directory untouched. Do not remove failure markers to force start.
 3. Start the restored controller against this isolated DATA_DIR and separate key.
    The `controls_required` gate permits administration but no backend loops.
-   All old consumer tokens/sessions and Host credentials were revoked; pair Hosts
-   again through the normal enrollment API. Restored Nodes remain disabled.
+   Browser sessions and Host credentials are revoked. Configure the restored
+   endpoint with its own Logto Web client and M2M audience, and bind the recovered
+   administrator Consumer. Pair Hosts through the normal enrollment API.
+   Restored Nodes remain disabled.
 4. Using independent provider administration, revoke **all** keys and control
    sessions held by the old controller account, including keys created after the
    backup (the restored ledger cannot enumerate facts it never recorded). Stop/
@@ -438,8 +442,8 @@ machines and resources through the normal GUI or API.
    CAS. Configure a Consumer's image/Node/network/storage grants, concurrency,
    cumulative resources, TTL and maximum lifetime in **消费者与配额**. destroy
    policy edits only name/association; they do not introduce alternate expiry
-   behavior. Explicitly issue a token once and store it securely; use separate
-   read-only/operator credentials for permission checks.
+   behavior. Map Logto service clients to their Consumer and grant the scopes
+   needed by each caller.
 9. Sign in as that Consumer. Choose an immutable published version and authorized
    network/storage, preview, acquire and wait ready. Claim, obtain the per-instance
    short-lived connection material, actually connect and check the intended mount
@@ -468,10 +472,10 @@ architectures as deployed and supported based on TypeScript or Simulator tests.
 
 | Symptom                                                   | Check and action                                                                                                                                                                                                                                                                       | What must remain true                                                                                                                                        |
 | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| GUI/session fails over HTTP                               | Use the native loopback launch with insecure cookie only on loopback, or use the Compose HTTPS proxy. Re-login after rotation/role edit. Check CSRF cookie/header and hostname.                                                                                                        | Do not persist a bearer in browser storage or disable TLS validation.                                                                                        |
+| GUI/session fails over HTTP                               | Use the HTTPS application origin configured for Logto. Check the callback, CSRF cookie/header and hostname.                                                                                                                                                                            | Do not persist a bearer in browser storage or disable TLS validation.                                                                                        |
 | Lost create/validation/cache reply                        | Keep the original key/body/CAS. Check **待调查**, `/v1/admin/commands`, original operation and resource directory. Use **按保存的原请求恢复**; it preserves the exact request across refresh.                                                                                          | No new create key while the original effect is unknown.                                                                                                      |
 | Controller crashed after journalling a management command | `management_result_unknown` deliberately blocks replay of that effect. Inspect its original Operation/objects and the relevant directory. Record explicit human investigation with reason and the actual evidence target only after the outcome is known.                              | Review is audit only; it cannot manufacture success or release Claims. Unrelated cleanup/maintenance stays usable.                                           |
-| Lost credential issuance/rotation response                | Inspect full-admin credential metadata. Issuance keys have atomic safe metadata, never a recoverable token. Revoke/rotate that credential explicitly and store the new one-time output.                                                                                                | Do not retry issuance automatically; old sessions must fail.                                                                                                 |
+| Lost Logto application secret                             | Create a replacement in the issuing Logto application and update the private credential file. Revoke the lost secret in Logto.                                                                                                                                                         | Keep the origin, audience, identity mapping and original Consumer ID.                                                                                        |
 | 409/412 when saving                                       | Refresh current scope/configuration, discard or compare the stale form, then explicitly save a new intention with its current version/new key. Same key with changed body/If-Match is rejected.                                                                                        | Accepted Tickets retain their original image/profile/resource/lease contract.                                                                                |
 | Ticket queued                                             | Read scheduling reasons, quota/limits, immutable image architecture, exact verified network/storage revisions, admission and Node/Host facts. Fix/authorize/attest the intended profile/Node through normal management, then allow the scheduler to retry.                             | A preview or displayed free budget does not reserve capacity. Unknown capacity/observations are not zero or healthy.                                         |
 | Node/Engine identity changed or Docker SSH key expired    | Disable/drain new admission. Rotate credentials through native recovery, verifying the original SSH host and Docker Engine. A different Engine is another Node/runtime.                                                                                                                | 404 on a wrong Engine never proves old resources absent; original Claim remains occupied.                                                                    |

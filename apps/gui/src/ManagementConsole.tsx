@@ -78,7 +78,6 @@ const pendingChanges = new EventTarget();
 export function ManagementConsole({
   client: sourceClient,
   principal,
-  onCredentialIssued,
   connected = true,
   ticketWorkspace,
   nodeOperationsFor,
@@ -89,7 +88,6 @@ export function ManagementConsole({
 }: {
   client: HitchletClient;
   principal: AuthenticatedPrincipal;
-  onCredentialIssued: (token: string) => void;
   connected?: boolean;
   ticketWorkspace?: ManagedTicketWorkspace;
   nodeOperationsFor?: FocusedNode;
@@ -559,11 +557,7 @@ export function ManagementConsole({
       {tab === "inventory" ? <InventorySetup {...ui} /> : null}
       {tab === "profiles" ? <ProfileSetup {...ui} /> : null}
       {tab === "consumers" ? (
-        <ConsumerSetup
-          {...ui}
-          onCredentialIssued={onCredentialIssued}
-          onUnauthorized={onUnauthorized}
-        />
+        <ConsumerSetup {...ui} onUnauthorized={onUnauthorized} />
       ) : null}
       {tab === "images" ? <ImageSetup {...ui} /> : null}
       {showArtifactSource && tab === "sources" ? (
@@ -577,7 +571,6 @@ export function ManagementConsole({
         <AdminPanel
           client={client}
           principal={principal}
-          onCredentialIssued={onCredentialIssued}
           connected={connected}
           onUnauthorized={onUnauthorized}
           onCommandFailed={commandFailed}

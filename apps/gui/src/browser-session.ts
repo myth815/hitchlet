@@ -42,8 +42,7 @@ function rememberLogoutPending(consumerId: string | null): void {
 
 export function errorText(error: unknown) {
   if (error instanceof ComputeClientError) {
-    if (error.statusCode === 401)
-      return "访问令牌无效或会话已过期，请重新登录。";
+    if (error.statusCode === 401) return "会话已过期，请重新登录。";
     if (error.code === "NETWORK_RESULT_UNKNOWN")
       return error.recovery.idempotencyKey
         ? "连接中断，操作结果尚未确认。请在待恢复操作中检查并恢复原请求。"
@@ -86,18 +85,22 @@ export function useBrowserSession(
   const [principal, setPrincipal] =
     React.useState<AuthenticatedPrincipal | null>(null);
   const [sessionReady, setSessionReady] = React.useState(false);
-  const [loginBusy, setLoginBusy] = React.useState(false);
   const logoutOwner = React.useRef(readLogoutPending());
   const [logoutStatus, setLogoutStatus] = React.useState<
     "idle" | "pending" | "unconfirmed"
   >(() => (logoutOwner.current ? "unconfirmed" : "idle"));
   const logoutStatusRef = React.useRef(logoutStatus);
   logoutStatusRef.current = logoutStatus;
-  const authRequest = React.useRef<"login" | "logout" | null>(null);
+  const authRequest = React.useRef<"logout" | null>(null);
   const sessionCookie = React.useRef<string | null>(null);
   const [notice, setNotice] = React.useState("");
-  const [error, setError] = React.useState("");
-  const [loginToken, setLoginToken] = React.useState("");
+  const [error, setError] = React.useState(() => {
+    const status = new URL(window.location.href).searchParams.get("signIn");
+    if (status === "forbidden") return "此账号未关联 Hitchlet 用户。";
+    if (status === "unavailable") return "登录服务暂不可用，请重试。";
+    if (status === "failed") return "登录未完成，请重试。";
+    return "";
+  });
   const principalRef = React.useRef(principal);
   const sessionEpoch = React.useRef(0);
   principalRef.current = principal;
@@ -176,28 +179,6 @@ export function useBrowserSession(
     };
   }, [client, clearSession, replaceRoute]);
 
-  async function login(event: React.FormEvent) {
-    event.preventDefault();
-    if (authRequest.current || logoutStatusRef.current !== "idle") return;
-    authRequest.current = "login";
-    setLoginBusy(true);
-    const token = loginToken;
-    setLoginToken("");
-    setError("");
-    setNotice("");
-    try {
-      const authenticated = await client.session.create(token);
-      clearSession();
-      sessionCookie.current = csrfCookie();
-      setPrincipal(authenticated);
-    } catch (error) {
-      setError(errorText(error));
-    } finally {
-      authRequest.current = null;
-      setLoginBusy(false);
-    }
-  }
-
   async function logout(): Promise<void> {
     if (authRequest.current) return;
     const retry = logoutStatusRef.current === "unconfirmed";
@@ -251,11 +232,7 @@ export function useBrowserSession(
     principalRef,
     sessionEpoch,
     sessionReady,
-    loginBusy,
-    loginToken,
-    setLoginToken,
     logoutStatus,
-    login,
     logout,
     error,
     setError,

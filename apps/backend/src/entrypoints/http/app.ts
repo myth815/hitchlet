@@ -74,6 +74,12 @@ export async function createHttpApp(
     genReqId: () => randomUUID(),
     logger: {
       level: config.LOG_LEVEL,
+      serializers: {
+        req: (request) => ({
+          method: request.method,
+          url: request.url.split("?")[0] ?? "/",
+        }),
+      },
       ...(runtime.logStream ? { stream: runtime.logStream } : {}),
       redact: {
         paths: ["req.headers.*"],

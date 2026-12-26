@@ -632,19 +632,21 @@ export function openApiDocument() {
           AdminSchemas.AdminInstallationViewSchema,
         ),
       },
-      "/v1/auth/session": {
-        post: {
-          summary:
-            "Exchange a full-scope bearer credential for a browser session",
-          security: [{ bearerAuth: [] }],
-          responses: {
-            "201": response("Session created", ref("AuthenticatedPrincipal")),
-            "401": errors["401"],
-            "403": errors["403"],
-            "429": errors["429"],
-            "422": errors["422"],
-          },
+      "/v1/auth/login": {
+        get: {
+          summary: "Start Logto browser sign-in",
+          security: [],
+          responses: { "303": response("Redirect to sign-in") },
         },
+      },
+      "/v1/auth/callback": {
+        get: {
+          summary: "Complete Logto browser sign-in",
+          security: [],
+          responses: { "303": response("Redirect to the application") },
+        },
+      },
+      "/v1/auth/session": {
         delete: {
           summary: "Revoke the current browser session",
           security: [{ sessionCookie: [] }],
@@ -1794,22 +1796,6 @@ export function openApiDocument() {
           [pathId("nodeId")],
         ),
       },
-      "/v1/system/credentials": {
-        get: adminOperation(
-          "List credential metadata without hashes or token values",
-          "200",
-          undefined,
-          CredentialListSchema,
-          [
-            {
-              name: "consumerId",
-              in: "query",
-              required: false,
-              schema: { type: "string", minLength: 1 },
-            },
-          ],
-        ),
-      },
       "/v1/system/diagnostics": {
         get: adminOperation(
           "Read credential-free operational summary",
@@ -1868,15 +1854,6 @@ export function openApiDocument() {
           "200",
           RecoveryApprovalSchema,
           SystemHealthSchema,
-          [],
-        ),
-      },
-      "/v1/system/credentials/rotate": {
-        post: adminOperation(
-          "Rotate credential and revoke its sessions; one-time no-store secret",
-          "200",
-          CredentialRotationSchema,
-          CredentialReceiptSchema,
           [],
         ),
       },

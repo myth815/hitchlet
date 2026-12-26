@@ -28,25 +28,19 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     setLastTopologyRoute,
   } = navigation;
   const [refreshRevision, setRefreshRevision] = React.useState(0);
-  const [issuedCredential, setIssuedCredential] = React.useState("");
   const [health, setHealth] = React.useState<Health | null>(null);
   const [healthError, setHealthError] = React.useState("");
   const resetTickets = React.useRef<(() => void) | null>(null);
   const resetWorkspace = React.useCallback(() => {
     resetTickets.current?.();
     setLastTopologyRoute(null);
-    setIssuedCredential("");
   }, [setLastTopologyRoute]);
   const {
     principal,
     principalRef,
     sessionEpoch,
     sessionReady,
-    loginBusy,
-    loginToken,
-    setLoginToken,
     logoutStatus,
-    login,
     logout,
     error,
     setError,
@@ -79,17 +73,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     [captureError, principal, renderEpoch],
   );
 
-  const onCredentialIssued = React.useCallback(
-    (token: string) => {
-      if (
-        fullAdmin &&
-        renderEpoch === sessionEpoch.current &&
-        principalRef.current?.consumerId === principal?.consumerId
-      )
-        setIssuedCredential(token);
-    },
-    [fullAdmin, principal, renderEpoch],
-  );
   React.useEffect(() => {
     let alive = true;
     const load = () =>
@@ -266,27 +249,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             ) : null}
           </header>
         ) : null}
-        {!remoteWorkbench && fullAdmin && issuedCredential ? (
-          <section
-            className={
-              view === "topology" ? "panel resource-credential" : "panel"
-            }
-          >
-            <h2>新控制 token（立即安全保存）</h2>
-            <textarea
-              aria-label="新控制 token"
-              readOnly
-              value={issuedCredential}
-            />
-            <p>
-              旧 token
-              与其会话已失效。此值仅在当前页面内存中显示，刷新页面后无法再次领取。
-            </p>
-            <button onClick={() => setIssuedCredential("")}>
-              已保存，清除 token 显示
-            </button>
-          </section>
-        ) : null}
         {principal?.scopes.includes("events:read") ? (
           <div
             className={view === "topology" ? "resource-live-events" : undefined}
@@ -307,7 +269,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             connected={!!health && !healthError}
             client={client}
             principal={principal}
-            onCredentialIssued={onCredentialIssued}
             onUnauthorized={safeError}
             {...(view === "managed-tickets"
               ? {
@@ -353,20 +314,9 @@ export function App({ client: injected }: { client?: HitchletClient }) {
             )}
           </section>
         ) : !sessionReady ? (
-          <LoginPanel
-            token={loginToken}
-            onToken={setLoginToken}
-            onSubmit={login}
-            loading
-          />
+          <LoginPanel loading />
         ) : !principal ? (
-          <LoginPanel
-            token={loginToken}
-            onToken={setLoginToken}
-            onSubmit={login}
-            loading={false}
-            submitting={loginBusy}
-          />
+          <LoginPanel loading={false} />
         ) : (
           <>
             {!remoteWorkbench ? (
@@ -431,7 +381,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                       client={client}
                       principal={principal}
                       connected={topologyConnected}
-                      onCredentialIssued={onCredentialIssued}
                       onUnauthorized={safeError}
                     />
                   )}
@@ -446,7 +395,6 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                       client={client}
                       principal={principal}
                       connected={topologyConnected}
-                      onCredentialIssued={onCredentialIssued}
                       nodeOperationsFor={{ id: nodeId, ...context }}
                       onNodeAdmissionChanged={onTopologyRefresh}
                       onUnauthorized={safeError}

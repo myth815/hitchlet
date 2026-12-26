@@ -165,7 +165,6 @@ function harness(
     catalogTarget?: boolean;
     beforeLogout?: () => Promise<void>;
     beforeMe?: () => Promise<void>;
-    beforeIssueCredential?: (request: number) => Promise<void>;
     networkMode?: TicketView["networkMode"];
     claimedAt?: string | null;
     prepared?: unknown;
@@ -190,7 +189,6 @@ function harness(
       )
     : ticket("ready", at, options.renewalPending ?? null);
   let releasingPolls = 0;
-  let credentialRequests = 0;
   const calls: {
     url: string;
     method: string;
@@ -247,13 +245,6 @@ function harness(
             },
             401,
           );
-    }
-    if (url.pathname === "/v1/auth/session" && init?.method === "POST") {
-      authenticated = true;
-      document.cookie = "hitchlet_csrf=csrf-token; path=/";
-      return response(authPrincipal, 201, {
-        "X-CSRF-Token": "csrf-token",
-      });
     }
     if (url.pathname === "/v1/auth/session" && init?.method === "DELETE") {
       await options.beforeLogout?.();
@@ -339,59 +330,6 @@ function harness(
         items: [],
         nextCursor: null,
       });
-    if (options.beforeIssueCredential && url.pathname === "/v1/admin/consumers")
-      return response([
-        {
-          id: ids.consumer,
-          name: "验收租客",
-          role: "consumer",
-          kind: "human",
-          status: "active",
-          authorization: {
-            imageIds: [],
-            nodeIds: [],
-            networkProfileIds: [],
-            storageProfileIds: [],
-          },
-          quota: {
-            maxQueuedTickets: 1,
-            maxActiveTickets: 1,
-            maxLeaseTtlSeconds: 900,
-            maxLifetimeSeconds: 900,
-            maxResources: amounts,
-            defaultExpiryPolicyId: ids.image,
-          },
-          version: 1,
-          updatedAtMs: Date.now(),
-        },
-      ]);
-    if (
-      options.beforeIssueCredential &&
-      [
-        "/v1/admin/policies",
-        "/v1/nodes",
-        "/v1/network-profiles",
-        "/v1/admin/image-versions",
-        "/v1/storage-profiles",
-      ].includes(url.pathname)
-    )
-      return response([]);
-    if (
-      options.beforeIssueCredential &&
-      url.pathname === "/v1/admin/credentials" &&
-      init?.method === "POST"
-    ) {
-      const request = ++credentialRequests;
-      await options.beforeIssueCredential(request);
-      return response(
-        {
-          consumerId: ids.consumer,
-          credentialId: ids.node,
-          token: `fixture-issued-${request}-${"x".repeat(32)}`,
-        },
-        201,
-      );
-    }
     if (url.pathname === "/v1/catalog")
       return response({
         observedAtMs: Date.now(),
@@ -647,6 +585,25 @@ function harness(
     calls,
     fetcher,
     streams,
+    completeLogin: async () => {
+      const callbackTarget =
+        location.pathname + location.search + location.hash;
+      await act(async () => {
+        authenticated = true;
+        document.cookie = `hitchlet_csrf=${crypto.randomUUID()}; path=/`;
+        window.dispatchEvent(new Event("focus"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      if (
+        callbackTarget !== "/" &&
+        callbackTarget !== location.pathname + location.search + location.hash
+      )
+        await act(async () => {
+          history.replaceState(null, "", callbackTarget);
+          window.dispatchEvent(new PopStateEvent("popstate"));
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+    },
     nextPrincipal: (value: AuthenticatedPrincipal) => {
       authPrincipal = value;
     },
@@ -723,9 +680,7 @@ describe("consumer console", () => {
     const root = createRoot(element);
     roots.push(root);
     await act(async () => {
-      root.render(
-        <LoginPanel token="" onToken={() => {}} onSubmit={() => {}} loading />,
-      );
+      root.render(<LoginPanel loading />);
     });
     expect(element.textContent).toContain("正在恢复会话");
     expect(element.textContent).not.toContain("连接不可用");
@@ -736,8 +691,7 @@ describe("consumer console", () => {
   it("opens the renter's Ticket list and preserves an application draft across navigation", async () => {
     const h = harness();
     const element = await mount(h.client, "/");
-    await enter(element, "粘贴一次性显示的 token", "local-test-only");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     const nav = element.querySelector("nav[aria-label='主导航']")!;
     const active = () => nav.querySelector("[aria-current=page]")?.textContent;
     expect(
@@ -775,8 +729,7 @@ describe("consumer console", () => {
     const h = harness({ initialTicket: true });
     const ticketHref = `/tickets/${ids.ticket}`;
     const element = await mount(h.client, ticketHref);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     expect(location.pathname).toBe(ticketHref);
     const ticket = element.querySelector(`[data-ticket-id='${ids.ticket}']`)!;
     const equipment = ticket.querySelector("[aria-label='环境与存储']")!;
@@ -930,8 +883,7 @@ describe("consumer console", () => {
       beforeAccess,
     });
     const element = await mount(h.client, `/tickets/${ids.ticket}`);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     await click(element, "获取访问材料");
     expect(finishAccess).toBeTypeOf("function");
     await act(async () => {
@@ -946,59 +898,6 @@ describe("consumer console", () => {
       element.querySelector("[data-ticket-id]")?.getAttribute("data-ticket-id"),
     ).toBe(otherTicketId);
     expect(element.textContent).not.toContain("短期访问材料");
-  });
-
-  it("removes issued credentials on switch and discards a late admin issuance reply", async () => {
-    let finishIssue: (() => void) | undefined;
-    const h = harness({
-      initiallyAuthenticated: true,
-      authPrincipal: {
-        ...principal,
-        consumerId: ids.machine,
-        role: "admin",
-        scopes: [
-          "tickets:read",
-          "tickets:write",
-          "tickets:revoke",
-          "images:read",
-          "events:read",
-        ],
-      },
-      beforeIssueCredential: async (request) => {
-        if (request === 2)
-          await new Promise<void>((resolve) => {
-            finishIssue = resolve;
-          });
-      },
-    });
-    const element = await mount(h.client, "/environments?view=maintenance");
-    await click(element, "消费者与配额");
-    const target = element.querySelector<HTMLSelectElement>(
-      '[aria-label="消费者政策管理"] select',
-    )!;
-    await act(async () => {
-      target.value = ids.consumer;
-      target.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await click(element, "为该身份显式签发角色权限 token");
-    const receipt = () =>
-      element.querySelector<HTMLTextAreaElement>(
-        'textarea[aria-label="新控制 token"]',
-      );
-    expect(receipt()?.value).toContain("fixture-issued-1");
-    await click(element, "为该身份显式签发角色权限 token");
-    expect(finishIssue).toBeTypeOf("function");
-
-    await click(element, "退出");
-    expect(receipt()).toBeNull();
-    h.nextPrincipal(principal);
-    await enter(element, "粘贴一次性显示的 token", "consumer-session");
-    await submit(element, ".login-card form");
-    await act(async () => finishIssue?.());
-
-    expect(location.pathname).toBe("/tickets");
-    expect(element.querySelector('nav[aria-label="管理页面"]')).toBeNull();
-    expect(receipt()).toBeNull();
   });
 
   it("preserves the new session's pending command when an old reply confirms", async () => {
@@ -1018,8 +917,7 @@ describe("consumer console", () => {
     await click(element, "获取访问材料");
     expect(finishAccess).toHaveLength(1);
     await click(element, "退出");
-    await enter(element, "粘贴一次性显示的 token", "replacement-session");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     await act(async () => {
       history.pushState(null, "", `/tickets/${otherTicketId}`);
       window.dispatchEvent(new PopStateEvent("popstate"));
@@ -1530,8 +1428,7 @@ describe("consumer console", () => {
         },
       }),
       element = await mount(h.client, "/environments");
-    await enter(element, "粘贴一次性显示的 token", "admin-session");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     const singleSubscription = () => {
       const hints = [...element.querySelectorAll("p[role=status]")].filter(
         (p) => p.textContent?.includes("最后事件/连接"),
@@ -1596,9 +1493,8 @@ describe("consumer console", () => {
       consumerId: ids.node,
       scopes: ["tickets:read", "tickets:write", "images:read", "events:read"],
     });
-    await enter(element, "粘贴一次性显示的 token", "consumer-session");
     const callStartAsTenant = h.calls.length;
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     expect(location.pathname + location.search).toBe("/tickets");
     expect(
       h.calls
@@ -1673,8 +1569,7 @@ describe("consumer console", () => {
       authPrincipal: { ...principal, role: "admin", scopes: ["tickets:write"] },
     });
     const adminElement = await mount(admin.client);
-    await enter(adminElement, "粘贴一次性显示的 token", "token");
-    await submit(adminElement, ".login-card form");
+    await admin.completeLogin();
     await click(adminElement, "申请环境");
     await click(adminElement, "可行性预检");
     const adminAcquire = adminElement.querySelector(
@@ -1687,8 +1582,7 @@ describe("consumer console", () => {
       authPrincipal: { ...principal, role: "viewer", scopes: ["tickets:read"] },
     });
     const viewerElement = await mount(viewer.client);
-    await enter(viewerElement, "粘贴一次性显示的 token", "token");
-    await submit(viewerElement, ".login-card form");
+    await viewer.completeLogin();
     await click(viewerElement, "申请环境");
     const viewerAcquire = viewerElement.querySelector(
       ".acquire-form .primary-button",
@@ -1697,24 +1591,15 @@ describe("consumer console", () => {
     expect(viewerElement.textContent).toContain("没有 Ticket 写权限");
   });
 
-  it("restores the cookie session, clears the entered token and redirects after a 401", async () => {
+  it("links to Logto, restores the app session and redirects after a 401", async () => {
     const h = harness();
     const element = await mount(h.client);
-    expect(element.textContent).toContain("登录 Hitchlet");
-    await enter(element, "粘贴一次性显示的 token", "test-bearer-secret");
-    await submit(element, ".login-card form");
-    expect(element.textContent).toContain("consumer · 00000000");
+    expect(element.querySelector(".login-card a")?.getAttribute("href")).toBe(
+      "/v1/auth/login?returnTo=%2Ftickets",
+    );
     expect(element.querySelector("input[type=password]")).toBeNull();
-    expect(
-      sessionStorage.getItem(`hitchlet.prepared.v1.${ids.consumer}`) ?? "",
-    ).not.toContain("test-bearer-secret");
-    const loginCall = h.calls.find(
-      (item) => item.url === "/v1/auth/session" && item.method === "POST",
-    );
-    expect(loginCall?.headers.get("Authorization")).toBe(
-      "Bearer test-bearer-secret",
-    );
-    expect(loginCall?.headers.get("Cookie")).toBeNull();
+    await h.completeLogin();
+    expect(element.textContent).toContain("consumer · 00000000");
     const me = h.calls.find((item) => item.url === "/v1/auth/me");
     expect(me).toBeDefined();
     // An authenticated GET that later returns 401 expires the UI session without releasing tickets.
@@ -1737,8 +1622,7 @@ describe("consumer console", () => {
   it("saves a prepared acquire command before the first POST and submits once", async () => {
     const h = harness();
     const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     await click(element, "申请环境");
     await click(element, "可行性预检");
     await submit(element, ".acquire-form");
@@ -1778,8 +1662,7 @@ describe("consumer console", () => {
       JSON.stringify(saved),
     );
     const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     await click(element, "申请环境");
     await click(element, "可行性预检");
     await submit(element, ".acquire-form");
@@ -1817,8 +1700,7 @@ describe("consumer console", () => {
       JSON.stringify(commands),
     );
     const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     expect(element.textContent).toContain("待恢复操作");
     await click(element, "恢复原操作");
 
@@ -1852,8 +1734,7 @@ describe("consumer console", () => {
     const key = `hitchlet.prepared.v1.${ids.consumer}`;
     sessionStorage.setItem(key, JSON.stringify(saved));
     const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     expect(element.textContent).toContain("原协议已退役");
     await click(element, "申请环境");
     await click(element, "可行性预检");
@@ -1869,8 +1750,7 @@ describe("consumer console", () => {
   it("keeps the original end command if the response cannot be read", async () => {
     const h = harness({ initialTicket: true, malformedEndResponse: true });
     const element = await mount(h.client, `/tickets/${ids.ticket}`);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     vi.spyOn(window, "confirm").mockReturnValue(true);
     await click(element, "归还环境");
     const saved = JSON.parse(
@@ -1890,8 +1770,7 @@ describe("consumer console", () => {
   it("shows ready access and returns the same Ticket with one confirmed end request", async () => {
     const h = harness({ initialTicket: true });
     const element = await mount(h.client, `/tickets/${ids.ticket}`);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     expect(element.textContent).toContain("使用已授权");
     expect(element.textContent).not.toContain("手动续租");
     expect(element.textContent).not.toContain("首次接用 / Claim");
@@ -1949,8 +1828,7 @@ describe("consumer console", () => {
         recoveryState: "unavailable",
       });
       const element = await mount(h.client, `/tickets/${ids.ticket}`);
-      await enter(element, "粘贴一次性显示的 token", "token");
-      await submit(element, ".login-card form");
+      await h.completeLogin();
       vi.spyOn(window, "confirm").mockReturnValue(true);
       await click(element, phase === "queued" ? "撤回申请" : "归还环境");
       expect(h.calls.find((item) => item.method === "PATCH")?.url).toBe(
@@ -1965,8 +1843,7 @@ describe("consumer console", () => {
   it("shows the confirmed deadline and a missing SSH fingerprint", async () => {
     const h = harness({ initialTicket: true, accessFingerprint: null });
     const element = await mount(h.client, `/tickets/${ids.ticket}`);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     expect(element.textContent).toContain(
       new Date("2026-10-19T01:00:00.000Z").toLocaleString("zh-CN"),
     );
@@ -1979,8 +1856,7 @@ describe("consumer console", () => {
   it("waits for Hitchlet to confirm delivery without exposing claim or access", async () => {
     const h = harness({ initialTicket: true, claimedAt: null });
     const element = await mount(h.client, `/tickets/${ids.ticket}`);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     expect(element.textContent).toContain("准备环境");
     expect(element.querySelector(".workbench-detail h2")?.textContent).toBe(
       "准备环境",
@@ -2006,8 +1882,7 @@ describe("consumer console", () => {
     };
     const h = harness({ prepared: { command, savedAt: at } });
     const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     await click(element, "恢复原操作");
     const post = h.calls.find(
       (item) => item.url === "/v1/tickets" && item.method === "POST",
@@ -2032,8 +1907,7 @@ describe("consumer console", () => {
       prepared: { command, savedAt: at },
     });
     const element = await mount(h.client, `/tickets/${ids.ticket}`);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     await click(element, "恢复原操作");
     const write = h.calls.find(
       (item) =>
@@ -2050,8 +1924,7 @@ describe("consumer console", () => {
   it("keeps refreshes read-only and clears polling timers on unmount", async () => {
     const h = harness({ initialTicket: true });
     const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     await click(element, "刷新列表");
     expect(
       h.calls.filter(
@@ -2103,7 +1976,7 @@ describe("consumer console", () => {
 
     await click(element, "重试退出");
     expect(logoutAttempts).toBe(2);
-    expect(element.querySelector(".login-card input")).not.toBeNull();
+    expect(element.querySelector(".login-card a")).not.toBeNull();
     expect(element.textContent).toContain("已退出会话。");
   });
 
@@ -2152,8 +2025,7 @@ describe("consumer console", () => {
   it("logs out the session without cancelling or releasing any Ticket", async () => {
     const h = harness({ initialTicket: true });
     const element = await mount(h.client);
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     await click(element, "退出");
     expect(element.textContent).toContain(
       "现有 Ticket 和租约不会因此自动取消或释放",
@@ -2192,8 +2064,7 @@ it.each([false, true])(
         new Error("synthetic disconnected"),
       );
     const element = await mount(h.client, "/environments");
-    await enter(element, "粘贴一次性显示的 token", "token");
-    await submit(element, ".login-card form");
+    await h.completeLogin();
     await click(element, "管理工作台");
     await click(element, "验证、机器与系统维护");
     const section = [...element.querySelectorAll(".admin-card")].find((n) =>

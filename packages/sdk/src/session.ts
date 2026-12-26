@@ -1,41 +1,11 @@
 import { parseResponse } from "./response.js";
 import { AuthenticatedPrincipalSchema } from "@hitchlet/contracts";
 import type { AuthenticatedPrincipal } from "@hitchlet/contracts/public";
-import { requireBearerToken } from "./auth.js";
 import type { HttpTransport } from "./transport.js";
 
 /** Browser session operations. The caller owns credential storage and cookie lifecycle. */
 export class SessionCommands {
   constructor(private readonly http: HttpTransport) {}
-
-  /**
-   * Exchange a bearer token for same-origin session cookies. The token is used only for
-   * this request; the SDK never stores it or includes it in recovery information.
-   */
-  async create(token: string): Promise<AuthenticatedPrincipal> {
-    const exchangeToken = requireBearerToken(
-      token,
-      "A non-empty bearer token is required to create a session.",
-    );
-    return this.http.request(
-      "/v1/auth/session",
-      "POST",
-      undefined,
-      (value, response) => {
-        const principal = parseResponse(AuthenticatedPrincipalSchema, value);
-        if (
-          response.status !== 201 ||
-          principal.source !== "session" ||
-          !response.headers.get("X-CSRF-Token")
-        )
-          throw new Error(
-            "Session response is missing its public session metadata.",
-          );
-        return principal;
-      },
-      { authExchangeToken: exchangeToken, retry: false },
-    );
-  }
 
   /** Read the principal associated with the configured bearer or cookie credentials. */
   async me(): Promise<AuthenticatedPrincipal> {

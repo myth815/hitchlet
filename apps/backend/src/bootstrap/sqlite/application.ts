@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import { runtimeClient } from "../providers/runtime/runtime-credentials.js";
+import { roleScopes } from "@hitchlet/access";
+import { configureLogto } from "../../entrypoints/http/identity/logto.js";
 import type { Storage } from "@hitchlet/sqlite";
 import { SQLiteInstallationStore } from "@hitchlet/sqlite";
 import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
@@ -77,8 +79,10 @@ function management(
   const identities = new SQLiteIdentityStore(storage);
   const maintenance = options.maintenance ?? createMaintenance(storage, config);
   return {
-    auth: new Authenticator(identities),
-    identities,
+    auth: new Authenticator(
+      identities,
+      config.HITCHLET_LOGTO && configureLogto(config.HITCHLET_LOGTO),
+    ),
     maintenance,
     managementJournal: new SQLiteAdminCommandStore(storage),
     managementAuthorization: createManagementService(
@@ -86,6 +90,14 @@ function management(
       { preview: tickets.catalogPreview, queries: tickets.queries },
       Date.now,
       deviceVmRuntime,
+      {
+        human: Object.values(config.HITCHLET_LOGTO?.humans ?? {}),
+        service: Object.values(config.HITCHLET_LOGTO?.machines ?? {})
+          .filter(({ scopes }) =>
+            roleScopes("admin").every((scope) => scopes.includes(scope)),
+          )
+          .map(({ consumerId }) => consumerId),
+      },
     ),
     holds: new SQLiteMaintenanceHoldStore(storage),
     approveRecovery: approveRecovery.bind(

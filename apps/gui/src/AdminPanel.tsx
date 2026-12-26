@@ -53,14 +53,12 @@ function activeValidation(run: AdminValidationHistoryItem | undefined) {
 export function AdminPanel({
   client,
   principal,
-  onCredentialIssued,
   connected = true,
   onUnauthorized,
   onCommandFailed,
 }: {
   client: HitchletClient;
   principal: AuthenticatedPrincipal;
-  onCredentialIssued?: (token: string) => void;
   connected?: boolean;
   onUnauthorized?: ((error: ComputeClientError) => void) | undefined;
   onCommandFailed?: ((key: string, error: unknown) => void) | undefined;
@@ -804,7 +802,6 @@ export function AdminPanel({
         key={principal.consumerId}
         client={client}
         canWrite={canWrite}
-        {...(onCredentialIssued ? { onCredentialIssued } : {})}
       />
       <div className="admin-card">
         <h3>验证历史与回收</h3>

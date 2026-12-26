@@ -29,7 +29,7 @@ async function initialize<T>(
   }
 }
 
-/** Issues the first administrator credential on an empty installation. */
+/** Creates the first administrator Consumer on an empty installation. */
 export function initializeAdmin(dataDir: string) {
   return initialize(dataDir, initializeAdminLedger);
 }

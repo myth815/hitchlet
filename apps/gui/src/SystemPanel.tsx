@@ -13,11 +13,9 @@ const admissionLabels: Record<string, string> = {
 export function SystemPanel({
   client,
   canWrite,
-  onCredentialIssued,
 }: {
   client: HitchletClient;
   canWrite: boolean;
-  onCredentialIssued?: (token: string) => void;
 }) {
   const [open, setOpen] = React.useState(false),
     [connected, setConnected] = React.useState(false),
@@ -28,13 +26,9 @@ export function SystemPanel({
     > | null>(null),
     [backups, setBackups] = React.useState<
       Awaited<ReturnType<Admin["backups"]>>
-    >([]),
-    [credentials, setCredentials] = React.useState<
-      Awaited<ReturnType<Admin["credentials"]>>
     >([]);
   const [reason, setReason] = React.useState(""),
-    [confirmed, setConfirmed] = React.useState(false),
-    [newToken, setNewToken] = React.useState("");
+    [confirmed, setConfirmed] = React.useState(false);
   const permission = React.useRef(canWrite);
   permission.current = canWrite;
   const session = React.useRef({ client, generation: 0 });
@@ -42,7 +36,6 @@ export function SystemPanel({
     session.current = { client, generation: session.current.generation + 1 };
   React.useEffect(() => {
     if (!canWrite) {
-      setNewToken("");
       setConnected(false);
     }
   }, [canWrite]);
@@ -51,10 +44,8 @@ export function SystemPanel({
   React.useEffect(() => {
     setHealth(null);
     setBackups([]);
-    setCredentials([]);
     setConnected(false);
     setError("");
-    setNewToken("");
     setReason("");
     setConfirmed(false);
     setBusy(false);
@@ -65,15 +56,13 @@ export function SystemPanel({
     inflight.current = true;
     const activeSession = session.current;
     try {
-      const [health, backups, credentials] = await Promise.all([
+      const [health, backups] = await Promise.all([
         client.admin.systemHealth(),
         client.admin.backups(),
-        client.admin.credentials(),
       ]);
       if (mounted.current && session.current === activeSession) {
         setHealth(health);
         setBackups(backups);
-        setCredentials(credentials);
         setConnected(true);
         setError("");
       }
@@ -93,11 +82,11 @@ export function SystemPanel({
     };
   }, []);
   React.useEffect(() => {
-    if (!open || newToken) return;
+    if (!open) return;
     void refresh();
     const timer = window.setInterval(() => void refresh(), 5000);
     return () => window.clearInterval(timer);
-  }, [open, newToken, refresh]);
+  }, [open, refresh]);
   const act = async (work: () => Promise<unknown>) => {
     if (busy || !canWrite || !connected) return;
     const activeSession = session.current;
@@ -119,10 +108,9 @@ export function SystemPanel({
       open={open}
       onToggle={(event) => {
         setOpen(event.currentTarget.open);
-        if (!event.currentTarget.open) setNewToken("");
       }}
     >
-      <summary>系统维护与控制凭据</summary>
+      <summary>系统维护</summary>
       {error ? <p role="alert">{error}</p> : null}
       <p>
         准入：{health ? admissionLabels[health.admission] : "尚未读取"}。
@@ -211,79 +199,6 @@ export function SystemPanel({
           >
             确认恢复检查（保持暂停）
           </button>
-        </>
-      ) : null}
-      <h4>凭据元数据</h4>
-      <p>
-        轮换会立即使旧 token 与其浏览器会话失效。新 token 仅在本页显示一次。
-      </p>
-      {credentials.map((c) => (
-        <div key={c.credentialId}>
-          <span>
-            {c.consumerName} · {c.credentialId} · {c.tokenPrefix}… · {c.status}
-          </span>
-          <button
-            disabled={
-              !connected ||
-              !canWrite ||
-              busy ||
-              !!newToken ||
-              (c.status === "revoked" &&
-                credentials.some(
-                  (other) =>
-                    other.consumerId === c.consumerId &&
-                    other.status === "active",
-                ))
-            }
-            onClick={() => {
-              if (busy) return;
-              const activeSession = session.current;
-              setBusy(true);
-              void client.admin
-                .rotateCredential({
-                  consumerId: c.consumerId,
-                  credentialId: c.credentialId,
-                })
-                .then((r) => {
-                  if (
-                    mounted.current &&
-                    permission.current &&
-                    session.current === activeSession
-                  ) {
-                    setNewToken(r.token);
-                    onCredentialIssued?.(r.token);
-                    setConnected(false);
-                  }
-                })
-                .catch((e) => {
-                  if (mounted.current && session.current === activeSession)
-                    setError(e instanceof Error ? e.message : "轮换失败");
-                })
-                .finally(() => {
-                  if (mounted.current && session.current === activeSession)
-                    setBusy(false);
-                });
-            }}
-          >
-            轮换此凭据
-          </button>
-        </div>
-      ))}
-      {newToken && canWrite && !onCredentialIssued ? (
-        <>
-          <label>
-            新 token（立即安全保存）
-            <textarea readOnly value={newToken} />
-          </label>
-          <button
-            onClick={() => {
-              setNewToken("");
-              setOpen(false);
-            }}
-          >
-            已保存，清除显示
-          </button>
-          <p>轮换当前登录凭据后，请使用新 token 重新登录。</p>
         </>
       ) : null}
     </details>

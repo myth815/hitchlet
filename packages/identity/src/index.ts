@@ -28,21 +28,6 @@ export class IdentityFailure extends Error
 /** Roles supported by Hitchlet principals. */
 export type IdentityRole = AccessRole;
 
-/** Candidate bearer credential generated before a fenced persistence write. */
-export interface BearerCredentialDraft
-{
-    /** New credential identity. */
-    readonly id: string;
-    /** Secret returned to the caller only after the transaction succeeds. */
-    readonly token: string;
-    /** Public lookup prefix persisted beside the digest. */
-    readonly prefix: string;
-    /** SHA-256 digest for later authentication. */
-    readonly hash: string;
-    /** Source authorization narrowed to the current role ceiling. */
-    readonly scopes: readonly string[];
-}
-
 /**
  * Validates the stored role against the roles accepted by Identity.
  * @param value - The role read from the current consumer record.
@@ -67,30 +52,6 @@ function boundedCredentialScopes(
 {
     const ceiling: string[] = roleScopes(role);
     return scopes.filter((scope: string): boolean => ceiling.includes(scope));
-}
-
-/**
- * Prepares replacement bearer material from a valid source grant.
- * @param role - The active consumer's current role.
- * @param scopes - Decoded source credential scope document.
- * @returns A new credential whose authorization stays within the current role.
- * @remarks The caller must check the original scope document and role in the write transaction.
- */
-export function prepareCredentialRotation(role: string, scopes: unknown): BearerCredentialDraft
-{
-    if (!isIdentityRole(role) || !Array.isArray(scopes) ||
-        !scopes.every((scope: unknown): scope is string => typeof scope === "string"))
-    {
-        throw new TypeError("Invalid credential role or scopes");
-    }
-    const token: string = randomBytes(32).toString("base64url");
-    return {
-        id: randomUUID(),
-        token,
-        prefix: token.slice(0, 12),
-        hash: digest(token),
-        scopes: boundedCredentialScopes(role, scopes),
-    };
 }
 
 /** Consumer states returned with an authenticated identity. */
@@ -128,8 +89,6 @@ export interface Principal
 /** HTTP credential fields required by the identity use case. */
 export interface IdentityRequest
 {
-    /** Authorization request header. */
-    readonly authorization?: string;
     /** Cookie request header. */
     readonly cookie?: string;
     /** CSRF request header. */
@@ -172,12 +131,11 @@ export type ValidatedCredentialRecord = Omit<CredentialRecord, "status"> & {
 export interface IdentityCredentialStore
 {
     /**
-     * Resolves an active bearer token by prefix and token digest.
-     * @param prefix - The token prefix used to locate candidate credentials.
-     * @param hash - The digest of the complete bearer token.
+     * Finds the Consumer belonging to a verified service identity.
+     * @param consumerId - Consumer bound to the verified service.
      * @returns The matching credential, or undefined when no active credential matches.
      */
-    bearer(prefix: string, hash: string): Promise<CredentialRecord | undefined>;
+    bearer(consumerId: string): Promise<CredentialRecord | undefined>;
     /**
      * Resolves an active browser session by session digest.
      * @param tokenHash - The digest of the raw session cookie token.
@@ -185,7 +143,7 @@ export interface IdentityCredentialStore
      */
     session(tokenHash: string): Promise<CredentialRecord | undefined>;
     /**
-     * Persists a browser session and its source credential.
+     * Persists a browser session for the verified Consumer.
      * @param input - Session identity, token digests, and validity timestamps.
      */
     createSession(input: {
@@ -193,8 +151,6 @@ export interface IdentityCredentialStore
         readonly id: string;
         /** Consumer that owns the new session. */
         readonly consumerId: string;
-        /** Credential used to authenticate the session. */
-        readonly sourceCredentialId: string;
         /** Digest of the raw session token. */
         readonly tokenHash: string;
         /** Digest of the raw CSRF token. */
@@ -235,14 +191,12 @@ export class IdentityAuthenticator
     }
 
     /**
-     * Creates a browser session from an authenticated credential.
-     * @param consumerId - Owner of the source credential.
-     * @param credentialId - Persisted credential identifier.
+     * Creates a browser session from a verified human identity.
+     * @param consumerId - Consumer mapped to the authenticated human.
      * @returns The session cookie token and its CSRF token.
      */
     public async createSession(
         consumerId: string,
-        credentialId: string,
     ): Promise<CreatedIdentitySession>
     {
         const token: string = randomBytes(32).toString("base64url");
@@ -251,7 +205,6 @@ export class IdentityAuthenticator
         await this.store.createSession({
             id: randomUUID(),
             consumerId,
-            sourceCredentialId: credentialId,
             tokenHash: digest(token),
             csrfHash: digest(csrfToken),
             now,
@@ -277,27 +230,19 @@ export class IdentityAuthenticator
         await this.store.revokeSession(digest(token), this.now());
     }
 
-    /**
-     * Authenticates a bearer token, optionally accepting a disabled consumer.
-     * @param authorization - Authorization request header.
-     * @param allowDisabled - Whether disabled consumers may authenticate for recovery.
-     * @returns The authenticated principal.
-     */
+    /** Maps a verified service identity to the current Consumer. */
     public async bearerPrincipal(
-        authorization: string | undefined,
-        allowDisabled: boolean = false,
+        identity: { consumerId: string; principalId: string; scopes: readonly string[] },
+        allowDisabled: boolean,
     ): Promise<Principal>
     {
-        if (!authorization?.startsWith("Bearer "))
-        {
-            throw new IdentityFailure("unauthenticated");
-        }
-        return this.bearer(authorization.slice(7), allowDisabled);
+        const row = requireConsumer(await this.store.bearer(identity.consumerId), allowDisabled);
+        return principal({ ...row, principalId: identity.principalId, scopes: identity.scopes }, "bearer");
     }
 
     /**
-     * Authenticates a bearer or cookie session and enforces CSRF on writes.
-     * @param request - Authorization, cookie, and optional CSRF header values.
+     * Authenticates a cookie session and enforces CSRF on writes.
+     * @param request - Cookie and optional CSRF header values.
      * @param write - Whether this request changes state.
      * @param allowDisabled - Whether disabled consumers may authenticate for recovery.
      * @returns The authenticated principal.
@@ -308,13 +253,6 @@ export class IdentityAuthenticator
         allowDisabled: boolean = false,
     ): Promise<Principal>
     {
-        if (request.authorization?.startsWith("Bearer "))
-        {
-            return this.bearer(
-                request.authorization.slice(7),
-                allowDisabled,
-            );
-        }
         const token: string | undefined = cookieValue(
             request.cookie,
             "hitchlet_session",
@@ -347,29 +285,7 @@ export class IdentityAuthenticator
         return principal(session, "session", String(session.csrfTokenHash));
     }
 
-    /**
-     * Resolves and validates a bearer credential.
-     * @param token - Raw bearer token.
-     * @param allowDisabled - Whether disabled consumers may authenticate for recovery.
-     * @returns The authenticated principal.
-     */
-    private async bearer(
-        token: string,
-        allowDisabled: boolean,
-    ): Promise<Principal>
-    {
-        if (token.length < 32 || token.length > 4096)
-        {
-            throw new IdentityFailure("unauthenticated");
-        }
-        const row: CredentialRecord | undefined = await this.store.bearer(
-            token.slice(0, 12),
-            digest(token),
-        );
-        const credential: ValidatedCredentialRecord =
-            requireConsumer(row, allowDisabled);
-        return principal(credential, "bearer");
-    }
+
 }
 
 /**
@@ -457,7 +373,7 @@ function principal(
 ): Principal
 {
     const role: string = row.role;
-    if (!isIdentityRole(role) || row.scopes === undefined)
+    if (!isIdentityRole(role) || (source === "bearer" && row.scopes === undefined))
     {
         throw new IdentityFailure("unauthenticated");
     }
@@ -467,7 +383,7 @@ function principal(
         consumerStatus: row.status,
         role,
         source,
-        scopes: boundedCredentialScopes(role, row.scopes),
+        scopes: boundedCredentialScopes(role, row.scopes ?? roleScopes(role)),
         ...(csrfHash ? { csrfHash } : {}),
     };
 }

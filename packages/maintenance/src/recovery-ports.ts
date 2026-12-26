@@ -47,8 +47,10 @@ export type OpenRestoreSecrets = (
 /** Result of restoring an isolated ledger and verifying its encrypted secrets. */
 export interface RestoreBackupResult
 {
-    /** One-time replacement administrator bearer token. */
-    readonly adminToken: string;
+    /** Existing local administrator to map in the isolated restore. */
+    readonly adminConsumerId: string;
+    /** Local consumer classification governing the identity mapping. */
+    readonly adminConsumerKind: string;
     /** New durable recovery identity. */
     readonly recoveryId: string;
 }
@@ -58,7 +60,7 @@ export interface RestoreBackupResult
  * @param input - Backup source, empty destination and encrypted secret backup options.
  * @param openSecrets - Injected opener that verifies copied encrypted secrets.
  * @param now - Controller clock used for restore timestamps.
- * @returns New recovery identity and one-time administrator token.
+ * @returns New recovery identity and existing administrator Consumer.
  */
 export type RestoreLedger = (
     input: RestoreBackupInput,

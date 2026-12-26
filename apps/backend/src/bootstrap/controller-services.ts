@@ -21,7 +21,6 @@ import type { HostEnrollmentSshConnection } from "@hitchlet/provider-ssh";
 import type { ConsoleService } from "@hitchlet/access";
 import type { ToolPackActivations } from "@hitchlet/tooling";
 import type { Authenticator } from "../entrypoints/http/http-authenticator.js";
-import type { CredentialActions } from "../entrypoints/http/system-routes.js";
 import type {
   ControllerAddressActions,
   DeviceBindingActions,
@@ -59,7 +58,6 @@ import type { TicketService } from "./tickets/tickets.js";
 /** Identity and management actions shared by the HTTP and operator workflows. */
 interface ManagementActions {
   auth: Authenticator;
-  identities: CredentialActions;
   maintenance: NonNullable<ControllerOptions["maintenance"]>;
   managementJournal: AdminCommandStore;
   managementAuthorization: ManagementService;

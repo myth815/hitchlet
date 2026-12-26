@@ -1,5 +1,5 @@
 import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
-import React, { type FormEvent } from "react";
+import React from "react";
 import type {
   AcquireRequest,
   HitchletClient,
@@ -14,49 +14,25 @@ import {
 } from "./format.js";
 import { decodePrepared, preparedHint, type SavedCommand } from "./prepared.js";
 
-export function LoginPanel({
-  token,
-  onToken,
-  onSubmit,
-  loading,
-  submitting = false,
-}: {
-  token: string;
-  onToken: (value: string) => void;
-  onSubmit: (event: FormEvent) => void;
-  loading: boolean;
-  submitting?: boolean;
-}) {
+export function LoginPanel({ loading }: { loading: boolean }) {
+  const login = new URL("/v1/auth/login", window.location.origin);
+  const returnTo = new URL(window.location.href);
+  returnTo.searchParams.delete("signIn");
+  login.searchParams.set(
+    "returnTo",
+    returnTo.pathname + returnTo.search + returnTo.hash,
+  );
+
   return (
     <section className="login-card">
       {loading ? (
         <div className="skeleton">正在恢复会话…</div>
       ) : (
         <>
-          <div className="section-kicker">安全登录</div>
           <h2>登录 Hitchlet</h2>
-          <p className="muted">
-            使用部署时领取的访问令牌登录。令牌不会保存在浏览器存储中。
-          </p>
-          <form onSubmit={onSubmit}>
-            <label>
-              访问令牌
-              <input
-                autoComplete="off"
-                type="password"
-                value={token}
-                onChange={(event) => onToken(event.target.value)}
-                placeholder="粘贴一次性显示的 token"
-                required
-              />
-            </label>
-            <button
-              className="primary-button"
-              disabled={!token.trim() || submitting}
-            >
-              {submitting ? "正在登录…" : "创建安全会话"} <span>→</span>
-            </button>
-          </form>
+          <a className="primary-button" href={login.pathname + login.search}>
+            使用 Logto 登录
+          </a>
         </>
       )}
     </section>

@@ -36,14 +36,10 @@ export function createRequestDeadline(
 /**
  * Computes how many attempts a request may use.
  * @param retry - Explicit retry disable flag.
- * @param authExchangeToken - One-shot credential exchange marker.
  * @returns One attempt for sensitive or explicitly non-retried requests, otherwise two.
  */
-export function maxRequestAttempts(
-  retry: boolean | undefined,
-  authExchangeToken: string | undefined,
-): number {
-  return retry === false || authExchangeToken !== undefined ? 1 : 2;
+export function maxRequestAttempts(retry: boolean | undefined): number {
+  return retry === false ? 1 : 2;
 }
 
 /**

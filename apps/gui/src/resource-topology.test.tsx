@@ -325,7 +325,6 @@ it("manages the Controller address and Registry from the Hitchlet root configura
             source: "session",
             scopes: ["tickets:revoke"],
           }}
-          onCredentialIssued={vi.fn()}
         />
       )}
     />,
@@ -436,7 +435,6 @@ it("manages public cloud accounts through the public cloud node", async () => {
           source: "session",
           scopes: [],
         }}
-        onCredentialIssued={vi.fn()}
       />
     ),
   };

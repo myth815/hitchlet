@@ -1,5 +1,5 @@
 import { ResourceEventSchema, type ResourceEvent } from "@hitchlet/contracts";
-import { applyEventStreamAuthorization, type SdkAuth } from "./auth.js";
+import { applyAuthorization, type SdkAuth } from "./auth.js";
 import { ComputeClientError, createRecoveryReference } from "./recovery.js";
 import { parseResponse } from "./response.js";
 
@@ -21,15 +21,15 @@ export function validateEventCursor(after: string): void {
  * @param auth - Configured SDK authentication mode.
  * @returns Headers carrying SSE negotiation, cursor and bearer credentials.
  */
-export function eventStreamHeaders(
+export async function eventStreamHeaders(
   after: string,
   auth: SdkAuth | undefined,
-): Headers {
+): Promise<Headers> {
   const headers = new Headers({
     Accept: "text/event-stream",
     "Last-Event-ID": after,
   });
-  applyEventStreamAuthorization(headers, auth, createRecoveryReference());
+  await applyAuthorization(headers, auth, createRecoveryReference());
   return headers;
 }
 

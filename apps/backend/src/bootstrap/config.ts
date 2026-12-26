@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { LogtoSettings } from "../entrypoints/http/identity/logto.js";
 import { z } from "zod";
 import {
   SaveArtifactSourceSchema,
@@ -67,10 +69,18 @@ const ConfigSchema = z
     HITCHLET_VM_ENGINE_ASSETS_DIR: z.string().min(1).optional(),
     HITCHLET_DOCKER_ENGINE_ASSETS_DIR: z.string().min(1).optional(),
     HITCHLET_TOOL_PACKS_JSON: toolRegistry.optional(),
-    COOKIE_SECURE: z
-      .enum(["true", "false"])
-      .default("true")
-      .transform((value) => value === "true"),
+    HITCHLET_LOGTO: z
+      .string()
+      .transform((data, context): unknown => {
+        try {
+          return JSON.parse(data) as unknown;
+        } catch {
+          context.addIssue({ code: "custom", message: "must be valid JSON" });
+          return z.NEVER;
+        }
+      })
+      .pipe(LogtoSettings)
+      .optional(),
   })
   .superRefine((config, context) => {
     if (config.DISK_RESERVE_MIB > config.DISK_LOW_WATER_MIB)
@@ -98,24 +108,24 @@ const ConfigSchema = z
         message:
           "required when EXECUTION_MODE=docker, tart, hyperv or registered",
       });
-    if (
-      !config.COOKIE_SECURE &&
-      !["localhost", "127.0.0.1", "::1"].includes(config.HOST)
-    )
-      context.addIssue({
-        code: "custom",
-        path: ["COOKIE_SECURE"],
-        message: "false is allowed only when HOST is loopback",
-      });
   })
   .strict();
 export type Config = z.infer<typeof ConfigSchema>;
 
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
-  const keys = Object.keys(ConfigSchema.shape);
+  const keys = Object.keys(ConfigSchema.shape).filter(
+    (key) => key !== "HITCHLET_LOGTO",
+  );
   const selected = Object.fromEntries(
     keys.flatMap((key) => (env[key] === undefined ? [] : [[key, env[key]]])),
   );
+  if (env.HITCHLET_LOGTO_FILE) {
+    try {
+      selected.HITCHLET_LOGTO = readFileSync(env.HITCHLET_LOGTO_FILE, "utf8");
+    } catch {
+      throw new Error("Cannot read HITCHLET_LOGTO_FILE");
+    }
+  }
   const result = ConfigSchema.safeParse(selected);
   if (!result.success) {
     const details = result.error.issues

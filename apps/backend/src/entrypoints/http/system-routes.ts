@@ -1,14 +1,10 @@
 import {
   DiagnosticsSchema,
-  CredentialListSchema,
-  CredentialQuerySchema,
   SystemHealthSchema,
   AdmissionPauseSchema,
   BackupViewSchema,
   BackupListSchema,
   BackupCreateSchema,
-  CredentialRotationSchema,
-  CredentialReceiptSchema,
   RecoveryApprovalSchema,
 } from "@hitchlet/contracts/admin";
 import type { FastifyInstance } from "fastify";
@@ -16,20 +12,7 @@ import { parseInput } from "./requests.js";
 import type { IdentifyRequest } from "./http-authenticator.js";
 import type { MaintenanceService } from "../../workflows/maintain-controller/maintenance.js";
 
-/** Credential operations used by the administrator-facing system routes. */
-export interface CredentialActions {
-  credentials(
-    consumerId?: string,
-  ): Promise<ReturnType<typeof CredentialListSchema.parse>>;
-  rotateCredential(
-    consumerId: string,
-    credentialId: string,
-    actor: string,
-    requestId: string,
-  ): Promise<ReturnType<typeof CredentialReceiptSchema.parse>>;
-}
-
-/** Exposes operational maintenance and credential commands to administrators. */
+/** Exposes operational maintenance to administrators. */
 export function registerSystemRoutes(
   app: FastifyInstance,
   requireAdmin: IdentifyRequest,
@@ -38,7 +21,6 @@ export function registerSystemRoutes(
       MaintenanceService,
       "diagnostics" | "health" | "backups" | "backup" | "pause" | "resume"
     >;
-    identities: CredentialActions;
     approveRecovery(
       actor: string,
       requestId: string,
@@ -46,7 +28,7 @@ export function registerSystemRoutes(
     ): Promise<unknown>;
   },
 ) {
-  const { maintenance, identities } = management;
+  const { maintenance } = management;
   app.get("/v1/system/diagnostics", async (request, reply) => {
     await requireAdmin(request);
     reply.header("Cache-Control", "no-store");
@@ -101,26 +83,5 @@ export function registerSystemRoutes(
     await management.approveRecovery(actor.consumerId, request.id, body.reason);
     reply.header("Cache-Control", "no-store");
     return SystemHealthSchema.parse(await maintenance.health());
-  });
-  app.get("/v1/system/credentials", async (request, reply) => {
-    await requireAdmin(request);
-    const query = parseInput(CredentialQuerySchema, request.query);
-    reply.header("Cache-Control", "no-store");
-    return CredentialListSchema.parse(
-      await identities.credentials(query.consumerId),
-    );
-  });
-  app.post("/v1/system/credentials/rotate", async (request, reply) => {
-    const actor = await requireAdmin(request, true);
-    const body = parseInput(CredentialRotationSchema, request.body);
-    reply.header("Cache-Control", "no-store");
-    return CredentialReceiptSchema.parse(
-      await identities.rotateCredential(
-        body.consumerId,
-        body.credentialId,
-        actor.consumerId,
-        request.id,
-      ),
-    );
   });
 }

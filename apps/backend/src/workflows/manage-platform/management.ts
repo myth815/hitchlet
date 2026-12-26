@@ -272,11 +272,6 @@ export class ManagementService {
   savePolicy(...args: Parameters<ManagementWriteStore["savePolicy"]>) {
     return this.dependencies.writes.savePolicy(...args);
   }
-  issueCredential(
-    ...args: Parameters<ManagementWriteStore["issueCredential"]>
-  ) {
-    return this.dependencies.writes.issueCredential(...args);
-  }
   retire(...args: Parameters<ManagementWriteStore["retire"]>) {
     return this.dependencies.writes.retire(...args);
   }
