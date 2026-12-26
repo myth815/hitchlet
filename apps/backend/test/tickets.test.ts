@@ -1,3 +1,4 @@
+import { fixtureMachineLogto } from "./fixtures/logto.js";
 import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { SmartPlugs } from "../src/bootstrap/smart-plugs.js";
 import { testPlug } from "./fixtures/test-plug.js";
@@ -493,32 +494,15 @@ it("fences new acquisition and pins the storage revision through fulfillment and
   const machine = "50000000-0000-4000-8000-000000000001";
   const provider = "80000000-0000-4000-8000-000000000001";
   const installationId = "11000000-0000-4000-8000-000000000001";
-  const token = `hcl_${"a".repeat(43)}`;
   await storage.run(
     "INSERT INTO installations(singleton,installation_id,controller_epoch,created_at_ms) VALUES(1,?,1,?)",
     [installationId, now],
   );
   await storage.run(
-    "UPDATE consumers SET kind='human',role='admin' WHERE id=?",
+    "UPDATE consumers SET kind='service',role='admin' WHERE id=?",
     [consumer],
   );
-  await storage.run(
-    "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-    [
-      randomUUID(),
-      consumer,
-      token.slice(0, 12),
-      createHash("sha256").update(token).digest("hex"),
-      JSON.stringify([
-        "tickets:read",
-        "tickets:write",
-        "tickets:revoke",
-        "images:read",
-        "events:read",
-      ]),
-      now,
-    ],
-  );
+  const { logtoFile, token } = await fixtureMachineLogto(dir, consumer);
   await storage.run("UPDATE nodes SET config_json=? WHERE id=?", [
     JSON.stringify({
       executionMode: "docker",
@@ -636,6 +620,7 @@ it("fences new acquisition and pins the storage revision through fulfillment and
   const app = await buildApp(
     loadConfig({
       DATA_DIR: dir,
+      HITCHLET_LOGTO_FILE: logtoFile,
       EXECUTION_MODE: "docker",
       HITCHLET_SECRET_KEY_FILE: keyFile,
     }),

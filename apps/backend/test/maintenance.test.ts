@@ -1,3 +1,4 @@
+import { fixtureSeedLogto, fixtureSessionHeaders } from "./fixtures/logto.js";
 import { SQLiteRecoveryStore } from "@hitchlet/sqlite/maintenance";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
@@ -19,7 +20,6 @@ import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.js";
 import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import { createTicketQueries } from "../src/bootstrap/sqlite/queries.js";
-import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import { pruneHistory } from "@hitchlet/sqlite/maintenance";
 import { buildApp } from "../src/bootstrap/storage.js";
@@ -71,9 +71,10 @@ async function fixture() {
     installation = (await db.get<{ installation_id: string }>(
       "SELECT installation_id FROM installations",
     ))!.installation_id;
-  const token = /Initial admin bearer token \(shown once\): (\S+)/.exec(
-    init.stdout,
-  )![1]!;
+  const users = await fixtureSeedLogto(db, dir, {
+    adminId: admin,
+    consumerId: consumer,
+  });
   const tickets = createTicketService({
     storage: db,
     installationId: installation,
@@ -94,7 +95,10 @@ async function fixture() {
     db,
     consumer,
     admin,
-    token,
+    token: users.adminToken,
+    serviceAdminId: users.serviceAdminId,
+    consumerToken: users.consumerToken,
+    logto: users.logto,
     tickets,
     worker,
     request,
@@ -105,7 +109,11 @@ describe("D23 operational lifecycle", () => {
   it("creates and replays a backup through the real SDK fetch and Fastify HTTP JSON parser", async () => {
     const f = await fixture(),
       app = await buildApp(
-        loadConfig({ DATA_DIR: f.dir, LOG_LEVEL: "silent" }),
+        loadConfig({
+          DATA_DIR: f.dir,
+          HITCHLET_LOGTO_FILE: f.logto.configFile,
+          LOG_LEVEL: "silent",
+        }),
         { storage: f.db },
       );
     apps.push(app);
@@ -396,66 +404,47 @@ describe("D23 operational lifecycle", () => {
       (await createMaintenanceService(db, dir).diagnostics()).schemaVersion,
     ).toBe(2);
   });
-  it("rotates credentials and all derived sessions atomically, with admin-only no-store API", async () => {
+  it("signs in the original administrator and revokes the browser session on explicit logout", async () => {
     const f = await fixture();
     const app = await buildApp(
-      loadConfig({ DATA_DIR: f.dir, LOG_LEVEL: "silent" }),
+      loadConfig({
+        DATA_DIR: f.dir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
+        LOG_LEVEL: "silent",
+      }),
       { storage: f.db },
     );
     apps.push(app);
-    const cred = (await f.db.get<{ id: string }>(
-      "SELECT id FROM consumer_credentials WHERE consumer_id=?",
-      [f.admin],
-    ))!.id;
+    expect((await app.inject("/v1/system/health")).statusCode).toBe(401);
+    const login = await f.logto.session(app, "administrator");
+    const headers = fixtureSessionHeaders(login);
+    const health = await app.inject({ url: "/v1/system/health", headers });
+    expect(health.statusCode).toBe(200);
+    expect(health.headers["cache-control"]).toBe("no-store");
+    expect(
+      (await app.inject({ url: "/v1/auth/me", headers })).json(),
+    ).toMatchObject({ consumerId: f.admin });
     expect(
       (
         await app.inject({
-          method: "POST",
-          url: "/v1/system/credentials/rotate",
-          payload: { consumerId: f.admin, credentialId: cred },
+          method: "DELETE",
+          url: "/v1/auth/session",
+          headers: { cookie: headers.cookie },
         })
       ).statusCode,
-    ).toBe(401);
-    const login = await app.inject({
-      method: "POST",
-      url: "/v1/auth/session",
-      headers: { authorization: `Bearer ${f.token}` },
-    });
-    expect(login.statusCode).toBe(201);
-    const rotated = await app.inject({
-      method: "POST",
-      url: "/v1/system/credentials/rotate",
-      headers: { authorization: `Bearer ${f.token}` },
-      payload: { consumerId: f.admin, credentialId: cred },
-    });
-    expect(rotated.statusCode).toBe(200);
-    expect(rotated.headers["cache-control"]).toBe("no-store");
+    ).toBe(403);
     expect(
-      (
-        await app.inject({
-          url: "/v1/system/health",
-          headers: { authorization: `Bearer ${f.token}` },
-        })
-      ).statusCode,
+      (await app.inject({ method: "DELETE", url: "/v1/auth/session", headers }))
+        .statusCode,
+    ).toBe(204);
+    expect(
+      (await app.inject({ url: "/v1/system/health", headers })).statusCode,
     ).toBe(401);
     expect(
       await f.db.get(
         "SELECT count(*) n FROM gui_sessions WHERE revoked_at_ms IS NULL",
       ),
     ).toEqual({ n: 0n });
-    expect(
-      (
-        await app.inject({
-          url: "/v1/system/health",
-          headers: { authorization: `Bearer ${rotated.json().token}` },
-        })
-      ).statusCode,
-    ).toBe(200);
-    expect(
-      JSON.stringify(
-        await f.db.all("SELECT safe_details_json FROM audit_entries"),
-      ),
-    ).not.toContain(rotated.json().token);
   });
   it("prunes old terminal graphs while preserving pending/current JSON references and exact event references", async () => {
     const f = await fixture(),
@@ -492,75 +481,48 @@ describe("D23 operational lifecycle", () => {
       await f.db.get("SELECT id FROM events WHERE id=123"),
     ).toBeUndefined();
   });
-  it("rejects a credential rotation based on scopes read before a role change", async () => {
+  it("bounds a previously issued Logto token by the current Consumer role", async () => {
     const f = await fixture();
-    const credentials = new SQLiteIdentityStore(f.db);
-    const source = (await credentials.credentials(f.consumer))[0]!;
-    const originalBatch = f.db.batchTransaction.bind(f.db);
-    const changed = vi
-      .spyOn(f.db, "batchTransaction")
-      .mockImplementationOnce(async (statements) => {
-        await originalBatch([
-          {
-            kind: "run",
-            sql: "UPDATE consumers SET role='viewer',version=version+1 WHERE id=?",
-            params: [f.consumer],
-            expectChanges: 1,
-          },
-          {
-            kind: "run",
-            sql: "UPDATE consumer_credentials SET scopes_json=? WHERE id=?",
-            params: [
-              JSON.stringify(["tickets:read", "images:read", "events:read"]),
-              source.credentialId,
-            ],
-            expectChanges: 1,
-          },
-        ]);
-        return originalBatch(statements);
-      });
-    try {
-      await expect(
-        credentials.rotateCredential(f.consumer, source.credentialId),
-      ).rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
-    } finally {
-      changed.mockRestore();
-    }
-    expect(await credentials.credentials(f.consumer)).toEqual([source]);
-    const replacement = await credentials.rotateCredential(
-      f.consumer,
-      source.credentialId,
+    const app = await buildApp(
+      loadConfig({
+        DATA_DIR: f.dir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
+        LOG_LEVEL: "silent",
+      }),
+      { storage: f.db },
     );
-    const row = await f.db.get<{ scopes_json: string }>(
-      "SELECT scopes_json FROM consumer_credentials WHERE id=?",
-      [replacement.credentialId],
+    apps.push(app);
+    const headers = { authorization: `Bearer ${f.consumerToken}` };
+    const before = await app.inject({ url: "/v1/auth/me", headers });
+    expect(before.json().scopes).toContain("tickets:write");
+    await f.db.run(
+      "UPDATE consumers SET role='viewer', version=version+1 WHERE id=?",
+      [f.consumer],
     );
-    expect(JSON.parse(row!.scopes_json)).toEqual([
-      "tickets:read",
-      "images:read",
-      "events:read",
-    ]);
+    const after = await app.inject({ url: "/v1/auth/me", headers });
+    expect(after.json()).toMatchObject({
+      consumerId: f.consumer,
+      role: "viewer",
+      scopes: ["tickets:read", "images:read", "events:read"],
+    });
   });
 
   it("replays accepted acquisition during pause and recovers an interrupted backup receipt", async () => {
     const f = await fixture(),
       app = await buildApp(
-        loadConfig({ DATA_DIR: f.dir, LOG_LEVEL: "silent" }),
+        loadConfig({
+          DATA_DIR: f.dir,
+          HITCHLET_LOGTO_FILE: f.logto.configFile,
+          LOG_LEVEL: "silent",
+        }),
         { storage: f.db },
       );
     apps.push(app);
-    const consumerCredential = (
-      await new SQLiteIdentityStore(f.db).credentials(f.consumer)
-    )[0]!;
-    const receipt = await new SQLiteIdentityStore(f.db).rotateCredential(
-      f.consumer,
-      consumerCredential.credentialId,
-    );
     const request = {
       method: "POST" as const,
       url: "/v1/tickets",
       headers: {
-        authorization: `Bearer ${receipt.token}`,
+        authorization: `Bearer ${f.consumerToken}`,
         "idempotency-key": "accepted-before-pause",
       },
       payload: f.request,
@@ -1271,7 +1233,11 @@ it("credential API authenticates and binds generation/key, validates input and n
     status: "unknown",
   };
   const app = await buildApp(
-    loadConfig({ DATA_DIR: f.dir, LOG_LEVEL: "silent" }),
+    loadConfig({
+      DATA_DIR: f.dir,
+      HITCHLET_LOGTO_FILE: f.logto.configFile,
+      LOG_LEVEL: "silent",
+    }),
     {
       storage: f.db,
       consoleCredentials: {
@@ -1310,14 +1276,14 @@ it("credential API authenticates and binds generation/key, validates input and n
   });
   expect(prepared.statusCode).toBe(200);
   expect(prepared.headers["cache-control"]).toBe("no-store");
-  expect(seen[0]).toEqual([f.admin, "fixture", 1, "saved-key"]);
+  expect(seen[0]).toEqual([f.serviceAdminId, "fixture", 1, "saved-key"]);
   const read = await app.inject({
     url: "/v1/tickets/fixture/console-credentials?generation=1",
     headers,
   });
   expect(read.statusCode).toBe(200);
   expect(read.headers.pragma).toBe("no-cache");
-  expect(seen[1]).toEqual([f.admin, "fixture", 1]);
+  expect(seen[1]).toEqual([f.serviceAdminId, "fixture", 1]);
   const bad = await app.inject({
     url: "/v1/tickets/fixture/console-credentials?generation=0",
     headers,

@@ -1,3 +1,5 @@
+import { roleScopes } from "@hitchlet/access";
+import { fixtureLogto, fixtureSessionHeaders } from "./fixtures/logto.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -25,7 +27,7 @@ afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!();
 });
 
-async function fixture(automaticLease = false) {
+async function fixture(automaticLease = false, browser = false) {
   const dir = await mkdtemp(join(tmpdir(), "hitchlet-d05-review-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
   const dataDir = join(dir, "db");
@@ -36,14 +38,39 @@ async function fixture(automaticLease = false) {
       env: { ...process.env, DATA_DIR: dataDir },
     },
   );
-  const token = stdout.match(/Bearer token \(shown once\): (\S+)/)?.[1];
   const consumerId = stdout.match(/Consumer ID: (\S+)/)?.[1];
   const versionId = stdout.match(/Image version: (\S+)/)?.[1];
   const networkProfileId = stdout.match(/Network profile: (\S+)/)?.[1];
-  if (!token || !consumerId || !versionId || !networkProfileId)
+  if (!consumerId || !versionId || !networkProfileId)
     throw new Error("Incomplete Simulator fixture");
   const storage = await openStorage(dataDir);
   cleanup.push(() => storage.close());
+  const otherId = randomUUID();
+  const operatorIds = [randomUUID(), randomUUID()];
+  const viewerId = randomUUID();
+  const logto = await fixtureLogto(join(dir, "logto.json"));
+  await logto.writeMachines(
+    {
+      owner: { consumerId, scopes: roleScopes("consumer") },
+      ownerAdmin: { consumerId, scopes: roleScopes("admin") },
+      limited: { consumerId, scopes: ["images:read"] },
+      other: { consumerId: otherId, scopes: roleScopes("consumer") },
+      viewer: { consumerId: viewerId, scopes: [] },
+      ...Object.fromEntries(
+        operatorIds.map((id) => [
+          id,
+          { consumerId: id, scopes: ["tickets:revoke"] },
+        ]),
+      ),
+    },
+    { browser: consumerId },
+  );
+  const token = await logto.token("owner");
+  if (browser)
+    await storage.run("UPDATE consumers SET kind='human' WHERE id=?", [
+      consumerId,
+    ]);
+
   const installation = await storage.get<{ installation_id: string }>(
     "SELECT installation_id FROM installations WHERE singleton=1",
   );
@@ -88,6 +115,10 @@ async function fixture(automaticLease = false) {
     dataDir,
     dir,
     token,
+    logto,
+    otherId,
+    operatorIds,
+    viewerId,
     consumerId,
     versionId,
     networkProfileId,
@@ -321,6 +352,7 @@ describe("independent D05 protocol and lease review", () => {
       const app = await buildApp(
         loadConfig({
           DATA_DIR: f.dataDir,
+          HITCHLET_LOGTO_FILE: f.logto.configFile,
           GUI_DIR: join(f.dir, "no-gui"),
           LOG_LEVEL: "silent",
           EXECUTION_MODE: executionMode,
@@ -724,6 +756,7 @@ describe("independent D05 protocol and lease review", () => {
     const initialPortainerApp = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         GUI_DIR: join(f.dir, "no-gui"),
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "docker",
@@ -780,6 +813,7 @@ describe("independent D05 protocol and lease review", () => {
     const portainerApp = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         GUI_DIR: join(f.dir, "no-gui"),
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "docker",
@@ -848,38 +882,22 @@ describe("independent D05 protocol and lease review", () => {
     expect(pending.outcome).toBe("pending");
     if (pending.outcome !== "pending")
       throw new Error("Expected a pending renewal");
-    const other = randomUUID();
+    const other = f.otherId;
     expect(
       await f.leases.get(other, f.ready.id, pending.renewal.id),
     ).toBeNull();
-    const token = `hcl_${randomBytes(32).toString("base64url")}`;
+    const token = await f.logto.token("other");
     await f.storage.batchTransaction([
       {
         kind: "run",
         sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) SELECT ?,?,'agent','consumer',authorization_json,quota_json,?,? FROM consumers WHERE id=?",
         params: [other, other, f.now(), f.now(), f.consumerId],
       },
-      {
-        kind: "run",
-        sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-        params: [
-          randomUUID(),
-          other,
-          token.slice(0, 12),
-          createHash("sha256").update(token).digest("hex"),
-          JSON.stringify([
-            "tickets:read",
-            "tickets:write",
-            "events:read",
-            "images:read",
-          ]),
-          f.now(),
-        ],
-      },
     ]);
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         GUI_DIR: join(f.dir, "no-gui"),
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "simulator",
@@ -1038,6 +1056,7 @@ describe("independent D05 protocol and lease review", () => {
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
@@ -1083,6 +1102,7 @@ describe("independent D05 protocol and lease review", () => {
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
@@ -1122,6 +1142,7 @@ describe("independent D05 protocol and lease review", () => {
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
@@ -1161,6 +1182,7 @@ describe("independent D05 protocol and lease review", () => {
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
@@ -1241,6 +1263,7 @@ describe("independent D05 protocol and lease review", () => {
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
@@ -1321,13 +1344,12 @@ describe("independent D05 protocol and lease review", () => {
     );
     if (!allocation || !image)
       throw new Error("Missing fixture authorization targets");
-    const mintOperator = async (nodeId: string) => {
-      const consumerId = randomUUID();
-      const token = `hcl_${randomBytes(32).toString("base64url")}`;
+    const mintOperator = async (consumerId: string, nodeId: string) => {
+      const token = await f.logto.token(consumerId);
       await f.storage.batchTransaction([
         {
           kind: "run",
-          sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) SELECT ?,?,'human','operator',json_object('imageIds',json_array(?),'nodeIds',json_array(?),'networkProfileIds','all','storageProfileIds',json_array()),quota_json,?,? FROM consumers WHERE id=?",
+          sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) SELECT ?,?,'service','operator',json_object('imageIds',json_array(?),'nodeIds',json_array(?),'networkProfileIds','all','storageProfileIds',json_array()),quota_json,?,? FROM consumers WHERE id=?",
           params: [
             consumerId,
             consumerId,
@@ -1338,26 +1360,18 @@ describe("independent D05 protocol and lease review", () => {
             f.consumerId,
           ],
         },
-        {
-          kind: "run",
-          sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-          params: [
-            randomUUID(),
-            consumerId,
-            token.slice(0, 12),
-            createHash("sha256").update(token).digest("hex"),
-            JSON.stringify(["tickets:revoke"]),
-            f.now(),
-          ],
-        },
       ]);
       return token;
     };
-    const authorized = await mintOperator(allocation.node_id);
-    const outside = await mintOperator(randomUUID());
+    const authorized = await mintOperator(
+      f.operatorIds[0]!,
+      allocation.node_id,
+    );
+    const outside = await mintOperator(f.operatorIds[1]!, randomUUID());
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
       }),
@@ -1471,9 +1485,9 @@ describe("independent D05 protocol and lease review", () => {
   });
 
   it.each(["bearer", "session"] as const)(
-    "keeps disabled %s holders on their own existing tickets while credential revocation still ends access",
+    "keeps disabled %s holders on their own existing tickets until the authenticated identity is withdrawn",
     async (source) => {
-      const f = await fixture(true);
+      const f = await fixture(true, source === "session");
       const other = await f.storage.get<{ id: string }>(
         "SELECT id FROM consumers WHERE id<>? LIMIT 1",
         [f.consumerId],
@@ -1495,22 +1509,10 @@ describe("independent D05 protocol and lease review", () => {
       await f.storage.run("UPDATE consumers SET role='admin' WHERE id=?", [
         f.consumerId,
       ]);
-      await f.storage.run(
-        "UPDATE consumer_credentials SET scopes_json=? WHERE consumer_id=?",
-        [
-          JSON.stringify([
-            "tickets:read",
-            "tickets:write",
-            "tickets:revoke",
-            "images:read",
-            "events:read",
-          ]),
-          f.consumerId,
-        ],
-      );
       const app = await buildApp(
         loadConfig({
           DATA_DIR: f.dataDir,
+          HITCHLET_LOGTO_FILE: f.logto.configFile,
           EXECUTION_MODE: "simulator",
           SIMULATOR_DATA_DIR: join(f.dir, "external"),
           LOG_LEVEL: "silent",
@@ -1518,37 +1520,17 @@ describe("independent D05 protocol and lease review", () => {
         { storage: f.storage },
       );
       cleanup.push(() => app.close());
-      const bearer = { authorization: `Bearer ${f.token}` };
-      expect(
-        (await app.inject({ url: "/v1/system/health", headers: bearer }))
-          .statusCode,
-      ).toBe(200);
-      const login = await app.inject({
-        method: "POST",
-        url: "/v1/auth/session",
-        headers: bearer,
-      });
-      expect(login.statusCode).toBe(201);
-      const cookie = (login.headers["set-cookie"] as string[])
-        .map((value) => value.split(";")[0])
-        .join("; ");
       const headers =
-        source === "bearer"
-          ? bearer
-          : { cookie, "x-csrf-token": String(login.headers["x-csrf-token"]) };
+        source === "session"
+          ? fixtureSessionHeaders(await f.logto.session(app, "browser"))
+          : { authorization: `Bearer ${await f.logto.token("ownerAdmin")}` };
+      expect(
+        (await app.inject({ url: "/v1/system/health", headers })).statusCode,
+      ).toBe(200);
       await f.storage.run(
         "UPDATE consumers SET status='disabled',version=version+1 WHERE id=?",
         [f.consumerId],
       );
-      expect(
-        (
-          await app.inject({
-            method: "POST",
-            url: "/v1/auth/session",
-            headers: bearer,
-          })
-        ).statusCode,
-      ).toBe(201);
       expect(
         (await app.inject({ url: `/v1/tickets/${f.ready.id}`, headers }))
           .statusCode,
@@ -1652,18 +1634,35 @@ describe("independent D05 protocol and lease review", () => {
           "SELECT count(*) AS count FROM capacity_claims WHERE state<>'released'",
         ),
       ).toEqual({ count: 0n });
-      await f.storage.run(
-        "UPDATE consumer_credentials SET revoked_at_ms=? WHERE consumer_id=?",
-        [Date.now(), f.consumerId],
-      );
+      let withdrawn = app;
+      if (source === "session") {
+        await f.storage.run(
+          "UPDATE gui_sessions SET revoked_at_ms=MAX(created_at_ms,?) WHERE consumer_id=?",
+          [Date.now(), f.consumerId],
+        );
+      } else {
+        await app.close();
+        await f.logto.writeMachines({});
+        withdrawn = await buildApp(
+          loadConfig({
+            DATA_DIR: f.dataDir,
+            HITCHLET_LOGTO_FILE: f.logto.configFile,
+            EXECUTION_MODE: "simulator",
+            SIMULATOR_DATA_DIR: join(f.dir, "external"),
+            LOG_LEVEL: "silent",
+          }),
+          { storage: f.storage },
+        );
+        cleanup.push(() => withdrawn.close());
+      }
       expect(
-        (await app.inject({ url: `/v1/tickets/${f.ready.id}`, headers }))
+        (await withdrawn.inject({ url: `/v1/tickets/${f.ready.id}`, headers }))
           .statusCode,
       ).toBe(401);
       for (const endpoint of ["ready-inventory", "cleanup-proof"]) {
         expect(
           (
-            await app.inject({
+            await withdrawn.inject({
               url: `/v1/tickets/${f.ready.id}/${endpoint}?${proofQuery}`,
               headers,
             })
@@ -1673,35 +1672,27 @@ describe("independent D05 protocol and lease review", () => {
     },
   );
 
-  it("exchanges a full-scope bearer for a CSRF-protected HttpOnly session and revokes it", async () => {
-    const f = await fixture();
+  it("uses a CSRF-protected HttpOnly Logto session and revokes it", async () => {
+    const f = await fixture(false, true);
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
       }),
       { storage: f.storage },
     );
     try {
-      const login = await app.inject({
-        method: "POST",
-        url: "/v1/auth/session",
-        headers: { authorization: `Bearer ${f.token}` },
-      });
-      expect(login.statusCode).toBe(201);
+      const login = await f.logto.session(app, "browser");
+      expect(login.statusCode).toBe(303);
       expect(login.headers["cache-control"]).toBe("no-store");
-      const csrf = String(login.headers["x-csrf-token"]);
-      const cookies = login.headers["set-cookie"] as string[];
-      const sessionCookie = cookies
-        .find((cookie) => cookie.startsWith("hitchlet_session="))
-        ?.split(";")[0];
-      const csrfCookie = cookies
-        .find((cookie) => cookie.startsWith("hitchlet_csrf="))
-        ?.split(";")[0];
-      if (!sessionCookie || !csrfCookie)
-        throw new Error("Session cookies are missing");
-      const cookie = `${sessionCookie}; ${csrfCookie}`;
+      expect(
+        (login.headers["set-cookie"] as string[]).find((value) =>
+          value.startsWith("hitchlet_session="),
+        ),
+      ).toContain("HttpOnly");
+      const { cookie, "x-csrf-token": csrf } = fixtureSessionHeaders(login);
       const me = await app.inject({
         method: "GET",
         url: "/v1/auth/me",
@@ -1739,102 +1730,36 @@ describe("independent D05 protocol and lease review", () => {
     }
   });
 
-  it("does not elevate scoped tokens, and invalidates sessions when their source credential is revoked", async () => {
+  it("does not elevate a mapped Logto client beyond its granted scopes", async () => {
     const f = await fixture();
-    const limited = `hcl_${randomBytes(32).toString("base64url")}`;
-    const limitedCredential = randomUUID();
-    const viewer = randomUUID();
-    const viewerToken = `hcl_${randomBytes(32).toString("base64url")}`;
-    await f.storage.batchTransaction([
-      {
-        kind: "run",
-        sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-        params: [
-          limitedCredential,
-          f.consumerId,
-          limited.slice(0, 12),
-          createHash("sha256").update(limited).digest("hex"),
-          JSON.stringify(["images:read"]),
-          f.now(),
-        ],
-      },
-      {
-        kind: "run",
-        sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) SELECT ?,?,'human','viewer','{}',quota_json,?,? FROM consumers WHERE id=?",
-        params: [viewer, viewer, f.now(), f.now(), f.consumerId],
-      },
-      {
-        kind: "run",
-        sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-        params: [
-          randomUUID(),
-          viewer,
-          viewerToken.slice(0, 12),
-          createHash("sha256").update(viewerToken).digest("hex"),
-          JSON.stringify([]),
-          f.now(),
-        ],
-      },
-    ]);
+    await f.storage.run(
+      "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) SELECT ?,?,'service','viewer','{}',quota_json,?,? FROM consumers WHERE id=?",
+      [f.viewerId, f.viewerId, f.now(), f.now(), f.consumerId],
+    );
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
       }),
       { storage: f.storage },
     );
     try {
-      expect(
-        (
-          await app.inject({
-            method: "GET",
-            url: "/v1/tickets",
-            headers: { authorization: `Bearer ${viewerToken}` },
-          })
-        ).statusCode,
-      ).toBe(403);
-      expect(
-        (
-          await app.inject({
-            method: "POST",
-            url: "/v1/auth/session",
-            headers: { authorization: `Bearer ${limited}` },
-          })
-        ).statusCode,
-      ).toBe(403);
-      const login = await app.inject({
-        method: "POST",
-        url: "/v1/auth/session",
-        headers: { authorization: `Bearer ${f.token}` },
-      });
-      const sessionCookies = login.headers["set-cookie"] as string[];
-      const cookie = sessionCookies
-        .map((item) => item.split(";")[0])
-        .join("; ");
-      let last = 0;
-      for (let i = 0; i < 6; i++)
-        last = (
-          await app.inject({
-            method: "POST",
-            url: "/v1/auth/session",
-            headers: { authorization: "Bearer invalid-token" },
-          })
-        ).statusCode;
-      expect(last).toBe(429);
-      await f.storage.run(
-        "UPDATE consumer_credentials SET revoked_at_ms=? WHERE consumer_id=? AND token_prefix=?",
-        [f.now(), f.consumerId, f.token.slice(0, 12)],
-      );
-      expect(
-        (
-          await app.inject({
-            method: "GET",
-            url: "/v1/auth/me",
-            headers: { cookie },
-          })
-        ).statusCode,
-      ).toBe(401);
+      for (const [client, scopes] of [
+        ["viewer", []],
+        ["limited", ["images:read"]],
+      ] as const) {
+        const headers = {
+          authorization: `Bearer ${await f.logto.token(client)}`,
+        };
+        expect(
+          (await app.inject({ url: "/v1/auth/me", headers })).json().scopes,
+        ).toEqual(scopes);
+        expect(
+          (await app.inject({ url: "/v1/tickets", headers })).statusCode,
+        ).toBe(403);
+      }
     } finally {
       await app.close();
     }
@@ -1846,6 +1771,7 @@ describe("independent D05 protocol and lease review", () => {
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         GUI_DIR: f.dir,
         LOG_LEVEL: "silent",
         EXECUTION_MODE: "simulator",
@@ -1864,7 +1790,7 @@ describe("independent D05 protocol and lease review", () => {
       }),
       await app.inject({
         method: "POST",
-        url: "/v1/auth/session",
+        url: "/v1/tickets",
         headers: { "content-type": "application/json" },
         payload: '{"invalid"',
       }),
@@ -1950,10 +1876,11 @@ describe("independent D05 protocol and lease review", () => {
   });
 
   it("closes a loopback SSE stream on logout and on server shutdown", async () => {
-    const f = await fixture();
+    const f = await fixture(false, true);
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
       }),
@@ -1970,14 +1897,9 @@ describe("independent D05 protocol and lease review", () => {
       });
     });
     const address = await app.listen({ host: "127.0.0.1", port: 0 });
-    const login = await app.inject({
-      method: "POST",
-      url: "/v1/auth/session",
-      headers: { authorization: `Bearer ${f.token}` },
-    });
-    const cookies = login.headers["set-cookie"] as string[];
-    const cookie = cookies.map((item) => item.split(";")[0]).join("; ");
-    const csrf = String(login.headers["x-csrf-token"]);
+    const { cookie, "x-csrf-token": csrf } = fixtureSessionHeaders(
+      await f.logto.session(app, "browser"),
+    );
     const stream = await fetch(`${address}/v1/events/stream?after=0`, {
       headers: { cookie },
     });
@@ -2026,14 +1948,17 @@ describe("independent D05 protocol and lease review", () => {
     ]);
     expect(ended.done).toBe(true);
 
-    const bearerStream = await fetch(`${address}/v1/events/stream?after=0`, {
+    const resumed = fixtureSessionHeaders(
+      await f.logto.session(app, "browser"),
+    );
+    const shutdownStream = await fetch(`${address}/v1/events/stream?after=0`, {
       headers: {
-        authorization: `Bearer ${f.token}`,
+        cookie: resumed.cookie,
         "x-fixture-block-sse-write": "1",
       },
     });
-    const bearerReader = bearerStream.body!.getReader();
-    await bearerReader.read();
+    const shutdownReader = shutdownStream.body!.getReader();
+    await shutdownReader.read();
     expect(blockedWrites).toBe(1);
     const closed = app.close();
     await closed;
@@ -2041,8 +1966,8 @@ describe("independent D05 protocol and lease review", () => {
     try {
       const ended = await Promise.race([
         (async () => {
-          let result = await bearerReader.read();
-          while (!result.done) result = await bearerReader.read();
+          let result = await shutdownReader.read();
+          while (!result.done) result = await shutdownReader.read();
           return result;
         })(),
         new Promise<never>((_, reject) => {
@@ -2055,7 +1980,7 @@ describe("independent D05 protocol and lease review", () => {
       expect(ended.done).toBe(true);
     } finally {
       if (shutdownTimer) clearTimeout(shutdownTimer);
-      await bearerReader.cancel().catch(() => undefined);
+      await shutdownReader.cancel().catch(() => undefined);
     }
   }, 10000);
 
@@ -2077,7 +2002,9 @@ describe("independent D05 protocol and lease review", () => {
       get(target, property) {
         if (property === "get")
           return async (...args: Parameters<typeof target.get>) => {
-            if (String(args[0]).includes("FROM consumer_credentials cc")) {
+            if (
+              String(args[0]).includes("FROM consumers WHERE id=? AND kind IN")
+            ) {
               authenticationEntered();
               await authenticationGate;
             }
@@ -2090,6 +2017,7 @@ describe("independent D05 protocol and lease review", () => {
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dataDir,
+        HITCHLET_LOGTO_FILE: f.logto.configFile,
         EXECUTION_MODE: "simulator",
         SIMULATOR_DATA_DIR: join(f.dir, "external"),
       }),

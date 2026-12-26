@@ -1,5 +1,6 @@
+import { fixtureMachineLogto } from "./fixtures/logto.js";
 import { afterEach, describe, expect, it } from "vitest";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -63,7 +64,7 @@ function createAdminService(db: Awaited<ReturnType<typeof openStorage>>) {
     now,
   });
 }
-async function setup() {
+async function setup(scopes?: readonly string[]) {
   const dir = await mkdtemp(join(tmpdir(), "hitchlet-admin-read-"));
   dirs.push(dir);
   const db = await openStorage(dir);
@@ -71,7 +72,7 @@ async function setup() {
   const adminId = randomUUID();
   const now = Date.now();
   await db.run(
-    "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'admin','human','admin',?,?,?,?)",
+    "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'admin','service','admin',?,?,?,?)",
     [
       adminId,
       JSON.stringify({
@@ -89,25 +90,8 @@ async function setup() {
     "INSERT INTO installations(singleton,installation_id,controller_epoch,created_at_ms) VALUES(1,?,1,?)",
     [randomUUID(), now],
   );
-  const token = `hcl_${"a".repeat(43)}`;
-  await db.run(
-    "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-    [
-      randomUUID(),
-      adminId,
-      token.slice(0, 12),
-      createHash("sha256").update(token).digest("hex"),
-      JSON.stringify([
-        "tickets:read",
-        "tickets:write",
-        "tickets:revoke",
-        "images:read",
-        "events:read",
-      ]),
-      now,
-    ],
-  );
-  return { dir, db, adminId, token };
+  const { logtoFile, token } = await fixtureMachineLogto(dir, adminId, scopes);
+  return { dir, db, adminId, token, logtoFile };
 }
 
 afterEach(async () => {
@@ -121,7 +105,7 @@ afterEach(async () => {
 
 describe("administrator read projections", () => {
   it("lists every version status, validation history, and alias CAS state under full admin auth", async () => {
-    const { dir, db, adminId, token } = await setup();
+    const { dir, db, adminId, logtoFile, token } = await setup();
     const admin = createAdminService(db);
     const draft = await admin.createDraft({
       name: "Admin image",
@@ -150,7 +134,10 @@ describe("administrator read projections", () => {
       "INSERT INTO image_aliases(image_id,alias,image_version_id,version) VALUES(?,'latest',?,3)",
       [draft.imageId, draft.versionId],
     );
-    const app = await buildApp(loadConfig({ DATA_DIR: dir }), { storage: db });
+    const app = await buildApp(
+      loadConfig({ DATA_DIR: dir, HITCHLET_LOGTO_FILE: logtoFile }),
+      { storage: db },
+    );
     try {
       const headers = { authorization: `Bearer ${token}` };
       const listed = await app.inject({
@@ -226,20 +213,11 @@ describe("administrator read projections", () => {
   });
 
   it("rejects restricted credentials at the new admin read routes", async () => {
-    const { dir, db, adminId } = await setup();
-    const token = `hcl_${"r".repeat(43)}`;
-    await db.run(
-      "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      [
-        randomUUID(),
-        adminId,
-        token.slice(0, 12),
-        createHash("sha256").update(token).digest("hex"),
-        JSON.stringify(["tickets:read"]),
-        Date.now(),
-      ],
+    const { dir, db, logtoFile, token } = await setup(["tickets:read"]);
+    const app = await buildApp(
+      loadConfig({ DATA_DIR: dir, HITCHLET_LOGTO_FILE: logtoFile }),
+      { storage: db },
     );
-    const app = await buildApp(loadConfig({ DATA_DIR: dir }), { storage: db });
     try {
       for (const url of [
         "/v1/admin/image-versions",

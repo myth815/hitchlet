@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
+import { fixtureMachineLogto } from "./fixtures/logto.js";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,29 +25,26 @@ async function setup() {
   const db = await openStorage(dir);
   dbs.push(db);
   const adminId = randomUUID(),
-    now = Date.now(),
-    token = "hcl_" + "a".repeat(43);
+    now = Date.now();
   await db.run(
-    'INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,\'fixture\',\'human\',\'admin\',\'{"imageIds":"all","nodeIds":"all","networkProfileIds":"all","storageProfileIds":"all"}\',\'{"maxQueuedTickets":10}\',?,?)',
+    'INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,\'fixture\',\'service\',\'admin\',\'{"imageIds":"all","nodeIds":"all","networkProfileIds":"all","storageProfileIds":"all"}\',\'{"maxQueuedTickets":10}\',?,?)',
     [adminId, now, now],
   );
   await db.run(
     "INSERT INTO installations(singleton,installation_id,controller_epoch,created_at_ms) VALUES(1,?,1,?)",
     [randomUUID(), now],
   );
-  await db.run(
-    "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-    [
-      randomUUID(),
-      adminId,
-      token.slice(0, 12),
-      createHash("sha256").update(token).digest("hex"),
-      JSON.stringify(roleScopes("admin")),
-      now,
-    ],
+  const { logtoFile, token } = await fixtureMachineLogto(
+    dir,
+    adminId,
+    roleScopes("admin"),
   );
   const app = await buildApp(
-    loadConfig({ DATA_DIR: dir, LOG_LEVEL: "silent" }),
+    loadConfig({
+      DATA_DIR: dir,
+      HITCHLET_LOGTO_FILE: logtoFile,
+      LOG_LEVEL: "silent",
+    }),
     { storage: db },
   );
   return { dir, db, adminId, token, app };

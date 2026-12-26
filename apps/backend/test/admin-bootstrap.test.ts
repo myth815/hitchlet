@@ -1,9 +1,10 @@
+import { fixtureLogto, fixtureSessionHeaders } from "./fixtures/logto.js";
 import {
   seedDockerConnection,
   seedDockerHost,
 } from "./fixtures/native-docker.js";
 import { afterEach, describe, expect, it } from "vitest";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -93,8 +94,7 @@ describe("real empty-install administrator bootstrap", () => {
       });
     const initial = runInit();
     expect(initial.status).toBe(0);
-    const token = initial.stdout.trim();
-    expect(token).toMatch(/^hcl_[A-Za-z0-9_-]{43}$/);
+    const initializedAdminId = initial.stdout.trim();
 
     const reset = runInit();
     expect(reset.status).not.toBe(0);
@@ -127,8 +127,8 @@ describe("real empty-install administrator bootstrap", () => {
       )?.id,
     );
 
+    expect(initializedAdminId).toBe(adminId);
     const viewerId = randomUUID();
-    const viewerToken = `hcl_${"v".repeat(43)}`;
     const now = Date.now();
     await db.batchTransaction([
       {
@@ -147,29 +147,27 @@ describe("real empty-install administrator bootstrap", () => {
           now,
         ],
       },
-      {
-        kind: "run",
-        sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-        params: [
-          randomUUID(),
-          viewerId,
-          viewerToken.slice(0, 12),
-          createHash("sha256").update(viewerToken).digest("hex"),
-          JSON.stringify(["tickets:read", "images:read", "events:read"]),
-          now,
-        ],
-      },
     ]);
 
+    const logto = await fixtureLogto(join(dir, "logto.json"));
+    await logto.writeMachines({}, { administrator: adminId, viewer: viewerId });
     const app = await buildApp(
-      loadConfig({ DATA_DIR: dir, HOST: "127.0.0.1", COOKIE_SECURE: "false" }),
+      loadConfig({
+        DATA_DIR: dir,
+        HITCHLET_LOGTO_FILE: logto.configFile,
+        HOST: "127.0.0.1",
+      }),
       { storage: db },
     );
     apps.push(app);
+    const administrator = fixtureSessionHeaders(
+      await logto.session(app, "administrator"),
+    );
+    const viewer = fixtureSessionHeaders(await logto.session(app, "viewer"));
     const metadata = await app.inject({
       method: "GET",
       url: "/v1/admin/installation",
-      headers: { authorization: `Bearer ${token}` },
+      headers: administrator,
     });
     expect(metadata.statusCode, metadata.body).toBe(200);
     expect(metadata.headers["cache-control"]).toBe("no-store");
@@ -191,7 +189,7 @@ describe("real empty-install administrator bootstrap", () => {
     const viewerResponse = await app.inject({
       method: "GET",
       url: "/v1/admin/installation",
-      headers: { authorization: `Bearer ${viewerToken}` },
+      headers: viewer,
     });
     expect(viewerResponse.statusCode).toBe(403);
 
@@ -225,7 +223,7 @@ describe("real empty-install administrator bootstrap", () => {
     const nodeResponse = await app.inject({
       method: "POST",
       url: "/v1/nodes",
-      headers: { authorization: `Bearer ${token}` },
+      headers: administrator,
       payload: {
         name: "Bootstrap Docker",
         machineId: machine.id,

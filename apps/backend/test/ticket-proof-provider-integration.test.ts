@@ -1,5 +1,5 @@
 import { roleScopes } from "@hitchlet/access";
-import { fixtureLogto } from "./fixtures/logto.js";
+import { fixtureLogto, fixtureServiceConsumer } from "./fixtures/logto.js";
 import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
 // Synthetic Portainer/SSH/Runtime transports; real ordinary Ticket, Provider,
 // OperationWorker, migrated SQLite journal and proof readers. No host operations.
@@ -520,11 +520,7 @@ async function fixture(
     adminId = stdout.match(/Initial admin ID: (\S+)/)![1]!;
   const storage = await openStorage(dir);
   cleanup.push(() => storage.close());
-  const serviceAdminId = randomUUID();
-  await storage.run(
-    "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) SELECT ?, 'Fixture service administrator', 'service', role, authorization_json, quota_json, created_at_ms, updated_at_ms FROM consumers WHERE id=?",
-    [serviceAdminId, adminId],
-  );
+  const serviceAdminId = await fixtureServiceConsumer(storage, adminId);
   const installation = (await storage.get<{ installation_id: string }>(
     "SELECT installation_id FROM installations WHERE singleton=1",
   ))!;

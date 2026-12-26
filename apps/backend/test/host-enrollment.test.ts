@@ -1,3 +1,4 @@
+import { fixtureSeedLogto } from "./fixtures/logto.js";
 import { createSocket } from "node:dgram";
 import { createCipheriv, createDecipheriv } from "node:crypto";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -47,10 +48,15 @@ async function enrollmentFixture(
   await writeFile(join(gui, "index.html"), "<!doctype html><title>GUI</title>");
   const storage = await openStorage(directory);
   cleanup.push(() => storage.close());
-  const users = await initializeSimulatorLedger(storage);
+  const users = await fixtureSeedLogto(
+    storage,
+    directory,
+    await initializeSimulatorLedger(storage),
+  );
   const app = await buildApp(
     loadConfig({
       DATA_DIR: directory,
+      HITCHLET_LOGTO_FILE: users.logto.configFile,
       GUI_DIR: gui,
       HITCHLET_SECRET_KEY_FILE: master,
       HITCHLET_ENROLLMENT_ORIGIN: origin,
@@ -486,9 +492,17 @@ it("reports missing setup to administrators and leaves direct registration unava
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
   const storage = await openStorage(directory);
   cleanup.push(() => storage.close());
-  const users = await initializeSimulatorLedger(storage);
+  const users = await fixtureSeedLogto(
+    storage,
+    directory,
+    await initializeSimulatorLedger(storage),
+  );
   const app = await buildApp(
-    loadConfig({ DATA_DIR: directory, LOG_LEVEL: "silent" }),
+    loadConfig({
+      DATA_DIR: directory,
+      HITCHLET_LOGTO_FILE: users.logto.configFile,
+      LOG_LEVEL: "silent",
+    }),
     { storage },
   );
   cleanup.push(() => app.close());
@@ -824,7 +838,7 @@ it.each([
         ).toContainEqual({
           operationId,
           machineId: device.machineId,
-          operatorId: users.adminId,
+          operatorId: users.serviceAdminId,
         });
       } finally {
         stream.terminate();
@@ -1133,6 +1147,7 @@ it("reclaims the original Engine operation on startup without a second submissio
   const recovered = await buildApp(
     loadConfig({
       DATA_DIR: directory,
+      HITCHLET_LOGTO_FILE: users.logto.configFile,
       HITCHLET_SECRET_KEY_FILE: master,
       HITCHLET_ENROLLMENT_ORIGIN: origin,
       LOG_LEVEL: "silent",

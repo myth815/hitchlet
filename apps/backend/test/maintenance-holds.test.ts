@@ -1,3 +1,4 @@
+import { fixtureSeedLogto } from "./fixtures/logto.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -28,12 +29,13 @@ async function fixture() {
     [resolve("dist/cli/init-simulator.js")],
     { env: { ...process.env, DATA_DIR: dir } },
   );
-  const adminToken = stdout.match(
-    /Initial admin bearer token \(shown once\): (\S+)/,
-  )![1]!;
-  const holderToken = stdout.match(/Bearer token \(shown once\): (\S+)/)![1]!;
   const db = await openStorage(dir);
   cleanup.push(() => db.close());
+  const users = await fixtureSeedLogto(db, dir, {
+    adminId: stdout.match(/Initial admin ID: (\S+)/)![1]!,
+    consumerId: stdout.match(/Consumer ID: (\S+)/)![1]!,
+  });
+  const { adminToken, consumerToken: holderToken } = users;
   const machine = await db.get<{ id: string }>(
     "SELECT id FROM machines LIMIT 1",
   );
@@ -58,7 +60,12 @@ async function fixture() {
     [machine!.id],
   );
   const app = await buildApp(
-    loadConfig({ DATA_DIR: dir, GUI_DIR: "/no-gui", LOG_LEVEL: "silent" }),
+    loadConfig({
+      DATA_DIR: dir,
+      HITCHLET_LOGTO_FILE: users.logto.configFile,
+      GUI_DIR: "/no-gui",
+      LOG_LEVEL: "silent",
+    }),
     { storage: db },
   );
   cleanup.push(() => app.close());

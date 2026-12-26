@@ -1,3 +1,4 @@
+import { fixtureSeedLogto } from "./fixtures/logto.js";
 import { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
 import { once } from "node:events";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -21,13 +22,18 @@ import { DeviceDockerChannels } from "../src/bootstrap/providers/runtime/device-
 it("reconnects one device, fences other credentials, and returns current admission", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hitchlet-device-service-"));
   const storage = await openStorage(directory);
-  const users = await initializeSimulatorLedger(storage);
+  const users = await fixtureSeedLogto(
+    storage,
+    directory,
+    await initializeSimulatorLedger(storage),
+  );
   const origin = "http://hitchlet.test:14301";
   const deviceChannels = new DeviceChannels();
   const dockerChannels = new DeviceDockerChannels(deviceChannels);
   const app = await buildApp(
     loadConfig({
       DATA_DIR: directory,
+      HITCHLET_LOGTO_FILE: users.logto.configFile,
       GUI_DIR: directory,
       HITCHLET_ENROLLMENT_ORIGIN: origin,
       HITCHLET_DEVICE_BIN_DIR: directory,
@@ -421,11 +427,16 @@ it("reconnects one device, fences other credentials, and returns current admissi
 it("delivers WOL through a different device's authenticated stream without reporting a boot", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hitchlet-wol-stream-"));
   const storage = await openStorage(directory);
-  const users = await initializeSimulatorLedger(storage);
+  const users = await fixtureSeedLogto(
+    storage,
+    directory,
+    await initializeSimulatorLedger(storage),
+  );
   const headers = { authorization: "Bearer " + users.adminToken };
   const app = await buildApp(
     loadConfig({
       DATA_DIR: directory,
+      HITCHLET_LOGTO_FILE: users.logto.configFile,
       GUI_DIR: directory,
       HITCHLET_ENROLLMENT_ORIGIN: "http://controller.test:14301",
       HITCHLET_DEVICE_BIN_DIR: directory,

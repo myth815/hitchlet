@@ -1,3 +1,9 @@
+import { roleScopes } from "@hitchlet/access";
+import {
+  fixtureLogto,
+  fixtureServiceConsumer,
+  fixtureSessionHeaders,
+} from "./fixtures/logto.js";
 import { SQLiteAdminCommandStore } from "@hitchlet/sqlite/audit";
 import {
   seedDockerConnection,
@@ -49,14 +55,43 @@ async function fixture(withSecrets = false) {
     if (!found) throw new Error("Incomplete fixture");
     return found;
   };
-  const token = value(/Bearer token \(shown once\): (\S+)/),
-    adminToken = value(/Initial admin bearer token \(shown once\): (\S+)/),
-    consumerId = value(/Consumer ID: (\S+)/),
-    adminId = value(/Initial admin ID: (\S+)/),
+  const consumerId = value(/Consumer ID: (\S+)/),
+    humanAdminId = value(/Initial admin ID: (\S+)/),
     versionId = value(/Image version: (\S+)/),
     networkId = value(/Network profile: (\S+)/);
   const db = await openStorage(dir);
   cleanups.push(() => db.close());
+  const adminId = await fixtureServiceConsumer(db, humanAdminId);
+  const logto = await fixtureLogto(join(dir, "logto.json"));
+  const actors = {
+    viewer: [randomUUID(), randomUUID(), randomUUID()],
+    operator: [randomUUID()],
+    admin: [randomUUID()],
+    consumer: [],
+  };
+  const machines = {
+    administrator: { consumerId: adminId, scopes: roleScopes("admin") },
+    restricted: { consumerId: adminId, scopes: ["tickets:read"] },
+    owner: { consumerId, scopes: roleScopes("consumer") },
+    restrictedOwner: { consumerId, scopes: ["tickets:read"] },
+    ...Object.fromEntries(
+      Object.entries(actors).flatMap(([role, ids]) =>
+        ids.map((id) => [
+          id,
+          {
+            consumerId: id,
+            scopes: roleScopes(
+              role === "admin" ? "viewer" : (role as ConsumerInput["role"]),
+            ),
+          },
+        ]),
+      ),
+    ),
+  };
+  await logto.writeMachines(machines, { administrator: humanAdminId });
+  const token = await logto.token("owner");
+  const adminToken = await logto.token("administrator");
+  const restrictedToken = await logto.token("restricted");
   let secrets: LocalSecretStore | undefined;
   if (withSecrets) {
     const keyDir = await mkdtemp(join(tmpdir(), "hitchlet-d24-key-"));
@@ -70,9 +105,9 @@ async function fixture(withSecrets = false) {
   const app = await buildApp(
     loadConfig({
       DATA_DIR: dir,
+      HITCHLET_LOGTO_FILE: logto.configFile,
       LOG_LEVEL: "silent",
       HOST: "127.0.0.1",
-      COOKIE_SECURE: "false",
     }),
     { storage: db, ...(secrets ? { secrets } : {}) },
   );
@@ -95,15 +130,15 @@ async function fixture(withSecrets = false) {
     role: ConsumerInput["role"],
     authorization = owner.authorization,
   ) => {
+    const id = actors[role].shift();
+    if (!id) throw new Error("Fixture identity pool exhausted for " + role);
     const c = await service.saveConsumer(
-      input({ role, authorization }),
+      input({ role, authorization, kind: "service" }),
       adminId,
       "fixture",
+      id,
     );
-    return {
-      ...c,
-      ...(await service.issueCredential(c.id, adminId, "fixture")),
-    };
+    return { ...c, token: await logto.token(id) };
   };
   const acquire = (who = consumerId, key = randomUUID()) =>
     tickets.acquire(who, key, {
@@ -121,6 +156,10 @@ async function fixture(withSecrets = false) {
     headers,
     token,
     adminToken,
+    restrictedToken,
+    logto,
+    machines,
+    humanAdminId,
     consumerId,
     adminId,
     versionId,
@@ -179,11 +218,11 @@ describe("profile grant administration and management replay", () => {
       await f.db.run(
         "UPDATE system_maintenance SET paused=1 WHERE singleton=1",
       );
-      const revoke = () =>
+      const revoke = (token?: string) =>
         f.app.inject({
           method: "POST",
           url: "/v1/admin/profile-grants/revoke",
-          headers: f.headers(undefined, "revoke-grant"),
+          headers: f.headers(token, "revoke-grant"),
           payload: input,
         });
       const first = await revoke();
@@ -231,11 +270,7 @@ describe("profile grant administration and management replay", () => {
         "UPDATE system_maintenance SET paused=0 WHERE singleton=1",
       );
       await expect(f.acquire()).rejects.toBeDefined();
-      await f.db.run(
-        "UPDATE consumer_credentials SET scopes_json=? WHERE consumer_id=?",
-        [JSON.stringify(["tickets:read"]), f.adminId],
-      );
-      expect((await revoke()).statusCode).toBe(403);
+      expect((await revoke(f.restrictedToken)).statusCode).toBe(403);
     },
   );
   it("checks full admin, CSRF, CAS and reason before revocation and supports historical revisions", async () => {
@@ -272,14 +307,9 @@ describe("profile grant administration and management replay", () => {
         })
       ).statusCode,
     ).toBe(412);
-    const session = await f.app.inject({
-      method: "POST",
-      url: "/v1/auth/session",
-      headers: f.headers(),
-    });
-    const cookies = session.cookies
-      .map((c) => `${c.name}=${c.value}`)
-      .join("; ");
+    const { cookie: cookies } = fixtureSessionHeaders(
+      await f.logto.session(f.app, "administrator"),
+    );
     expect(
       (await call({ cookie: cookies, "idempotency-key": "no-csrf" }))
         .statusCode,
@@ -455,8 +485,9 @@ describe("profile grant administration and management replay", () => {
     ))!;
     let prepared: PreparedManagementRequest | undefined;
     let lose = true;
+    let token = f.adminToken;
     const client = new HitchletClient("https://management.test", {
-      auth: { kind: "bearer", token: f.adminToken },
+      auth: { kind: "bearer", token: () => Promise.resolve(token) },
       onManagementPrepared: async (command) => {
         prepared = command;
       },
@@ -491,10 +522,7 @@ describe("profile grant administration and management replay", () => {
     expect(await client.admin.resumeManagement(saved)).toMatchObject({
       version: Number(machine.version) + 1,
     });
-    await f.db.run(
-      "UPDATE consumer_credentials SET scopes_json=? WHERE consumer_id=?",
-      [JSON.stringify(["tickets:read"]), f.adminId],
-    );
+    token = f.restrictedToken;
     await expect(client.admin.resumeManagement(saved)).rejects.toMatchObject({
       statusCode: 403,
     });
@@ -801,11 +829,16 @@ describe("D24 management and safe consumer directory", () => {
       }),
       leases = createLeaseService(f.db);
     const consumerLifecycle = createConsumerTicketLifecycle(f.db, leases);
+    const fetchLogto = globalThis.fetch;
     vi.stubGlobal(
       "fetch",
       async (input: string | URL | Request, init?: RequestInit) => {
-        const url = new URL(String(input)),
-          headers = Object.fromEntries(new Headers(init?.headers).entries());
+        const url = new URL(String(input));
+        if (url.origin !== "https://m0-documentation.test")
+          return fetchLogto(input, init);
+        const headers = Object.fromEntries(
+          new Headers(init?.headers).entries(),
+        );
         const result = await f.app.inject({
           method: (init?.method ?? "GET") as "GET" | "POST" | "PATCH",
           url: `${url.pathname}${url.search}`,
@@ -953,10 +986,6 @@ describe("D24 management and safe consumer directory", () => {
         networkProfileIds: [],
         storageProfileIds: [],
       });
-    await f.db.run(
-      'UPDATE consumer_credentials SET scopes_json=\'["tickets:read","images:read","events:read"]\' WHERE consumer_id=?',
-      [denied.id],
-    );
     for (const actor of [viewer, operator]) {
       const page = await f.app.inject({
         url: "/v1/admin/tickets",
@@ -1014,91 +1043,88 @@ describe("D24 management and safe consumer directory", () => {
       ).statusCode,
     ).toBe(403);
   });
-  it("CAS edits preserve limited bearer scopes, narrow on downgrade, invalidate sessions and never rewrite accepted Tickets", async () => {
-    const f = await fixture(),
-      ticket = await f.acquire(),
-      before = await f.db.get<{ request_json: string }>(
+  it("CAS edits preserve the mapped scope ceiling and never rewrite accepted Tickets", async () => {
+    const f = await fixture();
+    const ticket = await f.acquire();
+    const snapshot = () =>
+      f.db.get<{ request_json: string }>(
         "SELECT request_json FROM tickets WHERE id=?",
         [ticket.ticketId],
       );
-    await f.db.run(
-      "UPDATE consumer_credentials SET scopes_json='[\"tickets:read\"]' WHERE consumer_id=?",
-      [f.consumerId],
-    );
+    const before = await snapshot();
     const update = {
       ...f.input({
         name: "Updated owner",
+        kind: f.owner.kind,
         quota: { ...f.owner.quota, maxLeaseTtlSeconds: 100 },
       }),
       expectedVersion: f.owner.version,
     };
-    const saved = await f.app.inject({
-      method: "PUT",
-      url: `/v1/admin/consumers/${f.consumerId}`,
-      headers: f.headers(undefined, "edit-owner"),
-      payload: update,
+    const save = (key: string) =>
+      f.app.inject({
+        method: "PUT",
+        url: `/v1/admin/consumers/${f.consumerId}`,
+        headers: f.headers(undefined, key),
+        payload: update,
+      });
+    expect((await save("edit-owner")).statusCode).toBe(200);
+    const restricted = await f.app.inject({
+      url: "/v1/auth/me",
+      headers: f.headers(await f.logto.token("restrictedOwner")),
     });
-    expect(saved.statusCode).toBe(200);
-    expect(
-      (await f.db.get<{ scopes_json: string }>(
-        "SELECT scopes_json FROM consumer_credentials WHERE consumer_id=?",
-        [f.consumerId],
-      ))!.scopes_json,
-    ).toBe('["tickets:read"]');
-    expect(
-      (await f.db.get<{ request_json: string }>(
-        "SELECT request_json FROM tickets WHERE id=?",
-        [ticket.ticketId],
-      ))!.request_json,
-    ).toBe(before!.request_json);
-    const stale = await f.app.inject({
-      method: "PUT",
-      url: `/v1/admin/consumers/${f.consumerId}`,
-      headers: f.headers(undefined, "stale-owner"),
-      payload: update,
+    expect(restricted.json()).toMatchObject({
+      consumerId: f.consumerId,
+      scopes: ["tickets:read"],
     });
-    expect([409, 412]).toContain(stale.statusCode);
-    const oldAdmin = (await f.service.consumers()).find(
-      (c) => c.id === f.adminId,
+    expect(await snapshot()).toEqual(before);
+    expect([409, 412]).toContain((await save("stale-owner")).statusCode);
+  });
+  it("requires a mapped successor before changing the last usable administrator", async () => {
+    const f = await fixture();
+    const makeService = (human: string[]) =>
+      createManagementService(f.db, f.tickets, Date.now, undefined, {
+        human,
+        service: [],
+      });
+    const service = makeService([f.humanAdminId]);
+    const original = (await service.consumers()).find(
+      (consumer) => consumer.id === f.humanAdminId,
     )!;
-    const { id, version, updatedAtMs, ...adminInput } = oldAdmin;
+    const { id, version, updatedAtMs: _updated, ...admin } = original;
+    const update = {
+      ...admin,
+      role: "viewer" as const,
+      expectedVersion: version,
+    };
     await expect(
-      f.service.saveConsumer(
-        { ...adminInput, role: "viewer", expectedVersion: version },
-        f.adminId,
-        "last-admin",
-        id,
-      ),
+      service.saveConsumer(update, id, "last-admin", id),
     ).rejects.toThrow();
-    const uncredentialed = await f.service.saveConsumer(
+    const successor = await service.saveConsumer(
       f.input({ role: "admin" }),
-      f.adminId,
+      id,
       "new-admin",
     );
     await expect(
-      f.service.saveConsumer(
-        { ...adminInput, status: "disabled", expectedVersion: version },
-        f.adminId,
-        "last-admin",
+      service.saveConsumer(
+        { ...admin, status: "disabled", expectedVersion: version },
+        id,
+        "unmapped-admin",
         id,
       ),
     ).rejects.toThrow();
-    await f.service.issueCredential(uncredentialed.id, f.adminId, "explicit");
-    await f.service.saveConsumer(
-      { ...adminInput, role: "viewer", expectedVersion: version },
-      f.adminId,
-      "now-safe",
-      id,
+    const mapped = makeService([id, successor.id]);
+    await mapped.saveConsumer(update, id, "mapped-successor", id);
+    const headers = fixtureSessionHeaders(
+      await f.logto.session(f.app, "administrator"),
     );
-    const scopes = JSON.parse(
-      (await f.db.get<{ scopes_json: string }>(
-        "SELECT scopes_json FROM consumer_credentials WHERE consumer_id=?",
-        [id],
-      ))!.scopes_json,
-    );
-    expect(scopes).not.toContain("tickets:revoke");
-    expect(scopes).not.toContain("tickets:write");
+    const me = await f.app.inject({ url: "/v1/auth/me", headers });
+    expect(me.json()).toMatchObject({
+      consumerId: id,
+      role: "viewer",
+      scopes: roleScopes("viewer"),
+    });
   });
+
   it("journals one create, replays without duplicate, enforces current role before replay and keeps a crash unknown", async () => {
     const f = await fixture(),
       payload = {
@@ -1165,35 +1191,11 @@ describe("D24 management and safe consumer directory", () => {
         .state,
     ).toBe("unknown");
   });
-  it("issues a credential once with safe atomic metadata, and rejects cookie writes lacking CSRF", async () => {
-    const f = await fixture(),
-      target = await f.service.saveConsumer(f.input(), f.adminId, "create");
-    const issue = () =>
-      f.app.inject({
-        method: "POST",
-        url: "/v1/admin/credentials",
-        headers: f.headers(undefined, "issue-once"),
-        payload: { consumerId: target.id },
-      });
-    const first = await issue();
-    expect(first.statusCode).toBe(201);
-    const token = first.json().token;
-    expect(token).toHaveLength(47);
-    expect((await issue()).statusCode).toBe(409);
-    const journal = await f.db.all<{ safe_response_json: string }>(
-      "SELECT safe_response_json FROM idempotency_keys WHERE route_scope LIKE 'admin:%'",
+  it("rejects management writes from a Logto browser session lacking CSRF", async () => {
+    const f = await fixture();
+    const { cookie: cookies } = fixtureSessionHeaders(
+      await f.logto.session(f.app, "administrator"),
     );
-    expect(JSON.stringify(journal)).not.toContain(token);
-    expect(journal[0]!.safe_response_json).toContain("tokenOmitted");
-    const session = await f.app.inject({
-      method: "POST",
-      url: "/v1/auth/session",
-      headers: f.headers(),
-    });
-    expect(session.statusCode).toBe(201);
-    const cookies = session.cookies
-      .map((c) => `${c.name}=${c.value}`)
-      .join("; ");
     expect(
       (
         await f.app.inject({

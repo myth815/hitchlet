@@ -1,9 +1,10 @@
+import { fixtureMachineLogto } from "./fixtures/logto.js";
 import {
   seedDockerConnection,
   seedDockerHost,
 } from "./fixtures/native-docker.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,7 +52,7 @@ async function fixture() {
     },
     {
       kind: "run",
-      sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'test admin','human','admin',?,?,?,?)",
+      sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'test admin','service','admin',?,?,?,?)",
       params: [
         adminId,
         JSON.stringify({
@@ -581,27 +582,16 @@ describe("Native Docker administration and image validation", () => {
         artifactId: evictionVersion.artifactId,
       }),
     ).toEqual({ state: "conflict" });
-    const conflictToken = `hcl_${"c".repeat(43)}`;
-    await db.run(
-      "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      [
-        randomUUID(),
-        adminId,
-        conflictToken.slice(0, 12),
-        createHash("sha256").update(conflictToken).digest("hex"),
-        JSON.stringify([
-          "tickets:read",
-          "tickets:write",
-          "tickets:revoke",
-          "images:read",
-          "events:read",
-        ]),
-        Date.now(),
-      ],
+    const { logtoFile, token: conflictToken } = await fixtureMachineLogto(
+      dir,
+      adminId,
     );
-    const conflictApp = await buildApp(loadConfig({ DATA_DIR: dir }), {
-      storage: db,
-    });
+    const conflictApp = await buildApp(
+      loadConfig({ DATA_DIR: dir, HITCHLET_LOGTO_FILE: logtoFile }),
+      {
+        storage: db,
+      },
+    );
     try {
       const response = await conflictApp.inject({
         method: "POST",
@@ -705,21 +695,17 @@ describe("Native Docker administration and image validation", () => {
 
   it("rejects an admin bearer with restricted scopes at new management routes", async () => {
     const { dir, db } = await fixture();
-    const token = `hcl_${"r".repeat(43)}`;
-    await db.run(
-      "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      [
-        randomUUID(),
-        (await db.get<{ id: string }>(
-          "SELECT id FROM consumers WHERE role='admin'",
-        ))!.id,
-        token.slice(0, 12),
-        createHash("sha256").update(token).digest("hex"),
-        JSON.stringify(["tickets:read"]),
-        Date.now(),
-      ],
+    const { logtoFile, token } = await fixtureMachineLogto(
+      dir,
+      (await db.get<{ id: string }>(
+        "SELECT id FROM consumers WHERE role='admin'",
+      ))!.id,
+      ["tickets:read"],
     );
-    const app = await buildApp(loadConfig({ DATA_DIR: dir }), { storage: db });
+    const app = await buildApp(
+      loadConfig({ DATA_DIR: dir, HITCHLET_LOGTO_FILE: logtoFile }),
+      { storage: db },
+    );
     try {
       const response = await app.inject({
         method: "POST",
@@ -739,29 +725,15 @@ describe("Native Docker administration and image validation", () => {
   });
   it("returns a projected administrator DTO and documents validation from the same request schema", async () => {
     const { dir, db } = await fixture();
-    const token = `hcl_${"f".repeat(43)}`;
     const admin = (await db.get<{ id: string }>(
       "SELECT id FROM consumers WHERE role='admin'",
     ))!.id;
-    await db.run(
-      "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      [
-        randomUUID(),
-        admin,
-        token.slice(0, 12),
-        createHash("sha256").update(token).digest("hex"),
-        JSON.stringify([
-          "tickets:read",
-          "tickets:write",
-          "tickets:revoke",
-          "images:read",
-          "events:read",
-        ]),
-        Date.now(),
-      ],
-    );
+    const { logtoFile, token } = await fixtureMachineLogto(dir, admin);
     await seedDockerConnection(db, evidence("engine-safe-view"), secret);
-    const app = await buildApp(loadConfig({ DATA_DIR: dir }), { storage: db });
+    const app = await buildApp(
+      loadConfig({ DATA_DIR: dir, HITCHLET_LOGTO_FILE: logtoFile }),
+      { storage: db },
+    );
     try {
       const response = await app.inject({
         method: "GET",

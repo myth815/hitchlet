@@ -1,3 +1,4 @@
+import { fixtureSeedLogto } from "./fixtures/logto.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -36,7 +37,11 @@ async function installEngines(count: number) {
   cleanup.push(() => rm(root, { recursive: true, force: true }));
   const db = await openStorage(root);
   cleanup.push(() => db.close());
-  const user = await initializeSimulatorLedger(db);
+  const user = await fixtureSeedLogto(
+    db,
+    root,
+    await initializeSimulatorLedger(db),
+  );
   const seed = await db.get<{
     id: string;
     machine_id: string;
@@ -106,6 +111,7 @@ async function installEngines(count: number) {
   const app = await buildApp(
     loadConfig({
       DATA_DIR: root,
+      HITCHLET_LOGTO_FILE: user.logto.configFile,
       GUI_DIR: root,
       SIMULATOR_DATA_DIR: join(root, "external"),
       EXECUTION_MODE: "simulator",

@@ -1,3 +1,4 @@
+import { fixtureMachineLogto } from "./fixtures/logto.js";
 import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
 import { SQLiteImagePublicationStore } from "@hitchlet/sqlite/images";
@@ -234,7 +235,7 @@ async function fixture(
   await db.batchTransaction([
     {
       kind: "run",
-      sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'validation test','human','admin',?, '{}',?,?)",
+      sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'validation test','service','admin',?, '{}',?,?)",
       params: [
         adminId,
         JSON.stringify({
@@ -2394,23 +2395,9 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
 
   it("serves schema-validated query, publish CAS and alias routes through the management API", async () => {
     const f = await fixture();
-    const token = `hcl_${"f".repeat(43)}`;
-    await f.db.run(
-      "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      [
-        randomUUID(),
-        f.request.requestedBy,
-        token.slice(0, 12),
-        createHash("sha256").update(token).digest("hex"),
-        JSON.stringify([
-          "tickets:read",
-          "tickets:write",
-          "tickets:revoke",
-          "images:read",
-          "events:read",
-        ]),
-        f.now(),
-      ],
+    const { logtoFile, token } = await fixtureMachineLogto(
+      f.dir,
+      f.request.requestedBy,
     );
     const keyFile = join(f.dir, "fixture-master-key");
     await writeFile(keyFile, Buffer.alloc(32, 1));
@@ -2425,6 +2412,7 @@ describe("shared durable validation lifecycle (simulated execution; no hardware 
     const app = await buildApp(
       loadConfig({
         DATA_DIR: f.dir,
+        HITCHLET_LOGTO_FILE: logtoFile,
         EXECUTION_MODE: "docker",
         HITCHLET_SECRET_KEY_FILE: keyFile,
       }),

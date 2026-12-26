@@ -1,3 +1,4 @@
+import { fixtureSeedLogto } from "./fixtures/logto.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -59,7 +60,11 @@ it.each(
       join(tmpdir(), "hitchlet-vm-device-runtime-"),
     );
     const storage = await openStorage(directory);
-    const users = await initializeSimulatorLedger(storage);
+    const users = await fixtureSeedLogto(
+      storage,
+      directory,
+      await initializeSimulatorLedger(storage),
+    );
     const channels = new DeviceChannels();
     const runtime = new DeviceVmRuntime(
       new SQLiteProviderConnectionStore(storage),
@@ -71,6 +76,7 @@ it.each(
     const app = await buildApp(
       loadConfig({
         DATA_DIR: directory,
+        HITCHLET_LOGTO_FILE: users.logto.configFile,
         GUI_DIR: directory,
         HITCHLET_ENROLLMENT_ORIGIN: "http://hitchlet.test",
         HITCHLET_DEVICE_BIN_DIR: directory,

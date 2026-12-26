@@ -1,5 +1,7 @@
+import { roleScopes } from "@hitchlet/access";
+import { fixtureLogto } from "./fixtures/logto.js";
 import { spawnSync } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,6 +25,8 @@ interface SeededInstallation {
   readonly dir: string;
   readonly consumerId: string;
   readonly consumerToken: string;
+  readonly logto: Awaited<ReturnType<typeof fixtureLogto>>;
+  readonly otherConsumerId: string;
   readonly request: AcquireRequest;
 }
 
@@ -72,13 +76,19 @@ async function seedInstallation(): Promise<SeededInstallation> {
     { encoding: "utf8", env: { ...process.env, DATA_DIR: dir } },
   );
   expect(setup.status, setup.stderr).toBe(0);
+  const consumerId = seedField(setup.stdout, /Consumer ID: (\S+)/);
+  const otherConsumerId = randomUUID();
+  const logto = await fixtureLogto(join(dir, "logto.json"));
+  await logto.writeMachines({
+    owner: { consumerId, scopes: roleScopes("consumer") },
+    other: { consumerId: otherConsumerId, scopes: roleScopes("consumer") },
+  });
   return {
     dir,
-    consumerId: seedField(setup.stdout, /Consumer ID: (\S+)/),
-    consumerToken: seedField(
-      setup.stdout,
-      /Bearer token \(shown once\): (\S+)/,
-    ),
+    consumerId,
+    consumerToken: await logto.token("owner"),
+    logto,
+    otherConsumerId,
     request: {
       image: { versionId: seedField(setup.stdout, /Image version: (\S+)/) },
       resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
@@ -114,10 +124,10 @@ async function openSession(seed: SeededInstallation): Promise<Session> {
     app = await buildApp(
       loadConfig({
         DATA_DIR: seed.dir,
+        HITCHLET_LOGTO_FILE: seed.logto.configFile,
         SIMULATOR_DATA_DIR: join(seed.dir, "runtime"),
         EXECUTION_MODE: "simulator",
         HOST: "127.0.0.1",
-        COOKIE_SECURE: "false",
         LOG_LEVEL: "silent",
       }),
       { storage },
@@ -195,41 +205,24 @@ function unsentClient(seed: SeededInstallation): HitchletClient {
 /**
  * Issues an additional consumer credential for cross-consumer isolation checks.
  * @param storage - Controller storage.
- * @param sourceConsumerId - Consumer whose authorization and quota are copied.
+ * @param seed - Preconfigured fixture identities and owner grants.
  * @returns The new consumer identity and its bearer token.
  */
 async function addConsumer(
   storage: Storage,
-  sourceConsumerId: string,
+  seed: SeededInstallation,
 ): Promise<{ id: string; token: string }> {
-  const id: string = randomUUID();
-  const token: string = `hcl_${randomBytes(32).toString("base64url")}`;
-  const now: number = Date.now();
+  const id = seed.otherConsumerId;
+  const now = Date.now();
   await storage.batchTransaction([
     {
       kind: "run",
       sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) SELECT ?,?,'agent','consumer',authorization_json,quota_json,?,? FROM consumers WHERE id=?",
-      params: [id, id, now, now, sourceConsumerId],
-    },
-    {
-      kind: "run",
-      sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      params: [
-        randomUUID(),
-        id,
-        token.slice(0, 12),
-        createHash("sha256").update(token).digest("hex"),
-        JSON.stringify([
-          "tickets:read",
-          "tickets:write",
-          "events:read",
-          "images:read",
-        ]),
-        now,
-      ],
+      params: [id, id, now, now, seed.consumerId],
+      expectChanges: 1,
     },
   ]);
-  return { id, token };
+  return { id, token: await seed.logto.token("other") };
 }
 
 /**
@@ -542,7 +535,7 @@ it("isolates the same application key and request between authenticated consumer
   const seed = await seedInstallation();
   const session = await openSession(seed);
   try {
-    const other = await addConsumer(session.storage, seed.consumerId);
+    const other = await addConsumer(session.storage, seed);
     const otherClient = new HitchletClient(session.origin, {
       auth: { kind: "bearer", token: other.token },
     });

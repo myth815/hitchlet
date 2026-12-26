@@ -1,3 +1,4 @@
+import { fixtureLogto } from "./fixtures/logto.js";
 import { SQLiteRecoveryStore } from "@hitchlet/sqlite/maintenance";
 import { SQLiteAccessMaterialStore as AccessMaterials } from "@hitchlet/sqlite/access";
 import Database from "better-sqlite3";
@@ -335,10 +336,10 @@ async function seedConnection(
 }
 
 /** Seeds upstream inventory only. Base operations, child publication, and release use production entry points. */
-async function seedInventory(db: Storage) {
+async function seedInventory(db: Storage, directory: string) {
   const now: number = Date.now();
   const actor: string = randomUUID();
-  const token: string = "hcl_" + "h".repeat(43);
+  const viewerId: string = randomUUID();
   const installationId: string = randomUUID();
   const machineId: string = randomUUID();
   const rootPoolId: string = randomUUID();
@@ -364,7 +365,7 @@ async function seedInventory(db: Storage) {
   await db.batchTransaction([
     {
       kind: "run",
-      sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'fixture','human','admin',?,?,?,?)",
+      sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'fixture','service','admin',?,?,?,?)",
       params: [
         actor,
         JSON.stringify({
@@ -386,18 +387,6 @@ async function seedInventory(db: Storage) {
           defaultExpiryPolicyId: randomUUID(),
         }),
         now,
-        now,
-      ],
-    },
-    {
-      kind: "run",
-      sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      params: [
-        randomUUID(),
-        actor,
-        token.slice(0, 12),
-        createHash("sha256").update(token).digest("hex"),
-        JSON.stringify(roleScopes("admin")),
         now,
       ],
     },
@@ -487,9 +476,19 @@ async function seedInventory(db: Storage) {
       sql: "UPDATE system_maintenance SET disk_state='healthy' WHERE singleton=1",
     },
   ]);
+  const logto = await fixtureLogto(join(directory, "logto.json"));
+  await logto.writeMachines({
+    administrator: { consumerId: actor, scopes: roleScopes("admin") },
+    limited: { consumerId: actor, scopes: ["tickets:read"] },
+    viewer: { consumerId: viewerId, scopes: roleScopes("viewer") },
+  });
   return {
     actor,
-    token,
+    logtoFile: logto.configFile,
+    token: await logto.token("administrator"),
+    narrowedToken: await logto.token("limited"),
+    viewerToken: await logto.token("viewer"),
+    viewerId,
     installationId,
     machineId,
     rootPoolId,
@@ -505,7 +504,7 @@ it("excludes Hyper-V candidates at the exact Capacity observation deadline and b
   const directory = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-freshness-"));
   const db = await openStorage(directory);
   try {
-    const fixture = await seedInventory(db);
+    const fixture = await seedInventory(db, directory);
     const request: HyperVUbuntuRequest = {
       nodeId: fixture.nodeId,
       imageVersionId: fixture.imageVersionId,
@@ -532,7 +531,7 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
   const dir: string = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-ubuntu-"));
   const db: Storage = await openStorageForWriteLockTest(dir);
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
-  const fixture = await seedInventory(db);
+  const fixture = await seedInventory(db, dir);
   const engineId: string = "guest-fixture-engine";
   const native = syntheticHyperV(engineId);
   native.guestAddress("192.0.2.10");
@@ -547,6 +546,7 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     app = await buildApp(
       loadConfig({
         DATA_DIR: dir,
+        HITCHLET_LOGTO_FILE: fixture.logtoFile,
         LOG_LEVEL: "error",
         HOST: "127.0.0.1",
         COOKIE_SECURE: "false",
@@ -565,20 +565,8 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     const sdk: HitchletClient = new HitchletClient(url, {
       auth: { kind: "bearer", token: fixture.token },
     });
-    const narrowedToken: string = "hcl_" + "n".repeat(43);
-    await db.run(
-      "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-      [
-        randomUUID(),
-        fixture.actor,
-        narrowedToken.slice(0, 12),
-        createHash("sha256").update(narrowedToken).digest("hex"),
-        JSON.stringify(["tickets:read"]),
-        Date.now(),
-      ],
-    );
     const narrowed = new HitchletClient(url, {
-      auth: { kind: "bearer", token: narrowedToken },
+      auth: { kind: "bearer", token: fixture.narrowedToken },
     });
     const allocationId: string = randomUUID();
     const request: HyperVUbuntuRequest = {
@@ -1027,8 +1015,7 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
         fixture.actor,
       ]);
     }
-    const viewerId: string = randomUUID();
-    const viewerToken: string = "hcl_" + "v".repeat(43);
+    const { viewerId, viewerToken } = fixture;
     const viewerGrants = {
       imageIds: "all",
       nodeIds: [child.nodeId],
@@ -1038,7 +1025,7 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     await db.batchTransaction([
       {
         kind: "run",
-        sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'scoped viewer','human','viewer',?,?,?,?)",
+        sql: "INSERT INTO consumers(id,name,kind,role,authorization_json,quota_json,created_at_ms,updated_at_ms) VALUES(?,'scoped viewer','service','viewer',?,?,?,?)",
         params: [
           viewerId,
           JSON.stringify(viewerGrants),
@@ -1051,18 +1038,6 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
             defaultExpiryPolicyId: randomUUID(),
           }),
           now,
-          now,
-        ],
-      },
-      {
-        kind: "run",
-        sql: "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
-        params: [
-          randomUUID(),
-          viewerId,
-          viewerToken.slice(0, 12),
-          createHash("sha256").update(viewerToken).digest("hex"),
-          JSON.stringify(roleScopes("viewer")),
           now,
         ],
       },
@@ -1257,7 +1232,7 @@ it("recovers the child claim after exact native VM absence and separate storage 
   const { privateKey } = createEd25519Fixture();
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
   try {
-    const fixture = await seedInventory(db);
+    const fixture = await seedInventory(db, dir);
     const keyRef = "secret:" + "a".repeat(32);
     const { masterKeyFile, secrets } = await seedGuestDockerCredentials(
       db,
@@ -1273,6 +1248,7 @@ it("recovers the child claim after exact native VM absence and separate storage 
     app = await buildApp(
       loadConfig({
         DATA_DIR: dir,
+        HITCHLET_LOGTO_FILE: fixture.logtoFile,
         LOG_LEVEL: "error",
         HOST: "127.0.0.1",
         EXECUTION_MODE: "registered",
@@ -2033,9 +2009,11 @@ it("ends the original Hitchlet Ticket at lease expiry and closes its native VM",
   const db: Storage = await openStorage(directory);
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
   try {
+    const fixture = await seedInventory(db, directory);
     app = await buildApp(
       loadConfig({
         DATA_DIR: directory,
+        HITCHLET_LOGTO_FILE: fixture.logtoFile,
         LOG_LEVEL: "silent",
         HOST: "127.0.0.1",
         COOKIE_SECURE: "false",
@@ -2044,7 +2022,6 @@ it("ends the original Hitchlet Ticket at lease expiry and closes its native VM",
       }),
       { storage: db },
     );
-    const fixture = await seedInventory(db);
     const engineId: string = "guest-expiry-engine";
     const native = syntheticHyperV(engineId);
     let at: number | undefined;
@@ -2116,7 +2093,7 @@ it("uses verified native Docker SSH through the admin SDK", async () => {
   const secretRef = "secret:" + "a".repeat(32);
   const probe = mockVerifiedGuestDocker(db, engineId);
   try {
-    const fixture = await seedInventory(db);
+    const fixture = await seedInventory(db, directory);
     const { masterKeyFile, secrets } = await seedGuestDockerCredentials(
       db,
       directory,
@@ -2126,6 +2103,7 @@ it("uses verified native Docker SSH through the admin SDK", async () => {
     app = await buildApp(
       loadConfig({
         DATA_DIR: directory,
+        HITCHLET_LOGTO_FILE: fixture.logtoFile,
         LOG_LEVEL: "error",
         EXECUTION_MODE: "registered",
         HITCHLET_SECRET_KEY_FILE: masterKeyFile,

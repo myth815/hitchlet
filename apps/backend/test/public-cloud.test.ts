@@ -1,3 +1,4 @@
+import { fixtureSeedLogto } from "./fixtures/logto.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,11 +17,16 @@ it("saves cloud accounts by version without exposing their keys or allowing tena
     await writeFile(keyFile, randomBytes(32), { mode: 0o600 });
     const storage = await openStorage(directory);
     try {
-      const users = await initializeSimulatorLedger(storage);
+      const users = await fixtureSeedLogto(
+        storage,
+        directory,
+        await initializeSimulatorLedger(storage),
+      );
       const secrets = await LocalSecretStore.open(directory, keyFile);
       const app = await buildApp(
         loadConfig({
           DATA_DIR: directory,
+          HITCHLET_LOGTO_FILE: users.logto.configFile,
           HITCHLET_SECRET_KEY_FILE: keyFile,
           LOG_LEVEL: "silent",
         }),
