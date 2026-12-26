@@ -34,6 +34,7 @@ export type TartExecutionCompositionOptions = Readonly<{
   events?: TicketLifecycleEvents;
   installationId: string;
   controllerEpoch: number;
+  engineIoConcurrency?: number | undefined;
   enabledExecutionMode?: ExecutionSelection;
   otherExecutionProviders?: Partial<Record<ExecutionMode, ExecutionPort>>;
   cleanupLane?: AbortSignal;
@@ -87,6 +88,7 @@ export function createTartExecutionComposition(
     now,
   });
   const worker = createOperationWorker({
+    engineIoConcurrency: options.engineIoConcurrency,
     createCalls: new AllocationCreateCalls(),
     ...(options.events ? { events: options.events } : {}),
     ...(options.cleanupLane && { cleanupLane: options.cleanupLane }),

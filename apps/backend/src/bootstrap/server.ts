@@ -163,7 +163,6 @@ try {
       }).execution;
     }
     const worker = createOperationWorker({
-      engineIoConcurrency: config.ENGINE_IO_CONCURRENCY,
       createCalls: new AllocationCreateCalls(),
       events: ticketEvents,
       cleanupLane: cleanupLane.signal,
@@ -304,7 +303,6 @@ try {
       cleanupLane.signal,
     );
     const worker = createOperationWorker({
-      engineIoConcurrency: config.ENGINE_IO_CONCURRENCY,
       createCalls: new AllocationCreateCalls(),
       cleanupLane: cleanupLane.signal,
       integrityLane: cleanupLane.signal,

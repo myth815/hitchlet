@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { openStorage, type Storage } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import { SQLiteOperationStore } from "@hitchlet/sqlite/execution";
+import { TicketLifecycleEvents } from "@hitchlet/tickets";
 import type { Statement } from "@hitchlet/sqlite/protocol";
 import {
   SQLiteHitchletTicketLedger,
@@ -17,6 +18,7 @@ import { PersistentSimulator } from "../src/bootstrap/providers/simulator.js";
 import { createConsumerTicketLifecycle } from "../src/bootstrap/sqlite/consumer-ticket-lifecycle.js";
 import { createLeaseService } from "../src/bootstrap/sqlite/leases.js";
 import { createOperationWorker } from "../src/bootstrap/sqlite/operation-worker.js";
+import { sqliteController } from "../src/bootstrap/sqlite/serving.js";
 import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { ControllerBackgroundLoops } from "../src/entrypoints/background/controller-lanes.js";
@@ -136,6 +138,7 @@ async function installEngines(count: number) {
     return result.headers.location;
   }
   return {
+    root,
     db,
     seed,
     user,
@@ -264,6 +267,62 @@ it("keeps candidate authorization, requested amounts and observation time distin
     (await pass.machineAdmission(node!, now + 1, small)).reasonCodes,
   ).toContain("machine_admission_blocked");
 });
+
+it.each(["tart", "hyperv"] as const)(
+  "applies the Controller Engine width to %s composition",
+  async (mode) => {
+    const f = await installEngines(1);
+    await f.submit(500);
+    await f.submit(500);
+    expect(await reserveWaitingTickets(f.tickets)).toBe(2);
+    const key = join(f.root, "master.key");
+    await writeFile(key, Buffer.alloc(32), { mode: 0o600 });
+    const controller = await sqliteController(
+      f.db,
+      loadConfig({
+        DATA_DIR: f.root,
+        HITCHLET_SECRET_KEY_FILE: key,
+        EXECUTION_MODE: mode,
+        ENGINE_IO_CONCURRENCY: "1",
+      }),
+      new TicketLifecycleEvents(),
+      buildApp,
+    );
+    const options = {
+      installationId: f.installationId,
+      controllerEpoch: 1,
+      secrets: controller.secrets!,
+      enabledExecutionMode: [mode, "simulator"] as const,
+      otherExecutionProviders: { simulator: f.simulator },
+    };
+    const composition =
+      mode === "hyperv"
+        ? controller.execution.createHyperVExecutionComposition(options)
+        : controller.execution.createTartExecutionComposition(options);
+    if ("close" in composition) cleanup.push(composition.close);
+    const release = Promise.withResolvers<void>();
+    const create = f.simulator.create.bind(f.simulator);
+    const calls = vi
+      .spyOn(f.simulator, "create")
+      .mockImplementation(async (plan, journal) => {
+        await release.promise;
+        return create(plan, journal);
+      });
+    const work = composition.worker.reconcileOperations();
+    try {
+      await vi.waitFor(() => expect(calls).toHaveBeenCalled());
+      expect(
+        await f.db.get(
+          "SELECT count(*) AS n FROM operations WHERE kind='allocation.provision' AND state='running'",
+        ),
+      ).toEqual({ n: 1n });
+    } finally {
+      release.resolve();
+      expect(await work).toBe(2);
+    }
+    expect(calls).toHaveBeenCalledTimes(2);
+  },
+);
 
 it("drains more than 32 provisions, admits later work on a free Engine and returns every allocation", async () => {
   const f = await installEngines(8);

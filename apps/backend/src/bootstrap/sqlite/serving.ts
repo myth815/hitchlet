@@ -108,6 +108,10 @@ export async function sqliteController(
 ) {
   const installations = new SQLiteInstallationStore(storage);
   const runtimeBindings = new SQLiteRuntimeBindings(storage);
+  const workerOptions = {
+    storage,
+    engineIoConcurrency: config.ENGINE_IO_CONCURRENCY,
+  };
   const maintenance = createMaintenance(storage, config);
   const secrets = config.HITCHLET_SECRET_KEY_FILE
     ? await LocalSecretStore.open(
@@ -191,20 +195,23 @@ export async function sqliteController(
           limits,
         ),
       createOperationWorker: (
-        input: Omit<Parameters<typeof createOperationWorker>[0], "storage">,
-      ) => createOperationWorker({ ...input, storage }),
+        input: Omit<
+          Parameters<typeof createOperationWorker>[0],
+          keyof typeof workerOptions
+        >,
+      ) => createOperationWorker({ ...input, ...workerOptions }),
       createTartExecutionComposition: (
         input: Omit<
           Parameters<typeof createTartExecutionComposition>[0],
-          "storage"
+          keyof typeof workerOptions
         >,
-      ) => createTartExecutionComposition({ ...input, storage }),
+      ) => createTartExecutionComposition({ ...input, ...workerOptions }),
       createHyperVExecutionComposition: (
         input: Omit<
           Parameters<typeof createHyperVExecutionComposition>[0],
-          "storage"
+          keyof typeof workerOptions
         >,
-      ) => createHyperVExecutionComposition({ ...input, storage }),
+      ) => createHyperVExecutionComposition({ ...input, ...workerOptions }),
     },
     tenant: {
       createTicketService: (
