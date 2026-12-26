@@ -323,6 +323,12 @@ export class InventoryCommands {
   createNode(body: NodeInput, key: string) {
     return this.machineCommands.createNode(body, key);
   }
+  configureEngineStorage(
+    ...args: Parameters<InventoryMachinesCommands["configureEngineStorage"]>
+  ) {
+    return this.machineCommands.configureEngineStorage(...args);
+  }
+
   configureRuntime(
     id: string,
     body: NodeRuntimeConfigInput,

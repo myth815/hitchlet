@@ -1,6 +1,7 @@
 import { InstancePowerActionSchema } from "./energy.js";
 import { VmToolDiskSchema } from "./tool-pack.js";
 import { z } from "zod";
+import { EngineStorageRevisionSchema } from "./engine-storage.js";
 import {
   vmAllocationIdentitySchema,
   vmResourceSpecSchema,
@@ -19,6 +20,9 @@ export const hyperVAbsolutePathSchema = z
 export const hyperVRequestSchema = z
   .object({
     identity: vmAllocationIdentitySchema,
+    engineStorage: EngineStorageRevisionSchema.extend({
+      requiredMiB: z.number().int().nonnegative().safe(),
+    }).optional(),
     toolDisk: VmToolDiskSchema.optional(),
     template: z
       .object({
@@ -205,6 +209,7 @@ export type HyperVTemplateProof = z.infer<typeof hyperVTemplateProofSchema>;
 export const hyperVRuntimeFactsSchema = hyperVNativeFactsSchema
   .omit({ readOnlyToolShare: true })
   .extend({
+    storageRoot: z.string().min(1).optional(),
     toolDiskCache: z
       .object({
         digests: z.array(VmToolDiskSchema.shape.digest),

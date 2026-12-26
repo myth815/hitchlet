@@ -1,3 +1,4 @@
+import { requireEngineStorageCapacity } from "../engine-storage.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -432,6 +433,7 @@ export class TartLocalDriver {
       hostArch: "arm64",
       hostCpuCount: cpus().length,
       hostMemoryBytes: totalmem(),
+      storageRoot: this.vmRoot,
       templates,
     });
   }
@@ -550,6 +552,14 @@ export class TartLocalDriver {
     const manifestPath = this.manifestPath(identity);
     let manifest = await this.readManifest(manifestPath);
     const freshIntent = manifest === undefined;
+    if (freshIntent && request.engineStorage) {
+      if (resolve(request.engineStorage.path) !== this.vmRoot)
+        return unknown(identity, "engine_storage_root_changed");
+      await requireEngineStorageCapacity(
+        this.vmRoot,
+        request.engineStorage.requiredMiB,
+      );
+    }
 
     if (manifest && !sameOwner(manifest.identity, identity))
       return unknown(identity, "manifest_owner_mismatch");

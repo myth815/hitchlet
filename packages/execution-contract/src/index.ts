@@ -1,3 +1,4 @@
+import type { EngineStorageRevision } from "@hitchlet/contracts/admin";
 import type { ComputeArtifact } from "@hitchlet/resources/compute";
 import type {
   NetworkDenyRule,
@@ -72,6 +73,8 @@ export type ProvisionPlan = Readonly<{
   /** Current operation ownership for native calls that require a finite command credential. */
   provisionClaim?: Readonly<{ renew(): Promise<number>; signal: AbortSignal }>;
   runtimeConfig?: Readonly<Record<string, unknown>>;
+  /** The backing location promised by the selected engine at Ticket acceptance. */
+  engineStorage?: EngineStorageRevision;
   identity: ProvisionIdentity;
   artifact: ComputeArtifact;
   resources: ResourceContract;

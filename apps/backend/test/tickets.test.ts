@@ -4,7 +4,10 @@ import { testPlug } from "./fixtures/test-plug.js";
 import { DevicePower } from "../src/bootstrap/device-power.js";
 import { PowerSettingsSchema } from "@hitchlet/contracts/admin";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
-import { loadMachineAdmission } from "@hitchlet/sqlite/tickets";
+import {
+  loadMachineAdmission,
+  SQLiteTicketStore,
+} from "@hitchlet/sqlite/tickets";
 import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
 import Database from "better-sqlite3";
 import { createTicketQueries } from "../dist/bootstrap/sqlite/queries.js";
@@ -31,7 +34,11 @@ import { createLeaseAccess } from "../src/bootstrap/sqlite/access.js";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { LocalSecretStore } from "../src/bootstrap/local-secret-store.js";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { buildApp } from "../src/bootstrap/storage.js";
+import { loadConfig } from "../src/bootstrap/config.js";
+import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
+import { SQLiteManagementStore } from "@hitchlet/sqlite/administration";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
 import { openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
 import type {
@@ -375,6 +382,20 @@ async function prepareProvisionBinding(
   return { store, binding };
 }
 
+async function configureFixtureEngineStorage(
+  storage: Awaited<ReturnType<typeof openStorage>>,
+  runtimeId: string,
+  path: string,
+) {
+  await storage.run(
+    "UPDATE runtime_identities SET engine_storage_json=? WHERE id=?",
+    [
+      JSON.stringify({ kind: "local", path, revisionId: randomUUID() }),
+      runtimeId,
+    ],
+  );
+}
+
 async function addChildNode(
   storage: Awaited<ReturnType<typeof openStorage>>,
   now: number,
@@ -436,6 +457,11 @@ async function addChildNode(
       sql: "UPDATE consumers SET authorization_json=json_set(authorization_json,'$.nodeIds',json_array('40000000-0000-4000-8000-000000000001','40000000-0000-4000-8000-000000000002')) WHERE id='10000000-0000-4000-8000-000000000001'",
     },
   ]);
+  await configureFixtureEngineStorage(
+    storage,
+    "80000000-0000-4000-8000-000000000004",
+    "/var/lib/docker",
+  );
 }
 
 afterEach(async () => {
@@ -457,6 +483,309 @@ const heavierRequest = (cpuMillis: number) => ({
   image: { imageId: "20000000-0000-4000-8000-000000000001", alias: "stable" },
   resources: { cpuMillis, memoryMiB: 1024, scratchMiB: 0 },
   networkProfileId: "30000000-0000-4000-8000-000000000001",
+});
+
+it("fences new acquisition and pins the storage revision through fulfillment and return", async () => {
+  const { service, storage, dir, now } = await fixture();
+  const consumer = "10000000-0000-4000-8000-000000000001";
+  const node = "40000000-0000-4000-8000-000000000001";
+  const machine = "50000000-0000-4000-8000-000000000001";
+  const provider = "80000000-0000-4000-8000-000000000001";
+  const installationId = "11000000-0000-4000-8000-000000000001";
+  const token = `hcl_${"a".repeat(43)}`;
+  await storage.run(
+    "INSERT INTO installations(singleton,installation_id,controller_epoch,created_at_ms) VALUES(1,?,1,?)",
+    [installationId, now],
+  );
+  await storage.run(
+    "UPDATE consumers SET kind='human',role='admin' WHERE id=?",
+    [consumer],
+  );
+  await storage.run(
+    "INSERT INTO consumer_credentials(id,consumer_id,token_prefix,token_hash,scopes_json,created_at_ms) VALUES(?,?,?,?,?,?)",
+    [
+      randomUUID(),
+      consumer,
+      token.slice(0, 12),
+      createHash("sha256").update(token).digest("hex"),
+      JSON.stringify([
+        "tickets:read",
+        "tickets:write",
+        "tickets:revoke",
+        "images:read",
+        "events:read",
+      ]),
+      now,
+    ],
+  );
+  await storage.run(
+    "UPDATE nodes SET config_json=json_object('executionMode','docker') WHERE id=?",
+    [node],
+  );
+  await storage.run(
+    "UPDATE image_artifacts SET requirements_json=?,access_recipe_json=?",
+    [
+      JSON.stringify({
+        bootstrap: {
+          mechanism: "hitchlet-node-ssh-v1",
+          contractVersion: "1",
+          identityReset: true,
+        },
+      }),
+      JSON.stringify({
+        accessProtocols: ["ssh"],
+        ports: [22],
+        account: "workspace",
+        discovery: "docker-published-port",
+        readiness: "ssh-public-key-authenticated-fingerprint",
+      }),
+    ],
+  );
+
+  const topology = new SQLiteMachineNodeStore(storage, () => now);
+  const management = new SQLiteManagementStore(storage, () => now);
+  const machineView = async () =>
+    (await topology.listMachineDependencies()).find(
+      (item) => item.machineId === machine,
+    )!;
+  expect(await machineView()).toMatchObject({
+    storageAdmissionBlocker: "engine_storage_unconfigured",
+    nodes: [
+      {
+        canAdmit: false,
+        disabledReasons: expect.arrayContaining([
+          "engine_storage_unconfigured",
+        ]),
+      },
+    ],
+  });
+  await expect(
+    service.acquire(consumer, "missing-engine-storage", request()),
+  ).rejects.toMatchObject({ code: "invalid_request" });
+  const before = await machineView();
+  const changeAdmission = (
+    admission: "enabled" | "disabled",
+    expectedVersion: number,
+  ) =>
+    management.admission(
+      "machines",
+      machine,
+      { admission, expectedVersion, reason: "test" },
+      consumer,
+      randomUUID(),
+    );
+  const off = await changeAdmission("disabled", before.version);
+  await expect(changeAdmission("enabled", off.version)).rejects.toMatchObject({
+    code: "STORAGE_CAS_FAILED",
+  });
+
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  let root = "/var/lib/docker";
+  const probe = vi
+    .spyOn(DockerSshConnections.prototype, "probe")
+    .mockImplementation(async () => ({
+      engineId: "engine-1",
+      dockerVersion: "29.1.3",
+      apiVersion: "1.52",
+      minimumApiVersion: "1.44",
+      os: "linux",
+      architecture: "amd64",
+      cpuCount: 4,
+      memoryBytes: 8 * 1024 ** 3,
+      containerCount: 0,
+      unmanagedContainerCount: 0,
+      transport: "ssh",
+      storageRoot: root,
+    }));
+  const keyFile = join(dir, "fixture-master-key");
+  await writeFile(keyFile, Buffer.alloc(32, 2));
+  const secrets = await LocalSecretStore.open(dir, keyFile);
+  const app = await buildApp(
+    loadConfig({
+      DATA_DIR: dir,
+      EXECUTION_MODE: "docker",
+      HITCHLET_SECRET_KEY_FILE: keyFile,
+    }),
+    { storage, secrets },
+  );
+  try {
+    const configure = (
+      kind: "nas" | "local",
+      path: string,
+      expectedRevisionId: string | null,
+    ) =>
+      app.inject({
+        method: "PUT",
+        url: `/v1/nodes/${node}/engine-storage`,
+        headers: {
+          authorization: `Bearer ${token}`,
+          "idempotency-key": randomUUID(),
+        },
+        payload: { kind, path, expectedRevisionId },
+      });
+    const ticketWrite = (method: "POST" | "PATCH", key: string, id?: string) =>
+      app.inject({
+        method,
+        url: id ? `/v1/tickets/${id}` : "/v1/tickets",
+        headers: { authorization: `Bearer ${token}`, "idempotency-key": key },
+        payload: id ? { desiredState: "closed" } : request(),
+      });
+    const unavailable = await configure("nas", "/unmounted", null);
+    expect(unavailable.statusCode).toBe(422);
+    const saved = await configure("local", root, null);
+    expect(saved.statusCode, saved.body).toBe(200);
+    const original = saved.json();
+    expect(await machineView()).toMatchObject({
+      storageAdmissionBlocker: null,
+    });
+    await changeAdmission("enabled", off.version);
+    const firstReceipt = await ticketWrite("POST", "first-engine-storage");
+    expect(firstReceipt.statusCode, firstReceipt.body).toBe(202);
+    const first = { ticketId: firstReceipt.json().ticket.id as string };
+    expect(
+      await storage.get("SELECT count(*) AS allocations FROM allocations"),
+    ).toEqual({ allocations: 0n });
+
+    const commit = SQLiteTicketStore.prototype.admit;
+    const raced = vi
+      .spyOn(SQLiteTicketStore.prototype, "admit")
+      .mockImplementationOnce(async function (
+        this: SQLiteTicketStore,
+        command,
+      ) {
+        expect(command.frozenSelection.engineStorage).toEqual({
+          [node]: original,
+        });
+        root = "/mnt/engine-nas";
+        const selected = await configure("nas", root, original.revisionId);
+        expect(selected.statusCode, selected.body).toBe(200);
+        return commit.call(this, command);
+      });
+    const stale = await ticketWrite("POST", "raced-engine-storage");
+    expect(stale.statusCode, stale.body).toBe(412);
+    expect(raced).toHaveBeenCalledOnce();
+    raced.mockRestore();
+    expect(
+      await storage.get("SELECT count(*) AS tickets FROM tickets"),
+    ).toEqual({ tickets: 1n });
+    const configured = await storage.get<{ configuration: string }>(
+      "SELECT engine_storage_json AS configuration FROM runtime_identities WHERE id=?",
+      [provider],
+    );
+    const current = JSON.parse(configured!.configuration);
+    expect(current.revisionId).not.toBe(original.revisionId);
+    expect(current).toMatchObject({ kind: "nas", path: root });
+    expect((await configure("nas", root, null)).statusCode).toBe(409);
+    expect((await configure("nas", root, current.revisionId)).json()).toEqual(
+      current,
+    );
+    expect(
+      await storage.get(
+        "SELECT json_extract(engine_storage_json,'$.revisionId') AS revision FROM runtime_identities WHERE id=?",
+        [provider],
+      ),
+    ).toEqual({ revision: current.revisionId });
+    const second = await service.acquire(
+      consumer,
+      "second-engine-storage",
+      request(),
+    );
+    const frozenStorage = (ticket: string) =>
+      storage.get(
+        "SELECT json_extract(accepted_contract_json,'$.engineStorage.'||?||'.revisionId') AS revision FROM tickets WHERE id=?",
+        [node, ticket],
+      );
+    expect(await frozenStorage(first.ticketId)).toEqual({
+      revision: original.revisionId,
+    });
+    expect(await frozenStorage(second.ticketId)).toEqual({
+      revision: current.revisionId,
+    });
+    expect(probe).toHaveBeenCalled();
+
+    // The simulator substitutes for native effects only. Scheduling, frozen
+    // planning, lease ownership and release use the production application code.
+    await storage.run(
+      "UPDATE nodes SET config_json=json_object('executionMode','simulator') WHERE id=?",
+      [node],
+    );
+    await service.cancel(second.ticketId, consumer);
+    const allocation = await service.reserveNext();
+    expect(allocation?.ticketId).toBe(first.ticketId);
+    const execution = new PersistentSimulator(
+      join(dir, "engine-storage-external"),
+    );
+    const create = vi.spyOn(execution, "create");
+    const destroy = vi.spyOn(execution, "destroy");
+    const worker = createOperationWorker({
+      storage,
+      execution,
+      installationId,
+      now: () => now,
+    });
+    const run = async (kind: string) => {
+      const op = await storage.get<{ id: string }>(
+        "SELECT id FROM operations WHERE allocation_id=? AND kind=?",
+        [allocation!.allocationId, kind],
+      );
+      expect(op).toBeDefined();
+      await worker.run(op!.id);
+    };
+    await run("allocation.provision");
+    expect(create.mock.calls[0]?.[0].engineStorage).toEqual(original);
+    expect(await service.queries.get(consumer, first.ticketId)).toMatchObject({
+      phase: "ready",
+    });
+    const returned = await ticketWrite(
+      "PATCH",
+      "return-original-engine-storage",
+      first.ticketId,
+    );
+    expect(returned.statusCode, returned.body).toBe(202);
+    await run("allocation.cleanup");
+    expect(destroy).toHaveBeenCalled();
+    expect(await service.queries.get(consumer, first.ticketId)).toMatchObject({
+      phase: "released",
+      cleanupStatus: "complete",
+    });
+  } finally {
+    await app.close();
+  }
+});
+
+it("keeps a mixed device open if one engine is configured and prefers a verified warm image", async () => {
+  const { service, storage, now } = await fixture();
+  await addChildNode(storage, now);
+  const root = "40000000-0000-4000-8000-000000000001";
+  const child = "40000000-0000-4000-8000-000000000002";
+  const owner = "10000000-0000-4000-8000-000000000001";
+  await storage.run("UPDATE nodes SET config_json='{}' WHERE id=?", [root]);
+  const topology = await new SQLiteMachineNodeStore(
+    storage,
+    () => now,
+  ).listMachineDependencies();
+  expect(topology[0]).toMatchObject({ storageAdmissionBlocker: null });
+  expect(
+    topology[0]?.nodes.find((node) => node.id === root)?.disabledReasons,
+  ).toContain("engine_storage_unconfigured");
+
+  await configureFixtureEngineStorage(
+    storage,
+    "80000000-0000-4000-8000-000000000001",
+    "/var/lib/docker",
+  );
+  await storage.run(
+    "UPDATE capacity_pools SET total_cpu_millis=8000 WHERE parent_allocation_id IS NULL",
+  );
+  await storage.run(
+    "INSERT INTO image_caches(node_id,image_artifact_id,desired_state,observed_state,digest_verified_at_ms) VALUES(?,?,'present','ready',?)",
+    [child, "a0000000-0000-4000-8000-000000000001", now],
+  );
+  const ticket = await service.acquire(owner, "warm-engine-storage", request());
+  expect(await service.reserveNext()).toMatchObject({
+    ticketId: ticket.ticketId,
+    nodeId: child,
+  });
 });
 
 describe("independent admission review", () => {
@@ -2325,6 +2654,11 @@ describe("persistent simulator lifecycle", () => {
 
   it("review: simulator never executes a node explicitly assigned to a real backend", async () => {
     const { service, storage, dir, now } = await fixture();
+    await configureFixtureEngineStorage(
+      storage,
+      "80000000-0000-4000-8000-000000000001",
+      "/var/lib/docker",
+    );
     await storage.run(
       "UPDATE nodes SET config_json=json_object('executionMode','docker'),version=version+1",
     );
@@ -2378,6 +2712,11 @@ describe("persistent simulator lifecycle", () => {
 
   it("review: simulator does not execute a node with no explicit execution mode", async () => {
     const { service, storage, dir, now } = await fixture();
+    await configureFixtureEngineStorage(
+      storage,
+      "80000000-0000-4000-8000-000000000001",
+      "/var/lib/docker",
+    );
     await storage.run("UPDATE nodes SET config_json='{}',version=version+1");
     const ticket = await service.acquire(
       "10000000-0000-4000-8000-000000000001",
@@ -3323,6 +3662,11 @@ describe("Tart VM ticket ledger integration", () => {
       FROM image_artifacts WHERE id='a0000000-0000-4000-8000-000000000001'`);
 
     let clock = now;
+    await configureFixtureEngineStorage(
+      storage,
+      runtimeId,
+      "/fixture/tart/vms",
+    );
     vi.spyOn(Date, "now").mockImplementation(() => clock);
     expect(
       await service.preview(consumerId, {

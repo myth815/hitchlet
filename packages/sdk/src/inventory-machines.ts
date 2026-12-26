@@ -5,6 +5,7 @@ import {
   type MachineInput,
   type MachineUsageMode,
   type NodeInput,
+  type EngineStorageUpdate,
   type NodeRuntimeConfigInput,
   type TartNodeRuntimeConfigInput,
   type HyperVNodeRuntimeConfigInput,
@@ -59,6 +60,16 @@ export class InventoryMachinesCommands {
       { key, retry: false },
     );
   }
+  configureEngineStorage(id: string, body: EngineStorageUpdate, key: string) {
+    return this.http.request(
+      `/v1/nodes/${path(id)}/engine-storage`,
+      "PUT",
+      S.EngineStorageUpdateSchema.parse(body),
+      (v) => parseResponse(S.EngineStorageRevisionSchema, v),
+      { key },
+    );
+  }
+
   configureRuntime(
     id: string,
     body: NodeRuntimeConfigInput,

@@ -106,6 +106,7 @@ export const tartRuntimeFactsSchema = z
     hostArch: z.literal("arm64"),
     hostCpuCount: z.number().int().positive().safe(),
     hostMemoryBytes: z.number().int().positive().safe(),
+    storageRoot: z.string().min(1).optional(),
     templates: z.array(tartRuntimeTemplateProofSchema),
   })
   .strict();

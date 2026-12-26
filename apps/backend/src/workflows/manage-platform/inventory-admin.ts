@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { posix, win32 } from "node:path";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
@@ -47,6 +48,7 @@ import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 import {
   MachineResourcesSchema,
   type DirectDockerEvidence,
+  type EngineStorageUpdate,
   type ImageDraftInput,
   type DraftArtifactInput,
   type MachineUsageMode,
@@ -187,6 +189,52 @@ export class AdminService {
   registerNode(input: RegisterInventoryNode) {
     return this.nodeRegistration.register(input);
   }
+  async configureEngineStorage(
+    nodeId: string,
+    change: EngineStorageUpdate,
+    actor: string,
+    requestId: string,
+  ) {
+    const target = await this.dependencies.nodes.engineStorageTarget(nodeId);
+    if (!target) throw new ApplicationError("not_found");
+
+    let root: string | undefined;
+    try {
+      switch (target.backendKind) {
+        case "docker":
+          root = (
+            await this.dockerFactsForRevision?.(target.connectionRevisionId)
+          )?.storageRoot;
+          break;
+        case "hyperv":
+          root = (await this.hyperVFactsForRevision?.(target))?.storageRoot;
+          break;
+        case "tart":
+          root = (await this.tartFactsForRevision?.(target))?.storageRoot;
+          break;
+      }
+    } catch {
+      throw new ApplicationError("environment_unsupported");
+    }
+
+    const normalize =
+      target.backendKind === "hyperv"
+        ? (path: string) =>
+            win32
+              .normalize(path)
+              .replace(/[\\]+$/u, "")
+              .toLowerCase()
+        : (path: string) => posix.normalize(path).replace(/\/+$/u, "");
+    if (!root || normalize(root) !== normalize(change.path))
+      throw new ApplicationError("environment_unsupported");
+    return this.dependencies.nodes.configureEngineStorage(
+      target,
+      { ...change, path: root },
+      actor,
+      requestId,
+    );
+  }
+
   async configureNodeRuntime(input: NodeRuntimeConfigCommand) {
     const refs = input.config.runtimeAgent as Record<string, unknown>;
     if (!this.connectionUseCases || typeof refs !== "object")

@@ -14,6 +14,7 @@ import {
   DockerEngineResourceNode,
   currentDeviceSync,
   engineDisplayName,
+  reviseEngineStorage,
   HostEngine,
   HostResourceNode,
   DockerCapabilityQualification,
@@ -41,6 +42,7 @@ import {
   type NodeRuntimeConfigCommand,
   type NodeRuntimeConfigReceipt,
   type RegisterInventoryNode,
+  type RuntimeFactsRequest,
   type TartAttestationTarget,
   type TartNodeRuntimeConfigCommand,
   type TartObservationSnapshot,
@@ -58,6 +60,9 @@ import {
   type MachineAdmissionSnapshot,
 } from "../tickets/machine-admission.js";
 import {
+  EngineStorageRevisionSchema,
+  engineStorageUnconfigured,
+  type EngineStorageUpdate,
   type EngineDeploymentReceipt,
   type MachineDependencyView,
   type MachineUsageMode,
@@ -865,6 +870,84 @@ export class SQLiteMachineNodeStore
     await this.db.batchTransaction(statements);
   }
 
+  async engineStorageTarget(nodeId: string) {
+    const row = await this.db.get<{
+      installation_id: string;
+      runtime_identity_id: string;
+      connection_revision_id: string;
+      backend_kind: AdminNodeView["backendKind"];
+      config_json: string;
+    }>(
+      `SELECT n.runtime_identity_id,n.config_json,n.backend_kind,cr.id AS connection_revision_id,
+         (SELECT installation_id FROM installations WHERE singleton=1) AS installation_id
+       FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1
+       JOIN provider_connection_revisions cr ON cr.id=pc.current_revision_id
+         AND cr.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=?`,
+      [nodeId],
+    );
+    if (!row) return undefined;
+    return {
+      installationId: row.installation_id,
+      nodeId,
+      runtimeIdentityId: row.runtime_identity_id,
+      connectionRevisionId: row.connection_revision_id,
+      backendKind: row.backend_kind,
+      config: parseJson(row.config_json) as Record<string, unknown>,
+    };
+  }
+
+  async configureEngineStorage(
+    target: RuntimeFactsRequest,
+    change: EngineStorageUpdate,
+    actor: string,
+    requestId: string,
+  ) {
+    const row = await this.db.get<{ id: string; storage: string | null }>(
+      `SELECT ri.id,ri.engine_storage_json AS storage FROM nodes n
+       JOIN runtime_identities ri ON ri.id=n.runtime_identity_id WHERE n.id=? AND ri.id=?`,
+      [target.nodeId, target.runtimeIdentityId],
+    );
+    if (!row) throw new ApplicationError("conflict");
+    const current =
+      row.storage === null
+        ? null
+        : EngineStorageRevisionSchema.parse(JSON.parse(row.storage));
+    if ((current?.revisionId ?? null) !== change.expectedRevisionId)
+      throw new ApplicationError("conflict");
+    const next = reviseEngineStorage(current, change, randomUUID);
+    if (next === current) return current;
+    await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `UPDATE runtime_identities SET engine_storage_json=? WHERE id=? AND engine_storage_json IS ?
+          AND EXISTS(SELECT 1 FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id
+            WHERE n.id=? AND n.runtime_identity_id=runtime_identities.id AND pc.enabled=1
+              AND pc.current_revision_id=? AND json(n.config_json)=json(?))`,
+        params: [
+          JSON.stringify(next),
+          row.id,
+          row.storage,
+          target.nodeId,
+          target.connectionRevisionId,
+          JSON.stringify(target.config),
+        ],
+        expectChanges: 1,
+      },
+      {
+        kind: "run",
+        sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('consumer',?,'engine.storage_configured','engine',?,?,?,?)",
+        params: [
+          actor,
+          row.id,
+          requestId,
+          this.now(),
+          JSON.stringify({ revisionId: next.revisionId, kind: next.kind }),
+        ],
+      },
+    ]);
+    return next;
+  }
+
   async configureRuntime(
     input: NodeRuntimeConfigCommand,
   ): Promise<NodeRuntimeConfigReceipt> {
@@ -1311,16 +1394,18 @@ function projectMachine(
   deployment: EngineDeploymentReceipt | null,
   topology: readonly TopologyEngineEvidence[],
   deviceObservationNow: number,
-) {
+): MachineDependencyView {
   const { context, data } = snapshot,
     machine = data.machine!;
   const nodes = context.nodes.map((n) => {
     const result = evaluateMachineAdmission(context, now, n.id);
+    const observed = data.nodes.find((row) => row.id === n.id)!;
+    const storageConfigured = observed.storageConfigured === 1;
     const pool = context.pools.find((p) => p.id === n.poolId);
     return {
       id: n.id,
       name: engineDisplayName(n.name),
-      version: data.nodes.find((row) => row.id === n.id)!.version,
+      version: observed.version,
       admission: n.admission,
       observedHealth: isNodeObservationFresh(n.observedAtMs, now)
         ? n.observedHealth
@@ -1328,8 +1413,10 @@ function projectMachine(
       poolId: n.poolId,
       parentAllocationId: pool?.parentAllocationId ?? null,
       dependencies: [`machine:${machine.id}`, `pool:${n.poolId}`],
-      canAdmit: result.allowed,
-      disabledReasons: result.reasons,
+      canAdmit: result.allowed && storageConfigured,
+      disabledReasons: storageConfigured
+        ? result.reasons
+        : [engineStorageUnconfigured, ...result.reasons],
       available: result.available,
     };
   });
@@ -1562,6 +1649,10 @@ function projectMachine(
     holds: context.holds.map(({ id, kind, reason }) => ({ id, kind, reason })),
     dependencyTree: tree,
     canAdmitTenants: nodes.some((n) => n.canAdmit),
+    storageAdmissionBlocker:
+      machine.source === "local" && !data.storageConfigured
+        ? engineStorageUnconfigured
+        : null,
     disabledReasons:
       activeTopologyNodes.length === 0
         ? ["尚未接入可调度引擎"]

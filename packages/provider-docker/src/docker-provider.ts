@@ -185,6 +185,7 @@ export class DockerEngineProvider implements ExecutionPort {
   private async readMounts(
     plan: ProvisionPlan,
     runtime: RuntimeAccess,
+    checkEngineStorage = false,
   ): Promise<ProvisionPlan["resolved"]["mounts"]> {
     if (!runtime.storageFacts)
       throw new Error("Runtime Agent storage facts unavailable");
@@ -208,6 +209,15 @@ export class DockerEngineProvider implements ExecutionPort {
       },
       plan.observationClaim?.signal,
     );
+    if (checkEngineStorage && plan.engineStorage) {
+      if (
+        facts.imageStore.root.replace(/\/+$/, "") !==
+        plan.engineStorage.path.replace(/\/+$/, "")
+      )
+        throw new Error("engine_storage_root_changed");
+      if (facts.imageStore.availableMiB < plan.resources.request.scratchMiB)
+        throw new Error("engine_storage_capacity_unavailable");
+    }
     return plan.resolved.mounts.map((m) => {
       const found = facts.mounts.find((f) => f.grantId === m.grantId);
       if (!found) throw new Error("Incomplete mount facts");
@@ -217,11 +227,18 @@ export class DockerEngineProvider implements ExecutionPort {
   private async assertMounts(
     plan: ProvisionPlan,
     runtime?: RuntimeAccess,
+    checkEngineStorage = false,
   ): Promise<void> {
-    if (!plan.resolved.mounts.length) return;
-    const fresh = await (runtime
-      ? this.readMounts(plan, runtime)
-      : this.resolveMounts(plan));
+    if (
+      !plan.resolved.mounts.length &&
+      !(checkEngineStorage && plan.engineStorage)
+    )
+      return;
+    const fresh = await this.readMounts(
+      plan,
+      runtime ?? (await this.runtime(plan, true)),
+      checkEngineStorage,
+    );
     if (
       fresh.some((mount, index) => {
         const frozen = plan.resolved.mounts[index]!;
@@ -424,22 +441,7 @@ export class DockerEngineProvider implements ExecutionPort {
   ): Promise<readonly OwnedResource[]> {
     assertDockerRecipe(plan);
     if (plan.containerGroup) return this.createGroup(plan, journal);
-    await this.assertMounts(plan);
-    await journal.assertActive?.();
     const runtime = await this.runtime(plan, true);
-    const sshAccess =
-      plan.accessProtocol === "ssh"
-        ? await this.accessMaterials.getOrCreate(plan.identity.allocationId)
-        : undefined;
-    const vncAccess =
-      plan.accessProtocol === "vnc"
-        ? await this.vncAccess(plan.identity.allocationId)
-        : undefined;
-    const accessFile = sshAccess
-      ? { name: "authorized_keys", value: sshAccess.publicKey }
-      : vncAccess
-        ? { name: "vnc-password", value: vncAccess.password }
-        : undefined;
     const name = resourceName(plan);
     const labels = ownershipLabels(plan);
     const prior = await this.inspectWithRuntime(plan, runtime);
@@ -457,7 +459,21 @@ export class DockerEngineProvider implements ExecutionPort {
     const priorContainer = priorObjects.find(
       (item) => item.kind === "container",
     );
+    await this.assertMounts(plan, runtime, !priorContainer);
     await journal.assertActive?.();
+    const sshAccess =
+      plan.accessProtocol === "ssh"
+        ? await this.accessMaterials.getOrCreate(plan.identity.allocationId)
+        : undefined;
+    const vncAccess =
+      plan.accessProtocol === "vnc"
+        ? await this.vncAccess(plan.identity.allocationId)
+        : undefined;
+    const accessFile = sshAccess
+      ? { name: "authorized_keys", value: sshAccess.publicKey }
+      : vncAccess
+        ? { name: "vnc-password", value: vncAccess.password }
+        : undefined;
     const network = priorNetwork
       ? { Id: priorNetwork.id }
       : await this.createNative(
@@ -840,8 +856,6 @@ export class DockerEngineProvider implements ExecutionPort {
     journal: ResourceJournal,
   ): Promise<readonly OwnedResource[]> {
     const members = containerMembers(plan);
-    await this.assertMounts(plan);
-    await journal.assertActive?.();
     const runtime = await this.runtime(plan, true),
       name = resourceName(plan),
       labels = ownershipLabels(plan);
@@ -850,6 +864,11 @@ export class DockerEngineProvider implements ExecutionPort {
       throw new Error("Cannot resume group with unknown ownership");
     const objects = prior.presence === "present" ? prior.evidence.objects : [];
     this.assertRestartResources(plan, journal, objects);
+    const existingContainers = objects.filter(
+      (object) => object.kind === "container",
+    ).length;
+    await this.assertMounts(plan, runtime, existingContainers < members.length);
+    await journal.assertActive?.();
     const priorNetwork = objects.find((o) => o.kind === "network_policy");
     const createdNetwork = priorNetwork
       ? { Id: priorNetwork.id }

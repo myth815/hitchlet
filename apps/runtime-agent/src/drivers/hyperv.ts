@@ -1,3 +1,4 @@
+import { requireEngineStorageCapacity } from "../engine-storage.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename } from "node:fs/promises";
@@ -166,7 +167,11 @@ export class HyperVLocalDriver {
         toolDiskCache = { digests: [], readOnlyShare: false };
       }
     }
-    return { ...native, ...(toolDiskCache ? { toolDiskCache } : {}) };
+    return {
+      ...native,
+      storageRoot: this.workRoot,
+      ...(toolDiskCache ? { toolDiskCache } : {}),
+    };
   }
   reconcile(input: unknown): Promise<HyperVInspection> {
     const request = hyperVRequestSchema.parse(input);
@@ -675,6 +680,17 @@ export class HyperVLocalDriver {
         return this.unknown(identity, "allocation_terminating_or_released");
     }
     if (!m) {
+      if (spec.engineStorage) {
+        if (
+          win32.normalize(spec.engineStorage.path).toLowerCase() !==
+          this.workRoot.toLowerCase()
+        )
+          throw new Error("engine_storage_root_changed");
+        await requireEngineStorageCapacity(
+          this.workRoot,
+          spec.engineStorage.requiredMiB,
+        );
+      }
       if (spec.template.parentDisks)
         await this.options.verifyTemplate?.(spec.template);
       const before = await this.observe(identity, null);

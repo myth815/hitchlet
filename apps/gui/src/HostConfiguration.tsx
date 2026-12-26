@@ -155,6 +155,8 @@ function MachineAdmissionToggle({
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const active = machine.admission === "enabled";
+  const storageBlocked =
+    machine.storageAdmissionBlocker === "engine_storage_unconfigured";
   async function change() {
     const action = active ? "关闭接单" : "开启接单";
     if (
@@ -191,12 +193,14 @@ function MachineAdmissionToggle({
         role="switch"
         aria-label="接单"
         aria-checked={active}
-        disabled={!connected || busy}
+        title={storageBlocked ? "存储未配置" : undefined}
+        disabled={!connected || busy || (!active && storageBlocked)}
         onClick={() => void change()}
       >
         接单
         <span className="switch-track" aria-hidden="true" />
       </button>
+      {storageBlocked ? <span className="muted">存储未配置</span> : null}
       {error ? (
         <p className="host-action-feedback" role="alert">
           {error}

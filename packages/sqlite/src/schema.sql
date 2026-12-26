@@ -840,6 +840,7 @@ CREATE TABLE runtime_identities (
   backend_kind TEXT NOT NULL CHECK (backend_kind IN ('docker', 'hyperv', 'tart')),
   native_kind TEXT NOT NULL CHECK (native_kind IN ('docker_engine', 'hyperv_host', 'tart_host')),
   native_id TEXT NOT NULL,
+  engine_storage_json TEXT CHECK (engine_storage_json IS NULL OR json_valid(engine_storage_json)),
   created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
   UNIQUE (backend_kind, native_kind, native_id),
   UNIQUE (id, backend_kind),
@@ -1246,7 +1247,8 @@ BEGIN SELECT RAISE(ABORT,'retiring machine cannot admit work'); END;
 CREATE TRIGGER runtime_identity_no_delete BEFORE DELETE ON runtime_identities
 BEGIN SELECT RAISE(ABORT, 'runtime identity is immutable'); END;
 
-CREATE TRIGGER runtime_identity_no_update BEFORE UPDATE ON runtime_identities
+CREATE TRIGGER runtime_identity_no_update
+BEFORE UPDATE OF id,backend_kind,native_kind,native_id,created_at_ms ON runtime_identities
 BEGIN SELECT RAISE(ABORT, 'runtime identity is immutable'); END;
 
 CREATE TRIGGER storage_grant_no_delete BEFORE DELETE ON ticket_storage_grants
@@ -1309,4 +1311,4 @@ BEGIN SELECT RAISE(ABORT,'VM allocations cannot use capacity inside a VM'); END;
 -- Initial state
 
 INSERT INTO system_maintenance(singleton) VALUES (1);
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

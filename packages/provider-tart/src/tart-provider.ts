@@ -195,6 +195,14 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     const reconciled = tartInspectionSchema.parse(
       await resolved.runtime.reconcile({
         identity,
+        ...(plan.engineStorage
+          ? {
+              engineStorage: {
+                ...plan.engineStorage,
+                requiredMiB: plan.resources.request.scratchMiB,
+              },
+            }
+          : {}),
         template: resolved.template,
         resources: tartResources(plan),
         network: networkPlan,

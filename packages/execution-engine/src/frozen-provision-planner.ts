@@ -1,3 +1,4 @@
+import { EngineStorageRevisionSchema, type EngineStorageRevision } from "@hitchlet/contracts/admin";
 import {
   AcceptedAcquireRequestSchema,
   StartupToolsSchema,
@@ -130,6 +131,9 @@ export class FrozenProvisionPlanner
       const required: string[] = [...new Set<string>([...requested, ...session.required])];
       runtimeProfile = { ...profile, toolSession: dockerToolSessionSchema.parse({ ...session, required }) };
     }
+    const engineStorage: EngineStorageRevision | undefined = EngineStorageRevisionSchema.optional().parse(
+      objectValue(frozen.engineStorage ?? {})[inputs.nodeId],
+    );
     const network: Record<string, unknown> = objectValue(frozen.network);
     const storage: Record<string, unknown>[] = Array.isArray(frozen.storage)
       ? frozen.storage.map(objectValue)
@@ -165,6 +169,7 @@ export class FrozenProvisionPlanner
       },
       plan: {
         deadlineMs: op.deadlineMs,
+        ...(engineStorage ? { engineStorage } : {}),
         runtimeConfig: {
           ...frozenConfig,
           ...(startupTools?.length ? { runtimeProfile, requestedStartupTools: startupTools } : {}),

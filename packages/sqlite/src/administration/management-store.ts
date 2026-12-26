@@ -1,3 +1,7 @@
+import {
+  engineStorageConfigured,
+  machineStorageConfigured,
+} from "../inventory/engine-storage-sql.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   AuthorizedCatalogSchema,
@@ -611,6 +615,13 @@ export class SQLiteManagementStore
       throw new RangeError(
         "Disabled Node requires trusted capability attestation",
       );
+    const storageGuard =
+      input.admission === "enabled"
+        ? kind === "machines"
+          ? ` AND (machines.source<>'local' OR ${machineStorageConfigured("machines")})`
+          : ` AND EXISTS(SELECT 1 FROM runtime_identities ri
+          WHERE ri.id=nodes.runtime_identity_id AND ${engineStorageConfigured("nodes", "ri")})`
+        : "";
     const engineRetirementGuard =
       kind === "nodes" && input.admission === "enabled"
         ? " AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||nodes.id)"
@@ -618,7 +629,7 @@ export class SQLiteManagementStore
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `UPDATE ${kind} SET admission=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission=?${engineRetirementGuard}`,
+        sql: `UPDATE ${kind} SET admission=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission=?${engineRetirementGuard}${storageGuard}`,
         params: [
           input.admission,
           this.now(),

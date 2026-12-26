@@ -1,3 +1,4 @@
+import { EngineStorageRevisionSchema } from "@hitchlet/contracts/admin";
 import {
   engineDisplayName,
   type EngineRetirementDue,
@@ -91,8 +92,9 @@ export class SQLiteEngineRetirementStore implements EngineRetirementStore {
       overDevice: bigint;
       installed: bigint;
       uninstall: bigint | null;
+      engine_storage_json: string | null;
     }>(
-      `SELECT n.id,n.name,ri.native_id AS nativeId,ri.id AS runtimeId,n.backend_kind AS provider,
+      `SELECT n.id,n.name,ri.native_id AS nativeId,ri.id AS runtimeId,n.backend_kind AS provider,ri.engine_storage_json,
         json_extract(n.capabilities_json,'$.runtimeVersion') AS version,pc.enabled,
         coalesce(r.endpoint_ref='device://'||e.id,0) AS overDevice,
         EXISTS(SELECT 1 FROM engine_installations installed
@@ -114,6 +116,12 @@ export class SQLiteEngineRetirementStore implements EngineRetirementStore {
         name: engineDisplayName(row.name),
         nativeId: row.nativeId,
         runtimeId: row.runtimeId,
+        storage:
+          row.engine_storage_json === null
+            ? null
+            : EngineStorageRevisionSchema.parse(
+                JSON.parse(row.engine_storage_json),
+              ),
         provider: row.provider,
         version: row.version,
         enabled: row.enabled === 1n,

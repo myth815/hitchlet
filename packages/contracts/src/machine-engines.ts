@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { EngineStorageRevisionSchema } from "./engine-storage.js";
 import { EngineDeploymentReceiptSchema } from "./engine-deployment.js";
 import { EngineRetirementSchema } from "./engine-retirement.js";
 import { VmEngineSetupReceiptSchema } from "./vm-engine-setup.js";
@@ -40,7 +41,13 @@ export const MachineEnginesSchema = z.object({
       canAdopt: z.boolean(),
       canUninstall: z.boolean(),
       nodes: z.array(
-        z.object({ id: z.uuid(), name: z.string(), active: z.boolean() }),
+        z.object({
+          id: z.uuid(),
+          name: z.string(),
+          active: z.boolean(),
+          runtimeId: z.uuid().optional(),
+          storage: EngineStorageRevisionSchema.nullable().optional(),
+        }),
       ),
       retirement: EngineRetirementSchema.nullable(),
     }),

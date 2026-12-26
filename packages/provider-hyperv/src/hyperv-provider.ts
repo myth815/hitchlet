@@ -173,6 +173,14 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     observed = hyperVInspectionSchema.parse(
       await resolved.runtime.reconcile({
         identity: plan.identity,
+        ...(plan.engineStorage
+          ? {
+              engineStorage: {
+                ...plan.engineStorage,
+                requiredMiB: plan.resources.request.scratchMiB,
+              },
+            }
+          : {}),
         template: resolved.template,
         switchName: resolved.switchName,
         ...(plan.resources.toolDisk
