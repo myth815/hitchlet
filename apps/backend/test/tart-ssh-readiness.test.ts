@@ -60,6 +60,7 @@ it("submits only the fixed SSH/22 host-key-checked command and verifies guest fa
     false,
   );
   client.emit("ready");
+  expect(stream.end).toHaveBeenCalledExactlyOnceWith();
   expect(client.exec).toHaveBeenCalledWith(
     "id -un && uname -s && uname -m && test -w /tmp && printf 'hitchlet-scratch-writable\\n'",
     { pty: false },
@@ -130,6 +131,7 @@ function commandStream() {
   return Object.assign(new EventEmitter(), {
     stderr: new EventEmitter(),
     destroy: vi.fn(),
+    end: vi.fn(),
   });
 }
 

@@ -81,6 +81,7 @@ it.each(["windows", "linux"] as const)(
     f.client.emit("ready");
     const command = f.client.exec.mock.calls[0]![0] as string;
     expect(f.client.exec.mock.calls[0]![1]).toEqual({ pty: false });
+    expect(f.stream.end).toHaveBeenCalledExactlyOnceWith();
     if (os === "windows") {
       expect(command).toMatch(
         /^powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand /,
@@ -94,6 +95,7 @@ it.each(["windows", "linux"] as const)(
         "[Runtime.InteropServices.RuntimeInformation]::OSArchitecture",
       );
       expect(source).not.toMatch(/Get-CimInstance|Get-WmiObject/);
+      expect(source).toContain("[IO.File]::ReadAllBytes($path)");
       expect(source).toContain("[IO.File]::Delete($path)");
       expect(source).not.toContain(f.input.username);
       expect(source).not.toContain(f.input.privateKey);
@@ -121,6 +123,46 @@ it.each(["windows", "linux"] as const)(
       scratchWritable: true,
     });
     expect(f.client.end).toHaveBeenCalledOnce();
+  },
+);
+it.each([
+  ["Client|19045|Windows 10 Pro", "Windows 10 Pro"],
+  ["Client|22631|Windows 10 Enterprise", "Windows 11 Enterprise"],
+  ["Client|26200|Windows 11 Pro", "Windows 11 Pro"],
+  [
+    "Server Core|26100|Windows Server 2025 Datacenter",
+    "Windows Server 2025 Datacenter",
+  ],
+  [undefined, undefined],
+])(
+  "uses the optional installed Windows release metadata from %s",
+  async (fields, release) => {
+    const f = setup();
+    const p = probeHyperVSsh({ ...f.input, includeOsRelease: true });
+    f.client.emit("ready");
+    const command = f.client.exec.mock.calls[0]![0] as string;
+    expect(command.length).toBeLessThan(8191);
+    const script = Buffer.from(command.split(" ").at(-1)!, "base64").toString(
+      "utf16le",
+    );
+    expect(script).not.toMatch(/Get-CimInstance|Get-WmiObject/);
+    expect(script).toContain(
+      "[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(",
+    );
+    f.stream.emit(
+      "data",
+      Buffer.from(
+        [
+          "workspace",
+          "Windows",
+          "amd64",
+          "hitchlet-scratch-writable",
+          ...(fields ? [fields] : []),
+        ].join("\r\n") + "\r\n",
+      ),
+    );
+    f.stream.emit("close", 0);
+    expect((await p).guestOsRelease).toBe(release);
   },
 );
 it.each([
@@ -255,7 +297,7 @@ it.each([
     f.stream.emit(
       "data",
       Buffer.from(
-        "workspace\r\nWindows\r\namd64\r\nhitchlet-scratch-writable\r\nhitchlet-tool-volume-verified\r\nWindows 11 Pro\r\n",
+        "workspace\r\nWindows\r\namd64\r\nhitchlet-scratch-writable\r\nhitchlet-tool-volume-verified\r\nClient|26200|Windows 10 Pro\r\n",
       ),
     );
     f.stream.emit("close", 0);

@@ -10,6 +10,7 @@ import {
   linuxGuestReleaseCommand,
   runSshReadinessCommand,
   type SshReadinessInput,
+  type SshReadinessTiming,
 } from "@hitchlet/provider-ssh";
 
 const LINUX_CHECK =
@@ -178,22 +179,39 @@ const WINDOWS_SCRIPT = String.raw`
 # TOOL_PARAMETERS
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
-$path=$null
+# Read native OS facts without WMI access, which an ordinary SSH user need not have.
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') { throw 'guest_environment_mismatch' }
+$name=[Security.Principal.WindowsIdentity]::GetCurrent().Name
+$name=$name.Substring($name.LastIndexOf('\')+1)
+$path=[IO.Path]::Combine([IO.Path]::GetTempPath(),('hitchlet-probe-'+[Guid]::NewGuid().ToString('N')))
+$file=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
 try {
-  # Read native OS facts without WMI access, which an ordinary SSH user need not have.
-  if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') { throw 'guest_environment_mismatch' }
-  $name=[Security.Principal.WindowsIdentity]::GetCurrent().Name
-  $name=$name.Substring($name.LastIndexOf('\')+1)
-  $path=[IO.Path]::Combine([IO.Path]::GetTempPath(),('hitchlet-probe-'+[Guid]::NewGuid().ToString('N')))
-  $file=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
   try { $file.WriteByte(0); $file.Flush() } finally { $file.Dispose() }
-  [Console]::Out.WriteLine($name)
-  [Console]::Out.WriteLine('Windows')
-  [Console]::Out.WriteLine('amd64')
-  [Console]::Out.WriteLine('hitchlet-scratch-writable')
-  # TOOL_CHECK
-  # OPTIONAL_OS_RELEASE
-} finally { if ($path -and [IO.File]::Exists($path)) { [IO.File]::Delete($path) } }
+  $written=[IO.File]::ReadAllBytes($path)
+  if ($written.Length -ne 1 -or $written[0] -ne 0) { throw 'guest_scratch_readback_mismatch' }
+} finally { [IO.File]::Delete($path) }
+[Console]::Out.WriteLine($name)
+[Console]::Out.WriteLine('Windows')
+[Console]::Out.WriteLine('amd64')
+[Console]::Out.WriteLine('hitchlet-scratch-writable')
+# TOOL_CHECK
+# OPTIONAL_OS_RELEASE
+`;
+
+const WINDOWS_RELEASE = String.raw`
+try {
+  $version=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion')
+  if ($version) {
+    try {
+      $product=$version.GetValue('ProductName')
+      if ($product) {
+        $installationType=$version.GetValue('InstallationType')
+        $build=$version.GetValue('CurrentBuildNumber')
+        [Console]::Out.WriteLine(('{0}|{1}|{2}' -f $installationType,$build,$product))
+      }
+    } finally { $version.Dispose() }
+  }
+} catch {}
 `;
 function encodedPowerShell(script: string): string {
   return (
@@ -212,12 +230,7 @@ function windowsCheck(
     toolDisk ? "param([string[]]$junctions, [bool]$verifyWrites)" : "",
   )
     .replace("# TOOL_CHECK", toolDisk ? WINDOWS_TOOL_CHECK : "")
-    .replace(
-      "# OPTIONAL_OS_RELEASE",
-      includeOsRelease
-        ? "try { [Console]::Out.WriteLine((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).Caption) } catch {}"
-        : "",
-    );
+    .replace("# OPTIONAL_OS_RELEASE", includeOsRelease ? WINDOWS_RELEASE : "");
   if (!toolDisk) return { command: encodedPowerShell(script) };
   // Windows OpenSSH's default cmd.exe limits each command line to 8,191
   // characters. Supply the fixed program and path data as separate JSON fields
@@ -241,6 +254,23 @@ try {
       ).toString("base64") + "\n",
   };
 }
+
+function windowsGuestRelease(line: string | undefined): string | undefined {
+  const version = /^([^|]*)\|([0-9]{0,6})\|(.*)$/.exec(line ?? "");
+  const product = guestOsRelease(version?.[3]);
+  // Windows 11 client builds can report a Windows 10 ProductName.
+  // Server builds overlap the client range and use their own product name.
+  return version?.[1] === "Client" && Number(version[2]) >= 22_000
+    ? product?.replace(/^(Microsoft )?Windows 10(?= |$)/i, "$1Windows 11")
+    : product;
+}
+
+function logSshTiming(timing: SshReadinessTiming): void {
+  process.stderr.write(
+    JSON.stringify({ hypervTiming: "ssh.transport", ...timing }) + "\n",
+  );
+}
+
 export type HyperVSshProbeInput = Parameters<
   HyperVExecutionProviderOptions["ssh"]["verify"]
 >[0];
@@ -277,6 +307,7 @@ export async function probeHyperVSsh(
     "Hyper-V",
     now,
     probe.stdin,
+    process.env.HITCHLET_HYPERV_TIMINGS === "1" ? logSshTiming : undefined,
   );
   const lines = output.stdout.replace(/\r/g, "").trimEnd().split("\n");
   const os =
@@ -303,7 +334,10 @@ export async function probeHyperVSsh(
     (toolDisk && lines[4] !== "hitchlet-tool-volume-verified")
   )
     throw Error("Hyper-V SSH guest facts or scratch check did not match");
-  const release = guestOsRelease(lines[releaseIndex]);
+  const release =
+    input.guestOs === "windows"
+      ? windowsGuestRelease(lines[releaseIndex])
+      : guestOsRelease(lines[releaseIndex]);
   return {
     authenticated: true,
     username: input.username,

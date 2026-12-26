@@ -4,6 +4,7 @@ export {
   linuxGuestReleaseCommand,
   runSshReadinessCommand,
   type SshReadinessInput,
+  type SshReadinessTiming,
 } from "./vm-readiness-command.js";
 export { HostEnrollmentSshConnection } from "./host-enrollment-ssh.js";
 export { renderHostCleanupScript } from "./enrollment-scripts.js";

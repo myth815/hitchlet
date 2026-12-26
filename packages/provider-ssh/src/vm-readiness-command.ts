@@ -18,6 +18,17 @@ export type SshReadinessInput = Readonly<{
   deadlineMs: number;
 }>;
 type SshCommandOutput = Readonly<{ stdout: string; exitCode: number | null }>;
+type SshReadinessStage =
+  | "authenticatedMs"
+  | "execAcceptedMs"
+  | "firstStdoutMs"
+  | "lastStdoutMs"
+  | "exitMs";
+export type SshReadinessTiming = Readonly<
+  { at: string; ms: number; outcome: "complete" | "failed" } & Partial<
+    Record<SshReadinessStage, number>
+  >
+>;
 /** Shared transport for fixed provider-owned commands. It does not accept a command from an HTTP/tenant API. */
 export async function runSshReadinessCommand(
   input: SshReadinessInput,
@@ -25,6 +36,7 @@ export async function runSshReadinessCommand(
   label: "Tart" | "Hyper-V",
   now = Date.now,
   stdin?: string,
+  onTiming?: (timing: SshReadinessTiming) => void,
 ): Promise<SshCommandOutput> {
   const expectedHostBlob = publicKeyBlob(input.hostPublicKey, label);
   const clientKey = privateKeyBlob(input.privateKey, label);
@@ -53,6 +65,17 @@ export async function runSshReadinessCommand(
     label === "Hyper-V" && stdin !== undefined
       ? remainingMs
       : Math.min(MAX_PROBE_MS, remainingMs);
+  const timing = onTiming
+    ? {
+        at: new Date().toISOString(),
+        start: performance.now(),
+        stages: {} as Partial<Record<SshReadinessStage, number>>,
+      }
+    : undefined;
+  const mark = (stage: SshReadinessStage) => {
+    if (timing)
+      timing.stages[stage] = Math.round(performance.now() - timing.start);
+  };
   return new Promise<SshCommandOutput>((resolve, reject) => {
     const client = new Client();
     let settled = false;
@@ -63,6 +86,18 @@ export async function runSshReadinessCommand(
       settled = true;
       clearTimeout(timeout);
       client.end();
+      if (timing && onTiming) {
+        try {
+          onTiming({
+            at: timing.at,
+            ...timing.stages,
+            ms: Math.round(performance.now() - timing.start),
+            outcome: error ? "failed" : "complete",
+          });
+        } catch {
+          // A diagnostic sink cannot affect the readiness decision.
+        }
+      }
       if (error) reject(error);
       else if (evidence) resolve(evidence);
       else reject(new Error(`${label} SSH readiness did not produce evidence`));
@@ -80,12 +115,14 @@ export async function runSshReadinessCommand(
       ),
     );
     client.once("ready", () => {
+      mark("authenticatedMs");
       client.exec(command, { pty: false }, (error, stream) => {
         if (settled) return;
         if (error) {
           done(new Error(`${label} SSH readiness command could not start`));
           return;
         }
+        mark("execAcceptedMs");
         const collect = (chunk: Buffer, target: "stdout" | "stderr") => {
           outputBytes += chunk.byteLength;
           if (outputBytes > MAX_OUTPUT_BYTES) {
@@ -93,18 +130,26 @@ export async function runSshReadinessCommand(
             done(new Error(`${label} SSH readiness output exceeded its limit`));
             return;
           }
-          if (target === "stdout") stdout += chunk.toString("utf8");
+          if (target === "stdout") {
+            if (!stdout) mark("firstStdoutMs");
+            mark("lastStdoutMs");
+            stdout += chunk.toString("utf8");
+          }
         };
         stream.on("data", (chunk: Buffer) => collect(chunk, "stdout"));
         stream.stderr.on("data", (chunk: Buffer) => collect(chunk, "stderr"));
         stream.once("error", () =>
           done(new Error(`${label} SSH readiness command failed`)),
         );
+        stream.once("exit", () => mark("exitMs"));
         stream.once("close", (code: number | null) => {
           if (settled) return;
           done(undefined, { stdout, exitCode: code });
         });
-        if (stdin !== undefined) stream.end(stdin);
+        // The fixed probe has no other input. Send EOF even when the command
+        // has no payload, without closing the readable side of the channel.
+        if (stdin === undefined) stream.end();
+        else stream.end(stdin);
       });
     });
     // Keep a single terminal error path: ssh2 may report a late handshake error during close.
