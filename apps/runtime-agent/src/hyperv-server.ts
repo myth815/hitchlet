@@ -55,8 +55,8 @@ export function createHyperVRuntimeOperations(
     factsRequest: hyperVRuntimeFactsRequestSchema,
     factsResponse: hyperVRuntimeFactsResponseSchema,
     identity: hyperVActionIdentity,
-    facts: async () => ({
-      ...(await driver.facts()),
+    facts: async ({ storagePath }) => ({
+      ...(await driver.facts(storagePath)),
       nativeRuntimeNamespaceId: config.nativeRuntimeNamespaceId,
       templates: await templates(),
     }),

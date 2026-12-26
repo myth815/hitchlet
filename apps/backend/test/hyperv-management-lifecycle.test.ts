@@ -85,6 +85,12 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     generation: 2 as const,
   };
   const facts: HyperVRuntimeFacts = {
+    storageRoot: "D:\\Hitchlet",
+    storageLocation: {
+      kind: "nas",
+      path: "\\\\nas.example.test\\VMs\\Hitchlet",
+      backingId: "f".repeat(64),
+    },
     toolDiskCache: {
       digests: toolDisk ? [toolDisk.digest] : [],
       readOnlyShare: true,
@@ -251,6 +257,18 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     requestId: randomUUID(),
   });
   expect(qualified.admission).toBe("enabled");
+  expect(
+    await admin.configureEngineStorage(
+      node.id,
+      {
+        kind: "nas",
+        path: facts.storageLocation!.path,
+        expectedRevisionId: null,
+      },
+      adminId,
+      randomUUID(),
+    ),
+  ).toMatchObject(facts.storageLocation!);
   clock += 46000;
   expect(await admin.refreshHyperVObservations()).toMatchObject({
     checked: 1,

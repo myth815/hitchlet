@@ -1,3 +1,7 @@
+import {
+  engineStorageConfigured,
+  machineStorageConfigured,
+} from "../inventory/engine-storage-sql.js";
 import { requiresBeforeWake } from "@hitchlet/scheduling/queue";
 import { LeaseTiming } from "@hitchlet/leases";
 import type { LeaseUsageFacts } from "@hitchlet/contracts/lease-environment";
@@ -30,11 +34,13 @@ const leaseTiming: LeaseTiming = new LeaseTiming();
  * is compared inside BEGIN IMMEDIATE before writing a claim or policy. Heartbeat updates
  * do not increment Machine.version, so entity-version CAS alone is insufficient. */
 const snapshotSql = `SELECT json_object(
+ 'storageConfigured',(SELECT ${machineStorageConfigured("m")} FROM machines m WHERE m.id=:machineId),
  'machine',(SELECT json_object('id',id,'name',name,'usageMode',usage_mode,'source',source,'admission',admission,'power',observed_power,'lifecycle',power_lifecycle,'review',power_review_id,'architecture',architecture,'version',version,'management',json(management_json)) FROM machines WHERE id=:machineId),
  'device',(SELECT json_object('seen',coalesce(device_live_seen_at_ms,-1),'presence',device_presence,'inventory',json_object('logicalCpu',json_extract(snapshot_json,'$.logicalCpu'),'memoryMiB',json_extract(snapshot_json,'$.memoryMiB'))) FROM host_enrollments WHERE machine_id=:machineId AND device_credential_hash IS NOT NULL),
  'transition',(SELECT id FROM operations WHERE machine_id=:machineId AND kind='environment.power' AND state IN('planned','running','unknown')),
  'pools',json((SELECT json_group_array(json_object('id',id,'parentAllocationId',parent_allocation_id,'capacity',json_object('cpuMillis',total_cpu_millis,'memoryMiB',total_memory_mib,'scratchMiB',total_scratch_mib),'reserve',json_object('cpuMillis',system_cpu_millis,'memoryMiB',system_memory_mib,'scratchMiB',system_scratch_mib),'version',version)) FROM (SELECT * FROM capacity_pools WHERE machine_id=:machineId ORDER BY id))),
- 'nodes',json((SELECT json_group_array(json_object('id',id,'name',name,'poolId',pool_id,'admission',admission,'observedHealth',observed_health,'capabilities',json(capabilities_json),'config',json(config_json),'backendKind',backend_kind,'connectionRevisionId',cap_connection_revision,'engineId',cap_engine_id,'providerEvidence',json(cap_provider),'version',version,'observedAtMs',observed_at_ms)) FROM (SELECT n.*,pc.current_revision_id AS cap_connection_revision,ri.native_id AS cap_engine_id,r.evidence_json AS cap_provider FROM nodes n LEFT JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id LEFT JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id LEFT JOIN runtime_identities ri ON ri.id=r.verified_runtime_identity_id WHERE n.machine_id=:machineId ORDER BY n.id))),
+ 'nodes',json((SELECT json_group_array(json_object('id',id,'name',name,'poolId',pool_id,'admission',admission,'observedHealth',observed_health,'capabilities',json(capabilities_json),'config',json(config_json),'backendKind',backend_kind,'connectionRevisionId',cap_connection_revision,'engineId',cap_engine_id,'providerEvidence',json(cap_provider),'storageConfigured',storage_configured,'version',version,'observedAtMs',observed_at_ms)) FROM (SELECT n.*,pc.current_revision_id AS cap_connection_revision,ri.native_id AS cap_engine_id,r.evidence_json AS cap_provider,${engineStorageConfigured("n", "storage_engine")} AS storage_configured
+   FROM nodes n JOIN runtime_identities storage_engine ON storage_engine.id=n.runtime_identity_id LEFT JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id LEFT JOIN provider_connection_revisions r ON r.id=pc.current_revision_id AND r.verified_runtime_identity_id=n.runtime_identity_id LEFT JOIN runtime_identities ri ON ri.id=r.verified_runtime_identity_id WHERE n.machine_id=:machineId ORDER BY n.id))),
  'allocations',json((SELECT json_group_array(json_object('id',id,'nodeId',node_id,'purpose',purpose,'backsChildPools',json(CASE WHEN EXISTS(
    SELECT 1 FROM hyperv_ubuntu_bases b WHERE b.allocation_id=allocation.id
  ) THEN 'true' ELSE 'false' END),
@@ -59,6 +65,7 @@ const machineParameters = (id: string) =>
   Array<string>(snapshotSql.split(":machineId").length - 1).fill(id);
 
 type Material = {
+  storageConfigured: 0 | 1;
   transition: string | null;
   device: {
     seen: number;
@@ -105,6 +112,7 @@ type Material = {
     };
     config: { executionMode?: string; rootCapacityLimit?: unknown };
     backendKind: string;
+    storageConfigured: 0 | 1 | null;
     connectionRevisionId: string | null;
     engineId: string | null;
     providerEvidence: unknown;

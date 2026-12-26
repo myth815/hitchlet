@@ -4,6 +4,8 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { HitchletClient } from "@hitchlet/sdk";
 import { MachineEnginesPanel } from "./MachineEnginesPanel.js";
+import { HostConfiguration } from "./HostConfiguration.js";
+import type { TopologyMachine } from "./resource-topology-model.js";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -203,5 +205,67 @@ it("dispatches adoption by engine family and skips Docker rows without native id
   } finally {
     await act(async () => root.unmount());
     host.remove();
+  }
+});
+
+it("shows the backend storage blocker and lets the device stop admission", async () => {
+  const client = new HitchletClient("http://fixture.invalid", {
+    auth: { kind: "bearer", token: "fixture" },
+    fetch: vi.fn(async () => new Response(null, { status: 404 })),
+  });
+  const render = (
+    admission: TopologyMachine["admission"],
+    blocked: boolean,
+  ) => (
+    <HostConfiguration
+      client={client}
+      machine={
+        {
+          machineId,
+          name: "Storage test",
+          source: "local",
+          usageMode: "shared",
+          admission,
+          version: 1,
+          budget: {},
+          systemReserve: { cpuMillis: 0, memoryMiB: 0, scratchMiB: 0 },
+          storageAdmissionBlocker: blocked
+            ? "engine_storage_unconfigured"
+            : null,
+        } as TopologyMachine
+      }
+      inventoryMachine
+      status={{ phase: "unknown" }}
+      os="linux"
+      insideVm={false}
+      retirement={undefined}
+      canWrite
+      connected
+      navigate={vi.fn()}
+      onRefresh={vi.fn()}
+      onRetired={vi.fn()}
+      onUnauthorized={vi.fn()}
+      onEngineRegistered={vi.fn()}
+    />
+  );
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const toggle = () =>
+    host.querySelector<HTMLButtonElement>(
+      '[role="switch"][aria-label="接单"]',
+    )!;
+  try {
+    await act(async () => root.render(render("disabled", true)));
+    expect(toggle().disabled).toBe(true);
+    expect(toggle().title).toBe("存储未配置");
+    expect(host.textContent).toContain("存储未配置");
+    await act(async () => root.render(render("enabled", true)));
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    await act(async () => root.render(render("disabled", false)));
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().title).toBe("");
+  } finally {
+    await act(async () => root.unmount());
   }
 });

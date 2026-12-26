@@ -10,6 +10,8 @@ import {
   MachineUsageModeUpdateSchema,
   MachineUsageModeReceiptSchema,
   NodeInputSchema,
+  EngineStorageRevisionSchema,
+  EngineStorageUpdateSchema,
   NodeRuntimeConfigSchema,
   TartNodeRuntimeConfigSchema,
   HyperVNodeRuntimeConfigSchema,
@@ -273,6 +275,18 @@ export function registerInventoryRoutes(
     return ProviderConnectionViewSchema.array().parse(
       await admin.listConnections(),
     );
+  });
+  app.put("/v1/nodes/:nodeId/engine-storage", async (request, reply) => {
+    const actor = await requireAdmin(request, true);
+    const storage = await admin.configureEngineStorage(
+      uuidParam(request.params, "nodeId"),
+      parseInput(EngineStorageUpdateSchema, request.body),
+      actor.consumerId,
+      request.id,
+    );
+    return reply
+      .header("Cache-Control", "no-store")
+      .send(EngineStorageRevisionSchema.parse(storage));
   });
   app.put("/v1/nodes/:nodeId/runtime-config", async (request, reply) => {
     const actor = await requireAdmin(request, true);

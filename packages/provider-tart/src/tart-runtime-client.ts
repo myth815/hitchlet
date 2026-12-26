@@ -172,11 +172,13 @@ export async function readTartRuntimeFacts(
   installationId: string,
   runtimeIdentityId: string,
   timeoutMs = FACTS_HTTP_TIMEOUT_MS,
+  storagePath?: string,
 ): Promise<TartRuntimeFacts> {
   const request = tartRuntimeFactsRequestSchema.parse({
     requestNonce: randomUUID(),
     installationId,
     runtimeIdentityId,
+    storagePath,
   });
   const response = tartRuntimeFactsResponseSchema.parse(
     await transport.exchangeJson("/v1/tart/facts", request, timeoutMs),

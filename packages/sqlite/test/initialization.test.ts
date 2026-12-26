@@ -51,7 +51,7 @@ it("initializes the complete current schema directly in an empty directory", asy
       ),
     ).toEqual({ count: 1n });
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 1n,
+      user_version: 2n,
     });
     expect(await storage.all("SELECT * FROM system_maintenance")).toEqual([
       {
@@ -78,6 +78,62 @@ it("initializes the complete current schema directly in an empty directory", asy
     expect(await storage.all("SELECT id,name FROM images")).toEqual([
       { id: "i", name: "image" },
     ]);
+  } finally {
+    await cleanup();
+  }
+});
+
+it("adds the storage selection to the original ledger without rewriting existing records", async () => {
+  try {
+    const dir = await directory();
+    const file = join(dir, "hitchlet.sqlite");
+    const schema = await readFile(
+      new URL("../src/schema.sql", import.meta.url),
+      "utf8",
+    );
+    const original = schema
+      .replace(/^  engine_storage_json .*\n/mu, "")
+      .replace(
+        "BEFORE UPDATE OF id,backend_kind,native_kind,native_id,created_at_ms ON runtime_identities",
+        "BEFORE UPDATE ON runtime_identities",
+      )
+      .replace("PRAGMA user_version = 2", "PRAGMA user_version = 1");
+    const raw = new Database(file);
+    raw.exec(original);
+    raw
+      .prepare(
+        "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES('r','docker','docker_engine','native',1)",
+      )
+      .run();
+    raw
+      .prepare(
+        "INSERT INTO images(id,name,created_at_ms) VALUES('i','original image',1)",
+      )
+      .run();
+    expect(raw.pragma("user_version", { simple: true })).toBe(1);
+    raw.close();
+
+    const storage = await keep(await openStorage(dir));
+    expect(await storage.get("PRAGMA user_version")).toEqual({
+      user_version: 2n,
+    });
+    expect(
+      await storage.all(
+        "SELECT id,native_id,engine_storage_json FROM runtime_identities",
+      ),
+    ).toEqual([{ id: "r", native_id: "native", engine_storage_json: null }]);
+    await expect(
+      storage.run(
+        "UPDATE runtime_identities SET native_id='changed' WHERE id='r'",
+      ),
+    ).rejects.toMatchObject({ code: "STORAGE_CONSTRAINT" });
+    await storage.run(
+      "UPDATE runtime_identities SET engine_storage_json='{}' WHERE id='r'",
+    );
+    expect(await storage.all("SELECT id,name FROM images")).toEqual([
+      { id: "i", name: "original image" },
+    ]);
+    expect(await storage.all("PRAGMA foreign_key_check")).toEqual([]);
   } finally {
     await cleanup();
   }

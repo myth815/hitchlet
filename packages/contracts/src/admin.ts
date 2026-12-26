@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  EngineStorageRevisionSchema,
+  EngineStorageUpdateSchema,
+} from "./engine-storage.js";
+export * from "./engine-storage.js";
 import { ResourceNodeStatusSchema } from "./resource-node-status.js";
 import { DockerFailureSchema } from "./execution-diagnostic.js";
 import { supportsContainerEntrypoint } from "./container-entrypoint.js";
@@ -356,6 +361,10 @@ export const MachineDependencyViewSchema = z
         .strict(),
     ),
     canAdmitTenants: z.boolean(),
+    storageAdmissionBlocker: z
+      .literal("engine_storage_unconfigured")
+      .nullable()
+      .optional(),
     disabledReasons: z.array(z.string()),
     nodes: z.array(
       z
@@ -996,6 +1005,7 @@ export const DockerEngineEvidenceSchema = z
 /** Native Docker evidence obtained through a verified Engine connection. */
 export const DirectDockerEvidenceSchema = DockerEngineEvidenceSchema.extend({
   transport: z.enum(["ssh", "device"]),
+  storageRoot: z.string().min(1).optional(),
 });
 /** Evidence for a directly managed Docker Engine. */
 export type DirectDockerEvidence = z.infer<typeof DirectDockerEvidenceSchema>;
@@ -1308,6 +1318,8 @@ export const AdminSchemas = {
   MaintenanceHoldReceiptSchema,
   NodeInputSchema,
   NodeRuntimeConfigSchema,
+  EngineStorageRevisionSchema,
+  EngineStorageUpdateSchema,
   TartNodeRuntimeConfigSchema,
   NodeCapabilityAttestationSchema,
   NetworkProfileInputSchema,
@@ -1571,6 +1583,12 @@ export function managementRequestContract(
       return {
         request: M.LifecyclePolicyUpdateSchema,
         response: M.LifecyclePolicyViewSchema,
+        cas: false,
+      };
+    if (route("/v1/nodes/:id/engine-storage"))
+      return {
+        request: EngineStorageUpdateSchema,
+        response: EngineStorageRevisionSchema,
         cas: false,
       };
     if (route("/v1/nodes/:id/runtime-config"))

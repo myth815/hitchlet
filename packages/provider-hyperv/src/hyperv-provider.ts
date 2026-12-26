@@ -191,6 +191,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           template: resolved.template,
           switchName: resolved.switchName,
           resources: plan.resources,
+          ...(plan.engineStorage ? { engineStorage: plan.engineStorage } : {}),
           ...(linuxBootstrap ? { linuxBootstrap } : {}),
         }),
       });
@@ -205,6 +206,14 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         : undefined;
     const request: HyperVRequest = {
       identity: plan.identity,
+      ...(plan.engineStorage
+        ? {
+            engineStorage: {
+              ...plan.engineStorage,
+              requiredMiB: plan.resources.request.scratchMiB,
+            },
+          }
+        : {}),
       template: resolved.template,
       switchName: resolved.switchName,
       ...(linuxBootstrap ? { linuxBootstrap } : {}),

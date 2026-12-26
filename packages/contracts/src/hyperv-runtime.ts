@@ -2,6 +2,10 @@ import { InstancePowerActionSchema } from "./energy.js";
 import { VmToolDiskSchema } from "./tool-pack.js";
 import { z } from "zod";
 import {
+  EngineStorageBackingSchema,
+  EngineStorageRevisionSchema,
+} from "./engine-storage.js";
+import {
   vmAllocationIdentitySchema,
   vmResourceSpecSchema,
 } from "./vm-runtime-identity.js";
@@ -16,6 +20,22 @@ export const hyperVAbsolutePathSchema = z
       !v.split(/[\\/]/).includes(".."),
     "local absolute Windows path required",
   );
+/** Windows VM destinations can also be approved SMB share subdirectories. */
+export const hyperVStoragePathSchema = z.union([
+  hyperVAbsolutePathSchema,
+  z
+    .string()
+    .regex(
+      /^\\\\[^\\/?*:<>|".]+(?:\.[^\\/?*:<>|"]+)*\\[^\\/?*:<>|"]+\\[^\\/]+/u,
+    )
+    .refine(
+      (path) =>
+        !path.includes("\0") &&
+        !path
+          .split(/[\\/]/u)
+          .some((segment) => segment === "." || segment === ".."),
+    ),
+]);
 const sshPublicKey = z
   .string()
   .max(4096)
@@ -39,6 +59,9 @@ export const hyperVRequestSchema = z
     identity: vmAllocationIdentitySchema,
     /** A first-boot NoCloud seed for an ordinary Linux SSH lease. */
     linuxBootstrap: guestIdentity.optional(),
+    engineStorage: EngineStorageRevisionSchema.extend({
+      requiredMiB: z.number().int().nonnegative().safe(),
+    }).optional(),
     toolDisk: VmToolDiskSchema.optional(),
     template: z
       .object({
@@ -59,9 +82,9 @@ export const hyperVNativeVmSchema = z
   .object({
     id: z.string().uuid(),
     owner: z.string(),
-    directory: hyperVAbsolutePathSchema,
-    configurationPath: hyperVAbsolutePathSchema,
-    diskPaths: z.array(hyperVAbsolutePathSchema),
+    directory: hyperVStoragePathSchema,
+    configurationPath: hyperVStoragePathSchema,
+    diskPaths: z.array(hyperVStoragePathSchema),
     cpus: z.number().int().positive(),
     memoryMiB: z.number().int().positive(),
     templateParentsVerified: z.boolean().optional(),
@@ -215,6 +238,8 @@ export type HyperVTemplateProof = z.infer<typeof hyperVTemplateProofSchema>;
 export const hyperVRuntimeFactsSchema = hyperVNativeFactsSchema
   .omit({ readOnlyToolShare: true })
   .extend({
+    storageRoot: z.string().min(1).optional(),
+    storageLocation: EngineStorageBackingSchema.optional(),
     toolDiskCache: z
       .object({
         digests: z.array(VmToolDiskSchema.shape.digest),
@@ -296,7 +321,11 @@ const binding = {
   runtimeIdentityId: z.string().min(1).max(200),
 };
 export const hyperVRuntimeFactsRequestSchema = z
-  .object({ requestNonce: z.string().uuid(), ...binding })
+  .object({
+    requestNonce: z.string().uuid(),
+    ...binding,
+    storagePath: hyperVStoragePathSchema.optional(),
+  })
   .strict();
 export const hyperVRuntimeActionRequestSchema = z
   .object({

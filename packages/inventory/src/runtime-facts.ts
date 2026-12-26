@@ -14,6 +14,8 @@ export interface RuntimeFactsRequest
     readonly nodeId: string;
     /** Stored node configuration containing the runtime profile. */
     readonly config: Readonly<Record<string, unknown>>;
+    /** One host-owned location selected for verification by the administrator. */
+    readonly storagePath?: string;
 }
 
 /**

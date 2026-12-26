@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { posix, win32 } from "node:path";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
@@ -47,6 +48,9 @@ import { tartTemplateProofMatches } from "@hitchlet/provider-tart";
 import {
   MachineResourcesSchema,
   type DirectDockerEvidence,
+  type EngineStorageBacking,
+  type EngineStorageRevision,
+  type EngineStorageUpdate,
   type ImageDraftInput,
   type DraftArtifactInput,
   type MachineUsageMode,
@@ -77,6 +81,12 @@ export interface AdminServiceDependencies {
   readonly tartFactsForRevision?: TartFactsForRevision | undefined;
   readonly hyperVFactsForRevision?: HyperVFactsForRevision | undefined;
   readonly dockerFactsForRevision?: DockerFactsForRevision | undefined;
+  readonly dockerStorageAt?: (
+    target: NonNullable<
+      Awaited<ReturnType<NodeInventoryStore["engineStorageTarget"]>>
+    >,
+    location: Pick<EngineStorageRevision, "kind" | "path">,
+  ) => Promise<EngineStorageBacking | undefined>;
 }
 
 /** Admin use-case facade: transport handlers call these cohesive persistence workflows. */
@@ -187,6 +197,80 @@ export class AdminService {
   registerNode(input: RegisterInventoryNode) {
     return this.nodeRegistration.register(input);
   }
+  async configureEngineStorage(
+    nodeId: string,
+    change: EngineStorageUpdate,
+    actor: string,
+    requestId: string,
+  ) {
+    const target = await this.dependencies.nodes.engineStorageTarget(nodeId);
+    if (!target) throw new ApplicationError("not_found");
+
+    const normalize =
+      target.backendKind === "hyperv"
+        ? (path: string) =>
+            win32
+              .normalize(path)
+              .replace(/[\\]+$/u, "")
+              .toLowerCase()
+        : (path: string) => posix.normalize(path).replace(/\/+$/u, "");
+    let root: string | undefined;
+    let backing: EngineStorageBacking | undefined;
+    try {
+      switch (target.backendKind) {
+        case "docker":
+          backing = await this.dependencies
+            .dockerStorageAt?.(target, {
+              kind: change.kind,
+              path: change.path,
+            })
+            .catch(() => undefined);
+          root =
+            backing?.path ??
+            (await this.dockerFactsForRevision?.(target.connectionRevisionId))
+              ?.storageRoot;
+          break;
+        case "hyperv": {
+          const facts = await this.hyperVFactsForRevision?.({
+            ...target,
+            storagePath: win32.normalize(change.path),
+          });
+          backing = facts?.storageLocation;
+          if (backing && backing.kind !== change.kind)
+            throw new ApplicationError("environment_unsupported");
+          root = backing?.path ?? facts?.storageRoot;
+          break;
+        }
+        case "tart": {
+          if (change.kind !== "local")
+            throw new ApplicationError("environment_unsupported");
+          const facts = await this.tartFactsForRevision?.({
+            ...target,
+            storagePath: posix.normalize(change.path),
+          });
+          backing = facts?.storageLocation;
+          root = backing?.path ?? facts?.storageRoot;
+          break;
+        }
+      }
+    } catch {
+      throw new ApplicationError("environment_unsupported");
+    }
+
+    if (!root || normalize(root) !== normalize(change.path))
+      throw new ApplicationError("environment_unsupported");
+    return this.dependencies.nodes.configureEngineStorage(
+      target,
+      {
+        ...change,
+        path: root,
+        ...(backing ? { backingId: backing.backingId } : {}),
+      },
+      actor,
+      requestId,
+    );
+  }
+
   async configureNodeRuntime(input: NodeRuntimeConfigCommand) {
     const refs = input.config.runtimeAgent as Record<string, unknown>;
     if (!this.connectionUseCases || typeof refs !== "object")

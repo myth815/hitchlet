@@ -1,3 +1,4 @@
+import { EngineStorageRevisionSchema } from "@hitchlet/contracts/admin";
 import { canWakeForDemand, planWakeRoutes } from "@hitchlet/maintenance";
 import {
   PowerSettingsSchema,
@@ -144,6 +145,13 @@ function readStringArray(value: unknown, label: string): string[] {
  */
 export function projectDirectoryEntry(row: Row): DirectoryAdmissionFact {
   return {
+    ...(typeof row.engine_storage_json === "string"
+      ? {
+          engineStorage: EngineStorageRevisionSchema.parse(
+            JSON.parse(row.engine_storage_json),
+          ),
+        }
+      : {}),
     nodeId: String(row.id),
     machineId: String(row.machine_id),
     siteId: String(row.site_id),

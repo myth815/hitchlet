@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  mkdir,
   mkdtemp,
   readFile,
   readdir,
@@ -546,6 +547,93 @@ it.each([
     expect(count(native, "start")).toBe(1);
   },
 );
+it("pins each physical backing through another selection, restart and verified return", async () => {
+  const f = await fixture();
+  const first = {
+    kind: "local" as const,
+    path: "F:\\Hitchlet-A",
+    backingId: "a".repeat(64),
+  };
+  const second = {
+    kind: "nas" as const,
+    path: "G:\\Hitchlet-B",
+    backingId: "b".repeat(64),
+  };
+  const firstRequest: HyperVRequest = {
+    ...request(),
+    engineStorage: { ...first, revisionId: randomUUID(), requiredMiB: 64 },
+  };
+  const secondRequest: HyperVRequest = {
+    ...request(),
+    identity: {
+      ...identity,
+      allocationId: "allocation-2",
+      operationId: "create-2",
+    },
+    engineStorage: { ...second, revisionId: randomUUID(), requiredMiB: 64 },
+  };
+  const backing = new Map([first, second].map((root) => [root.path, root]));
+  const root = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-storage-"));
+  roots.push(root);
+  const files = (path: string) =>
+    join(root, path.startsWith(first.path) ? "A" : "B", win32.basename(path));
+  const checked: string[] = [];
+  const options = {
+    ...f.options,
+    storageAt: async (path: string) => backing.get(path),
+    requireStorageCapacity: async (path: string, amount: number) => {
+      expect(amount).toBe(64);
+      checked.push(path);
+    },
+    // The fake hypervisor follows the driver's exact native directory and
+    // writes separate real files to exercise the re-open and cleanup boundary.
+    run: async (command: HyperVNativeCommand, timeout: number) => {
+      const folder = files(command.directory);
+      if (command.action === "import") {
+        await mkdir(folder, { recursive: true });
+        await writeFile(join(folder, "os.vhdx"), command.directory);
+      }
+      const outcome = await f.native.run(command, timeout);
+      if (command.action === "remove") await rm(folder, { recursive: true });
+      return outcome;
+    },
+  };
+  const initial = new HyperVLocalDriver(options);
+  f.native.loseImportReply = true;
+  expect(await initial.reconcile(firstRequest)).toMatchObject({
+    presence: "unknown",
+    reason: "import_outcome_unknown",
+  });
+  const restarted = new HyperVLocalDriver(options);
+  const later = await restarted.reconcile(secondRequest);
+  expect(later.vm?.diskPaths[0]).toMatch(/^G:\\Hitchlet-B\\/u);
+  const resumed = await restarted.reconcile(firstRequest);
+  expect(resumed.vm?.diskPaths[0]).toMatch(/^F:\\Hitchlet-A\\/u);
+  const firstDisk = join(files(resumed.vm!.directory), "os.vhdx");
+  const secondDisk = join(files(later.vm!.directory), "os.vhdx");
+  expect(await readFile(firstDisk, "utf8")).toBe(resumed.vm!.directory);
+  expect(await readFile(secondDisk, "utf8")).toBe(later.vm!.directory);
+  expect(checked).toEqual([first.path, second.path]);
+  expect(count(f.native, "import")).toBe(2);
+
+  backing.set(first.path, { ...first, backingId: "c".repeat(64) });
+  expect(await restarted.destroy(cleanup)).toMatchObject({
+    presence: "unknown",
+  });
+  expect(count(f.native, "remove")).toBe(0);
+  backing.set(first.path, first);
+  expect(await restarted.destroy(cleanup)).toMatchObject({
+    presence: "absent",
+    inventoryComplete: true,
+  });
+  await expect(readFile(firstDisk)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readFile(secondDisk, "utf8")).toBe(later.vm!.directory);
+  expect(await restarted.inspect(secondRequest.identity)).toMatchObject({
+    presence: "present",
+    vm: { id: later.vm!.id },
+  });
+});
+
 it("keeps native host facts and ordinary VM cleanup available when the tool cache cannot be read", async () => {
   const { options } = await fixture();
   const cachedToolDisks = async () => {

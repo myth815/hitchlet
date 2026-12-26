@@ -35,6 +35,7 @@ type InventoryOptions = Pick<
   | "tartFactsForRevision"
   | "hyperVFactsForRevision"
   | "dockerFactsForRevision"
+  | "dockerStorageAt"
 > & {
   readonly enabledExecutionMode?: ExecutionSelection | undefined;
   readonly deviceVmRuntime?: DeviceVmRuntime;
@@ -90,5 +91,8 @@ export function createInventoryAdmin(
     tartFactsForRevision: options.tartFactsForRevision,
     hyperVFactsForRevision: options.hyperVFactsForRevision,
     dockerFactsForRevision: options.dockerFactsForRevision,
+    ...(options.dockerStorageAt
+      ? { dockerStorageAt: options.dockerStorageAt }
+      : {}),
   });
 }

@@ -4,13 +4,16 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
+  rename,
   rm,
+  rmdir,
   writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterEach, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
@@ -604,8 +607,9 @@ it("caps a short Tart CLI command at the ambient action deadline", async () => {
     unknown
   >;
   driver.executable = process.execPath;
-  driver.home = root;
-  driver.env = process.env;
+  driver.catalogHome = root;
+  driver.baseEnv = process.env;
+  driver.leaseHome = { getStore: () => undefined };
   const runShort = (
     driver as unknown as {
       runShort(args: readonly string[]): Promise<unknown>;
@@ -792,6 +796,144 @@ function makeDriver(
     networkAdapter: syntheticNetworkAdapter,
   });
 }
+
+it.skipIf(!supportsTartHost)(
+  "keeps accepted Tart VMs on their original APFS home through a storage revision change",
+  async () => {
+    const root = await realpath(await setupFixture());
+    const catalog = join(root, "tart-home");
+    const targets = [join(root, "home-a"), join(root, "home-b")];
+    for (const home of targets) await mkdir(home, { mode: 0o700 });
+    const options = {
+      tartHome: catalog,
+      storageRoots: targets,
+      manifestDirectory: join(root, "manifests"),
+      executable: join(root, "fake-tart"),
+    };
+    const original = new TartLocalDriver(options);
+    const restarted = new TartLocalDriver({
+      ...options,
+      storageRoots: [targets[1]!],
+    });
+    const template = await makeRequest(root);
+    const { contractHash: _, ...base } = template.network;
+    const raw = {
+      ...base,
+      mode: "trusted_nat" as const,
+      enforcement: "tart_nat" as const,
+      ipv6: "not_enforced" as const,
+    };
+    const network = {
+      ...raw,
+      contractHash:
+        "sha256:" +
+        createHash("sha256")
+          .update(canonicalTartNetworkPlan(raw))
+          .digest("hex"),
+    };
+    try {
+      const [firstRoot, secondRoot] = await Promise.all(
+        targets.map(
+          async (path) =>
+            (await original.facts(randomUUID(), path)).storageLocation!,
+        ),
+      );
+      expect(firstRoot?.path).toBe(targets[0]);
+      expect(secondRoot?.path).toBe(targets[1]);
+      const a = {
+        ...template,
+        network,
+        engineStorage: {
+          ...firstRoot!,
+          revisionId: randomUUID(),
+          requiredMiB: 0,
+        },
+      };
+      const b = {
+        ...a,
+        identity: {
+          ...a.identity,
+          allocationId: "allocation-b",
+          operationId: "provision-b",
+        },
+        engineStorage: {
+          ...secondRoot!,
+          revisionId: randomUUID(),
+          requiredMiB: 0,
+        },
+      };
+      const first = await original.reconcile(a);
+      expect(first, JSON.stringify(first)).toMatchObject({
+        presence: "present",
+        state: "running",
+      });
+      if (first.presence !== "present") throw new Error("missing first VM");
+      const dataA = join(targets[0]!, "vms", first.vmName);
+      await writeFile(join(dataA, "work.txt"), "original A");
+
+      const resumed = await restarted.reconcile(a);
+      expect(resumed).toMatchObject({
+        presence: "present",
+        vmName: first.vmName,
+      });
+      expect(await readFile(join(dataA, "work.txt"), "utf8")).toBe(
+        "original A",
+      );
+      const second = await restarted.reconcile(b);
+      expect(second).toMatchObject({ presence: "present", state: "running" });
+      if (second.presence !== "present") throw new Error("missing second VM");
+      const dataB = join(targets[1]!, "vms", second.vmName);
+      await writeFile(join(dataB, "work.txt"), "original B");
+      expect(await readdir(join(catalog, "vms"))).toEqual([
+        "linux-arm64-template",
+      ]);
+      expect(
+        (await readEvents(root)).filter(({ args }) => args[0] === "clone"),
+      ).toHaveLength(2);
+
+      const moved = targets[0]! + ".original";
+      await rename(targets[0]!, moved);
+      try {
+        await mkdir(targets[0]!, { mode: 0o700 });
+        expect(await restarted.inspect(a.identity)).toMatchObject({
+          presence: "unknown",
+          reason: "tart_home_identity_changed",
+        });
+        expect(await readdir(targets[0]!)).toEqual([]);
+        await rmdir(targets[0]!);
+      } finally {
+        await rename(moved, targets[0]!);
+      }
+
+      for (const [selection, path] of [
+        [a, dataA],
+        [b, dataB],
+      ] as const) {
+        const release = {
+          ...selection.identity,
+          operationId: randomUUID(),
+          controlVersion: 2,
+        };
+        await restarted.revokeNetwork(release, network);
+        expect(await restarted.destroy(release)).toMatchObject({
+          presence: "absent",
+          inventoryCompleteness: "complete",
+        });
+        expect(await restarted.inspect(release)).toMatchObject({
+          presence: "absent",
+        });
+        expect(existsSync(path)).toBe(false);
+        if (selection === a)
+          expect(await readFile(join(dataB, "work.txt"), "utf8")).toBe(
+            "original B",
+          );
+      }
+    } finally {
+      await original.close();
+      await restarted.close();
+    }
+  },
+);
 
 const syntheticNetworkAdapter: TartNetworkAdapter = {
   async launch({ executable, home, env, vmName, policy }) {

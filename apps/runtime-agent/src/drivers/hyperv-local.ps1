@@ -33,7 +33,9 @@ if($r.action -eq 'facts'){
 if(!$available){throw 'hyperv_tools_unavailable'}
 function Inside([string]$root,[string]$p){return (Full $p).StartsWith((Full $root)+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)}
 $directory=Full $r.directory
-if($directory -notmatch '^[A-Za-z]:\\' -or (Split-Path -Leaf $directory) -notmatch '^[a-f0-9]{64}$'){throw 'hyperv_directory_not_owned_root'}
+$drivePath=$directory -match '^[A-Za-z]:\\'
+$sharePath=$directory -match '^\\\\[^\\/:?*]+\\[^\\/:?*]+\\[^\\/]+' -and !$directory.StartsWith('\\?\') -and !$directory.StartsWith('\\.\')
+if((!$drivePath -and !$sharePath) -or (Split-Path -Leaf $directory) -notmatch '^[a-f0-9]{64}$'){throw 'hyperv_directory_not_owned_root'}
 if(!$r.owner.StartsWith('hitchlet/v1/'+(Split-Path -Leaf $directory))){throw 'hyperv_owner_key_mismatch'}
 $marker=Join-Path $directory '.hitchlet-owner.json'
 $importLock=Join-Path $directory '.hitchlet-import.lock'

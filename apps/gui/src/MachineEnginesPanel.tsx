@@ -5,6 +5,7 @@ import type {
   HitchletClient,
   MachineEngineInstance,
 } from "@hitchlet/sdk";
+import { EngineStorageSettings } from "./EngineStorageSettings.js";
 import { HostSettingTabs } from "./HostSettingTabs.js";
 import { engineDeploymentIssues } from "./engine-deployment-issues.js";
 import { managementError, useManagementRead } from "./ManagementUI.js";
@@ -116,8 +117,10 @@ export function MachineEnginesPanel({
     try {
       await task();
       onChanged();
+      return true;
     } catch (cause) {
       setError(managementError(cause));
+      return false;
     } finally {
       await refresh();
       setBusy("");
@@ -276,6 +279,13 @@ export function MachineEnginesPanel({
           <ul className="workbench-list">
             {rows.map((row) => {
               const active = row.nodes.filter((node) => node.active);
+              const storageScopes = [
+                ...new Map(
+                  active
+                    .filter((node) => node.runtimeId)
+                    .map((node) => [node.runtimeId, node]),
+                ).values(),
+              ];
               const retiring =
                 row.retirement && row.retirement.phase !== "retired";
               return (
@@ -378,6 +388,24 @@ export function MachineEnginesPanel({
                       );
                     })}
                   </div>
+                  {!retiring &&
+                    storageScopes.map((node) => (
+                      <EngineStorageSettings
+                        key={node.runtimeId}
+                        storage={node.storage ?? null}
+                        provider={row.provider}
+                        disabled={!connected || !!busy}
+                        onSave={(change) =>
+                          run(node.id, () =>
+                            inventory.configureEngineStorage(
+                              node.id,
+                              change,
+                              crypto.randomUUID(),
+                            ),
+                          )
+                        }
+                      />
+                    ))}
                 </li>
               );
             })}

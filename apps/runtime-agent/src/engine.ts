@@ -115,6 +115,36 @@ export class LocalEngine {
     return info as Json;
   }
 
+  async workspaceVolume(name: string) {
+    if (!/^hitchlet-[a-z0-9-]+-(?:workspace|gateway-state)$/u.test(name))
+      throw new Error("Invalid workspace volume name");
+    const volumes = (
+      await this.docker([
+        "volume",
+        "ls",
+        "--filter",
+        "name=" + name,
+        "--format",
+        "{{.Name}}",
+      ])
+    ).split("\n");
+    if (!volumes.includes(name)) return undefined;
+    const parsed: unknown = JSON.parse(
+      await this.docker(["volume", "inspect", name]),
+    );
+    if (!Array.isArray(parsed) || parsed.length !== 1)
+      throw new Error("Incomplete Docker volume proof");
+    const volume = parsed[0] as Json;
+    if (volume.Name !== name || typeof volume.Driver !== "string")
+      throw new Error("Different Docker workspace volume");
+    return {
+      name,
+      driver: volume.Driver,
+      labels: (volume.Labels ?? {}) as Json,
+      options: (volume.Options ?? {}) as Json,
+    };
+  }
+
   async ownedInventory(installationId: string) {
     if (!/^[a-zA-Z0-9-]+$/.test(installationId))
       throw new Error("Invalid installation identity");

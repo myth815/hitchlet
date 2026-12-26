@@ -1,8 +1,12 @@
-import { lstat, readFile, realpath, statfs } from "node:fs/promises";
+import { access, lstat, readFile, realpath, statfs } from "node:fs/promises";
+import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, relative, resolve } from "node:path";
 import {
+  engineWorkspaceDirectory,
   runtimeStorageRequestSchema,
+  type RuntimeEngineWorkspaceRequest,
+  type RuntimeEngineWorkspaceResult,
   runtimeStorageResultSchema,
   storageRootSchema,
   workspaceMountFactSchema,
@@ -11,12 +15,14 @@ import {
   type StorageRoot,
 } from "@hitchlet/contracts/internal";
 import { hash } from "./canonical.js";
+import { EngineWorkspaceDirectories } from "./engine-workspaces.js";
 import { parseMountInfo, type MountInfoEntry } from "./mount-info.js";
 
 /** Read-only host facts. Deployment roots and mount credentials are administrator
  * controlled; requests cannot mount/unmount, create directories, or run commands. */
 export class RuntimeStorageFacts {
   private readonly roots: StorageRoot[];
+  private readonly workspaces: EngineWorkspaceDirectories | undefined;
   constructor(
     private readonly identity: {
       installationId: string;
@@ -27,6 +33,9 @@ export class RuntimeStorageFacts {
     private readonly engine: {
       assertEngine(): Promise<string>;
       imageStoreRoot(): Promise<string>;
+      workspaceVolume?(
+        name: string,
+      ): ReturnType<import("./engine.js").LocalEngine["workspaceVolume"]>;
       ownedInventory?(
         installationId: string,
       ): Promise<NonNullable<RuntimeStorageResult["inventory"]>>;
@@ -39,6 +48,16 @@ export class RuntimeStorageFacts {
     private readonly workspaceMountFactsDirectory?: string,
   ) {
     this.roots = roots.map((r) => storageRootSchema.parse(r));
+    if (engine.workspaceVolume) {
+      this.workspaces = new EngineWorkspaceDirectories(
+        engine.workspaceVolume.bind(engine),
+        async (path) => {
+          const roots = parseMountInfo(await this.hostMountInfo());
+          if (roots.some((mount) => inside(path, mount.point)))
+            throw new Error("Workspace contains a live host mount");
+        },
+      );
+    }
   }
   async inspect(input: RuntimeStorageRequest): Promise<RuntimeStorageResult> {
     const request = runtimeStorageRequestSchema.parse(input);
@@ -180,6 +199,102 @@ export class RuntimeStorageFacts {
       },
       mounts,
     });
+  }
+
+  async engineWorkspace(
+    request: RuntimeEngineWorkspaceRequest,
+  ): Promise<RuntimeEngineWorkspaceResult> {
+    if (
+      request.installationId !== this.identity.installationId ||
+      request.runtimeIdentityId !== this.identity.runtimeIdentityId ||
+      request.nativeEngineId !== this.identity.nativeEngineId ||
+      !this.workspaces
+    )
+      throw new Error("Workspace engine identity mismatch");
+    if ((await this.engine.assertEngine()) !== this.identity.nativeEngineId)
+      throw new Error("Workspace native Engine changed");
+
+    const location =
+      request.action === "probe" ? request.location : request.storage;
+    const approved = this.roots.find(
+      (root) =>
+        root.sourceRef === resolve(location.path) &&
+        (root.protocol === "local" ? "local" : "nas") === location.kind,
+    );
+    if (
+      !approved ||
+      (await realpath(approved.sourceRef)) !== approved.sourceRef
+    )
+      throw new Error("Engine workspace location is not an approved directory");
+    const path = approved.sourceRef;
+    await assertProtectedAncestors(path);
+    // A tenant must not be able to move the provider-owned namespace directory.
+    const directory = await lstat(path, { bigint: true });
+    if (
+      !directory.isDirectory() ||
+      (directory.mode & 0o022n) !== 0n ||
+      (directory.uid === 1000n && (directory.mode & 0o200n) !== 0n)
+    )
+      throw new Error("Storage workspace parent is not protected");
+    const info = parseMountInfo(await this.mountInfo());
+    const host = parseMountInfo(await this.hostMountInfo());
+    const active = assertHostMapping(info, host, path);
+    if (
+      active.point !== approved.mountPoint ||
+      active.source !== approved.mountSource ||
+      (approved.protocol === "nfs"
+        ? !["nfs", "nfs4"].includes(active.fs)
+        : approved.protocol === "smb"
+          ? active.fs !== "cifs"
+          : [
+              "nfs",
+              "nfs4",
+              "cifs",
+              "overlay",
+              "proc",
+              "sysfs",
+              "tmpfs",
+            ].includes(active.fs))
+    )
+      throw new Error("Engine workspace storage is absent or replaced");
+    const backingId = hash({
+      path,
+      device: String(directory.dev),
+      inode: String(directory.ino),
+      mount: {
+        device: active.device,
+        filesystem: active.fs,
+        source: active.source,
+        root: active.root,
+        point: active.point,
+      },
+    }).slice("sha256:".length);
+    const binding = { ...this.identity, requestId: request.requestId };
+    if (request.action === "probe") {
+      await access(path, constants.W_OK);
+      const disk = await statfs(path);
+      return {
+        ...binding,
+        action: "probe",
+        location: { kind: location.kind, path, backingId },
+        availableMiB: Math.floor((disk.bavail * disk.bsize) / 1048576),
+      };
+    }
+    if (request.storage.backingId !== backingId)
+      throw new Error("Frozen Engine workspace backing changed");
+    const data = engineWorkspaceDirectory(
+      path,
+      request.runtimeIdentityId,
+      request.owner.name,
+    );
+    const present = await this.workspaces.perform(request, data);
+    return {
+      ...binding,
+      action: request.action,
+      backingId,
+      name: request.owner.name,
+      present,
+    };
   }
 
   private async readWorkspaceMountFact(mount: MountInfoEntry) {

@@ -6,6 +6,10 @@ import { checkServerIdentity } from "node:tls";
 import {
   MAX_RUNTIME_TIMER_MS,
   RuntimeConflictSchema,
+  runtimeEngineWorkspaceRequestSchema,
+  runtimeEngineWorkspaceResultSchema,
+  type RuntimeEngineWorkspaceRequest,
+  type RuntimeEngineWorkspaceResult,
   type RuntimeFailure,
 } from "@hitchlet/contracts/internal";
 import { runtimeNetworkRulesMaterial } from "./iptables-rules.js";
@@ -68,6 +72,7 @@ export type RuntimeAgentJsonPath =
   | "/v1/network-actions"
   | "/v1/workload-facts"
   | "/v1/storage-facts"
+  | "/v1/engine-workspaces"
   | "/v1/tool-pack-actions"
   | "/v1/system-profile"
   | "/v1/tart/actions"
@@ -218,6 +223,7 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
       ![
         "/v1/network-actions",
         "/v1/storage-facts",
+        "/v1/engine-workspaces",
         "/v1/workload-facts",
         "/v1/tool-pack-actions",
         "/v1/system-profile",
@@ -452,6 +458,29 @@ export class RuntimeNetworkHttpClient implements RuntimeNetworkPort {
     command: Extract<RuntimeNetworkCommand, { kind: "network.remove" }>,
   ): Promise<RuntimeNetworkResult> {
     return this.send(command, "network.remove");
+  }
+
+  async engineWorkspace(
+    request: RuntimeEngineWorkspaceRequest,
+    signal?: AbortSignal,
+  ): Promise<RuntimeEngineWorkspaceResult> {
+    const parsed = runtimeEngineWorkspaceRequestSchema.parse(request);
+    const result = runtimeEngineWorkspaceResultSchema.parse(
+      await this.exchangeJson("/v1/engine-workspaces", parsed, signal),
+    );
+    if (
+      result.requestId !== parsed.requestId ||
+      result.installationId !== parsed.installationId ||
+      result.runtimeIdentityId !== parsed.runtimeIdentityId ||
+      result.nativeEngineId !== parsed.nativeEngineId ||
+      result.action !== parsed.action ||
+      (result.action !== "probe" &&
+        parsed.action !== "probe" &&
+        (result.name !== parsed.owner.name ||
+          result.backingId !== parsed.storage.backingId))
+    )
+      throw new Error("Runtime workspace response identity mismatch");
+    return result;
   }
 
   async storageFacts(

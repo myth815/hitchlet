@@ -28,6 +28,7 @@ export type TartFactsForRevisionInput = Readonly<{
   connectionRevisionId: string;
   nodeId: string;
   config: Readonly<Record<string, unknown>>;
+  storagePath?: string | undefined;
 }>;
 export type TartFactsForRevision = (
   input: TartFactsForRevisionInput,
@@ -125,6 +126,7 @@ export function tartRuntimeFactsForNode(
     secrets: SecretReader;
     installationId: string;
     runtimeIdentityId: string;
+    storagePath?: string | undefined;
   }>,
   timeoutMs = TART_FACTS_TIMEOUT_MS,
   transportOverride?: RuntimeAgentJsonTransport,
@@ -137,6 +139,7 @@ export function tartRuntimeFactsForNode(
     input.installationId,
     input.runtimeIdentityId,
     timeoutMs,
+    input.storagePath,
   );
 }
 
@@ -160,6 +163,7 @@ export async function tartRuntimeFactsForRevision(
       secrets,
       installationId: input.installationId,
       runtimeIdentityId: input.runtimeIdentityId,
+      storagePath: input.storagePath,
     },
     undefined,
     await devices?.forRevision(input.connectionRevisionId, "tart"),
@@ -176,6 +180,7 @@ export async function hyperVRuntimeFactsForNode(
     secrets: SecretReader;
     installationId: string;
     runtimeIdentityId: string;
+    storagePath?: string | undefined;
   },
   timeoutMs = 30_000,
   transport?: RuntimeAgentJsonTransport,
@@ -188,6 +193,7 @@ export async function hyperVRuntimeFactsForNode(
     input.installationId,
     input.runtimeIdentityId,
     timeoutMs,
+    input.storagePath,
   );
 }
 export async function hyperVRuntimeFactsForRevision(
@@ -207,6 +213,7 @@ export async function hyperVRuntimeFactsForRevision(
       secrets,
       installationId: input.installationId,
       runtimeIdentityId: input.runtimeIdentityId,
+      storagePath: input.storagePath,
     },
     undefined,
     await devices?.forRevision(input.connectionRevisionId, "hyperv"),

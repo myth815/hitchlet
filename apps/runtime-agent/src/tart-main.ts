@@ -23,6 +23,7 @@ const driverConfig = z.object({
   networkEnabled: z.boolean().default(false),
   softnetExecutable: z.string().startsWith("/").optional(),
   tartHome: z.string().startsWith("/"),
+  storageRoots: z.array(z.string().startsWith("/")).default([]),
   manifestDirectory: z.string().startsWith("/"),
   templateRegistryDirectory: z.string().startsWith("/"),
   journalFile: z.string().startsWith("/"),
@@ -147,7 +148,7 @@ async function start(viaStdio: boolean): Promise<void> {
           { ...config, nativeRuntimeNamespaceId: namespaceId },
           driver,
           journal,
-          () => driver.facts(namespaceId),
+          (path) => driver.facts(namespaceId, path),
         ),
         namespaceId,
       );
@@ -171,7 +172,7 @@ async function start(viaStdio: boolean): Promise<void> {
     serverConfig,
     driver,
     journal,
-    () => driver.facts(namespaceId),
+    (path) => driver.facts(namespaceId, path),
   );
   const address = await listenRuntimeServer(server, http.host, http.port);
   process.stdout.write(

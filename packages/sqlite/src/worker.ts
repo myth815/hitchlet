@@ -11,7 +11,7 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let initializing = false;
-const storageSchemaVersion: number = 1;
+const storageSchemaVersion: number = 2;
 const schemaFile = new URL("./schema.sql", import.meta.url);
 
 function sqliteErrorCode(error: unknown): string {
@@ -159,7 +159,29 @@ async function open(): Promise<void> {
       })
       .immediate();
   } else {
-    // Inspect an existing database before changing any journal or lock state.
+    // Upgrade the original ledger without rewriting any Ticket or execution plan.
+    if (
+      Number(connection.pragma("user_version", { simple: true })) === 1 &&
+      connection
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runtime_identities'",
+        )
+        .get()
+    )
+      connection
+        .transaction(() => {
+          connection.exec(`
+          ALTER TABLE runtime_identities ADD COLUMN engine_storage_json TEXT
+            CHECK (engine_storage_json IS NULL OR json_valid(engine_storage_json));
+          DROP TRIGGER runtime_identity_no_update;
+          CREATE TRIGGER runtime_identity_no_update
+            BEFORE UPDATE OF id,backend_kind,native_kind,native_id,created_at_ms ON runtime_identities
+            BEGIN SELECT RAISE(ABORT, 'runtime identity is immutable'); END;
+          PRAGMA user_version = 2;
+        `);
+          assertCurrentSchema(connection);
+        })
+        .immediate();
     assertCurrentSchema(connection);
     configureDurability(connection);
   }

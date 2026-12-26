@@ -126,8 +126,10 @@ function dockerEvidence(
   // No resource is recognized as owned from a label namespace alone. Until an
   // ownership manifest is independently reconciled, every observed object is
   // conservatively unverified and must be treated as unmanaged work.
+  const storageRoot = nonempty(i.DockerRootDir);
   return {
     engineId,
+    ...(storageRoot ? { storageRoot } : {}),
     dockerVersion,
     ...(distribution ? { distribution } : {}),
     apiVersion,

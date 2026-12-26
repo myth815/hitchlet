@@ -15,6 +15,7 @@ import type {
     PreparedAdmission,
     StorageAdmissionFacts,
 } from "@hitchlet/contracts/ticket-admission";
+import type { EngineStorageRevision } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
     freezeNetworkGrant,
@@ -200,12 +201,22 @@ export async function prepareAdmission(
     {
         throw new Error("No platform network deny baseline is configured");
     }
+    const engineStorage: Record<string, EngineStorageRevision> = {};
+    for (const entry of directory)
+    {
+        if (entry.engineStorage && contract.allowedNodeIds?.includes(entry.nodeId))
+        {
+            engineStorage[entry.nodeId] = entry.engineStorage;
+        }
+    }
     const frozen: Record<string, unknown> = {
+        engineStorage,
         selectionHash: digest(
             stable({
                 accepted: contract,
                 networkProfileRevisionId: network.revisionId,
                 storage: storageGrants.map(storageGrantRevisionId),
+                engineStorage,
             }),
         ),
         acceptedAt: new Date(now).toISOString(),

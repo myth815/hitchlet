@@ -1,5 +1,6 @@
 import type { DockerFailure } from "@hitchlet/contracts/internal";
-import type { HyperVNodeRuntimeConfigInput, NodeCapabilityAttestationInput, TartNodeRuntimeConfigInput } from "@hitchlet/contracts/admin";
+import type { EngineStorageRevision, VerifiedEngineStorageUpdate, HyperVNodeRuntimeConfigInput, NodeCapabilityAttestationInput, TartNodeRuntimeConfigInput } from "@hitchlet/contracts/admin";
+import type { RuntimeFactsRequest } from "./runtime-facts.js";
 import type { NodeRegistrationStore } from "./node-registration.js";
 import type { TartQualificationDecision, TartQualificationRequest, TartQualificationTarget } from "./tart-qualification.js";
 
@@ -250,6 +251,28 @@ export interface TartObservationSnapshot
 /** Qualification, configuration and observation actions for Inventory Nodes. */
 export interface NodeInventoryStore extends NodeRegistrationStore
 {
+    /**
+     * Resolves the verified connection used to check the Engine's storage.
+     * @param nodeId - Registered Node that identifies the Engine.
+     * @returns The bound target, when the connection is verified.
+     */
+    engineStorageTarget(nodeId: string): Promise<(RuntimeFactsRequest & {
+        /** Selects the installed provider's native fact reader. */
+        backendKind: AdminNodeView["backendKind"];
+        /** The native Engine addressed by its installed runtime. */
+        nativeEngineId: string;
+    }) | undefined>;
+
+    /**
+     * Stores the current Engine storage for admission of new Tickets.
+     * @param target - Verified runtime identity and connection used for the probe.
+     * @param change - Storage location and expected previous revision.
+     * @param actor - Administrator making the change.
+     * @param requestId - Request identity used in the audit record.
+     * @returns The effective revision.
+     */
+    configureEngineStorage(target: RuntimeFactsRequest, change: VerifiedEngineStorageUpdate,
+        actor: string, requestId: string): Promise<EngineStorageRevision>;
     /**
      * Lists all registered Nodes with freshness-checked health and capabilities.
      * @returns Current node views.

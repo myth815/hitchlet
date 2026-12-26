@@ -66,6 +66,7 @@ import {
   activeTicketAvailable,
   frozenProfilesAvailable,
 } from "./placement-conditions.js";
+import { engineStorageConfigured } from "../inventory/engine-storage-sql.js";
 const imageCacheAvailable =
   "NOT EXISTS(SELECT 1 FROM image_caches ev JOIN image_artifacts ea ON ea.id=ev.image_artifact_id JOIN image_artifacts target ON target.id=? AND target.content_digest=ea.content_digest WHERE ev.node_id=? AND ev.observed_state='evicting')";
 
@@ -457,7 +458,7 @@ export class SQLiteTicketStore
     nodeIds?: readonly string[],
   ): Promise<readonly DirectoryAdmissionFact[]> {
     const rows: Row[] = await this.storage.all<Row>(
-      `SELECT n.id,n.machine_id,n.backend_kind,m.site_id,a.architecture FROM nodes n JOIN machines m ON m.id=n.machine_id JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' WHERE n.admission IN ('enabled','draining') AND m.admission IN ('enabled','draining') AND m.source='local' ${nodeIds ? `AND n.id IN (${nodeIds.map(() => "?").join(",")})` : ""}`,
+      `SELECT n.id,n.machine_id,n.backend_kind,m.site_id,a.architecture,ri.engine_storage_json FROM nodes n JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN machines m ON m.id=n.machine_id JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' WHERE n.admission IN ('enabled','draining') AND m.admission IN ('enabled','draining') AND m.source='local' AND ${engineStorageConfigured("n", "ri")} ${nodeIds ? `AND n.id IN (${nodeIds.map(() => "?").join(",")})` : ""}`,
       [versionId, ...(nodeIds ?? [])],
     );
     return rows.map(projectDirectoryEntry);
@@ -525,7 +526,7 @@ export class SQLiteTicketStore
     const statements: readonly Statement[] = [
       {
         kind: "run",
-        sql: "INSERT INTO tickets(id,consumer_id,phase,image_version_id,network_profile_revision_id,request_json,request_hash,accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,client_ref,version,created_at_ms,updated_at_ms,queue_deadline_ms,scheduling_reason_json) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE COALESCE((SELECT count(*) FROM tickets WHERE consumer_id=? AND phase=?) < ?, 1) AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=? AND c.version=? AND c.status='active' AND c.quota_json=?) AND EXISTS(SELECT 1 FROM image_versions v JOIN images i ON i.id=v.image_id WHERE v.id=? AND v.status='published' AND i.status='active' AND (i.owner_consumer_id IS NULL OR i.owner_consumer_id=?)) AND EXISTS(SELECT 1 FROM network_profiles p WHERE p.id=? AND p.current_revision_id=? AND p.status='active') AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=?) AND ?=(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1)",
+        sql: "INSERT INTO tickets(id,consumer_id,phase,image_version_id,network_profile_revision_id,request_json,request_hash,accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,client_ref,version,created_at_ms,updated_at_ms,queue_deadline_ms,scheduling_reason_json) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE COALESCE((SELECT count(*) FROM tickets WHERE consumer_id=? AND phase=?) < ?, 1) AND EXISTS(SELECT 1 FROM consumers c WHERE c.id=? AND c.version=? AND c.status='active' AND c.quota_json=?) AND EXISTS(SELECT 1 FROM image_versions v JOIN images i ON i.id=v.image_id WHERE v.id=? AND v.status='published' AND i.status='active' AND (i.owner_consumer_id IS NULL OR i.owner_consumer_id=?)) AND EXISTS(SELECT 1 FROM network_profiles p WHERE p.id=? AND p.current_revision_id=? AND p.status='active') AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=?) AND ?=(SELECT id FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1) AND NOT EXISTS(SELECT 1 FROM json_each(?, '$.engineStorage') s WHERE NOT EXISTS(SELECT 1 FROM nodes n JOIN runtime_identities ri ON ri.id=n.runtime_identity_id WHERE n.id=s.key AND json_extract(ri.engine_storage_json,'$.revisionId')=json_extract(s.value,'$.revisionId')))",
         params: [
           ticketId,
           input.consumerId,
@@ -556,6 +557,7 @@ export class SQLiteTicketStore
           input.networkRevisionId,
           input.networkRevisionId,
           input.denyRevisionId,
+          input.frozenJson,
         ],
         expectChanges: 1,
       },
@@ -635,7 +637,10 @@ export class SQLiteTicketStore
       p.version AS pool_version,p.parent_allocation_id,p.total_cpu_millis,p.total_memory_mib,p.total_scratch_mib,p.system_cpu_millis,p.system_memory_mib,p.system_scratch_mib,a.id AS artifact_id,a.architecture,a.guest_os,a.environment_kind,a.requirements_json,a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib,a.access_recipe_json,pcr.id AS connection_revision_id
       FROM nodes n JOIN machines m ON m.id=n.machine_id LEFT JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id LEFT JOIN provider_connection_revisions pcr ON pcr.id=pc.current_revision_id AND pcr.verified_runtime_identity_id=n.runtime_identity_id JOIN capacity_pools p ON p.id=n.pool_id LEFT JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' AND a.environment_kind=? AND (? IS NULL OR a.guest_os=?) AND a.architecture IN (${query.architectures.map(() => "?").join(",")}) WHERE m.source='local' AND n.backend_kind IN (${query.providers.map(() => "?").join(",")}) AND m.site_id IN (${query.siteIds.map(() => "?").join(",")}) AND n.id IN (${query.nodeIds.map(() => "?").join(",")}) AND m.id IN (${query.machineIds.map(() => "?").join(",")})
       AND (?<>'vm' OR NOT EXISTS(SELECT 1 FROM pools_with_vm_ancestor guest WHERE guest.id=p.id))
-      ORDER BY n.id,a.architecture`,
+      ORDER BY EXISTS(SELECT 1 FROM image_caches cache WHERE cache.node_id=n.id
+        AND cache.image_artifact_id=a.id AND cache.desired_state='present'
+        AND cache.observed_state='ready' AND cache.digest_verified_at_ms IS NOT NULL) DESC,
+        n.id,a.architecture`,
       [
         query.imageVersion,
         query.kind,

@@ -20,6 +20,8 @@ export type EngineInventoryNode =
     readonly name: string;
     /** Native daemon identity or native Runtime namespace. */
     readonly nativeId: string;
+    /** Current storage selection shared by Nodes of the same Engine. */
+    readonly storage?: MachineEngineInstance["nodes"][number]["storage"];
     /** Stable execution scope from the ledger. */
     readonly runtimeId: string;
     /** Backend for the execution scope. */
@@ -94,7 +96,7 @@ export function projectMachineEngines(facts: EngineInventoryFacts): MachineEngin
         {
             continue;
         }
-        const linked: MachineEngineInstance["nodes"] = [...(before?.nodes ?? []), { id: node.id, name: node.name, active: node.enabled }];
+        const linked: MachineEngineInstance["nodes"] = [...(before?.nodes ?? []), { id: node.id, name: node.name, active: node.enabled, runtimeId: node.runtimeId, storage: node.storage ?? null }];
         const active: boolean = node.enabled || before?.state === "managed" || before?.state === "attached";
         const removed: boolean = node.retirement?.disposition === "removed";
         const discovered: boolean = !removed && before?.state === "discovered";

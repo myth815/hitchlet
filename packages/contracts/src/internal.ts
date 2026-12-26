@@ -41,3 +41,4 @@ export type { ImageValidationCleanupTransition } from "./image-validation-cleanu
 export type { TicketDelegationOutcome } from "./ticket-delegation.js";
 
 export { memoryExpansionEvidenceSchema } from "./lease-memory.js";
+export * from "./runtime-engine-workspace.js";

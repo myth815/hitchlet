@@ -239,6 +239,7 @@ export interface StorageAdmissionFacts {
 
 /** Authorized image-to-node directory entry. */
 export interface DirectoryAdmissionFact {
+  readonly engineStorage?: import("./engine-storage.js").EngineStorageRevision;
   readonly nodeId: string;
   readonly machineId: string;
   readonly siteId: string;

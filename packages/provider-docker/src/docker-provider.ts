@@ -24,6 +24,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { probeSsh } from "@hitchlet/provider-ssh";
 import type {
   RuntimeStorageRequest,
+  RuntimeEngineWorkspaceRequest,
+  RuntimeEngineWorkspaceResult,
   RuntimeStorageResult,
   RuntimeNetworkCommand,
   RuntimeNetworkPlan,
@@ -31,6 +33,7 @@ import type {
 } from "@hitchlet/contracts/internal";
 import {
   RuntimeToolPackKind,
+  engineWorkspaceDirectory,
   memoryExpansionEvidenceSchema,
   runtimeMemberLinkSchema,
   runtimeToolRoot,
@@ -100,6 +103,10 @@ type RuntimeAccess = Readonly<{
   userlandProxy: boolean;
   managementDenyRules: ProvisionPlan["resolved"]["network"]["managementDenyRules"];
   runtimeNetwork: RuntimeNetworkPort;
+  engineWorkspace?: (
+    request: RuntimeEngineWorkspaceRequest,
+    signal?: AbortSignal,
+  ) => Promise<RuntimeEngineWorkspaceResult>;
   storageFacts?: (
     request: RuntimeStorageRequest,
     signal?: AbortSignal,
@@ -185,6 +192,7 @@ export class DockerEngineProvider implements ExecutionPort {
   private async readMounts(
     plan: ProvisionPlan,
     runtime: RuntimeAccess,
+    checkEngineStorage = false,
   ): Promise<ProvisionPlan["resolved"]["mounts"]> {
     if (!runtime.storageFacts)
       throw new Error("Runtime Agent storage facts unavailable");
@@ -208,6 +216,15 @@ export class DockerEngineProvider implements ExecutionPort {
       },
       plan.observationClaim?.signal,
     );
+    if (checkEngineStorage && plan.engineStorage) {
+      if (
+        facts.imageStore.root.replace(/\/+$/, "") !==
+        plan.engineStorage.path.replace(/\/+$/, "")
+      )
+        throw new Error("engine_storage_root_changed");
+      if (facts.imageStore.availableMiB < plan.resources.request.scratchMiB)
+        throw new Error("engine_storage_capacity_unavailable");
+    }
     return plan.resolved.mounts.map((m) => {
       const found = facts.mounts.find((f) => f.grantId === m.grantId);
       if (!found) throw new Error("Incomplete mount facts");
@@ -217,11 +234,36 @@ export class DockerEngineProvider implements ExecutionPort {
   private async assertMounts(
     plan: ProvisionPlan,
     runtime?: RuntimeAccess,
+    checkEngineStorage = false,
   ): Promise<void> {
-    if (!plan.resolved.mounts.length) return;
-    const fresh = await (runtime
-      ? this.readMounts(plan, runtime)
-      : this.resolveMounts(plan));
+    if (checkEngineStorage && plan.engineStorage?.backingId) {
+      const access = runtime ?? (await this.runtime(plan, true));
+      const storage = plan.engineStorage;
+      const result = await this.engineWorkspace(
+        access,
+        {
+          ...this.workspaceRequest(plan, access),
+          action: "probe",
+          location: { kind: storage.kind, path: storage.path },
+        },
+        plan.observationClaim?.signal,
+      );
+      if (
+        result.action !== "probe" ||
+        result.location.backingId !== storage.backingId
+      )
+        throw new Error("engine_storage_backing_changed");
+      if (result.availableMiB < plan.resources.request.scratchMiB)
+        throw new Error("engine_storage_capacity_unavailable");
+    }
+    const verifyImageStore =
+      checkEngineStorage && plan.engineStorage && !plan.engineStorage.backingId;
+    if (!plan.resolved.mounts.length && !verifyImageStore) return;
+    const fresh = await this.readMounts(
+      plan,
+      runtime ?? (await this.runtime(plan, true)),
+      Boolean(verifyImageStore),
+    );
     if (
       fresh.some((mount, index) => {
         const frozen = plan.resolved.mounts[index]!;
@@ -232,6 +274,88 @@ export class DockerEngineProvider implements ExecutionPort {
       })
     )
       throw new FrozenStorageSourceChangedError();
+  }
+
+  private workspaceRequest(plan: ProvisionPlan, runtime: RuntimeAccess) {
+    return {
+      requestId: randomUUID(),
+      installationId: plan.identity.installationId,
+      runtimeIdentityId: plan.identity.runtimeIdentityId,
+      nativeEngineId: runtime.engineId,
+    };
+  }
+
+  private engineWorkspace(
+    runtime: RuntimeAccess,
+    request: RuntimeEngineWorkspaceRequest,
+    signal?: AbortSignal,
+  ) {
+    if (!runtime.engineWorkspace)
+      throw new Error("Runtime Engine workspace access unavailable");
+    return runtime.engineWorkspace(request, signal);
+  }
+
+  private async workspaceAction(
+    plan: ProvisionPlan,
+    runtime: RuntimeAccess,
+    action: "inspect" | "prepare" | "remove",
+    name: string,
+  ) {
+    const storage = plan.engineStorage;
+    if (!storage?.backingId) return false;
+    const result = await this.engineWorkspace(
+      runtime,
+      {
+        ...this.workspaceRequest(plan, runtime),
+        action,
+        storage: { ...storage, backingId: storage.backingId },
+        owner: {
+          name,
+          allocationId: plan.identity.allocationId,
+          generation: plan.identity.generation,
+          contractHash: plan.resolved.contractHash,
+        },
+      },
+      plan.cleanupAuthorization?.liveClaim?.signal ??
+        plan.observationClaim?.signal,
+    );
+    if (
+      result.action === "probe" ||
+      (action === "prepare" && !result.present) ||
+      (action === "remove" && result.present)
+    )
+      throw new Error("Runtime Engine workspace action was not confirmed");
+    return result.present;
+  }
+
+  private workspaceVolumeOptions(plan: ProvisionPlan, name: string) {
+    const storage = plan.engineStorage;
+    if (!storage?.backingId) return undefined;
+    return {
+      type: "none",
+      o: "bind",
+      device: engineWorkspaceDirectory(
+        storage.path,
+        plan.identity.runtimeIdentityId,
+        name,
+      ),
+    };
+  }
+
+  private workspaceVolumeMatches(
+    plan: ProvisionPlan,
+    name: string,
+    volume: Json,
+  ): boolean {
+    const options = this.workspaceVolumeOptions(plan, name);
+    if (!options) return true;
+    const actual = record(volume.Options);
+    return (
+      volume.Driver === "local" &&
+      actual.type === options.type &&
+      actual.o === options.o &&
+      actual.device === options.device
+    );
   }
 
   private async observeMountIntegrity(
@@ -424,22 +548,7 @@ export class DockerEngineProvider implements ExecutionPort {
   ): Promise<readonly OwnedResource[]> {
     assertDockerRecipe(plan);
     if (plan.containerGroup) return this.createGroup(plan, journal);
-    await this.assertMounts(plan);
-    await journal.assertActive?.();
     const runtime = await this.runtime(plan, true);
-    const sshAccess =
-      plan.accessProtocol === "ssh"
-        ? await this.accessMaterials.getOrCreate(plan.identity.allocationId)
-        : undefined;
-    const vncAccess =
-      plan.accessProtocol === "vnc"
-        ? await this.vncAccess(plan.identity.allocationId)
-        : undefined;
-    const accessFile = sshAccess
-      ? { name: "authorized_keys", value: sshAccess.publicKey }
-      : vncAccess
-        ? { name: "vnc-password", value: vncAccess.password }
-        : undefined;
     const name = resourceName(plan);
     const labels = ownershipLabels(plan);
     const prior = await this.inspectWithRuntime(plan, runtime);
@@ -457,7 +566,21 @@ export class DockerEngineProvider implements ExecutionPort {
     const priorContainer = priorObjects.find(
       (item) => item.kind === "container",
     );
+    await this.assertMounts(plan, runtime, !priorContainer);
     await journal.assertActive?.();
+    const sshAccess =
+      plan.accessProtocol === "ssh"
+        ? await this.accessMaterials.getOrCreate(plan.identity.allocationId)
+        : undefined;
+    const vncAccess =
+      plan.accessProtocol === "vnc"
+        ? await this.vncAccess(plan.identity.allocationId)
+        : undefined;
+    const accessFile = sshAccess
+      ? { name: "authorized_keys", value: sshAccess.publicKey }
+      : vncAccess
+        ? { name: "vnc-password", value: vncAccess.password }
+        : undefined;
     const network = priorNetwork
       ? { Id: priorNetwork.id }
       : await this.createNative(
@@ -498,21 +621,25 @@ export class DockerEngineProvider implements ExecutionPort {
     await journal.recordCreated(networkResource);
 
     await journal.assertActive?.();
-    const volume = priorVolume
-      ? { Name: priorVolume.id }
-      : await this.createNative(
-          plan,
-          journal,
-          runtime,
-          "volume",
-          `${name}-workspace`,
-          "volumes/create",
-          {
-            Name: `${name}-workspace`,
-            Driver: "local",
-            Labels: labels,
-          },
-        );
+    const workspaceName = name + "-workspace";
+    const volumeOptions = this.workspaceVolumeOptions(plan, workspaceName);
+    const volume =
+      priorVolume && !priorVolume.details?.backingOnly
+        ? { Name: priorVolume.id }
+        : await this.createNative(
+            plan,
+            journal,
+            runtime,
+            "volume",
+            workspaceName,
+            "volumes/create",
+            {
+              Name: workspaceName,
+              Driver: "local",
+              Labels: labels,
+              ...(volumeOptions ? { DriverOpts: volumeOptions } : {}),
+            },
+          );
     const volumeName = requiredString(volume.Name, "Docker workspace volume");
     const volumeReadback = await this.request(
       runtime,
@@ -520,12 +647,15 @@ export class DockerEngineProvider implements ExecutionPort {
       `volumes/${encodeURIComponent(volumeName)}`,
     );
     if (
-      volumeReadback.Name !== `${name}-workspace` ||
+      volumeReadback.Name !== workspaceName ||
+      !this.workspaceVolumeMatches(plan, workspaceName, volumeReadback) ||
       !matchesOwnership(record(volumeReadback.Labels), plan)
     )
       throw new Error(
         "Created Docker volume does not match its frozen owner and name",
       );
+    if (!priorContainer)
+      await this.workspaceAction(plan, runtime, "prepare", volumeName);
     const volumeResource = this.owned(plan, volumeName, "volume", {
       temporary: true,
     });
@@ -840,8 +970,6 @@ export class DockerEngineProvider implements ExecutionPort {
     journal: ResourceJournal,
   ): Promise<readonly OwnedResource[]> {
     const members = containerMembers(plan);
-    await this.assertMounts(plan);
-    await journal.assertActive?.();
     const runtime = await this.runtime(plan, true),
       name = resourceName(plan),
       labels = ownershipLabels(plan);
@@ -850,6 +978,11 @@ export class DockerEngineProvider implements ExecutionPort {
       throw new Error("Cannot resume group with unknown ownership");
     const objects = prior.presence === "present" ? prior.evidence.objects : [];
     this.assertRestartResources(plan, journal, objects);
+    const existingContainers = objects.filter(
+      (object) => object.kind === "container",
+    ).length;
+    await this.assertMounts(plan, runtime, existingContainers < members.length);
+    await journal.assertActive?.();
     const priorNetwork = objects.find((o) => o.kind === "network_policy");
     const createdNetwork = priorNetwork
       ? { Id: priorNetwork.id }
@@ -897,7 +1030,13 @@ export class DockerEngineProvider implements ExecutionPort {
         target: plan.containerGroup!.gateway.stateMountPath,
       },
     ]) {
-      if (!objects.some((o) => o.kind === "volume" && o.id === v.name))
+      const volumeOptions = this.workspaceVolumeOptions(plan, v.name);
+      if (
+        !objects.some(
+          (o) =>
+            o.kind === "volume" && o.id === v.name && !o.details?.backingOnly,
+        )
+      )
         await this.createNative(
           plan,
           journal,
@@ -909,6 +1048,7 @@ export class DockerEngineProvider implements ExecutionPort {
             Name: v.name,
             Driver: "local",
             Labels: { ...labels, "io.hitchlet.member": v.memberName },
+            ...(volumeOptions ? { DriverOpts: volumeOptions } : {}),
           },
           v.memberName === "gateway" ? "volume_gateway" : undefined,
         );
@@ -919,10 +1059,13 @@ export class DockerEngineProvider implements ExecutionPort {
       );
       if (
         volume.Name !== v.name ||
+        !this.workspaceVolumeMatches(plan, v.name, volume) ||
         !matchesOwnership(record(volume.Labels), plan) ||
         record(volume.Labels)["io.hitchlet.member"] !== v.memberName
       )
         throw new Error("Group volume ownership differs");
+      if (existingContainers < members.length)
+        await this.workspaceAction(plan, runtime, "prepare", v.name);
       await journal.recordCreated(
         this.owned(plan, v.name, "volume", {
           temporary: true,
@@ -1592,6 +1735,11 @@ export class DockerEngineProvider implements ExecutionPort {
           );
           if (
             volumeDetail.Name !== expectedVolumeName ||
+            !this.workspaceVolumeMatches(
+              plan,
+              expectedVolumeName,
+              volumeDetail,
+            ) ||
             !matchesOwnership(record(volumeDetail.Labels), plan) ||
             (plan.containerGroup !== undefined &&
               record(volumeDetail.Labels)["io.hitchlet.member"] !==
@@ -1616,6 +1764,38 @@ export class DockerEngineProvider implements ExecutionPort {
               },
             ),
           );
+        }
+      }
+      if (plan.engineStorage?.backingId) {
+        const paths = plan.containerGroup
+          ? ["workspace", "gateway-state"]
+          : ["workspace"];
+        for (const part of paths) {
+          const name = resourceName(plan) + "-" + part;
+          const present = await this.workspaceAction(
+            plan,
+            runtime,
+            "inspect",
+            name,
+          );
+          const volume = owned.find(
+            (item) => item.kind === "volume" && item.id === name,
+          );
+          if (
+            volume &&
+            !present &&
+            owned.some((item) => item.kind === "container")
+          )
+            return { presence: "unknown", reason: "inventory_incomplete" };
+          // An interrupted cleanup can leave the directory after the Docker
+          // volume has gone. The exact owner remains in the normal inventory.
+          if (present && !volume)
+            owned.push(
+              this.owned(plan, name, "volume", {
+                temporary: true,
+                backingOnly: true,
+              }),
+            );
         }
       }
       if (owned.length === 0) {
@@ -2267,7 +2447,7 @@ export class DockerEngineProvider implements ExecutionPort {
         undefined,
         [404],
       );
-    else if (resource.kind === "volume")
+    else if (resource.kind === "volume") {
       await this.request(
         runtime,
         "DELETE",
@@ -2275,7 +2455,8 @@ export class DockerEngineProvider implements ExecutionPort {
         undefined,
         [404],
       );
-    else if (resource.kind === "network_policy") {
+      await this.workspaceAction(plan, runtime, "remove", resource.id);
+    } else if (resource.kind === "network_policy") {
       const ownedContainers =
         inspection.presence === "present"
           ? inspection.evidence.objects.filter(

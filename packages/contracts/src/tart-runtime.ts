@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { EngineStorageRevisionSchema } from "./engine-storage.js";
 import { tartNetworkPlanSchema } from "./tart-network.js";
 import {
   vmAllocationIdentitySchema,
@@ -89,6 +90,9 @@ export const tartGuestBootstrapReceiptSchema = z.discriminatedUnion("status", [
 export const tartReconcileRequestSchema = z
   .object({
     identity: tartAllocationIdentitySchema,
+    engineStorage: EngineStorageRevisionSchema.extend({
+      requiredMiB: z.number().int().nonnegative().safe(),
+    }).optional(),
     template: tartLocalTemplateRefSchema,
     resources: tartResourceSpecSchema,
     network: tartNetworkPlanSchema,

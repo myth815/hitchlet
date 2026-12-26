@@ -1628,6 +1628,15 @@ export function openApiDocument() {
           AdminSchemas.NodeReceiptSchema,
         ),
       },
+      "/v1/nodes/{nodeId}/engine-storage": {
+        put: adminOperation(
+          "Select the verified native Engine storage for newly accepted tickets",
+          "200",
+          AdminSchemas.EngineStorageUpdateSchema,
+          AdminSchemas.EngineStorageRevisionSchema,
+          [pathId("nodeId")],
+        ),
+      },
       "/v1/nodes/{nodeId}/runtime-config": {
         put: adminOperation(
           "Register Runtime Agent and fixed network/access configuration",

@@ -11,9 +11,10 @@ for the worker to close SQLite and release that lock.
 The build copies this one file into `dist`. The worker initializes it in one
 immediate transaction only when the database has no schema objects; a failure
 rolls the whole initialization back. Reopening a current ledger leaves it
-untouched. `PRAGMA user_version = 1` is the single schema version fact.
-Unknown or older non-empty structures fail closed without being overwritten or
-upgraded.
+untouched. `PRAGMA user_version = 2` identifies the current schema. A version 1
+Hitchlet ledger gains one nullable Engine storage selection column in an atomic
+upgrade. Existing Tickets and leases retain their original records. Unknown
+non-empty structures fail closed.
 
 The API offers parameterized `run`, `get`, `all`, and `batchTransaction` calls.
 Each batch entry declares `run`, `get`, or `all`; entries are data, not callbacks.
