@@ -6,11 +6,13 @@ export type HyperVGuestBootstrapPort = Readonly<{
   inspect(
     request: HyperVGuestBootstrapRequest,
     deadlineMs: number,
+    standbyHostKeyFingerprint?: string,
   ): Promise<unknown>;
   apply(
     request: HyperVGuestBootstrapRequest,
     deadlineMs: number,
     expectedHostKeyFingerprint?: string,
+    standbyHostKeyFingerprint?: string,
   ): Promise<unknown>;
 }>;
 export function hyperVPublicKeyFingerprint(key: string): string {

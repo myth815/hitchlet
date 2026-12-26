@@ -23,6 +23,7 @@ export type HyperVGuestCommand =
       firstBoot?: true;
       budgetMs: number;
       expectedHostKeyFingerprint?: string;
+      standbyHostKeyFingerprint?: string;
     }>
   | Readonly<{
       mode: "interactive.inspect" | "interactive.apply";
@@ -66,6 +67,7 @@ export function createPowerShellDirectBootstrap(options: {
     raw: HyperVGuestBootstrapRequest,
     deadlineMs: number,
     expectedHostKeyFingerprint?: string,
+    standbyHostKeyFingerprint?: string,
   ) {
     const request = hyperVGuestBootstrapRequestSchema.parse(raw);
     if (request.guestOs !== "windows" || request.architecture !== "amd64")
@@ -75,6 +77,16 @@ export function createPowerShellDirectBootstrap(options: {
       request.clientPublicKeyFingerprint
     )
       throw Error("Guest bootstrap client key mismatch");
+    if (
+      standbyHostKeyFingerprint !== undefined &&
+      (typeof options.credentialFile !== "function" ||
+        request.identity.purpose !== "tenant" ||
+        request.account !== "workspace" ||
+        request.toolDisk ||
+        expectedHostKeyFingerprint !== undefined ||
+        !/^SHA256:[A-Za-z0-9+/]{43}$/.test(standbyHostKeyFingerprint))
+    )
+      throw Error("Guest standby bootstrap identity mismatch");
     // The guest accepts at most 30 seconds per PowerShell Direct command.
     const budgetMs = Math.min(30_000, Math.floor(deadlineMs - now()));
     if (!Number.isSafeInteger(budgetMs) || budgetMs < 1)
@@ -89,6 +101,7 @@ export function createPowerShellDirectBootstrap(options: {
           : {}),
         budgetMs,
         ...(expectedHostKeyFingerprint ? { expectedHostKeyFingerprint } : {}),
+        ...(standbyHostKeyFingerprint ? { standbyHostKeyFingerprint } : {}),
       }),
     );
     if (now() >= deadlineMs) throw Error("Guest bootstrap deadline expired");
@@ -101,20 +114,39 @@ export function createPowerShellDirectBootstrap(options: {
         )
           throw Error("Guest bootstrap receipt identity mismatch");
       }
+      const pinnedHost =
+        expectedHostKeyFingerprint ?? standbyHostKeyFingerprint;
       if (
         hyperVPublicKeyFingerprint(result.hostPublicKey) !==
           result.hostKeyFingerprint ||
-        (expectedHostKeyFingerprint !== undefined &&
-          result.hostKeyFingerprint !== expectedHostKeyFingerprint)
+        (pinnedHost !== undefined && result.hostKeyFingerprint !== pinnedHost)
       )
         throw Error("Guest bootstrap host key mismatch");
     }
     return result;
   }
   return {
-    inspect: (request, deadline) => action("inspect", request, deadline),
-    apply: (request, deadline, expectedHostKeyFingerprint) =>
-      action("apply", request, deadline, expectedHostKeyFingerprint),
+    inspect: (request, deadline, standbyHostKeyFingerprint) =>
+      action(
+        "inspect",
+        request,
+        deadline,
+        undefined,
+        standbyHostKeyFingerprint,
+      ),
+    apply: (
+      request,
+      deadline,
+      expectedHostKeyFingerprint,
+      standbyHostKeyFingerprint,
+    ) =>
+      action(
+        "apply",
+        request,
+        deadline,
+        expectedHostKeyFingerprint,
+        standbyHostKeyFingerprint,
+      ),
   };
 }
 

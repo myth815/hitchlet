@@ -1,4 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import type { HyperVGuestBootstrapRequest } from "@hitchlet/contracts/internal";
 import {
@@ -159,6 +161,35 @@ describe("fixed Windows PowerShell Direct channel (controlled runner, no Windows
       channel.apply(request, 5000, hyperVPublicKeyFingerprint(publicKey())),
     ).rejects.toThrow("host key mismatch");
   });
+  it("pins a prepared slot's host key only for its claimed managed workspace", async () => {
+    const { request, receipt } = fixture();
+    const run = vi.fn(async () => receipt);
+    const channel = createPowerShellDirectBootstrap({
+      credentialFile: () => "/guest.xml",
+      run,
+      now: () => 1000,
+    });
+    const pin = receipt.hostKeyFingerprint;
+    expect(await channel.inspect(request, 5000, pin)).toEqual(receipt);
+    expect(await channel.apply(request, 5000, undefined, pin)).toEqual(receipt);
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      mode: "inspect",
+      standbyHostKeyFingerprint: pin,
+      firstBoot: true,
+    });
+    await expect(
+      channel.apply(
+        request,
+        5000,
+        undefined,
+        hyperVPublicKeyFingerprint(publicKey()),
+      ),
+    ).rejects.toThrow("host key mismatch");
+    await expect(
+      channel.apply({ ...request, account: "admin" }, 5000, undefined, pin),
+    ).rejects.toThrow("standby bootstrap identity mismatch");
+    expect(run).toHaveBeenCalledTimes(3);
+  });
   it("rejects mismatched host key proof and late results", async () => {
     const { request, receipt } = fixture();
     await expect(
@@ -202,6 +233,38 @@ describe("fixed Windows PowerShell Direct channel (controlled runner, no Windows
       createPowerShellDirectBootstrap({ credentialFile: "relative" }),
     ).toThrow("Absolute");
   });
+});
+
+it("prepares an empty SSH endpoint and binds one tenant through the Windows guest script", (context) => {
+  const program = process.platform === "win32" ? "powershell.exe" : "pwsh";
+  if (
+    spawnSync(program, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+      .error
+  )
+    return context.skip();
+  const { request, receipt } = fixture();
+  const result = spawnSync(
+    program,
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-File",
+      fileURLToPath(
+        new URL("./fixtures/hyperv-guest-standby.ps1", import.meta.url),
+      ),
+      "-Asset",
+      fileURLToPath(
+        new URL("../src/drivers/hyperv-windows-guest.ps1", import.meta.url),
+      ),
+    ],
+    {
+      input: JSON.stringify({ request, hostPublicKey: receipt.hostPublicKey }),
+      encoding: "utf8",
+      timeout: 10_000,
+    },
+  );
+  expect(result.status, String(result.stderr)).toBe(0);
+  expect(result.stdout.trim()).toBe("guest standby verified");
 });
 
 it("interactive channel uses only the existing credential reference and strips material on inspection", async () => {

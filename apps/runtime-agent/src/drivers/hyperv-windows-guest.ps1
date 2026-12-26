@@ -1,10 +1,11 @@
-param([string]$Mode, [string]$PublicRequestJson, [int]$BudgetMs, [string]$ToolImage, [string]$ExpectedHostKeyFingerprint, [bool]$FirstBoot)
+param([string]$Mode, [string]$PublicRequestJson, [int]$BudgetMs, [string]$ToolImage, [string]$ExpectedHostKeyFingerprint, [bool]$FirstBoot, [string]$StandbyHostKeyFingerprint)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $r = $PublicRequestJson | ConvertFrom-Json
-if ($Mode -notin @('inspect','apply') -or $r.guestOs -ne 'windows' -or $r.architecture -ne 'amd64' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'guest_platform_invalid' }
+if ($Mode -notin @('inspect','apply','standby') -or $r.guestOs -ne 'windows' -or $r.architecture -ne 'amd64' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'guest_platform_invalid' }
 if ($r.account -notmatch '^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$' -or $BudgetMs -lt 1 -or $BudgetMs -gt 30000) { throw 'guest_request_invalid' }
+if (($Mode -eq 'standby' -or $StandbyHostKeyFingerprint) -and (!$FirstBoot -or $r.account -cne 'workspace' -or $r.toolDisk -or $ExpectedHostKeyFingerprint)) { throw 'guest_standby_request_invalid' }
 $root = Join-Path $env:ProgramData 'Hitchlet'
 $config = Join-Path $root 'sshd_config'
 $stateFile = Join-Path $root 'bootstrap-state.json'
@@ -19,8 +20,14 @@ function Fingerprint([string]$key) {
     $blob = [Convert]::FromBase64String($parts[1])
     return 'SHA256:' + [Convert]::ToBase64String($sha.ComputeHash($blob)).TrimEnd('=')
 }
-if ((Fingerprint $r.clientPublicKey) -cne $r.clientPublicKeyFingerprint) { throw 'guest_client_key_mismatch' }
-$requestHash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($PublicRequestJson))).Replace('-','').ToLowerInvariant()
+function HashBytes([byte[]]$bytes) {
+    return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()
+}
+$requestHash = $null
+if ($Mode -ne 'standby') {
+    if ((Fingerprint $r.clientPublicKey) -cne $r.clientPublicKeyFingerprint) { throw 'guest_client_key_mismatch' }
+    $requestHash = HashBytes ([Text.Encoding]::UTF8.GetBytes($PublicRequestJson))
+}
 $service = Get-CimInstance Win32_Service -Filter "Name='sshd'"
 $expectedServicePath = '"' + $sshd + '" -f "' + $config + '"'
 # Template prepares this dedicated SSH service/account once. No installer,
@@ -52,6 +59,72 @@ function WriteState($state) {
     # Windows PowerShell 5.1 binds $null to an empty string for this .NET string argument.
     if (Test-Path -LiteralPath $stateFile) { [IO.File]::Replace($temporary,$stateFile,[NullString]::Value) }
     else { [IO.File]::Move($temporary,$stateFile) }
+}
+function InitializeJournal($state) {
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+    PrivateAcl $root $true
+    WriteState $state
+}
+function SetupComplete {
+    return (Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' -Name ImageState) -eq 'IMAGE_STATE_COMPLETE'
+}
+function ClearSetupAnswer {
+    foreach ($file in 'Panther\Unattend\Unattend.xml','Panther\Unattend.xml') {
+        $answer = Join-Path $env:SystemRoot $file
+        if (Test-Path -LiteralPath $answer) { Remove-Item -LiteralPath $answer -Force }
+    }
+}
+function KeyFileText([string]$key) {
+    if (!$key) { return '' }
+    return $key.Trim() + [Environment]::NewLine
+}
+function BindStandbyClientKey([string]$key) {
+    $temporary = Join-Path $root ('key-' + [Guid]::NewGuid().ToString() + '.tmp')
+    try {
+        [IO.File]::WriteAllText($temporary, (KeyFileText $key), [Text.Encoding]::ASCII)
+        # Replace in the same directory, preserving the preconfigured authorization ACL.
+        [IO.File]::Replace($temporary,$authorized,[NullString]::Value)
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+    }
+}
+function ConfigureSsh($state, [string]$key) {
+    & $keygen -t ed25519 -N '""' -f $hostKey -q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'guest_host_key_generation_failed' }
+    PrivateAcl $hostKey $false
+    [IO.File]::WriteAllText($authorized, (KeyFileText $key), [Text.Encoding]::ASCII)
+    PrivateAcl $authorized $false
+    $acl = Get-Acl -LiteralPath $authorized
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($account.SID,'Read','Allow')))
+    Set-Acl -LiteralPath $authorized -AclObject $acl
+    $settings = @("Port 22", "ListenAddress 0.0.0.0", "HostKey `"$hostKey`"", "AuthorizedKeysFile `"$authorized`"", "AllowUsers $($r.account)", "PubkeyAuthentication yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "AllowTcpForwarding no", "PermitTunnel no", "Subsystem sftp internal-sftp")
+    if ($Mode -eq 'standby') { $settings += 'AuthenticationMethods publickey' }
+    $settings | Set-Content -LiteralPath $config -Encoding Ascii
+    PrivateAcl $config $false
+    & $sshd -t -f $config
+    if ($LASTEXITCODE -ne 0) { throw 'guest_sshd_config_invalid' }
+    $state.configHash = HashBytes ([IO.File]::ReadAllBytes($config))
+    $state.hostKeyFingerprint = Fingerprint ((Get-Content -LiteralPath ($hostKey+'.pub') -Raw).Trim())
+    WriteState $state
+    Set-Service -Name sshd -StartupType Automatic
+    Start-Service -Name sshd
+}
+function ReadSetupAssets($state) {
+    if (!(Test-Path -LiteralPath ($hostKey+'.pub') -PathType Leaf) -or !(Test-Path -LiteralPath $authorized -PathType Leaf) -or !(Test-Path -LiteralPath $config -PathType Leaf)) { return $null }
+    if (!$state.configHash -or $state.configHash -cne (HashBytes ([IO.File]::ReadAllBytes($config)))) { return $null }
+    $public = (Get-Content -LiteralPath ($hostKey+'.pub') -Raw).Trim()
+    if ($state.hostKeyFingerprint -cne (Fingerprint $public)) { return $null }
+    return $public
+}
+function HasSshListener($current) {
+    if ($current.State -ne 'Running') { return $false }
+    return @(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue | Where-Object {$_.OwningProcess -eq $current.ProcessId}).Count -ne 0
+}
+function Receipt([string]$public, [string]$keyFingerprint) {
+    $receipt = [ordered]@{}
+    foreach ($property in $r.PSObject.Properties) { if ($property.Name -ne 'clientPublicKey') { $receipt[$property.Name] = $property.Value } }
+    $receipt.status='applied';$receipt.hostPublicKey=$public;$receipt.hostKeyFingerprint=$keyFingerprint;$receipt.observedAt=[DateTime]::UtcNow.ToString('o')
+    return $receipt
 }
 function Resolve-ToolVolume([bool]$configure) {
     if (!$r.toolDisk) { return }
@@ -101,32 +174,65 @@ function Resolve-ToolVolume([bool]$configure) {
 }
 function ReadApplied($state, [bool]$repairTool = $false) {
     if ($state.requestHash -cne $requestHash) { throw 'guest_bootstrap_identity_changed' }
-    if (!(Test-Path -LiteralPath ($hostKey+'.pub')) -or !(Test-Path -LiteralPath $authorized) -or !(Test-Path -LiteralPath $config)) { return $null }
-    $current = Get-CimInstance Win32_Service -Filter "Name='sshd'"
-    if ($current.State -ne 'Running') { return $null }
-    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue | Where-Object {$_.OwningProcess -eq $current.ProcessId})
-    if ($listeners.Count -eq 0 -or (Get-Content -LiteralPath $authorized -Raw).Trim() -cne $r.clientPublicKey.Trim()) { return $null }
-    $configBytes = [IO.File]::ReadAllBytes($config)
-    $configHash = [BitConverter]::ToString($sha.ComputeHash($configBytes)).Replace('-','').ToLowerInvariant()
-    if (!$state.configHash -or $state.configHash -cne $configHash) { return $null }
-    $public = (Get-Content -LiteralPath ($hostKey+'.pub') -Raw).Trim()
-    $keyFingerprint = Fingerprint $public
-    if ($state.hostKeyFingerprint -cne $keyFingerprint) { return $null }
+    $public = ReadSetupAssets $state
+    if (!$public -or ($StandbyHostKeyFingerprint -and $state.hostKeyFingerprint -cne $StandbyHostKeyFingerprint) -or
+        !(HasSshListener (Get-CimInstance Win32_Service -Filter "Name='sshd'")) -or
+        [IO.File]::ReadAllText($authorized).Trim() -cne $r.clientPublicKey.Trim()) { return $null }
+    $keyFingerprint = $state.hostKeyFingerprint
     if ($ExpectedHostKeyFingerprint) {
         if ($state.status -ne 'applied' -or $keyFingerprint -cne $ExpectedHostKeyFingerprint -or !(Test-Path -LiteralPath $hostKey -PathType Leaf)) { return $null }
         $keyFromPrivate = @(& $keygen -y -f $hostKey)
         if ($LASTEXITCODE -ne 0 -or $keyFromPrivate.Count -ne 1 -or (Fingerprint $keyFromPrivate[0]) -cne $ExpectedHostKeyFingerprint) { return $null }
     }
     Resolve-ToolVolume $repairTool
-    $receipt = [ordered]@{}
-    foreach ($property in $r.PSObject.Properties) { if ($property.Name -ne 'clientPublicKey') { $receipt[$property.Name] = $property.Value } }
-    $receipt.status='applied';$receipt.hostPublicKey=$public;$receipt.hostKeyFingerprint=$keyFingerprint;$receipt.observedAt=[DateTime]::UtcNow.ToString('o')
-    return $receipt
+    return (Receipt $public $keyFingerprint)
+}
+if ($Mode -eq 'standby') {
+    if (!(SetupComplete)) { @{status='pending'} | ConvertTo-Json -Compress; return }
+    if (!$account.Enabled -or $service.State -ne 'Stopped' -or
+        ((Test-Path -LiteralPath $root) -and @(Get-ChildItem -LiteralPath $root -Force).Count -ne 0) -or
+        @(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName -like '*\workspace').Count) {
+        @{status='used'} | ConvertTo-Json -Compress; return
+    }
+    if (@(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue).Count) { throw 'guest_ssh_port_in_use' }
+    ClearSetupAnswer
+    $state = [ordered]@{requestHash=$null;status='preparing';configHash=$null;hostKeyFingerprint=$null}
+    InitializeJournal $state
+    # A unique host key and workspace-only configuration can start with an
+    # empty authorized_keys file. No client has access until a claim binds it.
+    ConfigureSsh $state ''
+    while ($watch.ElapsedMilliseconds -lt $BudgetMs) {
+        if (HasSshListener (Get-CimInstance Win32_Service -Filter "Name='sshd'")) {
+            $state.status='standby';WriteState $state
+            @{status='prepared';hostKeyFingerprint=$state.hostKeyFingerprint} | ConvertTo-Json -Compress
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'guest_standby_ssh_start_not_confirmed'
 }
 $state = $null
 if (Test-Path -LiteralPath $stateFile) {
     try {
         $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+        if ($state.status -ceq 'standby') {
+            if (!$StandbyHostKeyFingerprint -or $StandbyHostKeyFingerprint -cne $state.hostKeyFingerprint -or $state.requestHash) { throw 'guest_standby_identity_mismatch' }
+            $public = ReadSetupAssets $state
+            if (!$public -or !(Test-Path -LiteralPath $hostKey -PathType Leaf) -or
+                (Get-Item -LiteralPath $authorized).Length -ne 0 -or !(HasSshListener $service)) {
+                @{status='unknown';reason='guest_standby_changed'} | ConvertTo-Json -Compress; return
+            }
+            if ($Mode -eq 'inspect') { @{status='not_applied'} | ConvertTo-Json -Compress; return }
+            $state.requestHash=$requestHash
+            $state.status='preparing'
+            WriteState $state
+            BindStandbyClientKey $r.clientPublicKey
+            if ([IO.File]::ReadAllText($authorized).Trim() -cne $r.clientPublicKey.Trim()) { throw 'guest_standby_key_write_failed' }
+            $state.status='applied'
+            WriteState $state
+            Receipt $public $StandbyHostKeyFingerprint | ConvertTo-Json -Depth 12 -Compress
+            return
+        }
         if ($state.status -ne 'applied') {
             # Initial bootstrap did not persist its final commit. The owner can
             # reclaim this clone; a later inspect or apply cannot finalize it.
@@ -140,46 +246,23 @@ if (Test-Path -LiteralPath $stateFile) {
     if ($applied) { $applied | ConvertTo-Json -Depth 12 -Compress; return }
     @{status='unknown';reason='guest_initialization_incomplete_or_changed'} | ConvertTo-Json -Compress; return
 }
+if ($StandbyHostKeyFingerprint) {
+    @{status='unknown';reason='guest_standby_state_missing'} | ConvertTo-Json -Compress; return
+}
 if ($ExpectedHostKeyFingerprint) {
     @{status='unknown';reason='guest_original_bootstrap_state_missing'} | ConvertTo-Json -Compress; return
 }
 if ((Test-Path -LiteralPath $hostKey) -or (Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath $authorized)) { throw 'guest_unowned_ssh_material_present' }
 if ($service.State -ne 'Stopped' -or @(Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue).Count -ne 0) { throw 'guest_ssh_port_in_use' }
-if ($FirstBoot) {
-    $image = Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' -Name ImageState
-    if ($image -ne 'IMAGE_STATE_COMPLETE') {
-        @{status='unknown';reason='guest_windows_setup_pending'} | ConvertTo-Json -Compress; return
-    }
+if ($FirstBoot -and !(SetupComplete)) {
+    @{status='unknown';reason='guest_windows_setup_pending'} | ConvertTo-Json -Compress; return
 }
 if ($Mode -eq 'inspect') { @{status='not_applied'} | ConvertTo-Json -Compress; return }
-if ($FirstBoot) {
-    foreach ($file in 'Panther\Unattend\Unattend.xml','Panther\Unattend.xml') {
-        $answer = Join-Path $env:SystemRoot $file
-        if (Test-Path -LiteralPath $answer) { Remove-Item -LiteralPath $answer -Force }
-    }
-}
+if ($FirstBoot) { ClearSetupAnswer }
 Resolve-ToolVolume $true
-New-Item -ItemType Directory -Path $root -Force | Out-Null
-PrivateAcl $root $true
 $state = [ordered]@{requestHash=$requestHash;status='preparing';configHash=$null;hostKeyFingerprint=$null}
-WriteState $state
-& $keygen -t ed25519 -N '""' -f $hostKey -q | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'guest_host_key_generation_failed' }
-PrivateAcl $hostKey $false
-$r.clientPublicKey.Trim() | Set-Content -LiteralPath $authorized -Encoding Ascii
-PrivateAcl $authorized $false
-$acl = Get-Acl -LiteralPath $authorized
-$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($account.SID,'Read','Allow')))
-Set-Acl -LiteralPath $authorized -AclObject $acl
-@("Port 22", "ListenAddress 0.0.0.0", "HostKey `"$hostKey`"", "AuthorizedKeysFile `"$authorized`"", "AllowUsers $($r.account)", "PubkeyAuthentication yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "AllowTcpForwarding no", "PermitTunnel no", "Subsystem sftp internal-sftp") | Set-Content -LiteralPath $config -Encoding Ascii
-PrivateAcl $config $false
-& $sshd -t -f $config
-if ($LASTEXITCODE -ne 0) { throw 'guest_sshd_config_invalid' }
-$state.configHash=[BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($config))).Replace('-','').ToLowerInvariant()
-$state.hostKeyFingerprint=Fingerprint ((Get-Content -LiteralPath ($hostKey+'.pub') -Raw).Trim())
-WriteState $state
-Set-Service -Name sshd -StartupType Automatic
-Start-Service -Name sshd
+InitializeJournal $state
+ConfigureSsh $state $r.clientPublicKey
 while ($watch.ElapsedMilliseconds -lt $BudgetMs) {
     $applied=ReadApplied $state
     if ($applied) { $state.status='applied';WriteState $state;$applied | ConvertTo-Json -Depth 12 -Compress;return }

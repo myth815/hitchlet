@@ -28,7 +28,7 @@ try {
         $guestArgument = '\\' + $env:COMPUTERNAME + '\HitchletToolDisks\' + $digest.Substring(7) + '\disk.vhdx'
     }
     $arguments = @($mode, $requestJson, ([int]$inputCommand.budgetMs), $guestArgument)
-    if (!$interactive) { $arguments += @($inputCommand.expectedHostKeyFingerprint, [bool]$inputCommand.firstBoot) }
+    if (!$interactive) { $arguments += @($inputCommand.expectedHostKeyFingerprint, [bool]$inputCommand.firstBoot, $inputCommand.standbyHostKeyFingerprint) }
     $result = @(Invoke-Command -VMId $vmId -Credential $credential -ScriptBlock ([ScriptBlock]::Create($program)) -ArgumentList $arguments -ErrorAction Stop)
     if ($result.Count -ne 1 -or $result[0] -isnot [string]) { throw 'guest_response_invalid' }
     [Console]::Out.WriteLine($result[0])
