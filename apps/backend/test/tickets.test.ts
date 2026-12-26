@@ -37,6 +37,7 @@ import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import { createHash, randomUUID } from "node:crypto";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
+import { RuntimeNetworkHttpClient } from "@hitchlet/runtime-client";
 import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
 import { SQLiteManagementStore } from "@hitchlet/sqlite/administration";
 import { createEd25519Fixture } from "./fixtures/ed25519.js";
@@ -518,10 +519,27 @@ it("fences new acquisition and pins the storage revision through fulfillment and
       now,
     ],
   );
-  await storage.run(
-    "UPDATE nodes SET config_json=json_object('executionMode','docker') WHERE id=?",
-    [node],
-  );
+  await storage.run("UPDATE nodes SET config_json=? WHERE id=?", [
+    JSON.stringify({
+      executionMode: "docker",
+      runtimeProfile: {
+        accessHost: "fixture.invalid",
+        networkCidrBase: "172.30.0.0/16",
+        userlandProxy: false,
+        runtimeAgent: {
+          id: randomUUID(),
+          baseUrl: "https://fixture.invalid",
+          tokenSecretRef: "secret:" + "1".repeat(32),
+          caSecretRef: "secret:" + "2".repeat(32),
+          clientCertSecretRef: "secret:" + "3".repeat(32),
+          clientKeySecretRef: "secret:" + "4".repeat(32),
+        },
+        managementDenyRevisionId: "70000000-0000-4000-8000-000000000001",
+        managementDenyRules: [],
+      },
+    }),
+    node,
+  ]);
   await storage.run(
     "UPDATE image_artifacts SET requirements_json=?,access_recipe_json=?",
     [
@@ -580,7 +598,22 @@ it("fences new acquisition and pins the storage revision through fulfillment and
   });
 
   vi.spyOn(Date, "now").mockReturnValue(now);
-  let root = "/var/lib/docker";
+  const root = "/var/lib/docker";
+  const externalRoot = "/mnt/engine-nas";
+  const externalBackingId = "a".repeat(64);
+  const workspaceProbe = vi
+    .spyOn(RuntimeNetworkHttpClient.prototype, "engineWorkspace")
+    .mockImplementation(async (input) => {
+      if (input.action !== "probe" || input.location.path !== externalRoot)
+        throw new Error("Runtime workspace path is not available");
+      expect(input.nativeEngineId).toBe("engine-1");
+      const { location, ...scope } = input;
+      return {
+        ...scope,
+        location: { ...location, backingId: externalBackingId },
+        availableMiB: 4096,
+      };
+    });
   const probe = vi
     .spyOn(DockerSshConnections.prototype, "probe")
     .mockImplementation(async () => ({
@@ -656,9 +689,14 @@ it("fences new acquisition and pins the storage revision through fulfillment and
         expect(command.frozenSelection.engineStorage).toEqual({
           [node]: original,
         });
-        root = "/mnt/engine-nas";
-        const selected = await configure("nas", root, original.revisionId);
+        const priorChecks = probe.mock.calls.length;
+        const selected = await configure(
+          "nas",
+          externalRoot,
+          original.revisionId,
+        );
         expect(selected.statusCode, selected.body).toBe(200);
+        expect(probe.mock.calls).toHaveLength(priorChecks);
         return commit.call(this, command);
       });
     const stale = await ticketWrite("POST", "raced-engine-storage");
@@ -674,11 +712,16 @@ it("fences new acquisition and pins the storage revision through fulfillment and
     );
     const current = JSON.parse(configured!.configuration);
     expect(current.revisionId).not.toBe(original.revisionId);
-    expect(current).toMatchObject({ kind: "nas", path: root });
-    expect((await configure("nas", root, null)).statusCode).toBe(409);
-    expect((await configure("nas", root, current.revisionId)).json()).toEqual(
-      current,
-    );
+    expect(current).toMatchObject({
+      kind: "nas",
+      path: externalRoot,
+      backingId: externalBackingId,
+    });
+    expect(workspaceProbe).toHaveBeenCalled();
+    expect((await configure("nas", externalRoot, null)).statusCode).toBe(409);
+    expect(
+      (await configure("nas", externalRoot, current.revisionId)).json(),
+    ).toEqual(current);
     expect(
       await storage.get(
         "SELECT json_extract(engine_storage_json,'$.revisionId') AS revision FROM runtime_identities WHERE id=?",

@@ -1,7 +1,7 @@
 import {
     EngineStorageRevisionSchema,
     type EngineStorageRevision,
-    type EngineStorageUpdate,
+    type VerifiedEngineStorageUpdate,
 } from "@hitchlet/contracts/admin";
 
 /**
@@ -11,12 +11,13 @@ import {
  * @param newId - Supplies an identity whenever the location changes.
  * @returns The unchanged or newly selected storage revision.
  */
-export function reviseEngineStorage(current: EngineStorageRevision | null, change: EngineStorageUpdate,
+export function reviseEngineStorage(current: EngineStorageRevision | null, change: VerifiedEngineStorageUpdate,
     newId: () => string): EngineStorageRevision
 {
-    if (current?.kind === change.kind && current.path === change.path)
+    if (current?.kind === change.kind && current.path === change.path && current.backingId === change.backingId)
     {
         return current;
     }
-    return EngineStorageRevisionSchema.parse({ kind: change.kind, path: change.path, revisionId: newId() });
+    const { kind, path, backingId }: Omit<VerifiedEngineStorageUpdate, "expectedRevisionId"> = change;
+    return EngineStorageRevisionSchema.parse({ kind, path, backingId, revisionId: newId() });
 }

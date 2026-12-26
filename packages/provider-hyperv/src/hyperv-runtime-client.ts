@@ -201,11 +201,13 @@ export async function readHyperVRuntimeFacts(
   installationId: string,
   runtimeIdentityId: string,
   timeoutMs = FACTS_HTTP_TIMEOUT_MS,
+  storagePath?: string,
 ): Promise<HyperVRuntimeFacts> {
   const request = hyperVRuntimeFactsRequestSchema.parse({
     requestNonce: randomUUID(),
     installationId,
     runtimeIdentityId,
+    storagePath,
   });
   const response = hyperVRuntimeFactsResponseSchema.parse(
     await transport.exchangeJson("/v1/hyperv/facts", request, timeoutMs),

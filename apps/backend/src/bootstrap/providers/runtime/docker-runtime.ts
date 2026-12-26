@@ -110,6 +110,9 @@ export async function resolveDockerRuntime(
     accessHost: runtimeProfile.accessHost,
     storageLowWaterMiB: storageLimits.lowWaterMiB,
     storageReserveMiB: storageLimits.reserveMiB,
+    engineWorkspace: policy.runtimeNetwork.engineWorkspace.bind(
+      policy.runtimeNetwork,
+    ),
     storageFacts: (
       request: import("@hitchlet/contracts/internal").RuntimeStorageRequest,
     ) =>

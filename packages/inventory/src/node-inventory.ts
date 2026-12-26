@@ -1,5 +1,5 @@
 import type { DockerFailure } from "@hitchlet/contracts/internal";
-import type { EngineStorageRevision, EngineStorageUpdate, HyperVNodeRuntimeConfigInput, NodeCapabilityAttestationInput, TartNodeRuntimeConfigInput } from "@hitchlet/contracts/admin";
+import type { EngineStorageRevision, VerifiedEngineStorageUpdate, HyperVNodeRuntimeConfigInput, NodeCapabilityAttestationInput, TartNodeRuntimeConfigInput } from "@hitchlet/contracts/admin";
 import type { RuntimeFactsRequest } from "./runtime-facts.js";
 import type { NodeRegistrationStore } from "./node-registration.js";
 import type { TartQualificationDecision, TartQualificationRequest, TartQualificationTarget } from "./tart-qualification.js";
@@ -259,6 +259,8 @@ export interface NodeInventoryStore extends NodeRegistrationStore
     engineStorageTarget(nodeId: string): Promise<(RuntimeFactsRequest & {
         /** Selects the installed provider's native fact reader. */
         backendKind: AdminNodeView["backendKind"];
+        /** The native Engine addressed by its installed runtime. */
+        nativeEngineId: string;
     }) | undefined>;
 
     /**
@@ -269,7 +271,7 @@ export interface NodeInventoryStore extends NodeRegistrationStore
      * @param requestId - Request identity used in the audit record.
      * @returns The effective revision.
      */
-    configureEngineStorage(target: RuntimeFactsRequest, change: EngineStorageUpdate,
+    configureEngineStorage(target: RuntimeFactsRequest, change: VerifiedEngineStorageUpdate,
         actor: string, requestId: string): Promise<EngineStorageRevision>;
     /**
      * Lists all registered Nodes with freshness-checked health and capabilities.

@@ -166,7 +166,9 @@ export async function tartRuntimeFactsForRevision(
   );
 }
 
-export type HyperVFactsForRevisionInput = TartFactsForRevisionInput;
+export type HyperVFactsForRevisionInput = TartFactsForRevisionInput & {
+  readonly storagePath?: string;
+};
 export type HyperVFactsForRevision = (
   input: HyperVFactsForRevisionInput,
 ) => Promise<import("@hitchlet/contracts/internal").HyperVRuntimeFacts>;
@@ -176,6 +178,7 @@ export async function hyperVRuntimeFactsForNode(
     secrets: SecretReader;
     installationId: string;
     runtimeIdentityId: string;
+    storagePath?: string | undefined;
   },
   timeoutMs = 30_000,
   transport?: RuntimeAgentJsonTransport,
@@ -188,6 +191,7 @@ export async function hyperVRuntimeFactsForNode(
     input.installationId,
     input.runtimeIdentityId,
     timeoutMs,
+    input.storagePath,
   );
 }
 export async function hyperVRuntimeFactsForRevision(
@@ -207,6 +211,7 @@ export async function hyperVRuntimeFactsForRevision(
       secrets,
       installationId: input.installationId,
       runtimeIdentityId: input.runtimeIdentityId,
+      storagePath: input.storagePath,
     },
     undefined,
     await devices?.forRevision(input.connectionRevisionId, "hyperv"),

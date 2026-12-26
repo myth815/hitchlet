@@ -33,14 +33,14 @@ type ActionRequest<A> = Binding & {
   deadline: string;
   action: A;
 };
-type VmRuntimeProtocol<A, R, F> = {
+type VmRuntimeProtocol<A, R, F, Q extends Binding> = {
   actionRequest: z.ZodType<ActionRequest<A>>;
   actionResponse: z.ZodType;
-  factsRequest: z.ZodType<Binding>;
+  factsRequest: z.ZodType<Q>;
   factsResponse: z.ZodType;
   identity(action: A): VmAllocationIdentity;
   execute(action: A): Promise<R>;
-  facts(): Promise<F>;
+  facts(request: Q): Promise<F>;
 };
 
 /** Applies the same identity, ordering and reply rules across Runtime transports. */
@@ -48,13 +48,14 @@ export function createVmRuntimeOperations<
   A,
   R,
   F extends { nativeRuntimeNamespaceId: string },
+  Q extends Binding,
 >(
   config: Pick<
     VmRuntimeServerConfig,
     "installationId" | "runtimeIdentityId" | "nativeRuntimeNamespaceId"
   >,
   journal: FileJournal,
-  protocol: VmRuntimeProtocol<A, R, F>,
+  protocol: VmRuntimeProtocol<A, R, F, Q>,
 ) {
   const { installationId, runtimeIdentityId, nativeRuntimeNamespaceId } =
     config;
@@ -69,7 +70,7 @@ export function createVmRuntimeOperations<
       if (!parsed.success) return { status: 400 };
       if (!bound(parsed.data)) return { status: 409 };
       try {
-        const facts = await protocol.facts();
+        const facts = await protocol.facts(parsed.data);
         if (facts.nativeRuntimeNamespaceId !== nativeRuntimeNamespaceId)
           return { status: 409 };
         return {

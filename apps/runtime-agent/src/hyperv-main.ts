@@ -1,9 +1,16 @@
+import {
+  EngineStorageLocationSchema,
+  type EngineStorageBacking,
+} from "@hitchlet/contracts/admin";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
-import { hyperVAbsolutePathSchema } from "@hitchlet/contracts/internal";
+import {
+  hyperVAbsolutePathSchema,
+  hyperVStoragePathSchema,
+} from "@hitchlet/contracts/internal";
 import {
   HyperVLocalDriver,
   type HyperVNativeRunner,
@@ -15,7 +22,7 @@ import {
   checkCachedToolDisk,
   listCachedToolDisks,
 } from "./hyperv-tool-disks.js";
-import { canonical } from "./canonical.js";
+import { canonical, hash } from "./canonical.js";
 import { HyperVTemplateRegistry } from "./hyperv-templates.js";
 import {
   createPowerShellDirectBootstrap,
@@ -37,6 +44,11 @@ const driverConfig = z.object({
   runtimeIdentityId: z.string().min(1).max(200),
   stateDirectory: localPath,
   workRoot: hyperVAbsolutePathSchema,
+  storageRoots: z
+    .array(
+      EngineStorageLocationSchema.extend({ path: hyperVStoragePathSchema }),
+    )
+    .default([]),
   guestBootstrap: z
     .object({
       kind: z.literal("powershell_direct_windows_v1"),
@@ -192,7 +204,34 @@ async function createHyperVLocalRuntime(
       join(config.stateDirectory, "templates"),
       namespaceId,
     ).facts();
+  const approvedStorage = new Map(
+    config.storageRoots.map(
+      (location) =>
+        [win32.normalize(location.path).toLowerCase(), location] as const,
+    ),
+  );
+  const inspectStorageRoot = dependencies.inspectRoot ?? inspectWorkRoot;
+  const storageAt = async (
+    path: string,
+  ): Promise<EngineStorageBacking | undefined> => {
+    const normalized = win32.normalize(path).toLowerCase();
+    const location = approvedStorage.get(normalized);
+    if (!location || normalized === win32.parse(normalized).root)
+      return undefined;
+    try {
+      const facts = await inspectStorageRoot(location.path, false);
+      if (win32.normalize(facts.path).toLowerCase() !== normalized)
+        return undefined;
+      return {
+        ...location,
+        backingId: hash({ ...facts, path: normalized }).slice("sha256:".length),
+      };
+    } catch {
+      return undefined;
+    }
+  };
   const driver = new HyperVLocalDriver({
+    storageAt,
     verifyTemplate: async (template) => {
       if (
         !(await templates()).some(

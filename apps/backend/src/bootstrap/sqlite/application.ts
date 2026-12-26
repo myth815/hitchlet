@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
+import { runtimeClient } from "../providers/runtime/runtime-credentials.js";
 import type { Storage } from "@hitchlet/sqlite";
 import { SQLiteInstallationStore } from "@hitchlet/sqlite";
 import { SQLiteIdentityStore } from "@hitchlet/sqlite/identity";
@@ -124,6 +127,27 @@ export function createDeviceActions(
     hyperVFactsForRevision: options.hyperVFactsForRevision,
     enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     dockerFactsForRevision: directDocker?.probe.bind(directDocker),
+    ...(options.secrets
+      ? {
+          dockerStorageAt: async (target, location) => {
+            const profile = NodeRuntimeConfigSchema.parse(
+              target.config.runtimeProfile,
+            );
+            const result = await runtimeClient(
+              profile,
+              options.secrets!,
+            ).engineWorkspace({
+              action: "probe",
+              requestId: randomUUID(),
+              installationId: target.installationId,
+              runtimeIdentityId: target.runtimeIdentityId,
+              nativeEngineId: target.nativeEngineId,
+              location,
+            });
+            return result.action === "probe" ? result.location : undefined;
+          },
+        }
+      : {}),
   });
   const address = new SQLiteInstallationStore(storage);
   const enrollments = new SQLiteHostEnrollmentStore(storage);

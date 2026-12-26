@@ -1,3 +1,4 @@
+import type { EngineStorageBacking } from "@hitchlet/contracts/admin";
 import { requireEngineStorageCapacity } from "../engine-storage.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -129,6 +130,8 @@ export class HyperVLocalDriver {
     private readonly options: {
       manifestDirectory: string;
       workRoot: string;
+      storageAt?: (path: string) => Promise<EngineStorageBacking | undefined>;
+      requireStorageCapacity?: typeof requireEngineStorageCapacity;
       verifyTemplate?: (template: Spec["template"]) => Promise<void>;
       cachedToolDisks?: () => Promise<string[]>;
       verifyToolDisk?: (digest: string) => Promise<void>;
@@ -142,7 +145,7 @@ export class HyperVLocalDriver {
       throw Error("Hyper-V work root must be a dedicated directory");
     this.run = options.run ?? runHyperVNative;
   }
-  async facts() {
+  async facts(storagePath?: string) {
     const value = await this.command({
       action: "facts",
       toolCache: this.toolCache,
@@ -167,9 +170,13 @@ export class HyperVLocalDriver {
         toolDiskCache = { digests: [], readOnlyShare: false };
       }
     }
+    const storageLocation = storagePath
+      ? await this.options.storageAt?.(storagePath)
+      : undefined;
     return {
       ...native,
       storageRoot: this.workRoot,
+      ...(storageLocation ? { storageLocation } : {}),
       ...(toolDiskCache ? { toolDiskCache } : {}),
     };
   }
@@ -680,32 +687,37 @@ export class HyperVLocalDriver {
         return this.unknown(identity, "allocation_terminating_or_released");
     }
     if (!m) {
-      if (spec.engineStorage) {
-        if (
-          win32.normalize(spec.engineStorage.path).toLowerCase() !==
-          this.workRoot.toLowerCase()
-        )
-          throw new Error("engine_storage_root_changed");
-        await requireEngineStorageCapacity(
-          this.workRoot,
-          spec.engineStorage.requiredMiB,
-        );
-      }
       if (spec.template.parentDisks)
         await this.options.verifyTemplate?.(spec.template);
-      const before = await this.observe(identity, null);
+      const before = await this.observe(
+        identity,
+        null,
+        undefined,
+        spec.engineStorage,
+      );
       if (
         before.presence !== "absent" ||
         !before.inventoryComplete ||
         before.directoryPresent
       )
         return this.unknown(identity, "untracked_or_unknown_native_resource");
+      if (spec.engineStorage) {
+        await (
+          this.options.requireStorageCapacity ?? requireEngineStorageCapacity
+        )(this.storageRoot(spec.engineStorage), spec.engineStorage.requiredMiB);
+      }
       try {
         z.object({ prepared: z.literal(true) })
           .strict()
           .parse(
             await this.command({
-              ...this.native(identity, null, "prepare"),
+              ...this.native(
+                identity,
+                null,
+                "prepare",
+                undefined,
+                spec.engineStorage,
+              ),
               spec,
             }),
           );
@@ -923,13 +935,14 @@ export class HyperVLocalDriver {
     m: Manifest,
     vm: HyperVNativeVm,
   ) {
+    const command = this.native(identity, m, "inspect");
     return (
-      vm.owner === this.native(identity, m, "inspect").owner &&
+      vm.owner === command.owner &&
       (m.vmId === null || vm.id === m.vmId) &&
       win32.normalize(vm.directory).toLowerCase() ===
-        this.directory(identity).toLowerCase() &&
-      [vm.configurationPath, ...vm.diskPaths].every((p) =>
-        inside(this.directory(identity), p),
+        command.directory.toLowerCase() &&
+      [vm.configurationPath, ...vm.diskPaths].every((path) =>
+        inside(command.directory, path),
       )
     );
   }
@@ -1000,8 +1013,31 @@ export class HyperVLocalDriver {
       "tool-disks",
     );
   }
-  private directory(identity: VmAllocationIdentity) {
-    return win32.join(this.workRoot, this.owner(identity));
+  private storageRoot(storage: Spec["engineStorage"]): string {
+    return storage?.backingId ? win32.normalize(storage.path) : this.workRoot;
+  }
+  private async assertStorage(
+    storage: NonNullable<Spec["engineStorage"]>,
+  ): Promise<void> {
+    if (storage.backingId) {
+      const actual = await this.options.storageAt?.(storage.path);
+      if (
+        actual?.backingId !== storage.backingId ||
+        actual.kind !== storage.kind
+      )
+        throw new Error("engine_storage_backing_changed");
+    } else if (
+      win32.normalize(storage.path).toLowerCase() !==
+      this.workRoot.toLowerCase()
+    ) {
+      throw new Error("engine_storage_root_changed");
+    }
+  }
+  private directory(
+    identity: VmAllocationIdentity,
+    storage: Spec["engineStorage"],
+  ) {
+    return win32.join(this.storageRoot(storage), this.owner(identity));
   }
   private file(identity: VmAllocationIdentity) {
     return join(this.options.manifestDirectory, this.owner(identity) + ".json");
@@ -1011,11 +1047,12 @@ export class HyperVLocalDriver {
     m: Manifest | null,
     action: HyperVNativeCommand["action"],
     expectedVmId?: string,
+    storage = m?.spec.engineStorage,
   ): HyperVNativeCommand {
     return {
       action,
       toolCache: this.toolCache,
-      directory: this.directory(identity),
+      directory: this.directory(identity, storage),
       owner:
         "hitchlet/v1/" + this.owner(identity) + (m ? "/" + m.specHash : ""),
       specHash: m?.specHash ?? "",
@@ -1033,10 +1070,14 @@ export class HyperVLocalDriver {
     identity: VmAllocationIdentity,
     m: Manifest | null,
     expectedVmId?: string,
+    storage = m?.spec.engineStorage,
   ): Promise<Observation> {
     try {
+      if (storage) await this.assertStorage(storage);
       const o = observationSchema.parse(
-        await this.command(this.native(identity, m, "inspect", expectedVmId)),
+        await this.command(
+          this.native(identity, m, "inspect", expectedVmId, storage),
+        ),
       );
       return o.inventoryComplete
         ? o

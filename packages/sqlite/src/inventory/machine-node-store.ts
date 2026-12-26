@@ -62,7 +62,7 @@ import {
 import {
   EngineStorageRevisionSchema,
   engineStorageUnconfigured,
-  type EngineStorageUpdate,
+  type VerifiedEngineStorageUpdate,
   type EngineDeploymentReceipt,
   type MachineDependencyView,
   type MachineUsageMode,
@@ -876,11 +876,13 @@ export class SQLiteMachineNodeStore
       runtime_identity_id: string;
       connection_revision_id: string;
       backend_kind: AdminNodeView["backendKind"];
+      native_id: string;
       config_json: string;
     }>(
-      `SELECT n.runtime_identity_id,n.config_json,n.backend_kind,cr.id AS connection_revision_id,
+      `SELECT n.runtime_identity_id,n.config_json,n.backend_kind,ri.native_id,cr.id AS connection_revision_id,
          (SELECT installation_id FROM installations WHERE singleton=1) AS installation_id
        FROM nodes n JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1
+       JOIN runtime_identities ri ON ri.id=n.runtime_identity_id
        JOIN provider_connection_revisions cr ON cr.id=pc.current_revision_id
          AND cr.verified_runtime_identity_id=n.runtime_identity_id WHERE n.id=?`,
       [nodeId],
@@ -892,13 +894,14 @@ export class SQLiteMachineNodeStore
       runtimeIdentityId: row.runtime_identity_id,
       connectionRevisionId: row.connection_revision_id,
       backendKind: row.backend_kind,
+      nativeEngineId: row.native_id,
       config: parseJson(row.config_json) as Record<string, unknown>,
     };
   }
 
   async configureEngineStorage(
     target: RuntimeFactsRequest,
-    change: EngineStorageUpdate,
+    change: VerifiedEngineStorageUpdate,
     actor: string,
     requestId: string,
   ) {
