@@ -22,6 +22,7 @@ WORKDIR /workspace
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY apps/backend/package.json apps/backend/package.json
 COPY apps/gui/package.json apps/gui/package.json
+COPY apps/runtime-agent/package.json apps/runtime-agent/package.json
 COPY packages/access/package.json packages/access/package.json
 COPY packages/audit/package.json packages/audit/package.json
 COPY packages/capacity/package.json packages/capacity/package.json
@@ -38,6 +39,7 @@ COPY packages/inventory/package.json packages/inventory/package.json
 COPY packages/lease-remote/package.json packages/lease-remote/package.json
 COPY packages/leases/package.json packages/leases/package.json
 COPY packages/maintenance/package.json packages/maintenance/package.json
+COPY packages/oci-client/package.json packages/oci-client/package.json
 COPY packages/power-control/package.json packages/power-control/package.json
 COPY packages/provider-hyperv/package.json packages/provider-hyperv/package.json
 COPY packages/provider-docker/package.json packages/provider-docker/package.json
