@@ -37,6 +37,7 @@ const ConfigSchema = z
     LOG_MAX_BYTES: z.coerce.number().int().min(1024).default(10485760),
     LOG_FILES: z.coerce.number().int().min(1).max(20).default(5),
     DATA_DIR: z.string().min(1),
+    HITCHLET_NETBIRD_CONFIG_FILE: z.string().min(1).optional(),
     GUI_DIR: z.string().default("/app/gui"),
     HITCHLET_OCI_REGISTRY_ORIGIN:
       SaveArtifactSourceSchema.shape.origin.optional(),

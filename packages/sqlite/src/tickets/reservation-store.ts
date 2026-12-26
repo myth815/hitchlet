@@ -1,3 +1,4 @@
+import { reserveManagedNetwork } from "../managed-network-store.js";
 import { consumerUsage } from "./consumer-usage.js";
 import { toolDiskPlacementBlocker } from "@hitchlet/scheduling";
 import { wakeAttemptMs } from "@hitchlet/scheduling/queue";
@@ -25,6 +26,7 @@ import type {
   EnvironmentChoice,
   EnvironmentDirectorySelection,
   ImageAdmissionFacts,
+  NetworkAdmission,
   NetworkAdmissionFacts,
   NetworkDenyAdmissionFacts,
   StorageAdmissionFacts,
@@ -157,6 +159,7 @@ interface QueuedTicketWrite {
     mode: string;
   }[];
   readonly storageGrantIds: readonly string[];
+  readonly managedNetwork?: NetworkAdmission;
   readonly key: string;
 }
 
@@ -240,6 +243,9 @@ export class SQLiteTicketStore
       maxQueued,
       storageRows: storageGrants,
       storageGrantIds: storageGrants.map((selection) => selection.grantId),
+      ...(prepared.managedNetwork
+        ? { managedNetwork: prepared.managedNetwork }
+        : {}),
       key,
     };
     const scope: LeaseContractScope = leaseContractScopeFor(
@@ -670,6 +676,9 @@ export class SQLiteTicketStore
         ],
         expectChanges: 1,
       },
+      ...(input.managedNetwork
+        ? reserveManagedNetwork(ticketId, input.managedNetwork, input.now)
+        : []),
       ...input.storageRows.map((row, i) => {
         const grantId = input.storageGrantIds[i];
         if (!grantId) throw new Error("Missing frozen storage grant id");

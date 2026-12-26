@@ -1,3 +1,4 @@
+import type { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import { randomUUID } from "node:crypto";
 import type {
   AdmissionPersistence,
@@ -70,6 +71,7 @@ export interface TicketServiceOptions {
   readonly enabledExecutionMode?: ExecutionSelection;
   /** Post-commit notifications for the new consumer request and return workflows. */
   readonly events?: Pick<TicketLifecycleEvents, "publish">;
+  readonly managedNetworks?: Pick<ManagedNetworks, "select">;
 }
 
 /** The Ticket operations used by this Controller, including its Simulator fixture. */
@@ -116,6 +118,13 @@ export function composeTicketService(
     ...(options.provisioningTimeoutSeconds === undefined
       ? {}
       : { provisioningTimeoutSeconds: options.provisioningTimeoutSeconds }),
+    ...(options.managedNetworks
+      ? {
+          selectManagedNetwork: options.managedNetworks.select.bind(
+            options.managedNetworks,
+          ),
+        }
+      : {}),
     onQueued: (ticketId: string): void =>
       options.events?.publish(TicketLifecycleEvent.Queued, ticketId),
   };

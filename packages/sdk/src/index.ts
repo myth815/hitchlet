@@ -57,7 +57,11 @@ import { TicketDelegations } from "./ticket-delegations.js";
 import { SessionCommands } from "./session.js";
 import { AdminCommands } from "./admin.js";
 import { ManagementSchemas } from "@hitchlet/contracts/admin";
-import { AcquireRequestSchema, type AcquireRequest } from "@hitchlet/contracts";
+import {
+  AcquireRequestSchema,
+  ClosedManagedNetworkSchema,
+  type AcquireRequest,
+} from "@hitchlet/contracts";
 import {
   AdmissionLimitSchema,
   type AdmissionLimit,
@@ -217,6 +221,16 @@ export class HitchletClient implements ComputeClient {
       parseResponse(ManagementSchemas.AuthorizedCatalogSchema, v),
     );
   }
+  /** Ends an owned managed network after its last member leaves. */
+  closeManagedNetwork(networkId: string) {
+    return this.http.request(
+      `/v1/networks/${encodeURIComponent(networkId)}`,
+      "DELETE",
+      undefined,
+      (value) => parseResponse(ClosedManagedNetworkSchema, value),
+      { key: crypto.randomUUID(), retry: false },
+    );
+  }
   /** Reads typed admission feedback from an HTTP error's details, if present. */
   parseAdmissionLimit(details: unknown): AdmissionLimit | undefined {
     return AdmissionLimitSchema.safeParse(details).data;
@@ -269,3 +283,8 @@ export type {
   CapabilityQuery,
 } from "@hitchlet/contracts";
 export { EnvironmentAcquireRequestSchema } from "@hitchlet/contracts";
+
+export type {
+  ManagedNetworkSelection,
+  ManagedNetworkView,
+} from "@hitchlet/contracts";

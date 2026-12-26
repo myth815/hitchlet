@@ -9,6 +9,7 @@ import type {
     AdmissionCandidate,
     AdmissionFactsPort,
     EnvironmentChoice,
+    NetworkAdmission,
     PreparedAdmission,
     ConsumerAdmissionFacts,
     RequestAdmissionPort,
@@ -51,7 +52,25 @@ export async function selectEnvironment(
     }
     const auth: ReturnType<typeof ConsumerAuthorizationSchema.parse> =
         ConsumerAuthorizationSchema.parse(consumer.authorization);
+    const selectedNetwork: EnvironmentAcquireRequest["network"] = input.network;
+    const requestedJoin: boolean = selectedNetwork !== undefined && "mode" in selectedNetwork;
+    const managed: NetworkAdmission | undefined =
+        selectedNetwork && "mode" in selectedNetwork
+            ? await options.selectManagedNetwork?.(consumerId, selectedNetwork)
+            : undefined;
+    if (requestedJoin && !managed)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
     const engineId: string | undefined = input.placement?.engineId;
+    const managedNodes: readonly string[] | undefined = managed?.nodeIds.filter(
+        (nodeId: string): boolean => (engineId === undefined || nodeId === engineId) &&
+          (auth.nodeIds === "all" || auth.nodeIds.includes(nodeId)),
+    );
+    if (managedNodes?.length === 0)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
     if (engineId && auth.nodeIds !== "all" && !auth.nodeIds.includes(engineId))
     {
         throw new ApplicationError("environment_unsupported");
@@ -61,9 +80,9 @@ export async function selectEnvironment(
             consumerId,
             environment: input.environment,
             ...(auth.imageIds === "all" ? {} : { imageIds: auth.imageIds }),
-            ...(engineId ? { nodeIds: [engineId] } : auth.nodeIds === "all" ? {} : { nodeIds: auth.nodeIds }),
+            ...(managedNodes ? { nodeIds: managedNodes } : engineId ? { nodeIds: [engineId] } : auth.nodeIds === "all" ? {} : { nodeIds: auth.nodeIds }),
         }),
-        input.network?.profileId ??
+        (selectedNetwork && "profileId" in selectedNetwork ? selectedNetwork.profileId : undefined) ??
             facts.defaultNetworkProfile?.(auth.networkProfileIds === "all" ? undefined : auth.networkProfileIds),
     ]);
     if (!networkProfileId || !choices?.length)
@@ -81,7 +100,12 @@ export async function selectEnvironment(
         {
             break;
         }
-        const request: ExactAcquireRequest | undefined = exactRequest(input, choice, networkProfileId);
+        // A managed route is allowed only for the provider with stable per-allocation native addresses.
+        if (managed && choice.kind !== "container")
+        {
+            continue;
+        }
+        const request: ExactAcquireRequest | undefined = exactRequest(input, choice, networkProfileId, managedNodes);
         if (!request)
         {
             continue;
@@ -95,7 +119,7 @@ export async function selectEnvironment(
         let prepared: PreparedAdmission;
         try
         {
-            prepared = await prepareAdmission(consumerId, request, facts, options, choice);
+            prepared = await prepareAdmission(consumerId, request, facts, options, choice, managed);
         }
         catch (error)
         {
@@ -137,12 +161,14 @@ export async function selectEnvironment(
  * @param input - Optional preferences from the applicant.
  * @param choice - Published artifact and its minimum requirements.
  * @param networkProfileId - Authorized network selection.
+ * @param managedNodes - Qualified nodes for a managed gateway, when requested.
  * @returns An exact candidate, when its startup configuration is attainable.
  */
 function exactRequest(
     input: EnvironmentAcquireRequest,
     choice: EnvironmentChoice,
     networkProfileId: string,
+    managedNodes?: readonly string[],
 ): ExactAcquireRequest | undefined
 {
     const request: EnvironmentAcquireRequest["resources"] = input.resources;
@@ -167,7 +193,7 @@ function exactRequest(
         guestOs: choice.os,
         kind: choice.kind,
         networkProfileId,
-        ...(input.placement ? { allowedNodeIds: [input.placement.engineId] } : {}),
+        ...(managedNodes ? { allowedNodeIds: managedNodes } : input.placement ? { allowedNodeIds: [input.placement.engineId] } : {}),
         resources: {
             cpuMillis: cpu,
             memoryMiB: memory,

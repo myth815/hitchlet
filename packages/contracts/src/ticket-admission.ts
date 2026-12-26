@@ -1,3 +1,4 @@
+import type { ManagedNetworkLifetime } from "./managed-network.js";
 import type { AdmissionLimit } from "./application-errors.js";
 import type { TicketDelegationIntent } from "./ticket-delegation.js";
 import type { ResourceAmounts } from "./common.js";
@@ -115,8 +116,18 @@ export type AdmissionCommitOutcome =
       readonly queuedCount: number | undefined;
     };
 
+/** Frozen authorization to reserve one managed network membership. */
+export type NetworkAdmission = Readonly<{
+  networkId: string;
+  ownerId: string;
+  access: { gatewayId: string; groupId: string };
+  nodeIds: readonly string[];
+  create?: { name: string; lifetime: ManagedNetworkLifetime };
+}>;
+
 /** Prepared admission facts consumed by the atomic persistence operation. */
 export interface PreparedAdmission {
+  readonly managedNetwork?: NetworkAdmission;
   readonly contract: AcceptedTicketApplication;
   readonly versionId: string;
   readonly networkRevisionId: string;

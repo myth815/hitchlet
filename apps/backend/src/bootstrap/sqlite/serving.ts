@@ -1,3 +1,6 @@
+import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
+import { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
+import { openNetBirdGateway } from "../network/netbird.js";
 import type { Storage } from "@hitchlet/sqlite";
 import {
   SQLiteRuntimeBindings,
@@ -124,7 +127,16 @@ export async function sqliteController(
     new SQLiteProviderConnectionStore(storage),
     deviceChannels,
   );
+  const networkStore = new SQLiteManagedNetworks(storage);
+  const gateway = config.HITCHLET_NETBIRD_CONFIG_FILE
+    ? await openNetBirdGateway(
+        config.HITCHLET_NETBIRD_CONFIG_FILE,
+        networkStore.claimEffect.bind(networkStore),
+      )
+    : undefined;
+  const managedNetworks = new ManagedNetworks(networkStore, gateway);
   const options: ControllerOptions = {
+    managedNetworks,
     deviceChannels,
     deviceVmRuntime,
     maintenance,
@@ -197,9 +209,13 @@ export async function sqliteController(
       createOperationWorker: (
         input: Omit<
           Parameters<typeof createOperationWorker>[0],
-          keyof typeof workerOptions
+          keyof typeof workerOptions | "networkAttachments"
         >,
-      ) => createOperationWorker({ ...input, ...workerOptions }),
+      ) => createOperationWorker({
+          ...input,
+          ...workerOptions,
+          networkAttachments: managedNetworks,
+        }),
       createTartExecutionComposition: (
         input: Omit<
           Parameters<typeof createTartExecutionComposition>[0],
@@ -216,7 +232,7 @@ export async function sqliteController(
     tenant: {
       createTicketService: (
         input: Omit<Parameters<typeof createTicketService>[0], "storage">,
-      ) => createTicketService({ ...input, storage }),
+      ) => createTicketService({ ...input, storage, managedNetworks }),
       createLeaseService: createLeaseService.bind(undefined, storage),
       createConsumerTicketLifecycle: createConsumerTicketLifecycle.bind(
         undefined,

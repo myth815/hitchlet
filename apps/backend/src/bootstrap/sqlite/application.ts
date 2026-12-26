@@ -87,7 +87,13 @@ function management(
     managementJournal: new SQLiteAdminCommandStore(storage),
     managementAuthorization: createManagementService(
       storage,
-      { preview: tickets.catalogPreview, queries: tickets.queries },
+      {
+        preview: tickets.catalogPreview,
+        queries: tickets.queries,
+        ...(options.managedNetworks
+          ? { managedNetworks: options.managedNetworks }
+          : {}),
+      },
       Date.now,
       deviceVmRuntime,
       {
@@ -204,6 +210,9 @@ function tenant(
     storage,
     enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     ...(options.ticketEvents ? { events: options.ticketEvents } : {}),
+    ...(options.managedNetworks
+      ? { managedNetworks: options.managedNetworks }
+      : {}),
   });
   const leaseAccess = new SQLiteLeaseAccessReadStore(storage);
   const registry = config.HITCHLET_TOOL_PACKS_JSON ?? {};

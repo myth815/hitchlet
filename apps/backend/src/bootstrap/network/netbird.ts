@@ -1,0 +1,343 @@
+import { BlockList, isIPv4 } from "node:net";
+import { readFile } from "node:fs/promises";
+import { z } from "zod";
+import type {
+  ManagedNetwork,
+  ManagedNetworkGateway,
+  NetworkAccess,
+} from "@hitchlet/resources/managed-network";
+
+const identifier = z.string().regex(/^[a-zA-Z0-9_-]+$/u);
+const configSchema = z
+  .object({
+    gatewayId: z.uuid(),
+    managementOrigin: z.url().refine((value) => {
+      const url = new URL(value);
+      return (
+        url.protocol === "https:" && value.replace(/\/$/u, "") === url.origin
+      );
+    }),
+    tokenFile: z.string().min(1),
+    routingPeerId: identifier,
+    consumers: z.record(z.uuid(), identifier),
+    nodes: z.record(z.uuid(), z.array(z.ipv4().or(z.cidrv4())).min(1)),
+  })
+  .strict();
+
+type Config = z.output<typeof configSchema>;
+type Row = Record<string, unknown> & { id: string };
+
+const objectSchema = z.object({ id: identifier }).passthrough();
+const rowsSchema = z.array(objectSchema);
+const segment = encodeURIComponent;
+
+/** NetBird Networks API, using an existing routing peer and approved resource groups. */
+export class NetBirdNetworkGateway implements ManagedNetworkGateway {
+  private readonly ranges = new Map<string, BlockList>();
+
+  constructor(
+    private readonly config: Config,
+    private readonly token: () => Promise<string>,
+    private readonly claim: (
+      networkId: string,
+      effect: string,
+    ) => Promise<boolean>,
+    private readonly request: typeof fetch = fetch,
+  ) {
+    for (const [node, ranges] of Object.entries(config.nodes)) {
+      const block = new BlockList();
+      for (const entry of ranges) {
+        const [base, amount] = entry.split("/");
+        if (!base || !isIPv4(base)) throw new Error("netbird_address_invalid");
+        // A gateway declaration names workload addresses, never an exit route.
+        if (amount === "0") throw new Error("netbird_default_route_forbidden");
+        block.addSubnet(base, Number(amount ?? 32), "ipv4");
+      }
+      this.ranges.set(node, block);
+    }
+  }
+
+  async authorize(ownerId: string): Promise<NetworkAccess | undefined> {
+    const groupId = this.config.consumers[ownerId];
+    return groupId ? { gatewayId: this.config.gatewayId, groupId } : undefined;
+  }
+
+  nodes(access: NetworkAccess): readonly string[] {
+    return access.gatewayId === this.config.gatewayId
+      ? [...this.ranges.keys()]
+      : [];
+  }
+
+  canRoute(access: NetworkAccess, nodeId: string, address?: string): boolean {
+    const ranges = this.ranges.get(nodeId);
+    return (
+      access.gatewayId === this.config.gatewayId &&
+      Boolean(
+        ranges &&
+          (address === undefined ||
+            (isIPv4(address) &&
+              !address.startsWith("127.") &&
+              !address.startsWith("169.254.") &&
+              !address.startsWith("0.") &&
+              ranges.check(address, "ipv4"))),
+      )
+    );
+  }
+
+  async ensureNetwork(network: ManagedNetwork): Promise<string> {
+    this.assertGateway(network);
+    const group = objectSchema.parse(
+      await this.call("GET", "/groups/" + segment(network.access.groupId)),
+    );
+    const peer = objectSchema.parse(
+      await this.call("GET", "/peers/" + segment(this.config.routingPeerId)),
+    );
+    if (
+      group.id !== network.access.groupId ||
+      group.name === "All" ||
+      peer.id !== this.config.routingPeerId ||
+      peer.connected !== true
+    )
+      throw new Error("netbird_routing_scope_unverified");
+    const id = (
+      await this.ensure(
+        network,
+        "/networks",
+        "network",
+        (row) => row.name === this.networkName(network),
+        (row) =>
+          row.description === this.marker(network) &&
+          (network.upstreamId === null || row.id === network.upstreamId),
+        { name: this.networkName(network), description: this.marker(network) },
+      )
+    ).id;
+    const path = "/networks/" + segment(id) + "/routers";
+    await this.ensure(
+      network,
+      path,
+      "router",
+      () => true,
+      (row) =>
+        row.peer === this.config.routingPeerId &&
+        row.enabled === true &&
+        row.masquerade === true,
+      {
+        peer: this.config.routingPeerId,
+        enabled: true,
+        masquerade: true,
+        metric: 100,
+      },
+    );
+    return id;
+  }
+
+  async ensureRoute(
+    network: ManagedNetwork,
+    ticketId: string,
+    address: string,
+  ): Promise<string> {
+    const parent = await this.readNativeNetwork(network);
+    if (!parent) throw new Error("netbird_network_missing");
+    const path = "/networks/" + segment(parent.id) + "/resources";
+    return (
+      await this.ensure(
+        network,
+        path,
+        "member_" + ticketId.replaceAll("-", ""),
+        (row) => row.name === this.routeName(ticketId),
+        (row) => this.routeMatches(network, ticketId, address, row),
+        {
+          name: this.routeName(ticketId),
+          description: this.marker(network) + "/" + ticketId,
+          address: address + "/32",
+          enabled: true,
+          groups: [network.access.groupId],
+        },
+      )
+    ).id;
+  }
+
+  async removeRoute(
+    network: ManagedNetwork,
+    ticketId: string,
+    address: string,
+    recordedId?: string,
+  ): Promise<void> {
+    const parent = await this.readNativeNetwork(network);
+    if (!parent) return;
+    const path = "/networks/" + segment(parent.id) + "/resources";
+    const find = () =>
+      this.find(
+        path,
+        (row) => row.name === this.routeName(ticketId) || row.id === recordedId,
+      );
+    const route = await find();
+    if (!route) {
+      if (
+        !recordedId &&
+        network.attempted.includes("member_" + ticketId.replaceAll("-", ""))
+      )
+        throw new Error("netbird_route_create_outcome_unknown");
+      return;
+    }
+    if (
+      (recordedId && route.id !== recordedId) ||
+      !this.routeMatches(network, ticketId, address, route)
+    )
+      throw new Error("netbird_route_identity_changed");
+    await this.call("DELETE", path + "/" + segment(route.id));
+    if (await find()) throw new Error("netbird_route_absence_unverified");
+  }
+
+  async removeNetwork(network: ManagedNetwork): Promise<void> {
+    const parent = await this.readNativeNetwork(network);
+    if (!parent) {
+      if (network.upstreamId === null && network.attempted.includes("network"))
+        throw new Error("netbird_network_create_outcome_unknown");
+      return;
+    }
+    const path = "/networks/" + segment(parent.id);
+    const routes = rowsSchema.parse(
+      await this.call("GET", path + "/resources"),
+    );
+    const routers = rowsSchema.parse(await this.call("GET", path + "/routers"));
+    if (
+      routes.length ||
+      routers.length > 1 ||
+      routers.some((router) => router.peer !== this.config.routingPeerId)
+    )
+      throw new Error("netbird_network_still_referenced");
+    await this.call("DELETE", path);
+    if (await this.readNativeNetwork(network))
+      throw new Error("netbird_network_absence_unverified");
+  }
+
+  private assertGateway(network: ManagedNetwork) {
+    // Cleanup still works when a consumer's current authorization changes.
+    if (network.access.gatewayId !== this.config.gatewayId)
+      throw new Error("netbird_gateway_changed");
+  }
+
+  private networkName(network: ManagedNetwork) {
+    return "hitchlet-" + network.id;
+  }
+  private routeName(ticketId: string) {
+    return "hitchlet-member-" + ticketId;
+  }
+  private marker(network: ManagedNetwork) {
+    return "hitchlet/" + this.config.gatewayId + "/" + network.id;
+  }
+
+  private routeMatches(
+    network: ManagedNetwork,
+    ticketId: string,
+    address: string,
+    row: Row,
+  ) {
+    return (
+      row.name === this.routeName(ticketId) &&
+      row.description === this.marker(network) + "/" + ticketId &&
+      (row.address === address + "/32" || row.address === address) &&
+      row.enabled === true &&
+      Array.isArray(row.groups) &&
+      row.groups.length === 1 &&
+      row.groups.some(
+        (group: unknown) =>
+          group === network.access.groupId ||
+          (typeof group === "object" &&
+            group !== null &&
+            "id" in group &&
+            group.id === network.access.groupId),
+      )
+    );
+  }
+
+  private async readNativeNetwork(
+    network: ManagedNetwork,
+  ): Promise<Row | undefined> {
+    this.assertGateway(network);
+    const row = await this.find(
+      "/networks",
+      (entry) =>
+        entry.name === this.networkName(network) ||
+        entry.id === network.upstreamId,
+    );
+    if (
+      row &&
+      (row.name !== this.networkName(network) ||
+        row.description !== this.marker(network) ||
+        (network.upstreamId !== null && network.upstreamId !== row.id))
+    )
+      throw new Error("netbird_network_identity_changed");
+    return row;
+  }
+
+  private async ensure(
+    network: ManagedNetwork,
+    path: string,
+    effect: string,
+    identify: (row: Row) => boolean,
+    matches: (row: Row) => boolean,
+    body: Record<string, unknown>,
+  ): Promise<Row> {
+    let row = await this.find(path, identify);
+    if (!row) {
+      if (!(await this.claim(network.id, effect)))
+        throw new Error("netbird_create_outcome_unknown");
+      await this.call("POST", path, body);
+      row = await this.find(path, identify);
+    }
+    if (!row || !matches(row))
+      throw new Error("netbird_owned_resource_unverified");
+    return row;
+  }
+
+  private async find(
+    path: string,
+    matches: (row: Row) => boolean,
+  ): Promise<Row | undefined> {
+    const rows = rowsSchema.parse(await this.call("GET", path)).filter(matches);
+    if (rows.length > 1) throw new Error("netbird_owned_resource_ambiguous");
+    return rows[0];
+  }
+
+  private async call(
+    method: "GET" | "POST" | "DELETE",
+    path: string,
+    body?: Record<string, unknown>,
+  ): Promise<unknown> {
+    const secret = (await this.token()).trim();
+    if (!secret) throw new Error("netbird_credential_missing");
+    const response = await this.request(
+      new URL("/api" + path, this.config.managementOrigin),
+      {
+        method,
+        redirect: "error",
+        signal: AbortSignal.timeout(8_000),
+        headers: {
+          authorization: "Token " + secret,
+          accept: "application/json",
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      },
+    );
+    if (method === "DELETE" && response.status === 404) return undefined;
+    if (!response.ok) throw new Error("netbird_api_" + response.status);
+    return method === "DELETE" || response.status === 204
+      ? undefined
+      : response.json();
+  }
+}
+
+export async function openNetBirdGateway(
+  path: string,
+  claim: (networkId: string, effect: string) => Promise<boolean>,
+): Promise<NetBirdNetworkGateway> {
+  const config = configSchema.parse(JSON.parse(await readFile(path, "utf8")));
+  return new NetBirdNetworkGateway(
+    config,
+    () => readFile(config.tokenFile, "utf8"),
+    claim,
+  );
+}

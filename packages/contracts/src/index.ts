@@ -139,3 +139,5 @@ export {
   foundationCapabilityQuery,
   type CapabilityQuery,
 } from "./capability-query.js";
+
+export * from "./managed-network.js";

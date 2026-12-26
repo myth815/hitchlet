@@ -3,6 +3,7 @@ import {
     AcceptedAcquireRequestSchema,
     type AcceptedAcquireRequest,
     type ExactAcquireRequest,
+    type ManagedNetworkSelection,
 } from "@hitchlet/contracts";
 import type {
     AdmissionCommitFacts,
@@ -11,6 +12,7 @@ import type {
     DirectoryAdmissionFact,
     EnvironmentChoice,
     ImageAdmissionFacts,
+    NetworkAdmission,
     NetworkAdmissionFacts,
     NetworkDenyAdmissionFacts,
     PreparedAdmission,
@@ -45,6 +47,14 @@ export interface AdmissionPreparationOptions
      * @returns A new identity.
      */
     readonly id: () => string;
+    /**
+     * Resolves a managed network the authenticated consumer may use.
+     * @param consumerId - Network owner.
+     * @param selection - Create or join intent.
+     * @returns The access and node scope used in the single Ticket commitment.
+     */
+    readonly selectManagedNetwork?: (consumerId: string, selection: ManagedNetworkSelection) => Promise<NetworkAdmission>;
+
     /** Optional installation ceiling for waiting in the queue. */
     readonly queueTimeoutSeconds?: number;
     /** Optional installation ceiling for preparing an environment. */
@@ -78,6 +88,7 @@ interface FreezeNetworkInput
  * @param facts - Current authorization and inventory facts.
  * @param options - Policy defaults and identity sources.
  * @param platform - Platform selected for an environment preference, when present.
+ * @param managedNetwork - Optional authenticated network membership to reserve.
  * @returns The prepared application snapshot for atomic persistence.
  */
 export async function prepareAdmission(
@@ -86,6 +97,7 @@ export async function prepareAdmission(
     facts: AdmissionFactsPort,
     options: AdmissionPreparationOptions,
     platform?: Pick<EnvironmentChoice, "kind" | "os">,
+    managedNetwork?: NetworkAdmission,
 ): Promise<PreparedAdmission>
 {
     const consumer: ConsumerAdmissionFacts | undefined = await facts.consumer(consumerId);
@@ -203,6 +215,7 @@ export async function prepareAdmission(
     }
     const contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse> = AcceptedAcquireRequestSchema.parse({
         ...normalized,
+        ...(managedNetwork ? { managedNetwork: { networkId: managedNetwork.networkId } } : {}),
         storage: request.storage ?? [],
     });
     const deny: NetworkDenyAdmissionFacts | undefined = await facts.networkDenyBaseline();
@@ -241,6 +254,7 @@ export async function prepareAdmission(
     };
     return {
         contract,
+        ...(managedNetwork ? { managedNetwork } : {}),
         versionId,
         networkRevisionId: network.revisionId,
         frozen,

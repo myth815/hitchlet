@@ -1,0 +1,172 @@
+import { isIPv4 } from "node:net";
+import { randomUUID } from "node:crypto";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import type {
+  ManagedNetworkSelection,
+  ManagedNetworkView,
+} from "@hitchlet/contracts";
+import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
+import type { OwnedResource } from "@hitchlet/execution-contract";
+import type {
+  ManagedNetwork,
+  ManagedNetworkGateway,
+  ManagedNetworkStore,
+} from "@hitchlet/resources/managed-network";
+/** Owns the network lifetime independently of the leases associated with it. */
+export class ManagedNetworks {
+  private readonly writes = new Map<string, Promise<void>>();
+
+  constructor(
+    private readonly store: ManagedNetworkStore,
+    private readonly gateway?: ManagedNetworkGateway,
+  ) {}
+
+  async list(consumerId: string): Promise<ManagedNetworkView[] | undefined> {
+    return (await this.gateway?.authorize(consumerId))
+      ? this.store.list(consumerId)
+      : undefined;
+  }
+
+  async select(
+    consumerId: string,
+    selection: ManagedNetworkSelection,
+  ): Promise<NetworkAdmission> {
+    const access = await this.gateway?.authorize(consumerId);
+    if (!access || !this.gateway)
+      throw new ApplicationError("environment_unsupported");
+    const nodeIds = this.gateway.nodes(access);
+    if (selection.mode === "new")
+      return {
+        networkId: randomUUID(),
+        ownerId: consumerId,
+        access,
+        nodeIds,
+        create: { name: selection.name, lifetime: selection.lifetime },
+      };
+    const previous = await this.store.get(selection.networkId, consumerId);
+    if (!previous || previous.state !== "open")
+      throw new ApplicationError("not_found");
+    if (
+      previous.access.gatewayId !== access.gatewayId ||
+      previous.access.groupId !== access.groupId
+    )
+      throw new ApplicationError("environment_unsupported");
+    return { networkId: previous.id, ownerId: consumerId, access, nodeIds };
+  }
+
+  async attach(
+    ticketId: string,
+    nodeId: string,
+    resources: readonly OwnedResource[],
+    assertActive: () => Promise<void>,
+  ): Promise<void> {
+    const original = await this.store.member(ticketId);
+    if (!original) return;
+    await this.exclusive(original.network.id, async () => {
+      const member = await this.store.member(ticketId);
+      if (!member || !this.gateway || member.network.state !== "open")
+        throw new Error("managed_network_unavailable");
+      const gateway = this.gateway;
+      const access = member.network.access;
+      const candidates = workloadAddresses(resources).filter((ip) =>
+        gateway.canRoute(access, nodeId, ip),
+      );
+      if (candidates.length !== 1)
+        throw new Error("managed_network_workload_address_unverified");
+      const address = candidates[0]!;
+      await assertActive();
+      await this.store.beginAttach(ticketId, address);
+      const id = await gateway.ensureNetwork(member.network);
+      await this.store.bindNetwork(member.network.id, id);
+      await assertActive();
+      const route = await gateway.ensureRoute(
+        { ...member.network, upstreamId: id },
+        ticketId,
+        address,
+      );
+      await this.store.bindRoute(ticketId, route);
+    });
+  }
+
+  async detach(ticketId: string): Promise<void> {
+    const original = await this.store.member(ticketId);
+    if (!original) return;
+    await this.exclusive(original.network.id, async () => {
+      const member = await this.store.member(ticketId);
+      if (!member) return;
+      if (member.state === "attaching" || member.state === "attached") {
+        if (!this.gateway || !member.address)
+          throw new Error("managed_network_cleanup_unavailable");
+        await this.gateway.removeRoute(
+          member.network,
+          ticketId,
+          member.address,
+          member.routeId ?? undefined,
+        );
+      }
+      await this.store.detached(ticketId);
+    });
+  }
+
+  async close(consumerId: string, id: string): Promise<void> {
+    await this.exclusive(id, async () => {
+      const network = await this.store.get(id, consumerId);
+      if (!network) throw new ApplicationError("not_found");
+      if (network.state === "closed") return;
+      if (!(await this.store.beginClose(id, consumerId)))
+        throw new ApplicationError("conflict");
+      await this.remove({ ...network, state: "closing" });
+    });
+  }
+
+  async reconcile(): Promise<void> {
+    for (const candidate of await this.store.closing()) {
+      await this.exclusive(candidate.id, async () => {
+        const network = await this.store.get(candidate.id);
+        if (network?.state === "closing") await this.remove(network);
+      }).catch(() => undefined);
+    }
+  }
+
+  private async remove(network: ManagedNetwork): Promise<void> {
+    if (network.upstreamId !== null || network.attempted.length) {
+      if (!this.gateway) throw new Error("managed_network_cleanup_unavailable");
+      await this.gateway.removeNetwork(network);
+    }
+    await this.store.closed(network.id);
+  }
+
+  private async exclusive<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const current = (this.writes.get(id) ?? Promise.resolve()).then(work);
+    const tail = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.writes.set(id, tail);
+    try {
+      return await current;
+    } finally {
+      if (this.writes.get(id) === tail) this.writes.delete(id);
+    }
+  }
+}
+
+function workloadAddresses(resources: readonly OwnedResource[]): string[] {
+  const natives = resources.filter(
+    ({ kind, ownership }) =>
+      ownership === "owned" && (kind === "container" || kind === "vm"),
+  );
+  const resource =
+    natives.length === 1
+      ? natives[0]
+      : natives.find((item) => item.details?.memberName === "workload");
+  const supplied = resource?.details?.ipv4 ?? resource?.details?.ipAddress;
+  const values: unknown[] = Array.isArray(supplied) ? supplied : [supplied];
+  return [
+    ...new Set(
+      values.filter(
+        (entry): entry is string => typeof entry === "string" && isIPv4(entry),
+      ),
+    ),
+  ];
+}

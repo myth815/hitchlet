@@ -60,6 +60,15 @@ export function registerManagementRoutes(
       await service.catalog(actor.consumerId),
     );
   });
+  app.delete("/v1/networks/:networkId", async (r, reply) => {
+    const actor = await identify(r, true);
+    if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")
+      throw new AuthFailure("forbidden");
+    const networkId = param(r, "networkId");
+    await service.closeManagedNetwork(actor.consumerId, networkId);
+    reply.header("Cache-Control", "no-store");
+    return { networkId, state: "closed" };
+  });
   app.post("/v1/catalog/preview", async (r, reply) => {
     const actor = await identify(r, true);
     if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")

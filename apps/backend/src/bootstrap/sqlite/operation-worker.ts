@@ -1,3 +1,5 @@
+import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
+import { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import { randomUUID } from "node:crypto";
 import type { Storage } from "@hitchlet/sqlite";
 import {
@@ -26,16 +28,24 @@ export function createOperationWorker(
 ): BackendOperationWorker {
   const { storage, ...options } = input;
   const now = options.now ?? Date.now;
-  return composeOperationWorker(options, {
-    store: new SQLiteOperationStore(storage, executionCreateJournalPolicy),
-    validations: new SQLiteValidationStore(storage, now),
-    ubuntu: new SQLiteHyperVUbuntuStore(storage),
-    ticketReturns: createTicketReturns(
-      storage,
-      now,
-      options.id ?? randomUUID,
-      options.events,
-    ),
-    canAdmit: (nodeId) => admissionOpen(storage, nodeId),
-  });
+  return composeOperationWorker(
+    {
+      ...options,
+      networkAttachments:
+        options.networkAttachments ??
+        new ManagedNetworks(new SQLiteManagedNetworks(storage)),
+    },
+    {
+      store: new SQLiteOperationStore(storage, executionCreateJournalPolicy),
+      validations: new SQLiteValidationStore(storage, now),
+      ubuntu: new SQLiteHyperVUbuntuStore(storage),
+      ticketReturns: createTicketReturns(
+        storage,
+        now,
+        options.id ?? randomUUID,
+        options.events,
+      ),
+      canAdmit: (nodeId) => admissionOpen(storage, nodeId),
+    },
+  );
 }

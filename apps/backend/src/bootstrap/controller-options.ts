@@ -1,3 +1,4 @@
+import type { ManagedNetworks } from "../workflows/manage-network/managed-networks.js";
 import type {
   AttachToolPackAtRuntime,
   DetachToolPackAtRuntime,
@@ -15,6 +16,7 @@ import type { TicketLifecycleEvents } from "@hitchlet/tickets";
 import type { TartFactsForRevision } from "./providers/runtime/runtime-credentials.js";
 
 export interface ControllerOptions {
+  readonly managedNetworks?: ManagedNetworks;
   /** Runtime callback for verified in-place tool attachment. */
   readonly mountToolPack?: AttachToolPackAtRuntime;
   readonly unmountToolPack?: DetachToolPackAtRuntime;

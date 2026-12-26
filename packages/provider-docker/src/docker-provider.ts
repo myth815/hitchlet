@@ -1600,6 +1600,9 @@ export class DockerEngineProvider implements ExecutionPort {
         )
           return { presence: "unknown", reason: "inventory_incomplete" };
         const ports = containerPorts(detail);
+        const nativeAddress = record(
+          record(record(detail.NetworkSettings).Networks)[resourceName(plan)],
+        ).IPAddress;
         owned.push(
           this.owned(plan, id, "container", {
             nativeName:
@@ -1621,6 +1624,9 @@ export class DockerEngineProvider implements ExecutionPort {
             hostPort: ports[0]?.hostPort ?? null,
             hostAddress: ports[0]?.hostAddress ?? null,
             containerPort: ports[0]?.containerPort ?? null,
+            ...(typeof nativeAddress === "string" && nativeAddress
+              ? { ipv4: nativeAddress }
+              : {}),
             ...(plan.containerGroup && member
               ? {
                   memberName: member.name,

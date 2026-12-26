@@ -55,6 +55,10 @@ export function ConsumerEnvironmentAcquire({
   const [tags, setTags] = React.useState<Tags>({ all: "", any: "", none: "" });
   const [resources, setResources] = React.useState<Resources>({});
   const [network, setNetwork] = React.useState("");
+  const [networkName, setNetworkName] = React.useState("");
+  const [networkLifetime, setNetworkLifetime] = React.useState<
+    "while_in_use" | "persistent"
+  >("while_in_use");
   const [access, setAccess] = React.useState<
     "" | "ssh" | "vnc" | "rdp" | "none"
   >("");
@@ -77,12 +81,21 @@ export function ConsumerEnvironmentAcquire({
           ({ kind, guestOs }) => kind === "vm" && guestOs === "windows",
         );
   const capable = makeQuery(tags);
+  const managed = catalog.data?.managedNetworks;
+  const networkSelection: EnvironmentAcquireRequest["network"] =
+    network === "new" && managed
+      ? { mode: "new", name: networkName.trim(), lifetime: networkLifetime }
+      : network.startsWith("join:") && managed
+        ? { mode: "join", networkId: network.slice("join:".length) }
+        : network
+          ? { profileId: network }
+          : undefined;
   const request: EnvironmentAcquireRequest = {
     environment: mode === "image" ? { mode, versionId } : { mode, os },
     ...(manual ? { placement: { engineId: engine } } : {}),
     ...(capable ? { capabilityQuery: capable } : {}),
     ...(Object.values(resources).some(Boolean) ? { resources } : {}),
-    ...(network ? { network: { profileId: network } } : {}),
+    ...(networkSelection ? { network: networkSelection } : {}),
     ...(access ? { access: { protocol: access } } : {}),
     ...(ttl ? { lease: { requestedSeconds: Number(ttl) } } : {}),
     ...(windows && toolDisk.trim()
@@ -295,6 +308,12 @@ export function ConsumerEnvironmentAcquire({
                   onChange={(event) => setNetwork(event.target.value)}
                 >
                   <option value="">默认网络</option>
+                  {managed ? <option value="new">新建网络</option> : null}
+                  {managed?.map((item) => (
+                    <option value={"join:" + item.id} key={item.id}>
+                      加入 {item.name}
+                    </option>
+                  ))}
                   {catalog.data?.networks.map((profile) => (
                     <option value={profile.id} key={profile.id}>
                       {profile.name}
@@ -302,6 +321,36 @@ export function ConsumerEnvironmentAcquire({
                   ))}
                 </select>
               </label>
+              {network === "new" && managed ? (
+                <>
+                  <label>
+                    网络名称
+                    <input
+                      required
+                      value={networkName}
+                      onChange={(event) => setNetworkName(event.target.value)}
+                    />
+                  </label>
+                  <label>
+                    网络保留
+                    <select
+                      value={networkLifetime}
+                      onChange={(event) =>
+                        setNetworkLifetime(
+                          event.target.value === "persistent"
+                            ? "persistent"
+                            : "while_in_use",
+                        )
+                      }
+                    >
+                      <option value="while_in_use">
+                        最后一个成员归还后关闭
+                      </option>
+                      <option value="persistent">保留给后续环境</option>
+                    </select>
+                  </label>
+                </>
+              ) : null}
               <label>
                 访问方式
                 <select

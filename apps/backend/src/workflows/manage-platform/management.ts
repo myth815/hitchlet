@@ -1,3 +1,4 @@
+import type { ManagedNetworks } from "../manage-network/managed-networks.js";
 import {
   AuthorizedCatalogSchema,
   ManagementOperationSchema,
@@ -40,6 +41,7 @@ interface ManagementDependencies {
   readonly reads: ManagementReadStore;
   readonly writes: ManagementWriteStore;
   readonly preview: TicketApplication["preview"];
+  readonly managedNetworks?: Pick<ManagedNetworks, "list" | "close">;
   readonly ticket: (id: string) => Promise<TicketView | null>;
   readonly recovery: OperationRetryStore;
   readonly machines: () => Promise<readonly MachineDependencyView[]>;
@@ -56,12 +58,14 @@ export class ManagementService {
   async catalog(consumerId: string) {
     const { reads } = this.dependencies;
     const { authorization, quota } = await reads.scope(consumerId);
-    const [artifacts, networks, storage, nodes] = await Promise.all([
-      reads.versions(),
-      reads.networkProfiles(),
-      reads.storageProfiles(),
-      reads.nodes(),
-    ]);
+    const [artifacts, networks, storage, nodes, managedNetworks] =
+      await Promise.all([
+        reads.versions(),
+        reads.networkProfiles(),
+        reads.storageProfiles(),
+        reads.nodes(),
+        this.dependencies.managedNetworks?.list(consumerId),
+      ]);
     const versions = new Map<string, AuthorizedCatalog["versions"][number]>();
     for (const fact of artifacts) {
       if (
@@ -93,6 +97,7 @@ export class ManagementService {
       networks: networks.filter((profile) =>
         permits(authorization.networkProfileIds, profile.id),
       ),
+      ...(managedNetworks === undefined ? {} : { managedNetworks }),
       storage: storage.filter((profile) =>
         permits(authorization.storageProfileIds, profile.id),
       ),
@@ -107,6 +112,12 @@ export class ManagementService {
           return { ...visible, health: nodeHealth(node, observedAtMs) };
         }),
     });
+  }
+
+  async closeManagedNetwork(consumerId: string, id: string): Promise<void> {
+    if (!this.dependencies.managedNetworks)
+      throw new ApplicationError("not_found");
+    await this.dependencies.managedNetworks.close(consumerId, id);
   }
 
   feasibility(consumerId: string, body: unknown) {

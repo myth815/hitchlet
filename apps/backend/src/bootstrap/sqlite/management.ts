@@ -1,3 +1,4 @@
+import type { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import {
   AdminInstallationViewSchema,
   MachineDependencyViewSchema,
@@ -21,7 +22,9 @@ import type { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js"
  */
 export function createManagementService(
   storage: Storage,
-  tickets: Pick<TicketService, "preview" | "queries">,
+  tickets: Pick<TicketService, "preview" | "queries"> & {
+    managedNetworks?: Pick<ManagedNetworks, "list" | "close">;
+  },
   now: () => number = Date.now,
   deviceVmRuntime?: DeviceVmRuntime,
   administratorBindings?: ConstructorParameters<
@@ -35,6 +38,9 @@ export function createManagementService(
       reads: store,
       writes: store,
       preview: tickets.preview.bind(tickets),
+      ...(tickets.managedNetworks
+        ? { managedNetworks: tickets.managedNetworks }
+        : {}),
       ticket: tickets.queries.getAny.bind(tickets.queries),
       recovery: new SQLiteOperationStore(storage, executionCreateJournalPolicy),
       machines: async () =>

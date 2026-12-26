@@ -50,11 +50,37 @@ import type { ExecutionImageValidations, OperationWorkerStore } from "./operatio
 import { AllocationIntegrityAuditPass } from "./allocation-integrity-audit.js";
 import { executeProvisionLifecycle, type ProvisionLifecycleEffects } from "./provision-lifecycle.js";
 
+/** Network member transitions driven by the same execution claim. */
+export interface ExecutionNetworkAttachments
+{
+  /**
+   * Applies the requested member attachment before the environment is delivered.
+   * @param ticketId - Original consumer Ticket.
+   * @param nodeId - Selected execution node.
+   * @param resources - Verified workload objects.
+   * @param active - Original operation ownership fence.
+   */
+  attach(ticketId: string, nodeId: string, resources: readonly OwnedResource[], active: () => Promise<void>): Promise<void>;
+
+  /**
+   * Confirms that the member is absent before the native address can be reused.
+   * @param ticketId - Original consumer Ticket.
+   */
+  detach(ticketId: string): Promise<void>;
+
+  /**
+   * Settles network resources whose final member was returned.
+   */
+  reconcile(): Promise<void>;
+}
+
 /** Runtime and identity used by the durable execution worker. */
 export interface OperationWorkerOptions
 {
   /** Installed native execution provider. */
   readonly execution: ExecutionPort;
+  /** Additional managed network scope for explicitly attached leases. */
+  readonly networkAttachments?: ExecutionNetworkAttachments;
   /** Controller installation bound to each operation. */
   readonly installationId: string;
   /** Running controller epoch; defaults to the initial epoch. */
@@ -249,10 +275,12 @@ export class OperationWorker
     const due: readonly EngineWork[] = await this.dependencies.store.dueAllocationWork(
       this.options.installationId, this.options.controllerEpoch ?? 1, this.now(), "allocation.cleanup",
     );
-    return this.cleanups.run(due,
+    const processed: number = await this.cleanups.run(due,
       async (operation: EngineWork) => this.options.cleanupLane?.aborted ? 0 : Number(await this.run(operation.operationId)),
       "Allocation cleanup reconciliation failed",
     );
+    await this.options.networkAttachments?.reconcile();
+    return processed;
   }
   /**
    * Reconciles integrity in a separate pass whose tokens cannot leak between scans.
@@ -592,6 +620,10 @@ export class OperationWorker
       {
         throw new Error("Tenant subject changed during provision");
       }
+      await this.options.networkAttachments?.attach(
+        subject.ticketId, op.nodeId, resources,
+        async (): Promise<void> => void await this.dependencies.store.assertProvisionActive(op.id, token, op.version, this.now()),
+      );
       return this.dependencies.lifecycle.delivery.confirm({
         receipt,
         executionMode: String(mode),
@@ -748,6 +780,11 @@ export class OperationWorker
     liveClaim?: NonNullable<ProvisionPlan["cleanupAuthorization"]>["liveClaim"],
   ): Promise<void>
   {
+    const subject: OperationSubject = operationSubject(op);
+    if (subject.kind === "tenant")
+    {
+      await this.options.networkAttachments?.detach(subject.ticketId);
+    }
     const createOperation: ProvisionAttemptFacts | undefined = await this.dependencies.store.createOperation(
       op.allocationId,
     );

@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { ManagementSchemas as S } from "@hitchlet/contracts/admin";
-import { TicketViewSchema } from "@hitchlet/contracts";
+import {
+  ClosedManagedNetworkSchema,
+  TicketViewSchema,
+} from "@hitchlet/contracts";
 import {
   ManagementDenyUpdateSchema,
   AdminInstallationViewSchema,
@@ -68,6 +71,14 @@ export function managementApiPaths() {
       get: endpoint(
         "Safe authorized image/version, network/storage and placement directory",
         S.AuthorizedCatalogSchema,
+      ),
+    },
+    "/v1/networks/{networkId}": {
+      delete: endpoint(
+        "Close an owned managed network after its members leave",
+        ClosedManagedNetworkSchema,
+        undefined,
+        [id("networkId")],
       ),
     },
     "/v1/catalog/preview": {

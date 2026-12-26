@@ -1,3 +1,7 @@
+import {
+  EnvironmentNetworkSelectionSchema,
+  ManagedNetworkReferenceSchema,
+} from "./managed-network.js";
 import { CapabilityQuerySchema } from "./capability-query.js";
 import {
   ReadyInventoryQuerySchema,
@@ -298,7 +302,7 @@ export const EnvironmentAcquireRequestSchema = z
         }
       })
       .optional(),
-    network: z.object({ profileId: id }).strict().optional(),
+    network: EnvironmentNetworkSelectionSchema.optional(),
     toolDisk: VmToolDiskSchema.optional(),
     storage: z.array(StorageRequestSchema).optional(),
     startupTools: StartupToolsSchema.optional(),
@@ -524,6 +528,7 @@ export const AcceptedAcquireRequestSchema = z
       ]),
     ),
     capabilityQuery: CapabilityQuerySchema.optional(),
+    managedNetwork: ManagedNetworkReferenceSchema.optional(),
     storage: z.array(StorageRequestSchema),
     startupTools: StartupToolsSchema.optional(),
     access: AccessRequestSchema,

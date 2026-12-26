@@ -20,6 +20,10 @@
       "types": "./dist/protocol.d.ts",
       "import": "./dist/protocol.js"
     },
+    "./managed-networks": {
+      "types": "./dist/managed-network-store.d.ts",
+      "import": "./dist/managed-network-store.js"
+    },
     "./tickets": {
       "types": "./dist/tickets/index.d.ts",
       "import": "./dist/tickets/index.js"

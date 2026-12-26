@@ -11,6 +11,10 @@
       "types": "./dist/compute.d.ts",
       "import": "./dist/compute.js"
     },
+    "./managed-network": {
+      "types": "./dist/managed-network.d.ts",
+      "import": "./dist/managed-network.js"
+    },
     "./network": {
       "types": "./dist/network.d.ts",
       "import": "./dist/network.js"

@@ -3,3 +3,8 @@ import { resolve } from "node:path";
 const source = resolve("src/schema.sql");
 const target = resolve("dist/schema.sql");
 await copyFile(source, target);
+
+await copyFile(
+  resolve("src/managed-networks.sql"),
+  resolve("dist/managed-networks.sql"),
+);

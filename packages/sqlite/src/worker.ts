@@ -11,8 +11,9 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let initializing = false;
-const storageSchemaVersion: number = 2;
+const storageSchemaVersion: number = 3;
 const schemaFile = new URL("./schema.sql", import.meta.url);
+const networkSchemaFile = new URL("./managed-networks.sql", import.meta.url);
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -91,9 +92,12 @@ function configureDurability(database: Database.Database): void {
     throw new Error("SQLite exclusive locking unavailable");
 }
 
-function assertCurrentSchema(database: Database.Database): void {
+function assertCurrentSchema(
+  database: Database.Database,
+  version = storageSchemaVersion,
+): void {
   const userVersion = Number(database.pragma("user_version", { simple: true }));
-  if (userVersion !== storageSchemaVersion)
+  if (userVersion !== version)
     throw new Error(`Unsupported schema version ${String(userVersion)}`);
   let row: { singleton: bigint } | undefined;
   try {
@@ -152,9 +156,11 @@ async function open(): Promise<void> {
     initializing = true;
     configureDurability(connection);
     const schema = await readFile(schemaFile, "utf8");
+    const networks = await readFile(networkSchemaFile, "utf8");
     connection
       .transaction(() => {
         connection.exec(schema);
+        connection.exec(networks);
         assertCurrentSchema(connection);
       })
       .immediate();
@@ -179,9 +185,13 @@ async function open(): Promise<void> {
             BEGIN SELECT RAISE(ABORT, 'runtime identity is immutable'); END;
           PRAGMA user_version = 2;
         `);
-          assertCurrentSchema(connection);
         })
         .immediate();
+    if (Number(connection.pragma("user_version", { simple: true })) === 2) {
+      assertCurrentSchema(connection, 2);
+      const networks = await readFile(networkSchemaFile, "utf8");
+      connection.transaction(() => connection.exec(networks)).immediate();
+    }
     assertCurrentSchema(connection);
     configureDurability(connection);
   }

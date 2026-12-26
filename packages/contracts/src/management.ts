@@ -1,3 +1,4 @@
+import { ManagedNetworkViewSchema } from "./managed-network.js";
 import { OperationFailureSchema } from "./execution-diagnostic.js";
 export { OperationFailureSchema };
 import { z } from "zod";
@@ -110,6 +111,7 @@ export const AuthorizedCatalogSchema = z
         .object({ id, name: z.string(), revisionId: id, revision: version })
         .strict(),
     ),
+    managedNetworks: z.array(ManagedNetworkViewSchema).optional(),
     storage: z.array(
       z
         .object({
