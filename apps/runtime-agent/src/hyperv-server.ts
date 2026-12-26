@@ -93,7 +93,7 @@ export function createHyperVRuntimeOperations(
                         action.orphanedVmId,
                         action.projectDisposition,
                       )
-                    : driver.stop(action.identity, action.projectDisposition),
+                    : driver.stop(action.identity, action.projectDisposition);
     },
   });
 }

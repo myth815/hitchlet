@@ -231,7 +231,8 @@ export async function sqliteController(
           Parameters<typeof createOperationWorker>[0],
           keyof typeof workerOptions | "networkAttachments"
         >,
-      ) => createOperationWorker({
+      ) =>
+        createOperationWorker({
           ...input,
           ...workerOptions,
           networkAttachments: managedNetworks,
