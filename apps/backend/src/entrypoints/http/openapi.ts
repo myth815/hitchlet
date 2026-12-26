@@ -93,6 +93,36 @@ import { z } from "zod";
 import { AdminSchemas } from "@hitchlet/contracts/admin";
 import { managementApiPaths } from "../management-http/management-openapi.js";
 
+// Standalone Zod schemas keep their own definitions, but OpenAPI resolves
+// fragment references from the document root.
+function anchorEmbeddedSchemaRefs<T>(document: T): T {
+  const visit = (
+    value: unknown,
+    pointer: string,
+    definitions: string,
+  ): void => {
+    if (!value || typeof value !== "object") return;
+    const entries = value as Record<string, unknown>;
+    const scope = "$defs" in entries ? pointer : definitions;
+    for (const [key, item] of Object.entries(entries)) {
+      if (
+        key === "$ref" &&
+        typeof item === "string" &&
+        item.startsWith("#/$defs/")
+      ) {
+        entries[key] = `${scope}${item.slice(1)}`;
+      } else {
+        const segment = encodeURIComponent(
+          key.replaceAll("~", "~0").replaceAll("/", "~1"),
+        );
+        visit(item, `${pointer}/${segment}`, scope);
+      }
+    }
+  };
+  visit(document, "#", "#");
+  return document;
+}
+
 export function openApiDocument() {
   const converted = toPublicJsonSchema() as {
     properties: Record<string, unknown>;
@@ -246,7 +276,7 @@ export function openApiDocument() {
     description:
       "Requires an active authenticated Consumer with the matching tickets scope. Write operations are limited to a machine with an existing authorized Node; read-by-ID and release are limited to the Hold owner.",
   });
-  return {
+  return anchorEmbeddedSchemaRefs({
     openapi: "3.1.0",
     info: { title: "Hitchlet API", version: "1.0.0" },
     paths: {
@@ -1878,5 +1908,5 @@ export function openApiDocument() {
         },
       },
     },
-  };
+  });
 }

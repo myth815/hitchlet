@@ -39,7 +39,7 @@ describe("SQLite storage worker", () => {
     const tables = await storage.all<{ name: string }>(
       "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
-    expect(tables).toHaveLength(64);
+    expect(tables).toHaveLength(67);
     for (const name of [
       "system_profile_samples",
       "lease_profile_samples",
@@ -47,11 +47,14 @@ describe("SQLite storage worker", () => {
       "lease_profile_events",
       "lease_profile_retired_events",
       "public_cloud_accounts",
+      "managed_networks",
+      "managed_network_members",
+      "project_workspaces",
     ])
       expect(tables).toContainEqual({ name });
     expect(tables).not.toContainEqual({ name: "source_artifacts" });
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 2n,
+      user_version: 4n,
     });
     expect(await storage.all("SELECT * FROM system_maintenance")).toEqual([
       {
@@ -75,7 +78,7 @@ describe("SQLite storage worker", () => {
     const restarted = await openStorage(dir);
     opened.push(restarted);
     expect(await restarted.get("PRAGMA user_version")).toEqual({
-      user_version: 2n,
+      user_version: 4n,
     });
   });
 
@@ -313,7 +316,7 @@ describe("SQLite storage worker", () => {
       { id: "i", name: "image" },
     ]);
     expect(await reopened.get("PRAGMA user_version")).toEqual({
-      user_version: 2n,
+      user_version: 4n,
     });
   });
 });

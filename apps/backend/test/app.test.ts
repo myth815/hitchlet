@@ -114,13 +114,19 @@ describe("controller app", () => {
           });
       };
       visit(document);
+      expect(refs).toContain(
+        "#/paths/~1v1~1catalog~1preview/post/requestBody/content/application~1json/schema/$defs/__schema0",
+      );
       for (const ref of refs) {
-        expect(ref.startsWith("#/components/schemas/")).toBe(true);
-        expect(
-          document.components.schemas[
-            ref.slice("#/components/schemas/".length)
-          ],
-        ).toBeDefined();
+        expect(ref.startsWith("#/")).toBe(true);
+        let target: unknown = document;
+        for (const token of ref.slice(2).split("/")) {
+          const key = decodeURIComponent(token)
+            .replaceAll("~1", "/")
+            .replaceAll("~0", "~");
+          target = (target as Record<string, unknown> | undefined)?.[key];
+        }
+        expect(target, ref).toBeDefined();
       }
       expect((await app.inject({ url: "/assets/app.js" })).body).toContain(
         "console.log",

@@ -1139,7 +1139,7 @@ describe("Tart artifact draft persistence", () => {
         );
       },
       async reconcile(request: TartReconcileRequest): Promise<TartInspection> {
-        bootstrapIntent = request.bootstrap ?? bootstrapIntent;
+        expect(request.bootstrap).toBeUndefined();
         tartNetworkPlan = request.network;
         if (!vmInspection || vmInspection.presence === "absent") createCount++;
         vmInspection = {
@@ -1164,7 +1164,8 @@ describe("Tart artifact draft persistence", () => {
         identity: TartAllocationIdentity,
         request: TartGuestBootstrapRequest,
       ): Promise<TartInspection> {
-        expect(request).toEqual(bootstrapIntent);
+        if (bootstrapIntent) expect(request).toEqual(bootstrapIntent);
+        else bootstrapIntent = request;
         const receipt: TartGuestBootstrapReceipt = {
           status: "applied",
           identity,
