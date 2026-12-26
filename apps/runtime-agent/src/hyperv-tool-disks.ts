@@ -22,7 +22,6 @@ import {
 } from "@hitchlet/contracts";
 import { z } from "zod";
 import { ToolRegistry } from "./tool-registry.js";
-import { HyperVParentChecks } from "./hyperv-parent-disks.js";
 
 const toolDiskReleaseSchema = ToolPackOciSourceSchema.extend({
   origin: SaveArtifactSourceSchema.shape.origin,
@@ -97,37 +96,26 @@ async function checkDirectory(path: string) {
 export async function checkCachedToolDisk(
   root: string,
   digest: string,
-  parentChecks = new HyperVParentChecks(),
-  waitForVerification = true,
+  purpose: "placement" | "prewarm" = "placement",
 ) {
   const dir = join(root, OciDigestSchema.parse(digest).slice(7));
   await checkDirectory(dir);
   const record = diskSeal.parse(
     JSON.parse(await readFile(join(dir, "seal.json"), "utf8")),
   );
-  const path = join(dir, "disk.vhdx");
-  const current = await identity(path);
+  const current = await identity(join(dir, "disk.vhdx"));
   if (
     record.digest !== digest ||
     record.identity.file !== current.file ||
-    (record.identity.changeTimeNs !== current.changeTimeNs &&
-      (process.platform !== "win32" ||
-        !(await parentChecks.matches(
-          path,
-          digest.slice(7),
-          JSON.stringify(current),
-          async () => JSON.stringify(await identity(path)),
-          waitForVerification,
-        ))))
+    // The parent stays read-only. Hyper-V may change its ACL for a new child.
+    // Only explicit prewarming can repair a stale seal by hashing the bytes.
+    ((process.platform !== "win32" || purpose === "prewarm") &&
+      record.identity.changeTimeNs !== current.changeTimeNs)
   )
     throw Error("Tool disk cache changed since verification");
 }
 
-export async function listCachedToolDisks(
-  root: string,
-  parentChecks = new HyperVParentChecks(),
-  waitForVerification = true,
-) {
+export async function listCachedToolDisks(root: string) {
   let entries;
   try {
     entries = await readdir(root, { withFileTypes: true });
@@ -140,12 +128,7 @@ export async function listCachedToolDisks(
     if (!entry.isDirectory() || !/^[0-9a-f]{64}$/.test(entry.name)) continue;
     const digest = "sha256:" + entry.name;
     try {
-      await checkCachedToolDisk(
-        root,
-        digest,
-        parentChecks,
-        waitForVerification,
-      );
+      await checkCachedToolDisk(root, digest);
       digests.push(digest);
     } catch {
       /* Changed or incomplete disks are unavailable for placement. */
@@ -251,7 +234,7 @@ export async function prewarmToolDisk(
   }
   if (exists) {
     try {
-      await checkCachedToolDisk(root, digest);
+      await checkCachedToolDisk(root, digest, "prewarm");
     } catch {
       // Repair evidence only by rechecking the existing bytes. Never replace a parent in use.
       await publishSeal(await verifyImage(join(target, "disk.vhdx"), true));

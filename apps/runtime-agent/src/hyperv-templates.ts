@@ -13,7 +13,6 @@ import {
 } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
-import { HyperVParentChecks } from "./hyperv-parent-disks.js";
 import {
   hyperVTemplateProofSchema,
   type HyperVTemplateProof,
@@ -143,7 +142,6 @@ export class HyperVTemplateRegistry {
   constructor(
     private readonly directory: string,
     private readonly namespace: string,
-    private readonly parentChecks = new HyperVParentChecks(),
   ) {}
   async seal(raw: unknown, inspectOnly = false): Promise<HyperVTemplateProof> {
     const d = descriptorSchema.parse(raw),
@@ -230,7 +228,7 @@ export class HyperVTemplateRegistry {
     }
     return proof;
   }
-  async facts(waitForVerification = true): Promise<HyperVTemplateProof[]> {
+  async facts(): Promise<HyperVTemplateProof[]> {
     let names: string[];
     try {
       names = await readdir(this.directory);
@@ -279,24 +277,12 @@ export class HyperVTemplateRegistry {
         for (const f of r.files) {
           const { path, sha256, ...expected } = f;
           const windows = r.proof.template.guestOs === "windows";
-          const full = join(r.root, path);
-          const current = await fileIdentity(full, windows);
-          if (canonical(current) === canonical(expected)) continue;
-          // Creating a differencing disk may change only the parent's ACL.
-          if (
-            process.platform !== "win32" ||
-            !windows ||
-            !/\.vhdx$/i.test(path) ||
-            canonical({ ...current, ctimeNs: expected.ctimeNs }) !==
-              canonical(expected) ||
-            !(await this.parentChecks.matches(
-              full,
-              sha256,
-              canonical(current),
-              async () => canonical(await fileIdentity(full, true)),
-              waitForVerification,
-            ))
-          ) {
+          const current = await fileIdentity(join(r.root, path), windows);
+          // Hyper-V can update the ACL on a read-only parent on every attachment.
+          // Keep the sealed file identity, length and mtime for hot allocations.
+          if (process.platform === "win32" && windows && /\.vhdx$/i.test(path))
+            current.ctimeNs = expected.ctimeNs;
+          if (canonical(current) !== canonical(expected)) {
             same = false;
             break;
           }

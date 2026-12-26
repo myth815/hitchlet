@@ -17,7 +17,6 @@ import {
 } from "./hyperv-tool-disks.js";
 import { canonical } from "./canonical.js";
 import { HyperVTemplateRegistry } from "./hyperv-templates.js";
-import { HyperVParentChecks } from "./hyperv-parent-disks.js";
 import {
   createPowerShellDirectBootstrap,
   createPowerShellDirectInteractiveAccess,
@@ -188,17 +187,15 @@ async function createHyperVLocalRuntime(
     (config.guestBootstrap
       ? createPowerShellDirectBootstrap(config.guestBootstrap)
       : undefined);
-  const parentChecks = new HyperVParentChecks();
-  const registry = new HyperVTemplateRegistry(
-    join(config.stateDirectory, "templates"),
-    namespaceId,
-    parentChecks,
-  );
-  const templates = () => registry.facts(false);
+  const templates = () =>
+    new HyperVTemplateRegistry(
+      join(config.stateDirectory, "templates"),
+      namespaceId,
+    ).facts();
   const driver = new HyperVLocalDriver({
     verifyTemplate: async (template) => {
       if (
-        !(await registry.facts()).some(
+        !(await templates()).some(
           (proof) => canonical(proof.template) === canonical(template),
         )
       )
@@ -207,17 +204,9 @@ async function createHyperVLocalRuntime(
     manifestDirectory: join(config.stateDirectory, "allocations"),
     workRoot: config.workRoot,
     cachedToolDisks: () =>
-      listCachedToolDisks(
-        join(config.stateDirectory, "tool-disks"),
-        parentChecks,
-        false,
-      ),
+      listCachedToolDisks(join(config.stateDirectory, "tool-disks")),
     verifyToolDisk: (digest) =>
-      checkCachedToolDisk(
-        join(config.stateDirectory, "tool-disks"),
-        digest,
-        parentChecks,
-      ),
+      checkCachedToolDisk(join(config.stateDirectory, "tool-disks"), digest),
     ...(dependencies.nativeRunner ? { run: dependencies.nativeRunner } : {}),
     ...(guestBootstrap ? { guestBootstrap } : {}),
     ...(dependencies.guestInteractive || config.guestBootstrap

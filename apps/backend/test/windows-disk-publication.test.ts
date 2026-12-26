@@ -7,6 +7,7 @@ import {
   readdir,
   rm,
   chmod,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { once } from "node:events";
@@ -231,6 +232,19 @@ it("publishes through the SDK and HTTP controller, downloads a template and reus
     ).resolves.toBe(expected);
     expect(await listCachedToolDisks(cache)).toEqual([expected]);
     expect(offline).not.toHaveBeenCalled();
+    // Explicit prewarm must detect altered bytes even when the host restores mtime.
+    const timestamp = new Date("2026-01-01T00:00:00Z");
+    await chmod(disk, 0o600);
+    await utimes(disk, timestamp, timestamp);
+    await chmod(disk, 0o444);
+    await prewarmToolDisk(cache, pinned, undefined, offline, inspectVhd);
+    await chmod(disk, 0o600);
+    await writeFile(disk, "bad fixture");
+    await utimes(disk, timestamp, timestamp);
+    await chmod(disk, 0o444);
+    await expect(
+      prewarmToolDisk(cache, pinned, undefined, offline, inspectVhd),
+    ).rejects.toThrow("changed");
     await chmod(disk, 0o600);
     await writeFile(disk, "replacement");
     expect(await listCachedToolDisks(cache)).toEqual([]);

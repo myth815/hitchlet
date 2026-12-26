@@ -7,7 +7,9 @@ import {
   symlink,
   stat,
   utimes,
+  rename,
 } from "node:fs/promises";
+import { createReadStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -17,12 +19,12 @@ import {
   hyperVExportDigest,
   HyperVTemplateRegistry,
 } from "../src/hyperv-templates.js";
-import { HyperVParentChecks } from "../src/hyperv-parent-disks.js";
 import {
   checkCachedToolDisk,
   listCachedToolDisks,
 } from "../src/hyperv-tool-disks.js";
 const roots: string[] = [];
+vi.mock("node:fs", { spy: true });
 afterEach(async () => {
   vi.unstubAllGlobals();
   for (const r of roots.splice(0))
@@ -30,11 +32,9 @@ afterEach(async () => {
 });
 async function checkParentDrift(kind: "tool" | "template") {
   const r = await root();
-  const checks = new HyperVParentChecks();
   const registry = new HyperVTemplateRegistry(
     join(r, "registry"),
     "00000000-0000-4000-8000-000000000001",
-    checks,
   );
   const bytes = "parent bytes";
   const digest = "sha256:" + createHash("sha256").update(bytes).digest("hex");
@@ -70,62 +70,85 @@ async function checkParentDrift(kind: "tool" | "template") {
       }),
     );
   }
-  const available = async (wait = true) =>
+  const available = async () =>
     kind === "template"
-      ? (await registry.facts(wait)).length === 1
-      : (await listCachedToolDisks(r, checks, wait)).includes(digest);
+      ? (await registry.facts()).length === 1
+      : (await listCachedToolDisks(r)).includes(digest);
   expect(await available()).toBe(true);
-  // A permissions update changes ctime without changing the file contents.
-  await chmod(path, 0o644);
-  expect(await available()).toBe(false);
-  await chmod(path, 0o444);
+  const parentReads = vi.mocked(createReadStream);
+  parentReads.mockClear();
   if (process.platform !== "win32")
     vi.stubGlobal(
       "process",
       Object.create(process, { platform: { value: "win32" } }),
     );
-  expect(await available(false)).toBe(false);
-  expect(await available()).toBe(true);
-  expect(await available(false)).toBe(true);
-  // Preserve LastWriteTime on an in-place edit without changing the seal.
-  await chmod(path, 0o644);
-  await writeFile(path, "altered data");
-  await utimes(path, modifiedAt, modifiedAt);
-  await chmod(path, 0o444);
-  const changed = await stat(path, { bigint: true });
-  expect(changed.ino).toBe(s.ino);
-  expect(changed.size).toBe(s.size);
-  expect(changed.mtimeNs).toBe(s.mtimeNs);
-  expect(changed.ctimeNs).not.toBe(s.ctimeNs);
-  expect(await available()).toBe(false);
-  if (kind === "tool")
-    await expect(checkCachedToolDisk(r, digest, checks)).rejects.toThrow(
+  // Reproduce the filesystem metadata effect of attaching a child, without a VM.
+  let previousChange = s.ctimeNs;
+  for (let attachment = 0; attachment < 20; attachment++) {
+    await chmod(path, 0o644);
+    await chmod(path, 0o444);
+    const changed = await stat(path, { bigint: true });
+    expect(changed.ino).toBe(s.ino);
+    expect(changed.size).toBe(s.size);
+    expect(changed.mtimeNs).toBe(s.mtimeNs);
+    expect(changed.ctimeNs).not.toBe(previousChange);
+    previousChange = changed.ctimeNs;
+    expect(await Promise.all([available(), available()])).toEqual([true, true]);
+    if (kind === "tool")
+      await Promise.all([
+        checkCachedToolDisk(r, digest),
+        checkCachedToolDisk(r, digest),
+      ]);
+  }
+  expect(parentReads.mock.calls.filter(([file]) => file === path)).toHaveLength(
+    0,
+  );
+  if (kind === "tool") {
+    await expect(checkCachedToolDisk(r, digest, "prewarm")).rejects.toThrow(
       "changed",
     );
+  }
+  await chmod(path, 0o644);
+  expect(await available()).toBe(false);
+  await utimes(path, modifiedAt, new Date("2026-02-01T00:00:00Z"));
+  await chmod(path, 0o444);
+  expect(await available()).toBe(false);
+  await chmod(path, 0o644);
+  await utimes(path, modifiedAt, modifiedAt);
+  await chmod(path, 0o444);
+  expect(await available()).toBe(true);
+  if (kind === "template") {
+    await chmod(join(dir, "base.vmcx"), 0o444);
+    expect(await available()).toBe(false);
+    return;
+  }
+  const replacement = join(r, "replacement");
+  await writeFile(replacement, bytes);
+  await utimes(replacement, modifiedAt, modifiedAt);
+  await chmod(replacement, 0o444);
+  await rename(path, join(r, "original"));
+  await rename(replacement, path);
+  expect(await available()).toBe(false);
 }
-it("rechecks tool parent ctime drift and rejects edits preserving mtime", () =>
+it("shares a sealed tool parent across repeated Windows ctime changes without reading its bytes", () =>
   checkParentDrift("tool"));
 it.runIf(process.platform === "win32")(
-  "rechecks sealed Windows template parent ctime drift and rejects edits preserving mtime",
+  "shares a sealed Windows template parent across repeated ctime changes",
   () => checkParentDrift("template"),
 );
-it("does not reuse a parent digest if the identity changed during the read", async () => {
-  const path = join(await root(), "parent.vhdx");
-  await writeFile(path, "parent");
-  const digest = createHash("sha256").update("parent").digest("hex");
-  const checks = new HyperVParentChecks();
-  const readIdentity = vi.fn(async () => "after");
-  expect(await checks.matches(path, digest, "before", readIdentity, true)).toBe(
-    false,
-  );
-  await expect(
-    Promise.all([
-      checks.matches(path, digest, "after", readIdentity, true),
-      checks.matches(path, digest, "after", readIdentity, true),
-    ]),
-  ).resolves.toEqual([true, true]);
-  expect(readIdentity).toHaveBeenCalledTimes(2);
-});
+it.runIf(process.platform === "win32" || process.getuid?.() !== 0)(
+  "denies an ordinary writer access to the sealed parent",
+  async () => {
+    const path = join(await root(), "parent.vhdx");
+    await writeFile(path, "parent");
+    await chmod(path, 0o444);
+    await expect(
+      writeFile(path, "change", { flag: "r+" }),
+    ).rejects.toMatchObject({
+      code: expect.stringMatching(/^(EPERM|EACCES)$/),
+    });
+  },
+);
 async function root() {
   const r = await mkdtemp(join(tmpdir(), "hitchlet-export-"));
   roots.push(r);
