@@ -6,7 +6,7 @@ $ProgressPreference='SilentlyContinue'
 $r=[Console]::In.ReadToEnd() | ConvertFrom-Json
 if($r.spec.linuxBootstrap){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-nocloud.ps1'))))}
 if($r.windowsFirstBoot){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-windows-first-boot.ps1'))))}
-if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console')){throw 'hyperv_action_unsupported'}
+if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console','standby')){throw 'hyperv_action_unsupported'}
 function Full([string]$p){return [IO.Path]::GetFullPath($p).TrimEnd('\')}
 function Check-ToolShare {
  $share=Get-SmbShare -Name 'HitchletToolDisks' -ErrorAction Stop
@@ -339,6 +339,40 @@ if($r.action -eq 'configure'){
  if($r.spec.linuxBootstrap){New-NoCloudMedia $vm}
  if($r.windowsFirstBoot){Initialize-WindowsClone $vm}
  Write-Marker 'owned'
+}
+if($r.action -eq 'standby'){
+ $vm=Get-OwnedVm
+ if(!$vm -or !$r.windowsFirstBoot -or $vm.State -ne 'Running'){throw 'hyperv_standby_unavailable'}
+ $credential=Import-Clixml -LiteralPath (Join-Path $directory '.hitchlet-guest.xml')
+ # Wait for the original generalized clone to complete setup. A tenant must
+ # never inherit a previous SSH identity, workspace profile or desktop session.
+ $until=[datetime]::UtcNow.AddMinutes(5)
+ do {
+  try {
+   $status=Invoke-Command -VMId $vm.Id -Credential $credential -ErrorAction Stop -ScriptBlock {
+    $ErrorActionPreference='Stop'
+    $image=Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' ImageState
+    if($image -ne 'IMAGE_STATE_COMPLETE'){return 'pending'}
+    if(!(Get-LocalUser -Name workspace).Enabled -or (Get-Service sshd).Status -ne 'Stopped' -or
+       (Get-ChildItem "$env:ProgramData\Hitchlet" -Force) -or
+       @(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue|Where-Object UserName -like '*\workspace').Count){
+     return 'used'
+    }
+    foreach($file in 'Panther\Unattend\Unattend.xml','Panther\Unattend.xml'){
+     $answer=Join-Path $env:SystemRoot $file
+     if(Test-Path -LiteralPath $answer){Remove-Item -LiteralPath $answer -Force}
+    }
+    return 'ready'
+   }
+  } catch {$status='pending'}
+  if($status -eq 'used'){throw 'hyperv_standby_guest_already_used'}
+  if($status -eq 'ready'){break}
+  Start-Sleep -Seconds 2
+ }while([datetime]::UtcNow -lt $until)
+ if($status -ne 'ready'){throw 'hyperv_standby_guest_not_ready'}
+ if($r.saveStandby){Save-VM -VM $vm -ErrorAction Stop
+  if((Get-VM -Id $vm.Id).State -ne 'Saved'){throw 'hyperv_standby_save_unconfirmed'}
+ }
 }
 if($r.action -eq 'start'){
  $vm=Find-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}

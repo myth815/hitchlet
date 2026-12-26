@@ -6,7 +6,7 @@ import { z } from "zod";
 import { hyperVAbsolutePathSchema } from "@hitchlet/contracts/internal";
 import {
   HyperVLocalDriver,
-  windowsAllocationCredential,
+  hyperVRequestSchema,
   type HyperVNativeRunner,
 } from "./drivers/hyperv.js";
 import type { HyperVGuestBootstrapPort } from "./drivers/hyperv-guest.js";
@@ -38,6 +38,7 @@ const driverConfig = z.object({
   runtimeIdentityId: z.string().min(1).max(200),
   stateDirectory: localPath,
   workRoot: hyperVAbsolutePathSchema,
+  windowsStandby: z.literal(true).optional(),
   guestBootstrap: z
     .object({
       kind: z.literal("powershell_direct_windows_v1"),
@@ -186,13 +187,13 @@ async function createHyperVLocalRuntime(
   const credentialFile =
     config.guestBootstrap?.credentialFile ??
     ((identity: import("@hitchlet/contracts/internal").VmAllocationIdentity) =>
-      windowsAllocationCredential(config.workRoot, identity));
+      driver.windowsCredential(identity));
   const templates = () =>
     new HyperVTemplateRegistry(
       join(config.stateDirectory, "templates"),
       namespaceId,
     ).facts();
-  const driver = new HyperVLocalDriver({
+  const driver: HyperVLocalDriver = new HyperVLocalDriver({
     verifyTemplate: async (template) => {
       if (
         !(await templates()).some(
@@ -209,6 +210,7 @@ async function createHyperVLocalRuntime(
       checkCachedToolDisk(join(config.stateDirectory, "tool-disks"), digest),
     ...(dependencies.nativeRunner ? { run: dependencies.nativeRunner } : {}),
     windowsFirstBoot: !config.guestBootstrap && !dependencies.guestBootstrap,
+    windowsStandby: config.windowsStandby === true,
     guestBootstrap:
       dependencies.guestBootstrap ??
       createPowerShellDirectBootstrap({ credentialFile }),
@@ -237,6 +239,12 @@ export async function createHyperVRuntimeApplication(
 }
 const cliCommand = z.union([
   z.tuple([]),
+  z.tuple([
+    z.literal("--prepare-windows-standby"),
+    z.string().min(1),
+    z.enum(["running", "saved"]),
+  ]),
+  z.tuple([z.literal("--discard-windows-standby"), z.string().min(1)]),
   z.tuple([z.enum(["--stdio", "--init"])]),
   z.tuple([
     z.enum(["--seal-template", "--inspect-template"]),
@@ -255,6 +263,28 @@ async function start(command: z.infer<typeof cliCommand>) {
   const file = process.env.HITCHLET_HYPERV_RUNTIME_CONFIG;
   if (!file) throw Error("hyperv_runtime_config_required");
   const raw: unknown = JSON.parse(await readFile(file, "utf8"));
+  if (
+    command[0] === "--prepare-windows-standby" ||
+    command[0] === "--discard-windows-standby"
+  ) {
+    const { config, driver } = await createHyperVLocalRuntime(raw);
+    const request = hyperVRequestSchema.parse(
+      JSON.parse(await readFile(command[1], "utf8")),
+    );
+    if (
+      request.identity.installationId !== config.installationId ||
+      request.identity.runtimeIdentityId !== config.runtimeIdentityId
+    )
+      throw Error("Standby request is outside the configured Runtime");
+    if (command[0] === "--discard-windows-standby") {
+      await driver.discardStandby(request);
+      process.stdout.write("absent\n");
+      return;
+    }
+    const id = await driver.prepareStandby(request, command[2]);
+    process.stdout.write(id + "\n");
+    return;
+  }
   if (command[0] === "--prewarm-tool-disk") {
     const c = nativeConfig.parse(raw);
     await configuredNamespace(c);
@@ -326,7 +356,7 @@ if (
   const command = cliCommand.safeParse(process.argv.slice(2));
   if (!command.success) {
     process.stderr.write(
-      "Usage: hyperv-main [--stdio | --init | --seal-template descriptor.json | --inspect-template descriptor.json | --prewarm-tool-disk origin repository manifest-digest [credential-file]]\n",
+      "Usage: hyperv-main [--stdio | --init | --prepare-windows-standby request.json running|saved | --discard-windows-standby request.json | --seal-template descriptor.json | --inspect-template descriptor.json | --prewarm-tool-disk origin repository manifest-digest [credential-file]]\n",
     );
     process.exitCode = 1;
   } else

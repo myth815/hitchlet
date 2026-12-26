@@ -174,6 +174,91 @@ class Native {
     };
   }
 }
+
+it.each(["running", "saved"] as const)(
+  "transfers one fresh %s standby to a single tenant and retains native ownership through cleanup",
+  async (mode) => {
+    const { native, options } = await fixture();
+    const settings = {
+      ...options,
+      windowsFirstBoot: true,
+      windowsStandby: true,
+    };
+    const driver = new HyperVLocalDriver(settings);
+    const spec = request();
+    spec.template.parentDisks = ["E:\\Templates\\os.vhdx"];
+    const warm: HyperVRequest = {
+      ...spec,
+      identity: {
+        ...identity,
+        allocationId: "standby",
+        purpose: "infrastructure",
+      },
+    };
+    const second: HyperVRequest = {
+      ...spec,
+      identity: { ...identity, allocationId: "second" },
+    };
+    const run = native.run.bind(native);
+    const nativeCall = async (
+      command: HyperVNativeCommand,
+      timeout: number,
+    ) => {
+      const result = await run(command, timeout);
+      const vm = native.data.get(command.directory)?.vm;
+      if (vm && command.action === "configure") {
+        vm.templateParentsVerified = true;
+        return { ...(result as object), vm: structuredClone(vm) };
+      }
+      if (vm && command.action === "standby" && command.saveStandby)
+        vm.state = "other";
+      return result;
+    };
+    const opts = { ...settings, run: nativeCall };
+    const id = await new HyperVLocalDriver(opts).prepareStandby(warm, mode);
+    await expect(
+      driver.prepareStandby(
+        { ...warm, identity: { ...warm.identity, allocationId: "duplicate" } },
+        mode,
+      ),
+    ).rejects.toThrow("already exists");
+    const next = new HyperVLocalDriver(opts);
+    const pair = await Promise.all([
+      next.reconcile(spec),
+      next.reconcile(second),
+    ]);
+    expect(pair.filter((o) => o.vm?.id === id)).toHaveLength(1);
+    expect(pair.every((o) => o.vm?.state === "running")).toBe(true);
+    expect(
+      native.calls.filter((c) => c.command.action === "import"),
+    ).toHaveLength(2);
+    const active = pair.find((o) => o.vm?.id === id)!;
+    expect(next.windowsCredential(active.identity)).toBe(
+      windowsAllocationCredential(options.workRoot, warm.identity),
+    );
+    const restart = new HyperVLocalDriver(opts);
+    expect((await restart.inspect(active.identity)).vm?.id).toBe(id);
+    expect(
+      (
+        await restart.reconcile(
+          active.identity === pair[0]!.identity ? spec : second,
+        )
+      ).vm?.id,
+    ).toBe(id);
+    for (const lease of pair) {
+      const released = await restart.destroy({
+        ...lease.identity,
+        operationId: "return",
+        controlVersion: 2,
+      });
+      expect(released.presence).toBe("absent");
+    }
+    expect(
+      native.calls.filter((c) => c.command.action === "remove"),
+    ).toHaveLength(2);
+  },
+);
+
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-"));
   roots.push(root);

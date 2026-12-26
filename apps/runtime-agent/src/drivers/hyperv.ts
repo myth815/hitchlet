@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -63,6 +64,13 @@ const manifestSchema = z
     identity: vmAllocationIdentitySchema,
     highestControlVersion: z.number().int().positive(),
     phase: z.enum(["importing", "owned", "deleting", "released"]),
+    standby: z
+      .object({
+        key: z.string().regex(/^[a-f0-9]{64}$/),
+        mode: z.enum(["running", "saved"]),
+      })
+      .strict()
+      .optional(),
     spec: specSchema,
     specHash: z.string().regex(/^[a-f0-9]{64}$/),
     vmId: z.string().uuid().nullable(),
@@ -102,6 +110,7 @@ export type HyperVNativeCommand = Readonly<{
     | "configure"
     | "start"
     | "shutdown"
+    | "standby"
     | "stop"
     | "remove";
   directory: string;
@@ -112,6 +121,7 @@ export type HyperVNativeCommand = Readonly<{
   orphanedFilesOnly?: true;
   readGuestIdentity?: true;
   windowsFirstBoot?: true;
+  saveStandby?: true;
   console?: HyperVConsoleRequest["action"];
   toolCache: string;
   spec?: Spec;
@@ -147,6 +157,7 @@ export class HyperVLocalDriver {
       run?: HyperVNativeRunner;
       guestBootstrap?: HyperVGuestBootstrapPort;
       windowsFirstBoot?: boolean;
+      windowsStandby?: boolean;
       guestInteractive?: import("./hyperv-interactive.js").HyperVGuestInteractivePort;
     },
   ) {
@@ -732,6 +743,21 @@ export class HyperVLocalDriver {
     }
     const { identity: _, ...spec } = request;
     let m = await this.load(identity);
+    if (
+      !m &&
+      this.options.windowsStandby &&
+      identity.purpose === "tenant" &&
+      spec.template.guestOs === "windows" &&
+      spec.template.parentDisks &&
+      !spec.toolDisk
+    ) {
+      try {
+        await rename(this.standbyFile(identity, spec), this.file(identity));
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      }
+      m = await this.load(identity);
+    }
     if (m) {
       this.fence(m, identity);
       if (m.specHash !== sha(spec))
@@ -824,7 +850,9 @@ export class HyperVLocalDriver {
     if (observed.vm.state === "running" && !this.matches(observed.vm, spec))
       return this.unknown(identity, "running_configuration_mismatch");
     try {
-      if (observed.vm.state !== "running") {
+      if (m.standby?.mode === "saved" && observed.vm.state === "other") {
+        await this.command(this.native(identity, m, "start"));
+      } else if (observed.vm.state !== "running") {
         await this.command(this.native(identity, m, "configure"));
         observed = await this.observe(identity, m);
         if (
@@ -978,9 +1006,9 @@ export class HyperVLocalDriver {
       vm.owner === this.native(identity, m, "inspect").owner &&
       (m.vmId === null || vm.id === m.vmId) &&
       win32.normalize(vm.directory).toLowerCase() ===
-        this.directory(identity).toLowerCase() &&
+        this.directory(identity, m).toLowerCase() &&
       [vm.configurationPath, ...vm.diskPaths].every((p) =>
-        inside(this.directory(identity), p),
+        inside(this.directory(identity, m), p),
       )
     );
   }
@@ -1051,8 +1079,8 @@ export class HyperVLocalDriver {
       "tool-disks",
     );
   }
-  private directory(identity: VmAllocationIdentity) {
-    return win32.join(this.workRoot, this.owner(identity));
+  private directory(identity: VmAllocationIdentity, m: Manifest | null = null) {
+    return win32.join(this.workRoot, m?.standby?.key ?? this.owner(identity));
   }
   private file(identity: VmAllocationIdentity) {
     return join(this.options.manifestDirectory, this.owner(identity) + ".json");
@@ -1066,9 +1094,11 @@ export class HyperVLocalDriver {
     return {
       action,
       toolCache: this.toolCache,
-      directory: this.directory(identity),
+      directory: this.directory(identity, m),
       owner:
-        "hitchlet/v1/" + this.owner(identity) + (m ? "/" + m.specHash : ""),
+        "hitchlet/v1/" +
+        (m?.standby?.key ?? this.owner(identity)) +
+        (m ? "/" + m.specHash : ""),
       specHash: m?.specHash ?? "",
       vmId: expectedVmId ?? m?.vmId ?? null,
       ...(expectedVmId || (m?.phase === "deleting" && m.vmId === null)
@@ -1120,6 +1150,127 @@ export class HyperVLocalDriver {
     if (i.controlVersion < m.highestControlVersion)
       throw Error("Hyper-V stale control version");
   }
+  /** The physical VM and protected credential stay in their original directory.
+   * Only its unique manifest may be transferred to one new allocation. */
+  windowsCredential(identity: VmAllocationIdentity): string {
+    if (!this.options.windowsStandby)
+      return windowsAllocationCredential(this.workRoot, identity);
+    const manifest = manifestSchema.parse(
+      JSON.parse(readFileSync(this.file(identity), "utf8")),
+    );
+    this.fence(manifest, identity);
+    return win32.join(
+      this.directory(identity, manifest),
+      ".hitchlet-guest.xml",
+    );
+  }
+
+  private standbyFile(identity: VmAllocationIdentity, spec: Spec) {
+    return join(
+      this.options.manifestDirectory,
+      "standby-" +
+        sha([
+          identity.installationId,
+          identity.runtimeIdentityId,
+          identity.connectionRevisionId,
+          spec,
+        ]) +
+        ".json",
+    );
+  }
+
+  /** Withdraw only the named unclaimed slot. The same atomic transfer that
+   * lets a tenant claim it prevents a late withdrawal from deleting a lease. */
+  async discardStandby(raw: unknown) {
+    const { identity, ...spec } = hyperVRequestSchema.parse(raw);
+    if (identity.purpose !== "infrastructure")
+      throw Error("Not a standby owner");
+    const slot = this.standbyFile(identity, spec);
+    const onDisk = await readFile(slot, "utf8").catch(
+      (e: NodeJS.ErrnoException) => {
+        if (e.code !== "ENOENT") throw e;
+        return null;
+      },
+    );
+    if (onDisk) {
+      const m = manifestSchema.parse(JSON.parse(onDisk));
+      if (
+        this.owner(m.identity) !== this.owner(identity) ||
+        m.standby?.key !== this.owner(identity)
+      )
+        throw Error("Different standby owner");
+      await rename(slot, this.file(identity));
+    } else if (!(await this.load(identity))) {
+      throw Error("Standby absent or already claimed");
+    }
+    const result = await this.destroy({
+      ...identity,
+      controlVersion: identity.controlVersion + 1,
+      operationId: randomUUID(),
+    });
+    if (result.presence !== "absent" || !result.inventoryComplete)
+      throw Error("Standby cleanup incomplete");
+    return result;
+  }
+
+  /** Prepare one unassigned Windows VM under an explicit operator-owned identity.
+   * No tenant credentials or guest bootstrap request are committed here. */
+  async prepareStandby(raw: unknown, mode: "running" | "saved") {
+    const request = hyperVRequestSchema.parse(raw);
+    const { identity, ...spec } = request;
+    if (
+      !this.options.windowsStandby ||
+      !this.options.windowsFirstBoot ||
+      identity.purpose !== "infrastructure" ||
+      spec.template.guestOs !== "windows" ||
+      !spec.template.parentDisks ||
+      spec.toolDisk ||
+      spec.linuxBootstrap
+    )
+      throw Error("Windows standby is unavailable for this request");
+    const slot = this.standbyFile(identity, spec);
+    await mkdir(this.options.manifestDirectory, {
+      recursive: true,
+      mode: 0o700,
+    });
+    // Separate operator invocations can race. Never overwrite an existing slot.
+    const reservation = await open(slot + ".preparing", "wx", 0o600);
+    try {
+      await reservation.writeFile(JSON.stringify(identity));
+      await reservation.sync();
+      const existing = await stat(slot).catch((e: NodeJS.ErrnoException) => {
+        if (e.code !== "ENOENT") throw e;
+        return null;
+      });
+      if (existing) throw Error("An equivalent Windows standby already exists");
+      return await this.lock(identity, async () => {
+        const view = await this.reconcileOwned(request);
+        const m = await this.load(identity);
+        if (
+          !m ||
+          m.phase !== "owned" ||
+          !view.vm ||
+          view.vm.state !== "running" ||
+          m.bootstrapRequest ||
+          m.interactive ||
+          m.consoleCommands
+        )
+          throw Error("Windows standby must be an unused, running VM");
+        await this.command({
+          ...this.native(identity, m, "standby"),
+          ...(mode === "saved" ? { saveStandby: true } : {}),
+        });
+        m.standby = { key: this.owner(identity), mode };
+        await this.store(m);
+        await rename(this.file(identity), slot);
+        return view.vm.id;
+      });
+    } finally {
+      await reservation.close();
+      await rm(slot + ".preparing");
+    }
+  }
+
   private async load(identity: VmAllocationIdentity): Promise<Manifest | null> {
     try {
       const m = manifestSchema.parse(
@@ -1127,6 +1278,23 @@ export class HyperVLocalDriver {
       );
       if (m.specHash !== sha(m.spec))
         throw Error("Hyper-V manifest specification hash mismatch");
+      if (
+        m.standby &&
+        m.phase === "owned" &&
+        !m.bootstrapRequest &&
+        !m.interactive &&
+        !m.consoleCommands &&
+        m.identity.purpose === "infrastructure" &&
+        identity.purpose === "tenant" &&
+        m.standby.key === this.owner(m.identity) &&
+        this.standbyFile(m.identity, m.spec) ===
+          this.standbyFile(identity, m.spec)
+      ) {
+        // A crash immediately after the atomic rename is recovered by the same owner.
+        m.identity = identity;
+        m.highestControlVersion = identity.controlVersion;
+        await this.store(m);
+      }
       if (
         canonical(vmAllocationOwnerTuple(m.identity)) !==
         canonical(vmAllocationOwnerTuple(identity))
@@ -1172,6 +1340,7 @@ export class HyperVLocalDriver {
   }
   private async command(command: HyperVNativeCommand) {
     const actionBudgetMs =
+      command.action === "standby" ||
       command.action === "import" ||
       (command.action === "configure" &&
         (command.spec?.template.parentDisks || command.spec?.toolDisk)) ||
