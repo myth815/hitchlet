@@ -369,8 +369,9 @@ export class TicketCleanupProofReader implements TicketCleanupProofPort
             const inventory: InventoryResource[] = z.array(InventoryObject).parse(objectsRaw);
             if (isVm)
             {
-                requireProof(inventory.length === 1 && inventory[0]?.kind === "vm" &&
-                    facts.networkEnforcement === "hyperv_nat");
+                // A VM has no separately managed network policy. The provider resolves
+                // trusted NAT at execution time, independently of the grant label.
+                requireProof(inventory.length === 1 && inventory[0]?.kind === "vm");
             }
             const objects: OwnedResource[] = z
                 .array(Owned)

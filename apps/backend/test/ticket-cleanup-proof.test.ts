@@ -167,7 +167,7 @@ function seed(referenceCount = 0, vm = false) {
   insert("resolved_provision_contracts", {
     id: "contract",
     network_binding_json: vm
-      ? JSON.stringify({ enforcement: "hyperv_nat" })
+      ? JSON.stringify({ mode: "trusted_nat", enforcement: "tart_nat" })
       : null,
     contract_hash: "a".repeat(64),
   });
