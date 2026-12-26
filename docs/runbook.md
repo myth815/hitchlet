@@ -18,17 +18,18 @@ export DATA_DIR="$HITCHLET_LAB_ROOT/controller"
 export SIMULATOR_DATA_DIR="$HITCHLET_LAB_ROOT/simulator"
 mkdir -m 700 "$DATA_DIR" "$SIMULATOR_DATA_DIR"
 pnpm --filter @hitchlet/backend init:simulator
-HOST=127.0.0.1 COOKIE_SECURE=false EXECUTION_MODE=simulator \
+HOST=127.0.0.1 COOKIE_SECURE=true EXECUTION_MODE=simulator \
+HITCHLET_LOGTO_FILE=/absolute/path/to/private/logto.json \
 GUI_DIR="$PWD/apps/gui/dist" pnpm --filter @hitchlet/backend start
 ```
 
-The initializer prints one consumer token and one administrator token once.
-Keep them in a controlled terminal/password manager; do not save terminal output
-in source control. `mktemp` creates a disposable local lab; for persistent use
-choose two protected local directories instead. Keep the Simulator directory
-outside DATA_DIR. Visit `http://127.0.0.1:3000`, consistently using that hostname.
-Login as the consumer, select the published Simulator version and authorized
-network by name, run the eligibility preview, then submit. Open the Ticket,
+The initializer prints the sample service Consumer ID and the administrator
+Consumer ID. Map the developer and service identities as described in
+[Logto development and browser sessions](#logto-development-and-browser-sessions)
+before starting the controller. `mktemp` creates a disposable local lab.
+Keep the Simulator directory outside DATA_DIR. Visit the configured HTTPS origin
+and sign in with the development account. Select the published Simulator
+version and authorized network by name, run the eligibility preview, then submit. Open the Ticket,
 explicitly claim, renew and release after both deletion confirmations. Wait for
 `released`; Simulator provides no real SSH endpoint. Refresh during a prepared
 write to exercise the original-key recovery panel. Logout does not release a
@@ -153,14 +154,14 @@ Build the workspace from the repository root before serving the production GUI:
 pnpm build
 ```
 
-For a local HTTP-only run, explicitly bind to loopback and set the independent
-Simulator directory. `COOKIE_SECURE=false` is accepted only with a loopback
-`HOST`; it allows the local browser session to work over plain HTTP. Secure
-cookies remain enabled by default and should stay enabled behind HTTPS.
+Bind the backend to loopback, set the independent Simulator directory, and
+serve the browser through the HTTPS origin registered for Hitchlet in Logto.
+Use a local reverse proxy with a certificate trusted by the browser and client.
 
 ```sh
 HOST=127.0.0.1 \
-COOKIE_SECURE=false \
+COOKIE_SECURE=true \
+HITCHLET_LOGTO_FILE=/absolute/path/to/private/logto.json \
 DATA_DIR=/absolute/path/hitchlet-data \
 EXECUTION_MODE=simulator \
 SIMULATOR_DATA_DIR=/absolute/path/hitchlet-simulator \
@@ -169,10 +170,9 @@ pnpm --filter @hitchlet/backend start
 ```
 
 The initializer builds `dist`, so the `start` command uses the compiled
-controller. Open `http://127.0.0.1:3000` for the built GUI. To run the API and
-development GUI together instead, use the same environment variables with
-`pnpm dev` and open `http://localhost:5173`; Vite proxies `/v1` and `/healthz`
-to the local controller. Use the same hostname consistently for a browser session.
+controller. Open the registered HTTPS origin for the built GUI. For Vite development, use
+`pnpm dev` behind the same HTTPS origin and let Vite proxy `/v1` and
+`/healthz` to the local controller.
 
 The controller recovers persisted operations and pending renewals before it
 accepts new work, then periodically reserves queued Tickets, reconciles
@@ -443,8 +443,8 @@ machines and resources through the normal GUI or API.
    CAS. Configure a Consumer's image/Node/network/storage grants, concurrency,
    cumulative resources, TTL and maximum lifetime in **消费者与配额**. destroy
    policy edits only name/association; they do not introduce alternate expiry
-   behavior. Explicitly issue a token once and store it securely; use separate
-   read-only/operator credentials for permission checks.
+   behavior. Map Logto service clients to their Consumer and grant the scopes
+   needed by each caller.
 9. Sign in as that Consumer. Choose an immutable published version and authorized
    network/storage, preview, acquire and wait ready. Claim, obtain the per-instance
    short-lived connection material, actually connect and check the intended mount
@@ -476,7 +476,7 @@ architectures as deployed and supported based on TypeScript or Simulator tests.
 | GUI/session fails over HTTP                               | Use the HTTPS application origin configured for Logto. Check the callback, CSRF cookie/header and hostname.                                                                                                                                                                            | Do not persist a bearer in browser storage or disable TLS validation.                                                                                        |
 | Lost create/validation/cache reply                        | Keep the original key/body/CAS. Check **待调查**, `/v1/admin/commands`, original operation and resource directory. Use **按保存的原请求恢复**; it preserves the exact request across refresh.                                                                                          | No new create key while the original effect is unknown.                                                                                                      |
 | Controller crashed after journalling a management command | `management_result_unknown` deliberately blocks replay of that effect. Inspect its original Operation/objects and the relevant directory. Record explicit human investigation with reason and the actual evidence target only after the outcome is known.                              | Review is audit only; it cannot manufacture success or release Claims. Unrelated cleanup/maintenance stays usable.                                           |
-| Lost credential issuance/rotation response                | Inspect full-admin credential metadata. Issuance keys have atomic safe metadata, never a recoverable token. Revoke/rotate that credential explicitly and store the new one-time output.                                                                                                | Do not retry issuance automatically; old sessions must fail.                                                                                                 |
+| Lost Logto application secret                             | Create a replacement in the issuing Logto application and update the private credential file. Revoke the lost secret in Logto.                                                                                                                                                         | Keep the origin, audience, identity mapping and original Consumer ID.                                                                                        |
 | 409/412 when saving                                       | Refresh current scope/configuration, discard or compare the stale form, then explicitly save a new intention with its current version/new key. Same key with changed body/If-Match is rejected.                                                                                        | Accepted Tickets retain their original image/profile/resource/lease contract.                                                                                |
 | Ticket queued                                             | Read scheduling reasons, quota/limits, immutable image architecture, exact verified network/storage revisions, admission and Node/Host facts. Fix/authorize/attest the intended profile/Node through normal management, then allow the scheduler to retry.                             | A preview or displayed free budget does not reserve capacity. Unknown capacity/observations are not zero or healthy.                                         |
 | Node/Engine identity changed or Docker SSH key expired    | Disable/drain new admission. Rotate credentials through native recovery, verifying the original SSH host and Docker Engine. A different Engine is another Node/runtime.                                                                                                                | 404 on a wrong Engine never proves old resources absent; original Claim remains occupied.                                                                    |
