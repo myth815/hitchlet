@@ -329,18 +329,22 @@ export class LocalMaintenanceStore implements MaintenanceStore {
     try {
       await this.db.backup(temporary);
       await chmod(temporary, 0o600);
-      const file = await open(temporary, "r");
+      // Windows FlushFileBuffers requires a writable handle, even after SQLite closes it.
+      const file = await open(temporary, "r+");
       try {
         await file.sync();
       } finally {
         await file.close();
       }
       await rename(temporary, destination);
-      const directory = await open(root, "r");
-      try {
-        await directory.sync();
-      } finally {
-        await directory.close();
+      // Retain directory fsync on POSIX. Windows cannot flush this read-only directory handle.
+      if (process.platform !== "win32") {
+        const directory = await open(root, "r");
+        try {
+          await directory.sync();
+        } finally {
+          await directory.close();
+        }
       }
       const view = BackupViewSchema.parse({
         id,
@@ -351,6 +355,7 @@ export class LocalMaintenanceStore implements MaintenanceStore {
       await writeFile(join(root, `${id}.json`), JSON.stringify(view), {
         mode: 0o600,
         flag: "wx",
+        flush: true,
       });
       await this.db.batchTransaction([
         {
