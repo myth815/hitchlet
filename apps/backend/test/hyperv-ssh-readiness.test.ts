@@ -177,6 +177,33 @@ it("bounds combined stdout/stderr and rejects nonzero command completion", async
   next.stream.emit("close", 1);
   await expect(failed).rejects.toThrow("guest facts");
 });
+it("uses the remaining deadline only for the Windows tool check, including after authentication", async () => {
+  vi.useFakeTimers();
+  const f = setup();
+  const probe = probeHyperVSsh({
+    ...f.input,
+    deadlineMs: Date.now() + 15_000,
+    toolDisk: { digest: "sha256:" + "0".repeat(64), mode: "read_only" },
+  });
+  const rejected = expect(probe).rejects.toThrow("timed out");
+  expect(f.client.connect.mock.calls[0]![0].readyTimeout).toBe(8000);
+  f.client.emit("ready");
+  await vi.advanceTimersByTimeAsync(10_001);
+  expect(f.client.end).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(4_999);
+  await rejected;
+  expect(f.client.end).toHaveBeenCalledTimes(1);
+  const plain = setup();
+  const normal = expect(
+    probeHyperVSsh({
+      ...plain.input,
+      deadlineMs: Date.now() + 15_000,
+    }),
+  ).rejects.toThrow("timed out");
+  plain.client.emit("ready");
+  await vi.advanceTimersByTimeAsync(10_000);
+  await normal;
+});
 
 it("accepts an ephemeral relay port while retaining exact guest host-key verification", async () => {
   const f = setup();
@@ -216,6 +243,11 @@ it.each([
     const command = f.client.exec.mock.calls[0]![0] as string;
     expect(command.length).toBeLessThan(8191);
     const encoded = f.stream.end.mock.calls[0]![0] as string;
+    expect(encoded.endsWith("\n")).toBe(true);
+    const launcher = Buffer.from(command.split(" ").at(-1)!, "base64").toString(
+      "utf16le",
+    );
+    expect(launcher).toContain("[Console]::In.ReadLine()");
     const payload = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
     expect(payload.junctions).toEqual(paths);
     expect(payload.verifyWrites).toBe(writes);

@@ -47,7 +47,12 @@ export async function runSshReadinessCommand(
   const remainingMs = input.deadlineMs - now();
   if (remainingMs < 1)
     throw new Error(`${label} SSH readiness deadline has expired`);
-  const timeoutMs = Math.min(MAX_PROBE_MS, remainingMs);
+  // The Windows tool check traverses a mounted tool disk and writes through
+  // guest Junctions. Let that authenticated check use its provision budget.
+  const timeoutMs =
+    label === "Hyper-V" && stdin !== undefined
+      ? remainingMs
+      : Math.min(MAX_PROBE_MS, remainingMs);
   return new Promise<SshCommandOutput>((resolve, reject) => {
     const client = new Client();
     let settled = false;

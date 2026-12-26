@@ -225,19 +225,20 @@ function windowsCheck(
   const command = encodedPowerShell(String.raw`
 $ErrorActionPreference = 'Stop'
 try {
-  $payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd())) | ConvertFrom-Json
+  $payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine())) | ConvertFrom-Json
   & ([ScriptBlock]::Create($payload.script)) $payload.junctions $payload.verifyWrites
 } catch { exit 1 }
 `);
   return {
     command,
-    stdin: Buffer.from(
-      JSON.stringify({
-        script,
-        junctions: toolDisk.workspaceJunctions ?? [],
-        verifyWrites,
-      }),
-    ).toString("base64"),
+    stdin:
+      Buffer.from(
+        JSON.stringify({
+          script,
+          junctions: toolDisk.workspaceJunctions ?? [],
+          verifyWrites,
+        }),
+      ).toString("base64") + "\n",
   };
 }
 export type HyperVSshProbeInput = Parameters<

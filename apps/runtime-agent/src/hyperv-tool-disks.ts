@@ -22,6 +22,7 @@ import {
 } from "@hitchlet/contracts";
 import { z } from "zod";
 import { ToolRegistry } from "./tool-registry.js";
+import { HyperVParentChecks } from "./hyperv-parent-disks.js";
 
 const toolDiskReleaseSchema = ToolPackOciSourceSchema.extend({
   origin: SaveArtifactSourceSchema.shape.origin,
@@ -93,22 +94,40 @@ async function checkDirectory(path: string) {
     throw Error("Tool cache directory changed");
 }
 
-export async function checkCachedToolDisk(root: string, digest: string) {
+export async function checkCachedToolDisk(
+  root: string,
+  digest: string,
+  parentChecks = new HyperVParentChecks(),
+  waitForVerification = true,
+) {
   const dir = join(root, OciDigestSchema.parse(digest).slice(7));
   await checkDirectory(dir);
   const record = diskSeal.parse(
     JSON.parse(await readFile(join(dir, "seal.json"), "utf8")),
   );
-  const current = await identity(join(dir, "disk.vhdx"));
+  const path = join(dir, "disk.vhdx");
+  const current = await identity(path);
   if (
     record.digest !== digest ||
     record.identity.file !== current.file ||
-    record.identity.changeTimeNs !== current.changeTimeNs
+    (record.identity.changeTimeNs !== current.changeTimeNs &&
+      (process.platform !== "win32" ||
+        !(await parentChecks.matches(
+          path,
+          digest.slice(7),
+          JSON.stringify(current),
+          async () => JSON.stringify(await identity(path)),
+          waitForVerification,
+        ))))
   )
     throw Error("Tool disk cache changed since verification");
 }
 
-export async function listCachedToolDisks(root: string) {
+export async function listCachedToolDisks(
+  root: string,
+  parentChecks = new HyperVParentChecks(),
+  waitForVerification = true,
+) {
   let entries;
   try {
     entries = await readdir(root, { withFileTypes: true });
@@ -121,7 +140,12 @@ export async function listCachedToolDisks(root: string) {
     if (!entry.isDirectory() || !/^[0-9a-f]{64}$/.test(entry.name)) continue;
     const digest = "sha256:" + entry.name;
     try {
-      await checkCachedToolDisk(root, digest);
+      await checkCachedToolDisk(
+        root,
+        digest,
+        parentChecks,
+        waitForVerification,
+      );
       digests.push(digest);
     } catch {
       /* Changed or incomplete disks are unavailable for placement. */

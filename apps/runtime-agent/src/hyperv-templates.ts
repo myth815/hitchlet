@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
+import { HyperVParentChecks } from "./hyperv-parent-disks.js";
 import {
   hyperVTemplateProofSchema,
   type HyperVTemplateProof,
@@ -142,6 +143,7 @@ export class HyperVTemplateRegistry {
   constructor(
     private readonly directory: string,
     private readonly namespace: string,
+    private readonly parentChecks = new HyperVParentChecks(),
   ) {}
   async seal(raw: unknown, inspectOnly = false): Promise<HyperVTemplateProof> {
     const d = descriptorSchema.parse(raw),
@@ -228,7 +230,7 @@ export class HyperVTemplateRegistry {
     }
     return proof;
   }
-  async facts(): Promise<HyperVTemplateProof[]> {
+  async facts(waitForVerification = true): Promise<HyperVTemplateProof[]> {
     let names: string[];
     try {
       names = await readdir(this.directory);
@@ -276,13 +278,24 @@ export class HyperVTemplateRegistry {
         let same = true;
         for (const f of r.files) {
           const { path, sha256, ...expected } = f;
+          const windows = r.proof.template.guestOs === "windows";
+          const full = join(r.root, path);
+          const current = await fileIdentity(full, windows);
+          if (canonical(current) === canonical(expected)) continue;
+          // Creating a differencing disk may change only the parent's ACL.
           if (
-            canonical(
-              await fileIdentity(
-                join(r.root, path),
-                r.proof.template.guestOs === "windows",
-              ),
-            ) !== canonical(expected)
+            process.platform !== "win32" ||
+            !windows ||
+            !/\.vhdx$/i.test(path) ||
+            canonical({ ...current, ctimeNs: expected.ctimeNs }) !==
+              canonical(expected) ||
+            !(await this.parentChecks.matches(
+              full,
+              sha256,
+              canonical(current),
+              async () => canonical(await fileIdentity(full, true)),
+              waitForVerification,
+            ))
           ) {
             same = false;
             break;
