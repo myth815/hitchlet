@@ -7,6 +7,7 @@ import {
   DeviceVmEngineRetireSchema,
   VmEngineSetupDeviceRequestSchema,
 } from "@hitchlet/contracts/admin";
+import { hyperVRuntimeFactsRequestSchema } from "@hitchlet/contracts/internal";
 import { InventoryNodeRegistration } from "@hitchlet/inventory";
 import { openStorage } from "@hitchlet/sqlite";
 import { SQLiteEnergyStore } from "@hitchlet/sqlite/maintenance";
@@ -721,25 +722,11 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
         users.adminId,
         randomUUID(),
       );
-    const paused = await setAdmission("draining", initial.version);
-    await new SQLiteVmEngineSetupStore(storage).markManaged(
-      nodeId,
-      enrollment,
-      now,
-    );
-    expect(await readNode()).toMatchObject({
-      admission: "draining",
-      canAdmit: false,
-    });
-    await setAdmission("enabled", paused.version);
-    expect(await readNode()).toMatchObject({
-      admission: "enabled",
-      canAdmit: false,
-    });
     const readSecret = vi.fn(async () => {
       throw Error("Device transport must not read HTTP secrets");
     });
     const connections = new SQLiteProviderConnectionStore(storage);
+    const storageRoot = "F:\\Hitchlet";
     const admin = createInventoryAdmin(storage, {
       now: () => now,
       readSecret,
@@ -757,10 +744,15 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
               return {
                 exchangeJson: async (path, payload) => {
                   expect(path).toBe("/v1/hyperv/facts");
+                  const { requestNonce, installationId, runtimeIdentityId } =
+                    hyperVRuntimeFactsRequestSchema.parse(payload);
                   return {
-                    ...(payload as object),
+                    requestNonce,
+                    installationId,
+                    runtimeIdentityId,
                     facts: {
                       available: true,
+                      storageRoot,
                       hostOS: "windows",
                       hostArchitecture: "AMD64",
                       nativeRuntimeNamespaceId: namespace,
@@ -800,7 +792,7 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
     });
     const configured = await admin.configureHyperVNodeRuntime({
       nodeId,
-      expectedVersion: paused.version + 1,
+      expectedVersion: initial.version,
       operatorId: users.adminId,
       requestId: randomUUID(),
       config: {
@@ -809,6 +801,27 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
         managementDenyRules: [],
       },
     });
+    const paused = await setAdmission("draining", configured.version);
+    await new SQLiteVmEngineSetupStore(storage).markManaged(
+      nodeId,
+      enrollment,
+      now,
+    );
+    expect(await readNode()).toMatchObject({
+      admission: "draining",
+      canAdmit: false,
+    });
+    await admin.configureEngineStorage(
+      nodeId,
+      { kind: "local", path: storageRoot, expectedRevisionId: null },
+      users.adminId,
+      randomUUID(),
+    );
+    const resumed = await setAdmission("enabled", paused.version);
+    expect(await readNode()).toMatchObject({
+      admission: "enabled",
+      canAdmit: false,
+    });
     const scope = {
       status: "passed" as const,
       summary: "fixture",
@@ -816,7 +829,7 @@ it("resumes a VM engine setup across reboot, binds its exact Runtime, and submit
     };
     const attested = await admin.attestHyperVNodeCapabilities({
       nodeId,
-      expectedVersion: configured.version,
+      expectedVersion: resumed.version,
       operatorId: users.adminId,
       requestId: randomUUID(),
       backendKind: "hyperv",

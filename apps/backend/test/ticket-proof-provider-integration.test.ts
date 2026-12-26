@@ -578,6 +578,7 @@ async function fixture(
       memoryBytes: 16 * 1024 ** 3,
       containerCount: 0,
       unmanagedContainerCount: 0,
+      storageRoot: "/var/lib/docker",
       apiVersion: "1.54",
       minimumApiVersion: "1.44",
     };
@@ -607,6 +608,12 @@ async function fixture(
       readSecret: async () => "synthetic-only",
       dockerFactsForRevision: async () => evidence,
     });
+    await admin.configureEngineStorage(
+      node.id,
+      { kind: "local", path: evidence.storageRoot, expectedRevisionId: null },
+      adminId,
+      randomUUID(),
+    );
     await admin.attestNodeCapabilities({
       nodeId: node.id,
       expectedVersion: Number(node.version),
