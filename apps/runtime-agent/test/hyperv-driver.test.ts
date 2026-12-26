@@ -188,17 +188,38 @@ class Native {
   }
 }
 
-it.each(["running", "saved"] as const)(
-  "transfers one fresh %s standby to a single tenant and retains native ownership through cleanup",
-  async (mode) => {
+it.each([
+  ["running", false],
+  ["saved", false],
+  ["running", true],
+] as const)(
+  "transfers one fresh %s standby using configured storage (%s) to a single tenant",
+  async (mode, configuredStorage) => {
     const { native, options } = await fixture();
+    const storage = {
+      kind: "local" as const,
+      path: "F:\\ConfiguredHitchlet",
+      backingId: "a".repeat(64),
+    };
     const settings = {
       ...options,
       windowsFirstBoot: true,
       windowsStandby: true,
+      storageAt: async (path: string) =>
+        path === storage.path ? storage : undefined,
+      requireStorageCapacity: async (path: string, amount: number) => {
+        expect(path).toBe(storage.path);
+        expect(amount).toBe(64);
+      },
     };
     const driver = new HyperVLocalDriver(settings);
     const spec = request();
+    if (configuredStorage)
+      spec.engineStorage = {
+        ...storage,
+        revisionId: randomUUID(),
+        requiredMiB: 64,
+      };
     spec.template.parentDisks = ["E:\\Templates\\os.vhdx"];
     const warm: HyperVRequest = {
       ...spec,
@@ -272,9 +293,12 @@ it.each(["running", "saved"] as const)(
       await next.reconcile(activeSpec, { ...attempt, id: randomUUID() }),
     ).toMatchObject({ vm: { id } });
     expect(count(native, "inspect") - beforeFallback).toBe(1);
-    expect(next.windowsCredential(active.identity)).toBe(
-      windowsAllocationCredential(options.workRoot, warm.identity),
+    const expectedCredential = windowsAllocationCredential(
+      configuredStorage ? storage.path : options.workRoot,
+      warm.identity,
     );
+    expect(next.windowsStandbyCredential(warm)).toBe(expectedCredential);
+    expect(next.windowsCredential(active.identity)).toBe(expectedCredential);
     const clientPublicKey = publicKey(1);
     const hostPublicKey = publicKey(2);
     const input: HyperVGuestBootstrapRequest = {

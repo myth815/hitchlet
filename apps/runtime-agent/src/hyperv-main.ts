@@ -14,7 +14,6 @@ import {
 import {
   HyperVLocalDriver,
   hyperVRequestSchema,
-  windowsAllocationCredential,
   type HyperVNativeRunner,
 } from "./drivers/hyperv.js";
 import type { HyperVGuestBootstrapPort } from "./drivers/hyperv-guest.js";
@@ -307,9 +306,7 @@ function prepareConfiguredStandby(
     // credential stays in the owned directory through atomic tenant transfer.
     // Reboot must not recreate the original infrastructure identity meanwhile.
     try {
-      await stat(
-        windowsAllocationCredential(runtime.config.workRoot, request.identity),
-      );
+      await stat(runtime.driver.windowsStandbyCredential(request));
       return;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

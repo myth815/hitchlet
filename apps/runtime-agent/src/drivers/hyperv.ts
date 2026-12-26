@@ -1481,6 +1481,14 @@ export class HyperVLocalDriver {
     );
   }
 
+  /** Looks up the original standby owner's credential after a tenant transfer. */
+  windowsStandbyCredential(request: HyperVRequest): string {
+    return windowsAllocationCredential(
+      this.storageRoot(request.engineStorage),
+      request.identity,
+    );
+  }
+
   private standbyFile(identity: VmAllocationIdentity, spec: Spec) {
     return join(
       this.options.manifestDirectory,
