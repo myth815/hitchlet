@@ -19,13 +19,14 @@ export function EngineStorageSettings({
   onSave: (change: Change) => Promise<boolean>;
 }) {
   const id = useId();
+  const localOnly = provider === "tart";
   const [editing, setEditing] = useState(false);
   const [kind, setKind] = useState<Storage["kind"]>("local");
   const [path, setPath] = useState("");
   const [expectedRevisionId, setRevision] = useState<string | null>(null);
 
   function open() {
-    setKind(storage?.kind ?? "local");
+    setKind(localOnly ? "local" : (storage?.kind ?? "local"));
     setPath(storage?.path ?? "");
     setRevision(storage?.revisionId ?? null);
     setEditing(true);
@@ -65,7 +66,7 @@ export function EngineStorageSettings({
             }
           >
             <option value="local">本地</option>
-            <option value="nas">NAS</option>
+            {!localOnly ? <option value="nas">NAS</option> : null}
           </select>
           <label htmlFor={id + "-path"}>引擎存储路径</label>
           <input
@@ -78,7 +79,11 @@ export function EngineStorageSettings({
             disabled={disabled}
             onChange={(event) => setPath(event.target.value)}
           />
-          <small className="muted">填写该引擎正在使用的实际存储目录。</small>
+          <small className="muted">
+            {localOnly
+              ? "填写与模板位于同一 APFS 卷的专用目录。"
+              : "填写该引擎正在使用的实际存储目录。"}
+          </small>
           <button
             type="submit"
             className="secondary-button"

@@ -1,3 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  EngineStorageRevisionSchema,
+  type EngineStorageBacking,
+} from "@hitchlet/contracts/admin";
 import { requireEngineStorageCapacity } from "../engine-storage.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createReadStream } from "node:fs";
@@ -7,6 +12,7 @@ import {
   lstat,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   stat,
@@ -41,7 +47,7 @@ import {
   type TartNetworkObservation,
   type TartNetworkCleanupReceipt,
 } from "@hitchlet/contracts/internal";
-import { canonical } from "../canonical.js";
+import { canonical, hash } from "../canonical.js";
 import { currentCommandDeadlineMs } from "../command-exec.js";
 import {
   compileTartNetworkPolicy,
@@ -66,6 +72,7 @@ const manifestBase = {
   identity: tartAllocationIdentitySchema,
   highestControlVersion: z.number().int().positive(),
   vmName: z.string(),
+  engineStorage: EngineStorageRevisionSchema.optional(),
   home: z
     .object({ path: z.string(), device: z.string(), inode: z.string() })
     .strict(),
@@ -203,6 +210,7 @@ export type TartDriverOptions = Readonly<{
   /** Optional strong-isolation backend. Trusted NAT runs do not require Softnet. */
   networkAdapter?: TartNetworkAdapter;
   templateRegistryDirectory?: string;
+  storageRoots?: readonly string[];
 }>;
 
 /**
@@ -211,8 +219,9 @@ export type TartDriverOptions = Readonly<{
  * Every command uses fixed argv with shell:false and a private TART_HOME.
  */
 export class TartLocalDriver {
-  private readonly home: string;
-  private readonly vmRoot: string;
+  private readonly catalogHome: string;
+  private readonly storageRoots: ReadonlySet<string>;
+  private readonly leaseHome = new AsyncLocalStorage<string>();
   private readonly manifestRoot: string;
   private readonly registryRoot: string;
   private readonly executable: string;
@@ -221,7 +230,7 @@ export class TartLocalDriver {
     string,
     { child: ChildProcess; exit: Promise<unknown> }
   >();
-  private readonly env: NodeJS.ProcessEnv;
+  private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly children = new Map<string, RunningChild>();
   private readonly ownedRunningVMs = new Set<string>();
   private readonly operations = new Map<string, Promise<void>>();
@@ -234,8 +243,10 @@ export class TartLocalDriver {
       throw new Error("tart_driver_paths_required");
     if (!options.executable.startsWith("/"))
       throw new Error("tart_executable_must_be_absolute");
-    this.home = resolve(options.tartHome);
-    this.vmRoot = join(this.home, "vms");
+    this.catalogHome = resolve(options.tartHome);
+    this.storageRoots = new Set(
+      options.storageRoots?.map((path) => resolve(path)),
+    );
     if (
       this.home === resolve(homedir()) ||
       this.home === resolve(homedir(), ".tart") ||
@@ -260,20 +271,140 @@ export class TartLocalDriver {
       throw new Error("tart_template_registry_must_be_outside_home");
     this.executable = options.executable;
     this.networkAdapter = options.networkAdapter;
-    this.env = {
+    this.baseEnv = {
       ...process.env,
-      TART_HOME: this.home,
       TART_NO_AUTO_PRUNE: "1",
       LC_ALL: "C",
       LANG: "C",
     };
   }
 
+  private get home(): string {
+    return this.leaseHome.getStore() ?? this.catalogHome;
+  }
+
+  private get vmRoot(): string {
+    return join(this.home, "vms");
+  }
+
+  private get env(): NodeJS.ProcessEnv {
+    return { ...this.baseEnv, TART_HOME: this.home };
+  }
+
+  private catalog<T>(work: () => Promise<T>): Promise<T> {
+    return this.leaseHome.run(this.catalogHome, work);
+  }
+
+  private async storageAt(
+    path: string,
+  ): Promise<EngineStorageBacking | undefined> {
+    const selected = resolve(path);
+    if (
+      !this.storageRoots.has(selected) ||
+      [this.catalogHome, this.manifestRoot, this.registryRoot].some(
+        (other) =>
+          other === selected ||
+          other.startsWith(selected + "/") ||
+          selected.startsWith(other + "/"),
+      ) ||
+      selected === "/" ||
+      selected === homedir() ||
+      selected === resolve(homedir(), ".tart") ||
+      selected.startsWith(resolve(homedir(), ".tart") + "/")
+    )
+      return undefined;
+    try {
+      const [root, source, filesystem] = await Promise.all([
+        lstat(selected, { bigint: true }),
+        lstat(join(this.catalogHome, "vms"), { bigint: true }),
+        execFileAsync("/bin/df", ["-P", "-t", "apfs", selected], {
+          timeout: 3_000,
+        }),
+      ]);
+      if (
+        !root.isDirectory() ||
+        !source.isDirectory() ||
+        source.dev !== root.dev ||
+        root.uid !== BigInt(process.getuid!()) ||
+        (root.mode & 0o077n) !== 0n ||
+        !filesystem.stdout.trim() ||
+        (await realpath(selected)) !== selected
+      )
+        return undefined;
+      const vms = await lstat(join(selected, "vms"), { bigint: true }).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return undefined;
+        },
+      );
+      if (
+        vms &&
+        (!vms.isDirectory() ||
+          vms.dev !== source.dev ||
+          (vms.mode & 0o022n) !== 0n)
+      )
+        return undefined;
+      return {
+        path: selected,
+        kind: "local",
+        backingId: hash({
+          path: selected,
+          device: String(root.dev),
+          inode: String(root.ino),
+        }).slice("sha256:".length),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private inAllocation(
+    identity: TartAllocationIdentity,
+    work: () => Promise<TartInspection>,
+    requested?: TartReconcileRequest["engineStorage"],
+  ): Promise<TartInspection> {
+    return this.exclusive(ownerKey(identity), async () => {
+      const saved = await this.readManifest(this.manifestPath(identity));
+      if (saved?.engineStorage) {
+        const { home, engineStorage } = saved;
+        if (
+          !sameOwner(saved.identity, identity) ||
+          home.path !== engineStorage.path
+        )
+          return unknown(identity, "storage_manifest_owner_mismatch");
+        if (
+          requested &&
+          (requested.revisionId !== engineStorage.revisionId ||
+            requested.backingId !== engineStorage.backingId ||
+            requested.kind !== engineStorage.kind ||
+            requested.path !== engineStorage.path)
+        )
+          return unknown(identity, "engine_storage_binding_changed");
+        return this.leaseHome.run(home.path, async () =>
+          (await this.matchesHome(saved))
+            ? work()
+            : unknown(identity, "tart_home_identity_changed"),
+        );
+      }
+      if (!saved && requested?.backingId) {
+        const found = await this.storageAt(requested.path);
+        if (
+          !found ||
+          found.backingId !== requested.backingId ||
+          found.kind !== requested.kind
+        )
+          return unknown(identity, "engine_storage_backing_changed");
+        return this.leaseHome.run(found.path, work);
+      }
+      if (saved && saved.phase !== "released" && requested?.backingId)
+        return unknown(identity, "engine_storage_binding_changed");
+      return work();
+    });
+  }
+
   inspect(rawIdentity: unknown): Promise<TartInspection> {
     const identity = tartAllocationIdentitySchema.parse(rawIdentity);
-    return this.exclusive(ownerKey(identity), () =>
-      this.inspectOwned(identity),
-    );
+    return this.inAllocation(identity, () => this.inspectOwned(identity));
   }
 
   // Tart stop can escalate. Only advertise it for explicit force operations.
@@ -283,7 +414,7 @@ export class TartLocalDriver {
     action: "wake" | "forceShutdown" | "forceRestart",
   ): Promise<TartInspection> {
     const identity = tartAllocationIdentitySchema.parse(input);
-    return this.exclusive(ownerKey(identity), async () => {
+    return this.inAllocation(identity, async () => {
       const path = this.manifestPath(identity);
       const owned = async () => {
         const manifest = await this.readManifest(path);
@@ -349,16 +480,16 @@ export class TartLocalDriver {
 
   reconcile(rawRequest: unknown): Promise<TartInspection> {
     const request = tartReconcileRequestSchema.parse(rawRequest);
-    return this.exclusive(ownerKey(request.identity), () =>
-      this.reconcileOwned(request),
+    return this.inAllocation(
+      request.identity,
+      () => this.reconcileOwned(request),
+      request.engineStorage,
     );
   }
 
   destroy(rawIdentity: unknown): Promise<TartInspection> {
     const identity = tartAllocationIdentitySchema.parse(rawIdentity);
-    return this.exclusive(ownerKey(identity), () =>
-      this.destroyOwned(identity),
-    );
+    return this.inAllocation(identity, () => this.destroyOwned(identity));
   }
 
   revokeNetwork(
@@ -367,7 +498,7 @@ export class TartLocalDriver {
   ): Promise<TartInspection> {
     const identity = tartAllocationIdentitySchema.parse(rawIdentity);
     const network = tartNetworkPlanSchema.parse(rawNetwork);
-    return this.exclusive(ownerKey(identity), () =>
+    return this.inAllocation(identity, () =>
       this.revokeNetworkOwned(identity, network),
     );
   }
@@ -378,12 +509,15 @@ export class TartLocalDriver {
   ): Promise<TartInspection> {
     const identity = tartAllocationIdentitySchema.parse(rawIdentity);
     const request = tartGuestBootstrapRequestSchema.parse(rawRequest);
-    return this.exclusive(ownerKey(identity), () =>
+    return this.inAllocation(identity, () =>
       this.bootstrapApplyOwned(identity, request),
     );
   }
 
-  async facts(nativeRuntimeNamespaceId: string): Promise<TartRuntimeFacts> {
+  async facts(
+    nativeRuntimeNamespaceId: string,
+    storagePath?: string,
+  ): Promise<TartRuntimeFacts> {
     await this.prepareDirectories();
     const namespaceId = z.string().uuid().parse(nativeRuntimeNamespaceId);
     const inventory = await this.inventory();
@@ -426,6 +560,9 @@ export class TartLocalDriver {
     }
     const versionResult = await this.runShort(["--version"]);
     const tartVersion = (versionResult.stdout || versionResult.stderr).trim();
+    const location = storagePath
+      ? await this.storageAt(storagePath)
+      : undefined;
     return tartRuntimeFactsSchema.parse({
       nativeRuntimeNamespaceId: namespaceId,
       tartVersion,
@@ -434,6 +571,7 @@ export class TartLocalDriver {
       hostCpuCount: cpus().length,
       hostMemoryBytes: totalmem(),
       storageRoot: this.vmRoot,
+      ...(location ? { storageLocation: location } : {}),
       templates,
     });
   }
@@ -553,7 +691,10 @@ export class TartLocalDriver {
     let manifest = await this.readManifest(manifestPath);
     const freshIntent = manifest === undefined;
     if (freshIntent && request.engineStorage) {
-      if (resolve(request.engineStorage.path) !== this.vmRoot)
+      if (
+        resolve(request.engineStorage.path) !==
+        (request.engineStorage.backingId ? this.home : this.vmRoot)
+      )
         return unknown(identity, "engine_storage_root_changed");
       await requireEngineStorageCapacity(
         this.vmRoot,
@@ -585,9 +726,15 @@ export class TartLocalDriver {
         return unknown(identity, "inventory_incomplete");
       if (inventory.names.has(vmName))
         return unknown(identity, "unmanifested_vm_name_collision");
-      if (!inventory.names.has(request.template.name))
+      const templates =
+        this.home === this.catalogHome
+          ? inventory
+          : await this.catalog(() => this.inventory());
+      if (templates.status !== "complete")
+        return unknown(identity, "template_inventory_incomplete");
+      if (!templates.names.has(request.template.name))
         return unknown(identity, "local_template_not_found");
-      const templateRow = inventory.rows.find(
+      const templateRow = templates.rows.find(
         (item) => item.Name === request.template.name,
       );
       if (
@@ -597,7 +744,9 @@ export class TartLocalDriver {
         templateRow.State !== "stopped"
       )
         return unknown(identity, "template_not_stopped");
-      const template = await this.readTemplateFacts(request.template.name);
+      const template = await this.catalog(() =>
+        this.readTemplateFacts(request.template.name),
+      );
       if (!template || !sameTemplateRef(template.ref, request.template))
         return unknown(identity, "local_template_proof_mismatch");
       manifest = {
@@ -611,14 +760,34 @@ export class TartLocalDriver {
         home: await this.homeIdentity(),
         templateRef: template.ref,
         templateIdentity: template.identity,
+        ...(request.engineStorage?.backingId
+          ? {
+              engineStorage: {
+                kind: request.engineStorage.kind,
+                path: request.engineStorage.path,
+                revisionId: request.engineStorage.revisionId,
+                backingId: request.engineStorage.backingId,
+              },
+            }
+          : {}),
       };
       await this.writeManifest(manifestPath, manifest);
+    }
+
+    if (
+      manifest.phase === "clone_intent" &&
+      manifest.engineStorage &&
+      manifest.instance
+    ) {
+      const placed = await this.finishCloneHandoff(manifestPath, manifest);
+      if (!placed) return unknown(identity, "clone_handoff_not_verified");
+      manifest = placed;
     }
 
     if (manifest.phase === "clone_intent") {
       if (!freshIntent)
         return unknown(identity, "interrupted_clone_identity_not_recorded");
-      const inventory = await this.inventory();
+      const inventory = await this.catalog(() => this.inventory());
       if (inventory.status !== "complete")
         return unknown(identity, "inventory_incomplete");
       if (inventory.names.has(vmName))
@@ -633,7 +802,9 @@ export class TartLocalDriver {
         templateRow.State !== "stopped"
       )
         return unknown(identity, "template_not_stopped");
-      const template = await this.readTemplateFacts(request.template.name);
+      const template = await this.catalog(() =>
+        this.readTemplateFacts(request.template.name),
+      );
       if (
         !template ||
         !sameTemplateRef(manifest.templateRef, request.template) ||
@@ -645,18 +816,30 @@ export class TartLocalDriver {
       )
         return unknown(identity, "template_identity_changed");
 
-      await this.runShort(
-        ["clone", request.template.name, vmName],
-        Number.POSITIVE_INFINITY,
+      await this.catalog(() =>
+        this.runShort(
+          ["clone", request.template.name, vmName],
+          Number.POSITIVE_INFINITY,
+        ),
       );
       // Persist immutable instance facts before any mutable configuration command.
-      const instance = await this.readInstanceIdentity(vmName);
+      const instance = await this.catalog(() =>
+        this.readInstanceIdentity(vmName),
+      );
       if (!instance) return unknown(identity, "cloned_vm_identity_unavailable");
       const templateIdentity = manifest.templateIdentity;
       if (!templateIdentity)
         return unknown(identity, "template_identity_missing");
-      manifest = { ...manifest, phase: "owned", instance };
-      await this.writeManifest(manifestPath, manifest);
+      if (manifest.engineStorage) {
+        manifest = { ...manifest, instance };
+        await this.writeManifest(manifestPath, manifest);
+        const placed = await this.finishCloneHandoff(manifestPath, manifest);
+        if (!placed) return unknown(identity, "clone_handoff_not_verified");
+        manifest = placed;
+      } else {
+        manifest = { ...manifest, phase: "owned", instance };
+        await this.writeManifest(manifestPath, manifest);
+      }
       if (instance.macAddress === templateIdentity.macAddress)
         return unknown(identity, "clone_mac_not_regenerated");
     }
@@ -664,7 +847,9 @@ export class TartLocalDriver {
     const ownedInstance = manifest.instance;
     if (!ownedInstance)
       return unknown(identity, "manifest_instance_identity_missing");
-    const currentTemplate = await this.readTemplateFacts(request.template.name);
+    const currentTemplate = await this.catalog(() =>
+      this.readTemplateFacts(request.template.name),
+    );
     if (
       !currentTemplate ||
       !sameTemplateRef(manifest.templateRef, request.template) ||
@@ -1246,6 +1431,15 @@ export class TartLocalDriver {
     )
       return unknown(identity, "network_contract_changed");
 
+    if (manifest.phase === "clone_intent" && manifest.engineStorage) {
+      const placed = await this.finishCloneHandoff(
+        this.manifestPath(identity),
+        manifest,
+      );
+      if (!placed) return unknown(identity, "clone_handoff_not_verified");
+      manifest = placed;
+    }
+
     const savedReceipt = manifest.networkCleanupReceipt;
     if (
       manifest.phase !== "released" &&
@@ -1529,6 +1723,15 @@ export class TartLocalDriver {
       return unknown(identity, "tart_home_identity_changed");
     if (!acceptsFence(manifest, identity))
       return unknown(identity, "stale_control_fence");
+    if (manifest.phase === "clone_intent" && manifest.engineStorage) {
+      const placed = await this.finishCloneHandoff(
+        this.manifestPath(identity),
+        manifest,
+      );
+      if (!placed) return unknown(identity, "clone_handoff_not_verified");
+      manifest = placed;
+    }
+
     if (
       manifest.networkPlan &&
       manifest.networkPlan.mode !== "trusted_nat" &&
@@ -1605,10 +1808,95 @@ export class TartLocalDriver {
     return { presence: "absent", identity, inventoryCompleteness: "complete" };
   }
 
+  private async finishCloneHandoff(
+    path: string,
+    manifest: Manifest,
+  ): Promise<Manifest | undefined> {
+    const instance = manifest.instance;
+    if (
+      !instance ||
+      !manifest.engineStorage ||
+      this.home === this.catalogHome ||
+      !(await this.matchesHome(manifest))
+    )
+      return undefined;
+    const source = join(this.catalogHome, "vms", manifest.vmName);
+    const target = join(this.vmRoot, manifest.vmName);
+    const entry = async (path: string) =>
+      lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+    try {
+      const [inCatalog, atTarget] = await Promise.all([
+        entry(source),
+        entry(target),
+      ]);
+      if (inCatalog) {
+        const sourceInventory = await this.catalog(() => this.inventory());
+        const sourceRow =
+          sourceInventory.status === "complete"
+            ? sourceInventory.rows.find(({ Name }) => Name === manifest.vmName)
+            : undefined;
+        if (sourceRow?.State !== "stopped" || sourceRow.Running)
+          return undefined;
+        const observed = await this.catalog(() =>
+          this.readInstanceIdentity(manifest.vmName),
+        );
+        const destination = await lstat(this.vmRoot);
+        if (
+          atTarget ||
+          !inCatalog.isDirectory() ||
+          destination.dev !== inCatalog.dev ||
+          !observed ||
+          !sameInstanceIdentity(observed, instance)
+        )
+          return undefined;
+        await rename(source, target);
+      } else if (!atTarget?.isDirectory()) return undefined;
+      const placed = await this.readInstanceIdentity(manifest.vmName);
+      if (
+        !placed ||
+        !sameInstanceIdentity(placed, instance) ||
+        (await entry(source))
+      )
+        return undefined;
+      const owned: Manifest = { ...manifest, phase: "owned" };
+      await this.writeManifest(path, owned);
+      return owned;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async prepareDirectories(): Promise<void> {
-    await mkdir(this.home, { recursive: true, mode: 0o700 });
+    if (this.home === this.catalogHome) {
+      await mkdir(this.home, { recursive: true, mode: 0o700 });
+      await mkdir(this.vmRoot, { recursive: true, mode: 0o700 });
+    } else {
+      const root = await lstat(this.home);
+      if (!root.isDirectory() || (root.mode & 0o077) !== 0)
+        throw new Error("tart_storage_home_replaced");
+      for (const nativePath of [
+        this.vmRoot,
+        join(this.home, "tmp"),
+        join(this.home, "cache"),
+      ]) {
+        await mkdir(nativePath, { mode: 0o700 }).catch(
+          (error: NodeJS.ErrnoException) => {
+            if (error.code !== "EEXIST") throw error;
+          },
+        );
+        const dir = await lstat(nativePath);
+        if (
+          !dir.isDirectory() ||
+          dir.dev !== root.dev ||
+          (dir.mode & 0o022) !== 0
+        )
+          throw new Error("tart_storage_directory_replaced");
+      }
+    }
     await mkdir(this.manifestRoot, { recursive: true, mode: 0o700 });
-    await mkdir(this.vmRoot, { recursive: true, mode: 0o700 });
     await mkdir(this.registryRoot, { recursive: true, mode: 0o700 });
     const [homeStat, manifestStat, registryStat] = await Promise.all([
       stat(this.home),
@@ -1628,7 +1916,8 @@ export class TartLocalDriver {
     device: string;
     inode: string;
   }> {
-    const directory = await stat(this.home);
+    const directory = await lstat(this.home);
+    if (!directory.isDirectory()) throw new Error("tart_home_identity_changed");
     return {
       path: this.home,
       device: String(directory.dev),
@@ -1637,9 +1926,9 @@ export class TartLocalDriver {
   }
 
   private async matchesHome(manifest: HomeBound): Promise<boolean> {
-    const current = await this.homeIdentity();
+    const current = await this.homeIdentity().catch(() => undefined);
     return (
-      current.path === manifest.home.path &&
+      current?.path === manifest.home.path &&
       current.device === manifest.home.device &&
       current.inode === manifest.home.inode
     );
@@ -2001,6 +2290,15 @@ export class TartLocalDriver {
         canonicalTartNetworkPlan(network)
     )
       return unknown(identity, "network_contract_changed");
+    if (manifest.phase === "clone_intent" && manifest.engineStorage) {
+      const placed = await this.finishCloneHandoff(
+        this.manifestPath(identity),
+        manifest,
+      );
+      if (!placed) return unknown(identity, "clone_handoff_not_verified");
+      manifest = placed;
+    }
+
     if (manifest.phase === "released") {
       if (identity.controlVersion > manifest.highestControlVersion)
         await this.writeManifest(manifestPath, {
@@ -2214,6 +2512,9 @@ function toTombstone(manifest: Manifest): ReleasedTombstone {
     highestControlVersion: manifest.highestControlVersion,
     vmName: manifest.vmName,
     home: manifest.home,
+    ...(manifest.engineStorage
+      ? { engineStorage: manifest.engineStorage }
+      : {}),
     phase: "released",
     networkPlan: manifest.networkPlan,
     ...(manifest.networkLaunchIntent !== undefined

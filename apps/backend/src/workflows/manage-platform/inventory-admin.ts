@@ -241,9 +241,17 @@ export class AdminService {
           root = backing?.path ?? facts?.storageRoot;
           break;
         }
-        case "tart":
-          root = (await this.tartFactsForRevision?.(target))?.storageRoot;
+        case "tart": {
+          if (change.kind !== "local")
+            throw new ApplicationError("environment_unsupported");
+          const facts = await this.tartFactsForRevision?.({
+            ...target,
+            storagePath: posix.normalize(change.path),
+          });
+          backing = facts?.storageLocation;
+          root = backing?.path ?? facts?.storageRoot;
           break;
+        }
       }
     } catch {
       throw new ApplicationError("environment_unsupported");

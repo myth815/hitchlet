@@ -29,14 +29,14 @@ export function createTartRuntimeOperations(
   >,
   driver: TartActions,
   journal: FileJournal,
-  facts: () => Promise<TartRuntimeFacts>,
+  facts: (storagePath?: string) => Promise<TartRuntimeFacts>,
 ) {
   return createVmRuntimeOperations(config, journal, {
     actionRequest: tartRuntimeActionRequestSchema,
     actionResponse: tartRuntimeActionResponseSchema,
     factsRequest: tartRuntimeFactsRequestSchema,
     factsResponse: tartRuntimeFactsResponseSchema,
-    facts,
+    facts: ({ storagePath }) => facts(storagePath),
     identity: (action) =>
       action.kind === "reconcile" ? action.request.identity : action.identity,
     execute: async (action) => {
@@ -62,7 +62,7 @@ export function createTartRuntimeServer(
   config: TartRuntimeServerConfig,
   driver: TartActions,
   journal: FileJournal,
-  facts: () => Promise<TartRuntimeFacts>,
+  facts: (storagePath?: string) => Promise<TartRuntimeFacts>,
 ) {
   return createVmRuntimeServer(
     config,

@@ -1,3 +1,4 @@
+import { EngineStorageBackingSchema } from "./engine-storage.js";
 import { z } from "zod";
 import {
   tartAllocationIdentitySchema,
@@ -95,6 +96,7 @@ export const tartRuntimeFactsRequestSchema = z
   .object({
     requestNonce: nonce,
     ...installedIdentity,
+    storagePath: z.string().startsWith("/").max(1024).optional(),
   })
   .strict();
 
@@ -107,6 +109,7 @@ export const tartRuntimeFactsSchema = z
     hostCpuCount: z.number().int().positive().safe(),
     hostMemoryBytes: z.number().int().positive().safe(),
     storageRoot: z.string().min(1).optional(),
+    storageLocation: EngineStorageBackingSchema.optional(),
     templates: z.array(tartRuntimeTemplateProofSchema),
   })
   .strict();
