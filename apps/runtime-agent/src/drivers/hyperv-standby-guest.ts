@@ -99,10 +99,6 @@ export class HyperVStandbyGuest {
     }
   };
 
-  retains(vmId: string): boolean {
-    return this.held?.vmId === vmId && this.held.worker.available();
-  }
-
   published(vmId: string, slot: string, releaseNative?: () => void): void {
     const held = this.held;
     if (!held || held.vmId !== vmId) {

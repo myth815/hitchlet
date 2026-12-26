@@ -61,6 +61,7 @@ import {
 
 const sha = (value: unknown) =>
   createHash("sha256").update(canonical(value)).digest("hex");
+const nativeReadBudgetMs = 15_000;
 const absolutePath = hyperVAbsolutePathSchema;
 const vmSchema = hyperVNativeVmSchema;
 const specSchema = hyperVRequestSchema.omit({ identity: true });
@@ -1553,7 +1554,8 @@ export class HyperVLocalDriver {
           const vmId = view.vm.id;
           const guest =
             mode === "running" ? this.options.standbyGuest : undefined;
-          let releaseNative: (() => void) | undefined;
+          const releaseNative =
+            guest && this.primeStandbyInspection(identity, m);
           try {
             const prepared = windowsStandbyPreparedSchema.parse(
               await this.command(
@@ -1569,8 +1571,6 @@ export class HyperVLocalDriver {
               mode,
               hostKeyFingerprint: prepared.hostKeyFingerprint,
             };
-            if (guest?.retains(vmId))
-              releaseNative = await this.primeStandbyInspection(identity, m);
             await this.store(m);
             await this.standbyLock(slot, async () => {
               if (await this.standbyRecord(slot))
@@ -1591,32 +1591,30 @@ export class HyperVLocalDriver {
     );
   }
 
-  private async primeStandbyInspection(
+  private primeStandbyInspection(
     identity: VmAllocationIdentity,
     manifest: Manifest,
-  ): Promise<(() => void) | undefined> {
+  ): (() => void) | undefined {
     const inspection = this.provisionInspection;
     if (!inspection) return undefined;
-    let release: (() => void) | undefined;
+    const timeout = Math.min(
+      nativeReadBudgetMs,
+      (currentCommandDeadlineMs() ?? Infinity) - Date.now(),
+    );
+    if (timeout < 1) return undefined;
+    const signals = [AbortSignal.timeout(Math.floor(timeout))];
+    if (this.options.shutdownSignal) signals.push(this.options.shutdownSignal);
+    const caller = currentCommandSignal();
+    if (caller) signals.push(caller);
     try {
-      await this.command(
+      return inspection.primeStandby(
         this.native(identity, manifest, "inspect"),
-        async (command, timeout) => {
-          const signals = [AbortSignal.timeout(timeout)];
-          if (this.options.shutdownSignal)
-            signals.push(this.options.shutdownSignal);
-          const caller = currentCommandSignal();
-          if (caller) signals.push(caller);
-          release = await inspection.primeStandby(
-            command,
-            AbortSignal.any(signals),
-          );
-        },
+        AbortSignal.any(signals),
       );
     } catch {
-      // A failed optimization leaves the slot usable with ordinary inspections.
+      // Native warmup is optional. Preparation and claim use their normal path.
+      return undefined;
     }
-    return release;
   }
 
   private async load(identity: VmAllocationIdentity): Promise<Manifest | null> {
@@ -1697,7 +1695,7 @@ export class HyperVLocalDriver {
       command.action === "remove" ||
       command.action === "shutdown"
         ? Infinity
-        : 15_000;
+        : nativeReadBudgetMs;
     const timeout = Math.floor(
       Math.min(
         actionBudgetMs,

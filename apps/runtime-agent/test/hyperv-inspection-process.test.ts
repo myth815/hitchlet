@@ -112,10 +112,13 @@ it("cannot reuse a stale attempt, a different target, or a broken output pipe", 
 });
 
 it("transfers a primed child once to a matching claim and performs a new read", async () => {
-  const launch = vi.fn(start);
+  const child = start();
+  const read = vi.spyOn(child, "read");
+  const launch = vi.fn(start).mockReturnValueOnce(child);
   const readers = new HyperVProvisionInspection(launch);
   try {
-    const release = await readers.primeStandby(command, signal());
+    const release = readers.primeStandby(command, signal());
+    await read.mock.results[0]?.value;
     const unrelated = await readers.read(
       "unrelated",
       "attempt",
@@ -154,20 +157,36 @@ it("transfers a primed child once to a matching claim and performs a new read", 
   }
 });
 
-it("releases a primed child withdrawn before claim and survives failed priming", async () => {
-  const process = start();
-  const close = vi.spyOn(process, "close");
-  const launch = vi.fn(start).mockReturnValueOnce(process);
+it("reads immediately on claim if warmup is outstanding or has failed", async () => {
+  let cancelWarmup!: (error: Error) => void;
+  const pending = {
+    read: vi.fn(
+      () =>
+        new Promise<unknown>((_, reject) => {
+          cancelWarmup = reject;
+        }),
+    ),
+    close: vi.fn(() => cancelWarmup(Error("closed"))),
+  };
+  const launch = vi.fn(start).mockReturnValueOnce(pending);
   const readers = new HyperVProvisionInspection(launch);
   try {
-    const release = await readers.primeStandby(command, signal());
-    release();
-    expect(close).toHaveBeenCalledOnce();
-    await expect(
-      readers.primeStandby({ ...command, owner: "broken" }, signal()),
-    ).rejects.toThrow("process stopped");
+    const release = readers.primeStandby(command, signal());
     expect(
       await readers.read("tenant", "attempt", command, signal(), true),
+    ).toMatchObject({ calls: 1 });
+    expect(pending.close).toHaveBeenCalledOnce();
+    release();
+    expect(pending.close).toHaveBeenCalledOnce();
+    const broken = start();
+    const read = vi.spyOn(broken, "read");
+    launch.mockReturnValueOnce(broken);
+    readers.primeStandby({ ...command, owner: "broken" }, signal());
+    await expect(read.mock.results[0]?.value).rejects.toThrow(
+      "process stopped",
+    );
+    expect(
+      await readers.read("tenant", "retry", command, signal(), true),
     ).toMatchObject({ calls: 1 });
   } finally {
     readers.closeAll();

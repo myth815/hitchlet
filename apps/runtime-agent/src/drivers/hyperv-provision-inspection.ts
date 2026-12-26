@@ -2,11 +2,11 @@ import type { HyperVInspectionProcess } from "./hyperv-inspection-process.js";
 import { measureHyperV } from "./hyperv-timings.js";
 import type { HyperVNativeCommand } from "./hyperv.js";
 
-type PrimedReader = {
+type NativeReader = {
   target: string;
   process: HyperVInspectionProcess;
 };
-type Reader = PrimedReader & {
+type Reader = NativeReader & {
   scope: string;
   idle?: NodeJS.Timeout;
 };
@@ -15,30 +15,35 @@ type Reader = PrimedReader & {
 export class HyperVProvisionInspection {
   private readonly readers = new Map<string, Reader>();
 
-  private primed: PrimedReader | undefined;
+  private primed: (NativeReader & { ready: boolean }) | undefined;
 
   constructor(private readonly start: () => HyperVInspectionProcess) {}
 
-  /** Load the native provider for this VM and discard the pre-claim observation. */
-  async primeStandby(
-    command: HyperVNativeCommand,
-    signal: AbortSignal,
-  ): Promise<() => void> {
+  /** Load the native provider in the background and discard the observation. */
+  primeStandby(command: HyperVNativeCommand, signal: AbortSignal): () => void {
     signal.throwIfAborted();
     this.discardPrime(this.primed);
-    const primed = { target: targetOf(command), process: this.start() };
+    const primed = {
+      target: targetOf(command),
+      process: this.start(),
+      ready: false,
+    };
     this.primed = primed;
-    try {
-      await primed.process.read(command, signal);
-      signal.throwIfAborted();
-      return () => this.discardPrime(primed);
-    } catch (error) {
-      this.discardPrime(primed);
-      throw error;
-    }
+    void measureHyperV(
+      "native.inspect.warmup",
+      command.vmId ?? command.owner,
+      () => primed.process.read(command, signal),
+    ).then(
+      () => {
+        if (signal.aborted) this.discardPrime(primed);
+        else primed.ready = true;
+      },
+      () => this.discardPrime(primed),
+    );
+    return () => this.discardPrime(primed);
   }
 
-  private discardPrime(reader: PrimedReader | undefined): void {
+  private discardPrime(reader: NativeReader | undefined): void {
     if (!reader || this.primed !== reader) return;
     this.primed = undefined;
     reader.process.close();
@@ -57,8 +62,11 @@ export class HyperVProvisionInspection {
       if (!begin) return undefined;
       this.close(allocation);
       signal.throwIfAborted();
-      const primed = this.primed?.target === target ? this.primed : undefined;
+      const candidate =
+        this.primed?.target === target ? this.primed : undefined;
+      const primed = candidate?.ready ? candidate : undefined;
       if (primed) this.primed = undefined;
+      else this.discardPrime(candidate);
       reader = { scope, target, process: primed?.process ?? this.start() };
       this.readers.set(allocation, reader);
       if (primed) {
