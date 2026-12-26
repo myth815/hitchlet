@@ -14,6 +14,7 @@ import {
     ApplicationError,
 } from "@hitchlet/contracts/application-errors";
 import { availability } from "@hitchlet/scheduling";
+import { selectEnvironment } from "./select-environment.js";
 import type {
     AcquireOptions,
     AcquirePreview,
@@ -91,18 +92,25 @@ export class RequestAdmission implements TicketApplication
         options: TicketApplicationOptions,
     ): RequestAdmission
     {
+        const assessed: WeakMap<PreparedAdmission, readonly AdmissionCandidate[]> = new WeakMap<PreparedAdmission, readonly AdmissionCandidate[]>();
+        const assess: RequestAdmissionPort["candidates"] = assessApplication.bind(undefined, matching);
         return new RequestAdmission({
             now: options.now,
             id: options.id,
-            prepare: (
-                consumerId: string,
-                request: AcquireRequest,
-            ): Promise<PreparedAdmission> =>
-                prepareAdmission(consumerId, request, store, options),
+            prepare: async (consumerId: string, request: AcquireRequest): Promise<PreparedAdmission> =>
+            {
+                if (!("environment" in request))
+                {
+                    return prepareAdmission(consumerId, request, store, options);
+                }
+                const selection: Awaited<ReturnType<typeof selectEnvironment>> = await selectEnvironment(consumerId, request, store, options, assess);
+                assessed.set(selection.prepared, selection.candidates);
+                return selection.prepared;
+            },
             receipt: store.admissionReceipt.bind(store),
             reject: store.rejectApplication.bind(store),
             withdrawAcquire: store.withdrawAcquire.bind(store),
-            candidates: assessApplication.bind(undefined, matching),
+            candidates: async (prepared: PreparedAdmission): Promise<readonly AdmissionCandidate[]> => assessed.get(prepared) ?? await assess(prepared),
             commit: (
                 input: Parameters<RequestAdmissionPort["commit"]>[0],
             ): Promise<AdmissionCommitOutcome> =>
@@ -160,7 +168,7 @@ export class RequestAdmission implements TicketApplication
             {
                 return replay(prior, requestHash);
             }
-            if ((request.resources.accelerators?.length ?? 0) > 0)
+            if (!("environment" in request) && (request.resources.accelerators?.length ?? 0) > 0)
             {
                 throw new RangeError("Accelerator requests are not supported");
             }
@@ -350,7 +358,7 @@ export class RequestAdmission implements TicketApplication
         const request: AcquireRequest = AcquireRequestSchema.parse(
             input,
         ) as unknown as AcquireRequest;
-        if ((request.resources.accelerators?.length ?? 0) > 0)
+        if (!("environment" in request) && (request.resources.accelerators?.length ?? 0) > 0)
         {
             throw new RangeError("Accelerator requests are not supported");
         }
@@ -495,6 +503,7 @@ async function assessApplicationCandidate(
 {
     return {
         nodeId: candidate.nodeId,
+        ...(candidate.imageCached ? { imageCached: true } : {}),
         decision: await matching.decide(
             candidate,
             application.contract,

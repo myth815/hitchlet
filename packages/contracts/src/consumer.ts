@@ -153,8 +153,8 @@ export interface AcceptedLeaseRequest
   readonly maximumTtlSeconds: number;
 }
 
-/** 精简的公开申请输入。必填仅镜像、资源数量与网络配置；其余字段由服务端在受理时归一化。 */
-export interface AcquireRequest {
+/** Explicit parameters used by platform workflows and existing programmed callers. */
+export interface ExactAcquireRequest {
   /** Permits the eventual holder to issue child Tickets within this grant. Defaults to false. */
   readonly delegable?: boolean;
   /** 按 versionId 申请精确版本，或 imageId+alias；别名在受理时固定。 */
@@ -183,6 +183,7 @@ export interface AcquireRequest {
   readonly requiredLabels?: Readonly<Record<string, string>>;
   /** 必须满足的已验证能力；省略或空数组无附加要求。 */
   readonly requiredCapabilities?: readonly RequiredCapability[];
+  readonly capabilityQuery?: import("./capability-query.js").CapabilityQuery;
   /** Exact versions required before delivery, in default-selection order. */
   readonly startupTools?: readonly StartupTool[];
   /** 省略或空数组表示不挂持久存储。 */
@@ -196,6 +197,12 @@ export interface AcquireRequest {
   /** 消费者自己的不透明关联标识，省略表示不关联外部任务。 */
   readonly clientRef?: string;
 }
+
+export type EnvironmentAcquireRequest = import("zod").output<
+  typeof import("./schemas.js").EnvironmentAcquireRequestSchema
+>;
+
+export type AcquireRequest = ExactAcquireRequest | EnvironmentAcquireRequest;
 
 /** 公开详情白名单。独立于内部 Ticket，不因内部新增字段而自动扩大响应。 */
 export interface TicketView extends TicketSummary {
@@ -408,6 +415,9 @@ export interface AcceptedAcquireRequest {
   readonly requiredLabels: Readonly<Record<string, string>>;
   /** 必须满足的已验证能力；省略或空数组无附加要求。 */
   readonly requiredCapabilities: readonly RequiredCapability[];
+  readonly capabilityQuery?:
+    | import("./capability-query.js").CapabilityQuery
+    | undefined;
   /** Exact versions frozen with the application. */
   readonly startupTools?: readonly StartupTool[];
   /** 挂载授权请求或冻结授权集合；不含任意 mount 参数。 */

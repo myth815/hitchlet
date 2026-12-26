@@ -1,0 +1,204 @@
+import {
+    ExactAcquireRequestSchema,
+    type EnvironmentAcquireRequest,
+    type ExactAcquireRequest,
+} from "@hitchlet/contracts";
+import { ConsumerAuthorizationSchema } from "@hitchlet/contracts/admin";
+import { AdmissionLimitError, ApplicationError } from "@hitchlet/contracts/application-errors";
+import type {
+    AdmissionCandidate,
+    AdmissionFactsPort,
+    EnvironmentChoice,
+    PreparedAdmission,
+    ConsumerAdmissionFacts,
+    RequestAdmissionPort,
+} from "@hitchlet/contracts/ticket-admission";
+import { prepareAdmission, type AdmissionPreparationOptions } from "./prepare.js";
+
+/** Candidate assessment shared with the ordinary admission preview. */
+type Assessment = RequestAdmissionPort["candidates"];
+
+/** Selected frozen terms and current matching result. */
+interface Selected
+{
+    /** Application evaluated by the ordinary commitment path. */
+    readonly prepared: PreparedAdmission;
+    /** Candidate decisions from this selection pass. */
+    readonly candidates: readonly AdmissionCandidate[];
+}
+
+/**
+ * Resolves preferences before the ordinary Ticket commitment.
+ * @param consumerId - Authenticated applicant.
+ * @param input - Validated environment and optional preferences.
+ * @param facts - Current publication, network and inventory sources.
+ * @param options - Admission clock and identity source.
+ * @param assess - Ordinary candidate matcher.
+ * @returns Frozen application and its current candidate decisions.
+ */
+export async function selectEnvironment(
+    consumerId: string,
+    input: EnvironmentAcquireRequest,
+    facts: AdmissionFactsPort,
+    options: AdmissionPreparationOptions,
+    assess: Assessment,
+): Promise<Selected>
+{
+    const consumer: ConsumerAdmissionFacts | undefined = await facts.consumer(consumerId);
+    if (!consumer?.active)
+    {
+        throw new ApplicationError("not_found");
+    }
+    const auth: ReturnType<typeof ConsumerAuthorizationSchema.parse> =
+        ConsumerAuthorizationSchema.parse(consumer.authorization);
+    const engineId: string | undefined = input.placement?.engineId;
+    if (engineId && auth.nodeIds !== "all" && !auth.nodeIds.includes(engineId))
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
+    const [choices, networkProfileId]: [readonly EnvironmentChoice[] | undefined, string | undefined] = await Promise.all([
+        facts.environmentChoices?.({
+            consumerId,
+            environment: input.environment,
+            ...(auth.imageIds === "all" ? {} : { imageIds: auth.imageIds }),
+            ...(engineId ? { nodeIds: [engineId] } : auth.nodeIds === "all" ? {} : { nodeIds: auth.nodeIds }),
+        }),
+        input.network?.profileId ??
+            facts.defaultNetworkProfile?.(auth.networkProfileIds === "all" ? undefined : auth.networkProfileIds),
+    ]);
+    if (!networkProfileId || !choices?.length)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
+
+    let waiting: Selected | undefined;
+    let ready: Selected | undefined;
+    const assessedRequests: Set<string> = new Set<string>();
+    let limit: AdmissionLimitError | undefined;
+    for (const choice of choices)
+    {
+        if (ready && !choice.cached)
+        {
+            break;
+        }
+        const request: ExactAcquireRequest | undefined = exactRequest(input, choice, networkProfileId);
+        if (!request)
+        {
+            continue;
+        }
+        const key: string = JSON.stringify(request);
+        if (assessedRequests.has(key))
+        {
+            continue;
+        }
+        assessedRequests.add(key);
+        let prepared: PreparedAdmission;
+        try
+        {
+            prepared = await prepareAdmission(consumerId, request, facts, options, choice);
+        }
+        catch (error)
+        {
+            if (error instanceof AdmissionLimitError)
+            {
+                limit ??= error;
+                continue;
+            }
+            if (error instanceof ApplicationError && error.code === "environment_unsupported")
+            {
+                continue;
+            }
+            throw error;
+        }
+        const candidates: readonly AdmissionCandidate[] = await assess(prepared);
+        if (candidates.some(({ decision, imageCached }: AdmissionCandidate) => imageCached && decision.reasonCodes.length === 0))
+        {
+            return { prepared, candidates };
+        }
+        if (!ready && candidates.some(({ decision }: AdmissionCandidate) => decision.reasonCodes.length === 0))
+        {
+            ready = { prepared, candidates };
+        }
+        if (!waiting && candidates.some(({ decision }: AdmissionCandidate) => decision.environmentMatches))
+        {
+            waiting = { prepared, candidates };
+        }
+    }
+    const selected: Selected | undefined = ready ?? waiting;
+    if (selected)
+    {
+        return selected;
+    }
+    throw limit ?? new ApplicationError("environment_unsupported");
+}
+
+/**
+ * Maps one published artifact's requirements into provisioning quantities.
+ * @param input - Optional preferences from the applicant.
+ * @param choice - Published artifact and its minimum requirements.
+ * @param networkProfileId - Authorized network selection.
+ * @returns An exact candidate, when its startup configuration is attainable.
+ */
+function exactRequest(
+    input: EnvironmentAcquireRequest,
+    choice: EnvironmentChoice,
+    networkProfileId: string,
+): ExactAcquireRequest | undefined
+{
+    const request: EnvironmentAcquireRequest["resources"] = input.resources;
+    const vm: boolean = choice.kind === "vm";
+    const bootstrapCpu: number = Math.max(vm ? 1000 : 1, choice.minimum.cpuMillis);
+    const cpu: number | undefined = amount(bootstrapCpu, request?.cpuMillis, vm ? 1000 : 1);
+    const memory: number | undefined = amount(Math.max(1, choice.minimum.memoryMiB), request?.memoryMiB);
+    const scratch: number | undefined = amount(choice.minimum.scratchMiB, request?.scratchMiB);
+    if (cpu === undefined || memory === undefined || scratch === undefined || (vm && cpu % 1000 !== 0))
+    {
+        return undefined;
+    }
+    if (input.toolDisk && (!vm || choice.os !== "windows"))
+    {
+        return undefined;
+    }
+    const highestCpu: number | undefined = request?.cpuMillis?.maximum;
+    const highestMemory: number | undefined = request?.memoryMiB?.maximum;
+    const highestScratch: number | undefined = request?.scratchMiB?.maximum;
+    const parsed: ReturnType<typeof ExactAcquireRequestSchema.safeParse> = ExactAcquireRequestSchema.safeParse({
+        image: { versionId: choice.versionId },
+        guestOs: choice.os,
+        kind: choice.kind,
+        networkProfileId,
+        ...(input.placement ? { allowedNodeIds: [input.placement.engineId] } : {}),
+        resources: {
+            cpuMillis: cpu,
+            memoryMiB: memory,
+            scratchMiB: scratch,
+            ...(!vm && highestCpu !== undefined ? { cpuLimitMillis: highestCpu } : {}),
+            ...(!vm && highestMemory !== undefined ? { memoryLimitMiB: highestMemory } : {}),
+            ...(highestScratch === undefined ? {} : { scratchEnforcement: "required" }),
+            ...(input.toolDisk ? { toolDisk: input.toolDisk } : {}),
+        },
+        access: input.access ?? { protocol: choice.access },
+        ...(input.capabilityQuery ? { capabilityQuery: input.capabilityQuery } : {}),
+        ...(input.storage ? { storage: input.storage } : {}),
+        ...(input.startupTools ? { startupTools: input.startupTools } : {}),
+        ...(input.lease ? { lease: input.lease } : {}),
+        ...(input.labels ? { labels: input.labels } : {}),
+        ...(input.clientRef ? { clientRef: input.clientRef } : {}),
+    });
+    return parsed.success ? parsed.data as unknown as ExactAcquireRequest : undefined;
+}
+
+/**
+ * Applies one independent resource requirement to the artifact minimum.
+ * @param minimum - Smallest actual startup quantity.
+ * @param preference - Optional minimum, exact quantity and upper bound.
+ * @param step - Actual startup resource granularity.
+ * @returns A realizable startup quantity, when the preference permits one.
+ */
+function amount(minimum: number, preference: NonNullable<EnvironmentAcquireRequest["resources"]>["cpuMillis"], step: number = 1): number | undefined
+{
+    const requested: number = preference?.exact ?? Math.ceil(Math.max(minimum, preference?.minimum ?? minimum) / step) * step;
+    return requested >= minimum && (preference?.maximum === undefined || requested <= preference.maximum)
+        ? requested
+        : undefined;
+}

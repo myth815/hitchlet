@@ -22,6 +22,8 @@ import type {
   AdmissionPersistence,
   ConsumerAdmissionFacts,
   DirectoryAdmissionFact,
+  EnvironmentChoice,
+  EnvironmentDirectorySelection,
   ImageAdmissionFacts,
   NetworkAdmissionFacts,
   NetworkDenyAdmissionFacts,
@@ -423,6 +425,102 @@ export class SQLiteTicketStore
         };
   }
 
+  public async environmentChoices(
+    scope: EnvironmentDirectorySelection,
+  ): Promise<readonly EnvironmentChoice[]> {
+    if (scope.imageIds?.length === 0 || scope.nodeIds?.length === 0) return [];
+    const where = [
+      scope.environment.mode === "image" ? "v.id=?" : "a.guest_os=?",
+      ...(scope.imageIds
+        ? [`i.id IN (${scope.imageIds.map(() => "?").join(",")})`]
+        : []),
+      ...(scope.nodeIds
+        ? [`n.id IN (${scope.nodeIds.map(() => "?").join(",")})`]
+        : []),
+    ].join(" AND ");
+    const rows = await this.storage.all<Row>(
+      `SELECT v.id AS version_id, a.environment_kind, a.guest_os,
+         a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib,a.access_recipe_json,
+         MAX(EXISTS(SELECT 1 FROM image_caches c WHERE c.node_id=n.id
+           AND c.image_artifact_id=a.id AND c.desired_state='present' AND c.observed_state='ready'
+           AND c.digest_verified_at_ms IS NOT NULL)) AS cached
+       FROM image_artifacts a JOIN image_versions v ON v.id=a.image_version_id
+       JOIN images i ON i.id=v.image_id
+       JOIN nodes n ON n.backend_kind=a.backend_kind
+       JOIN machines m ON m.id=n.machine_id
+       JOIN runtime_identities ri ON ri.id=n.runtime_identity_id
+       WHERE v.status='published' AND i.status='active' AND (i.owner_consumer_id IS NULL OR i.owner_consumer_id=?)
+         AND n.admission IN ('enabled','draining') AND m.admission IN ('enabled','draining') AND m.source='local'
+         AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1'
+         AND ${engineStorageConfigured("n", "ri")} AND ${where}
+       GROUP BY a.id ORDER BY cached DESC,v.created_at_ms DESC,a.id`,
+      [
+        scope.consumerId,
+        scope.environment.mode === "image"
+          ? scope.environment.versionId
+          : scope.environment.os,
+        ...(scope.imageIds ?? []),
+        ...(scope.nodeIds ?? []),
+      ],
+    );
+    return rows.flatMap((row): EnvironmentChoice[] => {
+      const kind = row.environment_kind;
+      const os = row.guest_os;
+      const recipe = readObject(
+        parseJson(row.access_recipe_json, "image access recipe"),
+      );
+      if (
+        (kind !== "container" && kind !== "vm") ||
+        (os !== "linux" && os !== "windows" && os !== "macos")
+      )
+        return [];
+      const protocols = Array.isArray(recipe.accessProtocols)
+        ? recipe.accessProtocols
+        : [];
+      const access =
+        recipe.protocol ??
+        protocols.find(
+          (entry) =>
+            entry === "ssh" ||
+            entry === "rdp" ||
+            entry === "vnc" ||
+            entry === "none",
+        );
+      return [
+        {
+          versionId: String(row.version_id),
+          kind,
+          os,
+          minimum: {
+            cpuMillis: Number(row.minimum_cpu_millis),
+            memoryMiB: Number(row.minimum_memory_mib),
+            scratchMiB: Number(row.minimum_scratch_mib),
+          },
+          access:
+            access === "rdp" || access === "vnc" || access === "none"
+              ? access
+              : "ssh",
+          cached: Number(row.cached) === 1,
+        },
+      ];
+    });
+  }
+
+  public async defaultNetworkProfile(
+    authorizedIds?: readonly string[],
+  ): Promise<string | undefined> {
+    if (authorizedIds?.length === 0) return undefined;
+    const row = await this.storage.get<Row>(
+      `SELECT p.id FROM network_profiles p JOIN network_profile_revisions r ON r.id=p.current_revision_id
+       WHERE p.status='active'
+       ${authorizedIds ? `AND p.id IN (${authorizedIds.map(() => "?").join(",")})` : ""}
+       AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations revoked WHERE revoked.network_profile_revision_id=r.id)
+       ORDER BY p.created_at_ms,p.id LIMIT 1`,
+      authorizedIds ?? [],
+    );
+    return typeof row?.id === "string" ? row.id : undefined;
+  }
+
   public async networkRevision(
     profileId: string,
   ): Promise<NetworkAdmissionFacts | undefined> {
@@ -461,10 +559,16 @@ export class SQLiteTicketStore
   public async authorizedDirectory(
     versionId: string,
     nodeIds?: readonly string[],
+    platform?: Pick<EnvironmentChoice, "kind" | "os">,
   ): Promise<readonly DirectoryAdmissionFact[]> {
     const rows: Row[] = await this.storage.all<Row>(
-      `SELECT n.id,n.machine_id,n.backend_kind,m.site_id,a.architecture,ri.engine_storage_json FROM nodes n JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN machines m ON m.id=n.machine_id JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' WHERE n.admission IN ('enabled','draining') AND m.admission IN ('enabled','draining') AND m.source='local' AND ${engineStorageConfigured("n", "ri")} ${nodeIds ? `AND n.id IN (${nodeIds.map(() => "?").join(",")})` : ""}`,
-      [versionId, ...(nodeIds ?? [])],
+      `SELECT n.id,n.machine_id,n.backend_kind,m.site_id,a.architecture,ri.engine_storage_json FROM nodes n JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN machines m ON m.id=n.machine_id JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' WHERE n.admission IN ('enabled','draining') AND m.admission IN ('enabled','draining') AND m.source='local' AND ${engineStorageConfigured("n", "ri")} ${nodeIds ? `AND n.id IN (${nodeIds.map(() => "?").join(",")})` : ""}
+      ${platform ? "AND a.environment_kind=? AND a.guest_os=?" : ""}`,
+      [
+        versionId,
+        ...(nodeIds ?? []),
+        ...(platform ? [platform.kind, platform.os] : []),
+      ],
     );
     return rows.map(projectDirectoryEntry);
   }
@@ -639,13 +743,13 @@ export class SQLiteTicketStore
         SELECT n.pool_id UNION SELECT parent.pool_id FROM ancestors a JOIN capacity_pools child ON child.id=a.id
         JOIN allocations backing ON backing.id=child.parent_allocation_id JOIN nodes parent ON parent.id=backing.node_id
       ) SELECT 1 FROM ancestors a JOIN capacity_pools pool ON pool.id=a.id JOIN machines host ON host.id=pool.machine_id WHERE json_extract(host.energy_settings_json,'$.preference')='standby') AS standby,
-      p.version AS pool_version,p.parent_allocation_id,p.total_cpu_millis,p.total_memory_mib,p.total_scratch_mib,p.system_cpu_millis,p.system_memory_mib,p.system_scratch_mib,a.id AS artifact_id,a.architecture,a.guest_os,a.environment_kind,a.requirements_json,a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib,a.access_recipe_json,pcr.id AS connection_revision_id
+      p.version AS pool_version,p.parent_allocation_id,p.total_cpu_millis,p.total_memory_mib,p.total_scratch_mib,p.system_cpu_millis,p.system_memory_mib,p.system_scratch_mib,a.id AS artifact_id,a.architecture,a.guest_os,a.environment_kind,a.requirements_json,a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib,a.access_recipe_json,pcr.id AS connection_revision_id,
+      EXISTS(SELECT 1 FROM image_caches cache WHERE cache.node_id=n.id
+        AND cache.image_artifact_id=a.id AND cache.desired_state='present'
+        AND cache.observed_state='ready' AND cache.digest_verified_at_ms IS NOT NULL) AS image_cached
       FROM nodes n JOIN machines m ON m.id=n.machine_id LEFT JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id LEFT JOIN provider_connection_revisions pcr ON pcr.id=pc.current_revision_id AND pcr.verified_runtime_identity_id=n.runtime_identity_id JOIN capacity_pools p ON p.id=n.pool_id LEFT JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' AND a.environment_kind=? AND (? IS NULL OR a.guest_os=?) AND a.architecture IN (${query.architectures.map(() => "?").join(",")}) WHERE m.source='local' AND n.backend_kind IN (${query.providers.map(() => "?").join(",")}) AND m.site_id IN (${query.siteIds.map(() => "?").join(",")}) AND n.id IN (${query.nodeIds.map(() => "?").join(",")}) AND m.id IN (${query.machineIds.map(() => "?").join(",")})
       AND (?<>'vm' OR NOT EXISTS(SELECT 1 FROM pools_with_vm_ancestor guest WHERE guest.id=p.id))
-      ORDER BY EXISTS(SELECT 1 FROM image_caches cache WHERE cache.node_id=n.id
-        AND cache.image_artifact_id=a.id AND cache.desired_state='present'
-        AND cache.observed_state='ready' AND cache.digest_verified_at_ms IS NOT NULL) DESC,
-        n.id,a.architecture`,
+      ORDER BY image_cached DESC,n.id,a.architecture`,
       [
         query.imageVersion,
         query.kind,

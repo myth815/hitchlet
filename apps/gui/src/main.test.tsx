@@ -709,7 +709,7 @@ describe("consumer console", () => {
     expect(location.pathname + location.search).toBe("/tickets?view=acquire");
     const form = element.querySelector(".acquire-form")!;
     expect(form.closest("[hidden]")).toBeNull();
-    await click(element, "可行性预检");
+    await click(element, "查看当前可用性");
     await click(nav, "我的 Ticket");
     expect(form.closest("[hidden]")).not.toBeNull();
     await click(element, "申请环境");
@@ -1543,25 +1543,25 @@ describe("consumer console", () => {
     const readHealth = vi.spyOn(h.client, "health");
     const element = await mount(h.client);
     await click(element, "申请环境");
-    await click(element, "可行性预检");
+    await click(element, "查看当前可用性");
     const acquire = element.querySelector<HTMLButtonElement>(
       ".acquire-form .primary-button",
     )!;
-    expect(acquire.disabled).toBe(false);
+    expect(acquire.matches(":disabled")).toBe(false);
     expect(element.querySelector('[aria-label="控制面状态"]')).toBeNull();
 
     readHealth.mockRejectedValueOnce(new Error("请求超时"));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000);
     });
-    expect(acquire.disabled).toBe(true);
+    expect(acquire.matches(":disabled")).toBe(true);
     expect(element.querySelector('[aria-label="控制面状态"]')).toBeNull();
     expect(element.textContent).not.toContain("观测未知");
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000);
     });
-    expect(acquire.disabled).toBe(false);
+    expect(acquire.matches(":disabled")).toBe(false);
   });
 
   it("allows ticket writers across admin/consumer roles and blocks viewers", async () => {
@@ -1571,11 +1571,11 @@ describe("consumer console", () => {
     const adminElement = await mount(admin.client);
     await admin.completeLogin();
     await click(adminElement, "申请环境");
-    await click(adminElement, "可行性预检");
+    await click(adminElement, "查看当前可用性");
     const adminAcquire = adminElement.querySelector(
       ".acquire-form .primary-button",
     ) as HTMLButtonElement;
-    expect(adminAcquire.disabled).toBe(false);
+    expect(adminAcquire.matches(":disabled")).toBe(false);
     expect(adminElement.textContent).toContain("admin · 00000000");
 
     const viewer = harness({
@@ -1587,7 +1587,7 @@ describe("consumer console", () => {
     const viewerAcquire = viewerElement.querySelector(
       ".acquire-form .primary-button",
     ) as HTMLButtonElement;
-    expect(viewerAcquire.disabled).toBe(true);
+    expect(viewerAcquire.matches(":disabled")).toBe(true);
     expect(viewerElement.textContent).toContain("没有 Ticket 写权限");
   });
 
@@ -1624,17 +1624,15 @@ describe("consumer console", () => {
     const element = await mount(h.client);
     await h.completeLogin();
     await click(element, "申请环境");
-    await click(element, "可行性预检");
+    await click(element, "查看当前可用性");
     await submit(element, ".acquire-form");
     const call = h.calls.find(
       (item) => item.url === "/v1/tickets" && item.method === "POST",
     );
     expect(call?.preparedAtSend).toBeTruthy();
     expect(JSON.parse(call!.preparedAtSend!)[0].command.kind).toBe("acquire");
-    expect(JSON.parse(call!.body!)).toMatchObject({
-      image: { versionId: ids.image },
-      networkProfileId: ids.network,
-      resources: { cpuMillis: 1000, memoryMiB: 2048, scratchMiB: 2048 },
+    expect(JSON.parse(call!.body!)).toEqual({
+      environment: { mode: "requirements", os: "linux" },
     });
     expect(
       h.calls.filter(
@@ -1664,7 +1662,7 @@ describe("consumer console", () => {
     const element = await mount(h.client);
     await h.completeLogin();
     await click(element, "申请环境");
-    await click(element, "可行性预检");
+    await click(element, "查看当前可用性");
     await submit(element, ".acquire-form");
     expect(
       h.calls.some(
@@ -1737,7 +1735,7 @@ describe("consumer console", () => {
     await h.completeLogin();
     expect(element.textContent).toContain("原协议已退役");
     await click(element, "申请环境");
-    await click(element, "可行性预检");
+    await click(element, "查看当前可用性");
     await submit(element, ".acquire-form");
     expect(
       h.calls.filter(

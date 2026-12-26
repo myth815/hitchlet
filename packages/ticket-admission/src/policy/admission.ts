@@ -1,6 +1,6 @@
 import type {
     AcceptedAcquireRequest,
-    AcquireRequest,
+    ExactAcquireRequest,
     Architecture,
     ResourceContract,
     ResourceKind,
@@ -38,6 +38,10 @@ export interface AcquireNormalizationContext
     readonly resourceMaximums: ResourceContract["request"];
     /** Maximum seconds allowed for the initial or renewed lease interval. */
     readonly maximumTtlSeconds: number;
+    /** Default initial lease interval for applications without a TTL preference. */
+    readonly defaultTtlSeconds?: number;
+    /** Default retention horizon from the policy when the caller omits it. */
+    readonly defaultLifetimeSeconds?: number;
     /** Maximum seconds allowed over the lifetime of one lease. */
     readonly maximumLifetimeSeconds: number;
     /** Default queue window for the consumer; null permits waiting without a deadline. */
@@ -58,7 +62,7 @@ export interface AcquireNormalizationContext
  * @throws {NoMatchingEnvironmentError} Any required placement scope is empty.
  * @throws {RangeError} A requested quota exceeds its authorized maximum.
  */
-export function normalizeAcquireRequest(request: AcquireRequest, context: AcquireNormalizationContext): AcceptedAcquireRequest
+export function normalizeAcquireRequest(request: ExactAcquireRequest, context: AcquireNormalizationContext): AcceptedAcquireRequest
 {
     const kind: ResourceKind = request.kind ?? "container";
     const architectures: Architecture[] = intersection(
@@ -86,7 +90,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         throw new NoMatchingEnvironmentError();
     }
 
-    const source: AcquireRequest["resources"] = request.resources;
+    const source: ExactAcquireRequest["resources"] = request.resources;
     if (source.toolDisk && (kind !== "vm" || (request.guestOs && request.guestOs !== "windows")))
     {
         throw new NoMatchingEnvironmentError();
@@ -139,10 +143,10 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         throw new NoMatchingEnvironmentError();
     }
 
-    const lease: AcquireRequest["lease"] = request.lease;
+    const lease: ExactAcquireRequest["lease"] = request.lease;
     const maximumLifetimeSeconds: number = boundedSeconds(
         lease?.maximumLifetimeSeconds,
-        86_400,
+        context.defaultLifetimeSeconds ?? 86_400,
         context.maximumLifetimeSeconds,
         "lease.maximumLifetimeSeconds",
     );
@@ -171,7 +175,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
     const queueTimeout: number | null = lease?.queueTimeoutSeconds ?? defaultQueueTimeout;
     const acceptedLease: AcceptedAcquireRequest["lease"] = {
         maximumLifetimeSeconds,
-        requestedSeconds: boundedSeconds(lease?.requestedSeconds, 900, maximumTtlSeconds, "lease.requestedSeconds"),
+        requestedSeconds: boundedSeconds(lease?.requestedSeconds, context.defaultTtlSeconds ?? 900, maximumTtlSeconds, "lease.requestedSeconds"),
         queueTimeoutSeconds: queueTimeout === null
             ? null
             : boundedSeconds(lease?.queueTimeoutSeconds, queueTimeout, context.queueTimeoutSeconds ?? 86_400, "lease.queueTimeoutSeconds"),
@@ -195,6 +199,7 @@ export function normalizeAcquireRequest(request: AcquireRequest, context: Acquir
         allowedNodeIds: nonEmpty(nodes),
         requiredLabels: { ...(request.requiredLabels ?? {}) },
         requiredCapabilities: [...(request.requiredCapabilities ?? [])],
+        ...(request.capabilityQuery ? { capabilityQuery: request.capabilityQuery } : {}),
         ...(request.startupTools === undefined ? {} : { startupTools: [...request.startupTools] }),
         storage: (request.storage ?? []).map(copyStorageRequest),
         access: request.access === undefined ? { protocol: "ssh" } : { ...request.access },
@@ -298,7 +303,7 @@ function copyAccelerator(item: ResourceContract["accelerators"][number]): Resour
  * @param item - Validated consumer storage request.
  * @returns The independent mount request frozen into the accepted terms.
  */
-function copyStorageRequest(item: NonNullable<AcquireRequest["storage"]>[number]): NonNullable<AcquireRequest["storage"]>[number]
+function copyStorageRequest(item: NonNullable<ExactAcquireRequest["storage"]>[number]): NonNullable<ExactAcquireRequest["storage"]>[number]
 {
     return { ...item };
 }

@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import {
     AcceptedAcquireRequestSchema,
     type AcceptedAcquireRequest,
-    type AcquireRequest,
+    type ExactAcquireRequest,
 } from "@hitchlet/contracts";
 import type {
     AdmissionCommitFacts,
     AdmissionFactsPort,
     ConsumerAdmissionFacts,
     DirectoryAdmissionFact,
+    EnvironmentChoice,
     ImageAdmissionFacts,
     NetworkAdmissionFacts,
     NetworkDenyAdmissionFacts,
@@ -76,13 +77,15 @@ interface FreezeNetworkInput
  * @param request - Consumer request already validated by the caller.
  * @param facts - Current authorization and inventory facts.
  * @param options - Policy defaults and identity sources.
+ * @param platform - Platform selected for an environment preference, when present.
  * @returns The prepared application snapshot for atomic persistence.
  */
 export async function prepareAdmission(
     consumerId: string,
-    request: AcquireRequest,
+    request: ExactAcquireRequest,
     facts: AdmissionFactsPort,
     options: AdmissionPreparationOptions,
+    platform?: Pick<EnvironmentChoice, "kind" | "os">,
 ): Promise<PreparedAdmission>
 {
     const consumer: ConsumerAdmissionFacts | undefined = await facts.consumer(consumerId);
@@ -139,12 +142,17 @@ export async function prepareAdmission(
             ? null
             : positiveInteger(quota.defaultQueueTimeoutSeconds, "defaultQueueTimeoutSeconds");
     const maxTtl: number = positiveInteger(quota.maxLeaseTtlSeconds, "maxLeaseTtlSeconds");
+    const maxLifetime: number = positiveInteger(quota.maxLifetimeSeconds, "maxLifetimeSeconds");
     const nodeIds: string[] | undefined = auth.nodeIds === "all" ? undefined : stringList(auth.nodeIds);
     if (nodeIds && !nodeIds.length)
     {
         throw new RangeError("Consumer has no authorized nodes");
     }
-    const directory: readonly DirectoryAdmissionFact[] = await facts.authorizedDirectory(versionId, nodeIds);
+    const directory: readonly DirectoryAdmissionFact[] = await facts.authorizedDirectory(
+        versionId,
+        nodeIds,
+        platform,
+    );
     const authorizedNodes: string[] = uniqueDirectoryValues(directory, "nodeId");
     if (!authorizedNodes.length)
     {
@@ -173,7 +181,8 @@ export async function prepareAdmission(
             authorizedNodeIds: authorizedNodes,
             resourceMaximums: { cpuMillis, memoryMiB, scratchMiB },
             maximumTtlSeconds: maxTtl,
-            maximumLifetimeSeconds: positiveInteger(quota.maxLifetimeSeconds, "maxLifetimeSeconds"),
+            ...(platform ? { defaultTtlSeconds: maxTtl, defaultLifetimeSeconds: maxLifetime } : {}),
+            maximumLifetimeSeconds: maxLifetime,
             defaultQueueTimeoutSeconds,
             ...(options.queueTimeoutSeconds === undefined
                 ? {}
@@ -244,7 +253,7 @@ export async function prepareAdmission(
             networkProfileId,
             denyRevisionId: deny.revisionId,
             storageGrants,
-            ...(request.lease?.maximumLifetimeSeconds !== undefined &&
+            ...((platform || request.lease?.maximumLifetimeSeconds !== undefined) &&
             contract.lease.maximumLifetimeSeconds > contract.lease.requestedSeconds
                 ? {
                     automaticLeaseHorizonSeconds: contract.lease.maximumLifetimeSeconds,
@@ -264,12 +273,12 @@ export async function prepareAdmission(
  */
 async function resolveImage(
     consumerId: string,
-    request: AcquireRequest,
+    request: ExactAcquireRequest,
     auth: Record<string, unknown>,
     facts: AdmissionFactsPort,
 ): Promise<string>
 {
-    const image: AcquireRequest["image"] = request.image;
+    const image: ExactAcquireRequest["image"] = request.image;
     let versionId: string;
     if ("versionId" in image)
     {

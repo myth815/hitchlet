@@ -36,6 +36,8 @@ export type { HealthResponse } from "./health.js";
 export type * from "./public.js";
 export {
   AcquireRequestSchema,
+  EnvironmentAcquireRequestSchema,
+  ExactAcquireRequestSchema,
   ResourceAmountsSchema,
   RequestedResourcesSchema,
   AcceleratorRequirementSchema,
@@ -127,3 +129,13 @@ export {
   ExactToolPackUnmountReceiptSchema,
 } from "./tool-pack.js";
 export * from "./remote.js";
+
+export type {
+  EnvironmentAcquireRequest,
+  ExactAcquireRequest,
+} from "./consumer.js";
+export {
+  CapabilityQuerySchema,
+  foundationCapabilityQuery,
+  type CapabilityQuery,
+} from "./capability-query.js";

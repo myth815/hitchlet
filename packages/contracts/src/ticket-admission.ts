@@ -1,7 +1,7 @@
 import type { AdmissionLimit } from "./application-errors.js";
 import type { TicketDelegationIntent } from "./ticket-delegation.js";
 import type { ResourceAmounts } from "./common.js";
-import type { AcquireRequest } from "./consumer.js";
+import type { AcquireRequest, EnvironmentAcquireRequest } from "./consumer.js";
 import type {
   AcquireClosedReceiptFacts,
   AcquireDecision,
@@ -203,6 +203,7 @@ export interface RequestAdmissionPort {
 
 /** Candidate facts needed to make an admission decision. */
 export interface AdmissionCandidate {
+  readonly imageCached?: boolean;
   readonly nodeId: string;
   readonly decision: PlacementDecision;
 }
@@ -247,8 +248,32 @@ export interface DirectoryAdmissionFact {
   readonly architecture: string;
 }
 
+/** Published artifact choice and its existing runtime and cache evidence. */
+export interface EnvironmentChoice {
+  readonly versionId: string;
+  readonly kind: "container" | "vm";
+  readonly os: "linux" | "windows" | "macos";
+  readonly minimum: ResourceAmounts;
+  readonly access: "ssh" | "rdp" | "vnc" | "none";
+  readonly cached: boolean;
+}
+
+export interface EnvironmentDirectorySelection {
+  readonly consumerId: string;
+  readonly environment: EnvironmentAcquireRequest["environment"];
+  readonly imageIds?: readonly string[];
+  readonly nodeIds?: readonly string[];
+}
+
 /** Semantic read port for current admission facts. */
 export interface AdmissionFactsPort {
+  environmentChoices?(
+    selection: EnvironmentDirectorySelection,
+  ): Promise<readonly EnvironmentChoice[]>;
+  defaultNetworkProfile?(
+    authorizedIds?: readonly string[],
+  ): Promise<string | undefined>;
+
   /**
    * Reads current admission policy for the applicant.
    * @param consumerId - The authenticated consumer.
@@ -293,6 +318,7 @@ export interface AdmissionFactsPort {
   authorizedDirectory(
     versionId: string,
     nodeIds?: readonly string[],
+    platform?: Pick<EnvironmentChoice, "kind" | "os">,
   ): Promise<readonly DirectoryAdmissionFact[]>;
   /**
    * Looks up the required expiry policy.
@@ -454,6 +480,7 @@ export interface PlacementDecision {
 
 /** Immutable placement selection and current Node/Machine observations. */
 export interface PlacementCandidateFacts {
+  readonly imageCached?: boolean;
   readonly nodeId: string;
   readonly nodeVersion: number;
   readonly machineId: string;

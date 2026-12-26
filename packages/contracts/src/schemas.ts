@@ -1,3 +1,4 @@
+import { CapabilityQuerySchema } from "./capability-query.js";
 import {
   ReadyInventoryQuerySchema,
   ReadyInventoryHttpQuerySchema,
@@ -190,7 +191,7 @@ export const AccessRequestSchema = z
   .refine((v) => v.protocol !== "vnc" || v.clientPublicKey === undefined, {
     message: "VNC requests use a lease password",
   });
-export const AcquireRequestSchema = z
+export const ExactAcquireRequestSchema = z
   .object({
     delegable: z.boolean().optional(),
     image: ImageSelectorSchema,
@@ -222,6 +223,7 @@ export const AcquireRequestSchema = z
         ]),
       )
       .optional(),
+    capabilityQuery: CapabilityQuerySchema.optional(),
     storage: z.array(StorageRequestSchema).optional(),
     startupTools: StartupToolsSchema.optional(),
     access: AccessRequestSchema.optional(),
@@ -239,6 +241,79 @@ export const AcquireRequestSchema = z
       !(value.kind === "vm" && value.resources.isolation === "shared_kernel"),
     { message: "Isolation is incompatible with the requested resource kind" },
   );
+const ResourcePreferenceSchema = z
+  .object({
+    minimum: nonnegativeInt.optional(),
+    exact: nonnegativeInt.optional(),
+    maximum: nonnegativeInt.optional(),
+  })
+  .strict()
+  .refine(
+    ({ minimum, exact, maximum }) =>
+      (minimum !== undefined || exact !== undefined || maximum !== undefined) &&
+      (exact === undefined || minimum === undefined) &&
+      (maximum === undefined || (exact ?? minimum ?? 0) <= maximum),
+    "Resource preference is inconsistent",
+  );
+
+export const EnvironmentAcquireRequestSchema = z
+  .object({
+    delegable: z.boolean().optional(),
+    environment: z.discriminatedUnion("mode", [
+      z
+        .object({
+          mode: z.literal("requirements"),
+          os: z.enum(["linux", "windows", "macos"]),
+        })
+        .strict(),
+      z.object({ mode: z.literal("image"), versionId: id }).strict(),
+    ]),
+    placement: z.object({ engineId: id }).strict().optional(),
+    capabilityQuery: CapabilityQuerySchema.optional(),
+    resources: z
+      .object({
+        cpuMillis: ResourcePreferenceSchema.optional(),
+        memoryMiB: ResourcePreferenceSchema.optional(),
+        scratchMiB: ResourcePreferenceSchema.optional(),
+      })
+      .strict()
+      .superRefine((resources, ctx) => {
+        for (const [key, maximum] of [
+          ["cpuMillis", 1_000_000],
+          ["memoryMiB", 1_048_576],
+          ["scratchMiB", 1_048_576],
+        ] as const) {
+          for (const [field, value] of Object.entries(resources[key] ?? {})) {
+            if (
+              value !== undefined &&
+              (value < (key === "scratchMiB" ? 0 : 1) || value > maximum)
+            ) {
+              ctx.addIssue({
+                code: "custom",
+                path: [key, field],
+                message: "Resource value is outside the supported range",
+              });
+            }
+          }
+        }
+      })
+      .optional(),
+    network: z.object({ profileId: id }).strict().optional(),
+    toolDisk: VmToolDiskSchema.optional(),
+    storage: z.array(StorageRequestSchema).optional(),
+    startupTools: StartupToolsSchema.optional(),
+    access: AccessRequestSchema.optional(),
+    lease: LeaseRequestSchema.optional(),
+    labels: z.record(z.string(), z.string().max(1024)).optional(),
+    clientRef: z.string().max(512).optional(),
+  })
+  .strict();
+
+export const AcquireRequestSchema = z.union([
+  EnvironmentAcquireRequestSchema,
+  ExactAcquireRequestSchema,
+]);
+
 export const RenewRequestSchema = z
   .object({
     generation: positiveInt,
@@ -448,6 +523,7 @@ export const AcceptedAcquireRequestSchema = z
         "networkPolicyEnforcement",
       ]),
     ),
+    capabilityQuery: CapabilityQuerySchema.optional(),
     storage: z.array(StorageRequestSchema),
     startupTools: StartupToolsSchema.optional(),
     access: AccessRequestSchema,

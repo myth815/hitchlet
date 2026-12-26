@@ -816,6 +816,86 @@ it("keeps a mixed device open if one engine is configured and prefers a verified
   });
 });
 
+describe("consumer environment applications", () => {
+  const consumerId = "10000000-0000-4000-8000-000000000001";
+  const engineId = "40000000-0000-4000-8000-000000000001";
+  const linux = { environment: { mode: "requirements", os: "linux" } } as const;
+
+  it("accepts Linux with no resource or profile fields and freezes ordinary placement", async () => {
+    const { service, storage } = await fixture();
+    expect(await service.preview(consumerId, linux)).toMatchObject({
+      availability: "available",
+      eligibleNodeIds: [engineId],
+    });
+    const first = await service.acquire(
+      consumerId,
+      "consumer-environment",
+      linux,
+      {
+        automaticLease: true,
+      },
+    );
+    expect(
+      (
+        await service.acquire(consumerId, "consumer-environment", linux, {
+          automaticLease: true,
+        })
+      ).ticketId,
+    ).toBe(first.ticketId);
+    const stored = await storage.get<{ request_json: string }>(
+      "SELECT request_json FROM tickets WHERE id=?",
+      [first.ticketId],
+    );
+    expect(JSON.parse(stored!.request_json)).toMatchObject({
+      image: { versionId: "20000000-0000-4000-8000-000000000002" },
+      guestOs: "linux",
+      networkProfileId: "30000000-0000-4000-8000-000000000001",
+      lease: { requestedSeconds: 1800 },
+    });
+    expect(await service.reserveNext()).toMatchObject({
+      ticketId: first.ticketId,
+    });
+  });
+
+  it("applies the same resource and tag matching to a consumer-selected Engine", async () => {
+    const { service, storage } = await fixture();
+    const request = {
+      ...linux,
+      placement: { engineId },
+      capabilityQuery: {
+        op: "all",
+        queries: [
+          { op: "tag", tag: "cpuHardLimit" },
+          { op: "tag", tag: "GPU" },
+        ],
+      },
+      resources: { cpuMillis: { minimum: 250, maximum: 1000 } },
+    };
+    expect(await service.preview(consumerId, request)).toMatchObject({
+      availability: "temporarily_unavailable",
+      reasons: expect.arrayContaining(["capability_tags_unavailable"]),
+    });
+    const pending = await service.acquire(
+      consumerId,
+      "capability-environment",
+      request,
+    );
+    expect(await service.reserveNext()).toBeNull();
+    await storage.run(
+      `UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$."GPU.H200"','verified'),version=version+1 WHERE id=?`,
+      [engineId],
+    );
+    expect(await service.reserveNext()).toMatchObject({
+      ticketId: pending.ticketId,
+    });
+    const reserved = await storage.get<{ requested_cpu_millis: bigint }>(
+      "SELECT requested_cpu_millis FROM tickets WHERE id=?",
+      [pending.ticketId],
+    );
+    expect(reserved?.requested_cpu_millis).toBe(250n);
+  });
+});
+
 describe("independent admission review", () => {
   const consumerId = "10000000-0000-4000-8000-000000000001";
   it("accepts a zero scratch quota without admitting a positive scratch request", async () => {

@@ -1,10 +1,10 @@
 import { z } from "zod";
-import { AcquireRequestSchema } from "./schemas.js";
+import { ExactAcquireRequestSchema } from "./schemas.js";
 import { VmEngineSetupReceiptSchema } from "./vm-engine-setup.js";
 import { EngineDeploymentReceiptSchema } from "./engine-deployment.js";
 
 /** An environment request whose machine and engine will be fixed by the workflow. */
-export const EngineEnvironmentRequestSchema = AcquireRequestSchema.refine(
+export const EngineEnvironmentRequestSchema = ExactAcquireRequestSchema.refine(
   (request) =>
     "versionId" in request.image &&
     (request.kind === "vm" ||

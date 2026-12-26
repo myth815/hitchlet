@@ -173,6 +173,7 @@ it.each(["read_only", "differencing"])(
     const acquire = vi.fn();
     const { element } = await mount(
       <AuthorizedAcquire
+        target={{ machineId: id, kind: "vm" }}
         client={client}
         canOperate
         busy={false}
@@ -401,138 +402,44 @@ describe("D24 structured GUI and recovery", () => {
         onAcquire={acquire}
       />,
     );
+    await change(
+      element.querySelector<HTMLSelectElement>('[aria-label="环境需求"]')!,
+      "image",
+    );
+    await change(
+      element.querySelector<HTMLSelectElement>('[aria-label="系统镜像"]')!,
+      version,
+    );
+    await change(
+      element.querySelector<HTMLSelectElement>('[aria-label="网络"]')!,
+      network,
+    );
     expect(element.textContent).toContain("Safe private network");
     expect(element.textContent).toContain("Node workspace / v1");
-    expect(
-      element.querySelector('input[placeholder="粘贴已授权的 versionId"]'),
-    ).toBeNull();
-    await click(element, "可行性预检");
+    await click(element, "查看当前可用性");
     await submit(element.querySelector("form")!);
     expect(calls[0]!.path).toBe("/v1/catalog/preview");
-    expect(acquire).toHaveBeenCalledWith(
-      expect.objectContaining({
-        image: { versionId: version },
-        networkProfileId: network,
-        resources: expect.objectContaining({
-          isolation: "shared_kernel",
-          scratchEnforcement: "best_effort",
-        }),
-      }),
-    );
-  });
-  it("drops an incompatible explicit architecture after changing the authorized version", async () => {
-    const alternateVersionId = "00000000-0000-4000-8000-000000000008";
-    const multiArchCatalog = {
-      ...catalog,
-      versions: [
-        catalog.versions[0]!,
-        {
-          ...catalog.versions[0]!,
-          id: alternateVersionId,
-          version: "v2",
-          architectures: ["amd64"],
-          platforms: [
-            {
-              ...catalog.versions[0]!.platforms[0]!,
-              architecture: "amd64",
-            },
-          ],
-        },
-      ],
-    };
-    const calls: { path: string; body: unknown }[] = [];
-    const client = new HitchletClient("https://controller.test", {
-        fetch: async (input, init) => {
-          const path = new URL(String(input)).pathname;
-          if (path === "/v1/catalog") return Response.json(multiArchCatalog);
-          calls.push({ path, body: JSON.parse(String(init?.body)) });
-          return Response.json({
-            observedAtMs: 2,
-            capacityGuaranteed: false,
-            eligibleNodeIds: [],
-            reasons: ["No capacity reserved"],
-          });
-        },
-      }),
-      acquire = vi.fn();
-    const { element } = await mount(
-      <AuthorizedAcquire
-        client={client}
-        canOperate
-        busy={false}
-        blocked={false}
-        onAcquire={acquire}
-      />,
-    );
-    const selects = element.querySelectorAll("select");
-    await change(
-      [...selects].find((s) =>
-        [...s.options].some((o) => o.value === "arm64"),
-      )!,
-      "arm64",
-    );
-    await change(selects[0]!, alternateVersionId);
-    await click(element, "可行性预检");
-    expect(calls[0]!.path).toBe("/v1/catalog/preview");
-    expect(calls[0]!.body).not.toHaveProperty("allowedArchitectures");
-    await submit(element.querySelector("form")!);
-    expect(acquire).toHaveBeenCalledWith(
-      expect.not.objectContaining({ allowedArchitectures: ["arm64"] }),
-    );
+    expect(acquire).toHaveBeenCalledWith({
+      environment: { mode: "image", versionId: version },
+      network: { profileId: network },
+    });
   });
 
-  it("submits a Tart VM request with whole vCPUs, best-effort scratch, and no storage mounts", async () => {
-    const vmVersionId = "00000000-0000-4000-8000-000000000005";
-    const vmCatalog = {
-      ...catalog,
-      versions: [
-        catalog.versions[0]!,
-        {
-          ...catalog.versions[0]!,
-          id: vmVersionId,
-          version: "v2",
-          platforms: [
-            {
-              kind: "vm" as const,
-              architecture: "arm64",
-              guestOs: "macos",
-              artifactId: "00000000-0000-4000-8000-000000000004",
-              digest: `sha256:${"b".repeat(64)}`,
-              minimumResources: {
-                cpuMillis: 2000,
-                memoryMiB: 2048,
-                scratchMiB: 0,
-              },
-            },
-          ],
-        },
-      ],
-      storage: [
-        {
-          id: "00000000-0000-4000-8000-000000000006",
-          name: "Authorized fixture storage",
-          revisionId: "00000000-0000-4000-8000-000000000007",
-          revision: 1,
-          allowedSubpaths: ["work"],
-          allowedModes: ["read_only"],
-        },
-      ],
+  it("submits the selected Engine and a Foundation capability expression without filling a resource table", async () => {
+    const acquire = vi.fn();
+    const node = {
+      id,
+      machineId: id,
+      name: "Docker Engine",
+      machineName: "Studio",
+      architecture: "arm64",
+      admission: "enabled",
+      health: "healthy",
+      version: 1,
     };
-    const calls: { path: string; body: unknown }[] = [];
     const client = new HitchletClient("https://controller.test", {
-        fetch: async (input, init) => {
-          const path = new URL(String(input)).pathname;
-          if (path === "/v1/catalog") return Response.json(vmCatalog);
-          calls.push({ path, body: JSON.parse(String(init?.body)) });
-          return Response.json({
-            observedAtMs: 2,
-            capacityGuaranteed: false,
-            eligibleNodeIds: [],
-            reasons: ["No capacity reserved"],
-          });
-        },
-      }),
-      acquire = vi.fn();
+      fetch: async () => Response.json({ ...catalog, nodes: [node] }),
+    });
     const { element } = await mount(
       <AuthorizedAcquire
         client={client}
@@ -542,47 +449,29 @@ describe("D24 structured GUI and recovery", () => {
         onAcquire={acquire}
       />,
     );
-    const selects = element.querySelectorAll("select");
-    const hardScratch = element.querySelector<HTMLInputElement>(
-      'input[type="checkbox"]',
+    const placement = [...element.querySelectorAll("select")].find((element) =>
+      [...element.options].some(({ value }) => value === "manual"),
     )!;
-    await act(async () => {
-      hardScratch.click();
-    });
-    expect(hardScratch.checked).toBe(true);
-    await click(element, "添加授权挂载");
-    expect(element.textContent).toContain("移除此挂载");
-    await change(selects[0]!, vmVersionId);
-    expect(hardScratch.disabled).toBe(true);
-    expect(hardScratch.checked).toBe(false);
-    expect(
-      element.querySelector<HTMLInputElement>('input[type="number"]')?.step,
-    ).toBe("1000");
-    await click(element, "可行性预检");
-    await submit(element.querySelector("form")!);
-    expect(calls[0]!.path).toBe("/v1/catalog/preview");
-    expect(calls[0]!.body).toMatchObject({
-      image: { versionId: vmVersionId },
-      kind: "vm",
-      resources: {
-        cpuMillis: 2000,
-        isolation: "virtual_machine",
-        scratchEnforcement: "best_effort",
-      },
-      storage: [],
-    });
-    expect(acquire).toHaveBeenCalledWith(
-      expect.objectContaining({
-        kind: "vm",
-        resources: expect.objectContaining({
-          cpuMillis: 2000,
-          isolation: "virtual_machine",
-          scratchEnforcement: "best_effort",
-        }),
-        storage: [],
-      }),
+    await change(placement, "manual");
+    await change(
+      element.querySelector<HTMLSelectElement>('[aria-label="Engine"]')!,
+      node.id,
     );
+    const tag = [...element.querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("必须包含的能力标签"))!
+      .querySelector("input")!;
+    await change(tag, "GPU.H200");
+    await submit(element.querySelector("form")!);
+    expect(acquire).toHaveBeenCalledWith({
+      environment: { mode: "requirements", os: "linux" },
+      placement: { engineId: node.id },
+      capabilityQuery: {
+        op: "all",
+        queries: [{ op: "all", queries: [{ op: "tag", tag: "GPU.H200" }] }],
+      },
+    });
   });
+
   it("keeps viewer writes disabled while directory reads remain usable", async () => {
     const client = new HitchletClient("https://controller.test", {
         fetch: async () => Response.json(catalog),
@@ -946,7 +835,7 @@ describe("profile revocation GUI SDK chain", () => {
   });
 });
 
-it("keeps guest OS separate from node placement and does not submit an unsupported environment", async () => {
+it("keeps guest OS separate from node placement and keeps preview advisory", async () => {
   const acquire = vi.fn();
   let availability = "temporarily_unavailable";
   const bodies: Record<string, unknown>[] = [];
@@ -978,21 +867,21 @@ it("keeps guest OS separate from node placement and does not submit an unsupport
     />,
   );
   await change(
-    element.querySelector<HTMLSelectElement>(
-      'select[aria-label="客体操作系统"]',
-    )!,
+    element.querySelector<HTMLSelectElement>('select[aria-label="操作系统"]')!,
     "linux",
   );
-  await click(element, "可行性预检");
-  expect(bodies[0]).toMatchObject({ guestOs: "linux" });
+  await click(element, "查看当前可用性");
+  expect(bodies[0]).toEqual({
+    environment: { mode: "requirements", os: "linux" },
+  });
   expect(bodies[0]).not.toHaveProperty("allowedNodeIds");
   await submit(element.querySelector("form")!);
   expect(acquire).toHaveBeenCalledOnce();
   availability = "unsupported";
-  await click(element, "可行性预检");
+  await click(element, "查看当前可用性");
   await submit(element.querySelector("form")!);
   expect(acquire).toHaveBeenCalledTimes(2);
-  expect(element.textContent).toContain("当前没有对应环境能力");
+  expect(element.textContent).toContain("当前没有可立即交付的 Engine。");
 });
 
 it.each([403, 503])(
@@ -1026,7 +915,7 @@ it.each([403, 503])(
         onAcquire={acquire}
       />,
     );
-    await click(element, "可行性预检");
+    await click(element, "查看当前可用性");
     expect(element.textContent).toContain(
       status === 403 ? "forbidden" : "admission_paused",
     );
@@ -1095,9 +984,9 @@ it("identifies an invalid local resource field without reflecting the request or
     element.querySelector<HTMLInputElement>('input[type="number"]')!,
     "0",
   );
-  await click(element, "可行性预检");
+  await click(element, "查看当前可用性");
   expect(element.querySelector('[role="alert"]')?.textContent).toContain(
-    "请检查CPU",
+    "请检查已填写的申请选项",
   );
   expect(paths).toEqual(["/v1/catalog"]);
 });
@@ -1122,7 +1011,7 @@ it("keeps a slow optional preview editable and discards its obsolete result", as
       onAcquire={acquire}
     />,
   );
-  await click(element, "可行性预检");
+  await click(element, "查看当前可用性");
   const cpu = element.querySelector<HTMLInputElement>('input[type="number"]')!;
   expect(cpu.disabled).toBe(false);
   expect(element.querySelector("fieldset")!.disabled).toBe(false);
@@ -1133,7 +1022,7 @@ it("keeps a slow optional preview editable and discards its obsolete result", as
   await submit(element.querySelector("form")!);
   expect(acquire).toHaveBeenCalledWith(
     expect.objectContaining({
-      resources: expect.objectContaining({ cpuMillis: 750 }),
+      resources: expect.objectContaining({ cpuMillis: { minimum: 750 } }),
     }),
   );
   await act(async () => {
@@ -1149,7 +1038,7 @@ it("keeps a slow optional preview editable and discards its obsolete result", as
     await new Promise((r) => setTimeout(r, 0));
   });
   expect(element.textContent).not.toContain("obsolete-preview");
-  expect(element.textContent).not.toContain("当前没有对应环境能力");
+  expect(element.textContent).not.toContain("当前没有可立即交付的 Engine。");
 });
 
 it("allows unrelated retries despite overview failure and eight unknown commands, retaining only the original intent", async () => {
@@ -1860,7 +1749,7 @@ it("submits a host-scoped container without choosing a node, then links the orig
   const { element } = await mount(panel());
   await click(element, "创建 Docker 容器");
   expect(element.textContent).not.toContain("Node / Machine");
-  expect(element.textContent).not.toContain("可行性预检");
+  expect(element.textContent).not.toContain("查看当前可用性");
   await submit(element.querySelector("form")!);
   expect(submitted).toEqual([
     {

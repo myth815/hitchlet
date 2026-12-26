@@ -235,7 +235,7 @@ it("shows the backend storage blocker and lets the device stop admission", async
         } as TopologyMachine
       }
       inventoryMachine
-      status={{ phase: "unknown" }}
+      status={{ kind: "host", phase: "running", state: null }}
       os="linux"
       insideVm={false}
       retirement={undefined}

@@ -1,7 +1,9 @@
 import React from "react";
 import { reasonLabel } from "./format.js";
+import { ConsumerEnvironmentAcquire } from "./ConsumerEnvironmentAcquire.js";
 import type {
   AcquireRequest,
+  ExactAcquireRequest,
   HitchletClient,
   StorageRequest,
   RequiredCapability,
@@ -13,29 +15,40 @@ import {
   useManagementRead,
 } from "./ManagementUI.js";
 
-/** Consumer wizard uses only server-authorized immutable choices and safe relative mount paths. */
-export function AuthorizedAcquire({
+type EngineTarget =
+  | { readonly nodeId: string; readonly kind: "container" | "vm" }
+  | {
+      readonly machineId: string;
+      readonly kind: "container" | "vm";
+      readonly architecture?: "amd64" | "arm64";
+    };
+
+type AcquireProps = {
+  client: HitchletClient;
+  canOperate: boolean;
+  busy: boolean;
+  blocked: boolean;
+  onAcquire: (request: AcquireRequest) => void;
+  target?: EngineTarget;
+};
+
+export function AuthorizedAcquire(props: AcquireProps) {
+  return props.target ? (
+    <EngineSetupAcquire {...props} target={props.target} />
+  ) : (
+    <ConsumerEnvironmentAcquire {...props} />
+  );
+}
+
+/** The installation workflow explicitly fixes a platform and certified artifact. */
+function EngineSetupAcquire({
   client,
   canOperate,
   busy,
   blocked,
   onAcquire,
   target,
-}: {
-  target?:
-    | { readonly nodeId: string; readonly kind: "container" | "vm" }
-    | {
-        readonly machineId: string;
-        readonly kind: "container" | "vm";
-        readonly architecture?: "amd64" | "arm64";
-      };
-
-  client: HitchletClient;
-  canOperate: boolean;
-  busy: boolean;
-  blocked: boolean;
-  onAcquire: (request: AcquireRequest) => void;
-}) {
+}: AcquireProps & { target: EngineTarget }) {
   const machine = target && "machineId" in target ? target : undefined;
   const nodeId = target && "nodeId" in target ? target.nodeId : undefined;
   const load = React.useCallback(() => client.catalog(), [client]),
@@ -58,7 +71,7 @@ export function AuthorizedAcquire({
     >(""),
     [toolDiskDigest, setToolDiskDigest] = React.useState(""),
     [junctionPaths, setJunctionPaths] = React.useState(""),
-    [ttl, setTtl] = React.useState(900),
+    [ttl, setTtl] = React.useState(""),
     [node, setNode] = React.useState(nodeId ?? ""),
     [architecture, setArchitecture] = React.useState<"" | "amd64" | "arm64">(
       "",
@@ -137,7 +150,6 @@ export function AuthorizedAcquire({
       }
       if (!network && catalog.data.networks[0])
         setNetwork(catalog.data.networks[0].id);
-      setTtl((t) => Math.min(t, catalog.data!.quota.maxLeaseTtlSeconds));
     }
   }, [catalog.data, target, versionId, network]);
   const windowsToolDisk =
@@ -154,7 +166,7 @@ export function AuthorizedAcquire({
     .split(/\r?\n/u)
     .map((entry) => entry.trim())
     .filter(Boolean);
-  const request: AcquireRequest = {
+  const request: ExactAcquireRequest = {
     image: { versionId },
     kind,
     ...(guestOs && availableGuestOs.includes(guestOs) ? { guestOs } : {}),
@@ -173,7 +185,7 @@ export function AuthorizedAcquire({
       scratchEnforcement: hardScratch ? "required" : "best_effort",
       isolation: kind === "vm" ? "virtual_machine" : "shared_kernel",
     },
-    lease: { requestedSeconds: ttl },
+    ...(ttl ? { lease: { requestedSeconds: Number(ttl) } } : {}),
     ...(withoutAccess
       ? { access: { protocol: "none" } }
       : vnc && kind === "container"
@@ -455,14 +467,13 @@ export function AuthorizedAcquire({
             </p>
           ) : null}
           <label>
-            租期秒
+            租期秒（可选）
             <input
-              required
               type="number"
               min="1"
               max={catalog.data?.quota.maxLeaseTtlSeconds}
               value={ttl}
-              onChange={(e) => setTtl(Number(e.target.value))}
+              onChange={(e) => setTtl(e.target.value)}
             />
           </label>
           <label className="check-row">

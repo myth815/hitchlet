@@ -295,6 +295,7 @@ export function projectCandidate(row: Row): PlacementCandidateFacts {
       );
     },
     executionConfigurationFence: String(row.config_json),
+    imageCached: Number(row.image_cached) === 1,
     artifact:
       row.artifact_id === null
         ? null

@@ -1,3 +1,5 @@
+import { Tag, TagSet } from "@differentiableai/foundation/tags";
+import { foundationCapabilityQuery } from "@hitchlet/contracts";
 import type {
     AcceptedTicketApplication as CandidateContract,
     PlacementAdmission,
@@ -108,6 +110,9 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             candidate.artifact === null
                 ? null
                 : this.readCandidateArtifact(candidate.artifact, candidate, contract);
+        const verifiedCapabilities: string[] = Object.entries(caps)
+            .filter(hasVerifiedCapability)
+            .map(readCapabilityName);
         const decision: CandidateDecision = assessCandidate(
             {
                 kind: contract.kind,
@@ -148,9 +153,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
                 memoryHardLimit: caps.memoryHardLimit === "verified",
                 scratchHardLimit: caps.scratchHardLimit === "verified",
                 networkPolicyEnforcement: caps.networkPolicyEnforcement === "verified",
-                verifiedCapabilities: Object.entries(caps)
-                    .filter(hasVerifiedCapability)
-                    .map(readCapabilityName),
+                verifiedCapabilities,
                 supportsAccess,
                 verifiedNetworkRevisionIds: stringList(
                     caps.verifiedNetworkProfileRevisionIds,
@@ -162,6 +165,16 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             },
             now,
         );
+        const tagQuery: CandidateContract["capabilityQuery"] = contract.capabilityQuery;
+        if (tagQuery)
+        {
+            const tags: TagSet = new TagSet(verifiedCapabilities.map(Tag.parse));
+            if (!tags.matches(foundationCapabilityQuery(tagQuery)))
+            {
+                decision.reasonCodes.push("capability_tags_unavailable");
+                return decision;
+            }
+        }
         const admission: PlacementAdmission = await this.directory.machineAdmission(
             candidate,
             now,

@@ -262,3 +262,10 @@ export type {
   DeviceConnectionView,
   DeviceDialAddress,
 } from "@hitchlet/contracts/admin";
+
+export type {
+  EnvironmentAcquireRequest,
+  ExactAcquireRequest,
+  CapabilityQuery,
+} from "@hitchlet/contracts";
+export { EnvironmentAcquireRequestSchema } from "@hitchlet/contracts";

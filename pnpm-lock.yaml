@@ -284,6 +284,9 @@ importers:
 
   packages/contracts:
     dependencies:
+      '@differentiableai/foundation':
+        specifier: file:../../vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
+        version: file:vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
       zod:
         specifier: 4.1.12
         version: 4.1.12
@@ -866,6 +869,9 @@ importers:
 
   packages/ticket-admission:
     dependencies:
+      '@differentiableai/foundation':
+        specifier: file:../../vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
+        version: file:vendor/foundation/44b568bb9d41a85d5baf7d3dfc6340b58ca2be6a/differentiableai-foundation-0.1.0.tgz
       '@hitchlet/contracts':
         specifier: workspace:*
         version: link:../contracts

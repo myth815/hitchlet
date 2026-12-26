@@ -282,9 +282,27 @@ describe("public runtime contracts", () => {
       }).success,
     ).toBe(true);
     expect(z.toJSONSchema(AcquireRequestSchema)).toMatchObject({
-      type: "object",
-      additionalProperties: false,
+      anyOf: expect.arrayContaining([
+        expect.objectContaining({
+          type: "object",
+          additionalProperties: false,
+          required: ["environment"],
+        }),
+        expect.objectContaining({
+          type: "object",
+          additionalProperties: false,
+          required: ["image", "resources", "networkProfileId"],
+        }),
+      ]),
     });
+    const ordinary = { environment: { mode: "requirements", os: "linux" } };
+    expect(AcquireRequestSchema.parse(ordinary)).toEqual(ordinary);
+    expect(
+      AcquireRequestSchema.safeParse({
+        ...ordinary,
+        resources: { cpuMillis: { exact: 250, maximum: 100 } },
+      }).success,
+    ).toBe(false);
     expect(PublicSchemas).toHaveProperty("TicketView");
     expect(PublicSchemas).toHaveProperty("LeaseRenewalView");
     expect(PublicSchemas).toHaveProperty("AccessGrant");
