@@ -17,6 +17,7 @@ export function classifyStorageFailure(
     case "STORAGE_IO":
     case "STORAGE_READ_ONLY":
     case "STORAGE_BUSY":
+    case "STORAGE_WORKER_FAILED":
       return "unavailable";
     case "STORAGE_CAS_FAILED":
       return "stale";

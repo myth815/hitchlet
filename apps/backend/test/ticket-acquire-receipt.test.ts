@@ -12,7 +12,11 @@ import type {
   PreparedConsumerAcquireCommand,
 } from "@hitchlet/contracts/public";
 import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
-import { openStorage, type Storage } from "@hitchlet/sqlite";
+import {
+  openStorage,
+  openStorageWithWorker,
+  type Storage,
+} from "@hitchlet/sqlite";
 import { pruneHistory } from "@hitchlet/sqlite/maintenance";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
@@ -101,10 +105,17 @@ async function seedInstallation(): Promise<SeededInstallation> {
 /**
  * Opens the real HTTP API, Ticket application and durable storage at one origin.
  * @param seed - Durable installation to open, or reopen after restart.
+ * @param workerUrl - Optional fault fixture for the same native worker.
  * @returns Live components sharing the same SQLite ledger.
  */
-async function openSession(seed: SeededInstallation): Promise<Session> {
-  const storage: Storage = await openStorage(seed.dir);
+async function openSession(
+  seed: SeededInstallation,
+  workerUrl?: URL,
+): Promise<Session> {
+  const storage: Storage =
+    workerUrl === undefined
+      ? await openStorage(seed.dir)
+      : await openStorageWithWorker(seed.dir, workerUrl);
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
   try {
     const installation = await storage.get<{ installation_id: string }>(
@@ -248,6 +259,66 @@ async function preparedOnly(
     throw new Error("Prepared command was not captured");
   return prepared;
 }
+
+it("recovers the original durable acquisition after SQLite loses its commit acknowledgement", async () => {
+  const seed = await seedInstallation();
+  const key = randomUUID();
+  const session = await openSession(
+    seed,
+    new URL("./fixtures/sqlite-lost-commit-reply-worker.mjs", import.meta.url),
+  );
+  let prepared: PreparedConsumerAcquireCommand | undefined;
+  try {
+    await expect(
+      session.client.tickets.acquire(seed.request, {
+        idempotencyKey: key,
+        onPrepared(command) {
+          prepared = command;
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "storage_unavailable",
+      statusCode: 503,
+      operationOutcome: null,
+    });
+  } finally {
+    await expect(session.close()).rejects.toMatchObject({
+      code: "STORAGE_WORKER_FAILED",
+    });
+  }
+  if (prepared === undefined)
+    throw new Error("Missing original acquisition command");
+  const reopened = await openSession(seed);
+  try {
+    const original = await reopened.client.tickets.lookupAcquire(prepared);
+    if (original.outcome !== "accepted")
+      throw new Error("Expected original acquisition");
+    expect(original.requestHash).toBe(acquireRequestHash(seed.request, true));
+    const replay = await reopened.client.tickets.acquire(seed.request, {
+      idempotencyKey: key,
+    });
+    expect(replay.ticket.id).toBe(original.ticketId);
+    expect(
+      await reopened.storage.all("SELECT id FROM tickets WHERE consumer_id=?", [
+        seed.consumerId,
+      ]),
+    ).toEqual([{ id: original.ticketId }]);
+    expect(
+      await reopened.storage.get(
+        "SELECT revision FROM foundation_ticket_ledgers WHERE id=?",
+        [original.ticketId],
+      ),
+    ).toEqual({ revision: 1n });
+    await expect(
+      reopened.client.tickets.end(original.ticketId),
+    ).resolves.toMatchObject({
+      id: original.ticketId,
+      status: "closed",
+    });
+  } finally {
+    await reopened.close();
+  }
+});
 
 it("reports an accepted application after its response is lost and repeats the original Ticket on withdrawal", async () => {
   const seed = await seedInstallation();

@@ -6,9 +6,10 @@ export {
   SQLiteInstallationStore,
   type InstallationIdentity,
 } from "./installation-store.js";
-import type { TicketCommitResult } from "@differentiableai/foundation/tickets";
+import { CommitState } from "@differentiableai/foundation/persistence";
 import type {
   Command,
+  FoundationTicketOutcome,
   FoundationTicketWrite,
   Reply,
   Request,
@@ -41,7 +42,7 @@ export type Storage = {
   /** Commits the contract and its companion resource intent under the same write lock. */
   commitFoundationTicket(
     write: FoundationTicketWrite,
-  ): Promise<TicketCommitResult>;
+  ): Promise<FoundationTicketOutcome>;
   writeFailure?: () => boolean;
   clearWriteFailure?: () => void;
   backup(destination: string): Promise<void>;
@@ -164,8 +165,18 @@ async function openStorageUsing(
     get: (sql, params = []) => send({ kind: "get", sql, params }),
     all: (sql, params = []) => send({ kind: "all", sql, params }),
     batchTransaction: (statements) => send({ kind: "batch", statements }),
-    commitFoundationTicket: (write) =>
-      send({ kind: "foundation-ticket-commit", write }),
+    async commitFoundationTicket(write) {
+      try {
+        return await send({ kind: "foundation-ticket-commit", write });
+      } catch (cause) {
+        if (
+          cause instanceof StorageError &&
+          cause.code === "STORAGE_WORKER_FAILED"
+        )
+          return { state: CommitState.Unknown, cause };
+        throw cause;
+      }
+    },
     writeFailure: () => writeFailed,
     clearWriteFailure: () => {
       writeFailed = false;

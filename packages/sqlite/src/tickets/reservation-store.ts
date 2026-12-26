@@ -267,6 +267,11 @@ export class SQLiteTicketStore
       await this.createQueuedTicket(queued, issue);
       return { kind: "created", ticketId };
     } catch (error: unknown) {
+      if (
+        error instanceof StorageError &&
+        error.code === "STORAGE_WORKER_FAILED"
+      )
+        throw error;
       const won = await this.idempotency(receiptOwnerId, key);
       if (won) return { kind: "receipt", receipt: projectReceipt(won) };
       let consumerActive: boolean | undefined;

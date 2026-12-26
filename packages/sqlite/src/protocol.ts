@@ -1,3 +1,18 @@
+import type { AtomicOutcome, CommitState } from "@differentiableai/foundation/persistence";
+import type { TicketCommitResult } from "@differentiableai/foundation/tickets";
+
+/** Durable outcome of an original Foundation Ticket write through the SQLite worker. */
+export type FoundationTicketOutcome = AtomicOutcome<
+  Extract<TicketCommitResult, { kind: "committed" }>,
+  Exclude<TicketCommitResult, { kind: "committed" }>
+>;
+
+/** The worker replies only after SQLite settles the native transaction. */
+export type FoundationTicketWorkerOutcome = Exclude<
+  FoundationTicketOutcome,
+  { state: CommitState.Unknown }
+>;
+
 export type SqlValue = string | number | bigint | Buffer | null | Uint8Array;
 export type SqlRow = Record<string, SqlValue>;
 export type Statement =

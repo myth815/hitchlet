@@ -1,4 +1,5 @@
 import type { JsonValue } from '@differentiableai/foundation/json';
+import { CommitState } from '@differentiableai/foundation/persistence';
 import {
     createTicketLedger,
     TicketLedgerSnapshot,
@@ -9,7 +10,7 @@ import {
     type TicketStoreCommit,
 } from '@differentiableai/foundation/tickets';
 import type { Storage } from '../index.js';
-import type { Statement } from '../protocol.js';
+import type { FoundationTicketOutcome, Statement } from '../protocol.js';
 
 /** One committed snapshot and its indexed revision in the resource ledger. */
 interface StoredFoundationLedger
@@ -186,7 +187,7 @@ export class FoundationTicketStore<Scope = JsonValue, Evidence = JsonValue> impl
             throw new RangeError('Foundation contract commit window must use integer Unix milliseconds');
         }
         const snapshot: string = JSON.stringify(ledger);
-        return this.storage.commitFoundationTicket({
+        const outcome: FoundationTicketOutcome = await this.storage.commitFoundationTicket({
             ledgerId: this.ledgerId,
             expectedRevision,
             snapshot,
@@ -194,5 +195,10 @@ export class FoundationTicketStore<Scope = JsonValue, Evidence = JsonValue> impl
             before: before as number | null,
             companionStatements: this.buildCompanionStatements?.(record) ?? [],
         });
+        if (outcome.state === CommitState.Unknown)
+        {
+            throw outcome.cause;
+        }
+        return outcome.state === CommitState.Committed ? outcome.receipt : outcome.reason;
     }
 }

@@ -5,7 +5,8 @@ import {
     type TicketCommitResult,
     type TicketLedger,
 } from '@differentiableai/foundation/tickets';
-import type { FoundationTicketWrite, Statement } from './protocol.js';
+import { CommitState } from '@differentiableai/foundation/persistence';
+import type { FoundationTicketWorkerOutcome, FoundationTicketWrite, Statement } from './protocol.js';
 import { sqliteCurrentTimeMs } from './transaction-clock.js';
 
 /** Commit position and original history read while holding SQLite's write lock. */
@@ -38,9 +39,12 @@ export function commitFoundationTicket(
     database: Database.Database,
     write: FoundationTicketWrite,
     execute: (statement: Statement) => unknown,
-): TicketCommitResult
+): FoundationTicketWorkerOutcome
 {
-    return database.transaction(apply).immediate();
+    const result: TicketCommitResult = database.transaction(apply).immediate();
+    return result.kind === 'committed'
+        ? { state: CommitState.Committed, receipt: result }
+        : { state: CommitState.NotCommitted, reason: result };
 
     /**
      * Reads the locked position and writes all records before the transaction releases it.
