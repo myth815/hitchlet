@@ -46,6 +46,8 @@ $script:failSecondSwap=$true
 $script:switchRepairs=0
 $script:startCount=0
 $script:unreadable=$null
+$script:cimReads=0
+$script:cimOnly=$null
 $script:nic=[PSCustomObject]@{SwitchName='source switch';DynamicMacAddressEnabled=$true;IPAddresses=@()}
 
 function Add-TestDisk([string]$path,[long]$size,[string]$parent){
@@ -73,7 +75,10 @@ function New-VHD([string]$Path,[string]$ParentPath,[long]$SizeBytes,[switch]$Dyn
     Add-TestDisk $Path $SizeBytes $ParentPath
 }
 function Get-VM {if($script:registered){$script:registered}}
-function Get-CimInstance($Namespace,$ClassName,$Filter){if($script:registered){$script:registered}}
+function Get-CimInstance($Namespace,$ClassName,$Filter){
+    $script:cimReads++
+    if($script:cimOnly){$script:cimOnly}
+}
 function Get-VMSwitch {[PSCustomObject]@{Name='lease switch'}}
 function Get-VMDvdDrive($VM){}
 function Get-VMHardDiskDrive($VM){$script:devices}
@@ -151,13 +156,13 @@ function Get-Disk { process { $_ } }
 function Get-Partition($DiskNumber){[pscustomobject]@{Type='Basic';DiskNumber=$DiskNumber}}
 function Add-PartitionAccessPath($InputObject,$AccessPath) {
     if($script:mounted -eq 'os.vhdx'){
-        $dir=Join-Path $AccessPath 'Windows\Setup\State'
+        $dir=Join-Path $AccessPath.TrimEnd([char[]]'\/') 'Windows\Setup\State'
         [void][IO.Directory]::CreateDirectory($dir)
         [IO.File]::WriteAllText((Join-Path $dir 'State.ini'),'ImageState=IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE')
     }
 }
 function Remove-PartitionAccessPath($InputObject,$AccessPath) {
-    $os=Join-Path $AccessPath 'Windows'
+    $os=Join-Path $AccessPath.TrimEnd([char[]]'\/') 'Windows'
     if(Test-Path -LiteralPath $os){
         $answer=Join-Path $os 'Panther\Unattend\Unattend.xml'
         if(Test-Path $answer){$script:answer=[xml](Get-Content -LiteralPath $answer -Raw)}
@@ -206,6 +211,18 @@ foreach($finish in @($false,$true)){
         $r.action='start'
         . $actions['$r.action -eq ''start''']
         Check ($script:startCount -eq 1 -and $script:registered.State -eq 'Running') 'Verified VM did not start'
+        $script:cimReads=0
+        Check ((Observe).vm.id -eq $script:registered.Id.ToString()) 'Exact native GUID did not observe as present'
+        Check ($script:cimReads -eq 0) 'A visible GUID unnecessarily queried the second inventory'
+        $script:cimOnly=$script:registered
+        $script:registered=$null
+        try{Observe;throw 'Hidden VM was treated as absent'}catch{
+            if($_.Exception.Message -ne 'hyperv_known_vm_not_visible'){throw}
+        }finally{
+            $script:registered=$script:cimOnly
+            $script:cimOnly=$null
+        }
+        Check ($script:cimReads -eq 1) 'Known missing GUID requires its second native inventory'
         $foreign=Join-Path $TestRoot 'foreign.vhdx'
         Add-TestDisk $foreign 10GB ''
         $osChild=$script:headers[$checkpoint].ParentPath

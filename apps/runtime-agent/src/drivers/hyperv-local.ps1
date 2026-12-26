@@ -72,11 +72,14 @@ function Find-OwnedVm{
  $all=@(Get-VM -ErrorAction Stop)
  if($r.vmId){
   $id=[Guid]::Parse([string]$r.vmId)
-  $systems=@(Get-CimInstance -Namespace 'root/virtualization/v2' -ClassName Msvm_ComputerSystem -Filter ("Name='"+$id.ToString()+"'") -ErrorAction Stop)
   $found=@($all | Where-Object {$_.Id -eq $id})
   $others=@($all | Where-Object {$_.Id -ne $id -and ((Inside $directory $_.ConfigurationLocation) -or $_.Notes -ceq $r.owner)})
   if($others.Count -gt 0){throw 'hyperv_untracked_vm_in_allocation_directory'}
-  if($systems.Count -gt 0 -and $found.Count -eq 0){throw 'hyperv_known_vm_not_visible'}
+  if($found.Count -eq 0){
+   # Check the second inventory before treating a known GUID as absent.
+   $systems=@(Get-CimInstance -Namespace 'root/virtualization/v2' -ClassName Msvm_ComputerSystem -Filter ("Name='"+$id.ToString()+"'") -ErrorAction Stop)
+   if($systems.Count -gt 0){throw 'hyperv_known_vm_not_visible'}
+  }
  }else{
   $found=@($all | Where-Object {(Inside $directory $_.ConfigurationLocation) -or $_.Notes -ceq $r.owner})
  }

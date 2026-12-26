@@ -62,6 +62,18 @@ const observationSchema = z
   })
   .strict();
 type Observation = z.infer<typeof observationSchema>;
+function parseNativeObservation(value: unknown): Observation {
+  const observation = observationSchema.parse(value);
+  return observation.inventoryComplete
+    ? observation
+    : {
+        presence: "unknown",
+        inventoryComplete: false,
+        directoryPresent: observation.directoryPresent,
+        reason: observation.reason ?? "native_inventory_incomplete",
+      };
+}
+
 const manifestSchema = z
   .object({
     version: z.literal(1),
@@ -761,6 +773,7 @@ export class HyperVLocalDriver {
     }
     const { identity: _, ...spec } = request;
     let m = await this.load(identity);
+    let observed: Observation | undefined;
     if (
       !m &&
       this.options.windowsStandby &&
@@ -839,6 +852,8 @@ export class HyperVLocalDriver {
               await this.store(m);
               return this.inspection(identity, check, m);
             }
+          } else {
+            observed = parseNativeObservation(imported);
           }
         } catch {
           return this.unknown(identity, "import_outcome_unknown");
@@ -851,7 +866,7 @@ export class HyperVLocalDriver {
           throw Error("Hyper-V allocation specification changed");
       }
     }
-    let observed = await this.observe(identity, m);
+    observed ??= await this.observe(identity, m);
     if (observed.presence !== "present" || !observed.vm)
       return this.unknown(
         identity,
@@ -875,26 +890,34 @@ export class HyperVLocalDriver {
       return this.toolVolumeInspection(identity, observed, m, "apply");
     try {
       if (m.standby?.mode === "saved" && observed.vm.state === "other") {
-        await this.command(this.native(identity, m, "start"));
+        observed = parseNativeObservation(
+          await this.command(this.native(identity, m, "start")),
+        );
       } else if (observed.vm.state !== "running") {
-        await this.command(this.native(identity, m, "configure"));
-        observed = await this.observe(identity, m);
+        observed = parseNativeObservation(
+          await this.command(this.native(identity, m, "configure")),
+        );
         if (
           observed.presence !== "present" ||
           !observed.vm ||
+          !this.owns(identity, m, observed.vm) ||
           !this.matches(observed.vm, spec) ||
           (spec.linuxBootstrap && !observed.vm.linuxHostPublicKey)
         )
           return this.unknown(identity, "configuration_not_confirmed");
-        await this.command(this.native(identity, m, "start"));
+        observed = parseNativeObservation(
+          await this.command(this.native(identity, m, "start")),
+        );
+      } else {
+        observed = await this.observe(identity, m);
       }
     } catch {
       return this.unknown(identity, "native_command_outcome_unknown");
     }
-    observed = await this.observe(identity, m);
     if (
       observed.presence !== "present" ||
       !observed.vm ||
+      !this.owns(identity, m, observed.vm) ||
       !this.matches(observed.vm, spec) ||
       (spec.linuxBootstrap && !observed.vm.linuxHostPublicKey) ||
       observed.vm.state !== "running"
@@ -1145,17 +1168,9 @@ export class HyperVLocalDriver {
     expectedVmId?: string,
   ): Promise<Observation> {
     try {
-      const o = observationSchema.parse(
+      return parseNativeObservation(
         await this.command(this.native(identity, m, "inspect", expectedVmId)),
       );
-      return o.inventoryComplete
-        ? o
-        : {
-            presence: "unknown",
-            inventoryComplete: false,
-            directoryPresent: o.directoryPresent,
-            reason: o.reason ?? "native_inventory_incomplete",
-          };
     } catch {
       return {
         presence: "unknown",

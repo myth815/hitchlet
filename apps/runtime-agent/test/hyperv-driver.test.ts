@@ -413,7 +413,13 @@ it.each(["windows", "linux"] as const)(
       vm: { state: "running", cpus: 4, memoryMiB: 4096, dynamicMemory: false },
     });
     expect(got).not.toHaveProperty("access");
-    expect(count(f.native, "import")).toBe(1);
+    expect(f.native.calls.map(({ command }) => command.action)).toEqual([
+      "inspect",
+      "prepare",
+      "import",
+      "configure",
+      "start",
+    ]);
     const manifests = await readdir(f.options.manifestDirectory);
     expect(manifests).toHaveLength(1);
     const m = JSON.parse(
@@ -421,6 +427,41 @@ it.each(["windows", "linux"] as const)(
     );
     expect(m.phase).toBe("owned");
     expect(m.vmId).toBe(got.vm!.id);
+  },
+);
+it.each([
+  ["configure", "configuration_not_confirmed"],
+  ["start", "start_not_confirmed"],
+] as const)(
+  "keeps an incomplete post-%s observation unknown and reconciles the same VM on retry",
+  async (action, reason) => {
+    const { options, native } = await fixture();
+    let loseReadback = true;
+    const driver = new HyperVLocalDriver({
+      ...options,
+      run: async (command, timeout) => {
+        const result = await native.run(command, timeout);
+        if (!loseReadback || command.action !== action) return result;
+        loseReadback = false;
+        return {
+          presence: "unknown",
+          inventoryComplete: false,
+          directoryPresent: true,
+        };
+      },
+    });
+    expect(await driver.reconcile(request())).toMatchObject({
+      presence: "unknown",
+      reason,
+    });
+    if (action === "configure") expect(count(native, "start")).toBe(0);
+    const id = vm(native).id;
+    expect(await driver.reconcile(request())).toMatchObject({
+      presence: "present",
+      vm: { id, state: "running" },
+    });
+    expect(count(native, "import")).toBe(1);
+    expect(count(native, "start")).toBe(1);
   },
 );
 it("keeps native host facts and ordinary VM cleanup available when the tool cache cannot be read", async () => {

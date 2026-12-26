@@ -5,7 +5,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
 import {
   hyperVInspectionSchema,
-  sameVmAllocationOwner,
   hyperVGuestBootstrapRequestSchema,
   hyperVGuestBootstrapReceiptSchema,
   type HyperVInspection,
@@ -425,29 +424,34 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         plan.identity.connectionRevisionId
     )
       throw Error("Hyper-V ready inventory is incomplete");
-    let got = await inspect(resolved.runtime, plan);
-    assertVm(got, plan);
-    const vmId = got.vm.id;
     const objects = inventory.objects.filter(
       (o) => o.kind === "vm" && o.ownership === "owned",
     );
+    const vm = objects[0];
     if (
       objects.length !== 1 ||
-      objects[0]!.id !== vmId ||
-      objects[0]!.contractHash !== plan.resolved.contractHash ||
-      !sameVmAllocationOwner(objects[0]!.identity, plan.identity) ||
-      !equal(objects[0]!.evidence, this.resource(plan, got).evidence)
+      !vm ||
+      vm.contractHash !== plan.resolved.contractHash ||
+      !equal(vm.evidence, resourceEvidence(plan))
     )
       throw Error("Hyper-V ready inventory changed");
-    assertIdentity(objects[0]!.identity, plan.identity);
-    if (plan.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP) {
-      const { evidence, observation, guestOsRelease } =
-        await this.infrastructureEvidence(plan, resolved, got, true);
-      return {
-        ...this.readyReceipt(plan, observation),
-        infrastructure: evidence,
-        ...(guestOsRelease ? { guestOsRelease } : {}),
-      };
+    assertIdentity(vm.identity, plan.identity);
+    const vmId = vm.id;
+    const plainWindows =
+      plan.artifact.guestOS === "windows" && !plan.resources.toolDisk;
+    if (!plainWindows) {
+      const before = await inspect(resolved.runtime, plan);
+      assertVm(before, plan);
+      if (before.vm.id !== vmId) throw Error("Hyper-V ready inventory changed");
+      if (plan.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP) {
+        const { evidence, observation, guestOsRelease } =
+          await this.infrastructureEvidence(plan, resolved, before, true);
+        return {
+          ...this.readyReceipt(plan, observation),
+          infrastructure: evidence,
+          ...(guestOsRelease ? { guestOsRelease } : {}),
+        };
+      }
     }
     const { access, identity } = await this.guestIdentity(plan);
     const request = hyperVGuestBootstrapRequestSchema.parse({
@@ -458,7 +462,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       architecture: plan.artifact.architecture,
       ...(plan.resources.toolDisk ? { toolDisk: plan.resources.toolDisk } : {}),
     });
-    got = hyperVInspectionSchema.parse(
+    // Ordinary Windows bootstrap checks live ownership, configuration and
+    // this exact inventory GUID before touching the guest, then reads it back.
+    const got = hyperVInspectionSchema.parse(
       await resolved.runtime.bootstrapApply(request),
     );
     assertIdentity(got.identity, plan.identity);
@@ -468,6 +474,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     );
     if (
       got.bootstrapStatus !== "applied" ||
+      got.vm.id !== vmId ||
       (request.guestOs === "linux" &&
         receipt.hostPublicKey !== got.vm.linuxHostPublicKey) ||
       !equal(receipt.toolDisk, request.toolDisk) ||
@@ -485,9 +492,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     // Plain Windows bootstrap already returns a fresh matching native VM.
     // Keep a final read after the authenticated SSH probe.
     let readback =
-      request.guestOs === "windows" &&
-      !request.toolDisk &&
-      got.vm.ipv4.some(isIPv4)
+      plainWindows && got.vm.ipv4.some(isIPv4)
         ? got
         : await inspect(resolved.runtime, plan);
     assertVm(readback, plan);
@@ -824,13 +829,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       ownership: "owned",
       identity: plan.identity,
       contractHash: plan.resolved.contractHash,
-      evidence: {
-        artifactDigest: plan.artifact.digest,
-        resourcesHash: hash(plan.resources),
-        networkHash: hash(plan.resolved.network),
-        mountsHash: hash(plan.resolved.mounts),
-        accessProtocol: plan.accessProtocol,
-      },
+      evidence: resourceEvidence(plan),
       details: {
         // Correlate the pre-create intent while retaining Hyper-V’s actual GUID as id.
         nativeName: "hyperv-" + hash(owner(plan.identity)),
@@ -845,6 +844,16 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       },
     };
   }
+}
+
+function resourceEvidence(plan: ProvisionPlan): OwnedResource["evidence"] {
+  return {
+    artifactDigest: plan.artifact.digest,
+    resourcesHash: hash(plan.resources),
+    networkHash: hash(plan.resolved.network),
+    mountsHash: hash(plan.resolved.mounts),
+    accessProtocol: plan.accessProtocol,
+  };
 }
 
 function assertPlan(p: ProvisionPlan) {

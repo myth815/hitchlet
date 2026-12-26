@@ -332,6 +332,34 @@ it("projects a managed console only from an initialized Windows workspace", asyn
   const ready = await f.dispatcher.ready(f.plan, f.inventory(objects));
   expect(ready.managedConsole).toBe(true);
 });
+it("hands the exact Windows inventory GUID to bootstrap and reads native facts again after SSH", async () => {
+  const f = fixture("windows");
+  const [resource] = await f.execution.create(f.plan, f.journal);
+  expect(resource?.id).toBeDefined();
+  const inventory = f.inventory([resource!]);
+  f.runtime.inspect.mockClear();
+  await f.execution.ready(f.plan, inventory);
+  expect(f.runtime.bootstrapApply).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ vmId: resource!.id }),
+  );
+  expect(f.runtime.inspect).toHaveBeenCalledOnce();
+  expect(
+    vi.mocked(f.options.ssh.verify).mock.invocationCallOrder[0],
+  ).toBeLessThan(f.runtime.inspect.mock.invocationCallOrder[0]!);
+
+  vi.mocked(f.options.ssh.verify).mockClear();
+  // A well-formed native receipt for a different VM still cannot publish access.
+  f.runtime.bootstrapApply.mockResolvedValueOnce(f.observation);
+  await expect(
+    f.execution.ready(
+      f.plan,
+      f.inventory([
+        { ...resource!, id: "11111111-1111-4111-8111-111111111111" },
+      ]),
+    ),
+  ).rejects.toThrow("Hyper-V bootstrap receipt mismatch");
+  expect(f.options.ssh.verify).not.toHaveBeenCalled();
+});
 it("qualifies and provisions platform Ubuntu only after native VM and Docker identity match", async () => {
   const f = fixture("linux", "infrastructure");
   const platform: ProvisionPlan = {
