@@ -122,12 +122,17 @@ function removedNetworkReceipt(
   };
 }
 
-it("resumes one owned VM after guest apply failure and readies it with the same receipt nonce", async () => {
+it("reuses the frozen Tart bootstrap after a worker renewal and guest apply failure", async () => {
   const client = createEd25519Fixture();
   const host = createEd25519Fixture();
   let fakeNow = Date.now();
+  let renewals = 0;
   const plan: ProvisionPlan = {
-    deadlineMs: fakeNow + 60_000,
+    deadlineMs: null,
+    provisionClaim: {
+      signal: new AbortController().signal,
+      renew: async () => fakeNow + 60_000 + ++renewals,
+    },
     identity: {
       installationId: "install-tart",
       runtimeIdentityId: "runtime-tart",
@@ -306,6 +311,12 @@ it("resumes one owned VM after guest apply failure and readies it with the same 
         state: "running",
         resources: request.resources,
         bootstrapStatus: bootstrapRequest ? "pending" : "not_requested",
+        ...(bootstrapRequest
+          ? {
+              bootstrapEvidenceExpiresAt:
+                bootstrapRequest.networkEvidence.expiresAt,
+            }
+          : {}),
         network: networkObservation(
           request.identity,
           request.network,
@@ -321,10 +332,18 @@ it("resumes one owned VM after guest apply failure and readies it with the same 
       identity: TartAllocationIdentity,
       request: TartGuestBootstrapRequest,
     ) {
+      if (bootstrapRequest) expect(request).toEqual(bootstrapRequest);
+      else bootstrapRequest = request;
+      if (observation.presence !== "present")
+        throw new Error("expected an owned Tart VM");
+      observation = {
+        ...observation,
+        bootstrapStatus: "pending",
+        bootstrapEvidenceExpiresAt: bootstrapRequest.networkEvidence.expiresAt,
+      };
       guestApplyAttempts += 1;
       if (guestApplyAttempts === 1)
         throw new Error("synthetic guest hook failure");
-      expect(request).toEqual(bootstrapRequest);
       const receipt: TartGuestBootstrapReceipt = {
         status: "applied",
         identity,
@@ -600,7 +619,9 @@ it("resumes one owned VM after guest apply failure and readies it with the same 
   );
   observation = { ...observation, network: verifiedNetwork };
   expect(journalState.effects).toHaveLength(1);
-  expect(journalState.resources.length).toBeGreaterThanOrEqual(4);
+  expect(journalState.resources).not.toHaveLength(0);
+  for (const resource of journalState.resources)
+    expect(resource).toMatchObject({ id: vmName, ownership: "owned" });
   const cleanupPlan: ProvisionPlan = {
     ...plan,
     executionPhase: "cleanup",

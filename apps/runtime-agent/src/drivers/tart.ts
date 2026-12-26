@@ -1054,7 +1054,7 @@ export class TartLocalDriver {
   ): Promise<TartInspection> {
     await this.prepareDirectories();
     const manifestPath = this.manifestPath(identity);
-    const manifest = await this.readManifest(manifestPath);
+    let manifest = await this.readManifest(manifestPath);
     if (!manifest || !sameOwner(manifest.identity, identity))
       return unknown(identity, "bootstrap_manifest_missing");
     if (!(await this.matchesHome(manifest)))
@@ -1067,11 +1067,16 @@ export class TartLocalDriver {
     )
       return unknown(identity, "bootstrap_receipt_fence_closed");
     if (
-      !manifest.bootstrapRequest ||
-      JSON.stringify(manifest.bootstrapRequest) !== JSON.stringify(request) ||
+      (manifest.bootstrapRequest &&
+        JSON.stringify(manifest.bootstrapRequest) !==
+          JSON.stringify(request)) ||
       !sameActionIdentity(request.identity, identity)
     )
       return unknown(identity, "bootstrap_request_receipt_mismatch");
+    if (request.projectVolumeId !== manifest.project?.disk.base.volumeId)
+      return unknown(identity, "tart_project_bootstrap_volume_changed");
+    if (request.networkEvidence.revisionId !== manifest.networkPlan?.revisionId)
+      return unknown(identity, "bootstrap_network_revision_mismatch");
     if (Date.parse(request.networkEvidence.expiresAt) <= Date.now())
       return unknown(identity, "bootstrap_network_evidence_expired");
     if (!validBootstrapPublicKeyFingerprints(request))
@@ -1083,11 +1088,16 @@ export class TartLocalDriver {
     const inventory = await this.inventory();
     if (inventory.status !== "complete")
       return unknown(identity, "inventory_incomplete");
-    const row = inventory.rows.find((item) => item.Name === manifest.vmName);
+    const vmName = manifest.vmName;
+    const row = inventory.rows.find((item) => item.Name === vmName);
     if (!row || row.Source !== "local")
       return unknown(identity, "owned_vm_missing_from_cli_inventory");
     if (!row.Running) return unknown(identity, "bootstrap_vm_not_running");
 
+    if (!manifest.bootstrapRequest) {
+      manifest = { ...manifest, bootstrapRequest: request };
+      await this.writeManifest(manifestPath, manifest);
+    }
     let receipt: TartGuestBootstrapReceipt;
     try {
       receipt = await this.invokeGuestBootstrap(
@@ -1312,6 +1322,12 @@ export class TartLocalDriver {
       ...(ipAddress ? { ipAddress } : {}),
       ...(manifest.bootstrapReceipt
         ? { bootstrapReceipt: manifest.bootstrapReceipt }
+        : {}),
+      ...(manifest.bootstrapRequest
+        ? {
+            bootstrapEvidenceExpiresAt:
+              manifest.bootstrapRequest.networkEvidence.expiresAt,
+          }
         : {}),
       ...(manifest.networkCleanupReceipt
         ? { networkCleanupReceipt: manifest.networkCleanupReceipt }

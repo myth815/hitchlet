@@ -257,17 +257,15 @@ it.skipIf(!supportsTartHost)(
   "persists a matching bootstrap receipt across restart and rejects a late receipt after cleanup",
   async () => {
     const root = await setupFixture();
-    const request = await makeRequest(root, true);
+    const { bootstrap, ...request } = await makeRequest(root, true);
     const driver = makeDriver(root);
     expect(await driver.reconcile(request)).toMatchObject({
       presence: "present",
-      bootstrapStatus: "pending",
+      bootstrapStatus: "not_requested",
     });
     const portBusyMarker = join(root, "tart-home", "guest-port-busy-marker");
     await writeFile(portBusyMarker, "1");
-    expect(
-      await driver.bootstrapApply(identity, request.bootstrap!),
-    ).toMatchObject({
+    expect(await driver.bootstrapApply(identity, bootstrap!)).toMatchObject({
       presence: "present",
       bootstrapStatus: "unknown",
       bootstrapReceipt: {
@@ -276,7 +274,7 @@ it.skipIf(!supportsTartHost)(
       },
     });
     await rm(portBusyMarker, { force: true });
-    const applied = await driver.bootstrapApply(identity, request.bootstrap!);
+    const applied = await driver.bootstrapApply(identity, bootstrap!);
     expect(applied).toMatchObject({
       presence: "present",
       bootstrapStatus: "applied",
@@ -286,7 +284,7 @@ it.skipIf(!supportsTartHost)(
     const receipt = applied.bootstrapReceipt;
     expect(receipt).toMatchObject({
       status: "applied",
-      nonce: request.bootstrap!.nonce,
+      nonce: bootstrap!.nonce,
     });
     const execEvent = (await readEvents(root)).find(
       (event) => event.args[0] === "exec",
@@ -304,7 +302,7 @@ it.skipIf(!supportsTartHost)(
       JSON.parse(
         await readFile(join(root, "tart-home", "bootstrap-input.json")),
       ),
-    ).toMatchObject({ nonce: request.bootstrap!.nonce, identity });
+    ).toMatchObject({ nonce: bootstrap!.nonce, identity });
     const resumed = makeDriver(root);
     expect(await resumed.inspect(identity)).toMatchObject({
       presence: "present",
@@ -325,9 +323,7 @@ it.skipIf(!supportsTartHost)(
     expect(await resumed.destroy(cleanup)).toMatchObject({
       presence: "absent",
     });
-    expect(
-      await resumed.bootstrapApply(identity, request.bootstrap!),
-    ).toMatchObject({
+    expect(await resumed.bootstrapApply(identity, bootstrap!)).toMatchObject({
       presence: "unknown",
       reason: "bootstrap_receipt_fence_closed",
     });

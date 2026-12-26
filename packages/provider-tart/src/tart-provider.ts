@@ -232,46 +232,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     if (observed.presence !== "present")
       throw new Error("Tart VM creation outcome is not verified");
     assertOwnedVmShape(observed, plan);
-    await journal.recordCreated(this.ownedVm(plan, resolved, observed));
-    assertVmObservation(observed, plan, resolved);
-
-    const network = await this.networkEvidence(plan, observed);
-    const access = await this.options.accessMaterials.getOrCreate(
-      identity.allocationId,
-    );
-    const request = makeBootstrapRequest(
-      plan,
-      identity,
-      network,
-      access.publicKey,
-      access.fingerprint,
-    );
-
-    await journal.assertActive();
-    const desired = tartInspectionSchema.parse(
-      await resolved.runtime.reconcile({
-        identity,
-        template: resolved.template,
-        resources: tartResources(plan),
-        network: networkPlan,
-        ...(project ? { project } : {}),
-        bootstrap: request,
-      }),
-    );
-    assertInspectionOwner(desired, identity);
-    // A persisted desired bootstrap may be unknown until its guest receipt is applied.
-    observed =
-      desired.presence === "present"
-        ? desired
-        : tartInspectionSchema.parse(await resolved.runtime.inspect(identity));
-    assertInspectionOwner(observed, identity);
-    if (observed.presence !== "present")
-      throw new Error("Tart VM disappeared during bootstrap preparation");
-    assertOwnedVmShape(observed, plan);
-    const resource = this.ownedVm(plan, resolved, observed, {
-      bootstrapRequest: request,
-      networkEvidence: network,
-    });
+    const resource = this.ownedVm(plan, resolved, observed);
     await journal.recordCreated(resource);
     return [resource];
   }
@@ -382,6 +343,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       network,
       materials.publicKey,
       materials.fingerprint,
+      observed.bootstrapEvidenceExpiresAt,
     );
     const bootstrapResult = tartInspectionSchema.parse(
       await resolved.runtime.bootstrapApply(identity, request),
@@ -1225,6 +1187,7 @@ function makeBootstrapRequest(
   network: TartNetworkEvidence,
   clientPublicKey: string,
   clientPublicKeyFingerprint: string,
+  frozenEvidenceExpiry?: string,
 ): TartGuestBootstrapRequest {
   if (fingerprint(clientPublicKey) !== clientPublicKeyFingerprint)
     throw new Error("Tart client key material does not match its fingerprint");
@@ -1244,7 +1207,12 @@ function makeBootstrapRequest(
     networkEvidence: {
       reference: network.reference,
       revisionId: network.revisionId,
-      expiresAt: network.expiresAt,
+      // A worker renewal must not change or extend the original bootstrap request.
+      expiresAt:
+        frozenEvidenceExpiry &&
+        Date.parse(frozenEvidenceExpiry) <= Date.parse(network.expiresAt)
+          ? frozenEvidenceExpiry
+          : network.expiresAt,
     },
   });
 }

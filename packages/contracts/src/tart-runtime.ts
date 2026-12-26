@@ -266,6 +266,10 @@ export const tartInspectionSchema = z.discriminatedUnion("presence", [
         .regex(/^(?:\d{1,3}\.){3}\d{1,3}$/)
         .optional(),
       bootstrapReceipt: tartGuestBootstrapReceiptSchema.optional(),
+      bootstrapEvidenceExpiresAt: z
+        .string()
+        .datetime({ offset: true })
+        .optional(),
     })
     .strict(),
   z
