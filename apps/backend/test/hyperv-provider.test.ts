@@ -245,6 +245,7 @@ function fixture(
     recordCreated: vi.fn(async (resource) => {
       recorded.push(resource);
     }),
+    reportCreateInventory: vi.fn(),
   };
   const cleanup: ProvisionPlan = {
     ...plan,
@@ -329,6 +330,9 @@ it.each(["windows", "linux"] as const)(
 it("projects a managed console only from an initialized Windows workspace", async () => {
   const f = fixture("windows", "tenant", true);
   const objects = await f.dispatcher.create(f.plan, f.journal);
+  expect(f.journal.reportCreateInventory).toHaveBeenCalledExactlyOnceWith(
+    f.inventory(objects),
+  );
   const ready = await f.dispatcher.ready(f.plan, f.inventory(objects));
   expect(ready.managedConsole).toBe(true);
 });

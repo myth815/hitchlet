@@ -193,6 +193,17 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     assertVm(observed, plan);
     const resource = this.resource(plan, observed);
     await journal.recordCreated(resource);
+    if (
+      plan.identity.purpose === "tenant" &&
+      plan.artifact.guestOS === "windows" &&
+      !plan.resources.toolDisk
+    )
+      journal.reportCreateInventory?.({
+        completeness: "complete",
+        identity: plan.identity,
+        runtime: binding(plan),
+        objects: [resource],
+      });
     return [resource];
   }
   async inspect(plan: ProvisionPlan): Promise<Inspection> {
