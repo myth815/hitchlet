@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Storage } from "../index.js";
 import { StorageError } from "../index.js";
+import { StorageProfileRevisionSchema } from "@hitchlet/contracts/admin";
 import { validateNetworkProfile } from "@hitchlet/resources/network";
 import type {
   AdminProfileView,
@@ -15,6 +16,29 @@ import {
   parseJson,
   type Row,
 } from "../admin-row-values.js";
+
+function validateRevision(
+  kind: "network" | "storage",
+  input: NewProfileRevisionInput,
+) {
+  if (kind === "network") {
+    validateNetworkProfile(input.config);
+    if (
+      input.secretVersionRef != null &&
+      !/^secret:[a-f0-9]{32}$/.test(input.secretVersionRef)
+    )
+      throw new RangeError("Profile must reference a fixed secret version");
+    return undefined;
+  }
+  const revision = StorageProfileRevisionSchema.safeParse({
+    protocol: input.protocol,
+    config: input.config,
+    secretVersionRef: input.secretVersionRef ?? null,
+  });
+  if (!revision.success)
+    throw new RangeError("Invalid storage profile revision");
+  return revision.data;
+}
 
 export class SQLiteProfileStore implements ProfileStore {
   constructor(
@@ -53,39 +77,9 @@ export class SQLiteProfileStore implements ProfileStore {
     const id = input.id ?? randomUUID(),
       revisionId = randomUUID(),
       time = this.now();
-    const config = JSON.stringify(input.config);
-    if (
-      !input.name.trim() ||
-      !input.config ||
-      typeof input.config !== "object" ||
-      Array.isArray(input.config)
-    )
-      throw new RangeError("Profile policy/config must be a structured object");
-    if (kind === "network") validateNetworkProfile(input.config);
-    const storageConfig = input.config as Record<string, unknown>;
-    if (
-      kind === "storage" &&
-      (!input.protocol ||
-        typeof storageConfig.sourceRef !== "string" ||
-        !storageConfig.sourceRef.trim() ||
-        !Array.isArray(storageConfig.allowedSubpaths) ||
-        storageConfig.allowedSubpaths.length === 0 ||
-        !Array.isArray(storageConfig.allowedModes) ||
-        storageConfig.allowedModes.length === 0 ||
-        storageConfig.allowedModes.some(
-          (mode) => mode !== "read_only" && mode !== "read_write",
-        ))
-    )
-      throw new RangeError(
-        "Storage source, allowed subpaths, and allowed modes are required",
-      );
-    if (
-      input.secretVersionRef != null &&
-      !/^secret:[a-f0-9]{32}$/.test(input.secretVersionRef)
-    )
-      throw new RangeError(
-        "Storage profile must reference a fixed secret version",
-      );
+    if (!input.name.trim()) throw new RangeError("Profile name is required");
+    const storage = validateRevision(kind, input);
+    const config = JSON.stringify(storage?.config ?? input.config);
     const table = kind === "network" ? "network_profiles" : "storage_profiles",
       revisions =
         kind === "network"
@@ -104,14 +98,14 @@ export class SQLiteProfileStore implements ProfileStore {
             ? `INSERT INTO ${revisions}(id,profile_id,revision,policy_json,created_at_ms) VALUES(?,?,1,?,?)`
             : `INSERT INTO ${revisions}(id,profile_id,revision,kind,config_json,secret_version_ref,created_at_ms) VALUES(?,?,1,?,?,?,?)`,
         params:
-          kind === "network"
+          storage === undefined
             ? [revisionId, id, config, time]
             : [
                 revisionId,
                 id,
-                input.protocol!,
+                storage.protocol,
                 config,
-                input.secretVersionRef ?? null,
+                storage.secretVersionRef,
                 time,
               ],
       },
@@ -164,38 +158,8 @@ export class SQLiteProfileStore implements ProfileStore {
     if (!profile) throw new RangeError("Profile not found");
     if (Number(profile.version) !== expectedVersion)
       throw new StorageError("STORAGE_CAS_FAILED", "Profile version conflict");
-    if (
-      !input.config ||
-      typeof input.config !== "object" ||
-      Array.isArray(input.config) ||
-      (kind === "network" && Object.keys(input.config as object).length === 0)
-    )
-      throw new RangeError("Invalid profile policy/config");
-    const storageConfig = input.config as Record<string, unknown>;
-    if (kind === "network") validateNetworkProfile(input.config);
-    if (
-      kind === "storage" &&
-      (!input.protocol ||
-        typeof storageConfig.sourceRef !== "string" ||
-        !storageConfig.sourceRef.trim() ||
-        !Array.isArray(storageConfig.allowedSubpaths) ||
-        storageConfig.allowedSubpaths.length === 0 ||
-        !Array.isArray(storageConfig.allowedModes) ||
-        storageConfig.allowedModes.length === 0 ||
-        storageConfig.allowedModes.some(
-          (mode) => mode !== "read_only" && mode !== "read_write",
-        ))
-    )
-      throw new RangeError(
-        "Storage source, allowed subpaths, and allowed modes are required",
-      );
-    if (
-      input.secretVersionRef != null &&
-      !/^secret:[a-f0-9]{32}$/.test(input.secretVersionRef)
-    )
-      throw new RangeError(
-        "Storage profile must reference a fixed secret version",
-      );
+    const storage = validateRevision(kind, input);
+    const config = JSON.stringify(storage?.config ?? input.config);
     const revision = await this.db.get<Row>(
       `SELECT max(revision) AS revision FROM ${revisions} WHERE profile_id=?`,
       [id],
@@ -211,15 +175,15 @@ export class SQLiteProfileStore implements ProfileStore {
             ? `INSERT INTO ${revisions}(id,profile_id,revision,policy_json,created_at_ms) VALUES(?,?,?,?,?)`
             : `INSERT INTO ${revisions}(id,profile_id,revision,kind,config_json,secret_version_ref,created_at_ms) VALUES(?,?,?,?,?,?,?)`,
         params:
-          kind === "network"
-            ? [revisionId, id, next, JSON.stringify(input.config), time]
+          storage === undefined
+            ? [revisionId, id, next, config, time]
             : [
                 revisionId,
                 id,
                 next,
-                input.protocol!,
-                JSON.stringify(input.config),
-                input.secretVersionRef ?? null,
+                storage.protocol,
+                config,
+                storage.secretVersionRef,
                 time,
               ],
       },

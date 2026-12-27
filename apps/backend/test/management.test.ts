@@ -894,6 +894,96 @@ describe("D24 management and safe consumer directory", () => {
       access(join(f.dir, "original-command.json")),
     ).rejects.toThrow();
   });
+  it("uses the same validation for Storage Profile creation and revision and preserves frozen grants", async () => {
+    const f = await fixture();
+    const originalSource = "/fixture/workspace ";
+    const config = {
+      sourceRef: originalSource,
+      allowedSubpaths: ["project"],
+      allowedModes: ["read_only"],
+    };
+    const first = {
+      protocol: "local",
+      config,
+      secretVersionRef: null,
+    };
+    const create = (payload: typeof first) =>
+      f.app.inject({
+        method: "POST",
+        url: "/v1/storage-profiles",
+        headers: f.headers(undefined, randomUUID()),
+        payload: {
+          ...payload,
+          name: "Fixture storage",
+          authorizedConsumerIds: [f.consumerId],
+        },
+      });
+    const blank = { ...first, config: { ...config, sourceRef: " \t " } };
+    const invalidCreate = await create(blank);
+    expect(invalidCreate.statusCode).toBe(422);
+    expect(invalidCreate.json().error.code).toBe("invalid_request");
+
+    const created = await create(first);
+    expect(created.statusCode, created.body).toBe(201);
+    const { id, revisionId } = created.json<{
+      id: string;
+      revisionId: string;
+    }>();
+    const revise = (payload: typeof first) =>
+      f.app.inject({
+        method: "POST",
+        url: `/v1/storage-profiles/${id}/revisions`,
+        headers: { ...f.headers(undefined, randomUUID()), "if-match": '"1"' },
+        payload,
+      });
+    const invalidRevision = await revise(blank);
+    expect(invalidRevision.statusCode).toBe(422);
+    expect(invalidRevision.json().error.code).toBe("invalid_request");
+
+    const acquire = () =>
+      f.app.inject({
+        method: "POST",
+        url: "/v1/tickets",
+        headers: f.headers(f.token, randomUUID()),
+        payload: {
+          image: { versionId: f.versionId },
+          networkProfileId: f.networkId,
+          resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 1 },
+          storage: [
+            {
+              storageProfileId: id,
+              authorizedSubpath: "project",
+              mountPath: "/workspace/data",
+              mode: "read_only",
+            },
+          ],
+        },
+      });
+    const before = await acquire();
+    expect(before.statusCode, before.body).toBe(202);
+    const nextSource = "/fixture/revised";
+    const next = { ...first, config: { ...config, sourceRef: nextSource } };
+    const revised = await revise(next);
+    expect(revised.statusCode, revised.body).toBe(201);
+    const revisedId = revised.json<{ revisionId: string }>().revisionId;
+    expect((await revise(next)).statusCode).toBe(412);
+    const after = await acquire();
+    expect(after.statusCode, after.body).toBe(202);
+
+    const grant = (ticketId: string) =>
+      f.db.get(
+        "SELECT g.storage_profile_revision_id AS revision, json_extract(r.config_json, '$.sourceRef') AS source FROM ticket_storage_grants g JOIN storage_profile_revisions r ON r.id=g.storage_profile_revision_id WHERE g.ticket_id=?",
+        [ticketId],
+      );
+    expect(await grant(before.json().ticket.id)).toEqual({
+      revision: revisionId,
+      source: originalSource,
+    });
+    expect(await grant(after.json().ticket.id)).toEqual({
+      revision: revisedId,
+      source: nextSource,
+    });
+  });
   it("filters catalog grants and immutable versions, keeps each architecture's true minimum, and never exposes source/secret refs", async () => {
     const f = await fixture();
     const storage = await new SQLiteProfileStore(f.db).createProfile(

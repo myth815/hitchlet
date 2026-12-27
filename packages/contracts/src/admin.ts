@@ -92,7 +92,13 @@ const networkPolicy = z
   );
 const storageConfig = z
   .object({
-    sourceRef: z.string().min(1),
+    sourceRef: z
+      .string()
+      .min(1)
+      .refine(
+        (value) => value.trim().length > 0,
+        "Storage source cannot be blank",
+      ),
     allowedSubpaths: z.array(z.string().min(1)).min(1),
     allowedModes: z.array(z.enum(["read_only", "read_write"])).min(1),
   })
@@ -766,26 +772,18 @@ export const NetworkProfileInputSchema = z
 export const NetworkProfileRevisionSchema = z
   .object({ policy: networkPolicy })
   .strict();
-export const StorageProfileInputSchema = z
-  .object({
-    name: z.string().min(1).max(120),
-    protocol: z.enum(["local", "nfs", "smb"]),
-    config: storageConfig,
-    secretVersionRef: z
-      .string()
-      .regex(/^secret:[a-f0-9]{32}$/)
-      .nullable(),
-    authorizedConsumerIds: z.array(id).min(1),
-  })
-  .strict();
 export const StorageProfileRevisionSchema = z
   .object({
     protocol: z.enum(["local", "nfs", "smb"]),
     config: storageConfig,
-    secretVersionRef: z
-      .string()
-      .regex(/^secret:[a-f0-9]{32}$/)
-      .nullable(),
+    secretVersionRef: secretRef.nullable(),
+  })
+  .strict();
+export const StorageProfileInputSchema = z
+  .object({
+    name: z.string().min(1).max(120),
+    ...StorageProfileRevisionSchema.shape,
+    authorizedConsumerIds: z.array(id).min(1),
   })
   .strict();
 export const ImageDraftSchema = z
