@@ -55,6 +55,7 @@ import {
   type HyperVStandbyLock,
   withHyperVStandbyLock,
 } from "./hyperv-standby-lock.js";
+import { windowsPowerShell } from "../windows-powershell.js";
 
 import {
   hyperVPublicKeyFingerprint,
@@ -1875,7 +1876,7 @@ export function runHyperVNative(
     return Promise.reject(Error("Hyper-V native commands require Windows"));
   return new Promise((resolve, reject) => {
     const child = execFile(
-      "powershell.exe",
+      windowsPowerShell(),
       hyperVPowerShellProgram(new URL("./hyperv-local.ps1", import.meta.url)),
       {
         timeout: timeoutMs,

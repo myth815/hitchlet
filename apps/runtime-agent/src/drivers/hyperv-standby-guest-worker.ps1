@@ -4,9 +4,10 @@ $ProgressPreference='SilentlyContinue'
 [Console]::InputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $assets=Split-Path -Parent $hitchletProgram
 $native=[ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $assets 'hyperv-local.ps1')))
+$runner=[ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $assets 'hyperv-guest-pwsh.ps1')))
 $slot=@{session=$null;credential=$null}
 $prepareGuest={
- param([guid]$id,[pscredential]$credential,[scriptblock]$program,[object[]]$arguments)
+ param([guid]$id,[pscredential]$credential,[string]$program,[object[]]$arguments)
  $slot.credential=$credential
  if($slot.session -and $slot.session.State -ne 'Opened'){
   Remove-PSSession -Session $slot.session -ErrorAction SilentlyContinue
@@ -16,11 +17,11 @@ $prepareGuest={
   try{
    $slot.session=New-PSSession -VMId $id -Credential $credential -ErrorAction Stop
   }catch{
-   Invoke-Command -VMId $id -Credential $credential -ScriptBlock $program -ArgumentList $arguments -ErrorAction Stop
+   Invoke-Command -VMId $id -Credential $credential -ScriptBlock $runner -ArgumentList $program,$arguments -ErrorAction Stop
    return
   }
  }
- Invoke-Command -Session $slot.session -ScriptBlock $program -ArgumentList $arguments -ErrorAction Stop
+ Invoke-Command -Session $slot.session -ScriptBlock $runner -ArgumentList $program,$arguments -ErrorAction Stop
 }
 try{
  $line=[Console]::In.ReadLine()
@@ -40,13 +41,6 @@ try{
   try{
    $slot.session=New-PSSession -VMId ([guid]$first.native.vmId) -Credential $slot.credential -ErrorAction Stop
    $sessionOrigin='after_guest_ready'
-   # Load the binding's read-only cmdlets in this runspace before a claim.
-   # Binding itself rechecks the current live facts.
-   $null=Invoke-Command -Session $slot.session -ErrorAction SilentlyContinue -ScriptBlock {
-    $null=Get-CimInstance Win32_Service -Filter "Name='sshd'"
-    $null=Get-LocalUser -Name workspace
-    $null=Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue
-   }
   }catch{ }
  }
  $slot.credential=$null
@@ -69,10 +63,10 @@ try{
   [Console]::Out.WriteLine('{"standbySessionLost":true}')
   return
  }
- $guest=[ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $assets 'hyperv-windows-guest.ps1')))
+ $guest=[IO.File]::ReadAllText((Join-Path $assets 'hyperv-windows-guest.ps1'))
  $request=$command.request|ConvertTo-Json -Depth 12 -Compress
  $arguments=@('apply',$request,([int]$command.budgetMs),'','',$true,$prepared.hostKeyFingerprint)
- $result=@(Invoke-Command -Session $slot.session -ScriptBlock $guest -ArgumentList $arguments -ErrorAction Stop)
+ $result=@(Invoke-Command -Session $slot.session -ScriptBlock $runner -ArgumentList $guest,$arguments -ErrorAction Stop)
  if($result.Count -ne 1 -or $result[0] -isnot [string]){throw 'standby_guest_invalid_receipt'}
  # Close before publishing the result. A possibly dispatched bind is never replayed here.
  Remove-PSSession -Session $slot.session -ErrorAction Stop

@@ -234,9 +234,10 @@ describe("fixed Windows PowerShell Direct channel (controlled runner, no Windows
     ).toThrow("Absolute");
   });
 });
+import { windowsPowerShell } from "../src/windows-powershell.js";
 
 it("prepares an empty SSH endpoint and binds one tenant through the Windows guest script", (context) => {
-  const program = process.platform === "win32" ? "powershell.exe" : "pwsh";
+  const program = windowsPowerShell();
   if (
     spawnSync(program, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
       .error

@@ -84,7 +84,7 @@ it.each(["windows", "linux"] as const)(
     expect(f.stream.end).toHaveBeenCalledExactlyOnceWith();
     if (os === "windows") {
       expect(command).toMatch(
-        /^powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand /,
+        /^pwsh.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand /,
       );
       const source = Buffer.from(command.split(" ").at(-1)!, "base64").toString(
         "utf16le",

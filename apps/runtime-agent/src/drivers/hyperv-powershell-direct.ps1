@@ -13,7 +13,9 @@ try {
     if ($credential -isnot [System.Management.Automation.PSCredential]) { throw 'guest_credential_invalid' }
     $interactive = $inputCommand.mode.StartsWith('interactive.')
     $asset = if ($interactive) { 'hyperv-windows-interactive.ps1' } else { 'hyperv-windows-guest.ps1' }
-    $program = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $hitchletProgram) $asset) -Raw
+    $assets = Split-Path -Parent $hitchletProgram
+    $program = [IO.File]::ReadAllText((Join-Path $assets $asset))
+    $runner = [ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $assets 'hyperv-guest-pwsh.ps1')))
     $newPassword = $null
     if ($inputCommand.mode -eq 'interactive.apply') {
         $newPassword = ConvertTo-SecureString -String $inputCommand.password -AsPlainText -Force
@@ -29,7 +31,7 @@ try {
     }
     $arguments = @($mode, $requestJson, ([int]$inputCommand.budgetMs), $guestArgument)
     if (!$interactive) { $arguments += @($inputCommand.expectedHostKeyFingerprint, [bool]$inputCommand.firstBoot, $inputCommand.standbyHostKeyFingerprint) }
-    $result = @(Invoke-Command -VMId $vmId -Credential $credential -ScriptBlock ([ScriptBlock]::Create($program)) -ArgumentList $arguments -ErrorAction Stop)
+    $result = @(Invoke-Command -VMId $vmId -Credential $credential -ScriptBlock $runner -ArgumentList $program,$arguments -ErrorAction Stop)
     if ($result.Count -ne 1 -or $result[0] -isnot [string]) { throw 'guest_response_invalid' }
     [Console]::Out.WriteLine($result[0])
 } catch {

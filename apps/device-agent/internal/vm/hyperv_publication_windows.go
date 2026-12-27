@@ -52,7 +52,7 @@ $root=$config[0].Directory.Parent.FullName
 $descriptor=@{name=$env:HITCHLET_CAPTURE_NAME;exportRoot=$root;configRelativePath=$config[0].FullName.Substring($root.Length+1);guestOs='windows';generation=[int]$vm.Generation}
 [IO.File]::WriteAllText((Join-Path $env:HITCHLET_CAPTURE_STAGE 'descriptor.json'),($descriptor|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
 `
-	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", capture)
+	cmd := exec.Command(service.WindowsPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", capture)
 	cmd.Env = append(os.Environ(), "HITCHLET_CAPTURE_VM="+args[0], "HITCHLET_CAPTURE_NAME="+args[1], "HITCHLET_CAPTURE_STAGE="+stage)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("export stopped VM: %w: %.300s", err, output)

@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf16"
+
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
 const Platform = "windows"
@@ -31,7 +33,7 @@ func windowsDesktop(ctx context.Context, request desktopRequest) desktopReceipt 
 	for index, unit := range units {
 		binary.LittleEndian.PutUint16(program[index*2:], unit)
 	}
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(program))
+	cmd := exec.CommandContext(ctx, service.WindowsPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(program))
 	cmd.Env = append(cmd.Environ(),
 		"HITCHLET_DESKTOP_ACTION="+request.Action,
 		"HITCHLET_DESKTOP_USER="+request.Account.Username,

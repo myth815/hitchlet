@@ -22,7 +22,8 @@ try {
     function Inspect-Marker {
         if (-not (Test-Path -LiteralPath $path)) { return 'not_applied' }
         try {
-            $m = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            # The journal stores the exact UTC string used to confirm the password change.
+            $m = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -DateKind String
             foreach($key in $expected.Keys) {
                 if (($m.$key | ConvertTo-Json -Depth 16 -Compress) -cne ($expected[$key] | ConvertTo-Json -Depth 16 -Compress)) { return 'unknown' }
             }

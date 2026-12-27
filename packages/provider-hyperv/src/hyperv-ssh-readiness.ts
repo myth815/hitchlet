@@ -230,7 +230,7 @@ try {
 `;
 function encodedPowerShell(script: string): string {
   return (
-    "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+    "pwsh.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
     Buffer.from(script, "utf16le").toString("base64")
   );
 }

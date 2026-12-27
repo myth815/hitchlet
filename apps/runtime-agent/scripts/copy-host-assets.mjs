@@ -14,6 +14,7 @@ for (const file of [
   "hyperv-inspect-worker.ps1",
   "hyperv-nocloud.ps1",
   "hyperv-powershell-direct.ps1",
+  "hyperv-guest-pwsh.ps1",
   "hyperv-windows-first-boot.ps1",
   "hyperv-standby-lock.ps1",
   "hyperv-standby-guest-worker.ps1",

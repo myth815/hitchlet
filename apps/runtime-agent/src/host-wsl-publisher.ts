@@ -11,6 +11,7 @@ import {
   type WslKeeperProof,
 } from "./host-wsl.js";
 import { wslReceiptSchema } from "./host-wsl-receipt.js";
+import { windowsPowerShell } from "./windows-powershell.js";
 const configSchema = z
   .object({
     file: z.string(),
@@ -26,7 +27,7 @@ async function main() {
   const ps = (s: string) =>
     new Promise<string>((resolve, reject) =>
       execFile(
-        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        windowsPowerShell(),
         [
           "-NoProfile",
           "-NonInteractive",

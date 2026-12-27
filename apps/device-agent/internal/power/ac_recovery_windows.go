@@ -8,8 +8,6 @@ import (
 	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
-const windowsPowerShell = "powershell.exe"
-
 // Providers are optional. Keep the raw ASUS reply separate from named values.
 const windowsACQuery = `
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -41,7 +39,7 @@ $ac = @($rows | Where-Object { $_.name -match 'power|pwr|AC|G3' -and $_.value -i
 `
 
 func nativeACRecovery(ctx context.Context) host.ACRecoveryMode {
-	data, err := service.CommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsACQuery)
+	data, err := service.CommandOutput(ctx, service.WindowsPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsACQuery)
 	var probe windowsACSettings
 	if err != nil || json.Unmarshal([]byte(data), &probe) != nil {
 		return host.ACRecoveryUnknown

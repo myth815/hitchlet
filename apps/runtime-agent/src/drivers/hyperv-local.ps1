@@ -447,14 +447,16 @@ if($r.action -eq 'standby'){
  $vm=Get-OwnedVm
  if(!$vm -or !$r.windowsFirstBoot -or $vm.State -ne 'Running'){throw 'hyperv_standby_unavailable'}
  $credential=Import-Clixml -LiteralPath (Join-Path $directory '.hitchlet-guest.xml')
- $guestProgram=[ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-windows-guest.ps1')))
+ $assets=Split-Path -Parent $hitchletProgram
+ $guestProgram=[IO.File]::ReadAllText((Join-Path $assets 'hyperv-windows-guest.ps1'))
+ $runner=[ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $assets 'hyperv-guest-pwsh.ps1')))
  $standbyRequest=@{guestOs='windows';architecture='amd64';account='workspace'}|ConvertTo-Json -Compress
  $until=[datetime]::UtcNow.AddMinutes(5)
  do {
   try {
    $arguments=@('standby',$standbyRequest,30000,'','',$true,'')
    $result=if($CallStandbyGuest){@(& $CallStandbyGuest $vm.Id $credential $guestProgram $arguments)}
-      else{@(Invoke-Command -VMId $vm.Id -Credential $credential -ErrorAction Stop -ScriptBlock $guestProgram -ArgumentList $arguments)}
+      else{@(Invoke-Command -VMId $vm.Id -Credential $credential -ErrorAction Stop -ScriptBlock $runner -ArgumentList $guestProgram,$arguments)}
    $result=@($result)
    if($result.Count -ne 1 -or $result[0] -isnot [string]){throw 'hyperv_standby_guest_response_invalid'}
    $prepared=$result[0]|ConvertFrom-Json
@@ -529,47 +531,48 @@ function Normalize-Rgb565Thumbnail([byte[]]$imageData,[int]$width,[int]$height){
 if($r.action -eq 'console'){
  $vm=Get-OwnedVm
  if(!$vm -or [string]$vm.State -ne 'Running'){throw 'console_owned_running_vm_required'}
- $system=@(Get-WmiObject -Namespace 'root\virtualization\v2' -Class Msvm_ComputerSystem -Filter ("Name='"+$vm.Id.ToString()+"'"))
+ $namespace='root/virtualization/v2'
+ $system=@(Get-CimInstance -Namespace $namespace -ClassName Msvm_ComputerSystem -Filter ("Name='"+$vm.Id.ToString()+"'"))
  if($system.Count -ne 1){throw 'console_vm_identity_unknown'}
  $kind=[string]$r.console.kind
  if($kind -eq 'access'){
-  $null=Get-WmiObject -Namespace 'root\virtualization\v2' -Class Msvm_Keyboard -List
-  $null=Get-WmiObject -Namespace 'root\virtualization\v2' -Class Msvm_VirtualSystemManagementService -List
+  $null=Get-CimClass -Namespace $namespace -ClassName Msvm_Keyboard
+  $null=Get-CimClass -Namespace $namespace -ClassName Msvm_VirtualSystemManagementService
   @{status='available'}|ConvertTo-Json -Compress;exit
  }
  if($kind -eq 'frame'){
   $width=[int]$r.console.width;$height=[int]$r.console.height
   if($width -lt 16 -or $width -gt 1024 -or $height -lt 16 -or $height -gt 768){throw 'console_frame_bounds'}
-  $settings=@($system[0].GetRelated('Msvm_VirtualSystemSettingData','Msvm_SettingsDefineState',$null,$null,'SettingData','ManagedElement',$false,$null))
-  $manager=@(Get-WmiObject -Namespace 'root\virtualization\v2' -Class Msvm_VirtualSystemManagementService)
+  $settings=@(Get-CimAssociatedInstance -InputObject $system[0] -Association Msvm_SettingsDefineState -ResultClassName Msvm_VirtualSystemSettingData)
+  $manager=@(Get-CimInstance -Namespace $namespace -ClassName Msvm_VirtualSystemManagementService)
   if($settings.Count -ne 1 -or $manager.Count -ne 1){throw 'console_setting_ambiguous'}
-  $params=$manager[0].GetMethodParameters('GetVirtualSystemThumbnailImage')
-  $params['TargetSystem']=$settings[0].Path.Path;$params['WidthPixels']=[UInt16]$width;$params['HeightPixels']=[UInt16]$height
-  $out=$manager[0].InvokeMethod('GetVirtualSystemThumbnailImage',$params,$null)
-  if([UInt32]$out['ReturnValue'] -ne 0){throw 'console_frame_not_completed'}
-  [byte[]]$pixels=Normalize-Rgb565Thumbnail ([byte[]]$out['ImageData']) $width $height
+  $out=Invoke-CimMethod -InputObject $manager[0] -MethodName GetVirtualSystemThumbnailImage -Arguments @{
+   TargetSystem=$settings[0];WidthPixels=[UInt16]$width;HeightPixels=[UInt16]$height
+  }
+  if([UInt32]$out.ReturnValue -ne 0){throw 'console_frame_not_completed'}
+  [byte[]]$pixels=Normalize-Rgb565Thumbnail ([byte[]]$out.ImageData) $width $height
   @{status='captured';frame=@{width=$width;height=$height;pixelFormat='rgb565le';dataBase64=[Convert]::ToBase64String($pixels)}}|ConvertTo-Json -Depth 4 -Compress;exit
  }
  if($kind -in @('key','text','secure_attention')){
-  $keyboard=@($system[0].GetRelated('Msvm_Keyboard'))
+  $keyboard=@(Get-CimAssociatedInstance -InputObject $system[0] -ResultClassName Msvm_Keyboard)
   if($keyboard.Count -ne 1){throw 'console_keyboard_ambiguous'}
   if($kind -eq 'secure_attention'){
-   $out=$keyboard[0].TypeCtrlAltDel()
+   $out=Invoke-CimMethod -InputObject $keyboard[0] -MethodName TypeCtrlAltDel
   }elseif($kind -eq 'text'){
    $text=[string]$r.console.text;if($text.Length -lt 1 -or $text.Length -gt 2048){throw 'console_text_bounds'}
-   $out=$keyboard[0].TypeText($text)
+   $out=Invoke-CimMethod -InputObject $keyboard[0] -MethodName TypeText -Arguments @{asciiText=$text}
   }else{
    $key=[int]$r.console.keyCode;if($key -lt 1 -or $key -gt 255){throw 'console_key_bounds'}
-   $out=$keyboard[0].TypeKey([UInt32]$key)
+   $out=Invoke-CimMethod -InputObject $keyboard[0] -MethodName TypeKey -Arguments @{keyCode=[UInt32]$key}
   }
  }elseif($kind -eq 'pointer'){
-  $mouse=@($system[0].GetRelated('Msvm_SyntheticMouse'))
+  $mouse=@(Get-CimAssociatedInstance -InputObject $system[0] -ResultClassName Msvm_SyntheticMouse)
   if($mouse.Count -ne 1){throw 'console_mouse_ambiguous'}
   $x=[int]$r.console.x;$y=[int]$r.console.y
   if($x -lt 0 -or $x -gt 65535 -or $y -lt 0 -or $y -gt 65535){throw 'console_pointer_bounds'}
-  $out=$mouse[0].SetAbsolutePosition([Int32]$x,[Int32]$y)
+  $out=Invoke-CimMethod -InputObject $mouse[0] -MethodName SetAbsolutePosition -Arguments @{horizontalPosition=[Int32]$x;verticalPosition=[Int32]$y}
   if([UInt32]$out.ReturnValue -ne 0){throw 'console_pointer_not_completed'}
-  if($r.console.click -eq $true){$out=$mouse[0].ClickButton([UInt32]1)}
+  if($r.console.click -eq $true){$out=Invoke-CimMethod -InputObject $mouse[0] -MethodName ClickButton -Arguments @{buttonIndex=[UInt32]1}}
  }else{throw 'console_action_invalid'}
  if([UInt32]$out.ReturnValue -ne 0){throw 'console_input_not_completed'}
  @{status='completed'}|ConvertTo-Json -Compress;exit

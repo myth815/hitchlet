@@ -22,6 +22,7 @@ import {
 } from "@hitchlet/contracts";
 import { z } from "zod";
 import { ToolRegistry } from "./tool-registry.js";
+import { windowsPowerShell } from "./windows-powershell.js";
 
 const toolDiskReleaseSchema = ToolPackOciSourceSchema.extend({
   origin: SaveArtifactSourceSchema.shape.origin,
@@ -46,7 +47,7 @@ async function inspectHyperVImage(path: string): Promise<unknown> {
   if (process.platform !== "win32")
     throw Error("Tool disk inspection requires Windows Hyper-V");
   const { stdout } = await exec(
-    "powershell.exe",
+    windowsPowerShell(),
     [
       "-NoLogo",
       "-NoProfile",

@@ -7,7 +7,7 @@ import type {
 import { renderManagedHostCleanup } from "./enrollment-scripts.js";
 const { Client: SshClient, utils } = ssh2;
 const WINDOWS_POWERSHELL_STDIN =
-  'powershell.exe -NoLogo -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"';
+  'pwsh.exe -NoLogo -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"';
 
 interface SshTarget {
   readonly host: string;

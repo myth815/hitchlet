@@ -31,7 +31,7 @@ ConvertTo-Json -InputObject $rows -Compress
 
 func nativeWol(ctx context.Context, cards []net.Interface) map[int]host.WolInterface {
 	out := map[int]host.WolInterface{}
-	data, err := service.CommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsWolQuery)
+	data, err := service.CommandOutput(ctx, service.WindowsPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsWolQuery)
 	var rows []host.WolInterface
 	if err != nil || json.Unmarshal([]byte(data), &rows) != nil {
 		return out
