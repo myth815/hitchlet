@@ -13,6 +13,10 @@ import {
   TicketDelegationReceiptSchema,
   TicketDelegationRequestSchema,
 } from "@hitchlet/contracts";
+import {
+  AcquireRejectedError,
+  ApplicationError,
+} from "@hitchlet/contracts/application-errors";
 import type { TicketDelegations } from "@hitchlet/tickets";
 import type { Principal } from "../http-authenticator.js";
 import {
@@ -112,10 +116,6 @@ export function registerTicketRoutes(
     return reply.code(403).send(apiError(request.id, "forbidden", false));
   });
   app.post("/v1/tickets", async (request, reply) => {
-    if ((options.recoveryState?.() ?? "ready") !== "ready")
-      return reply
-        .code(503)
-        .send(apiError(request.id, "recovery_in_progress", true));
     const actor = await identify(request, true);
     if (actor.role === "viewer" || !actor.scopes.includes("tickets:write"))
       return reply.code(403).send(apiError(request.id, "forbidden", false));
@@ -125,9 +125,25 @@ export function registerTicketRoutes(
         .code(422)
         .send(apiError(request.id, "invalid_idempotency_key", false));
     const body = parseInput(AcquireRequestSchema, request.body);
-    const result = await applications.acquire(actor.consumerId, key, body, {
-      automaticLease: true,
-    });
+    const replayOnly = (options.recoveryState?.() ?? "ready") !== "ready";
+    let result: Awaited<ReturnType<TicketApplication["acquire"]>>;
+    try {
+      result = await applications.acquire(actor.consumerId, key, body, {
+        automaticLease: true,
+        replayOnly,
+      });
+    } catch (error) {
+      if (
+        replayOnly &&
+        error instanceof ApplicationError &&
+        error.code === "not_found" &&
+        !(error instanceof AcquireRejectedError)
+      )
+        return reply
+          .code(503)
+          .send(apiError(request.id, "recovery_in_progress", true));
+      throw error;
+    }
     const ticket = await queries.get(actor.consumerId, result.ticketId);
     if (!ticket) throw new Error("Accepted ticket is unavailable");
     return reply

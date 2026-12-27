@@ -106,11 +106,13 @@ async function seedInstallation(): Promise<SeededInstallation> {
  * Opens the real HTTP API, Ticket application and durable storage at one origin.
  * @param seed - Durable installation to open, or reopen after restart.
  * @param workerUrl - Optional fault fixture for the same native worker.
+ * @param recoveryState - Runtime recovery state exposed by the HTTP entry point.
  * @returns Live components sharing the same SQLite ledger.
  */
 async function openSession(
   seed: SeededInstallation,
   workerUrl?: URL,
+  recoveryState?: () => "ready" | "recovering" | "unavailable",
 ): Promise<Session> {
   const storage: Storage =
     workerUrl === undefined
@@ -141,7 +143,7 @@ async function openSession(
         HOST: "127.0.0.1",
         LOG_LEVEL: "silent",
       }),
-      { storage },
+      { storage, ...(recoveryState ? { recoveryState } : {}) },
     );
     const origin: string = await app.listen({ host: "127.0.0.1", port: 0 });
     const client = new HitchletClient(origin, {
@@ -259,6 +261,82 @@ async function preparedOnly(
     throw new Error("Prepared command was not captured");
   return prepared;
 }
+
+it("replays an owned acquisition during recovery without writing a new decision", async () => {
+  const seed = await seedInstallation();
+  let recovery: "ready" | "recovering" = "ready";
+  const session = await openSession(seed, undefined, () => recovery);
+  try {
+    const other = await addConsumer(session.storage, seed);
+    const otherClient = new HitchletClient(session.origin, {
+      auth: { kind: "bearer", token: other.token },
+    });
+    const key = randomUUID();
+    const accepted = await session.client.tickets.acquire(seed.request, {
+      idempotencyKey: key,
+    });
+    await session.storage.run(
+      "UPDATE consumers SET status='disabled' WHERE id=?",
+      [other.id],
+    );
+    const rejectedKey = randomUUID();
+    const rejected = {
+      statusCode: 404,
+      code: "not_found",
+      operationOutcome: "rejected",
+    };
+    await expect(
+      otherClient.tickets.acquire(seed.request, {
+        idempotencyKey: rejectedKey,
+      }),
+    ).rejects.toMatchObject(rejected);
+    const ledger = () =>
+      session.storage.get(
+        "SELECT (SELECT count(*) FROM tickets) AS tickets, (SELECT count(*) FROM idempotency_keys) AS receipts, (SELECT count(*) FROM allocations) AS allocations, (SELECT count(*) FROM operations) AS operations",
+      );
+    const before = await ledger();
+    recovery = "recovering";
+
+    await expect(
+      session.client.tickets.acquire(seed.request, { idempotencyKey: key }),
+    ).resolves.toMatchObject({ ticket: { id: accepted.ticket.id } });
+    await expect(
+      otherClient.tickets.acquire(seed.request, {
+        idempotencyKey: rejectedKey,
+      }),
+    ).rejects.toMatchObject(rejected);
+    await expect(
+      session.client.tickets.acquire(
+        { ...seed.request, access: { protocol: "none" } },
+        { idempotencyKey: key },
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: "idempotency_key_reused",
+    });
+    for (const [client, idempotencyKey] of [
+      [session.client, randomUUID()],
+      [otherClient, key],
+    ] as const) {
+      await expect(
+        client.tickets.acquire(seed.request, { idempotencyKey }),
+      ).rejects.toMatchObject({
+        statusCode: 503,
+        code: "recovery_in_progress",
+      });
+    }
+    const unauthenticated = await session.app.inject({
+      method: "POST",
+      url: "/v1/tickets",
+      headers: { "idempotency-key": key },
+      payload: seed.request,
+    });
+    expect(unauthenticated.statusCode).toBe(401);
+    expect(await ledger()).toEqual(before);
+  } finally {
+    await session.close();
+  }
+});
 
 it("recovers the original durable acquisition after SQLite loses its commit acknowledgement", async () => {
   const seed = await seedInstallation();
