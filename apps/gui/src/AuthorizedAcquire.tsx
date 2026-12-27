@@ -25,6 +25,7 @@ type EngineTarget =
 
 type AcquireProps = {
   client: HitchletClient;
+  hasTicketWrite: boolean;
   canOperate: boolean;
   busy: boolean;
   blocked: boolean;
@@ -43,6 +44,7 @@ export function AuthorizedAcquire(props: AcquireProps) {
 /** The installation workflow explicitly fixes a platform and certified artifact. */
 function EngineSetupAcquire({
   client,
+  hasTicketWrite,
   canOperate,
   busy,
   blocked,
@@ -209,13 +211,9 @@ function EngineSetupAcquire({
       catalog.data &&
       !catalog.data.nodes.some((entry) => entry.id === nodeId),
   );
-  const unavailable =
-    !canOperate ||
-    busy ||
-    blocked ||
-    !!catalog.error ||
-    !catalog.data ||
-    targetMissing;
+  const editDisabled =
+    !hasTicketWrite || !!catalog.error || !catalog.data || targetMissing;
+  const submitDisabled = editDisabled || !canOperate || busy || blocked;
   const preflight = async () => {
     setPreviewing(true);
     setError("");
@@ -257,10 +255,10 @@ function EngineSetupAcquire({
         className="acquire-form"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!unavailable && versionId && network) onAcquire(request);
+          if (!submitDisabled && versionId && network) onAcquire(request);
         }}
       >
-        <fieldset disabled={unavailable}>
+        <fieldset disabled={machine ? submitDisabled : editDisabled}>
           <div className="admin-grid">
             <label>
               授权镜像与不可变版本
@@ -766,7 +764,7 @@ function EngineSetupAcquire({
           ) : null}
           <button
             className="primary-button"
-            disabled={unavailable || !versionId || !network}
+            disabled={submitDisabled || !versionId || !network}
           >
             {machine
               ? machine.kind === "vm"
@@ -777,7 +775,11 @@ function EngineSetupAcquire({
         </fieldset>
       </form>
       {error ? <p role="alert">{error}</p> : null}
-      {!canOperate ? <p>当前身份没有 Ticket 写权限或连接不可用。</p> : null}
+      {!machine && !hasTicketWrite ? (
+        <p role="status">当前身份没有 Ticket 写权限。</p>
+      ) : !canOperate ? (
+        <p role="status">控制器暂不可提交申请。</p>
+      ) : null}
     </section>
   );
 }

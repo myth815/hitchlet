@@ -624,12 +624,12 @@ export function useTicketWorkspace({
       },
     );
   }
-  const canOperate =
+  const hasTicketWrite =
     !!principal &&
     principal.role !== "viewer" &&
-    principal.scopes.includes("tickets:write") &&
-    !healthError &&
-    health?.recoveryState === "ready";
+    principal.scopes.includes("tickets:write");
+  const canOperate =
+    hasTicketWrite && !healthError && health?.recoveryState === "ready";
   const canRequestTermination =
     !!principal &&
     principal.role !== "viewer" &&
@@ -724,6 +724,7 @@ export function useTicketWorkspace({
     busy,
     commands,
     grant,
+    hasTicketWrite,
     canOperate,
     canAccess,
     canEnd,

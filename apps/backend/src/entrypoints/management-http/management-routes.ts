@@ -56,9 +56,7 @@ export function registerManagementRoutes(
     if (!actor.scopes.includes("images:read"))
       throw new AuthFailure("forbidden");
     reply.header("Cache-Control", "no-store");
-    return S.AuthorizedCatalogSchema.parse(
-      await service.catalog(actor.consumerId),
-    );
+    return service.catalog(actor.consumerId);
   });
   app.delete("/v1/networks/:networkId", async (r, reply) => {
     const actor = await identify(r, true);

@@ -175,6 +175,7 @@ it.each(["read_only", "differencing"])(
       <AuthorizedAcquire
         target={{ machineId: id, kind: "vm" }}
         client={client}
+        hasTicketWrite
         canOperate
         busy={false}
         blocked={false}
@@ -396,6 +397,7 @@ describe("D24 structured GUI and recovery", () => {
     const { element } = await mount(
       <AuthorizedAcquire
         client={client}
+        hasTicketWrite
         canOperate
         busy={false}
         blocked={false}
@@ -443,6 +445,7 @@ describe("D24 structured GUI and recovery", () => {
     const { element } = await mount(
       <AuthorizedAcquire
         client={client}
+        hasTicketWrite
         canOperate
         busy={false}
         blocked={false}
@@ -496,6 +499,7 @@ describe("D24 structured GUI and recovery", () => {
     const { element } = await mount(
       <AuthorizedAcquire
         client={client}
+        hasTicketWrite
         canOperate
         busy={false}
         blocked={false}
@@ -548,6 +552,7 @@ describe("D24 structured GUI and recovery", () => {
     const { element } = await mount(
       <AuthorizedAcquire
         client={client}
+        hasTicketWrite={false}
         canOperate={false}
         busy={false}
         blocked={false}
@@ -928,6 +933,7 @@ it("keeps guest OS separate from node placement and keeps preview advisory", asy
   const { element } = await mount(
     <AuthorizedAcquire
       client={client}
+      hasTicketWrite
       canOperate
       busy={false}
       blocked={false}
@@ -977,6 +983,7 @@ it.each([403, 503])(
     const { element } = await mount(
       <AuthorizedAcquire
         client={client}
+        hasTicketWrite
         canOperate
         busy={false}
         blocked={false}
@@ -1009,6 +1016,7 @@ it("submits an authorized request without a preview and retains the permission g
   const { element } = await mount(
     <AuthorizedAcquire
       client={client}
+      hasTicketWrite
       canOperate
       busy={false}
       blocked={false}
@@ -1021,6 +1029,7 @@ it("submits an authorized request without a preview and retains the permission g
   const denied = await mount(
     <AuthorizedAcquire
       client={client}
+      hasTicketWrite={false}
       canOperate={false}
       busy={false}
       blocked={false}
@@ -1042,6 +1051,7 @@ it("identifies an invalid local resource field without reflecting the request or
   const { element } = await mount(
     <AuthorizedAcquire
       client={client}
+      hasTicketWrite
       canOperate
       busy={false}
       blocked={false}
@@ -1073,6 +1083,7 @@ it("keeps a slow optional preview editable and discards its obsolete result", as
   const { element } = await mount(
     <AuthorizedAcquire
       client={client}
+      hasTicketWrite
       canOperate
       busy={false}
       blocked={false}

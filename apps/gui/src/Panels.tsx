@@ -1,11 +1,5 @@
-import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
 import React from "react";
-import type {
-  AcquireRequest,
-  HitchletClient,
-  ImageSummary,
-  ConsumerTicketSummary,
-} from "@hitchlet/sdk";
+import type { ConsumerTicketSummary } from "@hitchlet/sdk";
 import {
   consumerTicketLabel,
   dateLabel,
@@ -151,19 +145,6 @@ export function TicketListPanel({
       )}
     </section>
   );
-}
-
-export function AcquirePanel(props: {
-  target?: { readonly nodeId: string; readonly kind: "container" | "vm" };
-  images: readonly ImageSummary[];
-  canOperate: boolean;
-  busy: boolean;
-  blocked: boolean;
-  onAcquire: (request: AcquireRequest) => void;
-  client: HitchletClient;
-  onError: (error: unknown) => void;
-}) {
-  return <AuthorizedAcquire {...props} />;
 }
 
 export function RecoveryPanel({

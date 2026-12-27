@@ -6,7 +6,8 @@ import {
 } from "./workspace-navigation.js";
 import { makeClient, errorText, useBrowserSession } from "./browser-session.js";
 import type { HitchletClient } from "@hitchlet/sdk";
-import { AcquirePanel, LoginPanel, RecoveryPanel } from "./Panels.js";
+import { LoginPanel, RecoveryPanel } from "./Panels.js";
+import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
 import { TicketWorkspace, useTicketWorkspace } from "./ticket-workspace.js";
 import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
@@ -407,7 +408,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               <TicketWorkspace workspace={workspace} />
             ) : null}
             <div hidden={view !== "acquire"}>
-              <AcquirePanel
+              <AuthorizedAcquire
                 key={
                   view === "acquire" && route.requestedKind && route.nodeId
                     ? `${route.nodeId}:${route.requestedKind}`
@@ -421,13 +422,12 @@ export function App({ client: injected }: { client?: HitchletClient }) {
                       },
                     }
                   : {})}
-                images={workspace.images}
+                hasTicketWrite={workspace.hasTicketWrite}
                 canOperate={workspace.canOperate}
                 busy={!!workspace.busy}
                 blocked={workspace.pendingFor("acquire")}
                 onAcquire={(request) => void workspace.acquire(request)}
                 client={client}
-                onError={safeError}
               />
               <section className="catalog-section">
                 <div className="section-title-row">

@@ -32,12 +32,14 @@ function makeQuery(fields: Tags): CapabilityQuery | undefined {
 
 export function ConsumerEnvironmentAcquire({
   client,
+  hasTicketWrite,
   canOperate,
   busy,
   blocked,
   onAcquire,
 }: {
   client: HitchletClient;
+  hasTicketWrite: boolean;
   canOperate: boolean;
   busy: boolean;
   blocked: boolean;
@@ -141,7 +143,7 @@ export function ConsumerEnvironmentAcquire({
     setPreview(null);
     setError("");
   }, [fingerprint]);
-  const unavailable = !canOperate || busy || blocked;
+  const submitDisabled = !hasTicketWrite || !canOperate || busy || blocked;
 
   function validated() {
     const parsed = EnvironmentAcquireRequestSchema.safeParse(request);
@@ -193,17 +195,21 @@ export function ConsumerEnvironmentAcquire({
   return (
     <section className="acquire-section">
       <h2>申请计算环境</h2>
-      {!canOperate ? <p role="status">当前身份没有 Ticket 写权限。</p> : null}
+      {!hasTicketWrite ? (
+        <p role="status">当前身份没有 Ticket 写权限。</p>
+      ) : !canOperate ? (
+        <p role="status">控制器暂不可提交申请。</p>
+      ) : null}
       <form
         className="acquire-form"
         onSubmit={(event) => {
           event.preventDefault();
-          if (unavailable) return;
+          if (submitDisabled) return;
           const input = validated();
           if (input) onAcquire(input);
         }}
       >
-        <fieldset disabled={unavailable}>
+        <fieldset disabled={!hasTicketWrite}>
           <div className="admin-grid">
             <label>
               环境需求
@@ -519,7 +525,11 @@ export function ConsumerEnvironmentAcquire({
               {preview.reasons.map(reasonLabel).join("、")}
             </p>
           ) : null}
-          <button type="submit" className="primary-button">
+          <button
+            type="submit"
+            className="primary-button"
+            disabled={submitDisabled}
+          >
             提交申请
           </button>
         </fieldset>

@@ -138,6 +138,7 @@ export function EngineEnvironmentPanel({
             kind,
             ...(architecture ? { architecture } : {}),
           }}
+          hasTicketWrite={connected}
           canOperate={connected}
           busy={busy}
           blocked={false}

@@ -1537,13 +1537,12 @@ describe("consumer console", () => {
       allowedNodeIds: [ids.node],
     });
   });
-  it("gates environment requests during a failed health refresh without rendering a status panel", async () => {
+  it("allows editing and preview after a failed health refresh while blocking submission", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const h = harness({ initiallyAuthenticated: true });
     const readHealth = vi.spyOn(h.client, "health");
     const element = await mount(h.client);
     await click(element, "申请环境");
-    await click(element, "查看当前可用性");
     const acquire = element.querySelector<HTMLButtonElement>(
       ".acquire-form .primary-button",
     )!;
@@ -1555,14 +1554,69 @@ describe("consumer console", () => {
       await vi.advanceTimersByTimeAsync(15_000);
     });
     expect(acquire.matches(":disabled")).toBe(true);
+    expect(
+      element.querySelector(".acquire-form select")?.matches(":disabled"),
+    ).toBe(false);
+    await click(element, "查看当前可用性");
+    expect(
+      h.calls.filter(({ url }) => url === "/v1/catalog/preview"),
+    ).toHaveLength(1);
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some(
+        ({ url, method }) => url === "/v1/tickets" && method === "POST",
+      ),
+    ).toBe(false);
     expect(element.querySelector('[aria-label="控制面状态"]')).toBeNull();
     expect(element.textContent).not.toContain("观测未知");
+    expect(element.textContent).not.toContain("当前身份没有 Ticket 写权限");
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000);
     });
     expect(acquire.matches(":disabled")).toBe(false);
   });
+
+  it.each(["recovery", "pending acquisition"] as const)(
+    "keeps preview available during %s without sending an additional acquisition",
+    async (reason) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        ...(reason === "recovery"
+          ? { recoveryState: "recovering" }
+          : {
+              prepared: {
+                command: {
+                  schemaVersion: 1,
+                  contract: "consumer",
+                  kind: "acquire",
+                  idempotencyKey: "pending-application",
+                  request: {
+                    environment: { mode: "requirements", os: "linux" },
+                  },
+                },
+                savedAt: at,
+              },
+            }),
+      });
+      const element = await mount(h.client, "/tickets?view=acquire");
+      expect(
+        element
+          .querySelector(".acquire-form .primary-button")
+          ?.matches(":disabled"),
+      ).toBe(true);
+      await click(element, "查看当前可用性");
+      expect(
+        h.calls.filter(({ url }) => url === "/v1/catalog/preview"),
+      ).toHaveLength(1);
+      await submit(element, ".acquire-form");
+      expect(
+        h.calls.some(
+          ({ url, method }) => url === "/v1/tickets" && method === "POST",
+        ),
+      ).toBe(false);
+    },
+  );
 
   it("allows ticket writers across admin/consumer roles and blocks viewers", async () => {
     const admin = harness({
@@ -1589,6 +1643,10 @@ describe("consumer console", () => {
     ) as HTMLButtonElement;
     expect(viewerAcquire.matches(":disabled")).toBe(true);
     expect(viewerElement.textContent).toContain("没有 Ticket 写权限");
+    await click(viewerElement, "查看当前可用性");
+    expect(viewer.calls.some(({ url }) => url === "/v1/catalog/preview")).toBe(
+      false,
+    );
   });
 
   it("links to Logto, restores the app session and redirects after a 401", async () => {
