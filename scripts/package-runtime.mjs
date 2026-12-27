@@ -30,8 +30,10 @@ async function fileMap(root, paths) {
     ),
   );
 }
-async function sourceMap() {
+async function sourceMap(foundationArchive) {
   const paths = [
+    foundationArchive,
+    fileURLToPath(import.meta.url),
     ...(await filesUnder(join(REPO, "apps/runtime-agent/src"))),
     ...(await filesUnder(join(REPO, "packages/contracts/src"))),
     ...(await filesUnder(join(REPO, "packages/runtime-client/src"))),
@@ -79,8 +81,19 @@ export async function packageRuntime(outputDirectory) {
   const ociClientPkg = JSON.parse(
     await readFile(join(ociClient, "package.json"), "utf8"),
   );
+  const foundationName = "@differentiableai/foundation";
+  const foundationReference = contractsPkg.dependencies[foundationName];
+  if (!foundationReference?.startsWith("file:"))
+    throw Error("Contracts must pin the Foundation archive");
+  const foundationArchive = resolve(contracts, foundationReference.slice(5));
+  const foundationRoot = join(contracts, "node_modules", foundationName);
+  const foundationPkg = JSON.parse(
+    await readFile(join(foundationRoot, "package.json"), "utf8"),
+  );
+  if (foundationPkg.name !== foundationName)
+    throw Error("Installed Foundation does not match the Contracts dependency");
   validateBuild("@hitchlet/contracts");
-  const inputs = await sourceMap();
+  const inputs = await sourceMap(foundationArchive);
   execFileSync(
     process.execPath,
     [join(REPO, "scripts/clean-package-dist.mjs"), "@hitchlet/runtime-agent"],
@@ -114,7 +127,10 @@ export async function packageRuntime(outputDirectory) {
     [join(runtime, "scripts/copy-host-assets.mjs")],
     { cwd: runtime, stdio: "pipe" },
   );
-  if (JSON.stringify(inputs) !== JSON.stringify(await sourceMap()))
+  if (
+    JSON.stringify(inputs) !==
+    JSON.stringify(await sourceMap(foundationArchive))
+  )
     throw Error(
       "Runtime source changed during packaging; candidate is incomplete",
     );
@@ -145,7 +161,9 @@ export async function packageRuntime(outputDirectory) {
       dereference: true,
     });
     const metadata = packageMetadata(pkg);
-    if (pkg.name !== contractsPkg.name) {
+    if (pkg.name === contractsPkg.name) {
+      metadata.dependencies[foundationName] = foundationPkg.version;
+    } else {
       metadata.dependencies[contractsPkg.name] = contractsPkg.version;
     }
     await writeFile(
@@ -153,6 +171,10 @@ export async function packageRuntime(outputDirectory) {
       JSON.stringify(metadata, null, 2) + "\n",
     );
   }
+  await cp(foundationRoot, join(output, "node_modules", foundationName), {
+    recursive: true,
+    dereference: true,
+  });
   await cp(zodRoot, join(output, "node_modules/zod"), {
     recursive: true,
     dereference: true,
@@ -166,12 +188,14 @@ export async function packageRuntime(outputDirectory) {
           "@hitchlet/contracts": contractsPkg.version,
           "@hitchlet/runtime-client": runtimeClientPkg.version,
           "@hitchlet/oci-client": ociClientPkg.version,
+          [foundationName]: foundationPkg.version,
           zod: zodPkg.version,
         },
         bundledDependencies: [
           "@hitchlet/contracts",
           "@hitchlet/runtime-client",
           "@hitchlet/oci-client",
+          foundationName,
           "zod",
         ],
       },
@@ -205,6 +229,7 @@ export async function packageRuntime(outputDirectory) {
       [contractsPkg.name]: contractsPkg.version,
       [runtimeClientPkg.name]: runtimeClientPkg.version,
       [ociClientPkg.name]: ociClientPkg.version,
+      [foundationName]: foundationPkg.version,
       zod: zodPkg.version,
     },
     nodeBinaryIncluded: false,
