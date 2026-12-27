@@ -50,40 +50,73 @@ type AttemptFacts = Readonly<{
   facts: HyperVRuntimeFacts;
 }>;
 
-/** Read the seal before every create. Readiness may reuse that proof from the
- * same attempt, while resolving the current SQL binding and transport again. */
+/** Resolve authenticated Hyper-V actions and read the seal before create. */
 export function createHyperVExecutionResolver(
   bindings: HyperVRuntimeBindings,
   secrets: SecretReader,
   controllerEpoch: number,
   now: () => number,
   devices?: Pick<DeviceVmRuntime, "forRevision">,
-): HyperVExecutionProviderOptions["resolveRuntime"] {
-  const attempts = new WeakMap<ProvisionPlan, AttemptFacts>();
-  return (plan, stage) =>
-    resolveHyperVExecutionRuntime(
+): Pick<
+  HyperVExecutionProviderOptions,
+  "resolveRuntime" | "resolveProvisionInventory"
+> {
+  const proofs = new WeakMap<ProvisionPlan, AttemptFacts>();
+  const resolveBinding = (plan: ProvisionPlan) =>
+    resolveHyperVExecutionBinding(
       bindings,
       secrets,
       plan,
       controllerEpoch,
-      now(),
       devices,
-      attempts,
-      stage,
     );
+  return {
+    async resolveRuntime(plan, stage) {
+      const at = now();
+      const { binding, transport } = await resolveBinding(plan);
+      const scoped =
+        plan.executionPhase !== "observe" &&
+        plan.identity.purpose === "tenant" &&
+        plan.artifact.guestOS === "windows" &&
+        !plan.resources.toolDisk;
+      return resolveHyperVRuntimeFromAgent(
+        plan,
+        binding,
+        at,
+        transport,
+        scoped ? { proofs, stage } : undefined,
+      );
+    },
+    async resolveProvisionInventory(plan) {
+      const { binding, transport } = await resolveBinding(plan);
+      const profile = HyperVNodeRuntimeConfigSchema.parse(binding.profile);
+      assertFrozenBinding(binding, plan);
+      // The read-only action enforces the frozen namespace and allocation.
+      // Create and recovery readiness still obtain the live export proof.
+      return {
+        runtimeIdentityId: binding.runtimeIdentityId,
+        connectionRevisionId: binding.connectionRevisionId,
+        artifactDigest: plan.artifact.digest,
+        runtime: await actionClient(
+          plan,
+          binding,
+          profile,
+          transport,
+          binding.nativeRuntimeNamespaceId,
+        ),
+      };
+    },
+  };
 }
 
-/** Resolve the current authenticated transport from the exact frozen operation and its HyperV Node. */
-async function resolveHyperVExecutionRuntime(
+/** Read the current authenticated transport for the frozen operation and exact node. */
+async function resolveHyperVExecutionBinding(
   bindings: HyperVRuntimeBindings,
   secrets: SecretReader,
   plan: ProvisionPlan,
   controllerEpoch: number,
-  now: number,
-  devices: Pick<DeviceVmRuntime, "forRevision"> | undefined,
-  attempts: WeakMap<ProvisionPlan, AttemptFacts>,
-  stage?: "create" | "ready",
-): Promise<ResolvedHyperVRuntime> {
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
+) {
   const row = await bindings.vmProvision(plan.identity);
   if (!row)
     throw new Error(
@@ -116,18 +149,7 @@ async function resolveHyperVExecutionRuntime(
     row.connectionRevisionId,
     "hyperv",
   );
-  const scoped =
-    plan.executionPhase !== "observe" &&
-    plan.identity.purpose === "tenant" &&
-    plan.artifact.guestOS === "windows" &&
-    !plan.resources.toolDisk;
-  return resolveHyperVRuntimeFromAgent(
-    plan,
-    binding,
-    now,
-    transport,
-    scoped ? { proofs: attempts, stage } : undefined,
-  );
+  return { binding, transport };
 }
 
 /** Resolve only read/stop/delete methods from an active, exact cleanup operation. */
@@ -254,12 +276,7 @@ async function resolveHyperVRuntimeFromAgent(
   }>,
 ): Promise<ResolvedHyperVRuntime> {
   const profile = HyperVNodeRuntimeConfigSchema.parse(binding.profile);
-  if (
-    binding.installationId !== plan.identity.installationId ||
-    binding.runtimeIdentityId !== plan.identity.runtimeIdentityId ||
-    binding.connectionRevisionId !== plan.identity.connectionRevisionId
-  )
-    throw new Error("HyperV Runtime Agent does not match the frozen plan");
+  assertFrozenBinding(binding, plan);
 
   const remainingMs = (await provisionCommandDeadline(plan)) - now;
   if (remainingMs < 1)
@@ -329,19 +346,49 @@ async function resolveHyperVRuntimeFromAgent(
           },
         }
       : {}),
-    runtime: await createHyperVRuntimeClient(
-      {
-        profile,
-        secrets: binding.secrets,
-        installationId: binding.installationId,
-        runtimeIdentityId: binding.runtimeIdentityId,
-        ...(attempt ? { expectedNativeRuntimeNamespaceId: namespace } : {}),
-        controllerEpoch: binding.controllerEpoch,
-        deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
-      },
+    runtime: await actionClient(
+      plan,
+      binding,
+      profile,
       transport,
+      attempt ? namespace : undefined,
     ),
   };
+}
+
+function assertFrozenBinding(
+  binding: HyperVRuntimeBinding,
+  plan: ProvisionPlan,
+) {
+  if (
+    binding.installationId !== plan.identity.installationId ||
+    binding.runtimeIdentityId !== plan.identity.runtimeIdentityId ||
+    binding.connectionRevisionId !== plan.identity.connectionRevisionId
+  )
+    throw new Error("HyperV Runtime Agent does not match the frozen plan");
+}
+
+function actionClient(
+  plan: ProvisionPlan,
+  binding: HyperVRuntimeBinding,
+  profile: ReturnType<typeof HyperVNodeRuntimeConfigSchema.parse>,
+  transport: RuntimeAgentJsonTransport | undefined,
+  expectedNativeRuntimeNamespaceId: string | undefined,
+) {
+  return createHyperVRuntimeClient(
+    {
+      profile,
+      secrets: binding.secrets,
+      installationId: binding.installationId,
+      runtimeIdentityId: binding.runtimeIdentityId,
+      ...(expectedNativeRuntimeNamespaceId
+        ? { expectedNativeRuntimeNamespaceId }
+        : {}),
+      controllerEpoch: binding.controllerEpoch,
+      deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
+    },
+    transport,
+  );
 }
 
 export function assertFactsMatchPlan(

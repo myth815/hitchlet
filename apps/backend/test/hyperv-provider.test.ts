@@ -5,6 +5,7 @@ import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
 import {
   hyperVGuestBootstrapReceiptSchema,
   hyperVRuntimeFactsRequestSchema,
+  hyperVRuntimeActionRequestSchema,
   type HyperVInspection,
   type HyperVRequest,
   type HyperVGuestBootstrapRequest,
@@ -219,6 +220,7 @@ function fixture(
           }
         : {}),
     })),
+    resolveProvisionInventory: vi.fn(async () => ({ ...binding, runtime })),
     resolveCleanupRuntime: vi.fn(async () => ({ ...binding, runtime })),
     accessMaterials: {
       getOrCreate: vi.fn(async () => ({ ...client, secretRef: "fixture" })),
@@ -341,6 +343,10 @@ it("projects a managed console only from an initialized Windows workspace", asyn
 it("journals the first Windows create using its already-confirmed absence", async () => {
   const f = fixture("windows", "tenant");
   const observation = await f.execution.inspect(f.plan);
+  expect(f.options.resolveProvisionInventory).toHaveBeenCalledExactlyOnceWith(
+    f.plan,
+  );
+  expect(f.options.resolveRuntime).not.toHaveBeenCalled();
   expect(observation.presence).toBe("absent");
   if (observation.presence !== "absent") throw Error("Expected absence");
   const journal = { ...f.journal, initialAbsence: observation.evidence };
@@ -383,6 +389,24 @@ it("reuses authenticated template proof only within the same Windows provision a
   }));
   let published = true;
   const exchangeJson = vi.fn(async (_path: string, payload: unknown) => {
+    if (_path === "/v1/hyperv/actions") {
+      const action = hyperVRuntimeActionRequestSchema.parse(payload);
+      expect(action.action.kind).toBe("inspect");
+      expect(action.expectedNativeRuntimeNamespaceId).toBe(
+        nativeRuntimeNamespaceId,
+      );
+      return {
+        requestNonce: action.requestNonce,
+        installationId: action.installationId,
+        runtimeIdentityId: action.runtimeIdentityId,
+        result: {
+          identity: plan.identity,
+          presence: "absent",
+          inventoryComplete: true,
+          bootstrapStatus: "not_implemented",
+        },
+      };
+    }
     const { requestNonce, installationId, runtimeIdentityId } =
       hyperVRuntimeFactsRequestSchema.parse(payload);
     return {
@@ -409,23 +433,32 @@ it("reuses authenticated template proof only within the same Windows provision a
       },
     };
   });
-  const resolver = createHyperVExecutionResolver(
-    {
-      vmProvision,
-      vmCleanup: async () => undefined,
-      hyperVGuestDockerCredential: async () => undefined,
-    },
-    {
-      get: async () => {
-        throw Error("Device transport owns authentication");
+  const { resolveRuntime: resolver, resolveProvisionInventory } =
+    createHyperVExecutionResolver(
+      {
+        vmProvision,
+        vmCleanup: async () => undefined,
+        hyperVGuestDockerCredential: async () => undefined,
       },
-    },
-    1,
-    Date.now,
-    { forRevision: async () => ({ exchangeJson }) },
-  );
-  expect(await resolver(plan)).toMatchObject({ template: runtime.template });
+      {
+        get: async () => {
+          throw Error("Device transport owns authentication");
+        },
+      },
+      1,
+      Date.now,
+      { forRevision: async () => ({ exchangeJson }) },
+    );
   published = false;
+  const inventory = await resolveProvisionInventory(plan);
+  expect(exchangeJson).not.toHaveBeenCalled();
+  expect(await inventory.runtime.inspect(plan.identity)).toMatchObject({
+    presence: "absent",
+  });
+  expect(exchangeJson).toHaveBeenCalledTimes(1);
+  await expect(resolver(plan, "ready")).rejects.toThrow(
+    "Hyper-V frozen export proof",
+  );
   await expect(resolver(plan, "create")).rejects.toThrow(
     "Hyper-V frozen export proof",
   );

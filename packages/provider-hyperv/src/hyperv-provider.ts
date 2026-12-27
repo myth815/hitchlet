@@ -87,6 +87,8 @@ export type ResolvedHyperVRuntime = Binding &
       privateKey: string;
     }>;
   }>;
+type ResolvedHyperVProvisionInventory = Binding &
+  Readonly<{ runtime: Pick<HyperVRuntimePort, "inspect"> }>;
 export type ResolvedHyperVCleanupRuntime = Binding &
   Readonly<{
     runtime: Pick<HyperVRuntimePort, "inspect" | "stop" | "destroy">;
@@ -108,6 +110,10 @@ export type HyperVExecutionProviderOptions = Readonly<{
     plan: ProvisionPlan,
     stage?: "create" | "ready",
   ): Promise<ResolvedHyperVRuntime>;
+  /** Read the exact allocation without loading template data for a mutation. */
+  resolveProvisionInventory(
+    plan: ProvisionPlan,
+  ): Promise<ResolvedHyperVProvisionInventory>;
   /** Caller verifies the exact durable cleanup Operation and effective credentials; no template/publish qualification needed. */
   resolveCleanupRuntime(
     plan: ProvisionPlan,
@@ -271,11 +277,20 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     let failureReason: Extract<Inspection, { presence: "unknown" }>["reason"] =
       "runtime_resolution_failed";
     try {
+      const provisionInventory =
+        plan.executionPhase !== "cleanup" &&
+        plan.executionPhase !== "observe" &&
+        plan.identity.purpose === "tenant" &&
+        plan.artifact.guestOS === "windows" &&
+        !plan.resources.toolDisk &&
+        !plan.projectDisk;
       const provisionRuntime =
-        plan.executionPhase === "cleanup"
+        plan.executionPhase === "cleanup" || provisionInventory
           ? undefined
           : await this.runtime(plan);
-      const resolved = provisionRuntime ?? (await this.cleanupRuntime(plan));
+      const resolved = provisionInventory
+        ? await this.provisionInventory(plan)
+        : (provisionRuntime ?? (await this.cleanupRuntime(plan)));
       failureReason = "native_inventory_failed";
       const journaled =
         plan.executionPhase === "cleanup"
@@ -348,7 +363,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           infrastructure: evidence,
         };
       }
-      if (plan.executionPhase === "observe") {
+      if (plan.executionPhase === "observe" && provisionRuntime) {
         if (
           plan.resources.toolDisk &&
           got.reason === "guest_tool_volume_unconfirmed"
@@ -399,7 +414,12 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         )
           throw Error("Hyper-V observed access facts changed");
         failureReason = "ssh_endpoint_failed";
-        const endpoint = await this.endpoint(plan, resolved, got.vm.id, host);
+        const endpoint = await this.endpoint(
+          plan,
+          provisionRuntime,
+          got.vm.id,
+          host,
+        );
         failureReason = "ssh_verification_failed";
         const probe = await this.options.ssh.verify({
           ...endpoint,
@@ -885,6 +905,12 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       profile: resolved.sshRelay,
       deadlineMs: await provisionCommandDeadline(plan),
     });
+  }
+  private async provisionInventory(plan: ProvisionPlan) {
+    assertPlan(plan);
+    const resolved = await this.options.resolveProvisionInventory(plan);
+    assertBinding(resolved, plan);
+    return resolved;
   }
   private async runtime(plan: ProvisionPlan, stage?: "create" | "ready") {
     assertPlan(plan);

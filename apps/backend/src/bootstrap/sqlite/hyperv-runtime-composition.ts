@@ -56,16 +56,17 @@ export function createHyperVExecutionComposition(
   const now = options.now ?? Date.now;
   const readiness = createHyperVReadinessPorts();
   const endpoints = new HyperVSshRelay(options.secrets, now);
+  const runtime = createHyperVExecutionResolver(
+    new SQLiteRuntimeBindings(options.storage),
+    options.secrets,
+    options.controllerEpoch,
+    now,
+    options.devices,
+  );
   const execution = new HyperVExecutionProvider({
-    resolveRuntime:
-      options.resolveRuntime ??
-      createHyperVExecutionResolver(
-        new SQLiteRuntimeBindings(options.storage),
-        options.secrets,
-        options.controllerEpoch,
-        now,
-        options.devices,
-      ),
+    resolveRuntime: options.resolveRuntime ?? runtime.resolveRuntime,
+    resolveProvisionInventory:
+      options.resolveRuntime ?? runtime.resolveProvisionInventory,
     resolveCleanupRuntime:
       options.resolveCleanupRuntime ??
       ((plan, authorization) =>
