@@ -324,9 +324,20 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     );
     if (method === "DELETE" && response.status === 404) return undefined;
     if (!response.ok) throw new Error("netbird_api_" + response.status);
-    return method === "DELETE" || response.status === 204
-      ? undefined
-      : response.json();
+    if (method === "DELETE" || response.status === 204) return undefined;
+    const payload: unknown = await response.json();
+    // NetBird 0.83.1 encodes an empty network resource list as JSON null.
+    if (
+      payload === null &&
+      method === "GET" &&
+      response.status === 200 &&
+      /^\/networks\/[^/]+\/resources$/u.test(path) &&
+      /^application\/json\s*(?:;|$)/iu.test(
+        response.headers.get("content-type") ?? "",
+      )
+    )
+      return [];
+    return payload;
   }
 }
 

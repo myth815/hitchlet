@@ -29,6 +29,8 @@ class NetBirdApiFixture {
   routers = new Map<string, Record<string, unknown>[]>();
   resources = new Map<string, Record<string, unknown>[]>();
   posts: string[] = [];
+  emptyList = (child: string) =>
+    Response.json(child === "resources" ? null : []);
 
   fetch: typeof fetch = async (url, input) => {
     const path = new URL(url instanceof Request ? url.url : String(url))
@@ -59,7 +61,10 @@ class NetBirdApiFixture {
     }
     const store = child === "routers" ? this.routers : this.resources;
     const rows = store.get(id) ?? [];
-    if (method === "GET") return Response.json(rows);
+    if (method === "GET")
+      return child && !rows.length
+        ? this.emptyList(child)
+        : Response.json(rows);
     if (method === "POST") {
       const saved = json();
       store.set(id, [...rows, saved]);
@@ -314,6 +319,48 @@ it("shares one network through the real Ticket endpoint, then removes only the r
   expect(
     (await s.request(s.consumer, "POST", "/v1/tickets", joined)).statusCode,
   ).toBe(404);
+});
+
+it("rejects uncertain resource lists before deleting the parent network", async () => {
+  const s = await scenario();
+  const { ticket } = await s.client.tickets.acquire({
+    ...linux,
+    network: { mode: "new", name: "Pair", lifetime: "while_in_use" },
+  });
+  const network = (await s.store.member(ticket.id))!.network;
+  const upstreamId = await s.gateway.ensureNetwork(network);
+  const owned = { ...network, upstreamId };
+
+  for (const response of [
+    Response.json(null, { status: 202 }),
+    new Response(null, { status: 204 }),
+    Response.json(null, { status: 500 }),
+    new Response("null"),
+    Response.json({}),
+    Response.json([{}]),
+  ]) {
+    s.api.emptyList = () => response;
+    await expect(s.gateway.removeNetwork(owned)).rejects.toThrow();
+    expect(s.api.networks.has(upstreamId)).toBe(true);
+  }
+
+  s.api.emptyList = () => Response.json(null);
+  await expect(
+    s.gateway.removeRoute(
+      { ...owned, attempted: ["member_" + ticket.id.replaceAll("-", "")] },
+      ticket.id,
+      "172.29.88.10",
+    ),
+  ).rejects.toThrow("netbird_route_create_outcome_unknown");
+
+  // A null router list cannot establish that the network is safe to delete.
+  s.api.routers.delete(upstreamId);
+  await expect(s.gateway.removeNetwork(owned)).rejects.toThrow();
+  expect(s.api.networks.has(upstreamId)).toBe(true);
+
+  s.api.emptyList = () => Response.json([]);
+  await s.gateway.removeNetwork(owned);
+  expect(s.api.networks.has(upstreamId)).toBe(false);
 });
 
 it("keeps a persistent network available after a never-provisioned member returns", async () => {
