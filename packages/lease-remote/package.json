@@ -19,7 +19,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@differentiableai/foundation": "file:../../vendor/foundation/29ef2cf6c4f2d5df2db36e5c0e5a58649b407a73/differentiableai-foundation-0.1.0.tgz",
+    "@differentiableai/foundation": "file:../../vendor/foundation/3a888ec5b031f458228a6d7bb3ef2a7afa9ca530/differentiableai-foundation-0.1.0.tgz",
     "@hitchlet/contracts": "workspace:*",
     "@hitchlet/identity": "workspace:*",
     "zod": "4.1.12",
