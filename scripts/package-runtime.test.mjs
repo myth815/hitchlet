@@ -26,6 +26,7 @@ test("assembles a dependency-closed Runtime candidate outside the workspace with
       "package.json",
     ]);
     assert.deepEqual((await readdir(join(out, "node_modules"))).sort(), [
+      "@differentiableai",
       "@hitchlet",
       "zod",
     ]);
@@ -35,9 +36,11 @@ test("assembles a dependency-closed Runtime candidate outside the workspace with
     for (const name of [
       "dist/hyperv-main.js",
       "dist/drivers/hyperv-local.ps1",
+      "dist/drivers/hyperv-guest-pwsh.ps1",
       "node_modules/@hitchlet/contracts/dist/internal.js",
       "node_modules/@hitchlet/runtime-client/dist/iptables-rules.js",
       "node_modules/@hitchlet/oci-client/dist/index.js",
+      "node_modules/@differentiableai/foundation/dist/index.js",
       "node_modules/zod/package.json",
     ]) {
       const data = await readFile(join(out, name));
