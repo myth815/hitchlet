@@ -8,25 +8,31 @@ import {
 } from "./format.js";
 import { decodePrepared, preparedHint, type SavedCommand } from "./prepared.js";
 
-export function LoginPanel({ loading }: { loading: boolean }) {
-  const login = new URL("/v1/auth/login", window.location.origin);
-  const returnTo = new URL(window.location.href);
-  returnTo.searchParams.delete("signIn");
-  login.searchParams.set(
-    "returnTo",
-    returnTo.pathname + returnTo.search + returnTo.hash,
-  );
-
+export function LoginPanel({
+  loading,
+  href,
+  error,
+  notice,
+}: {
+  loading: boolean;
+  href: string;
+  error: string;
+  notice: string;
+}) {
   return (
-    <section className="login-card">
+    <section className="login-card" aria-label="Hitchlet 登录">
       {loading ? (
-        <div className="skeleton">正在恢复会话…</div>
+        <p role="status">正在连接登录服务…</p>
       ) : (
         <>
-          <h2>登录 Hitchlet</h2>
-          <a className="primary-button" href={login.pathname + login.search}>
-            使用 Logto 登录
-          </a>
+          <h1>登录 Hitchlet</h1>
+          {error ? <p role="alert">{error}</p> : null}
+          {notice ? <p role="status">{notice}</p> : null}
+          <div>
+            <a className="primary-button login-action" href={href}>
+              {error ? "重试登录" : "继续登录"}
+            </a>
+          </div>
         </>
       )}
     </section>

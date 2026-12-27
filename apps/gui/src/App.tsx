@@ -14,11 +14,21 @@ import { EventUpdates } from "./EventUpdates.js";
 import { ConsoleShell } from "./ConsoleShell.js";
 import { ArtifactSourcesWorkspace } from "./ArtifactSourcesWorkspace.js";
 import { EnvironmentWorkspace, TopologyWorkspace } from "./Environments.js";
-import { followWorkspaceLink, workspaceHref } from "./workspace-route.js";
+import {
+  followWorkspaceLink,
+  workspaceHref,
+  type Navigate,
+} from "./workspace-route.js";
 
 type Health = Awaited<ReturnType<HitchletClient["health"]>>;
 
-export function App({ client: injected }: { client?: HitchletClient }) {
+export function App({
+  client: injected,
+  replaceSignIn,
+}: {
+  client?: HitchletClient;
+  replaceSignIn?: Navigate;
+}) {
   const [client] = React.useState(() => injected ?? makeClient());
   const navigation = useWorkspaceNavigation();
   const {
@@ -41,6 +51,8 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     principalRef,
     sessionEpoch,
     sessionReady,
+    signingIn,
+    loginHref,
     logoutStatus,
     logout,
     error,
@@ -48,7 +60,7 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     notice,
     setNotice,
     captureError,
-  } = useBrowserSession(client, replaceRoute, resetWorkspace);
+  } = useBrowserSession(client, replaceRoute, resetWorkspace, replaceSignIn);
   const {
     canManage,
     fullAdmin,
@@ -125,9 +137,8 @@ export function App({ client: injected }: { client?: HitchletClient }) {
 
   const remoteWorkbench =
     view === "remote" && !!principal && sessionReady && logoutStatus === "idle";
-  const viewTitle = !principal
-    ? "连接计算资源控制台"
-    : view === "remote"
+  const viewTitle =
+    view === "remote"
       ? "远程"
       : view === "acquire"
         ? "申请环境"
@@ -154,16 +165,21 @@ export function App({ client: injected }: { client?: HitchletClient }) {
     >
       <main
         className={
-          remoteWorkbench
-            ? "workbench-remote-page"
-            : view === "topology"
-              ? "workbench workbench-resource-page"
-              : view === "sources"
-                ? "workbench workbench-artifact-page"
-                : "workbench"
+          !principal
+            ? "workbench workbench-signin"
+            : remoteWorkbench
+              ? "workbench-remote-page"
+              : view === "topology"
+                ? "workbench workbench-resource-page"
+                : view === "sources"
+                  ? "workbench workbench-artifact-page"
+                  : "workbench"
         }
       >
-        {!remoteWorkbench && view !== "topology" && view !== "sources" ? (
+        {principal &&
+        !remoteWorkbench &&
+        view !== "topology" &&
+        view !== "sources" ? (
           <header className="workbench-header">
             <h1 className="workbench-title">{viewTitle}</h1>
             {principal && activePage === "environments" ? (
@@ -288,12 +304,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               : {})}
           />
         ) : null}
-        {!remoteWorkbench && notice ? (
+        {principal && !remoteWorkbench && notice ? (
           <div className="notice" role="status">
             {notice}
           </div>
         ) : null}
-        {!remoteWorkbench &&
+        {principal &&
+        !remoteWorkbench &&
         error &&
         error !== healthError &&
         error !== workspace.listError ? (
@@ -314,10 +331,13 @@ export function App({ client: injected }: { client?: HitchletClient }) {
               </>
             )}
           </section>
-        ) : !sessionReady ? (
-          <LoginPanel loading />
-        ) : !principal ? (
-          <LoginPanel loading={false} />
+        ) : !sessionReady || !principal ? (
+          <LoginPanel
+            loading={!sessionReady || signingIn}
+            href={loginHref}
+            error={error}
+            notice={notice}
+          />
         ) : (
           <>
             {!remoteWorkbench ? (
