@@ -309,6 +309,17 @@ it.skipIf(!supportsTartHost)(
       bootstrapStatus: "applied",
       bootstrapReceipt: receipt,
     });
+    const execCount = (await readEvents(root)).filter(
+      (event) => event.args[0] === "exec",
+    ).length;
+    expect(await resumed.bootstrapApply(identity, bootstrap!)).toMatchObject({
+      presence: "present",
+      bootstrapStatus: "applied",
+      bootstrapReceipt: receipt,
+    });
+    expect(
+      (await readEvents(root)).filter((event) => event.args[0] === "exec"),
+    ).toHaveLength(execCount);
     const cleanup = {
       ...identity,
       operationId: "cleanup-2",

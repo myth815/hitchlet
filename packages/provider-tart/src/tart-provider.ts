@@ -324,7 +324,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     const identity = tartIdentity(plan);
     assertInventory(plan, inventory, resolved);
 
-    let observed = tartInspectionSchema.parse(
+    const observed = tartInspectionSchema.parse(
       await resolved.runtime.inspect(identity),
     );
     assertInspectionOwner(observed, identity);
@@ -360,21 +360,11 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     );
     assertBootstrapReceipt(receipt, request, plan, this.now());
 
-    const persisted = tartInspectionSchema.parse(
-      await resolved.runtime.inspect(identity),
-    );
-    assertInspectionOwner(persisted, identity);
-    if (
-      persisted.presence !== "present" ||
-      persisted.bootstrapStatus !== "applied" ||
-      !persisted.bootstrapReceipt ||
-      !sameJson(persisted.bootstrapReceipt, receipt)
-    )
-      throw new Error("Tart bootstrap receipt readback is not verified");
-    assertVmObservation(persisted, plan, resolved);
+    // Runtime returns an inspection of the committed receipt and live VM.
+    assertVmObservation(bootstrapResult, plan, resolved);
 
     const ssh = await this.options.ssh.verify({
-      host: persisted.ipAddress!,
+      host: bootstrapResult.ipAddress!,
       port: 22,
       username: plan.access.account,
       privateKey: materials.privateKey,
@@ -410,8 +400,8 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       throw new Error("Tart VM changed during SSH readiness verification");
     assertVmObservation(finalInspection, plan, resolved);
     if (
-      finalInspection.vmName !== persisted.vmName ||
-      finalInspection.ipAddress !== persisted.ipAddress ||
+      finalInspection.vmName !== bootstrapResult.vmName ||
+      finalInspection.ipAddress !== bootstrapResult.ipAddress ||
       !sameJson(finalInspection.bootstrapReceipt, receipt)
     )
       throw new Error(

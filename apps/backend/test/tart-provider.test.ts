@@ -122,7 +122,7 @@ function removedNetworkReceipt(
   };
 }
 
-it("reuses the frozen Tart bootstrap after a worker renewal and guest apply failure", async () => {
+it("reuses the frozen Tart bootstrap after a worker renewal and lost apply response", async () => {
   const client = createEd25519Fixture();
   const host = createEd25519Fixture();
   let fakeNow = Date.now();
@@ -274,7 +274,9 @@ it("reuses the frozen Tart bootstrap after a worker renewal and guest apply fail
   const ownerKey = JSON.stringify(tartAllocationOwnerTuple(owner));
   const vmName = `hitchlet-${createHash("sha256").update(ownerKey).digest("hex").slice(0, 32)}`;
   let cloneCount = 0;
-  let guestApplyAttempts = 0;
+  let guestApplyCount = 0;
+  const readinessEvents: string[] = [];
+  let afterSsh: (() => void) | undefined;
   let bootstrapRequest: TartGuestBootstrapRequest | undefined;
   let currentNetwork: TartNetworkPlan | undefined;
   let cleanupReceipt: TartNetworkCleanupReceipt | undefined;
@@ -288,6 +290,7 @@ it("reuses the frozen Tart bootstrap after a worker renewal and guest apply fail
   };
   const runtime = {
     async inspect() {
+      readinessEvents.push("inspect");
       if (observation.presence === "present")
         observation = {
           ...observation,
@@ -304,6 +307,11 @@ it("reuses the frozen Tart bootstrap after a worker renewal and guest apply fail
       if (observation.presence === "absent") cloneCount += 1;
       currentNetwork = request.network;
       bootstrapRequest = request.bootstrap ?? bootstrapRequest;
+      if (
+        observation.presence === "present" &&
+        observation.bootstrapStatus === "applied"
+      )
+        return structuredClone(observation);
       observation = {
         presence: "present",
         identity: request.identity,
@@ -332,18 +340,14 @@ it("reuses the frozen Tart bootstrap after a worker renewal and guest apply fail
       identity: TartAllocationIdentity,
       request: TartGuestBootstrapRequest,
     ) {
+      readinessEvents.push("bootstrap");
       if (bootstrapRequest) expect(request).toEqual(bootstrapRequest);
       else bootstrapRequest = request;
       if (observation.presence !== "present")
         throw new Error("expected an owned Tart VM");
-      observation = {
-        ...observation,
-        bootstrapStatus: "pending",
-        bootstrapEvidenceExpiresAt: bootstrapRequest.networkEvidence.expiresAt,
-      };
-      guestApplyAttempts += 1;
-      if (guestApplyAttempts === 1)
-        throw new Error("synthetic guest hook failure");
+      if (observation.bootstrapStatus === "applied")
+        return structuredClone(observation);
+      guestApplyCount += 1;
       const receipt: TartGuestBootstrapReceipt = {
         status: "applied",
         identity,
@@ -364,11 +368,12 @@ it("reuses the frozen Tart bootstrap after a worker renewal and guest apply fail
         state: "running",
         resources: { cpus: 2, memoryMiB: 2048 },
         bootstrapStatus: "applied",
+        bootstrapEvidenceExpiresAt: request.networkEvidence.expiresAt,
         network: networkObservation(identity, currentNetwork, vmName, fakeNow),
         bootstrapReceipt: receipt,
         ipAddress: "192.0.2.44",
       };
-      return structuredClone(observation);
+      throw new Error("synthetic lost bootstrap response");
     },
     async revokeNetwork(
       identity: TartAllocationIdentity,
@@ -451,18 +456,22 @@ it("reuses the frozen Tart bootstrap after a worker renewal and guest apply fail
     },
     now: () => fakeNow,
     ssh: {
-      verify: async (input) => ({
-        authenticated: true,
-        username: input.username,
-        hostKeyFingerprint: sshHostKeyMatches
-          ? input.hostKeyFingerprint
-          : `SHA256:${"f".repeat(43)}`,
-        clientPublicKeyFingerprint: input.clientPublicKeyFingerprint,
-        guestOS: input.guestOS,
-        architecture: input.architecture,
-        scratchWritable: true,
-        observedScratchMiB: 640,
-      }),
+      verify: async (input) => {
+        readinessEvents.push("ssh");
+        afterSsh?.();
+        return {
+          authenticated: true,
+          username: input.username,
+          hostKeyFingerprint: sshHostKeyMatches
+            ? input.hostKeyFingerprint
+            : `SHA256:${"f".repeat(43)}`,
+          clientPublicKeyFingerprint: input.clientPublicKeyFingerprint,
+          guestOS: input.guestOS,
+          architecture: input.architecture,
+          scratchWritable: true,
+          observedScratchMiB: 640,
+        };
+      },
     },
   };
   const provider = new TartExecutionProvider(options);
@@ -516,9 +525,11 @@ it("reuses the frozen Tart bootstrap after a worker renewal and guest apply fail
   await provider.create(plan, journal);
   let inventory = await provider.inspect(plan);
   if (inventory.presence !== "present") throw new Error("expected present VM");
+  readinessEvents.length = 0;
   await expect(provider.ready(plan, inventory.evidence)).rejects.toThrow(
-    "synthetic guest hook failure",
+    "synthetic lost bootstrap response",
   );
+  expect(readinessEvents).toEqual(["inspect", "bootstrap"]);
 
   const ownedResources = await provider.create(plan, journal);
   expect(currentNetwork).toMatchObject({
@@ -535,11 +546,13 @@ it("reuses the frozen Tart bootstrap after a worker renewal and guest apply fail
   expect(
     observation.presence === "present" && observation.network.observedAt,
   ).not.toBe(firstObservedAt);
+  readinessEvents.length = 0;
   const receipt = await provider.ready(plan, inventory.evidence);
+  expect(readinessEvents).toEqual(["inspect", "bootstrap", "ssh", "inspect"]);
   expect(bootstrapRequest).toEqual(persistedBootstrap);
 
   expect(cloneCount).toBe(1);
-  expect(guestApplyAttempts).toBe(2);
+  expect(guestApplyCount).toBe(1);
   expect(bootstrapRequest?.nonce).toMatch(/^[A-Za-z0-9_-]{43}$/);
   expect(receipt.bootstrapComplete).toBe(true);
   expect(receipt.effectiveResources).toMatchObject({
@@ -553,6 +566,18 @@ it("reuses the frozen Tart bootstrap after a worker renewal and guest apply fail
     hostKeyFingerprint: host.fingerprint,
     clientPublicKeyFingerprint: client.fingerprint,
   });
+  const beforeSsh = observation;
+  afterSsh = () => {
+    if (observation.presence !== "present")
+      throw new Error("expected present VM");
+    observation = { ...observation, ipAddress: "192.0.2.45" };
+  };
+  await expect(provider.ready(plan, inventory.evidence)).rejects.toThrow(
+    "Tart VM readiness facts changed during SSH verification",
+  );
+  observation = beforeSsh;
+  afterSsh = undefined;
+
   const observePlan: ProvisionPlan = {
     ...plan,
     executionPhase: "observe",
