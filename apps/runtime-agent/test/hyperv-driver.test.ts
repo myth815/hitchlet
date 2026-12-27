@@ -26,6 +26,7 @@ import type {
   HyperVGuestBootstrapReceipt,
 } from "@hitchlet/contracts/internal";
 import { withCommandDeadline } from "../src/command-exec.js";
+import { windowsPowerShell } from "../src/windows-powershell.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -1591,7 +1592,7 @@ function Get-SmbShareAccess { param($Name); [pscustomobject]@{AccessControlType=
 & $env:FIXTURE_HYPERV
 `;
     const result = spawnSync(
-      process.platform === "win32" ? "powershell.exe" : "pwsh",
+      windowsPowerShell(),
       ["-NoProfile", "-NonInteractive", "-Command", harness],
       {
         input: JSON.stringify({
@@ -1625,7 +1626,7 @@ it("executes the native template import, interrupted slot swap, verified startup
     new URL("./fixtures/hyperv-template-lifecycle.ps1", import.meta.url),
   );
   const result = spawnSync(
-    process.platform === "win32" ? "powershell.exe" : "pwsh",
+    windowsPowerShell(),
     ["-NoProfile", "-NonInteractive", "-File", fixture, "-TestRoot", root],
     { encoding: "utf8", timeout: 30_000 },
   );
@@ -1640,7 +1641,7 @@ it("normalizes native RGB565 thumbnails with an optional verified length prefix"
     new URL("./fixtures/hyperv-thumbnail.ps1", import.meta.url),
   );
   const result = spawnSync(
-    process.platform === "win32" ? "powershell.exe" : "pwsh",
+    windowsPowerShell(),
     ["-NoProfile", "-NonInteractive", "-File", fixture],
     { encoding: "utf8", timeout: 10000 },
   );

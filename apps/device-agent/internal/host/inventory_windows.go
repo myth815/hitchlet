@@ -5,13 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 	"golang.org/x/sys/windows"
 )
 
-const windowsPowerShell = "powershell.exe"
-
 func readNativeInventory(ctx context.Context, facts *DeviceInventory) error {
-	result, err := commandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `
+	result, err := commandOutput(ctx, service.WindowsPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 $os = Get-CimInstance Win32_OperatingSystem

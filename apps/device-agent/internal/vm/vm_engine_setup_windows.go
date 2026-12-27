@@ -12,7 +12,6 @@ import (
 )
 
 const platformVMEngine = "hyperv"
-const windowsPowerShell = "powershell.exe"
 
 const hyperVFeatureFunctions = `
 $ErrorActionPreference = 'Stop'
@@ -103,7 +102,7 @@ if ($onWindowsServer) {
 `
 
 func windowsHyperVCommand(ctx context.Context, script string) (string, error) {
-	return service.CommandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+	return service.CommandOutput(ctx, service.WindowsPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
 }
 
 func preparePlatformVMEngine(ctx context.Context, directory string, request vmEngineSetup) (vmEngineSetupReceipt, error) {

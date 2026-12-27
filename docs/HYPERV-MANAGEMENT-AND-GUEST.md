@@ -2,6 +2,12 @@
 
 2026-11-04。本批是在已有内部 Hyper-V native/runtime/provider 上接通正常管理、发布和租客生命周期的源码交付。**所有新增 guest/VM 证据均为 Studio 上的受控替身，不是 Windows VM 实测。** Windows 宿主已按单独授权启用 Hyper-V、正常重启，Get-VM 可用；没有创建 guest，也没有发布真实可租 Hyper-V 能力。
 
+## Windows 管理解释器
+
+Windows 设备代理和 Hyper-V Runtime 使用 PowerShell 7 LTS。标准安装位于 `%ProgramFiles%\PowerShell\7\pwsh.exe`。由管理员安装到独立目录时，将 `HITCHLET_PWSH_PATH` 设为该服务进程可读的绝对路径。来宾使用标准安装位置，受管 Windows SSH 主机和 Windows 来宾的系统 `PATH` 须可找到 `pwsh.exe`，SSH 保留 Windows 原有的登录 shell。新的最小 Win11 母盘已按此布局制作，旧镜像须先补齐 PowerShell 7 再用于新版 Runtime。 [微软安装说明](https://learn.microsoft.com/en-us/powershell/scripting/install/installing-powershell-on-windows)
+
+PowerShell Direct 通过 Windows 的 VMBus 服务确认本次分配的来宾和管理员身份。Runtime 在该身份下启动来宾的 `pwsh.exe`，首次绑定、预热领取和交互账户配置共用这个入口。租约参数经来宾进程管道传递，现有 PowerShell Direct 会话和凭据生命周期保持适用。 [PowerShell Direct](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/user-guide/powershell-direct)
+
 ## 已有通用接口，不要求消费者选择宿主
 
 消费者沿用 `acquire`：`kind=vm`、`guestOs=windows`、`allowedArchitectures=[amd64]`、CPU/内存及已发布镜像版本。宿主 OS 与 guest OS 分开；provider、node、machine 不必由租客指定。内部 `registered` 组合增加 Hyper-V，显式 Docker/Tart 单后端设置不变，仍只匹配已登记、已资格通过的节点。没有新的插件框架。

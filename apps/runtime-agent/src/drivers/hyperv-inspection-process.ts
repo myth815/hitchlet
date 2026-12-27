@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 import type { HyperVNativeCommand } from "./hyperv.js";
+import { windowsPowerShell } from "../windows-powershell.js";
 
 export interface HyperVPowerShellProcess<Command> {
   read(command: Command, signal: AbortSignal): Promise<unknown>;
@@ -15,7 +16,7 @@ export type HyperVInspectionProcess = Pick<
 
 /** A fixed PowerShell program returns exactly one JSON line per native inspection. */
 export function startHyperVInspectionProcess(
-  binary = "powershell.exe",
+  binary = windowsPowerShell(),
   args = hyperVPowerShellProgram(
     new URL("./hyperv-inspect-worker.ps1", import.meta.url),
   ),

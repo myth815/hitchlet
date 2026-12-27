@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 import { currentCommandDeadlineMs } from "../command-exec.js";
+import { windowsPowerShell } from "../windows-powershell.js";
 
 export type HyperVStandbyLock = <T>(
   path: string,
@@ -18,7 +19,7 @@ export const withHyperVStandbyLock: HyperVStandbyLock = async (
   if (process.platform !== "win32")
     throw Error("Windows standby locks require Windows");
   const child = spawn(
-    "powershell.exe",
+    windowsPowerShell(),
     hyperVPowerShellProgram(
       new URL("./hyperv-standby-lock.ps1", import.meta.url),
     ),

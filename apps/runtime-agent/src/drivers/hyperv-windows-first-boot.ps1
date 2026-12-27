@@ -29,7 +29,7 @@ function New-GuestAnswer([string]$adminPassword, [string]$workspacePassword, [st
         <RunSynchronousCommand wcm:action="add">
           <Order>1</Order>
           <Description>Remove stale audit sign-in data from the generalized image</Description>
-          <Path>powershell.exe -NoProfile -NonInteractive -Command "Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name AutoLogonSID,DefaultPassword -ErrorAction SilentlyContinue"</Path>
+          <Path>pwsh.exe -NoProfile -NonInteractive -Command "Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name AutoLogonSID,DefaultPassword -ErrorAction SilentlyContinue"</Path>
         </RunSynchronousCommand>
       </RunSynchronous>
     </component>

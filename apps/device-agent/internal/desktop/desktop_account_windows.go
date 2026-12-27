@@ -15,6 +15,7 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 	"golang.org/x/sys/windows"
 )
 
@@ -38,7 +39,7 @@ func runManagedWindowsDesktop(ctx context.Context, request windowsDesktopRequest
 	for index, unit := range units {
 		binary.LittleEndian.PutUint16(program[2*index:], unit)
 	}
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(program))
+	cmd := exec.CommandContext(ctx, service.WindowsPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(program))
 	cmd.Stdin = strings.NewReader(string(input))
 	out, err := cmd.Output()
 	if err != nil {

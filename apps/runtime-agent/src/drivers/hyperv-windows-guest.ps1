@@ -56,7 +56,6 @@ function WriteState($state) {
     $temporary = Join-Path $root ('state-' + [Guid]::NewGuid().ToString() + '.tmp')
     $state | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $temporary -Encoding UTF8
     PrivateAcl $temporary $false
-    # Windows PowerShell 5.1 binds $null to an empty string for this .NET string argument.
     if (Test-Path -LiteralPath $stateFile) { [IO.File]::Replace($temporary,$stateFile,[NullString]::Value) }
     else { [IO.File]::Move($temporary,$stateFile) }
 }
@@ -96,7 +95,7 @@ function BindStandbyClientKey([string]$key) {
     }
 }
 function ConfigureSsh($state, [string]$key) {
-    & $keygen -t ed25519 -N '""' -f $hostKey -q | Out-Null
+    & $keygen -t ed25519 -N '' -f $hostKey -q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'guest_host_key_generation_failed' }
     PrivateAcl $hostKey $false
     [IO.File]::WriteAllText($authorized, (KeyFileText $key), [Text.Encoding]::ASCII)

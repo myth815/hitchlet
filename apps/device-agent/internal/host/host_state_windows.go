@@ -7,6 +7,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 	"golang.org/x/sys/windows"
 )
 
@@ -21,7 +22,7 @@ func systemBootID() string {
 	// A standalone profile command has no preceding device hello.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	bootedAt, err := commandOutput(ctx, windowsPowerShell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+	bootedAt, err := commandOutput(ctx, service.WindowsPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
 		"$ErrorActionPreference = 'Stop'; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')")
 	if err != nil || bootedAt == "" {
 		return ""

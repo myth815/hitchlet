@@ -14,6 +14,7 @@ import {
   hyperVPublicKeyFingerprint,
   type HyperVGuestBootstrapPort,
 } from "./hyperv-guest.js";
+import { windowsPowerShell } from "../windows-powershell.js";
 
 export type HyperVGuestCommand =
   | Readonly<{
@@ -155,7 +156,7 @@ export function createPowerShellDirectBootstrap(options: {
 export const runPowerShellDirectGuest: HyperVGuestRunner = (command) => {
   const file = new URL("./hyperv-powershell-direct.ps1", import.meta.url);
   return new Promise((resolve, reject) => {
-    const child = spawn("powershell.exe", hyperVPowerShellProgram(file), {
+    const child = spawn(windowsPowerShell(), hyperVPowerShellProgram(file), {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });

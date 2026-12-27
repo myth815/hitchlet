@@ -33,7 +33,7 @@ export function renderHostCleanupScript(
   return [
     "@echo off",
     'set "HITCHLET_CLEANUP_FILE=%~f0"',
-    "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"& ([ScriptBlock]::Create(([regex]::Split((Get-Content -Raw -Encoding UTF8 -LiteralPath $env:HITCHLET_CLEANUP_FILE),'(?m)^#HITCHLET-POWERSHELL\\r?\\n'))[1]))\"",
+    "pwsh.exe -NoLogo -NoProfile -NonInteractive -Command \"& ([ScriptBlock]::Create(([regex]::Split((Get-Content -Raw -Encoding UTF8 -LiteralPath $env:HITCHLET_CLEANUP_FILE),'(?m)^#HITCHLET-POWERSHELL\\r?\\n'))[1]))\"",
     "exit /b %errorlevel%",
     "#HITCHLET-POWERSHELL",
     windowsCleanupProgram(settings, controllerId, cleanupGrants),

@@ -17,6 +17,7 @@ import {
   type HyperVGuestRunner,
 } from "./hyperv-powershell-direct.js";
 import type { HyperVNativeCommand, HyperVNativeRunner } from "./hyperv.js";
+import { windowsPowerShell } from "../windows-powershell.js";
 
 type Command =
   | { phase: "prepare"; native: HyperVNativeCommand }
@@ -209,7 +210,7 @@ export class HyperVStandbyGuest {
 
 function startWorker(): Worker {
   return startHyperVPowerShellProcess(
-    "powershell.exe",
+    windowsPowerShell(),
     hyperVPowerShellProgram(
       new URL("./hyperv-standby-guest-worker.ps1", import.meta.url),
     ),
