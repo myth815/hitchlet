@@ -5,7 +5,6 @@ import type {
   HitchletClient,
   MachineEngineInstance,
 } from "@hitchlet/sdk";
-import { EngineStorageSettings } from "./EngineStorageSettings.js";
 import { HostSettingTabs } from "./HostSettingTabs.js";
 import { engineDeploymentIssues } from "./engine-deployment-issues.js";
 import { managementError, useManagementRead } from "./ManagementUI.js";
@@ -388,24 +387,23 @@ export function MachineEnginesPanel({
                       );
                     })}
                   </div>
-                  {!retiring &&
-                    storageScopes.map((node) => (
-                      <EngineStorageSettings
-                        key={node.runtimeId}
-                        storage={node.storage ?? null}
-                        provider={row.provider}
-                        disabled={!connected || !!busy}
-                        onSave={(change) =>
-                          run(node.id, () =>
-                            inventory.configureEngineStorage(
-                              node.id,
-                              change,
-                              crypto.randomUUID(),
-                            ),
-                          )
-                        }
-                      />
-                    ))}
+                  {!retiring && storageScopes.length ? (
+                    <ul
+                      aria-label="引擎存储状态"
+                      className="workbench-list muted"
+                    >
+                      {storageScopes.map((node) => (
+                        <li key={node.runtimeId}>
+                          {storageScopes.length > 1 ? node.name + " · " : null}
+                          {node.storage
+                            ? node.storage.path
+                            : node.storage === null
+                              ? "存储未配置"
+                              : "存储状态未知"}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
                 </li>
               );
             })}

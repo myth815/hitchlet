@@ -29,6 +29,7 @@ import {
   LeaseRemoteSessions,
 } from "./DeviceRemoteDesktop.js";
 import { EngineRetirementPanel } from "./EngineRetirementPanel.js";
+import { EngineStoragePanel } from "./EngineStoragePanel.js";
 import {
   admissionLabels,
   placementLabel,
@@ -162,6 +163,8 @@ export function TopologyResourceInspector({
       ? sourceRead.data
       : null;
   const isSelectedEngine = selection?.kind === "node";
+  const storageBlocked =
+    node?.disabledReasons.includes("engine_storage_unconfigured") ?? false;
   const containerTicketId =
     allocation?.provider === "docker" &&
     allocation.environmentType === "container"
@@ -342,6 +345,7 @@ export function TopologyResourceInspector({
                               {placementLabel({
                                 ...node,
                                 hostEnabled: machine.admission === "enabled",
+                                storageBlocked,
                               })}
                             </dd>
                           </div>
@@ -523,6 +527,17 @@ export function TopologyResourceInspector({
                   </dl>
                 ) : null}
                 {engineEnvironmentLinks()}
+                {isSelectedEngine && node && engine ? (
+                  <EngineStoragePanel
+                    client={client}
+                    machineId={machine.machineId}
+                    nodeId={node.id}
+                    canWrite={canWrite}
+                    connected={connected}
+                    onChange={refreshTopology}
+                    onUnauthorized={onUnauthorized}
+                  />
+                ) : null}
                 {isSelectedEngine && node && engine
                   ? nodeActions?.(node.id, refreshTopology, connected, {
                       kind: engine.kind,
@@ -534,6 +549,7 @@ export function TopologyResourceInspector({
                       ),
                       hostEnabled: machine.admission === "enabled",
                       canAdmit: node.canAdmit,
+                      storageBlocked,
                     })
                   : null}
                 {canWrite &&

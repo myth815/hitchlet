@@ -2203,3 +2203,154 @@ it("rejects environment details addressed to another node", async () => {
   expect(view.textContent).not.toContain("打开环境详情");
   expect(view.querySelector(".workbench-detail h2")?.textContent).toBe("容器");
 });
+
+it.each(["docker", "hyperv"] as const)(
+  "configures the exact %s engine from its topology configuration tab",
+  async (provider) => {
+    const host = resource("machine", machineId, "Host", null);
+    const pool = resource("pool", childPoolId, "Capacity pool", host.key);
+    const engine: TreeEntry = {
+      ...resource("node", runtimeId, provider, pool.key),
+      runtime:
+        provider === "docker"
+          ? { kind: "docker-engine", provider, connection: "verified" }
+          : {
+              kind: "virtual-machine-engine",
+              provider,
+              connection: "verified",
+            },
+    };
+    const machine = machineView([host, pool, engine], {
+      nodes: [
+        {
+          id: runtimeId,
+          name: provider,
+          admission: "draining",
+          observedHealth: "healthy",
+          poolId: childPoolId,
+          parentAllocationId: null,
+          dependencies: [host.key, pool.key],
+          version: 1,
+          canAdmit: false,
+          disabledReasons: ["engine_storage_unconfigured"],
+          available: resources,
+        },
+      ],
+    });
+    const client = new HitchletClient(window.location.origin, {
+      auth: { kind: "cookie", csrfToken: () => "" },
+      fetch: async () => new Response(null, { status: 503 }),
+    });
+    const machines = vi
+      .spyOn(client.admin, "machines")
+      .mockResolvedValue([machine]);
+    vi.spyOn(client.admin.inventory, "cloudAccounts").mockResolvedValue({
+      credentialsAvailable: true,
+      accounts: [],
+      providers: [],
+    });
+    vi.spyOn(client.admin.inventory, "hostRetirements").mockResolvedValue([]);
+    const otherId = tenantA;
+    const read = vi
+      .spyOn(client.admin.inventory, "machineEngines")
+      .mockResolvedValue({
+        installOptions: [],
+        docker: { operation: null },
+        vm: { operation: null },
+        instances: [
+          {
+            id: "registered-engine",
+            provider,
+            name: provider,
+            version: null,
+            nativeId: null,
+            state: "managed",
+            scope: "runtime",
+            canAdopt: false,
+            canUninstall: false,
+            nodes: [
+              {
+                id: otherId,
+                name: "Sibling scope",
+                active: true,
+                runtimeId: tenantB,
+                storage: { kind: "local", path: "/other", revisionId: tenantB },
+              },
+              {
+                id: runtimeId,
+                name: provider,
+                active: true,
+                runtimeId,
+                storage: null,
+              },
+            ],
+            retirement: null,
+          },
+        ],
+      });
+    const receipt = {
+      kind: "nas" as const,
+      path: provider === "hyperv" ? "E:\\Hitchlet" : "/mnt/hitchlet",
+      revisionId: tenantB,
+    };
+    const save = vi
+      .spyOn(client.admin.inventory, "configureEngineStorage")
+      .mockResolvedValue(receipt);
+    window.history.replaceState(
+      null,
+      "",
+      "/environments?resource=node:" + runtimeId,
+    );
+    const nodeActions = vi.fn(() => null);
+    const unauthorized = vi.fn();
+    const view = await mount(
+      <TopologyWorkspace
+        client={client}
+        route={workspaceRoute(window.location)}
+        navigate={vi.fn()}
+        connection="connected"
+        canWrite
+        refreshRevision={0}
+        onUnauthorized={unauthorized}
+        nodeActions={nodeActions}
+      />,
+    );
+    const config = [
+      ...view.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    ].find((button) => button.textContent === "配置")!;
+    await act(async () => config.click());
+    expect(read).toHaveBeenCalledExactlyOnceWith(machineId);
+    expect(nodeActions).toHaveBeenCalledWith(
+      runtimeId,
+      expect.any(Function),
+      true,
+      expect.objectContaining({ storageBlocked: true }),
+    );
+    const section = view.querySelector('[aria-label="引擎存储"]')!;
+    expect(section.textContent).toContain("存储未配置");
+    expect(section.textContent).not.toContain("/other");
+
+    await act(async () => section.querySelector("button")!.click());
+    const type = section.querySelector("select")!;
+    const directory = section.querySelector("input")!;
+    await act(async () => {
+      type.value = receipt.kind;
+      type.dispatchEvent(new Event("change", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!.call(directory, receipt.path);
+      directory.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () =>
+      section.querySelector<HTMLButtonElement>('[type="submit"]')!.click(),
+    );
+    expect(save).toHaveBeenCalledExactlyOnceWith(
+      runtimeId,
+      { kind: receipt.kind, path: receipt.path, expectedRevisionId: null },
+      expect.any(String),
+    );
+    expect(section.textContent).toContain(receipt.path);
+    expect(machines).toHaveBeenCalledTimes(2);
+  },
+);

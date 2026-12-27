@@ -11,11 +11,13 @@ export function EngineStorageSettings({
   storage,
   provider,
   disabled,
+  readOnly = false,
   onSave,
 }: {
   storage: Storage | null;
   provider: MachineEngineInstance["provider"];
   disabled: boolean;
+  readOnly?: boolean;
   onSave: (change: Change) => Promise<boolean>;
 }) {
   const id = useId();
@@ -36,7 +38,7 @@ export function EngineStorageSettings({
     <div className="workbench-section">
       <div className="workbench-toolbar">
         <span>{storage ? storage.path : "存储未配置"}</span>
-        {!editing ? (
+        {!readOnly && !editing ? (
           <button
             type="button"
             className="secondary-button"
@@ -47,7 +49,7 @@ export function EngineStorageSettings({
           </button>
         ) : null}
       </div>
-      {editing ? (
+      {!readOnly && editing ? (
         <form
           onSubmit={(event) => {
             event.preventDefault();

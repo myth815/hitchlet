@@ -8,6 +8,7 @@ export type FocusedNode = {
   status: string;
   hostEnabled: boolean;
   canAdmit: boolean;
+  storageBlocked?: boolean;
   observedHealth: string;
 };
 
@@ -21,8 +22,13 @@ export function placementLabel({
   canAdmit,
   hostEnabled,
   observedHealth,
-}: Pick<FocusedNode, "canAdmit" | "hostEnabled" | "observedHealth">) {
+  storageBlocked,
+}: Pick<
+  FocusedNode,
+  "canAdmit" | "hostEnabled" | "observedHealth" | "storageBlocked"
+>) {
   if (canAdmit) return "可接单";
+  if (storageBlocked) return "存储未配置";
   if (!hostEnabled) return "设备已暂停接单";
   if (observedHealth === "unknown") return "等待能力验证";
   if (observedHealth !== "healthy") return "引擎状态异常";
@@ -71,6 +77,7 @@ export function DailyNodeActions({
     );
   const blocked = disabled || !!snapshot.error;
   const pause = node?.admission === "enabled";
+  const storageBlocked = !pause && focused?.storageBlocked === true;
   const actionLabel = pause
     ? "暂停接单"
     : node?.admission === "disabled"
@@ -106,7 +113,8 @@ export function DailyNodeActions({
   }
 
   async function updateAdmission() {
-    if (!node || !reason.trim() || blocked || !canEnable) return;
+    if (!node || !reason.trim() || blocked || !canEnable || storageBlocked)
+      return;
     const ok = await action(actionLabel + " " + node.id, (key) =>
       client.admin.management.admission(
         "nodes",
@@ -168,7 +176,19 @@ export function DailyNodeActions({
               ) : null}
             </dl>
           ) : null}
-          {installation.error && lookupInstallation ? (
+          {storageBlocked ? (
+            <div className="workbench-toolbar">
+              <button
+                className="secondary-button"
+                type="button"
+                title="存储未配置"
+                disabled
+              >
+                {actionLabel}
+              </button>
+              <span className="muted">存储未配置</span>
+            </div>
+          ) : installation.error && lookupInstallation ? (
             <p role="alert">{installation.error}</p>
           ) : !canEnable ? (
             <p className="muted">完成引擎能力验证后可接单。</p>
