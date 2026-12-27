@@ -665,6 +665,51 @@
   box-shadow: var(--shadow-float);
 }
 
+.hitchlet-console .workbench-signin {
+  display: grid;
+  place-items: center;
+  min-inline-size: 0;
+  min-block-size: 100dvh;
+  padding: clamp(14px, 4vw, 40px);
+}
+
+.hitchlet-console .workbench-signin .login-card {
+  display: grid;
+  gap: 16px;
+  box-sizing: border-box;
+  inline-size: min(100%, 26rem);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.hitchlet-console .login-card :is(h1, p) {
+  margin: 0;
+}
+
+.hitchlet-console .login-card h1 {
+  font-size: 20px;
+  line-height: 1.35;
+}
+
+.hitchlet-console .login-card p {
+  color: var(--muted);
+}
+
+.hitchlet-console .login-card [role="alert"] {
+  color: var(--danger);
+}
+
+.hitchlet-console .login-card .login-action {
+  display: inline-flex;
+  min-block-size: 44px;
+  align-items: center;
+  justify-content: center;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-contrast);
+  text-decoration: none;
+}
+
 .hitchlet-console
   :is(
     .admin-section,

@@ -614,13 +614,17 @@ function harness(
 }
 
 const roots: Root[] = [];
-async function mount(client: HitchletClient, href = "/tickets") {
+async function mount(
+  client: HitchletClient,
+  href = "/tickets",
+  replaceSignIn = vi.fn(),
+) {
   window.history.replaceState(null, "", href);
   const element = document.createElement("div");
   const root = createRoot(element);
   roots.push(root);
   await act(async () => {
-    root.render(<App client={client} />);
+    root.render(<App client={client} replaceSignIn={replaceSignIn} />);
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   return element;
@@ -680,9 +684,9 @@ describe("consumer console", () => {
     const root = createRoot(element);
     roots.push(root);
     await act(async () => {
-      root.render(<LoginPanel loading />);
+      root.render(<LoginPanel loading href="" error="" notice="" />);
     });
-    expect(element.textContent).toContain("正在恢复会话");
+    expect(element.textContent).toContain("正在连接登录服务");
     expect(element.textContent).not.toContain("连接不可用");
     expect(element.textContent).not.toContain("还没有环境");
     expect(element.querySelector("input")).toBeNull();
@@ -1649,12 +1653,14 @@ describe("consumer console", () => {
     );
   });
 
-  it("links to Logto, restores the app session and redirects after a 401", async () => {
+  it("opens Logto once, restores the app session and offers a retry after a later 401", async () => {
     const h = harness();
-    const element = await mount(h.client);
-    expect(element.querySelector(".login-card a")?.getAttribute("href")).toBe(
+    const replaceSignIn = vi.fn();
+    const element = await mount(h.client, "/tickets", replaceSignIn);
+    expect(replaceSignIn).toHaveBeenCalledExactlyOnceWith(
       "/v1/auth/login?returnTo=%2Ftickets",
     );
+    expect(element.querySelector(".login-card a")).toBeNull();
     expect(element.querySelector("input[type=password]")).toBeNull();
     await h.completeLogin();
     expect(element.textContent).toContain("consumer · 00000000");
@@ -1665,16 +1671,31 @@ describe("consumer console", () => {
     await act(async () => {
       oldRoot.unmount();
     });
-    const refreshed = await mount(h.client);
+    const refreshed = await mount(h.client, "/tickets", replaceSignIn);
     expect(refreshed.textContent).toContain("consumer · 00000000");
     h.expire();
     await click(refreshed, "刷新列表");
     expect(refreshed.textContent).toContain("登录 Hitchlet");
+    expect(replaceSignIn).toHaveBeenCalledTimes(1);
     expect(
       h.calls.filter(
         (item) => item.url === "/v1/tickets" && item.method === "POST",
       ),
     ).toHaveLength(0);
+  });
+
+  it("preserves the original destination after an unsuccessful sign-in without redirecting again", async () => {
+    const h = harness();
+    const replaceSignIn = vi.fn();
+    const target = "/tickets?view=acquire#requirements";
+    await mount(h.client, target, replaceSignIn);
+    const failed = await mount(h.client, "/?signIn=forbidden", replaceSignIn);
+    expect(failed.textContent).toContain("此账号未关联 Hitchlet 用户");
+    const href = failed.querySelector(".login-action")?.getAttribute("href");
+    expect(
+      new URL(href!, window.location.origin).searchParams.get("returnTo"),
+    ).toBe(target);
+    expect(replaceSignIn).toHaveBeenCalledTimes(1);
   });
 
   it("saves a prepared acquire command before the first POST and submits once", async () => {

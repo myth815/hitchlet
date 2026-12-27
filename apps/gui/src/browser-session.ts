@@ -20,6 +20,39 @@ function csrfCookie() {
 }
 
 const logoutPendingKey = "hitchlet.session.logout.pending";
+const signInTargetKey = "hitchlet.session.signin.target";
+
+function signInTarget() {
+  const current = new URL(window.location.href);
+  const recovering = current.searchParams.has("signIn");
+  current.searchParams.delete("signIn");
+  if (recovering) {
+    try {
+      const original = window.sessionStorage.getItem(signInTargetKey);
+      if (original) return original;
+    } catch {
+      // An explicit retry still works when browser storage is disabled.
+    }
+  }
+  return current.pathname + current.search + current.hash;
+}
+
+function beginSignIn(target: string, replace: Navigate): boolean {
+  if (new URL(window.location.href).searchParams.has("signIn")) return false;
+  try {
+    if (window.sessionStorage.getItem(signInTargetKey) !== null) return false;
+    window.sessionStorage.setItem(signInTargetKey, target);
+  } catch {
+    // Automatic navigation needs a guard that survives the round trip.
+    return false;
+  }
+  replace(signInHref(target));
+  return true;
+}
+
+function signInHref(target: string) {
+  return "/v1/auth/login?" + new URLSearchParams({ returnTo: target });
+}
 
 /** Reads which account requested a logout that has not been confirmed. */
 function readLogoutPending(): string | null {
@@ -75,16 +108,19 @@ export function errorText(error: unknown) {
  * @param client - Same-origin client with cookie authentication.
  * @param replaceRoute - Replace the current browser history entry.
  * @param resetWorkspace - Drop state belonging to the previous principal.
+ * @param replaceSignIn - Replace the current document with the same-origin login entry.
  * @returns Session identity, lifecycle commands and current feedback.
  */
 export function useBrowserSession(
   client: HitchletClient,
   replaceRoute: Navigate,
   resetWorkspace: () => void,
+  replaceSignIn: Navigate = replaceWithSignIn,
 ) {
   const [principal, setPrincipal] =
     React.useState<AuthenticatedPrincipal | null>(null);
   const [sessionReady, setSessionReady] = React.useState(false);
+  const [signingIn, setSigningIn] = React.useState(false);
   const logoutOwner = React.useRef(readLogoutPending());
   const [logoutStatus, setLogoutStatus] = React.useState<
     "idle" | "pending" | "unconfirmed"
@@ -93,7 +129,11 @@ export function useBrowserSession(
   logoutStatusRef.current = logoutStatus;
   const authRequest = React.useRef<"logout" | null>(null);
   const sessionCookie = React.useRef<string | null>(null);
-  const [notice, setNotice] = React.useState("");
+  const [notice, setNotice] = React.useState(() =>
+    new URL(window.location.href).searchParams.get("signIn") === "signed-out"
+      ? "已退出会话。"
+      : "",
+  );
   const [error, setError] = React.useState(() => {
     const status = new URL(window.location.href).searchParams.get("signIn");
     if (status === "forbidden") return "此账号未关联 Hitchlet 用户。";
@@ -145,17 +185,32 @@ export function useBrowserSession(
       const epoch = sessionEpoch.current;
       try {
         const authenticated = await client.session.me();
-        if (active && epoch === sessionEpoch.current && marker === csrfCookie())
+        if (
+          active &&
+          epoch === sessionEpoch.current &&
+          marker === csrfCookie()
+        ) {
+          try {
+            window.sessionStorage.removeItem(signInTargetKey);
+          } catch {
+            // Session identity comes from the Controller, even without storage.
+          }
+          setSigningIn(false);
           setPrincipal(authenticated);
+        }
       } catch (error) {
         if (
           active &&
           epoch === sessionEpoch.current &&
-          marker === csrfCookie() &&
-          !(error instanceof ComputeClientError && error.statusCode === 401)
+          marker === csrfCookie()
         ) {
-          sessionCookie.current = null;
-          setError(errorText(error));
+          if (error instanceof ComputeClientError && error.statusCode === 401) {
+            if (initial && beginSignIn(signInTarget(), replaceSignIn))
+              setSigningIn(true);
+          } else {
+            sessionCookie.current = null;
+            setError(errorText(error));
+          }
         }
       } finally {
         if (active && epoch === sessionEpoch.current) {
@@ -171,13 +226,18 @@ export function useBrowserSession(
 
     void restoreSession(true);
     window.addEventListener("focus", syncSharedSession);
-    window.addEventListener("pageshow", syncSharedSession);
+    function restorePage(event: PageTransitionEvent): void {
+      if (event.persisted) setSigningIn(false);
+      syncSharedSession();
+    }
+
+    window.addEventListener("pageshow", restorePage);
     return () => {
       active = false;
       window.removeEventListener("focus", syncSharedSession);
-      window.removeEventListener("pageshow", syncSharedSession);
+      window.removeEventListener("pageshow", restorePage);
     };
-  }, [client, clearSession, replaceRoute]);
+  }, [client, clearSession, replaceRoute, replaceSignIn]);
 
   async function logout(): Promise<void> {
     if (authRequest.current) return;
@@ -223,6 +283,7 @@ export function useBrowserSession(
       setPrincipal(replacement);
       setNotice("浏览器已切换账号，已加载当前会话。");
     } else {
+      replaceRoute("/?signIn=signed-out");
       setNotice("已退出会话。现有 Ticket 和租约不会因此自动取消或释放。");
     }
   }
@@ -232,6 +293,8 @@ export function useBrowserSession(
     principalRef,
     sessionEpoch,
     sessionReady,
+    signingIn,
+    loginHref: signInHref(signInTarget()),
     logoutStatus,
     logout,
     error,
@@ -240,4 +303,8 @@ export function useBrowserSession(
     setNotice,
     captureError,
   };
+}
+
+function replaceWithSignIn(href: string): void {
+  window.location.replace(href);
 }
