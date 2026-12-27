@@ -1,6 +1,6 @@
 # Hyper-V 与 PowerShell 演进
 
-Windows 管理脚本统一为 PowerShell 7 LTS。设备代理、Runtime 原生操作、来宾初始化、SSH 交付和运维命令使用同一个解释器。最小 Win11 母盘固定 7.6.11，包含微软签名的 x64 程序，并把安装目录加入来宾系统 `PATH`。Windows 随系统提供的组件由 Windows 自身维护。 [当前部署入口](HYPERV-MANAGEMENT-AND-GUEST.md#windows-管理解释器) · [PowerShell 7.6.11 发布包](https://github.com/PowerShell/PowerShell/releases/tag/v7.6.11)
+Windows 管理脚本统一为 PowerShell 7.6 LTS。设备代理、Runtime 原生操作、来宾初始化、SSH 交付和运维命令使用同一个解释器。最小 Win11 母盘固定 7.6.11，包含微软签名的 x64 程序，并把安装目录加入来宾系统 `PATH`。Windows 随系统提供的组件由 Windows 自身维护。 [当前部署入口](HYPERV-MANAGEMENT-AND-GUEST.md#windows-管理解释器) · [PowerShell 7.6.11 发布包](https://github.com/PowerShell/PowerShell/releases/tag/v7.6.11)
 
 ## 实测与 5 秒探索结论
 
