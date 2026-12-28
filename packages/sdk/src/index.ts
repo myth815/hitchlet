@@ -270,6 +270,7 @@ export {
   parsePlugScanSubnets,
 } from "./inventory.js";
 
+export { deviceServicePort } from "@hitchlet/contracts/admin";
 export type {
   DeviceSshEnrollment,
   DeviceSshEnrollmentResult,

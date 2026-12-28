@@ -7,7 +7,7 @@ import { deviceKeyBinding, type DeviceAuthority } from "./authority.js";
  * binding and address reach enrollment. */
 export function sshDeployment(options: {
   directory: string | undefined;
-  authority: (() => Promise<DeviceAuthority>) | undefined;
+  authority: () => Promise<DeviceAuthority>;
   installationId: () => Promise<string>;
   allowFirstUse: boolean;
 }) {
@@ -15,8 +15,6 @@ export function sshDeployment(options: {
   return async (input: DeviceSshEnrollment) => {
     if (!directory)
       return { status: "failed" as const, stage: "upload" as const };
-    if (!authority)
-      return { status: "failed" as const, stage: "install" as const };
     return deployDevice(
       input,
       await options.installationId(),

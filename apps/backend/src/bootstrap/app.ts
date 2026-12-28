@@ -22,6 +22,7 @@ import { DeviceConnections } from "@hitchlet/device-session";
 import { FileDeviceTargets } from "../entrypoints/device-channel/target-file.js";
 import { followDeviceTarget } from "../entrypoints/device-channel/dial-target.js";
 import { sshDeployment } from "../entrypoints/device-channel/ssh-deployment.js";
+import { LocalSecretStore } from "./local-secret-store.js";
 import { DeviceAuthority } from "../entrypoints/device-channel/authority.js";
 import { registerManagementListener } from "../entrypoints/device-channel/management-listener.js";
 import { registerDeviceChannelRoutes } from "../entrypoints/http/device-channel-routes.js";
@@ -193,8 +194,10 @@ export function registerControllerRoutes(
     (await addressStore.controllerOrigin()) ?? enrollmentOrigin;
   const installationId = runtime.devices.installationId;
   const secrets = runtime.secrets;
-  const getAuthority =
-    secrets && DeviceAuthority.forInstallation(installationId, secrets);
+  const getAuthority = DeviceAuthority.forInstallation(
+    installationId,
+    async () => secrets ?? LocalSecretStore.forDevices(config.DATA_DIR),
+  );
   const retirementStore = runtime.devices.retirements;
   const retirement = runtime.secrets
     ? new HostRetirementService(
@@ -218,7 +221,7 @@ export function registerControllerRoutes(
   registerHostEnrollmentRoutes(app, {
     requireAdmin,
     deviceEnabled: Boolean(config.HITCHLET_DEVICE_BIN_DIR),
-    managed: Boolean(config.HITCHLET_DEVICE_MANAGEMENT_ORIGIN && getAuthority),
+    insecureWs: config.HITCHLET_DEVICE_INSECURE_WS,
     controllerOrigin,
     retirement,
     installationId,
@@ -285,9 +288,9 @@ export function registerControllerRoutes(
   app.addHook("preClose", () => connections.close());
   const allowFirstEnrollment = (identity: string) =>
     Boolean(config.HITCHLET_DEVICE_BIN_DIR && !connections.hasTarget(identity));
-  if (config.HITCHLET_DEVICE_MANAGEMENT_ORIGIN && getAuthority) {
+  if (config.HITCHLET_DEVICE_BIN_DIR && !config.HITCHLET_DEVICE_INSECURE_WS) {
     registerManagementListener(app, {
-      origin: config.HITCHLET_DEVICE_MANAGEMENT_ORIGIN,
+      controllerOrigin,
       host: config.HOST,
       authority: getAuthority,
       session: runtime.devices.session,
@@ -324,7 +327,7 @@ export function registerControllerRoutes(
         connections,
         find: (identity) => enrollmentStore.find(identity, "device"),
       }),
-    managed: Boolean(config.HITCHLET_DEVICE_MANAGEMENT_ORIGIN),
+    insecureWs: config.HITCHLET_DEVICE_INSECURE_WS,
     selfEnrollment: Boolean(
       config.HITCHLET_DEVICE_BIN_DIR || config.HITCHLET_DEVICE_TARGETS_FILE,
     ),

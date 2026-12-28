@@ -1,9 +1,9 @@
 import { createServer } from "node:https";
-import { isIP } from "node:net";
 import { type TLSSocket } from "node:tls";
 import type { FastifyInstance } from "fastify";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
+import { deviceServicePort } from "@hitchlet/contracts/admin";
 import type { DeviceSessionPorts } from "@hitchlet/device-session";
 import { DeviceCertificateRequestSchema } from "@hitchlet/contracts/internal";
 import {
@@ -18,7 +18,7 @@ import { bindDeviceControl } from "./control.js";
 export function registerManagementListener(
   app: FastifyInstance,
   options: {
-    origin: string;
+    controllerOrigin: () => Promise<string | undefined>;
     host: string;
     authority: () => Promise<DeviceAuthority>;
     session: DeviceSessionPorts;
@@ -28,8 +28,6 @@ export function registerManagementListener(
     connected: (identity: string) => void | (() => void);
   },
 ): void {
-  const origin = new URL(options.origin);
-  const hostname = origin.hostname.replace(/^\[|\]$/g, "");
   const streams = new WebSocketServer({
     noServer: true,
     maxPayload: 1024 * 1024,
@@ -37,6 +35,33 @@ export function registerManagementListener(
   });
   let renewal: NodeJS.Timeout | undefined;
   let server: ReturnType<typeof createServer> | undefined;
+  let starting: Promise<void> | undefined;
+  let hostname: string | undefined;
+  let managementOrigin: string | undefined;
+  const endpoint = async () => {
+    const root = await options.controllerOrigin();
+    if (!root) return;
+    const url = new URL(root);
+    url.protocol = "https:";
+    url.port = String(deviceServicePort);
+    const name = url.hostname.replace(/^\[|\]$/g, "");
+    // The external HTTPS origin can be set after startup. The same listener
+    // serves subsequent registrations, including a change of root hostname.
+    if (!starting && !server?.listening) {
+      starting = listen(name).finally(() => {
+        starting = undefined;
+      });
+    }
+    await starting;
+    if (hostname !== name) {
+      const issuer = await options.authority();
+      const tls = await issuer.controller(name);
+      server!.setSecureContext(tls);
+      hostname = name;
+    }
+    managementOrigin = url.origin;
+    return managementOrigin;
+  };
   app.post("/join/device/enroll", async (request, reply) => {
     const input = DeviceCertificateRequestSchema.safeParse(request.body);
     if (!input.success) return reply.code(400).send();
@@ -46,13 +71,19 @@ export function registerManagementListener(
     const binding = managedDeviceHash(deviceKeyBinding(material.certificate));
     if (!(await options.allowEnrollment(input.data.identity, binding)))
       return reply.code(403).send();
+    const address = await endpoint();
+    if (!address) return reply.code(503).send();
     return reply
       .header("Cache-Control", "no-store")
-      .send({ ...material, managementOrigin: origin.origin });
+      .send({ ...material, managementOrigin: address });
   });
-  app.addHook("onReady", async () => {
+  app.addHook("onListen", async () => {
+    await endpoint();
+  });
+  async function listen(name: string) {
     const issuer = await options.authority();
-    const tls = await issuer.controller(hostname);
+    const tls = await issuer.controller(name);
+    hostname = name;
     server = createServer(
       { ...tls, requestCert: true, rejectUnauthorized: true },
       (_request, reply) => {
@@ -67,7 +98,7 @@ export function registerManagementListener(
           try {
             const current = await options.authority();
             const next = await current.controller(hostname);
-            if (!server) return;
+            if (!server || hostname === undefined) return;
             server.setSecureContext(next);
             refresh(current.refreshAfter(hostname));
           } catch {
@@ -79,7 +110,6 @@ export function registerManagementListener(
       );
       renewal.unref();
     };
-    refresh(issuer.refreshAfter(hostname));
     server.on("upgrade", (request, socket, head) => {
       const peer = request.socket as TLSSocket;
       const certificate = peer.getPeerX509Certificate();
@@ -127,7 +157,7 @@ export function registerManagementListener(
                     certificate,
                     state,
                     undefined,
-                    origin.origin,
+                    managementOrigin,
                   ),
                 )
                 .catch(() => app.log.warn("Device renewal deferred"));
@@ -139,15 +169,15 @@ export function registerManagementListener(
     await new Promise<void>((resolve, reject) => {
       server!.once("error", reject);
       server!.listen(
-        Number(origin.port || 443),
-        isIP(hostname) && (hostname === "127.0.0.1" || hostname === "::1")
-          ? hostname
-          : options.host,
+        deviceServicePort,
+        name === "127.0.0.1" || name === "::1" ? name : options.host,
         resolve,
       );
     });
-  });
+    refresh(issuer.refreshAfter(name));
+  }
   app.addHook("preClose", async () => {
+    await starting?.catch(() => {});
     clearTimeout(renewal);
     for (const ws of streams.clients) ws.terminate();
     streams.close();

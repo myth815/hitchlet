@@ -26,6 +26,7 @@ type Client struct {
 	receiver       *receiver
 	tlsConfig      *atomic.Pointer[deviceTLS]
 	origin         url.URL
+	downloadOrigin *url.URL
 	credential     string
 	assetDirectory string
 }
@@ -42,6 +43,8 @@ func (client Client) WithTLS(config *tls.Config, ca string) Client {
 	return client
 }
 
+// Device traffic and downloads can use different TLS identities at the same
+// root. The public download origin keeps its original port and trust chain.
 func New(origin url.URL, credential string) Client {
 	if origin.Scheme == "https" {
 		origin.Scheme = "wss"
@@ -49,6 +52,11 @@ func New(origin url.URL, credential string) Client {
 		origin.Scheme = "ws"
 	}
 	return Client{origin: origin, credential: credential}
+}
+
+func (client Client) WithDownloadOrigin(origin url.URL) Client {
+	client.downloadOrigin = &origin
+	return client
 }
 
 func (client Client) dial(ctx context.Context, path string) (*websocket.Conn, error) {
@@ -77,7 +85,9 @@ func (client Client) OpenArtifact(ctx context.Context, path string) (io.ReadClos
 		return client.openStagedAsset(path)
 	}
 	address := client.origin
-	if address.Scheme == "wss" {
+	if client.downloadOrigin != nil {
+		address = *client.downloadOrigin
+	} else if address.Scheme == "wss" {
 		address.Scheme = "https"
 	} else {
 		address.Scheme = "http"

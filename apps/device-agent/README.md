@@ -24,8 +24,10 @@
 
 根入口用于下载和首次被动登记。管理通道采用本次安装的内部 CA，Node 控制端沿用本地加密密钥库，Go 常驻服务在自身私有目录维护密钥和信任材料。证书提前续期，现有连接继续工作，新连接加载更新后的材料。退役时清理本机材料。
 
-- 设定 HITCHLET_DEVICE_BIN_DIR 及 HITCHLET_SECRET_KEY_FILE。主动登记使用已有 SSH 主机绑定。受信管理网络可设置 HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE=true，Simulator 默认启用。已知主机身份变化时停止本次登录。
-- 被动登记使用 HITCHLET_ENROLLMENT_ORIGIN 指定的 HTTPS 根入口和 HITCHLET_DEVICE_MANAGEMENT_ORIGIN 指定的设备专用 HTTPS 地址。管理通道监听于同一个 Controller 进程。未设置管理地址时使用原开发环境的直接设备连接。
+- 部署侧提供 HITCHLET_DEVICE_BIN_DIR。Hitchlet 默认自动创建安装级 CA。已有 HITCHLET_SECRET_KEY_FILE 时沿用原密钥库，否则在自己的私有数据目录初始化设备专用密钥库。
+- 在根节点设置一次访问地址。被动登记使用这个地址下载及申请身份，由 Controller 用相同主机名和默认设备端口 9443 自动提供双向 WSS。主动登记由 Hitchlet 连接目标设备的同一默认端口，受信管理网络可启用 HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE=true。Simulator 默认启用。已知主机身份变化时停止本次登录。
+- 仅显式指定 HITCHLET_DEVICE_INSECURE_WS=true 时，被动登记才使用开发环境的直接 WS。设备管理默认启用 WSS，外部 HTTPS 入口继续提供下载和首次身份申请。
+
 - 主动目标由 Controller 保存到 DATA_DIR/.device-targets.json，可通过 HITCHLET_DEVICE_TARGETS_FILE 指定位置。各目标保存可达地址、设备公钥绑定和 SSH 主机绑定。SDK 的 deviceConnections() 只返回地址及在线状态，saveDeviceConnection() 调整已登记节点的地址或停止拨号。
 
 ## 本机验收

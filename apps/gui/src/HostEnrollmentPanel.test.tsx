@@ -52,6 +52,9 @@ it("uses the selected Controller address for both download and connection on all
         "install --controller " + (platform === "windows" ? "$u" : '"$u"'),
       );
       expect(command).not.toContain("\n");
+      expect(command).not.toContain("--insecure-ws");
+      expect(command).not.toContain("--managed");
+      expect(command).not.toContain("9443");
     }
   } finally {
     await act(async () => root.unmount());

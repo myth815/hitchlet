@@ -1,6 +1,6 @@
 import ssh2 from "ssh2";
 import { generateKeyPairSync } from "node:crypto";
-import { copyFile } from "node:fs/promises";
+import { copyFile, stat } from "node:fs/promises";
 import { it, vi } from "vitest";
 import { fixtureSeedLogto } from "./fixtures/logto.js";
 import { spawn, execFileSync } from "node:child_process";
@@ -41,8 +41,6 @@ it.runIf(Boolean(agent && installer))(
       directory,
       await initializeSimulatorLedger(storage),
     );
-    const master = join(directory, "master.key");
-    await writeFile(master, randomBytes(32), { mode: 0o600 });
     const freePort = async () => {
       const s = createServer();
       s.listen(0, "127.0.0.1");
@@ -51,17 +49,13 @@ it.runIf(Boolean(agent && installer))(
       await new Promise((r) => s.close(r));
       return p;
     };
-    const port = await freePort();
-    const origin = "https://127.0.0.1:" + port;
+    const origin = "https://127.0.0.1:9443";
     const cfg = loadConfig({
       DATA_DIR: directory,
       HITCHLET_LOGTO_FILE: logto.configFile,
       GUI_DIR: join(directory, "gui"),
-      HITCHLET_SECRET_KEY_FILE: master,
       HITCHLET_DEVICE_BIN_DIR: directory,
       HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE: "true",
-      HITCHLET_DEVICE_MANAGEMENT_ORIGIN: origin,
-      HITCHLET_ENROLLMENT_ORIGIN: "https://hitchlet.example",
       LOG_LEVEL: "silent",
       HOST: "127.0.0.1",
     });
@@ -76,7 +70,7 @@ it.runIf(Boolean(agent && installer))(
     const gui = new HitchletClient(active, {
       auth: { kind: "bearer", token: adminToken },
     }).admin.inventory;
-    let child, closed, ssh;
+    let child, closed, ssh, installationProcess;
     const until = async (fn, what) => {
       for (let i = 0; i < 100; i++) {
         const value = await fn();
@@ -86,16 +80,18 @@ it.runIf(Boolean(agent && installer))(
       throw Error("timeout: " + what);
     };
     try {
+      await gui.saveControllerAddress(active);
       const entry = await gui.hostEnrollmentSetup();
       const local = join(directory, "hitchlet-macos-arm64");
       await copyFile(agent, local);
-      const download = await controller.inject({
-        method: "GET",
-        url: "/join/device/macos/arm64",
-      });
-      assert.equal(download.statusCode, 200);
-      assert.deepEqual(download.rawPayload, await readFile(local));
-      const secretStore = await LocalSecretStore.open(directory, master);
+      const download = await fetch(
+        entry.deviceOrigin + "/join/device/macos/arm64",
+      );
+      assert.equal(download.status, 200);
+      assert.deepEqual(
+        Buffer.from(await download.arrayBuffer()),
+        await readFile(local),
+      );
       const installation = await runtime.devices.installationId();
       const renew = DeviceAuthority.prototype.renew;
       const spy = vi
@@ -113,52 +109,49 @@ it.runIf(Boolean(agent && installer))(
             );
           },
         );
-      assert.equal(entry.managed, true);
-      const id = randomUUID(),
-        dev = join(directory, "device");
+      assert.equal(entry.deviceOrigin, active);
+      assert.equal(entry.insecureWs, undefined);
+      const dev = join(directory, "device");
       await mkdir(dev);
-      const key = join(dev, "device-key.pem");
-      const request = execFileSync(
-        "openssl",
+      // Run the same installation routine as the user command. Only the OS
+      // service manager is replaced, so the agent performs its own bootstrap.
+      installationProcess = spawn(
+        installer,
         [
-          "req",
-          "-new",
-          "-newkey",
-          "ec",
-          "-pkeyopt",
-          "ec_paramgen_curve:prime256v1",
-          "-nodes",
-          "-subj",
-          "/CN=" + id,
-          "-keyout",
-          key,
+          "-test.run=TestIsolatedInstall",
+          "--",
+          "--controller",
+          entry.deviceOrigin,
+          "--name",
+          "isolated",
         ],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+        {
+          env: { ...process.env, HITCHLET_TEST_STATE: dev },
+          stdio: "ignore",
+        },
       );
+      const installed = once(installationProcess, "exit");
+      const config = await until(async () => {
+        try {
+          return JSON.parse(await readFile(join(dev, "device.json")));
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+      }, "device configuration");
+      assert.equal(config.insecureWs, undefined);
+      assert.equal(config.credential, undefined);
+      const id = config.identity;
       const issue = async (payload) =>
         controller.inject({
           method: "POST",
           url: "/join/device/enroll",
           payload,
         });
-      const initial = await issue({ identity: id, request });
-      assert.equal(initial.statusCode, 200);
-      const material = initial.json();
-      assert.equal(material.managementOrigin, origin);
       const record = async () =>
         storage.get(
           "SELECT id,machine_id,device_last_seen_at_ms FROM host_enrollments WHERE host_identity=?",
           [id],
         );
-      const send = async (name, data) =>
-        writeFile(join(dev, name), JSON.stringify(data), { mode: 0o600 });
-      await send("device.json", {
-        identity: id,
-        controller: "https://hitchlet.example",
-        name: "isolated",
-        managed: true,
-      });
-      await send("device-trust.json", material);
       child = spawn(agent, ["agent", "--state", dev], {
         stdio: ["ignore", "ignore", "pipe"],
       });
@@ -172,13 +165,35 @@ it.runIf(Boolean(agent && installer))(
           r
         );
       }, "passive");
-      await until(
-        async () =>
-          JSON.parse(await readFile(join(dev, "device-trust.json")))
-            .certificate !== material.certificate,
-        "renewal",
+      await until(() => spy.mock.results.length > 0, "automatic renewal");
+      await spy.mock.results[0].value;
+      assert.equal((await installed)[0], 0);
+      installationProcess = undefined;
+      const material = JSON.parse(
+        await readFile(join(dev, "device-trust.json")),
       );
+      assert.equal(material.managementOrigin, origin);
+      const secretPath = join(directory, "device-identity", "master.key");
+      assert.equal((await stat(secretPath)).mode & 0o777, 0o600);
+      const secretStore = await LocalSecretStore.forDevices(directory);
       assert.equal(spy.mock.calls.length, 1);
+      assert.ok((await gui.deviceInventory(enrolled.machine_id)).snapshot.name);
+      assert.equal(
+        (await controller.inject({ url: "/v1/devices/connect" })).statusCode,
+        404,
+      );
+      const request = execFileSync(
+        "openssl",
+        [
+          "req",
+          "-new",
+          "-key",
+          join(dev, "device-key.pem"),
+          "-subj",
+          "/CN=" + id,
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      );
       assert.equal((await issue({ identity: id, request })).statusCode, 200);
       const alt = execFileSync(
         "openssl",
@@ -399,6 +414,7 @@ it.runIf(Boolean(agent && installer))(
     } finally {
       vi.restoreAllMocks();
       ssh?.close();
+      installationProcess?.kill("SIGTERM");
       await stop();
       await controller.close().catch(() => {});
       await storage.close();

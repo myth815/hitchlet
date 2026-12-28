@@ -216,7 +216,7 @@ func readDeviceControl(ctx context.Context, conn *devicechannel.Control, command
 func serveConnection(serviceContext context.Context, cfg service.Config, directory string, runtime Runtime, desktopSetup *sync.Mutex, options Options) error {
 	var client devicechannel.Client
 	var err error
-	if cfg.Managed {
+	if !cfg.InsecureWS {
 		trust, err := service.ReadTrust(directory)
 		if err != nil {
 			return err
@@ -247,7 +247,11 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 			if err != nil {
 				return err
 			}
-			client = devicechannel.New(*origin, "")
+			download, err := service.ControllerURL(cfg.Controller)
+			if err != nil {
+				return err
+			}
+			client = devicechannel.New(*origin, "").WithDownloadOrigin(*download)
 		}
 		client = client.WithTLS(config, trust.CA)
 	} else {

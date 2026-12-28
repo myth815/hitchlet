@@ -83,7 +83,7 @@ export class DeviceAuthority {
 
   static forInstallation(
     installationId: () => Promise<string>,
-    store: SecretStore,
+    store: () => Promise<SecretStore>,
   ) {
     let authority: Promise<DeviceAuthority> | undefined;
     let refreshAt = 0;
@@ -92,7 +92,7 @@ export class DeviceAuthority {
       if (authority) return authority;
       refreshAt = Infinity;
       authority = installationId()
-        .then((id) => DeviceAuthority.open(id, store))
+        .then(async (id) => DeviceAuthority.open(id, await store()))
         .then((issuer) => {
           refreshAt = issuer.root.notAfter.getTime() - 180 * day;
           return issuer;

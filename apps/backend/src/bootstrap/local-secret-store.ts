@@ -29,6 +29,32 @@ export class LocalSecretStore implements SecretStore {
       );
     return new LocalSecretStore(resolve(root, "secrets"), key);
   }
+  /** Unattended device enrollment on installations without a shared key file.
+   * The local key is private to the Controller account and device authority. */
+  static async forDevices(dataDir: string): Promise<LocalSecretStore> {
+    const root = resolve(dataDir, "device-identity");
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const path = resolve(root, "master.key");
+    try {
+      return await LocalSecretStore.open(root, path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const temporary = path + "." + randomBytes(16).toString("hex");
+    await writeFile(temporary, randomBytes(32), {
+      flag: "wx",
+      mode: 0o600,
+      flush: true,
+    });
+    try {
+      await link(temporary, path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    } finally {
+      await unlink(temporary);
+    }
+    return LocalSecretStore.open(root, path);
+  }
   async put(value: string): Promise<string> {
     if (!value || value.length > 16_384 || value.includes("\0"))
       throw new RangeError("Invalid secret value");

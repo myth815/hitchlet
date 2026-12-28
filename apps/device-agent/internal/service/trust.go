@@ -161,8 +161,12 @@ func RemoveTrust(directory string) error {
 	return errors.Join(RemoveFile(trustPath(directory)), RemoveFile(keyPath(directory)))
 }
 
-// Bootstrap uses the HTTPS installation origin only before a management channel exists.
+// Bootstrap uses the original enrollment address before a management channel exists.
 func Enroll(ctx context.Context, directory string, cfg Config) error {
+	origin, err := ControllerURL(cfg.Controller)
+	if err != nil {
+		return err
+	}
 	request, err := RequestCertificate(directory, cfg.Identity)
 	if err != nil {
 		return err
@@ -171,7 +175,7 @@ func Enroll(ctx context.Context, directory string, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	post, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.Controller+"/join/device/enroll", bytes.NewReader(data))
+	post, err := http.NewRequestWithContext(ctx, http.MethodPost, origin.String()+"/join/device/enroll", bytes.NewReader(data))
 	if err != nil {
 		return err
 	}

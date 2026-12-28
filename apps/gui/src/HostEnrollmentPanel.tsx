@@ -23,7 +23,11 @@ const platforms = [
 ] as const;
 type Platform = (typeof platforms)[number];
 
-function deviceInstallCommands(origin: string, name: string, managed = false) {
+function deviceInstallCommands(
+  origin: string,
+  name: string,
+  insecureWs = false,
+) {
   const shellLiteral = (value: string) =>
     "'" + value.replaceAll("'", "'\\''") + "'";
   const powershellLiteral = (value: string) =>
@@ -34,7 +38,7 @@ function deviceInstallCommands(origin: string, name: string, managed = false) {
     "; f=$(mktemp) && trap 'rm -f \"$f\"' EXIT && ";
   const install =
     ' && chmod +x "$f" && sudo "$f" install --controller "$u"' +
-    (managed ? " --managed" : "") +
+    (insecureWs ? " --insecure-ws" : "") +
     (name ? " --name " + shellLiteral(name) : "");
   return {
     linux:
@@ -53,7 +57,7 @@ function deviceInstallCommands(origin: string, name: string, managed = false) {
       "; $a=$env:PROCESSOR_ARCHITEW6432; if (!$a) { $a=$env:PROCESSOR_ARCHITECTURE }; " +
       '$f="$env:TEMP\\$([guid]::NewGuid()).exe"; try { ' +
       'irm -UseBasicParsing "$u/join/device/windows/$a" -OutFile $f -ErrorAction Stop; & $f install --controller $u' +
-      (managed ? " --managed" : "") +
+      (insecureWs ? " --insecure-ws" : "") +
       (name ? " --name " + powershellLiteral(name) : "") +
       " } finally { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue } }",
   };
@@ -163,7 +167,7 @@ function PassiveEnrollment({
     host === "[::1]" ||
     /^127(?:\.\d+){3}$/.test(host);
   const commands = origin
-    ? deviceInstallCommands(origin, name.trim(), setup?.managed)
+    ? deviceInstallCommands(origin, name.trim(), setup?.insecureWs)
     : undefined;
   const invalidAddress = Boolean(setup?.deviceOrigin && !origin);
 

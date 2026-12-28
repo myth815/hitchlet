@@ -36,6 +36,7 @@ it("reconnects one device, fences other credentials, and returns current admissi
       HITCHLET_LOGTO_FILE: users.logto.configFile,
       GUI_DIR: directory,
       HITCHLET_ENROLLMENT_ORIGIN: origin,
+      HITCHLET_DEVICE_INSECURE_WS: "true",
       HITCHLET_DEVICE_BIN_DIR: directory,
       LOG_LEVEL: "silent",
     }),
@@ -77,7 +78,7 @@ it("reconnects one device, fences other credentials, and returns current admissi
       headers,
     });
     expect(setup.statusCode).toBe(200);
-    expect(setup.json()).toEqual({ deviceOrigin: origin });
+    expect(setup.json()).toEqual({ deviceOrigin: origin, insecureWs: true });
     const settingsUrl = "/v1/admin/controller-address";
     const settings = () => app.inject({ url: settingsUrl, headers });
     const save = (value: string | null) =>
@@ -109,7 +110,7 @@ it("reconnects one device, fences other credentials, and returns current admissi
     expect((await settings()).json().origin).toBe(configured);
     expect(
       (await app.inject({ url: "/v1/host-enrollments/setup", headers })).json(),
-    ).toEqual({ deviceOrigin: configured });
+    ).toEqual({ deviceOrigin: configured, insecureWs: true });
     await writeFile(join(directory, "hitchlet-linux-arm64"), "binary fixture");
     const binary = await app.inject({ url: "/join/device/linux/aarch64" });
     expect(binary.body).toBe("binary fixture");
@@ -399,7 +400,7 @@ it("reconnects one device, fences other credentials, and returns current admissi
     });
     expect(
       (await app.inject({ url: "/v1/host-enrollments/setup", headers })).json(),
-    ).toEqual({ deviceOrigin: origin });
+    ).toEqual({ deviceOrigin: origin, insecureWs: true });
     other.socket.close();
     replacement.socket.close();
     expect(
@@ -430,6 +431,7 @@ it("delivers WOL through a different device's authenticated stream without repor
       HITCHLET_LOGTO_FILE: users.logto.configFile,
       GUI_DIR: directory,
       HITCHLET_ENROLLMENT_ORIGIN: "http://controller.test:14301",
+      HITCHLET_DEVICE_INSECURE_WS: "true",
       HITCHLET_DEVICE_BIN_DIR: directory,
       LOG_LEVEL: "silent",
     }),
@@ -560,6 +562,7 @@ it.each([true, false])(
         DATA_DIR: directory,
         GUI_DIR: join(directory, "unused-gui"),
         LOG_LEVEL: "silent",
+        HITCHLET_DEVICE_INSECURE_WS: "true",
         ...(configured ? { HITCHLET_DEVICE_TARGETS_FILE: targetPath } : {}),
       }),
       { storage },

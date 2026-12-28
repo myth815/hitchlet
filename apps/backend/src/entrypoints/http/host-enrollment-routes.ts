@@ -12,7 +12,7 @@ import type { HostRetirementService } from "../../workflows/manage-platform/host
 
 interface Options {
   readonly deviceEnabled: boolean;
-  readonly managed?: boolean;
+  readonly insecureWs: boolean;
   readonly controllerOrigin: () => Promise<string | undefined>;
   readonly retirement: HostRetirementService | undefined;
   readonly installationId: () => Promise<string>;
@@ -83,7 +83,7 @@ export function registerHostEnrollmentRoutes(
         .send(apiError(request.id, "host_enrollment_not_configured", false));
     return {
       deviceOrigin: origin,
-      ...(options.managed ? { managed: true } : {}),
+      ...(options.insecureWs ? { insecureWs: true } : {}),
       ...(retirement
         ? {
             cleanup: {

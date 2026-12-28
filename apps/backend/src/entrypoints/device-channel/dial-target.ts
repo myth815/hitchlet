@@ -80,12 +80,10 @@ export function followDeviceTarget(
   session: DeviceSessionPorts,
   channels: DeviceChannels,
   warn: (message: string) => void,
-  retire?: () => Promise<void>,
-  getAuthority?: () => Promise<Pick<DeviceAuthority, "controller" | "renew">>,
+  retire: (() => Promise<void>) | undefined,
+  authority: () => Promise<Pick<DeviceAuthority, "controller" | "renew">>,
 ): () => void {
   const lifecycle = new AbortController();
-  if (!getAuthority) throw new Error("Missing installation identity");
-  const authority = getAuthority;
   const digest = managedDeviceHash(target.binding);
   const host = new URL(target.origin).hostname.replace(/^\[|\]$/g, "");
   const clientTLS = async () => (await authority()).controller();

@@ -1,4 +1,5 @@
 import React from "react";
+import { deviceServicePort } from "@hitchlet/sdk";
 import type {
   DeviceSshEnrollment,
   DeviceSshEnrollmentResult,
@@ -136,7 +137,7 @@ export function SshEnrollment({
               type="number"
               min={1}
               max={65535}
-              defaultValue={9443}
+              defaultValue={deviceServicePort}
               disabled={locked}
             />
           </label>

@@ -60,6 +60,7 @@ async function enrollmentFixture(
       GUI_DIR: gui,
       HITCHLET_SECRET_KEY_FILE: master,
       HITCHLET_ENROLLMENT_ORIGIN: origin,
+      HITCHLET_DEVICE_INSECURE_WS: "true",
       ...(deviceService ? { HITCHLET_DEVICE_BIN_DIR: directory } : {}),
       LOG_LEVEL: "silent",
     }),
@@ -538,6 +539,7 @@ it.each(["http", "https"])(
     expect(setup.statusCode).toBe(200);
     expect(setup.json()).toEqual({
       deviceOrigin: origin,
+      insecureWs: true,
       cleanup: {
         sh: origin + "/join/CleanMachine.sh",
         cmd: origin + "/join/CleanMachine.cmd",

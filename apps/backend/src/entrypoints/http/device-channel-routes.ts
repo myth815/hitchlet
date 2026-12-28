@@ -43,7 +43,7 @@ type Options = {
   ) => Promise<z.infer<typeof DeviceInventorySchema> | undefined>;
   session: DeviceSessionPorts;
   selfEnrollment: boolean;
-  managed: boolean;
+  insecureWs: boolean;
   connections: Pick<
     DeviceConnections,
     "list" | "apply" | "observedInbound" | "hasTarget"
@@ -69,7 +69,7 @@ export function registerDeviceChannelRoutes(
     enrollOverSsh,
     enrollmentId,
     selfEnrollment,
-    managed,
+    insecureWs,
     binaryDirectory,
     vmEngineAssets,
     desktopAssets,
@@ -200,7 +200,7 @@ export function registerDeviceChannelRoutes(
       },
     );
 
-  if (managed) return;
+  if (!insecureWs) return;
   function bearer(authorization: string | undefined) {
     return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization ?? "")?.[1];
   }

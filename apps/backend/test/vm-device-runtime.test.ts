@@ -79,6 +79,7 @@ it.each(
         HITCHLET_LOGTO_FILE: users.logto.configFile,
         GUI_DIR: directory,
         HITCHLET_ENROLLMENT_ORIGIN: "http://hitchlet.test",
+        HITCHLET_DEVICE_INSECURE_WS: "true",
         HITCHLET_DEVICE_BIN_DIR: directory,
         LOG_LEVEL: "silent",
       }),

@@ -131,6 +131,8 @@ export type DeviceProfileSample = z.infer<typeof DeviceProfileSampleSchema>;
 
 /** Go agents send a sync every ten seconds. Three missed exchanges expire live evidence. */
 export const deviceSyncIntervalMs = 10_000;
+/** Default for the listener, regardless of which side initiates the connection. */
+export const deviceServicePort = 9443;
 export const deviceSyncTimeoutMs = 3 * deviceSyncIntervalMs;
 export const DeviceChannelMessageSchema = z.discriminatedUnion("type", [
   z
@@ -387,7 +389,7 @@ export const HostEnrollmentSetupSchema = z
   .object({
     scripts: z.object({ sh: z.url(), cmd: z.url() }).strict().optional(),
     deviceOrigin: HostEnrollmentOriginSchema.optional(),
-    managed: z.literal(true).optional(),
+    insecureWs: z.literal(true).optional(),
     cleanup: z.object({ sh: z.url(), cmd: z.url() }).strict().optional(),
   })
   .strict();

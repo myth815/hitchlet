@@ -67,7 +67,7 @@ func commands(out io.Writer) command {
 		name: "hitchlet", description: "Hitchlet device and workload command line.",
 		children: []command{
 			{name: "install", description: "Register this device and install its management service.",
-				arguments: "(--controller <url> [--managed] | --installation-id <id> --listen <host:port> --origin <https-url>) [--name <name>]", run: func(args []string) error {
+				arguments: "(--controller <url> [--insecure-ws] | --installation-id <id> --listen <host:port> --origin <https-url>) [--name <name>]", run: func(args []string) error {
 					return service.Install(args, service.InstallCallbacks{
 						Prepare: reconcileDesktopAfterMissingConfig,
 					})

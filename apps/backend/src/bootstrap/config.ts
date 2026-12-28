@@ -68,11 +68,10 @@ const ConfigSchema = z
     ).optional(),
     HITCHLET_DEVICE_TARGETS_FILE: z.string().min(1).optional(),
     HITCHLET_DEVICE_BIN_DIR: z.string().min(1).optional(),
-    HITCHLET_DEVICE_MANAGEMENT_ORIGIN: HostEnrollmentOriginSchema.refine(
-      (value) => new URL(value).protocol === "https:",
-    )
-      .transform((value) => new URL(value).origin)
-      .optional(),
+    HITCHLET_DEVICE_INSECURE_WS: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((value) => value === "true"),
     HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE: z
       .enum(["true", "false"])
       .optional(),
@@ -104,15 +103,6 @@ const ConfigSchema = z
         code: "custom",
         path: ["SIMULATOR_DATA_DIR"],
         message: "required when EXECUTION_MODE=simulator",
-      });
-    if (
-      config.HITCHLET_DEVICE_MANAGEMENT_ORIGIN &&
-      !config.HITCHLET_SECRET_KEY_FILE
-    )
-      context.addIssue({
-        code: "custom",
-        path: ["HITCHLET_SECRET_KEY_FILE"],
-        message: "The installation authority requires the local secret store",
       });
     if (
       (config.EXECUTION_MODE === "docker" ||

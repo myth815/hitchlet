@@ -67,14 +67,14 @@ func TestReinstallPreservesManagementIdentity(t *testing.T) {
 			return nil
 		})
 	}
-	if err := run("--managed"); err != nil {
+	if err := run(); err != nil {
 		t.Fatal(err)
 	}
 	initial, err := ReadConfig(dir)
-	if err != nil || !initial.Managed || initial.Credential != "" || initial.Listener != nil {
+	if err != nil || initial.InsecureWS || initial.Credential != "" || initial.Listener != nil {
 		t.Fatal("unexpected service identity", err)
 	}
-	if err := run("--managed"); err != nil {
+	if err := run(); err != nil {
 		t.Fatal(err)
 	}
 	retry, err := ReadConfig(dir)

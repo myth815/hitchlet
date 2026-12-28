@@ -25,7 +25,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	flags := flag.NewFlagSet("install", flag.ContinueOnError)
 	controller := flags.String("controller", "", "Controller origin")
 	owner := flags.String("installation-id", "", "Controller installation ID for an SSH-deployed listener")
-	managed := flags.Bool("managed", false, "Use the Controller’s internal management channel")
+	insecureWS := flags.Bool("insecure-ws", false, "Use a development Controller explicitly configured for WS")
 	origin := flags.String("origin", "", "HTTPS address used by the Controller to reach this listener")
 	name := flags.String("name", "", "Optional machine display name")
 	listen := flags.String("listen", "", "Accept Controller connections on host:port (default: connect to Controller)")
@@ -36,7 +36,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if *owner != "" {
 		endpoint, err := ControllerURL(*origin)
 		if err != nil || endpoint.Scheme != "https" || !installationID.MatchString(*owner) ||
-			*controller != "" || *listen == "" {
+			*controller != "" || *listen == "" || *insecureWS {
 			return errors.New("managed installation requires --installation-id, --listen and an HTTPS --origin")
 		}
 		hostname = endpoint.Hostname()
@@ -48,8 +48,8 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 		if *origin != "" {
 			return errors.New("--origin requires --installation-id")
 		}
-		if *listen != "" || (*managed && address.Scheme != "https") {
-			return errors.New("managed registration requires an HTTPS Controller address")
+		if *listen != "" {
+			return errors.New("--listen requires --installation-id")
 		}
 		controllerAddress = address.String()
 	}
@@ -76,7 +76,10 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 				return err
 			}
 		}
-		cfg = newConfig(controllerAddress, strings.TrimSpace(*name), *managed || *owner != "")
+		cfg = NewConfig(controllerAddress, strings.TrimSpace(*name))
+		if *insecureWS {
+			cfg.useInsecureWS()
+		}
 		cfg.InstallationID = *owner
 		err = CreateConfig(directory, cfg)
 		if err != nil && !errors.Is(err, os.ErrExist) {
@@ -87,7 +90,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if err != nil {
 		return err
 	}
-	if cfg.Controller != controllerAddress || cfg.InstallationID != *owner || cfg.Managed != (*managed || *owner != "") {
+	if cfg.Controller != controllerAddress || cfg.InstallationID != *owner || cfg.InsecureWS != *insecureWS {
 		return errors.New("this installation already belongs to a different Controller")
 	}
 	if *owner != "" {
