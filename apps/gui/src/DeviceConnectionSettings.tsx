@@ -1,8 +1,7 @@
 import React from "react";
 import {
-  parseDeviceConnectionDeclaration,
   parseHostEnrollmentOrigin,
-  type DeviceConnectionDeclaration,
+  type DeviceConnectionView,
   type DeviceDialAddress,
 } from "@hitchlet/sdk";
 import {
@@ -33,24 +32,13 @@ function ConnectionForm({ client, disabled }: Props) {
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState("");
   const [failure, setFailure] = React.useState("");
-  const input = React.useRef<HTMLInputElement>(null);
-  const [file, setFile] = React.useState<File>();
   const locked = disabled || busy;
-  async function save(read: () => Promise<DeviceConnectionDeclaration>) {
+  async function save(address: DeviceConnectionView) {
     setBusy(true);
     setFailure("");
     setNotice("");
     try {
-      let declaration: DeviceConnectionDeclaration;
-      try {
-        declaration = await read();
-      } catch {
-        setFailure(
-          "无法读取连接声明。请重新用 hitchlet connection 导出 JSON 文件。",
-        );
-        return;
-      }
-      const saved = await inventory.saveDeviceConnection(declaration);
+      const saved = await inventory.saveDeviceConnection(address);
       const entries = (data ?? []).filter(
         (item) => item.identity !== saved.identity,
       );
@@ -62,8 +50,6 @@ function ConnectionForm({ client, disabled }: Props) {
           ? "已保存连接地址，握手成功后可在设备清单中查看。"
           : "已停止向该设备拨号。",
       );
-      if (input.current) input.current.value = "";
-      setFile(undefined);
     } catch (cause) {
       setFailure(managementError(cause));
     } finally {
@@ -72,53 +58,13 @@ function ConnectionForm({ client, disabled }: Props) {
   }
   return (
     <div>
-      <p>
-        在监听节点的私有目录中导出连接声明，将示例地址替换为 Controller
-        实际可达的地址。
-      </p>
-      <p>
-        Linux 或 macOS{" "}
-        <code>
-          umask 077 &amp;&amp; sudo /usr/local/lib/hitchlet/hitchlet connection
-          --origin https://device.example:9443 &gt; device-connection.json
-        </code>
-      </p>
-      <p>
-        Windows 管理员 PowerShell{" "}
-        <code>
-          {
-            '& "$env:ProgramFiles\\Hitchlet\\hitchlet.exe" connection --origin https://device.example:9443 | Set-Content -Encoding UTF8 device-connection.json'
-          }
-        </code>
-      </p>
-      <label>
-        连接声明文件{" "}
-        <input
-          type="file"
-          accept="application/json,.json"
-          ref={input}
-          disabled={locked}
-          onChange={(event) => setFile(event.currentTarget.files?.[0])}
-        />
-      </label>
-      <button
-        type="button"
-        disabled={locked || !file}
-        onClick={() => {
-          if (file)
-            void save(async () =>
-              parseDeviceConnectionDeclaration(await file.text()),
-            );
-        }}
-      >
-        导入声明
-      </button>
+      {data?.length === 0 && <p>暂无主动连接的节点。</p>}
       {data?.map((entry) => (
         <AddressEditor
           key={entry.identity}
           entry={entry}
           disabled={locked}
-          save={(declaration) => void save(async () => declaration)}
+          save={(address) => void save(address)}
         />
       ))}
       {failure || error ? <p role="alert">{failure || error}</p> : null}
@@ -134,7 +80,7 @@ function AddressEditor({
 }: {
   entry: DeviceDialAddress;
   disabled: boolean;
-  save: (declaration: DeviceConnectionDeclaration) => void;
+  save: (address: DeviceConnectionView) => void;
 }) {
   const [draft, setDraft] = React.useState<string>();
   React.useEffect(() => setDraft(undefined), [entry.origin]);

@@ -1430,9 +1430,9 @@ it("recovers the child claim after exact native VM absence and separate storage 
     expect(await bindings.dockerSshRevision(docker.revisionId)).toBeUndefined();
     const restored = Date.now() + 1000;
     const enrollment = new SQLiteHostEnrollmentStore(db);
-    expect(
-      await enrollment.syncDevice(enrollmentId, credential, restored),
-    ).toMatchObject({ cleanupOnly: true });
+    expect(await enrollment.syncDevice(enrollmentId, restored)).toMatchObject({
+      cleanupOnly: true,
+    });
     const archived = await db.get<{ retiredAt: bigint }>(
       "SELECT retired_at_ms AS retiredAt FROM host_retirements WHERE machine_id=?",
       [fixture.machineId],

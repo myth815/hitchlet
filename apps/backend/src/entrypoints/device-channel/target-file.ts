@@ -1,10 +1,6 @@
-import { randomUUID, X509Certificate } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
-import {
-  DeviceCredentialSchema,
-  DeviceCertificateSchema,
-  DeviceDialAddressSchema,
-} from "@hitchlet/contracts/admin";
+import { DeviceDialAddressSchema } from "@hitchlet/contracts/admin";
 import type {
   DeviceDialTarget,
   DeviceTargetStore,
@@ -15,8 +11,7 @@ const storedTargets = DeviceDialAddressSchema.omit({
   status: true,
 })
   .extend({
-    credential: DeviceCredentialSchema,
-    certificate: DeviceCertificateSchema.optional(),
+    binding: z.string().regex(/^[A-Za-z0-9_-]{43}$/u),
     ssh: z
       .object({
         host: z.string().min(1).max(253),
@@ -26,17 +21,8 @@ const storedTargets = DeviceDialAddressSchema.omit({
       .strict()
       .optional(),
   })
-  .refine((target) => {
-    if (!target.certificate) return true;
-    try {
-      return (
-        new URL(target.origin).protocol === "https:" &&
-        !new X509Certificate(target.certificate).ca
-      );
-    } catch {
-      return false;
-    }
-  })
+  .strict()
+  .refine((target) => new URL(target.origin).protocol === "https:")
   .array();
 
 /** Private deployment configuration. Enrollment and live inventory remain in the ledger. */
@@ -59,7 +45,7 @@ export class FileDeviceTargets implements DeviceTargetStore {
     const result = storedTargets.safeParse(value);
     if (!result.success)
       throw new Error(
-        "Invalid device targets file: expected identity, origin and credential",
+        "Invalid device targets file: expected identity, origin and binding",
       );
     return result.data.map((target) => ({
       ...target,

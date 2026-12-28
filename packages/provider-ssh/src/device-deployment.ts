@@ -2,11 +2,16 @@ import { randomUUID, createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import ssh2, { type Client, type SFTPWrapper } from "ssh2";
-import {
-  ManagedDeviceDeclarationSchema,
-  type DeviceSshEnrollment,
-} from "@hitchlet/contracts/admin";
+import { type DeviceSshEnrollment } from "@hitchlet/contracts/admin";
 import { command, fingerprint } from "./ssh-command.js";
+import {
+  DeviceCertificateRequestSchema,
+  type DeviceTrustMaterial,
+} from "@hitchlet/contracts/internal";
+
+type Issue = (
+  request: ReturnType<typeof DeviceCertificateRequestSchema.parse>,
+) => Promise<{ material: DeviceTrustMaterial; binding: string }>;
 
 type Platform = "linux" | "macos" | "windows";
 type Architecture = "amd64" | "arm64";
@@ -54,6 +59,9 @@ async function install(
   path: string,
   installationId: string,
   digest: string,
+  issue: (
+    request: ReturnType<typeof DeviceCertificateRequestSchema.parse>,
+  ) => Promise<DeviceTrustMaterial>,
 ) {
   const host = input.host.includes(":") ? "[" + input.host + "]" : input.host;
   const origin = new URL("https://" + host + ":" + input.servicePort).origin;
@@ -69,6 +77,10 @@ async function install(
     origin,
   ];
   if (input.name) args.push("--name", input.name);
+  const exchange = async (line: string) => {
+    const request = DeviceCertificateRequestSchema.parse(JSON.parse(line));
+    return JSON.stringify(await issue(request));
+  };
   if (platform === "windows") {
     const script = [
       "$ErrorActionPreference='Stop'",
@@ -77,12 +89,11 @@ async function install(
       "if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne " +
         ps(digest) +
         ") { exit 1 }",
-      "& $file " + args.map(ps).join(" ") + " | Out-Null",
+      "& $file " + args.map(ps).join(" "),
       "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-      "& $file connection --origin " + ps(origin),
       "exit $LASTEXITCODE",
     ].join("\n");
-    return command(client, powerShell(script), undefined, 90_000);
+    return command(client, powerShell(script), undefined, 90_000, exchange);
   }
   const hash = platform === "macos" ? "shasum -a 256" : "sha256sum";
   const program = [
@@ -91,8 +102,7 @@ async function install(
     "actual=$(" + hash + ' "$file")',
     'test "${actual%% *}" = ' + shell(digest),
     'chmod 700 "$file"',
-    '"$file" ' + args.map(shell).join(" ") + " >/dev/null",
-    '"$file" connection --origin ' + shell(origin),
+    '"$file" ' + args.map(shell).join(" "),
   ].join("\n");
   const root = await command(client, "id -u");
   const password =
@@ -106,8 +116,9 @@ async function install(
   return command(
     client,
     prefix + "/bin/sh -c " + shell(program),
-    password && password + "\n",
+    password && root.output.trim() !== "0" ? password + "\n" : undefined,
     90_000,
+    exchange,
   );
 }
 
@@ -117,7 +128,8 @@ export async function deployDevice(
   input: DeviceSshEnrollment,
   installationId: string,
   executable: (platform: Platform, architecture: Architecture) => string,
-  allowFirstUse = false,
+  allowFirstUse: boolean,
+  issue: Issue,
 ) {
   const client = new ssh2.Client();
   let stage: Failure = "ssh";
@@ -176,6 +188,7 @@ export async function deployDevice(
       channel.createWriteStream(remote, { flags: "wx", mode: 0o700 }),
     );
     stage = "install";
+    let issued: { identity: string; binding: string } | undefined;
     const result = await install(
       client,
       input,
@@ -183,13 +196,16 @@ export async function deployDevice(
       remote,
       installationId,
       hash.digest("hex"),
+      async (request) => {
+        const { material, binding } = await issue(request);
+        issued = { identity: request.identity, binding };
+        return material;
+      },
     );
     if (result.code !== 0) throw new Error("Device installation failed");
-    const declaration = ManagedDeviceDeclarationSchema.parse(
-      JSON.parse(result.output.trim()),
-    );
     if (!offered) throw new Error("Missing SSH host identity");
-    return { status: "installed" as const, declaration, fingerprint: offered };
+    if (!issued) throw new Error("Missing device certificate request");
+    return { status: "installed" as const, ...issued, fingerprint: offered };
   } catch {
     if (offered && input.fingerprint && offered !== input.fingerprint)
       return { status: "failed" as const, stage: "host_changed" as const };

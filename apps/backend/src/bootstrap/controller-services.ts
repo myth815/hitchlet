@@ -81,6 +81,11 @@ export interface DeviceActions {
   installationId(): Promise<string>;
   address: ControllerAddressActions;
   enrollments: DeviceBindingActions & {
+    allowsDeviceCertificate(
+      identity: string,
+      hash: string,
+      openEnrollment: boolean,
+    ): Promise<boolean>;
     find(
       id: string,
       kind: "machine" | "device",

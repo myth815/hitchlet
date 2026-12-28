@@ -2,10 +2,7 @@ package devicechannel
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/base64"
 	"errors"
 	"net"
 	"net/http"
@@ -17,13 +14,6 @@ import (
 )
 
 const controlPath = "/v1/devices/connect"
-
-// Both upgrade directions use the installed credential, with distinct bearer values.
-func directionalBearer(credential, role string) string {
-	mac := hmac.New(sha256.New, []byte(credential))
-	mac.Write([]byte("hitchlet/device-channel/" + role))
-	return "Bearer " + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-}
 
 type streamWaiter struct {
 	ctx    context.Context
@@ -39,29 +29,24 @@ type receiver struct {
 
 // Listen accepts one Controller session. The returned cleanup closes its listener
 // and control socket before the agent starts its next session.
-func (client Client) Listen(ctx context.Context, address, cert, key string) (Client, func(), error) {
-	var tlsConfig *tls.Config
-	if cert != "" {
-		pair, err := tls.LoadX509KeyPair(cert, key)
-		if err != nil {
-			return client, nil, err
-		}
-		tlsConfig = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
+func (client Client) Listen(ctx context.Context, address string) (Client, func(), error) {
+	if client.tlsConfig == nil {
+		return client, nil, errors.New("missing listener identity")
+	}
+	tlsConfig := client.tlsConfig.Load().Clone()
+	tlsConfig.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		return client.tlsConfig.Load().Config, nil
 	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return client, nil, err
 	}
-	if tlsConfig != nil {
-		listener = tls.NewListener(listener, tlsConfig)
-	}
+	listener = tls.NewListener(listener, tlsConfig)
 	ctx, cancel := context.WithCancel(ctx)
 	session := &receiver{ctx: ctx, waiting: make(map[string]*streamWaiter)}
 	control := make(chan *websocket.Conn)
 	var claimed bool
 	upgrader := websocket.Upgrader{}
-	controllerBearer := directionalBearer(client.credential, "controller")
-	deviceHeaders := http.Header{"Authorization": {directionalBearer(client.credential, "device")}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+controlPath, func(w http.ResponseWriter, r *http.Request) {
 		session.mu.Lock()
@@ -72,7 +57,7 @@ func (client Client) Listen(ctx context.Context, address, cert, key string) (Cli
 		}
 		claimed = true
 		session.mu.Unlock()
-		socket, err := upgrader.Upgrade(w, r, deviceHeaders)
+		socket, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			session.mu.Lock()
 			claimed = false
@@ -94,7 +79,7 @@ func (client Client) Listen(ctx context.Context, address, cert, key string) (Cli
 			http.NotFound(w, r)
 			return
 		}
-		socket, err := upgrader.Upgrade(w, r, deviceHeaders)
+		socket, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			select {
 			case waiter.socket <- nil:
@@ -111,13 +96,7 @@ func (client Client) Listen(ctx context.Context, address, cert, key string) (Cli
 			socket.Close()
 		}
 	})
-	server := &http.Server{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte(controllerBearer)) {
-			http.Error(w, "device credential required", http.StatusUnauthorized)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})}
+	server := &http.Server{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, Handler: mux}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	shutdown := func() { cancel(); server.Close(); listener.Close() }

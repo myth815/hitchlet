@@ -24,6 +24,11 @@ func TestRetirementResumesLocallyWithoutCredentials(t *testing.T) {
 			if err := os.WriteFile(loader, []byte("owned loader"), 0600); err != nil {
 				t.Fatal(err)
 			}
+			for _, file := range []string{"device-key.pem", "device-trust.json"} {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte("fixture"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var attempts, docker, removed int
 			options := Options{
 				StartRuntime: func(context.Context, string) (Runtime, func(), error) {
@@ -64,7 +69,7 @@ func TestRetirementResumesLocallyWithoutCredentials(t *testing.T) {
 			if attempts != 2 || removed != 1 {
 				t.Fatalf("unexpected resumed cleanup: VM=%d service=%d", attempts, removed)
 			}
-			for _, path := range []string{loader, filepath.Join(dir, "device.json")} {
+			for _, path := range []string{loader, filepath.Join(dir, "device.json"), filepath.Join(dir, "device-key.pem"), filepath.Join(dir, "device-trust.json")} {
 				if _, err := os.Stat(path); !os.IsNotExist(err) {
 					t.Fatalf("retired file remains: %s", path)
 				}

@@ -11,7 +11,7 @@ import {
   type PublicCloudAccountsView,
   type SavePublicCloudAccount,
   type HostRetirementMode,
-  type DeviceConnectionDeclaration,
+  type DeviceConnectionView,
   type DeviceSshEnrollment,
   type DevicePowerAction,
   type PowerSettingsUpdate,
@@ -244,8 +244,8 @@ export class InventoryCommands {
     return this.deviceCommands.enrollOverSsh(input);
   }
 
-  saveDeviceConnection(declaration: DeviceConnectionDeclaration) {
-    return this.deviceCommands.saveDeviceConnection(declaration);
+  saveDeviceConnection(address: DeviceConnectionView) {
+    return this.deviceCommands.saveDeviceConnection(address);
   }
   attachDeviceDocker(machineId: string, engineId: string) {
     return this.deviceCommands.attachDeviceDocker(machineId, engineId);

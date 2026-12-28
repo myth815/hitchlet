@@ -44,9 +44,11 @@
     "@hitchlet/ticket-admission": "workspace:*",
     "@hitchlet/tickets": "workspace:*",
     "@hitchlet/tooling": "workspace:*",
+    "@peculiar/x509": "3.1.1",
     "fastify": "5.12.7",
     "jose": "6.2.3",
     "openid-client": "6.9.1",
+    "reflect-metadata": "0.2.2",
     "ssh2": "1.17.0",
     "ws": "8.22.0",
     "zod": "4.1.12"

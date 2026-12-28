@@ -41,6 +41,9 @@ func retireDevice(ctx context.Context, directory, identity string, options Optio
 }
 
 func finishRetirement(ctx context.Context, directory, identity string, options Options, removeService func() error) error {
+	if err := service.RemoveTrust(directory); err != nil {
+		return err
+	}
 	desktopErr := desktop.Retire(ctx, directory, identity)
 	if desktopErr == nil {
 		desktopErr = desktop.RemoveManagedDesktopAccount(ctx, directory, identity)
@@ -74,9 +77,6 @@ func finishRetirement(ctx context.Context, directory, identity string, options O
 	}
 	if err := removeService(); err != nil {
 		return fmt.Errorf("remove retired device service: %w", err)
-	}
-	if err := service.RemoveListenerCertificate(directory); err != nil {
-		return err
 	}
 	if err := os.RemoveAll(filepath.Join(directory, "device-assets")); err != nil {
 		return err

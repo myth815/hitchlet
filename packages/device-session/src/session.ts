@@ -17,7 +17,6 @@ export async function processDeviceMessage(
 ): Promise<DeviceSessionResult>
 {
     const message: DeviceSessionInput["message"] = input.message;
-    const credentialHash: string = input.credentialHash;
     const enrollmentId: string | undefined = input.enrollmentId;
     const nowMs: number = input.nowMs;
     let state: DeviceChannelState;
@@ -30,7 +29,7 @@ export async function processDeviceMessage(
         }
         const result: DeviceSessionResult = await ports.connectDevice(
             message.identity,
-            credentialHash,
+            input.binding,
             message.inventory,
             message.name ?? message.inventory.name,
             nowMs,
@@ -48,7 +47,6 @@ export async function processDeviceMessage(
     {
         state = await ports.syncDevice(
             enrollmentId,
-            credentialHash,
             nowMs,
             message.host,
             message.engines,

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual, X509Certificate } from "node:crypto";
+import { X509Certificate } from "node:crypto";
 import { checkServerIdentity } from "node:tls";
 import { Agent } from "node:https";
 import {
@@ -11,49 +11,42 @@ import type {
 } from "@hitchlet/device-session";
 import WebSocket from "ws";
 import type { DeviceChannels } from "./channels.js";
-import { bindDeviceControl, deviceCredentialHash } from "./control.js";
-
-function bearer(credential: string, role: "controller" | "device"): Buffer {
-  return Buffer.from(
-    "Bearer " +
-      createHmac("sha256", credential)
-        .update("hitchlet/device-channel/" + role)
-        .digest("base64url"),
-  );
-}
+import { bindDeviceControl } from "./control.js";
+import {
+  deviceKeyBinding,
+  managedDeviceHash,
+  type DeviceAuthority,
+} from "./authority.js";
+import type { ConnectionOptions } from "node:tls";
 
 function dial(
   target: DeviceDialTarget,
   path: string,
   signal: AbortSignal,
-  onOpen: (socket: WebSocket) => void,
+  onOpen: (socket: WebSocket, peer: X509Certificate) => void,
+  clientTLS: ConnectionOptions,
 ): Promise<void> {
   signal.throwIfAborted();
   const endpoint = new URL(path, target.origin);
-  endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:";
-  const expected = bearer(target.credential, "device");
-  if (target.certificate && endpoint.protocol !== "wss:")
-    return Promise.reject(new Error("Expected WSS"));
-  const certificate =
-    target.certificate && new X509Certificate(target.certificate);
+  endpoint.protocol = "wss:";
+  let verifiedPeer: X509Certificate | undefined;
   const socket = new WebSocket(endpoint, {
-    ...(certificate && {
-      agent: new Agent({
-        ca: target.certificate,
-        rejectUnauthorized: true,
-        checkServerIdentity(hostname, peer) {
-          return (
-            checkServerIdentity(hostname, peer) ??
-            (certificate.raw.equals(peer.raw)
-              ? undefined
-              : new Error("Device certificate changed"))
-          );
-        },
-      }),
+    agent: new Agent({
+      ...clientTLS,
+      rejectUnauthorized: true,
+      checkServerIdentity(hostname, peer) {
+        const error = checkServerIdentity(hostname, peer);
+        if (error) return error;
+        const certificate = new X509Certificate(peer.raw);
+        if (
+          peer.subject.CN !== target.identity ||
+          deviceKeyBinding(certificate) !== target.binding
+        )
+          return new Error("Device identity changed");
+        verifiedPeer = certificate;
+        return undefined;
+      },
     }),
-    headers: {
-      authorization: bearer(target.credential, "controller").toString(),
-    },
     handshakeTimeout: deviceSyncIntervalMs,
     perMessageDeflate: false,
     maxPayload: path === "/v1/devices/connect" ? 16_384 : 1024 * 1024,
@@ -61,25 +54,19 @@ function dial(
   return new Promise((resolve, reject) => {
     const abort = () => socket.terminate();
     signal.addEventListener("abort", abort, { once: true });
-    let authenticated = false;
-    socket.once("upgrade", (res) => {
-      const actual = Buffer.from(res.headers.authorization ?? "");
-      authenticated =
-        actual.length === expected.length && timingSafeEqual(actual, expected);
-    });
     socket.on("error", reject);
     socket.once("close", () => {
       signal.removeEventListener("abort", abort);
       reject(new Error("Device connection closed"));
     });
     socket.once("open", () => {
-      if (!authenticated || signal.aborted) {
+      if (!verifiedPeer || signal.aborted) {
         socket.terminate();
         reject(new Error("Device upgrade authentication failed"));
         return;
       }
       signal.removeEventListener("abort", abort);
-      onOpen(socket);
+      onOpen(socket, verifiedPeer);
       resolve();
     });
   });
@@ -94,9 +81,14 @@ export function followDeviceTarget(
   channels: DeviceChannels,
   warn: (message: string) => void,
   retire?: () => Promise<void>,
+  getAuthority?: () => Promise<Pick<DeviceAuthority, "controller" | "renew">>,
 ): () => void {
   const lifecycle = new AbortController();
-  const digest = deviceCredentialHash(target.credential);
+  if (!getAuthority) throw new Error("Missing installation identity");
+  const authority = getAuthority;
+  const digest = managedDeviceHash(target.binding);
+  const host = new URL(target.origin).hostname.replace(/^\[|\]$/g, "");
+  const clientTLS = async () => (await authority()).controller();
   let control: WebSocket | undefined;
   let retryTimer: NodeJS.Timeout | undefined;
   let windowMs = 2 * reconnectBaseMs;
@@ -113,35 +105,63 @@ export function followDeviceTarget(
   function connect() {
     retryTimer = undefined;
     if (lifecycle.signal.aborted) return;
-    void dial(target, "/v1/devices/connect", lifecycle.signal, (socket) => {
-      control = socket;
-      socket.once("close", () => {
-        control = undefined;
-        retry();
-      });
-      bindDeviceControl(
-        socket,
-        digest,
-        session,
-        channels,
-        () => warn("Device session failed"),
-        {
-          expectedIdentity: target.identity,
-          retired() {
-            if (retire)
-              void retire().catch(() =>
-                warn("Device retirement will be retried"),
-              );
+    void clientTLS()
+      .then((tls) =>
+        dial(
+          target,
+          "/v1/devices/connect",
+          lifecycle.signal,
+          (socket, peer) => {
+            control = socket;
+            socket.once("close", (code, reason) => {
+              control = undefined;
+              if (
+                code === 1000 &&
+                reason.toString() === "Device channel replaced"
+              )
+                return;
+              retry();
+            });
+            bindDeviceControl(
+              socket,
+              digest,
+              session,
+              channels,
+              () => warn("Device session failed"),
+              {
+                expectedIdentity: target.identity,
+                trustState: (id, state) => {
+                  void authority()
+                    .then((current) =>
+                      current.renew(channels, id, peer, state, host),
+                    )
+                    .catch(() => warn("Device renewal deferred"));
+                },
+                retired() {
+                  if (retire)
+                    void retire().catch(() =>
+                      warn("Device retirement will be retried"),
+                    );
+                },
+                connected() {
+                  windowMs = 2 * reconnectBaseMs;
+                  offline = false;
+                },
+                dialStream: async (id, signal, accept) =>
+                  dial(
+                    target,
+                    "/v1/devices/streams/" + id,
+                    signal,
+                    accept,
+                    await clientTLS(),
+                  ),
+              },
+            );
           },
-          connected() {
-            windowMs = 2 * reconnectBaseMs;
-            offline = false;
-          },
-          dialStream: (id, signal, accept) =>
-            dial(target, "/v1/devices/streams/" + id, signal, accept),
-        },
-      );
-    }).catch(retry);
+          tls,
+        ),
+      )
+      .catch(retry);
   }
   connect();
   return () => {

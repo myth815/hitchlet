@@ -401,7 +401,7 @@ it.each([
         phase: "restart_required",
       });
       const reconnect = () =>
-        hosts.syncDevice(enrollmentId, credential, ++now, undefined, {
+        hosts.syncDevice(enrollmentId, ++now, undefined, {
           bootId: randomUUID(),
           presence: "absent",
         });

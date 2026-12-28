@@ -1296,13 +1296,13 @@ describe("consumer console", () => {
     expect(readSetup).toHaveBeenCalledTimes(2);
     expect(inspector.textContent).not.toContain("清理");
 
-    const declared = {
-      direction: "controller" as const,
-      identity: ids.machine,
-      origin: "https://listener.test",
-      credential: "a".repeat(43),
-    };
-    let addresses: DeviceDialAddress[] = [];
+    let addresses: DeviceDialAddress[] = [
+      {
+        direction: "controller",
+        identity: ids.machine,
+        origin: "https://listener.test",
+      },
+    ];
     vi.spyOn(h.client.admin.inventory, "deviceConnections").mockImplementation(
       async () => addresses,
     );
@@ -1329,33 +1329,10 @@ describe("consumer console", () => {
       details.open = true;
       details.dispatchEvent(new Event("toggle"));
     });
-    expect(details.textContent).toContain(
-      "sudo /usr/local/lib/hitchlet/hitchlet connection",
-    );
-    expect(details.textContent).toContain(
-      "$env:ProgramFiles\\Hitchlet\\hitchlet.exe",
-    );
-    expect(details.textContent).toContain("Set-Content -Encoding UTF8");
-    const fileField =
-      details.querySelector<HTMLInputElement>('input[type="file"]')!;
-    const file = new File([JSON.stringify(declared)], "node.json", {
-      type: "application/json",
-    });
-    Object.defineProperty(file, "text", {
-      value: async () => JSON.stringify(declared),
-    });
-    Object.defineProperty(fileField, "files", {
-      value: [file],
-      configurable: true,
-    });
-    await act(async () =>
-      fileField.dispatchEvent(new Event("change", { bubbles: true })),
-    );
-    await click(details, "导入声明");
-    expect(saveConnection).toHaveBeenCalledWith(declared);
-    expect(details.textContent).not.toContain(declared.credential);
+    expect(details.querySelector('input[type="file"]')).toBeNull();
     const endpoint =
       details.querySelector<HTMLInputElement>('input[type="url"]')!;
+    expect(endpoint.value).toBe("https://listener.test");
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(
         HTMLInputElement.prototype,

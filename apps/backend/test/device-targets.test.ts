@@ -1,7 +1,12 @@
+import {
+  DeviceAuthority,
+  deviceKeyBinding,
+} from "../src/entrypoints/device-channel/authority.js";
+import { createServer as createHttpsServer } from "node:https";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { createServer } from "node:http";
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,28 +21,48 @@ import { followDeviceTarget } from "../src/entrypoints/device-channel/dial-targe
 
 it("buffers the first data frame of each reverse relay and consumes its ready notification only once", async () => {
   const directory = await mkdtemp(join(tmpdir(), "device-target-test-"));
-  const credential = randomBytes(32).toString("base64url");
   const identity = randomUUID(),
     enrollment = randomUUID(),
     machine = randomUUID();
-  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  const issuer = await DeviceAuthority.open(randomUUID(), {
+    get: async () => {
+      throw Object.assign(new Error(), { code: "ENOENT" });
+    },
+    getOrCreate: async (_ref, data) => data(),
+  });
+  const key = join(directory, "key");
+  const request = execFileSync(
+    "openssl",
+    [
+      "req",
+      "-new",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-subj",
+      "/CN=" + identity,
+      "-keyout",
+      key,
+    ],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+  );
+  const trust = await issuer.device({ identity, request }, "127.0.0.1");
+  const listener = createHttpsServer({
+    ca: trust.ca,
+    cert: trust.certificate,
+    key: await readFile(key),
+    requestCert: true,
+    rejectUnauthorized: true,
+  });
+  const server = new WebSocketServer({ server: listener });
+  listener.listen(0, "127.0.0.1");
   let connections: DeviceConnections | undefined;
   const channels = new DeviceChannels();
   const dataConnections = new Set<string>();
   const stale = randomUUID();
-  const key = (role: string) =>
-    "Bearer " +
-    createHmac("sha256", credential)
-      .update("hitchlet/device-channel/" + role)
-      .digest("base64url");
-  server.on("headers", (headers) =>
-    headers.push("Authorization: " + key("device")),
-  );
   server.on("connection", (socket, req) => {
-    if (req.headers.authorization !== key("controller")) {
-      socket.close();
-      return;
-    }
     if (req.url === "/v1/devices/connect") {
       socket.send(
         JSON.stringify({
@@ -75,14 +100,18 @@ it("buffers the first data frame of each reverse relay and consumes its ready no
     }
   });
   try {
-    await once(server, "listening");
+    await once(listener, "listening");
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("No listener");
     const targets = join(directory, "targets.json");
     await writeFile(
       targets,
       JSON.stringify([
-        { identity, credential, origin: "http://127.0.0.1:" + address.port },
+        {
+          identity,
+          binding: deviceKeyBinding(trust.certificate),
+          origin: "https://127.0.0.1:" + address.port,
+        },
       ]),
       { mode: 0o600 },
     );
@@ -101,7 +130,15 @@ it("buffers the first data frame of each reverse relay and consumes its ready no
     };
     connections = new DeviceConnections(
       new FileDeviceTargets(targets),
-      (target) => followDeviceTarget(target, session, channels, () => {}),
+      (target) =>
+        followDeviceTarget(
+          target,
+          session,
+          channels,
+          () => {},
+          undefined,
+          async () => issuer,
+        ),
     );
     await connections.start();
     await expect
@@ -131,12 +168,21 @@ it("buffers the first data frame of each reverse relay and consumes its ready no
     await connections?.close();
     for (const client of server.clients) client.terminate();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    listener.close();
     await rm(directory, { recursive: true, force: true });
   }
 });
 
 it("schedules one jittered, capped redial per failed upgrade and cancels it when the target is removed", async () => {
-  const server = createServer();
+  const issuer = await DeviceAuthority.open(randomUUID(), {
+    get: async () => {
+      throw Object.assign(new Error(), { code: "ENOENT" });
+    },
+    getOrCreate: async (_ref, data) => data(),
+  });
+  const directory = await mkdtemp(join(tmpdir(), "device-target-test-"));
+  const tls = await issuer.controller("127.0.0.1");
+  const server = createHttpsServer(tls);
   let attempts = 0;
   server.on("upgrade", (_request, socket) => {
     attempts++;
@@ -160,15 +206,41 @@ it("schedules one jittered, capped redial per failed upgrade and cancels it when
   const scheduled = vi.spyOn(globalThis, "setTimeout");
   let stop: (() => void) | undefined;
   try {
+    const identity = randomUUID();
+    const key = join(directory, "key");
+    const request = execFileSync(
+      "openssl",
+      [
+        "req",
+        "-new",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-subj",
+        "/CN=" + identity,
+        "-keyout",
+        key,
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const trust = await issuer.device({ identity, request }, "127.0.0.1");
+    server.setSecureContext({
+      cert: trust.certificate,
+      key: await readFile(key),
+    });
     stop = followDeviceTarget(
       {
-        identity: randomUUID(),
-        credential: randomBytes(32).toString("base64url"),
-        origin: "http://127.0.0.1:" + address.port,
+        identity,
+        binding: deviceKeyBinding(trust.certificate),
+        origin: "https://127.0.0.1:" + address.port,
       },
       session,
       new DeviceChannels(),
       warn,
+      undefined,
+      async () => issuer,
     );
     const delays = [4500, 9000, 18000, 22500, 22500];
     for (const [index, delay] of delays.entries()) {
@@ -193,5 +265,6 @@ it("schedules one jittered, capped redial per failed upgrade and cancels it when
     vi.restoreAllMocks();
     vi.useRealTimers();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
   }
 });

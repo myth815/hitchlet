@@ -17,9 +17,7 @@ import (
 
 // Listener opts this device into Controller-initiated management connections.
 type Listener struct {
-	Address     string `json:"address"`
-	Certificate string `json:"certificate,omitempty"`
-	Key         string `json:"key,omitempty"`
+	Address string `json:"address"`
 }
 
 func (listener Listener) validate() error {
@@ -27,9 +25,6 @@ func (listener Listener) validate() error {
 	number, parseErr := strconv.Atoi(port)
 	if err != nil || parseErr != nil || number < 1 || number > 65535 {
 		return errors.New("listen address must specify host:port")
-	}
-	if (listener.Certificate == "") != (listener.Key == "") {
-		return errors.New("provide both the TLS certificate and key")
 	}
 	return nil
 }
@@ -39,7 +34,8 @@ type Config struct {
 	Controller     string    `json:"controller,omitempty"`
 	InstallationID string    `json:"installationId,omitempty"`
 	Identity       string    `json:"identity"`
-	Credential     string    `json:"credential"`
+	Managed        bool      `json:"managed,omitempty"`
+	Credential     string    `json:"credential,omitempty"`
 	Name           string    `json:"name,omitempty"`
 }
 
@@ -57,18 +53,26 @@ func ControllerURL(value string) (*url.URL, error) {
 }
 
 func NewConfig(controller, name string) Config {
+	return newConfig(controller, name, false)
+}
+
+func newConfig(controller, name string, managed bool) Config {
 	id := make([]byte, 16)
 	rand.Read(id)
 	id[6] = id[6]&0x0f | 0x40
 	id[8] = id[8]&0x3f | 0x80
-	secret := make([]byte, 32)
-	rand.Read(secret)
-	return Config{
+	cfg := Config{
+		Managed:    managed,
 		Controller: controller,
 		Identity:   fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16]),
-		Credential: base64.RawURLEncoding.EncodeToString(secret),
 		Name:       name,
 	}
+	if !managed {
+		secret := make([]byte, 32)
+		rand.Read(secret)
+		cfg.Credential = base64.RawURLEncoding.EncodeToString(secret)
+	}
+	return cfg
 }
 
 func readIdentity(directory string) (Config, error) {
@@ -84,7 +88,7 @@ func readIdentity(directory string) (Config, error) {
 	_, originErr := ControllerURL(cfg.Controller)
 	validOwner := cfg.InstallationID == "" && originErr == nil ||
 		cfg.Controller == "" && installationID.MatchString(cfg.InstallationID)
-	if !validOwner || cfg.Identity == "" || cfg.Credential == "" {
+	if !validOwner || cfg.Identity == "" || (!cfg.Managed && cfg.Credential == "") {
 		return cfg, errors.New("installed device identity is incomplete")
 	}
 	return cfg, nil
@@ -117,9 +121,6 @@ func ReadConfig(directory string) (Config, error) {
 	}
 	if saved.Identity == cfg.Identity {
 		cfg.Listener = &saved.Listener
-		if cfg.InstallationID != "" && cfg.Listener.Certificate == "" {
-			return cfg, errors.New("managed listener requires TLS")
-		}
 		return cfg, cfg.Listener.validate()
 	}
 	if cfg.InstallationID != "" {

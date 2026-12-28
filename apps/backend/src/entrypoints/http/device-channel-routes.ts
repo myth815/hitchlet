@@ -43,9 +43,10 @@ type Options = {
   ) => Promise<z.infer<typeof DeviceInventorySchema> | undefined>;
   session: DeviceSessionPorts;
   selfEnrollment: boolean;
+  managed: boolean;
   connections: Pick<
     DeviceConnections,
-    "list" | "apply" | "observedInbound" | "allowsFirstEnrollment" | "isManaged"
+    "list" | "apply" | "observedInbound" | "hasTarget"
   >;
   enrollOverSsh: (
     input: DeviceSshEnrollment,
@@ -68,6 +69,7 @@ export function registerDeviceChannelRoutes(
     enrollOverSsh,
     enrollmentId,
     selfEnrollment,
+    managed,
     binaryDirectory,
     vmEngineAssets,
     desktopAssets,
@@ -82,7 +84,6 @@ export function registerDeviceChannelRoutes(
     reply.header("Cache-Control", "no-store");
     const targets = await Promise.all(
       connections.list().map(async (target) => {
-        if (!connections.isManaged(target.identity)) return target;
         const id = await enrollmentId(target.identity);
         return {
           ...target,
@@ -199,6 +200,7 @@ export function registerDeviceChannelRoutes(
       },
     );
 
+  if (managed) return;
   function bearer(authorization: string | undefined) {
     return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization ?? "")?.[1];
   }
@@ -230,11 +232,7 @@ export function registerDeviceChannelRoutes(
       () => request.log.warn("Device channel request failed"),
       {
         allowFirstEnrollment: (identity) =>
-          connections.allowsFirstEnrollment(
-            identity,
-            credential,
-            selfEnrollment,
-          ),
+          selfEnrollment && !connections.hasTarget(identity),
         connected(identity) {
           return connections.observedInbound(identity, () =>
             request.log.warn(

@@ -1,6 +1,17 @@
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type { DeviceConnectionInput, DeviceConnectionView, DeviceDialAddress } from "@hitchlet/contracts/admin";
 
+/** Installation-local host binding retained across deployments to this address. */
+interface SshHost
+{
+    /** SSH endpoint name. */
+    readonly host: string;
+    /** SSH service port. */
+    readonly port: number;
+    /** Previously authenticated host key. */
+    readonly fingerprint: string;
+}
+
 /** Private connection material used only by the target store and transport. */
 export interface DeviceDialTarget
 {
@@ -8,15 +19,14 @@ export interface DeviceDialTarget
     readonly identity: string;
     /** Origin reachable from this Controller. */
     readonly origin: string;
-    /** Credential from the installed device. */
-    readonly credential: string;
-    /** The device certificate verified over SSH, private to this destination. */
-    readonly certificate?: string | undefined;
+    /** Stable public-key binding established at enrollment. */
+    readonly binding: string;
     /** SSH host identity learned during deployment; kept private to this installation. */
-    readonly ssh?: { readonly host: string; readonly port: number; readonly fingerprint: string } | undefined;
+    readonly ssh?: SshHost | undefined;
 }
 
-type DialSettings = DeviceConnectionInput & Pick<DeviceDialTarget, "certificate" | "ssh">;
+/** An address update reuses the binding established by the original deployment. */
+type DialSettings = DeviceConnectionInput & Partial<Pick<DeviceDialTarget, "binding" | "ssh">>;
 /** The Controller has a single durable set of explicitly configured destinations. */
 export interface DeviceTargetStore
 {
@@ -107,32 +117,32 @@ export class DeviceConnections
         return Array.from(this.targets.values(), addressOf);
     }
 
-    public isManaged(identity: string): boolean
+    /**
+     * Check whether this installation already owns an outbound destination.
+     * @param identity - Installed device ID.
+     * @returns Whether the target is configured.
+     */
+    public hasTarget(identity: string): boolean
     {
-        return this.targets.get(identity)?.certificate !== undefined;
+        return this.targets.has(identity);
     }
 
-    /** Reuse the deployment binding before releasing SSH login material. */
+    /**
+     * Reuse the deployment binding before releasing SSH login material.
+     * @param host - Normalized SSH endpoint.
+     * @param port - SSH service port.
+     * @returns Previously verified host key, if available.
+     */
     public sshFingerprint(host: string, port: number): string | undefined
     {
         for (const { ssh } of this.targets.values())
         {
-            if (ssh?.host === host && ssh.port === port) return ssh.fingerprint;
+            if (ssh?.host === host && ssh.port === port)
+            {
+                return ssh.fingerprint;
+            }
         }
         return undefined;
-    }
-
-    /**
-     * Allow a first-time inbound binding only with the credential of an explicitly paired destination.
-     * @param identity - Device ID in the hello.
-     * @param credential - Bearer presented by the device.
-     * @param selfEnrollment - Whether this installation offers the ordinary first-time node enrollment path.
-     * @returns Whether this hello can create a new credential binding.
-     */
-    public allowsFirstEnrollment(identity: string, credential: string, selfEnrollment: boolean): boolean
-    {
-        const target: DeviceDialTarget | undefined = this.targets.get(identity);
-        return target === undefined ? selfEnrollment : target.credential === credential;
     }
 
     /**
@@ -174,7 +184,7 @@ export class DeviceConnections
     }
 
     /**
-     * Apply a node declaration or change its reachable address. Replays keep the current socket.
+     * Apply an enrolled node's reachable address. Replays keep the current socket.
      * @param identity - Installed Device ID.
      * @param input - Selected connection direction and location.
      * @returns Committed public settings for this device.
@@ -184,7 +194,10 @@ export class DeviceConnections
         return this.queue(() => this.commit(identity, input));
     }
 
-    /** Remove only the dial that delivered a terminal retirement, never a newer pairing. */
+    /**
+     * Remove the dial that delivered a terminal retirement.
+     * @param target - Original target of the retiring session.
+     */
     public async retired(target: DeviceDialTarget): Promise<void>
     {
         await this.queue(() => this.withdrawObserved(target));
@@ -231,33 +244,26 @@ export class DeviceConnections
         let view: DeviceConnectionView;
         if (input.direction === "controller")
         {
-            const credential: string | undefined = input.credential ?? current?.credential;
-            if (!credential)
-            {
-                throw new ApplicationError("invalid_request");
-            }
+            const binding: string | undefined = input.binding ?? current?.binding;
             const origin: URL = new URL(input.origin);
-            const certificate: string | undefined = input.certificate ?? current?.certificate;
-            if (certificate && (origin.protocol !== "https:" ||
-                (current && current.credential !== credential) ||
-                (!input.certificate && current && new URL(current.origin).hostname !== origin.hostname)))
+            if (!binding || origin.protocol !== "https:" || (current && binding !== current.binding))
             {
                 throw new ApplicationError("invalid_request");
             }
-            const ssh = input.ssh ?? current?.ssh;
-            const known = ssh && this.sshFingerprint(ssh.host, ssh.port);
+            const ssh: SshHost | undefined = input.ssh ?? current?.ssh;
+            const known: string | undefined = ssh && this.sshFingerprint(ssh.host, ssh.port);
             if (known && known !== ssh?.fingerprint)
             {
                 throw new ApplicationError("invalid_request");
             }
-            target = { identity, origin: origin.origin, credential, ...(certificate ? { certificate } : {}), ...(ssh ? { ssh } : {}) };
+            target = { identity, origin: origin.origin, binding, ...(ssh ? { ssh } : {}) };
             view = addressOf(target);
-            if (current?.origin === target.origin && current.credential === credential && current.certificate === certificate &&
+            if (current?.origin === target.origin && current.binding === binding &&
                 current.ssh?.host === ssh?.host && current.ssh?.port === ssh?.port && current.ssh?.fingerprint === ssh?.fingerprint)
             {
                 if (!this.closed && !this.running.has(identity))
                 {
-                    // A renewed declaration supersedes the previous inbound socket's pending withdrawal.
+                    // A renewed address supersedes the previous inbound socket's pending withdrawal.
                     this.targets.set(identity, target);
                     this.running.set(identity, this.follow(target));
                 }

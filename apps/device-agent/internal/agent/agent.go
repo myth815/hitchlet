@@ -36,6 +36,7 @@ type deviceState struct {
 }
 
 type deviceMessage struct {
+	Trust     *devicechannel.TrustState `json:"trust,omitempty"`
 	Host      host.HostState            `json:"host"`
 	Type      string                    `json:"type"`
 	Identity  string                    `json:"identity,omitempty"`
@@ -149,7 +150,7 @@ func connectDevice(ctx context.Context, client devicechannel.Client, cfg service
 	}
 	inventory.MarkControlPath(conn.LocalIP())
 	state, err = deviceExchange(conn, deviceMessage{
-		Type: "hello", Host: host.ObserveHost(ctx), Identity: cfg.Identity, Name: cfg.Name, Inventory: &inventory, Commands: commands,
+		Type: "hello", Host: host.ObserveHost(ctx), Identity: cfg.Identity, Name: cfg.Name, Inventory: &inventory, Commands: commands, Trust: client.TrustState(),
 	})
 	if err != nil {
 		_ = conn.Close()
@@ -215,8 +216,40 @@ func readDeviceControl(ctx context.Context, conn *devicechannel.Control, command
 func serveConnection(serviceContext context.Context, cfg service.Config, directory string, runtime Runtime, desktopSetup *sync.Mutex, options Options) error {
 	var client devicechannel.Client
 	var err error
-	if cfg.InstallationID != "" {
-		client = devicechannel.ManagedListener(cfg.Credential, directory)
+	if cfg.Managed {
+		trust, err := service.ReadTrust(directory)
+		if err != nil {
+			return err
+		}
+		if cfg.Listener == nil && (trust == nil || trust.Expired()) {
+			ctx, cancel := context.WithTimeout(serviceContext, 25*time.Second)
+			err := service.Enroll(ctx, directory, cfg)
+			cancel()
+			if err != nil {
+				return err
+			}
+			trust, err = service.ReadTrust(directory)
+			if err != nil {
+				return err
+			}
+		}
+		if trust == nil {
+			return errors.New("missing installed device identity")
+		}
+		config, err := trust.TLS(directory, cfg.Listener != nil)
+		if err != nil {
+			return err
+		}
+		if cfg.Listener != nil {
+			client = devicechannel.ManagedListener(directory)
+		} else {
+			origin, err := service.ControllerURL(trust.ManagementOrigin)
+			if err != nil {
+				return err
+			}
+			client = devicechannel.New(*origin, "")
+		}
+		client = client.WithTLS(config, trust.CA)
 	} else {
 		address, err := service.ControllerURL(cfg.Controller)
 		if err != nil {
@@ -226,7 +259,7 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 	}
 	if cfg.Listener != nil {
 		var closeListener func()
-		client, closeListener, err = client.Listen(serviceContext, cfg.Listener.Address, cfg.Listener.Certificate, cfg.Listener.Key)
+		client, closeListener, err = client.Listen(serviceContext, cfg.Listener.Address)
 		if err != nil {
 			return fmt.Errorf("%w: %w", errOpeningListener, err)
 		}
@@ -234,6 +267,7 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 	}
 	commands := make(map[string]devicechannel.CommandHandler)
 	client.RegisterAssets(serviceContext, commands)
+	client.RegisterTrust(serviceContext, commands, directory, cfg)
 	desktop.Register(client, commands, desktopSetup, directory, cfg.Identity)
 	runtimePrepared := make(chan struct{}, 1)
 	if options.RegisterCommands != nil {
@@ -282,7 +316,7 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		case inventory := <-engines:
 			engineReport = &inventory
 		case <-timer.C:
-			message := deviceMessage{Type: "sync", Host: host.ObserveHost(ctx), Engines: engineReport}
+			message := deviceMessage{Type: "sync", Host: host.ObserveHost(ctx), Engines: engineReport, Trust: client.TrustState()}
 			engineReport = nil
 			if state.Profile != nil && !time.Now().Before(nextSampleAt) {
 				message.Profile = host.SampleDeviceProfile(state.Profile.Revision)

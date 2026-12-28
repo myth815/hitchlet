@@ -10,6 +10,7 @@ export type DialDeviceStream = (
 
 type Device = {
   readonly dialStream: DialDeviceStream | undefined;
+  readonly enrollmentId: string;
   readonly credential: string;
   readonly control: WebSocket;
   readonly commands: ReadonlySet<string>;
@@ -30,6 +31,7 @@ type DeviceCommand = { readonly type: string; readonly id: string };
 /** Owns the authenticated control sessions and their outbound data streams. */
 export class DeviceChannels {
   private readonly devices = new Map<string, Device>();
+  private readonly draining = new Map<WebSocket, Device>();
   private readonly pending = new Map<string, Device>();
 
   public connect(
@@ -42,6 +44,7 @@ export class DeviceChannels {
   ) {
     const previous = this.devices.get(enrollmentId);
     const device: Device = {
+      enrollmentId,
       credential,
       dialStream,
       control,
@@ -51,14 +54,32 @@ export class DeviceChannels {
       streams: new Map(),
     };
     this.devices.set(enrollmentId, device);
-    previous?.control.close(1000, "Device channel replaced");
+    if (previous && previous.control !== control) {
+      this.draining.set(previous.control, previous);
+      if (cleanupOnly) this.cleanupOnly(previous);
+      else this.finishDrain(previous);
+    }
     control.once("close", () => {
       if (this.devices.get(enrollmentId) === device)
         this.devices.delete(enrollmentId);
+      this.draining.delete(control);
       const error = new Error("Device disconnected");
       for (const request of device.requests.values()) request.cancel(error);
       for (const stream of device.streams.keys()) stream.destroy(error);
     });
+  }
+
+  public isDraining(control: WebSocket): boolean {
+    return this.draining.has(control);
+  }
+
+  private finishDrain(device: Device) {
+    if (
+      !device.requests.size &&
+      !device.streams.size &&
+      this.draining.has(device.control)
+    )
+      device.control.close(1000, "Device channel replaced");
   }
 
   public update(
@@ -69,8 +90,18 @@ export class DeviceChannels {
     const device = this.devices.get(enrollmentId);
     if (device?.control !== control || device.cleanupOnly === cleanupOnly)
       return;
-    device.cleanupOnly = cleanupOnly;
-    if (!cleanupOnly) return;
+    if (!cleanupOnly) {
+      device.cleanupOnly = false;
+      return;
+    }
+    for (const previous of this.draining.values()) {
+      if (previous.enrollmentId === enrollmentId) this.cleanupOnly(previous);
+    }
+    this.cleanupOnly(device);
+  }
+
+  private cleanupOnly(device: Device) {
+    device.cleanupOnly = true;
     const error = new Error("Device retired");
     for (const request of device.requests.values()) {
       if (!request.cleanup) request.cancel(error);
@@ -78,6 +109,7 @@ export class DeviceChannels {
     for (const [stream, cleanup] of device.streams) {
       if (!cleanup) stream.destroy(error);
     }
+    this.finishDrain(device);
   }
 
   public commandState(
@@ -235,7 +267,6 @@ export class DeviceChannels {
             dial = new AbortController();
             void dialStream(id, dial.signal, (socket) => {
               if (
-                this.devices.get(enrollmentId) !== device ||
                 device.requests.get(id) !== request ||
                 device.control.readyState !== device.control.OPEN
               ) {
@@ -268,6 +299,7 @@ export class DeviceChannels {
         device.streams.delete(stream);
         stream.destroy();
       }
+      this.finishDrain(device);
     }
   }
 
@@ -290,8 +322,10 @@ export class DeviceChannels {
     control: WebSocket,
     id: string,
   ) {
-    const device = this.devices.get(enrollmentId);
-    if (device?.control !== control) return;
+    const current = this.devices.get(enrollmentId);
+    const device =
+      current?.control === control ? current : this.draining.get(control);
+    if (device?.enrollmentId !== enrollmentId) return;
     const request = device.requests.get(id);
     const open = request?.open;
     if (request && open) {

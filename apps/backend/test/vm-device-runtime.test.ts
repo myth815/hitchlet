@@ -1,5 +1,5 @@
 import { fixtureSeedLogto } from "./fixtures/logto.js";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -582,12 +582,9 @@ it.each(
       let replacementMachineId: string | undefined;
       if (!adopt) {
         const host = new SQLiteHostEnrollmentStore(storage);
-        const credentialHash = createHash("sha256")
-          .update(credential)
-          .digest("hex");
-        expect(
-          await host.syncDevice(enrollment.id, credentialHash, reconnectAt),
-        ).toMatchObject({ cleanupOnly: true, machineId });
+        expect(await host.syncDevice(enrollment.id, reconnectAt)).toMatchObject(
+          { cleanupOnly: true, machineId },
+        );
       } else {
         control.terminate();
         deviceHeaders = {

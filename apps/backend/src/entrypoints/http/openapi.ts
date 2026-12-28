@@ -409,7 +409,7 @@ export function openApiDocument() {
       },
       "/v1/host-enrollments/device-connections/{id}": {
         put: adminOperation(
-          "Apply a device connection declaration or change its address",
+          "Update an enrolled device address or stop dialing",
           "200",
           DeviceConnectionInputSchema,
           DeviceConnectionViewSchema,

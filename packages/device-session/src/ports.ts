@@ -27,8 +27,8 @@ export interface DeviceSessionInput
     readonly expectedIdentity?: string;
     /** Whether a new ledger identity may be bound by this hello. Existing credentials remain authoritative. */
     readonly allowFirstEnrollment?: boolean;
-    /** Digest of the connecting device credential. */
-    readonly credentialHash: string;
+    /** Stable connection binding verified by the transport. */
+    readonly binding: string;
     /** Enrollment bound to the current socket, if any. */
     readonly enrollmentId: string | undefined;
     /** Controller observation time in milliseconds. */
@@ -50,7 +50,7 @@ export interface DeviceSessionPorts
     /**
      * Register a new identity or recover its existing enrollment.
      * @param identity - Persistent device identity.
-     * @param credentialHash - Digest of the connecting device credential.
+     * @param binding - Stable connection binding verified by the transport.
      * @param snapshot - Inventory observed by the device.
      * @param displayName - Display name for the enrolled device.
      * @param nowMs - Controller observation time in milliseconds.
@@ -60,7 +60,7 @@ export interface DeviceSessionPorts
      */
     connectDevice(
         identity: string,
-        credentialHash: string,
+        binding: string,
         snapshot: HostInventorySnapshot,
         displayName: string,
         nowMs: number,
@@ -71,7 +71,6 @@ export interface DeviceSessionPorts
     /**
      * Refresh only the enrollment bound to the current connection.
      * @param enrollmentId - Target enrollment identifier.
-     * @param credentialHash - Digest of the connecting device credential.
      * @param nowMs - Controller observation time in milliseconds.
      * @param host - Current host observations.
      * @param engines - Observed engine inventory.
@@ -79,7 +78,6 @@ export interface DeviceSessionPorts
      */
     syncDevice(
         enrollmentId: string,
-        credentialHash: string,
         nowMs: number,
         host?: DeviceHostState,
         engines?: DeviceEngineInventory,

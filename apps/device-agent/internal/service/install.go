@@ -2,12 +2,12 @@ package service
 
 import (
 	"context"
-	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -25,11 +25,10 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	flags := flag.NewFlagSet("install", flag.ContinueOnError)
 	controller := flags.String("controller", "", "Controller origin")
 	owner := flags.String("installation-id", "", "Controller installation ID for an SSH-deployed listener")
+	managed := flags.Bool("managed", false, "Use the Controller’s internal management channel")
 	origin := flags.String("origin", "", "HTTPS address used by the Controller to reach this listener")
 	name := flags.String("name", "", "Optional machine display name")
 	listen := flags.String("listen", "", "Accept Controller connections on host:port (default: connect to Controller)")
-	cert := flags.String("tls-cert", "", "Device listener TLS certificate file")
-	key := flags.String("tls-key", "", "Device listener TLS key file")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -37,7 +36,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if *owner != "" {
 		endpoint, err := ControllerURL(*origin)
 		if err != nil || endpoint.Scheme != "https" || !installationID.MatchString(*owner) ||
-			*controller != "" || *listen == "" || *cert != "" || *key != "" {
+			*controller != "" || *listen == "" {
 			return errors.New("managed installation requires --installation-id, --listen and an HTTPS --origin")
 		}
 		hostname = endpoint.Hostname()
@@ -49,6 +48,9 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 		if *origin != "" {
 			return errors.New("--origin requires --installation-id")
 		}
+		if *listen != "" || (*managed && address.Scheme != "https") {
+			return errors.New("managed registration requires an HTTPS Controller address")
+		}
 		controllerAddress = address.String()
 	}
 	if flags.NArg() != 0 {
@@ -56,24 +58,10 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	}
 	var listener *Listener
 	if *listen != "" {
-		listener = &Listener{Address: *listen, Certificate: *cert, Key: *key}
+		listener = &Listener{Address: *listen}
 		if err := listener.validate(); err != nil {
 			return err
 		}
-		if *cert != "" {
-			var err error
-			if listener.Certificate, err = filepath.Abs(*cert); err != nil {
-				return err
-			}
-			if listener.Key, err = filepath.Abs(*key); err != nil {
-				return err
-			}
-			if _, err := tls.LoadX509KeyPair(listener.Certificate, listener.Key); err != nil {
-				return fmt.Errorf("device listener TLS: %w", err)
-			}
-		}
-	} else if *key != "" || *cert != "" {
-		return errors.New("TLS listener files require --listen")
 	}
 	if err := checkPrivilege(); err != nil {
 		return err
@@ -88,7 +76,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 				return err
 			}
 		}
-		cfg = NewConfig(controllerAddress, strings.TrimSpace(*name))
+		cfg = newConfig(controllerAddress, strings.TrimSpace(*name), *managed || *owner != "")
 		cfg.InstallationID = *owner
 		err = CreateConfig(directory, cfg)
 		if err != nil && !errors.Is(err, os.ErrExist) {
@@ -99,11 +87,22 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if err != nil {
 		return err
 	}
-	if cfg.Controller != controllerAddress || cfg.InstallationID != *owner {
+	if cfg.Controller != controllerAddress || cfg.InstallationID != *owner || cfg.Managed != (*managed || *owner != "") {
 		return errors.New("this installation already belongs to a different Controller")
 	}
 	if *owner != "" {
-		if err := prepareListenerCertificate(directory, hostname, listener); err != nil {
+		request, err := RequestCertificate(directory, cfg.Identity)
+		if err != nil {
+			return err
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(request); err != nil {
+			return err
+		}
+		var trust Trust
+		if err := json.NewDecoder(io.LimitReader(os.Stdin, 32768)).Decode(&trust); err != nil {
+			return err
+		}
+		if err := InstallTrust(directory, cfg, trust, hostname); err != nil {
 			return err
 		}
 	}
@@ -117,7 +116,6 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 		return err
 	}
 	if listener != nil {
-		fmt.Printf("Device %s configured for Controller connections at %s. Installed executable: %s. Run its connection --origin <reachable-device-url> command to export the declaration. Enrollment completes on first hello.\n", cfg.Identity, listener.Address, installedDevicePath())
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)

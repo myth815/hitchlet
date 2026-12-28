@@ -1,12 +1,11 @@
 import {
   DeviceInventorySchema,
-  DeviceConnectionDeclarationSchema,
   DeviceConnectionViewSchema,
   DeviceSshEnrollmentSchema,
   DeviceSshEnrollmentResultSchema,
   type DeviceSshEnrollment,
   DeviceDialAddressSchema,
-  type DeviceConnectionDeclaration,
+  type DeviceConnectionView,
   DeviceDockerAttachSchema,
   DeviceDockerBindingSchema,
 } from "@hitchlet/contracts/admin";
@@ -14,17 +13,6 @@ import { parseResponse } from "./response.js";
 import { randomKey } from "./request.js";
 import type { HttpTransport } from "./transport.js";
 const path = encodeURIComponent;
-
-/** Read a declaration exported by an installed device without putting its credential into an error. */
-export function parseDeviceConnectionDeclaration(
-  text: string,
-): DeviceConnectionDeclaration {
-  try {
-    return DeviceConnectionDeclarationSchema.parse(JSON.parse(text.trim()));
-  } catch {
-    throw new Error("Invalid device connection declaration");
-  }
-}
 
 /** Enrolled device facts, management connections and Docker engine attachment. */
 export class InventoryDevicesCommands {
@@ -47,9 +35,8 @@ export class InventoryDevicesCommands {
       (value) => parseResponse(DeviceDialAddressSchema.array(), value),
     );
   }
-  saveDeviceConnection(declaration: DeviceConnectionDeclaration) {
-    const { identity, ...settings } =
-      DeviceConnectionDeclarationSchema.parse(declaration);
+  saveDeviceConnection(address: DeviceConnectionView) {
+    const { identity, ...settings } = DeviceConnectionViewSchema.parse(address);
     return this.http.request(
       "/v1/host-enrollments/device-connections/" + path(identity),
       "PUT",

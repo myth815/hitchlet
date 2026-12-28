@@ -4730,7 +4730,7 @@ describe("power evidence at Ticket admission", () => {
         (await loadMachineAdmission(storage, mid, now)).context.power,
       ).toBe("unavailable");
       expect(await service.reserveNext()).toBeNull();
-      await devices.syncDevice("demo", "demo", now + 1, undefined, {
+      await devices.syncDevice("demo", now + 1, undefined, {
         bootId: "firstboot",
         presence: "absent",
       });
@@ -4745,11 +4745,11 @@ describe("power evidence at Ticket admission", () => {
           (await power.view(mid)).bindingId,
         );
       expect(await service.reserveNext()).toBeNull();
-      await devices.syncDevice("demo", "demo", now + 2, undefined, {
+      await devices.syncDevice("demo", now + 2, undefined, {
         bootId: "secondboot",
         presence: "absent",
       });
-      await devices.syncDevice("demo", "demo", now + 3, undefined, {
+      await devices.syncDevice("demo", now + 3, undefined, {
         bootId: "firstboot",
         presence: "present",
       });

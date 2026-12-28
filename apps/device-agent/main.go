@@ -67,13 +67,11 @@ func commands(out io.Writer) command {
 		name: "hitchlet", description: "Hitchlet device and workload command line.",
 		children: []command{
 			{name: "install", description: "Register this device and install its management service.",
-				arguments: "(--controller <url> [--listen <host:port> [--tls-cert <file> --tls-key <file>]] | --installation-id <id> --listen <host:port> --origin <https-url>) [--name <name>]", run: func(args []string) error {
+				arguments: "(--controller <url> [--managed] | --installation-id <id> --listen <host:port> --origin <https-url>) [--name <name>]", run: func(args []string) error {
 					return service.Install(args, service.InstallCallbacks{
 						Prepare: reconcileDesktopAfterMissingConfig,
 					})
 				}},
-			{name: "connection", description: "Export the installed connection declaration. A listener declaration contains its pairing credential.",
-				arguments: "[--origin <device-url>] [--state <directory>]", run: func(args []string) error { return service.ExportConnection(out, args) }},
 			{name: "agent", description: "Run the device management service.",
 				arguments: "[--state <directory>]", run: func(args []string) error {
 					return service.RunAsService(args, func(ctx context.Context, directory string) error {

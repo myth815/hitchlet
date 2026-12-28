@@ -21,7 +21,7 @@ type ProfileSettings = Awaited<
 const identity: string = "00000000-0000-4000-8000-000000000001";
 const machineId: string = "00000000-0000-4000-8000-000000000002";
 const bootId: string = "00000000-0000-4000-8000-000000000003";
-const credentialHash: string = "a".repeat(64);
+const binding: string = "a".repeat(64);
 const enrollmentId: string = "enrollment-1";
 const nowMs: number = 1_700_000_000_000;
 const inventory: HostInventorySnapshot = {
@@ -108,7 +108,7 @@ function createInput(
 {
     return {
         message,
-        credentialHash,
+        binding,
         enrollmentId: boundEnrollmentId,
         nowMs,
     };
@@ -130,7 +130,7 @@ describe("device session message processing", () =>
 
         expect(ports.connectDevice).toHaveBeenCalledExactlyOnceWith(
             identity,
-            credentialHash,
+            binding,
             inventory,
             inventory.name,
             nowMs,
@@ -159,7 +159,7 @@ describe("device session message processing", () =>
 
         expect(ports.connectDevice).toHaveBeenCalledExactlyOnceWith(
             identity,
-            credentialHash,
+            binding,
             inventory,
             "studio-mac",
             nowMs,
@@ -230,7 +230,6 @@ describe("device session message processing", () =>
         expect(ports.connectDevice).not.toHaveBeenCalled();
         expect(ports.syncDevice).toHaveBeenCalledExactlyOnceWith(
             enrollmentId,
-            credentialHash,
             nowMs,
             host,
             engines,

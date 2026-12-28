@@ -125,7 +125,7 @@ async function setup(useRelay = false) {
   ) => {
     if (reboot) boot = randomUUID();
     connected = true;
-    await devices.syncDevice(enrollmentId, "credential", now, undefined, {
+    await devices.syncDevice(enrollmentId, now, undefined, {
       presence,
       bootId: boot,
     });
@@ -135,15 +135,14 @@ async function setup(useRelay = false) {
     channels,
     report: async (
       wolInterfaces: NonNullable<
-        Parameters<typeof devices.syncDevice>[3]
+        Parameters<typeof devices.syncDevice>[2]
       >["wolInterfaces"],
       acRecovery?: NonNullable<
-        Parameters<typeof devices.syncDevice>[3]
+        Parameters<typeof devices.syncDevice>[2]
       >["acRecovery"],
     ) => {
       await devices.syncDevice(
         enrollmentId,
-        "credential",
         ++now,
         {
           name: "test",

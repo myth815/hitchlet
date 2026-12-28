@@ -9,8 +9,8 @@ export function deviceSessionPorts(
 ): DeviceSessionPorts {
   return {
     connectDevice: enrollments.connectDevice.bind(enrollments),
-    syncDevice: (id, credential, now, host, engines) =>
-      enrollments.syncDevice(id, credential, now, undefined, host, engines),
+    syncDevice: (id, now, host, engines) =>
+      enrollments.syncDevice(id, now, undefined, host, engines),
     deviceSettings: profiles.deviceSettings.bind(profiles),
     recordDevice: profiles.recordDevice.bind(profiles),
   };

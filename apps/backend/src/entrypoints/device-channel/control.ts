@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import {
-  DeviceChannelMessageSchema,
   DeviceChannelStateSchema,
   DeviceStreamReadySchema,
   deviceSyncIntervalMs,
@@ -12,6 +11,10 @@ import {
 } from "@hitchlet/device-session";
 import type { WebSocket } from "ws";
 import type { DeviceChannels, DialDeviceStream } from "./channels.js";
+import {
+  DeviceWireMessageSchema,
+  type DeviceTrustState,
+} from "@hitchlet/contracts/internal";
 
 /** The ledger and live data sockets both bind the digest of the installed credential. */
 export function deviceCredentialHash(credential: string): string {
@@ -29,11 +32,13 @@ export function bindDeviceControl(
     allowFirstEnrollment?(identity: string): boolean;
     connected(identity: string): void | (() => void);
     retired?(): void;
+    trustState?(enrollmentId: string, state: DeviceTrustState): void;
     dialStream?: DialDeviceStream;
   },
 ) {
   let enrollmentId: string | undefined;
   let busy = false;
+  let lastReply: string | undefined;
   let onAuthenticatedSync: void | (() => void);
   // A listening Go agent collects inventory after the upgrade, within its existing 25 s registration budget.
   let deadline: NodeJS.Timeout | undefined = setTimeout(
@@ -62,9 +67,18 @@ export function bindDeviceControl(
         return;
       }
     }
-    const message = DeviceChannelMessageSchema.safeParse(frame);
+    const message = DeviceWireMessageSchema.safeParse(frame);
     if (busy || !message.success) {
       socket.close(1008, "Invalid device message");
+      return;
+    }
+    if (
+      enrollmentId &&
+      message.data.type === "sync" &&
+      channels.isDraining(socket)
+    ) {
+      if (lastReply) socket.send(lastReply);
+      deadline?.refresh();
       return;
     }
     busy = true;
@@ -72,9 +86,10 @@ export function bindDeviceControl(
       clearTimeout(deadline);
       deadline = undefined;
     }
+    const { trust, ...report } = message.data;
     void processDeviceMessage(session, {
-      message: message.data,
-      credentialHash,
+      message: report,
+      binding: credentialHash,
       ...(peer.expectedIdentity
         ? { expectedIdentity: peer.expectedIdentity }
         : {}),
@@ -88,6 +103,8 @@ export function bindDeviceControl(
         enrollmentId = binding;
         if (socket.readyState !== socket.OPEN) return;
         const reply = JSON.stringify(DeviceChannelStateSchema.parse(state));
+        if (state.type === "retired" && enrollmentId)
+          channels.update(enrollmentId, socket, true);
         if (state.type === "retired" && peer.retired) {
           // Older devices close the TCP connection without a close frame
           // after reading the terminal reply. Keep a failed write retryable.
@@ -99,6 +116,7 @@ export function bindDeviceControl(
           socket.close(1000);
           return;
         }
+        lastReply = reply;
         socket.send(reply);
         if (
           state.type === "state" &&
@@ -119,6 +137,13 @@ export function bindDeviceControl(
           channels.update(enrollmentId, socket, state.cleanupOnly === true);
           if (message.data.type === "sync") onAuthenticatedSync?.();
         }
+        if (
+          state.type === "state" &&
+          enrollmentId &&
+          !state.cleanupOnly &&
+          trust
+        )
+          peer.trustState?.(enrollmentId, trust);
         if (state.type !== "state") socket.close(1000);
         else if (peer.dialStream) {
           // This end owns redial. A half-open socket must expire with the same sync evidence as inventory.

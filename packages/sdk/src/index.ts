@@ -270,9 +270,7 @@ export {
   parsePlugScanSubnets,
 } from "./inventory.js";
 
-export { parseDeviceConnectionDeclaration } from "./inventory-devices.js";
 export type {
-  DeviceConnectionDeclaration,
   DeviceSshEnrollment,
   DeviceSshEnrollmentResult,
   DeviceConnectionView,

@@ -125,30 +125,13 @@ it("reconnects one device, fences other credentials, and returns current admissi
       return { socket, state };
     }
     const connectionsUrl = "/v1/host-enrollments/device-connections";
-    const reserve = async (key: string) => {
-      const saved = await app.inject({
-        method: "PUT",
-        url: connectionsUrl + "/" + identity,
-        headers,
-        payload: {
-          direction: "controller",
-          origin: "http://127.0.0.1:1",
-          credential: key,
-        },
-      });
-      expect(saved.statusCode).toBe(200);
-      expect(saved.json()).not.toHaveProperty("credential");
-    };
-    await reserve(credential);
-    const unpaired = await handshake(randomBytes(32).toString("base64url"));
-    expect(unpaired.state).toEqual({ type: "denied" });
-    unpaired.socket.close();
-    expect(
-      await storage.get(
-        "SELECT id FROM host_enrollments WHERE host_identity=?",
-        [identity],
-      ),
-    ).toBeUndefined();
+    const unknown = await app.inject({
+      method: "PUT",
+      url: connectionsUrl + "/" + identity,
+      headers,
+      payload: { direction: "controller", origin: "https://127.0.0.1:9443" },
+    });
+    expect(unknown.statusCode).toBe(422);
     const first = await handshake(credential);
     await expect
       .poll(async () =>
@@ -250,8 +233,6 @@ it("reconnects one device, fences other credentials, and returns current admissi
     expect((await changeMode("shared")).statusCode).toBe(200);
     expect((await viewMachine()).version).toBe(sharedView.version);
     expect(machine.canAdmitTenants).toBe(false);
-    // A mistyped address-book credential cannot replace an already enrolled identity.
-    await reserve(randomBytes(32).toString("base64url"));
     const replaced = once(first.socket, "close");
     const impostor = await handshake(randomBytes(32).toString("base64url"));
     expect(impostor.state).toEqual({ type: "denied" });
@@ -334,15 +315,25 @@ it("reconnects one device, fences other credentials, and returns current admissi
     const [request, isBinary] = await engineRequest;
     expect(isBinary).toBe(true);
     expect(String(request)).toContain("GET /version HTTP/1.1");
+    // Handover must leave a started stream with its original owner and send
+    // all later requests through the replacement control socket.
+    const drained = once(reconnect.socket, "close");
+    const replacement = await handshake(credential);
+    expect(replacement.state).toMatchObject({ type: "state", machineId });
+    expect(reconnect.socket.readyState).toBe(WebSocket.OPEN);
+    expect(deviceChannels.commandState(enrollment!.id, ["docker.open"])).toBe(
+      "ready",
+    );
     stream.send(
       Buffer.from(
         "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nnative",
       ),
     );
     expect(await (await responsePromise).text()).toBe("native");
+    await drained;
     await rejected(credential);
     const aborted = new AbortController();
-    const pendingFrame = once(reconnect.socket, "message");
+    const pendingFrame = once(replacement.socket, "message");
     const pendingReceipt = deviceChannels.call(
       enrollment!.id,
       (id) => ({ type: "fixture.inspect", id }),
@@ -410,7 +401,7 @@ it("reconnects one device, fences other credentials, and returns current admissi
       (await app.inject({ url: "/v1/host-enrollments/setup", headers })).json(),
     ).toEqual({ deviceOrigin: origin });
     other.socket.close();
-    reconnect.socket.close();
+    replacement.socket.close();
     expect(
       await storage.all(
         "SELECT m.name,e.attachment_json FROM host_enrollments e JOIN machines m ON m.id=e.machine_id WHERE e.host_identity=?",

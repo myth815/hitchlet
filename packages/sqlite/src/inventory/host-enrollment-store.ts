@@ -36,6 +36,21 @@ interface EnrollmentRow {
 export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
   public constructor(private readonly db: Storage) {}
 
+  /** An existing device can only renew its own certificate. */
+  async allowsDeviceCertificate(
+    identity: string,
+    hash: string,
+    openEnrollment: boolean,
+  ): Promise<boolean> {
+    const row = await this.db.get<{ allowed: number | bigint }>(
+      `SELECT NOT EXISTS(SELECT 1 FROM host_retirements WHERE host_identity=?)
+        AND (EXISTS(SELECT 1 FROM host_enrollments WHERE host_identity=? AND device_credential_hash=?)
+          OR (? AND NOT EXISTS(SELECT 1 FROM host_enrollments WHERE host_identity=?))) AS allowed`,
+      [identity, identity, hash, Number(openEnrollment), identity],
+    );
+    return Number(row?.allowed) === 1;
+  }
+
   public async find(
     id: string,
     kind: "enrollment" | "machine" | "device" = "enrollment",
@@ -152,26 +167,19 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
       return retired
         ? {
             enrollmentId: retired.id,
-            state: await this.syncDevice(
-              retired.id,
-              credentialHash,
-              now,
-              snapshot,
-              host,
-            ),
+            state: await this.syncDevice(retired.id, now, snapshot, host),
           }
         : { state: { type: "denied" } };
     }
     await this.publish(row.id, identity, snapshot, displayName, now);
     return {
       enrollmentId: row.id,
-      state: await this.syncDevice(row.id, credentialHash, now, snapshot, host),
+      state: await this.syncDevice(row.id, now, snapshot, host),
     };
   }
 
   public async syncDevice(
     enrollmentId: string,
-    credentialHash: string,
     now: number,
     snapshot?: HostInventorySnapshot,
     host?: DeviceHostState,
@@ -190,8 +198,8 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
         EXISTS(SELECT 1 FROM allocations a WHERE a.machine_id=m.id AND a.cleanup_status<>'complete') AS cleanup_pending
        FROM host_enrollments e JOIN machines m ON m.id=e.machine_id
        LEFT JOIN host_retirements r ON r.enrollment_id=e.id
-       WHERE e.id=? AND e.device_credential_hash=?`,
-      [enrollmentId, credentialHash],
+       WHERE e.id=?`,
+      [enrollmentId],
     );
     if (!row) return { type: "denied" };
     const archived = row.retired_at_ms !== null;
@@ -244,7 +252,7 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
           WHEN ? IS NOT NULL THEN json_patch(snapshot_json,?)
           ELSE COALESCE(?,snapshot_json)
         END
-        WHERE id=? AND machine_id=? AND device_credential_hash=? AND device_cut_at_ms IS ?
+        WHERE id=? AND machine_id=? AND device_cut_at_ms IS ?
           AND (device_last_seen_at_ms IS NULL OR device_last_seen_at_ms<=?)`,
         params: [
           now,
@@ -266,7 +274,6 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
             : null,
           enrollmentId,
           row.machine_id,
-          credentialHash,
           row.device_cut_at_ms,
           now,
         ],

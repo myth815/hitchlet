@@ -3,6 +3,7 @@ package devicechannel
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -22,6 +24,7 @@ type CommandHandler func(context.Context, json.RawMessage) error
 
 type Client struct {
 	receiver       *receiver
+	tlsConfig      *atomic.Pointer[deviceTLS]
 	origin         url.URL
 	credential     string
 	assetDirectory string
@@ -29,8 +32,14 @@ type Client struct {
 
 // A managed listener has no upstream Controller URL. All files are
 // delivered over authenticated command streams.
-func ManagedListener(credential, directory string) Client {
-	return Client{credential: credential, assetDirectory: filepath.Join(directory, "device-assets")}
+func ManagedListener(directory string) Client {
+	return Client{assetDirectory: filepath.Join(directory, "device-assets")}
+}
+
+func (client Client) WithTLS(config *tls.Config, ca string) Client {
+	client.tlsConfig = &atomic.Pointer[deviceTLS]{}
+	client.tlsConfig.Store(newDeviceTLS(config, ca))
+	return client
 }
 
 func New(origin url.URL, credential string) Client {
@@ -48,8 +57,14 @@ func (client Client) dial(ctx context.Context, path string) (*websocket.Conn, er
 	}
 	address := client.origin
 	address.Path = path
-	headers := http.Header{"Authorization": {"Bearer " + client.credential}}
-	socket, response, err := websocket.DefaultDialer.DialContext(ctx, address.String(), headers)
+	dialer := *websocket.DefaultDialer
+	var headers http.Header
+	if client.tlsConfig == nil {
+		headers = http.Header{"Authorization": {"Bearer " + client.credential}}
+	} else {
+		dialer.TLSClientConfig = client.tlsConfig.Load().Config
+	}
+	socket, response, err := dialer.DialContext(ctx, address.String(), headers)
 	if err != nil && response != nil && response.Body != nil {
 		_ = response.Body.Close()
 	}

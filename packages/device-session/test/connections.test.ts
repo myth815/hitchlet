@@ -2,8 +2,8 @@ import { expect, it, vi, type Mock } from "vitest";
 import type { DeviceConnectionView } from "@hitchlet/contracts/admin";
 import { DeviceConnections, type DeviceDialTarget, type DeviceTargetStore } from "../src/index.js";
 
-/** Two declarations share storage, but each owns only its own dial. */
-it("commits concurrent declarations and retargets only the changed device", async () =>
+/** Two addresss share storage, but each owns only its own dial. */
+it("commits concurrent addresss and retargets only the changed device", async () =>
 {
     let slots: readonly DeviceDialTarget[] = [];
     const save: Mock<DeviceTargetStore["save"]> = vi.fn(async (next: readonly DeviceDialTarget[]) =>
@@ -16,11 +16,11 @@ it("commits concurrent declarations and retargets only the changed device", asyn
     const connections: DeviceConnections = new DeviceConnections({ load: async () => slots, save }, follow);
     await connections.start();
     const [a, b]: [DeviceConnectionView, DeviceConnectionView] = await Promise.all([
-        connections.apply("a", { direction: "controller", origin: "https://a.test", credential: "first" }),
-        connections.apply("b", { direction: "controller", origin: "https://b.test", credential: "second" }),
+        connections.apply("a", { direction: "controller", origin: "https://a.test", binding: "first" }),
+        connections.apply("b", { direction: "controller", origin: "https://b.test", binding: "second" }),
     ]);
     expect(connections.list()).toEqual([a, b]);
-    expect(a).not.toHaveProperty("credential");
+    expect(a).not.toHaveProperty("binding");
     await connections.apply("a", { direction: "controller", origin: "https://a.test/" });
     expect(follow).toHaveBeenCalledTimes(2);
     expect(save).toHaveBeenCalledTimes(2);
@@ -29,13 +29,11 @@ it("commits concurrent declarations and retargets only the changed device", asyn
     expect(connections.list()).toEqual([a, b]);
     expect(stopA).not.toHaveBeenCalled();
     await connections.apply("a", { direction: "controller", origin: "https://new.test" });
-    expect(slots[0]).toEqual({ identity: "a", origin: "https://new.test", credential: "first" });
+    expect(slots[0]).toEqual({ identity: "a", origin: "https://new.test", binding: "first" });
     expect(stopA).toHaveBeenCalledTimes(1);
     expect(stopB).not.toHaveBeenCalled();
-    expect(connections.allowsFirstEnrollment("a", "other", true)).toBe(false);
-    expect(connections.allowsFirstEnrollment("a", "first", false)).toBe(true);
-    expect(connections.allowsFirstEnrollment("unknown", "new", false)).toBe(false);
-    expect(connections.allowsFirstEnrollment("unknown", "new", true)).toBe(true);
+    expect(connections.hasTarget("a")).toBe(true);
+    expect(connections.hasTarget("unknown")).toBe(false);
     expect(connections.list()).toHaveLength(2);
     connections.observedInbound("a", vi.fn());
     await vi.waitFor(() => expect(connections.list()).toEqual([b]));
@@ -62,10 +60,10 @@ it("persists an admitted write without reconnecting during shutdown", async () =
     }, follow);
     await connections.start();
     await expect(connections.apply("a", { direction: "controller", origin: "https://a.test" })).rejects.toThrow("invalid_request");
-    const saving: Promise<DeviceConnectionView> = connections.apply("a", { direction: "controller", origin: "https://a.test", credential: "key" });
+    const saving: Promise<DeviceConnectionView> = connections.apply("a", { direction: "controller", origin: "https://a.test", binding: "key" });
     await started.promise;
     const closed: Promise<void> = connections.close();
-    await expect(connections.apply("b", { direction: "controller", origin: "https://b.test", credential: "late" })).rejects.toThrow("storage_unavailable");
+    await expect(connections.apply("b", { direction: "controller", origin: "https://b.test", binding: "late" })).rejects.toThrow("storage_unavailable");
     expect(connections.observedInbound("a", vi.fn())).toBeUndefined();
     pending.resolve();
     await Promise.all([saving, closed]);
@@ -74,9 +72,9 @@ it("persists an admitted write without reconnecting during shutdown", async () =
 });
 
 /** An authenticated inbound socket suppresses its old dial even when the store cannot commit. */
-it.each([undefined, "https://a.test", "https://moved.test"])("recovers a failed withdrawal or preserves a subsequent declaration %s", async (renewed: string | undefined) =>
+it.each([undefined, "https://a.test", "https://moved.test"])("recovers a failed withdrawal or preserves a subsequent address %s", async (renewed: string | undefined) =>
 {
-    const original: DeviceDialTarget = { identity: "a", origin: "https://a.test", credential: "first" };
+    const original: DeviceDialTarget = { identity: "a", origin: "https://a.test", binding: "first" };
     const save: Mock<DeviceTargetStore["save"]> = vi.fn<DeviceTargetStore["save"]>();
     save.mockResolvedValue(undefined).mockRejectedValueOnce(new Error("temporarily read-only"));
     const stop: Mock<() => void> = vi.fn();
@@ -110,26 +108,29 @@ it.each([undefined, "https://a.test", "https://moved.test"])("recovers a failed 
     expect(save).toHaveBeenCalledTimes(writes);
 });
 
-it("retains the verified certificate, rejects downgrade and retires only the observed target", async () =>
+it("retains the verified binding, rejects downgrade and retires only the observed target", async () =>
 {
-    const ssh = { host: "a.test", port: 22, fingerprint: "first" };
-    const initial: DeviceDialTarget = { identity: "a", credential: "key", origin: "https://a.test", certificate: "pinned", ssh };
+    const ssh: DeviceDialTarget["ssh"] = { host: "a.test", port: 22, fingerprint: "first" };
+    const initial: DeviceDialTarget = { identity: "a", binding: "key", origin: "https://a.test", ssh };
     let targets: readonly DeviceDialTarget[] = [initial];
-    const connections = new DeviceConnections({
+    const connections: DeviceConnections = new DeviceConnections({
         load: async () => targets,
-        save: async (next) => { targets = next; },
-    }, () => () => {});
+        save: async (next: readonly DeviceDialTarget[]) =>
+        {
+            targets = next;
+        },
+    }, () => vi.fn());
     await connections.start();
     expect(connections.sshFingerprint("a.test", 22)).toBe("first");
     expect(connections.list()[0]).not.toHaveProperty("ssh");
     await expect(connections.apply("b", {
-        direction: "controller", origin: "https://a.test", credential: "other", ssh: { ...ssh, fingerprint: "changed" },
+        direction: "controller", origin: "https://a.test", binding: "other", ssh: { ...ssh, fingerprint: "changed" },
     })).rejects.toThrow();
     expect(targets).toEqual([initial]);
     await expect(connections.apply("a", { direction: "controller", origin: "http://a.test" })).rejects.toThrow("invalid_request");
     await connections.apply("a", { direction: "controller", origin: "https://a.test:9443" });
     await connections.retired(initial);
-    expect(targets[0]?.certificate).toEqual("pinned");
+    expect(targets[0]?.binding).toEqual("key");
     await connections.retired(targets[0]!);
     expect(targets).toEqual([]);
     await connections.close();

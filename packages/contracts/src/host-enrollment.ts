@@ -275,13 +275,6 @@ export const HostEnrollmentOriginSchema = z.url().refine((value) => {
   );
 });
 
-export const DeviceCredentialSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
-export const DeviceCertificateSchema = z
-  .string()
-  .max(8192)
-  .regex(
-    /^-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*$/u,
-  );
 export const DeviceSshEnrollmentSchema = z
   .object({
     host: z
@@ -363,28 +356,11 @@ const controllerInitiated = z
   })
   .strict();
 
-/** Administrator input for one device. Subsequent address edits can retain its installed credential. */
+/** Change the address of an enrolled device or stop dialing it. */
 export const DeviceConnectionInputSchema = z.discriminatedUnion("direction", [
   nodeInitiated,
-  controllerInitiated.extend({ credential: DeviceCredentialSchema.optional() }),
+  controllerInitiated,
 ]);
-/** Portable declaration produced by the installed device. */
-export const DeviceConnectionDeclarationSchema = z.discriminatedUnion(
-  "direction",
-  [
-    nodeInitiated.extend({ identity: id }),
-    controllerInitiated.extend({
-      identity: id,
-      credential: DeviceCredentialSchema.optional(),
-    }),
-  ],
-);
-/** Private response from an SSH-installed managed listener. */
-export const ManagedDeviceDeclarationSchema = controllerInitiated.extend({
-  identity: id,
-  credential: DeviceCredentialSchema,
-  certificate: DeviceCertificateSchema,
-});
 /** Only public connection facts are returned to management clients. */
 export const DeviceDialAddressSchema = controllerInitiated.extend({
   identity: id,
@@ -395,9 +371,6 @@ export const DeviceConnectionViewSchema = z.discriminatedUnion("direction", [
   DeviceDialAddressSchema,
 ]);
 export type DeviceConnectionInput = z.infer<typeof DeviceConnectionInputSchema>;
-export type DeviceConnectionDeclaration = z.infer<
-  typeof DeviceConnectionDeclarationSchema
->;
 export type DeviceConnectionView = z.infer<typeof DeviceConnectionViewSchema>;
 export type DeviceDialAddress = z.infer<typeof DeviceDialAddressSchema>;
 
@@ -414,6 +387,7 @@ export const HostEnrollmentSetupSchema = z
   .object({
     scripts: z.object({ sh: z.url(), cmd: z.url() }).strict().optional(),
     deviceOrigin: HostEnrollmentOriginSchema.optional(),
+    managed: z.literal(true).optional(),
     cleanup: z.object({ sh: z.url(), cmd: z.url() }).strict().optional(),
   })
   .strict();

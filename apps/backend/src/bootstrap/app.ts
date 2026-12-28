@@ -21,6 +21,9 @@ import { join } from "node:path";
 import { DeviceConnections } from "@hitchlet/device-session";
 import { FileDeviceTargets } from "../entrypoints/device-channel/target-file.js";
 import { followDeviceTarget } from "../entrypoints/device-channel/dial-target.js";
+import { sshDeployment } from "../entrypoints/device-channel/ssh-deployment.js";
+import { DeviceAuthority } from "../entrypoints/device-channel/authority.js";
+import { registerManagementListener } from "../entrypoints/device-channel/management-listener.js";
 import { registerDeviceChannelRoutes } from "../entrypoints/http/device-channel-routes.js";
 import { enrollOverSsh } from "../workflows/manage-platform/ssh-enrollment.js";
 import { registerHostEnrollmentRoutes } from "../entrypoints/http/host-enrollment-routes.js";
@@ -189,6 +192,9 @@ export function registerControllerRoutes(
   const controllerOrigin = async () =>
     (await addressStore.controllerOrigin()) ?? enrollmentOrigin;
   const installationId = runtime.devices.installationId;
+  const secrets = runtime.secrets;
+  const getAuthority =
+    secrets && DeviceAuthority.forInstallation(installationId, secrets);
   const retirementStore = runtime.devices.retirements;
   const retirement = runtime.secrets
     ? new HostRetirementService(
@@ -212,6 +218,7 @@ export function registerControllerRoutes(
   registerHostEnrollmentRoutes(app, {
     requireAdmin,
     deviceEnabled: Boolean(config.HITCHLET_DEVICE_BIN_DIR),
+    managed: Boolean(config.HITCHLET_DEVICE_MANAGEMENT_ORIGIN && getAuthority),
     controllerOrigin,
     retirement,
     installationId,
@@ -271,25 +278,53 @@ export function registerControllerRoutes(
         deviceChannels,
         (message) => app.log.warn({ identity: target.identity }, message),
         () => connections.retired(target),
+        getAuthority,
       ),
   );
   app.addHook("onReady", () => connections.start());
   app.addHook("preClose", () => connections.close());
+  const allowFirstEnrollment = (identity: string) =>
+    Boolean(config.HITCHLET_DEVICE_BIN_DIR && !connections.hasTarget(identity));
+  if (config.HITCHLET_DEVICE_MANAGEMENT_ORIGIN && getAuthority) {
+    registerManagementListener(app, {
+      origin: config.HITCHLET_DEVICE_MANAGEMENT_ORIGIN,
+      host: config.HOST,
+      authority: getAuthority,
+      session: runtime.devices.session,
+      channels: deviceChannels,
+      allowEnrollment: (identity, hash) =>
+        enrollmentStore.allowsDeviceCertificate(
+          identity,
+          hash,
+          allowFirstEnrollment(identity),
+        ),
+      allowFirstEnrollment,
+      connected: (identity) =>
+        connections.observedInbound(identity, () =>
+          app.log.warn("Device address update failed"),
+        ),
+    });
+  }
+  const deploy = sshDeployment({
+    directory: config.HITCHLET_DEVICE_BIN_DIR,
+    authority: getAuthority,
+    allowFirstUse:
+      config.HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE === "true" ||
+      (config.HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE === undefined &&
+        config.EXECUTION_MODE === "simulator"),
+    installationId,
+  });
   registerDeviceChannelRoutes(app, {
     connections,
     enrollmentId: async (identity) =>
       (await enrollmentStore.find(identity, "device"))?.id,
     enrollOverSsh: (input) =>
       enrollOverSsh(input, {
-        directory: config.HITCHLET_DEVICE_BIN_DIR,
-        allowFirstUse:
-          config.HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE === "true" ||
-          (config.HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE === undefined &&
-            config.EXECUTION_MODE === "simulator"),
-        installationId,
+        deploy,
         connections,
         find: (identity) => enrollmentStore.find(identity, "device"),
       }),
+    managed: Boolean(config.HITCHLET_DEVICE_MANAGEMENT_ORIGIN),
     selfEnrollment: Boolean(
       config.HITCHLET_DEVICE_BIN_DIR || config.HITCHLET_DEVICE_TARGETS_FILE,
     ),
