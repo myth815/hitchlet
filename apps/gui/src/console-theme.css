@@ -444,11 +444,44 @@
   white-space: normal;
 }
 
-.workbench-detail .host-enrollment > .host-enrollment-name {
+.workbench-detail .host-enrollment .host-enrollment-name {
+  display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   align-items: center;
   column-gap: 12px;
   margin: 0 0 4px;
+}
+
+.host-enrollment .resource-inspector-tabs {
+  position: static;
+  margin-block: 12px;
+}
+
+.host-enrollment .ssh-enrollment {
+  display: grid;
+  gap: 12px;
+  margin-block-end: 12px;
+}
+
+.ssh-enrollment label {
+  display: grid;
+  gap: 4px;
+}
+
+.ssh-enrollment .ssh-ports {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ssh-enrollment :is(p, pre) {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ssh-enrollment textarea {
+  min-height: 88px;
+  resize: vertical;
 }
 
 .host-enrollment-commands {

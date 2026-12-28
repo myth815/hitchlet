@@ -1,0 +1,208 @@
+import { randomUUID, createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
+import ssh2, { type Client, type SFTPWrapper } from "ssh2";
+import {
+  ManagedDeviceDeclarationSchema,
+  type DeviceSshEnrollment,
+} from "@hitchlet/contracts/admin";
+import { command, fingerprint } from "./ssh-command.js";
+
+type Platform = "linux" | "macos" | "windows";
+type Architecture = "amd64" | "arm64";
+type Failure = "ssh" | "platform" | "upload" | "install";
+const shell = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+const ps = (value: string) =>
+  "'" + value.replaceAll(/['‘’‚‛]/gu, (quote) => quote + quote) + "'";
+const powerShell = (source: string) =>
+  "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+  Buffer.from(source, "utf16le").toString("base64");
+
+async function identify(client: Client) {
+  const unix = await command(client, "uname -s -m");
+  const [system, arch] = unix.output.trim().split(/\s+/);
+  const platform: Platform =
+    unix.code === 0 && system === "Linux"
+      ? "linux"
+      : unix.code === 0 && system === "Darwin"
+        ? "macos"
+        : "windows";
+  let cpu = arch;
+  if (platform === "windows") {
+    const result = await command(
+      client,
+      powerShell(
+        '$a=$env:PROCESSOR_ARCHITEW6432; if (!$a) { $a=$env:PROCESSOR_ARCHITECTURE }; [Console]::WriteLine("Windows $a")',
+      ),
+    );
+    const [os, architecture] = result.output.trim().split(/\s+/);
+    if (result.code !== 0 || os !== "Windows")
+      throw new Error("Unsupported OS");
+    cpu = architecture;
+  }
+  if (cpu === "x86_64" || cpu === "AMD64")
+    return { platform, architecture: "amd64" as const };
+  if (cpu === "arm64" || cpu === "aarch64" || cpu === "ARM64")
+    return { platform, architecture: "arm64" as const };
+  throw new Error("Unsupported architecture");
+}
+
+async function install(
+  client: Client,
+  input: DeviceSshEnrollment,
+  platform: Platform,
+  path: string,
+  installationId: string,
+  digest: string,
+) {
+  const host = input.host.includes(":") ? "[" + input.host + "]" : input.host;
+  const origin = new URL("https://" + host + ":" + input.servicePort).origin;
+  const listen =
+    (input.host.includes(":") ? "[::]" : "0.0.0.0") + ":" + input.servicePort;
+  const args = [
+    "install",
+    "--installation-id",
+    installationId,
+    "--listen",
+    listen,
+    "--origin",
+    origin,
+  ];
+  if (input.name) args.push("--name", input.name);
+  if (platform === "windows") {
+    const script = [
+      "$ErrorActionPreference='Stop'",
+      "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
+      "$file=" + ps(path.replace(/^\/([a-z]:\/)/iu, "$1")),
+      "if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne " +
+        ps(digest) +
+        ") { exit 1 }",
+      "& $file " + args.map(ps).join(" ") + " | Out-Null",
+      "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+      "& $file connection --origin " + ps(origin),
+      "exit $LASTEXITCODE",
+    ].join("\n");
+    return command(client, powerShell(script), undefined, 90_000);
+  }
+  const hash = platform === "macos" ? "shasum -a 256" : "sha256sum";
+  const program = [
+    "set -e",
+    "file=" + shell(path),
+    "actual=$(" + hash + ' "$file")',
+    'test "${actual%% *}" = ' + shell(digest),
+    'chmod 700 "$file"',
+    '"$file" ' + args.map(shell).join(" ") + " >/dev/null",
+    '"$file" connection --origin ' + shell(origin),
+  ].join("\n");
+  const root = await command(client, "id -u");
+  const password =
+    input.auth.type === "password" ? input.auth.password : undefined;
+  const prefix =
+    root.output.trim() === "0"
+      ? ""
+      : password
+        ? "sudo -S -p '' -- "
+        : "sudo -n -- ";
+  return command(
+    client,
+    prefix + "/bin/sh -c " + shell(program),
+    password && password + "\n",
+    90_000,
+  );
+}
+
+/** Host verification runs before user authentication. The first request only
+ * returns the offered key fingerprint, even if credentials are supplied. */
+export async function deployDevice(
+  input: DeviceSshEnrollment,
+  installationId: string,
+  executable: (platform: Platform, architecture: Architecture) => string,
+) {
+  const client = new ssh2.Client();
+  let stage: Failure = "ssh";
+  let offered: string | undefined;
+  let remote: string | undefined;
+  let sftp: SFTPWrapper | undefined;
+  const deadline = setTimeout(() => client.destroy(), 120_000);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      client.on("error", reject);
+      client.once("close", () => reject(new Error("SSH closed")));
+      client.once("ready", resolve);
+      const auth = input.auth;
+      client.connect({
+        host: input.host,
+        port: input.port,
+        username: input.username,
+        ...(auth.type === "password"
+          ? { password: auth.password }
+          : {
+              privateKey: auth.privateKey,
+              ...(auth.passphrase ? { passphrase: auth.passphrase } : {}),
+            }),
+        readyTimeout: 12_000,
+        hostVerifier(key: Buffer) {
+          offered = fingerprint(key);
+          return offered === input.fingerprint;
+        },
+      });
+    });
+    stage = "platform";
+    const { platform, architecture } = await identify(client);
+    stage = "upload";
+    const local = executable(platform, architecture);
+    const channel = await new Promise<SFTPWrapper>((resolve, reject) => {
+      client.sftp((error, stream) => (error ? reject(error) : resolve(stream)));
+    });
+    sftp = channel;
+    const home = await new Promise<string>((resolve, reject) => {
+      channel.realpath(".", (error, path) =>
+        error ? reject(error) : resolve(path),
+      );
+    });
+    remote =
+      home.replace(/\/$/u, "") +
+      "/.hitchlet-" +
+      randomUUID() +
+      (platform === "windows" ? ".exe" : "");
+    const hash = createHash("sha256");
+    const content = createReadStream(local);
+    content.on("data", (chunk) => hash.update(chunk));
+    await pipeline(
+      content,
+      channel.createWriteStream(remote, { flags: "wx", mode: 0o700 }),
+    );
+    stage = "install";
+    const result = await install(
+      client,
+      input,
+      platform,
+      remote,
+      installationId,
+      hash.digest("hex"),
+    );
+    if (result.code !== 0) throw new Error("Device installation failed");
+    const declaration = ManagedDeviceDeclarationSchema.parse(
+      JSON.parse(result.output.trim()),
+    );
+    return { status: "installed" as const, declaration };
+  } catch {
+    if (offered && offered !== input.fingerprint)
+      return { status: "verify" as const, fingerprint: offered };
+    return { status: "failed" as const, stage };
+  } finally {
+    clearTimeout(deadline);
+    if (sftp && remote) {
+      const channel = sftp;
+      const path = remote;
+      await new Promise<void>((resolve) => {
+        const timeout = setTimeout(resolve, 2000);
+        channel.unlink(path, () => {
+          clearTimeout(timeout);
+          resolve();
+        });
+      });
+    }
+    client.end();
+  }
+}

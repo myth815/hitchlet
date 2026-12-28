@@ -82,7 +82,7 @@ export function registerEngineServices(
         if (target.os === "linux")
           return deviceDockerChannels.install(target.enrollmentId, operationId);
         const artifact = await desktopAssets?.release(target);
-        if (!artifact)
+        if (!artifact || !desktopAssets)
           throw new DockerEngineInstallConflict(
             "docker_desktop_artifact_unavailable",
           );
@@ -90,6 +90,7 @@ export function registerEngineServices(
           target.enrollmentId,
           operationId,
           artifact,
+          () => desktopAssets.open(target, artifact.digest),
         );
       },
     },

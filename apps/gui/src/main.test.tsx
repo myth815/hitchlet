@@ -1247,15 +1247,9 @@ describe("consumer console", () => {
     );
     expect(inspector.textContent).not.toContain("生成加入命令");
     expect(readSetup).toHaveBeenCalledOnce();
-    expect(inspector.textContent).toContain("可在「Hitchlet → 配置」中设置");
-    expect(
-      Array.from(
-        inspector.querySelectorAll<HTMLTextAreaElement>(
-          ".host-enrollment textarea",
-        ),
-        (input) => input.value,
-      ),
-    ).toEqual(["", "", ""]);
+    expect(inspector.textContent).toContain("设备安装包");
+    expect(inspector.textContent).toContain("「Hitchlet → 配置」");
+    expect(inspector.querySelector(".host-enrollment-commands")).toBeNull();
 
     await click(inspector, "重试");
     expect(readSetup).toHaveBeenCalledTimes(2);
@@ -1290,10 +1284,10 @@ describe("consumer console", () => {
       ),
     ).toEqual(["", "", "PowerShell"]);
     const original = commands.map((command) => command.value);
-    for (const command of original)
-      expect(command).toContain(
-        "install --controller 'https://hitchlet.example'",
-      );
+    for (const command of original) {
+      expect(command).toContain("u='https://hitchlet.example'");
+      expect(command).toContain("install --controller ");
+    }
 
     await enter(inspector, "默认使用目标机主机名", "Studio's Mac");
     expect(commands[0]?.value).toContain("--name 'Studio'\\''s Mac'");
@@ -1327,6 +1321,7 @@ describe("consumer console", () => {
         addresses.push(address);
         return address;
       });
+    await click(inspector, "主动登记");
     const details = inspector.querySelector<HTMLDetailsElement>(
       ".host-enrollment details",
     )!;
@@ -1382,6 +1377,12 @@ describe("consumer console", () => {
     });
     expect(details.querySelector("fieldset")).toBeNull();
 
+    await click(inspector, "被动登记");
+    const restoredCommands = Array.from(
+      inspector.querySelectorAll<HTMLTextAreaElement>(
+        ".host-enrollment textarea",
+      ),
+    );
     const copyButton = inspector.querySelector<HTMLButtonElement>(
       '[aria-label="复制 Windows 加入命令"]',
     )!;
@@ -1393,13 +1394,13 @@ describe("consumer console", () => {
     });
     try {
       await act(async () => copyButton.click());
-      expect(writeText).toHaveBeenCalledWith(commands[2]?.value);
+      expect(writeText).toHaveBeenCalledWith(restoredCommands[2]?.value);
     } finally {
       if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
       else Reflect.deleteProperty(navigator, "clipboard");
     }
     await enter(inspector, "默认使用目标机主机名", "");
-    expect(commands.map((command) => command.value)).toEqual(original);
+    expect(restoredCommands.map((command) => command.value)).toEqual(original);
 
     await act(async () => {
       history.pushState(
@@ -1413,7 +1414,7 @@ describe("consumer console", () => {
     const restored = element.querySelector(".resource-inspector")!;
     expect(restored.querySelector("h2")?.textContent).toBe("Hitchlet");
     expect(restored.querySelector(".host-enrollment")).toBeNull();
-    expect(readSetup).toHaveBeenCalledTimes(2);
+    expect(readSetup).toHaveBeenCalledTimes(3);
   });
 
   it("keeps one App event subscription through admin polling, events and tab changes, then aborts it before a consumer session", async () => {

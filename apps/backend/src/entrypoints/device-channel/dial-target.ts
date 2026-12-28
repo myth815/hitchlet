@@ -1,4 +1,6 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual, X509Certificate } from "node:crypto";
+import { checkServerIdentity } from "node:tls";
+import { Agent } from "node:https";
 import {
   deviceSyncIntervalMs,
   deviceSyncTimeoutMs,
@@ -30,7 +32,25 @@ function dial(
   const endpoint = new URL(path, target.origin);
   endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:";
   const expected = bearer(target.credential, "device");
+  if (target.certificate && endpoint.protocol !== "wss:")
+    return Promise.reject(new Error("Expected WSS"));
+  const certificate =
+    target.certificate && new X509Certificate(target.certificate);
   const socket = new WebSocket(endpoint, {
+    ...(certificate && {
+      agent: new Agent({
+        ca: target.certificate,
+        rejectUnauthorized: true,
+        checkServerIdentity(hostname, peer) {
+          return (
+            checkServerIdentity(hostname, peer) ??
+            (certificate.raw.equals(peer.raw)
+              ? undefined
+              : new Error("Device certificate changed"))
+          );
+        },
+      }),
+    }),
     headers: {
       authorization: bearer(target.credential, "controller").toString(),
     },
@@ -73,6 +93,7 @@ export function followDeviceTarget(
   session: DeviceSessionPorts,
   channels: DeviceChannels,
   warn: (message: string) => void,
+  retire?: () => Promise<void>,
 ): () => void {
   const lifecycle = new AbortController();
   const digest = deviceCredentialHash(target.credential);
@@ -106,6 +127,12 @@ export function followDeviceTarget(
         () => warn("Device session failed"),
         {
           expectedIdentity: target.identity,
+          retired() {
+            if (retire)
+              void retire().catch(() =>
+                warn("Device retirement will be retried"),
+              );
+          },
           connected() {
             windowMs = 2 * reconnectBaseMs;
             offline = false;

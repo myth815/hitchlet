@@ -42,6 +42,8 @@ import {
   DeviceDockerAttachSchema,
   DeviceDockerBindingSchema,
   HostEnrollmentSetupSchema,
+  DeviceSshEnrollmentSchema,
+  DeviceSshEnrollmentResultSchema,
   DeviceConnectionInputSchema,
   DeviceConnectionViewSchema,
   DeviceDialAddressSchema,
@@ -388,6 +390,14 @@ export function openApiDocument() {
             ...errors,
           },
         },
+      },
+      "/v1/host-enrollments/ssh": {
+        post: adminOperation(
+          "Verify the SSH host and deploy a device for Controller-initiated WSS",
+          "200",
+          DeviceSshEnrollmentSchema,
+          DeviceSshEnrollmentResultSchema,
+        ),
       },
       "/v1/host-enrollments/device-connections": {
         get: adminOperation(

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Duplex } from "node:stream";
+import type { Duplex, Readable } from "node:stream";
 import { createWebSocketStream, type WebSocket } from "ws";
 
 export type DialDeviceStream = (
@@ -119,6 +119,53 @@ export class DeviceChannels {
         return options.decode(await this.readJson(stream, options.maxBytes));
       },
       options.cleanup,
+    );
+  }
+
+  /** Stage the operation's exact release before setup. Cached files survive a
+   * reconnect or reboot. Older agents continue to use their configured origin. */
+  public async stageAsset(
+    enrollmentId: string,
+    asset: { digest: string; bytes: number },
+    source: () => Promise<Readable | undefined>,
+    signal: AbortSignal,
+  ) {
+    if (!this.devices.get(enrollmentId)?.commands.has("device.asset")) return;
+    await this.openStream(
+      enrollmentId,
+      (id) => ({ type: "device.asset", id }),
+      signal,
+      async (stream) => {
+        const write = (data: Buffer) =>
+          new Promise<void>((resolve, reject) =>
+            stream.write(data, (error) => (error ? reject(error) : resolve())),
+          );
+        const replies = stream.iterator({ destroyOnReturn: false });
+        const read = async () => {
+          const reply = await replies.next();
+          if (reply.done) throw new Error("Device asset stream closed");
+          return String(reply.value);
+        };
+        await write(
+          Buffer.from(
+            JSON.stringify({ digest: asset.digest, bytes: asset.bytes }),
+          ),
+        );
+        const status = await read();
+        if (status === "cached") return;
+        if (status !== "send") throw new Error("Invalid device asset response");
+        const content = await source();
+        if (!content) throw new Error("Device asset unavailable");
+        let bytes = 0;
+        for await (const data of content) {
+          signal.throwIfAborted();
+          bytes += data.length;
+          if (bytes > asset.bytes) throw new Error("Device asset size changed");
+          await write(data);
+        }
+        if (bytes !== asset.bytes || (await read()) !== "stored")
+          throw new Error("Device asset was not stored");
+      },
     );
   }
 

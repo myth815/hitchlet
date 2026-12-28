@@ -83,7 +83,7 @@ export interface DeviceActions {
   enrollments: DeviceBindingActions & {
     find(
       id: string,
-      kind: "machine",
+      kind: "machine" | "device",
     ): Promise<HostEnrollmentRecord | undefined>;
     deviceInventory(
       id: string,

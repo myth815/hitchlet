@@ -121,6 +121,7 @@ export class DeviceDockerChannels {
     enrollmentId: string,
     operationId: string,
     artifact: z.output<typeof DockerDesktopArtifactSchema>,
+    source?: () => Promise<import("node:stream").Readable>,
   ) {
     const command = "docker.install.desktop";
     const state = this.channels.commandState(enrollmentId, [command]);
@@ -132,6 +133,24 @@ export class DeviceDockerChannels {
         { retry: {} },
       );
 
+    if (source) {
+      try {
+        await this.channels.stageAsset(
+          enrollmentId,
+          artifact,
+          source,
+          AbortSignal.timeout(300_000),
+        );
+      } catch (cause) {
+        throw new EngineDeploymentDeferred(
+          "Waiting for the Docker Desktop artifact",
+          {
+            cause,
+            retry: { issue: "docker_desktop_artifact_unavailable" },
+          },
+        );
+      }
+    }
     const result = await this.channels
       .call(
         enrollmentId,

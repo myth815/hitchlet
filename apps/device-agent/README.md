@@ -15,6 +15,12 @@
 
 ## 每台设备选择管理连接方向
 
+「私有云 → 登记」的被动登记由节点下载程序并主动连接 Controller。主动登记由 Controller 通过 SSH 核对主机指纹，用 SFTP 上传程序并安装服务。节点需要可持续寻址的 IP 或域名，动态 IP 可配合 DDNS。默认 SSH 端口为 22，设备 WSS 端口为 9443。
+
+主动登记使用 `install --installation-id <Controller 安装 ID> --listen <绑定地址:端口> --origin https://<节点地址:端口>`。节点在服务目录生成证书和私钥，Controller 经 SSH 读回设备声明并仅为该设备信任证书。SSH 结束后，Controller 直接建立 WSS 控制连接和按需数据流。引擎制品通过同一设备通道下发，节点校验大小和 SHA-256 后缓存。此方式无需节点访问 Controller 的下载地址。重复登记沿用同一安装 ID 和设备身份，证书或主机地址变更时重新通过 SSH 登记。
+
+以下命令适用于在设备上直接安装或手工配置监听的场景。
+
 通常在设备上运行 `hitchlet install --controller https://controller.example`（Unix 使用 sudo）。设备向 Controller 发起控制和数据 WebSocket，适用于 DHCP、NAT 和没有入站端口的设备。安装生成的 `device.json` 保存稳定的 `identity` 和 `credential`，地址变更后沿用同一登记。
 
 对 Controller 能直接访问的设备，在设备上使用以下安装入口。证书应覆盖 Controller 访问的设备域名，证书和私钥由本机服务账户读取。

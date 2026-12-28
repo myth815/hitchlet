@@ -1,7 +1,8 @@
 import React from "react";
 import { ComputeClientError, parseHostEnrollmentOrigin } from "@hitchlet/sdk";
 import { managementError, type ManagementUI } from "./ManagementUI.js";
-import { DeviceConnectionSettings } from "./DeviceConnectionSettings.js";
+import { SshEnrollment } from "./SshEnrollment.js";
+import { WorkbenchSections } from "./ResourceInspector.js";
 import { ResourcePlatformIcon } from "./ResourcePlatformIcon.js";
 import type { HostRetirement } from "./resource-topology-model.js";
 
@@ -27,44 +28,32 @@ function deviceInstallCommands(origin: string, name: string) {
     "'" + value.replaceAll("'", "'\\''") + "'";
   const powershellLiteral = (value: string) =>
     "'" + value.replaceAll(/['‘’‚‛]/gu, (quote) => quote + quote) + "'";
-  const base = origin + "/join/device";
-  const temporary = '(tmp="$(mktemp -d)" && trap \'rm -rf -- "$tmp"\' EXIT && ';
-  const downloaded = '"$tmp/hitchlet"';
-  const install =
-    " && chmod +x " +
-    downloaded +
-    " && sudo " +
-    downloaded +
-    " install --controller " +
+  const temporary =
+    "(u=" +
     shellLiteral(origin) +
+    "; f=$(mktemp) && trap 'rm -f \"$f\"' EXIT && ";
+  const install =
+    ' && chmod +x "$f" && sudo "$f" install --controller "$u"' +
     (name ? " --name " + shellLiteral(name) : "");
   return {
     linux:
       temporary +
-      "wget -qO " +
-      downloaded +
-      " " +
-      shellLiteral(base + "/linux/") +
-      '"$(uname -m)"' +
+      'wget -qO "$f" "$u/join/device/linux/$(uname -m)"' +
       install +
       ")",
     macos:
       temporary +
-      "/usr/bin/curl -fsS " +
-      shellLiteral(base + "/macos/") +
-      '"$(uname -m)" -o ' +
-      downloaded +
+      '/usr/bin/curl -fsS "$u/join/device/macos/$(uname -m)" -o "$f"' +
       install +
       ")",
     windows:
-      "& { $arch = $env:PROCESSOR_ARCHITEW6432; if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }; " +
-      "$file = Join-Path $env:TEMP ('hitchlet-' + [guid]::NewGuid() + '.exe'); try { " +
-      "irm -UseBasicParsing (" +
-      powershellLiteral(base + "/windows/") +
-      " + $arch) -OutFile $file -ErrorAction Stop; & $file install --controller " +
+      "& { $u=" +
       powershellLiteral(origin) +
+      "; $a=$env:PROCESSOR_ARCHITEW6432; if (!$a) { $a=$env:PROCESSOR_ARCHITECTURE }; " +
+      '$f="$env:TEMP\\$([guid]::NewGuid()).exe"; try { ' +
+      'irm -UseBasicParsing "$u/join/device/windows/$a" -OutFile $f -ErrorAction Stop; & $f install --controller $u' +
       (name ? " --name " + powershellLiteral(name) : "") +
-      " } finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue } }",
+      " } finally { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue } }",
   };
 }
 
@@ -73,7 +62,7 @@ function enrollmentError(error: unknown): string {
     error instanceof ComputeClientError &&
     error.code === "host_enrollment_not_configured"
   )
-    return "设备登记需要一个目标机可访问的地址，可在「Hitchlet → 配置」中设置。";
+    return "请检查 Controller 是否已提供设备安装包，并在「Hitchlet → 配置」中设置目标机可访问的地址。";
   return managementError(error);
 }
 
@@ -83,6 +72,56 @@ export function HostEnrollmentPanel({
   disabled,
 }: EnrollmentPanelProps) {
   const [name, setName] = React.useState("");
+  return (
+    <section className="admin-card host-enrollment">
+      <label className="host-enrollment-name">
+        <span>机器名</span>
+        <input
+          maxLength={120}
+          value={name}
+          placeholder="默认使用目标机主机名"
+          disabled={disabled}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </label>
+      <WorkbenchSections
+        label="登记方式"
+        sections={[
+          {
+            id: "passive",
+            label: "被动登记",
+            tip: "节点能访问 Hitchlet 时使用，尤其适合只有节点能看到 Hitchlet 的网络。节点 IP 可以变化，登记和后续连接都由节点发起。",
+            content: (
+              <PassiveEnrollment
+                client={client}
+                disabled={disabled}
+                name={name.trim()}
+              />
+            ),
+          },
+          {
+            id: "active",
+            label: "主动登记",
+            tip: "适合 Hitchlet 能访问节点的网络，节点无需访问 Hitchlet。节点须有可持续寻址的固定 IP 或域名，动态 IP 可用 DDNS。Hitchlet 先通过 SSH 登记，之后主动连接 WSS。",
+            content: (
+              <SshEnrollment
+                client={client}
+                disabled={disabled}
+                name={name.trim()}
+              />
+            ),
+          },
+        ]}
+      />
+    </section>
+  );
+}
+
+function PassiveEnrollment({
+  client,
+  disabled,
+  name,
+}: EnrollmentPanelProps & { name: string }) {
   const [address, setAddress] = React.useState<string>();
   const [setup, setSetup] = React.useState<EnrollmentSetup>();
   const [loadError, setLoadError] = React.useState("");
@@ -125,28 +164,9 @@ export function HostEnrollmentPanel({
     ? deviceInstallCommands(origin, name.trim())
     : undefined;
   const invalidAddress = Boolean(setup?.deviceOrigin && !origin);
-  const unavailable = invalidAddress
-    ? "等待可用的 Controller 地址"
-    : loadError || disabled
-      ? ""
-      : "正在载入加入命令…";
 
   return (
-    <section className="admin-card host-enrollment">
-      <h3>登记</h3>
-      <label className="host-enrollment-name">
-        <span>机器名</span>
-        <input
-          maxLength={120}
-          value={name}
-          placeholder="默认使用目标机主机名"
-          disabled={disabled}
-          onChange={(event) => {
-            setName(event.target.value);
-            setNotice("");
-          }}
-        />
-      </label>
+    <div className="passive-enrollment">
       {setup?.deviceOrigin ? (
         <>
           <label className="host-enrollment-name">
@@ -174,17 +194,22 @@ export function HostEnrollmentPanel({
           ) : null}
         </>
       ) : null}
-      <div className="host-enrollment-commands">
-        {platforms.map((platform) => (
-          <EnrollmentCommand
-            key={platform.id}
-            platform={platform}
-            value={commands?.[platform.id] ?? ""}
-            placeholder={unavailable}
-            onCopy={setNotice}
-          />
-        ))}
-      </div>
+      {commands ? (
+        <div className="host-enrollment-commands">
+          {platforms.map((platform) => (
+            <EnrollmentCommand
+              key={platform.id}
+              platform={platform}
+              value={commands[platform.id]}
+              placeholder=""
+              onCopy={setNotice}
+            />
+          ))}
+        </div>
+      ) : null}
+      {!setup && !loadError && !disabled ? (
+        <p role="status">正在载入加入命令…</p>
+      ) : null}
       {loadError ? <p role="alert">{loadError}</p> : null}
       {loadError ? (
         <button type="button" disabled={disabled} onClick={retrySetup}>
@@ -192,8 +217,7 @@ export function HostEnrollmentPanel({
         </button>
       ) : null}
       {notice ? <p role="status">{notice}</p> : null}
-      <DeviceConnectionSettings client={client} disabled={disabled} />
-    </section>
+    </div>
   );
 }
 

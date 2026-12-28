@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"os"
 )
 
 // ExportConnection reads the installed direction. A listener's bind address may be
@@ -24,10 +25,11 @@ func ExportConnection(out io.Writer, args []string) error {
 		return err
 	}
 	declaration := struct {
-		Identity   string `json:"identity"`
-		Direction  string `json:"direction"`
-		Origin     string `json:"origin,omitempty"`
-		Credential string `json:"credential,omitempty"`
+		Identity    string `json:"identity"`
+		Direction   string `json:"direction"`
+		Origin      string `json:"origin,omitempty"`
+		Credential  string `json:"credential,omitempty"`
+		Certificate string `json:"certificate,omitempty"`
 	}{Identity: cfg.Identity, Direction: "device"}
 	if cfg.Listener != nil {
 		endpoint, err := ControllerURL(*origin)
@@ -37,6 +39,16 @@ func ExportConnection(out io.Writer, args []string) error {
 		declaration.Direction = "controller"
 		declaration.Origin = endpoint.String()
 		declaration.Credential = cfg.Credential
+		if cfg.InstallationID != "" {
+			if endpoint.Scheme != "https" {
+				return errors.New("managed listener requires HTTPS")
+			}
+			certificate, err := os.ReadFile(cfg.Listener.Certificate)
+			if err != nil {
+				return err
+			}
+			declaration.Certificate = string(certificate)
+		}
 	} else if *origin != "" {
 		return errors.New("this device connects to its Controller; --origin applies to an installed listener")
 	}

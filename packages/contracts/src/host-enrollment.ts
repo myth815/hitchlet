@@ -276,6 +276,78 @@ export const HostEnrollmentOriginSchema = z.url().refine((value) => {
 });
 
 export const DeviceCredentialSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
+export const DeviceCertificateSchema = z
+  .string()
+  .max(8192)
+  .regex(
+    /^-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*$/u,
+  );
+export const DeviceSshEnrollmentSchema = z
+  .object({
+    host: z
+      .string()
+      .trim()
+      .max(253)
+      .refine(
+        (value) =>
+          ipv4.safeParse(value).success ||
+          z.hostname().safeParse(value).success ||
+          z.ipv6().safeParse(value).success,
+      ),
+    port,
+    servicePort: port,
+    username: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .regex(/^[^\x00-\x1f\x7f]+$/u),
+    name: MachineDisplayNameSchema.optional(),
+    fingerprint: z
+      .string()
+      .regex(/^SHA256:[A-Za-z0-9+/]{43}$/u)
+      .optional(),
+    auth: z.discriminatedUnion("type", [
+      z
+        .object({
+          type: z.literal("password"),
+          password: z
+            .string()
+            .min(1)
+            .max(1024)
+            .regex(/^[^\r\n\x00]+$/u),
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("key"),
+          privateKey: z.string().min(1).max(32768),
+          passphrase: z.string().max(1024).optional(),
+        })
+        .strict(),
+    ]),
+  })
+  .strict();
+export const DeviceSshEnrollmentResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("verify"), fingerprint: z.string() }).strict(),
+  z
+    .object({
+      status: z.literal("installed"),
+      identity: id,
+      origin: HostEnrollmentOriginSchema,
+    })
+    .strict(),
+  z
+    .object({
+      status: z.literal("failed"),
+      stage: z.enum(["ssh", "platform", "upload", "install", "pair"]),
+    })
+    .strict(),
+]);
+export type DeviceSshEnrollment = z.infer<typeof DeviceSshEnrollmentSchema>;
+export type DeviceSshEnrollmentResult = z.infer<
+  typeof DeviceSshEnrollmentResultSchema
+>;
 const nodeInitiated = z.object({ direction: z.literal("device") }).strict();
 const controllerInitiated = z
   .object({
@@ -300,9 +372,16 @@ export const DeviceConnectionDeclarationSchema = z.discriminatedUnion(
     }),
   ],
 );
-/** Only location and identity are returned to management clients. */
+/** Private response from an SSH-installed managed listener. */
+export const ManagedDeviceDeclarationSchema = controllerInitiated.extend({
+  identity: id,
+  credential: DeviceCredentialSchema,
+  certificate: DeviceCertificateSchema,
+});
+/** Only public connection facts are returned to management clients. */
 export const DeviceDialAddressSchema = controllerInitiated.extend({
   identity: id,
+  status: z.enum(["waiting", "online"]).optional(),
 });
 export const DeviceConnectionViewSchema = z.discriminatedUnion("direction", [
   nodeInitiated.extend({ identity: id }),

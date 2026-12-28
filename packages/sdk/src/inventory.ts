@@ -12,6 +12,7 @@ import {
   type SavePublicCloudAccount,
   type HostRetirementMode,
   type DeviceConnectionDeclaration,
+  type DeviceSshEnrollment,
   type DevicePowerAction,
   type PowerSettingsUpdate,
   type PlugScanSettings,
@@ -239,6 +240,10 @@ export class InventoryCommands {
   deviceConnections() {
     return this.deviceCommands.deviceConnections();
   }
+  enrollOverSsh(input: DeviceSshEnrollment) {
+    return this.deviceCommands.enrollOverSsh(input);
+  }
+
   saveDeviceConnection(declaration: DeviceConnectionDeclaration) {
     return this.deviceCommands.saveDeviceConnection(declaration);
   }

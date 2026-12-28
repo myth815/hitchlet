@@ -142,6 +142,9 @@ function AddressEditor({
   return (
     <fieldset disabled={disabled}>
       <legend>{entry.identity}</legend>
+      {entry.status && (
+        <p>{entry.status === "online" ? "设备在线" : "等待 WSS 连接"}</p>
+      )}
       <label>
         可达地址{" "}
         <input
@@ -152,9 +155,18 @@ function AddressEditor({
       </label>
       <button
         type="button"
-        disabled={!origin || entry.origin === origin}
+        disabled={
+          !origin ||
+          entry.origin === origin ||
+          (entry.status !== undefined && !origin.startsWith("https:"))
+        }
         onClick={() => {
-          if (origin) save({ ...entry, origin });
+          if (origin)
+            save({
+              direction: entry.direction,
+              identity: entry.identity,
+              origin,
+            });
         }}
       >
         保存地址

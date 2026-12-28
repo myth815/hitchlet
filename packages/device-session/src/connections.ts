@@ -10,8 +10,11 @@ export interface DeviceDialTarget
     readonly origin: string;
     /** Credential from the installed device. */
     readonly credential: string;
+    /** The device certificate verified over SSH, private to this destination. */
+    readonly certificate?: string | undefined;
 }
 
+type DialSettings = DeviceConnectionInput & { readonly certificate?: string | undefined };
 /** The Controller has a single durable set of explicitly configured destinations. */
 export interface DeviceTargetStore
 {
@@ -102,6 +105,11 @@ export class DeviceConnections
         return Array.from(this.targets.values(), addressOf);
     }
 
+    public isManaged(identity: string): boolean
+    {
+        return this.targets.get(identity)?.certificate !== undefined;
+    }
+
     /**
      * Allow a first-time inbound binding only with the credential of an explicitly paired destination.
      * @param identity - Device ID in the hello.
@@ -159,9 +167,15 @@ export class DeviceConnections
      * @param input - Selected connection direction and location.
      * @returns Committed public settings for this device.
      */
-    public async apply(identity: string, input: DeviceConnectionInput): Promise<DeviceConnectionView>
+    public async apply(identity: string, input: DialSettings): Promise<DeviceConnectionView>
     {
         return this.queue(() => this.commit(identity, input));
+    }
+
+    /** Remove only the dial that delivered a terminal retirement, never a newer pairing. */
+    public async retired(target: DeviceDialTarget): Promise<void>
+    {
+        await this.queue(() => this.withdrawObserved(target));
     }
 
     /**
@@ -198,7 +212,7 @@ export class DeviceConnections
      * @param input - Validated connection settings.
      * @returns Readback with no credential.
      */
-    private async commit(identity: string, input: DeviceConnectionInput): Promise<DeviceConnectionView>
+    private async commit(identity: string, input: DialSettings): Promise<DeviceConnectionView>
     {
         const current: DeviceDialTarget | undefined = this.targets.get(identity);
         let target: DeviceDialTarget | undefined;
@@ -210,9 +224,17 @@ export class DeviceConnections
             {
                 throw new ApplicationError("invalid_request");
             }
-            target = { identity, origin: new URL(input.origin).origin, credential };
+            const origin: URL = new URL(input.origin);
+            const certificate: string | undefined = input.certificate ?? current?.certificate;
+            if (certificate && (origin.protocol !== "https:" ||
+                (current && current.credential !== credential) ||
+                (!input.certificate && current && new URL(current.origin).hostname !== origin.hostname)))
+            {
+                throw new ApplicationError("invalid_request");
+            }
+            target = { identity, origin: origin.origin, credential, ...(certificate ? { certificate } : {}) };
             view = addressOf(target);
-            if (current?.origin === target.origin && current.credential === credential)
+            if (current?.origin === target.origin && current.credential === credential && current.certificate === certificate)
             {
                 if (!this.closed && !this.running.has(identity))
                 {

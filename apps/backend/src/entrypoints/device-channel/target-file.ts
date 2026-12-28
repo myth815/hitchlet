@@ -1,15 +1,33 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, X509Certificate } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import {
   DeviceCredentialSchema,
+  DeviceCertificateSchema,
   DeviceDialAddressSchema,
 } from "@hitchlet/contracts/admin";
 import type {
   DeviceDialTarget,
   DeviceTargetStore,
 } from "@hitchlet/device-session";
-const storedTargets = DeviceDialAddressSchema.omit({ direction: true })
-  .extend({ credential: DeviceCredentialSchema })
+const storedTargets = DeviceDialAddressSchema.omit({
+  direction: true,
+  status: true,
+})
+  .extend({
+    credential: DeviceCredentialSchema,
+    certificate: DeviceCertificateSchema.optional(),
+  })
+  .refine((target) => {
+    if (!target.certificate) return true;
+    try {
+      return (
+        new URL(target.origin).protocol === "https:" &&
+        !new X509Certificate(target.certificate).ca
+      );
+    } catch {
+      return false;
+    }
+  })
   .array();
 
 /** Private deployment configuration. Enrollment and live inventory remain in the ledger. */

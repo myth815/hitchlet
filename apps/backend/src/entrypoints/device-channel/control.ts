@@ -28,6 +28,7 @@ export function bindDeviceControl(
     expectedIdentity?: string;
     allowFirstEnrollment?(identity: string): boolean;
     connected(identity: string): void | (() => void);
+    retired?(): void;
     dialStream?: DialDeviceStream;
   },
 ) {
@@ -86,7 +87,19 @@ export function bindDeviceControl(
       .then(({ state, enrollmentId: binding }) => {
         enrollmentId = binding;
         if (socket.readyState !== socket.OPEN) return;
-        socket.send(JSON.stringify(DeviceChannelStateSchema.parse(state)));
+        const reply = JSON.stringify(DeviceChannelStateSchema.parse(state));
+        if (state.type === "retired" && peer.retired) {
+          // Older devices close the TCP connection without a close frame
+          // after reading the terminal reply. Keep a failed write retryable.
+          socket.send(reply, (error) => {
+            if (error) return;
+            if (socket.readyState === socket.CLOSED) peer.retired?.();
+            else socket.once("close", () => peer.retired?.());
+          });
+          socket.close(1000);
+          return;
+        }
+        socket.send(reply);
         if (
           state.type === "state" &&
           message.data.type === "hello" &&

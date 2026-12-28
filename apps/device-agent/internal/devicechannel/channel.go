@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -20,9 +21,16 @@ import (
 type CommandHandler func(context.Context, json.RawMessage) error
 
 type Client struct {
-	receiver   *receiver
-	origin     url.URL
-	credential string
+	receiver       *receiver
+	origin         url.URL
+	credential     string
+	assetDirectory string
+}
+
+// A managed listener has no upstream Controller URL. All files are
+// delivered over authenticated command streams.
+func ManagedListener(credential, directory string) Client {
+	return Client{credential: credential, assetDirectory: filepath.Join(directory, "device-assets")}
 }
 
 func New(origin url.URL, credential string) Client {
@@ -50,6 +58,9 @@ func (client Client) dial(ctx context.Context, path string) (*websocket.Conn, er
 
 // OpenArtifact reads an immutable release from the enrolled Controller origin.
 func (client Client) OpenArtifact(ctx context.Context, path string) (io.ReadCloser, error) {
+	if client.assetDirectory != "" {
+		return client.openStagedAsset(path)
+	}
 	address := client.origin
 	if address.Scheme == "wss" {
 		address.Scheme = "https"
@@ -117,6 +128,9 @@ func (control *Control) Send(frame any, timeout time.Duration) error {
 }
 
 func (control *Control) Close() error {
+	// A normal close confirms receipt of the terminal retired state to the
+	// Controller. A broken transport must remain eligible for redial.
+	_ = closeStream(control.socket)
 	return control.socket.Close()
 }
 

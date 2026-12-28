@@ -67,6 +67,7 @@ export function WorkbenchSections({
   readonly sections: readonly {
     readonly id: string;
     readonly label: string;
+    readonly tip?: string;
     readonly content: ReactNode;
   }[];
   readonly initial?: string;
@@ -103,10 +104,12 @@ export function WorkbenchSections({
         list.current?.querySelectorAll("button")[next]?.focus();
       }}
     >
-      {sections.map(({ id, label: sectionLabel }) => (
+      {sections.map(({ id, label: sectionLabel, tip }) => (
         <button
           type="button"
           role="tab"
+          title={tip}
+          aria-description={tip}
           key={id}
           id={`${scope}-tab-${id}`}
           aria-controls={`${scope}-panel-${id}`}

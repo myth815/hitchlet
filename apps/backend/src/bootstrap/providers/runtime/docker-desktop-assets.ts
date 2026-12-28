@@ -1,4 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
+import { createReadStream } from "node:fs";
 import { join } from "node:path";
 import {
   DockerDesktopArchitectureSchema,
@@ -38,6 +39,19 @@ export class DockerDesktopAssets {
       os,
       architecture,
       digest + (os === "windows" ? ".exe" : ".dmg"),
+    );
+  }
+
+  async open(
+    target: Pick<EngineDeploymentTarget, "os" | "architecture">,
+    digest: string,
+  ) {
+    return createReadStream(
+      this.path(
+        DockerDesktopPlatformSchema.parse(target.os),
+        DockerDesktopArchitectureSchema.parse(target.architecture),
+        digest,
+      ),
     );
   }
 }

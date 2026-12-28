@@ -128,3 +128,26 @@ func TestConnectionExportUsesInstalledModeAndRequiresReachableOrigin(t *testing.
 		t.Fatal("listener declaration differs from the installed device and the provided origin")
 	}
 }
+
+func TestManagedListenerResumesWithoutControllerURL(t *testing.T) {
+ dir := t.TempDir()
+ owner := NewConfig("", "").Identity
+ args := []string{"--installation-id",owner,"--listen","127.0.0.1:9443","--origin","https://device.example:9443"}
+ run:=func(args []string)error{
+  return install(args, InstallCallbacks{},dir,func()error{return nil},func(string)error{return nil})
+ }
+ if err:=run(args);err!=nil {t.Fatal(err)}
+ var first,second bytes.Buffer
+ export:=func(out *bytes.Buffer){
+  if err:=ExportConnection(out,[]string{"--state",dir,"--origin",args[5]});err!=nil{t.Fatal(err)}
+ }
+ export(&first)
+ if err:=run(args);err!=nil{t.Fatal(err)}
+ export(&second)
+ if !bytes.Equal(first.Bytes(),second.Bytes()) || !bytes.Contains(first.Bytes(),[]byte("BEGIN CERTIFICATE")) || bytes.Contains(first.Bytes(),[]byte("PRIVATE KEY")) {t.Fatal("managed listener changed on retry or exported a private key")}
+ cfg,err:=ReadConfig(dir)
+ if err!=nil || cfg.InstallationID!=owner || cfg.Controller!="" || cfg.Listener==nil {t.Fatal("managed listener identity unavailable")}
+ args[1]=NewConfig("","").Identity
+ if err:=run(args);err==nil{t.Fatal("accepted a different installation")}
+ if err:=ExportConnection(&second,[]string{"--state",dir,"--origin","http://device.example:9443"});err==nil{t.Fatal("allowed insecure export")}
+}

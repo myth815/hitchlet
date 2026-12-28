@@ -109,3 +109,21 @@ it.each([undefined, "https://a.test", "https://moved.test"])("recovers a failed 
     sync?.();
     expect(save).toHaveBeenCalledTimes(writes);
 });
+
+it("retains the verified certificate, rejects downgrade and retires only the observed target", async () =>
+{
+    const initial: DeviceDialTarget = { identity: "a", credential: "key", origin: "https://a.test", certificate: "pinned" };
+    let targets: readonly DeviceDialTarget[] = [initial];
+    const connections = new DeviceConnections({
+        load: async () => targets,
+        save: async (next) => { targets = next; },
+    }, () => () => {});
+    await connections.start();
+    await expect(connections.apply("a", { direction: "controller", origin: "http://a.test" })).rejects.toThrow("invalid_request");
+    await connections.apply("a", { direction: "controller", origin: "https://a.test:9443" });
+    await connections.retired(initial);
+    expect(targets[0]?.certificate).toEqual("pinned");
+    await connections.retired(targets[0]!);
+    expect(targets).toEqual([]);
+    await connections.close();
+});

@@ -2,6 +2,9 @@ import {
   DeviceInventorySchema,
   DeviceConnectionDeclarationSchema,
   DeviceConnectionViewSchema,
+  DeviceSshEnrollmentSchema,
+  DeviceSshEnrollmentResultSchema,
+  type DeviceSshEnrollment,
   DeviceDialAddressSchema,
   type DeviceConnectionDeclaration,
   DeviceDockerAttachSchema,
@@ -26,6 +29,16 @@ export function parseDeviceConnectionDeclaration(
 /** Enrolled device facts, management connections and Docker engine attachment. */
 export class InventoryDevicesCommands {
   constructor(private readonly http: HttpTransport) {}
+  enrollOverSsh(input: DeviceSshEnrollment) {
+    return this.http.request(
+      "/v1/host-enrollments/ssh",
+      "POST",
+      DeviceSshEnrollmentSchema.parse(input),
+      (value) => parseResponse(DeviceSshEnrollmentResultSchema, value),
+      { key: randomKey(), retry: false, timeoutMilliseconds: 130_000 },
+    );
+  }
+
   deviceConnections() {
     return this.http.request(
       "/v1/host-enrollments/device-connections",

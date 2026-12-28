@@ -22,6 +22,7 @@ import { DeviceConnections } from "@hitchlet/device-session";
 import { FileDeviceTargets } from "../entrypoints/device-channel/target-file.js";
 import { followDeviceTarget } from "../entrypoints/device-channel/dial-target.js";
 import { registerDeviceChannelRoutes } from "../entrypoints/http/device-channel-routes.js";
+import { enrollOverSsh } from "../workflows/manage-platform/ssh-enrollment.js";
 import { registerHostEnrollmentRoutes } from "../entrypoints/http/host-enrollment-routes.js";
 import { HostRetirementService } from "../workflows/manage-platform/host-retirement.js";
 import { HyperVUbuntuService } from "../workflows/manage-infrastructure/hyperv-ubuntu.js";
@@ -258,7 +259,7 @@ export function registerControllerRoutes(
     requireAdmin,
   );
   registerSystemRoutes(app, requireAdmin, runtime.management);
-  const connections = new DeviceConnections(
+  const connections: DeviceConnections = new DeviceConnections(
     new FileDeviceTargets(
       config.HITCHLET_DEVICE_TARGETS_FILE ??
         join(config.DATA_DIR, ".device-targets.json"),
@@ -269,12 +270,22 @@ export function registerControllerRoutes(
         runtime.devices.session,
         deviceChannels,
         (message) => app.log.warn({ identity: target.identity }, message),
+        () => connections.retired(target),
       ),
   );
   app.addHook("onReady", () => connections.start());
   app.addHook("preClose", () => connections.close());
   registerDeviceChannelRoutes(app, {
     connections,
+    enrollmentId: async (identity) =>
+      (await enrollmentStore.find(identity, "device"))?.id,
+    enrollOverSsh: (input) =>
+      enrollOverSsh(input, {
+        directory: config.HITCHLET_DEVICE_BIN_DIR,
+        installationId,
+        connections,
+        find: (identity) => enrollmentStore.find(identity, "device"),
+      }),
     selfEnrollment: Boolean(
       config.HITCHLET_DEVICE_BIN_DIR || config.HITCHLET_DEVICE_TARGETS_FILE,
     ),

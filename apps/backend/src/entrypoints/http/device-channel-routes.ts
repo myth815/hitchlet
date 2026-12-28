@@ -7,6 +7,10 @@ import {
   DeviceInventorySchema,
   DeviceConnectionInputSchema,
   DeviceConnectionViewSchema,
+  DeviceSshEnrollmentSchema,
+  DeviceSshEnrollmentResultSchema,
+  type DeviceSshEnrollment,
+  type DeviceSshEnrollmentResult,
   DeviceDialAddressSchema,
   DockerDesktopPlatformSchema,
   DockerDesktopArchitectureSchema,
@@ -41,8 +45,12 @@ type Options = {
   selfEnrollment: boolean;
   connections: Pick<
     DeviceConnections,
-    "list" | "apply" | "observedInbound" | "allowsFirstEnrollment"
+    "list" | "apply" | "observedInbound" | "allowsFirstEnrollment" | "isManaged"
   >;
+  enrollOverSsh: (
+    input: DeviceSshEnrollment,
+  ) => Promise<DeviceSshEnrollmentResult>;
+  enrollmentId: (identity: string) => Promise<string | undefined>;
   binaryDirectory: string | undefined;
   vmEngineAssets?: VmEngineAssets;
   desktopAssets?: DockerDesktopAssets;
@@ -57,6 +65,8 @@ export function registerDeviceChannelRoutes(
     deviceInventory,
     session,
     connections,
+    enrollOverSsh,
+    enrollmentId,
     selfEnrollment,
     binaryDirectory,
     vmEngineAssets,
@@ -70,7 +80,26 @@ export function registerDeviceChannelRoutes(
   app.get("/v1/host-enrollments/device-connections", async (request, reply) => {
     await requireAdmin(request);
     reply.header("Cache-Control", "no-store");
-    return DeviceDialAddressSchema.array().parse(connections.list());
+    const targets = await Promise.all(
+      connections.list().map(async (target) => {
+        if (!connections.isManaged(target.identity)) return target;
+        const id = await enrollmentId(target.identity);
+        return {
+          ...target,
+          status:
+            id && deviceChannels.commandState(id, []) === "ready"
+              ? "online"
+              : "waiting",
+        };
+      }),
+    );
+    return DeviceDialAddressSchema.array().parse(targets);
+  });
+  app.post("/v1/host-enrollments/ssh", async (request, reply) => {
+    await requireAdmin(request, true);
+    reply.header("Cache-Control", "no-store");
+    const input = parseInput(DeviceSshEnrollmentSchema, request.body);
+    return DeviceSshEnrollmentResultSchema.parse(await enrollOverSsh(input));
   });
   app.put(
     "/v1/host-enrollments/device-connections/:id",

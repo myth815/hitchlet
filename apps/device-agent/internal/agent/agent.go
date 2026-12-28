@@ -228,11 +228,17 @@ func readDeviceControl(ctx context.Context, conn *devicechannel.Control, command
 }
 
 func serveConnection(serviceContext context.Context, cfg service.Config, directory string, runtime Runtime, desktopSetup *sync.Mutex, options Options) error {
-	address, err := service.ControllerURL(cfg.Controller)
-	if err != nil {
-		return err
+	var client devicechannel.Client
+	var err error
+	if cfg.InstallationID != "" {
+		client = devicechannel.ManagedListener(cfg.Credential, directory)
+	} else {
+		address, err := service.ControllerURL(cfg.Controller)
+		if err != nil {
+			return err
+		}
+		client = devicechannel.New(*address, cfg.Credential)
 	}
-	client := devicechannel.New(*address, cfg.Credential)
 	if cfg.Listener != nil {
 		var closeListener func()
 		client, closeListener, err = client.Listen(serviceContext, cfg.Listener.Address, cfg.Listener.Certificate, cfg.Listener.Key)
@@ -242,6 +248,7 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		defer closeListener()
 	}
 	commands := make(map[string]devicechannel.CommandHandler)
+	client.RegisterAssets(serviceContext, commands)
 	desktop.Register(client, commands, desktopSetup, directory, cfg.Identity)
 	runtimePrepared := make(chan struct{}, 1)
 	if options.RegisterCommands != nil {

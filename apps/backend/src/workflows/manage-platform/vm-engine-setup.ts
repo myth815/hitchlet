@@ -28,6 +28,7 @@ import type {
 
 /** Commands issued to the enrolled host and decoded at the device boundary. */
 interface VmEngineCommands {
+  stageAsset?: import("../../entrypoints/device-channel/channels.js").DeviceChannels["stageAsset"];
   call<T>(
     enrollmentId: string,
     command: (id: string) => {
@@ -61,6 +62,7 @@ export class VmEngineSetup {
     private readonly now: () => number = Date.now,
     private readonly assets?: {
       release(provider: VmEngineProvider): Promise<VmEngineAssets | undefined>;
+      open?: import("../../bootstrap/providers/runtime/vm-engine-assets.js").VmEngineAssets["open"];
     },
   ) {}
 
@@ -192,6 +194,25 @@ export class VmEngineSetup {
     owner: string,
   ): Promise<VmEngineSetupReceipt> {
     const saved = task.receipt;
+    if (task.assets && this.channels.stageAsset && this.assets?.open) {
+      const open = this.assets.open.bind(this.assets);
+      const signal = AbortSignal.timeout(240_000);
+      try {
+        for (const kind of ["runtime", "tart"] as const) {
+          const asset = task.assets[kind];
+          if (asset)
+            await this.channels.stageAsset(
+              enrollmentId,
+              asset,
+              async () =>
+                (await open(saved.provider, asset.digest, kind))?.stream,
+              signal,
+            );
+        }
+      } catch {
+        return { ...saved, issue: "artifact_unavailable" };
+      }
+    }
     const result = await this.channels
       .call(
         enrollmentId,

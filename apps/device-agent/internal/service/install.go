@@ -26,6 +26,8 @@ func Install(args []string, callbacks InstallCallbacks) error {
 func install(args []string, callbacks InstallCallbacks, directory string, checkPrivilege func() error, installService func(string) error) error {
 	flags := flag.NewFlagSet("install", flag.ContinueOnError)
 	controller := flags.String("controller", "", "Controller origin")
+	owner := flags.String("installation-id", "", "Controller installation ID for an SSH-deployed listener")
+	origin := flags.String("origin", "", "HTTPS address used by the Controller to reach this listener")
 	name := flags.String("name", "", "Optional machine display name")
 	listen := flags.String("listen", "", "Accept Controller connections on host:port (default: connect to Controller)")
 	cert := flags.String("tls-cert", "", "Device listener TLS certificate file")
@@ -33,9 +35,23 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	address, err := ControllerURL(*controller)
-	if err != nil {
-		return err
+	var controllerAddress, hostname string
+	if *owner != "" {
+		endpoint, err := ControllerURL(*origin)
+		if err != nil || endpoint.Scheme != "https" || !installationID.MatchString(*owner) ||
+			*controller != "" || *listen == "" || *cert != "" || *key != "" {
+			return errors.New("managed installation requires --installation-id, --listen and an HTTPS --origin")
+		}
+		hostname = endpoint.Hostname()
+	} else {
+		address, err := ControllerURL(*controller)
+		if err != nil {
+			return err
+		}
+		if *origin != "" {
+			return errors.New("--origin requires --installation-id")
+		}
+		controllerAddress = address.String()
 	}
 	if flags.NArg() != 0 {
 		return errors.New("unexpected install argument")
@@ -47,6 +63,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 			return err
 		}
 		if *cert != "" {
+			var err error
 			if listener.Certificate, err = filepath.Abs(*cert); err != nil {
 				return err
 			}
@@ -73,7 +90,8 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 				return err
 			}
 		}
-		cfg = NewConfig(address.String(), strings.TrimSpace(*name))
+		cfg = NewConfig(controllerAddress, strings.TrimSpace(*name))
+		cfg.InstallationID = *owner
 		err = CreateConfig(directory, cfg)
 		if err != nil && !errors.Is(err, os.ErrExist) {
 			return err
@@ -83,8 +101,13 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if err != nil {
 		return err
 	}
-	if cfg.Controller != address.String() {
-		return errors.New("this installation already belongs to " + cfg.Controller)
+	if cfg.Controller != controllerAddress || cfg.InstallationID != *owner {
+		return errors.New("this installation already belongs to a different Controller")
+	}
+	if *owner != "" {
+		if err := prepareListenerCertificate(directory, hostname, listener); err != nil {
+			return err
+		}
 	}
 	if err := saveListener(directory, cfg.Identity, listener); err != nil {
 		return err

@@ -273,6 +273,8 @@ export {
 export { parseDeviceConnectionDeclaration } from "./inventory-devices.js";
 export type {
   DeviceConnectionDeclaration,
+  DeviceSshEnrollment,
+  DeviceSshEnrollmentResult,
   DeviceConnectionView,
   DeviceDialAddress,
 } from "@hitchlet/contracts/admin";

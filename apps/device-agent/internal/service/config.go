@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 )
 
@@ -34,12 +35,15 @@ func (listener Listener) validate() error {
 }
 
 type Config struct {
-	Listener   *Listener `json:"-"`
-	Controller string    `json:"controller"`
-	Identity   string    `json:"identity"`
-	Credential string    `json:"credential"`
-	Name       string    `json:"name,omitempty"`
+	Listener       *Listener `json:"-"`
+	Controller     string    `json:"controller,omitempty"`
+	InstallationID string    `json:"installationId,omitempty"`
+	Identity       string    `json:"identity"`
+	Credential     string    `json:"credential"`
+	Name           string    `json:"name,omitempty"`
 }
+
+var installationID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func ControllerURL(value string) (*url.URL, error) {
 	address, err := url.Parse(value)
@@ -77,7 +81,10 @@ func readIdentity(directory string) (Config, error) {
 	if err := json.NewDecoder(io.LimitReader(file, 16384)).Decode(&cfg); err != nil {
 		return cfg, fmt.Errorf("read installed device identity: %w", err)
 	}
-	if _, err := ControllerURL(cfg.Controller); err != nil || cfg.Identity == "" || cfg.Credential == "" {
+	_, originErr := ControllerURL(cfg.Controller)
+	validOwner := cfg.InstallationID == "" && originErr == nil ||
+		cfg.Controller == "" && installationID.MatchString(cfg.InstallationID)
+	if !validOwner || cfg.Identity == "" || cfg.Credential == "" {
 		return cfg, errors.New("installed device identity is incomplete")
 	}
 	return cfg, nil
@@ -95,6 +102,9 @@ func ReadConfig(directory string) (Config, error) {
 	}
 	f, err := os.Open(filepath.Join(directory, "listener.json"))
 	if errors.Is(err, os.ErrNotExist) {
+		if cfg.InstallationID != "" {
+			return cfg, errors.New("missing managed listener settings")
+		}
 		return cfg, nil
 	}
 	if err != nil {
@@ -107,7 +117,13 @@ func ReadConfig(directory string) (Config, error) {
 	}
 	if saved.Identity == cfg.Identity {
 		cfg.Listener = &saved.Listener
+		if cfg.InstallationID != "" && cfg.Listener.Certificate == "" {
+			return cfg, errors.New("managed listener requires TLS")
+		}
 		return cfg, cfg.Listener.validate()
+	}
+	if cfg.InstallationID != "" {
+		return cfg, errors.New("listener identity does not match device")
 	}
 	return cfg, nil
 }
