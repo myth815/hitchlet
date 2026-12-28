@@ -178,15 +178,6 @@ func TestDeviceStateAndProfileSettingsJSON(t *testing.T) {
 	}
 }
 
-func TestRegisterRejectsInvalidController(t *testing.T) {
-	_, err := Register(context.Background(), service.Config{
-		Controller: "ftp://controller", Identity: "identity", Credential: "credential",
-	}, host.Dependencies{})
-	if err == nil || err.Error() != "provide the Controller origin, for example http://controller:14301" {
-		t.Fatalf("got %v", err)
-	}
-}
-
 func TestServeConnectionRejectsInvalidController(t *testing.T) {
 	err := serveConnection(context.Background(), service.Config{
 		Controller: "not-a-controller", Identity: "identity", Credential: "credential",

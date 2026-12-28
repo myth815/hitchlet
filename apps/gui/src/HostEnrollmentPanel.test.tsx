@@ -59,19 +59,17 @@ it("uses the selected Controller address for both download and connection on all
   }
 });
 
-it("shares the machine name and requires SSH host confirmation before WSS enrollment", async () => {
+it("shares the machine name and completes managed enrollment with one SSH submission", async () => {
   const client = new HitchletClient("http://fixture.invalid", {
     auth: { kind: "bearer", token: "fixture" },
     fetch: async () =>
       Response.json({ deviceOrigin: "https://hitchlet.example" }),
   });
   const inventory = client.admin.inventory;
-  const fingerprint = "SHA256:" + "a".repeat(43);
   const identity = "6a31cddc-ada4-4020-951b-a3e671261d09";
   const origin = "https://node.example:9443";
   const enroll = vi
     .spyOn(inventory, "enrollOverSsh")
-    .mockResolvedValueOnce({ status: "verify", fingerprint })
     .mockResolvedValueOnce({ status: "installed", origin, identity });
   vi.spyOn(inventory, "deviceConnections").mockResolvedValue([
     { direction: "controller", identity, origin, status: "online" },
@@ -113,9 +111,8 @@ it("shares the machine name and requires SSH host confirmation before WSS enroll
       servicePort: 9443,
     });
     expect(enroll.mock.calls[0]?.[0]).not.toHaveProperty("fingerprint");
-    expect(host.textContent).toContain(fingerprint);
-    await submit();
-    expect(enroll.mock.calls[1]?.[0]).toMatchObject({ fingerprint });
+    expect(enroll).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain("指纹");
     expect(field("password").value).toBe("");
     expect(host.textContent).toContain("设备在线");
     await act(async () => passive!.click());

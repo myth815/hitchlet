@@ -111,12 +111,13 @@ async function install(
   );
 }
 
-/** Host verification runs before user authentication. The first request only
- * returns the offered key fingerprint, even if credentials are supplied. */
+/** Match the known host before authentication. Only a trusted management network
+ * may accept a new host in this same handshake. */
 export async function deployDevice(
   input: DeviceSshEnrollment,
   installationId: string,
   executable: (platform: Platform, architecture: Architecture) => string,
+  allowFirstUse = false,
 ) {
   const client = new ssh2.Client();
   let stage: Failure = "ssh";
@@ -143,7 +144,9 @@ export async function deployDevice(
         readyTimeout: 12_000,
         hostVerifier(key: Buffer) {
           offered = fingerprint(key);
-          return offered === input.fingerprint;
+          return input.fingerprint
+            ? offered === input.fingerprint
+            : allowFirstUse;
         },
       });
     });
@@ -185,9 +188,12 @@ export async function deployDevice(
     const declaration = ManagedDeviceDeclarationSchema.parse(
       JSON.parse(result.output.trim()),
     );
-    return { status: "installed" as const, declaration };
+    if (!offered) throw new Error("Missing SSH host identity");
+    return { status: "installed" as const, declaration, fingerprint: offered };
   } catch {
-    if (offered && offered !== input.fingerprint)
+    if (offered && input.fingerprint && offered !== input.fingerprint)
+      return { status: "failed" as const, stage: "host_changed" as const };
+    if (offered && !input.fingerprint && !allowFirstUse)
       return { status: "verify" as const, fingerprint: offered };
     return { status: "failed" as const, stage };
   } finally {

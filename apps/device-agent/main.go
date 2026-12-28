@@ -30,10 +30,6 @@ func hostDependencies() host.Dependencies {
 	}
 }
 
-func registerDeviceForInstall(ctx context.Context, cfg service.Config) (string, error) {
-	return agent.Register(ctx, cfg, hostDependencies())
-}
-
 func reconcileDesktopAfterMissingConfig(ctx context.Context, directory string) error {
 	if desktop.Platform != "macos" {
 		return nil
@@ -73,8 +69,7 @@ func commands(out io.Writer) command {
 			{name: "install", description: "Register this device and install its management service.",
 				arguments: "(--controller <url> [--listen <host:port> [--tls-cert <file> --tls-key <file>]] | --installation-id <id> --listen <host:port> --origin <https-url>) [--name <name>]", run: func(args []string) error {
 					return service.Install(args, service.InstallCallbacks{
-						Prepare:  reconcileDesktopAfterMissingConfig,
-						Register: registerDeviceForInstall,
+						Prepare: reconcileDesktopAfterMissingConfig,
 					})
 				}},
 			{name: "connection", description: "Export the installed connection declaration. A listener declaration contains its pairing credential.",

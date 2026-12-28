@@ -340,7 +340,14 @@ export const DeviceSshEnrollmentResultSchema = z.discriminatedUnion("status", [
   z
     .object({
       status: z.literal("failed"),
-      stage: z.enum(["ssh", "platform", "upload", "install", "pair"]),
+      stage: z.enum([
+        "ssh",
+        "host_changed",
+        "platform",
+        "upload",
+        "install",
+        "pair",
+      ]),
     })
     .strict(),
 ]);

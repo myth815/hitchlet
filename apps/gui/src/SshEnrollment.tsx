@@ -15,10 +15,11 @@ const failures: Record<
   string
 > = {
   ssh: "SSH 连接失败，请检查节点地址、端口和登录凭据。",
+  host_changed: "此地址对应的设备已变化，请检查目标地址。",
   platform: "无法识别节点的系统或处理器架构。",
   upload: "安装包上传失败，请检查设备制品和节点的 SFTP 写入权限。",
   install: "服务安装失败，请检查管理员权限和节点现有的 Hitchlet 归属。",
-  pair: "服务已安装，配对未完成。请检查节点证书和登记状态后重试。",
+  pair: "服务已安装，设备连接未完成。请检查节点地址和网络。",
 };
 
 export function SshEnrollment({
@@ -33,7 +34,6 @@ export function SshEnrollment({
   const inventory = client.admin.inventory;
   const [keyLogin, setKeyLogin] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
-  const [fingerprint, setFingerprint] = React.useState("");
   const [error, setError] = React.useState("");
   const [installed, setInstalled] =
     React.useState<
@@ -71,14 +71,12 @@ export function SshEnrollment({
         servicePort: Number(text("servicePort")),
         username: text("username").trim(),
         auth,
-        ...(fingerprint ? { fingerprint } : {}),
         ...(name ? { name } : {}),
       });
       if (result.status === "verify") {
-        setFingerprint(result.fingerprint);
+        setError("当前部署无法确认这台设备，请检查目标地址或使用被动登记。");
         return;
       }
-      setFingerprint("");
       if (result.status === "failed") {
         setError(failures[result.stage]);
         return;
@@ -104,7 +102,6 @@ export function SshEnrollment({
         autoComplete="off"
         onSubmit={(event) => void submit(event)}
         onChange={() => {
-          setFingerprint("");
           setError("");
           setInstalled(undefined);
         }}
@@ -132,7 +129,7 @@ export function SshEnrollment({
             />
           </label>
           <label>
-            WSS 端口
+            设备端口
             <input
               required
               name="servicePort"
@@ -191,22 +188,13 @@ export function SshEnrollment({
             <input type="password" name="password" required disabled={locked} />
           </label>
         )}
-        {fingerprint && (
-          <p role="status">
-            请核对节点的 SSH 主机指纹 <code>{fingerprint}</code>
-          </p>
-        )}
         <button type="submit" disabled={locked}>
-          {busy
-            ? "正在通过 SSH 登记…"
-            : fingerprint
-              ? "确认指纹并安装"
-              : "通过 SSH 登记"}
+          {busy ? "正在通过 SSH 登记…" : "通过 SSH 登记"}
         </button>
         {error && <p role="alert">{error}</p>}
         {installed && (
           <p role="status">
-            {online ? "设备在线" : "服务已安装，等待 WSS 连接"} ·{" "}
+            {online ? "设备在线" : "服务已安装，正在连接设备"} ·{" "}
             {installed.origin}
           </p>
         )}

@@ -112,13 +112,20 @@ it.each([undefined, "https://a.test", "https://moved.test"])("recovers a failed 
 
 it("retains the verified certificate, rejects downgrade and retires only the observed target", async () =>
 {
-    const initial: DeviceDialTarget = { identity: "a", credential: "key", origin: "https://a.test", certificate: "pinned" };
+    const ssh = { host: "a.test", port: 22, fingerprint: "first" };
+    const initial: DeviceDialTarget = { identity: "a", credential: "key", origin: "https://a.test", certificate: "pinned", ssh };
     let targets: readonly DeviceDialTarget[] = [initial];
     const connections = new DeviceConnections({
         load: async () => targets,
         save: async (next) => { targets = next; },
     }, () => () => {});
     await connections.start();
+    expect(connections.sshFingerprint("a.test", 22)).toBe("first");
+    expect(connections.list()[0]).not.toHaveProperty("ssh");
+    await expect(connections.apply("b", {
+        direction: "controller", origin: "https://a.test", credential: "other", ssh: { ...ssh, fingerprint: "changed" },
+    })).rejects.toThrow();
+    expect(targets).toEqual([initial]);
     await expect(connections.apply("a", { direction: "controller", origin: "http://a.test" })).rejects.toThrow("invalid_request");
     await connections.apply("a", { direction: "controller", origin: "https://a.test:9443" });
     await connections.retired(initial);

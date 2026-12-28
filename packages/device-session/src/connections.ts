@@ -12,9 +12,11 @@ export interface DeviceDialTarget
     readonly credential: string;
     /** The device certificate verified over SSH, private to this destination. */
     readonly certificate?: string | undefined;
+    /** SSH host identity learned during deployment; kept private to this installation. */
+    readonly ssh?: { readonly host: string; readonly port: number; readonly fingerprint: string } | undefined;
 }
 
-type DialSettings = DeviceConnectionInput & { readonly certificate?: string | undefined };
+type DialSettings = DeviceConnectionInput & Pick<DeviceDialTarget, "certificate" | "ssh">;
 /** The Controller has a single durable set of explicitly configured destinations. */
 export interface DeviceTargetStore
 {
@@ -108,6 +110,16 @@ export class DeviceConnections
     public isManaged(identity: string): boolean
     {
         return this.targets.get(identity)?.certificate !== undefined;
+    }
+
+    /** Reuse the deployment binding before releasing SSH login material. */
+    public sshFingerprint(host: string, port: number): string | undefined
+    {
+        for (const { ssh } of this.targets.values())
+        {
+            if (ssh?.host === host && ssh.port === port) return ssh.fingerprint;
+        }
+        return undefined;
     }
 
     /**
@@ -232,9 +244,16 @@ export class DeviceConnections
             {
                 throw new ApplicationError("invalid_request");
             }
-            target = { identity, origin: origin.origin, credential, ...(certificate ? { certificate } : {}) };
+            const ssh = input.ssh ?? current?.ssh;
+            const known = ssh && this.sshFingerprint(ssh.host, ssh.port);
+            if (known && known !== ssh?.fingerprint)
+            {
+                throw new ApplicationError("invalid_request");
+            }
+            target = { identity, origin: origin.origin, credential, ...(certificate ? { certificate } : {}), ...(ssh ? { ssh } : {}) };
             view = addressOf(target);
-            if (current?.origin === target.origin && current.credential === credential && current.certificate === certificate)
+            if (current?.origin === target.origin && current.credential === credential && current.certificate === certificate &&
+                current.ssh?.host === ssh?.host && current.ssh?.port === ssh?.port && current.ssh?.fingerprint === ssh?.fingerprint)
             {
                 if (!this.closed && !this.running.has(identity))
                 {

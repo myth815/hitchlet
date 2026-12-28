@@ -2,7 +2,6 @@ package service
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -50,11 +49,8 @@ func TestDirectionSettingsPreserveIdentityAndRetirement(t *testing.T) {
 
 func TestInstallSelectsDirectionWithoutChangingRegistration(t *testing.T) {
 	dir := t.TempDir()
-	registrations, installs := 0, 0
-	cb := InstallCallbacks{Register: func(_ context.Context, cfg Config) (string, error) {
-		registrations++
-		return cfg.Identity, nil
-	}}
+	installs := 0
+	cb := InstallCallbacks{}
 	args := []string{"--controller", "https://controller.test"}
 	run := func(extra ...string) error {
 		return install(append(args, extra...), cb, dir, func() error { return nil }, func(path string) error {
@@ -62,6 +58,13 @@ func TestInstallSelectsDirectionWithoutChangingRegistration(t *testing.T) {
 				t.Fatal("wrong service state path")
 			}
 			installs++
+			cfg, err := ReadConfig(path)
+			if err != nil {
+				return err
+			}
+			if cfg.Listener == nil {
+				return RecordRegistration(path, cfg.Identity, "machine-id")
+			}
 			return nil
 		})
 	}
@@ -69,7 +72,7 @@ func TestInstallSelectsDirectionWithoutChangingRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	listening, err := ReadConfig(dir)
-	if err != nil || listening.Listener == nil || listening.Listener.Address != "127.0.0.1:9443" || registrations != 0 || installs != 1 {
+	if err != nil || listening.Listener == nil || listening.Listener.Address != "127.0.0.1:9443" || installs != 1 {
 		t.Fatal("listener was not installed", err)
 	}
 	if err := run("--listen", "127.0.0.1:9444", "--tls-cert", filepath.Join(dir, "absent.pem"), "--tls-key", filepath.Join(dir, "absent.key")); err == nil {
@@ -83,7 +86,7 @@ func TestInstallSelectsDirectionWithoutChangingRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	dialing, err := ReadConfig(dir)
-	if err != nil || dialing.Listener != nil || dialing.Identity != listening.Identity || dialing.Credential != listening.Credential || registrations != 1 || installs != 2 {
+	if err != nil || dialing.Listener != nil || dialing.Identity != listening.Identity || dialing.Credential != listening.Credential || installs != 2 {
 		t.Fatal("node-initiated registration did not reuse identity", err)
 	}
 }
@@ -130,24 +133,38 @@ func TestConnectionExportUsesInstalledModeAndRequiresReachableOrigin(t *testing.
 }
 
 func TestManagedListenerResumesWithoutControllerURL(t *testing.T) {
- dir := t.TempDir()
- owner := NewConfig("", "").Identity
- args := []string{"--installation-id",owner,"--listen","127.0.0.1:9443","--origin","https://device.example:9443"}
- run:=func(args []string)error{
-  return install(args, InstallCallbacks{},dir,func()error{return nil},func(string)error{return nil})
- }
- if err:=run(args);err!=nil {t.Fatal(err)}
- var first,second bytes.Buffer
- export:=func(out *bytes.Buffer){
-  if err:=ExportConnection(out,[]string{"--state",dir,"--origin",args[5]});err!=nil{t.Fatal(err)}
- }
- export(&first)
- if err:=run(args);err!=nil{t.Fatal(err)}
- export(&second)
- if !bytes.Equal(first.Bytes(),second.Bytes()) || !bytes.Contains(first.Bytes(),[]byte("BEGIN CERTIFICATE")) || bytes.Contains(first.Bytes(),[]byte("PRIVATE KEY")) {t.Fatal("managed listener changed on retry or exported a private key")}
- cfg,err:=ReadConfig(dir)
- if err!=nil || cfg.InstallationID!=owner || cfg.Controller!="" || cfg.Listener==nil {t.Fatal("managed listener identity unavailable")}
- args[1]=NewConfig("","").Identity
- if err:=run(args);err==nil{t.Fatal("accepted a different installation")}
- if err:=ExportConnection(&second,[]string{"--state",dir,"--origin","http://device.example:9443"});err==nil{t.Fatal("allowed insecure export")}
+	dir := t.TempDir()
+	owner := NewConfig("", "").Identity
+	args := []string{"--installation-id", owner, "--listen", "127.0.0.1:9443", "--origin", "https://device.example:9443"}
+	run := func(args []string) error {
+		return install(args, InstallCallbacks{}, dir, func() error { return nil }, func(string) error { return nil })
+	}
+	if err := run(args); err != nil {
+		t.Fatal(err)
+	}
+	var first, second bytes.Buffer
+	export := func(out *bytes.Buffer) {
+		if err := ExportConnection(out, []string{"--state", dir, "--origin", args[5]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	export(&first)
+	if err := run(args); err != nil {
+		t.Fatal(err)
+	}
+	export(&second)
+	if !bytes.Equal(first.Bytes(), second.Bytes()) || !bytes.Contains(first.Bytes(), []byte("BEGIN CERTIFICATE")) || bytes.Contains(first.Bytes(), []byte("PRIVATE KEY")) {
+		t.Fatal("managed listener changed on retry or exported a private key")
+	}
+	cfg, err := ReadConfig(dir)
+	if err != nil || cfg.InstallationID != owner || cfg.Controller != "" || cfg.Listener == nil {
+		t.Fatal("managed listener identity unavailable")
+	}
+	args[1] = NewConfig("", "").Identity
+	if err := run(args); err == nil {
+		t.Fatal("accepted a different installation")
+	}
+	if err := ExportConnection(&second, []string{"--state", dir, "--origin", "http://device.example:9443"}); err == nil {
+		t.Fatal("allowed insecure export")
+	}
 }

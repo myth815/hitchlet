@@ -15,6 +15,7 @@ export async function enrollOverSsh(
   input: DeviceSshEnrollment,
   options: {
     directory: string | undefined;
+    allowFirstUse: boolean;
     installationId: () => Promise<string>;
     connections: DeviceConnections;
     find: (identity: string) => Promise<HostEnrollmentRecord | undefined>;
@@ -22,14 +23,19 @@ export async function enrollOverSsh(
 ): Promise<DeviceSshEnrollmentResult> {
   const directory = options.directory;
   if (!directory) return { status: "failed", stage: "upload" };
+  const hostName = input.host.toLowerCase();
+  const knownHost = options.connections.sshFingerprint(hostName, input.port);
+  if (knownHost && input.fingerprint && input.fingerprint !== knownHost)
+    return { status: "failed", stage: "host_changed" };
   const result = await deployDevice(
-    input,
+    knownHost ? { ...input, fingerprint: knownHost } : input,
     await options.installationId(),
     (os, arch) =>
       join(
         directory,
         `hitchlet-${os}-${arch}${os === "windows" ? ".exe" : ""}`,
       ),
+    options.allowFirstUse,
   );
   if (result.status !== "installed") return result;
   const { identity, origin, certificate, credential } = result.declaration;
@@ -54,6 +60,11 @@ export async function enrollOverSsh(
       origin,
       credential,
       certificate,
+      ssh: {
+        host: hostName,
+        port: input.port,
+        fingerprint: result.fingerprint,
+      },
     });
     return { status: "installed", identity, origin };
   } catch {

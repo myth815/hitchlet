@@ -282,6 +282,10 @@ export function registerControllerRoutes(
     enrollOverSsh: (input) =>
       enrollOverSsh(input, {
         directory: config.HITCHLET_DEVICE_BIN_DIR,
+        allowFirstUse:
+          config.HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE === "true" ||
+          (config.HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE === undefined &&
+            config.EXECUTION_MODE === "simulator"),
         installationId,
         connections,
         find: (identity) => enrollmentStore.find(identity, "device"),

@@ -15,8 +15,6 @@ import (
 type InstallCallbacks struct {
 	// Prepare runs only when no device config exists yet (used for macOS retired desktop-account reconciliation).
 	Prepare func(context.Context, string) error
-	// Register connects the newly configured device to the Controller and returns the registered machine ID.
-	Register func(context.Context, Config) (string, error)
 }
 
 func Install(args []string, callbacks InstallCallbacks) error {
@@ -112,6 +110,9 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if err := saveListener(directory, cfg.Identity, listener); err != nil {
 		return err
 	}
+	if err := RemoveFile(RegistrationPath(directory)); err != nil {
+		return err
+	}
 	if err := installService(directory); err != nil {
 		return err
 	}
@@ -121,10 +122,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	if callbacks.Register == nil {
-		return errors.New("device registration callback is not configured")
-	}
-	machineID, err := callbacks.Register(ctx, cfg)
+	machineID, err := waitForRegistration(ctx, directory, cfg.Identity)
 	if err != nil {
 		return err
 	}

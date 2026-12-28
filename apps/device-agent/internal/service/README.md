@@ -4,7 +4,7 @@
 
 ## Entry dependencies
 
-- The main package supplies `InstallCallbacks.Prepare` (macOS retired desktop-account reconciliation) and `InstallCallbacks.Register` (Controller connection/registration), and passes its agent loop as `AgentRunner` to `RunAsService`.
+- The main package supplies `InstallCallbacks.Prepare` (macOS retired desktop-account reconciliation) and passes its agent loop as `AgentRunner` to `RunAsService`. Passive installation reads the running service's first registration result locally.
 - The package depends only on the Go standard library and `golang.org/x/sys/windows` for Windows SCM/ACL behavior; it does not import the main package.
 - Platform behavior is split by build constraints: `service_linux.go`, `service_darwin.go`, `service_windows.go`, and the shared Unix file `service_unix.go` (`//go:build linux || darwin`).
 

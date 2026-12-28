@@ -143,7 +143,7 @@ function AddressEditor({
     <fieldset disabled={disabled}>
       <legend>{entry.identity}</legend>
       {entry.status && (
-        <p>{entry.status === "online" ? "设备在线" : "等待 WSS 连接"}</p>
+        <p>{entry.status === "online" ? "设备在线" : "正在连接设备"}</p>
       )}
       <label>
         可达地址{" "}

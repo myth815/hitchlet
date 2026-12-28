@@ -68,6 +68,9 @@ const ConfigSchema = z
     ).optional(),
     HITCHLET_DEVICE_TARGETS_FILE: z.string().min(1).optional(),
     HITCHLET_DEVICE_BIN_DIR: z.string().min(1).optional(),
+    HITCHLET_DEVICE_SSH_TRUST_ON_FIRST_USE: z
+      .enum(["true", "false"])
+      .optional(),
     HITCHLET_VM_ENGINE_ASSETS_DIR: z.string().min(1).optional(),
     HITCHLET_DOCKER_ENGINE_ASSETS_DIR: z.string().min(1).optional(),
     HITCHLET_TOOL_PACKS_JSON: toolRegistry.optional(),

@@ -102,7 +102,7 @@ export function HostEnrollmentPanel({
           {
             id: "active",
             label: "主动登记",
-            tip: "适合 Hitchlet 能访问节点的网络，节点无需访问 Hitchlet。节点须有可持续寻址的固定 IP 或域名，动态 IP 可用 DDNS。Hitchlet 先通过 SSH 登记，之后主动连接 WSS。",
+            tip: "适合 Hitchlet 能访问节点的网络，节点无需访问 Hitchlet。节点须有可持续寻址的固定 IP 或域名，动态 IP 可用 DDNS。Hitchlet 先通过 SSH 登记，之后主动连接节点。",
             content: (
               <SshEnrollment
                 client={client}

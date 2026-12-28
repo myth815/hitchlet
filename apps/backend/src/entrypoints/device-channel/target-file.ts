@@ -9,6 +9,7 @@ import type {
   DeviceDialTarget,
   DeviceTargetStore,
 } from "@hitchlet/device-session";
+import { z } from "zod";
 const storedTargets = DeviceDialAddressSchema.omit({
   direction: true,
   status: true,
@@ -16,6 +17,14 @@ const storedTargets = DeviceDialAddressSchema.omit({
   .extend({
     credential: DeviceCredentialSchema,
     certificate: DeviceCertificateSchema.optional(),
+    ssh: z
+      .object({
+        host: z.string().min(1).max(253),
+        port: z.number().int().min(1).max(65535),
+        fingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/u),
+      })
+      .strict()
+      .optional(),
   })
   .refine((target) => {
     if (!target.certificate) return true;

@@ -68,21 +68,6 @@ type Options struct {
 	RetireManagedDocker func(context.Context, string) error
 }
 
-// Register opens one hello connection (no commands) for device installation and returns the registered machine ID.
-func Register(ctx context.Context, cfg service.Config, hostDeps host.Dependencies) (string, error) {
-	address, err := service.ControllerURL(cfg.Controller)
-	if err != nil {
-		return "", err
-	}
-	client := devicechannel.New(*address, cfg.Credential)
-	conn, state, err := connectDevice(ctx, client, cfg, hostDeps, nil)
-	if err != nil {
-		return "", err
-	}
-	_ = conn.Close()
-	return state.MachineID, nil
-}
-
 // Run owns the reconnect loop and retirement sequence for a running device service.
 func Run(ctx context.Context, directory string, options Options) error {
 	var removeService func() error
@@ -280,6 +265,11 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 	go host.ObserveEngineChanges(ctx, options.Host, engines)
 	var engineReport *host.EngineInventory
 	log.Printf("Device %s connected; admission %s", state.MachineID, state.Admission)
+	if cfg.Listener == nil {
+		if err := service.RecordRegistration(directory, cfg.Identity, state.MachineID); err != nil {
+			log.Printf("Record registration: %v", err)
+		}
+	}
 	nextSampleAt := time.Now()
 	timer := time.NewTimer(nextDeviceSync(state.Profile, nextSampleAt))
 	defer timer.Stop()
