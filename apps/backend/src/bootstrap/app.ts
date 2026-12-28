@@ -193,31 +193,33 @@ export function registerControllerRoutes(
   const controllerOrigin = async () =>
     (await addressStore.controllerOrigin()) ?? enrollmentOrigin;
   const installationId = runtime.devices.installationId;
-  const secrets = runtime.secrets;
+  const getDeviceSecrets = async () =>
+    runtime.secrets ?? LocalSecretStore.forDevices(config.DATA_DIR);
   const getAuthority = DeviceAuthority.forInstallation(
     installationId,
-    async () => secrets ?? LocalSecretStore.forDevices(config.DATA_DIR),
+    getDeviceSecrets,
   );
   const retirementStore = runtime.devices.retirements;
-  const retirement = runtime.secrets
-    ? new HostRetirementService(
-        retirementStore,
-        enrollmentStore,
-        runtime.secrets,
-        enrollmentSsh.closeManagementSessions.bind(enrollmentSsh),
-        enrollmentOrigin
-          ? async (attachment, key, target, signal) =>
-              enrollmentSsh.cleanRetiredHost(
-                attachment,
-                key,
-                (await controllerOrigin()) ?? enrollmentOrigin,
-                await installationId(),
-                target,
-                signal,
-              )
-          : undefined,
-      )
-    : undefined;
+  const retirement =
+    runtime.secrets || config.HITCHLET_DEVICE_BIN_DIR
+      ? new HostRetirementService(
+          retirementStore,
+          enrollmentStore,
+          getDeviceSecrets,
+          enrollmentSsh.closeManagementSessions.bind(enrollmentSsh),
+          enrollmentOrigin
+            ? async (attachment, key, target, signal) =>
+                enrollmentSsh.cleanRetiredHost(
+                  attachment,
+                  key,
+                  (await controllerOrigin()) ?? enrollmentOrigin,
+                  await installationId(),
+                  target,
+                  signal,
+                )
+            : undefined,
+        )
+      : undefined;
   registerHostEnrollmentRoutes(app, {
     requireAdmin,
     deviceEnabled: Boolean(config.HITCHLET_DEVICE_BIN_DIR),

@@ -84,7 +84,7 @@ export function followDeviceTarget(
   authority: () => Promise<Pick<DeviceAuthority, "controller" | "renew">>,
 ): () => void {
   const lifecycle = new AbortController();
-  const digest = managedDeviceHash(target.binding);
+  const digest = managedDeviceHash(target.identity, target.binding);
   const host = new URL(target.origin).hostname.replace(/^\[|\]$/g, "");
   const clientTLS = async () => (await authority()).controller();
   let control: WebSocket | undefined;

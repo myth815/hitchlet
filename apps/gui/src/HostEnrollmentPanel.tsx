@@ -1,5 +1,5 @@
 import React from "react";
-import { ComputeClientError, parseHostEnrollmentOrigin } from "@hitchlet/sdk";
+import { ComputeClientError } from "@hitchlet/sdk";
 import { managementError, type ManagementUI } from "./ManagementUI.js";
 import { SshEnrollment } from "./SshEnrollment.js";
 import { WorkbenchSections } from "./ResourceInspector.js";
@@ -128,7 +128,6 @@ function PassiveEnrollment({
   disabled,
   name,
 }: EnrollmentPanelProps & { name: string }) {
-  const [address, setAddress] = React.useState<string>();
   const [setup, setSetup] = React.useState<EnrollmentSetup>();
   const [loadError, setLoadError] = React.useState("");
   const [attempt, setAttempt] = React.useState(0);
@@ -158,8 +157,7 @@ function PassiveEnrollment({
     setAttempt((current) => current + 1);
   }
 
-  const controllerAddress = address ?? setup?.deviceOrigin ?? "";
-  const origin = parseHostEnrollmentOrigin(controllerAddress);
+  const origin = setup?.deviceOrigin;
   const host = origin ? new URL(origin).hostname.toLowerCase() : "";
   const loopback =
     host === "localhost" ||
@@ -169,36 +167,14 @@ function PassiveEnrollment({
   const commands = origin
     ? deviceInstallCommands(origin, name.trim(), setup?.insecureWs)
     : undefined;
-  const invalidAddress = Boolean(setup?.deviceOrigin && !origin);
 
   return (
     <div className="passive-enrollment">
-      {setup?.deviceOrigin ? (
-        <>
-          <label className="host-enrollment-name">
-            <span>Controller 地址</span>
-            <input
-              type="url"
-              value={controllerAddress}
-              placeholder="目标机可访问的 Controller 地址"
-              aria-invalid={invalidAddress}
-              disabled={disabled}
-              onChange={(event) => {
-                setAddress(event.currentTarget.value);
-                setNotice("");
-              }}
-            />
-          </label>
-          {invalidAddress ? (
-            <p role="status">请输入包含 HTTP 或 HTTPS 的 Controller 地址。</p>
-          ) : null}
-          {loopback ? (
-            <p className="muted">
-              当前地址仅适用于 Controller
-              所在机器。登记其他设备时，填写目标机可访问的地址。
-            </p>
-          ) : null}
-        </>
+      {loopback ? (
+        <p className="muted">
+          当前地址仅适用于 Controller 所在机器。登记其他设备时，请在「Hitchlet →
+          配置」设置可访问的地址。
+        </p>
       ) : null}
       {commands ? (
         <div className="host-enrollment-commands">

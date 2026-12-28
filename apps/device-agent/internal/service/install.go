@@ -105,7 +105,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 		if err := json.NewDecoder(io.LimitReader(os.Stdin, 32768)).Decode(&trust); err != nil {
 			return err
 		}
-		if err := InstallTrust(directory, cfg, trust, hostname); err != nil {
+		if _, err := InstallTrust(directory, cfg, trust, hostname); err != nil {
 			return err
 		}
 	}

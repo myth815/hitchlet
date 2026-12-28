@@ -20,7 +20,7 @@ export class HostRetirementService {
   constructor(
     readonly store: HostRetirementStore,
     private readonly enrollments: HostEnrollmentFinder,
-    private readonly secrets: SecretStore,
+    private readonly deviceSecrets: () => Promise<SecretStore>,
     private readonly closeSessions: (privateKey: string) => void,
     private readonly cleanLocal?: (
       attachment: NonNullable<HostEnrollmentRecord["attachment"]>,
@@ -50,10 +50,11 @@ export class HostRetirementService {
         ...(await this.store.credentials(record.id)),
       ]),
     ];
+    const secrets = await this.deviceSecrets();
     const publicKeys: string[] = [];
     for (const ref of refs) {
       try {
-        const secret = await this.secrets.get(ref);
+        const secret = await secrets.get(ref);
         const key = ssh2.utils.parseKey(enrollmentManagementKey(secret));
         if (!(key instanceof Error) && key.type === "ssh-ed25519")
           publicKeys.push(
@@ -115,6 +116,7 @@ export class HostRetirementService {
   private async clearCredentials(machineId: string): Promise<void> {
     const refs = await this.store.retiredCredentials(machineId);
     if (!refs) return;
+    const secrets = await this.deviceSecrets();
     if (
       this.cleanLocal &&
       (await this.store.read(machineId))?.mode === "normal"
@@ -128,7 +130,7 @@ export class HostRetirementService {
         for (const ref of refs) {
           if (signal.aborted) break;
           try {
-            const key = enrollmentManagementKey(await this.secrets.get(ref));
+            const key = enrollmentManagementKey(await secrets.get(ref));
             if (await this.cleanLocal(record.attachment, key, target, signal))
               break;
           } catch {
@@ -138,7 +140,7 @@ export class HostRetirementService {
       }
     }
     for (const ref of refs) {
-      const material = await this.secrets.get(ref).catch(() => undefined);
+      const material = await secrets.get(ref).catch(() => undefined);
       if (material) {
         try {
           this.closeSessions(enrollmentManagementKey(material));
@@ -146,7 +148,7 @@ export class HostRetirementService {
           /* Invalid credentials do not back an authenticated SSH session. */
         }
       }
-      await this.secrets.remove(ref);
+      await secrets.remove(ref);
     }
     await this.store.credentialsRemoved(machineId, Date.now());
   }

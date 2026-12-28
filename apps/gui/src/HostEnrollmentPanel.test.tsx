@@ -11,7 +11,7 @@ it("uses the selected Controller address for both download and connection on all
   const client = new HitchletClient("http://fixture.invalid", {
     auth: { kind: "bearer", token: "fixture" },
     fetch: async () =>
-      Response.json({ deviceOrigin: "http://127.0.0.1:14301" }),
+      Response.json({ deviceOrigin: "http://hitchlet.lan:14301" }),
   });
   const host = document.createElement("div");
   document.body.append(host);
@@ -20,30 +20,10 @@ it("uses the selected Controller address for both download and connection on all
     await act(async () =>
       root.render(<HostEnrollmentPanel client={client} disabled={false} />),
     );
-    const input = host.querySelector<HTMLInputElement>('input[type="url"]');
-    if (!input) throw new Error("Missing Controller address");
+    expect(host.querySelector('input[type="url"]')).toBeNull();
     const commands = () =>
       Array.from(host.querySelectorAll("textarea"), (entry) => entry.value);
-    expect(input.value).toBe("http://127.0.0.1:14301");
-    expect(host.textContent).toContain("当前地址仅适用于 Controller 所在机器");
     expect(commands()).toHaveLength(3);
-    const set = Object.getOwnPropertyDescriptor(
-      HTMLInputElement.prototype,
-      "value",
-    )?.set;
-    const enter = (value: string) =>
-      act(async () => {
-        set?.call(input, value);
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-
-    await enter("http://hitchlet.lan:14301/join");
-    expect(input.getAttribute("aria-invalid")).toBe("true");
-    expect(commands()).toEqual([]);
-    expect(host.querySelector(".host-enrollment-commands")).toBeNull();
-    await enter("http://hitchlet.lan:14301/");
-    expect(input.getAttribute("aria-invalid")).toBe("false");
-    expect(host.textContent).not.toContain("当前地址仅适用于");
     for (const [index, platform] of ["linux", "macos", "windows"].entries()) {
       const command = commands()[index];
       expect(command).toContain("u='http://hitchlet.lan:14301'");

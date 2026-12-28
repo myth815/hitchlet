@@ -68,7 +68,10 @@ export function registerManagementListener(
     const issuer = await options.authority();
     const material = await issuer.device(input.data).catch(() => undefined);
     if (!material) return reply.code(400).send();
-    const binding = managedDeviceHash(deviceKeyBinding(material.certificate));
+    const binding = managedDeviceHash(
+      input.data.identity,
+      deviceKeyBinding(material.certificate),
+    );
     if (!(await options.allowEnrollment(input.data.identity, binding)))
       return reply.code(403).send();
     const address = await endpoint();
@@ -123,7 +126,7 @@ export function registerManagementListener(
         socket.destroy();
         return;
       }
-      const hash = managedDeviceHash(deviceKeyBinding(certificate));
+      const hash = managedDeviceHash(identity, deviceKeyBinding(certificate));
       const path = request.url;
       const stream = path?.match(
         /^\/v1\/devices\/streams\/([a-f0-9-]+)$/u,

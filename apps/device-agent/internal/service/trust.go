@@ -117,26 +117,26 @@ func (trust Trust) TLS(directory string, listener bool) (*tls.Config, error) {
 
 // InstallTrust validates the complete replacement before making it visible to
 // new handshakes. A broken update leaves the current trust file intact.
-func InstallTrust(directory string, cfg Config, trust Trust, host string) error {
+func InstallTrust(directory string, cfg Config, trust Trust, host string) (*tls.Config, error) {
 	if !installationID.MatchString(trust.InstallationID) ||
 		(cfg.InstallationID != "" && cfg.InstallationID != trust.InstallationID) {
-		return errors.New("invalid installation identity")
+		return nil, errors.New("invalid installation identity")
 	}
 	current, err := ReadTrust(directory)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if current != nil && current.InstallationID != trust.InstallationID {
-		return errors.New("device belongs to a different installation")
+		return nil, errors.New("device belongs to a different installation")
 	}
 	listener := host != ""
 	config, err := trust.TLS(directory, listener)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	leaf := config.Certificates[0].Leaf
 	if leaf.Subject.CommonName != cfg.Identity || leaf.IsCA {
-		return errors.New("invalid device identity")
+		return nil, errors.New("invalid device identity")
 	}
 	options := x509.VerifyOptions{Roots: config.RootCAs, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	if listener {
@@ -146,15 +146,16 @@ func InstallTrust(directory string, cfg Config, trust Trust, host string) error 
 	} else {
 		origin, err := ControllerURL(trust.ManagementOrigin)
 		if err != nil || origin.Scheme != "https" {
-			return errors.New("invalid management address")
+			return nil, errors.New("invalid management address")
 		}
 	}
 	if _, err := leaf.Verify(options); err != nil {
-		return err
+		return nil, err
 	}
-	return WriteInstalledFile(trustPath(directory), 0600, func(w io.Writer) error {
+	err = WriteInstalledFile(trustPath(directory), 0600, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(trust)
 	})
+	return config, err
 }
 
 func RemoveTrust(directory string) error {
@@ -162,39 +163,40 @@ func RemoveTrust(directory string) error {
 }
 
 // Bootstrap uses the original enrollment address before a management channel exists.
-func Enroll(ctx context.Context, directory string, cfg Config) error {
+func Enroll(ctx context.Context, directory string, cfg Config) (*Trust, *tls.Config, error) {
 	origin, err := ControllerURL(cfg.Controller)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	request, err := RequestCertificate(directory, cfg.Identity)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	data, err := json.Marshal(request)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	post, err := http.NewRequestWithContext(ctx, http.MethodPost, origin.String()+"/join/device/enroll", bytes.NewReader(data))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	post.Header.Set("Content-Type", "application/json")
 	client := *http.DefaultClient
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := client.Do(post)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return errors.New("device registration was not accepted")
+		return nil, nil, errors.New("device registration was not accepted")
 	}
 	var trust Trust
 	if err := json.NewDecoder(io.LimitReader(response.Body, 32768)).Decode(&trust); err != nil {
-		return err
+		return nil, nil, err
 	}
-	return InstallTrust(directory, cfg, trust, "")
+	config, err := InstallTrust(directory, cfg, trust, "")
+	return &trust, config, err
 }
 
 func deviceKey(directory string) (any, error) {

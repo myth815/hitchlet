@@ -77,8 +77,16 @@ it("reconnects one device, fences other credentials, and returns current admissi
       url: "/v1/host-enrollments/setup",
       headers,
     });
+    const enrollmentSetup = (deviceOrigin: string) => ({
+      deviceOrigin,
+      insecureWs: true,
+      cleanup: {
+        sh: deviceOrigin + "/join/CleanMachine.sh",
+        cmd: deviceOrigin + "/join/CleanMachine.cmd",
+      },
+    });
     expect(setup.statusCode).toBe(200);
-    expect(setup.json()).toEqual({ deviceOrigin: origin, insecureWs: true });
+    expect(setup.json()).toEqual(enrollmentSetup(origin));
     const settingsUrl = "/v1/admin/controller-address";
     const settings = () => app.inject({ url: settingsUrl, headers });
     const save = (value: string | null) =>
@@ -110,7 +118,7 @@ it("reconnects one device, fences other credentials, and returns current admissi
     expect((await settings()).json().origin).toBe(configured);
     expect(
       (await app.inject({ url: "/v1/host-enrollments/setup", headers })).json(),
-    ).toEqual({ deviceOrigin: configured, insecureWs: true });
+    ).toEqual(enrollmentSetup(configured));
     await writeFile(join(directory, "hitchlet-linux-arm64"), "binary fixture");
     const binary = await app.inject({ url: "/join/device/linux/aarch64" });
     expect(binary.body).toBe("binary fixture");
@@ -400,7 +408,7 @@ it("reconnects one device, fences other credentials, and returns current admissi
     });
     expect(
       (await app.inject({ url: "/v1/host-enrollments/setup", headers })).json(),
-    ).toEqual({ deviceOrigin: origin, insecureWs: true });
+    ).toEqual(enrollmentSetup(origin));
     other.socket.close();
     replacement.socket.close();
     expect(

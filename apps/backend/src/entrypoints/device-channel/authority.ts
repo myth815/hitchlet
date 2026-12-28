@@ -46,9 +46,9 @@ export function deviceKeyBinding(
   return createHash("sha256").update(key).digest("base64url");
 }
 
-export function managedDeviceHash(binding: string): string {
+export function managedDeviceHash(identity: string, binding: string): string {
   return createHash("sha256")
-    .update("device-tls:" + binding)
+    .update("device-tls:" + identity + ":" + binding)
     .digest("hex");
 }
 

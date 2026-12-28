@@ -1,13 +1,26 @@
 import ssh2 from "ssh2";
-import { generateKeyPairSync } from "node:crypto";
-import { copyFile, stat } from "node:fs/promises";
+import {
+  createHash,
+  generateKeyPairSync,
+  randomUUID,
+  randomBytes,
+} from "node:crypto";
 import { it, vi } from "vitest";
 import { fixtureSeedLogto } from "./fixtures/logto.js";
 import { spawn, execFileSync } from "node:child_process";
-import { randomUUID, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, writeFile, readFile, rm, mkdir } from "node:fs/promises";
+import {
+  copyFile,
+  stat,
+  mkdtemp,
+  writeFile,
+  readFile,
+  rm,
+  mkdir,
+} from "node:fs/promises";
 import { createServer } from "node:net";
+import { Readable } from "node:stream";
+import { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -71,8 +84,17 @@ it.runIf(Boolean(agent && installer))(
       auth: { kind: "bearer", token: adminToken },
     }).admin.inventory;
     let child, closed, ssh, installationProcess;
-    const until = async (fn, what) => {
-      for (let i = 0; i < 100; i++) {
+    const controls = vi.spyOn(DeviceChannels.prototype, "connect");
+    const start = (state) => {
+      child = spawn(agent, ["agent", "--state", state], {
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      child.stderr.resume();
+      closed = once(child, "exit");
+    };
+    const until = async (fn, what, timeoutMs = 8000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
         const value = await fn();
         if (value) return value;
         await sleep(80);
@@ -111,25 +133,28 @@ it.runIf(Boolean(agent && installer))(
         );
       assert.equal(entry.deviceOrigin, active);
       assert.equal(entry.insecureWs, undefined);
+      assert.equal(entry.cleanup?.sh, active + "/join/CleanMachine.sh");
       const dev = join(directory, "device");
       await mkdir(dev);
       // Run the same installation routine as the user command. Only the OS
       // service manager is replaced, so the agent performs its own bootstrap.
-      installationProcess = spawn(
-        installer,
-        [
-          "-test.run=TestIsolatedInstall",
-          "--",
-          "--controller",
-          entry.deviceOrigin,
-          "--name",
-          "isolated",
-        ],
-        {
-          env: { ...process.env, HITCHLET_TEST_STATE: dev },
-          stdio: "ignore",
-        },
-      );
+      const install = () =>
+        spawn(
+          installer,
+          [
+            "-test.run=TestIsolatedInstall",
+            "--",
+            "--controller",
+            entry.deviceOrigin,
+            "--name",
+            "isolated",
+          ],
+          {
+            env: { ...process.env, HITCHLET_TEST_STATE: dev },
+            stdio: "ignore",
+          },
+        );
+      installationProcess = install();
       const installed = once(installationProcess, "exit");
       const config = await until(async () => {
         try {
@@ -152,11 +177,7 @@ it.runIf(Boolean(agent && installer))(
           "SELECT id,machine_id,device_last_seen_at_ms FROM host_enrollments WHERE host_identity=?",
           [id],
         );
-      child = spawn(agent, ["agent", "--state", dev], {
-        stdio: ["ignore", "ignore", "pipe"],
-      });
-      child.stderr.resume();
-      closed = once(child, "exit");
+      start(dev);
       const enrolled = await until(async () => {
         const r = await record();
         return (
@@ -232,7 +253,29 @@ it.runIf(Boolean(agent && installer))(
       simulated.mockRestore();
       const changed = await updated.controller("127.0.0.1");
       assert.notEqual(changed.ca, material.ca);
-      const still = JSON.parse(await readFile(join(dev, "device-trust.json")));
+      const trustFile = join(dev, "device-trust.json");
+      const still = JSON.parse(await readFile(trustFile));
+      // A rejected update must leave both the saved identity and new streams usable.
+      const channels = runtime.devices.deviceChannels;
+      const control = controls.mock.calls.at(-1)[2];
+      await assert.rejects(
+        channels.call(
+          enrolled.id,
+          (id) => ({ type: "device.trust", id }),
+          AbortSignal.timeout(5000),
+          {
+            request: { ...still, installationId: randomUUID() },
+            maxBytes: 1024,
+            decode: (value) => value,
+          },
+        ),
+      );
+      assert.deepEqual(JSON.parse(await readFile(trustFile)), still);
+      assert.equal(control.readyState, 1);
+      assert.equal(
+        channels.commandState(enrolled.id, ["device.desktop.managed"]),
+        "ready",
+      );
       const previous = new X509Certificate(still.certificate);
       await updated.renew(
         runtime.devices.deviceChannels,
@@ -260,6 +303,30 @@ it.runIf(Boolean(agent && installer))(
         { request: { action: "inspect" }, maxBytes: 16384, decode: (v) => v },
       );
       assert.equal(typeof report.state, "string");
+
+      // Interrupt the actual WSS connection, leaving the service and its
+      // installation intact. Reconnect must not re-enroll or replace the key.
+      const first = controls.mock.calls.at(-1)[2];
+      assert.equal(controls.mock.calls.length, 1);
+      first.terminate();
+      await until(() => controls.mock.calls.length === 2, "passive reconnect");
+      assert.equal(controls.mock.calls[1][0], enrolled.id);
+      assert.equal((await record()).machine_id, enrolled.machine_id);
+      assert.equal(
+        runtime.devices.deviceChannels.commandState(enrolled.id, []),
+        "ready",
+      );
+      const before = await readFile(join(dev, "device-key.pem"));
+      await stop();
+      installationProcess = install();
+      const repeated = once(installationProcess, "exit");
+      start(dev);
+      assert.equal((await repeated)[0], 0);
+      installationProcess = undefined;
+      assert.deepEqual(await readFile(join(dev, "device-key.pem")), before);
+      assert.equal((await record()).id, enrolled.id);
+      assert.equal((await record()).machine_id, enrolled.machine_id);
+      assert.equal(controls.mock.calls.length, 3);
       await stop();
       const deviceOrigin = "https://127.0.0.1:" + (await freePort());
       const root = join(directory, "ssh");
@@ -371,13 +438,27 @@ it.runIf(Boolean(agent && installer))(
         await readFile(join(root, "device-trust.json")),
       );
       assert.equal(target.binding, deviceKeyBinding(activeTrust.certificate));
+      const changedHost = await gui.enrollOverSsh({
+        ...input,
+        fingerprint: "SHA256:" + "A".repeat(43),
+      });
+      assert.deepEqual(changedHost, {
+        status: "failed",
+        stage: "host_changed",
+      });
+      assert.equal(auth, 1);
+      const repeatedSsh = await gui.enrollOverSsh(input);
+      assert.deepEqual(repeatedSsh, result);
+      assert.equal(auth, 2);
+      assert.equal(deployments, 2);
+      assert.equal(
+        JSON.parse(await readFile(join(directory, ".device-targets.json")))
+          .length,
+        1,
+      );
       await new Promise((resolve) => ssh.close(resolve));
       ssh = undefined;
-      child = spawn(agent, ["agent", "--state", root], {
-        stdio: ["ignore", "ignore", "pipe"],
-      });
-      child.stderr.resume();
-      closed = once(child, "exit");
+      start(root);
       await controller.close();
       const next = await runtime.http({});
       const nextUrl = await next.listen({ host: "127.0.0.1", port: 0 });
@@ -404,9 +485,91 @@ it.runIf(Boolean(agent && installer))(
           { request: { action: "inspect" }, maxBytes: 16384, decode: (v) => v },
         );
         assert.equal(typeof read.state, "string");
+        const channels = runtime.devices.deviceChannels;
+        const data = randomBytes(4096);
+        const asset = {
+          digest: createHash("sha256").update(data).digest("hex"),
+          bytes: data.length,
+        };
+        let sent = 0;
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        const source = async () => {
+          sent++;
+          return Readable.from(
+            (async function* () {
+              yield data.subarray(0, 2048);
+              started.resolve();
+              await release.promise;
+              yield data.subarray(2048);
+            })(),
+          );
+        };
+        const transfer = channels.stageAsset(
+          again.id,
+          asset,
+          source,
+          AbortSignal.timeout(10000),
+        );
+        const peer = new X509Certificate(activeTrust.certificate);
+        try {
+          await Promise.race([started.promise, transfer]);
+          const control = controls.mock.calls.at(-1)[2];
+          const state = {
+            authority: "0".repeat(64),
+            expiresAtMs: Date.now() + 1000,
+          };
+          const renewal = updated.renew(
+            channels,
+            again.id,
+            peer,
+            state,
+            "127.0.0.1",
+          );
+          assert.equal(
+            updated.renew(channels, again.id, peer, state, "127.0.0.1"),
+            renewal,
+          );
+          await renewal;
+          assert.equal(control.readyState, 1);
+          const changed = JSON.parse(
+            await readFile(join(root, "device-trust.json")),
+          );
+          assert.notEqual(changed.certificate, activeTrust.certificate);
+          assert.equal(deviceKeyBinding(changed.certificate), target.binding);
+        } finally {
+          release.resolve();
+          await transfer;
+        }
+        assert.deepEqual(
+          await readFile(join(root, "device-assets", asset.digest)),
+          data,
+        );
+        const beforeReconnect = controls.mock.calls.length;
+        controls.mock.calls.at(-1)[2].terminate();
+        await until(
+          () => controls.mock.calls.length > beforeReconnect,
+          "active reconnect",
+        );
+        assert.equal(controls.mock.calls.at(-1)[0], again.id);
+        assert.equal((await resumed.deviceConnections())[0].status, "online");
+        await channels.stageAsset(
+          again.id,
+          asset,
+          source,
+          AbortSignal.timeout(5000),
+        );
+        assert.equal(sent, 1);
         assert.equal(
           (await resumed.deviceConnections())[0].identity,
           result.identity,
+        );
+        const retirement = await resumed.retireHost(again.machine_id, "normal");
+        assert.equal(retirement.state, "retired");
+        await until(
+          async () => (await resumed.deviceConnections()).length === 0,
+          "retired target",
+          22000,
         );
       } finally {
         await next.close();
@@ -428,5 +591,5 @@ it.runIf(Boolean(agent && installer))(
       }
     }
   },
-  30000,
+  60000,
 );

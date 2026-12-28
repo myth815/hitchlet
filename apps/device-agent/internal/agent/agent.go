@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -221,22 +222,16 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		if err != nil {
 			return err
 		}
+		var config *tls.Config
 		if cfg.Listener == nil && (trust == nil || trust.Expired()) {
 			ctx, cancel := context.WithTimeout(serviceContext, 25*time.Second)
-			err := service.Enroll(ctx, directory, cfg)
+			trust, config, err = service.Enroll(ctx, directory, cfg)
 			cancel()
-			if err != nil {
-				return err
-			}
-			trust, err = service.ReadTrust(directory)
-			if err != nil {
-				return err
-			}
-		}
-		if trust == nil {
+		} else if trust == nil {
 			return errors.New("missing installed device identity")
+		} else {
+			config, err = trust.TLS(directory, cfg.Listener != nil)
 		}
-		config, err := trust.TLS(directory, cfg.Listener != nil)
 		if err != nil {
 			return err
 		}
@@ -271,7 +266,7 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 	}
 	commands := make(map[string]devicechannel.CommandHandler)
 	client.RegisterAssets(serviceContext, commands)
-	client.RegisterTrust(serviceContext, commands, directory, cfg)
+	defer client.RegisterTrust(serviceContext, commands, directory, cfg)()
 	desktop.Register(client, commands, desktopSetup, directory, cfg.Identity)
 	runtimePrepared := make(chan struct{}, 1)
 	if options.RegisterCommands != nil {

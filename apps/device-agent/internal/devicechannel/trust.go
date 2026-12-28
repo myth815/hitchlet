@@ -38,10 +38,11 @@ func newDeviceTLS(config *tls.Config, ca string) *deviceTLS {
 	return &deviceTLS{Config: config, authority: fmt.Sprintf("%x", sha256.Sum256(block.Bytes))}
 }
 
-func (client Client) RegisterTrust(ctx context.Context, commands map[string]CommandHandler, directory string, cfg service.Config) {
+func (client Client) RegisterTrust(ctx context.Context, commands map[string]CommandHandler, directory string, cfg service.Config) func() {
 	if client.tlsConfig == nil {
-		return
+		return func() {}
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	var updating sync.Mutex
 	commands["device.trust"] = func(_ context.Context, raw json.RawMessage) error {
 		var command struct {
@@ -54,6 +55,9 @@ func (client Client) RegisterTrust(ctx context.Context, commands map[string]Comm
 			err := client.Respond(ctx, command.ID, 32768, func(data []byte) (any, error) {
 				updating.Lock()
 				defer updating.Unlock()
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				var trust service.Trust
 				if err := json.Unmarshal(data, &trust); err != nil {
 					return nil, err
@@ -70,10 +74,7 @@ func (client Client) RegisterTrust(ctx context.Context, commands map[string]Comm
 						return nil, errors.New("missing listener identity")
 					}
 				}
-				if err := service.InstallTrust(directory, cfg, trust, host); err != nil {
-					return nil, err
-				}
-				next, err := trust.TLS(directory, cfg.Listener != nil)
+				next, err := service.InstallTrust(directory, cfg, trust, host)
 				if err != nil {
 					return nil, err
 				}
@@ -85,5 +86,12 @@ func (client Client) RegisterTrust(ctx context.Context, commands map[string]Comm
 			}
 		}()
 		return nil
+	}
+	// Finish any write already underway before reconnect loads the identity
+	// or retirement removes the trust files. Never wait for network I/O here.
+	return func() {
+		cancel()
+		updating.Lock()
+		updating.Unlock()
 	}
 }
