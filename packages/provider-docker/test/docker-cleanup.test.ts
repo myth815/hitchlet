@@ -672,8 +672,8 @@ describe("Docker partial cleanup recovery", () => {
     },
   );
   it.each([
-    ["application/vnd.docker.distribution.manifest.v2+json", "direct"],
-    ["application/vnd.oci.image.index.v1+json", "direct"],
+    ["application/vnd.docker.distribution.manifest.v2+json", "direct-warm"],
+    ["application/vnd.oci.image.index.v1+json", "direct-cold"],
     ["application/vnd.oci.image.index.v1+json", "relay"],
   ])(
     "journals native creates with stable ownership using %s via %s",
@@ -681,8 +681,9 @@ describe("Docker partial cleanup recovery", () => {
       const relayedRef =
         "127.144.80.1:49951/hitchlet/fixture@" + plan.artifact.digest;
       const selectedRef = route === "relay" ? relayedRef : plan.artifact.ref;
-      let pulled = route === "direct";
+      let pulled = route === "direct-warm";
       let relayOpen = false;
+      const imageCalls: string[] = [];
       const effects: CreateEffect[] = [];
       const records: OwnedResource[] = [];
       let containerBody: Record<string, unknown> = {};
@@ -709,6 +710,7 @@ describe("Docker partial cleanup recovery", () => {
             return json([]);
           if (path === "volumes") return json({ Volumes: [] });
           if (path.startsWith("distribution/")) {
+            imageCalls.push(decodeURIComponent(path));
             if (
               decodeURIComponent(path).includes(relayedRef) !==
               (route === "relay")
@@ -733,12 +735,14 @@ describe("Docker partial cleanup recovery", () => {
             });
           }
           if (path === "images/create") {
-            expect(relayOpen).toBe(true);
-            expect(url.searchParams.get("fromImage")).toBe(relayedRef);
+            imageCalls.push(path + " " + url.searchParams.get("fromImage"));
+            expect(relayOpen).toBe(route === "relay");
+            expect(url.searchParams.get("fromImage")).toBe(selectedRef);
             pulled = true;
             return new Response('{"status":"done"}\n');
           }
           if (path.startsWith("images/")) {
+            imageCalls.push(decodeURIComponent(path));
             if (
               !pulled ||
               decodeURIComponent(path) !== "images/" + selectedRef + "/json"
@@ -844,6 +848,15 @@ describe("Docker partial cleanup recovery", () => {
         ),
       ).rejects.toThrow("stop after fixed creates");
       expect(relayOpen).toBe(false);
+      if (route === "direct-cold") {
+        expect(imageCalls).toEqual([
+          "distribution/" + plan.artifact.ref + "/json",
+          "images/" + plan.artifact.ref + "/json",
+          "images/create " + plan.artifact.ref,
+          "distribution/" + plan.artifact.ref + "/json",
+          "images/" + plan.artifact.ref + "/json",
+        ]);
+      }
       expect(containerBody.Image).toBe(selectedRef);
       expect(
         (containerBody.Labels as Record<string, string>)[

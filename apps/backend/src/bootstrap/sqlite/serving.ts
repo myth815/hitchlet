@@ -1,4 +1,5 @@
 import { readFile as readWorkspaceTemplates } from "node:fs/promises";
+import type { FastifyBaseLogger } from "fastify";
 import { SQLiteProjectWorkspaces } from "@hitchlet/sqlite";
 import {
   ProjectWorkspaces,
@@ -29,7 +30,10 @@ import { LeaseTiming } from "@hitchlet/leases";
 import type { TicketLifecycleEvents } from "@hitchlet/tickets";
 import type { Config } from "../config.js";
 import type { buildApp } from "../storage.js";
-import type { ControllerOptions } from "../controller-options.js";
+import type {
+  ControllerOptions,
+  ReportControllerEvent,
+} from "../controller-options.js";
 import { LocalSecretStore } from "../local-secret-store.js";
 import { DeviceChannels } from "../../entrypoints/device-channel/channels.js";
 import { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
@@ -128,7 +132,10 @@ export async function sqliteController(
         config.HITCHLET_SECRET_KEY_FILE,
       )
     : undefined;
-  const deviceChannels = new DeviceChannels();
+  let log: FastifyBaseLogger | undefined;
+  const reportEvent: ReportControllerEvent = (event) =>
+    log?.info(event, event.event);
+  const deviceChannels = new DeviceChannels(reportEvent);
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
     deviceChannels,
@@ -161,6 +168,7 @@ export async function sqliteController(
     deviceVmRuntime,
     maintenance,
     ticketEvents,
+    reportEvent,
     ...(secrets
       ? {
           secrets,
@@ -261,7 +269,18 @@ export async function sqliteController(
         storage,
       ),
     },
-    http: (effects: Pick<ControllerOptions, "logStream" | "recoveryState">) =>
-      http(config, { ...options, ...native, ...effects, storage, devices }),
+    http: async (
+      effects: Pick<ControllerOptions, "logStream" | "recoveryState">,
+    ) => {
+      const app = await http(config, {
+        ...options,
+        ...native,
+        ...effects,
+        storage,
+        devices,
+      });
+      log = app.log;
+      return app;
+    },
   };
 }

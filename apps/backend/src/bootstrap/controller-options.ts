@@ -12,9 +12,17 @@ import type {
 import type { MaintenanceService } from "../workflows/maintain-controller/maintenance.js";
 import type { LocalSecretStore } from "./local-secret-store.js";
 import type { DeviceVmRuntime } from "./providers/runtime/device-vm-runtime.js";
-import type { DeviceChannels } from "../entrypoints/device-channel/channels.js";
+import type {
+  DeviceChannelEvent,
+  DeviceChannels,
+} from "../entrypoints/device-channel/channels.js";
+import type { DockerRegistryEvent } from "./providers/runtime/docker-registry-relays.js";
 import type { TicketLifecycleEvents } from "@hitchlet/tickets";
 import type { TartFactsForRevision } from "./providers/runtime/runtime-credentials.js";
+
+export type ReportControllerEvent = (
+  event: DeviceChannelEvent | DockerRegistryEvent,
+) => void;
 
 export interface ControllerOptions {
   readonly managedNetworks?: ManagedNetworks;
@@ -27,6 +35,7 @@ export interface ControllerOptions {
   readonly consoleCredentials?: ConsoleCredentialService;
   readonly maintenance?: MaintenanceService;
   readonly logStream?: NodeJS.WritableStream;
+  readonly reportEvent?: ReportControllerEvent;
   readonly recoveryState?: () => "ready" | "recovering" | "unavailable";
   readonly secrets?: LocalSecretStore;
   /** Native engine deployment supplied at the Controller composition boundary. */

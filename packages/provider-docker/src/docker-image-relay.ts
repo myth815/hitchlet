@@ -4,6 +4,18 @@ export type DockerImageTarget = Readonly<{
   architecture: string;
 }>;
 
+export type DockerRegistryOperation = Readonly<{
+  operationId: string;
+  stage: "manifest" | "pull" | "provision";
+}>;
+
+export type DockerRegistryDirectReceipt = DockerRegistryOperation &
+  Readonly<{
+    outcome: "completed" | "failed" | "cancelled";
+    elapsedMs: number;
+    fallback: boolean;
+  }>;
+
 /** Opens the registry inlet in the selected daemon’s network namespace. */
 export interface DockerImageRelay {
   /** The daemon-native pinned reference remains usable after the inlet closes. */
@@ -12,6 +24,8 @@ export interface DockerImageRelay {
   requiresRelay?(target: DockerImageTarget): boolean;
   /** Whether a configured source may be reached through this inlet. */
   mayRelay?(target: DockerImageTarget): boolean;
+  /** Reports the actual native attempt without introducing Engine requests. */
+  reportDirect?(receipt: DockerRegistryDirectReceipt): void;
   withRegistry<T>(
     target: DockerImageTarget,
     signal: AbortSignal,
@@ -19,5 +33,7 @@ export interface DockerImageRelay {
       ref: string,
       headers?: Readonly<Record<string, string>>,
     ) => Promise<T>,
+    operation?: DockerRegistryOperation &
+      Readonly<{ reason: "registry_unreachable" | "controller_credentials" }>,
   ): Promise<T>;
 }

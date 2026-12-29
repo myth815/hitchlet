@@ -326,9 +326,11 @@ describe("image cache operation worker", () => {
           ],
         );
         await db.run(
-          `INSERT INTO image_caches(node_id,image_artifact_id,desired_state,observed_state)
-            SELECT node_id,image_artifact_id,?,? FROM operations WHERE id=?`,
-          [kind === "pull" ? "present" : "absent", initial, operationId],
+          `INSERT INTO image_caches(node_id,image_artifact_id,desired_state,observed_state,local_ref,digest_verified_at_ms)
+            SELECT o.node_id,o.image_artifact_id,?,?,CASE WHEN o.kind='image-cache.evict' THEN a.content_digest END,
+              CASE WHEN o.kind='image-cache.evict' THEN ? END
+            FROM operations o JOIN image_artifacts a ON a.id=o.image_artifact_id WHERE o.id=?`,
+          [kind === "pull" ? "present" : "absent", initial, now, operationId],
         );
         const store = new SQLiteImageCacheStore(db, () => now, 120_000);
         const [first] = await store.claimDue(1, true);
@@ -353,11 +355,12 @@ describe("image cache operation worker", () => {
           });
           await db.run("DROP TRIGGER reject_fixture_cache_receipt");
         }
+        const imageId = "sha256:original-native-image";
         if (kind === "evict") {
-          await db.run(
-            "UPDATE operations SET result_json=json_object('deleteAttempted',1) WHERE id=?",
-            [operationId],
-          );
+          expect(await store.markDeleteStarted(first!, imageId)).toBe(true);
+          expect(
+            await store.markDeleteStarted(first!, "sha256:other-native-image"),
+          ).toBe(false);
           expect(await settle(first!)).toBe(false);
           expect(await status()).toMatchObject({
             state: "running",
@@ -398,7 +401,9 @@ describe("image cache operation worker", () => {
           ),
         ).resolves.toBeUndefined();
         if (kind === "evict") {
+          expect(recovered?.deleteImageId).toBe(imageId);
           expect(await settle(recovered!)).toBe(false);
+          expect(await store.markDeleteStarted(recovered!, imageId)).toBe(true);
           expect(await store.markDeleteConfirmed(recovered!)).toBe(true);
         }
         expect(await settle(recovered!)).toBe(true);
@@ -867,7 +872,11 @@ describe("image cache operation worker", () => {
       succeeded: 1,
       deferred: 0,
     });
-    expect(port.removePinned).toHaveBeenCalledWith(evict);
+    expect(sql.markDeleteStarted).toHaveBeenCalledWith(
+      evict,
+      evict.deleteImageId,
+    );
+    expect(port.removePinned).toHaveBeenCalledWith(evict, evict.deleteImageId);
     expect(sql.markDeleteConfirmed).toHaveBeenCalledWith(evict);
     expect(sql.recordAbsent).toHaveBeenCalledWith(evict);
   });
@@ -896,67 +905,125 @@ describe("image cache operation worker", () => {
     expect(sql.recordAbsent).toHaveBeenCalledWith(evict);
   });
 
-  it("completes GC after a known exact-image delete and post-delete inspect 404", async () => {
+  it("keeps the native identity selected before an uncertain delete", async () => {
     const evict: ClaimedImageCacheOperation = {
       ...operation,
       kind: "image-cache.evict",
-      deleteAttempted: false,
-      deleteConfirmed: false,
-      deleteImageId: null,
+      deleteAttempted: true,
+      deleteImageId: "sha256:original-native-image",
     };
-    let imageInspects = 0;
-    const calls: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
-        const url = String(input);
-        calls.push(`${init?.method ?? "GET"} ${url}`);
-        if (url.endsWith("/docker/info"))
-          return Response.json({ ID: evict.nativeEngineId });
-        if (url.includes("/docker/containers/json?all=1"))
-          return Response.json([]);
-        if (url.includes("/docker/images/") && init?.method === "GET") {
-          imageInspects++;
-          if (imageInspects === 1) {
-            return Response.json({
-              Id: "sha256:local-image-id",
-              RepoDigests: [evict.artifactRef],
-              Architecture: "amd64",
-              Os: "linux",
-              Size: 17 * 1024 * 1024,
-            });
-          }
-          return Response.json({ message: "No such image" }, { status: 404 });
-        }
-        if (url.includes("/docker/images/") && init?.method === "DELETE")
-          return new Response(null, { status: 204 });
-        throw new Error("unexpected request");
-      }),
-    );
     const sql = store({ claimDue: vi.fn(async () => [evict]) });
-    const port = new DockerImageCacheProvider(async () => ({
-      environmentId: evict.providerEndpointId,
-      transport: {
-        send: ({ path, method }) =>
-          fetch("http://docker.fixture/docker/" + path, { method }),
-      },
-      engineId: evict.nativeEngineId,
-    }));
+    const port = provider({
+      inspectLocal: vi.fn(async () => ({
+        presence: "present" as const,
+        localRef: evict.digest,
+        imageId: "sha256:replacement-native-image",
+        sizeMiB: 17,
+        architecture: "amd64",
+        os: "linux",
+      })),
+    });
     const worker = new ImageCacheWorker(sql, port);
     await expect(worker.reconcile()).resolves.toEqual({
       claimed: 1,
-      succeeded: 1,
-      deferred: 0,
+      succeeded: 0,
+      deferred: 1,
     });
-    expect(imageInspects).toBe(2);
-    expect(
-      calls.some(
-        (call) =>
-          call.startsWith("DELETE ") &&
-          call.includes("?force=false&noprune=true"),
-      ),
-    ).toBe(true);
-    expect(sql.markDeleteConfirmed).toHaveBeenCalledWith(evict);
-    expect(sql.recordAbsent).toHaveBeenCalledWith(evict);
+    expect(sql.markDeleteStarted).not.toHaveBeenCalled();
+    expect(port.removePinned).not.toHaveBeenCalled();
+    expect(sql.finish).toHaveBeenCalledExactlyOnceWith(
+      evict.operationId,
+      evict.ownerToken,
+      "unknown",
+      "artifact_verification_failed",
+    );
   });
+
+  it.each([false, true])(
+    "settles native reference protection with the correct receipt (external tag=%s)",
+    async (protectedTag) => {
+      const evict: ClaimedImageCacheOperation = {
+        ...operation,
+        kind: "image-cache.evict",
+        deleteAttempted: false,
+        deleteConfirmed: false,
+        deleteImageId: null,
+      };
+      let imageInspects = 0;
+      let removed = false;
+      const calls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+          const url = String(input);
+          calls.push(`${init?.method ?? "GET"} ${url}`);
+          if (url.endsWith("/docker/info"))
+            return Response.json({ ID: evict.nativeEngineId });
+          if (url.includes("/docker/containers/json?all=1"))
+            return Response.json([]);
+          if (url.includes("/docker/images/") && init?.method === "GET") {
+            imageInspects++;
+            if (!removed) {
+              return Response.json({
+                Id: "sha256:local-image-id",
+                RepoDigests: [evict.artifactRef],
+                RepoTags: protectedTag
+                  ? [evict.artifactRef, "tooling:local-release"]
+                  : [evict.artifactRef],
+                Architecture: "amd64",
+                Os: "linux",
+                Size: 17 * 1024 * 1024,
+              });
+            }
+            return Response.json({ message: "No such image" }, { status: 404 });
+          }
+          if (url.includes("/docker/images/") && init?.method === "DELETE") {
+            removed = true;
+            return new Response(null, { status: 204 });
+          }
+          throw new Error("unexpected request");
+        }),
+      );
+      const sql = store({ claimDue: vi.fn(async () => [evict]) });
+      const port = new DockerImageCacheProvider(async () => ({
+        environmentId: evict.providerEndpointId,
+        transport: {
+          send: ({ path, method }) =>
+            fetch("http://docker.fixture/docker/" + path, { method }),
+        },
+        engineId: evict.nativeEngineId,
+      }));
+      const worker = new ImageCacheWorker(sql, port);
+      await expect(worker.reconcile()).resolves.toEqual({
+        claimed: 1,
+        succeeded: protectedTag ? 0 : 1,
+        deferred: protectedTag ? 1 : 0,
+      });
+      expect(sql.markDeleteStarted).toHaveBeenCalledWith(
+        evict,
+        "sha256:local-image-id",
+      );
+      if (protectedTag) {
+        expect(calls.some((call) => call.startsWith("DELETE "))).toBe(false);
+        expect(sql.finishKnownFailure).toHaveBeenCalledWith(
+          evict,
+          "image_in_use",
+          "ready",
+        );
+        expect(sql.markDeleteConfirmed).not.toHaveBeenCalled();
+        expect(sql.recordAbsent).not.toHaveBeenCalled();
+        return;
+      }
+      expect(imageInspects).toBe(3);
+      expect(
+        calls.some(
+          (call) =>
+            call.startsWith("DELETE ") &&
+            call.includes("?force=false&noprune=true"),
+        ),
+      ).toBe(true);
+      expect(sql.markDeleteConfirmed).toHaveBeenCalledWith(evict);
+      expect(sql.recordAbsent).toHaveBeenCalledWith(evict);
+    },
+  );
 });

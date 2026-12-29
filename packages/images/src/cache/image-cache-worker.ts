@@ -486,8 +486,9 @@ export class ImageCacheWorker
             await this.recordEvictionBlock(operation, block);
             return "deferred";
         }
-        const imageId: string | null =
-            local.presence === "present" ? local.imageId : operation.deleteImageId;
+        const imageId: string | null = operation.deleteAttempted
+            ? operation.deleteImageId
+            : local.presence === "present" ? local.imageId : null;
         if (!imageId)
         {
             await this.store.finish(
@@ -497,6 +498,10 @@ export class ImageCacheWorker
                 "provider_error",
             );
             return "deferred";
+        }
+        if (local.presence === "present" && local.imageId !== imageId)
+        {
+            throw new ImageCachePortError("artifact_verification_failed", "Native image identity changed after deletion was authorized");
         }
         if (await this.provider.imageInUse(operation, imageId))
         {
@@ -525,7 +530,12 @@ export class ImageCacheWorker
             }
             return "deferred";
         }
-        await this.provider.removePinned(operation);
+        const removal: "image_in_use" | void = await this.provider.removePinned(operation, imageId);
+        if (removal === "image_in_use")
+        {
+            await this.recordEvictionBlock(operation, removal);
+            return "deferred";
+        }
         if (!(await this.store.markDeleteConfirmed(operation)))
         {
             return "deferred";

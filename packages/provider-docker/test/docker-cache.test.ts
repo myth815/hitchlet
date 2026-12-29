@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DockerImageCacheProvider } from "@hitchlet/provider-docker/cache";
+import type {
+  DockerRegistryDirectReceipt,
+  DockerRegistryOperation,
+} from "@hitchlet/provider-docker";
 import type { ClaimedImageCacheOperation } from "@hitchlet/images";
 import type { DockerEngineRequest } from "../src/docker-transport.js";
 
@@ -28,6 +32,7 @@ const operation: ClaimedImageCacheOperation = {
   deleteConfirmed: false,
   deleteImageId: null,
 };
+const pullOperation = { ...operation, kind: "image-cache.pull" } as const;
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -176,6 +181,72 @@ describe("Docker image-cache adapter", () => {
     expect(calls[1]).toContain("/docker/images/");
   });
 
+  it.each([
+    ["docker.io/library/tool", "tool", digest, true],
+    ["docker.io/tool", "library/tool", digest, true],
+    ["index.docker.io/library/tool", "tool", digest, true],
+    ["docker.io/team/tool", "team/tool", digest, true],
+    [
+      "registry.example:5050/team/tool",
+      "registry.example:5050/team/tool",
+      digest,
+      true,
+    ],
+    ["docker.io/library/tool", "docker.io/other/tool", digest, false],
+    [
+      "docker.io/library/tool",
+      "registry-1.docker.io/library/tool",
+      digest,
+      false,
+    ],
+    ["docker.io/library/tool", "registry.example/library/tool", digest, false],
+    [
+      "registry.example:5050/team/tool",
+      "registry.example:5051/team/tool",
+      digest,
+      false,
+    ],
+    ["docker.io/library/tool", "tool", `sha256:${"e".repeat(64)}`, false],
+  ])(
+    "compares the normalized repository and digest for %s and %s",
+    async (requested, reported, reportedDigest, matches) => {
+      const op = {
+        ...pullOperation,
+        artifactRef: requested + "@" + digest,
+      };
+      const provider = new DockerImageCacheProvider(async () => ({
+        environmentId: op.providerEndpointId,
+        engineId: op.nativeEngineId,
+        transport: {
+          send: async ({ path }) => {
+            if (path === "info")
+              return Response.json({ ID: op.nativeEngineId });
+            expect(decodeURIComponent(path)).toBe(
+              "images/" + op.artifactRef + "/json",
+            );
+            return Response.json({
+              Id: "sha256:local-image-id",
+              RepoDigests: [reported + "@" + reportedDigest],
+              Architecture: op.architecture,
+              Os: "linux",
+              Size: 0,
+            });
+          },
+        },
+      }));
+      const result = provider.inspectLocal(op);
+      if (matches)
+        await expect(result).resolves.toMatchObject({
+          presence: "present",
+          localRef: digest,
+        });
+      else
+        await expect(result).rejects.toMatchObject({
+          code: "artifact_verification_failed",
+        });
+    },
+  );
+
   it("removes only the digest with force disabled and verifies engine identity again", async () => {
     const calls: string[] = [];
     vi.stubGlobal(
@@ -187,6 +258,14 @@ describe("Docker image-cache adapter", () => {
           return Response.json({ ID: "expected-engine" });
         if (init?.method === "DELETE")
           return new Response(null, { status: 204 });
+        if (url.includes("/images/"))
+          return Response.json({
+            Id: "sha256:local-image-id",
+            RepoDigests: [operation.artifactRef],
+            RepoTags: null,
+            Architecture: "arm64",
+            Os: "linux",
+          });
         throw new Error("unexpected request");
       }),
     );
@@ -202,14 +281,14 @@ describe("Docker image-cache adapter", () => {
       },
       engineId: "expected-engine",
     }));
-    await provider.removePinned(operation);
-    expect(calls).toHaveLength(3);
+    await provider.removePinned(operation, "sha256:local-image-id");
+    expect(calls).toHaveLength(4);
     expect(calls[1]).toContain(
       "/docker/images/registry.example/library/tool%40sha256%3A",
     );
-    expect(calls[1]).toContain("?force=false&noprune=true");
+    expect(calls[2]).toContain("?force=false&noprune=true");
     expect(calls[0]).toContain("/docker/info");
-    expect(calls[2]).toContain("/docker/info");
+    expect(calls[3]).toContain("/docker/info");
   });
 
   it("treats an unmanaged container in Docker's array inventory as an image reference", async () => {
@@ -319,7 +398,18 @@ describe("Docker image-cache adapter", () => {
         if (url.endsWith("/docker/info"))
           return Response.json({ ID: "expected-engine" });
         if (init?.method === "DELETE")
-          return Response.json([{ Untagged: "sha256:old-tag" }]);
+          return Response.json([{ Untagged: operation.artifactRef }]);
+        if (url.includes("/images/"))
+          return Response.json({
+            Id: "sha256:local-image-id",
+            RepoDigests: [operation.artifactRef],
+            RepoTags: [
+              operation.artifactRef,
+              "registry.example/library/other:user",
+            ],
+            Architecture: "arm64",
+            Os: "linux",
+          });
         throw new Error("unexpected request");
       }),
     );
@@ -335,9 +425,11 @@ describe("Docker image-cache adapter", () => {
       },
       engineId: "expected-engine",
     }));
-    await expect(provider.removePinned(operation)).resolves.toBeUndefined();
-    expect(calls).toHaveLength(3);
-    expect(calls[1]).toContain("?force=false&noprune=true");
+    await expect(
+      provider.removePinned(operation, "sha256:local-image-id"),
+    ).resolves.toBeUndefined();
+    expect(calls).toHaveLength(4);
+    expect(calls[2]).toContain("?force=false&noprune=true");
   });
 
   it("rejects a different live engine before an image read", async () => {
@@ -416,6 +508,8 @@ describe("Docker cache through an internal Registry", () => {
     requiresRelay = false,
   ) {
     const opened: AbortSignal[] = [];
+    const direct: DockerRegistryDirectReceipt[] = [];
+    const scopes: (DockerRegistryOperation & { reason: string })[] = [];
     let active = false;
     const provider = new DockerImageCacheProvider(async () => ({
       environmentId: operation.providerEndpointId,
@@ -429,13 +523,15 @@ describe("Docker cache through an internal Registry", () => {
       imageRelay: {
         reference: () => relayRef,
         requiresRelay: () => requiresRelay,
-        withRegistry: async (target, signal, use) => {
+        reportDirect: (receipt) => direct.push(receipt),
+        withRegistry: async (target, signal, use, scope) => {
           expect(target).toEqual({
             ref: operation.artifactRef,
             digest,
             architecture: operation.architecture,
           });
           opened.push(signal);
+          if (scope) scopes.push(scope);
           active = true;
           try {
             return await use(relayRef, registryAuth);
@@ -445,34 +541,62 @@ describe("Docker cache through an internal Registry", () => {
         },
       },
     }));
-    return { provider, opened, isOpen: () => active };
+    return { provider, opened, direct, scopes, isOpen: () => active };
   }
 
-  it("keeps reachable direct proof and pull on the canonical reference", async () => {
+  it("keeps a cold direct pull on the original native request sequence", async () => {
     const requests: DockerEngineRequest[] = [];
-    const { provider, opened } = fixture((request) => {
+    let pulled = false;
+    const { provider, opened, direct } = fixture((request) => {
       requests.push(request);
-      return request.method === "GET"
-        ? Response.json(proof)
-        : new Response('{"status":"done"}\n');
+      const path = decodeURIComponent(request.path);
+      if (path.startsWith("distribution/")) return Response.json(proof);
+      if (path.startsWith("images/create?")) {
+        pulled = true;
+        return new Response('{"status":"done"}\n');
+      }
+      expect(path).toBe("images/" + pullOperation.artifactRef + "/json");
+      return pulled
+        ? Response.json({ ...image, RepoDigests: [pullOperation.artifactRef] })
+        : Response.json({ message: "no such image" }, { status: 404 });
     });
     const signal = new AbortController().signal;
-    await provider.verifyRegistryManifest(operation);
-    await provider.pullPinned(operation, signal);
-    expect(requests).toHaveLength(2);
-    expect(decodeURIComponent(requests[0]!.path)).toBe(
-      "distribution/" + operation.artifactRef + "/json",
-    );
-    expect(decodeURIComponent(requests[1]!.path)).toBe(
-      "images/create?fromImage=" + operation.artifactRef,
-    );
-    expect(requests[1]!.signal).toBe(signal);
+    await expect(provider.inspectLocal(pullOperation)).resolves.toEqual({
+      presence: "absent",
+    });
+    await provider.verifyRegistryManifest(pullOperation);
+    await provider.pullPinned(pullOperation, signal);
+    await expect(provider.inspectLocal(pullOperation)).resolves.toMatchObject({
+      presence: "present",
+      localRef: digest,
+    });
+    expect(
+      requests.map(
+        ({ method, path }) => method + " " + decodeURIComponent(path),
+      ),
+    ).toEqual([
+      "GET images/" + pullOperation.artifactRef + "/json",
+      "GET distribution/" + pullOperation.artifactRef + "/json",
+      "POST images/create?fromImage=" + pullOperation.artifactRef,
+      "GET images/" + pullOperation.artifactRef + "/json",
+    ]);
+    expect(requests[2]!.signal).toBe(signal);
     expect(opened).toEqual([]);
+    expect(direct).toEqual(
+      ["manifest", "pull"].map((stage) => ({
+        operationId: pullOperation.operationId,
+        stage,
+        outcome: "completed",
+        elapsedMs: expect.any(Number),
+        fallback: false,
+      })),
+    );
   });
 
   it("pulls through a definite Registry dial refusal and inspects and evicts the exact native alias after closure", async () => {
     let loaded = false;
     const removed: string[] = [];
+    const inspected: string[] = [];
     const relay = fixture((request) => {
       const path = decodeURIComponent(request.path);
       if (path.startsWith("distribution/")) {
@@ -504,22 +628,49 @@ describe("Docker cache through an internal Registry", () => {
         loaded = false;
         return new Response(null, { status: 204 });
       }
+      if (path.endsWith("/json")) inspected.push(path);
       return loaded && path === "images/" + relayRef + "/json"
-        ? Response.json({ ...image, RepoDigests: [relayRef] })
+        ? Response.json({
+            ...image,
+            RepoDigests: [relayRef],
+            RepoTags: [relayRef],
+          })
         : Response.json({ message: "no such image" }, { status: 404 });
     });
     const signal = new AbortController().signal;
     const { provider } = relay;
-    await provider.verifyRegistryManifest(operation);
-    await provider.pullPinned(operation, signal);
+    await provider.verifyRegistryManifest(pullOperation);
+    await provider.pullPinned(pullOperation, signal);
     expect(relay.opened).toHaveLength(2);
     expect(relay.opened[1]).toBe(signal);
-    await expect(provider.inspectLocal(operation)).resolves.toMatchObject({
+    expect(relay.scopes).toEqual(
+      ["manifest", "pull"].map((stage) => ({
+        operationId: pullOperation.operationId,
+        stage,
+        reason: "registry_unreachable",
+      })),
+    );
+    expect(relay.direct).toMatchObject([
+      { stage: "manifest", outcome: "failed", fallback: true },
+      { stage: "pull", outcome: "failed", fallback: true },
+    ]);
+    await expect(provider.inspectLocal(pullOperation)).resolves.toMatchObject({
       presence: "present",
       imageId: image.Id,
       localRef: digest,
     });
-    await provider.removePinned(operation);
+    expect(inspected.splice(0)).toEqual(["images/" + relayRef + "/json"]);
+    await expect(
+      provider.inspectLocal({ ...pullOperation, attemptCount: 2 }),
+    ).resolves.toMatchObject({
+      presence: "present",
+      imageId: image.Id,
+    });
+    expect(inspected.splice(0)).toEqual([
+      "images/" + pullOperation.artifactRef + "/json",
+      "images/" + relayRef + "/json",
+    ]);
+    await provider.removePinned(operation, image.Id);
     expect(removed).toEqual([
       "images/" + relayRef + "?force=false&noprune=true",
     ]);
@@ -547,7 +698,7 @@ describe("Docker cache through an internal Registry", () => {
 
   it("selects the Relay immediately for source credentials held by the Controller", async () => {
     const requests: DockerEngineRequest[] = [];
-    const { provider, opened } = fixture((request) => {
+    const { provider, opened, scopes, direct } = fixture((request) => {
       requests.push(request);
       return Response.json(proof);
     }, true);
@@ -558,6 +709,14 @@ describe("Docker cache through an internal Registry", () => {
       "distribution/" + relayRef + "/json",
     );
     expect(requests[0]!.headers).toMatchObject(registryAuth);
+    expect(direct).toEqual([]);
+    expect(scopes).toEqual([
+      {
+        operationId: operation.operationId,
+        stage: "manifest",
+        reason: "controller_credentials",
+      },
+    ]);
   });
 
   it.each([
@@ -615,11 +774,125 @@ describe("Docker cache through an internal Registry", () => {
         ...image,
         Id: ref === relayRef ? "sha256:another-native-id" : image.Id,
         RepoDigests: [ref],
+        RepoTags: [ref],
       });
     });
-    await expect(provider.removePinned(operation)).rejects.toMatchObject({
+    await expect(
+      provider.removePinned(operation, image.Id),
+    ).rejects.toMatchObject({
       code: "artifact_verification_failed",
     });
     expect(opened).toEqual([]);
+  });
+});
+
+describe("Docker image eviction protects actual repository names", () => {
+  const imageId = "sha256:native-image";
+  const relayRef = "127.144.80.1:49951/hitchlet/cache@" + digest;
+
+  function fixture(refNames: ReadonlyMap<string, string[]>, withRelay = false) {
+    const removed: string[] = [];
+    const provider = new DockerImageCacheProvider(async () => ({
+      engineId: operation.nativeEngineId,
+      environmentId: operation.providerEndpointId,
+      ...(withRelay
+        ? {
+            imageRelay: {
+              reference: () => relayRef,
+              withRegistry: () =>
+                Promise.reject(new Error("Eviction must not open Relay")),
+            },
+          }
+        : {}),
+      transport: {
+        send: async (request) => {
+          if (request.path === "info")
+            return Response.json({ ID: operation.nativeEngineId });
+          const path = decodeURIComponent(request.path);
+          if (request.method === "DELETE") {
+            removed.push(path);
+            return new Response(null, { status: 204 });
+          }
+          const ref = path.slice("images/".length, -"/json".length);
+          const names = refNames.get(ref);
+          if (names === undefined)
+            return Response.json({ message: "no such image" }, { status: 404 });
+          return Response.json({
+            Id: imageId,
+            RepoDigests: [ref],
+            RepoTags: names,
+            Os: "linux",
+            Architecture: operation.architecture,
+          });
+        },
+      },
+    }));
+    return { provider, removed };
+  }
+
+  it.each([
+    [
+      operation.artifactRef,
+      [operation.artifactRef, "registry.example/library/tool:user"],
+    ],
+    [operation.artifactRef, ["registry.example/library/tool:user"]],
+    [operation.artifactRef, ["registry.example/library/tool:user@" + digest]],
+    ["docker.io/library/tool@" + digest, ["tool@" + digest, "tool:user"]],
+  ])(
+    "leaves an external same-repository name intact for %s",
+    async (ref, names) => {
+      const { provider, removed } = fixture(new Map([[ref, names]]));
+      await expect(
+        provider.removePinned({ ...operation, artifactRef: ref }, imageId),
+      ).resolves.toBe("image_in_use");
+      expect(removed).toEqual([]);
+    },
+  );
+
+  it("removes the owned Relay name with unrelated origin tags for the same image", async () => {
+    const { provider, removed } = fixture(
+      new Map([
+        [relayRef, [relayRef, "registry.example/library/elsewhere:user"]],
+      ]),
+      true,
+    );
+    await expect(
+      provider.removePinned(operation, imageId),
+    ).resolves.toBeUndefined();
+    expect(removed).toEqual([
+      "images/" + relayRef + "?force=false&noprune=true",
+    ]);
+  });
+
+  it("treats an external name in a candidate Relay repository as a blocker before deleting either name", async () => {
+    const { provider, removed } = fixture(
+      new Map([
+        [operation.artifactRef, [operation.artifactRef, relayRef]],
+        [
+          relayRef,
+          [operation.artifactRef, relayRef, relayRef.split("@")[0]! + ":user"],
+        ],
+      ]),
+      true,
+    );
+    await expect(provider.removePinned(operation, imageId)).resolves.toBe(
+      "image_in_use",
+    );
+    expect(removed).toEqual([]);
+  });
+
+  it("confirms fresh absence of both names without issuing an unwitnessed native delete", async () => {
+    const { provider, removed } = fixture(new Map(), true);
+    await expect(
+      provider.removePinned(
+        {
+          ...operation,
+          deleteAttempted: true,
+          deleteImageId: imageId,
+        },
+        imageId,
+      ),
+    ).resolves.toBeUndefined();
+    expect(removed).toEqual([]);
   });
 });

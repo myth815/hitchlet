@@ -122,12 +122,18 @@ export function createDeviceActions(
   options: ControllerOptions,
 ): ControllerServices["devices"] {
   const enrollmentSsh = new HostEnrollmentSshConnection();
-  const deviceChannels = options.deviceChannels ?? new DeviceChannels();
+  const deviceChannels =
+    options.deviceChannels ?? new DeviceChannels(options.reportEvent);
   const deviceDockerChannels = new DeviceDockerChannels(deviceChannels);
   const registryStore = new SQLiteArtifactSourceStore(storage);
   const registryRelays =
     options.secrets && !config.HITCHLET_DEVICE_INSECURE_WS
-      ? new DockerRegistryRelays(registryStore, options.secrets, deviceChannels)
+      ? new DockerRegistryRelays(
+          registryStore,
+          options.secrets,
+          deviceChannels,
+          options.reportEvent,
+        )
       : undefined;
   const deviceVmRuntime =
     options.deviceVmRuntime ??

@@ -964,7 +964,9 @@ export class DockerEngineProvider implements ExecutionPort {
       runtime.imageRelay !== undefined && typeof existingImageId === "string";
     const image =
       restartExisting || reuseExistingImage
-        ? await images.inspect(target, 15_000, existingImageId)
+        ? await images.inspect(target, 15_000, existingImageId, {
+            allowRelay: restartExisting,
+          })
         : await images.withRegistry(
             target,
             () => {
@@ -978,12 +980,10 @@ export class DockerEngineProvider implements ExecutionPort {
               const local =
                 registry.ref === target.ref
                   ? await images.inspectExact(target, target.ref, 15_000)
-                  : await images.inspect(
-                      target,
-                      15_000,
-                      undefined,
-                      registry.signal,
-                    );
+                  : await images.inspect(target, 15_000, undefined, {
+                      allowRelay: true,
+                      ...(registry.signal && { signal: registry.signal }),
+                    });
               if (local) return local;
               await this.assertEngineIdentity(runtime);
               await images.pull(
@@ -1001,6 +1001,13 @@ export class DockerEngineProvider implements ExecutionPort {
                 15_000,
                 registry.signal,
               );
+            },
+            {
+              operationId: plan.identity.operationId,
+              stage: "provision",
+              ...(plan.provisionClaim && {
+                signal: plan.provisionClaim.signal,
+              }),
             },
           );
     if (!image || (reuseExistingImage && image.id !== existingImageId))

@@ -61,10 +61,12 @@ export interface ImageCacheExecutionPort
     imageInUse(op: ClaimedImageCacheOperation, imageId: string): Promise<boolean>;
 
     /**
-     * Removes only the pinned image identified by the operation claim.
+     * Removes only the pinned image bound to the native identity selected for deletion.
      * @param op - Immutable image operation claim.
+     * @param imageId - Native image identity recorded before deletion.
+     * @returns An in-use blocker when the runtime proves no delete was issued.
      */
-    removePinned(op: ClaimedImageCacheOperation): Promise<void>;
+    removePinned(op: ClaimedImageCacheOperation, imageId: string): Promise<"image_in_use" | void>;
 }
 
 /** Error returned by a runtime operation with a stable diagnostic code. */

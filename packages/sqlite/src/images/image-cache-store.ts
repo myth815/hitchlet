@@ -525,6 +525,7 @@ export class SQLiteImageCacheStore
   ): Promise<boolean> {
     const now: number = this.now();
     const eligible = `${currentCacheOwner} AND version=? AND kind='image-cache.evict'
+      AND (COALESCE(json_extract(result_json,'$.deleteAttempted'),0)=0 OR json_extract(result_json,'$.deleteImageId')=?)
       AND node_id=? AND runtime_identity_id=? AND image_artifact_id=?
       AND EXISTS(SELECT 1 FROM image_caches cache JOIN image_artifacts artifact ON artifact.id=cache.image_artifact_id
         WHERE cache.node_id=operations.node_id AND cache.image_artifact_id=operations.image_artifact_id AND artifact.content_digest=?
@@ -534,6 +535,7 @@ export class SQLiteImageCacheStore
       op.ownerToken,
       now,
       op.version,
+      imageId,
       op.nodeId,
       op.runtimeIdentityId,
       op.artifactId,

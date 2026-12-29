@@ -1,11 +1,15 @@
 import { openStorage, type Storage } from "@hitchlet/sqlite";
+import type { FastifyBaseLogger } from "fastify";
 import {
   initializeAdminLedger,
   initializeSimulatorLedger,
 } from "@hitchlet/sqlite/administration";
 import { createHttpApp } from "../entrypoints/http/app.js";
 import type { Config } from "./config.js";
-import type { ControllerOptions } from "./controller-options.js";
+import type {
+  ControllerOptions,
+  ReportControllerEvent,
+} from "./controller-options.js";
 import { registerControllerRoutes } from "./app.js";
 import { sqliteApplication } from "./sqlite/application.js";
 import { sqliteController } from "./sqlite/serving.js";
@@ -53,12 +57,21 @@ export function buildApp(
   },
 ) {
   const { storage, ...effects } = options;
-  const services = sqliteApplication(storage, config, effects);
+  let log: FastifyBaseLogger | undefined;
+  const reportEvent: ReportControllerEvent =
+    options.reportEvent ?? ((event) => log?.info(event, event.event));
+  const services = sqliteApplication(storage, config, {
+    ...effects,
+    reportEvent,
+  });
   return createHttpApp(config, {
     logStream: options.logStream,
     recoveryState: options.recoveryState,
     classifyFailure: classifyStorageFailure,
-    register: (app) => registerControllerRoutes(app, config, services),
+    register(app) {
+      log = app.log;
+      registerControllerRoutes(app, config, services);
+    },
   });
 }
 

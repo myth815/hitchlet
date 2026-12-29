@@ -9,6 +9,8 @@ export {
 export type {
   DockerImageRelay,
   DockerImageTarget,
+  DockerRegistryDirectReceipt,
+  DockerRegistryOperation,
 } from "./docker-image-relay.js";
 export { probeDirectDocker } from "./docker-probe.js";
 export {

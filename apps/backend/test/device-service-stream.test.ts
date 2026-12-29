@@ -1,17 +1,26 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { finished } from "node:stream/promises";
+import { defaultArtifactSourceId } from "@hitchlet/contracts";
 import type { DeviceSessionPorts } from "@hitchlet/device-session";
 import { expect, it } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
-import { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
+import {
+  DockerRegistryRelays,
+  type DockerRegistryEvent,
+} from "../src/bootstrap/providers/runtime/docker-registry-relays.js";
+import {
+  DeviceChannels,
+  type DeviceChannelEvent,
+} from "../src/entrypoints/device-channel/channels.js";
 import { bindDeviceControl } from "../src/entrypoints/device-channel/control.js";
 
 const payloadLimit = 1024 * 1024;
 const credential = "installed-device";
 
 async function setup(active: boolean, retireOnSync = false) {
-  const relay = new DeviceChannels();
+  const connections: DeviceChannelEvent[] = [];
+  const relay = new DeviceChannels((event) => connections.push(event));
   const enrollment = randomUUID();
   const state = {
     type: "state" as const,
@@ -79,7 +88,7 @@ async function setup(active: boolean, retireOnSync = false) {
   const hello = JSON.stringify({
     type: "hello",
     identity: randomUUID(),
-    commands: ["fixture.control"],
+    commands: ["fixture.control", "docker.registry.open"],
     inventory: {
       name: "service-stream-test",
       os: "linux",
@@ -132,6 +141,10 @@ async function setup(active: boolean, retireOnSync = false) {
       headers: { "x-fixture-device": "other-device" },
     });
     expect((await once(unrelated, "close"))[0]).toBe(1008);
+    return openData(id);
+  }
+
+  async function openData(id: string) {
     const socket = new WebSocket(origin + "/data/" + id, {
       maxPayload: payloadLimit,
       headers: { "x-fixture-device": credential },
@@ -143,9 +156,11 @@ async function setup(active: boolean, retireOnSync = false) {
   return {
     relay,
     enrollment,
+    connections,
     control,
     connect,
     open,
+    openData,
     refused,
     async close() {
       for (const socket of server.clients) socket.terminate();
@@ -162,6 +177,7 @@ it.each([false, true])(
     const device = await setup(active);
     const payload = Buffer.alloc(payloadLimit * 2 + 37, "test");
     const signal = AbortSignal.timeout(5000);
+    let responseBytes = 0;
     try {
       await device.refused(randomUUID());
       const serviceId = await device.relay.withService(
@@ -186,9 +202,16 @@ it.each([false, true])(
           expect(Buffer.concat(chunks).equals(payload)).toBe(true);
           return serviceId;
         },
+        (bytes) => {
+          responseBytes += bytes;
+        },
       );
       await device.refused(serviceId);
+      expect(responseBytes).toBe(payload.length);
       expect(device.control.readyState).toBe(WebSocket.OPEN);
+      expect(device.connections[0]?.direction).toBe(
+        active ? "controller_dialled" : "device_dialled",
+      );
     } finally {
       await device.close();
     }
@@ -250,7 +273,214 @@ it("drains an admitted operation on its original control during replacement", as
     );
     expect((await retired)[0]).toBe(1000);
     expect(replacement.readyState).toBe(WebSocket.OPEN);
+    await expect
+      .poll(() => device.connections.map((event) => event.state))
+      .toEqual(["initial", "replacement", "replaced"]);
+    expect(device.connections[2]?.connectionId).toBe(
+      device.connections[0]?.connectionId,
+    );
   } finally {
     await device.close();
   }
 });
+
+it("reports the observed control close and subsequent reconnection", async () => {
+  const device = await setup(false);
+  try {
+    device.control.terminate();
+    await expect
+      .poll(() => device.connections[1])
+      .toMatchObject({
+        phase: "closed",
+        state: "disconnected",
+        closeCode: 1006,
+      });
+    const again = await device.connect();
+    expect(device.connections[2]).toMatchObject({
+      phase: "connected",
+      state: "reconnected",
+    });
+    expect(device.connections[2]?.connectionId).not.toBe(
+      device.connections[0]?.connectionId,
+    );
+    again.close(1000, "fixture peer-supplied secret message");
+    await expect
+      .poll(() => device.connections[3])
+      .toMatchObject({
+        phase: "closed",
+        state: "graceful",
+        closeCode: 1000,
+      });
+    expect(JSON.stringify(device.connections)).not.toContain(
+      "fixture peer-supplied",
+    );
+  } finally {
+    await device.close();
+  }
+});
+
+it.each(["confirmed", "unconfirmed", "not_started"] as const)(
+  "logs Registry bytes and only proven listener cleanup (receipt=%s)",
+  async (cleanup) => {
+    const device = await setup(false);
+    const events: DockerRegistryEvent[] = [];
+    const origin = "https://fixture-registry.example";
+    const upstreamPassword = "fixture-upstream-password";
+    const digest = "sha256:" + "f".repeat(64);
+    const ref = `${new URL(origin).host}/fixture/private-image@${digest}`;
+    const signal = AbortSignal.timeout(4000);
+    const engineId = "fixture-native-engine";
+    const operationId = randomUUID();
+    const relays = new DockerRegistryRelays(
+      {
+        find: async () => ({
+          source: {
+            id: defaultArtifactSourceId,
+            name: "Fixture",
+            origin,
+            cacheOrigin: null,
+            version: 1,
+            hasCredential: true,
+          },
+          credentialRef: "fixture-reference",
+        }),
+        save: async () => true,
+      },
+      {
+        get: async () =>
+          JSON.stringify({
+            username: "fixture-user",
+            password: upstreamPassword,
+          }),
+      },
+      device.relay,
+      (entry) => events.push(entry),
+    );
+    try {
+      await relays.find(defaultArtifactSourceId);
+      const relay = relays.forDevice(device.enrollment, engineId);
+      relay.reportDirect?.({
+        operationId,
+        stage: "manifest",
+        elapsedMs: 5,
+        outcome: "failed",
+        fallback: true,
+      });
+      const request = once(device.control, "message", { signal });
+      let responseBytes = 0;
+      const result = relay.withRegistry(
+        { ref, digest, architecture: "arm64" },
+        signal,
+        async (_address, headers) => {
+          const [raw] = await request;
+          const { serviceId } = JSON.parse(String(raw));
+          const socket = await device.open(serviceId);
+          const chunks: Buffer[] = [];
+          socket.on("message", (chunk: Buffer) => chunks.push(chunk));
+          const registryAuth = headers?.["X-Registry-Auth"];
+          if (!registryAuth) throw new Error("Missing daemon credential");
+          const daemonAuth = JSON.parse(
+            Buffer.from(registryAuth, "base64url").toString(),
+          );
+          const localAuth = Buffer.from(
+            `${daemonAuth.username}:${daemonAuth.password}`,
+          ).toString("base64");
+          const closed = once(socket, "close", { signal });
+          socket.send(
+            Buffer.from(
+              `GET /v2/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ${localAuth}\r\nConnection: close\r\n\r\n`,
+            ),
+          );
+          await closed;
+          const response = Buffer.concat(chunks);
+          expect(response.toString()).toContain("HTTP/1.1 200 OK");
+          responseBytes = response.length;
+        },
+        { operationId, stage: "pull", reason: "controller_credentials" },
+      );
+      void result.catch(() => {});
+      const [raw] = await request;
+      const { id } = JSON.parse(String(raw));
+      const inlet = await device.openData(id);
+      if (cleanup === "not_started") {
+        inlet.send(Buffer.from('{"ready":false}\n'));
+        await expect(result).rejects.toThrow(
+          "Docker Registry listener is unavailable",
+        );
+        expect(events).toHaveLength(2);
+        expect(events.at(-1)).toMatchObject({
+          operationId,
+          phase: "finished",
+          outcome: "failed",
+          listenerCleanup: cleanup,
+          relayedBytes: 0,
+        });
+        return;
+      }
+      const release = once(inlet, "message", { signal });
+      inlet.send(Buffer.from('{"ready":true}\n'));
+      expect((await release)[0]).toEqual(Buffer.of(0));
+      if (cleanup === "confirmed") inlet.send(Buffer.from('{"closed":true}\n'));
+      else inlet.terminate();
+      await result;
+      expect(events).toMatchObject([
+        {
+          event: "docker.registry.operation",
+          service: "oci_registry",
+          route: "direct",
+          reason: "registry_unreachable",
+          operationId,
+          stage: "manifest",
+          outcome: "failed",
+          elapsedMs: 5,
+          relayedBytes: 0,
+        },
+        {
+          event: "docker.registry.operation",
+          service: "oci_registry",
+          route: "relay",
+          reason: "controller_credentials",
+          operationId,
+          enrollmentId: device.enrollment,
+          engineId,
+          stage: "pull",
+          phase: "ready",
+          relayedBytes: 0,
+        },
+        {
+          route: "relay",
+          operationId,
+          phase: "finished",
+          outcome: "completed",
+          relayedBytes: responseBytes,
+          listenerCleanup: cleanup,
+        },
+      ]);
+      await expect(
+        relay.withRegistry(
+          { ref, digest, architecture: "arm64" },
+          AbortSignal.abort(),
+          async () => {},
+          { operationId, stage: "pull", reason: "registry_unreachable" },
+        ),
+      ).rejects.toBeDefined();
+      expect(events.at(-1)).toMatchObject({
+        outcome: "cancelled",
+        listenerCleanup: "not_started",
+        relayedBytes: 0,
+      });
+      const emitted = JSON.stringify(events);
+      for (const value of [
+        upstreamPassword,
+        ref,
+        digest,
+        "X-Registry-Auth",
+        "127.",
+        "fixture-reference",
+      ])
+        expect(emitted).not.toContain(value);
+    } finally {
+      await device.close();
+    }
+  },
+);

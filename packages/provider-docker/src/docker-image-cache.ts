@@ -9,7 +9,11 @@ import type {
   DockerImageRelay,
   DockerImageTarget,
 } from "./docker-image-relay.js";
-import { DockerImages } from "./docker-images.js";
+import {
+  DockerImages,
+  dockerRepositoryName,
+  sameDockerImageReference,
+} from "./docker-images.js";
 import { DockerRequestError } from "./docker-request-error.js";
 import type { DockerEngineTransport } from "./docker-transport.js";
 
@@ -68,6 +72,11 @@ function failCacheRequest(error: unknown): never {
 
 /** Docker adapter exposes only fixed image-cache operations. */
 export class DockerImageCacheProvider implements ImageCacheExecutionPort {
+  private readonly pulledReferences = new WeakMap<
+    ClaimedImageCacheOperation,
+    string
+  >();
+
   constructor(
     private readonly resolveRuntime: (
       op: ClaimedImageCacheOperation,
@@ -81,9 +90,15 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
     const runtime = await this.runtime(op);
     await this.assertEngine(runtime, op.nativeEngineId);
     const images = new DockerImages(runtime.transport, runtime.imageRelay);
-    const local = await images
-      .inspect(targetOf(op), this.timeoutMs)
-      .catch(failCacheRequest);
+    const target = targetOf(op);
+    const pulled = this.pulledReferences.get(op);
+    const local = await (
+      pulled
+        ? images.inspectExact(target, pulled, this.timeoutMs)
+        : images.inspect(target, this.timeoutMs, undefined, {
+            allowRelay: op.attemptCount > 1 || op.kind === "image-cache.evict",
+          })
+    ).catch(failCacheRequest);
     if (!local) return { presence: "absent" };
     const size = local.details.Size;
     if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0)
@@ -111,6 +126,7 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
         target,
         () => AbortSignal.timeout(this.timeoutMs),
         (registry) => images.verify(target, registry, this.timeoutMs),
+        { operationId: op.operationId, stage: "manifest" },
       )
       .catch(failCacheRequest);
   }
@@ -123,14 +139,20 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
     await this.assertEngine(runtime, op.nativeEngineId);
     const images = new DockerImages(runtime.transport, runtime.imageRelay);
     const target = targetOf(op);
-    await images
+    this.pulledReferences.delete(op);
+    const ref = await images
       .withRegistry(
         target,
         () => signal,
-        (registry) => images.pull(registry, { signal }),
+        async (registry) => {
+          await images.pull(registry, { signal });
+          return registry.ref;
+        },
+        { operationId: op.operationId, stage: "pull", signal },
       )
       .catch(failCacheRequest);
     await this.assertEngine(runtime, op.nativeEngineId);
+    this.pulledReferences.set(op, ref);
   }
 
   async imageInUse(
@@ -158,32 +180,30 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
     return containers.includes(imageId);
   }
 
-  async removePinned(op: ClaimedImageCacheOperation): Promise<void> {
+  async removePinned(
+    op: ClaimedImageCacheOperation,
+    imageId: string,
+  ): Promise<"image_in_use" | void> {
     const runtime = await this.runtime(op);
     await this.assertEngine(runtime, op.nativeEngineId);
     const target = targetOf(op);
     const images = new DockerImages(runtime.transport, runtime.imageRelay);
-    const refs = images.references(target);
-    let removable = refs;
-    if (refs.length > 1) {
-      const present: string[] = [];
-      // The cache worker checked the image ID for container use. Both aliases must
-      // refer to that same local image before deleting either of them.
-      let expectedId = op.deleteImageId;
-      for (const ref of refs) {
-        const local = await images
-          .inspectExact(target, ref, this.timeoutMs)
-          .catch(failCacheRequest);
-        if (!local) continue;
-        if (expectedId !== null && expectedId !== local.id)
-          throw new ImageCachePortError(
-            "artifact_verification_failed",
-            "Docker image aliases disagree about the local image identity",
-          );
-        expectedId = local.id;
-        present.push(ref);
-      }
-      removable = present;
+    const removable: string[] = [];
+    // Docker can remove all names for this image in a repository on a digest delete.
+    // Check both candidate repositories before issuing any native delete.
+    for (const ref of images.references(target)) {
+      const local = await images
+        .inspectExact(target, ref, this.timeoutMs)
+        .catch(failCacheRequest);
+      if (!local) continue;
+      if (local.id !== imageId)
+        throw new ImageCachePortError(
+          "artifact_verification_failed",
+          "Local image differs from the identity authorized for deletion",
+        );
+      if (this.hasProtectedReference(ref, local.details.RepoTags))
+        return "image_in_use";
+      removable.push(ref);
     }
     for (const ref of removable) {
       await this.request(
@@ -193,6 +213,31 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
       );
     }
     await this.assertEngine(runtime, op.nativeEngineId);
+  }
+
+  private hasProtectedReference(ref: string, names: unknown): boolean {
+    const repository = dockerRepositoryName(ref);
+    if (!repository || (names !== null && !Array.isArray(names)))
+      throw new ImageCachePortError(
+        "provider_error",
+        "Incomplete Docker image name inventory",
+      );
+    if (names === null) return false;
+    return names.some((name: unknown) => {
+      const namedRepository =
+        typeof name === "string" ? dockerRepositoryName(name) : undefined;
+      if (typeof name !== "string" || !namedRepository)
+        throw new ImageCachePortError(
+          "provider_error",
+          "Invalid Docker image name inventory",
+        );
+      if (namedRepository !== repository) return false;
+      // Containerd reports digest-only names in RepoTags too. A name with a
+      // tag is still a distinct reference even when it has a matching digest.
+      const unpinned = name.split("@", 1)[0]!;
+      const tagged = unpinned.lastIndexOf(":") > unpinned.lastIndexOf("/");
+      return tagged || !sameDockerImageReference(ref, name);
+    });
   }
 
   private async runtime(
