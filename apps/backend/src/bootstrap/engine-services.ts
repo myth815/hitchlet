@@ -141,7 +141,7 @@ export function registerEngineServices(
       vm,
       snapshot,
       nodes,
-      inventory?.hypervRoleObservedAtMs ?? null,
+      inventory?.hypervRoleObservation ?? null,
     );
     const installers = [
       {

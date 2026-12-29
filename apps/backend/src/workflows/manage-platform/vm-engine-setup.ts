@@ -18,6 +18,7 @@ import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { isNodeObservationFresh } from "@hitchlet/capacity";
 import type {
   EngineInventoryNode,
+  HyperVRoleObservation,
   RegisterInventoryNode,
   RegisteredInventoryNode,
   VmEngineSetupClaim,
@@ -76,7 +77,7 @@ export class VmEngineSetup {
     view: VmEngineSetupView,
     snapshot: HostInventorySnapshot | undefined,
     nodes: readonly EngineInventoryNode[],
-    hypervRoleObservedAtMs: number | null,
+    hypervRoleObservation: HyperVRoleObservation | null,
   ): {
     option?: EngineInstallOption;
     discovered: VmEngineSetupView["provider"];
@@ -100,11 +101,10 @@ export class VmEngineSetup {
       hypervRole = "unobserved";
       if (
         snapshot?.os === "windows" &&
-        isNodeObservationFresh(hypervRoleObservedAtMs, this.now())
+        hypervRoleObservation &&
+        isNodeObservationFresh(hypervRoleObservation.observedAtMs, this.now())
       ) {
-        hypervRole = snapshot.backends.includes("hyperv")
-          ? "enabled"
-          : "disabled";
+        hypervRole = hypervRoleObservation.state;
       }
     }
     const reported =

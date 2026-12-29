@@ -153,9 +153,7 @@ it.each(
         const reply = once(socket, "message", {
           signal: AbortSignal.timeout(2000),
         });
-        socket.send(
-          JSON.stringify({ type: "sync", engines: { backends: ["hyperv"] } }),
-        );
+        socket.send(JSON.stringify({ type: "sync", hypervRole: "enabled" }));
         await reply;
         expect(await backends()).toEqual(["hyperv"]);
         const replaced = once(socket, "close", {
@@ -553,19 +551,18 @@ it.each(
           await reply;
         };
         const clocks = () =>
-          storage.get<{ engines: bigint; role: bigint | null }>(
+          storage.get<{ engines: bigint; role: bigint | number | null }>(
             `SELECT json_extract(snapshot_json,'$.enginesObservedAtMs') AS engines,
                   json_extract(snapshot_json,'$.hypervObservedAtMs') AS role
              FROM host_enrollments WHERE id=?`,
             [enrollment.id],
           );
-        await sync(["hyperv"]);
-        const legacy = await clocks();
-        expect(legacy?.role).toBeNull();
+        const confirmed = await clocks();
+        expect(Number(confirmed?.role)).toBeGreaterThan(0);
         await sync([], "unobserved");
         expect(await phase()).toBe("running");
         const pending = await clocks();
-        expect(pending?.role).toBe(legacy?.engines);
+        expect(pending?.role).toBe(confirmed?.role);
         await sync(undefined, "enabled");
         expect(await phase()).toBe("running");
         expect((await clocks())?.engines).toBe(pending?.engines);
@@ -603,7 +600,9 @@ it.each(
         expect((await snapshot())?.snapshot.backends).not.toContain("hyperv");
 
         await sync(["hyperv"]);
-        expect((await clocks())?.role).toBeNull();
+        expect(await phase()).toBe("awaiting_confirmation");
+        expect((await snapshot())?.snapshot.backends).not.toContain("hyperv");
+        await sync(undefined, "enabled");
         expect(await phase()).toBe("running");
       }
       expect((await (adopt ? post() : switchUsing(namespace))).json()).toEqual({

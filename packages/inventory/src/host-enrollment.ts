@@ -1,5 +1,14 @@
 import { createHash } from "node:crypto";
-import type { HostEnrollmentAttachment } from "@hitchlet/contracts/admin";
+import type { DeviceHyperVRole, HostEnrollmentAttachment } from "@hitchlet/contracts/admin";
+
+/** An explicit Windows role observation in the enrolled host's inventory. */
+export interface HyperVRoleObservation
+{
+    /** Conclusive state from the native role probe. */
+    readonly state: Exclude<DeviceHyperVRole, "unobserved">;
+    /** Controller receipt time of this observation. */
+    readonly observedAtMs: number;
+}
 
 /** Registered device with any existing SSH binding needed by remote access or recovery. */
 export interface HostEnrollmentRecord

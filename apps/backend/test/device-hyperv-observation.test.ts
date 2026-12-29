@@ -140,7 +140,39 @@ it("reads current Hyper-V evidence through the SDK and fences a late mTLS report
     };
     expect(await view()).toMatchObject(unknown);
 
-    expect(await sync(first.socket, { hypervRole: "enabled" })).toEqual(
+    // An empty report and its clocks cannot certify that the native role is disabled.
+    const priorAt = Date.now() - 1_000;
+    await storage.run(
+      `UPDATE host_enrollments
+       SET snapshot_json=json_remove(json_set(snapshot_json,'$.enginesObservedAtMs',?),'$.hypervRole','$.hypervObservedAtMs')
+       WHERE machine_id=?`,
+      [priorAt, machine],
+    );
+    expect(await view()).toMatchObject(unknown);
+    await storage.run(
+      "UPDATE host_enrollments SET snapshot_json=json_set(snapshot_json,'$.hypervObservedAtMs',?) WHERE machine_id=?",
+      [priorAt, machine],
+    );
+    const resume = async (previous: WebSocket) => {
+      const replaced = once(previous, "close", {
+        signal: AbortSignal.timeout(4000),
+      });
+      const next = await connect();
+      expect(next.reply).toEqual(first.reply);
+      await replaced;
+      return next;
+    };
+    const pending = await resume(first.socket);
+    expect(await view()).toMatchObject(unknown);
+    expect(
+      await sync(pending.socket, {
+        hypervRole: "unobserved",
+        engines: { backends: [] },
+      }),
+    ).toEqual(first.reply);
+    expect(await view()).toMatchObject(unknown);
+
+    expect(await sync(pending.socket, { hypervRole: "enabled" })).toEqual(
       first.reply,
     );
     expect(await view()).toMatchObject({
@@ -152,12 +184,7 @@ it("reads current Hyper-V evidence through the SDK and fences a late mTLS report
       "UPDATE host_enrollments SET snapshot_json=json_set(snapshot_json,'$.hypervObservedAtMs',?) WHERE machine_id=?",
       [expiredAt, machine],
     );
-    const replaced = once(first.socket, "close", {
-      signal: AbortSignal.timeout(4000),
-    });
-    const reconnect = await connect();
-    expect(reconnect.reply).toEqual(first.reply);
-    await replaced;
+    const reconnect = await resume(pending.socket);
     expect((await admin.deviceInventory(machine)).snapshot.backends).toEqual([
       "hyperv",
     ]);
@@ -184,11 +211,16 @@ it("reads current Hyper-V evidence through the SDK and fences a late mTLS report
       option: { status: "available", hypervRole: "disabled" },
       instances: [],
     });
+    const disabled = await resume(reconnect.socket);
+    expect(await view()).toMatchObject({
+      option: { status: "available", hypervRole: "disabled" },
+      instances: [],
+    });
     const historical = await admin.deviceInventory(machine);
     expect(historical.snapshot.backends).toEqual([]);
 
     pauseReport = true;
-    const late = sync(reconnect.socket, { hypervRole: "enabled" });
+    const late = sync(disabled.socket, { hypervRole: "enabled" });
     await Promise.race([
       reportRead.promise,
       late.then(() => {

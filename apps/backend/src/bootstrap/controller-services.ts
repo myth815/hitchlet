@@ -8,6 +8,7 @@ import type {
   EngineDeploymentStore,
   EngineInventoryNode,
   HostEnrollmentRecord,
+  HyperVRoleObservation,
 } from "@hitchlet/inventory";
 import type { MaintenanceHoldStore } from "@hitchlet/maintenance";
 import type {
@@ -92,7 +93,7 @@ export interface DeviceActions {
     ): Promise<HostEnrollmentRecord | undefined>;
     deviceInventory(id: string): Promise<
       | (ReturnType<typeof DeviceInventorySchema.parse> & {
-          hypervRoleObservedAtMs: number | null;
+          hypervRoleObservation: HyperVRoleObservation | null;
         })
       | undefined
     >;

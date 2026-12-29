@@ -20,10 +20,10 @@ import {
   deviceSyncTimeoutMs,
   type HostEnrollmentFinder,
   type HostEnrollmentRecord,
+  type HyperVRoleObservation,
 } from "@hitchlet/inventory";
 import type { Storage } from "../index.js";
 import type { RunResult } from "../protocol.js";
-import { hypervRoleObservedAt } from "./device-inventory-sql.js";
 
 interface EnrollmentRow {
   id: string;
@@ -266,14 +266,17 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
               '$.backends',json((
                 SELECT json_group_array(value) FROM (
                   SELECT value FROM json_each(next_snapshot,'$.backends') WHERE value<>'hyperv'
-                  UNION ALL SELECT 'hyperv' WHERE role='enabled' OR (role='unobserved' AND EXISTS(
-                    SELECT 1 FROM json_each(snapshot_json,'$.backends') WHERE value='hyperv'
-                  ))
+                  UNION ALL SELECT 'hyperv' WHERE role='enabled' OR
+                    (role='unobserved' AND json_extract(snapshot_json,'$.hypervRole')='enabled')
                 )
               )),
+              '$.hypervRole',CASE
+                WHEN role IN ('enabled','disabled') THEN role
+                ELSE json_extract(snapshot_json,'$.hypervRole')
+              END,
               '$.hypervObservedAtMs',CASE
                 WHEN role IN ('enabled','disabled') THEN ?
-                ELSE ${hypervRoleObservedAt("snapshot_json")}
+                ELSE json_extract(snapshot_json,'$.hypervObservedAtMs')
               END)
             END
           FROM (SELECT COALESCE(json_patch(snapshot_json,?),?,snapshot_json) AS next_snapshot, ? AS role)
@@ -294,13 +297,12 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
                 ...engines,
                 dockerEngines: engines.dockerEngines ?? [],
                 enginesObservedAtMs: now,
-                hypervObservedAtMs: null,
               })
             : null,
           snapshot
             ? JSON.stringify({ ...snapshot, enginesObservedAtMs: now })
             : null,
-          hypervRole ?? null,
+          hypervRole ?? (engines || snapshot ? "unobserved" : null),
           ...reportParams,
         ],
       },
@@ -398,25 +400,30 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
     const row = await this.db.get<{
       snapshot_json: string;
       device_last_seen_at_ms: bigint;
-      hyperv_role_observed_at_ms: bigint | null;
+      hyperv_role: string | null;
+      hyperv_role_observed_at_ms: bigint | number | null;
     }>(
-      `SELECT json_remove(snapshot_json,'$.enginesObservedAtMs','$.hypervObservedAtMs') AS snapshot_json,
-        device_last_seen_at_ms,${hypervRoleObservedAt("snapshot_json")} AS hyperv_role_observed_at_ms
+      `SELECT json_remove(snapshot_json,'$.enginesObservedAtMs','$.hypervObservedAtMs','$.hypervRole') AS snapshot_json,
+        device_last_seen_at_ms,
+        json_extract(snapshot_json,'$.hypervRole') AS hyperv_role,
+        json_extract(snapshot_json,'$.hypervObservedAtMs') AS hyperv_role_observed_at_ms
        FROM host_enrollments WHERE machine_id=? AND device_credential_hash IS NOT NULL AND device_last_seen_at_ms IS NOT NULL`,
       [machineId],
     );
-    return row
-      ? {
-          snapshot: HostInventorySnapshotSchema.parse(
-            JSON.parse(row.snapshot_json),
-          ),
-          lastSeenAtMs: Number(row.device_last_seen_at_ms),
-          hypervRoleObservedAtMs:
-            row.hyperv_role_observed_at_ms === null
-              ? null
-              : Number(row.hyperv_role_observed_at_ms),
-        }
-      : undefined;
+    if (!row) return undefined;
+    const role = row.hyperv_role;
+    const observedAtMs = row.hyperv_role_observed_at_ms;
+    const hypervRoleObservation: HyperVRoleObservation | null =
+      (role === "enabled" || role === "disabled") && observedAtMs !== null
+        ? { state: role, observedAtMs: Number(observedAtMs) }
+        : null;
+    return {
+      snapshot: HostInventorySnapshotSchema.parse(
+        JSON.parse(row.snapshot_json),
+      ),
+      lastSeenAtMs: Number(row.device_last_seen_at_ms),
+      hypervRoleObservation,
+    };
   }
 
   private read(
