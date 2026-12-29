@@ -137,14 +137,30 @@ func CollectDeviceInventory(ctx context.Context, deps Dependencies) (DeviceInven
 	if len(inventory.Addresses) > 64 {
 		inventory.Addresses = inventory.Addresses[:64]
 	}
-	inventory.EngineInventory = ObserveEngineInventory(ctx, deps)
+	inventory.EngineInventory = observeHelloEngines(ctx, deps, inventory.OS)
 	if deps.PowerInventory != nil {
 		inventory.ACRecovery, inventory.WolInterfaces = deps.PowerInventory(ctx)
 	}
 	return inventory, nil
 }
 
+func observeHelloEngines(ctx context.Context, deps Dependencies, platform string) EngineInventory {
+	if platform == "windows" {
+		// Windows Server's optional role query can consume the whole hello deadline.
+		// Report it from authenticated sync after native host registration.
+		deps.VMEngine = nil
+	}
+	return ObserveEngineInventory(ctx, deps)
+}
+
 func ObserveEngineChanges(ctx context.Context, deps Dependencies, reports chan<- EngineInventory) {
+	observeEngineChanges(ctx, deps, reports, runtime.GOOS)
+}
+
+func observeEngineChanges(ctx context.Context, deps Dependencies, reports chan<- EngineInventory, platform string) {
+	if platform == "windows" && !reportEngineInventory(ctx, deps, reports) {
+		return
+	}
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -152,14 +168,21 @@ func ObserveEngineChanges(ctx context.Context, deps Dependencies, reports chan<-
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			probe, stop := context.WithTimeout(ctx, 10*time.Second)
-			inventory := ObserveEngineInventory(probe, deps)
-			stop()
-			select {
-			case reports <- inventory:
-			case <-ctx.Done():
+			if !reportEngineInventory(ctx, deps, reports) {
 				return
 			}
 		}
+	}
+}
+
+func reportEngineInventory(ctx context.Context, deps Dependencies, reports chan<- EngineInventory) bool {
+	probe, stop := context.WithTimeout(ctx, 10*time.Second)
+	inventory := ObserveEngineInventory(probe, deps)
+	stop()
+	select {
+	case reports <- inventory:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }

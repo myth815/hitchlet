@@ -105,7 +105,13 @@ func TestCollectDeviceInventoryInjectsDependencies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dockerCalls != 1 || vmCalls != 1 || powerCalls != 1 {
+	expectedVMCalls := 1
+	expectedBackends := []string{"docker", "tart"}
+	if runtime.GOOS == "windows" {
+		expectedVMCalls = 0
+		expectedBackends = []string{"docker"}
+	}
+	if dockerCalls != 1 || vmCalls != expectedVMCalls || powerCalls != 1 {
 		t.Fatalf("dependency calls: docker=%d vm=%d power=%d", dockerCalls, vmCalls, powerCalls)
 	}
 	if inventory.Name == "" || inventory.LogicalCPU == 0 || inventory.MemoryMiB == 0 || inventory.Version == "" {
@@ -129,11 +135,76 @@ func TestCollectDeviceInventoryInjectsDependencies(t *testing.T) {
 			t.Fatalf("unexpected address %q", address)
 		}
 	}
-	if !reflect.DeepEqual(inventory.EngineInventory, EngineInventory{Backends: []string{"docker", "tart"}, DockerEngines: docker}) {
+	if !reflect.DeepEqual(inventory.EngineInventory, EngineInventory{Backends: expectedBackends, DockerEngines: docker}) {
 		t.Fatalf("unexpected engine inventory: %+v", inventory.EngineInventory)
 	}
 	if inventory.ACRecovery != ACRecoveryLastState || !reflect.DeepEqual(inventory.WolInterfaces, powerRows) {
 		t.Fatalf("unexpected power inventory: %+v %+v", inventory.ACRecovery, inventory.WolInterfaces)
+	}
+}
+
+func TestWindowsHelloEngineObservationDoesNotWaitForHyperV(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	hypervStarted := make(chan struct{}, 1)
+	finishHyperV := make(chan struct{})
+	docker := []DockerEngine{{NativeID: "docker-fixture", Version: "29.5.2", Source: "Docker"}}
+	deps := Dependencies{
+		DockerEngines: func(context.Context) []DockerEngine { return docker },
+		VMEngine: func(ctx context.Context) string {
+			hypervStarted <- struct{}{}
+			select {
+			case <-finishHyperV:
+				return "hyperv"
+			case <-ctx.Done():
+				return ""
+			}
+		},
+	}
+	// The hello collects the native Docker evidence while the optional role is pending.
+	hello := make(chan EngineInventory, 1)
+	go func() { hello <- observeHelloEngines(ctx, deps, "windows") }()
+	select {
+	case observed := <-hello:
+		if !reflect.DeepEqual(observed, EngineInventory{Backends: []string{"docker"}, DockerEngines: docker}) {
+			t.Fatalf("Windows hello reported unobserved Hyper-V or lost Docker facts: %+v", observed)
+		}
+	case <-hypervStarted:
+		t.Fatal("the Windows hello started the blocking Hyper-V role query")
+	case <-time.After(3 * time.Second):
+		t.Fatal("the Windows hello did not return engine facts")
+	}
+	// The existing authenticated session starts the ordinary observation worker.
+	reports := make(chan EngineInventory, 1)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		observeEngineChanges(ctx, deps, reports, "windows")
+	}()
+	select {
+	case <-hypervStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the post-hello observation did not start immediately")
+	}
+	select {
+	case observed := <-reports:
+		t.Fatalf("reported unfinished Hyper-V observation: %+v", observed)
+	default:
+	}
+	close(finishHyperV)
+	select {
+	case observed := <-reports:
+		if !reflect.DeepEqual(observed, EngineInventory{Backends: []string{"docker", "hyperv"}, DockerEngines: docker}) {
+			t.Fatalf("the observer lost verified Hyper-V or Docker evidence: %+v", observed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the observer did not publish the completed probe")
+	}
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the observer outlived the device session")
 	}
 }
 
