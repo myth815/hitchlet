@@ -1,11 +1,29 @@
 package vm
 
-import "context"
+import (
+	"context"
+	"errors"
+	"strings"
 
-func ObserveEngine(ctx context.Context) string {
-	state, err := windowsHyperVCommand(ctx, hyperVFeatureState)
-	if err == nil && state == "Enabled" {
-		return "hyperv"
+	"github.com/hitchlet/hitchlet/device-agent/internal/service"
+)
+
+func ObserveEngine(ctx context.Context) (string, error) {
+	state, err := runRoleProbe(ctx, service.WindowsPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", hyperVFeatureState)
+	if err != nil {
+		return "", err
 	}
-	return ""
+	return parseHyperVRole(state)
+}
+
+func parseHyperVRole(state string) (string, error) {
+	switch strings.TrimSpace(state) {
+	case "Enabled":
+		return "hyperv", nil
+	case "Disabled", "DisabledWithPayloadRemoved":
+		return "", nil
+	default:
+		// Pending, unavailable or unrecognized output is not a disabled role.
+		return "", errors.New("Hyper-V role state is inconclusive")
+	}
 }

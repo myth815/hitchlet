@@ -134,6 +134,10 @@ export const deviceSyncIntervalMs = 10_000;
 /** Default for the listener, regardless of which side initiates the connection. */
 export const deviceServicePort = 9443;
 export const deviceSyncTimeoutMs = 3 * deviceSyncIntervalMs;
+// Windows can send basic inventory while the optional native role query is still pending.
+const deviceHyperVRole = z.enum(["unobserved", "enabled", "disabled"]);
+export type DeviceHyperVRole = z.infer<typeof deviceHyperVRole>;
+
 export const DeviceChannelMessageSchema = z.discriminatedUnion("type", [
   z
     .object({
@@ -142,6 +146,7 @@ export const DeviceChannelMessageSchema = z.discriminatedUnion("type", [
       identity: z.uuid(),
       name: MachineDisplayNameSchema.optional(),
       inventory: HostInventorySnapshotSchema,
+      hypervRole: deviceHyperVRole.optional(),
       commands: z
         .array(
           z
@@ -158,6 +163,7 @@ export const DeviceChannelMessageSchema = z.discriminatedUnion("type", [
       type: z.literal("sync"),
       host: DeviceHostStateSchema.optional(),
       engines: DeviceEngineInventorySchema.optional(),
+      hypervRole: deviceHyperVRole.optional(),
       profile: DeviceProfileSampleSchema.optional(),
     })
     .strict(),

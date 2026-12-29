@@ -78,7 +78,7 @@ func (inv *DeviceInventory) MarkControlPath(ip net.IP) {
 
 type Dependencies struct {
 	DockerEngines  func(context.Context) []DockerEngine
-	VMEngine       func(context.Context) string
+	VMEngine       func(context.Context) (string, error)
 	PowerInventory func(context.Context) (ACRecoveryMode, []WolInterface)
 }
 
@@ -91,7 +91,7 @@ func ObserveEngineInventory(ctx context.Context, deps Dependencies) EngineInvent
 		engines.Backends = append(engines.Backends, "docker")
 	}
 	if deps.VMEngine != nil {
-		if vm := deps.VMEngine(ctx); vm != "" {
+		if vm, err := deps.VMEngine(ctx); err == nil && vm != "" {
 			engines.Backends = append(engines.Backends, vm)
 		}
 	}
@@ -153,36 +153,90 @@ func observeHelloEngines(ctx context.Context, deps Dependencies, platform string
 	return ObserveEngineInventory(ctx, deps)
 }
 
-func ObserveEngineChanges(ctx context.Context, deps Dependencies, reports chan<- EngineInventory) {
-	observeEngineChanges(ctx, deps, reports, runtime.GOOS)
+// A Windows engine snapshot is partial until a native role query completes.
+type HyperVRole string
+
+const (
+	HyperVUnobserved HyperVRole = "unobserved"
+	HyperVEnabled    HyperVRole = "enabled"
+	HyperVDisabled   HyperVRole = "disabled"
+)
+
+type EngineObservation struct {
+	Engines    *EngineInventory
+	HyperVRole HyperVRole
 }
 
-func observeEngineChanges(ctx context.Context, deps Dependencies, reports chan<- EngineInventory, platform string) {
-	if platform == "windows" && !reportEngineInventory(ctx, deps, reports) {
-		return
-	}
+func ObserveEngineChanges(ctx context.Context, deps Dependencies, reports chan<- EngineObservation) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	observeEngineChanges(ctx, deps, reports, runtime.GOOS, ticker.C)
+}
+
+func observeEngineChanges(ctx context.Context, deps Dependencies, reports chan<- EngineObservation, platform string, ticks <-chan time.Time) {
+	report := func(observation EngineObservation) {
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case reports <- observation:
+		case <-ctx.Done():
+		}
+	}
+	var roleResult <-chan HyperVRole
+	observeRole := func() {}
+	var engineRole HyperVRole
+	if platform == "windows" {
+		queryRole := deps.VMEngine
+		deps.VMEngine = nil
+		engineRole = HyperVUnobserved
+		observeRole = func() {
+			if queryRole == nil || roleResult != nil || ctx.Err() != nil {
+				return
+			}
+			result := make(chan HyperVRole, 1)
+			roleResult = result
+			go func() {
+				engine, err := queryRole(ctx)
+				switch {
+				case err != nil || ctx.Err() != nil:
+					result <- HyperVUnobserved
+				case engine == "hyperv":
+					result <- HyperVEnabled
+				case engine == "":
+					result <- HyperVDisabled
+				default:
+					result <- HyperVUnobserved
+				}
+			}()
+		}
+	}
+	observeEngines := func() {
+		probe, stop := context.WithTimeout(ctx, 10*time.Second)
+		engines := ObserveEngineInventory(probe, deps)
+		stop()
+		report(EngineObservation{Engines: &engines, HyperVRole: engineRole})
+	}
+	if platform == "windows" {
+		observeRole()
+		observeEngines()
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if !reportEngineInventory(ctx, deps, reports) {
-				return
+			// Join the native probe before a new connection can start another one.
+			if roleResult != nil {
+				<-roleResult
 			}
+			return
+		case role := <-roleResult:
+			roleResult = nil
+			if role != HyperVUnobserved {
+				report(EngineObservation{HyperVRole: role})
+			}
+		case <-ticks:
+			observeRole()
+			observeEngines()
 		}
-	}
-}
-
-func reportEngineInventory(ctx context.Context, deps Dependencies, reports chan<- EngineInventory) bool {
-	probe, stop := context.WithTimeout(ctx, 10*time.Second)
-	inventory := ObserveEngineInventory(probe, deps)
-	stop()
-	select {
-	case reports <- inventory:
-		return true
-	case <-ctx.Done():
-		return false
 	}
 }

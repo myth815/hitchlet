@@ -6,7 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import WebSocket from "ws";
-import { DeviceChannelStateSchema } from "@hitchlet/contracts/admin";
+import {
+  DeviceChannelStateSchema,
+  type DeviceHyperVRole,
+} from "@hitchlet/contracts/admin";
 import { openStorage } from "@hitchlet/sqlite";
 import {
   SQLiteOperationStore,
@@ -109,24 +112,61 @@ it.each(
         await app.listen({ host: "127.0.0.1", port: 0 })
       ).replace("http:", "ws:");
       let deviceHeaders = { authorization: "Bearer " + credential };
-      socket = await app.injectWS("/v1/devices/connect", {
-        headers: deviceHeaders,
-      });
-      const hello = once(socket, "message");
-      socket.send(
-        JSON.stringify({
-          type: "hello",
-          identity: randomUUID(),
-          commands: [backend + ".facts", backend + ".action"],
-          inventory,
-        }),
-      );
-      const [helloBytes] = await hello;
-      const state = DeviceChannelStateSchema.parse(
-        JSON.parse(String(helloBytes)),
-      );
-      if (state.type !== "state") throw new Error("Device enrollment failed");
-      const deviceMachineId = state.machineId;
+      const deviceIdentity = randomUUID();
+      const connect = async () => {
+        const connection = await app.injectWS("/v1/devices/connect", {
+          headers: deviceHeaders,
+        });
+        const reply = once(connection, "message", {
+          signal: AbortSignal.timeout(2000),
+        });
+        connection.send(
+          JSON.stringify({
+            type: "hello",
+            identity: deviceIdentity,
+            commands: [backend + ".facts", backend + ".action"],
+            ...(backend === "hyperv"
+              ? {
+                  hypervRole: "unobserved",
+                  inventory: { ...inventory, backends: [] },
+                }
+              : { inventory }),
+          }),
+        );
+        const state = DeviceChannelStateSchema.parse(
+          JSON.parse(String((await reply)[0])),
+        );
+        if (state.type !== "state") {
+          connection.terminate();
+          throw new Error("Device enrollment failed");
+        }
+        return { connection, state };
+      };
+      const first = await connect();
+      socket = first.connection;
+      const deviceMachineId = first.state.machineId;
+      if (backend === "hyperv") {
+        const host = new SQLiteHostEnrollmentStore(storage);
+        const backends = async () =>
+          (await host.deviceInventory(deviceMachineId))?.snapshot.backends;
+        expect(await backends()).toEqual([]);
+        const reply = once(socket, "message", {
+          signal: AbortSignal.timeout(2000),
+        });
+        socket.send(
+          JSON.stringify({ type: "sync", engines: { backends: ["hyperv"] } }),
+        );
+        await reply;
+        expect(await backends()).toEqual(["hyperv"]);
+        const replaced = once(socket, "close", {
+          signal: AbortSignal.timeout(2000),
+        });
+        const resumed = await connect();
+        socket = resumed.connection;
+        expect(resumed.state).toEqual(first.state);
+        await replaced;
+        expect(await backends()).toEqual(["hyperv"]);
+      }
       const machineId = adopt ? randomUUID() : deviceMachineId;
       let control = socket;
       const enrollment = await storage.get<{ id: string }>(
@@ -503,14 +543,50 @@ it.each(
             ?.dependencyTree.find((entry) => entry.id === node)?.status?.phase;
         };
         expect(await phase()).toBe("running");
-        const sync = async (backends: string[]) => {
+        const sync = async (
+          backends?: string[],
+          hypervRole?: DeviceHyperVRole,
+        ) => {
           const reply = once(control, "message");
-          control.send(JSON.stringify({ type: "sync", engines: { backends } }));
+          const engines = backends ? { backends } : undefined;
+          control.send(JSON.stringify({ type: "sync", engines, hypervRole }));
           await reply;
         };
-        await sync([]);
-        expect(await phase()).toBe("awaiting_confirmation");
+        const clocks = () =>
+          storage.get<{ engines: bigint; role: bigint | null }>(
+            `SELECT json_extract(snapshot_json,'$.enginesObservedAtMs') AS engines,
+                  json_extract(snapshot_json,'$.hypervObservedAtMs') AS role
+             FROM host_enrollments WHERE id=?`,
+            [enrollment.id],
+          );
         await sync(["hyperv"]);
+        const legacy = await clocks();
+        expect(legacy?.role).toBeNull();
+        await sync([], "unobserved");
+        expect(await phase()).toBe("running");
+        const pending = await clocks();
+        expect(pending?.role).toBe(legacy?.engines);
+        await sync(undefined, "enabled");
+        expect(await phase()).toBe("running");
+        expect((await clocks())?.engines).toBe(pending?.engines);
+
+        await storage.run(
+          "UPDATE host_enrollments SET snapshot_json=json_set(snapshot_json,'$.hypervObservedAtMs',?) WHERE id=?",
+          [Date.now() - 121_000, enrollment.id],
+        );
+        await sync([], "unobserved");
+        expect(await phase()).toBe("awaiting_confirmation");
+        const snapshot = () =>
+          new SQLiteHostEnrollmentStore(storage).deviceInventory(machineId);
+        expect((await snapshot())?.snapshot.backends).toContain("hyperv");
+        await sync(undefined, "enabled");
+        expect(await phase()).toBe("running");
+        await sync(undefined, "disabled");
+        expect(await phase()).toBe("awaiting_confirmation");
+        expect((await snapshot())?.snapshot.backends).not.toContain("hyperv");
+
+        await sync(["hyperv"]);
+        expect((await clocks())?.role).toBeNull();
         expect(await phase()).toBe("running");
       }
       expect((await (adopt ? post() : switchUsing(namespace))).json()).toEqual({
@@ -583,8 +659,19 @@ it.each(
       let replacementMachineId: string | undefined;
       if (!adopt) {
         const host = new SQLiteHostEnrollmentStore(storage);
-        expect(await host.syncDevice(enrollment.id, reconnectAt)).toMatchObject(
-          { cleanupOnly: true, machineId },
+        const prior = await host.deviceInventory(machineId);
+        expect(
+          await host.syncDevice(
+            enrollment.id,
+            reconnectAt,
+            undefined,
+            undefined,
+            undefined,
+            backend === "hyperv" ? "disabled" : undefined,
+          ),
+        ).toMatchObject({ cleanupOnly: true, machineId });
+        expect((await host.deviceInventory(machineId))?.snapshot).toEqual(
+          prior?.snapshot,
         );
       } else {
         control.terminate();

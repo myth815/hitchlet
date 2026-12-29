@@ -6,9 +6,9 @@ import (
 	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
-func ObserveEngine(ctx context.Context) string {
+func ObserveEngine(ctx context.Context) (string, error) {
 	if locateTartForRuntime(ctx, service.StateDirectory()) != "" {
-		return "tart"
+		return "tart", nil
 	}
-	return ""
+	return "", nil
 }

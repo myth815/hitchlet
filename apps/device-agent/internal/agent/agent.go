@@ -37,15 +37,16 @@ type deviceState struct {
 }
 
 type deviceMessage struct {
-	Trust     *devicechannel.TrustState `json:"trust,omitempty"`
-	Host      host.HostState            `json:"host"`
-	Type      string                    `json:"type"`
-	Identity  string                    `json:"identity,omitempty"`
-	Name      string                    `json:"name,omitempty"`
-	Engines   *host.EngineInventory     `json:"engines,omitempty"`
-	Inventory *host.DeviceInventory     `json:"inventory,omitempty"`
-	Profile   *host.DeviceProfileSample `json:"profile,omitempty"`
-	Commands  []string                  `json:"commands,omitempty"`
+	Trust      *devicechannel.TrustState `json:"trust,omitempty"`
+	Host       host.HostState            `json:"host"`
+	Type       string                    `json:"type"`
+	Identity   string                    `json:"identity,omitempty"`
+	Name       string                    `json:"name,omitempty"`
+	Engines    *host.EngineInventory     `json:"engines,omitempty"`
+	HyperVRole host.HyperVRole           `json:"hypervRole,omitempty"`
+	Inventory  *host.DeviceInventory     `json:"inventory,omitempty"`
+	Profile    *host.DeviceProfileSample `json:"profile,omitempty"`
+	Commands   []string                  `json:"commands,omitempty"`
 }
 
 // Runtime is a main-owned runtime (VM runtime) loaded for a connection. A nil Runtime means none.
@@ -150,9 +151,13 @@ func connectDevice(ctx context.Context, client devicechannel.Client, cfg service
 		return nil, state, err
 	}
 	inventory.MarkControlPath(conn.LocalIP())
-	state, err = deviceExchange(conn, deviceMessage{
+	hello := deviceMessage{
 		Type: "hello", Host: host.ObserveHost(ctx), Identity: cfg.Identity, Name: cfg.Name, Inventory: &inventory, Commands: commands, Trust: client.TrustState(),
-	})
+	}
+	if inventory.OS == "windows" {
+		hello.HyperVRole = host.HyperVUnobserved
+	}
+	state, err = deviceExchange(conn, hello)
 	if err != nil {
 		_ = conn.Close()
 		return nil, state, err
@@ -297,15 +302,23 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 	states := make(chan deviceState)
 	done := make(chan error, 1)
 	go func() { done <- readDeviceControl(ctx, conn, commands, states) }()
-	engines := make(chan host.EngineInventory, 1)
-	go host.ObserveEngineChanges(ctx, options.Host, engines)
-	var engineReport *host.EngineInventory
 	log.Printf("Device %s connected; admission %s", state.MachineID, state.Admission)
 	if cfg.Listener == nil {
 		if err := service.RecordRegistration(directory, cfg.Identity, state.MachineID); err != nil {
 			log.Printf("Record registration: %v", err)
 		}
 	}
+	engines := make(chan host.EngineObservation, 1)
+	observed := make(chan struct{})
+	go func() {
+		defer close(observed)
+		host.ObserveEngineChanges(ctx, options.Host, engines)
+	}()
+	defer func() {
+		stop()
+		<-observed
+	}()
+	var engineReport host.EngineObservation
 	nextSampleAt := time.Now()
 	timer := time.NewTimer(nextDeviceSync(state.Profile, nextSampleAt))
 	defer timer.Stop()
@@ -315,11 +328,19 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 			return ctx.Err()
 		case err := <-done:
 			return err
-		case inventory := <-engines:
-			engineReport = &inventory
+		case observation := <-engines:
+			if observation.Engines != nil {
+				engineReport.Engines = observation.Engines
+			}
+			if engineReport.HyperVRole == "" || observation.HyperVRole != host.HyperVUnobserved {
+				engineReport.HyperVRole = observation.HyperVRole
+			}
 		case <-timer.C:
-			message := deviceMessage{Type: "sync", Host: host.ObserveHost(ctx), Engines: engineReport, Trust: client.TrustState()}
-			engineReport = nil
+			message := deviceMessage{
+				Type: "sync", Host: host.ObserveHost(ctx), Engines: engineReport.Engines,
+				HyperVRole: engineReport.HyperVRole, Trust: client.TrustState(),
+			}
+			engineReport = host.EngineObservation{}
 			if state.Profile != nil && !time.Now().Before(nextSampleAt) {
 				message.Profile = host.SampleDeviceProfile(state.Profile.Revision)
 				nextSampleAt = time.Now().Add(time.Duration(state.Profile.IntervalSeconds) * time.Second)

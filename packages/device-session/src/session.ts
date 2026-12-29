@@ -35,6 +35,7 @@ export async function processDeviceMessage(
             nowMs,
             message.host,
             input.allowFirstEnrollment ?? true,
+            message.hypervRole,
         );
         if (result.state.type === "denied")
         {
@@ -50,6 +51,7 @@ export async function processDeviceMessage(
             nowMs,
             message.host,
             message.engines,
+            message.hypervRole,
         );
         binding = enrollmentId;
     }

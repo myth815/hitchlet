@@ -11,6 +11,7 @@ import {
   HostInventorySnapshotSchema,
   type DeviceChannelState,
   type DeviceHostState,
+  type DeviceHyperVRole,
   type HostInventorySnapshot,
   type DeviceEngineInventory,
 } from "@hitchlet/contracts/admin";
@@ -139,6 +140,7 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
     now: number,
     host?: DeviceHostState,
     allowFirstEnrollment = true,
+    hypervRole?: DeviceHyperVRole,
   ): Promise<{ enrollmentId?: string; state: DeviceChannelState }> {
     const row = await this.db.get<{ id: string }>(
       `INSERT INTO host_enrollments(id,host_identity,device_credential_hash)
@@ -174,7 +176,14 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
     await this.publish(row.id, identity, snapshot, displayName, now);
     return {
       enrollmentId: row.id,
-      state: await this.syncDevice(row.id, now, snapshot, host),
+      state: await this.syncDevice(
+        row.id,
+        now,
+        snapshot,
+        host,
+        undefined,
+        hypervRole,
+      ),
     };
   }
 
@@ -184,6 +193,7 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
     snapshot?: HostInventorySnapshot,
     host?: DeviceHostState,
     engines?: DeviceEngineInventory,
+    hypervRole?: DeviceHyperVRole,
   ): Promise<DeviceChannelState> {
     const row = await this.db.get<{
       machine_id: string;
@@ -221,6 +231,8 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
       )
     )
       return { type: "denied" };
+    // A partial Windows report leaves existing role evidence and its clock intact.
+    // Complete legacy snapshots keep the original shared clock.
     await this.db.batchTransaction([
       ...(!archived
         ? [
@@ -248,10 +260,28 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
         kind: "run",
         sql: `UPDATE host_enrollments SET device_last_seen_at_ms=?,
         device_boot_seen_at_ms=CASE WHEN ? IS NULL THEN NULL WHEN device_boot_id=? THEN device_boot_seen_at_ms ELSE ? END,
-        device_boot_id=?,device_presence=?,snapshot_json=CASE
-          WHEN ? IS NOT NULL THEN json_patch(snapshot_json,?)
-          ELSE COALESCE(?,snapshot_json)
-        END
+        device_boot_id=?,device_presence=?,snapshot_json=(
+          SELECT CASE
+            WHEN role IS NULL OR json_extract(next_snapshot,'$.os') IS NOT 'windows'
+              THEN next_snapshot
+            ELSE json_set(next_snapshot,
+              '$.backends',json((
+                SELECT json_group_array(value) FROM (
+                  SELECT value FROM json_each(next_snapshot,'$.backends') WHERE value<>'hyperv'
+                  UNION ALL SELECT 'hyperv' WHERE role='enabled' OR (role='unobserved' AND EXISTS(
+                    SELECT 1 FROM json_each(snapshot_json,'$.backends') WHERE value='hyperv'
+                  ))
+                )
+              )),
+              '$.hypervObservedAtMs',CASE
+                WHEN role IN ('enabled','disabled') THEN ?
+                WHEN json_type(snapshot_json,'$.hypervObservedAtMs') IS NOT NULL
+                  THEN json_extract(snapshot_json,'$.hypervObservedAtMs')
+                ELSE json_extract(snapshot_json,'$.enginesObservedAtMs')
+              END)
+            END
+          FROM (SELECT COALESCE(json_patch(snapshot_json,?),?,snapshot_json) AS next_snapshot, ? AS role)
+        )
         WHERE id=? AND machine_id=? AND device_cut_at_ms IS ?
           AND (device_last_seen_at_ms IS NULL OR device_last_seen_at_ms<=?)`,
         params: [
@@ -261,17 +291,19 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
           now,
           boot,
           presence,
-          !archived && engines ? 1 : null,
+          now,
           !archived && engines
             ? JSON.stringify({
                 ...engines,
                 dockerEngines: engines.dockerEngines ?? [],
                 enginesObservedAtMs: now,
+                hypervObservedAtMs: null,
               })
             : null,
           !archived && snapshot
             ? JSON.stringify({ ...snapshot, enginesObservedAtMs: now })
             : null,
+          archived ? null : (hypervRole ?? null),
           enrollmentId,
           row.machine_id,
           row.device_cut_at_ms,
@@ -353,7 +385,7 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
       snapshot_json: string;
       device_last_seen_at_ms: number;
     }>(
-      `SELECT json_remove(snapshot_json,'$.enginesObservedAtMs') AS snapshot_json,device_last_seen_at_ms
+      `SELECT json_remove(snapshot_json,'$.enginesObservedAtMs','$.hypervObservedAtMs') AS snapshot_json,device_last_seen_at_ms
        FROM host_enrollments WHERE machine_id=? AND device_credential_hash IS NOT NULL AND device_last_seen_at_ms IS NOT NULL`,
       [machineId],
     );

@@ -3,6 +3,7 @@ import type {
     DeviceChannelState,
     DeviceEngineInventory,
     DeviceHostState,
+    DeviceHyperVRole,
     DeviceProfileSample,
     HostInventorySnapshot,
 } from "@hitchlet/contracts/admin";
@@ -56,6 +57,7 @@ export interface DeviceSessionPorts
      * @param nowMs - Controller observation time in milliseconds.
      * @param host - Current host observations.
      * @param allowFirstEnrollment - Whether an unregistered identity may claim its first credential.
+     * @param hypervRole - Whether the Windows role was separately observed.
      * @returns Enrollment and initial state.
      */
     connectDevice(
@@ -66,6 +68,7 @@ export interface DeviceSessionPorts
         nowMs: number,
         host?: DeviceHostState,
         allowFirstEnrollment?: boolean,
+        hypervRole?: DeviceHyperVRole,
     ): Promise<DeviceSessionResult>;
 
     /**
@@ -74,6 +77,7 @@ export interface DeviceSessionPorts
      * @param nowMs - Controller observation time in milliseconds.
      * @param host - Current host observations.
      * @param engines - Observed engine inventory.
+     * @param hypervRole - Observation of the optional Windows role.
      * @returns Current device state.
      */
     syncDevice(
@@ -81,6 +85,7 @@ export interface DeviceSessionPorts
         nowMs: number,
         host?: DeviceHostState,
         engines?: DeviceEngineInventory,
+        hypervRole?: DeviceHyperVRole,
     ): Promise<DeviceChannelState>;
 
     /**

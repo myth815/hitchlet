@@ -4,4 +4,4 @@ package vm
 
 import "context"
 
-func ObserveEngine(context.Context) string { return "" }
+func ObserveEngine(context.Context) (string, error) { return "", nil }

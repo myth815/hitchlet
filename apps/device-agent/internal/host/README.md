@@ -17,8 +17,10 @@ It must not import `package main` or any other `internal/*` package.
 - `ObserveEngineInventory`: builds `EngineInventory` from explicit dependencies.
   `Backends` always starts as `[]string{}` and receives `docker` when Docker
   engines are returned, followed by the VM engine name when non-empty.
-- `ObserveEngineChanges`: probes engine inventory every 30 seconds with a 10
-  second probe timeout and reports changes on the supplied channel.
+- `ObserveEngineChanges`: refreshes engine inventory every 30 seconds. Windows
+  reports Docker independently and observes Hyper-V after registration. The
+  native role query can finish within the connection lifetime. A failed query
+  leaves the last confirmed role intact.
 - `DeviceInventory.MarkControlPath`: marks the connected subnet, sorts it first,
   and keeps at most 16 rows in the registration frame.
 - `SampleDeviceProfile` / `ProfileCommand`: reads host profile counters and
@@ -30,7 +32,8 @@ Capabilities that remain in `package main` are injected through
 `Dependencies`:
 
 - `DockerEngines` supplies observed Docker engines (`observeDockerEngines`).
-- `VMEngine` supplies the VM backend name (`tart`, `hyperv`, or empty).
+- `VMEngine` supplies the VM backend name (`tart` or `hyperv`), an empty name
+  for confirmed absence, or an error when the observation is inconclusive.
 - `PowerInventory` returns AC recovery mode and WOL interfaces; a nil callback
   leaves `ACRecovery` unknown and `WolInterfaces` nil.
 

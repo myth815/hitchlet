@@ -7,7 +7,9 @@ Runtime pipe protocol extracted from the device agent `main` package.
 ## Entry points
 
 - `ObserveEngine(ctx)` reports the native VM backend name (`tart` on macOS when
-  Tart is present, `hyperv` on Windows when Hyper-V is enabled, empty otherwise).
+  Tart is present or `hyperv` on Windows when Hyper-V is enabled). A confirmed
+  absent engine yields an empty name. An inconclusive native Windows query
+  yields an error, including device-session cancellation.
 - `RegisterSetup(serviceContext, client, directory, commands, runtimePrepared)`
   installs the `vm.engine.prepare` and `vm.engine.retire` command handlers when a
   native engine is available for the platform.

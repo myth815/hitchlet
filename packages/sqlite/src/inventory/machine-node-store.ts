@@ -147,13 +147,17 @@ const selectTopologyEngineEvidence = `SELECT n.id,c.current_revision_id AS revis
     EXISTS(SELECT 1 FROM operations o WHERE o.dedup_key='engine-retirement:'||n.id AND o.state='succeeded') AS retired,
     e.device_live_seen_at_ms AS device_seen_at,
     CASE WHEN ri.backend_kind='hyperv' THEN e.id END AS hyperv_enrollment_id,
-    CASE WHEN (ri.backend_kind='docker' AND EXISTS(SELECT 1 FROM json_each(e.snapshot_json,'$.dockerEngines') report
-      WHERE json_extract(report.value,'$.nativeId')=ri.native_id))
-      OR (ri.backend_kind='hyperv' AND e.id IS NOT NULL
+    CASE WHEN ri.backend_kind='docker' AND EXISTS(SELECT 1 FROM json_each(e.snapshot_json,'$.dockerEngines') report
+      WHERE json_extract(report.value,'$.nativeId')=ri.native_id)
+      THEN json_extract(e.snapshot_json,'$.enginesObservedAtMs')
+      WHEN ri.backend_kind='hyperv' AND e.id IS NOT NULL
         AND json_type(r.evidence_json,'$.available')='true'
         AND json_extract(r.evidence_json,'$.nativeRuntimeNamespaceId')=ri.native_id
-        AND EXISTS(SELECT 1 FROM json_each(e.snapshot_json,'$.backends') report WHERE report.value='hyperv'))
-      THEN json_extract(e.snapshot_json,'$.enginesObservedAtMs') END AS engine_seen_at
+        AND EXISTS(SELECT 1 FROM json_each(e.snapshot_json,'$.backends') report WHERE report.value='hyperv')
+      THEN CASE WHEN json_type(e.snapshot_json,'$.hypervObservedAtMs') IS NOT NULL
+        THEN json_extract(e.snapshot_json,'$.hypervObservedAtMs')
+        ELSE json_extract(e.snapshot_json,'$.enginesObservedAtMs') END
+    END AS engine_seen_at
   FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id
   LEFT JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind=n.backend_kind
     AND c.runtime_identity_id=ri.id AND c.backend_kind=ri.backend_kind

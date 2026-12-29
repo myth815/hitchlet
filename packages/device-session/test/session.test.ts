@@ -136,6 +136,7 @@ describe("device session message processing", () =>
             nowMs,
             host,
             true,
+            undefined,
         );
         expect(ports.syncDevice).not.toHaveBeenCalled();
         expect(ports.deviceSettings).toHaveBeenCalledExactlyOnceWith(machineId);
@@ -165,6 +166,7 @@ describe("device session message processing", () =>
             nowMs,
             host,
             true,
+            undefined,
         );
     });
 
@@ -233,6 +235,7 @@ describe("device session message processing", () =>
             nowMs,
             host,
             engines,
+            undefined,
         );
     });
 
