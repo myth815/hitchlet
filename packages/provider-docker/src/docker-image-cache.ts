@@ -1,26 +1,34 @@
-import type { DockerEngineTransport } from "./docker-transport.js";
 import {
   dockerImageReferencePath,
-  supportsDockerDistributionPlatform,
-} from "@hitchlet/images";
-import type { ClaimedImageCacheOperation } from "@hitchlet/images";
-import {
   ImageCachePortError,
+  type ClaimedImageCacheOperation,
   type ImageCacheExecutionPort,
   type LocalImageInspection,
 } from "@hitchlet/images";
+import type {
+  DockerImageRelay,
+  DockerImageTarget,
+} from "./docker-image-relay.js";
+import { DockerImages } from "./docker-images.js";
+import { DockerRequestError } from "./docker-request-error.js";
+import type { DockerEngineTransport } from "./docker-transport.js";
 
 /** Exact Engine and authenticated transport selected for an image cache operation. */
 export type DockerCacheRuntime = Readonly<{
   engineId: string;
   transport: DockerEngineTransport;
   environmentId: string;
+  imageRelay?: DockerImageRelay;
 }>;
 
 export type {
   ImageCacheExecutionPort,
   LocalImageInspection,
 } from "@hitchlet/images";
+export type {
+  DockerImageRelay,
+  DockerImageTarget,
+} from "./docker-image-relay.js";
 
 type Json = Record<string, unknown>;
 function record(value: unknown): Json {
@@ -31,9 +39,30 @@ function record(value: unknown): Json {
 function string(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
-function notFound(error: unknown): boolean {
-  return (
-    error instanceof ImageCachePortError && error.message === "__not_found__"
+
+function targetOf(op: ClaimedImageCacheOperation): DockerImageTarget {
+  return {
+    ref: op.artifactRef,
+    digest: op.digest,
+    architecture: op.architecture,
+  };
+}
+
+function failCacheRequest(error: unknown): never {
+  if (error instanceof ImageCachePortError) throw error;
+  if (error instanceof DockerRequestError) {
+    const { category, statusCode } = error.diagnostic;
+    if (category === "configuration_mismatch")
+      throw new ImageCachePortError(
+        "artifact_verification_failed",
+        error.message,
+      );
+    if (statusCode === undefined)
+      throw new ImageCachePortError("engine_unavailable", error.message);
+  }
+  throw new ImageCachePortError(
+    "provider_error",
+    "Docker image operation failed",
   );
 }
 
@@ -51,76 +80,39 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
   ): Promise<LocalImageInspection> {
     const runtime = await this.runtime(op);
     await this.assertEngine(runtime, op.nativeEngineId);
-    let local: Json;
-    try {
-      local = record(
-        await this.request(
-          runtime,
-          "GET",
-          `images/${dockerImageReferencePath(op.artifactRef)}/json`,
-          undefined,
-          [404],
-        ),
-      );
-    } catch (error) {
-      if (notFound(error)) return { presence: "absent" };
-      throw error;
-    }
-    const imageId = string(local.Id);
-    const repoDigests = Array.isArray(local.RepoDigests)
-      ? local.RepoDigests
-      : [];
-    if (
-      !imageId ||
-      !repoDigests.includes(op.artifactRef) ||
-      local.Architecture !== op.architecture ||
-      local.Os !== "linux" ||
-      typeof local.Size !== "number" ||
-      !Number.isSafeInteger(local.Size) ||
-      local.Size < 0
-    )
+    const images = new DockerImages(runtime.transport, runtime.imageRelay);
+    const local = await images
+      .inspect(targetOf(op), this.timeoutMs)
+      .catch(failCacheRequest);
+    if (!local) return { presence: "absent" };
+    const size = local.details.Size;
+    if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0)
       throw new ImageCachePortError(
         "artifact_verification_failed",
-        "Local immutable image digest, platform, or size failed verification",
+        "Local image size failed verification",
       );
     return {
       presence: "present",
       localRef: op.digest,
-      imageId,
-      sizeMiB: Math.ceil(local.Size / (1024 * 1024)),
+      imageId: local.id,
+      sizeMiB: Math.ceil(size / (1024 * 1024)),
       architecture: op.architecture,
       os: "linux",
     };
   }
 
   async verifyRegistryManifest(op: ClaimedImageCacheOperation): Promise<void> {
-    if (!op.artifactRef.endsWith(`@${op.digest}`))
-      throw new ImageCachePortError(
-        "artifact_verification_failed",
-        "Artifact reference is not digest-pinned",
-      );
     const runtime = await this.runtime(op);
     await this.assertEngine(runtime, op.nativeEngineId);
-    const value = record(
-      await this.request(
-        runtime,
-        "GET",
-        `distribution/${dockerImageReferencePath(op.artifactRef)}/json`,
-      ),
-    );
-    const descriptor = record(value.Descriptor);
-    if (
-      descriptor.digest !== op.digest ||
-      !supportsDockerDistributionPlatform(
-        descriptor.mediaType,
-        value.Platforms,
-        op.architecture,
+    const images = new DockerImages(runtime.transport, runtime.imageRelay);
+    const target = targetOf(op);
+    await images
+      .withRegistry(
+        target,
+        () => AbortSignal.timeout(this.timeoutMs),
+        (registry) => images.verify(target, registry, this.timeoutMs),
       )
-    )
-      throw new ImageCachePortError(
-        "artifact_verification_failed",
-        "Registry did not prove the exact digest and Linux platform",
-      );
+      .catch(failCacheRequest);
   }
 
   async pullPinned(
@@ -129,75 +121,15 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
   ): Promise<void> {
     const runtime = await this.runtime(op);
     await this.assertEngine(runtime, op.nativeEngineId);
-    let response: Response;
-    try {
-      response = await runtime.transport.send({
-        method: "POST",
-        path: `images/create?fromImage=${encodeURIComponent(op.artifactRef)}`,
-        signal,
-      });
-    } catch {
-      throw new ImageCachePortError(
-        "engine_unavailable",
-        "Pinned image pull outcome is unknown",
-      );
-    }
-    if (!response.ok || !response.body)
-      throw new ImageCachePortError(
-        "provider_error",
-        `Pinned image pull failed (${response.status})`,
-      );
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let pending = "";
-    for (;;) {
-      let next: ReadableStreamReadResult<Uint8Array>;
-      try {
-        next = await reader.read();
-      } catch {
-        throw new ImageCachePortError(
-          "engine_unavailable",
-          "Pinned image pull outcome is unknown",
-        );
-      }
-      if (next.done) break;
-      pending += decoder.decode(next.value, { stream: true });
-      const lines = pending.split("\n");
-      pending = lines.pop() ?? "";
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let event: Json;
-        try {
-          event = record(JSON.parse(line));
-        } catch {
-          throw new ImageCachePortError(
-            "provider_error",
-            "Docker pull returned malformed progress",
-          );
-        }
-        if (typeof event.error === "string" || event.errorDetail)
-          throw new ImageCachePortError(
-            "provider_error",
-            "Docker rejected the pinned image pull",
-          );
-      }
-    }
-    if (pending.trim()) {
-      try {
-        const event = record(JSON.parse(pending));
-        if (typeof event.error === "string" || event.errorDetail)
-          throw new ImageCachePortError(
-            "provider_error",
-            "Docker rejected the pinned image pull",
-          );
-      } catch (error) {
-        if (error instanceof ImageCachePortError) throw error;
-        throw new ImageCachePortError(
-          "provider_error",
-          "Docker pull returned malformed progress",
-        );
-      }
-    }
+    const images = new DockerImages(runtime.transport, runtime.imageRelay);
+    const target = targetOf(op);
+    await images
+      .withRegistry(
+        target,
+        () => signal,
+        (registry) => images.pull(registry, { signal }),
+      )
+      .catch(failCacheRequest);
     await this.assertEngine(runtime, op.nativeEngineId);
   }
 
@@ -229,16 +161,36 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
   async removePinned(op: ClaimedImageCacheOperation): Promise<void> {
     const runtime = await this.runtime(op);
     await this.assertEngine(runtime, op.nativeEngineId);
-    try {
+    const target = targetOf(op);
+    const images = new DockerImages(runtime.transport, runtime.imageRelay);
+    const refs = images.references(target);
+    let removable = refs;
+    if (refs.length > 1) {
+      const present: string[] = [];
+      // The cache worker checked the image ID for container use. Both aliases must
+      // refer to that same local image before deleting either of them.
+      let expectedId = op.deleteImageId;
+      for (const ref of refs) {
+        const local = await images
+          .inspectExact(target, ref, this.timeoutMs)
+          .catch(failCacheRequest);
+        if (!local) continue;
+        if (expectedId !== null && expectedId !== local.id)
+          throw new ImageCachePortError(
+            "artifact_verification_failed",
+            "Docker image aliases disagree about the local image identity",
+          );
+        expectedId = local.id;
+        present.push(ref);
+      }
+      removable = present;
+    }
+    for (const ref of removable) {
       await this.request(
         runtime,
         "DELETE",
-        `images/${dockerImageReferencePath(op.artifactRef)}?force=false&noprune=true`,
-        undefined,
-        [404],
+        "images/" + dockerImageReferencePath(ref) + "?force=false&noprune=true",
       );
-    } catch (error) {
-      if (!notFound(error)) throw error;
     }
     await this.assertEngine(runtime, op.nativeEngineId);
   }
@@ -276,21 +228,15 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
 
   private async request(
     runtime: DockerCacheRuntime,
-    method: string,
+    method: "GET" | "DELETE",
     path: string,
-    body?: unknown,
-    allowed: readonly number[] = [],
   ): Promise<unknown> {
     let response: Response;
     try {
       response = await runtime.transport.send({
         method,
         path,
-        headers: {
-          Accept: "application/json",
-          ...(body === undefined ? {} : { "content-type": "application/json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        headers: { Accept: "application/json" },
         timeoutMs: this.timeoutMs,
       });
     } catch {
@@ -299,14 +245,20 @@ export class DockerImageCacheProvider implements ImageCacheExecutionPort {
         "Docker image-cache request failed",
       );
     }
-    if (response.status === 404 && allowed.includes(404))
-      throw new ImageCachePortError("provider_error", "__not_found__");
-    if (!response.ok)
+    if (
+      method === "DELETE" &&
+      (response.status === 404 || response.status === 204)
+    ) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new ImageCachePortError(
         "provider_error",
-        `Docker request failed (${response.status})`,
+        "Docker request failed (" + response.status + ")",
       );
-    if (method === "DELETE" && response.status === 204) return undefined;
+    }
     try {
       return await response.json();
     } catch {

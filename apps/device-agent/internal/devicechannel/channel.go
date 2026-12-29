@@ -24,6 +24,7 @@ type CommandHandler func(context.Context, json.RawMessage) error
 
 type Client struct {
 	receiver       *receiver
+	currentControl *atomic.Pointer[Control]
 	tlsConfig      *atomic.Pointer[deviceTLS]
 	origin         url.URL
 	downloadOrigin *url.URL
@@ -51,7 +52,10 @@ func New(origin url.URL, credential string) Client {
 	} else {
 		origin.Scheme = "ws"
 	}
-	return Client{origin: origin, credential: credential}
+	return Client{
+		origin: origin, credential: credential,
+		currentControl: new(atomic.Pointer[Control]),
+	}
 }
 
 func (client Client) WithDownloadOrigin(origin url.URL) Client {
@@ -112,8 +116,17 @@ func (client Client) OpenArtifact(ctx context.Context, path string) (io.ReadClos
 
 // Control has one reader and one writer, independent of streams opened for its commands.
 type Control struct {
-	socket *websocket.Conn
-	writer sync.Mutex
+	socket  *websocket.Conn
+	writer  sync.Mutex
+	replies sync.Map
+	closed  context.Context
+	cancel  context.CancelFunc
+}
+
+func newControl(socket *websocket.Conn) *Control {
+	socket.SetReadLimit(16_384)
+	closed, cancel := context.WithCancel(context.Background())
+	return &Control{socket: socket, closed: closed, cancel: cancel}
 }
 
 func (client Client) OpenControl(ctx context.Context, path string) (*Control, error) {
@@ -124,8 +137,11 @@ func (client Client) OpenControl(ctx context.Context, path string) (*Control, er
 	if err != nil {
 		return nil, err
 	}
-	socket.SetReadLimit(16_384)
-	return &Control{socket: socket}, nil
+	control := newControl(socket)
+	if client.currentControl != nil {
+		client.currentControl.Store(control)
+	}
+	return control, nil
 }
 
 // LocalIP identifies the actual outgoing path, including on multi-homed devices.
@@ -153,6 +169,7 @@ func (control *Control) Send(frame any, timeout time.Duration) error {
 }
 
 func (control *Control) Close() error {
+	control.cancel()
 	// A normal close confirms receipt of the terminal retired state to the
 	// Controller. A broken transport must remain eligible for redial.
 	_ = closeStream(control.socket)
@@ -204,6 +221,10 @@ func (client Client) Relay(ctx, setup context.Context, id string, local io.ReadW
 	if err != nil {
 		return err
 	}
+	return relayBytes(ctx, socket, local)
+}
+
+func relayBytes(ctx context.Context, socket *websocket.Conn, local io.ReadWriteCloser) error {
 	socket.SetReadLimit(1024 * 1024)
 	stop := context.AfterFunc(ctx, func() {
 		_ = socket.Close()
@@ -211,18 +232,11 @@ func (client Client) Relay(ctx, setup context.Context, id string, local io.ReadW
 	})
 	defer stop()
 	done := make(chan struct{})
+	var remoteErr error
 	go func() {
-		defer close(done)
-		defer local.Close()
-		for {
-			kind, reader, err := socket.NextReader()
-			if err != nil || kind != websocket.BinaryMessage {
-				return
-			}
-			if _, err := io.Copy(local, reader); err != nil {
-				return
-			}
-		}
+		remoteErr = readBinaryStream(socket, local)
+		close(done)
+		_ = local.Close()
 	}()
 	defer func() {
 		_ = socket.Close()
@@ -241,7 +255,36 @@ func (client Client) Relay(ctx, setup context.Context, id string, local io.ReadW
 			}
 		}
 		if readErr != nil {
-			return closeStream(socket)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			select {
+			case <-done:
+				if websocket.IsCloseError(remoteErr, websocket.CloseNormalClosure, websocket.CloseNoStatusReceived) {
+					return nil
+				}
+				return remoteErr
+			default:
+				if errors.Is(readErr, io.EOF) {
+					return closeStream(socket)
+				}
+				return readErr
+			}
+		}
+	}
+}
+
+func readBinaryStream(socket *websocket.Conn, local io.Writer) error {
+	for {
+		kind, reader, err := socket.NextReader()
+		if err != nil {
+			return err
+		}
+		if kind != websocket.BinaryMessage {
+			return errors.New("expected binary device data")
+		}
+		if _, err := io.Copy(local, reader); err != nil {
+			return err
 		}
 	}
 }

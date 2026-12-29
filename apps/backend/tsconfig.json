@@ -58,6 +58,9 @@
       "path": "../../packages/maintenance"
     },
     {
+      "path": "../../packages/oci-client"
+    },
+    {
       "path": "../../packages/power-control"
     },
     {

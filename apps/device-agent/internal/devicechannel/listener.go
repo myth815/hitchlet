@@ -102,10 +102,9 @@ func (client Client) Listen(ctx context.Context, address string) (Client, func()
 	shutdown := func() { cancel(); server.Close(); listener.Close() }
 	select {
 	case socket := <-control:
-		socket.SetReadLimit(16_384)
-		session.control = &Control{socket: socket}
+		session.control = newControl(socket)
 		client.receiver = session
-		return client, func() { shutdown(); socket.Close() }, nil
+		return client, func() { shutdown(); session.control.Close() }, nil
 	case err := <-done:
 		shutdown()
 		return client, nil, err
@@ -122,6 +121,12 @@ func (session *receiver) stream(ctx context.Context, path string) (*websocket.Co
 	// A shorter command setup deadline or a closed session releases it earlier.
 	ctx, cancel := context.WithTimeout(ctx, websocket.DefaultDialer.HandshakeTimeout)
 	defer cancel()
+	return session.awaitStream(ctx, path, nil, func() error {
+		return session.control.Send(map[string]string{"type": "stream.ready", "id": strings.TrimPrefix(path, "/v1/devices/streams/")}, 10*time.Second)
+	})
+}
+
+func (session *receiver) awaitStream(ctx context.Context, path string, rejected <-chan bool, announce func() error) (*websocket.Conn, error) {
 	waiter := &streamWaiter{ctx: ctx, socket: make(chan *websocket.Conn)}
 	session.mu.Lock()
 	if _, exists := session.waiting[path]; exists {
@@ -137,8 +142,7 @@ func (session *receiver) stream(ctx context.Context, path string) (*websocket.Co
 		}
 		session.mu.Unlock()
 	}()
-	err := session.control.Send(map[string]string{"type": "stream.ready", "id": strings.TrimPrefix(path, "/v1/devices/streams/")}, 10*time.Second)
-	if err != nil {
+	if err := announce(); err != nil {
 		return nil, err
 	}
 	select {
@@ -149,6 +153,8 @@ func (session *receiver) stream(ctx context.Context, path string) (*websocket.Co
 		return socket, nil
 	case <-session.ctx.Done():
 		return nil, session.ctx.Err()
+	case <-rejected:
+		return nil, errServiceRejected
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

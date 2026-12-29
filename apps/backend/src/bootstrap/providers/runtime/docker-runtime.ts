@@ -77,9 +77,9 @@ export async function resolveDockerRuntime(
         plan.deadlineMs ?? Date.now() + 30_000,
       )
     : undefined;
-  const transport =
-    recoveredGuest?.transport ??
-    (await ssh.forRevision(row.revisionId, Boolean(cleanup)));
+  const native = recoveredGuest
+    ? { transport: recoveredGuest.transport }
+    : await ssh.forRuntimeRevision(row.revisionId, Boolean(cleanup));
   const agent = runtimeProfile.runtimeAgent;
   const agentHost = new URL(agent.baseUrl).hostname;
   // Move the dial destination only for the agent configured on the guest.
@@ -103,7 +103,7 @@ export async function resolveDockerRuntime(
     row.revisionId,
   );
   return {
-    transport,
+    ...native,
     ...policy,
     providerEvidence: row.providerEvidence,
     ingressSourceCidrs: plan.resolved.network.allowedIngressSourceCidrs,

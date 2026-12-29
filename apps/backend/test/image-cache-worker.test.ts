@@ -637,15 +637,20 @@ describe("image cache operation worker", () => {
         },
       );
       const open = vi
-        .spyOn(ssh, "forRevision")
+        .spyOn(ssh, "forRuntimeRevision")
         .mockImplementation(async (revisionId) => {
           if (revisionId !== replacement.revisionId)
             throw new Error("Original key revoked");
           return {
-            send: async ({ path }): Promise<Response> =>
-              path === "info"
-                ? Response.json({ ID: target.nativeId })
-                : Response.json({ message: "No such image" }, { status: 404 }),
+            transport: {
+              send: async ({ path }): Promise<Response> =>
+                path === "info"
+                  ? Response.json({ ID: target.nativeId })
+                  : Response.json(
+                      { message: "No such image" },
+                      { status: 404 },
+                    ),
+            },
           };
         });
       const cacheStore = new SQLiteImageCacheStore(db);

@@ -1,5 +1,6 @@
 export * from "./consumer-remote.js";
 export * from "./device-trust.js";
+export * from "./device-service.js";
 export { canonicalJson } from "./canonical-json.js";
 /** Internal controller-facing shared types; intentionally excluded from the public root. */
 export * from "./execution-diagnostic.js";

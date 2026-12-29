@@ -8,7 +8,10 @@ import type {
   RuntimeToolPackAction,
 } from "@hitchlet/contracts/internal";
 import { RuntimeToolPackKind } from "@hitchlet/contracts/internal";
-import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
+import {
+  DockerEngineProvider,
+  type DockerImageRelay,
+} from "@hitchlet/provider-docker/provider";
 import type { DockerEngineRequest } from "../src/docker-transport.js";
 import { hashRuntimeNetworkRules } from "@hitchlet/runtime-client";
 import type {
@@ -95,6 +98,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 function provider(options?: {
+  imageRelay?: DockerImageRelay;
   storageFacts?: (
     request: RuntimeStorageRequest,
   ) => Promise<RuntimeStorageResult>;
@@ -115,6 +119,7 @@ function provider(options?: {
   return new DockerEngineProvider(
     async () => ({
       environmentId: "1",
+      ...(options?.imageRelay ? { imageRelay: options.imageRelay } : {}),
       transport: {
         send: ({ path, method, body, headers }) =>
           fetch("http://docker.fixture/docker/" + path, {
@@ -667,11 +672,17 @@ describe("Docker partial cleanup recovery", () => {
     },
   );
   it.each([
-    "application/vnd.docker.distribution.manifest.v2+json",
-    "application/vnd.oci.image.index.v1+json",
+    ["application/vnd.docker.distribution.manifest.v2+json", "direct"],
+    ["application/vnd.oci.image.index.v1+json", "direct"],
+    ["application/vnd.oci.image.index.v1+json", "relay"],
   ])(
-    "journals native creates with stable ownership using %s",
-    async (mediaType) => {
+    "journals native creates with stable ownership using %s via %s",
+    async (mediaType, route) => {
+      const relayedRef =
+        "127.144.80.1:49951/hitchlet/fixture@" + plan.artifact.digest;
+      const selectedRef = route === "relay" ? relayedRef : plan.artifact.ref;
+      let pulled = route === "direct";
+      let relayOpen = false;
       const effects: CreateEffect[] = [];
       const records: OwnedResource[] = [];
       let containerBody: Record<string, unknown> = {};
@@ -697,7 +708,19 @@ describe("Docker partial cleanup recovery", () => {
           if (path === "containers/json" || path === "networks")
             return json([]);
           if (path === "volumes") return json({ Volumes: [] });
-          if (path.startsWith("distribution/"))
+          if (path.startsWith("distribution/")) {
+            if (
+              decodeURIComponent(path).includes(relayedRef) !==
+              (route === "relay")
+            )
+              return Response.json(
+                {
+                  message:
+                    'Get "https://registry-1.docker.io/v2/": dial tcp 192.0.2.1:443: connect: connection refused',
+                },
+                { status: 500 },
+              );
+            if (route === "relay") expect(relayOpen).toBe(true);
             return json({
               Descriptor: {
                 digest: plan.artifact.digest,
@@ -708,13 +731,29 @@ describe("Docker partial cleanup recovery", () => {
                 { architecture: "amd64", os: "linux" },
               ],
             });
-          if (path.startsWith("images/"))
+          }
+          if (path === "images/create") {
+            expect(relayOpen).toBe(true);
+            expect(url.searchParams.get("fromImage")).toBe(relayedRef);
+            pulled = true;
+            return new Response('{"status":"done"}\n');
+          }
+          if (path.startsWith("images/")) {
+            if (
+              !pulled ||
+              decodeURIComponent(path) !== "images/" + selectedRef + "/json"
+            )
+              return Response.json(
+                { message: "no such image" },
+                { status: 404 },
+              );
             return json({
               Id: "image-id",
-              RepoDigests: [plan.artifact.ref],
+              RepoDigests: [selectedRef],
               Architecture: "amd64",
               Os: "linux",
             });
+          }
           if (
             method === "POST" &&
             ["networks/create", "volumes/create", "containers/create"].includes(
@@ -765,6 +804,18 @@ describe("Docker partial cleanup recovery", () => {
         }),
       );
       const execution = provider({
+        imageRelay: {
+          reference: () => relayedRef,
+          withRegistry: async (_target, _signal, use) => {
+            expect(route).toBe("relay");
+            relayOpen = true;
+            try {
+              return await use(relayedRef);
+            } finally {
+              relayOpen = false;
+            }
+          },
+        },
         getOrCreate: async () => ({
           privateKey: "private-fixture",
           publicKey: "public-fixture",
@@ -792,6 +843,13 @@ describe("Docker partial cleanup recovery", () => {
           },
         ),
       ).rejects.toThrow("stop after fixed creates");
+      expect(relayOpen).toBe(false);
+      expect(containerBody.Image).toBe(selectedRef);
+      expect(
+        (containerBody.Labels as Record<string, string>)[
+          "io.hitchlet.artifact.reference"
+        ],
+      ).toBe(route === "relay" ? plan.artifact.ref : undefined);
       expect(effects.map((e) => [e.kind, e.name])).toEqual([
         ["network_policy", name],
         ["volume", `${name}-workspace`],

@@ -197,6 +197,9 @@ func readDeviceControl(ctx context.Context, conn *devicechannel.Control, command
 		if err := json.Unmarshal(raw, &state); err != nil {
 			return err
 		}
+		if conn.HandleServiceReply(state.Type, raw) {
+			continue
+		}
 		if handler := commands[state.Type]; handler != nil {
 			if err := handler(ctx, raw); err != nil {
 				return err

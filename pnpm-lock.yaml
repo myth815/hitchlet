@@ -77,6 +77,9 @@ importers:
       '@hitchlet/maintenance':
         specifier: workspace:*
         version: link:../../packages/maintenance
+      '@hitchlet/oci-client':
+        specifier: workspace:*
+        version: link:../../packages/oci-client
       '@hitchlet/power-control':
         specifier: workspace:*
         version: link:../../packages/power-control

@@ -64,11 +64,10 @@ import type {
   ResourceJournal,
 } from "@hitchlet/execution-contract";
 
-import {
-  dockerImageReferencePath,
-  supportsDockerDistributionPlatform,
-  supportsDockerImageAccess,
-} from "@hitchlet/images";
+import { supportsDockerImageAccess } from "@hitchlet/images";
+import { DockerImages, type VerifiedDockerImage } from "./docker-images.js";
+import type { DockerImageRelay } from "./docker-image-relay.js";
+import { dockerArtifactReferenceLabel } from "./docker-inspection.js";
 import {
   containerToolMounts,
   dockerToolSession,
@@ -78,6 +77,11 @@ import {
   matchesToolRootSource,
   type PreparedToolRoot,
 } from "./runtime-support.js";
+
+export type {
+  DockerImageRelay,
+  DockerImageTarget,
+} from "./docker-image-relay.js";
 
 export type DockerAccessMaterialStore = Readonly<{
   getOrCreate(
@@ -95,6 +99,7 @@ type RuntimeAccess = Readonly<{
   engineId: string;
   providerEvidence: Readonly<{ dockerVersion: string }>;
   transport: DockerEngineTransport;
+  imageRelay?: DockerImageRelay;
   agentId: string;
   controllerEpoch: number;
   networkCidrBase: string;
@@ -682,10 +687,11 @@ export class DockerEngineProvider implements ExecutionPort {
     });
     await journal.recordCreated(volumeResource);
 
-    const image = await this.provisionImage(
+    const { ref: imageRef, details: image } = await this.provisionImage(
       runtime,
       plan,
       journal.restartExisting === true,
+      priorContainer?.details?.imageId,
     );
 
     const portBindings = bindingsFor(plan);
@@ -708,12 +714,12 @@ export class DockerEngineProvider implements ExecutionPort {
           name,
           `containers/create?name=${encodeURIComponent(name)}`,
           {
-            Image: plan.artifact.ref,
+            Image: imageRef,
             Cmd: [],
             ...dockerToolStartup(plan, image),
             ...(plan.accessProtocol === "none" ? { User: "1000:1000" } : {}),
             Hostname: `h-${plan.identity.allocationId.slice(0, 12)}`,
-            Labels: labels,
+            Labels: containerImageLabels(labels, plan.artifact.ref, imageRef),
             ExposedPorts: exposed,
             HostConfig: {
               NetworkMode: name,
@@ -943,20 +949,61 @@ export class DockerEngineProvider implements ExecutionPort {
     runtime: RuntimeAccess,
     plan: ProvisionPlan,
     restartExisting: boolean,
-  ): Promise<Json> {
-    const architecture = dockerArchitecture(
-      (await this.request(runtime, "GET", "info")).Architecture,
-    );
-    const { ref, digest } = plan.artifact;
-    if (!restartExisting)
-      await this.verifyDistributionArtifact(runtime, ref, digest, architecture);
-    let image = await this.inspectImage(runtime, ref, digest, architecture);
-    if (!image && !restartExisting) {
-      await this.pullImage(runtime, plan);
-      await this.verifyDistributionArtifact(runtime, ref, digest, architecture);
-      image = await this.inspectImage(runtime, ref, digest, architecture);
-    }
-    if (!image)
+    existingImageId?: unknown,
+  ): Promise<VerifiedDockerImage> {
+    const target = {
+      ref: plan.artifact.ref,
+      digest: plan.artifact.digest,
+      architecture: dockerArchitecture(
+        (await this.request(runtime, "GET", "info")).Architecture,
+      ),
+    };
+    const images = new DockerImages(runtime.transport, runtime.imageRelay);
+    // The original owned container already binds its verified image to this allocation.
+    const reuseExistingImage =
+      runtime.imageRelay !== undefined && typeof existingImageId === "string";
+    const image =
+      restartExisting || reuseExistingImage
+        ? await images.inspect(target, 15_000, existingImageId)
+        : await images.withRegistry(
+            target,
+            () => {
+              const timing = this.provisionTiming(plan);
+              return "signal" in timing
+                ? timing.signal
+                : AbortSignal.timeout(timing.timeoutMs);
+            },
+            async (registry) => {
+              await images.verify(target, registry, 15_000);
+              const local =
+                registry.ref === target.ref
+                  ? await images.inspectExact(target, target.ref, 15_000)
+                  : await images.inspect(
+                      target,
+                      15_000,
+                      undefined,
+                      registry.signal,
+                    );
+              if (local) return local;
+              await this.assertEngineIdentity(runtime);
+              await images.pull(
+                registry,
+                registry.signal
+                  ? { signal: registry.signal }
+                  : this.provisionTiming(plan),
+              );
+              // The relay has already verified the immutable source manifest.
+              if (registry.ref === target.ref)
+                await images.verify(target, registry, 15_000);
+              return images.inspectExact(
+                target,
+                registry.ref,
+                15_000,
+                registry.signal,
+              );
+            },
+          );
+    if (!image || (reuseExistingImage && image.id !== existingImageId))
       throw new DockerRequestError({
         provider: "docker",
         stage: "image_inspect",
@@ -1107,14 +1154,15 @@ export class DockerEngineProvider implements ExecutionPort {
     for (const member of members) {
       const memberVolumeName =
         member.name === "gateway" ? stateVolumeName : volumeName;
-      const image = await this.provisionImage(
-        runtime,
-        member.plan,
-        journal.restartExisting === true,
-      );
       const nativeName = memberNativeName(name, member.name);
       const priorContainer = objects.find(
         (o) => o.kind === "container" && o.details?.memberName === member.name,
+      );
+      const { ref: imageRef, details: image } = await this.provisionImage(
+        runtime,
+        member.plan,
+        journal.restartExisting === true,
+        priorContainer?.details?.imageId,
       );
       const labelsForMember = { ...labels, "io.hitchlet.member": member.name };
       await journal.assertActive?.();
@@ -1138,7 +1186,11 @@ export class DockerEngineProvider implements ExecutionPort {
               memberVolumeName,
               member.name,
               ips[member.name],
-              labelsForMember,
+              containerImageLabels(
+                labelsForMember,
+                member.plan.artifact.ref,
+                imageRef,
+              ),
               member.name === "gateway"
                 ? plan.containerGroup!.gateway.environment
                 : undefined,
@@ -1150,6 +1202,7 @@ export class DockerEngineProvider implements ExecutionPort {
                   ? plan.containerGroup!.gateway.environment
                   : undefined,
               ),
+              imageRef,
             ),
             member.name === "gateway" ? "container_gateway" : undefined,
           );
@@ -1357,6 +1410,7 @@ export class DockerEngineProvider implements ExecutionPort {
         member.plan.artifact.ref,
         member.plan.artifact.digest,
         architecture,
+        detail.Image,
       );
       if (
         !image ||
@@ -1896,6 +1950,7 @@ export class DockerEngineProvider implements ExecutionPort {
         plan.artifact.ref,
         plan.artifact.digest,
         dockerArchitecture(local.Architecture),
+        containerDetail.Image,
       );
       const networkDetail = await this.request(
         runtime,
@@ -2082,6 +2137,7 @@ export class DockerEngineProvider implements ExecutionPort {
       dockerArchitecture(
         (await this.request(runtime, "GET", "info")).Architecture,
       ),
+      detail.Image,
     );
     const workspace = inspection.evidence.objects.find(
       (item) => item.kind === "volume",
@@ -2867,62 +2923,6 @@ export class DockerEngineProvider implements ExecutionPort {
       );
   }
 
-  private async pullImage(
-    runtime: RuntimeAccess,
-    plan: ProvisionPlan,
-  ): Promise<void> {
-    const { ref } = plan.artifact;
-    await this.assertEngineIdentity(runtime);
-    const response = await runtime.transport.send({
-      method: "POST",
-      path: `images/create?fromImage=${encodeURIComponent(ref)}`,
-      ...this.provisionTiming(plan),
-    });
-    if (!response.ok || !response.body)
-      throw new Error(`Pinned Docker image pull failed (${response.status})`);
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let pending = "";
-    for (;;) {
-      const next = await reader.read();
-      if (next.done) break;
-      pending += decoder.decode(next.value, { stream: true });
-      const lines = pending.split("\n");
-      pending = lines.pop() ?? "";
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let event: Json;
-        try {
-          event = record(JSON.parse(line));
-        } catch {
-          throw new Error("Docker image pull returned malformed progress data");
-        }
-        if (
-          typeof event.error === "string" ||
-          typeof record(event.errorDetail).message === "string"
-        )
-          throw new Error(
-            "Docker image pull failed while resolving the pinned digest",
-          );
-      }
-    }
-    if (pending.trim()) {
-      let event: Json;
-      try {
-        event = record(JSON.parse(pending));
-      } catch {
-        throw new Error("Docker image pull returned malformed progress data");
-      }
-      if (
-        typeof event.error === "string" ||
-        typeof record(event.errorDetail).message === "string"
-      )
-        throw new Error(
-          "Docker image pull failed while resolving the pinned digest",
-        );
-    }
-  }
-
   private async putArchive(
     runtime: RuntimeAccess,
     path: string,
@@ -2955,69 +2955,17 @@ export class DockerEngineProvider implements ExecutionPort {
     return Buffer.from(await response.arrayBuffer());
   }
 
-  private async verifyDistributionArtifact(
-    runtime: RuntimeAccess,
-    ref: string,
-    digest: string,
-    architecture: string,
-  ): Promise<void> {
-    if (!ref.endsWith(`@${digest}`))
-      throw new Error(
-        "Artifact reference is not pinned to its recorded digest",
-      );
-    const distribution = await this.request(
-      runtime,
-      "GET",
-      `distribution/${dockerImageReferencePath(ref)}/json`,
-    );
-    const descriptor = record(distribution.Descriptor);
-    if (descriptor.digest !== digest)
-      throw new Error(
-        "Registry distribution descriptor differs from the frozen artifact digest",
-      );
-    if (
-      !supportsDockerDistributionPlatform(
-        descriptor.mediaType,
-        distribution.Platforms,
-        architecture,
-      )
-    )
-      throw new Error(
-        "Registry artifact has no manifest matching the selected Docker Engine",
-      );
-  }
-
   private async inspectImage(
     runtime: RuntimeAccess,
     ref: string,
     digest: string,
     architecture: string,
+    expectedId: unknown,
   ): Promise<Json | undefined> {
-    const local = await this.request(
-      runtime,
-      "GET",
-      `images/${dockerImageReferencePath(ref)}/json`,
-      undefined,
-      [404],
-    );
-    if (!local.Id) return undefined;
-    const repoDigests = Array.isArray(local.RepoDigests)
-      ? local.RepoDigests
-      : [];
-    if (!repoDigests.includes(ref))
-      throw new Error(
-        "Local image RepoDigest does not exactly match the frozen immutable artifact reference",
-      );
-    if (
-      record(local).Architecture !== architecture ||
-      record(local).Os !== "linux"
-    )
-      throw new Error(
-        "Local image OS/architecture does not match the selected Engine",
-      );
-    if (ref.length === 0)
-      throw new Error("Missing immutable artifact reference");
-    return local;
+    const images = new DockerImages(runtime.transport, runtime.imageRelay);
+    return (
+      await images.inspect({ ref, digest, architecture }, 15_000, expectedId)
+    )?.details;
   }
 
   private networkPlan(
@@ -3238,6 +3186,17 @@ function requiredString(value: unknown, name: string): string {
     throw new Error(`Missing ${name}`);
   return value;
 }
+/** Preserve the original artifact for inspection when Docker stores a local inlet name. */
+function containerImageLabels(
+  labels: Record<string, string>,
+  artifactRef: string,
+  nativeRef: string,
+): Record<string, string> {
+  return nativeRef === artifactRef
+    ? labels
+    : { ...labels, [dockerArtifactReferenceLabel]: artifactRef };
+}
+
 function ownershipLabels(plan: ProvisionPlan): Record<string, string> {
   return containerOwnership(plan.identity, plan.resolved.contractHash);
 }

@@ -1,3 +1,4 @@
+import type { DockerRegistryRelays } from "./docker-registry-relays.js";
 import type { DeviceDockerChannels } from "./device-docker-channels.js";
 import type { DeviceVmRuntime } from "./device-vm-runtime.js";
 import {
@@ -59,6 +60,7 @@ export class DockerSshConnections {
       devices: Pick<DeviceVmRuntime, "forRevision">;
       probeGuest?: typeof probeHyperVInfrastructure;
     },
+    private readonly registryRelays?: DockerRegistryRelays,
   ) {}
 
   /**
@@ -113,12 +115,25 @@ export class DockerSshConnections {
    * @returns Native Docker transport.
    */
   public async forDeviceRevision(revisionId: string, cleanup = false) {
-    const device =
-      this.devices && (await this.bindings.dockerDeviceRevision(revisionId));
-    return (
-      device &&
-      this.devices?.transport(device.enrollmentId, device.engineId, cleanup)
+    return (await this.deviceRuntime(revisionId, cleanup))?.transport;
+  }
+
+  private async deviceRuntime(revisionId: string, cleanup: boolean) {
+    if (!this.devices) return undefined;
+    const device = await this.bindings.dockerDeviceRevision(revisionId);
+    if (!device) return undefined;
+    const imageRelay = this.registryRelays?.forDevice(
+      device.enrollmentId,
+      device.engineId,
     );
+    return {
+      transport: this.devices.transport(
+        device.enrollmentId,
+        device.engineId,
+        cleanup,
+      ),
+      ...(imageRelay ? { imageRelay } : {}),
+    };
   }
 
   public async forRevision(
@@ -126,20 +141,31 @@ export class DockerSshConnections {
     cleanup = false,
     guestEpoch?: number,
   ): Promise<DockerEngineTransport> {
-    const device = await this.forDeviceRevision(revisionId, cleanup);
+    return (await this.forRuntimeRevision(revisionId, cleanup, guestEpoch))
+      .transport;
+  }
+
+  public async forRuntimeRevision(
+    revisionId: string,
+    cleanup = false,
+    guestEpoch?: number,
+  ) {
+    const device = await this.deviceRuntime(revisionId, cleanup);
     if (device) return device;
     const binding = await this.bindings.dockerSshRevision(revisionId, cleanup);
     if (!binding) throw new Error("Frozen Docker connection is unavailable");
-    if (guestEpoch !== undefined && "guest" in binding)
-      return (
-        await this.currentGuest(
-          binding,
-          guestEpoch,
-          Date.now() + 15000,
-          cleanup,
-        )
-      ).transport;
-    return this.transport(binding);
+    const transport =
+      guestEpoch !== undefined && "guest" in binding
+        ? (
+            await this.currentGuest(
+              binding,
+              guestEpoch,
+              Date.now() + 15000,
+              cleanup,
+            )
+          ).transport
+        : this.transport(binding);
+    return { transport };
   }
 
   /** Proves absence of the original guest VM without dialing an obsolete address. */
@@ -261,7 +287,7 @@ export class DockerSshConnections {
     if (!revisionId)
       throw new Error("Docker cache target has no current revision");
     return {
-      transport: await this.forRevision(revisionId),
+      ...(await this.forRuntimeRevision(revisionId)),
       environmentId: operation.providerEndpointId,
       engineId: operation.nativeEngineId,
     };

@@ -1,5 +1,7 @@
 import type { DockerContainerInspection } from "@hitchlet/contracts";
 
+export const dockerArtifactReferenceLabel = "io.hitchlet.artifact.reference";
+
 export function dockerObject(input: unknown): Record<string, unknown> {
   return typeof input === "object" && input !== null && !Array.isArray(input)
     ? Object.fromEntries(Object.entries(input))
@@ -34,9 +36,11 @@ export function projectDockerInspection(
   const host = dockerObject(container.HostConfig);
   const network = dockerObject(container.NetworkSettings);
   const state = dockerObject(container.State);
-  const image = text(config.Image);
+  const nativeImage = text(config.Image);
+  const labels = dockerObject(config.Labels);
   const status = text(state.Status);
-  if (!image || !status) throw new Error("Docker container facts unavailable");
+  if (!nativeImage || !status)
+    throw new Error("Docker container facts unavailable");
   const quota = integer(host.CpuQuota) ?? 0;
   const period = integer(host.CpuPeriod) ?? 0;
   const nanos = integer(host.NanoCpus) ?? 0;
@@ -46,8 +50,8 @@ export function projectDockerInspection(
   const mounts = Array.isArray(container.Mounts) ? container.Mounts : [];
   const exited = status === "exited" || status === "dead";
   return {
-    member: text(dockerObject(config.Labels)["io.hitchlet.member"]),
-    image,
+    member: text(labels["io.hitchlet.member"]),
+    image: text(labels[dockerArtifactReferenceLabel]) ?? nativeImage,
     imageId: text(container.Image),
     hostname: text(config.Hostname),
     workingDirectory: text(config.WorkingDir),

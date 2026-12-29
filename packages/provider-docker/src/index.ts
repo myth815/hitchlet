@@ -6,6 +6,10 @@ export {
   DockerImageCacheProvider,
   type DockerCacheRuntime,
 } from "./docker-image-cache.js";
+export type {
+  DockerImageRelay,
+  DockerImageTarget,
+} from "./docker-image-relay.js";
 export { probeDirectDocker } from "./docker-probe.js";
 export {
   DockerRequestError,

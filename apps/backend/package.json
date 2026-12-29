@@ -33,6 +33,7 @@
     "@hitchlet/lease-remote": "workspace:*",
     "@hitchlet/leases": "workspace:*",
     "@hitchlet/maintenance": "workspace:*",
+    "@hitchlet/oci-client": "workspace:*",
     "@hitchlet/power-control": "workspace:*",
     "@hitchlet/provider-docker": "workspace:*",
     "@hitchlet/provider-hyperv": "workspace:*",

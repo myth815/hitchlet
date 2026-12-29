@@ -25,6 +25,7 @@ const target: DockerAllocationTarget = {
 function runtime(
   engine = target.engineId,
   labels = containerOwnership(target.identity, target.contractHash),
+  image = "alpine:3.22",
 ) {
   const send = vi.fn(async ({ path }: { path: string }) =>
     Response.json(
@@ -36,7 +37,7 @@ function runtime(
             Path: "sh",
             Args: ["argument-should-not-appear"],
             Config: {
-              Image: "alpine:3.22",
+              Image: image,
               Env: ["TOKEN=private-value", "HOME=/workspace"],
               Labels: labels,
               User: "1000:1000",
@@ -82,6 +83,23 @@ describe("Docker allocation inspection", () => {
     expect(JSON.stringify(result)).not.toMatch(
       /private-value|argument-should-not-appear|host\/private/,
     );
+  });
+
+  it("reports the frozen artifact of a relayed Docker container", async () => {
+    const digest = "sha256:" + "c".repeat(64);
+    const artifact = "registry.example/project/image@" + digest;
+    const local = "127.144.80.1:49951/hitchlet/fixture@" + digest;
+    const { adapter } = runtime(
+      target.engineId,
+      {
+        ...containerOwnership(target.identity, target.contractHash),
+        "io.hitchlet.artifact.reference": artifact,
+      },
+      local,
+    );
+    const inspection = await adapter.inspection();
+    expect(inspection?.containers[0]?.image).toBe(artifact);
+    expect(JSON.stringify(inspection)).not.toContain(local);
   });
 
   it("checks both the daemon and the exact container's ownership", async () => {

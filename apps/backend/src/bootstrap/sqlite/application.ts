@@ -52,6 +52,7 @@ import { createMaintenanceService } from "./maintenance.js";
 import type { MaintenanceService } from "../../workflows/maintain-controller/maintenance.js";
 import { DeviceChannels } from "../../entrypoints/device-channel/channels.js";
 import { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
+import { DockerRegistryRelays } from "../providers/runtime/docker-registry-relays.js";
 import { DeviceDockerChannels } from "../providers/runtime/device-docker-channels.js";
 import { DockerSshConnections } from "../providers/runtime/docker-connections.js";
 import { DockerVncTools } from "../providers/runtime/runtime-tool-packs.js";
@@ -123,6 +124,11 @@ export function createDeviceActions(
   const enrollmentSsh = new HostEnrollmentSshConnection();
   const deviceChannels = options.deviceChannels ?? new DeviceChannels();
   const deviceDockerChannels = new DeviceDockerChannels(deviceChannels);
+  const registryStore = new SQLiteArtifactSourceStore(storage);
+  const registryRelays =
+    options.secrets && !config.HITCHLET_DEVICE_INSECURE_WS
+      ? new DockerRegistryRelays(registryStore, options.secrets, deviceChannels)
+      : undefined;
   const deviceVmRuntime =
     options.deviceVmRuntime ??
     new DeviceVmRuntime(
@@ -137,6 +143,7 @@ export function createDeviceActions(
         enrollmentSsh,
         deviceDockerChannels,
         { devices: deviceVmRuntime },
+        registryRelays,
       )
     : undefined;
   const admin = createInventoryAdmin(storage, {
@@ -188,7 +195,7 @@ export function createDeviceActions(
       return installation.installationId;
     },
     session: deviceSessionPorts(enrollments, profiles),
-    artifactSources: new SQLiteArtifactSourceStore(storage),
+    artifactSources: registryRelays ?? registryStore,
     publicAccounts: new SQLitePublicCloudAccountStore(storage),
     retirements: new SQLiteHostRetirementStore(storage),
     connections: new SQLiteProviderConnectionStore(storage),

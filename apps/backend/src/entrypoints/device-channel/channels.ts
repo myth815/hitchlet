@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { Duplex, Readable } from "node:stream";
+import { finished } from "node:stream/promises";
+import { deviceSyncIntervalMs } from "@hitchlet/contracts/admin";
+import type {
+  DeviceServiceOpen,
+  DeviceServiceReply,
+} from "@hitchlet/contracts/internal";
 import { createWebSocketStream, type WebSocket } from "ws";
 
 export type DialDeviceStream = (
@@ -17,18 +23,26 @@ type Device = {
   cleanupOnly: boolean;
   readonly requests: Map<string, Request>;
   readonly streams: Map<Duplex, boolean>;
+  readonly services: Map<string, ServiceBinding>;
 };
 
 type Request = {
   open?: () => void;
   readonly cleanup: boolean;
+  readonly service: boolean;
   readonly accept: (connection: Duplex) => void;
   readonly cancel: (error: unknown) => void;
 };
 
+type ServiceBinding = {
+  readonly signal: AbortSignal;
+  readonly stop: () => void;
+  readonly serve: (stream: Duplex, signal: AbortSignal) => Promise<void>;
+};
+
 type DeviceCommand = { readonly type: string; readonly id: string };
 
-/** Owns the authenticated control sessions and their outbound data streams. */
+/** Owns the authenticated control sessions and their data streams. */
 export class DeviceChannels {
   private readonly devices = new Map<string, Device>();
   private readonly draining = new Map<WebSocket, Device>();
@@ -52,6 +66,7 @@ export class DeviceChannels {
       cleanupOnly,
       requests: new Map(),
       streams: new Map(),
+      services: new Map(),
     };
     this.devices.set(enrollmentId, device);
     if (previous && previous.control !== control) {
@@ -64,6 +79,7 @@ export class DeviceChannels {
         this.devices.delete(enrollmentId);
       this.draining.delete(control);
       const error = new Error("Device disconnected");
+      for (const service of device.services.values()) service.stop();
       for (const request of device.requests.values()) request.cancel(error);
       for (const stream of device.streams.keys()) stream.destroy(error);
     });
@@ -77,6 +93,7 @@ export class DeviceChannels {
     if (
       !device.requests.size &&
       !device.streams.size &&
+      !device.services.size &&
       this.draining.has(device.control)
     )
       device.control.close(1000, "Device channel replaced");
@@ -103,6 +120,7 @@ export class DeviceChannels {
   private cleanupOnly(device: Device) {
     device.cleanupOnly = true;
     const error = new Error("Device retired");
+    for (const service of device.services.values()) service.stop();
     for (const request of device.requests.values()) {
       if (!request.cleanup) request.cancel(error);
     }
@@ -221,9 +239,8 @@ export class DeviceChannels {
     cleanup = false,
     setupSignal = signal,
   ): Promise<T> {
-    const opening =
-      setupSignal === signal ? signal : AbortSignal.any([signal, setupSignal]);
-    opening.throwIfAborted();
+    signal.throwIfAborted();
+    setupSignal.throwIfAborted();
     const device = this.devices.get(enrollmentId);
     if (!device || device.control.readyState !== device.control.OPEN)
       throw new Error("Device channel is offline");
@@ -235,13 +252,138 @@ export class DeviceChannels {
     if (!device.commands.has(frame.type))
       throw new Error("Device does not support " + frame.type);
 
+    return this.useStream(
+      device,
+      id,
+      signal,
+      use,
+      (request) => {
+        device.control.send(JSON.stringify(frame), (error) => {
+          if (error) request.cancel(error);
+        });
+      },
+      cleanup,
+      setupSignal,
+    );
+  }
+
+  /** Binds a selected handler to one device session for the caller's operation. */
+  public async withService<T>(
+    enrollmentId: string,
+    signal: AbortSignal,
+    serve: ServiceBinding["serve"],
+    use: (serviceId: string) => Promise<T>,
+  ): Promise<T> {
+    signal.throwIfAborted();
+    const device = this.devices.get(enrollmentId);
+    if (
+      !device ||
+      device.cleanupOnly ||
+      device.control.readyState !== device.control.OPEN
+    ) {
+      throw new Error("Device unavailable for service access");
+    }
+    const id = randomUUID();
+    const cancel = new AbortController();
+    const lifetime = AbortSignal.any([signal, cancel.signal]);
+    device.services.set(id, {
+      signal: lifetime,
+      stop: () => cancel.abort(),
+      serve,
+    });
+    try {
+      return await use(id);
+    } finally {
+      device.services.delete(id);
+      cancel.abort();
+      this.finishDrain(device);
+    }
+  }
+
+  public openServiceStream(
+    enrollmentId: string,
+    control: WebSocket,
+    { id, serviceId }: DeviceServiceOpen,
+  ): void {
+    const current = this.devices.get(enrollmentId);
+    const device =
+      current?.control === control ? current : this.draining.get(control);
+    const service = device?.services.get(serviceId);
+    const reply = (type: DeviceServiceReply["type"]) => {
+      if (control.readyState === control.OPEN)
+        control.send(JSON.stringify({ type, id } satisfies DeviceServiceReply));
+    };
+    if (device?.enrollmentId === enrollmentId && device.requests.has(id))
+      return;
+    if (
+      !device ||
+      device.enrollmentId !== enrollmentId ||
+      device.cleanupOnly ||
+      !service ||
+      service.signal.aborted ||
+      this.pending.has(id)
+    ) {
+      reply("service.rejected");
+      return;
+    }
+
+    let paired = false;
+    void this.useStream(
+      device,
+      id,
+      service.signal,
+      async (stream) => {
+        paired = true;
+        const disconnected = new AbortController();
+        const abort = () => disconnected.abort();
+        stream.once("close", abort);
+        stream.once("end", abort);
+        try {
+          await service.serve(
+            stream,
+            AbortSignal.any([service.signal, disconnected.signal]),
+          );
+          if (!stream.destroyed && !stream.writableEnded) stream.end();
+          await finished(stream, { readable: false, cleanup: true });
+        } finally {
+          stream.off("end", abort);
+          stream.off("close", abort);
+        }
+      },
+      (request) => {
+        if (device.dialStream) {
+          const open = request.open;
+          delete request.open;
+          open?.();
+        } else reply("service.ready");
+      },
+      false,
+      AbortSignal.timeout(deviceSyncIntervalMs),
+      true,
+    ).catch(() => {
+      if (!paired) reply("service.rejected");
+    });
+  }
+
+  private async useStream<T>(
+    device: Device,
+    id: string,
+    signal: AbortSignal,
+    use: (stream: Duplex) => Promise<T>,
+    start: (request: Request) => void,
+    cleanup: boolean,
+    setupSignal: AbortSignal,
+    service = false,
+  ): Promise<T> {
+    const opening =
+      setupSignal === signal ? signal : AbortSignal.any([signal, setupSignal]);
+    opening.throwIfAborted();
     let stream: Duplex | undefined;
     let abort: (() => void) | undefined;
     let dial: AbortController | undefined;
     const clearRequest = () => {
       dial?.abort();
-      this.pending.delete(id);
-      device.requests.delete(id);
+      if (this.pending.get(id) === device) this.pending.delete(id);
     };
     try {
       stream = await new Promise<Duplex>((resolve, reject) => {
@@ -253,6 +395,7 @@ export class DeviceChannels {
         opening.addEventListener("abort", abort, { once: true });
         const request: Request = {
           cleanup,
+          service,
           accept(connection) {
             clearRequest();
             device.streams.set(connection, cleanup);
@@ -264,9 +407,11 @@ export class DeviceChannels {
         if (device.dialStream) {
           const dialStream = device.dialStream;
           request.open = () => {
-            dial = new AbortController();
-            void dialStream(id, dial.signal, (socket) => {
+            const attempt = new AbortController();
+            dial = attempt;
+            void dialStream(id, attempt.signal, (socket) => {
               if (
+                attempt.signal.aborted ||
                 device.requests.get(id) !== request ||
                 device.control.readyState !== device.control.OPEN
               ) {
@@ -278,9 +423,7 @@ export class DeviceChannels {
             }).catch(cancel);
           };
         } else this.pending.set(id, device);
-        device.control.send(JSON.stringify(frame), (error) => {
-          if (error) cancel(error);
-        });
+        start(request);
       });
       if (abort) opening.removeEventListener("abort", abort);
       const relay = stream;
@@ -295,6 +438,7 @@ export class DeviceChannels {
     } finally {
       if (abort) opening.removeEventListener("abort", abort);
       clearRequest();
+      device.requests.delete(id);
       if (stream) {
         device.streams.delete(stream);
         stream.destroy();
@@ -336,6 +480,28 @@ export class DeviceChannels {
 
   private acceptStream(request: Request, socket: WebSocket) {
     const stream = createWebSocketStream(socket, { highWaterMark: 64 * 1024 });
+    if (request.service) {
+      const write = stream._write.bind(stream);
+      stream._write = (chunk: Buffer, encoding, done) => {
+        const maxFrame = 64 * 1024;
+        if (chunk.length <= maxFrame) return write(chunk, encoding, done);
+        let offset = 0;
+        const next = (error?: Error | null) => {
+          if (error || offset === chunk.length) {
+            done(error);
+            return;
+          }
+          const frame = chunk.subarray(offset, offset + maxFrame);
+          offset += frame.length;
+          write(frame, encoding, next);
+        };
+        next();
+      };
+      socket.prependOnceListener("close", (code) => {
+        if (code !== 1000 && code !== 1005)
+          stream.destroy(new Error("Device service stream disconnected"));
+      });
+    }
     stream.on("error", () => {
       // Requests and relays observe the stream error through their own readers.
     });

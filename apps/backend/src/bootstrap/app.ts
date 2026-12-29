@@ -148,9 +148,12 @@ export function registerControllerRoutes(
     config.HITCHLET_OCI_CACHE_ORIGIN ?? null,
   );
   const defaultOrigin = config.HITCHLET_OCI_REGISTRY_ORIGIN;
-  if (defaultOrigin) {
+  if (defaultOrigin || runtime.devices.directDocker) {
     app.addHook("onReady", async () => {
-      if (!(await artifactSources.settings(defaultArtifactSourceId))) {
+      const configuredSource = await artifactSources.settings(
+        defaultArtifactSourceId,
+      );
+      if (defaultOrigin && !configuredSource) {
         await artifactSources.save(defaultArtifactSourceId, {
           origin: defaultOrigin,
           version: 0,

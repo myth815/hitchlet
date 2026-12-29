@@ -12,6 +12,7 @@ import {
 import type { WebSocket } from "ws";
 import type { DeviceChannels, DialDeviceStream } from "./channels.js";
 import {
+  DeviceServiceOpenSchema,
   DeviceWireMessageSchema,
   type DeviceTrustState,
 } from "@hitchlet/contracts/internal";
@@ -59,6 +60,19 @@ export function bindDeviceControl(
     } catch {
       socket.close(1008, "Invalid device message");
       return;
+    }
+    if (
+      enrollmentId &&
+      frame &&
+      typeof frame === "object" &&
+      "type" in frame &&
+      frame.type === "service.open"
+    ) {
+      const service = DeviceServiceOpenSchema.safeParse(frame);
+      if (service.success) {
+        channels.openServiceStream(enrollmentId, socket, service.data);
+        return;
+      }
     }
     if (peer.dialStream && enrollmentId) {
       const ready = DeviceStreamReadySchema.safeParse(frame);

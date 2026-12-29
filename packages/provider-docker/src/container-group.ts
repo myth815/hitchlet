@@ -198,10 +198,11 @@ export function groupContainerBody(
   environment?: Readonly<Record<string, string>>,
   toolRoot?: PreparedToolRoot,
   toolStartup?: Record<string, unknown>,
+  imageRef = plan.artifact.ref,
 ) {
   const gateway = name === "gateway";
   return {
-    Image: plan.artifact.ref,
+    Image: imageRef,
     Cmd: [],
     User: gateway ? "0" : "1000:1000",
     ...(environment === undefined
