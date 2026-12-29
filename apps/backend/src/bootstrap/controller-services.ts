@@ -90,9 +90,12 @@ export interface DeviceActions {
       id: string,
       kind: "machine" | "device",
     ): Promise<HostEnrollmentRecord | undefined>;
-    deviceInventory(
-      id: string,
-    ): Promise<ReturnType<typeof DeviceInventorySchema.parse> | undefined>;
+    deviceInventory(id: string): Promise<
+      | (ReturnType<typeof DeviceInventorySchema.parse> & {
+          hypervRoleObservedAtMs: number | null;
+        })
+      | undefined
+    >;
   };
   retirements: ConstructorParameters<typeof HostRetirementService>[0];
   deployments: EngineDeploymentStore;

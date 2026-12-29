@@ -576,6 +576,23 @@ it.each(
         );
         await sync([], "unobserved");
         expect(await phase()).toBe("awaiting_confirmation");
+        const engines = await app.inject({
+          url: "/v1/machines/" + machineId + "/engines",
+          headers,
+        });
+        expect(engines.statusCode).toBe(200);
+        expect(engines.json()).toMatchObject({
+          installOptions: [{ provider: "hyperv", hypervRole: "unobserved" }],
+          instances: [
+            {
+              provider: "hyperv",
+              state: "attached",
+              canAdopt: false,
+              nodes: [{ id: node, active: true }],
+            },
+          ],
+        });
+        expect(await list()).toEqual([{ ...listed, transport: "device" }]);
         const snapshot = () =>
           new SQLiteHostEnrollmentStore(storage).deviceInventory(machineId);
         expect((await snapshot())?.snapshot.backends).toContain("hyperv");

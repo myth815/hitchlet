@@ -6,6 +6,7 @@ import {
   DeviceVmEngineRetireResultSchema,
   VmEngineSetupDeviceReceiptSchema,
   type EngineInstallOption,
+  type DeviceHyperVRole,
   type HostInventorySnapshot,
   type PreparedVmRuntime,
   type VmEngineAssets,
@@ -14,6 +15,7 @@ import {
   type VmEngineSetupView,
 } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import { isNodeObservationFresh } from "@hitchlet/capacity";
 import type {
   EngineInventoryNode,
   RegisterInventoryNode,
@@ -74,6 +76,7 @@ export class VmEngineSetup {
     view: VmEngineSetupView,
     snapshot: HostInventorySnapshot | undefined,
     nodes: readonly EngineInventoryNode[],
+    hypervRoleObservedAtMs: number | null,
   ): {
     option?: EngineInstallOption;
     discovered: VmEngineSetupView["provider"];
@@ -92,8 +95,22 @@ export class VmEngineSetup {
           node.installed ||
           node.id === operation?.nodeId),
     );
+    let hypervRole: DeviceHyperVRole | undefined;
+    if (provider === "hyperv") {
+      hypervRole = "unobserved";
+      if (
+        snapshot?.os === "windows" &&
+        isNodeObservationFresh(hypervRoleObservedAtMs, this.now())
+      ) {
+        hypervRole = snapshot.backends.includes("hyperv")
+          ? "enabled"
+          : "disabled";
+      }
+    }
     const reported =
-      snapshot?.backends.includes(provider) &&
+      (hypervRole === undefined
+        ? snapshot?.backends.includes(provider)
+        : hypervRole === "enabled") &&
       !local.some((node) => node.retirement?.disposition === "removed");
     const installing =
       operation?.phase === "waiting_for_device" ||
@@ -105,6 +122,7 @@ export class VmEngineSetup {
         family: "vm",
         provider,
         name: provider === "hyperv" ? "Hyper-V" : "Tart",
+        ...(hypervRole ? { hypervRole } : {}),
         status: installing
           ? "installing"
           : attached || reported

@@ -1,3 +1,4 @@
+import { hypervRoleObservedAt } from "./device-inventory-sql.js";
 import { qualifyMachineSql } from "./host-power.js";
 import { randomUUID } from "node:crypto";
 import { StorageError, type Storage } from "../index.js";
@@ -154,9 +155,7 @@ const selectTopologyEngineEvidence = `SELECT n.id,c.current_revision_id AS revis
         AND json_type(r.evidence_json,'$.available')='true'
         AND json_extract(r.evidence_json,'$.nativeRuntimeNamespaceId')=ri.native_id
         AND EXISTS(SELECT 1 FROM json_each(e.snapshot_json,'$.backends') report WHERE report.value='hyperv')
-      THEN CASE WHEN json_type(e.snapshot_json,'$.hypervObservedAtMs') IS NOT NULL
-        THEN json_extract(e.snapshot_json,'$.hypervObservedAtMs')
-        ELSE json_extract(e.snapshot_json,'$.enginesObservedAtMs') END
+      THEN ${hypervRoleObservedAt("e.snapshot_json")}
     END AS engine_seen_at
   FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id
   LEFT JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind=n.backend_kind

@@ -121,7 +121,10 @@ export function registerDeviceChannelRoutes(
     reply.header("Cache-Control", "no-store");
     if (!inventory)
       return reply.code(404).send(apiError(request.id, "not_found", false));
-    return DeviceInventorySchema.parse(inventory);
+    return DeviceInventorySchema.parse({
+      snapshot: inventory.snapshot,
+      lastSeenAtMs: inventory.lastSeenAtMs,
+    });
   });
   app.post("/v1/machines/:id/device-docker", async (request, reply) => {
     const actor = await requireAdmin(request, true);

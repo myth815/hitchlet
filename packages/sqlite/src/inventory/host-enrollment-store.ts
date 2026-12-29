@@ -22,6 +22,8 @@ import {
   type HostEnrollmentRecord,
 } from "@hitchlet/inventory";
 import type { Storage } from "../index.js";
+import type { RunResult } from "../protocol.js";
+import { hypervRoleObservedAt } from "./device-inventory-sql.js";
 
 interface EnrollmentRow {
   id: string;
@@ -197,70 +199,66 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
   ): Promise<DeviceChannelState> {
     const row = await this.db.get<{
       machine_id: string;
-      admission: "enabled" | "disabled" | "draining";
-      retired_at_ms: number | null;
-      cleanup_pending: bigint;
       device_cut_boot_id: string | null;
       device_cut_at_ms: bigint | null;
       device_last_seen_at_ms: bigint | null;
     }>(
-      `SELECT m.id AS machine_id,m.admission,r.retired_at_ms,e.device_cut_boot_id,e.device_cut_at_ms,e.device_last_seen_at_ms,
-        EXISTS(SELECT 1 FROM allocations a WHERE a.machine_id=m.id AND a.cleanup_status<>'complete') AS cleanup_pending
-       FROM host_enrollments e JOIN machines m ON m.id=e.machine_id
-       LEFT JOIN host_retirements r ON r.enrollment_id=e.id
-       WHERE e.id=?`,
+      `SELECT machine_id,device_cut_boot_id,device_cut_at_ms,device_last_seen_at_ms
+       FROM host_enrollments WHERE id=? AND machine_id IS NOT NULL`,
       [enrollmentId],
     );
     if (!row) return { type: "denied" };
-    const archived = row.retired_at_ms !== null;
-    if (archived && row.cleanup_pending === 0n) return { type: "retired" };
-    // Compare against the previous authenticated report before publishing the new one.
-    // An observation gap breaks an idle interval, but does not invent another boot.
     const boot = host?.bootId ?? null;
     const presence = host?.presence ?? "unknown";
-    if (
-      !acceptsDeviceReport(
-        row.device_cut_at_ms === null ? null : Number(row.device_cut_at_ms),
-        row.device_cut_boot_id,
-        row.device_last_seen_at_ms === null
-          ? null
-          : Number(row.device_last_seen_at_ms),
-        now,
-        boot,
-        !!snapshot,
-      )
-    )
-      return { type: "denied" };
-    // A partial Windows report leaves existing role evidence and its clock intact.
-    // Complete legacy snapshots keep the original shared clock.
-    await this.db.batchTransaction([
-      ...(!archived
-        ? [
-            {
-              kind: "run" as const,
-              sql: `UPDATE machines SET observed_power='on',
+    const accepted = acceptsDeviceReport(
+      row.device_cut_at_ms === null ? null : Number(row.device_cut_at_ms),
+      row.device_cut_boot_id,
+      row.device_last_seen_at_ms === null
+        ? null
+        : Number(row.device_last_seen_at_ms),
+      now,
+      boot,
+      !!snapshot,
+    );
+    const reportFence = `id=? AND machine_id=? AND device_cut_at_ms IS ?
+      AND (device_last_seen_at_ms IS NULL OR device_last_seen_at_ms<=?) AND ?`;
+    const reportParams = [
+      enrollmentId,
+      row.machine_id,
+      row.device_cut_at_ms,
+      now,
+      Number(accepted),
+    ];
+    const archived = `EXISTS(SELECT 1 FROM host_retirements r
+      WHERE r.enrollment_id=host_enrollments.id AND r.retired_at_ms IS NOT NULL)`;
+    // Read retirement and admission under the same write lock as the observation.
+    // An archived enrollment can report cleanup presence while its inventory stays historical.
+    const [, report, reply] = await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `UPDATE machines SET observed_power='on',
        energy_idle_since_ms=CASE WHEN (usage_mode='shared' AND ?<>'absent') OR EXISTS(
           SELECT 1 FROM host_enrollments WHERE id=? AND
            (device_boot_id IS NOT ? OR device_last_seen_at_ms IS NULL OR device_last_seen_at_ms<=?))
           THEN NULL ELSE energy_idle_since_ms END,
        power_lifecycle=CASE WHEN power_lifecycle IN ('off_expected','off_confirmed','unknown') THEN 'idle' ELSE power_lifecycle END,
        power_stop_reason=CASE WHEN power_lifecycle IN ('off_expected','off_confirmed','unknown') THEN NULL ELSE power_stop_reason END
-       WHERE id=? AND power_review_id IS NULL AND NOT EXISTS(SELECT 1 FROM host_retirements WHERE machine_id=machines.id AND retired_at_ms IS NOT NULL)`,
-              params: [
-                presence,
-                enrollmentId,
-                boot,
-                now - deviceSyncTimeoutMs,
-                row.machine_id,
-              ],
-            },
-          ]
-        : []),
+       WHERE id=(SELECT machine_id FROM host_enrollments WHERE ${reportFence})
+        AND power_review_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.machine_id=machines.id AND r.retired_at_ms IS NOT NULL)`,
+        params: [
+          presence,
+          enrollmentId,
+          boot,
+          now - deviceSyncTimeoutMs,
+          ...reportParams,
+        ],
+      },
       {
         kind: "run",
         sql: `UPDATE host_enrollments SET device_last_seen_at_ms=?,
         device_boot_seen_at_ms=CASE WHEN ? IS NULL THEN NULL WHEN device_boot_id=? THEN device_boot_seen_at_ms ELSE ? END,
-        device_boot_id=?,device_presence=?,snapshot_json=(
+        device_boot_id=?,device_presence=?,snapshot_json=CASE WHEN ${archived} THEN snapshot_json ELSE (
           SELECT CASE
             WHEN role IS NULL OR json_extract(next_snapshot,'$.os') IS NOT 'windows'
               THEN next_snapshot
@@ -275,15 +273,14 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
               )),
               '$.hypervObservedAtMs',CASE
                 WHEN role IN ('enabled','disabled') THEN ?
-                WHEN json_type(snapshot_json,'$.hypervObservedAtMs') IS NOT NULL
-                  THEN json_extract(snapshot_json,'$.hypervObservedAtMs')
-                ELSE json_extract(snapshot_json,'$.enginesObservedAtMs')
+                ELSE ${hypervRoleObservedAt("snapshot_json")}
               END)
             END
           FROM (SELECT COALESCE(json_patch(snapshot_json,?),?,snapshot_json) AS next_snapshot, ? AS role)
-        )
-        WHERE id=? AND machine_id=? AND device_cut_at_ms IS ?
-          AND (device_last_seen_at_ms IS NULL OR device_last_seen_at_ms<=?)`,
+        ) END
+        WHERE ${reportFence} AND (NOT ${archived} OR EXISTS(
+          SELECT 1 FROM allocations a WHERE a.machine_id=host_enrollments.machine_id AND a.cleanup_status<>'complete'
+        ))`,
         params: [
           now,
           boot,
@@ -292,7 +289,7 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
           boot,
           presence,
           now,
-          !archived && engines
+          engines
             ? JSON.stringify({
                 ...engines,
                 dockerEngines: engines.dockerEngines ?? [],
@@ -300,23 +297,40 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
                 hypervObservedAtMs: null,
               })
             : null,
-          !archived && snapshot
+          snapshot
             ? JSON.stringify({ ...snapshot, enginesObservedAtMs: now })
             : null,
-          archived ? null : (hypervRole ?? null),
-          enrollmentId,
-          row.machine_id,
-          row.device_cut_at_ms,
-          now,
+          hypervRole ?? null,
+          ...reportParams,
         ],
-        expectChanges: 1,
+      },
+      {
+        kind: "get",
+        sql: `SELECT m.id AS machine_id,m.admission,r.retired_at_ms,
+          EXISTS(SELECT 1 FROM allocations a WHERE a.machine_id=m.id AND a.cleanup_status<>'complete') AS cleanup_pending
+         FROM host_enrollments e JOIN machines m ON m.id=e.machine_id
+         LEFT JOIN host_retirements r ON r.enrollment_id=e.id
+         WHERE e.id=?`,
+        params: [enrollmentId],
       },
     ]);
+    const state = reply as
+      | {
+          machine_id: string;
+          admission: "enabled" | "disabled" | "draining";
+          retired_at_ms: bigint | null;
+          cleanup_pending: bigint;
+        }
+      | undefined;
+    if (!state) return { type: "denied" };
+    const retired = state.retired_at_ms !== null;
+    if (retired && state.cleanup_pending === 0n) return { type: "retired" };
+    if ((report as RunResult).changes === 0n) return { type: "denied" };
     return {
       type: "state",
-      machineId: row.machine_id,
-      admission: archived ? "disabled" : row.admission,
-      ...(archived ? { cleanupOnly: true } : {}),
+      machineId: state.machine_id,
+      admission: retired ? "disabled" : state.admission,
+      ...(retired ? { cleanupOnly: true } : {}),
     };
   }
 
@@ -383,9 +397,11 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
   public async deviceInventory(machineId: string) {
     const row = await this.db.get<{
       snapshot_json: string;
-      device_last_seen_at_ms: number;
+      device_last_seen_at_ms: bigint;
+      hyperv_role_observed_at_ms: bigint | null;
     }>(
-      `SELECT json_remove(snapshot_json,'$.enginesObservedAtMs','$.hypervObservedAtMs') AS snapshot_json,device_last_seen_at_ms
+      `SELECT json_remove(snapshot_json,'$.enginesObservedAtMs','$.hypervObservedAtMs') AS snapshot_json,
+        device_last_seen_at_ms,${hypervRoleObservedAt("snapshot_json")} AS hyperv_role_observed_at_ms
        FROM host_enrollments WHERE machine_id=? AND device_credential_hash IS NOT NULL AND device_last_seen_at_ms IS NOT NULL`,
       [machineId],
     );
@@ -395,6 +411,10 @@ export class SQLiteHostEnrollmentStore implements HostEnrollmentFinder {
             JSON.parse(row.snapshot_json),
           ),
           lastSeenAtMs: Number(row.device_last_seen_at_ms),
+          hypervRoleObservedAtMs:
+            row.hyperv_role_observed_at_ms === null
+              ? null
+              : Number(row.hyperv_role_observed_at_ms),
         }
       : undefined;
   }

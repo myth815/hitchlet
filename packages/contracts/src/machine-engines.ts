@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DeviceHyperVRoleSchema } from "./host-enrollment.js";
 import { EngineStorageRevisionSchema } from "./engine-storage.js";
 import { EngineDeploymentReceiptSchema } from "./engine-deployment.js";
 import { EngineRetirementSchema } from "./engine-retirement.js";
@@ -19,6 +20,8 @@ export const EngineInstallOptionSchema = z.object({
   provider,
   name: z.string(),
   status: z.enum(["available", "installed", "installing"]),
+  // Explicit role evidence is separate from whether the installer is available.
+  hypervRole: DeviceHyperVRoleSchema.optional(),
 });
 
 export const MachineEnginesSchema = z.object({

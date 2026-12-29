@@ -137,7 +137,12 @@ export function registerEngineServices(
       !enrollment.retirement &&
       deviceChannels.commandState(enrollment.id, ["docker.open"]) === "ready";
     const snapshot = inventory?.snapshot;
-    const vmInstallation = vmEngineSetup.installation(vm, snapshot, nodes);
+    const vmInstallation = vmEngineSetup.installation(
+      vm,
+      snapshot,
+      nodes,
+      inventory?.hypervRoleObservedAtMs ?? null,
+    );
     const installers = [
       {
         option: deviceDockerChannels.installOption(docker, snapshot, nodes),
