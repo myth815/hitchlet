@@ -100,7 +100,9 @@ export function MachineEnginesPanel({
   const installOptions =
     view?.installOptions.filter(
       (option) =>
-        option.family === family && (family === "docker" || allowVmSetup),
+        option.family === family &&
+        (family === "docker" ||
+          (allowVmSetup && option.status !== "installing")),
     ) ?? [];
   const dockerOperation = family === "docker" ? view?.docker.operation : null;
   const vmOperation = family === "vm" ? view?.vm.operation : null;
@@ -408,7 +410,7 @@ export function MachineEnginesPanel({
               );
             })}
           </ul>
-        ) : view && vmOperation?.phase !== "restart_required" ? (
+        ) : view && !installing && vmOperation?.phase !== "restart_required" ? (
           <p className="muted">
             {family === "docker" && !installOptions.length
               ? "未发现 Docker Engine，当前设备暂无可用的 Docker 安装方案。"

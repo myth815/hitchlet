@@ -129,7 +129,8 @@ export class VmEngineSetup {
             ? "installed"
             : "available",
       },
-      discovered: reported && !attached ? provider : null,
+      // Windows can report the role before its installation finishes rebooting.
+      discovered: reported && !attached && !installing ? provider : null,
     };
   }
 

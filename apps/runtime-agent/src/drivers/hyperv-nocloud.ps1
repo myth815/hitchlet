@@ -3,7 +3,11 @@ function New-LinuxVm([string]$source) {
  $disk=Join-Path $directory 'root.vhdx'
  Copy-Item -LiteralPath $source -Destination $disk -ErrorAction Stop
  (Get-Item -LiteralPath $disk).IsReadOnly=$false
- $vm=New-VM -Name ('hitchlet-'+(Split-Path -Leaf $directory)) -Generation 2 -Path (Join-Path $directory 'vm') -VHDPath $disk -SwitchName $r.spec.switchName -MemoryStartupBytes ([int64]$r.spec.resources.memoryMiB*1MB) -ErrorAction Stop
+ # New-VM appends the display name to -Path. Keep the full owner in the
+ # allocation directory and marker without repeating it in the VMMS path.
+ $leaf=Split-Path -Leaf $directory
+ $name='hitchlet-'+$leaf.Substring(0,[Math]::Min(16,$leaf.Length))
+ $vm=New-VM -Name $name -Generation 2 -Path (Join-Path $directory 'vm') -VHDPath $disk -SwitchName $r.spec.switchName -MemoryStartupBytes ([int64]$r.spec.resources.memoryMiB*1MB) -ErrorAction Stop
  $r.vmId=$vm.Id.ToString()
  Write-Marker 'registering' $r.vmId
  Set-VM -VM $vm -Notes $r.owner -AutomaticStartAction Nothing -AutomaticCheckpointsEnabled $false -SnapshotFileLocation (Join-Path $directory 'checkpoints') -SmartPagingFilePath (Join-Path $directory 'paging') -ErrorAction Stop
@@ -67,14 +71,21 @@ public static class NoCloudMedia {
    $image=New-Object -ComObject IMAPI2FS.MsftFileSystemImage
    $image.FileSystemsToCreate=3
    $image.VolumeName='CIDATA'
-   $image.Root.AddTree($files,$false)
+   # The source files stay in our private staging tree until the ISO is
+   # written. IMAPI must not keep a second, open copy of the guest key.
+   $image.StageFiles=$false
+   $root=$image.Root
+   $root.AddTree($files,$false)
    $result=$image.CreateResultImage()
    $tmp=Join-Path $staging 'seed.iso'
-   [NoCloudMedia]::Write($result.ImageStream,$tmp)
+   $stream=$result.ImageStream
+   [NoCloudMedia]::Write($stream,$tmp)
    Move-Item -LiteralPath $tmp -Destination $media -ErrorAction Stop
    [IO.File]::WriteAllText($proof,$public,$utf8)
   } finally {
+   if($stream){$null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($stream)}
    if($result){$null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($result)}
+   if($root){$null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($root)}
    if($image){$null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($image)}
    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction Stop
   }

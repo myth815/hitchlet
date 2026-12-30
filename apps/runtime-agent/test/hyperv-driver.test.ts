@@ -1550,6 +1550,48 @@ it("console input shares allocation ordering with cleanup and cannot run after d
     }),
   ).rejects.toThrow("not accessible");
 });
+it("keeps the Linux VMMS configuration path short while retaining full allocation ownership", async (context) => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "hitchlet-linux-vm-")),
+  );
+  roots.push(root);
+  const harness = String.raw`
+. $env:FIXTURE_NOCLOUD
+$directory=Join-Path $env:FIXTURE_ROOT ('a'*64)
+$null=New-Item -ItemType Directory -Path $directory
+$source=Join-Path $env:FIXTURE_ROOT 'source.vhdx'
+[IO.File]::WriteAllText($source,'source')
+$r=[pscustomobject]@{owner='hitchlet/v1/full-owner';vmId=$null;spec=@{switchName='isolated';resources=@{memoryMiB=2048}}}
+function New-VM($Name,$Generation,$Path,$VHDPath,$SwitchName,$MemoryStartupBytes){
+  $config=Join-Path (Join-Path $Path $Name) 'Virtual Machines'
+  $length=135+($config.Length-$directory.Length)+1+41
+  if($length -ge 260){throw 'VMMS configuration path exceeds MAX_PATH'}
+  [pscustomobject]@{Id=[Guid]::NewGuid();Name=$Name;Disk=$VHDPath;Owner=$null}
+}
+function Write-Marker($Phase,$Id){}
+function Set-VM($VM,$Notes,$AutomaticStartAction,$AutomaticCheckpointsEnabled,$SnapshotFileLocation,$SmartPagingFilePath){$VM.Owner=$Notes}
+$vm=New-LinuxVm $source
+if($vm.Owner -ne $r.owner -or $r.vmId -ne $vm.Id -or $vm.Disk -ne (Join-Path $directory 'root.vhdx')){throw 'wrong owner'}
+`;
+  const result = spawnSync(
+    windowsPowerShell(),
+    ["-NoProfile", "-NonInteractive", "-Command", harness],
+    {
+      env: {
+        ...process.env,
+        FIXTURE_ROOT: root,
+        FIXTURE_NOCLOUD: fileURLToPath(
+          new URL("../src/drivers/hyperv-nocloud.ps1", import.meta.url),
+        ),
+      },
+      encoding: "utf8",
+      timeout: 10000,
+    },
+  );
+  if (result.error?.code === "ENOENT") context.skip();
+  expect(result.status, result.stderr).toBe(0);
+});
+
 it("the shipped PowerShell native dispatcher admits console before any VM lookup", async () => {
   const source = await readFile(
     new URL("../src/drivers/hyperv-local.ps1", import.meta.url),

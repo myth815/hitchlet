@@ -20,7 +20,16 @@ it("requires the administrator to choose when to restart a shared Hyper-V host",
   });
   const inventory = client.admin.inventory;
   vi.spyOn(inventory, "machineEngines").mockResolvedValue({
-    installOptions: [],
+    installOptions: [
+      {
+        id: "hyperv:native",
+        family: "vm",
+        provider: "hyperv",
+        name: "Hyper-V",
+        status: "installing",
+        hypervRole: "enabled",
+      },
+    ],
     instances: [],
     docker: { operation: null },
     vm: {
@@ -59,6 +68,8 @@ it("requires the administrator to choose when to restart a shared Hyper-V host",
       ),
     );
     expect(host.textContent).toContain("等待重启可用");
+    expect(host.textContent).not.toContain("安装引擎");
+    expect(host.textContent).not.toContain("未接管");
     await act(async () =>
       host.querySelector<HTMLInputElement>('input[value="docker"]')!.click(),
     );

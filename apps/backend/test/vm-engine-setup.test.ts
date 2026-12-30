@@ -400,6 +400,28 @@ it.each([
         id: installation?.id,
         phase: "restart_required",
       });
+      if (scenario === "shared") {
+        const inventory = await hosts.deviceInventory(machine);
+        const role = { state: "enabled" as const, observedAtMs: now };
+        const view = await setup.read(machine);
+        expect(
+          setup.installation(view, inventory?.snapshot, [], role),
+        ).toMatchObject({
+          option: { status: "installing" },
+          discovered: null,
+        });
+        expect(
+          setup.installation(
+            { ...view, operation: null },
+            inventory?.snapshot,
+            [],
+            role,
+          ).discovered,
+        ).toBe("hyperv");
+        expect(await setup.start(machine, users.adminId)).toEqual(
+          view.operation,
+        );
+      }
       const reconnect = () =>
         hosts.syncDevice(enrollmentId, ++now, undefined, {
           bootId: randomUUID(),
