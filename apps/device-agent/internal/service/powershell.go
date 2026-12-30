@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -20,7 +21,11 @@ var powerShellSHA256 = map[string]string{
 	"arm64": "ae726960c8259f5423cae95a2043c45550320077f4f24df5d75affc5f4d1e268",
 }
 
-func powerShellPath(directory string) string {
+func managedPowerShell(directory string) string {
+	return filepath.Join(directory, "tools", "powershell-7.6.11", "pwsh.exe")
+}
+
+func findPowerShell(directory string) string {
 	programFiles := os.Getenv("ProgramFiles")
 	if programFiles == "" {
 		programFiles = "C:\\Program Files"
@@ -28,17 +33,38 @@ func powerShellPath(directory string) string {
 	for _, path := range []string{
 		os.Getenv("HITCHLET_PWSH_PATH"),
 		filepath.Join(programFiles, "PowerShell", "7", "pwsh.exe"),
+		managedPowerShell(directory),
 	} {
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		major, err := CommandOutput(ctx, path, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.Major")
+		cancel()
+		if err == nil && major == "7" {
 			return path
 		}
 	}
-	return filepath.Join(directory, "tools", "powershell-7.6.11", "pwsh.exe")
+	return ""
 }
 
-func hasPowerShell(directory string) bool {
-	info, err := os.Stat(powerShellPath(directory))
-	return err == nil && info.Mode().IsRegular()
+func savePowerShell(directory, path string) error {
+	return WriteInstalledFile(filepath.Join(directory, "tools", "powershell.path"), 0600, func(dst io.Writer) error {
+		_, err := io.WriteString(dst, path)
+		return err
+	})
+}
+
+func selectedPowerShell(directory string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(directory, "tools", "powershell.path"))
+	if err != nil {
+		return "", err
+	}
+	path := string(data)
+	if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+		return "", errors.New("invalid device PowerShell path")
+	}
+	return path, nil
 }
 
 func preparePowerShell(directory, origin string) error {
@@ -74,10 +100,7 @@ func preparePowerShell(directory, origin string) error {
 }
 
 func installPowerShell(ctx context.Context, directory string, source io.Reader, digest string) error {
-	if hasPowerShell(directory) {
-		return nil
-	}
-	target := filepath.Dir(powerShellPath(directory))
+	target := filepath.Dir(managedPowerShell(directory))
 	parent := filepath.Dir(target)
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return err
@@ -134,5 +157,18 @@ func installPowerShell(ctx context.Context, directory string, source io.Reader, 
 	if version != "7.6.11" {
 		return errors.New("unexpected PowerShell release")
 	}
-	return os.Rename(contents, target)
+	// Only replace the device-owned cache, after the new executable has run.
+	// The existing installation and administrator-selected paths are read-only.
+	previous := filepath.Join(stage, "previous")
+	err = os.Rename(target, previous)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.Rename(contents, target)
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(contents, target); err != nil {
+		return errors.Join(err, os.Rename(previous, target))
+	}
+	return nil
 }

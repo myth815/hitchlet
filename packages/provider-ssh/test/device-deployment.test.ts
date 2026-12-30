@@ -22,16 +22,32 @@ it.each([
     home: "/home/Build User",
     windowsHome: "C:/cygwin64/home/Build User",
     powerShell: true,
+    architecture: "amd64",
   },
   {
     system: "",
     home: "/C:/Users/Build User",
     windowsHome: "C:/Users/Build User",
     powerShell: false,
+    architecture: "amd64",
+  },
+  {
+    system: "CYGWIN_NT-10.0-26100 x86_64",
+    home: "/home/Build User",
+    windowsHome: "C:/cygwin64/home/Build User",
+    powerShell: true,
+    architecture: "arm64",
+  },
+  {
+    system: "",
+    home: "/C:/Users/Build User",
+    windowsHome: "C:/Users/Build User",
+    powerShell: true,
+    architecture: "arm64",
   },
 ])(
-  "installs from the Windows path and removes the SFTP upload for $home",
-  async ({ system, home, windowsHome, powerShell }) => {
+  "installs from the Windows path for $home on $architecture with runtime=$powerShell",
+  async ({ system, home, windowsHome, powerShell, architecture }) => {
     const folder = await mkdtemp(join(tmpdir(), "hitchlet-ssh-"));
     onTestFinished(() => rm(folder, { recursive: true, force: true }));
     const local = join(folder, "hitchlet.exe");
@@ -73,7 +89,14 @@ it.each([
             output: uploaded.replace(home, windowsHome) + "\r\n",
           };
         }
-        if (!exchange) return { code: 0, output: "Windows AMD64\r\n" };
+        if (!exchange) {
+          expect(program).toContain("if defined PROCESSOR_ARCHITEW6432");
+          expect(program).toContain("%PROCESSOR_ARCHITECTURE%");
+          return {
+            code: 0,
+            output: "Windows " + architecture.toUpperCase() + "\r\n",
+          };
+        }
         commands.push(program);
         expect(JSON.parse(input!).args).toContain("生产机 & Test");
         await exchange(
@@ -87,6 +110,7 @@ it.each([
         return { code: 0, output: "" };
       },
     );
+    const executable = vi.fn(() => local);
     const result = await deployDevice(
       {
         host: "127.0.0.1",
@@ -97,7 +121,7 @@ it.each([
         auth: { type: "password", password: "fixture" },
       },
       installId,
-      () => local,
+      executable,
       true,
       async (request) => {
         expect(request).not.toHaveProperty("powerShell");
@@ -112,6 +136,7 @@ it.each([
       },
     );
     expect(result).toMatchObject({ status: "installed", identity });
+    expect(executable).toHaveBeenCalledWith("windows", architecture);
     expect(uploaded).toMatch(/\/\.hitchlet-[\da-f-]+\.exe$/u);
     expect(commands.slice(0, -1)).toEqual(
       system ? ["cygpath -am -- '" + uploaded + "'"] : [],

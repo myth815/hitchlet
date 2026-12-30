@@ -134,7 +134,11 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if cfg.Controller != controllerAddress || cfg.InstallationID != *owner || cfg.InsecureWS != *insecureWS {
 		return errors.New("this installation already belongs to a different Controller")
 	}
-	needsPowerShell := runtime.GOOS == "windows" && !hasPowerShell(directory)
+	var interpreter string
+	if runtime.GOOS == "windows" {
+		interpreter = findPowerShell(directory)
+	}
+	needsPowerShell := runtime.GOOS == "windows" && interpreter == ""
 	// Failed first-time preparation must not leave a device bound to this
 	// Controller. A reinstall retains the previously installed identity.
 	if needsPowerShell && created {
@@ -167,6 +171,12 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if needsPowerShell {
 		if err := preparePowerShell(directory, controllerAddress); err != nil {
 			return fmt.Errorf("prepare PowerShell 7: %w", err)
+		}
+		interpreter = managedPowerShell(directory)
+	}
+	if runtime.GOOS == "windows" {
+		if err := savePowerShell(directory, interpreter); err != nil {
+			return err
 		}
 		needsPowerShell = false
 	}

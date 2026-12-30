@@ -29,10 +29,10 @@ async function identify(client: Client) {
         : "windows";
   const cygwin = unix.code === 0 && system?.startsWith("CYGWIN_NT-") === true;
   let cpu = arch;
-  if (platform === "windows" && !cygwin) {
+  if (platform === "windows") {
     const result = await command(
       client,
-      'cmd.exe /d /c "echo Windows %PROCESSOR_ARCHITECTURE%"',
+      'cmd.exe /d /c "if defined PROCESSOR_ARCHITEW6432 (echo Windows %PROCESSOR_ARCHITEW6432%) else (echo Windows %PROCESSOR_ARCHITECTURE%)"',
     );
     const [os, architecture] = result.output.trim().split(/\s+/);
     if (result.code !== 0 || os !== "Windows")
