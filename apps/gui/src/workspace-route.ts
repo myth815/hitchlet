@@ -21,6 +21,7 @@ export interface WorkspaceRoute {
   readonly href: string;
   readonly page: "environments" | "tickets" | "sources" | "remote";
   readonly isHome: boolean;
+  readonly networkId: string | null;
   readonly id: string | null;
   readonly view: string | null;
   readonly remoteTarget: string | null;
@@ -45,6 +46,8 @@ export function workspaceRoute(
 ): WorkspaceRoute {
   const [, base, rawId] = location.pathname.split("/");
   const params = new URLSearchParams(location.search);
+  const ids = params.getAll("networkId");
+  const networkId = ids.length > 1 ? "" : (ids[0] ?? null);
   const show = params.get("show");
   const connect = base === "remote" ? params.get("connect") : null;
   const kind = params.get("kind");
@@ -62,9 +65,10 @@ export function workspaceRoute(
       base === "tickets" || base === "sources" || base === "remote"
         ? base
         : "environments",
-    isHome: location.pathname === "/",
+    isHome: location.pathname === "/" && networkId === null,
+    networkId,
     id,
-    view: params.get("view"),
+    view: networkId !== null && !id ? "acquire" : params.get("view"),
     remoteTarget: base === "remote" ? params.get("target") : null,
     remoteProtocol: base === "remote" ? params.get("protocol") : null,
     remoteDesktop:

@@ -29,19 +29,27 @@ export class ManagedNetworks {
 
   async select(
     consumerId: string,
-    selection: ManagedNetworkSelection,
-  ): Promise<NetworkAdmission> {
-    const access = await this.gateway?.authorize(consumerId);
-    if (!access || !this.gateway)
-      throw new ApplicationError("environment_unsupported");
+    selection?: ManagedNetworkSelection,
+  ): Promise<NetworkAdmission | undefined> {
+    const access = await this.gateway?.authorize(
+      consumerId,
+      selection === undefined,
+    );
+    if (!access || !this.gateway) {
+      if (selection) throw new ApplicationError("environment_unsupported");
+      return undefined;
+    }
     const nodeIds = this.gateway.nodes(access);
-    if (selection.mode === "new")
+    if (!selection || selection.mode === "new")
       return {
         networkId: randomUUID(),
         ownerId: consumerId,
         access,
         nodeIds,
-        create: { name: selection.name, lifetime: selection.lifetime },
+        create: {
+          name: selection?.name ?? "Workspace",
+          lifetime: selection?.lifetime ?? "while_in_use",
+        },
       };
     const previous = await this.store.get(selection.networkId, consumerId);
     if (!previous || previous.state !== "open")
@@ -111,7 +119,8 @@ export class ManagedNetworks {
   async close(consumerId: string, id: string): Promise<void> {
     await this.exclusive(id, async () => {
       const network = await this.store.get(id, consumerId);
-      if (!network) throw new ApplicationError("not_found");
+      if (!network || network.ownerId !== consumerId)
+        throw new ApplicationError("not_found");
       if (network.state === "closed") return;
       if (!(await this.store.beginClose(id, consumerId)))
         throw new ApplicationError("conflict");

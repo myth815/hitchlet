@@ -58,16 +58,46 @@ export interface AdmissionPreparationOptions
     readonly selectWorkspace?: (consumerId: string, selection: WorkspaceSelection) => Promise<WorkspaceAdmission>;
     /**
      * Resolves a managed network the authenticated consumer may use.
-     * @param consumerId - Network owner.
-     * @param selection - Create or join intent.
+     * @param consumerId - Authenticated applicant.
+     * @param selection - Explicit choice or automatic allocation when supported.
      * @returns The access and node scope used in the single Ticket commitment.
      */
-    readonly selectManagedNetwork?: (consumerId: string, selection: ManagedNetworkSelection) => Promise<NetworkAdmission>;
+    readonly selectManagedNetwork?: (consumerId: string, selection?: ManagedNetworkSelection) => Promise<NetworkAdmission | undefined>;
 
     /** Optional installation ceiling for waiting in the queue. */
     readonly queueTimeoutSeconds?: number;
     /** Optional installation ceiling for preparing an environment. */
     readonly provisioningTimeoutSeconds?: number;
+}
+
+/** Automatic membership must not remove otherwise eligible placements. */
+export interface NetworkIntent
+{
+    /** Gateway and identity shared across candidate assessments. */
+    readonly plan: NetworkAdmission;
+    /** An explicit choice must never fall back to a plain profile. */
+    readonly required: boolean;
+}
+
+/**
+ * Resolve one network intent per application, before evaluating placements.
+ * @param options - Installed admission capabilities.
+ * @param consumerId - Authenticated applicant.
+ * @param selection - Optional project choice.
+ * @returns Frozen gateway scope, absent on installations without managed networking.
+ */
+export async function selectNetwork(
+    options: AdmissionPreparationOptions,
+    consumerId: string,
+    selection?: ManagedNetworkSelection,
+): Promise<NetworkIntent | undefined>
+{
+    const network: NetworkAdmission | undefined = await options.selectManagedNetwork?.(consumerId, selection);
+    if (selection && !network)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
+    return network ? { plan: network, required: selection !== undefined } : undefined;
 }
 
 /** Authorized network policy facts frozen into the accepted snapshot. */
@@ -97,7 +127,7 @@ interface FreezeNetworkInput
  * @param facts - Current authorization and inventory facts.
  * @param options - Policy defaults and identity sources.
  * @param platform - Platform selected for an environment preference, when present.
- * @param managedNetwork - Optional authenticated network membership to reserve.
+ * @param intent - Authenticated network choice and applicability.
  * @param workspace - Optional owned work disk to reserve.
  * @returns The prepared application snapshot for atomic persistence.
  */
@@ -107,7 +137,7 @@ export async function prepareAdmission(
     facts: AdmissionFactsPort,
     options: AdmissionPreparationOptions,
     platform?: Pick<EnvironmentChoice, "kind" | "os">,
-    managedNetwork?: NetworkAdmission,
+    intent?: NetworkIntent,
     workspace?: WorkspaceAdmission,
 ): Promise<PreparedAdmission>
 {
@@ -176,9 +206,15 @@ export async function prepareAdmission(
         nodeIds,
         platform,
     );
-    const authorizedNodes: string[] = uniqueDirectoryValues(directory, "nodeId");
+    const authorizedNodes: string[] = uniqueDirectoryValues(directory, "nodeId").filter(
+        (id: string): boolean => !intent?.required || intent.plan.nodeIds.includes(id),
+    );
     if (!authorizedNodes.length)
     {
+        if (intent?.required)
+        {
+            throw new ApplicationError("environment_unsupported");
+        }
         throw new RangeError("No authorized node can run this image version");
     }
     const explicitPolicy: string | undefined =
@@ -224,6 +260,10 @@ export async function prepareAdmission(
         }
         throw error;
     }
+    const managedNetwork: NetworkAdmission | undefined = intent &&
+        (intent.required || normalized.allowedNodeIds?.every((id: string): boolean => intent.plan.nodeIds.includes(id)))
+        ? intent.plan
+        : undefined;
     const contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse> = AcceptedAcquireRequestSchema.parse({
         ...normalized,
         ...(managedNetwork ? { managedNetwork: { networkId: managedNetwork.networkId } } : {}),

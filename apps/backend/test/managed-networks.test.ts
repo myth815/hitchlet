@@ -5,7 +5,8 @@ import { randomUUID } from "node:crypto";
 import { afterEach, expect, it } from "vitest";
 import { openStorage } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
-import { fixtureSeedLogto } from "./fixtures/logto.js";
+import { roleScopes } from "@hitchlet/access";
+import { fixtureServiceConsumer, fixtureSeedLogto } from "./fixtures/logto.js";
 import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import { HitchletClient } from "@hitchlet/sdk";
@@ -102,7 +103,7 @@ class AddressedSimulator extends PersistentSimulator {
   }
 }
 
-async function scenario() {
+async function scenario(covered = true, automaticProjects = true) {
   const root = await mkdtemp(join(tmpdir(), "hitchlet-networks-"));
   teardown.push(() => rm(root, { recursive: true, force: true }));
   const storage = await openStorage(join(root, "ledger"));
@@ -112,6 +113,16 @@ async function scenario() {
     root,
     await initializeSimulatorLedger(storage),
   );
+  const peerId = await fixtureServiceConsumer(storage, seeded.consumerId);
+  await seeded.logto.writeMachines({
+    administrator: {
+      consumerId: seeded.serviceAdminId,
+      scopes: roleScopes("admin"),
+    },
+    consumer: { consumerId: seeded.consumerId, scopes: roleScopes("consumer") },
+    peer: { consumerId: peerId, scopes: roleScopes("consumer") },
+  });
+  const peer = await seeded.logto.token("peer");
   const installed = await storage.get<{ installation_id: string }>(
     "SELECT installation_id FROM installations",
   );
@@ -123,9 +134,10 @@ async function scenario() {
       managementOrigin: "https://fixture.invalid",
       gatewayId: randomUUID(),
       routingPeerId: "routing",
+      automaticProjects,
       tokenFile: "unused-in-test",
-      consumers: { [seeded.consumerId]: "owner" },
-      nodes: { [node!.id]: ["172.29.88.0/24"] },
+      consumers: { [seeded.consumerId]: "owner", [peerId]: "owner" },
+      nodes: { [covered ? node!.id : randomUUID()]: ["172.29.88.0/24"] },
     },
     async () => "test-only",
     store.claimEffect.bind(store),
@@ -203,6 +215,10 @@ async function scenario() {
     request(consumer, "PATCH", "/v1/tickets/" + id, { desiredState: "closed" });
   return {
     api,
+    storage,
+    peer,
+    peerId,
+    nodeId: node!.id,
     store,
     client,
     request,
@@ -381,6 +397,236 @@ it("keeps a persistent network available after a never-provisioned member return
   });
   const ordinary = await s.request(s.consumer, "POST", "/v1/tickets", linux);
   expect(ordinary.statusCode, ordinary.body).toBe(202);
-  expect(await s.store.member(ordinary.json().ticket.id)).toBeUndefined();
+  expect(
+    (await s.store.member(ordinary.json().ticket.id))?.network,
+  ).toMatchObject({ lifetime: "while_in_use", shareable: true });
+  expect(
+    (await s.store.member(ordinary.json().ticket.id))?.network.id,
+  ).not.toBe(networkId);
   expect(s.api.posts).toEqual([]);
 });
+
+async function additionalProfile(s: Awaited<ReturnType<typeof scenario>>) {
+  const profile = randomUUID(),
+    revision = randomUUID();
+  await s.storage.batchTransaction([
+    {
+      kind: "run",
+      sql: "INSERT INTO network_profiles(id,name,created_at_ms) VALUES(?,?,?)",
+      params: [profile, "Z other", Date.now()],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO network_profile_revisions(id,profile_id,revision,policy_json,created_at_ms) SELECT ?,?,1,policy_json,? FROM network_profile_revisions WHERE profile_id=?",
+      params: [revision, profile, Date.now(), s.seeded.networkProfileId],
+      expectChanges: 1,
+    },
+    {
+      kind: "run",
+      sql: "UPDATE network_profiles SET current_revision_id=? WHERE id=?",
+      params: [revision, profile],
+    },
+    {
+      kind: "run",
+      sql: "UPDATE consumers SET authorization_json=json_insert(authorization_json,'$.networkProfileIds[#]',?),version=version+1 WHERE id=?",
+      params: [profile, s.peerId],
+      expectChanges: 1,
+    },
+  ]);
+  return { profile, revision };
+}
+
+it.each(["exact", "environment"])(
+  "reserves %s with a non-default profile for another Consumer without transferring ticket rights",
+  async (mode) => {
+    const s = await scenario();
+    const { profile, revision } = await additionalProfile(s);
+    const first = await s.client.tickets.acquire(linux);
+    const id = first.ticket.id;
+    const networkId = (await s.store.member(id))!.network.id;
+    const network = { mode: "join", networkId } as const;
+    const exact = {
+      image: { versionId: s.seeded.imageVersionId },
+      resources: { cpuMillis: 1000, memoryMiB: 1024, scratchMiB: 128 },
+      kind: "container",
+    } as const;
+    const body = {
+      ...(mode === "exact" ? exact : linux),
+      networkProfileId: profile,
+      network,
+    };
+    const denied = await s.request(s.consumer, "POST", "/v1/tickets", body);
+    expect(denied.statusCode, denied.body).toBeGreaterThanOrEqual(400);
+    expect(denied.statusCode).toBeLessThan(500);
+    expect(
+      (await s.request(s.peer, "GET", "/v1/tickets/" + id)).statusCode,
+    ).toBe(404);
+    expect(await s.store.list(s.peerId)).toEqual([]);
+    const preview = await s.request(
+      s.peer,
+      "POST",
+      "/v1/catalog/preview",
+      body,
+    );
+    expect(preview.statusCode, preview.body).toBe(200);
+    expect(await s.store.list(s.peerId)).toEqual([]);
+    const key = randomUUID();
+    const submit = () => s.request(s.peer, "POST", "/v1/tickets", body, key);
+    const [a, b] = await Promise.all([submit(), submit()]);
+    expect(a.statusCode, a.body).toBe(202);
+    expect(b.statusCode, b.body).toBe(202);
+    const joined = a.json().ticket.id;
+    expect(b.json().ticket.id).toBe(joined);
+    const read = await s.request(s.peer, "GET", "/v1/tickets/" + joined);
+    expect(read.json().acceptedRequest).toMatchObject({
+      networkProfileId: profile,
+      managedNetwork: { networkId },
+    });
+    expect(
+      await s.storage.get(
+        "SELECT network_profile_revision_id FROM tickets WHERE id=?",
+        [joined],
+      ),
+    ).toEqual({ network_profile_revision_id: revision });
+    expect((await s.store.list(s.peerId)).map((n) => n.id)).toEqual([
+      networkId,
+    ]);
+    expect(
+      (
+        await s.request(
+          s.peer,
+          "POST",
+          "/v1/tickets",
+          { ...body, networkProfileId: s.seeded.networkProfileId },
+          key,
+        )
+      ).statusCode,
+    ).toBe(409);
+    expect(
+      (
+        await s.request(
+          s.peer,
+          "POST",
+          "/v1/tickets",
+          { ...body, network: { ...network, networkId: randomUUID() } },
+          key,
+        )
+      ).statusCode,
+    ).toBe(409);
+    expect(
+      (
+        await s.request(s.peer, "PATCH", "/v1/tickets/" + id, {
+          desiredState: "closed",
+        })
+      ).statusCode,
+    ).toBe(404);
+    await s.close(id);
+    expect(await s.store.list(s.seeded.consumerId)).toEqual([]);
+    expect((await s.store.list(s.peerId)).map((n) => n.id)).toEqual([
+      networkId,
+    ]);
+    expect(
+      (
+        await s.request(s.peer, "PATCH", "/v1/tickets/" + joined, {
+          desiredState: "closed",
+        })
+      ).statusCode,
+    ).toBeLessThan(300);
+    expect(
+      (await s.request(s.peer, "POST", "/v1/tickets", body)).statusCode,
+    ).toBe(404);
+    expect(
+      (await s.request(s.peer, "POST", "/v1/tickets", body, key)).json().ticket
+        .id,
+    ).toBe(joined);
+    expect(
+      await s.storage.get("SELECT count(*) AS n FROM managed_network_members"),
+    ).toEqual({ n: 2n });
+    expect(s.api.posts).toEqual([]);
+  },
+);
+
+it("preserves ordinary placement outside gateway coverage without silently ignoring explicit membership", async () => {
+  const s = await scenario(false);
+  const exact = {
+    kind: "container",
+    image: { versionId: s.seeded.imageVersionId },
+    allowedNodeIds: [s.nodeId],
+    networkProfileId: s.seeded.networkProfileId,
+    resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+  };
+  for (const request of [
+    exact,
+    {
+      ...linux,
+      placement: { engineId: s.nodeId },
+      network: { profileId: s.seeded.networkProfileId },
+    },
+  ]) {
+    const ordinary = await s.request(
+      s.consumer,
+      "POST",
+      "/v1/tickets",
+      request,
+    );
+    expect(ordinary.statusCode, ordinary.body).toBe(202);
+    expect(await s.store.member(ordinary.json().ticket.id)).toBeUndefined();
+    const explicit = await s.request(s.consumer, "POST", "/v1/tickets", {
+      ...request,
+      network: { mode: "new", name: "test", lifetime: "while_in_use" },
+    });
+    expect(explicit.statusCode, explicit.body).toBeGreaterThanOrEqual(400);
+    expect(explicit.statusCode).toBeLessThan(500);
+  }
+  expect(await s.store.list(s.seeded.consumerId)).toEqual([]);
+});
+
+it("does not publish an ordinary application through an existing explicit-only gateway", async () => {
+  const s = await scenario(true, false);
+  const first = await s.client.tickets.acquire(linux);
+  expect(await s.store.member(first.ticket.id)).toBeUndefined();
+  const other = await s.client.tickets.acquire({
+    ...linux,
+    network: { mode: "new", name: "pair", lifetime: "while_in_use" },
+  });
+  expect((await s.store.member(other.ticket.id))?.network.shareable).toBe(true);
+  expect(s.api.posts).toEqual([]);
+});
+
+it("orders concurrent last returns and new reservations without orphaning either ticket", async () => {
+  const s = await scenario();
+  for (let round = 0; round < 12; round++) {
+    const first = await s.client.tickets.acquire(linux);
+    const id = first.ticket.id;
+    const networkId = (await s.store.member(id))!.network.id;
+    const body = { ...linux, network: { mode: "join", networkId } };
+    const key = randomUUID();
+    const join = () => s.request(s.peer, "POST", "/v1/tickets", body, key);
+    const [returned, reply] = await Promise.all([s.close(id), join()]);
+    expect(returned.statusCode).toBeLessThan(300);
+    expect([202, 404], reply.body).toContain(reply.statusCode);
+    const replay = await join();
+    expect(replay.statusCode).toBe(reply.statusCode);
+    if (reply.statusCode === 202) {
+      const joined = reply.json().ticket.id;
+      expect(replay.json().ticket.id).toBe(joined);
+      expect((await s.store.get(networkId))?.state).toBe("open");
+      expect(
+        (
+          await s.request(s.peer, "PATCH", "/v1/tickets/" + joined, {
+            desiredState: "closed",
+          })
+        ).statusCode,
+      ).toBeLessThan(300);
+    }
+    expect(await s.store.get(networkId, s.peerId)).toBeUndefined();
+    expect(
+      await s.storage.get(
+        "SELECT count(*) AS n FROM managed_network_members WHERE network_id=? AND state<>'detached'",
+        [networkId],
+      ),
+    ).toEqual({ n: 0n });
+  }
+  expect(await s.storage.all("PRAGMA foreign_key_check")).toEqual([]);
+  expect(s.api.posts).toEqual([]);
+}, 15000);

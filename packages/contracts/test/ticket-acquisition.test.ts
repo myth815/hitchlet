@@ -152,3 +152,39 @@ it("accepts each bounded acquisition decision and rejects inconsistent shapes", 
     }),
   ).not.toThrow();
 });
+
+it("preserves profile and project independently in both acquisition shapes", () => {
+  const environment = { environment: { mode: "requirements", os: "linux" } };
+  const network = { mode: "join", networkId: ticketId };
+  for (const input of [request(), environment]) {
+    const body = { ...input, networkProfileId, network };
+    const parsed = AcquireRequestSchema.parse(body);
+    expect(parsed).toEqual(body);
+    const hash = acquireRequestHash(parsed, true);
+    for (const alternative of [
+      { ...body, networkProfileId: imageVersionId },
+      { ...body, network: { ...network, networkId: imageVersionId } },
+    ]) {
+      expect(
+        acquireRequestHash(AcquireRequestSchema.parse(alternative), true),
+      ).not.toEqual(hash);
+    }
+  }
+  for (const legacy of [
+    environment,
+    { ...environment, network },
+    { ...environment, network: { profileId: networkProfileId } },
+  ]) {
+    expect(AcquireRequestSchema.parse(legacy)).toEqual(legacy);
+  }
+  for (const rejected of [
+    {
+      ...environment,
+      networkProfileId,
+      network: { profileId: networkProfileId },
+    },
+    { ...environment, network: { ...network, profileId: networkProfileId } },
+    { ...request(), network: { profileId: networkProfileId } },
+  ])
+    expect(AcquireRequestSchema.safeParse(rejected).success).toBe(false);
+});

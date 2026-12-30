@@ -1,3 +1,4 @@
+import { TicketNetwork } from "./ProjectNetwork.js";
 import React from "react";
 import {
   ComputeClientError,
@@ -824,6 +825,14 @@ export function TicketWorkspace({
             </button>
           </div>
           <div className="ticket-id">{ticket.id}</div>
+          {ticket.acceptedRequest.managedNetwork &&
+          (ticket.status === "ready" || ticket.status === "pending") ? (
+            <TicketNetwork
+              key={ticket.id}
+              client={client}
+              networkId={ticket.acceptedRequest.managedNetwork.networkId}
+            />
+          ) : null}
           {!tenantOnly ? (
             <div className="workbench-actions">
               {ticket.environmentId ? (

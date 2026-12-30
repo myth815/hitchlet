@@ -30,6 +30,7 @@ export const ManagedNetworkViewSchema = z
     id: z.uuid(),
     name: z.string(),
     lifetime: ManagedNetworkLifetimeSchema,
+    shareable: z.literal(true).optional(),
     state: z.enum(["open", "closing", "closed"]),
   })
   .strict();

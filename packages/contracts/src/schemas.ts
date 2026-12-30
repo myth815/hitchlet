@@ -4,6 +4,7 @@ import {
 } from "./project-workspace.js";
 import {
   EnvironmentNetworkSelectionSchema,
+  ManagedNetworkSelectionSchema,
   ManagedNetworkReferenceSchema,
 } from "./managed-network.js";
 import { CapabilityQuerySchema } from "./capability-query.js";
@@ -205,6 +206,7 @@ export const ExactAcquireRequestSchema = z
     image: ImageSelectorSchema,
     resources: RequestedResourcesSchema,
     networkProfileId: id,
+    network: ManagedNetworkSelectionSchema.optional(),
     kind: z.enum(["container", "vm"]).optional(),
     guestOs: z.enum(["linux", "windows", "macos"]).optional(),
     allowedArchitectures: z
@@ -306,6 +308,7 @@ export const EnvironmentAcquireRequestSchema = z
         }
       })
       .optional(),
+    networkProfileId: id.optional(),
     network: EnvironmentNetworkSelectionSchema.optional(),
     workspace: WorkspaceSelectionSchema.optional(),
     toolDisk: VmToolDiskSchema.optional(),
@@ -316,7 +319,15 @@ export const EnvironmentAcquireRequestSchema = z
     labels: z.record(z.string(), z.string().max(1024)).optional(),
     clientRef: z.string().max(512).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    ({ networkProfileId, network }) =>
+      !(networkProfileId && network && "profileId" in network),
+    {
+      path: ["networkProfileId"],
+      message: "Specify the network profile only once",
+    },
+  );
 
 export const AcquireRequestSchema = z.union([
   EnvironmentAcquireRequestSchema,

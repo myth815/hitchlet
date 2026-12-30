@@ -127,7 +127,12 @@ export function useWorkspaceView(
       replaceRoute(tenantOnly ? ticketsHome : environmentHome);
       return;
     }
-    if (!tenantOnly || route.page === "remote") return;
+    if (
+      !tenantOnly ||
+      route.page === "remote" ||
+      (route.view === "acquire" && route.networkId !== null)
+    )
+      return;
     if (route.page === "tickets") {
       if (route.managed)
         replaceRoute(

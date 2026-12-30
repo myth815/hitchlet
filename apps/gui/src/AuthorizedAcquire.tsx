@@ -1,3 +1,4 @@
+import { useProjectNetwork } from "./ProjectNetwork.js";
 import React from "react";
 import { reasonLabel } from "./format.js";
 import { ConsumerEnvironmentAcquire } from "./ConsumerEnvironmentAcquire.js";
@@ -31,6 +32,7 @@ type AcquireProps = {
   blocked: boolean;
   onAcquire: (request: AcquireRequest) => void;
   target?: EngineTarget;
+  linkedId?: string | null;
 };
 
 export function AuthorizedAcquire(props: AcquireProps) {
@@ -50,6 +52,7 @@ function EngineSetupAcquire({
   blocked,
   onAcquire,
   target,
+  linkedId,
 }: AcquireProps & { target: EngineTarget }) {
   const machine = target && "machineId" in target ? target : undefined;
   const nodeId = target && "nodeId" in target ? target.nodeId : undefined;
@@ -91,6 +94,11 @@ function EngineSetupAcquire({
     > | null>(null),
     [error, setError] = React.useState(""),
     [previewing, setPreviewing] = React.useState(false);
+  const project = useProjectNetwork(
+    catalog.data?.managedNetworks,
+    kind === "vm",
+    linkedId,
+  );
   const versions = catalog.data?.versions
     .map((version) =>
       machine
@@ -173,6 +181,7 @@ function EngineSetupAcquire({
     kind,
     ...(guestOs && availableGuestOs.includes(guestOs) ? { guestOs } : {}),
     networkProfileId: network,
+    ...(project.selection ? { network: project.selection } : {}),
     resources: {
       ...resources,
       ...(windowsToolDisk && toolDiskMode
@@ -213,7 +222,8 @@ function EngineSetupAcquire({
   );
   const editDisabled =
     !hasTicketWrite || !!catalog.error || !catalog.data || targetMissing;
-  const submitDisabled = editDisabled || !canOperate || busy || blocked;
+  const submitDisabled =
+    project.blocked || editDisabled || !canOperate || busy || blocked;
   const preflight = async () => {
     setPreviewing(true);
     setError("");
@@ -258,7 +268,13 @@ function EngineSetupAcquire({
           if (!submitDisabled && versionId && network) onAcquire(request);
         }}
       >
-        <fieldset disabled={machine ? submitDisabled : editDisabled}>
+        <fieldset
+          disabled={
+            machine
+              ? editDisabled || !canOperate || busy || blocked
+              : editDisabled
+          }
+        >
           <div className="admin-grid">
             <label>
               授权镜像与不可变版本
@@ -363,6 +379,7 @@ function EngineSetupAcquire({
             <label>
               授权网络
               <select
+                aria-label="网络"
                 required
                 value={network}
                 onChange={(e) => setNetwork(e.target.value)}
@@ -375,6 +392,7 @@ function EngineSetupAcquire({
                 ))}
               </select>
             </label>
+            {project.fields}
           </div>
           {selected ? (
             <p>
@@ -736,7 +754,7 @@ function EngineSetupAcquire({
           {machine ? null : (
             <button
               type="button"
-              disabled={previewing || !versionId || !network}
+              disabled={project.blocked || previewing || !versionId || !network}
               onClick={() => void preflight()}
             >
               {previewing ? "正在预检…" : "可行性预检（不预留）"}

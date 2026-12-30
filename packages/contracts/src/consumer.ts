@@ -163,6 +163,8 @@ export interface ExactAcquireRequest {
   readonly resources: RequestedResources;
   /** 已授权网络逻辑配置标识。 */
   readonly networkProfileId: Id;
+  /** Project membership is independent of the authorized network profile. */
+  readonly network?: import("./managed-network.js").ManagedNetworkSelection;
   /** 省略默认为 container；请求 VM 必须显式 vm。 */
   readonly kind?: ResourceKind;
   /** Workload OS, independent of the physical host OS; omission keeps image defaults. */

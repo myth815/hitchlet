@@ -54,7 +54,7 @@ describe("SQLite storage worker", () => {
       expect(tables).toContainEqual({ name });
     expect(tables).not.toContainEqual({ name: "source_artifacts" });
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 4n,
+      user_version: 5n,
     });
     expect(await storage.all("SELECT * FROM system_maintenance")).toEqual([
       {
@@ -78,7 +78,7 @@ describe("SQLite storage worker", () => {
     const restarted = await openStorage(dir);
     opened.push(restarted);
     expect(await restarted.get("PRAGMA user_version")).toEqual({
-      user_version: 4n,
+      user_version: 5n,
     });
   });
 
@@ -316,7 +316,7 @@ describe("SQLite storage worker", () => {
       { id: "i", name: "image" },
     ]);
     expect(await reopened.get("PRAGMA user_version")).toEqual({
-      user_version: 4n,
+      user_version: 5n,
     });
   });
 });

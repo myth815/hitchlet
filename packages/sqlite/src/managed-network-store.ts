@@ -15,14 +15,21 @@ type Row = Record<string, string | null>;
 const members =
   "SELECT m.ticket_id,m.state AS member_state,m.address,m.route_id,n.* FROM managed_network_members m JOIN managed_networks n ON n.id=m.network_id";
 
+function view(row: Row): ManagedNetworkView {
+  return ManagedNetworkViewSchema.parse({
+    id: row.id,
+    name: row.name,
+    lifetime: row.lifetime,
+    state: row.state,
+    ...(row.admission === "project" && row.state === "open"
+      ? { shareable: true }
+      : {}),
+  });
+}
+
 function network(row: Row): ManagedNetwork {
   return {
-    ...ManagedNetworkViewSchema.parse({
-      id: row.id,
-      name: row.name,
-      lifetime: row.lifetime,
-      state: row.state,
-    }),
+    ...view(row),
     ownerId: String(row.owner_consumer_id),
     access: {
       gatewayId: String(row.gateway_id),
@@ -44,7 +51,7 @@ export function reserveManagedNetwork(
       ? [
           {
             kind: "run" as const,
-            sql: "INSERT INTO managed_networks(id,owner_consumer_id,name,lifetime,gateway_id,group_id,created_at_ms) VALUES(?,?,?,?,?,?,?)",
+            sql: "INSERT INTO managed_networks(id,owner_consumer_id,name,lifetime,gateway_id,group_id,created_at_ms,admission) VALUES(?,?,?,?,?,?,?,?)",
             params: [
               plan.networkId,
               plan.ownerId,
@@ -53,6 +60,7 @@ export function reserveManagedNetwork(
               plan.access.gatewayId,
               plan.access.groupId,
               now,
+              plan.create.lifetime === "while_in_use" ? "project" : "owner",
             ],
             expectChanges: 1,
           },
@@ -61,14 +69,14 @@ export function reserveManagedNetwork(
     {
       kind: "run",
       sql: `INSERT INTO managed_network_members(ticket_id,network_id)
-        SELECT ?,n.id FROM managed_networks n
-        JOIN tickets t ON t.id=? AND t.consumer_id=n.owner_consumer_id
-        WHERE n.id=? AND n.owner_consumer_id=? AND n.state='open' AND n.gateway_id=? AND n.group_id=?`,
+        SELECT t.id,n.id FROM managed_networks n
+        JOIN tickets t ON t.id=? AND t.consumer_id=? AND t.phase='queued'
+        WHERE n.id=? AND n.state='open' AND n.gateway_id=? AND n.group_id=?
+          AND (n.admission='project' OR (n.admission='owner' AND n.owner_consumer_id=t.consumer_id))`,
       params: [
         ticketId,
-        ticketId,
-        plan.networkId,
         plan.ownerId,
+        plan.networkId,
         plan.access.gatewayId,
         plan.access.groupId,
       ],
@@ -82,15 +90,23 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
 
   async list(ownerId: string): Promise<ManagedNetworkView[]> {
     const rows = await this.storage.all<Row>(
-      "SELECT id,name,lifetime,state FROM managed_networks WHERE owner_consumer_id=? AND state='open' ORDER BY created_at_ms,id",
-      [ownerId],
+      `SELECT id,name,lifetime,state,admission FROM managed_networks n
+       WHERE n.state='open' AND (
+         (n.admission='owner' AND n.owner_consumer_id=?) OR
+         (n.admission='project' AND EXISTS (
+           SELECT 1 FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id
+           WHERE m.network_id=n.id AND t.consumer_id=? AND m.state<>'detached'
+             AND t.phase IN ('queued','reserved','provisioning','ready')
+         ))
+       ) ORDER BY created_at_ms,id`,
+      [ownerId, ownerId],
     );
-    return rows.map((row) => ManagedNetworkViewSchema.parse(row));
+    return rows.map(view);
   }
 
   async get(id: string, ownerId?: string): Promise<ManagedNetwork | undefined> {
     const row = await this.storage.get<Row>(
-      `SELECT * FROM managed_networks WHERE id=? ${ownerId === undefined ? "" : "AND owner_consumer_id=?"}`,
+      `SELECT * FROM managed_networks WHERE id=? ${ownerId === undefined ? "" : "AND ((admission='owner' AND owner_consumer_id=?) OR (admission='project' AND state='open'))"}`,
       ownerId === undefined ? [id] : [id, ownerId],
     );
     return row ? network(row) : undefined;
@@ -166,7 +182,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
 
   async beginClose(id: string, ownerId: string): Promise<boolean> {
     const result = await this.storage.run(
-      `UPDATE managed_networks SET state='closing' WHERE id=? AND owner_consumer_id=? AND state IN ('open','closing')
+      `UPDATE managed_networks SET state='closing' WHERE id=? AND admission='owner' AND owner_consumer_id=? AND state IN ('open','closing')
        AND NOT EXISTS(SELECT 1 FROM managed_network_members m WHERE m.network_id=managed_networks.id AND m.state<>'detached')`,
       [id, ownerId],
     );

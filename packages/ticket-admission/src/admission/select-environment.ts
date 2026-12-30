@@ -4,6 +4,7 @@ import {
     type EnvironmentAcquireRequest,
     type ExactAcquireRequest,
     type ProjectBaseLocation,
+    type ManagedNetworkSelection,
     workspacePlatform,
 } from "@hitchlet/contracts";
 import { ConsumerAuthorizationSchema } from "@hitchlet/contracts/admin";
@@ -17,7 +18,7 @@ import type {
     ConsumerAdmissionFacts,
     RequestAdmissionPort,
 } from "@hitchlet/contracts/ticket-admission";
-import { prepareAdmission, type AdmissionPreparationOptions } from "./prepare.js";
+import { prepareAdmission, selectNetwork, type NetworkIntent, type AdmissionPreparationOptions } from "./prepare.js";
 
 /** Candidate assessment shared with the ordinary admission preview. */
 type Assessment = RequestAdmissionPort["candidates"];
@@ -56,15 +57,8 @@ export async function selectEnvironment(
     const auth: ReturnType<typeof ConsumerAuthorizationSchema.parse> =
         ConsumerAuthorizationSchema.parse(consumer.authorization);
     const selectedNetwork: EnvironmentAcquireRequest["network"] = input.network;
-    const requestedJoin: boolean = selectedNetwork !== undefined && "mode" in selectedNetwork;
-    const managed: NetworkAdmission | undefined =
-        selectedNetwork && "mode" in selectedNetwork
-            ? await options.selectManagedNetwork?.(consumerId, selectedNetwork)
-            : undefined;
-    if (requestedJoin && !managed)
-    {
-        throw new ApplicationError("environment_unsupported");
-    }
+    const selection: ManagedNetworkSelection | undefined = selectedNetwork && "mode" in selectedNetwork ? selectedNetwork : undefined;
+    const managed: NetworkIntent | undefined = await selectNetwork(options, consumerId, selection);
     const workspace: WorkspaceAdmission | undefined = input.workspace
         ? await options.selectWorkspace?.(consumerId, input.workspace)
         : undefined;
@@ -73,9 +67,10 @@ export async function selectEnvironment(
         throw new ApplicationError("environment_unsupported");
     }
     const engineId: string | undefined = input.placement?.engineId;
+    const required: NetworkAdmission | undefined = managed?.required ? managed.plan : undefined;
     const resourceNodes: readonly string[] | undefined = workspace
-        ? Object.keys(workspace.bases).filter((nodeId: string): boolean => managed === undefined || managed.nodeIds.includes(nodeId))
-        : managed?.nodeIds;
+        ? Object.keys(workspace.bases).filter((nodeId: string): boolean => required === undefined || required.nodeIds.includes(nodeId))
+        : required?.nodeIds;
     const eligibleNodes: readonly string[] | undefined = resourceNodes?.filter(
         (nodeId: string): boolean => (engineId === undefined || nodeId === engineId) &&
           (auth.nodeIds === "all" || auth.nodeIds.includes(nodeId)),
@@ -95,6 +90,7 @@ export async function selectEnvironment(
             ...(auth.imageIds === "all" ? {} : { imageIds: auth.imageIds }),
             ...(eligibleNodes ? { nodeIds: eligibleNodes } : engineId ? { nodeIds: [engineId] } : auth.nodeIds === "all" ? {} : { nodeIds: auth.nodeIds }),
         }),
+        input.networkProfileId ??
         (selectedNetwork && "profileId" in selectedNetwork ? selectedNetwork.profileId : undefined) ??
             facts.defaultNetworkProfile?.(auth.networkProfileIds === "all" ? undefined : auth.networkProfileIds),
     ]);
@@ -113,7 +109,7 @@ export async function selectEnvironment(
         {
             break;
         }
-        if (managed && choice.kind !== "container")
+        if (required && choice.kind !== "container")
         {
             continue;
         }
@@ -138,7 +134,7 @@ export async function selectEnvironment(
         let prepared: PreparedAdmission;
         try
         {
-            prepared = await prepareAdmission(consumerId, request, facts, options, choice, managed, workspace);
+            prepared = await prepareAdmission(consumerId, request, facts, options, choice, choice.kind === "container" ? managed : undefined, workspace);
         }
         catch (error)
         {

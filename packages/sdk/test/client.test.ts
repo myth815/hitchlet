@@ -1027,3 +1027,47 @@ describe("original-key preparation and rejection boundaries", () => {
     });
   });
 });
+
+it("previews and persists the same profile and shared project for both Ticket entry points", async () => {
+  const network = { mode: "join" as const, networkId: ids.node };
+  const environment = {
+    environment: { mode: "requirements" as const, os: "linux" as const },
+  };
+  for (const body of [
+    { ...environment, networkProfileId: ids.network, network },
+    { ...acquireRequest(), network },
+  ]) {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        response({
+          observedAtMs: 1,
+          capacityGuaranteed: false,
+          eligibleNodeIds: [],
+          reasons: [],
+        }),
+      )
+      .mockResolvedValueOnce(response(acquireReceipt("test-key"), 202));
+    const client = new HitchletClient("https://hitchlet.invalid", {
+      fetch: fetcher,
+    });
+    await client.preview(body);
+    const onPrepared = vi.fn(
+      async (_command: PreparedConsumerAcquireCommand) => {},
+    );
+    await client.tickets.acquire(body, {
+      idempotencyKey: "test-key",
+      onPrepared,
+    });
+    expect(onPrepared.mock.calls[0]?.[0].request).toEqual(body);
+    expect(
+      fetcher.mock.calls.map(([url, init]) => [
+        String(url),
+        JSON.parse(String(init?.body)),
+      ]),
+    ).toEqual([
+      ["https://hitchlet.invalid/v1/catalog/preview", body],
+      ["https://hitchlet.invalid/v1/tickets", body],
+    ]);
+  }
+});

@@ -283,7 +283,10 @@ export type {
   ExactAcquireRequest,
   CapabilityQuery,
 } from "@hitchlet/contracts";
-export { EnvironmentAcquireRequestSchema } from "@hitchlet/contracts";
+export {
+  EnvironmentAcquireRequestSchema,
+  ManagedNetworkReferenceSchema,
+} from "@hitchlet/contracts";
 
 export type {
   ManagedNetworkSelection,

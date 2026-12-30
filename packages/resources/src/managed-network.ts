@@ -6,7 +6,7 @@ export type NetworkAccess = NetworkAdmission["access"];
 
 /** Internal network resource including its provider journal. */
 export type ManagedNetwork = ManagedNetworkView & Readonly<{
-    /** Consumer that can enroll members and close the network. */
+    /** Original creator, used for owner-only legacy and persistent networks. */
     ownerId: string;
     /** Frozen authority for the currently installed gateway. */
     access: NetworkAccess;
@@ -36,9 +36,10 @@ export interface ManagedNetworkGateway
     /**
      * Reads the operator-authorized network scope for a tenant.
      * @param ownerId - Current Consumer.
+     * @param automatic - Whether the application omitted a network choice.
      * @returns Gateway and group scope if configured for the owner.
      */
-    authorize(ownerId: string): Promise<NetworkAccess | undefined>;
+    authorize(ownerId: string, automatic?: boolean): Promise<NetworkAccess | undefined>;
 
     /**
      * Projects the qualified coverage used at placement.
@@ -94,7 +95,7 @@ export interface ManagedNetworkStore
     /**
      * Reads the original network resource.
      * @param id - Stable resource identity.
-     * @param ownerId - Consumer scope for an externally initiated read.
+     * @param ownerId - Applicant for an authorized join or owner-only operation.
      * @returns Matching network, if present and authorized.
      */
     get(id: string, ownerId?: string): Promise<ManagedNetwork | undefined>;

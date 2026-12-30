@@ -163,6 +163,8 @@ function harness(
     initialPhase?: "ready" | "queued";
     initiallyAuthenticated?: boolean;
     catalogTarget?: boolean;
+    vmImage?: boolean;
+    projects?: "empty" | "shared" | "legacy";
     beforeLogout?: () => Promise<void>;
     beforeMe?: () => Promise<void>;
     networkMode?: TicketView["networkMode"];
@@ -350,7 +352,7 @@ function harness(
             architectures: ["amd64"],
             platforms: [
               {
-                kind: "container",
+                kind: options.vmImage ? "vm" : "container",
                 architecture: "amd64",
                 guestOs: "linux",
                 artifactId: ids.artifact,
@@ -372,6 +374,27 @@ function harness(
             revision: 1,
           },
         ],
+        ...(options.projects
+          ? {
+              managedNetworks:
+                options.projects === "empty"
+                  ? []
+                  : [
+                      {
+                        id: ids.artifact,
+                        name: "Team",
+                        lifetime:
+                          options.projects === "legacy"
+                            ? "persistent"
+                            : "while_in_use",
+                        state: "open",
+                        ...(options.projects === "shared"
+                          ? { shareable: true }
+                          : {}),
+                      },
+                    ],
+            }
+          : {}),
         nodes: options.catalogTarget
           ? [
               {
@@ -526,7 +549,16 @@ function harness(
     ) {
       if (currentTicket.phase === "releasing" && releasingPolls++ > 0)
         currentTicket = ticket("released", at);
-      return response(publicTicket(currentTicket));
+      const detail = publicTicket(currentTicket);
+      if (options.projects === "legacy" || options.projects === "shared")
+        return response({
+          ...detail,
+          acceptedRequest: {
+            ...detail.acceptedRequest,
+            managedNetwork: { networkId: ids.artifact },
+          },
+        });
+      return response(detail);
     }
     if (
       options.otherTicketId &&
@@ -2162,3 +2194,176 @@ it.each([
     });
   },
 );
+
+describe("project network acquisition", () => {
+  it.each([false, true])(
+    "keeps a shared link absent from the catalog and an independent profile (exact=%s)",
+    async (exact) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        catalogTarget: exact,
+        projects: "empty",
+      });
+      const href = exact
+        ? `/tickets?view=acquire&nodeId=${ids.node}&kind=container&networkId=${ids.artifact}`
+        : `/?networkId=${ids.artifact}`;
+      const element = await mount(h.client, href);
+      const form = element.querySelector(".acquire-form")!;
+      expect(form.closest("[hidden]")).toBeNull();
+      expect(
+        form.querySelector<HTMLInputElement>('[aria-label="分享链接或网络 ID"]')
+          ?.value,
+      ).toBe(ids.artifact);
+      expect(
+        h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+      ).toBe(false);
+      const profile =
+        form.querySelector<HTMLSelectElement>('[aria-label="网络"]')!;
+      await act(async () => {
+        profile.value = ids.network;
+        profile.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await click(element, exact ? "可行性预检" : "查看当前可用性");
+      await submit(element, ".acquire-form");
+      const preview = h.calls.find((c) => c.url === "/v1/catalog/preview");
+      const sent = h.calls.find(
+        (c) => c.url === "/v1/tickets" && c.method === "POST",
+      );
+      const body = JSON.parse(sent?.body ?? "null");
+      expect(body).toMatchObject({
+        networkProfileId: ids.network,
+        network: { mode: "join", networkId: ids.artifact },
+      });
+      expect(JSON.parse(preview?.body ?? "null")).toEqual(body);
+      expect(
+        JSON.parse(sent?.preparedAtSend ?? "[]")[0].command.request,
+      ).toEqual(body);
+    },
+  );
+  it("does not turn a malformed network link into an independent application", async () => {
+    const h = harness({ initiallyAuthenticated: true, projects: "empty" });
+    const element = await mount(h.client, "/?networkId=bad");
+    expect(element.textContent).toContain("完整网络 ID");
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+    ).toBe(false);
+    await enter(
+      element,
+      "分享链接或网络 ID",
+      window.location.origin + "/?networkId=" + ids.artifact,
+    );
+    await submit(element, ".acquire-form");
+    const sent = h.calls.find(
+      (c) => c.url === "/v1/tickets" && c.method === "POST",
+    );
+    expect(JSON.parse(sent?.body ?? "null").network).toEqual({
+      mode: "join",
+      networkId: ids.artifact,
+    });
+  });
+  it("requires an explicit choice before abandoning a shared link without a network grant", async () => {
+    const h = harness({ initiallyAuthenticated: true });
+    const element = await mount(h.client, "/?networkId=" + ids.artifact);
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+    ).toBe(false);
+    const choice = element.querySelector<HTMLSelectElement>(
+      '[aria-label="项目网络"]',
+    )!;
+    await act(async () => {
+      choice.value = "";
+      choice.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(element.querySelector('[aria-label="项目网络"]')).toBeNull();
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+    ).toBe(true);
+  });
+  it.each(["exact", "linuxVM", "image", "windows", "macos"])(
+    "keeps the shared intent blocked for VM-only %s until explicitly cleared",
+    async (scenario) => {
+      const exact = scenario === "exact";
+      const h = harness({
+        initiallyAuthenticated: true,
+        projects: "empty",
+        catalogTarget: exact,
+        vmImage: exact || scenario === "linuxVM" || scenario === "image",
+      });
+      const element = await mount(
+        h.client,
+        exact
+          ? `/tickets?view=acquire&nodeId=${ids.node}&kind=vm&networkId=${ids.artifact}`
+          : `/?networkId=${ids.artifact}`,
+      );
+      const form = element.querySelector(".acquire-form")!;
+      async function select(label: string, value: string) {
+        const field = form.querySelector<HTMLSelectElement>(
+          `[aria-label="${label}"]`,
+        )!;
+        await act(async () => {
+          field.value = value;
+          field.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      }
+      if (scenario === "windows" || scenario === "macos") {
+        await select("操作系统", scenario);
+      } else if (scenario === "image") {
+        await select("环境需求", "image");
+        await select("系统镜像", ids.image);
+      }
+      expect(form.textContent).toContain("虚拟机暂不支持项目网络");
+      expect(form.querySelector('[aria-label="项目网络"]')).toBeNull();
+      expect(form.querySelector(".primary-button:disabled")).not.toBeNull();
+      await submit(element, ".acquire-form");
+      expect(
+        h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+      ).toBe(false);
+      await click(form, "清除项目网络选择");
+      expect(form.querySelector('[aria-label="项目网络"]')).toBeNull();
+      expect(form.querySelector(".primary-button:disabled")).toBeNull();
+      await submit(element, ".acquire-form");
+      const sent = h.calls.find(
+        (c) => c.url === "/v1/tickets" && c.method === "POST",
+      );
+      expect(sent).toBeDefined();
+      expect(JSON.parse(sent!.body!)).not.toHaveProperty("network");
+    },
+  );
+  it("defaults to an independent project without extra input", async () => {
+    const h = harness({ initiallyAuthenticated: true, projects: "empty" });
+    const element = await mount(h.client, "/tickets?view=acquire");
+    expect(element.textContent).toContain("自动（支持时新建容器项目网）");
+    await submit(element, ".acquire-form");
+    const sent = h.calls.find(
+      (c) => c.url === "/v1/tickets" && c.method === "POST",
+    );
+    expect(JSON.parse(sent?.body ?? "null")).toEqual({
+      environment: { mode: "requirements", os: "linux" },
+    });
+  });
+  it.each(["shared", "legacy"] as const)(
+    "shares only eligible project IDs (%s)",
+    async (projects) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        initialTicket: true,
+        projects,
+      });
+      const element = await mount(h.client, "/tickets/" + ids.ticket);
+      const detail = element.querySelector('[aria-label="Ticket 详情"]')!;
+      expect(detail.textContent).toContain("Team");
+      if (projects === "legacy") {
+        expect(detail.textContent).not.toContain("复制项目网络链接");
+        return;
+      }
+      await click(detail, "复制项目网络链接");
+      expect(
+        detail.querySelector<HTMLInputElement>('[aria-label="项目网络链接"]')
+          ?.value,
+      ).toBe(window.location.origin + "/?networkId=" + ids.artifact);
+    },
+  );
+});

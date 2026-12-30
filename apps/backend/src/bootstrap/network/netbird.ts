@@ -19,6 +19,7 @@ const configSchema = z
     }),
     tokenFile: z.string().min(1),
     routingPeerId: identifier,
+    automaticProjects: z.boolean().optional(),
     consumers: z.record(z.uuid(), identifier),
     nodes: z.record(z.uuid(), z.array(z.ipv4().or(z.cidrv4())).min(1)),
   })
@@ -57,7 +58,13 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     }
   }
 
-  async authorize(ownerId: string): Promise<NetworkAccess | undefined> {
+  async authorize(
+    ownerId: string,
+    automatic = false,
+  ): Promise<NetworkAccess | undefined> {
+    // Existing resource groups may already grant access to a wider audience.
+    // Upgrading must not silently publish previously private profile-only workloads.
+    if (automatic && !this.config.automaticProjects) return undefined;
     const groupId = this.config.consumers[ownerId];
     return groupId ? { gatewayId: this.config.gatewayId, groupId } : undefined;
   }
